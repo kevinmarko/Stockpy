@@ -190,5 +190,14 @@
         "news_sentiment": null
       }
     }
-  ]
+  ],
+  "symbol_sectors": {
+    "AAPL": "Technology",
+    "INTC": "Technology",
+    "JNJ": "Healthcare",
+    "KO": "Consumer Defensive",
+    "MSFT": "Technology",
+    "NVDA": "Technology",
+    "XOM": "Energy"
+  }
 }

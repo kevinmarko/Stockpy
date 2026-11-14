@@ -45,11 +45,12 @@ def quotes(**prices):
 
 
 def quotes_at(as_of, **prices):
-    """Like ``quotes`` with an explicit ``venue_last_trade_time`` (None = omitted)."""
+    """Like ``quotes`` with an explicit ``venue_last_trade_time`` (None = omitted).
+    Flat day: ``previous_close`` equals the price, so the day P&L is 0."""
     rows = []
     for s, p in prices.items():
         q = {"symbol": s, "bid_price": str(p), "ask_price": str(p), "last_trade_price": str(p),
-             "state": "active", "has_traded": True}
+             "previous_close": str(p), "state": "active", "has_traded": True}
         if as_of is not None:
             q["venue_last_trade_time"] = as_of
         rows.append({"quote": q})
@@ -72,6 +73,11 @@ def cli_env(tmp_path, monkeypatch):
     return tmp_path
 
 
+#: An empty but readable get_equity_orders page: the CLI vetoes every BUY
+#: without --open-orders, so every CLI test that expects a BUY to pass saves one.
+NO_OPEN_ORDERS = {"data": {"orders": []}}
+
+
 def _cli_args(tmp_path, files, extra=()):
     args = ["--output-dir", str(tmp_path), *extra]
     for name, payload in files.items():
@@ -82,18 +88,23 @@ def _cli_args(tmp_path, files, extra=()):
 
 
 def intent(symbol, side="buy", *, notional=200.0, qty=None, conviction=0.9, allow=True,
-           order_type="market", bps=None, coid=None):
+           order_type="market", bps=None, coid=None, ctx=None):
     d = {"client_order_id": coid or f"coid-{symbol}-{side}", "symbol": symbol, "side": side,
          "qty": qty, "target_notional": notional, "order_type": order_type,
          "conviction": conviction, "allow_place": allow, "gate_allowed": allow}
     if bps is not None:
         d["limit_offset_bps"] = bps
+    if ctx is not None:
+        d["context"] = ctx
     return d
 
 
-def queue(*intents, mode="live", generated=NOW - timedelta(minutes=5), kill=False):
-    return {"mode": mode, "generated_at": generated.isoformat() if generated else None,
-            "kill_switch_active": kill, "intents": list(intents)}
+def queue(*intents, mode="live", generated=NOW - timedelta(minutes=5), kill=False, sectors=None):
+    q = {"mode": mode, "generated_at": generated.isoformat() if generated else None,
+         "kill_switch_active": kill, "intents": list(intents)}
+    if sectors is not None:
+        q["symbol_sectors"] = sectors
+    return q
 
 
 def run(q, *, acct=None, qts=None, **kw):
@@ -513,10 +524,12 @@ class TestPersistence:
         tmp_path = cli_env
         now = datetime.now(timezone.utc)
         gen = now - timedelta(minutes=2)
-        (tmp_path / "execution_queue.json").write_text(json.dumps(queue(intent("F", notional=100), generated=gen)))
+        (tmp_path / "execution_queue.json").write_text(json.dumps(queue(
+            intent("F", notional=100, ctx={"decision_price": 12.34}), generated=gen,
+            sectors={"F": "Consumer Cyclical"})))
         files = {"portfolio": portfolio(total="250", bp="250"), "positions": positions(),
                  "quotes": quotes_at(_iso(now - timedelta(minutes=1)), F=12.34),
-                 "approvals": {"data": {"approvals": []}}}
+                 "approvals": {"data": {"approvals": []}}, "open-orders": NO_OPEN_ORDERS}
         args = _cli_args(tmp_path, files)
         assert ap.main(args) == 0
         out = json.loads(capsys.readouterr().out)
@@ -528,7 +541,8 @@ class TestPersistence:
         assert out["limits"]["max_quote_age_minutes"] == ap.DEFAULT_MAX_QUOTE_AGE_MINUTES
         assert out["limits"]["max_input_age_minutes"] == ap.DEFAULT_MAX_INPUT_AGE_MINUTES
         assert out["limits"]["market_open"] is True
-        assert set(out["limits"]["input_ages_s"]) == {"portfolio", "positions", "quotes", "approvals"}
+        assert set(out["limits"]["input_ages_s"]) == {"portfolio", "positions", "quotes", "approvals",
+                                                      "open_orders"}
         assert 50 <= v["quote_age_s"] <= 70 and v["spread_bps"] == 0.0
 
     def test_cli_unreadable_queue(self, tmp_path, capsys):
@@ -574,7 +588,9 @@ class TestCheck10:
         from execution import agentic_research as ar
         tmp_path = cli_env
         gen = datetime.now(timezone.utc) - timedelta(minutes=2)
-        q = queue(intent("F", notional=100), intent("T", notional=100), generated=gen)
+        q = queue(intent("F", notional=100, ctx={"decision_price": 12.0}),
+                  intent("T", notional=100, ctx={"decision_price": 21.0}), generated=gen,
+                  sectors={"F": "Consumer Cyclical", "T": "Communication Services"})
         (tmp_path / "execution_queue.json").write_text(json.dumps(q))
         run_dir = ar.run_dir_for_queue(q, tmp_path)
         run_dir.mkdir(parents=True)
@@ -588,7 +604,8 @@ class TestCheck10:
                            "data_gaps": []}}}))
         args = ["--output-dir", str(tmp_path), "--blackout-days", "3", "--critical-gaps", "forecast_30d"]
         files = {"portfolio": portfolio(total="1000", bp="1000"), "positions": positions(),
-                 "quotes": quotes_at(_iso(gen), F=12.0, T=21.0), "approvals": {"data": {"approvals": []}}}
+                 "quotes": quotes_at(_iso(gen), F=12.0, T=21.0), "approvals": {"data": {"approvals": []}},
+                 "open-orders": NO_OPEN_ORDERS}
         for name, payload in files.items():
             p = tmp_path / f"{name}.json"
             p.write_text(json.dumps(payload))
@@ -885,10 +902,12 @@ class TestCliReviewChecks:
     def _setup(self, tmp_path, *, approvals=None, quote_age=timedelta(minutes=1), bp="1000"):
         now = datetime.now(timezone.utc)
         (tmp_path / "execution_queue.json").write_text(
-            json.dumps(queue(intent("F", notional=100), generated=now - timedelta(minutes=2))))
+            json.dumps(queue(intent("F", notional=100, ctx={"decision_price": 12.34}),
+                             generated=now - timedelta(minutes=2), sectors={"F": "Consumer Cyclical"})))
         files = {"portfolio": portfolio(total="1000", bp=bp), "positions": positions(),
                  "quotes": quotes_at(_iso(now - quote_age), F=12.34),
-                 "approvals": approvals if approvals is not None else {"data": {"approvals": []}}}
+                 "approvals": approvals if approvals is not None else {"data": {"approvals": []}},
+                 "open-orders": NO_OPEN_ORDERS}
         return _cli_args(tmp_path, files)
 
     def _out(self, capsys):
@@ -953,3 +972,542 @@ class TestCliReviewChecks:
                    "target_notional": 200.0, "approval_id": "old"}]
         (p,) = ap._with_ledger_notionals([ap.PendingApproval("MSFT", "buy", None, "new")], placed, now)
         assert p.notional is None
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-14 trade-quality vetoes (.claude/agentic_trade_quality_vetoes_implementation_plan.md)
+# ---------------------------------------------------------------------------
+
+def Q(bid=100.0, ask=100.0, last=100.0, prev=100.0, as_of="2026-11-03T14:59:00Z"):
+    return ap.Quote(bid=bid, ask=ask, last=last, as_of=as_of, previous_close=prev)
+
+
+ALL_SIX = dict(max_spread_bps=ap.MAX_SPREAD_BPS, max_drift_pct=ap.MAX_DRIFT_PCT,
+               open_orders=ap.OpenOrdersRead((), True), max_positions_per_sector=ap.MAX_POSITIONS_PER_SECTOR,
+               max_daily_loss_pct=ap.MAX_DAILY_LOSS_PCT)
+SECTORS = {"AAPL": "Technology", "MSFT": "Technology", "NVDA": "Technology", "F": "Consumer Cyclical",
+           "XOM": "Energy"}
+
+
+def good_buy(symbol="AAPL", **kw):
+    kw.setdefault("ctx", {"decision_price": 100.0})
+    return intent(symbol, **kw)
+
+
+def orders_page(*rows):
+    return {"data": {"orders": list(rows)}}
+
+
+def order_row(sym="MSFT", side="buy", state="queued", qty="2", cum="0", typ="limit", price="50", **over):
+    o = {"id": f"o-{sym}", "symbol": sym, "side": side, "state": state, "quantity": qty,
+         "cumulative_quantity": cum, "type": typ, "price": price, "ref_id": f"ref-{sym}"}
+    o.update(over)
+    return o
+
+
+class TestTradeQualityConstantsAndOptIn:
+    def test_constants_match_the_plan(self):
+        assert (ap.MAX_SPREAD_BPS, ap.MAX_DRIFT_PCT, ap.DECLINE_COOLDOWN_DAYS,
+                ap.MAX_POSITIONS_PER_SECTOR, ap.MAX_DAILY_LOSS_PCT) == (50.0, 3.0, 5, 2, 2.0)
+
+    def test_all_off_in_the_pure_function_by_default(self):
+        # no context, no sectors, wide spread, no previous close: nothing vetoes unless asked
+        qts = {"AAPL": Q(bid=90.0, ask=110.0, prev=None)}
+        assert only(run(queue(intent("AAPL")), qts=qts)).passed
+
+    def test_a_clean_buy_passes_all_six(self):
+        r = run(queue(good_buy(), sectors=SECTORS), qts={"AAPL": Q()}, **ALL_SIX)
+        assert only(r).passed and only(r).reasons == []
+
+    def test_sells_are_never_vetoed_by_the_six(self):
+        acct = ap.AccountState.from_mcp(portfolio(total="1000"), positions(("AAPL", 2, 2)))
+        qts = {"AAPL": Q(bid=50.0, ask=150.0, last=50.0, prev=100.0)}       # wide spread, -10% day
+        oo = ap.read_open_orders(orders_page(order_row("AAPL"), order_row("ZZZ", symbol=None)))
+        r = run(queue(intent("AAPL", "sell", qty=2)), acct=acct, qts=qts,
+                recent_declines=[("AAPL", "sell", NOW), ("AAPL", "buy", NOW)],
+                **{**ALL_SIX, "open_orders": oo})                           # no symbol_sectors either
+        assert only(r).passed, only(r).reasons
+
+
+class TestSpreadVeto:
+    @pytest.mark.parametrize("bid,ask,code", [
+        (99.0, 101.0, ap.SPREAD_TOO_WIDE),      # 200 bps
+        (99.75, 100.25, None),                  # exactly 50 bps: not wider than the cap
+        (None, 100.0, ap.SPREAD_UNAVAILABLE),
+        (100.0, None, ap.SPREAD_UNAVAILABLE),
+    ])
+    def test_rule(self, bid, ask, code):
+        v = only(run(queue(good_buy()), qts={"AAPL": Q(bid=bid, ask=ask)}, max_spread_bps=50.0))
+        assert (code in v.reasons) if code else v.passed
+        if bid and ask:
+            assert v.spread_bps == pytest.approx((ask - bid) / ((ask + bid) / 2) * 10_000, abs=0.01)
+
+
+class TestSignalPriceVeto:
+    def _v(self, ctx, ask=100.0, **kw):
+        return only(run(queue(intent("AAPL", ctx=ctx)), qts={"AAPL": Q(ask=ask, bid=ask)},
+                        max_drift_pct=3.0, **kw))
+
+    def test_ask_above_the_pullback_zone_is_recorded_not_vetoed(self):
+        # The advisory's Buy Zone sits below the signal price, so "above it" is
+        # measured only (operator, 2026-11-14); drift decides.
+        v = self._v({"buy_range": "Buy Zone: $95.00 - $99.00", "decision_price": 99.5})
+        assert v.passed and v.above_buy_zone is True and v.buy_zone_high == 99.0
+        assert ap.ABOVE_BUY_ZONE not in v.reasons
+
+    def test_inside_a_zone_does_not_excuse_a_large_drift(self):
+        v = self._v({"buy_range": "Hold Range: $80.00 - $120.00", "decision_price": 90.0})
+        assert v.reasons == [ap.PRICE_RAN_UP] and v.above_buy_zone is False
+
+    def test_a_zone_without_a_decision_price_still_vetoes(self):
+        v = self._v({"buy_range": "$95 - $100"})
+        assert v.reasons == [ap.SIGNAL_PRICE_UNAVAILABLE] and v.above_buy_zone is False
+
+    @pytest.mark.parametrize("decision,code", [(96.0, ap.PRICE_RAN_UP), (97.5, None), (101.0, None)])
+    def test_drift_without_a_zone(self, decision, code):
+        # 100/96 = +4.17% (ran up); 100/97.5 = +2.56%; below the signal price is fine
+        v = self._v({"buy_range": None, "decision_price": decision})
+        assert (v.reasons == [code]) if code else v.passed
+
+    def test_unparseable_zone_still_uses_drift(self):
+        v = self._v({"buy_range": "Trim @ $110.00 | Stop @ $90.00", "decision_price": 90.0})
+        assert v.reasons == [ap.PRICE_RAN_UP] and v.buy_zone_high is None
+
+    @pytest.mark.parametrize("ctx", [None, {}, {"buy_range": "garbage", "decision_price": None}])
+    def test_neither_available_vetoes(self, ctx):
+        assert self._v(ctx).reasons == [ap.SIGNAL_PRICE_UNAVAILABLE]
+
+    def test_drift_threshold_is_a_parameter(self):
+        assert self._v({"decision_price": 96.0}).reasons == [ap.PRICE_RAN_UP]
+        v = only(run(queue(intent("AAPL", ctx={"decision_price": 96.0})), qts={"AAPL": Q()}, max_drift_pct=5.0))
+        assert v.passed
+
+
+class TestParseBuyRange:
+    @pytest.mark.parametrize("raw,expected", [
+        ("Buy Zone: $95.00 - $99.00", (95.0, 99.0)),
+        ("Hold Range: $1 - $2,000.00", (1.0, 2000.0)),
+        ("10-10.5", (10.0, 10.5)),
+        ("$1,234.50 – $1,300", (1234.5, 1300.0)),     # en dash
+        ("$5.10—$5.40", (5.1, 5.4)),                  # em dash, no spaces
+        ("5 to 6", (5.0, 6.0)),
+        ("Trim @ $10.00 | Stop @ $9.00", None),
+        ("$-5.00 - $10.00", None),                          # negative low end
+        ("$10 - $9", None),                                 # inverted
+        ("1-2 or 3-4", None),                               # ambiguous
+        ("$0.00 - $5.00", None),                            # non-positive end
+        ("", None), (None, None), (12.5, None), ("Buy Zone: n/a", None),
+    ])
+    def test_variants(self, raw, expected):
+        assert ap.parse_buy_range(raw) == expected
+
+
+class TestPreviousCloseParsing:
+    def _q(self, **fields):
+        row = {"symbol": "F", "last_trade_price": "10", "state": "active", **fields}
+        return ap.quotes_from_mcp({"data": {"results": [{"quote": row}]}})["F"]
+
+    def test_adjusted_preferred_then_plain_then_none(self):
+        assert self._q(previous_close="9.5", adjusted_previous_close="9.4").previous_close == 9.4
+        assert self._q(previous_close="9.5").previous_close == 9.5
+        assert self._q(previous_close="0").previous_close is None
+        assert self._q().previous_close is None
+
+
+class TestDailyLoss:
+    def _acct(self, total="1000", *rows):
+        return ap.AccountState.from_mcp(portfolio(total=total), positions(*rows))
+
+    def test_value(self):
+        acct = self._acct("1000", ("AAPL", 2, 2), ("F", 10, 10))
+        qts = {"AAPL": Q(last=95.0, prev=100.0), "F": Q(last=12.0, prev=11.5)}
+        assert ap.daily_pnl_pct(acct, qts) == pytest.approx((2 * -5 + 10 * 0.5) / 1000 * 100)
+
+    def test_nothing_held_is_a_real_zero(self):
+        assert ap.daily_pnl_pct(self._acct("1000"), {}) == 0.0
+        assert ap.daily_pnl_pct(self._acct("1000", ("AAPL", 0, 0)), {}) == 0.0
+
+    @pytest.mark.parametrize("qts,total", [
+        ({"AAPL": Q(prev=None)}, "1000"),           # no previous close
+        ({"AAPL": Q(last=None)}, "1000"),           # no last trade
+        ({}, "1000"),                               # no quote
+        ({"AAPL": Q()}, None),                      # total value unknown
+        ({"AAPL": Q()}, "0"),                       # degenerate total value
+    ])
+    def test_unmeasurable_is_none(self, qts, total):
+        acct = ap.AccountState.from_mcp(portfolio(total=total) if total else {"data": {}},
+                                        positions(("AAPL", 2, 2)))
+        assert ap.daily_pnl_pct(acct, qts) is None
+
+    def test_unreadable_positions_is_none(self):
+        assert ap.daily_pnl_pct(ap.AccountState.from_mcp(portfolio(), None), {}) is None
+
+    @pytest.mark.parametrize("last,code", [(89.0, ap.DAILY_LOSS_LIMIT),   # 2 × -11 / 1000 = -2.2%
+                                           (90.0, None)])                  # exactly -2.0%: allowed
+    def test_veto(self, last, code):
+        acct = self._acct("1000", ("AAPL", 2, 2))
+        qts = {"AAPL": Q(last=last, prev=100.0), "MSFT": Q()}
+        r = run(queue(intent("MSFT")), acct=acct, qts=qts, max_daily_loss_pct=2.0)
+        assert (only(r).reasons == [code]) if code else only(r).passed
+        assert r.limits["daily_pnl_pct"] == pytest.approx(2 * (last - 100) / 1000 * 100)
+
+    def test_unavailable_vetoes_every_buy(self):
+        acct = self._acct("1000", ("AAPL", 2, 2))
+        r = run(queue(intent("MSFT"), intent("F")), acct=acct,
+                qts={"AAPL": Q(prev=None), "MSFT": Q(), "F": Q()}, max_daily_loss_pct=2.0)
+        assert all(v.reasons == [ap.DAILY_LOSS_UNAVAILABLE] for v in r.verdicts)
+        assert r.limits["daily_pnl_pct"] is None
+
+
+class TestDeclines:
+    def test_from_ledger_events(self):
+        events = [{"ts": "2026-11-01T15:00:00+00:00", "state": "declined", "symbol": "AAPL", "side": "buy"},
+                  {"ts": "2026-11-01T15:00:00+00:00", "state": "expired", "symbol": "MSFT", "side": "buy"},
+                  {"ts": None, "state": "declined", "symbol": "F", "side": "buy"},
+                  "garbage"]
+        (d,) = ap.recent_declines_from(events)
+        assert d[:2] == ("AAPL", "buy") and d[2] == datetime(2026, 11, 1, 15, tzinfo=timezone.utc)
+
+    def test_from_payload_terminal_items_with_a_timestamp(self):
+        payload = {"data": {"approvals": [
+            {"symbol": "AAPL", "side": "buy", "state": "STATE_DECLINED",
+             "created_at": "2026-10-30T15:00:00Z", "updated_at": "2026-11-02T15:00:00Z"},
+            {"symbol": "MSFT", "side": "buy", "state": "declined"},               # no timestamp: skipped
+            {"symbol": "F", "side": "buy", "state": "pending", "updated_at": "2026-11-02T15:00:00Z"},
+            {"order": {"symbol": "NVDA", "side": "SIDE_BUY", "state": "denied",
+                       "declined_at": "2026-11-02T16:00:00Z"}},
+        ]}}
+        got = {(s, side): ts for s, side, ts in ap.recent_declines_from((), payload)}
+        assert set(got) == {("AAPL", "buy"), ("NVDA", "buy")}
+        assert got[("AAPL", "buy")] == datetime(2026, 11, 2, 15, tzinfo=timezone.utc)   # latest stamp
+
+    @pytest.mark.parametrize("days_ago,blocked", [(0, True), (4.9, True), (5, True), (5.1, False), (-1, True)])
+    def test_cooldown_window(self, days_ago, blocked):
+        r = run(queue(intent("AAPL")), recent_declines=[("AAPL", "buy", NOW - timedelta(days=days_ago))])
+        assert (only(r).reasons == [ap.DECLINED_RECENTLY]) is blocked
+        assert r.limits["recently_declined_buys"] == (["AAPL"] if blocked else [])
+
+    def test_only_a_declined_buy_of_the_same_symbol_counts(self):
+        r = run(queue(intent("AAPL")), recent_declines=[("AAPL", "sell", NOW), ("MSFT", "buy", NOW),
+                                                        ("bad",), ("AAPL", "buy", "not a date")])
+        assert only(r).passed
+
+
+class TestSector:
+    def _acct(self, *rows, total="10000"):
+        return ap.AccountState.from_mcp(portfolio(total=total, bp="10000"), positions(*rows))
+
+    def _qts(self):
+        return {s: Q() for s in ("AAPL", "MSFT", "NVDA", "F", "XOM", "ETF1")}
+
+    def _run(self, q, acct, **kw):
+        return run(q, acct=acct, qts=self._qts(), max_positions_per_sector=2, **kw)
+
+    def test_missing_map_vetoes_every_buy(self):
+        r = self._run(queue(intent("AAPL"), intent("F")), self._acct())
+        assert all(v.reasons == [ap.SECTOR_UNAVAILABLE] for v in r.verdicts)
+        assert r.limits["symbol_sectors_available"] is False
+
+    @pytest.mark.parametrize("val", [None, "", "Unknown", "n/a"])
+    def test_unknown_intent_sector_vetoes(self, val):
+        r = self._run(queue(intent("AAPL"), sectors={"AAPL": val}), self._acct())
+        assert only(r).reasons == [ap.SECTOR_UNAVAILABLE] and only(r).sector is None
+
+    def test_third_position_in_a_sector_is_vetoed(self):
+        acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
+        v = only(self._run(queue(intent("NVDA"), sectors=SECTORS), acct))
+        assert v.reasons == [ap.SECTOR_LIMIT] and v.sector == "Technology"
+
+    def test_adding_to_a_held_symbol_is_not_a_new_position(self):
+        acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
+        assert only(self._run(queue(intent("MSFT"), sectors=SECTORS), acct)).passed
+
+    def test_zero_share_rows_do_not_count(self):
+        acct = self._acct(("AAPL", 0, 0), ("MSFT", 1, 1))
+        assert only(self._run(queue(intent("NVDA"), sectors=SECTORS), acct)).passed
+
+    def test_cycle_survivors_count_highest_conviction_first(self):
+        acct = self._acct(("AAPL", 1, 1))
+        q = queue(intent("MSFT", conviction=0.6), intent("NVDA", conviction=0.9), sectors=SECTORS)
+        by = {v.symbol: v for v in self._run(q, acct).verdicts}
+        assert by["NVDA"].passed and by["MSFT"].reasons == [ap.SECTOR_LIMIT]
+
+    def test_a_vetoed_buy_does_not_take_a_sector_slot(self):
+        acct = self._acct(("AAPL", 1, 1))
+        q = queue(intent("NVDA", conviction=0.9, allow=False), intent("MSFT", conviction=0.6), sectors=SECTORS)
+        by = {v.symbol: v for v in self._run(q, acct).verdicts}
+        assert by["MSFT"].passed and ap.GATE_BLOCKED in by["NVDA"].reasons
+
+    def test_held_unknown_sector_does_not_count_and_is_disclosed(self):
+        acct = self._acct(("AAPL", 1, 1), ("ETF1", 3, 3))
+        r = self._run(queue(intent("MSFT"), sectors={**SECTORS, "ETF1": None}), acct)
+        assert only(r).passed
+        assert r.limits["held_sector_unknown"] == ["ETF1"] and r.limits["sector_positions"] == {"technology": 1}
+
+    def test_sector_names_compare_case_insensitively(self):
+        acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
+        r = self._run(queue(intent("NVDA"), sectors={**SECTORS, "AAPL": "technology ", "NVDA": "TECHNOLOGY"}), acct)
+        assert only(r).reasons == [ap.SECTOR_LIMIT]
+
+    def test_unreadable_positions_vetoes(self):
+        r = self._run(queue(intent("AAPL"), sectors=SECTORS), ap.AccountState.from_mcp(portfolio(), None))
+        assert ap.SECTOR_UNAVAILABLE in only(r).reasons
+
+    def test_limit_is_a_parameter(self):
+        acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
+        r = run(queue(intent("NVDA"), sectors=SECTORS), acct=acct, qts=self._qts(), max_positions_per_sector=3)
+        assert only(r).passed
+
+
+class TestReadOpenOrders:
+    def test_open_states_kept_closed_and_sells_dropped(self):
+        r = ap.read_open_orders(orders_page(
+            order_row("A", state="queued"), order_row("B", state="unconfirmed"),
+            order_row("C", state="confirmed"), order_row("D", state="partially_filled", cum="1"),
+            order_row("E", state="filled"), order_row("G", state="cancelled"),
+            order_row("H", state="ORDER_STATE_REJECTED"), order_row("S", side="sell")))
+        assert r.readable and [o.symbol for o in r.orders] == ["A", "B", "C", "D"] and r.n_closed == 3
+        assert r.orders[3].remaining_qty == 1.0
+
+    @pytest.mark.parametrize("state", [None, "pending_cancel", "SOMETHING_NEW"])
+    def test_unknown_or_missing_state_counts_as_open(self, state):
+        (o,) = ap.read_open_orders(orders_page(order_row(state=state))).orders
+        assert o.symbol == "MSFT"
+
+    def test_fully_filled_but_still_open_has_nothing_left(self):
+        assert ap.read_open_orders(orders_page(order_row(state="confirmed", qty="2", cum="2"))).orders == ()
+
+    def test_limit_vs_market_price_fields(self):
+        lim, mkt = ap.read_open_orders(orders_page(order_row("L", typ="limit", price="50"),
+                                                   order_row("M", typ="market", price="60"))).orders
+        assert (lim.limit_price, mkt.limit_price, mkt.stated_price) == (50.0, None, 60.0)
+
+    @pytest.mark.parametrize("payload", [None, {"error": "x"}, {"data": {"orders": None}}, "nope",
+                                         [orders_page(), {"data": {"oops": []}}], orders_page("not a row")])
+    def test_unreadable(self, payload):
+        assert ap.read_open_orders(payload).readable is False
+
+    def test_pages_and_bare_lists(self):
+        r = ap.read_open_orders([orders_page(order_row("A")), orders_page(order_row("B"))])
+        assert [o.symbol for o in r.orders] == ["A", "B"]
+        assert [o.symbol for o in ap.read_open_orders([order_row("C")]).orders] == ["C"]
+        assert ap.read_open_orders({"data": {"results": []}}).readable
+
+
+class TestOpenOrdersInPreflight:
+    def _acct(self, bp="1000", total="1000", equity="0"):
+        return ap.AccountState.from_mcp(portfolio(total=total, equity=equity, bp=bp), positions())
+
+    def _run(self, q, oo, acct=None, **kw):
+        qts = {"AAPL": Q(), "MSFT": Q(bid=50.0, ask=50.0, last=50.0, prev=50.0)}
+        return run(q, acct=acct or self._acct(), qts=qts, open_orders=oo, **kw)
+
+    def test_none_means_off(self):
+        assert only(run(queue(intent("AAPL")))).passed
+
+    @pytest.mark.parametrize("oo", [ap.OpenOrdersRead((), False), ap.read_open_orders({"error": 1}),
+                                    ap.read_open_orders(orders_page(order_row(symbol=None))),     # no symbol
+                                    ap.read_open_orders(orders_page(order_row(side=None))),       # no side
+                                    ap.read_open_orders(orders_page(order_row(qty=None)))])       # no amount
+    def test_unknown_vetoes_every_buy_not_sells(self, oo):
+        acct = ap.AccountState.from_mcp(portfolio(), positions(("AAPL", 1, 1)))
+        r = self._run(queue(intent("AAPL"), intent("AAPL", "sell", qty=1)), oo, acct=acct)
+        buy, sell = r.verdicts
+        assert buy.reasons == [ap.OPEN_ORDERS_UNAVAILABLE] and sell.passed
+        assert r.limits["open_buy_reserved_notional"] is None and r.limits["reserved_notional_total"] is None
+
+    def test_open_buy_of_the_same_symbol(self):
+        r = self._run(queue(intent("MSFT")), ap.read_open_orders(orders_page(order_row("MSFT"))))
+        assert only(r).reasons == [ap.OPEN_BUY_ORDER_EXISTS]
+
+    def test_open_buy_dollars_reserved_against_buying_power(self):
+        oo = ap.read_open_orders(orders_page(order_row("MSFT", qty="2", typ="limit", price="50")))   # $100
+        r = self._run(queue(intent("AAPL", notional=200)), oo, acct=self._acct(bp="250"))
+        assert only(r).reasons == [ap.BUYING_POWER_EXHAUSTED]                # 100 + 200 > 250
+        assert r.limits["open_buy_reserved_notional"] == 100.0
+        assert r.limits["open_buy_notional_by_symbol"] == {"MSFT": 100.0}
+        assert only(self._run(queue(intent("AAPL", notional=200)), oo, acct=self._acct(bp="300"))).passed
+
+    def test_open_buy_dollars_count_toward_gross(self):
+        oo = ap.read_open_orders(orders_page(order_row("MSFT", qty="2", price="50")))
+        r = self._run(queue(intent("AAPL", notional=200)), oo, max_portfolio_gross=0.25)
+        assert only(r).reasons == [ap.OVER_PORTFOLIO_GROSS]                  # (100 + 200) / 1000
+
+    def test_market_order_priced_off_this_cycles_ask_else_its_stated_price(self):
+        oo = ap.read_open_orders(orders_page(order_row("MSFT", typ="market", price="70", qty="3"),
+                                             order_row("ZZZ", typ="market", price="10", qty="1")))
+        r = self._run(queue(intent("AAPL")), oo)
+        assert r.limits["open_buy_notional_by_symbol"] == {"MSFT": 150.0, "ZZZ": 10.0}
+
+    def test_remaining_after_partial_fill(self):
+        oo = ap.read_open_orders(orders_page(order_row("MSFT", state="partially_filled", qty="5", cum="3")))
+        assert self._run(queue(intent("AAPL")), oo).limits["open_buy_reserved_notional"] == 100.0
+
+    def test_symbol_open_buy_counts_in_its_weight(self):
+        # OPEN_BUY_ORDER_EXISTS vetoes it anyway; the weight check must see the open dollars too
+        oo = ap.read_open_orders(orders_page(order_row("MSFT", qty="4", price="50")))       # $200
+        r = self._run(queue(intent("MSFT", notional=100)), oo, max_position_weight=0.25)
+        assert ap.OVER_POSITION_WEIGHT in only(r).reasons                   # (200 + 100) / 1000 > 0.25
+        r2 = self._run(queue(intent("MSFT", notional=100)), oo, max_position_weight=0.35)
+        assert ap.OVER_POSITION_WEIGHT not in only(r2).reasons
+
+    def test_open_order_that_is_a_pending_request_is_reserved_once_at_the_larger_amount(self):
+        oo = ap.read_open_orders(orders_page(order_row("MSFT", qty="2", price="50", id="ord-9")))    # $100
+        pend = [ap.PendingApproval("MSFT", "buy", 80.0, "a1", None, ("ord-9",))]
+        r = self._run(queue(intent("AAPL", notional=200)), oo, pending_approvals=pend, acct=self._acct(bp="310"))
+        assert only(r).passed                                                # 100 + 200 <= 310
+        assert r.limits["open_orders_matched_to_pending"] == 1
+        assert r.limits["pending_buy_reserved_notional"] == 100.0
+        assert r.limits["open_buy_reserved_notional"] == 0.0
+        assert r.limits["reserved_notional_total"] == 100.0
+
+    def test_unlinked_pending_and_open_order_are_both_reserved(self):
+        oo = ap.read_open_orders(orders_page(order_row("MSFT", qty="2", price="50")))
+        pend = [ap.PendingApproval("MSFT", "buy", 80.0, "a1")]
+        r = self._run(queue(intent("AAPL", notional=200)), oo, pending_approvals=pend, acct=self._acct(bp="310"))
+        assert only(r).reasons == [ap.BUYING_POWER_EXHAUSTED]                 # 80 + 100 + 200 > 310
+        assert r.limits["reserved_notional_total"] == 180.0
+
+    def test_link_by_ref_id_resolves_an_unknown_pending_amount(self):
+        oo = ap.read_open_orders(orders_page(order_row("MSFT", qty="2", price="50", ref_id="ref-x")))
+        pend = [ap.PendingApproval("MSFT", "buy", None, "a1", None, ("ref-x",))]
+        r = self._run(queue(intent("AAPL", notional=200)), oo, pending_approvals=pend)
+        assert only(r).passed and r.limits["pending_buy_reserved_notional"] == 100.0
+
+
+class TestApprovalLinks:
+    def test_read_approvals_collects_order_ids_not_the_approval_id(self):
+        item = {"approval_id": "a1", "symbol": "F", "side": "buy", "ref_id": "r1",
+                "order": {"id": "o1", "symbol": "F", "side": "buy"}}
+        (p,) = ap.read_approvals({"data": {"approvals": [item]}}).pending
+        assert p.approval_id == "a1" and set(p.linked_ids) == {"r1", "o1"}
+
+    def test_ledger_links_only_on_an_approval_id_match(self):
+        placed = [{"approval_id": "a1", "mcp_order_id": "o1", "ref_id": "r1", "est_notional": 90.0,
+                   "dedup_key": make_dedup_key("F", "buy", NOW)},
+                  {"dedup_key": make_dedup_key("T", "buy", NOW), "mcp_order_id": "o2", "est_notional": 50.0}]
+        by_id, by_key = ap._with_ledger_notionals(
+            [ap.PendingApproval("F", "buy", None, "a1"), ap.PendingApproval("T", "buy", None, "zz")], placed, NOW)
+        assert by_id.notional == 90.0 and set(by_id.linked_ids) == {"o1", "r1"}
+        assert by_key.notional == 50.0 and by_key.linked_ids == ()          # sized, never linked
+
+    def test_known_amount_still_gets_links(self):
+        (p,) = ap._with_ledger_notionals([ap.PendingApproval("F", "buy", 40.0, "a1")],
+                                         [{"approval_id": "a1", "ref_id": "r1", "est_notional": 90.0}], NOW)
+        assert p.notional == 40.0 and p.linked_ids == ("r1",)
+
+
+class TestStrategyField:
+    @pytest.mark.parametrize("fields,expected", [({"strategy_id": "main_pipeline", "strategy": "x"}, "main_pipeline"),
+                                                 ({"strategy": "composite [RISK ON]"}, "composite [RISK ON]"),
+                                                 ({"strategy_id": "  ", "strategy": None}, None), ({}, None)])
+    def test_strategy(self, fields, expected, tmp_path):
+        d = intent("AAPL")
+        d.update(fields)
+        r = run(queue(d))
+        assert only(r).strategy == expected
+        (v,) = json.loads(ap.write_preflight(r, output_dir=tmp_path).read_text())["verdicts"]
+        assert v["strategy"] == expected
+
+
+def test_trade_quality_fields_serialized(tmp_path):
+    r = run(queue(good_buy(ctx={"buy_range": "$90 - $110", "decision_price": 100.0}), sectors=SECTORS),
+            qts={"AAPL": Q()},
+            recent_declines=[], **ALL_SIX)
+    doc = json.loads(ap.write_preflight(r, output_dir=tmp_path).read_text())
+    (v,) = doc["verdicts"]
+    assert v["sector"] == "Technology" and v["buy_zone_high"] == 110.0 and v["passed"] is True
+    assert v["above_buy_zone"] is False
+    for key in ("open_orders_checked", "open_buy_reserved_notional", "open_buy_notional_by_symbol",
+                "open_orders_matched_to_pending", "reserved_notional_total", "max_spread_bps", "max_drift_pct",
+                "decline_cooldown_days", "recently_declined_buys", "max_positions_per_sector",
+                "sector_positions", "held_sector_unknown", "symbol_sectors_available", "daily_pnl_pct",
+                "max_daily_loss_pct"):
+        assert key in doc["limits"], key
+    assert doc["limits"]["daily_pnl_pct"] == 0.0 and doc["limits"]["open_orders_checked"] is True
+
+
+class TestCliTradeQuality:
+    """The CLI enforces all six by default; the three flags reach the pure function."""
+
+    def _setup(self, tmp_path, *, open_orders=NO_OPEN_ORDERS, ctx=None, sectors=None, bid=12.34, ask=12.34,
+               approvals=None):
+        now = datetime.now(timezone.utc)
+        q = queue(intent("F", notional=100, ctx=ctx if ctx is not None else {"decision_price": 12.34}),
+                  generated=now - timedelta(minutes=2),
+                  sectors=sectors if sectors is not None else {"F": "Consumer Cyclical"})
+        (tmp_path / "execution_queue.json").write_text(json.dumps(q))
+        qt = quotes_at(_iso(now - timedelta(minutes=1)), F=12.34)
+        qt["data"]["results"][0]["quote"].update(bid_price=str(bid), ask_price=str(ask))
+        files = {"portfolio": portfolio(total="1000", bp="1000"), "positions": positions(), "quotes": qt,
+                 "approvals": approvals if approvals is not None else {"data": {"approvals": []}}}
+        if open_orders is not None:
+            files["open-orders"] = open_orders
+        return files
+
+    def _main(self, tmp_path, files, capsys, extra=()):
+        assert ap.main(_cli_args(tmp_path, files, extra)) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def test_defaults_recorded(self, cli_env, capsys):
+        out = self._main(cli_env, self._setup(cli_env), capsys)
+        lim = out["limits"]
+        assert out["n_passed"] == 1
+        assert (lim["max_spread_bps"], lim["max_drift_pct"], lim["max_positions_per_sector"],
+                lim["max_daily_loss_pct"], lim["decline_cooldown_days"]) == (50.0, 3.0, 2, 2.0, 5)
+        assert lim["open_orders_checked"] is True and lim["daily_pnl_pct"] == 0.0
+
+    @pytest.mark.parametrize("open_orders", [None, "{not json", {"error": "boom"}])
+    def test_open_orders_missing_or_unreadable_vetoes_every_buy(self, cli_env, capsys, open_orders):
+        (v,) = self._main(cli_env, self._setup(cli_env, open_orders=open_orders), capsys)["verdicts"]
+        assert v["reasons"] == [ap.OPEN_ORDERS_UNAVAILABLE]
+
+    def test_open_orders_file_age_is_checked(self, cli_env, capsys):
+        out = self._main(cli_env, self._setup(cli_env), capsys)
+        assert "open_orders" in out["limits"]["input_ages_s"]
+
+    def test_max_spread_flag(self, cli_env, capsys):
+        files = self._setup(cli_env, bid=12.30, ask=12.38)          # ~65 bps
+        (v,) = self._main(cli_env, files, capsys)["verdicts"]
+        assert v["reasons"] == [ap.SPREAD_TOO_WIDE]
+        (v,) = self._main(cli_env, files, capsys, ["--max-spread-bps", "80"])["verdicts"]
+        assert v["passed"] is True
+
+    def test_max_drift_flag(self, cli_env, capsys):
+        files = self._setup(cli_env, ctx={"decision_price": 11.8})   # +4.6%
+        (v,) = self._main(cli_env, files, capsys)["verdicts"]
+        assert v["reasons"] == [ap.PRICE_RAN_UP]
+        (v,) = self._main(cli_env, files, capsys, ["--max-drift-pct", "5"])["verdicts"]
+        assert v["passed"] is True
+
+    def test_queue_without_symbol_sectors_vetoes(self, cli_env, capsys):
+        files = self._setup(cli_env)
+        q = json.loads((cli_env / "execution_queue.json").read_text())
+        del q["symbol_sectors"]
+        (cli_env / "execution_queue.json").write_text(json.dumps(q))
+        (v,) = self._main(cli_env, files, capsys)["verdicts"]
+        assert v["reasons"] == [ap.SECTOR_UNAVAILABLE]
+
+    def test_declines_read_from_the_approvals_ledger(self, cli_env, capsys):
+        from execution import receipts_store as rs
+        rs.append_approval_event({"approval_id": "a1", "state": "declined", "symbol": "F", "side": "buy",
+                                  "ts": (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()},
+                                 output_dir=cli_env)
+        (v,) = self._main(cli_env, self._setup(cli_env), capsys)["verdicts"]
+        assert v["reasons"] == [ap.DECLINED_RECENTLY]
+
+    def test_declines_read_from_the_approvals_payload(self, cli_env, capsys):
+        appr = {"data": {"approvals": [{"symbol": "F", "side": "buy", "state": "declined",
+                                        "updated_at": _iso(datetime.now(timezone.utc) - timedelta(days=1))}]}}
+        (v,) = self._main(cli_env, self._setup(cli_env, approvals=appr), capsys)["verdicts"]
+        assert v["reasons"] == [ap.DECLINED_RECENTLY]
+
+
+def test_one_pending_request_absorbs_at_most_one_open_order():
+    oo = ap.read_open_orders(orders_page(order_row("MSFT", qty="2", price="50", id="o1", ref_id="r"),
+                                         order_row("MSFT", qty="1", price="50", id="o2", ref_id="r")))
+    pend = [ap.PendingApproval("MSFT", "buy", 10.0, "a1", None, ("r",))]
+    r = run(queue(intent("AAPL")), qts={"AAPL": Q(), "MSFT": Q(bid=50, ask=50, last=50, prev=50)},
+            open_orders=oo, pending_approvals=pend)
+    assert r.limits["open_orders_matched_to_pending"] == 1
+    assert r.limits["reserved_notional_total"] == 150.0          # max(10, 100) + 50, never 100

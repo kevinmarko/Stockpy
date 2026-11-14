@@ -573,6 +573,7 @@ def outcomes(
             status = "horizon_reached"
         rows.append({
             "symbol": sym, "side": side, "approval_id": aid, "run_id": rec.get("run_id"),
+            "client_order_id": rec.get("client_order_id"),
             "entry_price": round(entry, 4) if entry is not None else None,
             "last_price": last, "move_pct_in_trade_direction": move,
             "filled_at": filled_at.isoformat() if filled_at else None,
@@ -582,6 +583,173 @@ def outcomes(
             "invalidation": thesis.get("invalidation") if thesis else None,
         })
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Feedback (measurement only: never part of the verdict or an invariant)
+# ---------------------------------------------------------------------------
+
+UNKNOWN_STRATEGY = "unknown"
+_DEGENERATE = 1e-12
+_APPROVED_STATES = ("approved", "auto_approved")
+_ANSWERED_STATES = ("approved", "declined", "expired")
+
+
+def _median(xs: Sequence[float]) -> Optional[float]:
+    if not xs:
+        return None
+    s = sorted(xs)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def _mean(xs: Sequence[float]) -> Optional[float]:
+    return sum(xs) / len(xs) if xs else None
+
+
+def _verdict_for(preflights: Mapping[str, Mapping[str, Any]], run_id: Any, coid: Any) -> Optional[Mapping[str, Any]]:
+    pf = preflights.get(str(run_id)) if run_id else None
+    if not pf or not coid:
+        return None
+    return next((v for v in pf.get("verdicts") or []
+                 if isinstance(v, Mapping) and str(v.get("client_order_id")) == str(coid)), None)
+
+
+def _strategy_of(rec: Mapping[str, Any], verdict: Optional[Mapping[str, Any]]) -> str:
+    for src in (rec, verdict or {}):
+        for k in ("strategy", "strategy_id"):
+            v = src.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return UNKNOWN_STRATEGY
+
+
+def _rate(num: int, den: int) -> Optional[float]:
+    return round(num / den, 4) if den > 0 else None
+
+
+def feedback(
+    *,
+    placed: Sequence[Mapping[str, Any]],
+    approval_events: Sequence[Mapping[str, Any]],
+    approval_states: Mapping[str, Mapping[str, Any]],
+    fills: Sequence[Any],
+    outs: Sequence[Mapping[str, Any]],
+    preflights: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Outcome measurement of the approved trades. Pure; one pass over each input.
+
+    Nothing here feeds ``burnin_status`` or ``check_invariants``. Every rate is
+    ``None`` (never 0.0) when its denominator is empty, and the counts behind
+    each rate are included. ``notes`` lists whatever could not be measured.
+    """
+    from execution.receipts_store import make_dedup_key
+
+    notes: List[str] = []
+    meta: Dict[str, Tuple[str, Optional[Mapping[str, Any]]]] = {}
+    for rec in placed:
+        coid = rec.get("client_order_id")
+        verdict = _verdict_for(preflights, rec.get("run_id"), coid)
+        meta[str(coid)] = (_strategy_of(rec, verdict), verdict)
+
+    # Hit rate per strategy: direction right past the horizon (a flat move is a miss).
+    strat: Dict[str, Dict[str, int]] = {}
+    for o in outs:
+        name = meta.get(str(o.get("client_order_id")), (UNKNOWN_STRATEGY, None))[0]
+        b = strat.setdefault(name, {"n_approved": 0, "hit": 0, "miss": 0, "too_early": 0, "unmeasurable": 0})
+        b["n_approved"] += 1
+        move = o.get("move_pct_in_trade_direction")
+        if o.get("status") == "too_early":
+            b["too_early"] += 1
+        elif o.get("status") == "horizon_reached" and isinstance(move, (int, float)) and math.isfinite(move):
+            b["hit" if move > 0 else "miss"] += 1
+        else:
+            b["unmeasurable"] += 1
+    by_strategy = {}
+    for name in sorted(strat):
+        b = strat[name]
+        by_strategy[name] = {**b, "n_decided": b["hit"] + b["miss"],
+                             "hit_rate": _rate(b["hit"], b["hit"] + b["miss"])}
+    n_unmeasurable = sum(b["unmeasurable"] for b in strat.values())
+    if n_unmeasurable:
+        notes.append(f"{n_unmeasurable} approved trade(s) past the horizon with no fill or quote: not counted as hit or miss")
+    if UNKNOWN_STRATEGY in strat:
+        notes.append("some approved trades carry no strategy id and are bucketed as 'unknown'")
+
+    # Fill slippage in bps, positive = worse for us.
+    by_key: Dict[str, List[Any]] = {}
+    for f in fills:
+        by_key.setdefault(make_dedup_key(f.symbol, f.side, f.timestamp), []).append(f)
+    slips: List[float] = []
+    n_filled = n_no_ref = 0
+    for rec in placed:
+        group = by_key.get(str(rec.get("dedup_key") or ""), [])
+        qty = sum(f.quantity for f in group)
+        if qty <= _EPS:
+            continue
+        n_filled += 1
+        avg = sum(f.quantity * f.price for f in group) / qty
+        verdict = meta[str(rec.get("client_order_id"))][1] or {}
+        ref = None
+        for k in ("limit_price", "ref_price"):
+            v = verdict.get(k)
+            if isinstance(v, (int, float)) and math.isfinite(v) and v > _DEGENERATE:
+                ref = float(v)
+                break
+        if ref is None:
+            n_no_ref += 1
+            continue
+        raw = (avg - ref) / ref * 10_000.0
+        slips.append(raw if str(rec.get("side") or "").lower() == "buy" else -raw)
+    if n_no_ref:
+        notes.append(f"{n_no_ref} filled order(s) have no preflight limit/ref price: slippage not measured")
+    med, avg_slip = _median(slips), _mean(slips)
+
+    # Approval latency: placed ts -> first approved/declined/expired event.
+    first_answer: Dict[str, datetime] = {}
+    for ev in approval_events:
+        aid = str(ev.get("approval_id") or "")
+        if aid and aid not in first_answer and ev.get("state") in _ANSWERED_STATES:
+            dt = _parse_dt(ev.get("ts"))
+            if dt is not None:
+                first_answer[aid] = dt
+    lat: List[float] = []
+    n_placed_with_approval = n_pending = n_bad = 0
+    for rec in placed:
+        aid, placed_at = rec.get("approval_id"), _parse_dt(rec.get("ts"))
+        if not aid or placed_at is None:
+            continue
+        n_placed_with_approval += 1
+        ans = first_answer.get(str(aid))
+        if ans is None:
+            n_pending += 1
+        elif ans < placed_at:
+            n_bad += 1
+        else:
+            lat.append((ans - placed_at).total_seconds())
+    if n_bad:
+        notes.append(f"{n_bad} approval answer(s) timestamped before the placement: latency skipped")
+    if n_pending:
+        notes.append(f"{n_pending} placed order(s) have no approved/declined/expired event yet: latency not measured")
+
+    # Decline rate over each approval's latest recorded state.
+    n_appr = sum(1 for r in approval_states.values() if r.get("state") in _APPROVED_STATES)
+    n_decl = sum(1 for r in approval_states.values() if r.get("state") == "declined")
+    n_exp = sum(1 for r in approval_states.values() if r.get("state") == "expired")
+    if not by_strategy and not slips and not lat and n_appr + n_decl == 0:
+        notes.append("no approved trades or approval outcomes recorded yet")
+    return {
+        "by_strategy": by_strategy,
+        "slippage_bps": {"n_filled": n_filled, "n_measured": len(slips),
+                         "median": None if med is None else round(med, 4),
+                         "mean": None if avg_slip is None else round(avg_slip, 4)},
+        "approval_latency_s": {"n_placed": n_placed_with_approval, "n_measured": len(lat),
+                               "median": None if not lat else round(_median(lat), 2)},
+        "decline_rate": {"approved": n_appr, "declined": n_decl, "expired": n_exp,
+                         "n_decided": n_appr + n_decl,
+                         "rate": _rate(n_decl, n_appr + n_decl)},
+        "notes": notes,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -642,7 +810,8 @@ def run_review(
     max_notional: Optional[float] = None,
 ) -> ReviewResult:
     """Build ``review.json`` for ``day`` from its saved inputs and the run files."""
-    from execution.receipts_store import latest_approval_states, read_placed_ledger, reconcile
+    from execution.receipts_store import (
+        latest_approval_states, read_approval_events, read_placed_ledger, reconcile)
 
     now = now or datetime.now(timezone.utc)
     day = day or now.date()
@@ -685,6 +854,12 @@ def run_review(
     health = cycle_health(cycles, preflights, approval_states)
     outs = outcomes(placed=placed, approval_states=approval_states, fills=fills,
                     last_prices=last_prices, now=now, output_dir=out)
+    try:  # measurement only: a failure here never touches the verdict
+        fb = feedback(placed=placed, approval_events=read_approval_events(out),
+                      approval_states=approval_states, fills=fills, outs=outs, preflights=preflights)
+    except Exception as exc:
+        logger.warning("agentic_review: feedback unavailable (%s)", exc)
+        fb = {"error": f"feedback unavailable: {exc}", "notes": []}
     status = burnin_status(invariants=inv, health=health, cycles=cycles,
                            reconciliation=recon, max_notional=max_notional)
     if approvals_on is not True:
@@ -706,6 +881,7 @@ def run_review(
         "invariants": inv,
         "health": health,
         "outcomes": outs,
+        "feedback": fb,
         "burnin": status,
     }
     path = folder / REVIEW_FILENAME

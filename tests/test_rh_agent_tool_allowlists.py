@@ -95,7 +95,8 @@ def test_rh_trader_defers_to_the_skill_and_states_it_cannot_approve():
 
 RISK_MANAGER = REPO / ".claude" / "agents" / "rh-risk-manager.md"
 _RISK_READ_TOOLS = ("get_accounts", "get_portfolio", "get_equity_positions",
-                    "get_equity_quotes", "get_trade_approvals", "get_earnings_calendar")
+                    "get_equity_quotes", "get_trade_approvals", "get_equity_orders",
+                    "get_earnings_calendar")
 
 
 def test_rh_risk_manager_is_read_only_and_complete():
@@ -117,6 +118,25 @@ def test_rh_risk_manager_defers_to_the_preflight_code():
     body = RISK_MANAGER.read_text(encoding="utf-8")
     assert "python3 -m execution.agentic_preflight" in body
     assert "never override it" in body
+
+
+def test_rh_risk_manager_fetches_open_orders_and_explains_the_new_vetoes():
+    """The trade-quality vetoes need the open-orders input and the prompt must
+    name every new code; the tool is read-only (no place/cancel/decline)."""
+    body = RISK_MANAGER.read_text(encoding="utf-8")
+    assert '--open-orders "$RUN_DIR/inputs/open_orders.json"' in body
+    assert "open_orders.json" in body
+    assert "--tool get_equity_orders --out open_orders.json" in body
+    assert "previous_close" in body
+    for code in ("spread_too_wide", "spread_unavailable", "above_buy_zone", "price_ran_up",
+                 "signal_price_unavailable", "open_buy_order_exists", "open_orders_unavailable",
+                 "declined_recently", "sector_limit", "sector_unavailable",
+                 "daily_loss_limit", "daily_loss_unavailable"):
+        assert f"`{code}`" in body, code
+    tools = _frontmatter_tools(RISK_MANAGER)
+    for forbidden in ("place_equity_order", "cancel_equity_order", "decline_trade_approval",
+                      "review_equity_order"):
+        assert forbidden not in tools
 
 
 def _mcp_tools(path: Path) -> set:

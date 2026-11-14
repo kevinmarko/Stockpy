@@ -76,13 +76,16 @@ and fall back to writing the file by hand only if it exits 2.
 
 The queue's staleness clock is already running, so the live-account check goes
 first. Tell it: run_id; this is the unattended cycle; save its four input
-files **and** `earnings.json` in this run's own folder
+files, `open_orders.json` (the Agentic account's open orders from
+`get_equity_orders`, every page) **and** `earnings.json` in this run's own folder
 `$OUTPUT_DIR/agentic/<run_id>/inputs/` (never the shared `agentic/inputs/`);
 **always** build `earnings.json` from `get_earnings_calendar` for every BUY
 symbol in the queue and run the preflight with
-`--earnings $OUTPUT_DIR/agentic/<run_id>/inputs/earnings.json --blackout-days 2`;
-and, after saving `positions.json` and `quotes.json`, record the Agentic
-holdings snapshot
+`--open-orders $OUTPUT_DIR/agentic/<run_id>/inputs/open_orders.json --earnings $OUTPUT_DIR/agentic/<run_id>/inputs/earnings.json --blackout-days 2`
+(besides the earnings blackout it enforces the BUY-only trade-quality checks:
+spread, run-up since the signal, open order for the symbol, recent decline, sector
+limit, daily loss; a missing input vetoes the BUY); and, after saving `positions.json` and
+`quotes.json`, record the Agentic holdings snapshot
 (`.venv/bin/python3 -m execution.agentic_holdings save --positions … --quotes … --source risk`;
 a non-zero exit is reported, not a reason to stop the preflight).
 

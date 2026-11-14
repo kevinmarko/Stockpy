@@ -254,6 +254,31 @@ class TestPayloadSchema:
                   "gate_allowed", "gate_reasons", "allow_place", "rationale"):
             assert k in intent, k
 
+    def test_symbol_sectors_key_omitted_without_a_map(self, no_cap):
+        p = qb.build_execution_queue(_rr([_Rec("NVDA", "SELL", 0.9)]), mode="review", now=_RTH)
+        assert "symbol_sectors" not in p
+
+    def test_symbol_sectors_written_sorted_with_unknown_as_null(self, no_cap):
+        p = qb.build_execution_queue(
+            _rr([_Rec("NVDA", "SELL", 0.9)]), mode="review", now=_RTH,
+            symbol_sectors={"XOM": "Energy", "AAPL": "Unknown", "NVDA": "Technology",
+                            "ZZZ": "", "QQQ": None},
+        )
+        assert list(p["symbol_sectors"]) == ["AAPL", "NVDA", "QQQ", "XOM", "ZZZ"]
+        assert p["symbol_sectors"] == {"AAPL": None, "NVDA": "Technology", "QQQ": None,
+                                       "XOM": "Energy", "ZZZ": None}
+        json.dumps(p, allow_nan=False)
+
+    def test_normalize_symbol_sectors_covers_every_rec_with_the_null_rule(self):
+        @dataclass
+        class _S:
+            symbol: str
+            sector: object
+        out = qb.normalize_symbol_sectors(
+            [_S("nvda", "Technology"), _S("AAPL", "Unknown"), _S("MSFT", "n/a"),
+             _S("XOM", ""), _S("KO", None), _S("", "Energy")])
+        assert out == {"NVDA": "Technology", "AAPL": None, "MSFT": None, "XOM": None, "KO": None}
+
     def test_atomic_write_valid_json(self, tmp_path, no_cap):
         rr = _rr([_Rec("NVDA", "SELL", 0.9)])
         path = qb.emit_execution_queue(rr, mode="review", output_dir=tmp_path, now=_RTH)
