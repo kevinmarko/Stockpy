@@ -58,6 +58,7 @@ from execution.receipts_store import (
     append_approval_event,
     append_placed,
     latest_approval_states,
+    read_approval_events,
     make_dedup_key,
     make_ref_id,
     read_placed_ledger,
@@ -104,9 +105,19 @@ class _FakeRunResult:
     recommendations: List[Recommendation]
 
 
+#: Fixture sectors (the queue's ``symbol_sectors``). Distinct on purpose, so
+#: the preflight's per-sector cap (2) never binds unless a test means it to.
+_SECTORS = {"AAPL": "Technology", "MSFT": "Industrials", "NVDA": "Healthcare"}
+#: Fixture buy zone for BUY recs, wide enough to hold every quote these tests
+#: use; the preflight's buy-zone veto then passes unless a test narrows it.
+_WIDE_BUY_ZONE = "Buy Zone: $1.00 - $2,000.00"
+
+
 def _rec(symbol: str, action: str, *, conviction: float, pct: float = 0.05,
-         strategy: str = "test-driver") -> Recommendation:
+         strategy: str = "test-driver", buy_range: Optional[str] = None) -> Recommendation:
     """Build a minimal but valid Recommendation for the queue builder."""
+    if buy_range is None:
+        buy_range = _WIDE_BUY_ZONE if action == "BUY" else ""
     return Recommendation(
         symbol=symbol,
         action=action,  # type: ignore[arg-type]
@@ -117,6 +128,8 @@ def _rec(symbol: str, action: str, *, conviction: float, pct: float = 0.05,
         forecast=None,
         key_indicators={},
         data_quality="OK",
+        buy_range=buy_range,
+        sector=_SECTORS.get(symbol, ""),
     )
 
 
@@ -157,6 +170,9 @@ class _MockRobinhoodMCP:
         self.held: Dict[str, float] = {"AAPL": 10.0}
         self._buying_power = buying_power
         self._order_seq = 0
+        # Resting (not yet filled) orders a test injects, in get_equity_orders
+        # row shape. Orders this mock places fill at once (market, in RTH).
+        self.resting_orders: List[Dict[str, Any]] = []
 
     # -- read tools ---------------------------------------------------------
 
@@ -189,9 +205,22 @@ class _MockRobinhoodMCP:
 
     def quotes_payload(self, symbols: List[str]) -> Dict[str, Any]:
         self.calls.append(("get_equity_quotes", {"symbols": symbols}))
+        # bid = ask = last (zero spread) and previous_close = last (a flat day)
         return {"data": {"results": [
-            {"quote": {"symbol": s, "last_trade_price": str(self._quote_prices[s]), "state": "active",
+            {"quote": {"symbol": s, "last_trade_price": str(self._quote_prices[s]),
+                       "bid_price": str(self._quote_prices[s]), "ask_price": str(self._quote_prices[s]),
+                       "previous_close": str(self._quote_prices[s]), "state": "active",
                        "has_traded": True}} for s in symbols if s in self._quote_prices]}}
+
+    def open_orders_payload(self) -> Dict[str, Any]:
+        """Real-shape get_equity_orders page: this mock's own orders (filled) plus
+        any resting orders a test injected."""
+        self.calls.append(("get_equity_orders", {"shape": "real"}))
+        rows = [{"id": o.get("order_id"), "symbol": o.get("symbol"), "side": o.get("side"),
+                 "state": "filled", "quantity": str(o.get("quantity")),
+                 "cumulative_quantity": str(o.get("quantity")), "type": o.get("order_type", "market"),
+                 "ref_id": o.get("ref_id")} for o in self.placed_orders]
+        return {"data": {"orders": rows + list(self.resting_orders)}}
 
     def approvals_payload(self) -> Dict[str, Any]:
         self.calls.append(("get_trade_approvals", {"shape": "real"}))
@@ -381,9 +410,26 @@ def run_execution_skill(
     if mode == "live" and use_preflight:
         # queue ∪ held symbols, as rh-risk-manager fetches (heat needs held quotes)
         symbols = sorted({i["symbol"] for i in intents} | set(mcp.held))
-        approvals, unidentified = ap.approvals_from_mcp(mcp.approvals_payload())
+        approvals_payload = mcp.approvals_payload()
+        approvals, unidentified = ap.approvals_from_mcp(approvals_payload)
+        # The daemon writes symbol_sectors into the queue (AgenticQueueStep);
+        # this harness builds the queue without that step, so it supplies the
+        # same map from the recs' fixture sectors when the queue lacks one.
+        pf_queue = payload if isinstance(payload.get("symbol_sectors"), dict) else {
+            **payload, "symbol_sectors": {s: _SECTORS.get(s) for s in symbols}}
+        # The fixture recs carry no forecast, so their context has no
+        # decision_price and the preflight's drift check would veto every BUY
+        # (signal_price_unavailable). Supply the mock's own quote as the signal
+        # price (zero drift) when a test didn't set one explicitly.
+        pf_intents = []
+        for it in pf_queue.get("intents") or []:
+            ctx = dict(it.get("context") or {})
+            if ctx.get("decision_price") is None and it.get("symbol") in mcp._quote_prices:
+                ctx["decision_price"] = mcp._quote_prices[it["symbol"]]
+            pf_intents.append({**it, "context": ctx})
+        pf_queue = {**pf_queue, "intents": pf_intents}
         report = ap.preflight(
-            payload,
+            pf_queue,
             ap.AccountState.from_mcp(mcp.portfolio_payload(), mcp.positions_payload()),
             ap.quotes_from_mcp(mcp.quotes_payload(symbols)),
             now=now,
@@ -392,6 +438,13 @@ def run_execution_skill(
             placed_dedup_keys=[r["dedup_key"] for r in read_placed_ledger(output_dir)],
             kill_switch_active=kill_switch.is_active(),
             max_notional=max_notional,
+            # the six trade-quality vetoes, at the CLI's defaults
+            max_spread_bps=ap.MAX_SPREAD_BPS,
+            max_drift_pct=ap.MAX_DRIFT_PCT,
+            open_orders=ap.read_open_orders(mcp.open_orders_payload()),
+            recent_declines=ap.recent_declines_from(read_approval_events(output_dir), approvals_payload),
+            max_positions_per_sector=ap.MAX_POSITIONS_PER_SECTOR,
+            max_daily_loss_pct=ap.MAX_DAILY_LOSS_PCT,
         )
         ap.write_preflight(report, output_dir=output_dir)
         loaded = ap.read_preflight_for_queue(payload, output_dir=output_dir)
@@ -1070,6 +1123,86 @@ class TestPreflightIntegration:
         mcp = _MockRobinhoodMCP(quote_prices={"MSFT": 400.0})
         summary = run_execution_skill(tmp_output, mcp)
         assert summary["preflight_used"] is False and mcp.placed_orders == []
+
+
+class TestTradeQualityVetoesE2E:
+    """The six trade-quality vetoes (BUY-only) through the real queue builder and preflight."""
+
+    def _verdict(self, out: Path) -> Dict[str, Any]:
+        (v,) = json.loads(next((out / "agentic").glob("*/preflight.json")).read_text())["verdicts"]
+        return v
+
+    def test_clean_buy_passes_all_six_and_carries_context(self, tmp_output: Path):
+        payload = _build_and_emit([_rec("MSFT", "BUY", conviction=0.95)], tmp_output, mode="live")
+        assert payload["intents"][0]["context"]["buy_range"] == _WIDE_BUY_ZONE
+        mcp = _MockRobinhoodMCP(quote_prices={"MSFT": 400.0})
+        run_execution_skill(tmp_output, mcp)
+        v = self._verdict(tmp_output)
+        assert v["passed"] is True and v["buy_zone_high"] == 2000.0 and v["sector"] == "Industrials"
+        assert len(mcp.placed_orders) == 1
+
+    def test_ask_above_the_pullback_buy_zone_is_recorded_not_vetoed(self, tmp_output: Path):
+        # The advisory's Buy Zone sits below the signal price (a pullback zone),
+        # so being above it is measured, never a veto (operator, 2026-11-14).
+        _build_and_emit([_rec("MSFT", "BUY", conviction=0.95, buy_range="Buy Zone: $380.00 - $395.00")],
+                        tmp_output, mode="live")
+        mcp = _MockRobinhoodMCP(quote_prices={"MSFT": 400.0})
+        run_execution_skill(tmp_output, mcp)
+        v = self._verdict(tmp_output)
+        assert v["above_buy_zone"] is True and v["buy_zone_high"] == 395.0
+        assert ap.ABOVE_BUY_ZONE not in v["reasons"]
+        assert [o["symbol"] for o in mcp.placed_orders] == ["MSFT"]
+
+    def test_price_ran_up_past_drift_limit_is_not_placed(self, tmp_output: Path):
+        _build_and_emit([_rec("MSFT", "BUY", conviction=0.95)], tmp_output, mode="live")
+        qpath = tmp_output / "execution_queue.json"
+        q = json.loads(qpath.read_text())
+        q["intents"][0]["context"]["decision_price"] = 380.0   # quote 400 → +5.3% drift
+        qpath.write_text(json.dumps(q))
+        mcp = _MockRobinhoodMCP(quote_prices={"MSFT": 400.0})
+        summary = run_execution_skill(tmp_output, mcp)
+        assert summary["preflight_vetoed"] == ["MSFT"] and mcp.placed_orders == []
+        assert ap.PRICE_RAN_UP in self._verdict(tmp_output)["reasons"]
+
+    def test_resting_open_buy_order_blocks_another(self, tmp_output: Path):
+        _build_and_emit([_rec("MSFT", "BUY", conviction=0.95)], tmp_output, mode="live")
+        mcp = _MockRobinhoodMCP(quote_prices={"MSFT": 400.0})
+        mcp.resting_orders.append({"id": "rest-1", "symbol": "MSFT", "side": "buy", "state": "confirmed",
+                                   "quantity": "1", "cumulative_quantity": "0", "type": "limit",
+                                   "price": "390.00"})
+        summary = run_execution_skill(tmp_output, mcp)
+        assert summary["preflight_vetoed"] == ["MSFT"] and mcp.placed_orders == []
+        assert ap.OPEN_BUY_ORDER_EXISTS in self._verdict(tmp_output)["reasons"]
+
+    def test_a_decline_blocks_the_same_buy_the_next_day(self, tmp_output: Path):
+        from datetime import timedelta
+        append_approval_event({"approval_id": "a-old", "state": "declined", "symbol": "MSFT", "side": "buy",
+                               "ts": FIXED_NOW.isoformat()}, tmp_output)
+        tomorrow = FIXED_NOW + timedelta(days=1)
+        result = _FakeRunResult(snapshot=_standard_snapshot(),
+                                recommendations=[_rec("MSFT", "BUY", conviction=0.95)])
+        emit_execution_queue(result, mode="live", output_dir=tmp_output, now=tomorrow)
+        mcp = _MockRobinhoodMCP(quote_prices={"MSFT": 400.0}, approvals_required=True)
+        summary = run_execution_skill(tmp_output, mcp, now=tomorrow)
+        assert summary["preflight_vetoed"] == ["MSFT"] and mcp.approval_requests == {}
+        assert ap.DECLINED_RECENTLY in self._verdict(tmp_output)["reasons"]
+
+    def test_a_losing_day_blocks_buys_but_not_sells(self, tmp_output: Path):
+        _build_and_emit([_rec("MSFT", "BUY", conviction=0.95), _rec("AAPL", "SELL", conviction=0.95)],
+                        tmp_output, mode="live")
+        mcp = _MockRobinhoodMCP(quote_prices={"MSFT": 400.0}, buying_power=1_000.0)
+        real_quotes = mcp.quotes_payload
+
+        def losing_day(symbols: List[str]) -> Dict[str, Any]:
+            doc = real_quotes(symbols)
+            for row in doc["data"]["results"]:
+                if row["quote"]["symbol"] == "AAPL":           # held 10 sh: 150 now, 170 yesterday
+                    row["quote"]["previous_close"] = "170.0"   # -$200 on a ~$2,500 account
+            return doc
+        mcp.quotes_payload = losing_day  # type: ignore[method-assign]
+        summary = run_execution_skill(tmp_output, mcp)
+        assert summary["preflight_vetoed"] == ["MSFT"]
+        assert [o["symbol"] for o in mcp.placed_orders] == ["AAPL"]
 
 
 class TestSkillMdInvariantsPinned:

@@ -714,3 +714,155 @@ def test_plist_runs_launcher_and_is_not_auto_installed():
 ])
 def test_approvals_required_from_mcp(payload, expected):
     assert ar.approvals_required_from_mcp(payload) is expected
+
+
+# ---------------------------------------------------------------------------
+# feedback: measurement only
+# ---------------------------------------------------------------------------
+
+class TestFeedback:
+    def _fb(self, tmp, *, orders=(), last=None, now=NOW):
+        fills, _ = ar.fills_from_mcp(list(orders))
+        placed = rs.read_placed_ledger(tmp)
+        states = rs.latest_approval_states(tmp)
+        outs = ar.outcomes(placed=placed, approval_states=states, fills=fills,
+                           last_prices=last or {}, now=now, output_dir=tmp)
+        return ar.feedback(placed=placed, approval_events=rs.read_approval_events(tmp),
+                           approval_states=states, fills=fills, outs=outs,
+                           preflights=ar.load_preflights(tmp))
+
+    def _approved(self, tmp, sym, side, coid, aid, strategy=None, limit=None, ref=None, price="21.30",
+                  event_ts=None, state="approved", run="20261110T150000Z"):
+        v = {"client_order_id": coid, "symbol": sym, "side": side, "passed": True, "qty": 7,
+             "reasons": [], "limit_price": limit, "ref_price": ref}
+        if strategy:
+            v["strategy"] = strategy
+        d = tmp / "agentic" / run
+        d.mkdir(parents=True, exist_ok=True)
+        pf = ar._read_json(d / "preflight.json") or {"run_blockers": [], "verdicts": []}
+        pf["verdicts"].append(v)
+        (d / "preflight.json").write_text(json.dumps(pf))
+        rs.append_placed({"symbol": sym, "side": side, "qty": 7, "client_order_id": coid, "run_id": run,
+                          "approval_id": aid, "ref_id": "r", "ts": FILL_TS}, output_dir=tmp)
+        ev = {"approval_id": aid, "state": state}
+        if event_ts:
+            ev["ts"] = event_ts
+        rs.append_approval_event(ev, output_dir=tmp)
+        return order(sym, side, qty="7", price=price)
+
+    def test_empty_everything_is_null_not_zero(self, tmp_path):
+        fb = self._fb(tmp_path)
+        assert fb["by_strategy"] == {}
+        assert fb["slippage_bps"] == {"n_filled": 0, "n_measured": 0, "median": None, "mean": None}
+        assert fb["approval_latency_s"]["median"] is None
+        assert fb["decline_rate"]["rate"] is None and fb["decline_rate"]["n_decided"] == 0
+        assert fb["notes"]
+
+    def test_strategy_bucketing_from_preflight_verdict(self, tmp_path):
+        o1 = self._approved(tmp_path, "AAA", "buy", "c1", "a1", strategy="alpha")
+        o2 = self._approved(tmp_path, "BBB", "buy", "c2", "a2", strategy="beta")
+        o3 = self._approved(tmp_path, "CCC", "buy", "c3", "a3")
+        fb = self._fb(tmp_path, orders=[o1, o2, o3], last={"AAA": 22.0, "BBB": 20.0, "CCC": 22.0})
+        a = fb["by_strategy"]
+        assert {k: v["n_approved"] for k, v in a.items()} == {"alpha": 1, "beta": 1, "unknown": 1}
+        assert a["alpha"]["too_early"] == 1 and a["alpha"]["hit_rate"] is None
+
+    def test_hit_rate_math_with_direct_outcomes(self):
+        outs = [
+            {"client_order_id": "c1", "status": "horizon_reached", "move_pct_in_trade_direction": 2.0},
+            {"client_order_id": "c2", "status": "horizon_reached", "move_pct_in_trade_direction": -1.0},
+            {"client_order_id": "c3", "status": "horizon_reached", "move_pct_in_trade_direction": 0.5},
+            {"client_order_id": "c4", "status": "too_early", "move_pct_in_trade_direction": 9.0},
+            {"client_order_id": "c5", "status": "horizon_reached", "move_pct_in_trade_direction": None},
+            {"client_order_id": "c6", "status": "no_fill_found", "move_pct_in_trade_direction": None},
+        ]
+        placed = [{"client_order_id": f"c{i}", "strategy": "s"} for i in range(1, 7)]
+        fb = ar.feedback(placed=placed, approval_events=[], approval_states={}, fills=[], outs=outs,
+                         preflights={})
+        s = fb["by_strategy"]["s"]
+        assert (s["n_approved"], s["hit"], s["miss"], s["too_early"], s["unmeasurable"]) == (6, 2, 1, 1, 2)
+        assert s["hit_rate"] == pytest.approx(2 / 3, abs=1e-4) and s["n_decided"] == 3
+
+    def test_all_too_early_hit_rate_is_null(self):
+        outs = [{"client_order_id": "c1", "status": "too_early", "move_pct_in_trade_direction": 1.0}]
+        fb = ar.feedback(placed=[{"client_order_id": "c1"}], approval_events=[], approval_states={},
+                         fills=[], outs=outs, preflights={})
+        s = fb["by_strategy"]["unknown"]
+        assert s["hit_rate"] is None and s["too_early"] == 1
+
+    def test_slippage_sign_buy_and_sell(self, tmp_path):
+        # BUY filled 10.10 vs limit 10.00 -> +100 bps (worse); SELL filled 9.90 vs ref 10.00 -> +100 bps (worse)
+        b = self._approved(tmp_path, "AAA", "buy", "c1", "a1", limit=10.0, ref=99.0, price="10.10")
+        s = self._approved(tmp_path, "BBB", "sell", "c2", "a2", limit=None, ref=10.0, price="9.90")
+        fb = self._fb(tmp_path, orders=[b, s])
+        sl = fb["slippage_bps"]
+        assert sl["n_filled"] == 2 and sl["n_measured"] == 2
+        assert sl["median"] == pytest.approx(100.0) and sl["mean"] == pytest.approx(100.0)
+
+    def test_slippage_improvement_is_negative_and_median_mean_differ(self, tmp_path):
+        a = self._approved(tmp_path, "AAA", "buy", "c1", "a1", limit=10.0, price="9.90")    # -100
+        b = self._approved(tmp_path, "BBB", "buy", "c2", "a2", limit=10.0, price="10.00")   # 0
+        c = self._approved(tmp_path, "CCC", "sell", "c3", "a3", ref=10.0, price="10.40")    # -400
+        fb = self._fb(tmp_path, orders=[a, b, c])["slippage_bps"]
+        assert fb["median"] == pytest.approx(-100.0) and fb["mean"] == pytest.approx(-500 / 3)
+
+    def test_slippage_without_reference_is_null_with_note(self, tmp_path):
+        o = self._approved(tmp_path, "AAA", "buy", "c1", "a1", price="10")
+        fb = self._fb(tmp_path, orders=[o])
+        assert fb["slippage_bps"]["median"] is None and fb["slippage_bps"]["n_filled"] == 1
+        assert any("slippage not measured" in n for n in fb["notes"])
+
+    def test_slippage_degenerate_reference_is_not_divided(self, tmp_path):
+        o = self._approved(tmp_path, "AAA", "buy", "c1", "a1", limit=0.0, ref=1e-15, price="10")
+        assert self._fb(tmp_path, orders=[o])["slippage_bps"]["median"] is None
+
+    def test_unfilled_order_is_not_a_slippage_sample(self, tmp_path):
+        self._approved(tmp_path, "AAA", "buy", "c1", "a1", limit=10.0)
+        assert self._fb(tmp_path)["slippage_bps"]["n_filled"] == 0
+
+    def test_approval_latency_median_and_pending(self, tmp_path):
+        self._approved(tmp_path, "AAA", "buy", "c1", "a1", event_ts="2026-11-10T15:20:30+00:00")   # 30 s
+        self._approved(tmp_path, "BBB", "buy", "c2", "a2", event_ts="2026-11-10T15:22:00+00:00",
+                       state="declined")                                                           # 120 s
+        self._approved(tmp_path, "CCC", "buy", "c3", "a3", event_ts="2026-11-10T15:20:00+00:00",
+                       state="pending")                                                            # not an answer
+        lat = self._fb(tmp_path)["approval_latency_s"]
+        assert lat["n_placed"] == 3 and lat["n_measured"] == 2 and lat["median"] == pytest.approx(75.0)
+
+    def test_latency_uses_first_answer_not_later_one(self, tmp_path):
+        self._approved(tmp_path, "AAA", "buy", "c1", "a1", event_ts="2026-11-10T15:21:00+00:00",
+                       state="expired")
+        rs.append_approval_event({"approval_id": "a1", "state": "approved",
+                                  "ts": "2026-11-10T16:00:00+00:00"}, output_dir=tmp_path)
+        assert self._fb(tmp_path)["approval_latency_s"]["median"] == pytest.approx(60.0)
+
+    def test_latency_before_placement_is_skipped(self, tmp_path):
+        self._approved(tmp_path, "AAA", "buy", "c1", "a1", event_ts="2026-11-10T15:00:00+00:00")
+        fb = self._fb(tmp_path)
+        assert fb["approval_latency_s"]["median"] is None
+        assert any("before the placement" in n for n in fb["notes"])
+
+    def test_decline_rate(self, tmp_path):
+        for i, st in enumerate(("approved", "declined", "declined", "auto_approved", "expired", "pending")):
+            rs.append_approval_event({"approval_id": f"x{i}", "state": st}, output_dir=tmp_path)
+        d = self._fb(tmp_path)["decline_rate"]
+        assert (d["approved"], d["declined"], d["expired"], d["n_decided"]) == (2, 2, 1, 4)
+        assert d["rate"] == pytest.approx(0.5)
+
+    def test_decline_rate_null_when_only_expired(self, tmp_path):
+        rs.append_approval_event({"approval_id": "x", "state": "expired"}, output_dir=tmp_path)
+        assert self._fb(tmp_path)["decline_rate"]["rate"] is None
+
+    def test_review_json_has_feedback_and_verdict_is_unchanged(self, tmp_path):
+        make_run(tmp_path, "20261110T150000Z", mode="live", verdicts=[PASS_T])
+        place(tmp_path)
+        rs.append_approval_event({"approval_id": "a-T", "state": "approved"}, output_dir=tmp_path)
+        save_inputs(tmp_path, orders_payload(order()), quotes_payload(T=22.0))
+        res = ar.run_review(day=DAY, output_dir=tmp_path, now=NOW, max_notional=100.0)
+        fb = res.review["feedback"]
+        assert fb["by_strategy"]["unknown"]["n_approved"] == 1
+        base = res.review["burnin"]
+        with mock.patch.object(ar, "feedback", side_effect=RuntimeError("boom")):
+            res2 = ar.run_review(day=DAY, output_dir=tmp_path, now=NOW, max_notional=100.0)
+        assert "feedback unavailable" in res2.review["feedback"]["error"]
+        assert res2.review["burnin"] == base and res2.exit_code == res.exit_code

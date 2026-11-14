@@ -27,6 +27,13 @@
 # passed — `main()` always passes them); SELLs size by `exit_kind` against the
 # Agentic holding; spread / quote age / drift vs the signal are measured.
 #
+# 2026-11-14 trade-quality vetoes (.claude/agentic_trade_quality_vetoes_implementation_plan.md,
+# operator-approved): six BUY-only vetoes — spread, buy zone / drift vs the
+# signal, open BUY orders (reserved too), a recent operator decline, positions
+# per sector, and the account's day P&L. Like the freshness checks, each is off
+# in the pure function unless its parameter is passed; ``main()`` always
+# enforces all six. SELLs are never vetoed by them.
+#
 # Honesty (CONSTRAINT #4) / fail-closed (CONSTRAINT #6): a value that cannot
 # be read is None, never 0.0; any check that needs a missing value VETOES the
 # intent with a reason instead of passing it. Parsers never raise.
@@ -42,9 +49,10 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -60,6 +68,14 @@ DEFAULT_STALE_AFTER_MINUTES = 30.0
 # always passes them.
 DEFAULT_MAX_QUOTE_AGE_MINUTES = 15.0
 DEFAULT_MAX_INPUT_AGE_MINUTES = 10.0
+# Trade-quality veto thresholds (operator-approved 2026-11-14). The CLI
+# enforces every one; ``--max-spread-bps`` / ``--max-drift-pct`` override the
+# first two.
+MAX_SPREAD_BPS = 50.0           # BUY vetoed when (ask - bid) / mid > this (basis points)
+MAX_DRIFT_PCT = 3.0             # BUY vetoed when the ask ran > this % above context.decision_price
+DECLINE_COOLDOWN_DAYS = 5       # BUY vetoed when the operator declined a BUY of it this recently
+MAX_POSITIONS_PER_SECTOR = 2    # open Agentic positions per sector after the BUY
+MAX_DAILY_LOSS_PCT = 2.0        # BUYs vetoed when the account's day P&L is below -this %
 _EPS = 1e-9
 # Degenerate-denominator guard (CLAUDE.md: ``< 1e-12``, never ``== 0``).
 _DEGENERATE = 1e-12
@@ -111,6 +127,19 @@ PORTFOLIO_HEAT_UNAVAILABLE = "portfolio_heat_unavailable"
 THESIS_MISSING = "thesis_missing"
 THESIS_INVALID = "thesis_invalid"
 CRITICAL_DATA_GAP = "critical_data_gap"
+# Trade-quality vetoes (BUYs only; each needs its parameter, the CLI passes all).
+SPREAD_TOO_WIDE = "spread_too_wide"
+SPREAD_UNAVAILABLE = "spread_unavailable"
+ABOVE_BUY_ZONE = "above_buy_zone"
+PRICE_RAN_UP = "price_ran_up"
+SIGNAL_PRICE_UNAVAILABLE = "signal_price_unavailable"
+OPEN_BUY_ORDER_EXISTS = "open_buy_order_exists"
+OPEN_ORDERS_UNAVAILABLE = "open_orders_unavailable"
+DECLINED_RECENTLY = "declined_recently"
+SECTOR_LIMIT = "sector_limit"
+SECTOR_UNAVAILABLE = "sector_unavailable"
+DAILY_LOSS_LIMIT = "daily_loss_limit"
+DAILY_LOSS_UNAVAILABLE = "daily_loss_unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +254,8 @@ class Quote:
     ask: Optional[float]
     last: Optional[float]
     as_of: Optional[str]
+    # Robinhood's ``adjusted_previous_close`` (split-safe), else ``previous_close``.
+    previous_close: Optional[float] = None
 
     def price_for(self, side: str) -> Optional[float]:
         """BUY prices off the ask, SELL off the bid (the conservative side), else last."""
@@ -249,9 +280,12 @@ def quotes_from_mcp(payload: Any) -> Dict[str, Quote]:
             continue
         if q.get("state") not in (None, "active") or q.get("has_traded") is False:
             continue
+        prev = _pos(q.get("adjusted_previous_close"))
+        if prev is None:
+            prev = _pos(q.get("previous_close"))
         quote = Quote(bid=_pos(q.get("bid_price")), ask=_pos(q.get("ask_price")),
                       last=_pos(q.get("last_trade_price")),
-                      as_of=_freshest_ts(q))
+                      as_of=_freshest_ts(q), previous_close=prev)
         if quote.bid or quote.ask or quote.last:
             out[sym] = quote
     return out
@@ -305,6 +339,10 @@ class PendingApproval:
     notional: Optional[float] = None
     approval_id: Optional[str] = None
     state: Optional[str] = None
+    # Order ids / ref_ids known to belong to this request (from the approval
+    # item, or the placed-ledger record matched by approval_id). Used only to
+    # recognise the same request in the open-orders list, so it is reserved once.
+    linked_ids: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -363,7 +401,8 @@ def read_approvals(payload: Any) -> ApprovalsRead:
             if sym and side:
                 aid = (item.get("approval_id") or item.get("id")) if isinstance(item, Mapping) else None
                 pending.append(PendingApproval(sym, side, _approval_amount(item),
-                                               str(aid) if aid else None, state))
+                                               str(aid) if aid else None, state,
+                                               _approval_linked_ids(item)))
             else:
                 unidentified += 1
     if not readable:
@@ -445,13 +484,225 @@ def _approval_symbol_side(item: Any) -> Tuple[Optional[str], Optional[str]]:
     return sym, side
 
 
+def _approval_linked_ids(item: Any) -> Tuple[str, ...]:
+    """Order ids / ref_ids an approval item names (never its own approval id)."""
+    if not isinstance(item, Mapping):
+        return ()
+    out: List[str] = []
+    for c in _approval_candidates(item):
+        keys = ("order_id", "ref_id") if c is item else ("id", "order_id", "ref_id")
+        for key in keys:
+            if c.get(key):
+                out.append(str(c[key]))
+    return tuple(dict.fromkeys(out))
+
+
 def _as_pending(x: Any) -> Optional[PendingApproval]:
     """Accept a :class:`PendingApproval`, ``(sym, side)`` or ``(sym, side, notional)``."""
     if isinstance(x, PendingApproval):
-        return PendingApproval(x.symbol.upper(), x.side.lower(), _pos(x.notional), x.approval_id, x.state)
+        return PendingApproval(x.symbol.upper(), x.side.lower(), _pos(x.notional), x.approval_id, x.state,
+                               tuple(x.linked_ids))
     if isinstance(x, (tuple, list)) and len(x) >= 2:
         return PendingApproval(str(x[0]).upper(), str(x[1]).lower(), _pos(x[2]) if len(x) > 2 else None)
     return None
+
+
+# --- Recent declines (veto 4) ----------------------------------------------------
+
+#: Approval states that mean the operator said no. ``expired`` / ``rejected``
+#: are not the operator's decision and do not start a cooldown.
+_DECLINED_STATES = frozenset({"declined", "denied"})
+#: Timestamp fields looked for on a declined approval item. The LATEST one is
+#: used (a creation time is earlier than the decline, so it would only shorten
+#: the cooldown — the latest real timestamp never does).
+_DECLINE_TS_KEYS = ("declined_at", "decided_at", "resolved_at", "updated_at", "created_at")
+
+
+def recent_declines_from(events: Iterable[Mapping[str, Any]] = (),
+                         approvals_payload: Any = None) -> List[Tuple[str, str, datetime]]:
+    """``[(SYMBOL, side, ts)]`` for every recorded decline.
+
+    Sources: the approvals ledger (``receipts_store.read_approval_events`` rows
+    with ``state == "declined"``; ``ts`` is when the decline was observed, never
+    earlier than the decline itself) and the saved ``get_trade_approvals``
+    payload's declined items that carry a timestamp. An item without a
+    parseable timestamp, symbol or side is skipped — it can't be placed in time.
+    Never raises.
+    """
+    out: List[Tuple[str, str, datetime]] = []
+    for ev in events or ():
+        try:
+            if not isinstance(ev, Mapping) or _normalise_state(ev.get("state")) not in _DECLINED_STATES:
+                continue
+            sym = str(ev.get("symbol") or "").upper()
+            side = str(ev.get("side") or "").lower()
+            ts = _parse_dt(ev.get("ts"))
+            if sym and side in ("buy", "sell") and ts is not None:
+                out.append((sym, side, ts))
+        except Exception:  # noqa: BLE001 -- one bad row never breaks the read
+            continue
+    if approvals_payload is not None:
+        for page in _pages(approvals_payload):
+            items: Any = None
+            if isinstance(page, Mapping):
+                items = next((page[k] for k in _APPROVAL_LIST_KEYS if isinstance(page.get(k), list)), None)
+            for item in items or []:
+                if _approval_state(item) not in _DECLINED_STATES:
+                    continue
+                sym, side = _approval_symbol_side(item)
+                stamps = [dt for c in _approval_candidates(item) for k in _DECLINE_TS_KEYS
+                          for dt in (_parse_dt(c.get(k)),) if dt is not None]
+                if sym and side and stamps:
+                    out.append((sym, side, max(stamps)))
+    return out
+
+
+# --- Open equity orders (veto 3) -------------------------------------------------
+
+#: Robinhood equity-order states that can still buy shares.
+_OPEN_ORDER_STATES = frozenset({"queued", "unconfirmed", "confirmed", "partially_filled"})
+#: States that can't. Anything in neither set (a missing or new state, e.g.
+#: ``pending_cancel``) is treated as OPEN — fail closed.
+_CLOSED_ORDER_STATES = frozenset({"filled", "cancelled", "canceled", "rejected", "failed",
+                                  "expired", "voided", "deleted"})
+_ORDER_LIST_KEYS = ("orders", "results")
+
+
+@dataclass(frozen=True)
+class OpenOrder:
+    """One not-finished equity order that may buy shares (side buy or unknown).
+
+    ``symbol``/``side`` None = can't be tied to a ticker / direction (the
+    preflight then treats the open BUY amount as unknown). ``remaining_qty``
+    is ``quantity − cumulative_quantity``; ``limit_price`` is set only for a
+    limit-type order; ``stated_price`` is the order's own ``price`` field (a
+    market order's collar), used only when no quote is available.
+    """
+    symbol: Optional[str]
+    side: Optional[str]
+    state: Optional[str]
+    remaining_qty: Optional[float]
+    limit_price: Optional[float] = None
+    stated_price: Optional[float] = None
+    dollar_amount: Optional[float] = None
+    order_id: Optional[str] = None
+    ref_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class OpenOrdersRead:
+    """Parsed ``get_equity_orders``. ``readable=False`` = the open orders are
+    unknown, and every BUY is vetoed :data:`OPEN_ORDERS_UNAVAILABLE`."""
+    orders: Tuple[OpenOrder, ...]
+    readable: bool
+    n_closed: int = 0
+
+
+def _order_state(raw: Any) -> Optional[str]:
+    s = _normalise_state(raw)
+    if s and s.startswith("order_state_"):
+        s = s[len("order_state_"):]
+    return s
+
+
+def read_open_orders(payload: Any) -> OpenOrdersRead:
+    """Parse raw ``get_equity_orders`` output (one response or a list of pages).
+
+    Every page must carry a list under ``orders`` / ``results`` (or be a bare
+    list), else the read is unreadable. Finished orders
+    (:data:`_CLOSED_ORDER_STATES`) and SELLs are dropped; everything else is an
+    :class:`OpenOrder`. An order with nothing left to buy (remaining ≤ 0) is
+    dropped too. Never raises.
+    """
+    if payload is None:
+        return OpenOrdersRead((), False)
+    try:
+        pages = _pages(payload)
+        orders: List[OpenOrder] = []
+        closed = 0
+        for page in pages:
+            rows: Any = None
+            if isinstance(page, list):
+                rows = page
+            elif isinstance(page, Mapping):
+                rows = next((page[k] for k in _ORDER_LIST_KEYS if isinstance(page.get(k), list)), None)
+            if rows is None:
+                logger.warning("agentic_preflight: get_equity_orders page has no orders list; "
+                               "open orders unknown (every BUY vetoed)")
+                return OpenOrdersRead((), False)
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    return OpenOrdersRead((), False)
+                state = _order_state(row.get("state"))
+                if state in _CLOSED_ORDER_STATES:
+                    closed += 1
+                    continue
+                raw_side = str(row.get("side") or "").lower().replace("side_", "")
+                side = raw_side if raw_side in ("buy", "sell") else None
+                if side == "sell":
+                    continue
+                qty = _pos(row.get("quantity"))
+                cum = _num(row.get("cumulative_quantity"))
+                remaining = None if qty is None else qty - (cum if cum is not None and cum > 0 else 0.0)
+                dollars = _money(row.get("dollar_based_amount"))
+                if remaining is not None and remaining <= _EPS:
+                    continue
+                otype = str(row.get("type") or row.get("order_type") or "").lower()
+                limit = _money(row.get("limit_price"))
+                if limit is None and "limit" in otype:
+                    limit = _money(row.get("price"))
+                sym = str(row.get("symbol") or "").strip().upper() or None
+                orders.append(OpenOrder(
+                    symbol=sym, side=side, state=state, remaining_qty=remaining,
+                    limit_price=limit, stated_price=_money(row.get("price")),
+                    dollar_amount=dollars if remaining is None else None,
+                    order_id=str(row["id"]) if row.get("id") else None,
+                    ref_id=str(row["ref_id"]) if row.get("ref_id") else None))
+        return OpenOrdersRead(tuple(orders), True, closed)
+    except Exception as exc:  # noqa: BLE001 -- unreadable → unknown, never "nothing open"
+        logger.warning("agentic_preflight: open orders unreadable (%s)", exc)
+        return OpenOrdersRead((), False)
+
+
+def _open_order_notional(o: OpenOrder, quotes: Mapping[str, Quote]) -> Optional[float]:
+    """Dollars an open BUY can still spend: remaining × limit price, else ×
+    this cycle's ask (else last), else × the order's own stated price; a
+    dollar-based order with no share count → its dollar amount. ``None`` when
+    unknown (the caller fails closed)."""
+    if o.remaining_qty is None:
+        return o.dollar_amount
+    q = quotes.get(o.symbol or "")
+    price = o.limit_price or (q.price_for("buy") if q is not None else None) or o.stated_price
+    return o.remaining_qty * price if price is not None else None
+
+
+# --- Buy zone (veto 2) ------------------------------------------------------------
+
+_NUM_PAT = r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+# "$a - $b" with -, en/em dash or "to"; the first number must not follow a
+# minus sign / digit / dot (so "$-5.00 - $10.00" is not read as 5..10).
+_RANGE_RE = re.compile(r"(?<![\d.,\-])" + _NUM_PAT + r"\s*(?:-|\u2013|\u2014|to)\s*\$?\s*" + _NUM_PAT,
+                       re.IGNORECASE)
+
+
+def parse_buy_range(raw: Any) -> Optional[Tuple[float, float]]:
+    """``(low, high)`` from the advisory's ``buy_range`` string, else None.
+
+    The strategy engine writes ``"Buy Zone: $10.00 - $10.50"`` (or ``"Hold
+    Range: …"``); ``"10-10.5"``, ``"$1,234.50 – $1,300"`` and ``"a to b"``
+    parse too. Exactly one range must be present, both ends positive and
+    low ≤ high; anything else (``"Trim @ $x | Stop @ $y"``, two ranges, garbage)
+    is None — never a guessed band.
+    """
+    if not isinstance(raw, str):
+        return None
+    matches = _RANGE_RE.findall(raw)
+    if len(matches) != 1:
+        return None
+    lo, hi = (_pos(m.replace(",", "")) for m in matches[0])
+    if lo is None or hi is None or lo > hi:
+        return None
+    return lo, hi
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +730,15 @@ class IntentVerdict:
     spread_bps: Optional[float] = None          # (ask - bid) / mid, basis points
     quote_age_s: Optional[float] = None         # now - quote_as_of, seconds
     drift_vs_signal_pct: Optional[float] = None  # side price vs context.decision_price, percent
+    # Trade-quality fields (additive). ``strategy`` = the intent's
+    # ``strategy_id``, else ``strategy`` (None when absent) — agentic_review
+    # buckets outcomes by it. ``sector`` = queue ``symbol_sectors`` entry.
+    # ``buy_zone_high`` = top of the parsed ``context.buy_range``;
+    # ``above_buy_zone`` = the ask is above it (measurement only, never a veto).
+    strategy: Optional[str] = None
+    sector: Optional[str] = None
+    buy_zone_high: Optional[float] = None
+    above_buy_zone: Optional[bool] = None
 
 
 @dataclass
@@ -543,6 +803,48 @@ def portfolio_heat(account: AccountState, quotes: Mapping[str, Quote]) -> Option
     if account.total_value is None or account.total_value <= 0:
         return None
     return adverse / account.total_value
+
+
+def daily_pnl_pct(account: AccountState, quotes: Mapping[str, Quote]) -> Optional[float]:
+    """The Agentic account's day P&L in percent of its total value (veto 6).
+
+    ``Σ held qty × (last − previous_close) / total_value × 100`` over every
+    position with shares. ``0.0`` when nothing is held (a real reading).
+    ``None`` (unmeasurable → the caller vetoes BUYs) when the positions or a
+    usable total value can't be read, or any held position lacks a last trade
+    or a previous close — a P&L over only some positions could hide a loss.
+    """
+    if account.positions is None or account.total_value is None or account.total_value < _DEGENERATE:
+        return None
+    pnl = 0.0
+    for sym, h in account.positions.items():
+        if h.qty is None:
+            return None
+        if h.qty <= _EPS:
+            continue
+        q = quotes.get(sym)
+        if q is None or q.last is None or q.previous_close is None:
+            return None
+        pnl += h.qty * (q.last - q.previous_close)
+    return pnl / account.total_value * 100.0
+
+
+_UNKNOWN_SECTOR_NAMES = frozenset({"", "unknown", "n/a", "na", "none", "null"})
+
+
+def _sector_name(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    return None if s.lower() in _UNKNOWN_SECTOR_NAMES else s
+
+
+def _strategy_of(intent: Mapping[str, Any]) -> Optional[str]:
+    for key in ("strategy_id", "strategy"):
+        raw = intent.get(key)
+        if raw is not None and str(raw).strip():
+            return str(raw).strip()
+    return None
 
 
 def _exit_kind(intent: Mapping[str, Any]) -> Optional[str]:
@@ -663,6 +965,13 @@ def preflight(
     market_open: Optional[bool] = None,
     input_ages_s: Optional[Mapping[str, Optional[float]]] = None,
     max_input_age_minutes: Optional[float] = None,
+    max_spread_bps: Optional[float] = None,
+    max_drift_pct: Optional[float] = None,
+    open_orders: Optional[OpenOrdersRead] = None,
+    recent_declines: Iterable[Tuple[str, str, datetime]] = (),
+    decline_cooldown_days: float = DECLINE_COOLDOWN_DAYS,
+    max_positions_per_sector: Optional[int] = None,
+    max_daily_loss_pct: Optional[float] = None,
 ) -> PreflightReport:
     """Veto-only check of every queue intent against the live account.
 
@@ -692,6 +1001,36 @@ def preflight(
     so this function stays clock-free; ``input_ages_s`` (file → age in
     seconds, ``None`` = unknown) with ``max_input_age_minutes`` blocks the run
     when any input is older or of unknown age (:data:`INPUTS_STALE`).
+
+    Trade-quality vetoes (BUYs only; each off unless passed, the CLI passes
+    all six):
+
+    1. ``max_spread_bps``: spread above it → :data:`SPREAD_TOO_WIDE`; no
+       bid/ask → :data:`SPREAD_UNAVAILABLE`.
+    2. ``max_drift_pct``: ``drift_vs_signal_pct`` above ``max_drift_pct`` →
+       :data:`PRICE_RAN_UP`; drift unmeasurable → :data:`SIGNAL_PRICE_UNAVAILABLE`.
+       Whether the ask is above the top of ``context.buy_range`` is recorded in
+       ``above_buy_zone`` but never vetoes (that zone is a pullback zone below
+       the signal price). :data:`ABOVE_BUY_ZONE` is kept as a constant only.
+    3. ``open_orders`` (:class:`OpenOrdersRead`): an open BUY of the same
+       symbol → :data:`OPEN_BUY_ORDER_EXISTS`; unreadable, or any open BUY
+       whose symbol, side or dollar amount is unknown →
+       :data:`OPEN_ORDERS_UNAVAILABLE` on every BUY. Open BUY dollars are
+       reserved against buying power and the gross cap (with the pending
+       approvals) and added to the symbol's post-trade weight. An open order
+       whose ``id``/``ref_id`` is one of a pending approval's ``linked_ids``
+       is the same request: it is reserved once, at the larger amount.
+    4. ``recent_declines`` ``(sym, side, ts)``: a declined BUY of the symbol
+       within ``decline_cooldown_days`` of ``now`` → :data:`DECLINED_RECENTLY`.
+    5. ``max_positions_per_sector``: from ``queue["symbol_sectors"]``; more
+       than that many distinct Agentic positions in the BUY's sector after it
+       (held with shares + this cycle's earlier surviving BUYs, highest
+       conviction first) → :data:`SECTOR_LIMIT`; the BUY's sector unknown (map
+       missing, symbol absent/null) or positions unreadable →
+       :data:`SECTOR_UNAVAILABLE`. Held positions with no known sector don't
+       count; they are listed in ``limits["held_sector_unknown"]``.
+    6. ``max_daily_loss_pct``: :func:`daily_pnl_pct` below ``-max`` →
+       :data:`DAILY_LOSS_LIMIT`; unmeasurable → :data:`DAILY_LOSS_UNAVAILABLE`.
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     mode = str(queue.get("mode") or "off")
@@ -700,6 +1039,7 @@ def preflight(
     gross_cap = max_portfolio_gross if max_portfolio_gross is not None else _settings_default("MAX_PORTFOLIO_GROSS")
     heat_cap = max_portfolio_heat if max_portfolio_heat is not None else _settings_default("MAX_PORTFOLIO_HEAT")
     heat = portfolio_heat(account, quotes)
+    day_pnl = daily_pnl_pct(account, quotes)
 
     # -- run-level blockers --------------------------------------------------
     blockers: List[str] = []
@@ -725,10 +1065,71 @@ def preflight(
 
     pending_items = [p for p in (_as_pending(x) for x in pending_approvals) if p is not None]
     pending = {(p.symbol, p.side) for p in pending_items}
+
+    # -- veto 3: open BUY orders (reserved; same request as a pending approval once)
+    open_check = open_orders is not None
+    open_unknown = open_check and not open_orders.readable
+    open_by_symbol: Dict[str, float] = {}
+    open_reserved = 0.0
+    n_open_matched = 0
+    matched: set = set()
+    if open_check and open_orders.readable:
+        for o in open_orders.orders:
+            amount = _open_order_notional(o, quotes) if o.symbol and o.side == "buy" else None
+            if amount is None:
+                # an open order that might be a BUY of unknown symbol/size
+                open_unknown = True
+                continue
+            open_by_symbol[o.symbol] = open_by_symbol.get(o.symbol, 0.0) + amount
+            ids = {i for i in (o.order_id, o.ref_id) if i}
+            match = next((k for k, p in enumerate(pending_items)
+                          if k not in matched and p.side == "buy" and p.symbol == o.symbol and ids
+                          & ({p.approval_id} | set(p.linked_ids))), None)
+            if match is not None:   # one pending request absorbs at most one open order
+                matched.add(match)
+                p = pending_items[match]
+                pending_items[match] = PendingApproval(
+                    p.symbol, p.side, max(amount, p.notional) if p.notional is not None else amount,
+                    p.approval_id, p.state, p.linked_ids)
+                n_open_matched += 1
+                continue
+            open_reserved += amount
+
     pending_buys = [p for p in pending_items if p.side == "buy"]
     # Fail closed: one pending BUY of unknown size makes the reservation unknown.
     pending_notional_unknown = any(p.notional is None for p in pending_buys)
-    reserved = 0.0 if pending_notional_unknown else sum(p.notional for p in pending_buys)
+    pending_reserved = 0.0 if pending_notional_unknown else sum(p.notional for p in pending_buys)
+    reserved = pending_reserved + (0.0 if open_unknown else open_reserved)
+
+    # -- veto 4: operator declines inside the cooldown
+    cooldown = timedelta(days=float(decline_cooldown_days))
+    declined_buys = set()
+    for d in recent_declines or ():
+        try:
+            d_sym, d_side, d_ts = str(d[0]).upper(), str(d[1]).lower(), _parse_dt(d[2])
+        except Exception:  # noqa: BLE001 -- malformed entry ignored, logged
+            logger.warning("agentic_preflight: malformed decline entry %r ignored", d)
+            continue
+        if d_side == "buy" and d_ts is not None and now - d_ts <= cooldown:
+            declined_buys.add(d_sym)
+
+    # -- veto 5: positions per sector
+    sector_check = max_positions_per_sector is not None
+    raw_sectors = queue.get("symbol_sectors")
+    sector_map: Optional[Dict[str, Optional[str]]] = (
+        {str(k).upper(): _sector_name(v) for k, v in raw_sectors.items()}
+        if isinstance(raw_sectors, Mapping) else None)
+    held_by_sector: Dict[str, set] = {}
+    held_sector_unknown: List[str] = []
+    if account.positions is not None:
+        for sym, h in account.positions.items():
+            if h.qty is not None and h.qty <= _EPS:
+                continue          # no shares: not a position (unknown qty counts, conservatively)
+            name = (sector_map or {}).get(sym)
+            if name is None:
+                held_sector_unknown.append(sym)
+            else:
+                held_by_sector.setdefault(name.casefold(), set()).add(sym)
     critical = {str(f) for f in critical_gap_fields}
     invalid_theses = {str(c) for c in invalid_thesis_ids}
     placed = set(placed_dedup_keys)
@@ -745,6 +1146,8 @@ def preflight(
             order_type=str(intent.get("order_type") or "market"),
             target_notional=_num(intent.get("target_notional")),
             exit_kind=_exit_kind(intent) if side == "sell" else None,
+            strategy=_strategy_of(intent),
+            sector=(sector_map or {}).get(symbol),
         )
         verdicts.append(v)
         if not symbol or side not in ("buy", "sell") or not v.client_order_id:
@@ -794,6 +1197,47 @@ def preflight(
             # 2b. pending phone approvals of unknown size: nothing can be reserved
             if pending_notional_unknown:
                 v.reasons.append(PENDING_NOTIONAL_UNAVAILABLE)
+            # T1. spread
+            if max_spread_bps is not None:
+                if v.spread_bps is None:
+                    v.reasons.append(SPREAD_UNAVAILABLE)
+                elif v.spread_bps > max_spread_bps + _EPS:
+                    v.reasons.append(SPREAD_TOO_WIDE)
+            # T2. don't chase: drift vs the decision price. The advisory's
+            # "Buy Zone" is a PULLBACK zone whose top sits 0.5×ATR below the
+            # signal price (strategy_engine.apply_tactical_ranges), so a BUY is
+            # above it the moment it fires; "above the buy zone" is therefore
+            # recorded (``above_buy_zone``), never a veto (operator, 2026-11-14).
+            if max_drift_pct is not None:
+                ctx = intent.get("context")
+                zone = parse_buy_range(ctx.get("buy_range")) if isinstance(ctx, Mapping) else None
+                now_price = quote.price_for("buy")
+                if zone is not None:
+                    v.buy_zone_high = zone[1]
+                    if now_price is not None:
+                        v.above_buy_zone = now_price > zone[1] + _EPS
+                if v.drift_vs_signal_pct is None:
+                    v.reasons.append(SIGNAL_PRICE_UNAVAILABLE)
+                elif v.drift_vs_signal_pct > max_drift_pct + _EPS:
+                    v.reasons.append(PRICE_RAN_UP)
+            # T3. open BUY orders
+            if open_check:
+                if open_unknown:
+                    v.reasons.append(OPEN_ORDERS_UNAVAILABLE)
+                elif symbol in open_by_symbol:
+                    v.reasons.append(OPEN_BUY_ORDER_EXISTS)
+            # T4. operator declined this BUY recently
+            if symbol in declined_buys:
+                v.reasons.append(DECLINED_RECENTLY)
+            # T5. sector known (the count itself is cycle-wide, below)
+            if sector_check and (v.sector is None or account.positions is None):
+                v.reasons.append(SECTOR_UNAVAILABLE)
+            # T6. the account's day P&L
+            if max_daily_loss_pct is not None:
+                if day_pnl is None:
+                    v.reasons.append(DAILY_LOSS_UNAVAILABLE)
+                elif day_pnl < -max_daily_loss_pct - _EPS:
+                    v.reasons.append(DAILY_LOSS_LIMIT)
             # 5. per-order notional cap
             if cap is None or cap <= 0:
                 v.reasons.append(NOTIONAL_CAP_UNSET)
@@ -814,7 +1258,8 @@ def preflight(
             elif weight_cap is not None and v.est_notional is not None:
                 held_qty = holding.qty if holding is not None and holding.qty is not None else 0.0
                 held_mv = held_qty * (quote.last or price or 0.0)
-                if (held_mv + v.est_notional) / account.total_value > weight_cap + _EPS:
+                open_mv = open_by_symbol.get(symbol, 0.0)   # open BUYs of it will add shares
+                if (held_mv + open_mv + v.est_notional) / account.total_value > weight_cap + _EPS:
                     v.reasons.append(OVER_POSITION_WEIGHT)
             elif weight_cap is None:
                 v.reasons.append(ACCOUNT_VALUES_UNAVAILABLE)
@@ -842,13 +1287,23 @@ def preflight(
     equity = account.equity_value
     # Pending phone approvals are not orders yet, so Robinhood's buying power
     # doesn't reflect them; once tapped they will spend it. Reserve them first.
-    # (When any pending BUY's size is unknown every BUY was already vetoed above,
-    # so ``reserved`` is never a guessed 0.0 that lets a BUY through.)
+    # Open BUY orders are reserved too (plan veto 3): Robinhood's buying power
+    # may already hold their cash, so for buying power this can only
+    # over-reserve; for the gross cap it is exact (equity excludes unfilled
+    # shares). (When any pending or open BUY's size is unknown every BUY was
+    # already vetoed above, so ``reserved`` is never a guessed 0.0.)
     cumulative = reserved
+    cycle_by_sector: Dict[str, set] = {}
     for v in survivors:
         if bp is None or equity is None or gross_cap is None:
             v.reasons.append(ACCOUNT_VALUES_UNAVAILABLE)
             continue
+        if sector_check and v.sector is not None:
+            key = v.sector.casefold()
+            members = held_by_sector.get(key, set()) | cycle_by_sector.get(key, set()) | {v.symbol}
+            if len(members) > max_positions_per_sector:
+                v.reasons.append(SECTOR_LIMIT)
+                continue
         if cumulative + v.est_notional > bp + _EPS:
             v.reasons.append(BUYING_POWER_EXHAUSTED)
             continue
@@ -856,6 +1311,8 @@ def preflight(
             v.reasons.append(OVER_PORTFOLIO_GROSS)
             continue
         cumulative += v.est_notional
+        if sector_check and v.sector is not None:
+            cycle_by_sector.setdefault(v.sector.casefold(), set()).add(v.symbol)
 
     for v in verdicts:
         v.passed = not blockers and not v.reasons
@@ -872,7 +1329,26 @@ def preflight(
                 "max_portfolio_gross": gross_cap, "buying_power": bp,
                 "portfolio_heat": heat, "max_portfolio_heat": heat_cap,
                 "total_value": account.total_value, "equity_value": equity,
-                "pending_buy_reserved_notional": None if pending_notional_unknown else round(reserved, 2),
+                "pending_buy_reserved_notional": None if pending_notional_unknown else round(pending_reserved, 2),
+                "open_orders_checked": open_check,
+                "open_buy_reserved_notional": (round(open_reserved, 2)
+                                               if open_check and not open_unknown else None),
+                "open_buy_notional_by_symbol": ({k: round(x, 2) for k, x in sorted(open_by_symbol.items())}
+                                                if open_check and not open_unknown else None),
+                "open_orders_matched_to_pending": n_open_matched if open_check else None,
+                "reserved_notional_total": (None if pending_notional_unknown or open_unknown
+                                            else round(reserved, 2)),
+                "max_spread_bps": max_spread_bps, "max_drift_pct": max_drift_pct,
+                "decline_cooldown_days": decline_cooldown_days,
+                "recently_declined_buys": sorted(declined_buys),
+                "max_positions_per_sector": max_positions_per_sector,
+                "sector_positions": ({k: len(v_) for k, v_ in sorted(held_by_sector.items())}
+                                     if account.positions is not None else None),
+                "held_sector_unknown": (sorted(held_sector_unknown)
+                                        if account.positions is not None else None),
+                "symbol_sectors_available": sector_map is not None,
+                "daily_pnl_pct": round(day_pnl, 4) if day_pnl is not None else None,
+                "max_daily_loss_pct": max_daily_loss_pct,
                 "max_quote_age_minutes": max_quote_age_minutes,
                 "max_input_age_minutes": max_input_age_minutes,
                 "input_ages_s": dict(input_ages_s) if input_ages_s is not None else None,
@@ -974,19 +1450,28 @@ def _with_ledger_notionals(pending: Iterable[PendingApproval], placed: Sequence[
     ``target_notional`` (a BUY's est_notional never exceeds it, so this can only
     over-reserve). Several matches → the largest (conservative). No match →
     left ``None`` and the preflight vetoes every BUY.
+
+    A record matched by ``approval_id`` also lends its ``mcp_order_id`` /
+    ``ref_id`` to the request's ``linked_ids``, so the same request seen again
+    in the open-orders list is reserved once. A dedup-key match never links:
+    two requests for one symbol on one day must both stay reserved.
     """
     out: List[PendingApproval] = []
     for p in pending:
-        if p.side != "buy" or p.notional is not None:
+        if p.side != "buy":
             out.append(p)
             continue
-        key = make_dedup_key(p.symbol, p.side, now)
         by_id = [r for r in placed if p.approval_id and str(r.get("approval_id") or "") == p.approval_id]
-        matches = by_id or [r for r in placed if r.get("dedup_key") == key]
-        amounts = [a for a in ((_pos(r.get("est_notional")) or _pos(r.get("target_notional")))
-                               for r in matches) if a is not None]
-        out.append(PendingApproval(p.symbol, p.side, max(amounts) if amounts else None,
-                                   p.approval_id, p.state))
+        links = tuple(dict.fromkeys([*p.linked_ids, *(str(r[k]) for r in by_id
+                                                      for k in ("mcp_order_id", "ref_id") if r.get(k))]))
+        notional = p.notional
+        if notional is None:
+            key = make_dedup_key(p.symbol, p.side, now)
+            matches = by_id or [r for r in placed if r.get("dedup_key") == key]
+            amounts = [a for a in ((_pos(r.get("est_notional")) or _pos(r.get("target_notional")))
+                                   for r in matches) if a is not None]
+            notional = max(amounts) if amounts else None
+        out.append(PendingApproval(p.symbol, p.side, notional, p.approval_id, p.state, links))
     return out
 
 
@@ -1007,15 +1492,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="veto an intent whose quote is older than this or has no timestamp "
                          f"(default {DEFAULT_MAX_QUOTE_AGE_MINUTES:g})")
     ap.add_argument("--max-input-age-minutes", type=float, default=DEFAULT_MAX_INPUT_AGE_MINUTES,
-                    help="block the run when any of the four input files is older than this "
+                    help="block the run when any input file (the four, plus --open-orders) is older than this "
                          f"(default {DEFAULT_MAX_INPUT_AGE_MINUTES:g})")
+    ap.add_argument("--open-orders",
+                    help="saved get_equity_orders output for the Agentic account (JSON; a list of pages "
+                         "is fine). REQUIRED in practice: without it, or unreadable, every BUY is vetoed "
+                         f"{OPEN_ORDERS_UNAVAILABLE}")
+    ap.add_argument("--max-spread-bps", type=float, default=MAX_SPREAD_BPS,
+                    help=f"veto a BUY whose bid/ask spread is wider than this (default {MAX_SPREAD_BPS:g})")
+    ap.add_argument("--max-drift-pct", type=float, default=MAX_DRIFT_PCT,
+                    help="with no parseable buy zone, veto a BUY whose ask ran more than this %% above "
+                         f"the signal's decision price (default {MAX_DRIFT_PCT:g})")
     ap.add_argument("--queue", help="queue path (default: $OUTPUT_DIR/execution_queue.json)")
     ap.add_argument("--output-dir", help="override $OUTPUT_DIR")
     ap.add_argument("--no-write", action="store_true", help="print only; do not write preflight.json")
     args = ap.parse_args(argv)
 
     from execution.kill_switch import GlobalKillSwitch
-    from execution.receipts_store import read_placed_ledger
+    from execution.receipts_store import read_approval_events, read_placed_ledger
 
     out_dir = _output_dir(args.output_dir)
     queue_path = Path(args.queue) if args.queue else out_dir / "execution_queue.json"
@@ -1028,6 +1522,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     now = datetime.now(timezone.utc)
     input_ages = {name: _file_age_s(getattr(args, name), now)
                   for name in ("portfolio", "positions", "quotes", "approvals")}
+    open_orders = OpenOrdersRead((), False)   # not passed → unknown → every BUY vetoed
+    if args.open_orders:
+        input_ages["open_orders"] = _file_age_s(args.open_orders, now)
+        try:
+            open_orders = read_open_orders(_load_json(args.open_orders))
+        except Exception as exc:  # unparseable file → unknown open orders, not a crash
+            logger.warning("agentic_preflight: open-orders file unreadable (%s)", exc)
     try:
         approvals_payload = _load_json(args.approvals)
     except Exception as exc:  # unparseable file → unknown approvals → run blocked, not a crash
@@ -1036,6 +1537,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     approvals = read_approvals(approvals_payload)
     placed = read_placed_ledger(out_dir)
     pending = _with_ledger_notionals(approvals.pending, placed, now)
+    try:
+        declines = recent_declines_from(read_approval_events(out_dir), approvals_payload)
+    except Exception as exc:  # noqa: BLE001 -- the ledger read is tolerant; this is belt and braces
+        logger.warning("agentic_preflight: approvals ledger unreadable (%s); payload declines only", exc)
+        declines = recent_declines_from((), approvals_payload)
     critical = [f.strip() for f in args.critical_gaps.split(",") if f.strip()]
     earnings = _earnings_from_json(_load_json(args.earnings)) if args.earnings else None
     theses: Dict[str, Any] = {}
@@ -1067,6 +1573,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         market_open=_market_open_now(now),
         input_ages_s=input_ages,
         max_input_age_minutes=args.max_input_age_minutes,
+        max_spread_bps=args.max_spread_bps,
+        max_drift_pct=args.max_drift_pct,
+        open_orders=open_orders,
+        recent_declines=declines,
+        decline_cooldown_days=DECLINE_COOLDOWN_DAYS,
+        max_positions_per_sector=MAX_POSITIONS_PER_SECTOR,
+        max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
     )
     summary = report.to_dict()
     if not args.no_write:

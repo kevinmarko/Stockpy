@@ -343,6 +343,24 @@ class TestMacroDtoThreading:
         assert not any(r.startswith("macro_kill_switch:") for r in intent["gate_reasons"])
 
 
+class TestSymbolSectorsPlumbing:
+    def test_symbol_sectors_reach_the_queue_payload_only_when_passed(self, tmp_path, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "ROBINHOOD_EXECUTION_MODE", "review", raising=False)
+        write_source("advisory", [_advisory_target("NVDA", "BUY")], output_dir=tmp_path, now=_NOW)
+        account = _snap(100_000.0, {})
+
+        with_map = compose_and_emit(
+            account, output_dir=tmp_path, now=_NOW,
+            symbol_sectors={"NVDA": "Technology", "XOM": None},
+        )
+        assert json.loads(with_map.read_text(encoding="utf-8"))["symbol_sectors"] == {
+            "NVDA": "Technology", "XOM": None}
+
+        without = compose_and_emit(account, output_dir=tmp_path, now=_NOW)
+        assert "symbol_sectors" not in json.loads(without.read_text(encoding="utf-8"))
+
+
 class TestComposeHasNoFollowDependency:
     """Trap 2 of the step-4 plan: compose_and_emit used to import from
     pilots.mirror / pilots.follows_store inside its try/except, so archiving

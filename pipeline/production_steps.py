@@ -3321,6 +3321,7 @@ class AgenticQueueStep(PipelineStep):
             return None
 
         from execution.compose import compose_and_emit, write_advisory_source
+        from execution.queue_builder import normalize_symbol_sectors
 
         now = self._now()
         source_path = write_advisory_source(ctx.recommendations, output_dir=shadow_dir, now=now)
@@ -3335,6 +3336,7 @@ class AgenticQueueStep(PipelineStep):
             macro_dto=ctx.macro_dto,
             side_effects=False,
             agentic_positions=ctx.context_extras.get("agentic_positions"),
+            symbol_sectors=normalize_symbol_sectors(ctx.recommendations),
         )
         if queue_path is None:
             telemetry.info(
@@ -3396,6 +3398,7 @@ class AgenticQueueStep(PipelineStep):
             return None
 
         from execution.compose import compose_and_emit, write_advisory_source
+        from execution.queue_builder import normalize_symbol_sectors
 
         guard = guard_for(token)
         now = self._now()
@@ -3415,6 +3418,7 @@ class AgenticQueueStep(PipelineStep):
             macro_dto=ctx.macro_dto,
             commit_guard=guard,
             agentic_positions=ctx.context_extras.get("agentic_positions"),
+            symbol_sectors=normalize_symbol_sectors(ctx.recommendations),
         )
         if queue_path is None:
             telemetry.info(

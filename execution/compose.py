@@ -327,6 +327,10 @@ class _ComposedRunResult:
     # Agentic-account holdings (contract K2), read by queue_builder for SELLs
     # of symbols the main account does not hold. None/{} = main account only.
     agentic_positions: Optional[Dict[str, Any]] = None
+    # {SYMBOL: sector-or-None} for every symbol the cycle evaluated (HOLDs
+    # included); queue_builder writes it as the top-level ``symbol_sectors``.
+    # None = key omitted (today's bytes).
+    symbol_sectors: Optional[Dict[str, Optional[str]]] = None
 
 
 def _advisory_min_conviction() -> float:
@@ -412,6 +416,7 @@ def compose_and_emit(
     side_effects: bool = True,
     commit_guard: Optional[Callable[[], ContextManager[bool]]] = None,
     agentic_positions: Optional[Dict[str, Any]] = None,
+    symbol_sectors: Optional[Dict[str, Optional[str]]] = None,
 ) -> Optional[Path]:
     """Read the advisory source, compose, gate, and emit ONE
     ``execution_queue.json``. ``AgenticQueueStep`` calls this right after
@@ -452,6 +457,10 @@ def compose_and_emit(
     byte-for-byte. A caller that already loaded them this cycle
     (``ctx.context_extras["agentic_positions"]``) passes them to skip the
     re-read; ``{}`` disables the lookup.
+
+    ``symbol_sectors`` (``{SYMBOL: sector-or-None}``): written as the queue's
+    top-level ``symbol_sectors`` key for the Agentic preflight's sector limit.
+    ``None`` (the default) omits the key -- today's bytes.
     """
     now = now or datetime.now(timezone.utc)
     if output_dir is None:
@@ -501,6 +510,7 @@ def compose_and_emit(
         run_result = _ComposedRunResult(
             recommendations=composed, snapshot=account_snapshot, macro_dto=resolved_macro,
             agentic_positions=agentic_positions or None,
+            symbol_sectors=symbol_sectors,
         )
         from execution.queue_builder import emit_execution_queue
         # min_conviction 0.0 at the queue_builder stage: the advisory floor

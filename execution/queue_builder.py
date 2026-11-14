@@ -195,6 +195,22 @@ def _opt_str(x: Any, *, unknown: Tuple[str, ...] = ("",)) -> Optional[str]:
     return None if s.lower() in unknown else s
 
 
+def normalize_symbol_sectors(recs: Any) -> Dict[str, Optional[str]]:
+    """``{SYMBOL: sector-or-None}`` from objects with ``.symbol``/``.sector``.
+
+    Same null rule as the per-intent ``context.sector`` (``_UNKNOWN_SECTORS`` ->
+    ``None``). Used by ``AgenticQueueStep`` over EVERY recommendation (HOLDs
+    included) so the Agentic preflight can resolve the sector of held names.
+    """
+    out: Dict[str, Optional[str]] = {}
+    for rec in recs or []:
+        sym = getattr(rec, "symbol", None)
+        if not isinstance(sym, str) or not sym.strip():
+            continue
+        out[sym.strip().upper()] = _opt_str(getattr(rec, "sector", None), unknown=_UNKNOWN_SECTORS)
+    return out
+
+
 def _json_safe(value: Any) -> Any:
     """Recursively make ``value`` strict-JSON safe: NaN/inf -> None, numpy
     scalars -> Python, tuples/sets -> lists, dict keys -> str."""
@@ -688,6 +704,7 @@ def build_execution_queue(
     macro_dto: Optional[Any] = None,
     side_effects: bool = True,
     agentic_positions: Optional[Dict[str, Any]] = None,
+    symbol_sectors: Optional[Dict[str, Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """Build the gated execution-queue payload from a `RunResult`.
 
@@ -712,6 +729,12 @@ def build_execution_queue(
     SELL be built for a symbol only the Agentic account holds. When not passed,
     ``getattr(run_result, "agentic_positions", None)`` is used; ``None``/``{}``
     is today's main-account-only behaviour.
+
+    ``symbol_sectors`` (``{SYMBOL: sector-or-None}``; falls back to
+    ``getattr(run_result, "symbol_sectors", None)``) is written as the payload's
+    top-level ``symbol_sectors`` key (sorted, JSON-safe) so the Agentic preflight
+    can enforce its sector limit on held names. ``None`` omits the key (today's
+    bytes); an empty dict is written as ``{}``.
     """
     cfg = {**CONFIG, **(config or {})}
     resolved_mode = _resolve_mode(mode)
@@ -723,6 +746,10 @@ def build_execution_queue(
         agentic_positions = getattr(run_result, "agentic_positions", None)
     if not isinstance(agentic_positions, dict):
         agentic_positions = None
+    if symbol_sectors is None:
+        symbol_sectors = getattr(run_result, "symbol_sectors", None)
+    if not isinstance(symbol_sectors, dict):
+        symbol_sectors = None
 
     kill_switch_active = False
     try:
@@ -762,7 +789,7 @@ def build_execution_queue(
             logger.warning("queue_builder: failed to build intent for %s (%s)",
                            getattr(rec, "symbol", "?"), exc)
 
-    return {
+    payload: Dict[str, Any] = {
         "generated_at": now.isoformat(),
         "mode": resolved_mode,
         "kill_switch_active": kill_switch_active,
@@ -774,6 +801,12 @@ def build_execution_queue(
         "n_placeable": sum(1 for i in intents if i["allow_place"]),
         "intents": intents,
     }
+    if symbol_sectors is not None:
+        payload["symbol_sectors"] = {
+            str(k): _opt_str(v, unknown=_UNKNOWN_SECTORS)
+            for k, v in sorted(symbol_sectors.items(), key=lambda kv: str(kv[0]))
+        }
+    return payload
 
 
 _NOTIFIED_FILENAME = "execution_queue_notified.json"

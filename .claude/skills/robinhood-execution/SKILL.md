@@ -329,10 +329,13 @@ overrides (the coordinator passes them verbatim):
    against the live Agentic account (cumulative buying power with pending
    approvals' dollars reserved, concentration, portfolio heat, notional cap,
    sellable shares, pending approvals, quote and input-file freshness, market
-   hours, staleness, kill switch):
+   hours, staleness, kill switch, and for BUYs the trade-quality vetoes: spread,
+   the run-up since the signal, an open order for the symbol, a recent
+   decline, the per-sector position limit and the daily loss limit):
    - Run the `rh-risk-manager` agent (or follow its procedure yourself), which
      saves fresh `get_portfolio` / `get_equity_positions` / `get_equity_quotes`
-     / `get_trade_approvals` output into this run's own
+     / `get_trade_approvals` / open `get_equity_orders` output (the latter passed
+     as `--open-orders`) into this run's own
      `$OUTPUT_DIR/agentic/<run_id>/inputs/` folder and runs
      `.venv/bin/python3 -m execution.agentic_preflight`.
    - Load it with
