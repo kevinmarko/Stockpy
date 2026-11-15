@@ -842,3 +842,50 @@ class TestSellExitKind:
         p = qb.build_execution_queue(_rr([_advisory_rec("AAPL", "BUY")]), mode="review", now=_RTH)
         assert "exit_kind" not in p["intents"][0]
         assert "exit_fraction" not in p["intents"][0]
+
+
+# ---------------------------------------------------------------------------
+# normalize_symbol_sectors — producer of the queue's top-level symbol_sectors
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _SecRec:
+    symbol: object
+    sector: object = None
+    action: str = "HOLD"
+
+
+class TestNormalizeSymbolSectors:
+    def test_every_recommendation_lands_upper_cased_and_stripped(self):
+        recs = [
+            _SecRec("aapl", "Technology", "BUY"),
+            _SecRec(" msft ", "Technology", "SELL"),
+            _SecRec("xom", "Energy", "HOLD"),
+            _SecRec("jnj", " Healthcare ", "HOLD"),
+        ]
+        out = qb.normalize_symbol_sectors(recs)
+        assert out == {
+            "AAPL": "Technology", "MSFT": "Technology",
+            "XOM": "Energy", "JNJ": "Healthcare",
+        }
+
+    @pytest.mark.parametrize(
+        "sector",
+        ["", "   ", "Unknown", "unknown", "N/A", "NA", "null", "None", float("nan"), 7, ["Tech"], None],
+    )
+    def test_unknown_or_non_string_sector_is_none(self, sector):
+        out = qb.normalize_symbol_sectors([_SecRec("abc", sector, "HOLD")])
+        assert out == {"ABC": None}
+
+    def test_bad_symbols_skipped_and_empty_inputs(self):
+        assert qb.normalize_symbol_sectors(None) == {}
+        assert qb.normalize_symbol_sectors([]) == {}
+        recs = [_SecRec("", "Energy"), _SecRec(None, "Energy"), _SecRec(5, "Energy")]
+        assert qb.normalize_symbol_sectors(recs) == {}
+
+
+def test_unknown_sector_rule_shared_with_agentic_preflight():
+    """Producer (queue_builder) and consumer (preflight) use one null rule."""
+    from execution import agentic_preflight
+
+    assert set(qb._UNKNOWN_SECTORS) == set(agentic_preflight.UNKNOWN_SECTOR_NAMES)
