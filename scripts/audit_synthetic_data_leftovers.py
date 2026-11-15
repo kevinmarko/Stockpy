@@ -42,8 +42,10 @@ Sections
    reported as **likely test rows**; everything else is left as plausible.
    This is a timing heuristic, not proof.
 
-Exit code: 0 always (a report, not a gate); 2 if the database could not be
-read. ``--json`` prints machine-readable output.
+Exit code: 0 when every check ran (a report, not a gate); 2 if the database
+could not be read, including a non-SQLite ``DATABASE_URL`` (nothing was
+checked, so it must not look like a clean audit). ``--json`` prints
+machine-readable output.
 """
 from __future__ import annotations
 
@@ -64,7 +66,11 @@ MOCK_CLOSE = 10.0
 _FAR_LOW, _FAR_HIGH = 0.5, 2.0  # forecast/10 outside this band -> near-certain
 _MACRO_MATCH_TOL = 1e-9
 _START_RE = re.compile(r"OrchestratorDaemon started: engines warm, data_engine=([A-Za-z_][\w]*)")
-_LOG_SUFFIXES = (".log", ".out", ".err")
+# "*.log*" also catches RotatingFileHandler backups (investyo.log.1 .. .5),
+# where the oldest start lines -- the pre-gate ones this audit looks for -- end up.
+_LOG_GLOBS = ("*.log*", "*.out", "*.err")
+_LINE_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
+_BUSY_TIMEOUT_MS = 5000
 _MAX_LOG_BYTES = 50 * 1024 * 1024  # read at most the last 50 MB of a log
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -80,12 +86,13 @@ def _iter_log_files(dirs: Iterable[Path]) -> List[Path]:
         try:
             if not d or not d.is_dir():
                 continue
-            for p in d.rglob("*"):
-                if p.is_file() and p.suffix in _LOG_SUFFIXES:
-                    rp = p.resolve()
-                    if rp not in seen:
-                        seen.add(rp)
-                        out.append(p)
+            for pattern in _LOG_GLOBS:
+                for p in d.rglob(pattern):
+                    if p.is_file():
+                        rp = p.resolve()
+                        if rp not in seen:
+                            seen.add(rp)
+                            out.append(p)
         except OSError as exc:  # unreadable dir: report nothing for it
             logger.debug("skipping %s: %s", d, exc)
     return sorted(out)
@@ -106,7 +113,13 @@ def scan_daemon_starts(dirs: Iterable[Path]) -> Dict[str, Any]:
         for line in text.splitlines():
             m = _START_RE.search(line)
             if m:
-                starts.append({"file": str(f), "engine": m.group(1), "line": line.strip()[:240]})
+                ts = _LINE_TS_RE.match(line.strip())
+                starts.append({"file": str(f), "engine": m.group(1),
+                               "time": ts.group(1).replace("T", " ") if ts else "",
+                               "line": line.strip()[:240]})
+    # Chronological, so "last" and the [-10:] cut mean newest across every log
+    # file. Lines with no parseable timestamp sort first (oldest).
+    starts.sort(key=lambda s: s["time"])
     by_engine = Counter(s["engine"] for s in starts)
     return {
         "log_files_scanned": len(files),
@@ -122,10 +135,6 @@ def scan_daemon_starts(dirs: Iterable[Path]) -> Dict[str, Any]:
 # --------------------------------------------------------------------------- #
 def _tables(conn: sqlite3.Connection) -> set:
     return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-
-
-def _columns(conn: sqlite3.Connection, table: str) -> set:
-    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
 # --------------------------------------------------------------------------- #
@@ -284,7 +293,10 @@ def run(db_path: Optional[str], log_dirs: List[Path], burst_seconds: float,
 
     try:
         conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT_MS)}")
+        # connect() opens lazily: read the schema now so an unopenable,
+        # locked or corrupt file is reported here, not as a traceback.
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
     except sqlite3.Error as exc:
         report["db_error"] = f"could not open database read-only: {exc}"
         return report
@@ -292,6 +304,8 @@ def run(db_path: Optional[str], log_dirs: List[Path], burst_seconds: float,
         report["forecast_actuals"] = scan_forecast_actuals(conn)
         report["macro_history"] = scan_macro_history(conn, mock_values)
         report["cap_audit"] = scan_cap_audit(conn, burst_seconds)
+    except sqlite3.Error as exc:  # e.g. a lock held past busy_timeout mid-scan
+        report["db_error"] = f"database read failed: {exc}"
     finally:
         conn.close()
     return report
@@ -307,7 +321,7 @@ def format_report(r: Dict[str, Any]) -> List[str]:
         L.append("   !! The daemon started on MockDataEngine (every cycle of that run was synthetic):")
         L += [f"      {s['file']}: {s['line']}" for s in d["mock_starts"]]
     for s in d["last_starts"]:
-        L.append(f"   last: {s['line']}")
+        L.append(f"   last: {s['line']}  [{s['file']}]")
     if not d["start_lines"]:
         L.append("   No start line found. Check the log location (stack_daemon.log) by hand.")
     L.append("")
@@ -375,7 +389,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(report, indent=2, default=str))
     else:
         print("\n".join(format_report(report)))
-    return 2 if "db_error" in report and db_path is not None else 0
+    return 2 if "db_error" in report else 0
 
 
 if __name__ == "__main__":
