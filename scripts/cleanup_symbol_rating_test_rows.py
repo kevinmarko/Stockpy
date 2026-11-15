@@ -52,9 +52,12 @@ HAVING COUNT(DISTINCT score) = 1 AND MIN(score) IN ({", ".join(str(s) for s in F
 
 
 def _sqlite_path_from_url(url: str) -> Path:
-    if not url.startswith("sqlite:///"):
+    from db_config import sqlite_file_path
+
+    path = sqlite_file_path(url)
+    if path is None:
         raise SystemExit(f"Only SQLite is supported, got: {url.split(':', 1)[0]}")
-    return Path(url[len("sqlite:///"):])
+    return Path(path)
 
 
 def resolve_db_path(override: Optional[str]) -> Path:

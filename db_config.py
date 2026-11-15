@@ -113,6 +113,16 @@ def create_db_engine(db_url: str | None = None) -> Engine:
     return engine
 
 
+def sqlite_file_path(db_url: str) -> str | None:
+    """The file path of a SQLite ``db_url``, or None when it is not a SQLite
+    file (another backend, or ``:memory:``). The one parser for this; scripts
+    that read the DB directly with ``sqlite3`` call it rather than slicing URLs."""
+    url = make_url(db_url)
+    if url.get_backend_name() != "sqlite" or not url.database or url.database == ":memory:":
+        return None
+    return url.database
+
+
 def sqlite_readonly_uri(db_path: str) -> str:
     """Build a ``file:…?mode=ro`` URI for ``sqlite3.connect(uri=True)``.
 
