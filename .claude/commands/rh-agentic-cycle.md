@@ -76,8 +76,9 @@ and fall back to writing the file by hand only if it exits 2.
 
 The queue's staleness clock is already running, so the live-account check goes
 first. Tell it: run_id; this is the unattended cycle; save its four input
-files, `open_orders.json` (the Agentic account's open orders from
-`get_equity_orders`, every page) **and** `earnings.json` in this run's own folder
+files, `open_orders.json` (ALL of the Agentic account's open orders from
+`get_equity_orders`, no `agent_initiated` filter so hand-placed resting BUYs
+count, every page) **and** `earnings.json` in this run's own folder
 `$OUTPUT_DIR/agentic/<run_id>/inputs/` (never the shared `agentic/inputs/`);
 **always** build `earnings.json` from `get_earnings_calendar` for every BUY
 symbol in the queue and run the preflight with

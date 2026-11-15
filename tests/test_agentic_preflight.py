@@ -343,8 +343,12 @@ class TestPerIntent:
     def test_limit_buy_sized_off_the_limit_price(self):
         v = only(run(queue(intent("AAPL", notional=303.0, order_type="limit", bps=100))))
         assert v.limit_price == 101.0           # 100 * 1.01
+        assert v.quote_price == 100.0           # the raw ask, before the limit padding
         assert v.qty == 3.0                     # floor(303 / 101)
         assert v.est_notional == 303.0 and v.passed
+        sell = only(run(queue(intent("AAPL", "sell", qty=1)), acct=ap.AccountState.from_mcp(
+            portfolio(), positions(("AAPL", 1, 1))), qts={"AAPL": Q(bid=99.0, ask=101.0)}))
+        assert sell.quote_price == 99.0         # a SELL's quote price is the bid
 
     def test_market_intent_has_no_limit_price(self):
         assert only(run(queue(intent("AAPL")))).limit_price is None
@@ -1042,6 +1046,17 @@ class TestSpreadVeto:
         if bid and ask:
             assert v.spread_bps == pytest.approx((ask - bid) / ((ask + bid) / 2) * 10_000, abs=0.01)
 
+    def test_crossed_quote_vetoes_a_buy_locked_passes(self):
+        v = only(run(queue(good_buy()), qts={"AAPL": Q(bid=100.5, ask=100.0)}, max_spread_bps=50.0))
+        assert v.spread_bps < 0 and v.reasons == [ap.SPREAD_UNAVAILABLE]
+        assert only(run(queue(good_buy()), qts={"AAPL": Q(bid=100.0, ask=100.0)}, max_spread_bps=50.0)).passed
+
+    def test_crossed_quote_does_not_veto_a_sell(self):
+        acct = ap.AccountState.from_mcp(portfolio(), positions(("AAPL", 2, 2)))
+        v = only(run(queue(intent("AAPL", "sell", qty=2)), acct=acct,
+                     qts={"AAPL": Q(bid=100.5, ask=100.0)}, max_spread_bps=50.0))
+        assert v.passed and ap.SPREAD_UNAVAILABLE not in v.reasons
+
 
 class TestSignalPriceVeto:
     def _v(self, ctx, ask=100.0, **kw):
@@ -1238,11 +1253,50 @@ class TestSector:
         by = {v.symbol: v for v in self._run(q, acct).verdicts}
         assert by["MSFT"].passed and ap.GATE_BLOCKED in by["NVDA"].reasons
 
-    def test_held_unknown_sector_does_not_count_and_is_disclosed(self):
+    def test_held_unknown_sector_counts_worst_case_and_is_disclosed(self):
+        # AAPL (Tech) + ETF1 (unknown) held; a MSFT BUY makes 2 known Tech, but
+        # ETF1 could be Tech too -> 3 > 2 -> vetoed on the missing input
         acct = self._acct(("AAPL", 1, 1), ("ETF1", 3, 3))
         r = self._run(queue(intent("MSFT"), sectors={**SECTORS, "ETF1": None}), acct)
-        assert only(r).passed
+        assert only(r).reasons == [ap.SECTOR_UNAVAILABLE]
         assert r.limits["held_sector_unknown"] == ["ETF1"] and r.limits["sector_positions"] == {"technology": 1}
+        # room for the worst case -> passes
+        r3 = run(queue(intent("MSFT"), sectors={**SECTORS, "ETF1": None}), acct=acct, qts=self._qts(),
+                 max_positions_per_sector=3)
+        assert only(r3).passed
+
+    def test_unknown_sector_holding_at_the_limit_vetoes_unavailable(self):
+        acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1), ("ETF1", 3, 3))
+        r = self._run(queue(intent("MSFT"), sectors={**SECTORS, "ETF1": None}), acct)
+        assert only(r).reasons == [ap.SECTOR_UNAVAILABLE]       # 2 known Tech + ETF1 maybe Tech
+        acct2 = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
+        r2 = run(queue(intent("MSFT"), sectors=SECTORS), acct=acct2, qts=self._qts(), max_positions_per_sector=3)
+        assert only(r2).passed
+
+    def test_open_resting_buy_counts_toward_the_sector(self):
+        acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
+        oo = ap.read_open_orders(orders_page(order_row("NVDA", qty="1", price="100")))
+        q = queue(intent("XOM"), intent("TSM"), sectors={**SECTORS, "TSM": "Technology"})
+        qts = {**self._qts(), "TSM": Q()}
+        r = run(q, acct=acct, qts=qts, max_positions_per_sector=2, open_orders=oo)
+        by = {v.symbol: v for v in r.verdicts}
+        assert by["TSM"].reasons == [ap.SECTOR_LIMIT] and by["XOM"].passed
+        assert r.limits["sector_positions"] == {"technology": 3}
+
+    def test_pending_buy_approval_counts_toward_the_sector(self):
+        acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
+        q = queue(intent("TSM"), sectors={**SECTORS, "TSM": "Technology"})
+        qts = {**self._qts(), "TSM": Q()}
+        pend = [ap.PendingApproval("NVDA", "buy", 100.0, "a1")]
+        r = run(q, acct=acct, qts=qts, max_positions_per_sector=2, pending_approvals=pend)
+        assert only(r).reasons == [ap.SECTOR_LIMIT]
+        assert r.limits["sector_positions"]["technology"] == 3
+
+    def test_pending_unknown_sector_counts_worst_case(self):
+        acct = self._acct(("AAPL", 1, 1))
+        pend = [ap.PendingApproval("ZZZ", "buy", 100.0, "a1")]           # not in the sector map
+        r = self._run(queue(intent("MSFT"), sectors=SECTORS), acct, pending_approvals=pend)
+        assert only(r).reasons == [ap.SECTOR_UNAVAILABLE] and r.limits["held_sector_unknown"] == ["ZZZ"]
 
     def test_sector_names_compare_case_insensitively(self):
         acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))

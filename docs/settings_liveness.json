@@ -91,7 +91,7 @@
     {
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
-      "line": 771,
+      "line": 775,
       "resolved_by_factory": null,
       "rules": []
     },

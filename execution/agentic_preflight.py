@@ -722,6 +722,10 @@ class IntentVerdict:
     order_type: Optional[str] = None
     limit_price: Optional[float] = None
     ref_price: Optional[float] = None
+    # The side's live quote before any limit padding (``Quote.price_for``: ask
+    # for a BUY, bid for a SELL, else last); None when the quote has none.
+    # agentic_review measures fill slippage against it, not the padded limit.
+    quote_price: Optional[float] = None
     quote_as_of: Optional[str] = None
     est_notional: Optional[float] = None
     target_notional: Optional[float] = None
@@ -829,14 +833,16 @@ def daily_pnl_pct(account: AccountState, quotes: Mapping[str, Quote]) -> Optiona
     return pnl / account.total_value * 100.0
 
 
-_UNKNOWN_SECTOR_NAMES = frozenset({"", "unknown", "n/a", "na", "none", "null"})
+# The one "no sector" rule, shared with the producer (execution/queue_builder.py
+# imports it for ``symbol_sectors`` and ``context.sector``) so the two can't drift.
+UNKNOWN_SECTOR_NAMES = frozenset({"", "unknown", "n/a", "na", "none", "null"})
 
 
 def _sector_name(raw: Any) -> Optional[str]:
     if raw is None:
         return None
     s = str(raw).strip()
-    return None if s.lower() in _UNKNOWN_SECTOR_NAMES else s
+    return None if s.lower() in UNKNOWN_SECTOR_NAMES else s
 
 
 def _strategy_of(intent: Mapping[str, Any]) -> Optional[str]:
@@ -1006,7 +1012,8 @@ def preflight(
     all six):
 
     1. ``max_spread_bps``: spread above it → :data:`SPREAD_TOO_WIDE`; no
-       bid/ask → :data:`SPREAD_UNAVAILABLE`.
+       bid/ask, or a crossed quote (bid > ask, negative spread) →
+       :data:`SPREAD_UNAVAILABLE`. A locked quote (spread 0) passes.
     2. ``max_drift_pct``: ``drift_vs_signal_pct`` above ``max_drift_pct`` →
        :data:`PRICE_RAN_UP`; drift unmeasurable → :data:`SIGNAL_PRICE_UNAVAILABLE`.
        Whether the ask is above the top of ``context.buy_range`` is recorded in
@@ -1024,11 +1031,14 @@ def preflight(
        within ``decline_cooldown_days`` of ``now`` → :data:`DECLINED_RECENTLY`.
     5. ``max_positions_per_sector``: from ``queue["symbol_sectors"]``; more
        than that many distinct Agentic positions in the BUY's sector after it
-       (held with shares + this cycle's earlier surviving BUYs, highest
-       conviction first) → :data:`SECTOR_LIMIT`; the BUY's sector unknown (map
-       missing, symbol absent/null) or positions unreadable →
-       :data:`SECTOR_UNAVAILABLE`. Held positions with no known sector don't
-       count; they are listed in ``limits["held_sector_unknown"]``.
+       (held with shares, open resting BUY orders and pending BUY phone
+       approvals, + this cycle's earlier surviving BUYs, highest conviction
+       first) → :data:`SECTOR_LIMIT`; the BUY's sector unknown (map missing,
+       symbol absent/null) or positions unreadable → :data:`SECTOR_UNAVAILABLE`.
+       Exposure with no known sector (listed in
+       ``limits["held_sector_unknown"]``) is counted worst-case: if adding all
+       of it to the BUY's sector would exceed the limit →
+       :data:`SECTOR_UNAVAILABLE` (missing input vetoes the BUY).
     6. ``max_daily_loss_pct``: :func:`daily_pnl_pct` below ``-max`` →
        :data:`DAILY_LOSS_LIMIT`; unmeasurable → :data:`DAILY_LOSS_UNAVAILABLE`.
     """
@@ -1119,17 +1129,21 @@ def preflight(
     sector_map: Optional[Dict[str, Optional[str]]] = (
         {str(k).upper(): _sector_name(v) for k, v in raw_sectors.items()}
         if isinstance(raw_sectors, Mapping) else None)
-    held_by_sector: Dict[str, set] = {}
-    held_sector_unknown: List[str] = []
+    # Exposure = held positions with shares (unknown qty counts, conservatively)
+    # ∪ open resting BUY orders ∪ pending BUY phone approvals: each becomes a
+    # position once it fills / is tapped. Sets dedup a symbol in several.
+    exposure: set = set(open_by_symbol) | {p.symbol for p in pending_buys}
     if account.positions is not None:
-        for sym, h in account.positions.items():
-            if h.qty is not None and h.qty <= _EPS:
-                continue          # no shares: not a position (unknown qty counts, conservatively)
-            name = (sector_map or {}).get(sym)
-            if name is None:
-                held_sector_unknown.append(sym)
-            else:
-                held_by_sector.setdefault(name.casefold(), set()).add(sym)
+        exposure |= {sym for sym, h in account.positions.items()
+                     if not (h.qty is not None and h.qty <= _EPS)}
+    held_by_sector: Dict[str, set] = {}
+    held_sector_unknown: set = set()
+    for sym in exposure:
+        name = (sector_map or {}).get(sym)
+        if name is None:
+            held_sector_unknown.add(sym)
+        else:
+            held_by_sector.setdefault(name.casefold(), set()).add(sym)
     critical = {str(f) for f in critical_gap_fields}
     invalid_theses = {str(c) for c in invalid_thesis_ids}
     placed = set(placed_dedup_keys)
@@ -1185,6 +1199,7 @@ def preflight(
         qty, price, limit_price, qreasons = _resolve_quantity(intent, side, quote, holding)
         v.reasons.extend(qreasons)
         v.qty, v.ref_price, v.limit_price, v.quote_as_of = qty, price, limit_price, quote.as_of
+        v.quote_price = quote.price_for(side)
         if qty is not None and price is not None:
             v.est_notional = round(qty * price, 2)
         _measure(v, intent, quote, now)
@@ -1199,7 +1214,9 @@ def preflight(
                 v.reasons.append(PENDING_NOTIONAL_UNAVAILABLE)
             # T1. spread
             if max_spread_bps is not None:
-                if v.spread_bps is None:
+                # crossed quote (bid > ask) is a bad quote, not a tight one;
+                # a locked quote (spread 0) passes
+                if v.spread_bps is None or v.spread_bps < 0:
                     v.reasons.append(SPREAD_UNAVAILABLE)
                 elif v.spread_bps > max_spread_bps + _EPS:
                     v.reasons.append(SPREAD_TOO_WIDE)
@@ -1300,9 +1317,13 @@ def preflight(
             continue
         if sector_check and v.sector is not None:
             key = v.sector.casefold()
-            members = held_by_sector.get(key, set()) | cycle_by_sector.get(key, set()) | {v.symbol}
-            if len(members) > max_positions_per_sector:
+            known = held_by_sector.get(key, set()) | cycle_by_sector.get(key, set()) | {v.symbol}
+            if len(known) > max_positions_per_sector:
                 v.reasons.append(SECTOR_LIMIT)
+                continue
+            # worst case: every unknown-sector position could be in this sector
+            if len(known | held_sector_unknown) > max_positions_per_sector:
+                v.reasons.append(SECTOR_UNAVAILABLE)
                 continue
         if cumulative + v.est_notional > bp + _EPS:
             v.reasons.append(BUYING_POWER_EXHAUSTED)

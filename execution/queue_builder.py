@@ -63,6 +63,7 @@ from execution.broker_base import (
 from execution.kill_switch import GlobalKillSwitch
 from execution.order_manager import make_client_order_id
 from execution.risk_gate import ACCOUNT_LEVEL_CHECKS, PreTradeRiskGate, RiskContext
+from execution.agentic_preflight import UNKNOWN_SECTOR_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +175,8 @@ CONTEXT_KEYS: Tuple[str, ...] = (
 )
 
 _DATA_QUALITY_VALUES = ("OK", "STALE", "PARTIAL")
-_UNKNOWN_SECTORS = ("", "unknown", "n/a", "none")
+# Shared with the Agentic preflight (the consumer of ``symbol_sectors``): one rule.
+_UNKNOWN_SECTORS = tuple(sorted(UNKNOWN_SECTOR_NAMES))
 
 
 def _opt_num(x: Any) -> Optional[float]:
