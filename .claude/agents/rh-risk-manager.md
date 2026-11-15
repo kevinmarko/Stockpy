@@ -60,8 +60,10 @@ You have no order, decline or cancel tools.
      last price or no `previous_close` makes the day's P&L unmeasurable and
      vetoes every BUY). Re-fetch any held symbol that is missing.
    - `approvals.json` ← `get_trade_approvals(account_number)` (all pages, as above)
-   - `open_orders.json` ← `get_equity_orders(account_number, agent_initiated=true)`
-     for the Agentic account only. Use whatever state filter the tool supports
+   - `open_orders.json` ← `get_equity_orders(account_number)` for the Agentic
+     account only, with **no** `agent_initiated` filter: fetch ALL its open
+     orders, because a resting BUY the operator placed by hand spends the same
+     buying power and must block a duplicate. Use whatever state filter the tool supports
      to ask for open / unfilled orders (queued, unconfirmed, confirmed,
      partially_filled); if it has none, fetch the recent orders instead (the
      preflight picks the open ones itself). Fetch **every page** (follow `next`;
@@ -134,7 +136,8 @@ You have no order, decline or cancel tools.
    The trade-quality codes (BUYs only; a SELL is never vetoed by them, and a
    missing input vetoes the BUY): `spread_too_wide` = "the bid/ask gap is wider
    than the limit, so the fill would cost too much"; `spread_unavailable` =
-   "this quote has no bid or ask, so the spread can't be measured";
+   "this quote has no bid or ask, or it is crossed (bid above ask), so the
+   spread can't be measured";
    `price_ran_up` = "the price has moved up more than the allowed percent since
    the signal"; `signal_price_unavailable` = "no signal price is on record, so
    the run-up can't be judged" (each verdict's `above_buy_zone` only records
@@ -143,14 +146,21 @@ You have no order, decline or cancel tools.
    waiting"; `open_orders_unavailable` = "the open-orders file is missing or an
    open order has no amount, so the cash it reserves is unknown and every buy is
    held back"; `declined_recently` = "the operator declined a buy of this symbol
-   within the cool-down window"; `sector_limit` = "the account already holds the
+   within the cool-down window"; `sector_limit` = "the account already holds, has resting
+   orders or pending approvals for, or has this cycle's earlier buys in, the
    maximum number of positions in this sector"; `sector_unavailable` = "this
-   intent's sector is unknown (the queue's `symbol_sectors` has none), so the
+   intent's sector is unknown (the queue's `symbol_sectors` has none), or
+   exposure with an unknown sector could put this sector over the limit, so the
    sector limit can't be checked"; `daily_loss_limit` = "the account is down
    more than the daily limit today, so no new buys"; `daily_loss_unavailable` =
    "a held position has no last price or `previous_close`, so today's P&L can't
-   be measured". Quote `limits.held_sector_unknown` (held positions whose sector
-   is unknown, which don't count toward the sector limit) and
+   be measured". The sector count covers held positions with shares, open resting BUY
+   orders, pending BUY phone approvals and this cycle's earlier surviving BUYs;
+   exposure with an unknown sector (`execution.agentic_preflight.UNKNOWN_SECTOR_NAMES`:
+   "", unknown, n/a, na, none, null) is counted worst-case: known count over the
+   limit gives `sector_limit`, else unknown exposure that could push it over
+   gives `sector_unavailable`. Quote `limits.held_sector_unknown` (held
+   positions whose sector is unknown) and
    `limits.daily_pnl_pct` when they are present.
 6. **In the unattended cycle**, keep your final report to five lines or fewer:
    run blockers, passed / vetoed counts, and the top veto reasons.

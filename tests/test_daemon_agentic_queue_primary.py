@@ -539,3 +539,61 @@ class TestStateSnapshotStepPassesRecommendationsOnlyInPrimary:
         assert ("recommendations" in seen) is expect
         if expect:
             assert [r.symbol for r in seen["recommendations"]] == ["AAPL"]
+
+
+# ---------------------------------------------------------------------------
+# symbol_sectors reaches the queue in BOTH modes (HOLD-only symbols included)
+# ---------------------------------------------------------------------------
+
+class TestSymbolSectorsInQueue:
+    """The Agentic preflight's sector veto needs the sector of held-but-unqueued
+    names, so ``AgenticQueueStep`` must pass ``symbol_sectors`` built from EVERY
+    recommendation (HOLDs included) in the shadow AND the primary write path."""
+
+    @staticmethod
+    def _recs():
+        import dataclasses
+
+        buy = dataclasses.replace(_rec("AAPL"), sector="Technology")
+        hold = dataclasses.replace(
+            _rec("XOM", action="HOLD", conviction=0.5, pct=0.0), sector="Energy")
+        unk = dataclasses.replace(
+            _rec("zzz ", action="HOLD", conviction=0.5, pct=0.0), sector="Unknown")
+        return [buy, hold, unk]
+
+    @staticmethod
+    def _assert_sectors(payload):
+        assert payload["symbol_sectors"] == {"AAPL": "Technology", "XOM": "Energy", "ZZZ": None}
+        # XOM is HOLD-only: present in the sectors map but never queued.
+        assert "XOM" not in {i["symbol"] for i in payload["intents"]}
+
+    def test_shadow_queue_carries_hold_only_symbol_sector(self, penv):
+        from pipeline.production_steps import AgenticQueueStep
+
+        out, _ = penv
+        path = AgenticQueueStep(clock=lambda: _NOW).write_queue(
+            _queue_ctx(self._recs()), mode="shadow", execution_mode="review", output_dir=out,
+        )
+        assert path == out / "shadow" / "execution_queue.json"
+        self._assert_sectors(json.loads(path.read_text()))
+
+    def test_primary_queue_carries_hold_only_symbol_sector(self, penv):
+        from pipeline.production_steps import AgenticQueueStep
+
+        out, _ = penv
+        path = _primary(AgenticQueueStep(clock=lambda: _NOW), _queue_ctx(self._recs()), out)
+        assert path == out / "execution_queue.json"
+        self._assert_sectors(json.loads(path.read_text()))
+
+    @pytest.mark.parametrize("mode", ["shadow", "primary"])
+    def test_synthetic_cycle_writes_no_queue_in_either_mode(self, penv, mode):
+        from pipeline.production_steps import AgenticQueueStep
+
+        out, _ = penv
+        ctx = _queue_ctx(self._recs(), synthetic=True)
+        path = AgenticQueueStep(clock=lambda: _NOW).write_queue(
+            ctx, mode=mode, execution_mode="review", output_dir=out,
+        )
+        assert path is None
+        assert not (out / "execution_queue.json").exists()
+        assert not (out / "shadow" / "execution_queue.json").exists()

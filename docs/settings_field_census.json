@@ -3452,7 +3452,7 @@
         },
         {
           "file": "execution/agentic_preflight.py",
-          "line": 771,
+          "line": 775,
           "expr": "getattr(settings, name)"
         },
         {

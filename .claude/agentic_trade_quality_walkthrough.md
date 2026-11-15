@@ -39,3 +39,18 @@ latency, decline rate. Never changes READY/NOT READY.
 - A BUY whose recommendation had no forecast has no `decision_price` and is blocked
   (`signal_price_unavailable`).
 - Goldens: `execution_queue.golden` gained only the `symbol_sectors` key.
+
+## Code-review follow-up (2026-11-15)
+- **Open orders:** the risk manager (and `/rh-agentic-cycle`'s risk stage) now fetch ALL the Agentic
+  account's open orders, no `agent_initiated` filter, so hand-placed resting BUYs block duplicates and
+  reserve buying power. `read_open_orders` never filtered on agent; the Reviewer is unchanged.
+- **Sector limit (supersedes "Known effects" above):** counts held positions with shares + open
+  resting BUYs + pending BUY approvals + this cycle's earlier surviving BUYs. Unknown-sector exposure is
+  counted worst-case: known count over the limit = `sector_limit`, else it could push it over =
+  `sector_unavailable`. One shared rule: `agentic_preflight.UNKNOWN_SECTOR_NAMES`, imported by
+  `queue_builder`.
+- **Spread:** a crossed quote (bid > ask) vetoes the BUY with `spread_unavailable`.
+- **Feedback (`review.json`):** slippage vs the un-padded live quote (`quote_price` on verdicts; not
+  measured when absent); fills matched to placements by order identity; approval latency uses
+  approved/auto_approved/declined (expired counted separately); hit rate is mark-to-review-time with
+  `sufficient_sample` (`n_decided >= 10`).

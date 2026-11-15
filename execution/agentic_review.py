@@ -530,6 +530,93 @@ def _valid_thesis(run_id: Optional[str], coid: Optional[str], output_dir: Option
     return t if isinstance(t, Mapping) else None
 
 
+def order_refs_from_mcp(orders: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
+    """``{order id: ref_id}`` from MCP ``get_equity_orders`` rows that carry both."""
+    refs: Dict[str, str] = {}
+    for o in orders:
+        oid, ref = str(o.get("id") or "").strip(), str(o.get("ref_id") or "").strip()
+        if oid and ref:
+            refs[oid] = ref
+    return refs
+
+
+def match_fills(
+    placed: Sequence[Mapping[str, Any]],
+    fills: Sequence[Any],
+    order_refs: Optional[Mapping[str, str]] = None,
+    approval_states: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Tuple[List[Optional[List[Any]]], Dict[str, int]]:
+    """The fills of each placed record, aligned with ``placed``; ``None`` = not attributable.
+
+    Order identity first: the record's ``mcp_order_id`` is the fill's Robinhood
+    order ``id``, or its ``ref_id`` is the ``ref_id`` of the order the fill came
+    from (``order_refs``, from :func:`order_refs_from_mcp`). Identity ignores
+    the day, so a fill that lands on a later UTC day is still found. Without an
+    identity match the UTC day/symbol/side ``dedup_key`` is used, only when
+    exactly one placed record that could have executed (its approval is not
+    declined/expired) has that key, and only over fills no other record claimed
+    and whose own order id / ref_id, when known, is not a different one. Two or
+    more such records on one key → ``None`` (never one merged average).
+    Counts: ``by_identity``, ``by_day_key``, ``ambiguous``.
+    """
+    from execution.receipts_store import make_dedup_key
+
+    refs = order_refs or {}
+    states = approval_states or {}
+    by_oid: Dict[str, List[Any]] = {}
+    by_ref: Dict[str, List[Any]] = {}
+    by_key: Dict[str, List[Any]] = {}
+    for f in fills:
+        oid = str(getattr(f, "order_id", "") or "")
+        if oid:
+            by_oid.setdefault(oid, []).append(f)
+            if refs.get(oid):
+                by_ref.setdefault(refs[oid], []).append(f)
+        by_key.setdefault(make_dedup_key(f.symbol, f.side, f.timestamp), []).append(f)
+
+    def _ids(rec: Mapping[str, Any]) -> Tuple[str, str]:
+        return str(rec.get("mcp_order_id") or "").strip(), str(rec.get("ref_id") or "").strip()
+
+    def _could_execute(rec: Mapping[str, Any]) -> bool:
+        aid = rec.get("approval_id")
+        return (states.get(str(aid)) or {}).get("state") not in ("declined", "expired") if aid else True
+
+    key_count = Counter(str(r.get("dedup_key") or "") for r in placed if _could_execute(r))
+    groups: List[Optional[List[Any]]] = [[] for _ in placed]
+    counts = {"by_identity": 0, "by_day_key": 0, "ambiguous": 0}
+    claimed: set = set()
+    pending: List[int] = []
+    for i, rec in enumerate(placed):
+        oid, ref = _ids(rec)
+        hit = (by_oid.get(oid) if oid else None) or (by_ref.get(ref) if ref else None) or []
+        if hit:
+            groups[i] = list(hit)
+            claimed.update(id(f) for f in hit)
+            counts["by_identity"] += 1
+        else:
+            pending.append(i)
+    for i in pending:
+        rec = placed[i]
+        oid, ref = _ids(rec)
+        key = str(rec.get("dedup_key") or "")
+        cands = []
+        for f in by_key.get(key, []) if key else []:
+            f_oid = str(getattr(f, "order_id", "") or "")
+            f_ref = refs.get(f_oid)
+            if id(f) in claimed or (oid and f_oid and f_oid != oid) or (ref and f_ref and f_ref != ref):
+                continue
+            cands.append(f)
+        if not cands:
+            continue
+        if key_count[key] == 1:
+            groups[i] = cands
+            counts["by_day_key"] += 1
+        else:
+            groups[i] = None
+            counts["ambiguous"] += 1
+    return groups, counts
+
+
 def outcomes(
     *,
     placed: Sequence[Mapping[str, Any]],
@@ -538,22 +625,25 @@ def outcomes(
     last_prices: Mapping[str, Optional[float]],
     now: datetime,
     output_dir: Optional[Any] = None,
+    order_refs: Optional[Mapping[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """One row per approved placement. Moves are signed so positive = the trade's direction."""
-    from execution.receipts_store import make_dedup_key
+    """One row per approved placement. Moves are signed so positive = the trade's direction.
 
-    fills_by_key: Dict[str, List[Any]] = {}
-    for f in fills:
-        fills_by_key.setdefault(make_dedup_key(f.symbol, f.side, f.timestamp), []).append(f)
+    The move is entry fill → the latest quote at review time (``last_prices``),
+    not the price at entry + horizon, which is not recorded. Fills are matched
+    to placements by :func:`match_fills`; a placement whose fills can't be
+    attributed is ``fill_unattributed`` with no entry price.
+    """
+    groups, _ = match_fills(placed, fills, order_refs, approval_states)
     cache: Dict[str, Any] = {}
     rows: List[Dict[str, Any]] = []
-    for rec in placed:
+    for rec, matched in zip(placed, groups):
         aid = rec.get("approval_id")
         state = (approval_states.get(str(aid)) or {}).get("state") if aid else None
         if state not in ("approved", "auto_approved"):
             continue
         sym, side = str(rec.get("symbol") or "").upper(), str(rec.get("side") or "").lower()
-        group = fills_by_key.get(str(rec.get("dedup_key") or ""), [])
+        group = matched or []
         qty = sum(f.quantity for f in group)
         entry = (sum(f.quantity * f.price for f in group) / qty) if qty > _EPS else None
         filled_at = min((f.timestamp for f in group), default=None)
@@ -565,7 +655,9 @@ def outcomes(
         thesis = _valid_thesis(rec.get("run_id"), rec.get("client_order_id"), output_dir, cache)
         horizon = _horizon_days(thesis.get("horizon")) if thesis else DEFAULT_HORIZON_DAYS
         age = (now - filled_at).total_seconds() / 86400.0 if filled_at else None
-        if entry is None:
+        if matched is None:
+            status = "fill_unattributed"
+        elif entry is None:
             status = "no_fill_found"
         elif age is not None and age < horizon:
             status = "too_early"
@@ -592,7 +684,12 @@ def outcomes(
 UNKNOWN_STRATEGY = "unknown"
 _DEGENERATE = 1e-12
 _APPROVED_STATES = ("approved", "auto_approved")
-_ANSWERED_STATES = ("approved", "declined", "expired")
+# A human (or Robinhood's auto-approval) answered. ``expired`` is no answer: it is
+# counted separately and kept out of the latency median.
+_ANSWERED_STATES = ("approved", "auto_approved", "declined")
+# Below this many decided (hit + miss) trades a strategy's hit rate is shown but
+# flagged ``sufficient_sample: False``.
+MIN_DECIDED_FOR_HIT_RATE = 10
 
 
 def _median(xs: Sequence[float]) -> Optional[float]:
@@ -636,6 +733,7 @@ def feedback(
     fills: Sequence[Any],
     outs: Sequence[Mapping[str, Any]],
     preflights: Mapping[str, Mapping[str, Any]],
+    order_refs: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Outcome measurement of the approved trades. Pure; one pass over each input.
 
@@ -643,8 +741,6 @@ def feedback(
     ``None`` (never 0.0) when its denominator is empty, and the counts behind
     each rate are included. ``notes`` lists whatever could not be measured.
     """
-    from execution.receipts_store import make_dedup_key
-
     notes: List[str] = []
     meta: Dict[str, Tuple[str, Optional[Mapping[str, Any]]]] = {}
     for rec in placed:
@@ -652,14 +748,20 @@ def feedback(
         verdict = _verdict_for(preflights, rec.get("run_id"), coid)
         meta[str(coid)] = (_strategy_of(rec, verdict), verdict)
 
-    # Hit rate per strategy: direction right past the horizon (a flat move is a miss).
+    # Hit rate per strategy: once the horizon has passed, was the move from the
+    # entry fill to the latest quote AT REVIEW TIME in the trade's direction (a
+    # flat move is a miss)? Mark-to-review-time: the price at entry + horizon
+    # is not recorded, so it is not what is measured here.
     strat: Dict[str, Dict[str, int]] = {}
     for o in outs:
         name = meta.get(str(o.get("client_order_id")), (UNKNOWN_STRATEGY, None))[0]
-        b = strat.setdefault(name, {"n_approved": 0, "hit": 0, "miss": 0, "too_early": 0, "unmeasurable": 0})
+        b = strat.setdefault(name, {"n_approved": 0, "hit": 0, "miss": 0, "too_early": 0,
+                                    "n_unfilled": 0, "unmeasurable": 0})
         b["n_approved"] += 1
         move = o.get("move_pct_in_trade_direction")
-        if o.get("status") == "too_early":
+        if o.get("status") == "no_fill_found":
+            b["n_unfilled"] += 1
+        elif o.get("status") == "too_early":
             b["too_early"] += 1
         elif o.get("status") == "horizon_reached" and isinstance(move, (int, float)) and math.isfinite(move):
             b["hit" if move > 0 else "miss"] += 1
@@ -668,53 +770,75 @@ def feedback(
     by_strategy = {}
     for name in sorted(strat):
         b = strat[name]
-        by_strategy[name] = {**b, "n_decided": b["hit"] + b["miss"],
-                             "hit_rate": _rate(b["hit"], b["hit"] + b["miss"])}
+        n_decided = b["hit"] + b["miss"]
+        by_strategy[name] = {**b, "n_decided": n_decided, "hit_rate": _rate(b["hit"], n_decided),
+                             "measured_at": "review_time_quote",
+                             "sufficient_sample": n_decided >= MIN_DECIDED_FOR_HIT_RATE}
+    if any(r["n_decided"] for r in by_strategy.values()):
+        notes.append("hit rate marks each trade to the quote at review time, not to the price at "
+                     f"entry + horizon (not recorded); under {MIN_DECIDED_FOR_HIT_RATE} decided trades "
+                     "a strategy is flagged sufficient_sample: false")
+    n_unfilled = sum(b["n_unfilled"] for b in strat.values())
+    if n_unfilled:
+        notes.append(f"{n_unfilled} approved trade(s) have no fill found (never filled, or not yet): "
+                     "not counted as hit or miss")
     n_unmeasurable = sum(b["unmeasurable"] for b in strat.values())
     if n_unmeasurable:
-        notes.append(f"{n_unmeasurable} approved trade(s) past the horizon with no fill or quote: not counted as hit or miss")
+        notes.append(f"{n_unmeasurable} approved trade(s) past the horizon with no review-time quote, or whose "
+                     "fills could not be attributed: not counted as hit or miss")
     if UNKNOWN_STRATEGY in strat:
         notes.append("some approved trades carry no strategy id and are bucketed as 'unknown'")
 
-    # Fill slippage in bps, positive = worse for us.
-    by_key: Dict[str, List[Any]] = {}
-    for f in fills:
-        by_key.setdefault(make_dedup_key(f.symbol, f.side, f.timestamp), []).append(f)
+    # Fill slippage in bps vs the preflight's un-padded quote (ask for a BUY,
+    # bid for a SELL), positive = worse for us. Never vs the limit price: that
+    # is the quote already padded by the limit offset, so a limit fill could
+    # never show adverse slippage against it.
+    groups, match = match_fills(placed, fills, order_refs, approval_states)
     slips: List[float] = []
     n_filled = n_no_ref = 0
-    for rec in placed:
-        group = by_key.get(str(rec.get("dedup_key") or ""), [])
+    for rec, group in zip(placed, groups):
+        group = group or []
         qty = sum(f.quantity for f in group)
         if qty <= _EPS:
             continue
         n_filled += 1
         avg = sum(f.quantity * f.price for f in group) / qty
         verdict = meta[str(rec.get("client_order_id"))][1] or {}
-        ref = None
-        for k in ("limit_price", "ref_price"):
-            v = verdict.get(k)
-            if isinstance(v, (int, float)) and math.isfinite(v) and v > _DEGENERATE:
-                ref = float(v)
-                break
-        if ref is None:
+        q = verdict.get("quote_price")
+        if isinstance(q, bool) or not isinstance(q, (int, float)) or not math.isfinite(q) or q <= _DEGENERATE:
             n_no_ref += 1
             continue
+        ref = float(q)
         raw = (avg - ref) / ref * 10_000.0
         slips.append(raw if str(rec.get("side") or "").lower() == "buy" else -raw)
     if n_no_ref:
-        notes.append(f"{n_no_ref} filled order(s) have no preflight limit/ref price: slippage not measured")
+        notes.append(f"{n_no_ref} filled order(s) have no un-padded preflight quote (quote_price not "
+                     "recorded): slippage not measured")
+    if match["ambiguous"]:
+        notes.append(f"{match['ambiguous']} placement(s) share a UTC day/symbol/side with another placement "
+                     "and no order id or ref_id links them to a fill: their fills are not attributed "
+                     "(no slippage or outcome)")
+    if match["by_day_key"]:
+        notes.append(f"{match['by_day_key']} placement(s) matched to fills by UTC day/symbol/side only "
+                     "(no order id or ref_id on both sides): a fill that landed on a later day is not found")
     med, avg_slip = _median(slips), _mean(slips)
 
-    # Approval latency: placed ts -> first approved/declined/expired event.
+    # Approval latency: placed ts -> first approved/auto_approved/declined event.
+    # An approval that only ever expired is counted in n_expired, not measured.
     first_answer: Dict[str, datetime] = {}
+    expired: set = set()
     for ev in approval_events:
         aid = str(ev.get("approval_id") or "")
-        if aid and aid not in first_answer and ev.get("state") in _ANSWERED_STATES:
+        if not aid:
+            continue
+        if ev.get("state") == "expired":
+            expired.add(aid)
+        elif aid not in first_answer and ev.get("state") in _ANSWERED_STATES:
             dt = _parse_dt(ev.get("ts"))
             if dt is not None:
                 first_answer[aid] = dt
     lat: List[float] = []
-    n_placed_with_approval = n_pending = n_bad = 0
+    n_placed_with_approval = n_pending = n_bad = n_expired = 0
     for rec in placed:
         aid, placed_at = rec.get("approval_id"), _parse_dt(rec.get("ts"))
         if not aid or placed_at is None:
@@ -722,15 +846,21 @@ def feedback(
         n_placed_with_approval += 1
         ans = first_answer.get(str(aid))
         if ans is None:
-            n_pending += 1
+            if str(aid) in expired:
+                n_expired += 1
+            else:
+                n_pending += 1
         elif ans < placed_at:
             n_bad += 1
         else:
             lat.append((ans - placed_at).total_seconds())
     if n_bad:
         notes.append(f"{n_bad} approval answer(s) timestamped before the placement: latency skipped")
+    if n_expired:
+        notes.append(f"{n_expired} approval(s) expired with no answer: excluded from the latency median")
     if n_pending:
-        notes.append(f"{n_pending} placed order(s) have no approved/declined/expired event yet: latency not measured")
+        notes.append(f"{n_pending} placed order(s) have no approved/auto_approved/declined event with a "
+                     "timestamp yet (still pending, or not observed): latency not measured")
 
     # Decline rate over each approval's latest recorded state.
     n_appr = sum(1 for r in approval_states.values() if r.get("state") in _APPROVED_STATES)
@@ -744,6 +874,7 @@ def feedback(
                          "median": None if med is None else round(med, 4),
                          "mean": None if avg_slip is None else round(avg_slip, 4)},
         "approval_latency_s": {"n_placed": n_placed_with_approval, "n_measured": len(lat),
+                               "n_expired": n_expired,
                                "median": None if not lat else round(_median(lat), 2)},
         "decline_rate": {"approved": n_appr, "declined": n_decl, "expired": n_exp,
                          "n_decided": n_appr + n_decl,
@@ -839,6 +970,7 @@ def run_review(
         cache_info["note"] = f"{cache_info.get('note')}; merged cache not saved ({exc})"
     agent_orders = [o for o in all_orders if _is_agent_initiated(o)]
     fills, unresolved = fills_from_mcp(agent_orders)
+    order_refs = order_refs_from_mcp(agent_orders)
     quotes = quotes_from_mcp(_read_json(folder / "inputs" / "quotes.json"))
     last_prices = {s: q.last if q.last is not None else None for s, q in quotes.items()}
     approvals_on = approvals_required_from_mcp(_read_json(folder / "inputs" / "approval_setting.json"))
@@ -853,10 +985,11 @@ def run_review(
     inv = check_invariants(orders=all_orders, placed=placed, cycles=cycles, preflights=preflights)
     health = cycle_health(cycles, preflights, approval_states)
     outs = outcomes(placed=placed, approval_states=approval_states, fills=fills,
-                    last_prices=last_prices, now=now, output_dir=out)
+                    last_prices=last_prices, now=now, output_dir=out, order_refs=order_refs)
     try:  # measurement only: a failure here never touches the verdict
         fb = feedback(placed=placed, approval_events=read_approval_events(out),
-                      approval_states=approval_states, fills=fills, outs=outs, preflights=preflights)
+                      approval_states=approval_states, fills=fills, outs=outs, preflights=preflights,
+                      order_refs=order_refs)
     except Exception as exc:
         logger.warning("agentic_review: feedback unavailable (%s)", exc)
         fb = {"error": f"feedback unavailable: {exc}", "notes": []}
