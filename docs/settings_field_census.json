@@ -2933,7 +2933,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 371,
+    "files_scanned": 372,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2961,11 +2961,11 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 728,
+      "total_reads": 729,
       "distinct_fields": 254,
       "counts": {
         "OUTPUT_DIR": 105,
-        "LOCAL_DATA_ROOT": 25,
+        "LOCAL_DATA_ROOT": 26,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
         "DEFAULT_TICKERS": 11,
@@ -3221,7 +3221,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 298,
+      "total_reads": 299,
       "distinct_fields": 171,
       "counts": {
         "FMP_API_KEY": 13,
@@ -3273,6 +3273,7 @@
         "META_LABEL_MIN_CONFIDENCE": 2,
         "OPAL_RESEARCH_PROVIDER": 2,
         "OPTIONS_RISK_FREE_RATE": 2,
+        "OUTPUT_DIR": 2,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 2,
         "SENTIMENT_LLM_VERIFICATION_ENABLED": 2,
         "SNAPSHOT_CONVICTION_DELTA_THRESHOLD": 2,
@@ -3374,7 +3375,6 @@
         "OPAL_RESEARCH_MODEL": 1,
         "OPAL_RESEARCH_TIMEOUT_SECONDS": 1,
         "ORCHESTRATOR_API_PORT": 1,
-        "OUTPUT_DIR": 1,
         "PAPER_FILL_MAX_QUOTE_AGE_SECONDS": 1,
         "PAPER_OPTION_MARK_CACHE_SECONDS": 1,
         "PAPER_PIPELINE_PROBE_WEIGHT": 1,

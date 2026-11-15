@@ -175,10 +175,13 @@ class TestGdeltCrossProcessThrottle:
 
         assert calls == []
 
-    def test_state_path_resolves_under_local_data_root_by_default(self):
+    def test_state_path_resolves_under_local_data_root_by_default(self, monkeypatch):
         """Without an override, the path is settings.LOCAL_DATA_ROOT-anchored
         -- mirrors data/fmp_client.py::_fmp_throttle_state_path /
-        data/edgar_fundamentals.py::_edgar_throttle_state_path exactly."""
+        data/edgar_fundamentals.py::_edgar_throttle_state_path exactly.
+        The root conftest.py's session baseline sets an override so tests never
+        touch the real state file; clear it here to exercise the default."""
+        monkeypatch.setattr(sentiment_sources_mod, "_gdelt_throttle_state_path_override", None)
         assert sentiment_sources_mod._gdelt_throttle_state_path_override is None
         path = sentiment_sources_mod._gdelt_throttle_state_path()
         assert path.name == "gdelt.state"

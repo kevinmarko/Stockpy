@@ -23,7 +23,7 @@ What each step reproduces
     webapp-typecheck  ci.yml / webapp (Pilots PWA)              npm run typecheck
     webapp-test       ci.yml / webapp (Pilots PWA)              npm run test
     webapp-build      ci.yml / webapp (Pilots PWA)              npm run build
-    bandit            ci.yml / bandit (SAST)                    bandit -r . -x ... -ll -ii
+    bandit            ci.yml / bandit (SAST)                    bandit -r . -x ... -ll -ii (agent worktrees excluded)
     pip-audit         ci.yml / security (pip-audit)             pip-audit --desc
     ml-audit          ml_leakage_audit.yml                      stockpy_codebase_auditor.py
     ml-lookahead      ml_leakage_audit.yml                      pytest <3 leakage test files>
@@ -101,7 +101,10 @@ ML_WATCHED_PATHS = (
     "cnn_lstm_worker.py",
 )
 
-BANDIT_EXCLUDES = "./tests,./webapp,./.venv,./node_modules,./legacy"
+# ./.claude/worktrees: agent worktrees are full copies of the repo (often another branch); scanning them
+# fails bandit on code that is not this tree (2026-11-15: all 65 findings came from five finished
+# agent worktrees, none from the repo itself).
+BANDIT_EXCLUDES = "./tests,./webapp,./.venv,./node_modules,./legacy,./.claude/worktrees"
 # pytest-xdist runs one worker per core (`-n auto`). LightGBM, with no thread count set, starts one
 # OpenMP thread per core IN EACH WORKER, so N workers on N cores run N*N threads. On a 4-core
 # container that made LightGBM training stall for the full per-test timeout or crash the worker

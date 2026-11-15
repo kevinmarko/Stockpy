@@ -699,6 +699,89 @@ def _isolate_pit_feature_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_pat
     monkeypatch.setattr(_pit_store, "_CACHE_DIR", tmp_path / "isolated_pit_feature_cache")
 
 
+def _redirect_default_db_url(module, isolated_url: str):
+    """A ``resolve_database_url`` replacement for ``module`` that returns
+    ``isolated_url`` only while the configured URL is still the real default.
+    A test that points ``settings.DATABASE_URL`` at its own temp DB (the
+    pattern tests/test_pilots_api.py's RLHF tests use) keeps getting that DB.
+    """
+    real = module.resolve_database_url
+    default_url = real()
+
+    def _resolve() -> str:
+        current = real()
+        return isolated_url if current == default_url else current
+
+    return _resolve
+
+
+@pytest.fixture(autouse=True)
+def _isolate_rlhf_store_and_sync_report_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Redirect two more implicit-default writers found by diffing
+    ``LOCAL_DATA_ROOT`` around a full offline run (2026-11-15): every run added
+    one ``rlhf_calibration_proposals`` row to the real ``quant_platform.db``
+    (a bare ``RlhfCalibrationStore()`` resolves the shared DB) and rewrote the
+    real ``robinhood_cache/sync_report.json`` (``data.portfolio_sync._CACHE_PATH``
+    is built from ``LOCAL_DATA_ROOT`` at import time). Tests that pass their own
+    ``db_url``/``path`` or patch ``_CACHE_PATH`` themselves still win.
+    """
+    import data.portfolio_sync as _ps
+    import rlhf_calibration_store as _rlhf
+
+    rlhf_url = f"sqlite:///{tmp_path / 'isolated_rlhf.db'}"
+    monkeypatch.setattr(_rlhf, "resolve_database_url", _redirect_default_db_url(_rlhf, rlhf_url))
+    monkeypatch.setattr(_ps, "_CACHE_PATH", tmp_path / "isolated_sync_report.json")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _session_baseline_store_isolation(tmp_path_factory) -> Any:
+    """Session-wide baseline for the cap-audit, PIT, RLHF and sync-report
+    redirects above.
+
+    Those function-scoped fixtures are set up per TEST, and pytest builds
+    wider-scoped fixtures first. So a module- or class-scoped fixture that
+    runs a pipeline cycle (``tests/test_orchestrator_e2e.py``'s
+    ``orchestrator_run``, which opts back into synthetic-cycle writes) ran
+    BEFORE any of them and wrote one ``sizing_cap_events`` row into the
+    operator's real ``quant_platform.db`` and overwrote today's real
+    ``ml_feature_cache/features_<YYYYMMDD>.parquet`` on every test run
+    (measured 2026-11-15: run that one file, diff ``LOCAL_DATA_ROOT``).
+    A session fixture is set up before any module fixture, so this baseline
+    covers them; the per-test fixtures still layer a private copy per test on
+    top of it.
+    """
+    import data.portfolio_sync as _ps
+    import ml.data.store as _pit_store
+    import rlhf_calibration_store as _rlhf
+    import sizing.cap_audit_store as _cas
+
+    base = tmp_path_factory.mktemp("session_store_isolation")
+    mp = pytest.MonkeyPatch()
+    cap_url = f"sqlite:///{base / 'session_cap_audit.db'}"
+    rlhf_url = f"sqlite:///{base / 'session_rlhf.db'}"
+    mp.setattr(_cas, "resolve_database_url", lambda: cap_url)
+    mp.setattr(_pit_store, "_CACHE_DIR", base / "session_pit_feature_cache")
+    mp.setattr(_rlhf, "resolve_database_url", _redirect_default_db_url(_rlhf, rlhf_url))
+    mp.setattr(_ps, "_CACHE_PATH", base / "session_sync_report.json")
+    # Cross-process rate-limiter state files (data/cross_process_throttle.py).
+    # A test that reached _throttle() rewrote the real
+    # LOCAL_DATA_ROOT/rate_limits/edgar.state (measured 2026-11-15), sharing
+    # spacing state with the operator's live daemon. Each module exposes an
+    # override for exactly this; tests that set their own still win.
+    import data.edgar_fundamentals as _edgar
+    import data.fmp_client as _fmp
+    import data.sentiment_sources as _sent
+
+    limits = base / "rate_limits"
+    mp.setattr(_edgar, "_edgar_throttle_state_path_override", limits / "edgar.state")
+    mp.setattr(_fmp, "_fmp_throttle_state_path_override", limits / "fmp.state")
+    mp.setattr(_sent, "_gdelt_throttle_state_path_override", limits / "gdelt.state")
+    try:
+        yield
+    finally:
+        mp.undo()
+
+
 # Set to "1" ONLY in the dedicated child process that
 # tests/test_rag_index.py::test_real_faiss_in_subprocess spawns to run the
 # real-faiss tests. See _block_real_faiss_in_pytest_process below.

@@ -364,8 +364,10 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   `_isolate_broker_fills_db_in_tests`, `_isolate_paper_and_transactions_db_in_tests`,
   `_isolate_forecast_tracker_db_in_tests`, `_isolate_runtime_flags_store_in_tests`,
   `_isolate_symbol_rating_db_in_tests`, `_isolate_cap_audit_db_in_tests`,
-  `_isolate_pit_feature_store_in_tests`). Without one, the suite writes fake rows into the operator's live DB (it has happened:
-  `docs/known_issues/pr872_live_db_test_contamination_2026.md`).
+  `_isolate_pit_feature_store_in_tests`, `_isolate_rlhf_store_and_sync_report_in_tests`). Without one, the suite writes fake rows into the operator's live DB (it has happened:
+  `docs/known_issues/pr872_live_db_test_contamination_2026.md`). Those fixtures are per-test, and pytest builds
+  module/class/session fixtures first, so a store a wider-scoped fixture writes to also needs a session-scoped
+  baseline redirect (`_session_baseline_store_isolation`).
   Network-touching defaults get the same treatment (`_force_mock_data_engine_in_tests`,
   `_stub_paper_marking_network_in_tests`).
   `OUTPUT_DIR` is redirected differently: the root `conftest.py` sets it as an environment variable to a temp
