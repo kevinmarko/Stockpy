@@ -237,3 +237,17 @@ This signal is eligible for the `ml/forecast_backfill.py` meta-labeler bridge.
 - **Live Horizon**: 10 days (default)
 - **Measured DSR/PBO**: Pending a successful run (requires explicit opt-in).
 - **Feature-Compatibility Caveat**: RESOLVED — the live per-ticker row (`strategy_engine.py::evaluate_security()`) was widened with the 9 previously-missing feature names this signal (and its 5 siblings) declare, genuinely computed in `processing_engine.py`/`ml/forecast_backfill.py`, not merely whitelisted. `check_feature_compatibility()` now returns `True` for this signal's real `meta_label_features` (see `tests/test_train_meta_labelers.py::TestSixEligibleSignalsFeatureCompatibility`). A trained model for this signal can now actually reach `global_meta_registry` once it separately clears the DSR/PBO deployability gate (unchanged by this fix). **Correction: the "Signal column unconditionally NaN" gap this section previously described is stale and no longer accurate.** `step_3_generate_primary_signals` now detects this module's overridden `pre_compute` and routes it through `_run_cross_sectional_module`'s real two-phase replay (via `compute_batch_xsec`'s vectorized fast path) — verified directly: a synthetic-panel run trains all 4 horizons with a genuinely two-sided (+1/-1) Signal column. The dangling "KNOWN GAP docstring" this section referenced was itself removed from `ml/forecast_backfill.py` by an earlier fix; do not treat that docstring as still describing current behavior.
+
+## 2026-11-15 re-run: `cross_sectional_momentum` is now `deployable=False`
+
+Monthly refresh was overdue (last reports 2026-09-26), so `python -m scripts.refresh_validations --workers 4` was re-run against real FMP data for all 20 registered strategies (universe coverage 100% for every one, so this is not the concurrent-throttling artefact documented in `docs/VALIDATION_STRATEGY_FIX_LOG.md`). No threshold, filter or parameter was changed; this is a measured outcome of extending the sample to 2026-11-13.
+
+| Metric | 2026-09-26 | 2026-11-15 | Gate |
+|---|---|---|---|
+| Sharpe | > 0.50 (was deployable) | 0.986 | > 0.50 ✅ |
+| PBO | < 0.50 | **0.867** | < 0.50 ❌ |
+| DSR | > 0.95 | 1.000 | > 0.95 ✅ |
+| MaxDD | < 30% | 16.4% | < 30% ✅ |
+| `deployable` | True | **False** | |
+
+The only failing gate is PBO. This strategy's PBO has swung between runs before (see the 2026-08-22 entries in `docs/VALIDATION_STRATEGY_FIX_LOG.md`, which traced that to concurrent FMP throttling). This run had 100% universe coverage and no concurrent validation run, so the swing is not that artefact; the PBO is measured, with `n_trials=2`. Reported honestly as `deployable=False`.

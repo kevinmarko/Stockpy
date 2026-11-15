@@ -94,3 +94,17 @@ intentional and validated by the strategy harness.
 | **Max Drawdown** | 14.80% |
 | **Deployable** | ✅ True |
 
+
+## 2026-11-15 re-run: `macd_trend` is now `deployable=False`
+
+Monthly refresh was overdue (last reports 2026-09-26), so `python -m scripts.refresh_validations --workers 4` was re-run against real FMP data for all 20 registered strategies (universe coverage 100% for every one, so this is not the concurrent-throttling artefact documented in `docs/VALIDATION_STRATEGY_FIX_LOG.md`). No threshold, filter or parameter was changed; this is a measured outcome of extending the sample to 2026-11-13.
+
+| Metric | Earlier run in this file (pre-09-26) | 2026-11-15 | Gate |
+|---|---|---|---|
+| Sharpe | not recorded here | 0.560 | > 0.50 ✅ |
+| PBO | 0.0444 | 0.0444 | < 0.50 ✅ |
+| DSR | 0.9558 | **0.9493** | > 0.95 ❌ |
+| MaxDD | 14.8% | 15.5% | < 30% ✅ |
+| `deployable` | True (also True in the 2026-09-26 report) | **False** | |
+
+The only failing gate is DSR, by 0.0007 — a borderline miss, not a collapse. Reported honestly as `deployable=False`; the gate was not loosened.

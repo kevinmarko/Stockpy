@@ -2839,3 +2839,25 @@ remains so after it, for a different, now-disclosed reason. See
 `docs/signals/forecast_alignment.md`'s 2026-09-07 entry for the full write-up and
 `.claude/claude_handover_areas_to_improve.md`'s item 4 (superseded by this entry — that "Recalculate
 Strategy Validations" gap is now closed).
+
+## 2026-11-15 — Overdue monthly refresh: three strategies flip to honest `deployable=False`
+
+All 20 `STRATEGY_REGISTRY` reports were stale (last run 2026-09-26, flagged by `scripts/preflight_check.py`'s
+`validation_reports` check), so `python -m scripts.refresh_validations --workers 4` was re-run
+against real FMP data (universe coverage 100% for every strategy; no other validation run was active,
+so the 2026-08-22 throttling artefact does not apply). No gate, threshold, filter or parameter was changed.
+
+| Strategy | 2026-09-26 | 2026-11-15 | Failing gate (measured) |
+|---|---|---|---|
+| `macd_trend` | deployable | **False** | DSR 0.9493 (< 0.95, by 0.0007) |
+| `deep_value_edgar_pit` | deployable | **False** | Sharpe 0.494 (< 0.50, by 0.006) |
+| `cross_sectional_momentum` | deployable | **False** | PBO 0.867 (≥ 0.50) |
+
+The other 17 are unchanged in verdict: 13 deployable, and 4 still honest FAILs
+(`forecast_direction_arima_hw`, `lgbm_ranker`, `pairs_trading`, `rsi14_extremes`). Per-strategy write-ups:
+`docs/signals/macd_momentum.md`, `docs/signals/graham_value.md`, `docs/signals/cross_sectional_momentum.md`.
+
+Separately, `check_validation_reports` now judges only registered strategies
+(`registered_only=True`): `reports/` still held 33 summaries from archived options strategies that can never be
+refreshed, which kept the gate red regardless of the live set. The three flips above are real FAILs and still
+show in the check.
