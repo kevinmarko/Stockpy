@@ -644,6 +644,65 @@ class TestValidationReports:
         assert not r.passed
 
 
+class TestValidationReportsRegisteredOnly:
+    """``registered_only=True`` judges only STRATEGY_REGISTRY strategies, so
+    summaries left behind by archived strategies stop failing the gate."""
+
+    @staticmethod
+    def _write(reports_dir, sid, *, deployable=True, age_days=0):
+        reports_dir.mkdir(exist_ok=True)
+        summary = {
+            "strategy_id": sid,
+            "deployable": deployable,
+            "report_date": (date.today() - timedelta(days=age_days)).isoformat(),
+        }
+        (reports_dir / f"{sid}_validation_summary.json").write_text(
+            json.dumps(summary), encoding="utf-8"
+        )
+
+    def test_orphan_report_ignored_when_registered_only(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write(reports, "archived_strat", deployable=False, age_days=90)
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
+             patch("scripts.refresh_validations.STRATEGY_REGISTRY", {"live_strat": None}):
+            r = check_validation_reports(registered_only=True)
+        assert r.passed, r.reason
+
+    def test_orphan_report_still_fails_by_default(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write(reports, "archived_strat", deployable=False)
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
+            r = check_validation_reports()
+        assert not r.passed
+        assert "archived_strat" in r.reason
+
+    def test_registered_strategy_failures_still_reported(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat", deployable=False, age_days=60)
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
+             patch("scripts.refresh_validations.STRATEGY_REGISTRY", {"live_strat": None}):
+            r = check_validation_reports(registered_only=True)
+        assert not r.passed
+        assert "live_strat: deployable=False" in r.reason
+        assert "older than" in r.reason
+
+    def test_registered_strategy_without_report_fails_closed(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
+             patch("scripts.refresh_validations.STRATEGY_REGISTRY",
+                   {"live_strat": None, "new_strat": None}):
+            r = check_validation_reports(registered_only=True)
+        assert not r.passed
+        assert "new_strat: no validation report" in r.reason
+
+
 class TestValidationReportsFireAlert:
     """Phase O3: check_validation_reports(fire_alert=True) dispatches a
     CRITICAL alert on FAIL via observability.alerts.send_alert (injectable
@@ -726,7 +785,7 @@ class TestValidationReportsFireAlert:
         from scripts.preflight_check import run_checks, CheckResult
         captured = {}
 
-        def check_validation_reports(fire_alert=False):
+        def check_validation_reports(fire_alert=False, registered_only=False):
             captured["fire_alert"] = fire_alert
             return CheckResult("validation_reports", True, "stub")
 
@@ -743,7 +802,7 @@ class TestValidationReportsFireAlert:
         from scripts.preflight_check import run_checks, CheckResult
         captured = {}
 
-        def check_validation_reports(fire_alert=False):
+        def check_validation_reports(fire_alert=False, registered_only=False):
             captured["fire_alert"] = fire_alert
             return CheckResult("validation_reports", True, "stub")
 
@@ -763,7 +822,16 @@ class TestValidationStalenessOnlyFlag:
     the (advisory-only-by-default) go-live gate.
     """
 
+    @pytest.fixture(autouse=True)
+    def _registry(self):
+        # The staleness-only path judges registered strategies only; the
+        # _*_reports_dir helpers register the strategy they write.
+        self.registry = {}
+        with patch("scripts.refresh_validations.STRATEGY_REGISTRY", self.registry):
+            yield
+
     def _bad_reports_dir(self, tmp_path):
+        self.registry["bad_strat"] = None
         reports_dir = tmp_path / "reports"
         reports_dir.mkdir()
         summary = {
@@ -775,6 +843,7 @@ class TestValidationStalenessOnlyFlag:
         )
 
     def _good_reports_dir(self, tmp_path):
+        self.registry["good_strat"] = None
         reports_dir = tmp_path / "reports"
         reports_dir.mkdir()
         summary = {

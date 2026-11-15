@@ -161,3 +161,17 @@ full 12-strategy series this fix was part of.
 
 
 *Note: The 2026-08-17 run verifies stability following a systemic parser fix. The `Deployable: False` outcome and its underlying causal reasoning remain exactly as previously documented.*
+
+## 2026-11-15 re-run: `deep_value_edgar_pit` is now `deployable=False`
+
+Monthly refresh was overdue (last reports 2026-09-26), so `python -m scripts.refresh_validations --workers 4` was re-run against real FMP data for all 20 registered strategies (universe coverage 100% for every one, so this is not the concurrent-throttling artefact documented in `docs/VALIDATION_STRATEGY_FIX_LOG.md`). No threshold, filter or parameter was changed; this is a measured outcome of extending the sample to 2026-11-13.
+
+| Metric | 2026-09-26 | 2026-11-15 | Gate |
+|---|---|---|---|
+| Sharpe | > 0.50 (was deployable) | **0.494** | > 0.50 ❌ |
+| PBO | — | 0.000 | < 0.50 ✅ |
+| DSR | — | 0.989 | > 0.95 ✅ |
+| MaxDD | — | 25.1% | < 30% ✅ |
+| `deployable` | True | **False** | |
+
+The only failing gate is Sharpe, by 0.006. Reported honestly as `deployable=False`; the gate was not loosened.
