@@ -1510,6 +1510,7 @@ def check_validation_reports(
     *,
     fire_alert: bool = False,
     send_alert_fn=None,
+    registered_only: bool = False,
 ) -> CheckResult:
     """Verify that every strategy has a current, deployable validation report.
 
@@ -1545,6 +1546,14 @@ def check_validation_reports(
         (lazy-imported to avoid a module-load-time dependency on
         ``observability`` and to match this repo's existing lazy-import
         convention for alert dispatch call sites).
+    registered_only:
+        When True, only strategies in ``scripts.refresh_validations.STRATEGY_REGISTRY``
+        are judged, and a registered strategy with no report is a problem.
+        ``reports/`` also holds summaries of strategies archived out of the
+        registry (the options desk); they are never refreshed again, so
+        counting them fails the gate forever. When the registry cannot be
+        imported this falls back to judging every file (fail closed).
+        The default (False) judges every summary file, as before.
     """
     name = "validation_reports"
     reports_dir = _REPO_ROOT / "reports"
@@ -1563,6 +1572,14 @@ def check_validation_reports(
             fire_alert=fire_alert, send_alert_fn=send_alert_fn,
         )
     problems: list[str] = []
+    registered: set[str] | None = None
+    if registered_only:
+        try:
+            from scripts.refresh_validations import STRATEGY_REGISTRY  # noqa: PLC0415
+            registered = set(STRATEGY_REGISTRY)
+        except Exception as exc:  # fail closed: judge every file
+            logger.debug("check_validation_reports: registry unavailable (%s)", exc)
+    seen: set[str] = set()
     # ISO date strings compare lexicographically, so string < string is correct
     # for YYYY-MM-DD format without parsing — an efficient and dependency-free
     # staleness check.
@@ -1571,6 +1588,9 @@ def check_validation_reports(
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
             strat = data.get("strategy_id", f.stem)
+            seen.add(strat)
+            if registered is not None and strat not in registered:
+                continue  # archived strategy: no longer validated, not judged
             if not data.get("deployable"):
                 problems.append(f"{strat}: deployable=False")
             report_date = data.get("report_date", "")
@@ -1578,6 +1598,9 @@ def check_validation_reports(
                 problems.append(f"{strat}: report is {report_date} (older than {max_age_days}d)")
         except Exception as exc:
             problems.append(f"{f.name}: could not parse — {exc}")
+    if registered is not None:
+        for missing in sorted(registered - seen):
+            problems.append(f"{missing}: no validation report")
     if problems:
         return _validation_reports_result(
             name, False, "; ".join(problems),
@@ -2090,7 +2113,7 @@ def run_checks(skip: list[str] | None = None, fire_alerts: bool = False) -> list
             continue
         try:
             if check_name == "validation_reports":
-                results.append(fn(fire_alert=fire_alerts))
+                results.append(fn(fire_alert=fire_alerts, registered_only=True))
             else:
                 results.append(fn())
         except Exception as exc:
@@ -2175,7 +2198,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.validation_staleness_only:
-        result = check_validation_reports(fire_alert=True)
+        result = check_validation_reports(fire_alert=True, registered_only=True)
         if args.json:
             print(json.dumps({
                 "name": result.name,

@@ -458,6 +458,13 @@ itself stopped running (crontab not installed on the host, `.venv` broken,
 network/yfinance outage, etc.) rather than someone simply forgetting to run
 it — check `logs/validations.log` on the host first.
 
+`check_validation_reports` judges only strategies in
+`scripts/refresh_validations.py::STRATEGY_REGISTRY` (the full preflight and
+`--validation-staleness-only` both pass `registered_only=True`). Summary files
+left in `reports/` by archived strategies (e.g. the retired options desk) are
+ignored, and a registered strategy with no summary file is a FAIL. If the
+registry cannot be imported the check falls back to judging every file.
+
 **Immediate action**:
 
 1. Do NOT weight the strategy heavily until a fresh report is generated.
