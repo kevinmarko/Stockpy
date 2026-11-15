@@ -135,25 +135,30 @@ class TestCapAudit:
         c.execute("INSERT INTO sizing_cap_events (timestamp, cycle_id, symbol, final_weight, "
                   "was_capped) VALUES ('2026-11-10 00:00:00', ?, ?, 0.0, 0)", (cycle_id, symbol))
 
-    def test_burst_cycles_are_flagged_spaced_cycles_are_not(self, db: Path) -> None:
+    def test_burst_small_and_non_timestamp_cycles_are_flagged(self, db: Path) -> None:
         with _connect(db) as c:
             # test-like burst: three cycles 5s apart
             for cid in ("2026-11-10T02:40:00+00:00", "2026-11-10T02:40:05+00:00",
                         "2026-11-10T02:40:10+00:00"):
                 self._insert(c, cid, "AAPL")
-            # real-like: daemon cycles an hour apart
-            self._insert(c, "2026-11-11T14:00:00+00:00", "NVDA")
-            self._insert(c, "2026-11-11T14:00:00+00:00", "AMD")
-            self._insert(c, "2026-11-11T15:00:00+00:00", "NVDA")
+            # real-like: full daemon cycles an hour apart
+            for cid in ("2026-11-11T14:00:00+00:00", "2026-11-11T15:00:00+00:00"):
+                self._insert(c, cid, "NVDA")
+                self._insert(c, cid, "AMD")
+            # a lone one-row cycle days from anything (test_orchestrator_e2e's leak)
+            self._insert(c, "2026-11-13T09:00:00+00:00", "TSLA")
             self._insert(c, None, "SPY")
-            self._insert(c, "not-a-timestamp", "SPY")
-            r = audit.scan_cap_audit(c, burst_seconds=60)
-        assert r["total_rows"] == 8
-        assert r["likely_test_rows"] == 3 and r["likely_test_cycles"] == 3
-        assert r["likely_test_symbols"] == {"AAPL": 3}
+            # the daemon only writes isoformat ids: this is a test row
+            self._insert(c, "cycle-1", "MSFT")
+            r = audit.scan_cap_audit(c, burst_seconds=60, min_cycle_rows=2)
+        assert r["total_rows"] == 10
+        assert r["likely_test_rows"] == 5 and r["likely_test_cycles"] == 5
+        assert r["likely_test_symbols"] == {"AAPL": 3, "TSLA": 1, "MSFT": 1}
+        assert r["likely_test_cycles_by_reason"] == {
+            "non_timestamp_cycle_id": 1, "small_cycle": 4, "burst": 3}
         assert r["rows_without_cycle_id"] == 1
         assert r["unparseable_cycle_ids"] == 1
-        assert r["plausible_real_rows"] == 4  # 3 real-like + 1 unparseable (not flagged)
+        assert r["plausible_real_rows"] == 4  # the two full cycles only
 
 
 # --------------------------------------------------------------------------- #
@@ -175,6 +180,27 @@ class TestDaemonStarts:
         assert r["by_engine"] == {"MockDataEngine": 1, "DataEngine": 1}
         assert len(r["mock_starts"]) == 1
         assert r["last_starts"][-1]["engine"] == "DataEngine"
+
+    def test_start_line_at_the_head_of_a_long_log_is_found(self, tmp_path: Path) -> None:
+        # The pre-gate start sits at the START of an append-only log; the scan
+        # streams the whole file instead of reading only its tail.
+        logs = tmp_path / "output"
+        logs.mkdir()
+        with (logs / "stack_daemon.log").open("w") as fh:
+            fh.write("2026-09-01 08:00:00 OrchestratorDaemon started: engines warm, "
+                     "data_engine=MockDataEngine, interval_seconds=0\n")
+            fh.write(("x" * 200 + "\n") * 20000)
+        r = audit.scan_daemon_starts([logs])
+        assert r["by_engine"] == {"MockDataEngine": 1}
+
+    def test_main_checkout_root_from_a_worktree(self, tmp_path: Path) -> None:
+        main = tmp_path / "main"
+        wt = main / ".claude" / "worktrees" / "x"
+        (main / ".git" / "worktrees" / "x").mkdir(parents=True)
+        wt.mkdir(parents=True)
+        (wt / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'x'}\n")
+        assert audit._main_checkout_root(wt) == main
+        assert audit._main_checkout_root(main) is None  # .git is a dir: already main
 
     def test_rotated_backups_are_scanned_and_starts_sort_by_time(self, tmp_path: Path) -> None:
         # alerting.py's RotatingFileHandler keeps investyo.log.1 .. .5; the
@@ -234,9 +260,11 @@ class TestRunIsReadOnly:
         assert "could not open database read-only" in r["db_error"]
 
     def test_non_sqlite_url_is_not_read(self) -> None:
-        assert audit._sqlite_path("postgresql://u@h/db") is None
-        assert audit._sqlite_path("sqlite:///:memory:") is None
-        assert audit._sqlite_path("sqlite:////abs/quant_platform.db") == "/abs/quant_platform.db"
+        from db_config import sqlite_file_path
+
+        assert sqlite_file_path("postgresql://u@h/db") is None
+        assert sqlite_file_path("sqlite:///:memory:") is None
+        assert sqlite_file_path("sqlite:////abs/quant_platform.db") == "/abs/quant_platform.db"
 
 
 # --------------------------------------------------------------------------- #
@@ -249,6 +277,7 @@ def _module_scope_store_targets():
     import data.portfolio_sync as ps
     import ml.data.store as pit_store
     import rlhf_calibration_store as rlhf
+    import runtime_flags
     import sizing.cap_audit_store as cas
 
     return {
@@ -256,21 +285,28 @@ def _module_scope_store_targets():
         "pit_dir": Path(pit_store._CACHE_DIR),
         "rlhf_url": rlhf.resolve_database_url(),
         "sync_report": Path(ps._CACHE_PATH),
+        "runtime_flags": runtime_flags.store_path(),
     }
 
 
 class TestModuleScopedFixturesAreIsolated:
     def test_stores_point_at_session_temp_dirs(self, _module_scope_store_targets) -> None:
-        from settings import settings
+        from settings import Settings, settings
 
         t = _module_scope_store_targets
-        real_root = str(Path(settings.LOCAL_DATA_ROOT).resolve())
+        # The operator's REAL root is the field's coded default, not
+        # settings.LOCAL_DATA_ROOT (the root conftest.py redirects that).
+        real_root = str(Path(Settings.model_fields["LOCAL_DATA_ROOT"].default).resolve())
+        test_root = Path(settings.LOCAL_DATA_ROOT).resolve()
+        assert str(test_root) != real_root
         assert "session_cap_audit.db" in t["cap_url"], t["cap_url"]
         assert "session_rlhf.db" in t["rlhf_url"], t["rlhf_url"]
-        assert t["pit_dir"].name == "session_pit_feature_cache"
-        assert t["sync_report"].name == "session_sync_report.json"
+        assert "session_store_isolation" in str(t["runtime_flags"]), t["runtime_flags"]
+        # Path-only stores are covered by the LOCAL_DATA_ROOT redirect itself.
+        assert t["pit_dir"].resolve().is_relative_to(test_root)
+        assert t["sync_report"].resolve().is_relative_to(test_root)
         for value in (t["cap_url"], t["rlhf_url"], str(t["pit_dir"].resolve()),
-                      str(t["sync_report"].resolve())):
+                      str(t["sync_report"].resolve()), str(Path(t["runtime_flags"]).resolve())):
             assert real_root not in value, value
 
 
@@ -287,6 +323,12 @@ class TestPerTestRedirects:
 # main(): the path the operator actually runs
 # --------------------------------------------------------------------------- #
 class TestMain:
+    @pytest.fixture(autouse=True)
+    def _no_real_checkout_logs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # main() also scans this checkout's and the MAIN checkout's output/
+        # (hundreds of MB of real logs on the operator's machine): keep tests off them.
+        monkeypatch.setattr(audit, "_REPO_ROOT", tmp_path)
+
     def test_text_report_and_exit_zero(self, db: Path, tmp_path: Path,
                                        monkeypatch: pytest.MonkeyPatch, capsys) -> None:
         monkeypatch.setattr(audit, "mock_macro_values", lambda: MOCK_VALUES)

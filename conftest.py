@@ -32,16 +32,24 @@ if not os.environ.get("OUTPUT_DIR"):
     os.environ["OUTPUT_DIR"] = tempfile.mkdtemp(prefix="stockpy_test_output_")
 
 # The same for LOCAL_DATA_ROOT (~/.stockpy_local): the live DB, caches,
-# rate-limiter state files and logs all derive their paths from it, many at
-# import time. Six writers leaked into it one by one (2026-11-15,
-# docs/known_issues/synthetic_data_gate_keyless_cycle_2026_10.md); pointing
-# the root itself at a throwaway directory closes the whole class, including
-# stores added later. Always overridden, unlike OUTPUT_DIR: the operator's
-# shell may export the REAL root, and honoring it would reopen every leak.
-# The per-store fixtures below stay as a second layer.
+# rate-limiter state files and logs all derive their paths from
+# settings.LOCAL_DATA_ROOT, many at import time. Six writers leaked into it one
+# by one (2026-11-15, docs/known_issues/synthetic_data_gate_keyless_cycle_2026_10.md);
+# pointing the root itself at a throwaway directory covers every store that
+# derives its path from the setting, including ones added later. It does NOT
+# cover a store that hardcodes ``Path.home() / ".stockpy_local"`` instead:
+# runtime_flags.DEFAULT_STORE_PATH (it cannot import settings) has its own
+# INVESTYO_RUNTIME_FLAGS_PATH override, set by the fixtures below. An explicit
+# DATABASE_URL in .env is not covered either. Always overridden, unlike
+# OUTPUT_DIR: the operator's shell may export the REAL root, and honoring it
+# would reopen every leak. Each pytest process (controller and every xdist
+# worker) makes its own and removes it at exit.
+import atexit as _atexit  # noqa: E402
+import shutil as _shutil  # noqa: E402
 import tempfile as _tempfile  # noqa: E402
 
 os.environ["LOCAL_DATA_ROOT"] = _tempfile.mkdtemp(prefix="stockpy_test_local_data_root_")
+_atexit.register(_shutil.rmtree, os.environ["LOCAL_DATA_ROOT"], True)
 
 def _field_default(model_cls: type, name: str) -> Any:
     """The TRUE coded default for a Settings field, independent of .env, real
@@ -747,24 +755,25 @@ def _isolate_rlhf_store_and_sync_report_in_tests(monkeypatch: pytest.MonkeyPatch
 
 @pytest.fixture(scope="session", autouse=True)
 def _session_baseline_store_isolation(tmp_path_factory) -> Any:
-    """Session-wide baseline for the cap-audit, PIT, RLHF and sync-report
-    redirects above.
+    """Session-wide baseline for the redirects the LOCAL_DATA_ROOT env var
+    above does NOT already give: the cap-audit and RLHF stores' database URL
+    (an explicit DATABASE_URL in .env bypasses the temp root) and the
+    runtime-flags store (hardcoded under ``~/.stockpy_local``).
 
-    Those function-scoped fixtures are set up per TEST, and pytest builds
+    The per-store fixtures are set up per TEST, and pytest builds
     wider-scoped fixtures first. So a module- or class-scoped fixture that
     runs a pipeline cycle (``tests/test_orchestrator_e2e.py``'s
     ``orchestrator_run``, which opts back into synthetic-cycle writes) ran
     BEFORE any of them and wrote one ``sizing_cap_events`` row into the
-    operator's real ``quant_platform.db`` and overwrote today's real
-    ``ml_feature_cache/features_<YYYYMMDD>.parquet`` on every test run
-    (measured 2026-11-15: run that one file, diff ``LOCAL_DATA_ROOT``).
-    A session fixture is set up before any module fixture, so this baseline
-    covers them; the per-test fixtures still layer a private copy per test on
-    top of it.
+    operator's real ``quant_platform.db`` on every test run (measured
+    2026-11-15: run that one file, diff ``LOCAL_DATA_ROOT``). A session
+    fixture is set up before any module fixture, so this baseline covers them;
+    the per-test fixtures still layer a private copy per test on top of it.
+    Path-only stores (PIT feature cache, sync report, rate-limiter state
+    files) derive from ``settings.LOCAL_DATA_ROOT`` and need nothing here.
     """
-    import data.portfolio_sync as _ps
-    import ml.data.store as _pit_store
     import rlhf_calibration_store as _rlhf
+    import runtime_flags as _rf
     import sizing.cap_audit_store as _cas
 
     base = tmp_path_factory.mktemp("session_store_isolation")
@@ -772,22 +781,8 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     cap_url = f"sqlite:///{base / 'session_cap_audit.db'}"
     rlhf_url = f"sqlite:///{base / 'session_rlhf.db'}"
     mp.setattr(_cas, "resolve_database_url", lambda: cap_url)
-    mp.setattr(_pit_store, "_CACHE_DIR", base / "session_pit_feature_cache")
     mp.setattr(_rlhf, "resolve_database_url", _redirect_default_db_url(_rlhf, rlhf_url))
-    mp.setattr(_ps, "_CACHE_PATH", base / "session_sync_report.json")
-    # Cross-process rate-limiter state files (data/cross_process_throttle.py).
-    # A test that reached _throttle() rewrote the real
-    # LOCAL_DATA_ROOT/rate_limits/edgar.state (measured 2026-11-15), sharing
-    # spacing state with the operator's live daemon. Each module exposes an
-    # override for exactly this; tests that set their own still win.
-    import data.edgar_fundamentals as _edgar
-    import data.fmp_client as _fmp
-    import data.sentiment_sources as _sent
-
-    limits = base / "rate_limits"
-    mp.setattr(_edgar, "_edgar_throttle_state_path_override", limits / "edgar.state")
-    mp.setattr(_fmp, "_fmp_throttle_state_path_override", limits / "fmp.state")
-    mp.setattr(_sent, "_gdelt_throttle_state_path_override", limits / "gdelt.state")
+    mp.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(base / _rf.STORE_FILENAME))
     try:
         yield
     finally:

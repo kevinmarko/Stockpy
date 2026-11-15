@@ -12,8 +12,11 @@ it found and how sure it is, so the operator can decide.
 Sections
 --------
 1. **Daemon start lines.** Every ``OrchestratorDaemon started: engines warm,
-   data_engine=...`` line in the log files under ``OUTPUT_DIR``, the repo's
-   ``output/`` and ``LOCAL_DATA_ROOT/logs``. ``data_engine=MockDataEngine``
+   data_engine=...`` line in the log files under ``OUTPUT_DIR``, this checkout's
+   ``output/``, the MAIN checkout's ``output/`` (where the stack service writes
+   ``stack_daemon.log``, even when this script runs from a git worktree) and
+   ``LOCAL_DATA_ROOT/logs``. Files are streamed in full, so the oldest start
+   lines in a multi-hundred-MB log are read too. ``data_engine=MockDataEngine``
    means that daemon ran every cycle on synthetic data.
 
 2. **Forecast ledger actuals stamped with the synthetic price.** Before #1149,
@@ -36,11 +39,15 @@ Sections
    synthetic. The chance of a real value matching by accident is negligible.
 
 4. **Leaked test rows in ``sizing_cap_events``.** The table had no test
-   isolation until #1149. A real daemon cycle takes minutes, while a test run
-   writes several "cycles" seconds apart. Rows whose ``cycle_id`` timestamp is
-   within ``--burst-seconds`` (default 60) of a DIFFERENT cycle_id are
-   reported as **likely test rows**; everything else is left as plausible.
-   This is a timing heuristic, not proof.
+   isolation until #1149. The daemon always writes an ISO-timestamp
+   ``cycle_id`` and one row per universe symbol (26+ per cycle on the live
+   DB). A row is reported as a **likely test row** when its cycle_id is not a
+   timestamp at all (e.g. ``"cycle-1"``), when its cycle has fewer than
+   ``--min-cycle-rows`` (default 10) rows (a test run's single-ticker cycle,
+   e.g. ``tests/test_orchestrator_e2e.py``), or when its cycle is within
+   ``--burst-seconds`` (default 60) of a DIFFERENT cycle (a real daemon cycle
+   takes minutes). Everything else is left as plausible. These are
+   heuristics, not proof.
 
 Exit code: 0 when every check ran (a report, not a gate); 2 if the database
 could not be read, including a non-SQLite ``DATABASE_URL`` (nothing was
@@ -69,9 +76,9 @@ _START_RE = re.compile(r"OrchestratorDaemon started: engines warm, data_engine=(
 # "*.log*" also catches RotatingFileHandler backups (investyo.log.1 .. .5),
 # where the oldest start lines -- the pre-gate ones this audit looks for -- end up.
 _LOG_GLOBS = ("*.log*", "*.out", "*.err")
+_START_MARKER = b"OrchestratorDaemon started"  # cheap bytes prefilter before decode + regex
 _LINE_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 _BUSY_TIMEOUT_MS = 5000
-_MAX_LOG_BYTES = 50 * 1024 * 1024  # read at most the last 50 MB of a log
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -98,25 +105,45 @@ def _iter_log_files(dirs: Iterable[Path]) -> List[Path]:
     return sorted(out)
 
 
+def _main_checkout_root(repo_root: Path) -> Optional[Path]:
+    """The main checkout when ``repo_root`` is a git worktree (its ``.git`` is a
+    ``gitdir: <main>/.git/worktrees/<name>`` file), else None."""
+    git = repo_root / ".git"
+    try:
+        if not git.is_file():
+            return None
+        first = git.read_text(encoding="utf-8").strip().splitlines()[0]
+    except (OSError, IndexError):
+        return None
+    if not first.startswith("gitdir:"):
+        return None
+    gitdir = Path(first[len("gitdir:"):].strip())
+    if not gitdir.is_absolute():
+        gitdir = (repo_root / gitdir).resolve()
+    # <main>/.git/worktrees/<name> -> <main>
+    return gitdir.parent.parent.parent if gitdir.parent.name == "worktrees" else None
+
+
 def scan_daemon_starts(dirs: Iterable[Path]) -> Dict[str, Any]:
     starts: List[Dict[str, str]] = []
     files = _iter_log_files(dirs)
     for f in files:
         try:
-            size = f.stat().st_size
+            # Streamed line by line (no size cap): the pre-gate start lines this
+            # audit looks for sit at the START of a long-lived append-only log.
             with f.open("rb") as fh:
-                if size > _MAX_LOG_BYTES:
-                    fh.seek(size - _MAX_LOG_BYTES)
-                text = fh.read().decode("utf-8", errors="replace")
+                for raw in fh:
+                    if _START_MARKER not in raw:
+                        continue
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    m = _START_RE.search(line)
+                    if m:
+                        ts = _LINE_TS_RE.match(line)
+                        starts.append({"file": str(f), "engine": m.group(1),
+                                       "time": ts.group(1).replace("T", " ") if ts else "",
+                                       "line": line[:240]})
         except OSError:
             continue
-        for line in text.splitlines():
-            m = _START_RE.search(line)
-            if m:
-                ts = _LINE_TS_RE.match(line.strip())
-                starts.append({"file": str(f), "engine": m.group(1),
-                               "time": ts.group(1).replace("T", " ") if ts else "",
-                               "line": line.strip()[:240]})
     # Chronological, so "last" and the [-10:] cut mean newest across every log
     # file. Lines with no parseable timestamp sort first (oldest).
     starts.sort(key=lambda s: s["time"])
@@ -229,7 +256,8 @@ def _parse_ts(s: Any) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def scan_cap_audit(conn: sqlite3.Connection, burst_seconds: float = 60.0) -> Dict[str, Any]:
+def scan_cap_audit(conn: sqlite3.Connection, burst_seconds: float = 60.0,
+                   min_cycle_rows: int = 10) -> Dict[str, Any]:
     if "sizing_cap_events" not in _tables(conn):
         return {"available": False, "reason": "no sizing_cap_events table"}
     rows = conn.execute("SELECT id, cycle_id, symbol FROM sizing_cap_events").fetchall()
@@ -241,45 +269,50 @@ def scan_cap_audit(conn: sqlite3.Connection, burst_seconds: float = 60.0) -> Dic
         else:
             cycles[cid].append((rid, sym))
     parsed = sorted((t, cid) for cid in cycles if (t := _parse_ts(cid)) is not None)
+    parsed_ids = {cid for _, cid in parsed}
+    # The daemon only ever writes isoformat cycle ids, so any other id is a test row.
+    unparseable = {cid for cid in cycles if cid not in parsed_ids}
     burst_cycles = set()
     for i, (t, cid) in enumerate(parsed):
         for j in (i - 1, i + 1):
             if 0 <= j < len(parsed) and abs((parsed[j][0] - t).total_seconds()) <= burst_seconds:
                 burst_cycles.add(cid)
                 break
-    test_rows = [(rid, sym, cid) for cid in burst_cycles for rid, sym in cycles[cid]]
-    burst_times = sorted(_parse_ts(c) for c in burst_cycles)
+    # A daemon cycle writes one row per universe symbol; a lone test run's cycle
+    # (one module-scoped pipeline run per pytest session) writes one or a few.
+    small_cycles = {cid for cid in parsed_ids if len(cycles[cid]) < min_cycle_rows}
+    test_cycles = burst_cycles | small_cycles | unparseable
+    test_rows = [(rid, sym, cid) for cid in test_cycles for rid, sym in cycles[cid]]
+    burst_times = sorted(t for c in (burst_cycles | small_cycles) if (t := _parse_ts(c)) is not None)
     return {
         "available": True,
         "total_rows": len(rows),
         "rows_without_cycle_id": no_cycle,
         "cycles": len(cycles),
-        "unparseable_cycle_ids": len(cycles) - len(parsed),
+        "unparseable_cycle_ids": len(unparseable),
         "likely_test_rows": len(test_rows),
-        "likely_test_cycles": len(burst_cycles),
+        "likely_test_cycles": len(test_cycles),
+        "likely_test_cycles_by_reason": {
+            "non_timestamp_cycle_id": len(unparseable),
+            "small_cycle": len(small_cycles),
+            "burst": len(burst_cycles),
+        },
         "likely_test_symbols": dict(Counter(s for _, s, _ in test_rows).most_common(10)),
         "likely_test_time_range": (
             [burst_times[0].isoformat(), burst_times[-1].isoformat()] if burst_times else None
         ),
         "plausible_real_rows": len(rows) - no_cycle - len(test_rows),
         "burst_seconds": burst_seconds,
+        "min_cycle_rows": min_cycle_rows,
     }
 
 
 # --------------------------------------------------------------------------- #
 # Driver
 # --------------------------------------------------------------------------- #
-def _sqlite_path(db_url: str) -> Optional[str]:
-    from sqlalchemy.engine import make_url
-
-    url = make_url(db_url)
-    if url.get_backend_name() != "sqlite" or not url.database or url.database == ":memory:":
-        return None
-    return url.database
-
-
 def run(db_path: Optional[str], log_dirs: List[Path], burst_seconds: float,
-        mock_values: Optional[Dict[str, List[float]]] = None) -> Dict[str, Any]:
+        mock_values: Optional[Dict[str, List[float]]] = None,
+        min_cycle_rows: int = 10) -> Dict[str, Any]:
     report: Dict[str, Any] = {"generated_at": datetime.now(timezone.utc).isoformat(),
                               "database": db_path, "log_dirs": [str(d) for d in log_dirs]}
     report["daemon_starts"] = scan_daemon_starts(log_dirs)
@@ -303,7 +336,7 @@ def run(db_path: Optional[str], log_dirs: List[Path], burst_seconds: float,
     try:
         report["forecast_actuals"] = scan_forecast_actuals(conn)
         report["macro_history"] = scan_macro_history(conn, mock_values)
-        report["cap_audit"] = scan_cap_audit(conn, burst_seconds)
+        report["cap_audit"] = scan_cap_audit(conn, burst_seconds, min_cycle_rows)
     except sqlite3.Error as exc:  # e.g. a lock held past busy_timeout mid-scan
         report["db_error"] = f"database read failed: {exc}"
     finally:
@@ -349,13 +382,13 @@ def format_report(r: Dict[str, Any]) -> List[str]:
             L.append(f"   {s}: {v['synthetic_rows']} synthetic of {v['stored_rows']} rows; dates {v['synthetic_date_range'] or '-'}; fetched {v['synthetic_fetched_at_range'] or '-'}; sources {v['synthetic_sources'] or '-'}")
     L.append("")
     c = r["cap_audit"]
-    L.append("4. sizing_cap_events: likely leaked test rows (cycles within "
-             f"{c.get('burst_seconds', '?')}s of another cycle)")
+    L.append("4. sizing_cap_events: likely leaked test rows (non-timestamp cycle id, fewer than "
+             f"{c.get('min_cycle_rows', '?')} rows, or within {c.get('burst_seconds', '?')}s of another cycle)")
     if not c["available"]:
         L.append(f"   unavailable: {c['reason']}")
     else:
         L.append(f"   {c['total_rows']} rows in {c['cycles']} cycles ({c['rows_without_cycle_id']} without cycle_id, {c['unparseable_cycle_ids']} unparseable cycle ids)")
-        L.append(f"   likely test: {c['likely_test_rows']} rows in {c['likely_test_cycles']} cycles; symbols {c['likely_test_symbols'] or '-'}; time {c['likely_test_time_range'] or '-'}")
+        L.append(f"   likely test: {c['likely_test_rows']} rows in {c['likely_test_cycles']} cycles {c['likely_test_cycles_by_reason']}; symbols {c['likely_test_symbols'] or '-'}; time {c['likely_test_time_range'] or '-'}")
         L.append(f"   plausible real: {c['plausible_real_rows']} rows")
     L.append("")
     L.append("Nothing was changed. Findings are reports only; cleanup is a separate, explicit step.")
@@ -369,6 +402,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--log-dir", action="append", default=[],
                    help="extra directory to scan for daemon logs (repeatable)")
     p.add_argument("--burst-seconds", type=float, default=60.0)
+    p.add_argument("--min-cycle-rows", type=int, default=10,
+                   help="cap-audit cycles with fewer rows are reported as likely test rows")
     args = p.parse_args(argv)
 
     from settings import settings
@@ -376,15 +411,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.db:
         db_path: Optional[str] = args.db
     else:
-        from db_config import resolve_database_url
+        from db_config import resolve_database_url, sqlite_file_path
 
-        db_path = _sqlite_path(resolve_database_url())
+        db_path = sqlite_file_path(resolve_database_url())
     dirs = [Path(d) for d in args.log_dir]
+    main_root = _main_checkout_root(_REPO_ROOT)
     for d in (getattr(settings, "OUTPUT_DIR", None), _REPO_ROOT / "output",
+              main_root / "output" if main_root else None,
               Path(settings.LOCAL_DATA_ROOT) / "logs"):
         if d is not None:
             dirs.append(Path(d))
-    report = run(db_path, dirs, args.burst_seconds)
+    report = run(db_path, dirs, args.burst_seconds, min_cycle_rows=args.min_cycle_rows)
     if args.json:
         print(json.dumps(report, indent=2, default=str))
     else:

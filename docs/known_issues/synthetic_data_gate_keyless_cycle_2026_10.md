@@ -112,8 +112,13 @@ Mock-only date (a holiday, or today before FRED publishes) stays until deleted b
    from $10 makes the row near-certain; a forecast near $10 is reported as ambiguous;
 3. `macro_history` values equal to `MockDataEngine.fetch_macro_history()`'s fixed-seed series (real FRED
    values have 2-3 decimals, the generated ones are full-precision floats);
-4. `sizing_cap_events` rows in cycles seconds apart, which are leaked test runs rather than daemon cycles
-   (a timing heuristic, reported as "likely").
+4. `sizing_cap_events` rows that are leaked test runs rather than daemon cycles, reported as "likely":
+   a cycle_id that is not an ISO timestamp (the daemon writes only those), a cycle with fewer than
+   `--min-cycle-rows` (default 10) rows (live daemon cycles have 26+, a test run's one or a few), or a
+   cycle seconds from another one.
+
+Log files are streamed in full (the 465 MB `stack_daemon.log` included, whose oldest lines are the
+pre-gate ones), and the main checkout's `output/` is scanned too when the script runs from a worktree.
 
 It changes nothing; cleanup stays a separate, explicit step.
 
@@ -125,7 +130,8 @@ synthetic-cycle writes) therefore ran before either redirect: every test run wro
 `sizing_cap_events` row into the real `quant_platform.db` and overwrote today's real
 `ml_feature_cache/features_<YYYYMMDD>.parquet`. Measured by diffing `LOCAL_DATA_ROOT` around a run of
 that one file. A session-scoped baseline in the root `conftest.py`
-(`_session_baseline_store_isolation`) now redirects both before any module fixture runs;
+(`_session_baseline_store_isolation`) now redirects the cap-audit DB before any module fixture runs
+(the PIT cache is covered by the `LOCAL_DATA_ROOT` redirect below);
 `tests/test_audit_synthetic_data_leftovers.py::TestModuleScopedFixturesAreIsolated` pins it (fails
 without the fixture).
 
@@ -139,7 +145,10 @@ Follow-up (2026-11-15, review of #1158): patching writers one at a time leaves t
 exposed, so the root `conftest.py` now also sets `LOCAL_DATA_ROOT` to a temp dir as an environment
 variable before any import, the way it already did for `OUTPUT_DIR`. It is overridden even when the
 shell exports a value, since that value is usually the real root. The per-store fixtures stay as a
-second layer. The same review made the audit script read rotated logs (`investyo.log.1`..`.5`), order
+second layer. That redirect does not reach a store that hardcodes `~/.stockpy_local` (the
+runtime-flags store, which has its own `INVESTYO_RUNTIME_FLAGS_PATH` override and is now in the session
+baseline too) or an explicit `DATABASE_URL` in `.env` (why the cap-audit and RLHF DB redirects stay).
+Each pytest process removes its temp root at exit. The same review made the audit script read rotated logs (`investyo.log.1`..`.5`), order
 daemon starts by their timestamp, report an unreadable or locked database instead of raising, and
 exit 2 whenever no database check ran.
 
