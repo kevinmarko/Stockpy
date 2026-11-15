@@ -101,6 +101,40 @@ rule (d)) is unchanged. No tool exists for fabricated `macro_history` rows: the 
 `(series_id, date)`, so a later real top-up overwrites them only on dates FRED itself returns, and a
 Mock-only date (a holiday, or today before FRED publishes) stays until deleted by hand.
 
+## Finding what a past keyless cycle left behind (2026-11-15)
+
+`python scripts/audit_synthetic_data_leftovers.py` (READ-ONLY: SQLite `mode=ro`, logs only read) reports:
+
+1. every daemon start line and which data engine it used (`data_engine=MockDataEngine` means that whole
+   daemon run was synthetic);
+2. forecast-ledger rows whose `actual_price` is exactly `10.0`, the `MockDataEngine` close, which
+   `clean_forecast_ledger.py` rule (d) cannot see because it checks forecast prices only. A forecast far
+   from $10 makes the row near-certain; a forecast near $10 is reported as ambiguous;
+3. `macro_history` values equal to `MockDataEngine.fetch_macro_history()`'s fixed-seed series (real FRED
+   values have 2-3 decimals, the generated ones are full-precision floats);
+4. `sizing_cap_events` rows in cycles seconds apart, which are leaked test runs rather than daemon cycles
+   (a timing heuristic, reported as "likely").
+
+It changes nothing; cleanup stays a separate, explicit step.
+
+## Module-scoped test fixtures still leaked (fixed 2026-11-15)
+
+The two isolation fixtures added with the follow-up are per-test, and pytest builds module-scoped
+fixtures first. `tests/test_orchestrator_e2e.py`'s module-scoped `orchestrator_run` (which opts back into
+synthetic-cycle writes) therefore ran before either redirect: every test run wrote one
+`sizing_cap_events` row into the real `quant_platform.db` and overwrote today's real
+`ml_feature_cache/features_<YYYYMMDD>.parquet`. Measured by diffing `LOCAL_DATA_ROOT` around a run of
+that one file. A session-scoped baseline in the root `conftest.py`
+(`_session_baseline_store_isolation`) now redirects both before any module fixture runs;
+`tests/test_audit_synthetic_data_leftovers.py::TestModuleScopedFixturesAreIsolated` pins it (fails
+without the fixture).
+
+The same before/after diff of a full offline run then found two more implicit-default writers with no
+isolation at all: a bare `RlhfCalibrationStore()` added one `rlhf_calibration_proposals` row to the real
+DB per run, and `data.portfolio_sync._CACHE_PATH` (built from `LOCAL_DATA_ROOT` at import) rewrote the
+real `robinhood_cache/sync_report.json`. `_isolate_rlhf_store_and_sync_report_in_tests` redirects both per
+test and the session baseline covers them for wider-scoped fixtures.
+
 ## Still unverified
 
 - Whether the live daemon has `FRED_API_KEY` set (so whether anything was ever exposed). The operator

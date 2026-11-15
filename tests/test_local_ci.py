@@ -114,7 +114,7 @@ class TestStepTable:
         assert '-m not network and not slow' in by["offline"] and "--dist loadgroup" in by["offline"]
         assert "--timeout=180" in by["offline"]
         assert "-m slow and not network" in by["slow"] and "--timeout=600" in by["slow"]
-        assert "-r . -x ./tests,./webapp,./.venv,./node_modules,./legacy -ll -ii" in by["bandit"]
+        assert "-r . -x ./tests,./webapp,./.venv,./node_modules,./legacy,./.claude/worktrees -ll -ii" in by["bandit"]
         assert "--fail-on HIGH" in by["ml-audit"]
         assert "pip-audit --desc --path /venv/lib/python3.12/site-packages" in by["pip-audit"]
         nightly = next(s for s in _steps() if s.id == "nightly")

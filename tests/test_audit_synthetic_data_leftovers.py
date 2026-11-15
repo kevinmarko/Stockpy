@@ -1,0 +1,257 @@
+"""Tests for scripts/audit_synthetic_data_leftovers.py (read-only audit of what
+pre-gate synthetic cycles and leaked test runs left in the live data), plus the
+regression test for the module-scoped-fixture leak that the session baseline
+in the root conftest.py closes.
+"""
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from scripts import audit_synthetic_data_leftovers as audit
+
+
+# --------------------------------------------------------------------------- #
+# Fixtures
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def db(tmp_path: Path) -> Path:
+    path = tmp_path / "quant_platform.db"
+    c = sqlite3.connect(path)
+    c.executescript(
+        """
+        CREATE TABLE forecast_errors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL,
+            model_name TEXT NOT NULL, horizon_days INTEGER NOT NULL,
+            forecast_ts TEXT NOT NULL, forecast_price REAL NOT NULL,
+            actual_price REAL, squared_error REAL, forecast_lower REAL,
+            forecast_upper REAL, recorded_at TEXT NOT NULL, forecast_day TEXT,
+            gate_fallback INTEGER, gate_admitted TEXT);
+        CREATE TABLE macro_history (
+            series_id TEXT NOT NULL, date TEXT NOT NULL, value REAL,
+            source TEXT NOT NULL, fetched_at TEXT NOT NULL,
+            PRIMARY KEY (series_id, date));
+        CREATE TABLE sizing_cap_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp DATETIME NOT NULL,
+            cycle_id VARCHAR(64), symbol VARCHAR(20) NOT NULL,
+            strategy_id VARCHAR(64), raw_weight FLOAT, final_weight FLOAT,
+            binding_constraint VARCHAR(40), was_capped BOOLEAN NOT NULL);
+        """
+    )
+    fe = [
+        # near-certain: real AAPL forecast stamped with the mock $10 close
+        ("AAPL", "arima", 10, "2026-09-01T14:00:00+00:00", 230.0, 10.0),
+        ("AAPL", "blend", 30, "2026-09-02T14:00:00+00:00", 232.0, 10.0),
+        # ambiguous: a ~$10 stock that really closed at 10.00
+        ("AGNC", "arima", 10, "2026-09-01T14:00:00+00:00", 9.8, 10.0),
+        # clean
+        ("MSFT", "arima", 10, "2026-09-01T14:00:00+00:00", 410.0, 415.2),
+        ("MSFT", "arima", 30, "2026-10-01T14:00:00+00:00", 412.0, None),
+    ]
+    c.executemany(
+        "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
+        "forecast_price, actual_price, recorded_at) VALUES (?,?,?,?,?,?, 'x')", fe)
+    c.commit()
+    c.close()
+    return path
+
+
+MOCK_VALUES = {"VIXCLS": sorted([15.012345678901, 15.123456789012, 14.987654321098]),
+               "T10Y2Y": sorted([0.501234567891, 0.498765432109])}
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(path)
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# 2. Forecast actuals
+# --------------------------------------------------------------------------- #
+class TestForecastActuals:
+    def test_splits_near_certain_from_ambiguous(self, db: Path) -> None:
+        with _connect(db) as c:
+            r = audit.scan_forecast_actuals(c)
+        assert r["available"] is True
+        assert r["matured_rows"] == 4
+        assert r["near_certain"]["rows"] == 2
+        assert r["near_certain"]["symbols"] == {"AAPL": 2}
+        assert r["ambiguous"]["rows"] == 1
+        assert r["ambiguous"]["symbols"] == {"AGNC": 1}
+
+    def test_clean_ledger_reports_zero(self, db: Path) -> None:
+        with _connect(db) as c:
+            c.execute("DELETE FROM forecast_errors WHERE actual_price = 10.0")
+            r = audit.scan_forecast_actuals(c)
+        assert r["near_certain"]["rows"] == 0 and r["ambiguous"]["rows"] == 0
+        assert r["near_certain"]["forecast_ts_range"] is None
+
+    def test_missing_table_is_unavailable_not_zero(self, tmp_path: Path) -> None:
+        with sqlite3.connect(tmp_path / "empty.db") as c:
+            r = audit.scan_forecast_actuals(c)
+        assert r == {"available": False, "reason": "no forecast_errors table"}
+
+
+# --------------------------------------------------------------------------- #
+# 3. Macro history
+# --------------------------------------------------------------------------- #
+class TestMacroHistory:
+    def test_flags_only_exact_mock_values(self, db: Path) -> None:
+        with _connect(db) as c:
+            c.executemany(
+                "INSERT INTO macro_history VALUES (?,?,?,?,?)",
+                [("VIXCLS", "2026-09-01", 15.012345678901, "fred", "2026-09-01T10:00"),
+                 ("VIXCLS", "2026-09-02", 15.123456789012, "fred", "2026-09-02T10:00"),
+                 ("VIXCLS", "2026-09-03", 15.01, "fred", "2026-09-03T10:00"),       # real-looking
+                 ("T10Y2Y", "2026-09-01", 0.501234567891, "fred", "2026-09-01T10:00"),
+                 ("T10Y2Y", "2026-09-02", 0.50, "fred", "2026-09-02T10:00")],     # real-looking
+            )
+            r = audit.scan_macro_history(c, MOCK_VALUES)
+        v, t = r["series"]["VIXCLS"], r["series"]["T10Y2Y"]
+        assert (v["stored_rows"], v["synthetic_rows"]) == (3, 2)
+        assert v["synthetic_date_range"] == ["2026-09-01", "2026-09-02"]
+        assert v["synthetic_sources"] == {"fred": 2}
+        assert (t["stored_rows"], t["synthetic_rows"]) == (2, 1)
+
+    def test_real_mock_series_is_deterministic(self) -> None:
+        # The detection relies on MockDataEngine's macro history being the
+        # same values on every call (fixed seed); pin that assumption.
+        a, b = audit.mock_macro_values(), audit.mock_macro_values()
+        assert a == b
+        assert len(a["VIXCLS"]) == 500 and len(a["T10Y2Y"]) == 500
+
+
+# --------------------------------------------------------------------------- #
+# 4. Cap audit
+# --------------------------------------------------------------------------- #
+class TestCapAudit:
+    def _insert(self, c: sqlite3.Connection, cycle_id, symbol: str) -> None:
+        c.execute("INSERT INTO sizing_cap_events (timestamp, cycle_id, symbol, final_weight, "
+                  "was_capped) VALUES ('2026-11-10 00:00:00', ?, ?, 0.0, 0)", (cycle_id, symbol))
+
+    def test_burst_cycles_are_flagged_spaced_cycles_are_not(self, db: Path) -> None:
+        with _connect(db) as c:
+            # test-like burst: three cycles 5s apart
+            for cid in ("2026-11-10T02:40:00+00:00", "2026-11-10T02:40:05+00:00",
+                        "2026-11-10T02:40:10+00:00"):
+                self._insert(c, cid, "AAPL")
+            # real-like: daemon cycles an hour apart
+            self._insert(c, "2026-11-11T14:00:00+00:00", "NVDA")
+            self._insert(c, "2026-11-11T14:00:00+00:00", "AMD")
+            self._insert(c, "2026-11-11T15:00:00+00:00", "NVDA")
+            self._insert(c, None, "SPY")
+            self._insert(c, "not-a-timestamp", "SPY")
+            r = audit.scan_cap_audit(c, burst_seconds=60)
+        assert r["total_rows"] == 8
+        assert r["likely_test_rows"] == 3 and r["likely_test_cycles"] == 3
+        assert r["likely_test_symbols"] == {"AAPL": 3}
+        assert r["rows_without_cycle_id"] == 1
+        assert r["unparseable_cycle_ids"] == 1
+        assert r["plausible_real_rows"] == 4  # 3 real-like + 1 unparseable (not flagged)
+
+
+# --------------------------------------------------------------------------- #
+# 1. Daemon start lines
+# --------------------------------------------------------------------------- #
+class TestDaemonStarts:
+    def test_counts_engines_and_surfaces_mock_starts(self, tmp_path: Path) -> None:
+        logs = tmp_path / "output"
+        logs.mkdir()
+        (logs / "stack_daemon.log").write_text(
+            "2026-10-01 INFO OrchestratorDaemon started: engines warm, data_engine=MockDataEngine, interval_seconds=0\n"
+            "noise\n"
+            "2026-10-02 INFO OrchestratorDaemon started: engines warm, data_engine=DataEngine, interval_seconds=3600\n"
+        )
+        (logs / "other.txt").write_text(
+            "OrchestratorDaemon started: engines warm, data_engine=MockDataEngine\n")  # wrong suffix
+        r = audit.scan_daemon_starts([logs, tmp_path / "missing"])
+        assert r["log_files_scanned"] == 1
+        assert r["by_engine"] == {"MockDataEngine": 1, "DataEngine": 1}
+        assert len(r["mock_starts"]) == 1
+        assert r["last_starts"][-1]["engine"] == "DataEngine"
+
+
+# --------------------------------------------------------------------------- #
+# Driver: read-only, report text
+# --------------------------------------------------------------------------- #
+class TestRunIsReadOnly:
+    def test_run_never_modifies_the_database(self, db: Path, tmp_path: Path) -> None:
+        before = _sha(db)
+        r = audit.run(str(db), [tmp_path], 60.0, MOCK_VALUES)
+        assert _sha(db) == before
+        assert "db_error" not in r
+        text = "\n".join(audit.format_report(r))
+        assert "near-certain (forecast far from $10): 2 rows" in text
+        assert "Nothing was changed." in text
+
+    def test_connection_is_opened_read_only(self, db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        opened = []
+        real_connect = sqlite3.connect
+
+        def spy(target, *a, **kw):
+            opened.append((str(target), kw.get("uri")))
+            return real_connect(target, *a, **kw)
+
+        monkeypatch.setattr(audit.sqlite3, "connect", spy)
+        audit.run(str(db), [], 60.0, MOCK_VALUES)
+        assert opened and all(t.endswith("?mode=ro") and uri for t, uri in opened)
+
+    def test_missing_database_is_reported(self, tmp_path: Path) -> None:
+        r = audit.run(str(tmp_path / "nope.db"), [], 60.0, MOCK_VALUES)
+        assert "database file not found" in r["db_error"]
+        assert "Database checks skipped" in "\n".join(audit.format_report(r))
+
+    def test_non_sqlite_url_is_not_read(self) -> None:
+        assert audit._sqlite_path("postgresql://u@h/db") is None
+        assert audit._sqlite_path("sqlite:///:memory:") is None
+        assert audit._sqlite_path("sqlite:////abs/quant_platform.db") == "/abs/quant_platform.db"
+
+
+# --------------------------------------------------------------------------- #
+# Regression: module-scoped fixtures must not see the operator's real stores
+# --------------------------------------------------------------------------- #
+@pytest.fixture(scope="module")
+def _module_scope_store_targets():
+    """Runs at MODULE scope, i.e. before any function-scoped autouse fixture,
+    exactly like tests/test_orchestrator_e2e.py's orchestrator_run."""
+    import data.portfolio_sync as ps
+    import ml.data.store as pit_store
+    import rlhf_calibration_store as rlhf
+    import sizing.cap_audit_store as cas
+
+    return {
+        "cap_url": cas.resolve_database_url(),
+        "pit_dir": Path(pit_store._CACHE_DIR),
+        "rlhf_url": rlhf.resolve_database_url(),
+        "sync_report": Path(ps._CACHE_PATH),
+    }
+
+
+class TestModuleScopedFixturesAreIsolated:
+    def test_stores_point_at_session_temp_dirs(self, _module_scope_store_targets) -> None:
+        from settings import settings
+
+        t = _module_scope_store_targets
+        real_root = str(Path(settings.LOCAL_DATA_ROOT).resolve())
+        assert "session_cap_audit.db" in t["cap_url"], t["cap_url"]
+        assert "session_rlhf.db" in t["rlhf_url"], t["rlhf_url"]
+        assert t["pit_dir"].name == "session_pit_feature_cache"
+        assert t["sync_report"].name == "session_sync_report.json"
+        for value in (t["cap_url"], t["rlhf_url"], str(t["pit_dir"].resolve()),
+                      str(t["sync_report"].resolve())):
+            assert real_root not in value, value
+
+
+class TestPerTestRedirects:
+    def test_rlhf_and_sync_report_are_per_test(self, tmp_path: Path) -> None:
+        import data.portfolio_sync as ps
+        import rlhf_calibration_store as rlhf
+
+        assert str(tmp_path) in rlhf.resolve_database_url()
+        assert Path(ps._CACHE_PATH).parent == tmp_path
