@@ -31,6 +31,18 @@ if not os.environ.get("OUTPUT_DIR"):
 
     os.environ["OUTPUT_DIR"] = tempfile.mkdtemp(prefix="stockpy_test_output_")
 
+# The same for LOCAL_DATA_ROOT (~/.stockpy_local): the live DB, caches,
+# rate-limiter state files and logs all derive their paths from it, many at
+# import time. Six writers leaked into it one by one (2026-11-15,
+# docs/known_issues/synthetic_data_gate_keyless_cycle_2026_10.md); pointing
+# the root itself at a throwaway directory closes the whole class, including
+# stores added later. Always overridden, unlike OUTPUT_DIR: the operator's
+# shell may export the REAL root, and honoring it would reopen every leak.
+# The per-store fixtures below stay as a second layer.
+import tempfile as _tempfile  # noqa: E402
+
+os.environ["LOCAL_DATA_ROOT"] = _tempfile.mkdtemp(prefix="stockpy_test_local_data_root_")
+
 def _field_default(model_cls: type, name: str) -> Any:
     """The TRUE coded default for a Settings field, independent of .env, real
     shell env, and output/runtime_flags.json.

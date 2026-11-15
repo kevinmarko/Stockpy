@@ -135,6 +135,14 @@ DB per run, and `data.portfolio_sync._CACHE_PATH` (built from `LOCAL_DATA_ROOT` 
 real `robinhood_cache/sync_report.json`. `_isolate_rlhf_store_and_sync_report_in_tests` redirects both per
 test and the session baseline covers them for wider-scoped fixtures.
 
+Follow-up (2026-11-15, review of #1158): patching writers one at a time leaves the next new store
+exposed, so the root `conftest.py` now also sets `LOCAL_DATA_ROOT` to a temp dir as an environment
+variable before any import, the way it already did for `OUTPUT_DIR`. It is overridden even when the
+shell exports a value, since that value is usually the real root. The per-store fixtures stay as a
+second layer. The same review made the audit script read rotated logs (`investyo.log.1`..`.5`), order
+daemon starts by their timestamp, report an unreadable or locked database instead of raising, and
+exit 2 whenever no database check ran.
+
 ## Still unverified
 
 - Whether the live daemon has `FRED_API_KEY` set (so whether anything was ever exposed). The operator

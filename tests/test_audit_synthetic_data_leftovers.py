@@ -176,6 +176,24 @@ class TestDaemonStarts:
         assert len(r["mock_starts"]) == 1
         assert r["last_starts"][-1]["engine"] == "DataEngine"
 
+    def test_rotated_backups_are_scanned_and_starts_sort_by_time(self, tmp_path: Path) -> None:
+        # alerting.py's RotatingFileHandler keeps investyo.log.1 .. .5; the
+        # oldest (pre-gate) start lines live there. Two directories whose path
+        # order disagrees with time order: "last" must still be the newest.
+        a, b = tmp_path / "a_logs", tmp_path / "b_logs"
+        a.mkdir()
+        b.mkdir()
+        line = "{ts}  INFO      x — OrchestratorDaemon started: engines warm, data_engine={eng}, interval_seconds=0\n"
+        (a / "investyo.log").write_text(line.format(ts="2026-11-14 09:00:00", eng="DataEngine"))
+        (a / "investyo.log.3").write_text(line.format(ts="2026-09-20 09:00:00", eng="MockDataEngine"))
+        (b / "stack_daemon.log").write_text(line.format(ts="2026-10-01 09:00:00", eng="DataEngine"))
+        r = audit.scan_daemon_starts([a, b])
+        assert r["log_files_scanned"] == 3
+        assert r["by_engine"] == {"MockDataEngine": 1, "DataEngine": 2}
+        assert [s["time"] for s in r["last_starts"]] == [
+            "2026-09-20 09:00:00", "2026-10-01 09:00:00", "2026-11-14 09:00:00"]
+        assert r["mock_starts"][0]["file"].endswith("investyo.log.3")
+
 
 # --------------------------------------------------------------------------- #
 # Driver: read-only, report text
@@ -206,6 +224,14 @@ class TestRunIsReadOnly:
         r = audit.run(str(tmp_path / "nope.db"), [], 60.0, MOCK_VALUES)
         assert "database file not found" in r["db_error"]
         assert "Database checks skipped" in "\n".join(audit.format_report(r))
+
+    def test_unreadable_database_is_reported_not_raised(self, tmp_path: Path) -> None:
+        # connect() is lazy; a corrupt/locked file must surface as db_error,
+        # not as a traceback from inside the first scan.
+        bad = tmp_path / "corrupt.db"
+        bad.write_bytes(b"this is not a sqlite database" * 100)
+        r = audit.run(str(bad), [], 60.0, MOCK_VALUES)
+        assert "could not open database read-only" in r["db_error"]
 
     def test_non_sqlite_url_is_not_read(self) -> None:
         assert audit._sqlite_path("postgresql://u@h/db") is None
@@ -255,3 +281,51 @@ class TestPerTestRedirects:
 
         assert str(tmp_path) in rlhf.resolve_database_url()
         assert Path(ps._CACHE_PATH).parent == tmp_path
+
+
+# --------------------------------------------------------------------------- #
+# main(): the path the operator actually runs
+# --------------------------------------------------------------------------- #
+class TestMain:
+    def test_text_report_and_exit_zero(self, db: Path, tmp_path: Path,
+                                       monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        monkeypatch.setattr(audit, "mock_macro_values", lambda: MOCK_VALUES)
+        monkeypatch.setattr(audit, "_REPO_ROOT", tmp_path)  # keep the repo's output/ out of the count
+        logs = tmp_path / "extra_logs"
+        logs.mkdir()
+        (logs / "d.log").write_text(
+            "2026-11-01 08:00:00 OrchestratorDaemon started: engines warm, data_engine=DataEngine\n")
+        assert audit.main(["--db", str(db), "--log-dir", str(logs)]) == 0
+        out = capsys.readouterr().out
+        assert "1 start line(s)" in out
+        assert "near-certain (forecast far from $10): 2 rows" in out
+
+    def test_json_output_parses(self, db: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        import json
+
+        monkeypatch.setattr(audit, "mock_macro_values", lambda: MOCK_VALUES)
+        assert audit.main(["--db", str(db), "--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["forecast_actuals"]["near_certain"]["rows"] == 2
+        assert data["cap_audit"]["available"] is True
+
+    def test_missing_db_exits_two(self, tmp_path: Path, capsys) -> None:
+        assert audit.main(["--db", str(tmp_path / "nope.db")]) == 2
+        assert "database file not found" in capsys.readouterr().out
+
+    def test_non_sqlite_url_exits_two(self, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        # Nothing was checked, so it must not look like a clean audit.
+        import db_config
+
+        monkeypatch.setattr(db_config, "resolve_database_url", lambda: "postgresql://u@h/db")
+        assert audit.main([]) == 2
+        assert "not a SQLite file" in capsys.readouterr().out
+
+    def test_default_resolution_reads_the_configured_sqlite_db(
+            self, db: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        import db_config
+
+        monkeypatch.setattr(audit, "mock_macro_values", lambda: MOCK_VALUES)
+        monkeypatch.setattr(db_config, "resolve_database_url", lambda: f"sqlite:///{db}")
+        assert audit.main([]) == 0
+        assert f"Database: {db}" in capsys.readouterr().out
