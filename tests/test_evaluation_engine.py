@@ -178,6 +178,55 @@ class TestCalculateEdgeRatio:
         assert out["MFE"] == pytest.approx(0.12, abs=1e-9)
         assert out["MAE"] == pytest.approx(0.05, abs=1e-9)
 
+    @staticmethod
+    def _logged_payloads(monkeypatch):
+        import json as _json
+
+        import evaluation_engine as ee_mod
+
+        captured = []
+
+        class _Tel:
+            def info(self, msg, *a, **k):
+                captured.append(msg)
+
+            def warning(self, *a, **k):
+                pass
+
+            def debug(self, *a, **k):
+                pass
+
+        monkeypatch.setattr(ee_mod, "telemetry", _Tel())
+
+        def payloads():
+            out = []
+            for m in captured:
+                try:
+                    d = _json.loads(m)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(d, dict) and d.get("metric") == "post_trade_evaluation":
+                    out.append(d)
+            return out
+        return payloads
+
+    def test_log_payload_carries_the_symbol(self, monkeypatch):
+        """observability/trade_postmortem.py joins MFE/MAE on the logged symbol;
+        logging it changes no metric."""
+        payloads = self._logged_payloads(monkeypatch)
+        out = _engine().calculate_edge_ratio(self._history(), 100.0, "2026-06-20",
+                                             "2026-06-24", symbol="aapl")
+        (p,) = payloads()
+        assert p["symbol"] == "AAPL"
+        assert p["mfe"] == pytest.approx(out["MFE"]) and p["mae"] == pytest.approx(out["MAE"])
+        assert p["entry_date"] == "2026-06-20" and p["exit_date"] == "2026-06-24"
+
+    def test_log_payload_symbol_is_null_when_not_passed(self, monkeypatch):
+        payloads = self._logged_payloads(monkeypatch)
+        _engine().calculate_edge_ratio(self._history(), 100.0, "2026-06-20", "2026-06-24")
+        (p,) = payloads()
+        assert p["symbol"] is None
+
 
 # ===========================================================================
 # TestCalculateEdgeRatioIntradayOptIn -- Phase-1 audit item B2

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "724b3a7809636c71f834827d4ac035c09c5e2e83",
+    "git_commit": "950fe1101aaff6a45a99ec0c558cb4156bf44475",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2958,7 +2958,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 380,
+    "files_scanned": 382,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2986,11 +2986,11 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 734,
+      "total_reads": 738,
       "distinct_fields": 255,
       "counts": {
-        "OUTPUT_DIR": 109,
-        "LOCAL_DATA_ROOT": 26,
+        "OUTPUT_DIR": 111,
+        "LOCAL_DATA_ROOT": 28,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
         "DEFAULT_TICKERS": 11,
@@ -3247,7 +3247,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 303,
+      "total_reads": 305,
       "distinct_fields": 173,
       "counts": {
         "FMP_API_KEY": 15,
@@ -3275,6 +3275,7 @@
         "FORECAST_SKILL_WINDOW_DAYS": 3,
         "HISTORICAL_STORE_ENABLED": 3,
         "MCP_DATABASE_URL_RO": 3,
+        "OUTPUT_DIR": 3,
         "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": 3,
         "RAG_PORTFOLIO_CONTEXT_ENABLED": 3,
         "ROBINHOOD_EXECUTION_MODE": 3,
@@ -3282,6 +3283,7 @@
         "BARS_BACKFILL_DAYS": 2,
         "CLOSED_POSITION_RETENTION_DAYS": 2,
         "DAEMON_AGENTIC_QUEUE_MODE": 2,
+        "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT": 2,
         "DB_MAX_OVERFLOW": 2,
         "DB_POOL_SIZE": 2,
         "FMP_FALLBACK_ENABLED": 2,
@@ -3299,7 +3301,6 @@
         "META_LABEL_MIN_CONFIDENCE": 2,
         "OPAL_RESEARCH_PROVIDER": 2,
         "OPTIONS_RISK_FREE_RATE": 2,
-        "OUTPUT_DIR": 2,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 2,
         "SENTIMENT_LLM_VERIFICATION_ENABLED": 2,
         "SNAPSHOT_CONVICTION_DELTA_THRESHOLD": 2,
@@ -3316,7 +3317,6 @@
         "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED": 1,
         "CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS": 1,
         "DATABASE_URL": 1,
-        "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT": 1,
         "DATA_FETCH_PARTIAL_MIN_COVERAGE": 1,
         "DUAL_MOMENTUM_RISKY_ASSETS": 1,
         "DUAL_MOMENTUM_SAFE_ASSET": 1,
