@@ -1655,6 +1655,30 @@ nothing to your phone), turns on both timers, and lists anything that would
 still stop the agents from running. `--check` shows that list without changing
 anything; `--uninstall` turns both timers off.
 
+### Catalyst calendar and analyst revisions (agent tools)
+
+Two read-only commands the agents (and you) can run from the repo folder. Neither
+places, sizes or blocks an order.
+
+- **What's coming up for the queued stocks?**
+  `.venv/bin/python -m data.catalyst_calendar --json` lists, for every symbol in the
+  execution queue (or `--symbols AAPL,MSFT`), the next earnings date, ex-dividend and
+  payment dates, and high-impact US macro releases over the next 10 days (`--days N`).
+  Every item says where it came from (FMP) and when it was read. If a date can't be
+  read, it says "unavailable" and why (no FMP key, not on your FMP plan, bad data); it
+  never guesses. "none_listed" for earnings means FMP shows no future date, not that
+  there is none. Add `--rh-earnings <run>/inputs/earnings.json` to compare with
+  Robinhood's dates: a mismatch is flagged with both dates, never resolved for you.
+  If the macro list is marked "partial", some releases had no impact rating, so an
+  empty list doesn't mean a quiet week.
+- **Have analysts changed their view?** FMP only shows today's consensus, so the
+  platform keeps dated copies. `.venv/bin/python -m data.analyst_revisions snapshot`
+  saves one for every tracked symbol (it skips symbols saved in the last 20 hours);
+  `.venv/bin/python -m data.analyst_revisions report --days 30 --json` shows how the
+  price target and buy/hold/sell counts moved between saved copies, with both dates.
+  Until a symbol has two saved copies it says "insufficient history". Nothing runs the
+  snapshot automatically yet; schedule it yourself (daily after the close is enough).
+
 ## In-App Help & Glossary
 
 The web app's **Help & Glossary** screen (`/help`) gives instant access to every concept in
