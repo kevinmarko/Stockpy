@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "a34bb6f650012cd59b5b585cb22d0539f70f67da",
+    "git_commit": "11618ba406d2ce85b416b6091e42341e7b0b3dd4",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2933,7 +2933,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 374,
+    "files_scanned": 375,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2961,10 +2961,10 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 730,
+      "total_reads": 731,
       "distinct_fields": 254,
       "counts": {
-        "OUTPUT_DIR": 106,
+        "OUTPUT_DIR": 107,
         "LOCAL_DATA_ROOT": 26,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
@@ -3452,7 +3452,7 @@
         },
         {
           "file": "execution/agentic_preflight.py",
-          "line": 853,
+          "line": 867,
           "expr": "getattr(settings, name)"
         },
         {

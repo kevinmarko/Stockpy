@@ -4,8 +4,11 @@
 # =============================================================================
 #
 # Installs (or removes) the two launchd jobs of the agentic Robinhood system:
-#   • com.investyo.rh-agentic-cycle   every 15 min: gate, then the four agents
-#                                     (Scout, Analyst, Risk, Trader)
+#   • com.investyo.rh-agentic-cycle   weekdays every 15 min, 09:30-15:30 local
+#                                     time (this Mac is assumed to be on US
+#                                     Eastern time; --check warns if not): gate,
+#                                     then the four agents (Risk, Scout +
+#                                     Analyst, Trader)
 #   • com.investyo.rh-agentic-review  weekdays 16:40: Agent 5 (Reviewer)
 #
 # Separate from install_schedule.command on purpose: that one never starts the
@@ -29,7 +32,10 @@
 #      and claude's folder first on PATH (scripts/agentic_timers.py render),
 #      lints it, then unloads any old copy and loads the new one.
 #   4. Prints what would still stop a cycle (mode off, no cap, queue writer not
-#      primary, kill switch on).
+#      primary, kill switch on, this Mac's clock not on US Eastern time).
+#
+# Re-run it after pulling a change to either plist template: an installed copy
+# keeps its old schedule until it is rendered and loaded again.
 #
 # STOP everything: ./scripts/install_agentic_timers.command --uninstall
 # (or the kill switch: python -m execution.kill_switch --activate).
@@ -56,7 +62,7 @@ while [[ $# -gt 0 ]]; do
         --claude) shift; CLAUDE_ARG="${1:-}"; [[ -z "$CLAUDE_ARG" ]] && { echo "--claude needs a path"; exit 2; } ;;
         --check) ACTION="check" ;;
         --uninstall) ACTION="uninstall" ;;
-        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
         *) echo "Unknown argument: $1 (see --help)"; exit 2 ;;
     esac
     shift

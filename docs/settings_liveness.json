@@ -91,7 +91,7 @@
     {
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
-      "line": 853,
+      "line": 867,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -131,7 +131,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 374,
+  "files_scanned": 375,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -450,7 +450,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 822,
+    "attr": 823,
     "factory_param": 4,
     "getattr_const": 301,
     "os_environ": 2

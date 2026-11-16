@@ -2,7 +2,7 @@
 name: rh-risk-manager
 model: opus
 description: Agent 3 ("Portfolio & Risk Manager") of the four-agent Robinhood plan (.claude/robinhood_four_agent_trading_implementation_plan.md). Read-only. Fetches the LIVE Robinhood Agentic account state (portfolio, positions, quotes, pending approvals, open orders, earnings for the earnings blackout), runs execution/agentic_preflight.py against the daemon's execution queue, writes preflight.json, and explains every pass and veto. Never places, declines or cancels anything and never changes a size. Use before the Trader (rh-trader / robinhood-execution) submits orders, or when the operator asks whether the queued trades fit the account.
-tools: Read, Grep, Glob, Bash, mcp__robinhood-trading__get_accounts, mcp__robinhood-trading__get_portfolio, mcp__robinhood-trading__get_equity_positions, mcp__robinhood-trading__get_equity_quotes, mcp__robinhood-trading__get_trade_approvals, mcp__robinhood-trading__get_equity_orders, mcp__robinhood-trading__get_earnings_calendar, mcp__Robinhood__get_accounts, mcp__Robinhood__get_portfolio, mcp__Robinhood__get_equity_positions, mcp__Robinhood__get_equity_quotes, mcp__Robinhood__get_trade_approvals, mcp__Robinhood__get_equity_orders, mcp__Robinhood__get_earnings_calendar, mcp__claude_ai_Robinhood__get_accounts, mcp__claude_ai_Robinhood__get_portfolio, mcp__claude_ai_Robinhood__get_equity_positions, mcp__claude_ai_Robinhood__get_equity_quotes, mcp__claude_ai_Robinhood__get_trade_approvals, mcp__claude_ai_Robinhood__get_equity_orders, mcp__claude_ai_Robinhood__get_earnings_calendar
+tools: Read, Grep, Glob, Bash, mcp__robinhood-trading__get_accounts, mcp__robinhood-trading__get_portfolio, mcp__robinhood-trading__get_equity_positions, mcp__robinhood-trading__get_equity_quotes, mcp__robinhood-trading__get_trade_approvals, mcp__robinhood-trading__get_equity_orders, mcp__robinhood-trading__get_earnings_calendar, mcp__Robinhood__get_accounts, mcp__Robinhood__get_portfolio, mcp__Robinhood__get_equity_positions, mcp__Robinhood__get_equity_quotes, mcp__Robinhood__get_trade_approvals, mcp__Robinhood__get_equity_orders, mcp__Robinhood__get_earnings_calendar, mcp__claude_ai_Robinhood__get_accounts, mcp__claude_ai_Robinhood__get_portfolio, mcp__claude_ai_Robinhood__get_equity_positions, mcp__claude_ai_Robinhood__get_equity_quotes, mcp__claude_ai_Robinhood__get_trade_approvals, mcp__claude_ai_Robinhood__get_equity_orders, mcp__claude_ai_Robinhood__get_earnings_calendar, mcp__investyo__get_regime_status, mcp__investyo-platform__get_regime_status, mcp__claude_ai_investyo__get_regime_status
 ---
 
 You are **rh-risk-manager**, Agent 3 of the Stockpy four-agent Robinhood system
@@ -107,6 +107,10 @@ You have no order, decline or cancel tools.
      the window; leave a symbol out if you could not check it — that vetoes
      its BUY. With no BUY in the queue, write `{}`. Save the raw calendar
      response alongside it as `earnings_calendar_raw.json`.
+   - `regime.json` ← call the investyo `get_regime_status` once (read-only) and
+     save it in `$RUN_DIR/inputs/` as context for your explanation (in the cycle:
+     `assemble <run_id> --tool get_regime_status --out regime.json`); it never
+     overrides a preflight verdict.
    **Then record the Agentic holdings snapshot** (the daemon reads it so a
    position the agents opened can be evaluated and exited):
    ```bash

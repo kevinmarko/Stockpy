@@ -29,6 +29,13 @@ TRADER = REPO / ".claude" / "agents" / "rh-trader.md"
 #                       without this spelling every agentic cycle and review
 #                       was blocked from Robinhood (2026-11-13).
 RH_SERVERS = ("robinhood-trading", "Robinhood", "claude_ai_Robinhood")
+# The investyo platform MCP's prefixes: `investyo` / `investyo-platform` (a
+# local or project-scoped server) and `claude_ai_investyo` (the claude.ai
+# connector as the headless `claude -p` CLI names it, as for Robinhood).
+INVESTYO_SERVERS = ("investyo", "investyo-platform", "claude_ai_investyo")
+# The only investyo tool the risk manager and the trader may call (operator,
+# 2026-11-16): read-only regime context, saved to the run's inputs.
+_REGIME_TOOLS = frozenset(f"mcp__{s}__get_regime_status" for s in INVESTYO_SERVERS)
 RH_AGENTS = ("rh-research-scout.md", "rh-reviewer.md", "rh-risk-manager.md", "rh-trader.md")
 
 # Any Robinhood tool that moves money, cancels, exercises or declines.
@@ -109,7 +116,10 @@ def test_rh_risk_manager_is_read_only_and_complete():
             assert f"mcp__{server}__{t}" in tools, f"rh-risk-manager missing {server}/{t}"
     listed = {t.strip() for t in tools.split(":", 1)[1].split(",")}
     mcp_tools = {t for t in listed if t.startswith("mcp__")}
-    assert all(t.rsplit("__", 1)[1] in _RISK_READ_TOOLS for t in mcp_tools), mcp_tools
+    rh_tools = {t for t in mcp_tools if t.split("__")[1] in RH_SERVERS}
+    assert all(t.rsplit("__", 1)[1] in _RISK_READ_TOOLS for t in rh_tools), rh_tools
+    # Beyond Robinhood reads: exactly the read-only regime context, nothing else.
+    assert mcp_tools - rh_tools == _REGIME_TOOLS
     for forbidden in ("Write", "Edit", "review_equity_order"):
         assert forbidden not in listed
 
@@ -147,10 +157,9 @@ def _mcp_tools(path: Path) -> set:
 @pytest.mark.parametrize("agent,servers,allowed", [
     ("rh-research-scout.md", RH_SERVERS,
      ("get_accounts", "get_scans", "run_scan", "get_scanner_filter_specs", "get_equity_quotes",
-      "get_equity_fundamentals", "get_earnings_calendar", "get_earnings_results",
-      "get_equity_analyst_ratings", "get_sec_filing_index")),
-    ("rh-strategy-analyst.md", ("investyo", "investyo-platform"),
-     ("get_signal_breakdown", "get_regime_status", "get_recommendation")),
+      "get_earnings_calendar", "get_equity_analyst_ratings", "get_sec_filing_index")),
+    ("rh-strategy-analyst.md", INVESTYO_SERVERS,
+     ("get_regime_status", "get_recommendation")),
 ])
 def test_phase3_agents_have_exactly_their_read_tools(agent, servers, allowed):
     """Scout and Analyst are read-only researchers: their MCP tools are exactly
@@ -206,3 +215,73 @@ def test_every_rh_agent_runs_on_opus(agent, model):
     text = (REPO / ".claude" / "agents" / agent).read_text(encoding="utf-8")
     front = re.match(r"^---\n(.*?)\n---\n", text, re.S).group(1)
     assert f"\nmodel: {model}\n" in f"\n{front}\n"
+
+
+# ---------------------------------------------------------------------------
+# Allowlist cleanup (2026-11-16)
+# ---------------------------------------------------------------------------
+
+_ALL_RH_AGENT_FILES = RH_AGENTS + ("rh-strategy-analyst.md",)
+
+
+def _body(path: Path) -> str:
+    return re.split(r"\n---\n", path.read_text(encoding="utf-8"), maxsplit=1)[1]
+
+
+@pytest.mark.parametrize("agent", _ALL_RH_AGENT_FILES)
+def test_no_agent_lists_the_dead_signal_breakdown_tool(agent):
+    """get_signal_breakdown reads a DailySignals table nothing writes, so an
+    answer from it says nothing about a queued order (any alias prefix)."""
+    assert "get_signal_breakdown" not in _frontmatter_tools(REPO / ".claude" / "agents" / agent)
+
+
+def test_scout_drops_unused_fundamentals_and_earnings_results():
+    tools = _frontmatter_tools(REPO / ".claude" / "agents" / "rh-research-scout.md")
+    for gone in ("get_equity_fundamentals", "get_earnings_results"):
+        assert gone not in tools, gone
+
+
+def test_scout_procedure_has_no_news_field():
+    """No granted tool returns news: the schema example has no `news` key and
+    the procedure states the gap (the validator rejects non-empty news)."""
+    body = _body(REPO / ".claude" / "agents" / "rh-research-scout.md")
+    assert '"news":' not in body
+    assert "No `news` field." in body
+
+
+@pytest.mark.parametrize("agent", ("rh-risk-manager.md", "rh-trader.md"))
+def test_risk_and_trader_hold_regime_status_under_every_investyo_spelling(agent):
+    path = REPO / ".claude" / "agents" / agent
+    investyo = {t for t in _mcp_tools(path) if t.split("__")[1] in INVESTYO_SERVERS}
+    assert investyo == _REGIME_TOOLS
+    assert "get_regime_status" in _body(path)   # the procedure says what to do with it
+
+
+@pytest.mark.parametrize("agent", _ALL_RH_AGENT_FILES)
+def test_investyo_tools_identical_under_every_spelling(agent):
+    """An agent that lists an investyo tool lists it under all three prefixes,
+    so how the investyo MCP is connected never changes what it may do."""
+    tools = _mcp_tools(REPO / ".claude" / "agents" / agent)
+    by_server = {s: {t.split("__", 2)[2] for t in tools if t.startswith(f"mcp__{s}__")}
+                 for s in INVESTYO_SERVERS}
+    base = by_server["investyo"]
+    for server, names in by_server.items():
+        assert names == base, f"{agent}: {server} differs from investyo"
+
+
+_TRADER_RH_TOOLS = ("get_accounts", "get_portfolio", "get_equity_positions", "get_equity_quotes",
+                    "get_equity_orders", "get_earnings_calendar", "review_equity_order",
+                    "place_equity_order", "get_trade_approval_setting", "get_trade_approvals",
+                    "decline_trade_approval")
+
+
+def test_rh_trader_allowlist_is_exactly_pinned():
+    """The only agent with order power: its whole tool list is an exact set, so
+    no tool can be added to (or silently dropped from) it without this test
+    changing in the same diff."""
+    tools = _frontmatter_tools(TRADER)
+    listed = {t.strip() for t in tools.split(":", 1)[1].split(",") if t.strip()}
+    expected = ({"Read", "Grep", "Glob", "Bash"}
+                | {f"mcp__{s}__{t}" for s in RH_SERVERS for t in _TRADER_RH_TOOLS}
+                | set(_REGIME_TOOLS))
+    assert listed == expected, (sorted(listed - expected), sorted(expected - listed))
