@@ -359,7 +359,7 @@ dividend/volume screener, independent of the pipeline's tracked universe
 `GET /search-name`/`GET /search-symbol` (company-name and ticker search,
 respectively — `data/fmp_screener.py::search_symbols` tries the name search
 first and falls back to the ticker search only if that yields nothing).
-`company_screener` wraps `GET /search-company-screener` (sector, industry,
+`company_screener` wraps `GET /company-screener` (sector, industry,
 market-cap/price/beta/dividend/volume range filters, country, exchange,
 `isEtf`/`isFund`/`isActivelyTrading`). `available_sectors`/
 `available_industries` wrap `GET /available-sectors`/`GET /available-industries`
@@ -373,7 +373,11 @@ operator's own `FMP_API_KEY`/tier. Confirmed response shapes (field names
 below are exact, not best-effort):
 - `search-name` / `search-symbol` → `[{"symbol", "name", "currency",
   "exchangeFullName", "exchange"}]`.
-- `search-company-screener` → `[{"symbol", "companyName", "marketCap",
+- `company-screener` (NOT `search-company-screener`: that path is HTTP 404 on
+  FMP stable; it was wrongly used 2026-08-20 to 2026-10-05, see
+  `docs/known_issues/fmp_company_screener_path_404.md`; the live response also
+  carries `avgVolume`, which `data/fmp_screener.py` does not forward) →
+  `[{"symbol", "companyName", "marketCap",
   "sector", "industry", "beta", "price", "lastAnnualDividend", "volume",
   "exchange", "exchangeShortName", "country", "isEtf", "isFund",
   "isActivelyTrading"}]`.
