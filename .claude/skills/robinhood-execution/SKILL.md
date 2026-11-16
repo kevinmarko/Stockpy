@@ -153,6 +153,17 @@ not — read them a checklist only if they ask for one.
 
 ## Hard stops (refuse and explain — do not proceed)
 
+- **Agentic dry-run queue.** Before anything else (and before any
+  `review_equity_order`), run the placement guard on the queue you are about
+  to use:
+  `.venv/bin/python3 -m execution.dryrun_markers guard --queue $OUTPUT_DIR/execution_queue.json`.
+  A non-zero exit (or a queue or intent carrying `dry_run`, `synthetic` or
+  `agentic_dry_run: true`, a `client_order_id` starting `dryrun-`, or a queue
+  file under `$OUTPUT_DIR/agentic/dryrun/`) → refuse everything: never call
+  `place_equity_order` or `decline_trade_approval`, preview nothing, and tell
+  the operator it is a `/rh-agentic-dryrun` sandbox, not a real queue. The code
+  refuses it too: `make_ref_id` prints `None` for a `dryrun-` id, and
+  `append_placed` / `append_approval_event` exit non-zero for a dry-run record.
 - `$OUTPUT_DIR/KILL_SWITCH` exists **OR** the queue's `kill_switch_active` is
   `true` → the platform is paused. Refuse all placement. (Deactivate with
   `.venv/bin/python3 -m execution.kill_switch --deactivate` only on operator instruction.)
@@ -482,6 +493,9 @@ overrides (the coordinator passes them verbatim):
 - **Honor the kill switch** at load time and again immediately before each
   placement.
 - **Agentic account only.** Never act against the operator's main account.
+- **Never place from a dry run.** A queue that fails the
+  `execution.dryrun_markers guard` check (a `/rh-agentic-dryrun` sandbox) is
+  never previewed, placed or declined from.
 - **Idempotent placement.** Before placing, check the placed-intent ledger
   (`$OUTPUT_DIR/execution_placed.jsonl`) for today's `dedup_key`; if present,
   the intent is already placed — skip it, never double-place. Append a ledger

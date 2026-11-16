@@ -1462,6 +1462,40 @@ Outcomes the agent placed/previewed/skipped are appended to `output/execution_re
 (agent-authored); the platform owns `output/execution_queue.json` (Python-authored intents).
 Both are gitignored.
 
+### Agentic dry run (`/rh-agentic-dryrun`) — exercise the agents without a real intent
+
+Use it to check that the Risk Manager preflight, Research Scout and Strategy Analyst work
+end to end when no real intent passes the gates (e.g. the burn-in, where every intent has been
+risk-gate blocked). It never involves the Trader: nothing is previewed, placed, declined or sent
+to the phone, and it never feeds the burn-in review (`execution/agentic_review.py`).
+
+```bash
+# In Claude Code (the coordinator runs every step below for you):
+/rh-agentic-dryrun --symbol F --price 12.34 --sector "Consumer Cyclical"   # synthetic account inputs
+/rh-agentic-dryrun --symbol F --inputs live        # the read-only Risk Manager fetches the real Agentic account
+
+# Or by hand, step by step (from the repo root):
+.venv/bin/python3 -m execution.agentic_dryrun create --symbol F --price 12.34 --sector "Consumer Cyclical"
+.venv/bin/python3 -m execution.agentic_dryrun preflight <dryrun_id> [--assume-market-open]
+#   (run the rh-research-scout / rh-strategy-analyst agents on the printed run_dir)
+.venv/bin/python3 -m execution.agentic_dryrun validate <dryrun_id>
+.venv/bin/python3 -m execution.agentic_dryrun paths <dryrun_id>
+```
+
+- Everything lands in `$OUTPUT_DIR/agentic/dryrun/dryrun-<UTC timestamp>/` (queue, `dryrun.json`
+  manifest, `agentic/<queue ts>/{inputs,preflight.json,research.json,theses.json}`). Delete the
+  folder when you're done; nothing else reads it.
+- `--inputs fixture` needs your `--price` (the synthetic quote; never guessed). Without
+  `--sector` the preflight vetoes a BUY as `sector_unavailable`, exactly as it would a real one.
+  `--inputs-from <folder>` copies saved inputs keeping their timestamps, so old files are vetoed
+  as stale.
+- Outside regular hours the real preflight blocks with `market_closed`; `--assume-market-open`
+  overrides only that check, and says so in the manifest and the sandbox `preflight.json`.
+- `create` refuses (exit 3) while a real `/rh-agentic-cycle` is running.
+- Every placing path refuses dry-run objects in code: `python -m execution.dryrun_markers guard
+  --queue <file>` exits 3 for a dry-run queue, `make_ref_id` returns None for a `dryrun-` id, and the
+  ledger helpers refuse dry-run records. Never copy a sandbox queue over the real one.
+
 ---
 
 ## Robinhood Live Execution Procedure
