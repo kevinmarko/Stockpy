@@ -209,3 +209,42 @@ class TestListIndustries:
         with patch("data.fmp_client.available_industries", side_effect=RuntimeError("unexpected")):
             result = list_industries()
         assert result == []
+
+
+# ---------------------------------------------------------------------------
+# Endpoint path regression (docs/known_issues/fmp_company_screener_path_404.md)
+# ---------------------------------------------------------------------------
+
+# Shape recorded live 2026-10-05 from FMP stable `company-screener` (note the
+# extra `avgVolume` field, which the reshaper deliberately does not forward).
+_RECORDED_COMPANY_SCREENER_ROW = {
+    "symbol": "NVDA", "companyName": "NVIDIA Corporation", "marketCap": 5271460862100,
+    "sector": "Technology", "industry": "Semiconductors", "beta": 2.215, "price": 217.64,
+    "lastAnnualDividend": 0.04, "volume": 43873026, "avgVolume": 180000000,
+    "exchange": "NASDAQ Global Select", "exchangeShortName": "NASDAQ", "country": "US",
+    "isEtf": False, "isFund": False, "isActivelyTrading": True,
+}
+
+
+class TestCompanyScreenerEndpointPath:
+    def test_company_screener_requests_stable_company_screener_path(self):
+        """`search-company-screener` returns HTTP 404 on FMP stable; the real
+        endpoint is `company-screener`. Pin the path and the None-filtering."""
+        from data import fmp_client
+
+        with patch.object(fmp_client, "_fmp_get", return_value=[]) as mock_get:
+            fmp_client.company_screener(sector="Technology", limit=5, industry=None)
+        mock_get.assert_called_once_with("company-screener", {"sector": "Technology", "limit": 5})
+
+    def test_screen_companies_parses_recorded_payload_end_to_end(self, enabled):
+        from data import fmp_client
+
+        with patch.object(fmp_client, "_fmp_get", return_value=[dict(_RECORDED_COMPANY_SCREENER_ROW)]):
+            result = screen_companies(limit=5)
+        assert len(result) == 1
+        row = result[0]
+        assert row["symbol"] == "NVDA"
+        assert row["company_name"] == "NVIDIA Corporation"
+        assert row["market_cap"] == 5271460862100
+        assert row["exchange_short_name"] == "NASDAQ"
+        assert row["is_etf"] is False and row["is_actively_trading"] is True

@@ -1224,7 +1224,7 @@ def search_symbol(query: str, limit: Optional[int] = None) -> Any:
 
 
 def company_screener(**filters: Any) -> Any:
-    """Stock screener (``/search-company-screener``). Filters by sector,
+    """Stock screener (``/company-screener``). Filters by sector,
     industry, market cap, price, beta, dividend, volume, country, exchange,
     ``isEtf``/``isFund``/``isActivelyTrading``, ``limit``/``page`` — pass any
     of ``sector``, ``industry``, ``marketCapMoreThan``, ``marketCapLowerThan``,
@@ -1237,7 +1237,7 @@ def company_screener(**filters: Any) -> Any:
     exchange, exchangeShortName, country, isEtf, isFund, isActivelyTrading}``.
     Same verification-status caveat as :func:`search_name`."""
     params = {k: v for k, v in filters.items() if v is not None}
-    return _fmp_get("search-company-screener", params)
+    return _fmp_get("company-screener", params)
 
 
 def available_sectors() -> Any:

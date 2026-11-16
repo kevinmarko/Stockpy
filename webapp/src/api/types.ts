@@ -344,7 +344,7 @@ export interface ScreenerFilters {
 /**
  * One `GET /data/screener` result row — mirrors
  * `data.fmp_screener.screen_companies`'s reshaped dict exactly (backed by
- * FMP's real `/search-company-screener`). Any field FMP didn't return is
+ * FMP's real `/company-screener`). Any field FMP didn't return is
  * `null`, never fabricated.
  */
 export interface ScreenerResult {
