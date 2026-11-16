@@ -302,6 +302,13 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "BLOCKING pre-live failure when PAPER_TRADING=False, which is the "
         "repo's own statement that this is not a routine toggle."
     ),
+    "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED": (
+        "A BUY veto in the agentic Robinhood preflight: re-reads the live HMM "
+        "risk-on probability and macro regime and vetoes BUYs on risk-off, a "
+        "regime worsening since the intent was queued, or an unavailable "
+        "reading. Same risk class as MACRO_REGIME_GATE_ENABLED: a silent flip "
+        "to False removes that veto from real-money orders."
+    ),
     "BROKER_BACKEND": (
         "Selects which broker receives the pipeline's orders. Since Alpaca "
         "was removed (2026-09-30) 'fmp_paper' (a local SQLite paper ledger "

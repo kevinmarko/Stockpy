@@ -1,4 +1,4 @@
-"""Agent 3 (Portfolio & Risk Manager) preflight for the Robinhood queue: a pure, veto-only check of every queued intent against the LIVE Agentic account (cumulative buying power, concentration, portfolio heat, notional cap, sellable shares, pending approvals, staleness, kill switch). It never adds, enlarges or flips an order; it only removes them, with a stable reason code."""
+"""Agent 3 (Portfolio & Risk Manager) preflight for the Robinhood queue: a pure, veto-only check of every queued intent against the LIVE Agentic account (cumulative buying power, concentration, portfolio heat, notional cap, sellable shares, pending approvals, staleness, kill switch, and opt-in the live HMM regime). It never adds, enlarges or flips an order; it only removes them, with a stable reason code."""
 
 # =============================================================================
 # MODULE: AGENTIC PREFLIGHT  (four-agent Robinhood plan, Phase 2)
@@ -43,6 +43,17 @@
 # in ``limits.daily_pnl_source``);
 # unknown-sector exposure is its own bucket instead of counting worst-case in
 # every sector; unpriced open orders are named in ``limits.open_orders_unpriced``.
+#
+# 2026-11-16 regime re-check (.claude/agent_tools_regime_explainer_and_preflight_check_implementation_plan.md,
+# operator-approved): the daemon's hmm_regime gate only runs when the queue is
+# built (~hourly), and pipeline losses came from BUY batches placed on HMM
+# risk-on readings the model abandoned within a day
+# (docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md).
+# With ``regime_now`` passed (the CLI passes it only when
+# settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED, default False), every BUY is
+# vetoed on HMM risk-off above HMM_RISK_OFF_BLOCK_THRESHOLD, on a regime that
+# worsened since the intent was queued (``context.regime``), or when either
+# reading is unavailable. SELLs are never vetoed by it.
 #
 # Honesty (CONSTRAINT #4) / fail-closed (CONSTRAINT #6): a value that cannot
 # be read is None, never 0.0; any check that needs a missing value VETOES the
@@ -150,6 +161,16 @@ SECTOR_LIMIT = "sector_limit"
 SECTOR_UNAVAILABLE = "sector_unavailable"
 DAILY_LOSS_LIMIT = "daily_loss_limit"
 DAILY_LOSS_UNAVAILABLE = "daily_loss_unavailable"
+# Regime re-check (BUYs only; off unless ``regime_now`` is passed).
+REGIME_UNAVAILABLE = "regime_unavailable"
+REGIME_RISK_OFF = "regime_risk_off"
+REGIME_FLIPPED_RISK_OFF = "regime_flipped_risk_off"
+REGIME_FLIP_UNVERIFIABLE = "regime_flip_unverifiable"
+
+#: The macro regime labels ``dto_models.MacroEconomicDTO.market_regime`` can
+#: return, ranked from most risk-on (0) to most risk-off. A label not in this
+#: map is unknown, never guessed into a rank.
+REGIME_RANK: Dict[str, int] = {"RISK ON": 0, "NEUTRAL": 1, "CREDIT EVENT": 2, "RECESSION": 3}
 
 
 # ---------------------------------------------------------------------------
@@ -821,6 +842,91 @@ class IntentVerdict:
     sector: Optional[str] = None
     buy_zone_high: Optional[float] = None
     above_buy_zone: Optional[bool] = None
+    # The intent's decision-time ``context.regime`` (None when absent). Recorded
+    # for every intent; only the opt-in regime re-check vetoes on it.
+    regime_at_decision: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class RegimeNow:
+    """The live regime reading the preflight re-checks BUYs against.
+
+    ``hmm_risk_on_probability`` is the HMM's probability of the risk-ON state
+    (risk-off = 1 - it); ``market_regime`` is ``MacroEconomicDTO.market_regime``,
+    None when the macro data behind it was unavailable (its fail-closed
+    "RECESSION" is not a measurement). Either None vetoes every BUY.
+    """
+    hmm_risk_on_probability: Optional[float]
+    market_regime: Optional[str]
+    as_of: Optional[str] = None
+    source: Optional[str] = None
+    error: Optional[str] = None
+
+
+def _probability(x: Any) -> Optional[float]:
+    """A finite probability in [0, 1], or None (outside the range is not a probability)."""
+    v = _num(x)
+    return v if v is not None and 0.0 <= v <= 1.0 else None
+
+
+def _regime_label(x: Any) -> Optional[str]:
+    """A known :data:`REGIME_RANK` label (case/space-normalised), or None."""
+    if not isinstance(x, str):
+        return None
+    label = " ".join(x.split()).upper()
+    return label if label in REGIME_RANK else None
+
+
+def regime_level_reasons(regime_now: RegimeNow, block_threshold: Optional[float]) -> List[str]:
+    """BUY vetoes from the live HMM reading alone (no decision context).
+
+    Same comparison as ``PreTradeRiskGate.hmm_regime_check`` (strict ``>``), but
+    an unavailable probability or threshold vetoes (:data:`REGIME_UNAVAILABLE`)
+    where the daemon's gate skips the check.
+    """
+    p_now = _probability(regime_now.hmm_risk_on_probability)
+    thr = _num(block_threshold)
+    if p_now is None or thr is None:
+        return [REGIME_UNAVAILABLE]
+    return [REGIME_RISK_OFF] if (1.0 - p_now) > thr else []
+
+
+def regime_flip_reasons(context: Any, regime_now: RegimeNow,
+                        flip_threshold: Optional[float]) -> List[str]:
+    """BUY vetoes from a regime move since the intent was queued.
+
+    Flipped (:data:`REGIME_FLIPPED_RISK_OFF`) when the live ``market_regime``
+    ranks more risk-off than the intent's ``context.regime``, or, when the
+    context carries a decision-time ``hmm_risk_on_probability`` (the queue does
+    not write one today), when that probability was at or above
+    ``flip_threshold`` and the live one is below it. Unverifiable
+    (:data:`REGIME_FLIP_UNVERIFIABLE`) when either label is missing or unknown.
+    """
+    ctx = context if isinstance(context, Mapping) else {}
+    reasons: List[str] = []
+    then_label = _regime_label(ctx.get("regime"))
+    now_label = _regime_label(regime_now.market_regime)
+    if then_label is None or now_label is None:
+        reasons.append(REGIME_FLIP_UNVERIFIABLE)
+    elif REGIME_RANK[now_label] > REGIME_RANK[then_label]:
+        reasons.append(REGIME_FLIPPED_RISK_OFF)
+    p_then = _probability(ctx.get("hmm_risk_on_probability"))
+    if p_then is not None:
+        p_now = _probability(regime_now.hmm_risk_on_probability)
+        flip = _num(flip_threshold)
+        if p_now is None or flip is None:
+            reasons.append(REGIME_UNAVAILABLE)
+        elif p_then >= flip and p_now < flip:
+            reasons.append(REGIME_FLIPPED_RISK_OFF)
+    return list(dict.fromkeys(reasons))
+
+
+def regime_veto_reasons(context: Any, regime_now: RegimeNow, *,
+                        block_threshold: Optional[float],
+                        flip_threshold: Optional[float]) -> List[str]:
+    """Every regime veto for one BUY: :func:`regime_level_reasons` + :func:`regime_flip_reasons`."""
+    return list(dict.fromkeys(regime_level_reasons(regime_now, block_threshold)
+                              + regime_flip_reasons(context, regime_now, flip_threshold)))
 
 
 @dataclass
@@ -1152,6 +1258,9 @@ def preflight(
     decline_cooldown_days: float = DECLINE_COOLDOWN_DAYS,
     max_positions_per_sector: Optional[int] = None,
     max_daily_loss_pct: Optional[float] = None,
+    regime_now: Optional[RegimeNow] = None,
+    hmm_risk_off_block_threshold: Optional[float] = None,
+    hmm_flip_threshold: Optional[float] = None,
 ) -> PreflightReport:
     """Veto-only check of every queue intent against the live account.
 
@@ -1225,6 +1334,14 @@ def preflight(
     An open order that makes the open BUY amount unknown (no symbol, no side,
     or no price to value it) is listed in ``limits["open_orders_unpriced"]``
     (its symbol, else its order id, else ``"unknown"``).
+
+    Regime re-check (BUYs only; off unless ``regime_now`` is passed — the CLI
+    passes it only when ``settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED``):
+    :func:`regime_veto_reasons` against ``hmm_risk_off_block_threshold``
+    (default ``settings.HMM_RISK_OFF_BLOCK_THRESHOLD``) and ``hmm_flip_threshold``
+    (default ``settings.HMM_RISK_ON_DOWNGRADE_THRESHOLD``):
+    :data:`REGIME_RISK_OFF`, :data:`REGIME_FLIPPED_RISK_OFF`, and, fail closed,
+    :data:`REGIME_UNAVAILABLE` / :data:`REGIME_FLIP_UNVERIFIABLE`.
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     mode = str(queue.get("mode") or "off")
@@ -1236,6 +1353,15 @@ def preflight(
     day_pnl, day_pnl_source = daily_pnl(account, quotes)
     day_pnl_intraday_known = (_positions_day_pnl(account, quotes)[1]
                               if day_pnl_source == DAILY_PNL_FROM_POSITIONS else None)
+    regime_check = regime_now is not None
+    regime_block_thr = regime_flip_thr = None
+    regime_p_now = None
+    if regime_check:
+        regime_block_thr = (hmm_risk_off_block_threshold if hmm_risk_off_block_threshold is not None
+                            else _settings_default("HMM_RISK_OFF_BLOCK_THRESHOLD"))
+        regime_flip_thr = (hmm_flip_threshold if hmm_flip_threshold is not None
+                           else _settings_default("HMM_RISK_ON_DOWNGRADE_THRESHOLD"))
+        regime_p_now = _probability(regime_now.hmm_risk_on_probability)
 
     # -- run-level blockers --------------------------------------------------
     blockers: List[str] = []
@@ -1353,6 +1479,9 @@ def preflight(
             strategy=_strategy_of(intent),
             sector=(sector_map or {}).get(symbol),
         )
+        ctx_raw = intent.get("context")
+        if isinstance(ctx_raw, Mapping) and isinstance(ctx_raw.get("regime"), str):
+            v.regime_at_decision = ctx_raw["regime"]
         verdicts.append(v)
         if not symbol or side not in ("buy", "sell") or not v.client_order_id:
             v.reasons.append(INTENT_MALFORMED)
@@ -1376,6 +1505,11 @@ def preflight(
                 v.reasons.append(THESIS_MISSING)
             elif critical & {str(g) for g in (thesis.get("data_gaps") or [])}:
                 v.reasons.append(CRITICAL_DATA_GAP)
+        # R. (opt-in) the regime now, and since the intent was queued — BUYs only
+        if regime_check and side == "buy":
+            v.reasons.extend(regime_veto_reasons(ctx_raw, regime_now,
+                                                 block_threshold=regime_block_thr,
+                                                 flip_threshold=regime_flip_thr))
 
         holding = account.positions.get(symbol) if account.positions is not None else None
         if side == "sell" and account.positions is None:
@@ -1563,7 +1697,17 @@ def preflight(
                 "max_quote_age_minutes": max_quote_age_minutes,
                 "max_input_age_minutes": max_input_age_minutes,
                 "input_ages_s": dict(input_ages_s) if input_ages_s is not None else None,
-                "market_open": market_open},
+                "market_open": market_open,
+                "regime_check_enabled": regime_check,
+                "hmm_risk_on_probability_now": regime_p_now,
+                "hmm_risk_off_now": (round(1.0 - regime_p_now, 6)
+                                     if regime_p_now is not None else None),
+                "hmm_risk_off_block_threshold": regime_block_thr,
+                "hmm_flip_threshold": regime_flip_thr,
+                "market_regime_now": regime_now.market_regime if regime_check else None,
+                "regime_as_of": regime_now.as_of if regime_check else None,
+                "regime_source": regime_now.source if regime_check else None,
+                "regime_error": regime_now.error if regime_check else None},
     )
 
 
@@ -1639,6 +1783,28 @@ def _market_open_now(now: datetime) -> bool:
     except Exception as exc:  # noqa: BLE001 -- fail closed
         logger.warning("agentic_preflight: market-hours check failed (%s); treating market as closed", exc)
         return False
+
+
+def _regime_check_enabled() -> bool:
+    """``settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED``; unreadable settings → False
+    (the default: the check is opt-in, so an unreadable flag keeps today's behaviour)."""
+    try:
+        from settings import settings
+        return bool(settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("agentic_preflight: AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED unreadable (%s)", exc)
+        return False
+
+
+def _live_regime_now() -> RegimeNow:
+    """The live HMM + macro regime (``execution.regime_explainer.live_regime_now``).
+    Any failure is a reading with both values None, so every BUY is vetoed."""
+    try:
+        from execution.regime_explainer import live_regime_now
+        return live_regime_now()
+    except Exception as exc:  # noqa: BLE001 -- fail closed
+        logger.warning("agentic_preflight: live regime read failed (%s); BUYs vetoed", exc)
+        return RegimeNow(None, None, error=f"{type(exc).__name__}: {exc}")
 
 
 def _file_age_s(path: Optional[str], now: datetime) -> Optional[float]:
@@ -1792,6 +1958,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         decline_cooldown_days=DECLINE_COOLDOWN_DAYS,
         max_positions_per_sector=MAX_POSITIONS_PER_SECTOR,
         max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
+        regime_now=_live_regime_now() if _regime_check_enabled() else None,
     )
     summary = report.to_dict()
     if not args.no_write:
