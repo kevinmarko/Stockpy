@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 310,
+    "live_safe": 311,
     "no_op": 2,
     "restart_required": 78,
-    "total": 390
+    "total": 391
   },
   "dynamic_sites": [
     {
@@ -338,6 +338,7 @@
     "OVERNIGHT_LIQUIDITY_DEPTH_HEURISTIC",
     "PAPER_BROKER_WRITES_ENABLED",
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
+    "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",
     "PAPER_OPTION_MARK_CACHE_SECONDS",
     "PAPER_PIPELINE_PROBE_WEIGHT",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
@@ -453,13 +454,13 @@
   "read_forms": {
     "attr": 826,
     "factory_param": 4,
-    "getattr_const": 301,
+    "getattr_const": 302,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 258,
     "factory_param": 4,
-    "getattr_const": 171,
+    "getattr_const": 172,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -1276,7 +1277,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1405",
+        "site": "data/market_data.py:1437",
         "via": []
       },
       {
@@ -1285,9 +1286,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1441",
+        "site": "data/market_data.py:1473",
         "via": [
-          1380
+          1412
         ]
       }
     ],
@@ -1298,9 +1299,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1452",
+        "site": "data/market_data.py:1484",
         "via": [
-          1380
+          1412
         ]
       }
     ],
@@ -1335,7 +1336,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:803",
+        "site": "data/market_data.py:835",
         "via": []
       }
     ],
@@ -1522,7 +1523,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1377",
+        "site": "data/market_data.py:1409",
         "via": []
       },
       {
@@ -1531,7 +1532,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:1952",
+        "site": "data/market_data.py:1984",
         "via": []
       }
     ],
@@ -1542,7 +1543,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1210",
+        "site": "data/market_data.py:1242",
         "via": []
       },
       {
@@ -1551,7 +1552,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1378",
+        "site": "data/market_data.py:1410",
         "via": []
       },
       {
@@ -1560,7 +1561,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:1953",
+        "site": "data/market_data.py:1985",
         "via": []
       }
     ],
@@ -1571,7 +1572,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1403",
+        "site": "data/market_data.py:1435",
         "via": []
       }
     ],
@@ -1789,7 +1790,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1372",
+        "site": "data/market_data.py:1404",
         "via": []
       },
       {
@@ -1798,7 +1799,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:1756",
+        "site": "data/market_data.py:1788",
         "via": []
       }
     ],
@@ -1809,9 +1810,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1433",
+        "site": "data/market_data.py:1465",
         "via": [
-          1380
+          1412
         ]
       }
     ],
@@ -1822,7 +1823,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1367",
+        "site": "data/market_data.py:1399",
         "via": []
       }
     ],

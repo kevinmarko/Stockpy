@@ -255,6 +255,38 @@ class YFinanceProvider(MarketDataProvider):
             logger.error("YFinanceProvider.get_latest_quote(%s) failed: %s", symbol, exc)
             raise MarketDataError(f"yfinance quote fetch failed for {symbol}: {exc}") from exc
 
+    def get_latest_trade(self, symbol: str) -> Optional[Tuple[float, datetime]]:
+        """Last traded price with its REAL timestamp, from today's 1-minute bars.
+
+        Unlike ``get_latest_quote`` (whose ``timestamp`` is the fetch time,
+        because ``fast_info`` carries none), this reads the newest 1-minute
+        bar and returns ``(close, bar_start_utc)``. The bar's start time is
+        used as the timestamp, which overstates the age by at most a minute
+        (conservative for a freshness check). Unadjusted prices: the current
+        trade, not a dividend-adjusted history.
+
+        Returns ``None`` (never raises) when there are no bars today (market
+        closed, unknown symbol, outage) or the close is not a positive number.
+        """
+        try:
+            import yfinance as yf  # type: ignore
+
+            df = yf.Ticker(symbol).history(period="1d", interval="1m", auto_adjust=False)
+            if df is None or df.empty or "Close" not in df.columns:
+                return None
+            close = df["Close"].dropna()
+            if close.empty:
+                return None
+            price = float(close.iloc[-1])
+            if not math.isfinite(price) or price <= 0:
+                return None
+            ts = pd.Timestamp(close.index[-1])
+            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            return price, ts.to_pydatetime()
+        except Exception as exc:  # noqa: BLE001 - honest None, never a crash
+            logger.warning("YFinanceProvider.get_latest_trade(%s) failed: %s", symbol, exc)
+            return None
+
     def get_intraday_bars(
         self, symbol: str, lookback_days: int = 252, interval: str = "1d"
     ) -> pd.DataFrame:
