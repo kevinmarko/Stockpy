@@ -258,10 +258,98 @@ def compute_xsec_momentum_ranks(
 BENCHMARK_SYMBOLS = ("SPY",)
 
 
-async def fetch_all_data_async(de: DataEngine, tickers: list) -> tuple:
+def _new_sink_if_supported(fetch_fn):
+    """A fresh ``PartialResults`` when ``fetch_fn`` takes a ``sink`` keyword, else None."""
+    import inspect
+
+    from data.partial_results import PartialResults
+
+    try:
+        params = inspect.signature(fetch_fn).parameters
+    except (TypeError, ValueError):
+        return None
+    return PartialResults() if "sink" in params else None
+
+
+def _salvage_partial(
+    exc: Exception,
+    sink,
+    *,
+    requested: int,
+    label: str,
+    min_coverage: float,
+    required: frozenset = frozenset(),
+    report: Optional[dict] = None,
+) -> dict:
+    """The dead-letter result for a failed batch sub-fetch.
+
+    Today's behavior is ``{}``. With ``DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT`` on
+    (``sink`` is not None) and the failure a timeout, returns the symbols that
+    finished before the deadline -- provided they cover ``min_coverage`` of
+    the ``requested`` symbols; otherwise ``{}`` as before. Only a timeout
+    salvages: any other exception means the batch itself broke, so whatever
+    it recorded is not trusted.
+
+    Every symbol in ``required`` (benchmarks, held and open paper positions)
+    must be among the finished ones, or the partial batch is discarded: a
+    held position missing its bars would silently drop out of the cycle, and
+    a missing benchmark silently removes every relative-strength input.
+
+    ``report`` (optional) gets one entry per salvage attempt under ``label``
+    so the caller can mark the cycle as partial.
+    """
+    if sink is None or not isinstance(exc, TimeoutError):
+        return {}
+    kept = sink.snapshot()
+    coverage = (len(kept) / requested) if requested > 0 else 0.0
+    missing_required = sorted(set(required) - set(kept))
+    entry = {
+        "kept": len(kept),
+        "requested": requested,
+        "coverage": round(coverage, 4),
+        "missing_required": missing_required,
+        "salvaged": False,
+    }
+    if report is not None:
+        report[label] = entry
+    if not kept or coverage < min_coverage:
+        telemetry.warning(
+            f"{label} fetch timed out with {len(kept)}/{requested} symbols finished "
+            f"({coverage:.0%} < DATA_FETCH_PARTIAL_MIN_COVERAGE {min_coverage:.0%}); "
+            "discarding the partial batch."
+        )
+        return {}
+    if missing_required:
+        telemetry.warning(
+            f"{label} fetch timed out with {len(kept)}/{requested} symbols finished, but "
+            f"required symbol(s) {', '.join(missing_required)} did not finish; "
+            "discarding the partial batch."
+        )
+        return {}
+    entry["salvaged"] = True
+    telemetry.warning(
+        f"{label} fetch timed out; keeping the {len(kept)}/{requested} symbols that "
+        "finished before the deadline (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT)."
+    )
+    return kept
+
+
+async def fetch_all_data_async(
+    de: DataEngine,
+    tickers: list,
+    *,
+    required_symbols: Optional[set] = None,
+    partial_report: Optional[dict] = None,
+) -> tuple:
     """
     Fetches macroeconomic, fundamental, and technical pricing data concurrently
     using asyncio.gather to avoid blocking the event loop.
+
+    ``required_symbols`` / ``partial_report`` only matter with
+    ``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT`` on: a timed-out technical
+    batch is kept only if it holds every required symbol (the benchmarks are
+    always required), and ``partial_report`` receives a per-batch record of
+    each salvage attempt.
     """
     telemetry.info(f"Initiating concurrent data fetching for {len(tickers)} tickers...")
 
@@ -276,14 +364,31 @@ async def fetch_all_data_async(de: DataEngine, tickers: list) -> tuple:
     # identically to any other raised exception (TimeoutError is an
     # OSError -> Exception subclass) -- no new fallback logic needed.
     _timeout = settings.DATA_FETCH_TASK_TIMEOUT_SECONDS
+    tech_symbols = list(set(tickers + list(BENCHMARK_SYMBOLS)))
+
+    # Opt-in (settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT, 2026-11-16): each
+    # batch fetcher records every finished symbol in a PartialResults sink, so
+    # a timeout below keeps what completed instead of discarding the batch.
+    # Only engines whose fetchers accept ``sink`` get one (MockDataEngine and
+    # test fakes keep their exact call shape).
+    keep_partial = bool(getattr(settings, "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT", False))
+    fund_sink = _new_sink_if_supported(de.fetch_fundamentals_raw) if keep_partial else None
+    tech_sink = _new_sink_if_supported(de.fetch_technical_raw_cached) if keep_partial else None
+
+    def _sink_kwargs(sink) -> dict:
+        return {"sink": sink} if sink is not None else {}
+
     macro_task = asyncio.wait_for(asyncio.to_thread(de.fetch_macro_raw), timeout=_timeout)
-    fund_task = asyncio.wait_for(asyncio.to_thread(de.fetch_fundamentals_raw, tickers), timeout=_timeout)
+    fund_task = asyncio.wait_for(
+        asyncio.to_thread(de.fetch_fundamentals_raw, tickers, **_sink_kwargs(fund_sink)),
+        timeout=_timeout,
+    )
     # Routes through HistoricalStore's incremental top-up (2026-07) instead of
     # a full 2-year yfinance re-pull every cycle for the whole universe --
     # main.py's _fetch_bars_for_universe() already used HistoricalStore; this
     # closed the one remaining tech-bars call site that bypassed it.
     tech_task = asyncio.wait_for(
-        asyncio.to_thread(de.fetch_technical_raw_cached, list(set(tickers + list(BENCHMARK_SYMBOLS)))),
+        asyncio.to_thread(de.fetch_technical_raw_cached, tech_symbols, **_sink_kwargs(tech_sink)),
         timeout=_timeout,
     )
 
@@ -312,12 +417,22 @@ async def fetch_all_data_async(de: DataEngine, tickers: list) -> tuple:
     fund_raw = results[1]
     if isinstance(fund_raw, Exception):
         telemetry.warning(f"Fundamentals data fetch failed (dead-letter): {_describe(fund_raw)}")
-        fund_raw = {}
+        fund_raw = _salvage_partial(
+            fund_raw, fund_sink, requested=len(tickers), label="Fundamentals", min_coverage=0.0,
+            report=partial_report,
+        )
 
     tech_raw = results[2]
     if isinstance(tech_raw, Exception):
         telemetry.warning(f"Technical pricing data fetch failed (dead-letter): {_describe(tech_raw)}")
-        tech_raw = {}
+        tech_required = frozenset(
+            {str(s).upper() for s in (required_symbols or ())} | set(BENCHMARK_SYMBOLS)
+        ) & frozenset(s.upper() for s in tech_symbols)
+        tech_raw = _salvage_partial(
+            tech_raw, tech_sink, requested=len(tech_symbols), label="Technical pricing",
+            min_coverage=float(getattr(settings, "DATA_FETCH_PARTIAL_MIN_COVERAGE", 0.8)),
+            required=tech_required, report=partial_report,
+        )
 
     telemetry.info("Data fetching completed successfully (with dead-letter isolation).")
     return macro_raw, fund_raw, tech_raw

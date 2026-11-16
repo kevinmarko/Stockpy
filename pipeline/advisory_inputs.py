@@ -191,6 +191,10 @@ class UniverseBuild:
     #: (``execution/agentic_holdings.py``). They get the same protection as
     #: ``held`` (never rating-dropped); ``held`` itself stays main-account only.
     agentic_held: FrozenSet[str] = frozenset()
+    #: Open ``main_pipeline`` positions on the FMP paper ledger (step 6 below).
+    #: Recorded so a partial data fetch can insist on bars for every symbol the
+    #: platform holds (``main_orchestrator._salvage_partial``).
+    pipeline_held: FrozenSet[str] = frozenset()
 
     @property
     def default_tickers_is_fallback(self) -> bool:
@@ -354,7 +358,8 @@ def build_universe_detailed(
     # retention: never rating-excluded, never suppressing the DEFAULT_TICKERS
     # decision, always scored so the position can receive its exit signal.
     # UniverseBuild.held stays Robinhood-only.
-    pipeline_held = _open_pipeline_paper_symbols() - set(universe)
+    open_paper = _open_pipeline_paper_symbols()
+    pipeline_held = open_paper - set(universe)
     if pipeline_held:
         logger.info(
             "Universe: retaining %d open pipeline paper position(s): %s",
@@ -382,6 +387,7 @@ def build_universe_detailed(
         discovered=frozenset(discovered),
         recently_closed=frozenset(recently_closed),
         agentic_held=frozenset(agentic_held),
+        pipeline_held=frozenset(open_paper),
     )
 
 

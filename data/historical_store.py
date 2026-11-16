@@ -1010,6 +1010,7 @@ class HistoricalStore:
         lookback_days: int = 504,
         *,
         provider=None,
+        sink=None,
     ) -> Dict[str, pd.DataFrame]:
         """Fetch price bars for multiple symbols concurrently via bounded
         worker threads (network/DB I/O bound, same
@@ -1019,6 +1020,10 @@ class HistoricalStore:
         One symbol's failure never drops any other symbol's result (CLAUDE.md's
         per-ticker try/except convention) -- returns whatever subset
         succeeded, logging (not raising) on each individual failure.
+
+        ``sink`` (optional ``data.partial_results.PartialResults``) gets each
+        non-empty frame as soon as its symbol finishes, so a caller whose
+        deadline expires mid-batch can keep the symbols that completed.
         """
         symbols = [s.upper() for s in symbols if isinstance(s, str) and s]
         results: Dict[str, pd.DataFrame] = {}
@@ -1027,7 +1032,10 @@ class HistoricalStore:
 
         def _fetch_one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
             try:
-                return sym, self.get_bars(sym, lookback_days, provider=provider)
+                df = self.get_bars(sym, lookback_days, provider=provider)
+                if sink is not None and df is not None and not df.empty:
+                    sink.put(sym, df)
+                return sym, df
             except Exception as exc:  # noqa: BLE001 - per-ticker isolation, never abort the batch
                 logger.error(f"get_bars_bulk: failed to fetch {sym}: {exc}")
                 return sym, None

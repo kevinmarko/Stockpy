@@ -2429,6 +2429,32 @@ class Settings(BaseSettings):
             "should be treated as abnormal."
         ),
     )
+    # 2026-11-16: the 13:29 ET daemon cycle's fundamentals and technical
+    # fetches both hit DATA_FETCH_TASK_TIMEOUT_SECONDS; the timed-out batches'
+    # finished symbols were discarded, the empty price map tripped the
+    # MockDataEngine fallback, and the whole 37-symbol cycle went synthetic.
+    # Opt-in (default-value policy: changes what a cycle trades on).
+    DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT: bool = Field(
+        default=False,
+        description=(
+            "When a fundamentals or technical batch fetch in fetch_all_data_async() "
+            "hits DATA_FETCH_TASK_TIMEOUT_SECONDS, keep the symbols that finished "
+            "before the deadline instead of discarding the whole batch. Technical "
+            "bars are kept only when they cover at least DATA_FETCH_PARTIAL_MIN_COVERAGE "
+            "of the requested symbols (otherwise today's empty result, and so the "
+            "synthetic-data fallback, stands). Default False = today's behavior."
+        ),
+    )
+    DATA_FETCH_PARTIAL_MIN_COVERAGE: float = Field(
+        default=0.8,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Minimum fraction of requested symbols (benchmarks included) a timed-out "
+            "technical-bars batch must have finished for DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT "
+            "to keep it. Below this the batch is discarded as before."
+        ),
+    )
     # Structural backstop for pipeline/runner.py::AsyncPipelineRunner.run()'s
     # generic `await asyncio.to_thread(step.run, ctx)` dispatch -- added
     # 2026-08 as a follow-up to the FRED-timeout incident: this exact call

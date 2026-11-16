@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 311,
+    "live_safe": 313,
     "no_op": 2,
     "restart_required": 78,
-    "total": 391
+    "total": 393
   },
   "dynamic_sites": [
     {
@@ -131,7 +131,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 381,
+  "files_scanned": 382,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -178,7 +178,9 @@
     "CORRELATION_CLUSTER_THRESHOLD",
     "DAEMON_AGENTIC_QUEUE_MODE",
     "DAEMON_SHUTDOWN_TIMEOUT_SECONDS",
+    "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT",
     "DATA_FETCH_MAX_CONCURRENCY",
+    "DATA_FETCH_PARTIAL_MIN_COVERAGE",
     "DATA_FETCH_TASK_TIMEOUT_SECONDS",
     "DATA_FRESHNESS_TTL_SECONDS",
     "DEAD_LETTER_RETRY_ENABLED",
@@ -454,13 +456,13 @@
   "read_forms": {
     "attr": 830,
     "factory_param": 4,
-    "getattr_const": 303,
+    "getattr_const": 306,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 258,
     "factory_param": 4,
-    "getattr_const": 172,
+    "getattr_const": 174,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
