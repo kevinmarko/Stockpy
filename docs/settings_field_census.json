@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "39981b1441ce3abf6d7c6738fabf017ca64b49c1",
+    "git_commit": "cd0b91d743282c3b6944cb9bb799a10e7d2182d2",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2937,7 +2937,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 373,
+    "files_scanned": 376,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2965,10 +2965,10 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 730,
+      "total_reads": 732,
       "distinct_fields": 255,
       "counts": {
-        "OUTPUT_DIR": 105,
+        "OUTPUT_DIR": 107,
         "LOCAL_DATA_ROOT": 26,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
@@ -3226,10 +3226,10 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 299,
+      "total_reads": 301,
       "distinct_fields": 171,
       "counts": {
-        "FMP_API_KEY": 13,
+        "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
         "FMP_NEWS_ENABLED": 7,
         "LLM_COMMENTARY_TIMEOUT_SECONDS": 7,
@@ -3457,7 +3457,7 @@
         },
         {
           "file": "execution/agentic_preflight.py",
-          "line": 966,
+          "line": 980,
           "expr": "getattr(settings, name)"
         },
         {

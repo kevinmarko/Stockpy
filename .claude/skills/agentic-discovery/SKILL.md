@@ -48,7 +48,7 @@ If you need Python for anything here, run it from the repo root with
    are available). If not, tell the operator to run `claude mcp add
    robinhood-trading --transport http https://agent.robinhood.com/mcp/trading`
    and authenticate via `/mcp`. Stop.
-2. The `investyo-platform` MCP server is connected (tools `get_signal_breakdown`,
+2. The `investyo-platform` MCP server is connected (tools `get_recommendation`,
    `generate_daily_signals`, `update_universe_tickers` are available) — this is
    how you cross-reference a scan hit against the platform's own advisory
    output. If not connected, you can still run scans and write candidates with
@@ -103,9 +103,13 @@ If you need Python for anything here, run it from the repo root with
    operator or check `.env` if you need the current value; default is 25) —
    don't write an unbounded list.
 4. **Cross-reference against the advisory engine.** For each candidate symbol,
-   call `get_signal_breakdown(symbol)` on the investyo MCP and parse `action`
-   from its `Action Signal`/`Advice` field and `conviction` from whatever
-   composite score field it returns. If the call fails (including a generic
+   call `get_recommendation(symbol)` on the investyo MCP (a fresh, read-only
+   advisory evaluation on today's data) and take `action` and `conviction`
+   from its JSON as returned. If the symbol is also in the current
+   `execution_queue.json`, that intent's `context` is the decision-time record;
+   cite it rather than the fresh evaluation for "why it was queued". Don't
+   use `get_signal_breakdown`: it reads a `DailySignals` table nothing writes,
+   so its answer says nothing about the symbol today. If the call fails (including a generic
    backend error unrelated to any specific symbol — that's a tool bug, not a
    per-symbol gap; say so explicitly) or the symbol isn't in the platform's
    tracked universe, leave `action`/`conviction` as `null` — **never** invent a
