@@ -1,8 +1,16 @@
 """
 skills/discovery_skill.py
 =========================
-Claude Code MCP read-only tools for market discovery and screening.
+Claude Code MCP read-only tools for screening the CURRENT universe.
 Provides create_scan, run_scan, and update_scan_filters.
+
+IMPORTANT: this is NOT market discovery. ``run_scan`` only re-ranks/filters
+signals already present in ``state_snapshot.json``, i.e. symbols that are
+already in the tracked universe. It is not a source of new symbols. Its
+results go to ``OUTPUT_DIR/advisory_scan_results.json``. The artifact that
+feeds the universe builder (``pilots/discovery.py`` ->
+``pipeline/advisory_inputs.py``) is ``scan_candidates.json``, written by the
+``agentic-discovery`` skill; this module must never write that file.
 
 ``run_scan`` cross-references scan criteria against the live advisory
 engine's per-symbol ``score``/``action`` output in
@@ -26,7 +34,10 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import math
 import os
+import tempfile
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from settings import settings
@@ -71,7 +82,18 @@ def _ast_guard_no_submission() -> None:
 # Scan storage helpers
 # ---------------------------------------------------------------------------
 
-def _db_advisory_scores(min_score: float = 0.0) -> List[Dict[str, Any]]:
+def _coerce_score(value: Any) -> Optional[float]:
+    """Finite float or None. Never fabricates 0.0 for a missing score."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _db_advisory_scores(min_score: Optional[float] = 0.0) -> List[Dict[str, Any]]:
     """Read the live advisory engine's per-symbol scores from
     ``output/state_snapshot.json`` for symbols with ``score >= min_score``.
 
@@ -90,15 +112,23 @@ def _db_advisory_scores(min_score: float = 0.0) -> List[Dict[str, Any]]:
 
         snapshot = json.loads(path.read_text(encoding="utf-8"))
         signals = snapshot.get("signals") or []
-        return [
-            {
-                "symbol": str(sig["symbol"]),
-                "score": float(sig.get("score", 0.0) or 0.0),
-                "recommendation": sig.get("action") or None,
-            }
-            for sig in signals
-            if sig.get("symbol") and float(sig.get("score", 0.0) or 0.0) >= min_score
-        ]
+        rows: List[Dict[str, Any]] = []
+        for sig in signals:
+            if not sig.get("symbol"):
+                continue
+            score = _coerce_score(sig.get("score"))
+            # A missing/NaN score is unmeasured (CONSTRAINT #4): keep it as
+            # None, and never let it pass a min_score filter.
+            if min_score is not None and (score is None or score < min_score):
+                continue
+            rows.append(
+                {
+                    "symbol": str(sig["symbol"]),
+                    "score": score,
+                    "recommendation": sig.get("action") or None,
+                }
+            )
+        return rows
     except Exception as exc:
         logger.error("_db_advisory_scores: failed to read state snapshot: %s", exc)
         return []
@@ -129,7 +159,9 @@ def update_scan_filters(scan_id: str, new_criteria: Dict[str, Any]) -> str:
 def run_scan(scan_id: str) -> str:
     """Run a scan and cross-reference with the live advisory engine scores.
 
-    Writes output to ``output/scan_candidates.json``.
+    Re-ranks the current universe only (not market discovery). Writes
+    ``OUTPUT_DIR/advisory_scan_results.json`` atomically; never touches
+    ``scan_candidates.json`` (the universe-feeding discovery artifact).
     """
     _ast_guard_no_submission()
 
@@ -169,11 +201,22 @@ def run_scan(scan_id: str) -> str:
         "candidates": candidates,
     }
 
-    out_dir = "output"
+    output["generated_at"] = datetime.now(timezone.utc).isoformat()
+
+    out_dir = str(settings.OUTPUT_DIR)
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "scan_candidates.json")
-    with open(out_path, "w") as f:
-        json.dump(output, f, indent=2, default=str)
+    out_path = os.path.join(out_dir, "advisory_scan_results.json")
+    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".advisory_scan_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(output, f, indent=2, default=str)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
     logger.info("Scan '%s' complete: %d candidates → %s", scan_id, len(candidates), out_path)
     return (
