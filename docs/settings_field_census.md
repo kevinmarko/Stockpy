@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `8804007e624f151de364828030c5f262e0a7456a`
+- Measured at commit: `07f1dd29fe3b579afc5371d545ec8ee48cd1b0e3`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -59,7 +59,7 @@ A future kind-derivation switch needs an explicit branch for each of these:
 
 | Name | len() | len(set()) | Note |
 |---|---|---|---|
-| `ALLOWED_KEYS` | 345 | 345 | 0 duplicate entries (clean) |
+| `ALLOWED_KEYS` | 346 | 346 | 0 duplicate entries (clean) |
 | `SECRET_KEYS` | 42 | 41 | 1 duplicate entries |
 | `_JSON_KEYS` | 11 | 11 | frozenset |
 | `EXCLUDED_FROM_GUI` | 9 | 9 | frozenset; third classification bucket |
@@ -73,10 +73,10 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 | Bucket | Count | Definition |
 |---|---|---|
 | `SECRET` | 36 | in `env_io.SECRET_KEYS` |
-| `IN_ALLOWED_KEYS` | 345 | in `env_io.ALLOWED_KEYS` |
-| `UNCLASSIFIED` | 10 | in neither |
+| `IN_ALLOWED_KEYS` | 346 | in `env_io.ALLOWED_KEYS` |
+| `UNCLASSIFIED` | 9 | in neither |
 
-Of the 10 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **1** are accounted for nowhere.
+Of the 9 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
 
 ### Every `UNCLASSIFIED` field
 
@@ -88,7 +88,6 @@ Of the 10 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_
 | `LLM_COMMENTARY_CACHE_PATH` | L4103 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
 | `LOCAL_DATA_ROOT` | L1878 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
 | `OUTPUT_DIR` | L1895 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
-| `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED` | L303 | **no** | When FMPPaperBroker's FMP quote is older than PAPER_FILL_MAX_QUOTE_AGE_SECONDS (or has no timestamp), try yfinance's latest 1-minute bar and fill at its close only if that bar's own timestamp is wi... |
 | `PROMPT_CACHE_DIR` | L4454 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
 | `SYNC_WATCHLIST_FILES` | L1921 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.robinhood_client.discover_universe(). Missing files are ... |
 | `WATCH_RULES_FILE` | L3989 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |

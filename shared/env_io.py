@@ -662,6 +662,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
     "PAPER_PIPELINE_PROBE_WEIGHT",
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
+    "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
     "PAPER_OPTION_MARK_CACHE_SECONDS",
     "OPTIONS_RISK_FREE_RATE",
     # --- Weekly Digest (pilots/weekly_digest.py, desktop/daemon_runtime.py::
