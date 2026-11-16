@@ -1,0 +1,305 @@
+"""Tests for observability/trade_postmortem.py.
+
+Fixture data only: a temp SQLite paper ledger (explicit ``db_url``), fixture
+history snapshots and a fixture daemon log under ``tmp_path``. No network, no
+real DB. Honesty cases: empty ledger, no entry snapshot, no exit context,
+missing history/log, ambiguous MFE join, a snapshot written after the event
+(never used), and the freeze-script exclusion (labelled, never aggregated).
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from observability import trade_postmortem as tp
+
+
+# ---------------------------------------------------------------------------
+# Fixture builders
+# ---------------------------------------------------------------------------
+
+def _naive(iso: str) -> datetime:
+    return datetime.fromisoformat(iso).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _make_db(tmp_path: Path, trades, snapshots=()) -> str:
+    from data.paper_account_store import (PaperAccountStore, PaperClosedTrade,
+                                          PaperEntrySnapshot, session_scope)
+    url = f"sqlite:///{tmp_path / 'ledger.db'}"
+    store = PaperAccountStore(url)  # write mode only to build the fixture
+    with session_scope(store.Session) as s:
+        for snap in snapshots:
+            s.add(PaperEntrySnapshot(**snap))
+        for t in trades:
+            s.add(PaperClosedTrade(**t))
+    store.engine.dispose()
+    return url
+
+
+def _trade(trade_id, symbol, entry, exit_, pnl, *, entry_price=10.0, exit_price=None,
+           reason="signal_risk_reduce", snapshot_id=None, exit_ctx=None, strategy="main_pipeline",
+           pct=None):
+    return dict(trade_id=trade_id, strategy_id=strategy, symbol=symbol, side="long", qty=10.0,
+                entry_ts=_naive(entry), entry_price=entry_price, exit_ts=_naive(exit_),
+                exit_price=exit_price if exit_price is not None else entry_price + pnl / 10.0,
+                commission=0.5, realized_pnl=pnl, realized_pnl_pct=pct, holding_period_days=None,
+                close_reason=reason, entry_snapshot_id=snapshot_id,
+                exit_context_json=json.dumps(exit_ctx) if exit_ctx else None,
+                bridge_status="not_attempted")
+
+
+def _snap(snapshot_id, symbol, entry, *, score=90.0, macro="RISK ON", prob=0.99):
+    ki = {"action_signal": "STRONG BUY", "score": score, "macro_status": macro,
+          "hmm_risk_on_probability": prob, "kelly_target_pre_regime": 0.03,
+          "kelly_target_post_regime": 0.029, "price_at_decision": 10.1,
+          "score_components": {"aroon_trend": 15.0, "rsi_extremes": -20.0, "multifactor": 0.0}}
+    return dict(snapshot_id=snapshot_id, symbol=symbol, strategy_id="main_pipeline",
+                entry_ts=_naive(entry), entry_price=10.0, side="long", qty=10.0,
+                signal_score=score, macro_regime=macro, key_indicators_json=json.dumps(ki),
+                decision_rationale="Trend: Uptrend")
+
+
+def _write_snapshot(history: Path, stamp: str, state: str, prob=None, signals=()):
+    history.mkdir(parents=True, exist_ok=True)
+    (history / f"state_snapshot_{stamp}.json").write_text(json.dumps({
+        "timestamp": stamp, "hmm_regime_state": state, "hmm_risk_on_probability": prob,
+        "market_regime": "NEUTRAL", "macro_kill_switch": False, "signals": list(signals)}))
+
+
+def _ptev(price, entry_date, exit_date, mfe, mae):
+    return ("2026-11-16 12:33:57  INFO      QuantTelemetry — " + json.dumps({
+        "metric": "post_trade_evaluation", "trade_entry_price": price, "entry_date": entry_date,
+        "exit_date": exit_date, "mfe": mfe, "mae": mae, "edge_ratio": None,
+        "std_dev_returns": 0.01}) + "\n")
+
+
+@pytest.fixture
+def world(tmp_path):
+    out = tmp_path / "output"
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    trades = [
+        # excluded by scripts/feature_freeze_status.py::EXCLUDED_TRADES (id, symbol, entry ts)
+        _trade(2, "SPY", "2026-09-30T14:34:25.398092+00:00", "2026-10-01T13:34:27+00:00", -4.87,
+               reason="flatten"),
+        _trade(5, "AGNC", "2026-09-30T14:34:23+00:00", "2026-10-09T15:01:05+00:00", -69.77),
+        _trade(10, "LITE", "2026-10-09T15:01:09+00:00", "2026-10-15T14:22:20+00:00", -291.78,
+               entry_price=1103.0, snapshot_id="s-lite", pct=-0.256,
+               exit_ctx={"exit_signal": "RISK REDUCE", "score": 20.0, "price_at_decision": 900.0,
+                         "macro_status": "NEUTRAL", "hmm_risk_on_probability": 0.0},
+               exit_price=831.0),
+        _trade(11, "AMAT", "2026-10-09T15:01:08+00:00", "2026-10-15T18:28:24+00:00", -329.86,
+               entry_price=200.0, snapshot_id="s-amat"),
+        _trade(19, "CGBD", "2026-11-02T14:43:49+00:00", "2026-11-06T14:57:37+00:00", 117.81,
+               entry_price=13.22, snapshot_id="s-cgbd", pct=0.03),
+        _trade(30, "ABC", "2026-11-02T14:43:49+00:00", "2026-11-06T14:57:37+00:00", 50.0,
+               strategy="Manual Trade"),
+    ]
+    snaps = [_snap("s-lite", "LITE", "2026-10-09T15:01:09+00:00", score=97.0),
+             _snap("s-amat", "AMAT", "2026-10-09T15:01:08+00:00", score=95.0),
+             _snap("s-cgbd", "CGBD", "2026-11-02T14:43:49+00:00", score=60.0, prob=0.88)]
+    url = _make_db(tmp_path, trades, snaps)
+    hist = out / "history"
+    _write_snapshot(hist, "20261009T140000Z", "bull", 1.0,
+                    signals=[{"symbol": "LITE", "action": "STRONG BUY", "score": 97}])
+    # Written AFTER the LITE entry: must never be used for the entry regime.
+    _write_snapshot(hist, "20261009T160000Z", "bear")
+    _write_snapshot(hist, "20261015T120000Z", "sideways")
+    _write_snapshot(hist, "20261102T140000Z", "bull")
+    (logs / "investyo.log").write_text(
+        "2026-11-16 12:00:00  INFO      QuantTelemetry — unrelated line\n"
+        + _ptev(13.22, "2026-11-02", "2026-11-06", 0.086, 0.02)
+        + _ptev(13.22, "2026-11-02", "2026-11-06", 0.086, 0.02)  # same payload next cycle
+        # two DIFFERENT payloads for the AMAT key -> ambiguous
+        + _ptev(200.0, "2026-10-09", "2026-10-15", 0.01, 0.17)
+        + _ptev(200.0, "2026-10-09", "2026-10-15", 0.05, 0.10)
+        + "2026-11-16 12:00:01  INFO      QuantTelemetry — {\"metric\": \"post_trade_evaluation\", broken\n")
+    return {"url": url, "out": out, "logs": logs}
+
+
+def _collect(world, **kw):
+    return tp.collect(db_url=world["url"], output_dir=world["out"], log_dir=world["logs"], **kw)
+
+
+def _by_id(report):
+    return {t["trade_id"]: t for t in report["trades"]}
+
+
+# ---------------------------------------------------------------------------
+# End-to-end against the fixture ledger
+# ---------------------------------------------------------------------------
+
+def test_scope_and_exclusion_is_labelled_not_aggregated(world):
+    r = _collect(world)
+    ids = _by_id(r)
+    assert set(ids) == {2, 5, 10, 11, 19}  # Manual Trade row out of the main_pipeline scope
+    assert ids[2]["excluded"] is True and "benchmark" in ids[2]["exclusion_reason"]
+    agg = r["aggregate"]
+    assert agg["overall"]["n"] == 4
+    assert agg["overall"]["total_pnl"] == pytest.approx(-69.77 - 291.78 - 329.86 + 117.81)
+    assert [e["trade_id"] for e in agg["excluded_trades"]] == [2]
+    assert "flatten" not in agg["by_close_reason"]  # the only flatten row is the excluded one
+
+
+def test_strategy_all_includes_other_strategies(world):
+    r = _collect(world, strategy="all")
+    assert 30 in _by_id(r)
+
+
+def test_entry_decision_exit_decision_and_fill_vs_decision(world):
+    t = _by_id(_collect(world, trade_id=10))[10]
+    ent, ext = t["entry_decision"], t["exit_decision"]
+    assert ent["status"] == "ok" and ent["score"] == 97.0
+    assert ent["score_components"]["aroon_trend"] == 15.0
+    assert ext["exit_signal"] == "RISK REDUCE"
+    assert ext["exit_fill_vs_decision_pct"] == pytest.approx((831.0 - 900.0) / 900.0)
+    assert t["regime"]["at_entry_decision"]["macro_status"] == "RISK ON"
+    assert t["regime"]["at_exit_decision"]["hmm_risk_on_probability"] == 0.0
+
+
+def test_missing_decision_records_are_unavailable_not_inferred(world):
+    t = _by_id(_collect(world, trade_id=5))[5]
+    assert t["entry_decision"]["status"] == "unavailable"
+    assert "entry_snapshot_id" in t["entry_decision"]["reason"]
+    assert t["exit_decision"]["status"] == "unavailable"
+    assert t["regime"]["at_entry_decision"]["status"] == "unavailable"
+
+
+def test_snapshot_regime_never_uses_a_later_snapshot(world):
+    t = _by_id(_collect(world, trade_id=10))[10]
+    snap = t["regime"]["at_entry_snapshot"]
+    assert snap["status"] == "ok"
+    assert snap["hmm_regime_state"] == "bull"  # 14:00Z, not the 16:00Z "bear" one
+    assert snap["source"].endswith("20261009T140000Z.json")
+    assert snap["symbol_signal"]["action"] == "STRONG BUY"
+    assert t["regime"]["at_exit_snapshot"]["hmm_regime_state"] == "sideways"
+
+
+def test_snapshot_too_old_is_unavailable(world):
+    # AGNC entered 2026-09-30: the oldest snapshot is 2026-10-09 (after) -> nothing prior.
+    t = _by_id(_collect(world, trade_id=5))[5]
+    assert t["regime"]["at_entry_snapshot"]["status"] == "unavailable"
+
+
+def test_mfe_join_match_dedup_and_ambiguity(world):
+    ids = _by_id(_collect(world))
+    cg = ids[19]["excursion"]
+    assert cg["status"] == "ok" and cg["mfe_pct"] == 0.086 and cg["mae_pct"] == 0.02
+    assert cg["n_log_records"] == 2
+    assert ids[11]["excursion"]["status"] == "unavailable"
+    assert "different" in ids[11]["excursion"]["reason"]
+    assert ids[5]["excursion"]["status"] == "unavailable"
+
+
+def test_entry_day_clump_counts_pipeline_entries_in_et(world):
+    ids = _by_id(_collect(world))
+    assert ids[10]["entry_day_et"] == "2026-10-09"
+    assert ids[10]["entries_same_day"] == 2  # LITE + AMAT (excluded and manual rows don't count)
+    agg = _collect(world)["aggregate"]
+    assert agg["by_entry_day_et"]["2026-10-09"]["n"] == 2
+    assert agg["by_entry_day_et"]["2026-10-09"]["win_rate"] == 0.0
+
+
+def test_regime_aggregates_have_unavailable_bucket(world):
+    agg = _collect(world)["aggregate"]
+    assert agg["by_regime_at_entry_decision_macro_status"]["RISK ON"]["n"] == 3
+    assert agg["by_regime_at_entry_decision_macro_status"]["unavailable"]["n"] == 1
+    assert agg["by_regime_at_entry_decision_hmm_risk_on"]["risk_on>=0.5"]["n"] == 3
+    assert agg["by_regime_at_entry_snapshot_hmm_state"]["unavailable"]["n"] == 1
+
+
+def test_selection_last_and_symbol(world):
+    r = _collect(world, last=2)
+    assert r["detailed"] is True
+    assert [t["trade_id"] for t in r["trades"]] == [19, 11]  # newest exit first
+    assert [t["trade_id"] for t in _collect(world, symbol="lite")["trades"]] == [10]
+    assert _collect(world, trade_id=999)["trades"] == []
+
+
+def test_missing_history_and_log_are_unavailable(world, tmp_path):
+    r = tp.collect(db_url=world["url"], output_dir=tmp_path / "nope", log_dir=tmp_path / "nolog")
+    t = _by_id(r)[19]
+    assert t["regime"]["at_entry_snapshot"]["status"] == "unavailable"
+    assert t["excursion"]["status"] == "unavailable"
+    assert "not found" in t["excursion"]["reason"]
+    assert r["sources"]["log_files_read"] == []
+
+
+def test_empty_ledger_reports_nulls_not_zeros(tmp_path):
+    url = _make_db(tmp_path, [])
+    r = tp.collect(db_url=url, output_dir=tmp_path / "o", log_dir=tmp_path / "l")
+    assert r["trades"] == [] and r["n_closed_trades_in_scope"] == 0
+    o = r["aggregate"]["overall"]
+    assert o == {"n": 0, "n_with_pnl": 0, "total_pnl": None, "mean_pnl": None,
+                 "win_rate": None, "mean_pnl_pct": None}
+
+
+def test_ledger_db_without_tables_is_an_empty_report(tmp_path):
+    db = tmp_path / "empty.db"
+    import sqlite3
+    sqlite3.connect(db).close()
+    r = tp.collect(db_url=f"sqlite:///{db}", output_dir=tmp_path, log_dir=tmp_path)
+    assert r["trades"] == []
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _patch_collect(monkeypatch, world):
+    real = tp.collect
+    monkeypatch.setattr(tp, "collect", lambda **kw: real(
+        db_url=world["url"], output_dir=world["out"], log_dir=world["logs"], **kw))
+
+
+def test_cli_json_aggregate_only(world, monkeypatch, capsys):
+    _patch_collect(monkeypatch, world)
+    assert tp.main(["--aggregate", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "trades" not in out and out["aggregate"]["overall"]["n"] == 4
+
+
+def test_cli_text_detail(world, monkeypatch, capsys):
+    _patch_collect(monkeypatch, world)
+    assert tp.main(["--trade-id", "2"]) == 0
+    text = capsys.readouterr().out
+    assert "EXCLUDED" in text and "Excluded from the freeze count" in text
+    assert "Entry decision: unavailable" in text
+    assert "MFE/MAE: unavailable" in text
+
+
+def test_cli_failure_is_reported_not_fabricated(monkeypatch, capsys):
+    def _boom(**kw):
+        raise RuntimeError("db gone")
+    monkeypatch.setattr(tp, "collect", _boom)
+    assert tp.main(["--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "unavailable"
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+
+def test_parse_post_trade_evaluations_skips_garbage():
+    lines = [_ptev(1.0, "2026-01-01", "2026-01-02", 0.1, 0.2), "no json here\n",
+             'x — {"metric": "post_trade_evaluation", bad\n',
+             'x — {"metric": "other", "mfe": 1}\n']
+    out = tp.parse_post_trade_evaluations(lines)
+    assert len(out) == 1 and out[0]["mfe"] == 0.1
+
+
+def test_null_mfe_and_mae_is_unavailable():
+    trade = {"entry_ts": "2026-01-01T15:00:00+00:00", "exit_ts": "2026-01-02T15:00:00+00:00",
+             "entry_price": 1.0}
+    p = [{"trade_entry_price": 1.0, "entry_date": "2026-01-01", "exit_date": "2026-01-02",
+          "mfe": None, "mae": None}]
+    assert tp.match_excursion(trade, p, ["investyo.log"])["status"] == "unavailable"
+
+
+def test_group_stats_ignores_unmeasured_pnl():
+    g = tp._group_stats([{"realized_pnl": None, "realized_pnl_pct": None},
+                         {"realized_pnl": 5.0, "realized_pnl_pct": 0.1}])
+    assert g["n"] == 2 and g["n_with_pnl"] == 1 and g["win_rate"] == 1.0

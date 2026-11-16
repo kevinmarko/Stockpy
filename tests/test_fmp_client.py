@@ -680,6 +680,111 @@ class TestDeadEndpoint:
         assert get.call_count == 2  # endpoint never latched
 
 
+class TestPlanSkipPersistence:
+    """The latch is also recorded in OUTPUT_DIR/fmp_plan_skips.json so
+    observability/data_health.py can see it from outside the process."""
+
+    @pytest.fixture
+    def skips_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "out" / "fmp_plan_skips.json"
+        monkeypatch.setattr("data.fmp_client._fmp_plan_skips_path_override", path)
+        return path
+
+    @staticmethod
+    def _restricted_402():
+        resp = _resp(402)
+        resp.text = "Restricted Endpoint: not available under your current subscription"
+        resp.json.side_effect = ValueError("Expecting value")
+        return resp
+
+    def test_plan_402_is_persisted_with_pid_and_reason(self, clock, client_settings, skips_file):
+        import json as _json
+
+        with patch("data.fmp_client.requests.get", return_value=self._restricted_402()):
+            with pytest.raises(FMPUnavailable):
+                _fmp_get("batch-quote", {"symbols": "AAPL"})
+        rec = _json.loads(skips_file.read_text())
+        assert rec["schema_version"] == 1
+        entry = rec["endpoints"]["batch-quote"]
+        assert entry["reason"] == "HTTP 402"
+        assert entry["pid"] == os.getpid()
+        assert entry["first_latched_at"] == entry["last_latched_at"]
+        # no temp files left behind
+        assert [p.name for p in skips_file.parent.iterdir()] == ["fmp_plan_skips.json"]
+
+    def test_entries_merge_and_first_latch_time_is_kept(self, clock, client_settings, skips_file):
+        import json as _json
+
+        skips_file.parent.mkdir(parents=True)
+        skips_file.write_text(_json.dumps({"schema_version": 1, "endpoints": {
+            "news/stock": {"reason": "HTTP 402", "first_latched_at": "2026-11-01T00:00:00+00:00",
+                           "last_latched_at": "2026-11-01T00:00:00+00:00", "pid": 1}}}))
+        with patch("data.fmp_client.requests.get", return_value=self._restricted_402()):
+            with pytest.raises(FMPUnavailable):
+                _fmp_get("news/stock", {"symbols": "AAPL"})
+        with patch("data.fmp_client.requests.get", return_value=_resp(403)):
+            with pytest.raises(FMPUnavailable):
+                _fmp_get("form-13f", {"symbol": "AAPL"})
+        eps = _json.loads(skips_file.read_text())["endpoints"]
+        assert set(eps) == {"news/stock", "form-13f"}
+        assert eps["news/stock"]["first_latched_at"] == "2026-11-01T00:00:00+00:00"
+        assert eps["news/stock"]["pid"] == os.getpid()
+        assert eps["form-13f"]["reason"] == "HTTP 403"
+
+    def test_entitlement_body_is_persisted(self, clock, client_settings, skips_file):
+        import json as _json
+
+        denied = _resp(200, payload="ACCESS DENIED. Please upgrade your plan.")
+        with patch("data.fmp_client.requests.get", return_value=denied):
+            with pytest.raises(FMPUnavailable):
+                _fmp_get("form-13f", {"symbol": "AAPL"})
+        eps = _json.loads(skips_file.read_text())["endpoints"]
+        assert eps["form-13f"]["reason"] == "HTTP 200 with an entitlement error body"
+
+    def test_non_plan_402_and_429_are_not_persisted(self, clock, client_settings, skips_file,
+                                                    monkeypatch):
+        monkeypatch.setattr(settings, "FMP_MAX_RETRIES", 0)
+        billing = _resp(402)
+        billing.text = "Payment required: your last invoice failed."
+        with patch("data.fmp_client.requests.get", return_value=billing):
+            with pytest.raises(FMPUnavailable):
+                _fmp_get("quote", {"symbol": "AAPL"})
+        with patch("data.fmp_client.requests.get", return_value=_resp(429)):
+            with pytest.raises(FMPUnavailable):
+                _fmp_get("quote", {"symbol": "AAPL"})
+        assert not skips_file.exists()
+
+    def test_corrupt_existing_file_is_replaced_not_raised(self, clock, client_settings, skips_file):
+        import json as _json
+
+        skips_file.parent.mkdir(parents=True)
+        skips_file.write_text("{not json")
+        with patch("data.fmp_client.requests.get", return_value=_resp(403)):
+            with pytest.raises(FMPUnavailable, match="HTTP 403"):
+                _fmp_get("form-13f", {"symbol": "AAPL"})
+        assert set(_json.loads(skips_file.read_text())["endpoints"]) == {"form-13f"}
+
+    def test_unwritable_location_never_breaks_the_request_path(self, clock, client_settings,
+                                                               tmp_path, monkeypatch):
+        from data.fmp_client import is_endpoint_out_of_plan
+
+        blocker = tmp_path / "a_file"
+        blocker.write_text("x")
+        monkeypatch.setattr("data.fmp_client._fmp_plan_skips_path_override",
+                            blocker / "sub" / "fmp_plan_skips.json")
+        with patch("data.fmp_client.requests.get", return_value=_resp(403)):
+            with pytest.raises(FMPUnavailable, match="HTTP 403"):  # same error as before
+                _fmp_get("form-13f", {"symbol": "AAPL"})
+        assert is_endpoint_out_of_plan("form-13f")
+
+    def test_default_path_is_under_output_dir(self, monkeypatch, tmp_path):
+        from data import fmp_client
+
+        monkeypatch.setattr(fmp_client, "_fmp_plan_skips_path_override", None)
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        assert fmp_client._fmp_plan_skips_path() == tmp_path / "fmp_plan_skips.json"
+
+
 class TestEmptyPayloads:
     def test_an_empty_list_is_returned_not_raised(self, clock, client_settings):
         """"This symbol has no dividends" and "this endpoint is broken" are

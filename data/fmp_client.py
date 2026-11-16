@@ -100,7 +100,9 @@ CONSTRAINT #6: ``FMPUnavailable`` is an INTERNAL signal. Callers convert it to
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -384,9 +386,80 @@ def _is_plan_restriction_402(resp: Any) -> bool:
     return "restricted endpoint" in text or any(m in text for m in _ACCESS_DENIED_MARKERS)
 
 
+# ---------------------------------------------------------------------------
+# Persisted plan-skip record (observability only).
+#
+# `_fmp_dead_endpoints` lives in process memory, so nothing outside the daemon
+# process could tell which FMP feeds a cycle ran without. `_mark_endpoint_dead`
+# (which fires once per endpoint per process) therefore also merges one entry
+# into OUTPUT_DIR/fmp_plan_skips.json, read by `observability/data_health.py`.
+#
+# * It records a REAL HTTP answer from FMP (402/403/entitlement body), which
+#   does not depend on the cycle's market data, so it is the "real vendor data"
+#   class the synthetic-data gate deliberately keeps
+#   (pipeline/synthetic_gate.py); this client has no cycle context anyway.
+# * Each entry carries the latching process's pid, so a reader can tell the
+#   running daemon's skips from a stale entry left by an earlier process or a
+#   script (the latch itself resets on restart; the file does not).
+# * Written atomically (temp + os.replace) and NEVER raises: a failed write is
+#   a DEBUG line and changes nothing about the request path (CONSTRAINT #6).
+# * Tests: the root conftest redirects OUTPUT_DIR to a temp dir; tests that
+#   assert on the file point `_fmp_plan_skips_path_override` at tmp_path.
+# ---------------------------------------------------------------------------
+FMP_PLAN_SKIPS_FILENAME = "fmp_plan_skips.json"
+FMP_PLAN_SKIPS_SCHEMA_VERSION = 1
+_fmp_plan_skips_path_override: Optional[Path] = None
+_fmp_plan_skips_lock = threading.Lock()
+
+
+def _fmp_plan_skips_path() -> Optional[Path]:
+    """Where the plan-skip record lives (``settings.OUTPUT_DIR``), or None."""
+    if _fmp_plan_skips_path_override is not None:
+        return _fmp_plan_skips_path_override
+    from settings import settings as _settings
+    out = getattr(_settings, "OUTPUT_DIR", None)
+    return Path(out) / FMP_PLAN_SKIPS_FILENAME if out else None
+
+
+def _persist_plan_skip(path: str, reason: str) -> None:
+    """Merge one plan-skip entry into ``fmp_plan_skips.json``. Never raises."""
+    try:
+        target = _fmp_plan_skips_path()
+        if target is None:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with _fmp_plan_skips_lock:
+            endpoints: Dict[str, Any] = {}
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("endpoints"), dict):
+                    endpoints = loaded["endpoints"]
+            except (OSError, ValueError):
+                endpoints = {}
+            prev = endpoints.get(path)
+            prev = prev if isinstance(prev, dict) else {}
+            endpoints[path] = {
+                "reason": reason,
+                "first_latched_at": prev.get("first_latched_at") or now,
+                "last_latched_at": now,
+                "pid": os.getpid(),
+            }
+            record = {
+                "schema_version": FMP_PLAN_SKIPS_SCHEMA_VERSION,
+                "updated_at": now,
+                "endpoints": endpoints,
+            }
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, target)
+    except Exception as exc:  # noqa: BLE001 -- observability must never break a fetch
+        logger.debug("FMP plan-skip record not written (non-critical): %s", exc)
+
+
 def _mark_endpoint_dead(path: str, reason: str) -> None:
     """Latch ``path`` as unavailable for the remainder of the process, logging
-    an ERROR exactly once for it.
+    an ERROR exactly once for it, and record it in ``fmp_plan_skips.json``.
 
     Per ENDPOINT, not globally: Starter serves ``/quote`` perfectly well while
     refusing Form 13F, and one refusal must not disable the feeds that work.
@@ -395,6 +468,7 @@ def _mark_endpoint_dead(path: str, reason: str) -> None:
         if path in _fmp_dead_endpoints:
             return
         _fmp_dead_endpoints.add(path)
+    _persist_plan_skip(path, reason)
     logger.error(
         "FMP endpoint '%s' is not available on this account's plan (%s). "
         "It is now skipped for the rest of this process — a plan entitlement "

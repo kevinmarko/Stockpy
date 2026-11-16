@@ -940,6 +940,18 @@ round trips while the pipeline's conviction positions stay open and never count:
 If the quality block fails it prints `Quality report unavailable: <reason>` (JSON:
 `quality.error`) and the gate result and exit code are unaffected.
 
+To see why individual trades won or lost, use the read-only post-mortem (same exclusions, same
+`main_pipeline` scope by default):
+
+```bash
+python -m observability.trade_postmortem                 # P&L by close reason, entry day, regime + one line per trade
+python -m observability.trade_postmortem --trade-id 18   # entry/exit decision records, regime, MFE/MAE
+python -m observability.trade_postmortem --last 5 --json
+```
+
+Anything that was never persisted (no entry snapshot before 2026-10-09, no `post_trade_evaluation`
+log record for MFE/MAE, no history snapshot near the event) prints as `unavailable (<reason>)`.
+
 ### 3.17 Execution mode change says "Quarantine NOT engaged" / store conflict
 
 **Symptom:** after Settings > Execution Mode > "Advisory Only" (or another mode) and the typed
@@ -1298,6 +1310,7 @@ When a data source (FMP, yfinance, FRED, Robinhood) is reporting errors:
 - **Cooldown Behavior**: Consecutive errors trigger a circuit breaker for `FMP_COOLDOWN_SECONDS` once `FMP_COOLDOWN_THRESHOLD` is hit, skipping FMP calls to avoid timeouts.
 - **Fallback Behavior**: When FMP is unavailable, `CompositeProvider` transparently falls back to yfinance for quotes and Yahoo for fundamentals (if `FMP_FALLBACK_ENABLED=true`).
 - **What to Check**: If data is stale or missing, check `$LOCAL_DATA_ROOT/logs/investyo.log` for warnings naming FMP fallbacks. Confirm `FMP_API_KEY` is set and valid.
+- **One-shot summary**: `python -m observability.data_health` (add `--json` for agents) reads the latest daemon cycle's log lines, `fmp_plan_skips.json`, `dead_letter.json`, `daemon.json` and the output-file ages, and lists every FMP plan skip, cooldown, 404 and stale-quote rejection, FRED fallbacks, EDGAR/GDELT cooldowns, yfinance fallbacks, dead-lettered symbols and whether the cycle was synthetic. It says `unknown` for anything it cannot read and never reports "healthy".
 
 The desktop app's Safety tab → Dependency Map view was deleted in 2026-09 and the web app
 has no equivalent screen. The underlying map (`shared/dependency_map.py`) still exists:
