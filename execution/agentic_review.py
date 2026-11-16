@@ -74,9 +74,9 @@ DEFAULT_HORIZON_DAYS = 30
 LAUNCH_TIMEOUT_SECONDS = 1200
 REVIEWER_AGENT = "rh-reviewer"
 COORDINATOR_TOOLS = ("Agent", "Task", "Read", "Bash", "Glob", "Grep")
-# The headless review session's model (the Reviewer agent's own ``model:``
-# frontmatter decides what the agent itself runs on).
-COORDINATOR_MODEL = "sonnet"
+# The headless review session's model (operator, 2026-11-16: Opus for every
+# Robinhood agent; the Reviewer's own ``model:`` frontmatter is ``opus`` too).
+COORDINATOR_MODEL = "opus"
 
 # Today's merged order history (today's fetch ∪ the previous cache), the next
 # review's cache. ``since.json`` records what ``since`` told the Reviewer to

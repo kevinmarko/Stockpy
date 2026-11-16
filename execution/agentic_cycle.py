@@ -98,12 +98,11 @@ REASON_NOTHING_PASSED = "nothing_passed"
 # The coordinator's own tools, on top of the four agents' allowlists.
 # "Agent" is Claude Code's subagent tool ("Task" in older releases).
 COORDINATOR_TOOLS: Tuple[str, ...] = ("Agent", "Task", "Read", "Bash", "Glob", "Grep")
-# Model for the headless coordinator session (``claude -p ... --model``). The
-# coordinator only sequences the agents and runs this module's CLI, so it does
-# not need the strongest model; each agent's own ``model:`` frontmatter
-# decides what that agent runs on (operator, 2026-11-14: Opus only for the
-# complex agents).
-COORDINATOR_MODEL = "sonnet"
+# Model for the headless coordinator session (``claude -p ... --model``).
+# Operator, 2026-11-16: every Robinhood agent runs on Opus, the coordinator
+# included; each agent's own ``model:`` frontmatter is ``opus`` too
+# (pinned by tests/test_rh_agent_tool_allowlists.py).
+COORDINATOR_MODEL = "opus"
 
 # Hard ceiling on one unattended cycle. A code constant, not a setting (the
 # feature freeze forbids new flags): four agents with a handful of MCP calls
