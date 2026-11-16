@@ -360,6 +360,9 @@ class MacroStep(PipelineStep):
             hmm_risk_on_probability=hmm_risk_on_probability,
             hmm_regime_state=hmm_regime_state,
             data_unavailable=data_unavailable,
+            # Read by StateSnapshotStep so the snapshot's sahm_rule is null,
+            # never the 0.0 fallback, when no real Sahm reading was available.
+            sahm_used_fallback=bool(sahm_used_fallback),
         )
 
 
@@ -3521,10 +3524,23 @@ class StateSnapshotStep(PipelineStep):
                 except Exception as plot_err:
                     telemetry.warning(f"Failed to generate interactive Plotly chart: {plot_err}")
 
+        # The live MacroEconomicDTO's values, never re-derived from ctx.macro_raw
+        # (the raw FRED dict has no HMM / regime / Sahm keys -- see
+        # docs/known_issues/state_snapshot_macro_fields_from_raw_dict.md).
+        macro_dto = ctx.macro_dto
+        # Only a Sahm reading the DTO marks as real (sahm_used_fallback is
+        # False); unknown or fallback -> None, never the 0.0 placeholder.
+        sahm_rule = None
+        if macro_dto is not None and getattr(macro_dto, "sahm_used_fallback", None) is False:
+            sahm_rule = getattr(macro_dto, "sahm_rule_indicator", None)
         snapshot_kwargs = dict(
-            macro_kill_switch=getattr(ctx.macro_dto, "killSwitch", None),
-            hmm_regime_state=getattr(ctx.macro_dto, "hmm_regime_state", None),
+            macro_kill_switch=getattr(macro_dto, "killSwitch", None),
+            hmm_regime_state=getattr(macro_dto, "hmm_regime_state", None),
             universe_funnel=ctx.context_extras.get("universe_funnel"),
+            hmm_risk_on_probability=getattr(macro_dto, "hmm_risk_on_probability", None),
+            market_regime=getattr(macro_dto, "market_regime", None),
+            sahm_rule=sahm_rule,
+            macro_fabricated_keys=getattr(ctx.market, "last_macro_raw_fabricated_keys", None),
         )
         # Step 5.3: once the daemon is the primary agentic writer, main.py
         # stopped writing its advisory snapshot, so this writer adds the two

@@ -909,6 +909,19 @@ def _safe_bool_or_none(value: Any) -> Optional[bool]:
     return text.lower() == "yes"
 
 
+def _snapshot_regime_label(market_regime: Optional[str], macro_raw: dict) -> str:
+    """The snapshot's ``market_regime`` label: the live DTO label when given,
+    else ``macro_raw["market_regime"]`` (only ever set by tests), else the
+    explicit ``"UNKNOWN"``."""
+    for candidate in (market_regime, macro_raw.get("market_regime")):
+        if candidate is None:
+            continue
+        text = str(candidate).strip()
+        if text:
+            return text
+    return "UNKNOWN"
+
+
 def _write_state_snapshot(
     macro_raw: dict,
     final_df: "pd.DataFrame",
@@ -917,6 +930,10 @@ def _write_state_snapshot(
     hmm_regime_state: Optional[str] = None,
     universe_funnel: Optional[dict] = None,
     recommendations: Optional[list] = None,
+    hmm_risk_on_probability: Optional[float] = None,
+    market_regime: Optional[str] = None,
+    sahm_rule: Optional[float] = None,
+    macro_fabricated_keys: Optional[Any] = None,
 ) -> None:
     """Persist a JSON state snapshot to OUTPUT_DIR/state_snapshot.json.
 
@@ -937,6 +954,24 @@ def _write_state_snapshot(
     label, threaded through verbatim for the same reason: ``macro_raw`` is the
     raw pre-DTO fetch dict and never carries an ``"HMM_Regime_State"`` key, so
     deriving it from ``macro_raw`` here would always resolve to ``None``.
+
+    ``hmm_risk_on_probability``, ``market_regime`` and ``sahm_rule`` are the
+    live ``MacroEconomicDTO`` values (``.hmm_risk_on_probability``,
+    ``.market_regime``, ``.sahm_rule_indicator``), threaded through for the same
+    reason (2026-11 fix, ``docs/known_issues/state_snapshot_macro_fields_from_raw_dict.md``):
+    ``DataEngine.fetch_macro_raw()`` only returns ``T10Y2Y``/``BAMLH0A0HYM2``/
+    ``UNRATE``/``VIXCLS``, so reading these three from ``macro_raw`` always gave
+    ``None`` / ``"UNKNOWN"`` / a fabricated ``0.0`` while the risk gate saw the
+    real values. When a kwarg is ``None`` the old ``macro_raw`` key is still
+    consulted (it is only ever present in tests), then ``None`` / ``"UNKNOWN"``.
+    ``sahm_rule`` is ``None`` (never the 0.0 fallback) when the caller knows the
+    Sahm reading fell back.
+
+    ``macro_fabricated_keys`` is ``DataEngine.last_macro_raw_fabricated_keys``:
+    a ``VIXCLS``/``T10Y2Y``/``BAMLH0A0HYM2`` value the data engine substituted
+    with a hardcoded placeholder is written as ``null``, never as a reading.
+    Every macro number goes through ``_safe_float_or_none`` -- missing, NaN or
+    inf is ``null``; a genuine ``0.0`` stays ``0.0`` (CONSTRAINT #4).
 
     ``universe_funnel`` is the per-cycle symbol-count diagnostic built up by
     ``pipeline/production_steps.py``'s ``AsyncDataFetchStep``/``ProcessingStep``/
@@ -969,6 +1004,13 @@ def _write_state_snapshot(
             if _rec_sym:
                 recs_by_symbol[_rec_sym] = _rec
     try:
+        _fabricated = frozenset(str(k) for k in (macro_fabricated_keys or ()))
+
+        def _macro_raw_value(key: str) -> Optional[float]:
+            if key in _fabricated:
+                return None
+            return _safe_float_or_none(macro_raw.get(key))
+
         signals = []
         held_symbols = set()
         if not final_df.empty:
@@ -992,7 +1034,10 @@ def _write_state_snapshot(
                     "price": float(row.get("Price", 0.0) or 0.0),
                     "shares": shares,
                     "macro_status": str(row.get("Macro Status", "")),
-                    "hmm_risk_on": float(row.get("HMM_Risk_On_Probability", 0.0) or 0.0),
+                    # null (never a fabricated 0.0, never a bare NaN token that
+                    # breaks strict JSON parsers) when the HMM did not run --
+                    # processing_engine.py writes NaN for that case.
+                    "hmm_risk_on": _safe_float_or_none(row.get("HMM_Risk_On_Probability")),
                     # Disclosure flag (CONSTRAINT #4) for the "Forecast 30 Day"
                     # dollar price target -- 1.0 when
                     # ForecastingEngine._blend_with_skill had no model output
@@ -1195,14 +1240,29 @@ def _write_state_snapshot(
             # Sorted list of symbols where the account holds qty > 0; consumed
             # by scripts.snapshot_diff to compute added_holdings / dropped_holdings.
             "holdings": sorted(held_symbols),
-            "market_regime": str(macro_raw.get("market_regime", "UNKNOWN")),
-            "vix": float(macro_raw.get("VIXCLS", 0.0) or 0.0),
-            "yield_curve": float(macro_raw.get("T10Y2Y", 0.0) or 0.0),
+            # Live MacroEconomicDTO.market_regime from the caller; macro_raw
+            # never carries a "market_regime" key in production (see the
+            # docstring). "UNKNOWN" stays the explicit unknown label.
+            "market_regime": _snapshot_regime_label(market_regime, macro_raw),
+            # Raw FRED readings; null when missing, non-finite or substituted
+            # by DataEngine's hardcoded fallback (macro_fabricated_keys).
+            "vix": _macro_raw_value("VIXCLS"),
+            "yield_curve": _macro_raw_value("T10Y2Y"),
             # Sahm Rule and HY OAS are surfaced so the GUI Observability tab can
             # display live recession-indicator telemetry without a live FRED call.
-            "sahm_rule": float(macro_raw.get("SAHMREALTIME", 0.0) or 0.0),
-            "high_yield_oas": float(macro_raw.get("BAMLH0A0HYM2", 0.0) or 0.0),
-            "hmm_risk_on_probability": _safe_float_or_none(macro_raw.get("HMM_Risk_On_Probability")),
+            # Sahm comes from the live DTO (macro_raw has no SAHMREALTIME key).
+            "sahm_rule": _safe_float_or_none(
+                sahm_rule if sahm_rule is not None else macro_raw.get("SAHMREALTIME")
+            ),
+            "high_yield_oas": _macro_raw_value("BAMLH0A0HYM2"),
+            # Live MacroEconomicDTO.hmm_risk_on_probability -- the same value
+            # execution/risk_gate.py::hmm_regime_check judges. null when the
+            # HMM did not run; a genuine 0.0 (fully risk-off) stays 0.0.
+            "hmm_risk_on_probability": _safe_float_or_none(
+                hmm_risk_on_probability
+                if hmm_risk_on_probability is not None
+                else macro_raw.get("HMM_Risk_On_Probability")
+            ),
             # Threaded through verbatim from the caller's live MacroEconomicDTO
             # (see this function's docstring) -- never derived from macro_raw,
             # which never carries an "HMM_Regime_State" key.

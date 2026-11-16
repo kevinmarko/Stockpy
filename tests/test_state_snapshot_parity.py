@@ -582,3 +582,207 @@ class TestAdvisoryForecastEffectsField:
         rec.forecast_effects = ()
         sigs = self._signals(tmp_path, monkeypatch, [rec])
         assert _by_symbol(sigs, "AAPL")["advisory_forecast_effects"] == []
+
+
+# ── Macro fields come from the live MacroEconomicDTO, not the raw FRED dict ──
+#
+# docs/known_issues/state_snapshot_macro_fields_from_raw_dict.md: macro_raw
+# (DataEngine.fetch_macro_raw) only ever carries T10Y2Y/BAMLH0A0HYM2/UNRATE/
+# VIXCLS, so reading hmm_risk_on_probability / market_regime / sahm_rule from
+# it always gave None / "UNKNOWN" / a fabricated 0.0 while the risk gate saw
+# the DTO's real values.
+
+
+def _strict_json(path):
+    """json.loads that refuses the non-standard NaN/Infinity tokens."""
+    def _reject(token):
+        raise ValueError(f"non-standard JSON constant {token!r}")
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject)
+
+
+def _bare_run_context():
+    from datetime import datetime
+
+    from pipeline.context import RunContext
+
+    return RunContext(
+        force_account=False, started_at=datetime.now(), watchlist_file="watchlist.txt",
+        fetch_account_snapshot_fn=lambda *a, **k: None, build_universe_fn=lambda *a, **k: [],
+        build_macro_dto_fn=lambda *a, **k: None, get_provider_fn=lambda *a, **k: None,
+        fetch_bars_fn=lambda *a, **k: {}, build_context_extras_fn=lambda *a, **k: {},
+        advisory_evaluate_fn=lambda *a, **k: None,
+    )
+
+
+class TestMacroFieldsFromLiveDto:
+    _LIVE_RAW = {"T10Y2Y": 0.42, "BAMLH0A0HYM2": 3.1, "UNRATE": 4.1, "VIXCLS": 17.5}
+
+    def _snap(self, tmp_path, monkeypatch, macro_raw=None, final_df=None, **kwargs):
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        if final_df is None:
+            final_df = pd.DataFrame([{"Symbol": "AAPL", "Action Signal": "BUY"}])
+        raw = dict(self._LIVE_RAW) if macro_raw is None else macro_raw
+        mo._write_state_snapshot(raw, final_df, ["AAPL"], **kwargs)
+        return _strict_json(tmp_path / "state_snapshot.json")
+
+    def test_dto_hmm_probability_reaches_snapshot(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch, hmm_risk_on_probability=0.37)
+        assert snap["hmm_risk_on_probability"] == pytest.approx(0.37)
+
+    def test_genuine_zero_probability_is_kept_not_nulled(self, tmp_path, monkeypatch):
+        """0.0 is the live 2026-11-16 value (risk-off = 1.0, every buy blocked);
+        it must read as 0.0, not as 'HMM did not run'."""
+        snap = self._snap(tmp_path, monkeypatch, hmm_risk_on_probability=0.0)
+        assert snap["hmm_risk_on_probability"] == 0.0
+
+    def test_probability_null_when_hmm_did_not_run(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch, hmm_risk_on_probability=None)
+        assert snap["hmm_risk_on_probability"] is None
+
+    def test_non_finite_probability_is_null(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch, hmm_risk_on_probability=float("nan"))
+        assert snap["hmm_risk_on_probability"] is None
+
+    def test_dto_market_regime_wins_over_raw_dict(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch, macro_raw={"market_regime": "RISK ON"},
+                          market_regime="NEUTRAL")
+        assert snap["market_regime"] == "NEUTRAL"
+
+    def test_market_regime_unknown_when_nothing_supplies_it(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch)
+        assert snap["market_regime"] == "UNKNOWN"
+
+    def test_dto_sahm_reaches_snapshot(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch, sahm_rule=0.23)
+        assert snap["sahm_rule"] == pytest.approx(0.23)
+
+    def test_sahm_null_not_zero_when_unavailable(self, tmp_path, monkeypatch):
+        """macro_raw has no SAHMREALTIME key: the old writer fabricated 0.0."""
+        snap = self._snap(tmp_path, monkeypatch)
+        assert snap["sahm_rule"] is None
+
+    def test_real_fred_readings_pass_through(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch, macro_fabricated_keys=frozenset())
+        assert snap["vix"] == pytest.approx(17.5)
+        assert snap["yield_curve"] == pytest.approx(0.42)
+        assert snap["high_yield_oas"] == pytest.approx(3.1)
+
+    def test_genuine_zero_yield_curve_is_kept(self, tmp_path, monkeypatch):
+        raw = dict(self._LIVE_RAW, T10Y2Y=0.0)
+        snap = self._snap(tmp_path, monkeypatch, macro_raw=raw)
+        assert snap["yield_curve"] == 0.0
+
+    def test_missing_fred_keys_are_null_not_zero(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch, macro_raw={})
+        assert snap["vix"] is None
+        assert snap["yield_curve"] is None
+        assert snap["high_yield_oas"] is None
+
+    def test_fabricated_fallback_values_are_null(self, tmp_path, monkeypatch):
+        """DataEngine's hardcoded fallback (VIXCLS=15.0 ...) must never be
+        published as a reading."""
+        raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0}
+        snap = self._snap(tmp_path, monkeypatch, macro_raw=raw,
+                          macro_fabricated_keys=frozenset({"VIXCLS"}))
+        assert snap["vix"] is None
+        assert snap["yield_curve"] == pytest.approx(0.5)  # real, not in the set
+        snap = self._snap(tmp_path, monkeypatch, macro_raw=raw,
+                          macro_fabricated_keys=frozenset(raw))
+        assert (snap["vix"], snap["yield_curve"], snap["high_yield_oas"]) == (None, None, None)
+
+    def test_per_signal_hmm_risk_on_nan_is_null_and_file_is_strict_json(self, tmp_path, monkeypatch):
+        final_df = pd.DataFrame([
+            {"Symbol": "AAPL", "Action Signal": "BUY", "HMM_Risk_On_Probability": float("nan")},
+            {"Symbol": "MSFT", "Action Signal": "HOLD", "HMM_Risk_On_Probability": 0.0},
+            {"Symbol": "XOM", "Action Signal": "HOLD", "HMM_Risk_On_Probability": 0.64},
+        ])
+        snap = self._snap(tmp_path, monkeypatch, final_df=final_df)  # strict loader
+        assert _by_symbol(snap["signals"], "AAPL")["hmm_risk_on"] is None
+        assert _by_symbol(snap["signals"], "MSFT")["hmm_risk_on"] == 0.0
+        assert _by_symbol(snap["signals"], "XOM")["hmm_risk_on"] == pytest.approx(0.64)
+
+    def test_per_signal_hmm_risk_on_missing_column_is_null(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch)
+        assert _by_symbol(snap["signals"], "AAPL")["hmm_risk_on"] is None
+
+
+class TestStateSnapshotStepThreadsLiveDto:
+    """StateSnapshotStep hands the writer the DTO's values and the data
+    engine's fabricated-key set (writer patched, kwargs captured)."""
+
+    def _run(self, monkeypatch, tmp_path, macro_dto, market):
+        import main_orchestrator
+        from pipeline.production_steps import StateSnapshotStep
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path, raising=False)
+        seen: dict = {}
+        monkeypatch.setattr(main_orchestrator, "_write_state_snapshot",
+                            lambda *a, **kw: seen.update(kw))
+        monkeypatch.setattr(main_orchestrator, "generate_html_report", lambda *a, **kw: None)
+        ctx = _bare_run_context()
+        ctx.market = market
+        ctx.symbols = []
+        ctx.macro_raw = {"T10Y2Y": 0.5}
+        ctx.macro_dto = macro_dto
+        ctx.dashboard_df = pd.DataFrame()
+        StateSnapshotStep().run(ctx)
+        return seen
+
+    @staticmethod
+    def _dto(**kw):
+        from dto_models import MacroEconomicDTO
+        base = dict(yield_curve_10y_2y=0.4, high_yield_oas=3.0, inflation_rate=2.5,
+                    vix_value=17.0, sahm_rule_indicator=0.12,
+                    hmm_risk_on_probability=0.0, hmm_regime_state="Bear")
+        base.update(kw)
+        return MacroEconomicDTO(**base)
+
+    def test_dto_values_and_fabricated_keys_are_passed(self, monkeypatch, tmp_path):
+        dto = self._dto(sahm_used_fallback=False)
+        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset({"VIXCLS"}))
+        seen = self._run(monkeypatch, tmp_path, dto, market)
+        assert seen["hmm_risk_on_probability"] == 0.0
+        assert seen["market_regime"] == dto.market_regime
+        assert seen["hmm_regime_state"] == "Bear"
+        assert seen["sahm_rule"] == pytest.approx(0.12)
+        assert seen["macro_fabricated_keys"] == frozenset({"VIXCLS"})
+
+    def test_fallback_or_undisclosed_sahm_is_not_passed(self, monkeypatch, tmp_path):
+        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset())
+        for flag in (True, None):
+            seen = self._run(monkeypatch, tmp_path, self._dto(sahm_used_fallback=flag), market)
+            assert seen["sahm_rule"] is None
+
+    def test_no_dto_passes_none_everywhere(self, monkeypatch, tmp_path):
+        seen = self._run(monkeypatch, tmp_path, None, None)
+        for key in ("hmm_risk_on_probability", "market_regime", "sahm_rule",
+                    "macro_fabricated_keys", "macro_kill_switch", "hmm_regime_state"):
+            assert seen[key] is None, key
+
+
+class TestMacroStepDisclosesSahmFallback:
+    """MacroStep records on the DTO whether the Sahm reading was MacroEngine's
+    fallback, so the snapshot can publish null instead of 0.0."""
+
+    @pytest.mark.parametrize("used_fallback", [True, False])
+    def test_flag_on_dto(self, used_fallback):
+        from pipeline.production_steps import MacroStep
+
+        class _FakeMacroEngine:
+            def _calculate_sahm_rule_detailed(self):
+                return 0.0, used_fallback
+
+            def run_macro_killswitch(self, *a, **k):
+                return None
+
+            def compute_hmm_risk_on_probability(self, *a, **k):
+                return {"risk_on_probability": 0.0, "regime_state_label": "Bear"}
+
+        ctx = _bare_run_context()
+        ctx.engine_context = SimpleNamespace(macro_engine=_FakeMacroEngine())
+        ctx.market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset())
+        ctx.macro_raw = {"T10Y2Y": 0.4, "BAMLH0A0HYM2": 3.0, "UNRATE": 4.0, "VIXCLS": 17.0}
+        ctx.tech_raw = {}
+        MacroStep().run(ctx)
+        assert ctx.macro_dto.sahm_used_fallback is used_fallback
+        assert ctx.macro_dto.hmm_risk_on_probability == 0.0
