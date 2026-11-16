@@ -55,9 +55,13 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
   `OUTPUT_DIR/history/state_snapshot_*.json` written at or before the event (never after; older than 72 h
   is unavailable; note the entry cycle's own snapshot is written after its orders, so the one used is the
   previous cycle's), and MFE/MAE. MFE/MAE are not stored in any table: they come from the daemon log's
-  `{"metric": "post_trade_evaluation", ...}` records (`EvaluationEngine.calculate_edge_ratio`), which have
-  no symbol and are joined on (entry price, entry date, exit date); no match or conflicting payloads are
-  reported as unavailable. Aggregate mode: P&L by close reason, by entry day, and by regime at entry
+  `{"metric": "post_trade_evaluation", "symbol": ..., ...}` records (`EvaluationEngine.calculate_edge_ratio`
+  via `pipeline/advisory_inputs.py`), which measure the `TransactionsStore` trade a paper trade was bridged
+  into, so only `bridge_status == "bridged"` trades qualify. The join requires symbol, entry price and the
+  UTC calendar entry/exit dates (the naive-UTC convention the log uses). Records logged before the symbol
+  was added to the payload (2026-11-16) never match; no match or conflicting payloads are reported as
+  unavailable. Failed reads of open positions (clump counts) or entry snapshots are listed under the
+  report's `notes`. Aggregate mode: P&L by close reason, by entry day, and by regime at entry
   (decision `macro_status`, decision HMM risk-on bucket, snapshot HMM state). Exclusions come from
   `scripts/feature_freeze_status.py::EXCLUDED_TRADES` (its helpers are reused, not copied): shown and
   labelled, never aggregated.
@@ -67,7 +71,11 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
   404s and paper-broker stale-quote rejections; FRED/macro fallbacks; EDGAR and GDELT cooldowns/429s;
   yfinance fallbacks; the synthetic-data marker. Matching is the documented `LOG_RULES` table. Also: the
   `fmp_plan_skips.json` record matched to the running daemon by pid and start time (`daemon.json`), the
-  plan-skip latch lines logged since daemon start, `state_snapshot.json`'s `macro_kill_switch` (False
+  plan-skip latch lines logged since daemon start (`unknown` with a partial-coverage reason when the
+  oldest retained log line is after the daemon start; FMP is `unknown` when neither this nor the record
+  is readable), the cycle's `age_seconds` and a `possibly_not_latest` flag (older than 2x the daemon
+  interval, found only in `investyo.log.1`, or `investyo.log` missing; it makes the overall `unknown`),
+  `state_snapshot.json`'s `macro_kill_switch` (False
   proves `MacroEconomicDTO.data_unavailable` was not set), `dead_letter.json` (and whether it was written
   during the latest cycle), and the age of `execution_queue.json` / `state_snapshot.json` /
   `dead_letter.json` against 2x the daemon interval. Status words: `degraded`, `no_degradation_logged`
@@ -76,4 +84,5 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
   (`shared/observability_telemetry.py::parse_log_lines`, reused for the line format, labels it UTC).
   Limits: log lines have no pid or run id.
 - **`OUTPUT_DIR/fmp_plan_skips.json`** — written by `data/fmp_client.py::_mark_endpoint_dead` (once per
-  endpoint per process); see `docs/FMP_INTEGRATION.md` §2.
+  endpoint per process; schema v2 keeps one latch per pid per endpoint so a script cannot overwrite the
+  daemon's); see `docs/FMP_INTEGRATION.md` §2.

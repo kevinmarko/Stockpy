@@ -41,14 +41,14 @@ def _make_db(tmp_path: Path, trades, snapshots=()) -> str:
 
 def _trade(trade_id, symbol, entry, exit_, pnl, *, entry_price=10.0, exit_price=None,
            reason="signal_risk_reduce", snapshot_id=None, exit_ctx=None, strategy="main_pipeline",
-           pct=None):
+           pct=None, bridge="bridged"):
     return dict(trade_id=trade_id, strategy_id=strategy, symbol=symbol, side="long", qty=10.0,
                 entry_ts=_naive(entry), entry_price=entry_price, exit_ts=_naive(exit_),
                 exit_price=exit_price if exit_price is not None else entry_price + pnl / 10.0,
                 commission=0.5, realized_pnl=pnl, realized_pnl_pct=pct, holding_period_days=None,
                 close_reason=reason, entry_snapshot_id=snapshot_id,
                 exit_context_json=json.dumps(exit_ctx) if exit_ctx else None,
-                bridge_status="not_attempted")
+                bridge_status=bridge)
 
 
 def _snap(snapshot_id, symbol, entry, *, score=90.0, macro="RISK ON", prob=0.99):
@@ -69,11 +69,14 @@ def _write_snapshot(history: Path, stamp: str, state: str, prob=None, signals=()
         "market_regime": "NEUTRAL", "macro_kill_switch": False, "signals": list(signals)}))
 
 
-def _ptev(price, entry_date, exit_date, mfe, mae):
-    return ("2026-11-16 12:33:57  INFO      QuantTelemetry — " + json.dumps({
-        "metric": "post_trade_evaluation", "trade_entry_price": price, "entry_date": entry_date,
-        "exit_date": exit_date, "mfe": mfe, "mae": mae, "edge_ratio": None,
-        "std_dev_returns": 0.01}) + "\n")
+def _ptev(price, entry_date, exit_date, mfe, mae, symbol=None):
+    payload = {"metric": "post_trade_evaluation"}
+    if symbol is not None:  # records logged before the symbol was added have no key
+        payload["symbol"] = symbol
+    payload.update({"trade_entry_price": price, "entry_date": entry_date,
+                    "exit_date": exit_date, "mfe": mfe, "mae": mae, "edge_ratio": None,
+                    "std_dev_returns": 0.01})
+    return "2026-11-16 12:33:57  INFO      QuantTelemetry — " + json.dumps(payload) + "\n"
 
 
 @pytest.fixture
@@ -85,7 +88,8 @@ def world(tmp_path):
         # excluded by scripts/feature_freeze_status.py::EXCLUDED_TRADES (id, symbol, entry ts)
         _trade(2, "SPY", "2026-09-30T14:34:25.398092+00:00", "2026-10-01T13:34:27+00:00", -4.87,
                reason="flatten"),
-        _trade(5, "AGNC", "2026-09-30T14:34:23+00:00", "2026-10-09T15:01:05+00:00", -69.77),
+        _trade(5, "AGNC", "2026-09-30T14:34:23+00:00", "2026-10-09T15:01:05+00:00", -69.77,
+               entry_price=7.0, bridge="not_attempted"),
         _trade(10, "LITE", "2026-10-09T15:01:09+00:00", "2026-10-15T14:22:20+00:00", -291.78,
                entry_price=1103.0, snapshot_id="s-lite", pct=-0.256,
                exit_ctx={"exit_signal": "RISK REDUCE", "score": 20.0, "price_at_decision": 900.0,
@@ -95,6 +99,9 @@ def world(tmp_path):
                entry_price=200.0, snapshot_id="s-amat"),
         _trade(19, "CGBD", "2026-11-02T14:43:49+00:00", "2026-11-06T14:57:37+00:00", 117.81,
                entry_price=13.22, snapshot_id="s-cgbd", pct=0.03),
+        # same entry price and dates as CGBD, different symbol
+        _trade(20, "MFIN", "2026-11-02T14:43:51+00:00", "2026-11-06T14:57:38+00:00", 149.79,
+               entry_price=13.22),
         _trade(30, "ABC", "2026-11-02T14:43:49+00:00", "2026-11-06T14:57:37+00:00", 50.0,
                strategy="Manual Trade"),
     ]
@@ -111,11 +118,17 @@ def world(tmp_path):
     _write_snapshot(hist, "20261102T140000Z", "bull")
     (logs / "investyo.log").write_text(
         "2026-11-16 12:00:00  INFO      QuantTelemetry — unrelated line\n"
-        + _ptev(13.22, "2026-11-02", "2026-11-06", 0.086, 0.02)
-        + _ptev(13.22, "2026-11-02", "2026-11-06", 0.086, 0.02)  # same payload next cycle
+        + _ptev(13.22, "2026-11-02", "2026-11-06", 0.086, 0.02, "CGBD")
+        + _ptev(13.22, "2026-11-02", "2026-11-06", 0.086, 0.02, "CGBD")  # same payload next cycle
+        # another symbol with CGBD's price and dates: must match neither CGBD nor MFIN
+        + _ptev(13.22, "2026-11-02", "2026-11-06", 0.5, 0.0, "XYZ")
         # two DIFFERENT payloads for the AMAT key -> ambiguous
-        + _ptev(200.0, "2026-10-09", "2026-10-15", 0.01, 0.17)
-        + _ptev(200.0, "2026-10-09", "2026-10-15", 0.05, 0.10)
+        + _ptev(200.0, "2026-10-09", "2026-10-15", 0.01, 0.17, "AMAT")
+        + _ptev(200.0, "2026-10-09", "2026-10-15", 0.05, 0.10, "AMAT")
+        # a pre-symbol record for LITE's key: never matched
+        + _ptev(1103.0, "2026-10-09", "2026-10-15", 0.02, 0.3)
+        # a symbol-labelled AGNC record: AGNC is not bridged, so still unavailable
+        + _ptev(7.0, "2026-09-30", "2026-10-09", 0.01, 0.07, "AGNC")
         + "2026-11-16 12:00:01  INFO      QuantTelemetry — {\"metric\": \"post_trade_evaluation\", broken\n")
     return {"url": url, "out": out, "logs": logs}
 
@@ -135,11 +148,12 @@ def _by_id(report):
 def test_scope_and_exclusion_is_labelled_not_aggregated(world):
     r = _collect(world)
     ids = _by_id(r)
-    assert set(ids) == {2, 5, 10, 11, 19}  # Manual Trade row out of the main_pipeline scope
+    assert set(ids) == {2, 5, 10, 11, 19, 20}  # Manual Trade row out of the main_pipeline scope
     assert ids[2]["excluded"] is True and "benchmark" in ids[2]["exclusion_reason"]
     agg = r["aggregate"]
-    assert agg["overall"]["n"] == 4
-    assert agg["overall"]["total_pnl"] == pytest.approx(-69.77 - 291.78 - 329.86 + 117.81)
+    assert agg["overall"]["n"] == 5
+    assert agg["overall"]["total_pnl"] == pytest.approx(
+        -69.77 - 291.78 - 329.86 + 117.81 + 149.79)
     assert [e["trade_id"] for e in agg["excluded_trades"]] == [2]
     assert "flatten" not in agg["by_close_reason"]  # the only flatten row is the excluded one
 
@@ -188,10 +202,63 @@ def test_mfe_join_match_dedup_and_ambiguity(world):
     ids = _by_id(_collect(world))
     cg = ids[19]["excursion"]
     assert cg["status"] == "ok" and cg["mfe_pct"] == 0.086 and cg["mae_pct"] == 0.02
-    assert cg["n_log_records"] == 2
+    assert cg["n_log_records"] == 2  # the XYZ record with the same price/dates is not counted
+    assert "bridged" in cg["source"] and "symbol" in cg["source"]
     assert ids[11]["excursion"]["status"] == "unavailable"
     assert "different" in ids[11]["excursion"]["reason"]
-    assert ids[5]["excursion"]["status"] == "unavailable"
+
+
+def test_mfe_join_rejects_a_different_symbol_with_equal_price_and_dates(world):
+    # MFIN has CGBD's entry price and UTC dates; only CGBD- and XYZ-labelled
+    # records exist for that key, so MFIN gets nothing.
+    mfin = _by_id(_collect(world, trade_id=20))[20]["excursion"]
+    assert mfin["status"] == "unavailable"
+    assert "symbol-labelled" in mfin["reason"]
+
+
+def test_mfe_join_never_matches_a_record_without_symbol(world):
+    lite = _by_id(_collect(world, trade_id=10))[10]["excursion"]
+    assert lite["status"] == "unavailable"
+    assert "1 older record(s)" in lite["reason"] and "no symbol" in lite["reason"]
+
+
+def test_mfe_requires_a_bridged_trade(world):
+    agnc = _by_id(_collect(world, trade_id=5))[5]["excursion"]
+    assert agnc["status"] == "unavailable" and "not bridged" in agnc["reason"]
+
+
+def test_ledger_date_convention_is_utc_calendar_date():
+    # 2026-11-02 23:30 in New York is 2026-11-03 04:30 UTC: the log's naive-UTC date.
+    assert tp._ledger_date("2026-11-02T23:30:00-05:00") == "2026-11-03"
+    assert tp._ledger_date("2026-11-03T04:30:00") == "2026-11-03"  # naive = UTC
+    assert tp._ledger_date(None) is None
+
+
+def test_open_row_failure_is_surfaced_in_notes(world, monkeypatch):
+    import scripts.feature_freeze_status as ffs
+
+    def _boom(store):
+        raise RuntimeError("positions table locked")
+    monkeypatch.setattr(ffs, "_read_open_pipeline_rows", _boom)
+    r = _collect(world)
+    assert "positions table locked" in r["notes"]["open_rows_unavailable"]
+
+
+def test_entry_snapshot_failure_is_surfaced_not_reported_as_missing(world, monkeypatch):
+    from data.paper_account_store import PaperAccountStore
+
+    def _boom(self, sid):
+        raise RuntimeError("snapshot table corrupt")
+    monkeypatch.setattr(PaperAccountStore, "get_entry_snapshot", _boom)
+    r = _collect(world)
+    t = _by_id(r)[10]
+    assert t["entry_decision"]["status"] == "unavailable"
+    assert "read failed" in t["entry_decision"]["reason"]
+    assert "10" in r["notes"]["entry_snapshots_unavailable"]["trade_ids"]
+
+
+def test_notes_empty_when_everything_read(world):
+    assert _collect(world)["notes"] == {}
 
 
 def test_entry_day_clump_counts_pipeline_entries_in_et(world):
@@ -206,7 +273,7 @@ def test_entry_day_clump_counts_pipeline_entries_in_et(world):
 def test_regime_aggregates_have_unavailable_bucket(world):
     agg = _collect(world)["aggregate"]
     assert agg["by_regime_at_entry_decision_macro_status"]["RISK ON"]["n"] == 3
-    assert agg["by_regime_at_entry_decision_macro_status"]["unavailable"]["n"] == 1
+    assert agg["by_regime_at_entry_decision_macro_status"]["unavailable"]["n"] == 2  # AGNC, MFIN
     assert agg["by_regime_at_entry_decision_hmm_risk_on"]["risk_on>=0.5"]["n"] == 3
     assert agg["by_regime_at_entry_snapshot_hmm_state"]["unavailable"]["n"] == 1
 
@@ -214,7 +281,7 @@ def test_regime_aggregates_have_unavailable_bucket(world):
 def test_selection_last_and_symbol(world):
     r = _collect(world, last=2)
     assert r["detailed"] is True
-    assert [t["trade_id"] for t in r["trades"]] == [19, 11]  # newest exit first
+    assert [t["trade_id"] for t in r["trades"]] == [20, 19]  # newest exit first
     assert [t["trade_id"] for t in _collect(world, symbol="lite")["trades"]] == [10]
     assert _collect(world, trade_id=999)["trades"] == []
 
@@ -259,7 +326,7 @@ def test_cli_json_aggregate_only(world, monkeypatch, capsys):
     _patch_collect(monkeypatch, world)
     assert tp.main(["--aggregate", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert "trades" not in out and out["aggregate"]["overall"]["n"] == 4
+    assert "trades" not in out and out["aggregate"]["overall"]["n"] == 5
 
 
 def test_cli_text_detail(world, monkeypatch, capsys):

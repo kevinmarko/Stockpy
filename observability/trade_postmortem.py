@@ -208,39 +208,72 @@ def read_post_trade_evaluations(log_dir: Optional[Path]) -> Tuple[List[Dict[str,
     return payloads, read
 
 
+def _ledger_date(value: Any) -> Optional[str]:
+    """Calendar date in the convention the log uses.
+
+    ``calculate_edge_ratio`` logs ``str(pd.to_datetime(ts).tz_localize(None).date())``
+    of the TransactionsStore timestamps, which (like ``paper_closed_trades``) are
+    stored naive UTC; the bridge copies the paper trade's timestamps verbatim. So
+    the matching key is the UTC calendar date of the paper trade's timestamp.
+    """
+    ts = _parse_ts(value)  # naive -> UTC, aware -> converted to UTC
+    return ts.date().isoformat() if ts else None
+
+
 def match_excursion(trade: Dict[str, Any], payloads: Sequence[Dict[str, Any]],
                     log_files: Sequence[str]) -> Dict[str, Any]:
-    """MFE/MAE for one trade from logged payloads, or an honest unavailable."""
+    """MFE/MAE for one trade from logged payloads, or an honest unavailable.
+
+    The records measure the ``TransactionsStore`` trade the paper trade was
+    bridged into, so the trade must be ``bridge_status == "bridged"``. A record
+    matches only on symbol AND entry price AND UTC entry/exit dates; records
+    logged before the symbol was added to the payload never match.
+    """
     if not log_files:
         return _unavailable("daemon log not found; MFE/MAE are not stored in any table")
-    entry, exit_ = _parse_ts(trade.get("entry_ts")), _parse_ts(trade.get("exit_ts"))
+    if str(trade.get("bridge_status") or "") != "bridged":
+        return _unavailable(
+            f"paper trade not bridged into the TransactionsStore ledger "
+            f"(bridge_status={trade.get('bridge_status')!r}); post_trade_evaluation "
+            "records measure that ledger's trades")
+    sym = str(trade.get("symbol") or "").upper()
+    e_date, x_date = _ledger_date(trade.get("entry_ts")), _ledger_date(trade.get("exit_ts"))
     price = _finite(trade.get("entry_price"))
-    if entry is None or exit_ is None or price is None or price <= 0:
-        return _unavailable("trade has no entry/exit timestamp or entry price to join on")
-    e_date, x_date = entry.date().isoformat(), exit_.date().isoformat()
+    if not sym or e_date is None or x_date is None or price is None or price <= 0:
+        return _unavailable("trade has no symbol, entry/exit timestamp or entry price to join on")
     tol = _PRICE_REL_TOL * max(1.0, abs(price))
-    hits = []
+    hits, unlabelled = [], 0
     for p in payloads:
         pp = _finite(p.get("trade_entry_price"))
-        if (pp is not None and abs(pp - price) <= tol
+        if not (pp is not None and abs(pp - price) <= tol
                 and p.get("entry_date") == e_date and p.get("exit_date") == x_date):
+            continue
+        rec_sym = str(p.get("symbol") or "").upper()
+        if not rec_sym:
+            unlabelled += 1  # pre-symbol record: could be any symbol, never matched
+        elif rec_sym == sym:
             hits.append(p)
     if not hits:
+        extra = (f"; {unlabelled} older record(s) with this price and these dates carry no "
+                 "symbol and are not matched") if unlabelled else ""
         return _unavailable(
-            "no post_trade_evaluation record in the retained daemon logs for this "
-            "entry price/entry date/exit date (MFE/MAE are not stored in any table)")
+            "no symbol-labelled post_trade_evaluation record in the retained daemon logs for "
+            "this symbol/entry price/entry date/exit date (MFE/MAE are not stored in any "
+            "table)" + extra)
     distinct = {(p.get("mfe"), p.get("mae")) for p in hits}
     if len(distinct) > 1:
         return _unavailable(
             f"{len(distinct)} different post_trade_evaluation records match this trade's "
-            "entry price and dates (the record has no symbol); not choosing one")
+            "symbol, entry price and dates; not choosing one")
     mfe, mae = _finite(hits[-1].get("mfe")), _finite(hits[-1].get("mae"))
     if mfe is None and mae is None:
         return _unavailable("matched post_trade_evaluation record has null MFE and MAE")
     return {
         "status": "ok",
-        "source": "daemon log post_trade_evaluation (EvaluationEngine.calculate_edge_ratio, "
-                  "daily High/Low over the inclusive hold window, relative to entry price)",
+        "source": ("daemon log post_trade_evaluation for the TransactionsStore trade this paper "
+                   "trade was bridged into (EvaluationEngine.calculate_edge_ratio via "
+                   "pipeline/advisory_inputs.py, daily High/Low over the inclusive hold window, "
+                   "relative to entry price; joined on symbol, entry price and UTC dates)"),
         "mfe_pct": mfe,
         "mae_pct": mae,
         "n_log_records": len(hits),
@@ -442,16 +475,22 @@ def select_trades(closed: Sequence[Dict[str, Any]], *, strategy: str,
 # I/O
 # --------------------------------------------------------------------------
 
-def _read_open_rows(store: Any, strategy: str) -> List[Dict[str, Any]]:
-    """Open positions for the entry-day clump count (database only, no marking)."""
+def _read_open_rows(store: Any, strategy: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Open positions for the entry-day clump count (database only, no marking).
+
+    Returns ``(rows, note)``; ``note`` explains why open rows are missing, so the
+    report can say the clump counts are closed-trade-only instead of hiding it.
+    """
+    if strategy != PIPELINE_STRATEGY_ID:
+        return [], (f"open positions are only read for {PIPELINE_STRATEGY_ID}; "
+                    "entries_same_day counts closed trades only")
     try:
         from scripts.feature_freeze_status import _read_open_pipeline_rows
-        if strategy != PIPELINE_STRATEGY_ID:
-            return []
-        return _read_open_pipeline_rows(store)
-    except Exception as exc:  # noqa: BLE001 -- clump count degrades to closed-only
+        return _read_open_pipeline_rows(store), None
+    except Exception as exc:  # noqa: BLE001 -- clump count degrades to closed-only, reported
         logger.debug("open position read failed: %s", exc)
-        return []
+        return [], (f"open position read failed ({type(exc).__name__}: {exc}); "
+                    "entries_same_day counts closed trades only")
 
 
 def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = None,
@@ -469,20 +508,31 @@ def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = N
     closed = store.get_full_closed_trades(limit=1_000_000)
     scoped = [t for t in closed if strategy == "all" or t.get("strategy_id") == strategy]
     own_counted = [t for t in scoped if _exclusion_reason(t) is None]
-    day_counts = entry_day_counts(own_counted, _read_open_rows(store, strategy))
+    notes: Dict[str, Any] = {}
+    open_rows, open_note = _read_open_rows(store, strategy)
+    if open_note:
+        notes["open_rows_unavailable"] = open_note
+    day_counts = entry_day_counts(own_counted, open_rows)
     regimes = SnapshotRegimeReader(list_history_snapshots(Path(output_dir) / "history"))
     payloads, log_files = read_post_trade_evaluations(log_dir)
+    snapshot_errors: Dict[str, str] = {}
 
     def _build(t: Dict[str, Any]) -> Dict[str, Any]:
-        snap = None
+        snap, err = None, None
         sid = t.get("entry_snapshot_id")
         if sid:
             try:
                 snap = store.get_entry_snapshot(sid)
             except Exception as exc:  # noqa: BLE001 -- one bad row never sinks the report
                 logger.debug("entry snapshot read failed for %s: %s", sid, exc)
-        return build_trade(t, entry_snapshot=snap, regimes=regimes, payloads=payloads,
-                           log_files=log_files, day_counts=day_counts)
+                err = f"{type(exc).__name__}: {exc}"
+                snapshot_errors[str(t.get("trade_id"))] = err
+        built = build_trade(t, entry_snapshot=snap, regimes=regimes, payloads=payloads,
+                            log_files=log_files, day_counts=day_counts)
+        if err is not None:
+            built["entry_decision"] = _unavailable(f"entry snapshot {sid} read failed ({err})")
+            built["regime"]["at_entry_decision"] = built["entry_decision"]
+        return built
 
     ordered = select_trades(scoped, strategy="all")  # newest exit first
     all_built = [_build(t) for t in ordered]
@@ -490,7 +540,13 @@ def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = N
                                            symbol=symbol, last=last)}
     selected = [b for t, b in zip(ordered, all_built) if id(t) in chosen]
     detailed = trade_id is not None or symbol is not None or last is not None
+    if snapshot_errors:
+        notes["entry_snapshots_unavailable"] = {
+            "reason": "entry snapshot read failed for these trade ids",
+            "trade_ids": snapshot_errors,
+        }
     return {
+        "notes": notes,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "strategy": strategy,
         "n_closed_trades_in_scope": len(scoped),
@@ -626,6 +682,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     print(f"Trade post-mortem ({report['strategy']}): {report['n_closed_trades_in_scope']} closed "
           f"trade(s) in scope; logs read: {', '.join(report['sources']['log_files_read']) or 'none'}")
+    for key, note in (report.get("notes") or {}).items():
+        print(f"Note ({key}): {note}")
     if not args.aggregate:
         if not report["trades"]:
             print("No closed trades match the selection.")

@@ -153,6 +153,42 @@ recorded entry was taken on a RISK ON / HMM risk-on >= 0.5 reading, and every ex
    endpoint; until then the report falls back to the latch's log lines (shown above).
 6. `post_trade_evaluation` records are only logged for symbols still evaluated by the cycle, so some
    closed trades (e.g. TSM #26) have no MFE/MAE record yet; they show as unavailable.
+7. The data-health report caught a real synthetic cycle: the 18:29 UTC cycle on 2026-11-16 had an empty
+   price fetch and fell back to MockDataEngine (`Synthetic data: synthetic`; the writers correctly
+   skipped the queue, snapshot, dead letter and paper orders).
+
+## Audit follow-up (PR #1172 review, additive commit)
+
+- **F1 — MFE/MAE join.** `evaluation_engine.py` now adds `"symbol"` to the `post_trade_evaluation`
+  log payload (logging only; no metric changes; pinned by two new tests in
+  `tests/test_evaluation_engine.py`). `pilots/calibration.py` passes `symbol=sym` so its records are
+  labelled too; with no `intraday_provider` that kwarg changes nothing else (calibration only calls
+  `calculate_edge_ratio`; it never parses the log payload). The join in `trade_postmortem.match_excursion` now requires
+  `bridge_status == "bridged"` (the records measure the `TransactionsStore` trade the paper trade was
+  bridged into), the same symbol, entry price and UTC calendar entry/exit dates (`_ledger_date`, the
+  naive-UTC convention the log uses). Records without a symbol never match and are counted in the
+  reason. Tests: a different symbol with equal price and dates is rejected; an unlabelled record is
+  not matched; a non-bridged trade is unavailable.
+  **ASML re-verification:** the earlier sample (MFE +0.0%, MAE 15.3%) was in fact ASML's own record —
+  the price 1791.155 belongs only to `trades.trade_id 17` (ASML, 2026-10-09 15:55:11 -> 2026-11-03),
+  and no other `trades` row has that price — but the old join could not prove it. Because every record
+  in the retained logs predates the symbol field, MFE/MAE now print as unavailable ("10 older
+  record(s) ... carry no symbol and are not matched") until the daemon restarts on this code.
+- **F2 — lifetime coverage.** The "plan skips logged since daemon start" scan is `unknown` (with
+  `covers_daemon_start: false` and a partial-coverage reason) when the oldest retained log line is
+  after `daemon.started_at`; a latch found anyway is still `degraded`. When neither that scan nor
+  `fmp_plan_skips.json` is readable, the FMP feed is `unknown`.
+- **F3 — cycle age.** `latest_cycle.age_seconds`, `source_file`, `possibly_not_latest` and
+  `possibly_not_latest_reasons` (older than 2x the daemon interval, found only in `investyo.log.1`, or
+  `investyo.log` missing). A possibly-not-latest cycle makes the overall `unknown`.
+- **F4 — per-pid latches.** `fmp_plan_skips.json` schema v2 keeps `{"latches": [...]}` per endpoint,
+  one per pid (cap 20), so a script's latch never overwrites the daemon's; v1 entries are read and
+  converted. Request/latch behaviour unchanged. Residual limit (documented): no cross-process file
+  lock, so two simultaneous latches can lose one entry until that process latches again.
+- **Swallowed errors surfaced.** `trade_postmortem.collect()` returns `notes`:
+  `open_rows_unavailable` (clump counts are closed-only) and `entry_snapshots_unavailable` (trade ids
+  and errors; those trades' entry decision says "read failed", not "not found"). The text output
+  prints them.
 
 ## Integration items (not done here: files outside this agent's scope)
 

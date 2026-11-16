@@ -398,18 +398,45 @@ def _is_plan_restriction_402(resp: Any) -> bool:
 #   does not depend on the cycle's market data, so it is the "real vendor data"
 #   class the synthetic-data gate deliberately keeps
 #   (pipeline/synthetic_gate.py); this client has no cycle context anyway.
-# * Each entry carries the latching process's pid, so a reader can tell the
-#   running daemon's skips from a stale entry left by an earlier process or a
-#   script (the latch itself resets on restart; the file does not).
+# * Each endpoint keeps one latch per pid, so a reader can tell the running
+#   daemon's skips from those of an earlier process or a script, and a
+#   script's latch never overwrites the daemon's (the latch itself resets on
+#   restart; the file does not). Cross-process writes are read-merge-replace
+#   with no file lock: two processes latching in the same instant can still
+#   lose one entry (last writer wins); the next latch by the losing process
+#   (i.e. its next restart) re-adds it.
 # * Written atomically (temp + os.replace) and NEVER raises: a failed write is
 #   a DEBUG line and changes nothing about the request path (CONSTRAINT #6).
 # * Tests: the root conftest redirects OUTPUT_DIR to a temp dir; tests that
 #   assert on the file point `_fmp_plan_skips_path_override` at tmp_path.
 # ---------------------------------------------------------------------------
 FMP_PLAN_SKIPS_FILENAME = "fmp_plan_skips.json"
-FMP_PLAN_SKIPS_SCHEMA_VERSION = 1
+# v2: one latch per pid per endpoint ({"latches": [...]}), so a script latching
+# the same endpoint can never overwrite the daemon's entry. v1 (one flat entry
+# with a single pid) is still read and converted on the next write.
+FMP_PLAN_SKIPS_SCHEMA_VERSION = 2
+FMP_PLAN_SKIPS_MAX_LATCHES = 20  # per endpoint; oldest pids dropped first
 _fmp_plan_skips_path_override: Optional[Path] = None
 _fmp_plan_skips_lock = threading.Lock()
+
+
+def _merge_latch(prev: Any, reason: str, now: str, pid: int) -> Dict[str, Any]:
+    """Return the endpoint's entry with this process's latch added/refreshed."""
+    latches: List[Dict[str, Any]] = []
+    if isinstance(prev, dict):
+        if isinstance(prev.get("latches"), list):
+            latches = [x for x in prev["latches"] if isinstance(x, dict)]
+        elif "pid" in prev:  # v1 flat entry
+            latches = [{k: prev.get(k) for k in
+                        ("pid", "reason", "first_latched_at", "last_latched_at")}]
+    mine = next((x for x in latches if x.get("pid") == pid), None)
+    if mine is None:
+        mine = {"pid": pid, "first_latched_at": now}
+        latches.append(mine)
+    mine["reason"] = reason
+    mine["last_latched_at"] = now
+    latches.sort(key=lambda x: str(x.get("last_latched_at") or ""))
+    return {"latches": latches[-FMP_PLAN_SKIPS_MAX_LATCHES:]}
 
 
 def _fmp_plan_skips_path() -> Optional[Path]:
@@ -436,14 +463,7 @@ def _persist_plan_skip(path: str, reason: str) -> None:
                     endpoints = loaded["endpoints"]
             except (OSError, ValueError):
                 endpoints = {}
-            prev = endpoints.get(path)
-            prev = prev if isinstance(prev, dict) else {}
-            endpoints[path] = {
-                "reason": reason,
-                "first_latched_at": prev.get("first_latched_at") or now,
-                "last_latched_at": now,
-                "pid": os.getpid(),
-            }
+            endpoints[path] = _merge_latch(endpoints.get(path), reason, now, os.getpid())
             record = {
                 "schema_version": FMP_PLAN_SKIPS_SCHEMA_VERSION,
                 "updated_at": now,

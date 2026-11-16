@@ -704,15 +704,18 @@ class TestPlanSkipPersistence:
             with pytest.raises(FMPUnavailable):
                 _fmp_get("batch-quote", {"symbols": "AAPL"})
         rec = _json.loads(skips_file.read_text())
-        assert rec["schema_version"] == 1
-        entry = rec["endpoints"]["batch-quote"]
-        assert entry["reason"] == "HTTP 402"
-        assert entry["pid"] == os.getpid()
-        assert entry["first_latched_at"] == entry["last_latched_at"]
+        assert rec["schema_version"] == 2
+        (latch,) = rec["endpoints"]["batch-quote"]["latches"]
+        assert latch["reason"] == "HTTP 402"
+        assert latch["pid"] == os.getpid()
+        assert latch["first_latched_at"] == latch["last_latched_at"]
         # no temp files left behind
         assert [p.name for p in skips_file.parent.iterdir()] == ["fmp_plan_skips.json"]
 
-    def test_entries_merge_and_first_latch_time_is_kept(self, clock, client_settings, skips_file):
+    def test_another_process_latch_is_kept_not_overwritten(self, clock, client_settings,
+                                                           skips_file):
+        """A script latching the same endpoint must not erase the daemon's latch
+        (and vice versa): latches are kept per pid. A v1 flat entry is converted."""
         import json as _json
 
         skips_file.parent.mkdir(parents=True)
@@ -727,9 +730,29 @@ class TestPlanSkipPersistence:
                 _fmp_get("form-13f", {"symbol": "AAPL"})
         eps = _json.loads(skips_file.read_text())["endpoints"]
         assert set(eps) == {"news/stock", "form-13f"}
-        assert eps["news/stock"]["first_latched_at"] == "2026-11-01T00:00:00+00:00"
-        assert eps["news/stock"]["pid"] == os.getpid()
-        assert eps["form-13f"]["reason"] == "HTTP 403"
+        by_pid = {x["pid"]: x for x in eps["news/stock"]["latches"]}
+        assert set(by_pid) == {1, os.getpid()}
+        assert by_pid[1]["last_latched_at"] == "2026-11-01T00:00:00+00:00"  # untouched
+        assert eps["form-13f"]["latches"][0]["reason"] == "HTTP 403"
+
+    def test_same_pid_relatch_keeps_first_latch_time(self):
+        from data.fmp_client import _merge_latch
+
+        a = _merge_latch(None, "HTTP 402", "2026-11-01T00:00:00+00:00", 7)
+        b = _merge_latch(a, "HTTP 403", "2026-11-02T00:00:00+00:00", 7)
+        (latch,) = b["latches"]
+        assert latch["first_latched_at"] == "2026-11-01T00:00:00+00:00"
+        assert latch["last_latched_at"] == "2026-11-02T00:00:00+00:00"
+        assert latch["reason"] == "HTTP 403"
+
+    def test_latches_are_capped_oldest_first(self):
+        from data.fmp_client import FMP_PLAN_SKIPS_MAX_LATCHES, _merge_latch
+
+        entry = None
+        for pid in range(FMP_PLAN_SKIPS_MAX_LATCHES + 5):
+            entry = _merge_latch(entry, "HTTP 402", f"2026-11-01T00:00:{pid:02d}+00:00", pid)
+        pids = [x["pid"] for x in entry["latches"]]
+        assert len(pids) == FMP_PLAN_SKIPS_MAX_LATCHES and pids[0] == 5
 
     def test_entitlement_body_is_persisted(self, clock, client_settings, skips_file):
         import json as _json
@@ -739,7 +762,7 @@ class TestPlanSkipPersistence:
             with pytest.raises(FMPUnavailable):
                 _fmp_get("form-13f", {"symbol": "AAPL"})
         eps = _json.loads(skips_file.read_text())["endpoints"]
-        assert eps["form-13f"]["reason"] == "HTTP 200 with an entitlement error body"
+        assert eps["form-13f"]["latches"][0]["reason"] == "HTTP 200 with an entitlement error body"
 
     def test_non_plan_402_and_429_are_not_persisted(self, clock, client_settings, skips_file,
                                                     monkeypatch):

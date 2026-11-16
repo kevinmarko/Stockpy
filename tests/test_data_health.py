@@ -213,11 +213,18 @@ def test_plan_skip_record_from_other_processes_only_is_not_degraded(tmp_path):
     assert r["feeds"]["fmp"]["status"] == "no_degradation_logged"
 
 
-def test_missing_plan_skip_record_is_reported_and_feed_judged_on_log(tmp_path):
-    r = _report(tmp_path, CLEAN_CYCLE)  # no fmp_plan_skips.json
+def test_missing_plan_skip_record_with_full_log_is_judged_on_the_log(tmp_path):
+    r = _report(tmp_path, [_line("2026-11-16 12:00:00", "INFO", "x", "start")] + CLEAN_CYCLE)
     assert r["feeds"]["fmp"]["plan_skips_persisted"]["status"] == "unknown"
-    # the feed itself is judged on the log; the record's absence is reported, not hidden
+    # the log covers the daemon start, so the feed is judged on it; the record's
+    # absence is still reported
     assert r["feeds"]["fmp"]["status"] == "no_degradation_logged"
+
+
+def test_missing_plan_skip_record_and_partial_log_is_unknown(tmp_path):
+    r = _report(tmp_path, CLEAN_CYCLE)  # no record, log starts after the daemon start
+    assert r["feeds"]["fmp"]["status"] == "unknown"
+    assert r["overall"] == "unknown"
 
 
 def test_stale_files_and_on_demand_daemon(tmp_path):
@@ -284,3 +291,96 @@ def test_malformed_dead_letter_is_unknown(tmp_path, bad):
     _write(out / "dead_letter.json", bad)
     r = dh.build_report(output_dir=out, log_dir=tmp_path / "nolog", now=NOW, log_tz=UTC)
     assert r["dead_letter"]["status"] == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Audit follow-ups: log coverage (F2), cycle age (F3), per-pid latches (F4)
+# ---------------------------------------------------------------------------
+
+EARLY = [_line("2026-11-16 12:00:00", "INFO", "InvestYo.orchestrator_daemon", "Starting daemon")]
+EMPTY_SKIPS = {"schema_version": 2, "endpoints": {}}
+
+
+def test_lifetime_scan_without_coverage_of_daemon_start_is_unknown(tmp_path):
+    # The retained log starts at 17:29, after the daemon started at 12:29: a latch
+    # logged in between may have been rotated away.
+    r = _report(tmp_path, CLEAN_CYCLE, skips=EMPTY_SKIPS)
+    lt = r["feeds"]["fmp"]["plan_skips_logged_since_daemon_start"]
+    assert lt["status"] == "unknown" and lt["covers_daemon_start"] is False
+    assert "partial coverage" in lt["reason"]
+    assert lt["earliest_retained_log_line"] == "2026-11-16T17:29:08+00:00"
+
+
+def test_lifetime_scan_with_coverage_and_no_latch_is_no_degradation(tmp_path):
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, skips=EMPTY_SKIPS)
+    lt = r["feeds"]["fmp"]["plan_skips_logged_since_daemon_start"]
+    assert lt["status"] == "no_degradation_logged" and lt["covers_daemon_start"] is True
+    assert r["overall"] == "no_degradation_detected"
+
+
+def test_latch_found_without_full_coverage_is_still_degraded(tmp_path):
+    r = _report(tmp_path, PRE_CYCLE + CYCLE)
+    lt = r["feeds"]["fmp"]["plan_skips_logged_since_daemon_start"]
+    assert lt["covers_daemon_start"] is False and lt["status"] == "degraded"
+
+
+def test_cycle_age_is_reported(tmp_path):
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, skips=EMPTY_SKIPS)
+    c = r["latest_cycle"]
+    assert c["age_seconds"] == (NOW - datetime(2026, 11, 16, 17, 29, 8, tzinfo=UTC)).total_seconds()
+    assert c["possibly_not_latest"] is False and c["possibly_not_latest_reasons"] == []
+    assert c["source_file"] == "investyo.log"
+
+
+def test_old_cycle_is_flagged_possibly_not_latest(tmp_path):
+    old = [
+        _line("2026-11-16 12:00:00", "INFO", "x", "start"),
+        _line("2026-11-16 12:10:00", "INFO", "QuantTelemetry", "Initiating concurrent data fetching for 5 tickers..."),
+        _line("2026-11-16 12:15:00", "INFO", "QuantTelemetry", "✅ Master Orchestration finished successfully."),
+    ]
+    r = _report(tmp_path, old, skips=EMPTY_SKIPS)
+    c = r["latest_cycle"]
+    assert c["possibly_not_latest"] is True
+    assert "more than 2x the daemon interval" in c["possibly_not_latest_reasons"][0]
+    assert r["overall"] == "unknown"  # never "no_degradation_detected" on a possibly-old window
+    assert "POSSIBLY NOT THE LATEST CYCLE" in "\n".join(dh.format_report(r))
+
+
+def test_cycle_only_in_rotated_file_is_flagged(tmp_path):
+    out, logs = tmp_path / "output", tmp_path / "logs"
+    _make_output(out, skips=EMPTY_SKIPS)
+    _write(logs / "investyo.log.1", "".join(EARLY + CLEAN_CYCLE))
+    _write(logs / "investyo.log", _line("2026-11-16 17:35:00", "INFO", "x", "after rotation"))
+    r = dh.build_report(output_dir=out, log_dir=logs, now=NOW, log_tz=UTC)
+    c = r["latest_cycle"]
+    assert c["source_file"] == "investyo.log.1"
+    assert c["possibly_not_latest"] is True
+    assert "found only in investyo.log.1" in c["possibly_not_latest_reasons"][0]
+
+
+def test_missing_current_log_is_flagged(tmp_path):
+    out, logs = tmp_path / "output", tmp_path / "logs"
+    _make_output(out, skips=EMPTY_SKIPS)
+    _write(logs / "investyo.log.1", "".join(EARLY + CLEAN_CYCLE))
+    r = dh.build_report(output_dir=out, log_dir=logs, now=NOW, log_tz=UTC)
+    assert any("investyo.log is missing" in x
+               for x in r["latest_cycle"]["possibly_not_latest_reasons"])
+
+
+def test_unknown_interval_does_not_flag_age(tmp_path):
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, interval=0, skips=EMPTY_SKIPS)
+    assert r["latest_cycle"]["possibly_not_latest"] is False
+
+
+def test_v2_latches_split_daemon_and_script_for_the_same_endpoint(tmp_path):
+    skips = {"schema_version": 2, "endpoints": {"news/stock": {"latches": [
+        {"pid": 3061, "reason": "HTTP 402", "first_latched_at": "2026-11-16T13:00:00+00:00",
+         "last_latched_at": "2026-11-16T13:00:00+00:00"},
+        {"pid": 777, "reason": "HTTP 402", "first_latched_at": "2026-11-16T14:00:00+00:00",
+         "last_latched_at": "2026-11-16T14:00:00+00:00"},
+    ]}}}
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, skips=skips)
+    p = r["feeds"]["fmp"]["plan_skips_persisted"]
+    assert [(x["endpoint"], x["pid"]) for x in p["current_daemon_process"]] == [("news/stock", 3061)]
+    assert [(x["endpoint"], x["pid"]) for x in p["other_or_earlier_processes"]] == [("news/stock", 777)]
+    assert p["status"] == "degraded"

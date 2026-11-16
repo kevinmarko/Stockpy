@@ -135,6 +135,8 @@ class Line:
     level: str
     logger_name: str
     message: str
+    source: str = ""  # log file the line came from
+
 
 
 # --------------------------------------------------------------------------
@@ -149,14 +151,15 @@ def _to_utc(naive_or_aware: Optional[datetime], log_tz: Optional[tzinfo]) -> Opt
     return local.astimezone(timezone.utc)
 
 
-def parse_lines(raw_lines: Iterable[str], log_tz: Optional[tzinfo] = None) -> List[Line]:
+def parse_lines(raw_lines: Iterable[str], log_tz: Optional[tzinfo] = None,
+                source: str = "") -> List[Line]:
     """Parse raw log lines; continuation lines (no timestamp) are dropped."""
     from shared.observability_telemetry import parse_log_lines
     out: List[Line] = []
     for e in parse_log_lines(raw_lines):
         if not e.parsed:
             continue
-        out.append(Line(_to_utc(e.timestamp, log_tz), e.level, e.logger_name, e.message))
+        out.append(Line(_to_utc(e.timestamp, log_tz), e.level, e.logger_name, e.message, source))
     return out
 
 
@@ -164,16 +167,22 @@ def read_log(log_dir: Optional[Path], log_tz: Optional[tzinfo] = None) -> Tuple[
     """Parsed lines of ``investyo.log.1`` then ``investyo.log`` and the names read."""
     if log_dir is None:
         return [], []
-    raw: List[str] = []
+    lines: List[Line] = []
     read: List[str] = []
     for name in LOG_FILES:
         try:
             with (log_dir / name).open("r", encoding="utf-8", errors="replace") as fh:
-                raw.extend(fh.readlines())
-            read.append(name)
+                raw = fh.readlines()
         except OSError:
             continue
-    return parse_lines(raw, log_tz), read
+        lines.extend(parse_lines(raw, log_tz, source=name))
+        read.append(name)
+    return lines, read
+
+
+def earliest_ts(lines: Sequence[Line]) -> Optional[datetime]:
+    """Timestamp of the oldest retained parsed line, or None."""
+    return next((ln.ts for ln in lines if ln.ts is not None), None)
 
 
 def find_latest_cycle(lines: Sequence[Line]) -> Optional[Dict[str, Any]]:
@@ -198,7 +207,33 @@ def find_latest_cycle(lines: Sequence[Line]) -> Optional[Dict[str, Any]]:
         "finished": end is not None,
         "finished_at": (lines[end].ts.isoformat() if end is not None and lines[end].ts else None),
         "n_tickers": int(m.group(1)) if m else None,
+        "source_file": lines[start].source or None,
     }
+
+
+def cycle_staleness(cycle: Dict[str, Any], *, now: datetime, interval_seconds: Any,
+                    log_files: Sequence[str]) -> Tuple[Optional[float], List[str]]:
+    """``(age_seconds, reasons)``; a non-empty ``reasons`` means the cycle found
+    may not be the daemon's latest one."""
+    started = _parse_iso(cycle.get("started_at"))
+    age = (now - started).total_seconds() if started else None
+    reasons: List[str] = []
+    try:
+        interval = float(interval_seconds)
+    except (TypeError, ValueError):
+        interval = 0.0
+    if age is None:
+        reasons.append("cycle start time unparseable")
+    elif interval > 0 and age > STALE_FACTOR * interval:
+        reasons.append(f"started {age / 3600:.1f}h ago, more than {STALE_FACTOR:g}x the "
+                       f"daemon interval ({interval:.0f}s)")
+    current = LOG_FILES[-1]
+    if current not in log_files:
+        reasons.append(f"{current} is missing; only rotated logs were read")
+    elif cycle.get("source_file") and cycle["source_file"] != current:
+        reasons.append(f"found only in {cycle['source_file']}: {current} has no cycle start line "
+                       "(rotation mid-cycle, or a newer start was not logged)")
+    return age, reasons
 
 
 def match_rules(lines: Sequence[Line], rules: Sequence[LogRule] = LOG_RULES) -> Dict[str, Dict[str, Any]]:
@@ -303,12 +338,18 @@ def plan_skips_record(output_dir: Path, daemon: Dict[str, Any]) -> Dict[str, Any
     for path, e in sorted(d["endpoints"].items()):
         if not isinstance(e, dict):
             continue
-        row = {"endpoint": path, "reason": e.get("reason"), "pid": e.get("pid"),
-               "last_latched_at": e.get("last_latched_at")}
-        latched = _parse_iso(e.get("last_latched_at"))
-        same = (pid is not None and e.get("pid") == pid and started is not None
-                and latched is not None and latched >= started)
-        (current if same else other).append(row)
+        # v2: {"latches": [{pid, reason, first_latched_at, last_latched_at}, ...]}
+        # (one per pid); v1: one flat entry with a single pid.
+        latches = e.get("latches") if isinstance(e.get("latches"), list) else [e]
+        for la in latches:
+            if not isinstance(la, dict):
+                continue
+            row = {"endpoint": path, "reason": la.get("reason"), "pid": la.get("pid"),
+                   "last_latched_at": la.get("last_latched_at")}
+            latched = _parse_iso(la.get("last_latched_at"))
+            same = (pid is not None and la.get("pid") == pid and started is not None
+                    and latched is not None and latched >= started)
+            (current if same else other).append(row)
     return {"status": DEGRADED if current else NO_DEGRADATION_LOGGED,
             "current_daemon_process": current, "other_or_earlier_processes": other,
             "updated_at": d.get("updated_at"), "source": FMP_PLAN_SKIPS_FILENAME}
@@ -368,6 +409,12 @@ def build_report(*, output_dir: Path, log_dir: Optional[Path], now: Optional[dat
         cycle_report = {k: v for k, v in cycle.items() if not k.endswith("_index")}
         cycle_report["status"] = "found"
         cycle_report["log_files_read"] = log_files
+        age, stale_reasons = cycle_staleness(cycle, now=now,
+                                             interval_seconds=daemon.get("interval_seconds"),
+                                             log_files=log_files)
+        cycle_report["age_seconds"] = age
+        cycle_report["possibly_not_latest"] = bool(stale_reasons)
+        cycle_report["possibly_not_latest_reasons"] = stale_reasons
         if not cycle["finished"]:
             cycle_report["note"] = (f"no '{CYCLE_END_MARKER}' line after the start: the cycle "
                                     "failed, is still running, or ended another way")
@@ -389,10 +436,23 @@ def build_report(*, output_dir: Path, log_dir: Optional[Path], now: Optional[dat
     if started is not None and log_files:
         life = [ln for ln in lines if ln.ts is not None and ln.ts >= started]
         latched = match_rules(life, [r for r in LOG_RULES if r.kind == "plan_skip_latched"])
-        lifetime = {"status": DEGRADED if latched else NO_DEGRADATION_LOGGED,
+        first = earliest_ts(lines)
+        covers = first is not None and first <= started
+        if latched:
+            life_status = DEGRADED  # evidence found, whatever the coverage
+        elif covers:
+            life_status = NO_DEGRADATION_LOGGED
+        else:
+            life_status = UNKNOWN
+        lifetime = {"status": life_status,
                     "since": started.isoformat(),
+                    "earliest_retained_log_line": first.isoformat() if first else None,
+                    "covers_daemon_start": covers,
                     "endpoints": (latched.get("fmp", {}).get("plan_skip_latched", {}).get("keys", [])),
                     "note": "log lines of the latch since daemon start; the log has no pid"}
+        if not covers:
+            lifetime["reason"] = ("partial coverage: the retained log starts after the daemon "
+                                  "started, so a latch logged before then may be missing")
     else:
         lifetime = {"status": UNKNOWN,
                     "reason": "daemon start time or daemon log unavailable"}
@@ -402,6 +462,12 @@ def build_report(*, output_dir: Path, log_dir: Optional[Path], now: Optional[dat
     fmp["plan_skips_logged_since_daemon_start"] = lifetime
     if DEGRADED in (persisted["status"], lifetime["status"]):
         fmp["status"] = DEGRADED
+    elif persisted["status"] == UNKNOWN and lifetime["status"] == UNKNOWN:
+        # Plan skips are latched (and logged) once per process, so the cycle
+        # window alone cannot show them; with neither source readable the
+        # FMP verdict is unknown, not clean.
+        fmp["status"] = UNKNOWN
+        fmp["reason"] = "neither fmp_plan_skips.json nor a log covering the daemon start is available"
 
     # Macro kill switch from the snapshot.
     snap, snap_err = _read_json(output_dir / "state_snapshot.json")
@@ -438,6 +504,8 @@ def build_report(*, output_dir: Path, log_dir: Optional[Path], now: Optional[dat
     syn_status = {"synthetic": DEGRADED, UNKNOWN: UNKNOWN}.get(synthetic["status"],
                                                                NO_DEGRADATION_LOGGED)
     statuses = [syn_status] + [f["status"] for f in feeds.values()] + [dl["status"]]
+    if cycle_report.get("possibly_not_latest"):
+        statuses.append(UNKNOWN)  # the window read may not be the daemon's latest cycle
     statuses += [f["status"] for f in files.values()]
     overall = (DEGRADED if DEGRADED in statuses else UNKNOWN if UNKNOWN in statuses
                else "no_degradation_detected")
@@ -487,8 +555,11 @@ def format_report(r: Dict[str, Any]) -> List[str]:
                  else f"  Daemon: unknown ({d.get('reason')})")
     c = r["latest_cycle"]
     if c["status"] == "found":
-        lines.append(f"  Latest cycle: started {c['started_at']}, {c['n_tickers']} tickers, "
+        lines.append(f"  Latest cycle: started {c['started_at']} ({_age(c.get('age_seconds'))} ago), "
+                     f"{c['n_tickers']} tickers, "
                      f"finished {c['finished_at'] if c['finished'] else 'NOT LOGGED'}")
+        for why in c.get("possibly_not_latest_reasons") or []:
+            lines.append(f"    POSSIBLY NOT THE LATEST CYCLE: {why}")
     else:
         lines.append(f"  Latest cycle: unknown ({c.get('reason')})")
     lines.append(f"  Synthetic data: {r['synthetic']['status']}")
