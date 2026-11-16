@@ -33,6 +33,7 @@ def _write_queue(tmp_path: Path, intents, **top) -> Path:
     payload = {"generated_at": "2026-11-16T17:34:02+00:00", "mode": "review",
                "kill_switch_active": False, "max_notional_per_order": 50.0,
                "deferred_account_checks": ["portfolio_heat"],
+               "account_checks_owner": "agentic_preflight",
                "n_intents": len(intents), "intents": intents}
     payload.update(top)
     path = tmp_path / gd.QUEUE_FILENAME
@@ -67,16 +68,34 @@ class TestParseReason:
         assert p.comparator == comparator
         assert p.raw == reason
 
-    def test_macro_kill_switch_fields_no_invented_threshold(self):
-        p = gd.parse_reason(
-            "macro_kill_switch: macro kill switch active (regime=RECESSION, vix=31.2, sahm=0.55)")
+    def test_macro_kill_switch_measured_inputs(self):
+        p = gd.parse_reason("macro_kill_switch: macro kill switch active "
+                            "(regime=RECESSION, vix=31.2, sahm=0.55; inputs measured)")
         assert p.parsed is True
-        assert p.fields == {"regime": "RECESSION", "vix": 31.2, "sahm": 0.55}
+        assert p.fields == {"regime": "RECESSION", "vix": 31.2, "sahm": 0.55,
+                            "values_may_be_defaults": False}
         assert p.observed is None and p.threshold is None  # composite verdict, no single bar
 
-    def test_macro_kill_switch_without_sahm(self):
+    def test_macro_kill_switch_legacy_wording_flags_possible_defaults(self):
+        """Pre-2026-11 wording cannot say whether VIX/Sahm were placeholders."""
+        p = gd.parse_reason(
+            "macro_kill_switch: macro kill switch active (regime=RECESSION, vix=15.0, sahm=0.00)")
+        assert p.fields["values_may_be_defaults"] is True
         p = gd.parse_reason("macro_kill_switch: macro kill switch active (regime=RISK ON, vix=33.0)")
-        assert p.fields == {"regime": "RISK ON", "vix": 33.0}
+        assert p.fields == {"regime": "RISK ON", "vix": 33.0, "values_may_be_defaults": True}
+        # old log rows without the comma before sahm
+        p = gd.parse_reason("macro kill switch active (regime=RECESSION, vix=15.0 sahm=0.00)",
+                            check="macro_kill_switch")
+        assert p.parsed is True and p.fields["sahm"] == 0.0
+
+    def test_macro_kill_switch_data_unavailable_reports_no_readings(self):
+        p = gd.parse_reason("macro_kill_switch: macro kill switch active (macro data unavailable, "
+                            "failing closed; regime=RECESSION)")
+        assert p.parsed is True
+        assert p.fields["macro_data_unavailable"] is True
+        assert p.fields["regime"] == "RECESSION"
+        assert "vix" not in p.fields and "sahm" not in p.fields
+        assert p.observed is None and p.threshold is None
 
     def test_market_hours(self):
         p = gd.parse_reason(
@@ -148,47 +167,159 @@ class TestParsersTrackRiskGateWording:
         # The exact join execution/queue_builder.py::gate_intent uses.
         return f"{result.check_name}: {result.reason}"
 
+    @staticmethod
+    def _gate(**kw):
+        from execution.risk_gate import PreTradeRiskGate
+
+        # side_effects=False: no alerts, no risk_gate_blocks.jsonl writes.
+        base = dict(max_position_size_pct=0.10, max_portfolio_heat=0.06, max_correlation=0.85,
+                    daily_loss_limit_pct=0.02, max_order_rate_per_min=10,
+                    hmm_risk_off_block_threshold=0.80, enforce_market_hours=True,
+                    side_effects=False)
+        base.update(kw)
+        return PreTradeRiskGate(**base)
+
+    @staticmethod
+    def _account(equity):
+        from execution.broker_base import AccountSnapshot
+
+        return AccountSnapshot(equity=equity, cash=0.0, buying_power=0.0)
+
+    def _blocked(self, check_fn, ctx, intent=None):
+        res = check_fn(intent or self._intent(), ctx)
+        assert res.passed is False, res.reason
+        p = gd.parse_reason(self._queue_reason(res))
+        assert p.parsed is True, res.reason
+        return p
+
     def test_hmm_regime(self):
         from types import SimpleNamespace
 
-        from execution.risk_gate import PreTradeRiskGate, RiskContext
+        from execution.risk_gate import RiskContext
 
-        gate = PreTradeRiskGate()
+        gate = self._gate()
         ctx = RiskContext(macro=SimpleNamespace(hmm_risk_on_probability=0.0))
-        res = gate.hmm_regime_check(self._intent(), ctx)
-        assert res.passed is False
-        p = gd.parse_reason(self._queue_reason(res))
-        assert p.parsed is True and p.observed == pytest.approx(1.0)
-        assert p.threshold is not None
+        p = self._blocked(gate.hmm_regime_check, ctx)
+        assert p.observed == pytest.approx(1.0) and p.threshold == pytest.approx(0.8)
 
     def test_max_position_size(self):
-        # (portfolio_heat is not generated here: its failing branch sends an alert.)
-        from types import SimpleNamespace
+        from execution.risk_gate import RiskContext
 
-        from execution.risk_gate import PreTradeRiskGate, RiskContext
-
-        gate = PreTradeRiskGate()
-        ctx = RiskContext(account=SimpleNamespace(equity=10_000.0),
-                          current_prices={"AAPL": 150.0})
-        res = gate.max_position_size_check(self._intent(qty=1000.0), ctx)
-        assert res.passed is False
-        p = gd.parse_reason(self._queue_reason(res))
-        assert p.parsed is True, res.reason
+        gate = self._gate()
+        ctx = RiskContext(account=self._account(10_000.0), current_prices={"AAPL": 150.0})
+        p = self._blocked(gate.max_position_size_check, ctx, self._intent(qty=1000.0))
         assert p.observed == pytest.approx(150_000.0)
-        assert p.threshold is not None and p.fields["equity"] == pytest.approx(10_000.0)
+        assert p.threshold == pytest.approx(1_000.0)
+        assert p.fields["equity"] == pytest.approx(10_000.0)
+
+    def test_portfolio_heat(self):
+        from execution.broker_base import PositionSnapshot
+        from execution.risk_gate import RiskContext
+
+        gate = self._gate()
+        pos = [PositionSnapshot(symbol="XOM", qty=10.0, avg_entry_price=100.0,
+                                market_value=900.0, unrealized_pl=-1_000.0)]
+        ctx = RiskContext(account=self._account(10_000.0), open_positions=pos)
+        p = self._blocked(gate.portfolio_heat_check, ctx)
+        assert p.observed == pytest.approx(10.0) and p.threshold == pytest.approx(6.0)
+        assert p.unit == "%"
+
+    def test_daily_loss_limit(self):
+        from execution.risk_gate import RiskContext
+
+        gate = self._gate()
+        ctx = RiskContext(account=self._account(9_500.0), start_of_day_equity=10_000.0)
+        p = self._blocked(gate.daily_loss_limit_check, ctx)
+        assert p.observed == pytest.approx(-5.0) and p.threshold == pytest.approx(-2.0)
+        assert p.comparator == "<"
+
+    def test_max_correlation(self):
+        import numpy as np
+        import pandas as pd
+
+        from execution.broker_base import PositionSnapshot
+        from execution.risk_gate import RiskContext
+
+        gate = self._gate()
+        rng = np.random.default_rng(0)
+        base = rng.normal(0, 0.01, 60)
+        returns = pd.DataFrame({"AAPL": base, "MSFT": base + rng.normal(0, 0.0005, 60)})
+        pos = [PositionSnapshot(symbol="MSFT", qty=1.0, avg_entry_price=1.0,
+                                market_value=1.0, unrealized_pl=0.0)]
+        ctx = RiskContext(returns_df=returns, open_positions=pos)
+        p = self._blocked(gate.max_correlation_check, ctx)
+        assert p.observed is not None and p.observed > 0.85
+        assert p.threshold == pytest.approx(0.85)
+        assert p.fields["pair"] == ["AAPL", "MSFT"]
+
+    def test_market_hours(self):
+        from execution.risk_gate import RiskContext
+
+        gate = self._gate()
+        # 23:05 UTC on a Monday = 18:05 ET
+        ctx = RiskContext(timestamp=datetime(2026, 11, 16, 23, 5, tzinfo=timezone.utc))
+        p = self._blocked(gate.market_hours_check, ctx)
+        assert p.fields["now_et"] == "18:05"
 
     def test_stress_scenario(self):
         from types import SimpleNamespace
 
-        from execution.risk_gate import PreTradeRiskGate, RiskContext
+        from execution.risk_gate import RiskContext
 
-        gate = PreTradeRiskGate()
-        ctx = RiskContext(macro=SimpleNamespace(vix=34.2), is_premium_sell_strategy=True)
-        res = gate.stress_scenario_check(self._intent(), ctx)
-        if res.passed:  # pragma: no cover - the check's applicability rules changed
-            pytest.skip(f"stress_scenario did not block: {res.reason}")
+        gate = self._gate()
+        ctx = RiskContext(macro=SimpleNamespace(vix=34.2, data_unavailable=False),
+                          is_premium_sell_strategy=True)
+        p = self._blocked(gate.stress_scenario_check, ctx)
+        assert p.observed == pytest.approx(34.2)
+
+    @staticmethod
+    def _dto(**kw):
+        from dto_models import MacroEconomicDTO
+
+        base = dict(yield_curve_10y_2y=-0.5, high_yield_oas=7.0, inflation_rate=3.0,
+                    vix_value=35.0, sahm_rule_indicator=0.7)
+        base.update(kw)
+        return MacroEconomicDTO(**base)
+
+    def test_macro_kill_switch_measured(self, monkeypatch):
+        from execution.risk_gate import RiskContext
+        from settings import settings
+
+        monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+        dto = self._dto(data_unavailable=False)
+        p = self._blocked(self._gate().macro_kill_switch_check, RiskContext(macro=dto))
+        assert p.fields["vix"] == pytest.approx(35.0)
+        assert p.fields["sahm"] == pytest.approx(0.7)
+        assert p.fields["values_may_be_defaults"] is False
+
+    def test_macro_kill_switch_data_unavailable_omits_placeholders(self, monkeypatch):
+        """A fail-closed trip on placeholder inputs (VIX 15.0, Sahm 0.0) must not
+        surface those placeholders as readings -- and must still block."""
+        from execution.risk_gate import RiskContext
+        from settings import settings
+
+        monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+        dto = self._dto(yield_curve_10y_2y=0.5, high_yield_oas=3.5, vix_value=15.0,
+                        sahm_rule_indicator=0.0, data_unavailable=True)
+        res = self._gate().macro_kill_switch_check(self._intent(), RiskContext(macro=dto))
+        assert res.passed is False  # verdict unchanged: fail closed
+        assert "15.0" not in res.reason and "sahm=" not in res.reason
         p = gd.parse_reason(self._queue_reason(res))
-        assert p.parsed is True and p.observed == pytest.approx(34.2)
+        assert p.parsed is True
+        assert p.fields["macro_data_unavailable"] is True
+        assert "vix" not in p.fields and "sahm" not in p.fields
+
+    def test_macro_kill_switch_object_without_flag_cannot_claim_measured(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from execution.risk_gate import RiskContext
+        from settings import settings
+
+        monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+        macro = SimpleNamespace(killSwitch=True, market_regime="RECESSION", vix=31.0,
+                                sahm_rule_indicator=0.6)
+        p = self._blocked(self._gate().macro_kill_switch_check, RiskContext(macro=macro))
+        assert p.fields["values_may_be_defaults"] is True
 
 
 # ── queue digest ────────────────────────────────────────────────────────────
@@ -280,6 +411,7 @@ class TestDigestHistory:
             # 01:00 UTC on 11-16 is 20:00 ET on 11-15
             _block(datetime(2026, 11, 16, 1, 0, tzinfo=timezone.utc), "market_hours"),
             _block(NOW - timedelta(days=30), "hmm_regime"),  # outside a 7-day window
+            _block(NOW + timedelta(days=2), "hmm_regime"),   # future-dated
             "{corrupt",
             json.dumps({"ts": "not-a-time", "check": "hmm_regime"}),
             "",
@@ -291,6 +423,11 @@ class TestDigestHistory:
         assert d["n_in_window"] == 4
         assert d["n_corrupt_lines"] == 1
         assert d["n_bad_timestamp"] == 1
+        # Rows outside the window are counted, never dropped silently.
+        assert d["n_before_window"] == 1
+        assert d["n_future_dated"] == 1
+        assert d["n_lines"] == (d["n_in_window"] + d["n_corrupt_lines"] + d["n_bad_timestamp"]
+                                + d["n_before_window"] + d["n_future_dated"])
         assert d["by_day"]["2026-11-16"] == {"hmm_regime": 2}
         assert d["by_day"]["2026-11-15"] == {"market_hours": 1, "portfolio_heat": 1}
         assert d["totals_by_check"] == {"hmm_regime": 2, "market_hours": 1, "portfolio_heat": 1}
@@ -332,6 +469,21 @@ class TestCli:
         assert "CRAC buy" in text
         assert "observed 1.000 > threshold 0.800" in text
         assert "hmm_regime: 1" in text
+        # gate_allowed=True must not read as "every check passed"
+        assert "account checks not yet run (deferred to agentic_preflight): portfolio_heat" in text
+
+    def test_text_says_when_deferred_checks_unrecorded(self, tmp_path, capsys):
+        path = tmp_path / gd.QUEUE_FILENAME
+        path.write_text(json.dumps({"intents": [_intent("A", allowed=True)]}), encoding="utf-8")
+        assert gd.main(["--queue", str(path)]) == 0
+        assert "which checks ran is unknown" in capsys.readouterr().out
+
+    def test_history_text_shows_out_of_window_counts(self, tmp_path, capsys):
+        log = tmp_path / gd.BLOCK_LOG_FILENAME
+        log.write_text(_block(datetime.now(timezone.utc) + timedelta(days=3), "hmm_regime") + "\n",
+                       encoding="utf-8")
+        assert gd.main(["--history", "--output-dir", str(tmp_path)]) == 0
+        assert "future-dated=1" in capsys.readouterr().out
 
     def test_missing_queue_exit_two_json(self, tmp_path, capsys):
         rc = gd.main(["--json", "--queue", str(tmp_path / "missing.json")])

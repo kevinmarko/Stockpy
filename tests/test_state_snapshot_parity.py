@@ -705,12 +705,75 @@ class TestMacroFieldsFromLiveDto:
         snap = self._snap(tmp_path, monkeypatch)
         assert _by_symbol(snap["signals"], "AAPL")["hmm_risk_on"] is None
 
+    _NUMERIC_COLS = {
+        "Kelly Target": "kelly_target",
+        "Price": "price",
+        "Advisory_Conviction": "advisory_conviction",
+        "Advisory_Position_Pct": "advisory_position_pct",
+        "HMM_Risk_On_Probability": "hmm_risk_on",
+    }
+
+    def test_nan_numeric_columns_are_null_and_file_is_strict_json(self, tmp_path, monkeypatch):
+        """kelly_target / price / advisory_* used float(x or 0.0): NaN leaked
+        as a bare NaN token (NaN is truthy). Shares NaN goes through the
+        writer-wide sanitiser."""
+        nan = float("nan")
+        row = {"Symbol": "AAPL", "Action Signal": "BUY", "Shares": nan, "Score": float("inf")}
+        row.update({col: nan for col in self._NUMERIC_COLS})
+        snap = self._snap(tmp_path, monkeypatch, final_df=pd.DataFrame([row]))  # strict loader
+        sig = _by_symbol(snap["signals"], "AAPL")
+        for key in self._NUMERIC_COLS.values():
+            assert sig[key] is None, key
+        assert sig["shares"] is None
+        assert sig["score"] is None
+
+    def test_missing_numeric_columns_are_null_not_zero(self, tmp_path, monkeypatch):
+        snap = self._snap(tmp_path, monkeypatch)  # frame has only Symbol/Action Signal
+        sig = _by_symbol(snap["signals"], "AAPL")
+        for key in self._NUMERIC_COLS.values():
+            assert sig[key] is None, key
+
+    def test_real_and_zero_numeric_values_pass_through(self, tmp_path, monkeypatch):
+        row = {"Symbol": "AAPL", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 151.25,
+               "Advisory_Conviction": 0.72, "Advisory_Position_Pct": 0.0}
+        sig = _by_symbol(self._snap(tmp_path, monkeypatch, final_df=pd.DataFrame([row]))["signals"],
+                         "AAPL")
+        assert sig["kelly_target"] == 0.0
+        assert sig["price"] == pytest.approx(151.25)
+        assert sig["advisory_conviction"] == pytest.approx(0.72)
+        assert sig["advisory_position_pct"] == 0.0
+
+    def test_history_copy_is_strict_json_too(self, tmp_path, monkeypatch):
+        row = {"Symbol": "AAPL", "Action Signal": "BUY", "Price": float("nan")}
+        self._snap(tmp_path, monkeypatch, final_df=pd.DataFrame([row]))
+        copies = list((tmp_path / "history").glob("*.json"))
+        assert copies, "rotate_snapshot wrote no history copy"
+        for path in copies:
+            _strict_json(path)
+
+    @pytest.mark.parametrize("flag", [True, False, None])
+    def test_macro_data_unavailable_key(self, tmp_path, monkeypatch, flag):
+        snap = self._snap(tmp_path, monkeypatch, macro_data_unavailable=flag)
+        assert "macro_data_unavailable" in snap
+        assert snap["macro_data_unavailable"] is flag
+
+
+class TestJsonSafe:
+    def test_replaces_non_finite_recursively(self):
+        import numpy as np
+
+        out = mo._json_safe({"a": float("nan"), "b": [1.0, float("inf"), np.float64("nan")],
+                             "c": {"d": -float("inf"), "e": "x", "f": 0.0, "g": None, "h": True}})
+        assert out == {"a": None, "b": [1.0, None, None],
+                       "c": {"d": None, "e": "x", "f": 0.0, "g": None, "h": True}}
+        json.dumps(out, allow_nan=False)
+
 
 class TestStateSnapshotStepThreadsLiveDto:
     """StateSnapshotStep hands the writer the DTO's values and the data
     engine's fabricated-key set (writer patched, kwargs captured)."""
 
-    def _run(self, monkeypatch, tmp_path, macro_dto, market):
+    def _run(self, monkeypatch, tmp_path, macro_dto, market, macro_raw=None):
         import main_orchestrator
         from pipeline.production_steps import StateSnapshotStep
 
@@ -718,15 +781,18 @@ class TestStateSnapshotStepThreadsLiveDto:
         seen: dict = {}
         monkeypatch.setattr(main_orchestrator, "_write_state_snapshot",
                             lambda *a, **kw: seen.update(kw))
-        monkeypatch.setattr(main_orchestrator, "generate_html_report", lambda *a, **kw: None)
+        monkeypatch.setattr(main_orchestrator, "generate_html_report",
+                            lambda *a, **kw: seen.update(_report_args=a, _report=kw))
         ctx = _bare_run_context()
         ctx.market = market
         ctx.symbols = []
-        ctx.macro_raw = {"T10Y2Y": 0.5}
+        ctx.macro_raw = dict(self.MACRO_RAW) if macro_raw is None else macro_raw
         ctx.macro_dto = macro_dto
         ctx.dashboard_df = pd.DataFrame()
         StateSnapshotStep().run(ctx)
         return seen
+
+    MACRO_RAW = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0}
 
     @staticmethod
     def _dto(**kw):
@@ -756,8 +822,63 @@ class TestStateSnapshotStepThreadsLiveDto:
     def test_no_dto_passes_none_everywhere(self, monkeypatch, tmp_path):
         seen = self._run(monkeypatch, tmp_path, None, None)
         for key in ("hmm_risk_on_probability", "market_regime", "sahm_rule",
-                    "macro_fabricated_keys", "macro_kill_switch", "hmm_regime_state"):
+                    "macro_fabricated_keys", "macro_kill_switch", "hmm_regime_state",
+                    "macro_data_unavailable"):
             assert seen[key] is None, key
+
+    def test_data_unavailable_flag_is_passed(self, monkeypatch, tmp_path):
+        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset())
+        for flag in (True, False):
+            seen = self._run(monkeypatch, tmp_path, self._dto(data_unavailable=flag), market)
+            assert seen["macro_data_unavailable"] is flag
+
+    # ── HTML report: same sourcing as the snapshot (no 0.5 / 3.5 / 0.3 placeholders) ──
+
+    def test_report_gets_real_readings_when_measured(self, monkeypatch, tmp_path):
+        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset())
+        dto = self._dto(sahm_used_fallback=False)
+        seen = self._run(monkeypatch, tmp_path, dto, market,
+                         macro_raw={"T10Y2Y": 0.42, "BAMLH0A0HYM2": 3.1, "VIXCLS": 17.0})
+        rep = seen["_report"]
+        assert rep["yield_curve"] == pytest.approx(0.42)
+        assert rep["credit_spread"] == pytest.approx(3.1)
+        assert rep["sahm_rule"] == pytest.approx(0.12)
+        # DGS10 / CPIAUCSL_YoY are never in macro_raw -> no invented real yield
+        assert rep["real_yield"] is None
+        assert seen["_report_args"][1] == dto.market_regime  # empty frame -> DTO regime
+
+    def test_report_gets_none_for_fabricated_missing_or_fallback(self, monkeypatch, tmp_path):
+        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset(self.MACRO_RAW))
+        seen = self._run(monkeypatch, tmp_path, self._dto(sahm_used_fallback=True), market)
+        rep = seen["_report"]
+        assert (rep["yield_curve"], rep["credit_spread"], rep["sahm_rule"], rep["real_yield"]) == (
+            None, None, None, None)
+        seen = self._run(monkeypatch, tmp_path, None, None, macro_raw={})
+        rep = seen["_report"]
+        assert rep["yield_curve"] is None and rep["credit_spread"] is None
+        assert seen["_report_args"][1] == "UNKNOWN"  # was a fabricated "NEUTRAL"
+
+
+class TestHtmlReportRendersUnavailableMacro:
+    def test_none_macro_values_render_as_unavailable(self, tmp_path):
+        from diagnostics_and_visuals import generate_html_report
+
+        out = tmp_path / "report.html"
+        generate_html_report([], "UNKNOWN", str(out), audit_log={"status": "x", "findings": []})
+        html = out.read_text(encoding="utf-8")
+        assert "10Y-2Y: unavailable" in html
+        assert "HY OAS: unavailable" in html
+        assert "Sahm: unavailable" in html
+
+    def test_real_values_still_render(self, tmp_path):
+        from diagnostics_and_visuals import generate_html_report
+
+        out = tmp_path / "report.html"
+        generate_html_report([], "RISK ON", str(out), yield_curve=0.42, credit_spread=3.1,
+                             sahm_rule=0.0, audit_log={"status": "x", "findings": []})
+        html = out.read_text(encoding="utf-8")
+        assert "10Y-2Y: 0.42%" in html and "HY OAS: 3.10%" in html
+        assert "Sahm: 0.00" in html  # a genuine 0.0 is a reading, not "unavailable"
 
 
 class TestMacroStepDisclosesSahmFallback:

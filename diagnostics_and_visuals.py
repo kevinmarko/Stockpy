@@ -639,7 +639,7 @@ HTML_REPORT_TEMPLATE = """
                     {{ regime }}
                 </h2>
                 <p class="subtext">
-                    10Y-2Y: {{ "%.2f"|format(yield_curve) }}% | HY OAS: {{ "%.2f"|format(credit_spread) }}% | Sahm: {{ "%.2f"|format(sahm_rule) }}
+                    10Y-2Y: {% if yield_curve is none %}unavailable{% else %}{{ "%.2f"|format(yield_curve) }}%{% endif %} | HY OAS: {% if credit_spread is none %}unavailable{% else %}{{ "%.2f"|format(credit_spread) }}%{% endif %} | Sahm: {% if sahm_rule is none %}unavailable{% else %}{{ "%.2f"|format(sahm_rule) }}{% endif %}
                 </p>
             </div>
             <div class="exec-card">
@@ -895,10 +895,10 @@ def generate_html_report(
     portfolio_data: List[Dict[str, Any]],
     regime: str,
     output_path: str = "daily_report.html",
-    yield_curve: float = -0.25,
-    credit_spread: float = 6.0,
-    sahm_rule: float = 0.6,
-    real_yield: float = 2.5,
+    yield_curve: Optional[float] = None,
+    credit_spread: Optional[float] = None,
+    sahm_rule: Optional[float] = None,
+    real_yield: Optional[float] = None,
     audit_log: Dict[str, Any] = None,
     account_summary: Optional[Dict[str, Any]] = None,
     snapshot_diff: Optional[Dict[str, Any]] = None,
@@ -922,7 +922,10 @@ def generate_html_report(
         Destination HTML file.  Remains the 3rd positional parameter to
         preserve backward compatibility with existing callers.
     yield_curve, credit_spread, sahm_rule, real_yield:
-        Macro context for the regime card.
+        Macro context for the regime card. ``None`` (the default) means the
+        reading was unavailable this cycle and renders as "unavailable" --
+        never a placeholder number (CONSTRAINT #4; the defaults used to be
+        invented -0.25 / 6.0 / 0.6 / 2.5).
     audit_log:
         Gravity AI verification JSON.  Falls back to the on-disk
         ``Gravity_Verification_Report.json`` then to a warning stub.

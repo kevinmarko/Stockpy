@@ -28,3 +28,12 @@ Branch: `fix-snapshot-hmm-and-gate-digest`. Plan: `.claude/fix_snapshot_hmm_and_
 - [x] `ruff check . --select=F821,F822,F823,E9` — clean
 - [ ] Full `make local-ci` — integrator runs it
 - [ ] Live snapshot check after merge + daemon restart (`hmm_risk_on_probability` non-null)
+
+## Follow-up (honesty audit of PR #1167)
+- [x] F1 macro kill-switch reason wording + digest `values_may_be_defaults` / data-unavailable form
+- [x] F2 HTML report macro values via live DTO / None; template "unavailable"; no invented defaults
+- [x] F3 per-signal numerics `_safe_float_or_none`; `_json_safe` + `allow_nan=False`
+- [x] F4 deferred account checks in the text digest
+- [x] F5 history counts before-window and future-dated rows
+- [x] F6 `macro_data_unavailable` snapshot key
+- [x] Real-gate wording tests for 8 checks

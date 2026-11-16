@@ -1,8 +1,8 @@
 # `state_snapshot.json` hid the HMM probability (macro fields read from the raw FRED dict)
 
 **Status:** Fixed on branch `fix-snapshot-hmm-and-gate-digest` (2026-11-16); takes effect on the
-next daemon restart after merge. Observability only — the risk gate, sizing and the execution
-queue were never affected and are unchanged.
+next daemon restart after merge. Observability only — risk-gate verdicts, sizing and the execution
+queue are unchanged (one risk-gate *reason string* changed wording; see the follow-up below).
 
 ## Symptom
 
@@ -58,13 +58,42 @@ Related CONSTRAINT #4 issues in the same block:
   False`) and `ctx.market.last_macro_raw_fabricated_keys`.
 - Per-signal `hmm_risk_on` uses `_safe_float_or_none`.
 
-No snapshot key was added or removed, so the schema pin in `tests/test_state_snapshot_parity.py`
-is unchanged; consumers already accept `null` for every changed field (`pilots/observability.py`,
-`investyo_mcp_server.py`, `scripts/daily_briefing.py`, `scripts/export_notebooklm.py`,
-`pilots/symbols.py`, webapp `types.ts`).
+### Follow-up commit (honesty-audit findings on PR #1167)
+
+- **Per-signal `kelly_target` / `price` / `advisory_conviction` / `advisory_position_pct`** used
+  `float(x or 0.0)` too (NaN → bare `NaN` token, missing → fabricated `0.0`); they are now
+  `_safe_float_or_none`. The whole snapshot additionally passes through
+  `main_orchestrator._json_safe` (non-finite float → `null`) and is dumped with
+  `allow_nan=False`, for the live file and its `history/` copy, so no NaN can reach either (e.g.
+  `shares`, which keeps its `0.0`-for-not-held semantics but could carry a NaN).
+- **New top-level key `macro_data_unavailable`** (`MacroEconomicDTO.data_unavailable`; `null`
+  without a DTO): `true` means `market_regime` (`RECESSION`) and `macro_kill_switch` are the
+  DTO's fail-closed verdicts on missing/substituted inputs, not measured ones.
+- **HTML report** (`StateSnapshotStep` → `diagnostics_and_visuals.generate_html_report`): it read
+  `T10Y2Y`/`BAMLH0A0HYM2` with `0.5`/`3.5` defaults, `SAHMREALTIME` (never present) with a `0.3`
+  default and `DGS10 - CPIAUCSL_YoY` (never present) as `4.0 - 2.0`, and fell back to a `"NEUTRAL"`
+  regime. It now uses the snapshot's sourcing (`main_orchestrator._macro_raw_reading`, the DTO's
+  Sahm only when real, real yield `None`, regime label from the DTO or `"UNKNOWN"`); the template
+  renders `None` as "unavailable", and `generate_html_report`'s own invented defaults
+  (-0.25 / 6.0 / 0.6 / 2.5) are now `None`.
+- **Risk-gate wording (verdict unchanged):** `macro_kill_switch_check` reported the DTO's VIX/Sahm
+  even when the kill switch fired because `data_unavailable` was true, i.e. it showed MacroStep's
+  placeholders (VIX 15.0, Sahm 0.0) as readings. It now says `macro kill switch active (macro data
+  unavailable, failing closed; regime=...)` in that case, and appends `; inputs measured` only
+  when the DTO affirmatively reports `data_unavailable=False`.
+
+Consumers checked for `null` in the newly nullable per-signal fields: `pilots/symbols.py`,
+`pilots/scoring.py`, `pilots/radar_ranking.py`, `pilots/forecasts.py`, `pilots/calibration.py`
+(all coerce via `_coerce_float`/`cf`/`_finite_or_none`/`_positive_or_none`), `api/data_api.py`
+(`_coerce_float`), `scripts/snapshot_diff.py` (`_effective_conviction` → `None`),
+`scripts/daily_briefing.py` and `shared/report_viewer_helpers.py` (`float(x or 0)`, unchanged
+output), `scripts/export_notebooklm.py` (`_fmt_kelly_pct` → "N/A"); webapp types for these come
+from the API layer, which already types them `number | null`.
 
 Tests: `tests/test_state_snapshot_parity.py::TestMacroFieldsFromLiveDto`,
-`::TestStateSnapshotStepThreadsLiveDto`, `::TestMacroStepDisclosesSahmFallback`.
+`::TestStateSnapshotStepThreadsLiveDto`, `::TestMacroStepDisclosesSahmFallback`,
+`::TestHtmlReportRendersUnavailableMacro`, `::TestJsonSafe`; `tests/test_gate_digest.py::
+TestParsersTrackRiskGateWording` (real `PreTradeRiskGate`, including `data_unavailable=True`).
 
 ## Not changed / follow-ups
 
@@ -76,6 +105,5 @@ Tests: `tests/test_state_snapshot_parity.py::TestMacroFieldsFromLiveDto`,
   (`REGIME_SIGNAL_WEIGHTS`) for its read-side ranking instead of the default weights it fell back
   to under `"UNKNOWN"` — matching what `strategy_engine.py` actually used. `scripts/snapshot_diff.py`
   will report one `UNKNOWN → <regime>` regime change on the first snapshot after the restart.
-- Per-signal `kelly_target`, `price` and `shares` still use `float(x or 0.0)`; out of scope here.
 - Diagnosing which gate blocks the queue no longer needs the snapshot:
   `python -m execution.gate_digest` (same branch) parses the queue's `gate_reasons`.

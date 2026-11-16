@@ -495,12 +495,26 @@ class PreTradeRiskGate:
         if intent.side != OrderSide.BUY:
             return RiskCheckResult(name, True, "SELL — macro kill switch skipped")
         if context.macro.killSwitch:
+            if getattr(context.macro, "data_unavailable", False) is True:
+                # Wording only (the verdict is the DTO's, unchanged): the
+                # DTO's VIX/Sahm are substituted placeholders when the macro
+                # inputs were missing, so they are not reported as readings
+                # (CONSTRAINT #4). execution/gate_digest.py parses this form.
+                return RiskCheckResult(
+                    name, False,
+                    "macro kill switch active (macro data unavailable, failing closed; "
+                    f"regime={context.macro.market_regime})",
+                )
             sahm = getattr(context.macro, "sahm_rule_indicator", None)
             sahm_str = f", sahm={sahm:.2f}" if isinstance(sahm, (int, float)) else ""
+            # "; inputs measured" only when the DTO affirmatively says its
+            # inputs were real (data_unavailable is False); a macro object
+            # without the attribute gets no marker, so a reader cannot tell.
+            measured = "; inputs measured" if getattr(context.macro, "data_unavailable", None) is False else ""
             return RiskCheckResult(
                 name, False,
                 f"macro kill switch active (regime={context.macro.market_regime}, "
-                f"vix={context.macro.vix:.1f}{sahm_str})",
+                f"vix={context.macro.vix:.1f}{sahm_str}{measured})",
             )
         return RiskCheckResult(
             name, True, f"macro kill switch inactive (regime={context.macro.market_regime})"

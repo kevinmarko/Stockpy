@@ -175,14 +175,26 @@ def _p_daily_loss_limit(msg: str, out: ParsedReason) -> bool:
 
 
 def _p_macro_kill_switch(msg: str, out: ParsedReason) -> bool:
-    m = re.search(rf"regime=([^,)]+?),\s*vix=({_NUM})(?:,?\s*sahm=({_NUM}))?\)", msg)
-    if not m:
-        return False
     # The kill switch is a composite verdict (dto_models.MacroEconomicDTO.killSwitch);
     # its message names no single threshold, so none is reported.
+    m = re.search(r"macro data unavailable, failing closed; regime=([^)]+)\)", msg)
+    if m:
+        # Fail-closed trip: the DTO's VIX/Sahm were placeholders, and the gate
+        # deliberately leaves them out; the regime is the fail-closed label.
+        out.fields = {"regime": m.group(1).strip(), "macro_data_unavailable": True,
+                      "observed_unavailable": "macro data unavailable"}
+        return True
+    m = re.search(
+        rf"regime=([^,)]+?),\s*vix=({_NUM})(?:,?\s*sahm=({_NUM}))?(;\s*inputs measured)?\)", msg)
+    if not m:
+        return False
     out.fields = {"regime": m.group(1).strip(), "vix": _num(m.group(2))}
     if m.group(3) is not None:
         out.fields["sahm"] = _num(m.group(3))
+    # Only the "; inputs measured" marker (risk_gate.py, 2026-11) proves the
+    # numbers are real readings. Older wording, or a macro object without
+    # data_unavailable, may carry substituted defaults (VIX 15.0, Sahm 0.0).
+    out.fields["values_may_be_defaults"] = m.group(4) is None
     return True
 
 
@@ -411,6 +423,10 @@ def digest_queue(queue_path: Path, *, now: Optional[datetime] = None) -> Dict[st
             [str(c) for c in payload["deferred_account_checks"]]
             if isinstance(payload.get("deferred_account_checks"), list) else None
         ),
+        "account_checks_owner": (
+            payload["account_checks_owner"]
+            if isinstance(payload.get("account_checks_owner"), str) else None
+        ),
         "note": FIRST_FAILURE_NOTE,
         "summary": summary,
         "intents": intents,
@@ -455,6 +471,7 @@ def digest_history(log_path: Path, *, days: int = 7,
     per_day: Dict[str, Counter] = defaultdict(Counter)
     totals: Counter = Counter()
     n_lines = n_corrupt = n_bad_ts = n_in_window = n_blank = 0
+    n_before_window = n_future = 0
     try:
         for line in _iter_lines(path):
             if not line.strip():
@@ -473,7 +490,12 @@ def digest_history(log_path: Path, *, days: int = 7,
             if ts is None:
                 n_bad_ts += 1
                 continue
-            if ts < cutoff or ts > now + timedelta(minutes=5):
+            if ts < cutoff:
+                n_before_window += 1
+                continue
+            if ts > now + timedelta(minutes=5):
+                # Future-dated (clock skew or a bad writer): counted, not binned.
+                n_future += 1
                 continue
             n_in_window += 1
             check = str(row.get("check") or "") or parse_reason(row.get("reason")).check
@@ -496,6 +518,8 @@ def digest_history(log_path: Path, *, days: int = 7,
         "n_in_window": n_in_window,
         "n_corrupt_lines": n_corrupt,
         "n_bad_timestamp": n_bad_ts,
+        "n_before_window": n_before_window,
+        "n_future_dated": n_future,
         "totals_by_check": dict(sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))),
         "by_day": {day: dict(sorted(c.items())) for day, c in sorted(per_day.items())},
     }
@@ -538,6 +562,14 @@ def render_queue_text(d: Dict[str, Any]) -> str:
         f"  gate_blocked={s['n_gate_blocked']}  gate_unknown={s['n_gate_unknown']}"
         f"  allow_place={s['n_allow_place']}  malformed={s['n_malformed_intents']}",
     ]
+    deferred = d.get("deferred_account_checks")
+    if deferred:
+        owner = d.get("account_checks_owner") or "owner not recorded"
+        lines.append(f"  account checks not yet run (deferred to {owner}): "
+                     + ", ".join(deferred)
+                     + " -- gate_allowed=True does not mean these passed")
+    elif deferred is None:
+        lines.append("  deferred_account_checks not recorded in this queue: which checks ran is unknown")
     if s["n_gate_passed_not_placeable"]:
         lines.append(f"  {s['n_gate_passed_not_placeable']} passed the gate but are not placeable "
                      f"(queue mode={d['mode'] or 'n/a'})")
@@ -569,7 +601,8 @@ def render_history_text(d: Dict[str, Any]) -> str:
     lines = [
         f"Risk-gate blocks: {d['log_path']} (last {d['days']} day(s), days in {d['day_tz']})",
         f"  rows in window={d['n_in_window']}  corrupt lines={d['n_corrupt_lines']}"
-        f"  bad timestamps={d['n_bad_timestamp']}",
+        f"  bad timestamps={d['n_bad_timestamp']}  before window={d['n_before_window']}"
+        f"  future-dated={d['n_future_dated']}",
     ]
     if not d["by_day"]:
         lines.append("  no blocks in the window")

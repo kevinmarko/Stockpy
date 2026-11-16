@@ -85,3 +85,15 @@ alone on 11-16.
   `tests/test_state_snapshot_parity.py` (macro fields from the live DTO).
 - `CLAUDE.md`/`AGENTS.md` (optional, Commands block): `python -m execution.gate_digest [--json]
   [--history]   # why the queue's intents were gated (read-only)`.
+
+## Follow-up commit — honesty-audit findings on PR #1167
+
+| Finding | Fix |
+|---|---|
+| F1 `macro_kill_switch` reason showed placeholder VIX/Sahm when the switch fired on `data_unavailable` | `risk_gate.macro_kill_switch_check` wording only (verdict unchanged): `macro kill switch active (macro data unavailable, failing closed; regime=...)`; measured trips append `; inputs measured` (only when `data_unavailable is False`). Digest: `macro_data_unavailable: true` form with no VIX/Sahm; numeric form carries `values_may_be_defaults` (`true` unless the marker is present, so legacy rows are flagged). |
+| F2 HTML report fabricated `T10Y2Y 0.5` / `OAS 3.5` / `Sahm 0.3` / real yield `4.0-2.0` / regime `NEUTRAL` | `StateSnapshotStep` uses `_macro_raw_reading` + DTO Sahm (only when real) + real yield `None` + regime from the DTO or `UNKNOWN`; template renders `None` as "unavailable"; `generate_html_report` defaults (-0.25/6.0/0.6/2.5) → `None`. |
+| F3 `kelly_target`/`price`/`advisory_conviction`/`advisory_position_pct` `float(x or 0.0)` | `_safe_float_or_none`; whole snapshot through `_json_safe` + `allow_nan=False` (live + history copy). Consumers checked (see the known-issues doc). |
+| F4 text digest hid deferred account checks | Prints "account checks not yet run (deferred to <owner>): ..." or "not recorded"; JSON adds `account_checks_owner`. |
+| F5 history dropped out-of-window rows silently | `n_before_window` and `n_future_dated` counted and printed; test asserts every line is accounted for. |
+| F6 fail-closed `RECESSION` indistinguishable from measured | New snapshot key `macro_data_unavailable` (DTO `data_unavailable`, `null` without a DTO). Additive; parity pin is a subset check, `test_main_orchestrator` key check is a subset check. |
+| Broader wording tests | `TestParsersTrackRiskGateWording` now generates real reasons (gate built with `side_effects=False`, so no alerts / block-log writes) for hmm_regime, max_position_size, portfolio_heat, daily_loss_limit, max_correlation, market_hours, stress_scenario and macro_kill_switch (measured, `data_unavailable=True` with a real `MacroEconomicDTO`, and an object without the flag). |
