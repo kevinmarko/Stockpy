@@ -36,7 +36,16 @@ Honesty rules (CONSTRAINT #4 / #6)
   to "High" and is deliberately not reused here.)
 * With ``--rh-earnings``, FMP and Robinhood dates are compared and a
   disagreement is flagged with both dates; this module never picks one.
+* Macro impact coverage is judged over the wanted-country rows. If some of
+  them carry no impact (or no country), the leg is ``ok`` with
+  ``partial: true`` and the rows are listed under ``unclassified``; an empty
+  event list is then NOT an all-clear. Each symbol repeats this as
+  ``macro_coverage``.
 * Per-symbol work is wrapped so one bad symbol never aborts the run.
+
+Exit codes: 0 when at least one leg was read (gaps are stated in the JSON);
+2 on bad input (no symbols, unreadable queue) or when every leg of every
+symbol and the macro leg were unavailable. The JSON is printed either way.
 """
 
 from __future__ import annotations
@@ -236,7 +245,17 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
     """High-impact macro events in ``[today, end]`` (market-wide, fetched once).
 
     ``countries=None`` keeps every country. A row is listed only when its own
-    ``impact`` says High; rows without an impact field are counted, never assumed.
+    ``impact`` says High; a row without an impact field is never assumed High.
+
+    Impact coverage is judged over the WANTED-country in-window rows only (a
+    foreign row's impact says nothing about US coverage):
+
+    * none of them carries an impact → ``unavailable`` / ``impact_not_in_payload``;
+    * some lack an impact, or (with a country filter) some rows have no country
+      to filter on → ``ok`` with ``partial: true``, the counts, the
+      ``unclassified`` rows themselves and a note: the high-impact list may be
+      incomplete, so an empty ``events`` is NOT an all-clear;
+    * otherwise ``ok`` with ``partial: false``.
     """
     source = f"fmp:/{_EP_ECON}"
     as_of, payload, err = _fetch(
@@ -248,6 +267,7 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
 
     wanted = {c.strip().upper() for c in countries} if countries else None
     events: List[Dict[str, Any]] = []
+    unclassified: List[Dict[str, Any]] = []
     n_without_impact = n_without_country = skipped = n_with_impact = 0
     for row in payload:
         if not isinstance(row, Mapping):
@@ -260,39 +280,52 @@ def macro_leg(today: date, end: date, *, countries: Optional[Sequence[str]] = DE
             continue
         if not (today <= d <= end):
             continue
-        impact_raw = row.get("impact")
-        if impact_raw is None or not str(impact_raw).strip():
-            n_without_impact += 1
-            continue
-        n_with_impact += 1
         country = str(row.get("country") or "").strip().upper()
+        impact_raw = row.get("impact")
+        impact = str(impact_raw).strip() if impact_raw is not None else ""
+        brief = {"date": d.isoformat(), "datetime_raw": str(row.get("date")), "event": name,
+                 "country": country or None, "impact": impact or None}
         if wanted is not None:
             if not country:
+                # Could be a wanted-country release; cannot tell, so it is unclassified.
                 n_without_country += 1
+                unclassified.append({**brief, "why": "no country"})
                 continue
             if country not in wanted:
                 continue
-        if str(impact_raw).strip().lower() != HIGH_IMPACT:
+        if not impact:
+            n_without_impact += 1
+            unclassified.append({**brief, "why": "no impact"})
+            continue
+        n_with_impact += 1
+        if impact.lower() != HIGH_IMPACT:
             continue
         events.append({
             "type": "macro", "scope": "market", "date": d.isoformat(),
             "datetime_raw": str(row.get("date")), "event": name, "country": country or None,
-            "impact": str(impact_raw).strip(), "estimate": _num(row.get("estimate")),
+            "impact": impact, "estimate": _num(row.get("estimate")),
             "previous": _num(row.get("previous")),
         })
-    in_window_rows = n_with_impact + n_without_impact
-    if in_window_rows > 0 and n_with_impact == 0:
-        return _unavailable(source, as_of, REASON_IMPACT_MISSING,
-                            f"{n_without_impact} in-window row(s), none carried an impact field; "
-                            "cannot filter to high-impact")
+    if n_with_impact == 0 and (n_without_impact + n_without_country) > 0:
+        return {**_unavailable(source, as_of, REASON_IMPACT_MISSING,
+                               f"{n_without_impact + n_without_country} in-window row(s) for the wanted "
+                               "countries, none with both a country and an impact; cannot filter to high-impact"),
+                "unclassified": unclassified}
     if payload and skipped == len(payload):
         return _unavailable(source, as_of, REASON_MALFORMED, "no row carried a parseable date and event")
     events.sort(key=lambda e: (e["date"], e["datetime_raw"], e["event"]))
-    return {"status": "ok", "source": source, "as_of": as_of, "events": events,
-            "countries": sorted(wanted) if wanted else "all",
-            "n_without_impact": n_without_impact, "n_without_country": n_without_country,
-            "rows_seen": len(payload), "rows_skipped": skipped,
-            "note": "event times are FMP's raw strings; their timezone is not verified"}
+    unclassified.sort(key=lambda e: (e["date"], e["datetime_raw"], e["event"]))
+    partial = bool(unclassified)
+    notes = ["event times are FMP's raw strings; their timezone is not verified"]
+    if partial:
+        notes.insert(0, f"PARTIAL: {len(unclassified)} in-window row(s) could not be classified "
+                        "(see 'unclassified'); the high-impact list may be incomplete, so no events "
+                        "listed is not an all-clear")
+    return {"status": "ok", "partial": partial, "source": source, "as_of": as_of, "events": events,
+            "unclassified": unclassified, "countries": sorted(wanted) if wanted else "all",
+            "n_with_impact": n_with_impact, "n_without_impact": n_without_impact,
+            "n_without_country": n_without_country,
+            "rows_seen": len(payload), "rows_skipped": skipped, "note": "; ".join(notes)}
 
 
 # ---------------------------------------------------------------------------
@@ -345,8 +378,11 @@ def cross_check_earnings(fmp_leg: Mapping[str, Any], rh_map: Optional[Mapping[st
         out["verdict"] = "fmp_unavailable"
         return out
     fmp_date = _parse_day(fmp_leg.get("date"))
+    if status == "none_listed":
+        out["fmp_note"] = ("FMP lists no future earnings date; this is not evidence that none is coming")
     if rh_date is None and fmp_date is None:
-        out["verdict"] = "agree_none"
+        # Neither source lists a date. NOT an agreement that no report is coming.
+        out["verdict"] = "both_none_listed"
     elif rh_date is None:
         # Robinhood's null covers the window the Risk Manager checked, which may
         # be shorter than ours, so a date beyond our window is not a conflict.
@@ -416,7 +452,11 @@ def build_catalyst_calendar(
                 earn["cross_check"] = cross_check_earnings(earn, rh_earnings, sym)
             divs = dividends_leg(sym, today, end, now_fn=now_fn)
             out_syms[sym] = {"earnings": earn, "dividends": divs,
-                             "events": _symbol_events(sym, earn, divs, macro)}
+                             "events": _symbol_events(sym, earn, divs, macro),
+                             # So an empty macro part of ``events`` is never read as an all-clear.
+                             "macro_coverage": {"status": macro.get("status"),
+                                                "partial": macro.get("partial"),
+                                                "reason": macro.get("reason")}}
         except Exception as exc:  # noqa: BLE001 -- dead-letter this symbol only
             logger.warning("catalyst_calendar: %s failed: %s", sym, exc)
             out_syms[sym] = {"status": "unavailable", "reason": REASON_ERROR,
@@ -457,12 +497,30 @@ def _default_queue_path() -> Path:
     return Path(_settings.OUTPUT_DIR) / "execution_queue.json"
 
 
+def nothing_usable(report: Mapping[str, Any]) -> bool:
+    """True when every leg of every symbol, and the macro leg, is unavailable
+    (or skipped): the CLI then exits 2. One readable leg anywhere is a usable
+    answer and exits 0, with the gaps stated in the JSON."""
+    macro_status = (report.get("macro") or {}).get("status")
+    if macro_status == "ok":
+        return False
+    for v in (report.get("symbols") or {}).values():
+        for leg in ("earnings", "dividends"):
+            st = (v.get(leg) or {}).get("status")
+            if st is not None and st != "unavailable":
+                return False
+    return True
+
+
 def _render_text(report: Mapping[str, Any]) -> str:
     w = report["window"]
     lines = [f"Catalyst calendar {w['from']} .. {w['to']} ({w['days']} days, US/Eastern)"]
     macro = report["macro"]
     if macro.get("status") != "ok":
         lines.append(f"  macro: {macro.get('status')} ({macro.get('reason', '')})")
+    elif macro.get("partial"):
+        lines.append(f"  macro: PARTIAL, {len(macro.get('unclassified') or [])} unclassified row(s); "
+                     "no listed event is not an all-clear")
     for sym, v in report["symbols"].items():
         if "earnings" not in v:
             lines.append(f"{sym}: unavailable ({v.get('reason')})")
@@ -519,7 +577,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         macro_countries=countries, include_macro=not args.no_macro)
     report["symbols_source"] = symbols_source
     print(json.dumps(report, indent=2, sort_keys=True) if args.json else _render_text(report))
-    return 0
+    return 2 if nothing_usable(report) else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -1669,6 +1669,8 @@ places, sizes or blocks an order.
   never guesses. "none_listed" for earnings means FMP shows no future date, not that
   there is none. Add `--rh-earnings <run>/inputs/earnings.json` to compare with
   Robinhood's dates: a mismatch is flagged with both dates, never resolved for you.
+  If the macro list is marked "partial", some releases had no impact rating, so an
+  empty list doesn't mean a quiet week.
 - **Have analysts changed their view?** FMP only shows today's consensus, so the
   platform keeps dated copies. `.venv/bin/python -m data.analyst_revisions snapshot`
   saves one for every tracked symbol (it skips symbols saved in the last 20 hours);

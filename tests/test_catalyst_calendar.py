@@ -91,6 +91,10 @@ class TestHappyPath:
         # Only the US High-impact row; Low, foreign and unlabelled rows are excluded.
         assert [x["event"] for x in rep["macro"]["events"]] == ["CPI YoY"]
         assert rep["macro"]["n_without_impact"] == 1
+        # The unlabelled US row makes the list possibly incomplete: flagged, and listed.
+        assert rep["macro"]["partial"] is True
+        assert [u["event"] for u in rep["macro"]["unclassified"]] == ["Unlabelled release"]
+        assert a["macro_coverage"] == {"status": "ok", "partial": True, "reason": None}
         types = [(x["date"], x["type"]) for x in a["events"]]
         assert types == [("2026-11-18", "ex_dividend"), ("2026-11-19", "macro"), ("2026-11-20", "earnings")]
         assert all(x["source"].startswith("fmp:/") and x["as_of"] for x in a["events"])
@@ -173,6 +177,49 @@ class TestHonesty:
         assert rep["macro"]["reason"] == cc.REASON_IMPACT_MISSING
         assert all(x["type"] != "macro" for x in rep["symbols"]["AAPL"]["events"])
 
+    def test_us_rows_without_impact_plus_foreign_row_with_impact_is_not_all_clear(self, fmp_ok):
+        """Audit case: impact coverage must be judged over the wanted (US) rows.
+        A foreign row's impact must not turn missing US impacts into 'no events'."""
+        _, _, m = fmp_ok
+        m.return_value = [
+            {"date": "2026-11-19 13:30:00", "country": "US", "event": "CPI YoY"},
+            {"date": "2026-11-20 13:30:00", "country": "US", "event": "Retail Sales"},
+            {"date": "2026-11-20 09:00:00", "country": "DE", "event": "German PPI", "impact": "High"},
+        ]
+        macro = cc.build_catalyst_calendar(["AAPL"], now=NOW)["macro"]
+        assert macro["status"] == "unavailable"
+        assert macro["reason"] == cc.REASON_IMPACT_MISSING
+        assert {u["event"] for u in macro["unclassified"]} == {"CPI YoY", "Retail Sales"}
+
+    def test_some_us_rows_without_impact_is_partial(self, fmp_ok):
+        _, _, m = fmp_ok
+        m.return_value = [
+            {"date": "2026-11-19 13:30:00", "country": "US", "event": "Mortgage apps", "impact": "Low"},
+            {"date": "2026-11-20 13:30:00", "country": "US", "event": "Retail Sales"},
+        ]
+        rep = cc.build_catalyst_calendar(["AAPL"], now=NOW)
+        macro = rep["macro"]
+        assert macro["status"] == "ok" and macro["events"] == []
+        assert macro["partial"] is True and macro["n_without_impact"] == 1
+        assert "not an all-clear" in macro["note"]
+        assert rep["symbols"]["AAPL"]["macro_coverage"]["partial"] is True
+
+    def test_rows_without_country_make_a_filtered_list_partial(self, fmp_ok):
+        _, _, m = fmp_ok
+        m.return_value = [
+            {"date": "2026-11-19 13:30:00", "country": "US", "event": "CPI YoY", "impact": "High"},
+            {"date": "2026-11-20 13:30:00", "event": "Mystery release", "impact": "High"},
+        ]
+        macro = cc.build_catalyst_calendar(["AAPL"], now=NOW)["macro"]
+        assert [e["event"] for e in macro["events"]] == ["CPI YoY"]
+        assert macro["partial"] is True and macro["n_without_country"] == 1
+
+    def test_fully_classified_is_not_partial(self, fmp_ok):
+        _, _, m = fmp_ok
+        m.return_value = [{"date": "2026-11-19 13:30:00", "country": "US", "event": "CPI", "impact": "High"}]
+        macro = cc.build_catalyst_calendar(["AAPL"], now=NOW)["macro"]
+        assert macro["partial"] is False and macro["unclassified"] == []
+
     def test_missing_dividend_amount_stays_null(self, fmp_ok):
         _, d, _ = fmp_ok
         d.return_value = [{"date": "2026-11-18"}]
@@ -207,6 +254,14 @@ class TestRobinhoodCrossCheck:
         # Never picks one: FMP's date is left as FMP reported it.
         assert rep["symbols"]["AAPL"]["earnings"]["date"] == "2026-11-20"
         assert rep["earnings_disagreements"] == (["AAPL"] if disagreement else [])
+
+    def test_both_none_listed_is_not_an_agreement_that_none_is_coming(self, fmp_ok):
+        e, _, _ = fmp_ok
+        e.return_value = []
+        cx = cc.build_catalyst_calendar(["AAPL"], now=NOW, rh_earnings={"AAPL": None})[
+            "symbols"]["AAPL"]["earnings"]["cross_check"]
+        assert cx["verdict"] == "both_none_listed" and cx["disagreement"] is False
+        assert "not evidence" in cx["fmp_note"]
 
     def test_disagreement_carries_both_dates(self, fmp_ok):
         cx = cc.build_catalyst_calendar(["AAPL"], now=NOW, rh_earnings={"AAPL": "2026-11-24"})[
@@ -264,6 +319,18 @@ class TestCli:
         out = json.loads(capsys.readouterr().out)
         assert out["rh_earnings"]["status"] == "loaded"
         assert out["symbols"]["AAPL"]["earnings"]["cross_check"]["verdict"] == "disagree"
+
+    def test_exit_2_when_every_leg_is_unavailable(self, monkeypatch, capsys):
+        monkeypatch.setattr(settings, "FMP_API_KEY", None)
+        assert cc.main(["--symbols", "AAPL,MSFT", "--json"]) == 2
+        out = json.loads(capsys.readouterr().out)
+        assert out["symbols"]["AAPL"]["earnings"]["reason"] == cc.REASON_KEY_MISSING
+
+    def test_exit_0_when_one_leg_is_readable(self, fmp_ok, capsys):
+        _, d, m = fmp_ok
+        d.side_effect = fmp_client.FMPUnavailable("x")
+        m.side_effect = fmp_client.FMPUnavailable("x")
+        assert cc.main(["--symbols", "AAPL", "--json"]) == 0
 
     def test_text_output(self, fmp_ok, capsys):
         assert cc.main(["--symbols", "AAPL"]) == 0

@@ -570,7 +570,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/analyst_revisions.py:141",
+        "site": "data/analyst_revisions.py:147",
         "via": []
       },
       {
@@ -716,7 +716,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/analyst_revisions.py:145",
+        "site": "data/analyst_revisions.py:151",
         "via": []
       },
       {
@@ -725,7 +725,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/analyst_revisions.py:147",
+        "site": "data/analyst_revisions.py:153",
         "via": []
       },
       {
@@ -979,7 +979,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/analyst_revisions.py:145",
+        "site": "data/analyst_revisions.py:151",
         "via": []
       },
       {
@@ -988,7 +988,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/analyst_revisions.py:147",
+        "site": "data/analyst_revisions.py:153",
         "via": []
       },
       {
@@ -1887,7 +1887,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/analyst_revisions.py:145",
+        "site": "data/analyst_revisions.py:151",
         "via": []
       },
       {

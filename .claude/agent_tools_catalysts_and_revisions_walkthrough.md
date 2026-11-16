@@ -24,11 +24,19 @@ python -m data.catalyst_calendar [--symbols A,B] [--days 10] [--rh-earnings PATH
   read from `fmp_client.is_endpoint_out_of_plan`), `fmp_unavailable`, `malformed_payload`,
   `error`, and for macro `impact_not_in_payload`.
 - `--rh-earnings`: per-symbol `earnings.cross_check` (`agree`, `disagree` + `days_apart`,
-  `rh_none_fmp_in_window`, `rh_date_fmp_none`, `agree_none`, `agree_none_in_window`,
+  `rh_none_fmp_in_window`, `rh_date_fmp_none`, `both_none_listed` (with `fmp_note`: not
+  evidence none is coming), `agree_none_in_window`,
   `rh_not_checked`, `rh_unparseable`, `fmp_unavailable`, `rh_unavailable`), `disagreement`
   true/false/null, and a top-level `earnings_disagreements` list. It never picks a date.
 - No `--symbols` → symbols of `settings.OUTPUT_DIR/execution_queue.json`. Unreadable queue or no
-  symbols → `{"error": ...}`, exit 2. Otherwise exit 0 (unavailable legs are data, not errors).
+  symbols → `{"error": ...}`, exit 2. Exit 2 also when every leg of every symbol and the macro leg
+  are unavailable (JSON still printed). Otherwise exit 0; an unavailable leg is stated in the JSON.
+- Macro impact coverage (audit fix 2): judged over the wanted-country in-window rows only. None
+  with an impact → `unavailable` / `impact_not_in_payload`. Some without an impact (or, with a
+  country filter, rows with no country) → **`ok` with `partial: true`** — chosen over `unavailable`
+  so the high-impact events that ARE classified still reach the agent — plus `unclassified` (the
+  rows themselves), counts and a note that an empty list is not an all-clear. Each symbol repeats
+  it as `macro_coverage`.
 
 ### `data/analyst_revisions.py` — `python -m data.analyst_revisions`
 
@@ -39,15 +47,20 @@ python -m data.analyst_revisions report   [--symbols A,B] [--days 30] [--as-of I
 
 - `AnalystRevisionStore`: table `analyst_revision_snapshots` in the DB `db_config` resolves
   (default `LOCAL_DATA_ROOT/quant_platform.db`, or `DATABASE_URL`). Append-only, one row per
-  observation, `observed_at` = our UTC fetch time. Columns: 4 targets, 5 grade counts, FMP's
+  observation, `observed_at` = our UTC fetch time, read per symbol right after that symbol's two
+  FMP calls return (never the run start; `now=` is a test-only override). Columns: 4 targets, 5 grade counts, FMP's
   `consensus` label, per-leg status + reason.
 - `snapshot` default symbols: `build_universe_detailed(fetch_account_snapshot(allow_live_fetch=False))`
   — the cached Robinhood snapshot only; with no cache it proceeds without held positions and
-  says so in `symbols_source`. Never triggers a login.
+  says so in `symbols_source`. Never triggers a login. The recency skip counts only a *settled*
+  snapshot (both legs `ok` or `empty` = no coverage); a snapshot with an `unavailable` leg does not
+  count, so the failed leg is retried on the next run. Exit 2 when no symbol was stored or skipped
+  as recent.
 - `report` is read-only (`create_readonly_db_engine`). Before any snapshot exists it returns
   `insufficient_history` (exit 0). Per leg: `insufficient_history` with fewer than 2 usable
   snapshots; otherwise `from`/`to` (with dates), `net_change`, `revisions` (each consecutive
-  change with `from_date`/`to_date`), `baseline_before_window`.
+  change with `from_date`/`to_date`), `baseline_before_window`. Exit 2 only when every symbol's
+  history was unreadable (or the DB exists but can't be opened); `insufficient_history` exits 0.
 
 ## Honesty / fail-closed decisions
 
@@ -61,6 +74,17 @@ python -m data.analyst_revisions report   [--symbols A,B] [--days 30] [--as-of I
 - A null on either side of a comparison is a coverage gap, not a revision.
 - Percent change guards the denominator with `< 1e-12`.
 - Neither module imports or names any order-submission code (a test greps for it).
+
+## Honesty-audit fixes (second commit)
+
+1. `observed_at` is each symbol's own post-fetch time (was the run start); test
+   `test_observed_at_is_each_symbols_fetch_time_not_run_start`.
+2. Macro impact counted over wanted-country rows; `partial: true` when incomplete; tests for the
+   US-no-impact + foreign-with-impact case and the partial case.
+3. Recency skip counts only settled snapshots, so a failed leg is retried.
+4. Verdict `agree_none` renamed `both_none_listed`, with the "not evidence" note.
+5. Nonzero exit (2) when everything failed, for both CLIs.
+6. Test: `store.record` raising → that symbol `error`, the next symbol still stored.
 
 ## Overlap note
 

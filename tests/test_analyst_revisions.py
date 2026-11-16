@@ -118,6 +118,66 @@ class TestSnapshot:
         assert res["symbols"]["AAPL"]["status"] == "stored"
 
 
+class TestPerSymbolStampAndRetry:
+    def test_observed_at_is_each_symbols_fetch_time_not_run_start(self, store, monkeypatch):
+        """Point-in-time: a later symbol must be stamped when IT was fetched."""
+        clock = {"t": T0}
+
+        def tick(minutes):
+            clock["t"] = clock["t"] + timedelta(minutes=minutes)
+
+        monkeypatch.setattr(ar, "_utcnow", lambda: clock["t"])
+
+        def slow_pt(sym):
+            tick(5)  # each fetch takes "5 minutes"
+            return _pt(200.0)
+
+        with patch.object(fmp_client, "price_target_consensus", side_effect=slow_pt), \
+             patch.object(fmp_client, "grades_summary", return_value=_grades()):
+            res = ar.take_snapshots(["AAPL", "MSFT"], store, min_interval_hours=0)
+        assert res["generated_at"] == "2026-10-01T21:00:00+00:00"          # run start
+        assert res["symbols"]["AAPL"]["observed_at"] == "2026-10-01T21:05:00+00:00"
+        assert res["symbols"]["MSFT"]["observed_at"] == "2026-10-01T21:10:00+00:00"
+        assert store.history("MSFT")[0]["observed_at"] == "2026-10-01T21:10:00+00:00"
+        # An as-of between the two fetches sees AAPL but not MSFT.
+        cut = T0 + timedelta(minutes=7)
+        assert len(store.history("AAPL", as_of=cut)) == 1
+        assert store.history("MSFT", as_of=cut) == []
+
+    def test_snapshot_with_a_failed_leg_is_retried_not_skipped(self, store):
+        with patch.object(fmp_client, "price_target_consensus", side_effect=fmp_client.FMPUnavailable("x")), \
+             patch.object(fmp_client, "grades_summary", return_value=_grades()):
+            ar.take_snapshots(["AAPL"], store, now=T0)
+        with patch.object(fmp_client, "price_target_consensus", return_value=_pt(200.0)) as pt, \
+             patch.object(fmp_client, "grades_summary", return_value=_grades()):
+            res = ar.take_snapshots(["AAPL"], store, now=T0 + timedelta(hours=2), min_interval_hours=20)
+        assert pt.call_count == 1 and res["symbols"]["AAPL"]["status"] == "stored"
+
+    def test_empty_leg_counts_as_settled(self, store):
+        with patch.object(fmp_client, "price_target_consensus", return_value=[]), \
+             patch.object(fmp_client, "grades_summary", return_value=_grades()):
+            ar.take_snapshots(["AAPL"], store, now=T0)
+        with patch.object(fmp_client, "price_target_consensus") as pt:
+            res = ar.take_snapshots(["AAPL"], store, now=T0 + timedelta(hours=2), min_interval_hours=20)
+        assert pt.call_count == 0 and res["symbols"]["AAPL"]["status"] == "skipped_recent"
+
+    def test_record_failure_is_error_and_next_symbol_still_stored(self, store):
+        real_record = store.record
+
+        def record(snap):
+            if snap["symbol"] == "BAD":
+                raise RuntimeError("disk full")
+            return real_record(snap)
+
+        with patch.object(store, "record", side_effect=record), \
+             patch.object(fmp_client, "price_target_consensus", return_value=_pt(200.0)), \
+             patch.object(fmp_client, "grades_summary", return_value=_grades()):
+            res = ar.take_snapshots(["BAD", "AAPL"], store, now=T0)
+        assert res["symbols"]["BAD"]["status"] == "error" and "disk full" in res["symbols"]["BAD"]["reason"]
+        assert res["symbols"]["AAPL"]["status"] == "stored"
+        assert store.history("BAD") == [] and len(store.history("AAPL")) == 1
+
+
 class TestReport:
     def test_single_snapshot_is_insufficient_history(self, store):
         _snap(store, T0)
@@ -218,6 +278,18 @@ class TestIsolationAndCli:
         rep = json.loads(capsys.readouterr().out)
         assert rep["status"] == "insufficient_history"
         assert rep["symbols"]["AAPL"]["n_snapshots_total"] == 0
+
+    def test_cli_snapshot_exit_2_when_nothing_stored(self, capsys, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_API_KEY", None)
+        assert ar.main(["snapshot", "--symbols", "AAPL,MSFT", "--json"]) == 2
+        out = json.loads(capsys.readouterr().out)
+        assert out["counts"] == {"not_stored": 2}
+
+    def test_cli_report_exit_2_when_every_symbol_unreadable(self, capsys):
+        ar.AnalystRevisionStore()  # creates the (empty) table in the isolated DB
+        with patch.object(ar.AnalystRevisionStore, "history", side_effect=RuntimeError("corrupt")):
+            assert ar.main(["report", "--symbols", "AAPL", "--json"]) == 2
+        assert json.loads(capsys.readouterr().out)["symbols"]["AAPL"]["status"] == "unavailable"
 
     def test_cli_report_bad_as_of(self, capsys):
         assert ar.main(["report", "--as-of", "yesterday", "--json"]) == 2

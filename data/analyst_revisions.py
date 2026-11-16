@@ -23,6 +23,12 @@ CLI (what the ``rh-*`` agents call through Bash)::
   snapshot: with fewer than two usable snapshots for a leg, that leg is
   ``insufficient_history``.
 
+Exit codes: 0 when the JSON carries a usable answer (including an honest
+``insufficient_history``); 2 on bad arguments, an unreadable store, a
+``snapshot`` run where no symbol was stored or skipped as recent (every one
+failed or had no data), or a ``report`` where every symbol was unreadable. The
+JSON is printed either way.
+
 Not scheduled by anything in this repo. See the walkthrough
 (``.claude/agent_tools_catalysts_and_revisions_walkthrough.md``) for the
 recommended scheduling options; the operator decides.
@@ -195,6 +201,20 @@ class AnalystRevisionStore:
         from sqlalchemy import inspect
         return bool(inspect(self.engine).has_table(AnalystRevisionSnapshot.__tablename__))
 
+    def latest_settled_observed_at(self, symbol: str) -> Optional[datetime]:
+        """Newest ``observed_at`` of a snapshot whose two legs both settled
+        (``ok``, or ``empty`` = FMP has no coverage), or None. A snapshot with
+        an ``unavailable`` leg does not count, so the failed leg is retried."""
+        settled = (STATUS_OK, STATUS_EMPTY)
+        session = self.Session()
+        try:
+            return session.query(func.max(AnalystRevisionSnapshot.observed_at)).filter(
+                AnalystRevisionSnapshot.symbol == str(symbol).strip().upper(),
+                AnalystRevisionSnapshot.target_status.in_(settled),
+                AnalystRevisionSnapshot.grades_status.in_(settled)).scalar()
+        finally:
+            session.close()
+
     def symbols(self) -> List[str]:
         session = self.Session()
         try:
@@ -274,13 +294,23 @@ def _leg(endpoint: str, call: Callable[[], Any], keys: Mapping[str, str], conv: 
     return {"status": STATUS_OK, "reason": None, **fields}
 
 
+def _utcnow() -> datetime:
+    """Wall-clock UTC now. A function so tests can drive a fake clock."""
+    return datetime.now(timezone.utc)
+
+
 def fetch_snapshot(symbol: str, *, now: Optional[datetime] = None) -> Dict[str, Any]:
-    """Fetch one observation for ``symbol`` (two independent FMP legs)."""
+    """Fetch one observation for ``symbol`` (two independent FMP legs).
+
+    ``observed_at`` is read from the clock AFTER both legs return, so it is
+    never earlier than the data it stamps (point-in-time safe for
+    ``report --as-of``). ``now`` is a test-only override.
+    """
     sym = str(symbol).strip().upper()
-    observed = now or datetime.now(timezone.utc)
     target = _leg("price-target-consensus", lambda: fmp_client.price_target_consensus(sym), _TARGET_KEYS, _num)
     grades = _leg("grades-summary", lambda: fmp_client.grades_summary(sym), _GRADE_KEYS, _count,
                   extra={"grade_consensus": "consensus"})
+    observed = now if now is not None else _utcnow()
     snap: Dict[str, Any] = {"symbol": sym, "observed_at": observed, "source": SOURCE,
                             "target_status": target.pop("status"), "target_reason": target.pop("reason"),
                             "grades_status": grades.pop("status"), "grades_reason": grades.pop("reason")}
@@ -292,31 +322,41 @@ def fetch_snapshot(symbol: str, *, now: Optional[datetime] = None) -> Dict[str, 
 def take_snapshots(symbols: Iterable[str], store: AnalystRevisionStore, *,
                    min_interval_hours: float = DEFAULT_MIN_INTERVAL_HOURS, force: bool = False,
                    now: Optional[datetime] = None) -> Dict[str, Any]:
-    """Fetch and store one observation per symbol. Never raises per symbol."""
-    now_dt = now or datetime.now(timezone.utc)
+    """Fetch and store one observation per symbol. Never raises per symbol.
+
+    Each symbol is stamped with its own fetch time (``now`` is a test-only
+    override applied to every symbol). The recency skip counts only a
+    *settled* earlier snapshot (both legs ``ok`` or ``empty``), so a leg that
+    failed (``unavailable``) is retried on the next run instead of waiting out
+    ``min_interval_hours``.
+    """
+    started = now if now is not None else _utcnow()
     results: Dict[str, Any] = {}
     for sym in dict.fromkeys(str(s).strip().upper() for s in symbols if s and str(s).strip()):
         try:
             if not force and min_interval_hours > 0:
-                last = store.latest_observed_at(sym)
-                if last is not None and _to_naive_utc(now_dt) - last < timedelta(hours=min_interval_hours):
-                    results[sym] = {"status": "skipped_recent", "last_observed_at": _iso(last)}
+                last = store.latest_settled_observed_at(sym)
+                check_at = now if now is not None else _utcnow()
+                if last is not None and _to_naive_utc(check_at) - last < timedelta(hours=min_interval_hours):
+                    results[sym] = {"status": "skipped_recent", "last_settled_observed_at": _iso(last)}
                     continue
-            snap = fetch_snapshot(sym, now=now_dt)
+            snap = fetch_snapshot(sym, now=now)
+            observed = _iso(_to_naive_utc(snap["observed_at"]))
             legs = {"target": {"status": snap["target_status"], "reason": snap["target_reason"]},
                     "grades": {"status": snap["grades_status"], "reason": snap["grades_reason"]}}
             if snap["target_status"] != STATUS_OK and snap["grades_status"] != STATUS_OK:
-                results[sym] = {"status": "not_stored", "reason": "neither leg returned data", "legs": legs}
+                results[sym] = {"status": "not_stored", "reason": "neither leg returned data",
+                                "fetched_at": observed, "legs": legs}
                 continue
             store.record(snap)
-            results[sym] = {"status": "stored", "observed_at": _iso(_to_naive_utc(now_dt)), "legs": legs}
+            results[sym] = {"status": "stored", "observed_at": observed, "legs": legs}
         except Exception as exc:  # noqa: BLE001 -- dead-letter this symbol only
             logger.warning("analyst_revisions: snapshot of %s failed: %s", sym, exc)
             results[sym] = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"[:300]}
     counts: Dict[str, int] = {}
     for r in results.values():
         counts[r["status"]] = counts.get(r["status"], 0) + 1
-    return {"generated_at": _iso(_to_naive_utc(now_dt)), "counts": counts, "symbols": results}
+    return {"generated_at": _iso(_to_naive_utc(started)), "counts": counts, "symbols": results}
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +407,7 @@ def _leg_report(rows: List[Mapping[str, Any]], leg: str, window_start: datetime)
                            if series else None)}
     first, last = series[0], series[-1]
     revisions = []
-    for a, b in zip(series, series[1:]):
+    for a, b in zip(series, series[1:], strict=False):
         d = _diff(_leg_values(a, leg), _leg_values(b, leg))
         if d:
             revisions.append({"from_date": a["observed_at"], "to_date": b["observed_at"], "changes": d})
@@ -429,6 +469,15 @@ def default_universe() -> Tuple[List[str], str]:
     except Exception as exc:  # noqa: BLE001 -- no cache: held positions unknown, say so
         note = f"build_universe_detailed() WITHOUT held positions (no cached Robinhood snapshot: {exc})"
     return list(build_universe_detailed(snapshot).symbols), note
+
+
+def _store_file_exists() -> bool:
+    """True unless the store is a SQLite file that does not exist yet (the
+    normal state before the first snapshot run). Non-SQLite backends: True."""
+    import os.path
+    from db_config import sqlite_file_path
+    path = sqlite_file_path(resolve_database_url())
+    return path is None or os.path.exists(path)
 
 
 def _parse_as_of(raw: Optional[str]) -> Optional[datetime]:
@@ -499,7 +548,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result["symbols_source"] = note
         print(json.dumps(result, indent=2, sort_keys=True) if args.json
               else "\n".join(f"{k}: {v['status']}" for k, v in result["symbols"].items()))
-        return 0
+        # Exit 2 when no symbol was stored or legitimately skipped (every one
+        # failed or had nothing): the JSON above still says why, per symbol.
+        usable = result["counts"].get("stored", 0) + result["counts"].get("skipped_recent", 0)
+        return 0 if usable else 2
 
     try:
         as_of = _parse_as_of(args.as_of)
@@ -517,6 +569,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         store_error = f"{type(exc).__name__}: {exc}"
     else:
         store_error = None
+    if store_error is not None and _store_file_exists():
+        # The DB exists but cannot be opened read-only: a real failure, not
+        # "no history yet".
+        print(json.dumps({"error": f"store unreadable: {store_error}", "status": "unavailable"}))
+        return 2
     if not has_table:
         # Nothing has ever been snapshotted (or the DB cannot be opened): that is
         # "no history", said plainly, never an empty "no revisions".
@@ -538,7 +595,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     rep = revision_report(store, symbols, days=args.days, as_of=as_of)
     print(json.dumps(rep, indent=2, sort_keys=True) if args.json else _render_report_text(rep))
-    return 0
+    # Exit 2 when every symbol's history could not be read. insufficient_history
+    # is an honest answer, not a failure, so it exits 0.
+    all_failed = all(v.get("status") == "unavailable" for v in rep["symbols"].values())
+    return 2 if all_failed else 0
 
 
 if __name__ == "__main__":  # pragma: no cover
