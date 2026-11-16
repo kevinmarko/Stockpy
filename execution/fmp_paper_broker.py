@@ -264,10 +264,13 @@ class FMPPaperBroker(BrokerBase):
                         "quote has no timestamp" if quote_age is None
                         else f"quote is {quote_age:.0f}s old (max {max_age:.0f}s)"
                     )
-                    logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {reason}")
-                    return self._error_result(
-                        client_order_id, f"Stale quote: {reason}", OrderStatus.REJECTED
-                    )
+                    fallback_price = self._fresh_fallback_price(intent.symbol, max_age, reason)
+                    if fallback_price is None:
+                        logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {reason}")
+                        return self._error_result(
+                            client_order_id, f"Stale quote: {reason}", OrderStatus.REJECTED
+                        )
+                    raw_price = fallback_price
 
             # marketCap is genuinely unmeasured when FMP omits it, not zero --
             # a fabricated 0.0 previously routed straight into
@@ -382,6 +385,47 @@ class FMPPaperBroker(BrokerBase):
             logger.error(f"FMPPaperBroker: Failed to enqueue stream event: {e}")
             
         return result
+
+    @staticmethod
+    def _fresh_fallback_price(symbol: str, max_age: float, fmp_reason: str) -> Optional[float]:
+        """A fill price from yfinance when FMP's quote is stale, else None.
+
+        Opt-in (``settings.PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED``, default
+        off): FMP can stop updating one symbol's ``/quote`` (ET froze at
+        2026-10-16 while it kept trading), which left that paper position
+        impossible to close. The fallback is held to the same freshness rule
+        as FMP -- the latest 1-minute bar's OWN timestamp must be within
+        ``max_age`` -- so it never fills at a stale price either. Any failure
+        returns None and the caller rejects exactly as before (fail closed).
+        """
+        if not bool(getattr(settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", False)):
+            return None
+        try:
+            from data.market_data import YFinanceProvider
+
+            trade = YFinanceProvider().get_latest_trade(symbol)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.warning(f"FMPPaperBroker: yfinance fallback for {symbol} failed: {exc}")
+            return None
+        if trade is None:
+            logger.warning(
+                f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; yfinance has no trade today either"
+            )
+            return None
+        price, traded_at = trade
+        age = time.time() - traded_at.timestamp()
+        if age > max_age:
+            logger.warning(
+                f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; yfinance's last trade is "
+                f"{age:.0f}s old too (max {max_age:.0f}s)"
+            )
+            return None
+        logger.warning(
+            f"FMPPaperBroker: FMP {fmp_reason} for {symbol}; filling at yfinance's "
+            f"last 1-minute trade {price} ({age:.0f}s old) "
+            "(PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED)"
+        )
+        return price
 
     def _error_result(self, client_order_id: str, message: str, status: OrderStatus = OrderStatus.ERROR) -> OrderResult:
         now = datetime.now(timezone.utc)

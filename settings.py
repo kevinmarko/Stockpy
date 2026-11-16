@@ -296,6 +296,19 @@ class Settings(BaseSettings):
             "stale last price. 0 disables the check. Paper ledger only."
         ),
     )
+    # 2026-11-16: FMP's /quote for ET (Energy Transfer) froze at 2026-10-16
+    # while yfinance kept trading it, so every hourly RISK REDUCE close of
+    # the open ET paper position was rejected as a ~31-day-old quote.
+    # Opt-in (default-value policy: execution behavior).
+    PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "When FMPPaperBroker's FMP quote is older than PAPER_FILL_MAX_QUOTE_AGE_SECONDS "
+            "(or has no timestamp), try yfinance's latest 1-minute bar and fill at its close "
+            "only if that bar's own timestamp is within the same age limit; otherwise reject "
+            "as before. Default False = always reject a stale FMP quote. Paper ledger only."
+        ),
+    )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(
         default_factory=lambda: ["Manual Trade", "Delta Hedge", "untagged"],
         description=(
