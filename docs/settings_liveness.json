@@ -131,7 +131,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 379,
+  "files_scanned": 381,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -452,9 +452,9 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 826,
+    "attr": 830,
     "factory_param": 4,
-    "getattr_const": 302,
+    "getattr_const": 303,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {

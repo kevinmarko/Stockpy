@@ -1,0 +1,699 @@
+"""
+observability/trade_postmortem.py
+=================================
+Read-only post-mortem of closed paper trades, for the operator and the ``rh-*``
+agents::
+
+    python -m observability.trade_postmortem                 # aggregate + one line per trade
+    python -m observability.trade_postmortem --trade-id 18   # one trade in full
+    python -m observability.trade_postmortem --symbol TSM    # every closed TSM trade in full
+    python -m observability.trade_postmortem --last 5        # the 5 most recent closes in full
+    python -m observability.trade_postmortem --aggregate --json
+    ... [--strategy main_pipeline | all]
+
+What it reports, and where each piece comes from (nothing is inferred; a piece
+that was never persisted is ``{"status": "unavailable", "reason": ...}``):
+
+* Entry/exit time and price, qty, P&L, hold time, close reason:
+  ``paper_closed_trades`` (``PaperAccountStore(readonly=True)``).
+* Decision-time entry record: ``paper_entry_snapshots`` via the trade's
+  ``entry_snapshot_id`` (``execution/trade_context.py::build_entry_context``:
+  score, action, Kelly before/after the regime multiplier, HMM risk-on
+  probability, macro status, ``score_components``, advisory rationale).
+  Trades opened before those snapshots existed (2026-10-09) have none.
+* Decision-time exit record: ``paper_closed_trades.exit_context_json``
+  (``build_exit_context``), plus the fill's distance from the decision price.
+* Regime at entry and at exit: from the decision records above, and from the
+  newest ``OUTPUT_DIR/history/state_snapshot_<UTC>.json`` written AT OR BEFORE
+  the event (never after it), with its age; older than
+  ``MAX_SNAPSHOT_AGE_HOURS`` counts as unavailable.
+* MFE/MAE: no table stores them per paper trade. The daemon logs
+  ``{"metric": "post_trade_evaluation", ...}`` (``EvaluationEngine.
+  calculate_edge_ratio``, daily bars over the inclusive hold window) for each
+  closed ``TransactionsStore`` trade every cycle; the record has no symbol, so
+  it is joined on (entry price, entry date, exit date). No match or two
+  different payloads for the same key -> unavailable.
+* Entry-day clump: how many pipeline entries (closed and still open) share the
+  trade's entry date in US/Eastern — the batching diagnosed in
+  ``docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md``.
+
+Exclusions follow ``scripts/feature_freeze_status.py::EXCLUDED_TRADES``: an
+excluded trade is shown, labelled with its reason, and left out of every
+aggregate. Helpers are reused from that script rather than re-implemented.
+
+It never writes anything and never touches the network.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from scripts.feature_freeze_status import (
+    PIPELINE_STRATEGY_ID,
+    _ET,
+    _UNAVAILABLE,
+    _exclusion_reason,
+    _finite,
+    _hold_days,
+    _parse_ts,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_SNAPSHOT_AGE_HOURS = 72.0  # covers a weekend; older snapshots are "unavailable"
+_SNAPSHOT_RE = re.compile(r"^state_snapshot_(\d{8}T\d{6}Z)\.json$")
+_MFE_MARKER = '"metric": "post_trade_evaluation"'
+_PRICE_REL_TOL = 1e-6
+_LOG_NAMES = ("investyo.log", "investyo.log.1", "investyo.log.2", "investyo.log.3",
+              "investyo.log.4", "investyo.log.5")
+
+
+def _unavailable(reason: str) -> Dict[str, Any]:
+    return {"status": _UNAVAILABLE, "reason": reason}
+
+
+def _load_json_text(raw: Any) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    try:
+        out = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return out if isinstance(out, dict) else None
+
+
+# --------------------------------------------------------------------------
+# History snapshots (regime)
+# --------------------------------------------------------------------------
+
+def list_history_snapshots(history_dir: Path) -> List[Tuple[datetime, Path]]:
+    """``(utc timestamp from the filename, path)`` sorted ascending. Missing dir -> []."""
+    out: List[Tuple[datetime, Path]] = []
+    try:
+        names = list(history_dir.iterdir())
+    except OSError:
+        return []
+    for p in names:
+        m = _SNAPSHOT_RE.match(p.name)
+        if not m:
+            continue
+        try:
+            ts = datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        out.append((ts, p))
+    out.sort(key=lambda t: t[0])
+    return out
+
+
+class SnapshotRegimeReader:
+    """Regime fields of the newest snapshot at or before an instant (cached reads)."""
+
+    def __init__(self, snapshots: Sequence[Tuple[datetime, Path]],
+                 max_age_hours: float = MAX_SNAPSHOT_AGE_HOURS):
+        self._snaps = list(snapshots)
+        self._max_age = timedelta(hours=max_age_hours)
+        self._cache: Dict[Path, Optional[Dict[str, Any]]] = {}
+
+    def _read(self, path: Path) -> Optional[Dict[str, Any]]:
+        if path not in self._cache:
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+                self._cache[path] = d if isinstance(d, dict) else None
+            except (OSError, ValueError):
+                self._cache[path] = None
+        return self._cache[path]
+
+    def at(self, when: Optional[datetime], symbol: Optional[str] = None) -> Dict[str, Any]:
+        if when is None:
+            return _unavailable("event timestamp missing")
+        if not self._snaps:
+            return _unavailable("no OUTPUT_DIR/history/state_snapshot_*.json files")
+        prior = [s for s in self._snaps if s[0] <= when]
+        if not prior:
+            return _unavailable("no history snapshot at or before the event")
+        ts, path = prior[-1]
+        age = when - ts
+        if age > self._max_age:
+            return _unavailable(
+                f"newest prior snapshot {ts.isoformat()} is {age.total_seconds() / 3600:.1f}h "
+                f"older than the event (limit {self._max_age.total_seconds() / 3600:.0f}h)")
+        d = self._read(path)
+        if d is None:
+            return _unavailable(f"snapshot {path.name} unreadable")
+        out: Dict[str, Any] = {
+            "status": "ok",
+            "source": f"history/{path.name}",
+            "snapshot_ts": ts.isoformat(),
+            "snapshot_age_hours": age.total_seconds() / 3600.0,
+            "hmm_regime_state": d.get("hmm_regime_state"),
+            "hmm_risk_on_probability": _finite(d.get("hmm_risk_on_probability")),
+            "market_regime": d.get("market_regime"),
+            "macro_kill_switch": d.get("macro_kill_switch"),
+        }
+        if symbol:
+            row = next((s for s in (d.get("signals") or [])
+                        if isinstance(s, dict) and str(s.get("symbol", "")).upper() == symbol), None)
+            out["symbol_signal"] = None if row is None else {
+                k: row.get(k) for k in ("action", "score", "kelly_target", "macro_status",
+                                        "hmm_risk_on", "advisory_action", "price")}
+        return out
+
+
+# --------------------------------------------------------------------------
+# MFE / MAE from the daemon log's post_trade_evaluation records
+# --------------------------------------------------------------------------
+
+def parse_post_trade_evaluations(lines: Iterable[str]) -> List[Dict[str, Any]]:
+    """Every ``post_trade_evaluation`` JSON payload in ``lines`` (bad ones skipped)."""
+    out: List[Dict[str, Any]] = []
+    for line in lines:
+        if _MFE_MARKER not in line:
+            continue
+        start = line.find("{")
+        if start < 0:
+            continue
+        try:
+            payload = json.loads(line[start:].strip())
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("metric") == "post_trade_evaluation":
+            out.append(payload)
+    return out
+
+
+def read_post_trade_evaluations(log_dir: Optional[Path]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Payloads from the daemon log and its rotations, plus the files read."""
+    if log_dir is None:
+        return [], []
+    payloads: List[Dict[str, Any]] = []
+    read: List[str] = []
+    for name in _LOG_NAMES:
+        p = log_dir / name
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                payloads.extend(parse_post_trade_evaluations(fh))
+            read.append(name)
+        except OSError:
+            continue
+    return payloads, read
+
+
+def _ledger_date(value: Any) -> Optional[str]:
+    """Calendar date in the convention the log uses.
+
+    ``calculate_edge_ratio`` logs ``str(pd.to_datetime(ts).tz_localize(None).date())``
+    of the TransactionsStore timestamps, which (like ``paper_closed_trades``) are
+    stored naive UTC; the bridge copies the paper trade's timestamps verbatim. So
+    the matching key is the UTC calendar date of the paper trade's timestamp.
+    """
+    ts = _parse_ts(value)  # naive -> UTC, aware -> converted to UTC
+    return ts.date().isoformat() if ts else None
+
+
+def match_excursion(trade: Dict[str, Any], payloads: Sequence[Dict[str, Any]],
+                    log_files: Sequence[str]) -> Dict[str, Any]:
+    """MFE/MAE for one trade from logged payloads, or an honest unavailable.
+
+    The records measure the ``TransactionsStore`` trade the paper trade was
+    bridged into, so the trade must be ``bridge_status == "bridged"``. A record
+    matches only on symbol AND entry price AND UTC entry/exit dates; records
+    logged before the symbol was added to the payload never match.
+    """
+    if not log_files:
+        return _unavailable("daemon log not found; MFE/MAE are not stored in any table")
+    if str(trade.get("bridge_status") or "") != "bridged":
+        return _unavailable(
+            f"paper trade not bridged into the TransactionsStore ledger "
+            f"(bridge_status={trade.get('bridge_status')!r}); post_trade_evaluation "
+            "records measure that ledger's trades")
+    sym = str(trade.get("symbol") or "").upper()
+    e_date, x_date = _ledger_date(trade.get("entry_ts")), _ledger_date(trade.get("exit_ts"))
+    price = _finite(trade.get("entry_price"))
+    if not sym or e_date is None or x_date is None or price is None or price <= 0:
+        return _unavailable("trade has no symbol, entry/exit timestamp or entry price to join on")
+    tol = _PRICE_REL_TOL * max(1.0, abs(price))
+    hits, unlabelled = [], 0
+    for p in payloads:
+        pp = _finite(p.get("trade_entry_price"))
+        if not (pp is not None and abs(pp - price) <= tol
+                and p.get("entry_date") == e_date and p.get("exit_date") == x_date):
+            continue
+        rec_sym = str(p.get("symbol") or "").upper()
+        if not rec_sym:
+            unlabelled += 1  # pre-symbol record: could be any symbol, never matched
+        elif rec_sym == sym:
+            hits.append(p)
+    if not hits:
+        extra = (f"; {unlabelled} older record(s) with this price and these dates carry no "
+                 "symbol and are not matched") if unlabelled else ""
+        return _unavailable(
+            "no symbol-labelled post_trade_evaluation record in the retained daemon logs for "
+            "this symbol/entry price/entry date/exit date (MFE/MAE are not stored in any "
+            "table)" + extra)
+    distinct = {(p.get("mfe"), p.get("mae")) for p in hits}
+    if len(distinct) > 1:
+        return _unavailable(
+            f"{len(distinct)} different post_trade_evaluation records match this trade's "
+            "symbol, entry price and dates; not choosing one")
+    mfe, mae = _finite(hits[-1].get("mfe")), _finite(hits[-1].get("mae"))
+    if mfe is None and mae is None:
+        return _unavailable("matched post_trade_evaluation record has null MFE and MAE")
+    return {
+        "status": "ok",
+        "source": ("daemon log post_trade_evaluation for the TransactionsStore trade this paper "
+                   "trade was bridged into (EvaluationEngine.calculate_edge_ratio via "
+                   "pipeline/advisory_inputs.py, daily High/Low over the inclusive hold window, "
+                   "relative to entry price; joined on symbol, entry price and UTC dates)"),
+        "mfe_pct": mfe,
+        "mae_pct": mae,
+        "n_log_records": len(hits),
+    }
+
+
+# --------------------------------------------------------------------------
+# Decision records
+# --------------------------------------------------------------------------
+
+_ENTRY_KEYS = ("action_signal", "score", "kelly_target_row", "kelly_target_pre_regime",
+               "kelly_target_post_regime", "regime_multiplier", "effective_weight",
+               "sizing_source", "sizing_binding_constraint", "price_at_decision",
+               "equity_at_decision", "macro_status", "hmm_regime_state",
+               "hmm_risk_on_probability", "forecast_30", "forecast_30_is_fallback",
+               "garch_vol", "dual_momentum_signal", "advisory_action",
+               "advisory_conviction_same_cycle", "context_status", "score_components")
+_EXIT_KEYS = ("exit_signal", "score", "price_at_decision", "macro_status", "hmm_regime_state",
+              "hmm_risk_on_probability", "regime_multiplier", "kelly_target_row",
+              "dual_momentum_signal", "advisory_action", "held_qty", "context_status",
+              "actionable_advice")
+
+
+def entry_record(snapshot: Optional[Dict[str, Any]], snapshot_id: Optional[str]) -> Dict[str, Any]:
+    if not snapshot_id:
+        return _unavailable("trade has no entry_snapshot_id (opened before paper_entry_snapshots "
+                            "recorded pipeline entries, or not a pipeline entry)")
+    if snapshot is None:
+        return _unavailable(f"entry snapshot {snapshot_id} not found in paper_entry_snapshots")
+    ki = _load_json_text(snapshot.get("key_indicators_json")) or {}
+    out: Dict[str, Any] = {
+        "status": "ok",
+        "source": "paper_entry_snapshots",
+        "snapshot_id": snapshot_id,
+        "provenance_tag": snapshot.get("provenance_tag"),
+        "signal_score": _finite(snapshot.get("signal_score")),
+        "macro_regime": snapshot.get("macro_regime"),
+        "decision_rationale": snapshot.get("decision_rationale"),
+        "key_indicators_present": bool(ki),
+    }
+    for k in _ENTRY_KEYS:
+        out[k] = ki.get(k)
+    return out
+
+
+def exit_record(trade: Dict[str, Any]) -> Dict[str, Any]:
+    ctx = _load_json_text(trade.get("exit_context_json"))
+    if ctx is None:
+        return _unavailable("no exit_context_json (manual/flatten close, or a close before "
+                            "exit context was recorded)")
+    out: Dict[str, Any] = {"status": "ok", "source": "paper_closed_trades.exit_context_json"}
+    for k in _EXIT_KEYS:
+        out[k] = ctx.get(k)
+    dec, fill = _finite(ctx.get("price_at_decision")), _finite(trade.get("exit_price"))
+    out["exit_fill_vs_decision_pct"] = (
+        (fill - dec) / dec if dec is not None and dec > 0 and fill is not None else None)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Per-trade and aggregate assembly (pure)
+# --------------------------------------------------------------------------
+
+def entry_day_et(trade: Dict[str, Any]) -> Optional[str]:
+    ts = _parse_ts(trade.get("entry_ts"))
+    return ts.astimezone(_ET).date().isoformat() if ts else None
+
+
+def entry_day_counts(own_closed: Sequence[Dict[str, Any]],
+                     open_rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    """Pipeline entries per ET date, closed (non-excluded) plus still-open positions."""
+    counts: Dict[str, int] = defaultdict(int)
+    for r in list(own_closed) + list(open_rows):
+        d = entry_day_et(r)
+        if d:
+            counts[d] += 1
+    return dict(counts)
+
+
+def build_trade(trade: Dict[str, Any], *, entry_snapshot: Optional[Dict[str, Any]],
+                regimes: SnapshotRegimeReader, payloads: Sequence[Dict[str, Any]],
+                log_files: Sequence[str], day_counts: Dict[str, int]) -> Dict[str, Any]:
+    sym = str(trade.get("symbol") or "").upper()
+    entry_ts, exit_ts = _parse_ts(trade.get("entry_ts")), _parse_ts(trade.get("exit_ts"))
+    reason = _exclusion_reason(trade)
+    day = entry_day_et(trade)
+    ent = entry_record(entry_snapshot, trade.get("entry_snapshot_id"))
+    ext = exit_record(trade)
+    return {
+        "trade_id": trade.get("trade_id"),
+        "symbol": sym,
+        "strategy_id": trade.get("strategy_id"),
+        "side": trade.get("side"),
+        "qty": _finite(trade.get("qty")),
+        "entry_ts": entry_ts.isoformat() if entry_ts else None,
+        "entry_price": _finite(trade.get("entry_price")),
+        "exit_ts": exit_ts.isoformat() if exit_ts else None,
+        "exit_price": _finite(trade.get("exit_price")),
+        "commission": _finite(trade.get("commission")),
+        "realized_pnl": _finite(trade.get("realized_pnl")),
+        "realized_pnl_pct": _finite(trade.get("realized_pnl_pct")),
+        "hold_days": _hold_days(trade),
+        "close_reason": (str(trade.get("close_reason") or "").strip() or _UNAVAILABLE),
+        "excluded": reason is not None,
+        "exclusion_reason": reason,
+        "entry_day_et": day,
+        "entries_same_day": day_counts.get(day) if day else None,
+        "entry_decision": ent,
+        "exit_decision": ext,
+        "regime": {
+            "at_entry_decision": (
+                {"macro_status": ent.get("macro_status"),
+                 "hmm_risk_on_probability": _finite(ent.get("hmm_risk_on_probability")),
+                 "hmm_regime_state": ent.get("hmm_regime_state")}
+                if ent.get("status") == "ok" else ent),
+            "at_exit_decision": (
+                {"macro_status": ext.get("macro_status"),
+                 "hmm_risk_on_probability": _finite(ext.get("hmm_risk_on_probability")),
+                 "hmm_regime_state": ext.get("hmm_regime_state")}
+                if ext.get("status") == "ok" else ext),
+            "at_entry_snapshot": regimes.at(entry_ts, sym),
+            "at_exit_snapshot": regimes.at(exit_ts, sym),
+        },
+        "excursion": match_excursion(trade, payloads, log_files),
+    }
+
+
+def _group_stats(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    pnls = [r["realized_pnl"] for r in rows if r.get("realized_pnl") is not None]
+    pcts = [r["realized_pnl_pct"] for r in rows if r.get("realized_pnl_pct") is not None]
+    return {
+        "n": len(rows),
+        "n_with_pnl": len(pnls),
+        "total_pnl": sum(pnls) if pnls else None,
+        "mean_pnl": (sum(pnls) / len(pnls)) if pnls else None,
+        "win_rate": (sum(1 for p in pnls if p > 0) / len(pnls)) if pnls else None,
+        "mean_pnl_pct": (sum(pcts) / len(pcts)) if pcts else None,
+    }
+
+
+def _by(rows: Sequence[Dict[str, Any]], key) -> Dict[str, Dict[str, Any]]:
+    groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        k = key(r)
+        groups[_UNAVAILABLE if k in (None, "") else str(k)].append(r)
+    return {k: _group_stats(v) for k, v in sorted(groups.items())}
+
+
+def _hmm_bucket(prob: Any) -> Optional[str]:
+    p = _finite(prob)
+    if p is None:
+        return None
+    return "risk_on>=0.5" if p >= 0.5 else "risk_on<0.5"
+
+
+def aggregate(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregates over non-excluded trades; excluded ones are only listed."""
+    counted = [t for t in trades if not t["excluded"]]
+    snap_state = (lambda t: t["regime"]["at_entry_snapshot"].get("hmm_regime_state")
+                  if t["regime"]["at_entry_snapshot"].get("status") == "ok" else None)
+    ent = (lambda t: t["entry_decision"] if t["entry_decision"].get("status") == "ok" else {})
+    return {
+        "overall": _group_stats(counted),
+        "by_close_reason": _by(counted, lambda t: t["close_reason"]),
+        "by_entry_day_et": _by(counted, lambda t: t["entry_day_et"]),
+        "by_regime_at_entry_decision_macro_status": _by(
+            counted, lambda t: ent(t).get("macro_status")),
+        "by_regime_at_entry_decision_hmm_risk_on": _by(
+            counted, lambda t: _hmm_bucket(ent(t).get("hmm_risk_on_probability"))),
+        "by_regime_at_entry_snapshot_hmm_state": _by(counted, snap_state),
+        "excluded_trades": [
+            {"trade_id": t["trade_id"], "symbol": t["symbol"], "reason": t["exclusion_reason"]}
+            for t in trades if t["excluded"]],
+        "notes": [
+            "Excluded trades (scripts/feature_freeze_status.py::EXCLUDED_TRADES) are not aggregated.",
+            "'unavailable' buckets hold trades whose source record was never persisted.",
+            ("Small, clustered samples: see docs/known_issues/"
+             "paper_pipeline_losses_regime_flip_entries_2026_11.md before reading these as rates."),
+        ],
+    }
+
+
+def select_trades(closed: Sequence[Dict[str, Any]], *, strategy: str,
+                  trade_id: Optional[int] = None, symbol: Optional[str] = None,
+                  last: Optional[int] = None) -> List[Dict[str, Any]]:
+    rows = [t for t in closed if strategy == "all" or t.get("strategy_id") == strategy]
+    rows.sort(key=lambda t: (_parse_ts(t.get("exit_ts")) or datetime.min.replace(tzinfo=timezone.utc)),
+              reverse=True)
+    if trade_id is not None:
+        rows = [t for t in rows if t.get("trade_id") == trade_id]
+    if symbol:
+        rows = [t for t in rows if str(t.get("symbol") or "").upper() == symbol.upper()]
+    if last is not None:
+        rows = rows[:max(0, last)]
+    return rows
+
+
+# --------------------------------------------------------------------------
+# I/O
+# --------------------------------------------------------------------------
+
+def _read_open_rows(store: Any, strategy: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Open positions for the entry-day clump count (database only, no marking).
+
+    Returns ``(rows, note)``; ``note`` explains why open rows are missing, so the
+    report can say the clump counts are closed-trade-only instead of hiding it.
+    """
+    if strategy != PIPELINE_STRATEGY_ID:
+        return [], (f"open positions are only read for {PIPELINE_STRATEGY_ID}; "
+                    "entries_same_day counts closed trades only")
+    try:
+        from scripts.feature_freeze_status import _read_open_pipeline_rows
+        return _read_open_pipeline_rows(store), None
+    except Exception as exc:  # noqa: BLE001 -- clump count degrades to closed-only, reported
+        logger.debug("open position read failed: %s", exc)
+        return [], (f"open position read failed ({type(exc).__name__}: {exc}); "
+                    "entries_same_day counts closed trades only")
+
+
+def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = None,
+            symbol: Optional[str] = None, last: Optional[int] = None,
+            db_url: Optional[str] = None, output_dir: Optional[Path] = None,
+            log_dir: Optional[Path] = None, store: Any = None) -> Dict[str, Any]:
+    """Read everything (read-only) and build the report."""
+    if output_dir is None or log_dir is None:
+        from settings import settings
+        output_dir = Path(settings.OUTPUT_DIR) if output_dir is None else output_dir
+        log_dir = Path(settings.LOCAL_DATA_ROOT) / "logs" if log_dir is None else log_dir
+    if store is None:
+        from data.paper_account_store import PaperAccountStore
+        store = PaperAccountStore(db_url, readonly=True)
+    closed = store.get_full_closed_trades(limit=1_000_000)
+    scoped = [t for t in closed if strategy == "all" or t.get("strategy_id") == strategy]
+    own_counted = [t for t in scoped if _exclusion_reason(t) is None]
+    notes: Dict[str, Any] = {}
+    open_rows, open_note = _read_open_rows(store, strategy)
+    if open_note:
+        notes["open_rows_unavailable"] = open_note
+    day_counts = entry_day_counts(own_counted, open_rows)
+    regimes = SnapshotRegimeReader(list_history_snapshots(Path(output_dir) / "history"))
+    payloads, log_files = read_post_trade_evaluations(log_dir)
+    snapshot_errors: Dict[str, str] = {}
+
+    def _build(t: Dict[str, Any]) -> Dict[str, Any]:
+        snap, err = None, None
+        sid = t.get("entry_snapshot_id")
+        if sid:
+            try:
+                snap = store.get_entry_snapshot(sid)
+            except Exception as exc:  # noqa: BLE001 -- one bad row never sinks the report
+                logger.debug("entry snapshot read failed for %s: %s", sid, exc)
+                err = f"{type(exc).__name__}: {exc}"
+                snapshot_errors[str(t.get("trade_id"))] = err
+        built = build_trade(t, entry_snapshot=snap, regimes=regimes, payloads=payloads,
+                            log_files=log_files, day_counts=day_counts)
+        if err is not None:
+            built["entry_decision"] = _unavailable(f"entry snapshot {sid} read failed ({err})")
+            built["regime"]["at_entry_decision"] = built["entry_decision"]
+        return built
+
+    ordered = select_trades(scoped, strategy="all")  # newest exit first
+    all_built = [_build(t) for t in ordered]
+    chosen = {id(t) for t in select_trades(ordered, strategy="all", trade_id=trade_id,
+                                           symbol=symbol, last=last)}
+    selected = [b for t, b in zip(ordered, all_built) if id(t) in chosen]
+    detailed = trade_id is not None or symbol is not None or last is not None
+    if snapshot_errors:
+        notes["entry_snapshots_unavailable"] = {
+            "reason": "entry snapshot read failed for these trade ids",
+            "trade_ids": snapshot_errors,
+        }
+    return {
+        "notes": notes,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "strategy": strategy,
+        "n_closed_trades_in_scope": len(scoped),
+        "sources": {
+            "ledger": "paper_closed_trades (readonly)",
+            "history_snapshots": str(Path(output_dir) / "history"),
+            "log_files_read": log_files,
+        },
+        "selection": {"trade_id": trade_id, "symbol": symbol, "last": last},
+        "trades": selected if detailed else all_built,
+        "detailed": detailed,
+        "aggregate": aggregate(all_built),
+    }
+
+
+# --------------------------------------------------------------------------
+# Text output
+# --------------------------------------------------------------------------
+
+def _f(v: Any, spec: str, na: str = "n/a") -> str:
+    x = _finite(v)
+    return na if x is None else format(x, spec)
+
+
+def _usd(v: Any) -> str:
+    x = _finite(v)
+    return "n/a" if x is None else f"${x:,.2f}"
+
+
+def _status_or(d: Dict[str, Any]) -> Optional[str]:
+    return None if d.get("status") == "ok" else f"unavailable ({d.get('reason')})"
+
+
+def format_trade_line(t: Dict[str, Any]) -> str:
+    ex = " EXCLUDED" if t["excluded"] else ""
+    return (f"#{t['trade_id']:<4} {t['symbol']:<6} {(t['entry_ts'] or 'n/a')[:10]} -> "
+            f"{(t['exit_ts'] or 'n/a')[:10]}  P&L {_usd(t['realized_pnl'])} "
+            f"({_f(t['realized_pnl_pct'], '+.1%')})  hold {_f(t['hold_days'], '.1f')}d  "
+            f"{t['close_reason']}  clump {t['entries_same_day'] or 'n/a'}{ex}")
+
+
+def format_trade(t: Dict[str, Any]) -> List[str]:
+    lines = ["", format_trade_line(t)]
+    if t["excluded"]:
+        lines.append(f"  Excluded from the freeze count: {t['exclusion_reason']}")
+    lines.append(f"  Entry {t['entry_ts']} @ {_f(t['entry_price'], '.4f')}; exit {t['exit_ts']} @ "
+                 f"{_f(t['exit_price'], '.4f')}; qty {_f(t['qty'], '.4f')}; commission "
+                 f"{_usd(t['commission'])}")
+    ent, ext = t["entry_decision"], t["exit_decision"]
+    msg = _status_or(ent)
+    if msg:
+        lines.append(f"  Entry decision: {msg}")
+    else:
+        lines.append(f"  Entry decision: {ent.get('action_signal')} score {_f(ent.get('score'), '.0f')}, "
+                     f"Kelly pre/post regime {_f(ent.get('kelly_target_pre_regime'), '.4f')}/"
+                     f"{_f(ent.get('kelly_target_post_regime'), '.4f')}, macro {ent.get('macro_status')}, "
+                     f"HMM risk-on {_f(ent.get('hmm_risk_on_probability'), '.3f')}, decision price "
+                     f"{_f(ent.get('price_at_decision'), '.4f')}")
+        comps = ent.get("score_components")
+        if isinstance(comps, dict) and comps:
+            nz = {k: v for k, v in comps.items() if _finite(v) not in (None, 0.0)}
+            lines.append("    score components (non-zero): "
+                         + (", ".join(f"{k} {_f(v, '+.1f')}" for k, v in sorted(nz.items())) or "none"))
+    msg = _status_or(ext)
+    if msg:
+        lines.append(f"  Exit decision: {msg}")
+    else:
+        lines.append(f"  Exit decision: {ext.get('exit_signal')} score {_f(ext.get('score'), '.0f')}, "
+                     f"macro {ext.get('macro_status')}, HMM risk-on "
+                     f"{_f(ext.get('hmm_risk_on_probability'), '.3f')}, fill vs decision "
+                     f"{_f(ext.get('exit_fill_vs_decision_pct'), '+.2%')}")
+    for label, key in (("entry", "at_entry_snapshot"), ("exit", "at_exit_snapshot")):
+        r = t["regime"][key]
+        msg = _status_or(r)
+        lines.append(f"  Regime at {label} (snapshot): " + (msg or (
+            f"HMM state {r.get('hmm_regime_state')}, risk-on {_f(r.get('hmm_risk_on_probability'), '.3f')}, "
+            f"market {r.get('market_regime')} ({r.get('source')}, "
+            f"{_f(r.get('snapshot_age_hours'), '.1f')}h before)")))
+    e = t["excursion"]
+    msg = _status_or(e)
+    lines.append("  MFE/MAE: " + (msg or f"MFE {_f(e.get('mfe_pct'), '+.1%')}, "
+                                        f"MAE {_f(e.get('mae_pct'), '.1%')} ({e.get('source')})"))
+    return lines
+
+
+def format_aggregate(a: Dict[str, Any]) -> List[str]:
+    def table(title: str, groups: Dict[str, Dict[str, Any]]) -> List[str]:
+        out = ["", title]
+        for k, g in groups.items():
+            out.append(f"  {k:<28} n={g['n']:<3} P&L {_usd(g['total_pnl']):>12}  mean "
+                       f"{_usd(g['mean_pnl']):>10}  win {_f(g['win_rate'], '.0%'):>4}  mean % "
+                       f"{_f(g['mean_pnl_pct'], '+.1%')}")
+        return out
+    o = a["overall"]
+    lines = ["", (f"Aggregate (excluded trades left out): n={o['n']}, P&L {_usd(o['total_pnl'])}, "
+                  f"win rate {_f(o['win_rate'], '.0%')}")]
+    lines += table("By close reason", a["by_close_reason"])
+    lines += table("By entry day (ET clump)", a["by_entry_day_et"])
+    lines += table("By regime at entry (decision macro_status)",
+                   a["by_regime_at_entry_decision_macro_status"])
+    lines += table("By regime at entry (decision HMM risk-on)",
+                   a["by_regime_at_entry_decision_hmm_risk_on"])
+    lines += table("By regime at entry (history snapshot HMM state)",
+                   a["by_regime_at_entry_snapshot_hmm_state"])
+    for ex in a["excluded_trades"]:
+        lines.append(f"Excluded: trade {ex['trade_id']} {ex['symbol']} -- {ex['reason']}")
+    return lines
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Read-only post-mortem of closed paper trades.")
+    sel = parser.add_mutually_exclusive_group()
+    sel.add_argument("--trade-id", type=int)
+    sel.add_argument("--symbol")
+    sel.add_argument("--last", type=int)
+    parser.add_argument("--aggregate", action="store_true", help="aggregate tables only")
+    parser.add_argument("--strategy", default=PIPELINE_STRATEGY_ID,
+                        help="strategy_id to report (default main_pipeline; 'all' for every row)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        report = collect(strategy=args.strategy, trade_id=args.trade_id, symbol=args.symbol,
+                         last=args.last)
+    except Exception as exc:  # noqa: BLE001 -- report the failure, never a fabricated report
+        err = {"status": _UNAVAILABLE, "reason": f"{type(exc).__name__}: {exc}"}
+        print(json.dumps(err, indent=2) if args.json else f"Post-mortem unavailable: {err['reason']}")
+        return 1
+    if args.aggregate:
+        report = {k: v for k, v in report.items() if k != "trades"}
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+        return 0
+    print(f"Trade post-mortem ({report['strategy']}): {report['n_closed_trades_in_scope']} closed "
+          f"trade(s) in scope; logs read: {', '.join(report['sources']['log_files_read']) or 'none'}")
+    for key, note in (report.get("notes") or {}).items():
+        print(f"Note ({key}): {note}")
+    if not args.aggregate:
+        if not report["trades"]:
+            print("No closed trades match the selection.")
+        for t in report["trades"]:
+            for line in (format_trade(t) if report["detailed"] else [format_trade_line(t)]):
+                print(line)
+    for line in format_aggregate(report["aggregate"]):
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -393,7 +393,10 @@ def edge_by_strategy_view() -> Dict[str, Any]:
                 exit_ts = trade.get("exit_ts")
                 if pd.isna(entry_price) or pd.isna(entry_ts) or pd.isna(exit_ts):
                     continue
-                edge = ee.calculate_edge_ratio(bars, float(entry_price), entry_ts, exit_ts)
+                # symbol only labels the post_trade_evaluation log record; with no
+                # intraday_provider the excursion math is unchanged (daily bars).
+                edge = ee.calculate_edge_ratio(bars, float(entry_price), entry_ts, exit_ts,
+                                               symbol=sym)
                 per_trade.append(
                     {
                         "strategy": trade.get("strategy") or "(untagged)",
