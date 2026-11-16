@@ -2,7 +2,7 @@
 
 ``/rh-agentic-cycle`` (``.claude/commands/rh-agentic-cycle.md``) is an LLM
 command that runs the four agents: Portfolio & Risk Manager first (so the
-preflight's quotes are fresh and the queue's 30-minute staleness budget is
+preflight's quotes are fresh and the queue's staleness budget is
 not spent on research), then Research Scout and Strategy Analyst (in either
 order or in parallel, covering only the preflight-passed orders), then the
 Trader. When the preflight passes nothing, ``finish --nothing-passed`` ends
@@ -14,8 +14,10 @@ deterministic code lives here, so no "should we run?", "did it finish?" or
   It skips (cheaply, with no LLM call) when the mode is off, the kill switch
   is on, the US market is closed or closes within 20 minutes, the queue is
   missing/stale (or within 10 minutes of stale, so the cycle can finish
-  before the preflight's own staleness veto), has nothing actionable, this
-  queue was already handled, or every actionable intent's symbol + side was
+  before the preflight's own staleness veto), has nothing actionable
+  (``all_intents_gate_blocked`` with per-check counts when every intent failed
+  the daemon's risk gate, else ``no_actionable_intents``), this queue was
+  already handled, or every actionable intent's symbol + side was
   already sent today or was sent today and is still awaiting the operator's
   tap (``all_intents_handled``: a refreshed queue that only repeats orders
   already sent would end in preflight vetoes, after four agents' worth of
@@ -137,6 +139,10 @@ SKIP_QUEUE_STALE = "queue_stale"
 SKIP_QUEUE_NEAR_STALE = "queue_near_stale"
 SKIP_NEAR_CLOSE = "near_market_close"
 SKIP_NO_ACTIONABLE = "no_actionable_intents"
+# The queue has intents but every one failed the daemon's risk gate
+# (``gate_allowed`` is not true). ``GateResult.gate_blocked_checks`` says which
+# checks blocked them, so "nothing ran" is never unexplained.
+SKIP_ALL_GATE_BLOCKED = "all_intents_gate_blocked"
 SKIP_ALREADY_HANDLED = "already_handled"
 # Every actionable intent's (symbol, side) is already in today's placed ledger
 # or awaiting the operator's tap (latest approval event ``pending``).
@@ -207,6 +213,33 @@ def _actionable(intent: Mapping[str, Any], mode: str) -> bool:
     return intent.get("gate_allowed") is True
 
 
+def count_gate_blocked_checks(intents: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """How many gate-blocked intents each risk-gate check blocked. Pure.
+
+    Only intents whose ``gate_allowed`` is not ``True`` count. The check name is
+    the text before the first ``:`` of each ``gate_reasons`` entry (the queue
+    builder writes ``"<check_name>: <reason>"``); a reason with no colon is its
+    own name. Each check counts once per intent. A blocked intent with no
+    readable reason counts under ``unspecified``, never silently dropped.
+    """
+    counts: Dict[str, int] = {}
+    for intent in intents:
+        if intent.get("gate_allowed") is True:
+            continue
+        reasons = intent.get("gate_reasons")
+        names: Set[str] = set()
+        if isinstance(reasons, (list, tuple)):
+            for r in reasons:
+                name = str(r).split(":", 1)[0].strip() if r is not None else ""
+                if name:
+                    names.add(name)
+        if not names:
+            names.add("unspecified")
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 # ---------------------------------------------------------------------------
 # Gate
 # ---------------------------------------------------------------------------
@@ -218,6 +251,10 @@ class GateResult:
     run_id: Optional[str] = None
     mode: Optional[str] = None
     n_actionable: int = 0
+    # Per-check counts of gate-blocked intents (see :func:`count_gate_blocked_checks`),
+    # set only on the ``all_intents_gate_blocked`` / ``no_actionable_intents``
+    # skips when some intent failed the daemon's risk gate; ``None`` otherwise.
+    gate_blocked_checks: Optional[Dict[str, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -272,6 +309,13 @@ def gate(
     started later, the preflight's own ``queue_stale`` veto would fire
     mid-cycle.
 
+    Nothing actionable: when the queue has intents and none passed the
+    daemon's risk gate (``gate_allowed`` not true), the reason is
+    ``all_intents_gate_blocked``; an empty queue, or intents that passed the
+    gate but are not ``allow_place`` in live mode, stay
+    ``no_actionable_intents``. Either way ``gate_blocked_checks`` carries the
+    per-check counts of any gate-blocked intents.
+
     ``handled`` is the set of ``(SYMBOL, side)`` pairs already dealt with
     today (see :func:`handled_intent_keys`). When every actionable intent is
     in it the cycle is skipped (``all_intents_handled``): the preflight would
@@ -317,7 +361,10 @@ def gate(
     actionable = [i for i in intents if _actionable(i, q_mode)]
     n_act = len(actionable)
     if n_act == 0:
-        return GateResult(False, SKIP_NO_ACTIONABLE, run_id=run_id, mode=mode)
+        blocked = count_gate_blocked_checks(intents)
+        all_blocked = bool(intents) and not any(i.get("gate_allowed") is True for i in intents)
+        return GateResult(False, SKIP_ALL_GATE_BLOCKED if all_blocked else SKIP_NO_ACTIONABLE,
+                          run_id=run_id, mode=mode, gate_blocked_checks=blocked or None)
     if existing_cycle is not None:
         return GateResult(False, SKIP_ALREADY_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act)
     if handled and all(_intent_key(i) in handled for i in actionable):

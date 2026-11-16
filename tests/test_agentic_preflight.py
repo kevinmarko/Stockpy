@@ -289,7 +289,8 @@ class TestRunBlockers:
     @pytest.mark.parametrize("q,kw,code", [
         (queue(intent("AAPL")), {"kill_switch_active": True}, ap.KILL_SWITCH_ACTIVE),
         (queue(intent("AAPL"), kill=True), {}, ap.KILL_SWITCH_ACTIVE),
-        (queue(intent("AAPL"), generated=NOW - timedelta(minutes=31)), {}, ap.QUEUE_STALE),
+        (queue(intent("AAPL"), generated=NOW - timedelta(minutes=ap.DEFAULT_STALE_AFTER_MINUTES + 1)), {},
+         ap.QUEUE_STALE),
         (queue(intent("AAPL"), generated=None), {}, ap.QUEUE_TIMESTAMP_UNAVAILABLE),
         (queue(intent("AAPL"), mode="off"), {}, ap.MODE_OFF),
         (queue(intent("AAPL")), {"unidentified_pending_approvals": 1}, ap.PENDING_APPROVAL_UNIDENTIFIED),

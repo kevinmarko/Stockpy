@@ -71,7 +71,18 @@ from execution.receipts_store import make_dedup_key
 logger = logging.getLogger(__name__)
 
 PREFLIGHT_FILENAME = "preflight.json"
-DEFAULT_STALE_AFTER_MINUTES = 30.0
+# Queue staleness budget, shared with ``execution.agentic_cycle.gate`` (which
+# imports it, so the cycle never starts a run this veto would stop). The
+# daemon rewrites ``execution_queue.json`` once an hour (queue_mode=primary;
+# observed 2026-11-16: 60 min apart with under a minute of drift), so a
+# 45-minute-old queue is the current signal, not an old one. 75 = 60 (cadence)
+# + 5 (a slow daemon cycle) + 10 (the gate's QUEUE_STALE_HEADROOM_MINUTES, so a
+# cycle started at the last allowed moment still reaches this check in time).
+# Price freshness is not loosened by it: quotes (DEFAULT_MAX_QUOTE_AGE_MINUTES),
+# inputs (DEFAULT_MAX_INPUT_AGE_MINUTES), the drift-vs-signal and spread vetoes
+# still apply to every BUY. Was 30 until 2026-11-16, which skipped about half
+# of the in-session ticks as ``queue_stale``.
+DEFAULT_STALE_AFTER_MINUTES = 75.0
 # CLI defaults for the freshness checks (review finding #3). The pure
 # ``preflight()`` leaves each check off unless its caller passes a value, like
 # the earnings blackout; ``main()`` (what the rh-risk-manager agent runs)

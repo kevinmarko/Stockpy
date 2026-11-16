@@ -1593,7 +1593,9 @@ vetoes is placed, not even if you say "place" in chat. Common reasons:
 - `approval_already_pending` / `already_submitted_today`: one request per order.
 - `quote_unavailable`, `positions_unavailable`, `account_values_unavailable`:
   Robinhood didn't return a value, so the check fails closed.
-- Run-level (veto everything): `kill_switch_active`, `queue_stale`,
+- Run-level (veto everything): `kill_switch_active`, `queue_stale` (queue
+  older than 75 minutes, `DEFAULT_STALE_AFTER_MINUTES`; the daemon rewrites it
+  hourly, so this means the daemon missed a cycle),
   `pending_approval_unidentified` (an approval the code can't read: check the
   app, decline it there if it's stale, then refresh).
 
@@ -1624,7 +1626,8 @@ declines anything for you, and places nothing if trade approvals are off.
 **Check without running anything:** `python -m execution.agentic_cycle gate`
 (exit 0 = would run, 3 = skip, with the reason).
 
-**Turn on the timer** (every 15 min; not installed by `install_schedule.command`,
+**Turn on the timer** (weekdays every 15 min from 09:30 to 15:30, in the Mac's
+local time, which must be US Eastern; not installed by `install_schedule.command`,
 which never starts the trading agents): from the repo root run
 `./scripts/install_agentic_timers.command`, which installs this timer and the
 Reviewer's (see "Phase 5 burn-in" below for `--burnin`, `--check` and
@@ -1637,15 +1640,50 @@ in and the Robinhood MCP connected on that Mac. Start with
 `ROBINHOOD_EXECUTION_MODE=review` (Phase 5 burn-in): the cycle runs end to end
 and pushes "Review run: N would pass, M vetoed" without sending anything.
 
+**When the timer fires.** Weekdays (Mon–Fri) at 09:30, 09:45, … 15:30 local
+time (`StartCalendarInterval`, 125 entries generated from
+`scripts/agentic_timers.py::cycle_schedule()`). 15:45 and 16:00 are left out
+because the gate never starts a cycle within 20 minutes of the close. Before
+2026-11-16 it fired every 15 minutes around the clock and 92% of ticks were
+`market_closed` skips. The gate in code is still the authority: it skips on
+holidays (holiday-aware market hours) and on half-days after the close.
+launchd uses the Mac's **local** clock: on a Mac not set to US Eastern time the
+ticks land at the wrong hours (still safe, but part of the session is missed);
+`./scripts/install_agentic_timers.command --check` reports it as a problem.
+
+**After pulling a change to the plist, re-run the installer.** An installed
+copy in `~/Library/LaunchAgents` keeps its old schedule until it is rendered and
+loaded again: `./scripts/install_agentic_timers.command` (it unloads the old
+copy and loads the new one; `--check` first if you want to see what it will
+report). Nothing in the repo reloads launchd for you.
+
+**Queue age.** The daemon rewrites `execution_queue.json` about once an hour
+(`run_id`s ~:33 past the hour). The cycle starts only while the queue is at most
+65 minutes old (`DEFAULT_STALE_AFTER_MINUTES` 75 minus
+`QUEUE_STALE_HEADROOM_MINUTES` 10), and the preflight vetoes everything once it
+is older than 75 (`queue_stale`), so a fresh hourly queue is usable for every
+tick of its hour. Until 2026-11-16 the budget was 30 minutes and about half the
+in-session ticks skipped as `queue_stale`. The price checks are unchanged:
+quotes ≤ 15 min old, inputs ≤ 10 min, a BUY's ask ≤ 3% above the queue's
+decision price, spread ≤ 50 bps. The attended `/rh-execute` path keeps its
+~30-minute rule (it can refresh the queue first).
+
 **Turn it off / roll back:** `launchctl unload ~/Library/LaunchAgents/com.investyo.rh-agentic-cycle.plist`
 (or `./scripts/install_agentic_timers.command --uninstall` for both timers).
 Setting the mode to `off` or activating the kill switch also stops it at the gate.
 
 **Skip reasons** (normal, no push): `mode_off`, `kill_switch_active`,
-`market_closed`, `queue_missing` / `queue_unreadable` / `queue_stale` /
-`queue_timestamp_unavailable`, `no_actionable_intents`, `already_handled`
-(one cycle per queue; a failed one is not retried, the next daemon queue gets a
-new run), `cycle_in_progress`, `state_unavailable`.
+`market_closed`, `near_market_close` (≤ 20 min to the 16:00 close),
+`queue_missing` / `queue_unreadable` / `queue_stale` / `queue_near_stale`
+(older than 65 min: too close to the preflight's 75-minute veto to start) /
+`queue_timestamp_unavailable`, `all_intents_gate_blocked` (the queue has
+orders but every one failed the daemon's risk gate; the JSON line's
+`gate_blocked_checks` counts them per check, e.g. `{"hmm_regime": 3}` when the
+HMM regime model is risk-off), `no_actionable_intents` (an empty queue, or
+orders that passed the gate but aren't `allow_place` in live mode),
+`already_handled` (one cycle per queue; a failed one is not retried, the next
+daemon queue gets a new run), `all_intents_handled` (every order was already
+sent today or awaits your tap), `cycle_in_progress`, `state_unavailable`.
 
 **When a cycle fails** you get one high-priority push ("Agentic cycle
 stopped"). Details: `$OUTPUT_DIR/agentic/<run_id>/cycle.json` (each stage's

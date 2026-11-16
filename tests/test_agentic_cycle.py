@@ -82,7 +82,23 @@ class TestGate:
         assert run_gate(queue(gen=gen)).reason == ac.SKIP_QUEUE_TIMESTAMP
 
     def test_stale_queue_skips(self):
-        assert run_gate(now=NOW + timedelta(minutes=31)).reason == ac.SKIP_QUEUE_STALE
+        # GEN is 10 min before NOW, so this queue is just past the budget.
+        over = ac.DEFAULT_STALE_AFTER_MINUTES - 10 + 1
+        assert run_gate(now=NOW + timedelta(minutes=over)).reason == ac.SKIP_QUEUE_STALE
+
+    def test_stale_budget_is_the_preflights_and_covers_an_hourly_queue(self):
+        """One budget for gate and preflight (the gate imports it), and it keeps
+        a fresh hourly daemon queue usable for the whole hour: a queue 61 min
+        old (an hourly write plus a minute of drift) still starts a cycle."""
+        from execution import agentic_preflight as ap
+        assert ac.DEFAULT_STALE_AFTER_MINUTES is ap.DEFAULT_STALE_AFTER_MINUTES
+        assert ac.DEFAULT_STALE_AFTER_MINUTES == 75.0
+        last_start = ac.DEFAULT_STALE_AFTER_MINUTES - ac.QUEUE_STALE_HEADROOM_MINUTES
+        assert last_start >= 60 + 5
+        q = queue(gen=(NOW - timedelta(minutes=61)).isoformat())
+        assert run_gate(q).run
+        # The live log's bad case: a :33 queue seen by the next hour's :30 tick (57 min).
+        assert run_gate(queue(gen=(NOW - timedelta(minutes=57)).isoformat())).run
 
     def test_nothing_actionable_in_live_skips(self):
         q = queue()
@@ -148,13 +164,70 @@ class TestGate:
 
     # -- headroom (review #9) -------------------------------------------------
     def test_queue_near_stale_skips(self):
-        # stale_after 30 - headroom 10 = 20 minutes of queue age is the last start
-        assert run_gate(now=NOW + timedelta(minutes=10)).run          # age 20 min
-        g = run_gate(now=NOW + timedelta(minutes=10, seconds=1))
+        # stale_after 75 - headroom 10 = 65 minutes of queue age is the last start
+        last = ac.DEFAULT_STALE_AFTER_MINUTES - ac.QUEUE_STALE_HEADROOM_MINUTES   # 65
+        assert run_gate(now=NOW + timedelta(minutes=last - 10)).run          # age 65 min
+        g = run_gate(now=NOW + timedelta(minutes=last - 10, seconds=1))
         assert g.reason == ac.SKIP_QUEUE_NEAR_STALE and g.run_id == RUN_ID
 
     def test_fully_stale_still_reports_stale(self):
-        assert run_gate(now=NOW + timedelta(minutes=21)).reason == ac.SKIP_QUEUE_STALE
+        over = ac.DEFAULT_STALE_AFTER_MINUTES - 10 + 1
+        assert run_gate(now=NOW + timedelta(minutes=over)).reason == ac.SKIP_QUEUE_STALE
+
+    # -- all_intents_gate_blocked (why nothing ran) -----------------------------
+    def _blocked(self, mode="review"):
+        q = queue(mode=mode)
+        q["intents"] = [
+            {"client_order_id": f"c-{s}", "symbol": s, "side": "buy", "gate_allowed": False,
+             "allow_place": False,
+             "gate_reasons": ["hmm_regime: HMM risk-off=1.000 > block threshold 0.80"]}
+            for s in ("CRAC", "MFIN", "WFC")]
+        return q
+
+    @pytest.mark.parametrize("mode", ["review", "live"])
+    def test_every_intent_gate_blocked_gets_its_own_reason(self, mode):
+        g = run_gate(self._blocked(mode), settings_mode=mode)
+        assert not g.run and g.reason == ac.SKIP_ALL_GATE_BLOCKED == "all_intents_gate_blocked"
+        assert g.gate_blocked_checks == {"hmm_regime": 3}
+        assert g.run_id == RUN_ID and g.n_actionable == 0
+        line = json.loads(json.dumps(g.to_dict()))
+        assert line["reason"] == "all_intents_gate_blocked"
+        assert line["gate_blocked_checks"] == {"hmm_regime": 3}
+
+    def test_counts_per_check_once_per_intent(self):
+        q = self._blocked()
+        q["intents"][0]["gate_reasons"] = ["hmm_regime: x", "hmm_regime: y", "macro_regime: z"]
+        q["intents"][1]["gate_reasons"] = ["notional_cap_unset"]          # no colon
+        q["intents"][2]["gate_reasons"] = []                              # no reason given
+        g = run_gate(q, settings_mode="review")
+        assert g.reason == ac.SKIP_ALL_GATE_BLOCKED
+        assert g.gate_blocked_checks == {"hmm_regime": 1, "macro_regime": 1,
+                                         "notional_cap_unset": 1, "unspecified": 1}
+
+    def test_count_helper_ignores_allowed_intents_and_junk_reasons(self):
+        intents = [{"gate_allowed": True, "gate_reasons": ["hmm_regime: x"]},
+                   {"gate_allowed": False, "gate_reasons": "not-a-list"},
+                   {"gate_allowed": None, "gate_reasons": [None, "", " vol_cap : y"]}]
+        assert ac.count_gate_blocked_checks(intents) == {"unspecified": 1, "vol_cap": 1}
+        assert ac.count_gate_blocked_checks([]) == {}
+
+    def test_empty_queue_stays_no_actionable(self):
+        g = run_gate(queue(intents=[]))
+        assert g.reason == ac.SKIP_NO_ACTIONABLE and g.gate_blocked_checks is None
+
+    def test_gate_passed_but_not_placeable_stays_no_actionable_with_counts(self):
+        # Live: T passes the gate but allow_place is False; F is gate-blocked.
+        q = queue()
+        q["intents"][0]["allow_place"] = False
+        q["intents"][1].update(gate_allowed=False, gate_reasons=["hmm_regime: x"])
+        g = run_gate(q)
+        assert g.reason == ac.SKIP_NO_ACTIONABLE
+        assert g.gate_blocked_checks == {"hmm_regime": 1}
+
+    def test_runnable_and_other_skips_carry_no_counts(self):
+        assert run_gate().gate_blocked_checks is None
+        assert run_gate(market_open=False).gate_blocked_checks is None
+        assert "gate_blocked_checks" in run_gate().to_dict()
 
     def test_near_close_skips(self):
         close = datetime(2026, 11, 10, 21, 0, tzinfo=timezone.utc)   # 16:00 ET (EST)
@@ -197,7 +270,8 @@ class TestEvaluateGate:
         (tmp_path / "execution_queue.json").write_text(json.dumps(queue()))
         p = self._patch()
         with p[0], p[1], p[2]:
-            assert ac.evaluate_gate(tmp_path, now=NOW + timedelta(minutes=15)).reason == ac.SKIP_QUEUE_NEAR_STALE
+            # age 70 min: past the 65-minute last start, inside the 75-minute budget
+            assert ac.evaluate_gate(tmp_path, now=NOW + timedelta(minutes=60)).reason == ac.SKIP_QUEUE_NEAR_STALE
 
     def test_existing_cycle_detected(self, tmp_path):
         (tmp_path / "execution_queue.json").write_text(json.dumps(queue()))
@@ -933,7 +1007,8 @@ class TestPlist:
         data = plistlib.loads(PLIST.read_bytes())
         assert data["Label"] == "com.investyo.rh-agentic-cycle"
         assert data["ProgramArguments"][-3:] == ["-m", "execution.agentic_cycle", "launch"]
-        assert data["StartInterval"] == 900
+        assert "StartInterval" not in data          # no more 24/7 wakes
+        assert data["StartCalendarInterval"]        # weekday market hours (installer tests pin it)
         assert not data.get("RunAtLoad") and not data.get("KeepAlive")
 
     def test_not_auto_installed(self):
@@ -971,6 +1046,9 @@ class TestCoordinatorCommand:
     "Do not trigger a daemon run",
     "`in_chat_confirmation_unavailable`",
     "Never call `decline_trade_approval` unattended",
+    "Queue staleness is the preflight's call, not the ~30-minute hard stop.",
+    "`execution.agentic_preflight.DEFAULT_STALE_AFTER_MINUTES` (75 min)",
+    "run blocker replaces this rule",
 ])
 def test_skill_unattended_rules_pinned(path, phrase):
     assert phrase in path.read_text()
