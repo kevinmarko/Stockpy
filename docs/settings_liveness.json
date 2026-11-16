@@ -131,7 +131,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 372,
+  "files_scanned": 374,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -450,9 +450,9 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 815,
+    "attr": 822,
     "factory_param": 4,
-    "getattr_const": 299,
+    "getattr_const": 301,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
@@ -564,6 +564,15 @@
       }
     ],
     "DATABASE_URL": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:147",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -701,6 +710,24 @@
       }
     ],
     "DB_MAX_OVERFLOW": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:151",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:153",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -946,6 +973,24 @@
       }
     ],
     "DB_POOL_SIZE": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:151",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:153",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -1842,6 +1887,15 @@
         "rules": [
           "cross_module_init_helper"
         ],
+        "site": "data/analyst_revisions.py:151",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
         "site": "data/broker_fills_store.py:123",
         "via": []
       },
@@ -2469,7 +2523,7 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 86,
+    "cross_module_init_helper": 92,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,

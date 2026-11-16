@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "70c4c7082c7e54f6f88df7a22e3ca19264c29539",
+    "git_commit": "a34bb6f650012cd59b5b585cb22d0539f70f67da",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2933,7 +2933,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 372,
+    "files_scanned": 374,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2961,10 +2961,10 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 729,
+      "total_reads": 730,
       "distinct_fields": 254,
       "counts": {
-        "OUTPUT_DIR": 105,
+        "OUTPUT_DIR": 106,
         "LOCAL_DATA_ROOT": 26,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
@@ -3221,10 +3221,10 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 299,
+      "total_reads": 301,
       "distinct_fields": 171,
       "counts": {
-        "FMP_API_KEY": 13,
+        "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
         "FMP_NEWS_ENABLED": 7,
         "LLM_COMMENTARY_TIMEOUT_SECONDS": 7,
