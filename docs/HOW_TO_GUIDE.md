@@ -1475,7 +1475,7 @@ AAPL: Accumulate a new position. The multi-signal composite score is 72/100
 5.0% upside (target $105.00 vs current $100.00); Aroon oscillator (72) indicates
 a strong uptrend. (Raw strategy signal: BUY.)
 
-[A] Regime context: RISK ON — HMM strongly confirms risk-on (p=0.82).
+[A] Regime context: RISK ON — HMM strongly confirms risk-on (risk-on p=0.82).
 VIX=18.4, Sahm Rule=0.10, 10y-2y spread=+0.32.
 [B] Calibration: This multi-signal setup has shown a 64% win rate over 84 closed
 trades (payoff ratio 1.8:1; Kelly edge 0.45 — positive — edge exists).
@@ -1654,6 +1654,30 @@ It puts the agents in review mode with a $50 per-order cap (review sends
 nothing to your phone), turns on both timers, and lists anything that would
 still stop the agents from running. `--check` shows that list without changing
 anything; `--uninstall` turns both timers off.
+
+### Catalyst calendar and analyst revisions (agent tools)
+
+Two read-only commands the agents (and you) can run from the repo folder. Neither
+places, sizes or blocks an order.
+
+- **What's coming up for the queued stocks?**
+  `.venv/bin/python -m data.catalyst_calendar --json` lists, for every symbol in the
+  execution queue (or `--symbols AAPL,MSFT`), the next earnings date, ex-dividend and
+  payment dates, and high-impact US macro releases over the next 10 days (`--days N`).
+  Every item says where it came from (FMP) and when it was read. If a date can't be
+  read, it says "unavailable" and why (no FMP key, not on your FMP plan, bad data); it
+  never guesses. "none_listed" for earnings means FMP shows no future date, not that
+  there is none. Add `--rh-earnings <run>/inputs/earnings.json` to compare with
+  Robinhood's dates: a mismatch is flagged with both dates, never resolved for you.
+  If the macro list is marked "partial", some releases had no impact rating, so an
+  empty list doesn't mean a quiet week.
+- **Have analysts changed their view?** FMP only shows today's consensus, so the
+  platform keeps dated copies. `.venv/bin/python -m data.analyst_revisions snapshot`
+  saves one for every tracked symbol (it skips symbols saved in the last 20 hours);
+  `.venv/bin/python -m data.analyst_revisions report --days 30 --json` shows how the
+  price target and buy/hold/sell counts moved between saved copies, with both dates.
+  Until a symbol has two saved copies it says "insufficient history". Nothing runs the
+  snapshot automatically yet; schedule it yourself (daily after the close is enough).
 
 ## In-App Help & Glossary
 

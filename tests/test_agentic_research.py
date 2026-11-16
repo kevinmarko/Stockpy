@@ -41,7 +41,6 @@ def research(**over):
         "T": {"next_earnings": {"date": "2026-11-20", "source": "get_earnings_calendar"},
               "analyst_ratings": {"buy": 12, "hold": 5, "sell": 1, "source": "get_equity_analyst_ratings"},
               "recent_filings": [{"form": "8-K", "filed": "2026-10-30", "url": "https://sec.gov/x"}],
-              "news": [{"headline": "h", "url": "https://example.com/n", "published": "2026-11-02"}],
               "data_gaps": []},
         "F": {"next_earnings": {"date": None, "reason": "none scheduled in 31-day window",
                                 "source": "get_earnings_calendar"},
@@ -137,10 +136,29 @@ class TestResearch:
         doc["symbols"]["F"]["data_gaps"] = []
         assert any("analyst_ratings: missing" in e for e in ar.validate_research(doc, queue()))
 
-    def test_news_needs_url(self):
+    @pytest.mark.parametrize("news", [
+        [{"headline": "h", "url": "https://example.com/n", "published": "2026-11-02"}],
+        [{"headline": "no link"}],
+        "some text",
+    ])
+    def test_news_is_not_part_of_the_schema(self, news):
+        # No granted Scout tool returns news, so any news content is unsourced.
         doc = research()
-        doc["symbols"]["T"]["news"] = [{"headline": "no link"}]
-        assert any("news[0]" in e for e in ar.validate_research(doc, queue()))
+        doc["symbols"]["T"]["news"] = news
+        assert any("research[T].news: not part of research.json" in e
+                   for e in ar.validate_research(doc, queue()))
+
+    @pytest.mark.parametrize("news", [[], None])
+    def test_empty_or_null_news_still_validates(self, news):
+        # Older research.json files carried "news": [] (and null is "absent").
+        doc = research()
+        doc["symbols"]["T"]["news"] = news
+        assert ar.validate_research(doc, queue()) == []
+
+    def test_filings_need_url(self):
+        doc = research()
+        doc["symbols"]["T"]["recent_filings"] = [{"form": "8-K", "filed": "2026-10-30"}]
+        assert any("recent_filings[0]" in e for e in ar.validate_research(doc, queue()))
 
     def test_not_an_object(self):
         assert ar.validate_research([], queue()) == ["research: not a JSON object"]

@@ -71,6 +71,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from execution.dryrun_markers import dry_run_reason, is_dry_run_client_order_id
+
 try:  # POSIX advisory locks; absent on Windows, where appends run unlocked.
     import fcntl as _fcntl
 except ImportError:  # pragma: no cover - non-POSIX
@@ -284,13 +286,20 @@ def append_placed(record: Dict[str, Any], output_dir: Optional[Any] = None) -> b
     :func:`_append_jsonl_line`).
 
     Returns ``False`` — never raises on I/O (CONSTRAINT #6) — when the record
-    has no symbol or a side other than buy/sell, or the write failed. A caller
+    has no symbol or a side other than buy/sell, is an agentic dry-run record
+    (``execution/dryrun_markers.py``), or the write failed. A caller
     that placed an order must treat ``False`` as "the next run will not see
     this placement" and stop. An unresolvable output directory (no
     ``output_dir`` and no importable settings) raises ``RuntimeError`` instead,
     which is a setup error, not an I/O one.
     """
     out_dir = _resolve_output_dir(output_dir)
+    dry = dry_run_reason(record)
+    if dry is not None:
+        # Agentic dry run (execution/agentic_dryrun.py): nothing from it may ever
+        # be placed, so nothing from it may ever enter the real placed ledger.
+        logger.error("receipts_store: refusing a dry-run placed record (%s); NOT recorded", dry)
+        return False
     try:
         norm = _normalise_placed_record(record)
         if not norm["symbol"] or norm["side"] not in ("buy", "sell"):
@@ -366,10 +375,17 @@ def make_ref_id(client_order_id: Any) -> Optional[str]:
     (``make_client_order_id``), so a refreshed queue gives the same trade a new
     id — the day-wide guard is the ``dedup_key`` ledger; this is the second
     layer under it, not a replacement. Returns ``None`` for a blank
-    ``client_order_id`` (never a random fallback, which would defeat the point).
+    ``client_order_id`` (never a random fallback, which would defeat the point)
+    and for an agentic dry-run id (``dryrun-`` prefix): the skill places nothing
+    without a ref_id, so a dry-run intent can never be sent.
     """
     coid = _opt_str(client_order_id)
     if coid is None:
+        return None
+    if is_dry_run_client_order_id(coid):
+        # An agentic dry-run id (execution/dryrun_markers.py) never gets a ref_id:
+        # the skill places nothing without one, so this is a placement refusal.
+        logger.error("receipts_store: refusing a ref_id for dry-run client_order_id %s", coid)
         return None
     return str(uuid.uuid5(_REF_ID_NAMESPACE, coid))
 
@@ -402,6 +418,10 @@ def append_approval_event(record: Dict[str, Any], output_dir: Optional[Any] = No
     output directory.
     """
     out_dir = _resolve_output_dir(output_dir)
+    dry = dry_run_reason(record)
+    if dry is not None:
+        logger.error("receipts_store: refusing a dry-run approval event (%s); NOT recorded", dry)
+        return False
     try:
         rec = dict(record or {})
         approval_id = _opt_str(rec.get("approval_id"))

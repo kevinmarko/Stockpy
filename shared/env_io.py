@@ -414,6 +414,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "DAEMON_AGENTIC_QUEUE_MODE",
     "ROBINHOOD_MAX_NOTIONAL_PER_ORDER",
     "ROBINHOOD_LIMIT_BUFFER_BPS",
+    "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",  # bool — agentic preflight HMM/regime BUY veto; DANGEROUS_KEYS member (settings_keysets.py)
     "ROBINHOOD_AUTO_REFRESH_ENABLED",
     "ROBINHOOD_SCHEDULED_LOGIN_ENABLED",  # bool — daemon's daily login prompt; DANGEROUS_KEYS member (settings_keysets.py)
     "ROBINHOOD_SCHEDULED_LOGIN_TIME_ET",  # str  — "HH:MM" US/Eastern for the scheduled login

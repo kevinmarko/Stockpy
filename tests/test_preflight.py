@@ -1713,6 +1713,28 @@ class TestRobinhoodQueueFresh:
         assert not r.passed
         assert "old" in r.reason.lower()
 
+    @pytest.mark.parametrize("age_min,ok", [(45, True), (70, True), (80, False)])
+    def test_default_limit_is_the_agentic_cycle_budget(self, tmp_path, age_min, ok):
+        """With no explicit limit the check uses the cycle's shared budget
+        (agentic_preflight.DEFAULT_STALE_AFTER_MINUTES, 75 min), so a queue the
+        hourly daemon wrote 45 minutes ago is not reported stale."""
+        from execution.agentic_preflight import DEFAULT_STALE_AFTER_MINUTES
+        from scripts.preflight_check import check_robinhood_queue_fresh
+        assert DEFAULT_STALE_AFTER_MINUTES == 75.0
+        queue = tmp_path / "execution_queue.json"
+        ts = (datetime.now(timezone.utc) - timedelta(minutes=age_min)).isoformat()
+        queue.write_text(json.dumps({"generated_at": ts}), encoding="utf-8")
+        s = _settings(
+            tmp_path,
+            ROBINHOOD_EXECUTION_MODE="live",
+            ROBINHOOD_MAX_NOTIONAL_PER_ORDER=500.0,
+            OUTPUT_DIR=tmp_path,
+        )
+        with patch("scripts.preflight_check.settings", s):
+            r = check_robinhood_queue_fresh()
+        assert r.passed is ok
+        assert "75 min" in r.reason
+
     def test_live_queue_without_timestamp_fails(self, tmp_path):
         """live mode with a queue missing generated_at → FAIL (cannot verify)."""
         from scripts.preflight_check import check_robinhood_queue_fresh

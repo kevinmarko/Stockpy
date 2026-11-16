@@ -650,3 +650,36 @@ def test_est_notional_preserved_and_never_fabricated(out_dir):
     assert by_sym["AAPL"]["est_notional"] == 191.2
     assert by_sym["MSFT"]["est_notional"] is None
     assert by_sym["T"]["est_notional"] is None
+
+
+# ---------------------------------------------------------------------------
+# Agentic dry-run refusal (execution/dryrun_markers.py)
+# ---------------------------------------------------------------------------
+
+DRY_COID = "dryrun-" + "a" * 48
+
+
+def test_make_ref_id_refuses_a_dry_run_client_order_id():
+    """No ref_id → the skill places nothing (SKILL.md step 5d)."""
+    assert rs.make_ref_id(DRY_COID) is None
+    assert rs.make_ref_id("DRYRUN-" + "b" * 48) is None
+    assert rs.make_ref_id("a" * 48) is not None  # a real 48-hex id is unaffected
+
+
+@pytest.mark.parametrize("record", [
+    {"symbol": "F", "side": "buy", "client_order_id": DRY_COID},
+    {"symbol": "F", "side": "buy", "client_order_id": "c" * 48, "dry_run": True},
+    {"symbol": "F", "side": "buy", "client_order_id": "c" * 48, "synthetic": True},
+    {"symbol": "F", "side": "buy", "client_order_id": "c" * 48, "agentic_dry_run": True},
+    {"symbol": "F", "side": "buy", "client_order_id": "c" * 48, "run_id": "dryrun-20261116T181425Z"},
+])
+def test_append_placed_refuses_dry_run_records(out_dir, record):
+    assert rs.append_placed(record, out_dir) is False
+    assert rs.read_placed_ledger(out_dir) == []
+
+
+def test_append_approval_event_refuses_dry_run_records(out_dir):
+    assert rs.append_approval_event({"approval_id": "ap1", "state": "pending", "synthetic": True}, out_dir) is False
+    assert rs.append_approval_event({"approval_id": "ap1", "state": "pending", "dry_run": True}, out_dir) is False
+    assert rs.read_approval_events(out_dir) == []
+    assert rs.append_approval_event({"approval_id": "ap2", "state": "pending"}, out_dir) is True

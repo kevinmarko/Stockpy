@@ -1855,12 +1855,12 @@ def _build_rationale(
     # key macro variables that drive or suppress the risk filters.
     if hmm_risk_on_probability is not None:
         if hmm_risk_on_probability >= 0.70:
-            hmm_desc = f"HMM strongly confirms risk-on (p={hmm_risk_on_probability:.2f})"
+            hmm_desc = f"HMM strongly confirms risk-on (risk-on p={hmm_risk_on_probability:.2f})"
         elif hmm_risk_on_probability >= 0.30:
-            hmm_desc = f"HMM is uncertain (p={hmm_risk_on_probability:.2f})"
+            hmm_desc = f"HMM is uncertain (risk-on p={hmm_risk_on_probability:.2f})"
         else:
             hmm_desc = (
-                f"HMM signals elevated risk-off pressure (p={hmm_risk_on_probability:.2f})"
+                f"HMM signals elevated risk-off pressure (risk-on p={hmm_risk_on_probability:.2f})"
                 f" — RISK ON classification may be fleeting"
             )
     else:

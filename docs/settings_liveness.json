@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 309,
+    "live_safe": 310,
     "no_op": 2,
     "restart_required": 78,
-    "total": 389
+    "total": 390
   },
   "dynamic_sites": [
     {
@@ -91,7 +91,7 @@
     {
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
-      "line": 853,
+      "line": 980,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -131,7 +131,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 374,
+  "files_scanned": 381,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -139,6 +139,7 @@
     "ADVISORY_REUSE_PIPELINE_COMPUTE",
     "AGENTIC_DISCOVERY_ENABLED",
     "AGENTIC_MAX_CANDIDATES",
+    "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",
     "AI_CHAT_DEFAULT_MODEL",
     "AI_CHAT_DEFAULT_PROVIDER",
     "AI_CHAT_TIMEOUT_SECONDS",
@@ -450,13 +451,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 819,
+    "attr": 830,
     "factory_param": 4,
-    "getattr_const": 300,
+    "getattr_const": 302,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 257,
+    "attr": 258,
     "factory_param": 4,
     "getattr_const": 171,
     "os_environ": 2
@@ -470,7 +471,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/order_manager.py:202",
+        "site": "execution/order_manager.py:203",
         "via": []
       }
     ],
@@ -490,7 +491,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "settings_keysets.py:305",
+        "site": "settings_keysets.py:312",
         "via": []
       }
     ],
@@ -564,6 +565,15 @@
       }
     ],
     "DATABASE_URL": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:147",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -701,6 +711,24 @@
       }
     ],
     "DB_MAX_OVERFLOW": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:151",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:153",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -946,6 +974,24 @@
       }
     ],
     "DB_POOL_SIZE": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:151",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/analyst_revisions.py:153",
+        "via": []
+      },
       {
         "discarded": false,
         "form": "attr",
@@ -1842,6 +1888,15 @@
         "rules": [
           "cross_module_init_helper"
         ],
+        "site": "data/analyst_revisions.py:151",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
         "site": "data/broker_fills_store.py:123",
         "via": []
       },
@@ -2469,7 +2524,7 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 86,
+    "cross_module_init_helper": 92,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,

@@ -264,3 +264,63 @@ def test_retry_on_transient_error():
 
     assert result.status == OrderStatus.ACCEPTED
     assert broker._call_count == 2, "Should have attempted exactly 2 times"
+
+
+# ---------------------------------------------------------------------------
+# Agentic dry-run refusal (execution/dryrun_markers.py)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("om_dry_run", [False, True])
+def test_dry_run_strategy_intent_is_refused_before_any_broker_call(om_dry_run):
+    """A synthetic /rh-agentic-dryrun intent never reaches a broker (or the dedup set)."""
+    from execution.dryrun_markers import DRY_RUN_STRATEGY_ID
+    broker = MockBroker()
+    om = OrderManager(broker, dry_run=om_dry_run)
+    intent = _intent("F")
+    intent.strategy_id = DRY_RUN_STRATEGY_ID
+    result = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    assert broker.submitted == []
+    assert result.status == OrderStatus.ERROR
+    assert "DRY-RUN REFUSED" in (result.error_message or "")
+    assert om._submitted == set()
+
+
+def test_marked_decision_context_is_refused():
+    broker = MockBroker()
+    om = OrderManager(broker, dry_run=False)
+    intent = _intent("F")
+    intent.decision_context = {"synthetic": True}
+    result = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    assert broker.submitted == [] and result.status == OrderStatus.ERROR
+
+
+def test_dry_run_coid_prefix_intent_is_refused():
+    broker = MockBroker()
+    om = OrderManager(broker, dry_run=False)
+    intent = _intent("F")
+    intent.client_order_id = "dryrun-" + "a" * 48
+    result = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    assert broker.submitted == [] and result.status == OrderStatus.ERROR
+    assert "dry_run_client_order_id" in (result.error_message or "")
+
+
+def test_intent_simulate_flag_is_not_a_dry_run_refusal():
+    """``OrderIntent.dry_run`` is the manager's simulate flag, never a dry-run marker:
+    with the manager live it is overwritten and the order takes the normal path."""
+    broker = MockBroker()
+    om = OrderManager(broker, dry_run=False)
+    intent = _intent("F")
+    intent.dry_run = True
+    result = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    assert len(broker.submitted) == 1 and result.status == OrderStatus.ACCEPTED
+    assert "DRY-RUN REFUSED" not in (result.error_message or "")
+
+
+def test_ordinary_intent_with_unrelated_context_still_submits():
+    """``synthetic_inputs`` (a real queue-context key) is not a dry-run marker."""
+    broker = MockBroker()
+    om = OrderManager(broker, dry_run=False)
+    intent = _intent("F")
+    intent.decision_context = {"synthetic_inputs": True, "regime": "neutral"}
+    result = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    assert len(broker.submitted) == 1 and result.status == OrderStatus.ACCEPTED

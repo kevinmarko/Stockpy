@@ -2076,6 +2076,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   // of EXCLUDED_FROM_GUI into ALLOWED_KEYS -- now all exposed by the Feature
   // Flags screen.
   "MACRO_REGIME_GATE_ENABLED",
+  // 2026-11-16: opt-in agentic preflight HMM/regime BUY veto (#1170).
+  "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",
   "AI_GENERATION_API_ENABLED",
   "AUTOMATION_WRITES_ENABLED",
   "BROKERAGE_REFRESH_ENABLED",
@@ -4136,6 +4138,15 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     default: true,
     description:
       "The recession/credit-event BUY veto (Sahm Rule, VIX, HY OAS). Setting it False bypasses that veto entirely.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",
+    type: "boolean",
+    value: false,
+    default: false,
+    description:
+      "Opt-in agentic preflight regime re-check: re-reads the live HMM risk-on probability and macro regime at preflight time and vetoes BUYs that are now risk-off or whose regime flipped toward risk-off since queueing (fails closed when unavailable). SELLs are never vetoed.",
   },
   {
     group: "Write & Execution Gates",

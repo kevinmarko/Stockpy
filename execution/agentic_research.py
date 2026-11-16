@@ -289,7 +289,13 @@ def _research_entry_errors(sym: Any, entry: Any, today: date) -> List[str]:
             errors.append(f"{where}.analyst_ratings: missing 'source'")
     else:
         errors.append(f"{where}.analyst_ratings: must be an object or null")
-    for kind, url_key in (("news", "url"), ("recent_filings", "url")):
+    # No granted Scout tool returns news, so a non-empty ``news`` list could only
+    # be unsourced (CONSTRAINT #4). An empty list (older files) is harmless.
+    news = entry.get("news")
+    if news is not None and news != []:
+        errors.append(f"{where}.news: not part of research.json (no granted tool returns news); "
+                      "remove it")
+    for kind, url_key in (("recent_filings", "url"),):
         items = entry.get(kind, [])
         if not isinstance(items, list):
             errors.append(f"{where}.{kind}: must be a list")

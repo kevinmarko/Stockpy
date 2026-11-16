@@ -5,7 +5,8 @@ this module for everything that isn't a ``launchctl`` call, so the logic can be
 tested on any OS. It covers two launchd jobs:
 
 * ``com.investyo.rh-agentic-cycle``: the unattended four-agent cycle, every 15
-  minutes (Phase 4);
+  minutes from 09:30 to 15:30 on weekdays, in the Mac's local time, which is
+  assumed to be US Eastern (Phase 4; :func:`cycle_schedule`);
 * ``com.investyo.rh-agentic-review``: Agent 5 (Reviewer), weekdays 16:40 (Phase 5).
 
 Why it exists: the hand-install steps in the RUNBOOK rewrote only the repo path.
@@ -56,6 +57,20 @@ PLACEHOLDER_REPO = "/Users/kevinlee/Desktop/Stockpy"
 #: The home folder the templates' PATH entries assume.
 PLACEHOLDER_HOME = "/Users/kevinlee"
 
+#: When launchd fires the cycle (``StartCalendarInterval``; local time, and this
+#: Mac is assumed to be on US Eastern time). Monday-Friday, every
+#: ``CYCLE_STEP_MINUTES`` from ``CYCLE_FIRST_HM`` to ``CYCLE_LAST_HM``. 15:45 and
+#: 16:00 are left out: the gate skips any start within
+#: ``execution.agentic_cycle.CLOSE_BUFFER_MINUTES`` (20) of the 16:00 close, so
+#: those ticks could only log a skip. The code gate (holiday-aware market hours)
+#: stays the authority; this only stops the 24/7 wakes.
+CYCLE_WEEKDAYS: Tuple[int, ...] = (1, 2, 3, 4, 5)   # launchd: 0 and 7 = Sunday
+CYCLE_FIRST_HM: Tuple[int, int] = (9, 30)
+CYCLE_LAST_HM: Tuple[int, int] = (15, 30)
+CYCLE_STEP_MINUTES = 15
+#: The timezone the schedule above is written in.
+SCHEDULE_TZ = "America/New_York"
+
 DEFAULT_BURNIN_CAP = 50.0
 CONFIRM_WORD = "REVIEW"
 ACTOR = "install_agentic_timers"
@@ -63,6 +78,47 @@ ACTOR = "install_agentic_timers"
 
 class RenderError(ValueError):
     """The template could not be turned into a safe installed plist."""
+
+
+# ---------------------------------------------------------------------------
+# The cycle's launchd schedule
+# ---------------------------------------------------------------------------
+
+def cycle_times() -> List[Tuple[int, int]]:
+    """``(hour, minute)`` of every cycle tick in one day, in order. Pure."""
+    first = CYCLE_FIRST_HM[0] * 60 + CYCLE_FIRST_HM[1]
+    last = CYCLE_LAST_HM[0] * 60 + CYCLE_LAST_HM[1]
+    return [divmod(m, 60) for m in range(first, last + 1, CYCLE_STEP_MINUTES)]
+
+
+def cycle_schedule() -> List[dict]:
+    """The ``StartCalendarInterval`` entries the cycle plist must carry. Pure.
+
+    ``tests/test_agentic_timer_installer.py`` checks the template against this,
+    so the plist and the documented hours cannot drift apart.
+    """
+    return [{"Weekday": wd, "Hour": h, "Minute": m}
+            for wd in CYCLE_WEEKDAYS for h, m in cycle_times()]
+
+
+def local_tz_matches_schedule(now: Optional[Any] = None) -> Optional[bool]:
+    """Whether this Mac's local UTC offset equals US Eastern's at ``now``.
+
+    launchd reads ``StartCalendarInterval`` in local time, so on a Mac set to
+    another zone the cycle fires at the wrong hours (the gate still skips
+    outside the session, so it fails safe, but part of the session is missed).
+    ``None`` when it can't be told.
+    """
+    try:
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        now = now or datetime.now(timezone.utc)
+        local = now.astimezone().utcoffset()
+        eastern = now.astimezone(ZoneInfo(SCHEDULE_TZ)).utcoffset()
+        return local == eastern
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +220,8 @@ class Readiness:
     queue_mode: Optional[str] = None
     flags_refresh: Optional[bool] = None
     kill_switch_active: Optional[bool] = None
+    #: Whether the Mac's clock is on US Eastern time (the cycle timer's schedule).
+    local_tz_matches_et: Optional[bool] = None
     #: Things that make every cycle skip or keep the Reviewer NOT READY.
     problems: List[str] = field(default_factory=list)
     #: Informational lines.
@@ -178,9 +236,10 @@ def _finite_positive(x: Any) -> bool:
 
 
 def assess(*, mode: Any, cap: Any, queue_mode: Any, flags_refresh: Any,
-           kill_switch_active: Any) -> Readiness:
+           kill_switch_active: Any, local_tz_matches_et: Any = None) -> Readiness:
     """Pure: turn the current values into problems and notes."""
     r = Readiness(
+        local_tz_matches_et=local_tz_matches_et if isinstance(local_tz_matches_et, bool) else None,
         mode=str(mode) if mode is not None else None,
         cap=float(cap) if _finite_positive(cap) else None,
         queue_mode=str(queue_mode) if queue_mode is not None else None,
@@ -216,6 +275,17 @@ def assess(*, mode: Any, cap: Any, queue_mode: Any, flags_refresh: Any,
             "Kill switch is ON: every cycle skips." if r.kill_switch_active
             else "Kill switch state unknown: the cycle gate fails closed and skips."
         )
+    first, last = (f"{h:02d}:{m:02d}" for h, m in (CYCLE_FIRST_HM, CYCLE_LAST_HM))
+    if r.local_tz_matches_et is False:
+        r.problems.append(
+            f"This Mac's clock is not on US Eastern time: launchd fires the cycle at "
+            f"{first}-{last} LOCAL time on weekdays, so part of the trading session is missed "
+            "(the gate still skips outside market hours). Set the Mac to Eastern time, or edit "
+            "the plist's StartCalendarInterval hours."
+        )
+    elif r.local_tz_matches_et is None:
+        r.notes.append(f"Could not check the Mac's timezone; the cycle timer assumes US Eastern "
+                       f"({first}-{last} local, weekdays).")
     return r
 
 
@@ -231,6 +301,7 @@ def readiness() -> Readiness:
             queue_mode=settings.DAEMON_AGENTIC_QUEUE_MODE,
             flags_refresh=settings.RUNTIME_FLAGS_REFRESH_ENABLED,
             kill_switch_active=GlobalKillSwitch().is_active(),
+            local_tz_matches_et=local_tz_matches_schedule(),
         )
     except Exception as exc:
         r = Readiness()

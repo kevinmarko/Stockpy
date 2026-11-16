@@ -652,7 +652,8 @@ class TestWriteStateSnapshot:
         sig = data["signals"][0]
         assert sig["symbol"] == "AAPL"
         assert sig["action"] == "BUY"
-        # NaN HMM prob is coerced to 0.0 by the float(... or 0.0) guard here.
+        # NaN HMM prob is published as null (never 0.0 or a bare NaN token).
+        assert sig["hmm_risk_on"] is None
         assert sig["buy_range"] == "Buy: $185-$188"
         assert sig["sell_range"] == "Sell Zone: $200-$210"
         # _safe_float_or_none passthrough for the factor fields.

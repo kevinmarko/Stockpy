@@ -72,6 +72,14 @@ from execution.receipts_store import (
 # ---------------------------------------------------------------------------
 FIXED_NOW = datetime(2026, 7, 6, 15, 0, 0, tzinfo=timezone.utc)  # a Monday, in RTH
 
+# The ATTENDED skill's staleness hard stop ("more than ~30 minutes old"). This
+# driver ports the attended /rh-execute path, which can refresh the queue
+# first, so it is deliberately stricter than the unattended cycle's shared
+# budget (agentic_preflight.DEFAULT_STALE_AFTER_MINUTES, 75 min): in the cycle
+# the preflight's queue_stale blocker replaces this rule (SKILL.md, "Unattended
+# cycle"). TestStaleQueueHardStop pins both.
+ATTENDED_STALE_AFTER_MINUTES = 30.0
+
 
 # ===========================================================================
 # Lightweight advisory-side test doubles (mirror the real dataclass shapes)
@@ -330,7 +338,7 @@ def run_execution_skill(
     confirm: Callable[[Dict[str, Any]], str] = lambda intent: "place",
     now: datetime = FIXED_NOW,
     kill_switch: Optional[GlobalKillSwitch] = None,
-    stale_after_minutes: float = 30.0,
+    stale_after_minutes: float = ATTENDED_STALE_AFTER_MINUTES,
     use_preflight: bool = True,
 ) -> Dict[str, Any]:
     """Pure-Python port of ``.claude/skills/robinhood-execution/SKILL.md``.
@@ -955,6 +963,18 @@ class TestStaleQueueHardStop:
             run_execution_skill(tmp_output, mcp, now=later)
         assert mcp.call_count("place_equity_order") == 0
         assert mcp.call_count("review_equity_order") == 0  # aborted before previews
+
+    def test_attended_limit_is_stricter_than_the_unattended_budget(self):
+        """The attended ~30-minute rule and the cycle's shared budget are two
+        deliberate rules; the skill says which applies where."""
+        assert ATTENDED_STALE_AFTER_MINUTES < ap.DEFAULT_STALE_AFTER_MINUTES
+        repo = Path(__file__).resolve().parent.parent
+        for rel in (".claude/skills/robinhood-execution/SKILL.md",
+                    ".agents/skills/robinhood-execution/SKILL.md"):
+            text = (repo / rel).read_text(encoding="utf-8")
+            assert "more than ~30 minutes old" in text
+            assert "run blocker replaces this rule" in text
+
 
 class TestTradeApprovalMode:
     """Robinhood trade-approval mode (four-agent plan, Phase 1): with approvals
