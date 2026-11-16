@@ -69,8 +69,10 @@ skipped. And the live queue's three BUYs are all `gate_allowed: false`
   counts gate-blocked intents per check: the text before the first `:` of each `gate_reasons`
   entry, once per intent; a reason with no colon (`notional_cap_unset`) is its own name; a
   blocked intent with no readable reason counts as `unspecified`.
-- `no_actionable_intents` is kept for an empty queue and for live queues whose intents pass the
-  gate but are not `allow_place`; it also carries counts when some intents were gate-blocked.
+- Audit follow-up: a live queue whose intents passed the gate but none is `allow_place`
+  skips as `no_placeable_intents`, with `not_placeable_reasons` (`count_not_placeable_reasons`;
+  e.g. `{"notional_cap_unset": 2}`) plus `gate_blocked_checks` for any gate-blocked ones.
+  `no_actionable_intents` now means only a queue with no intents.
 - Replay of the live queue file through the pure gate (read-only):
   `{"run": false, "reason": "all_intents_gate_blocked", "run_id": "20261116T173402Z", "mode": "review", "n_actionable": 0, "gate_blocked_checks": {"hmm_regime": 3}}`;
   at 66 min `queue_near_stale`, at 76 min `queue_stale`.
@@ -155,3 +157,17 @@ coordinator command and both `robinhood-execution` skill copies.
   does not use (discovery may); left as is because the task named only the two removed tools.
 - RUNBOOK's heading "Agentic cycle (unattended): Scout → Analyst → Risk → Trader" predates the
   2026-11-14 reorder (Risk first); not changed here.
+
+## Audit follow-ups (additive commit)
+
+1. New skip `no_placeable_intents` + `GateResult.not_placeable_reasons` (live, gate-passed,
+   not `allow_place`, e.g. `notional_cap_unset`); `no_actionable_intents` = empty queue only.
+2. `agentic-discovery` skill (both copies): cross-reference with `get_recommendation`
+   (and a queued intent's `context`), not the dead `get_signal_breakdown`.
+3. `scripts/preflight_check.py::check_robinhood_queue_fresh` defaults to
+   `agentic_preflight.DEFAULT_STALE_AFTER_MINUTES` (75). `tests/test_robinhood_e2e.py`'s
+   attended-skill driver keeps 30 as a named `ATTENDED_STALE_AFTER_MINUTES`, pinned as
+   stricter than the shared budget and against both skill copies.
+4. `agentic_preflight.py` comment: the drift veto is BUY-only and one-sided (ask ran up
+   more than `MAX_DRIFT_PCT` above `decision_price`); no veto logic changed.
+5. `tests/test_rh_agent_tool_allowlists.py::test_rh_trader_allowlist_is_exactly_pinned`.

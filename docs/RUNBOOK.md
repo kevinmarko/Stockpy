@@ -1679,8 +1679,7 @@ Setting the mode to `off` or activating the kill switch also stops it at the gat
 `queue_timestamp_unavailable`, `all_intents_gate_blocked` (the queue has
 orders but every one failed the daemon's risk gate; the JSON line's
 `gate_blocked_checks` counts them per check, e.g. `{"hmm_regime": 3}` when the
-HMM regime model is risk-off), `no_actionable_intents` (an empty queue, or
-orders that passed the gate but aren't `allow_place` in live mode),
+HMM regime model is risk-off), `no_placeable_intents` (live queue: orders passed the gate but none is `allow_place`; `not_placeable_reasons` counts why, e.g. `{"notional_cap_unset": 2}` when no per-order cap is set), `no_actionable_intents` (the queue has no orders at all),
 `already_handled` (one cycle per queue; a failed one is not retried, the next
 daemon queue gets a new run), `all_intents_handled` (every order was already
 sent today or awaits your tap), `cycle_in_progress`, `state_unavailable`.

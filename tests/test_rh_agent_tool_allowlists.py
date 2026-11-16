@@ -267,3 +267,21 @@ def test_investyo_tools_identical_under_every_spelling(agent):
     base = by_server["investyo"]
     for server, names in by_server.items():
         assert names == base, f"{agent}: {server} differs from investyo"
+
+
+_TRADER_RH_TOOLS = ("get_accounts", "get_portfolio", "get_equity_positions", "get_equity_quotes",
+                    "get_equity_orders", "get_earnings_calendar", "review_equity_order",
+                    "place_equity_order", "get_trade_approval_setting", "get_trade_approvals",
+                    "decline_trade_approval")
+
+
+def test_rh_trader_allowlist_is_exactly_pinned():
+    """The only agent with order power: its whole tool list is an exact set, so
+    no tool can be added to (or silently dropped from) it without this test
+    changing in the same diff."""
+    tools = _frontmatter_tools(TRADER)
+    listed = {t.strip() for t in tools.split(":", 1)[1].split(",") if t.strip()}
+    expected = ({"Read", "Grep", "Glob", "Bash"}
+                | {f"mcp__{s}__{t}" for s in RH_SERVERS for t in _TRADER_RH_TOOLS}
+                | set(_REGIME_TOOLS))
+    assert listed == expected, (sorted(listed - expected), sorted(expected - listed))

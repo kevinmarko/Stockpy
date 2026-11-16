@@ -100,10 +100,14 @@ class TestGate:
         # The live log's bad case: a :33 queue seen by the next hour's :30 tick (57 min).
         assert run_gate(queue(gen=(NOW - timedelta(minutes=57)).isoformat())).run
 
-    def test_nothing_actionable_in_live_skips(self):
+    def test_nothing_placeable_in_live_skips(self):
+        # Both intents passed the gate but neither is allow_place: explained,
+        # not lumped in with an empty queue.
         q = queue()
         q["intents"][0]["allow_place"] = False
-        assert run_gate(q).reason == ac.SKIP_NO_ACTIONABLE
+        g = run_gate(q)
+        assert g.reason == ac.SKIP_NO_PLACEABLE == "no_placeable_intents"
+        assert g.not_placeable_reasons == {"unspecified": 2} and g.gate_blocked_checks is None
 
     def test_review_queue_uses_gate_allowed(self):
         q = queue(mode="review")
@@ -213,21 +217,50 @@ class TestGate:
 
     def test_empty_queue_stays_no_actionable(self):
         g = run_gate(queue(intents=[]))
-        assert g.reason == ac.SKIP_NO_ACTIONABLE and g.gate_blocked_checks is None
+        assert g.reason == ac.SKIP_NO_ACTIONABLE
+        assert g.gate_blocked_checks is None and g.not_placeable_reasons is None
 
-    def test_gate_passed_but_not_placeable_stays_no_actionable_with_counts(self):
+    def test_gate_passed_but_not_placeable_gets_both_counts(self):
         # Live: T passes the gate but allow_place is False; F is gate-blocked.
         q = queue()
         q["intents"][0]["allow_place"] = False
         q["intents"][1].update(gate_allowed=False, gate_reasons=["hmm_regime: x"])
         g = run_gate(q)
-        assert g.reason == ac.SKIP_NO_ACTIONABLE
+        assert g.reason == ac.SKIP_NO_PLACEABLE
         assert g.gate_blocked_checks == {"hmm_regime": 1}
+        assert g.not_placeable_reasons == {"unspecified": 1}
+
+    def test_notional_cap_unset_is_named(self):
+        # queue_builder appends "notional_cap_unset" to gate_reasons and sets
+        # allow_place False when a live queue has no per-order cap.
+        q = queue()
+        for i in q["intents"]:
+            i.update(allow_place=False, gate_allowed=True, gate_reasons=["notional_cap_unset"])
+        g = run_gate(q)
+        assert g.reason == ac.SKIP_NO_PLACEABLE
+        assert g.not_placeable_reasons == {"notional_cap_unset": 2}
+        line = json.loads(json.dumps(g.to_dict()))
+        assert line["not_placeable_reasons"] == {"notional_cap_unset": 2}
+
+    def test_not_placeable_helper_counts_only_gate_passed_unplaceable(self):
+        intents = [{"gate_allowed": True, "allow_place": True, "gate_reasons": ["x"]},
+                   {"gate_allowed": False, "allow_place": False, "gate_reasons": ["hmm_regime: y"]},
+                   {"gate_allowed": True, "allow_place": False, "gate_reasons": ["notional_cap_unset"]},
+                   {"gate_allowed": True, "allow_place": None}]
+        assert ac.count_not_placeable_reasons(intents) == {"notional_cap_unset": 1, "unspecified": 1}
+
+    def test_review_queue_never_reports_not_placeable(self):
+        # Review actionability IS gate_allowed, so a gate-passed intent runs.
+        q = queue(mode="review")
+        for i in q["intents"]:
+            i["allow_place"] = False
+        assert run_gate(q, settings_mode="review").run
 
     def test_runnable_and_other_skips_carry_no_counts(self):
         assert run_gate().gate_blocked_checks is None
+        assert run_gate().not_placeable_reasons is None
         assert run_gate(market_open=False).gate_blocked_checks is None
-        assert "gate_blocked_checks" in run_gate().to_dict()
+        assert {"gate_blocked_checks", "not_placeable_reasons"} <= set(run_gate().to_dict())
 
     def test_near_close_skips(self):
         close = datetime(2026, 11, 10, 21, 0, tzinfo=timezone.utc)   # 16:00 ET (EST)

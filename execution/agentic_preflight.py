@@ -78,10 +78,13 @@ PREFLIGHT_FILENAME = "preflight.json"
 # 45-minute-old queue is the current signal, not an old one. 75 = 60 (cadence)
 # + 5 (a slow daemon cycle) + 10 (the gate's QUEUE_STALE_HEADROOM_MINUTES, so a
 # cycle started at the last allowed moment still reaches this check in time).
-# Price freshness is not loosened by it: quotes (DEFAULT_MAX_QUOTE_AGE_MINUTES),
-# inputs (DEFAULT_MAX_INPUT_AGE_MINUTES), the drift-vs-signal and spread vetoes
-# still apply to every BUY. Was 30 until 2026-11-16, which skipped about half
-# of the in-session ticks as ``queue_stale``.
+# The other freshness checks are not loosened by it: every intent still needs
+# a quote no older than DEFAULT_MAX_QUOTE_AGE_MINUTES and inputs no older than
+# DEFAULT_MAX_INPUT_AGE_MINUTES. For BUYs only, the spread veto (MAX_SPREAD_BPS)
+# and the drift veto still apply; the drift veto is one-sided: it vetoes a BUY
+# whose ask ran up more than MAX_DRIFT_PCT above the queue's decision_price, and
+# never vetoes a fall below it (nor any SELL). Was 30 until 2026-11-16, which
+# skipped about half of the in-session ticks as ``queue_stale``.
 DEFAULT_STALE_AFTER_MINUTES = 75.0
 # CLI defaults for the freshness checks (review finding #3). The pure
 # ``preflight()`` leaves each check off unless its caller passes a value, like

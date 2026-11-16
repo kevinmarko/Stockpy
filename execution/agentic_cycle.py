@@ -16,7 +16,9 @@ deterministic code lives here, so no "should we run?", "did it finish?" or
   missing/stale (or within 10 minutes of stale, so the cycle can finish
   before the preflight's own staleness veto), has nothing actionable
   (``all_intents_gate_blocked`` with per-check counts when every intent failed
-  the daemon's risk gate, else ``no_actionable_intents``), this queue was
+  the daemon's risk gate, ``no_placeable_intents`` with the reasons when
+  gate-passed live intents aren't ``allow_place``, ``no_actionable_intents``
+  for an empty queue), this queue was
   already handled, or every actionable intent's symbol + side was
   already sent today or was sent today and is still awaiting the operator's
   tap (``all_intents_handled``: a refreshed queue that only repeats orders
@@ -62,7 +64,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from execution.agentic_preflight import (
     DEFAULT_STALE_AFTER_MINUTES,
@@ -143,6 +145,11 @@ SKIP_NO_ACTIONABLE = "no_actionable_intents"
 # (``gate_allowed`` is not true). ``GateResult.gate_blocked_checks`` says which
 # checks blocked them, so "nothing ran" is never unexplained.
 SKIP_ALL_GATE_BLOCKED = "all_intents_gate_blocked"
+# A live queue with intents that passed the risk gate but none is
+# ``allow_place`` (e.g. ``notional_cap_unset``: no per-order cap configured).
+# ``GateResult.not_placeable_reasons`` counts why; ``gate_blocked_checks``
+# counts any gate-blocked intents alongside.
+SKIP_NO_PLACEABLE = "no_placeable_intents"
 SKIP_ALREADY_HANDLED = "already_handled"
 # Every actionable intent's (symbol, side) is already in today's placed ledger
 # or awaiting the operator's tap (latest approval event ``pending``).
@@ -222,10 +229,28 @@ def count_gate_blocked_checks(intents: Sequence[Mapping[str, Any]]) -> Dict[str,
     own name. Each check counts once per intent. A blocked intent with no
     readable reason counts under ``unspecified``, never silently dropped.
     """
+    return _count_reason_names(i for i in intents if i.get("gate_allowed") is not True)
+
+
+def count_not_placeable_reasons(intents: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """Why gate-allowed intents are not ``allow_place`` (live queues). Pure.
+
+    Only intents with ``gate_allowed is True`` and ``allow_place`` not ``True``
+    count. The queue builder appends the cause to ``gate_reasons`` (today:
+    ``notional_cap_unset`` when no per-order cap is configured; a queue-level
+    kill switch is skipped earlier by the gate), so the same name rule as
+    :func:`count_gate_blocked_checks` applies; no readable reason counts as
+    ``unspecified``.
+    """
+    return _count_reason_names(i for i in intents
+                               if i.get("gate_allowed") is True and i.get("allow_place") is not True)
+
+
+def _count_reason_names(intents: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
+    """Per-name counts over ``intents``' ``gate_reasons``: the text before the
+    first ``:``, once per intent; an intent with none counts as ``unspecified``."""
     counts: Dict[str, int] = {}
     for intent in intents:
-        if intent.get("gate_allowed") is True:
-            continue
         reasons = intent.get("gate_reasons")
         names: Set[str] = set()
         if isinstance(reasons, (list, tuple)):
@@ -252,9 +277,12 @@ class GateResult:
     mode: Optional[str] = None
     n_actionable: int = 0
     # Per-check counts of gate-blocked intents (see :func:`count_gate_blocked_checks`),
-    # set only on the ``all_intents_gate_blocked`` / ``no_actionable_intents``
+    # set only on the ``all_intents_gate_blocked`` / ``no_placeable_intents``
     # skips when some intent failed the daemon's risk gate; ``None`` otherwise.
     gate_blocked_checks: Optional[Dict[str, int]] = None
+    # Why gate-allowed intents are not placeable (see
+    # :func:`count_not_placeable_reasons`), set only on ``no_placeable_intents``.
+    not_placeable_reasons: Optional[Dict[str, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -309,12 +337,13 @@ def gate(
     started later, the preflight's own ``queue_stale`` veto would fire
     mid-cycle.
 
-    Nothing actionable: when the queue has intents and none passed the
-    daemon's risk gate (``gate_allowed`` not true), the reason is
-    ``all_intents_gate_blocked``; an empty queue, or intents that passed the
-    gate but are not ``allow_place`` in live mode, stay
-    ``no_actionable_intents``. Either way ``gate_blocked_checks`` carries the
-    per-check counts of any gate-blocked intents.
+    Nothing actionable, three distinct reasons: the queue has intents and none
+    passed the daemon's risk gate (``gate_allowed`` not true) →
+    ``all_intents_gate_blocked`` with ``gate_blocked_checks``; some passed the
+    gate but none is ``allow_place`` in a live queue →
+    ``no_placeable_intents`` with ``not_placeable_reasons`` (and
+    ``gate_blocked_checks`` for any gate-blocked ones); the queue has no
+    intents at all → ``no_actionable_intents``.
 
     ``handled`` is the set of ``(SYMBOL, side)`` pairs already dealt with
     today (see :func:`handled_intent_keys`). When every actionable intent is
@@ -361,10 +390,17 @@ def gate(
     actionable = [i for i in intents if _actionable(i, q_mode)]
     n_act = len(actionable)
     if n_act == 0:
-        blocked = count_gate_blocked_checks(intents)
-        all_blocked = bool(intents) and not any(i.get("gate_allowed") is True for i in intents)
-        return GateResult(False, SKIP_ALL_GATE_BLOCKED if all_blocked else SKIP_NO_ACTIONABLE,
-                          run_id=run_id, mode=mode, gate_blocked_checks=blocked or None)
+        if not intents:
+            return GateResult(False, SKIP_NO_ACTIONABLE, run_id=run_id, mode=mode)
+        blocked = count_gate_blocked_checks(intents) or None
+        if not any(i.get("gate_allowed") is True for i in intents):
+            return GateResult(False, SKIP_ALL_GATE_BLOCKED, run_id=run_id, mode=mode,
+                              gate_blocked_checks=blocked)
+        # Some intent passed the gate, so with nothing actionable this is a live
+        # queue (review actionability IS gate_allowed) whose intents aren't placeable.
+        return GateResult(False, SKIP_NO_PLACEABLE, run_id=run_id, mode=mode,
+                          gate_blocked_checks=blocked,
+                          not_placeable_reasons=count_not_placeable_reasons(intents) or None)
     if existing_cycle is not None:
         return GateResult(False, SKIP_ALREADY_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act)
     if handled and all(_intent_key(i) in handled for i in actionable):
