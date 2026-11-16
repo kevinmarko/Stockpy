@@ -4,11 +4,11 @@ description: >-
   Discover new trading candidates for the Stockpy Agentic Trading tab by running
   the operator's configured Robinhood broker scans, cross-referencing hits
   against this platform's own advisory engine, and writing
-  output/scan_candidates.json. Can also add a specific, operator-named
+  scan_candidates.json under settings.OUTPUT_DIR. Can also add a specific, operator-named
   candidate to watchlist.txt so the platform's advisory pipeline picks it up
   going forward. Use when the operator asks to run a scan, find new
   candidates, refresh the Agentic Trading tab's Discovery section, acts on
-  output/scan_configs.json, or asks to track/watch a discovered symbol.
+  scan_configs.json (under settings.OUTPUT_DIR), or asks to track/watch a discovered symbol.
   Read-only with respect to orders — never calls any Robinhood
   order-placement tool; that stays the robinhood-execution skill's job alone.
 ---
@@ -41,6 +41,37 @@ nobody is there to ask, and scans spend the queue's freshness budget.
 If you need Python for anything here, run it from the repo root with
 `.venv/bin/python3`, never a bare `python3`.
 
+## File locations (resolve these first -- never use repo-relative `output/`)
+
+The pipeline and webapp read these files from `settings.OUTPUT_DIR`
+(`~/.stockpy_local/output` by default), **not** from the repo's `output/`
+directory. Writing to a repo-relative `output/` is silently ignored by the
+pipeline (this happened on 2026-09-01; see
+`docs/known_issues/agentic_discovery_wrote_repo_relative_output.md`).
+
+Before reading or writing anything, resolve the real directory (from the repo root):
+
+```
+.venv/bin/python3 -c "from settings import settings; print(settings.OUTPUT_DIR)"
+```
+
+Call that `<OUTPUT_DIR>`. Then:
+
+- `<OUTPUT_DIR>/scan_configs.json` -- the file `pilots.scan_config_store.ScanConfigStore`
+  reads and the webapp edits (default path `settings.OUTPUT_DIR / "scan_configs.json"`).
+- `<OUTPUT_DIR>/scan_candidates.json` -- what `pilots.discovery` and the universe
+  builder (`pipeline/advisory_inputs.py::build_universe_detailed`) read.
+- `<OUTPUT_DIR>/KILL_SWITCH` -- `execution/kill_switch.py::KILL_SWITCH_FILE`.
+- `watchlist.txt` -- the pipeline opens the literal relative path `watchlist.txt`
+  (`main_orchestrator.py` / `pipeline/advisory_inputs.py::WATCHLIST_FILE`), so it
+  resolves against the working directory of the running daemon: the root of the
+  checkout it was launched from (`scripts/install_stack_service.command` rewrites
+  `com.investyo.stack`'s `WorkingDirectory` to the repo's real location,
+  `/Users/kevinlee/Stockpy-live` on the operator's machine). Call that `<WATCHLIST_DIR>`.
+
+The pipeline logs a WARNING when `scan_candidates.json` is more than 7 days old
+or has no parseable `generated_at`, so always write `generated_at`.
+
 ## Prerequisites (verify before doing anything else)
 
 1. The `robinhood-trading` MCP server is connected (tools `create_scan`,
@@ -60,7 +91,7 @@ If you need Python for anything here, run it from the repo root with
    repo's working directory.** Whatever it's pointed at, treat it as a
    possibly-remote system with its own state, distinct from local files you
    edit directly — see step 7.5.
-3. `output/scan_configs.json` (read via `pilots.scan_config_store.ScanConfigStore`
+3. `<OUTPUT_DIR>/scan_configs.json` (read via `pilots.scan_config_store.ScanConfigStore`
    if you want to inspect it directly, or just read the file — schema is
    `{"version": 1, "scan_configs": [{"name", "filters", "enabled", ...}]}`).
    The operator edits this from the Agentic Trading tab's Discovery section
@@ -76,7 +107,7 @@ If you need Python for anything here, run it from the repo root with
 
 - No `enabled: true` scan configs exist and the operator hasn't given you an
   ad-hoc scan definition in this conversation → nothing to run. Ask, don't guess.
-- `output/KILL_SWITCH` exists → the platform is paused. You may still run
+- `<OUTPUT_DIR>/KILL_SWITCH` exists → the platform is paused. You may still run
   read-only scans and cross-reference them (this never touches orders), but
   say so plainly and note the kill switch is active in your summary — the
   operator should know new candidates are being surfaced while the platform
@@ -89,7 +120,7 @@ If you need Python for anything here, run it from the repo root with
 
 ## Procedure
 
-1. **Load scan configs.** Read `output/scan_configs.json`. For each row with
+1. **Load scan configs.** Read `<OUTPUT_DIR>/scan_configs.json`. For each row with
    `enabled: true`, note its `name` and `filters`. If empty, follow the
    prerequisite-3 fallback above.
 2. **Run each enabled scan.** For each config: call `create_scan` (or
@@ -115,7 +146,7 @@ If you need Python for anything here, run it from the repo root with
    tracked universe, leave `action`/`conviction` as `null` — **never** invent a
    plausible-looking score. Say out loud when this happens for a candidate so
    the operator knows it's an honest gap, not a scan error.
-5. **Write `output/scan_candidates.json`.** Shape:
+5. **Write `<OUTPUT_DIR>/scan_candidates.json`.** Shape:
    ```json
    {
      "generated_at": "<UTC ISO-8601 timestamp, now>",
@@ -154,7 +185,7 @@ If you need Python for anything here, run it from the repo root with
       appending to `watchlist.txt` is always effective regardless of whether
       `WATCHLIST` is also set; there's no precedence conflict to check or ask
       the operator to resolve here.
-   2. Read `watchlist.txt` (create it if missing). Append the named
+   2. Read `<WATCHLIST_DIR>/watchlist.txt` (create it if missing). Append the named
       ticker(s), one per line, uppercase, skipping any already present
       (case-insensitive match against existing non-comment lines) — never
       duplicate. Add a `# added via agentic-discovery on <UTC date>` comment
@@ -194,7 +225,7 @@ If you need Python for anything here, run it from the repo root with
 - **Never fabricate a score.** A candidate the advisory cross-reference
   couldn't score gets `action: null`, `conviction: null` — not a guess, not a
   0.0, not a copied score from a similar symbol.
-- **Overwrite, don't merge, `scan_candidates.json`.** Each run is a fresh
+- **Overwrite, don't merge, `<OUTPUT_DIR>/scan_candidates.json`.** Each run is a fresh
   snapshot; stale candidates from a prior run should not linger silently.
 - **Only add symbols to the tracked universe when the operator names them.**
   A high score or `BUY` action is never sufficient justification on its own —
