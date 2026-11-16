@@ -14,17 +14,14 @@ feeds the universe builder (``pilots/discovery.py`` ->
 
 ``run_scan`` cross-references scan criteria against the live advisory
 engine's per-symbol ``score``/``action`` output in
-``output/state_snapshot.json`` — no hardcoded tickers. This is the same
-file the Pilots API's ``/state`` endpoint and the GUI Observability tab
-read (see ``api/state_api.py``), not a raw SQL table: this codebase has no
-live, actively-written SQL table holding a per-cycle dashboard (the legacy
-``DailySignals`` table defined in ``database_setup.py`` is not populated by
-either orchestrator — the real per-cycle signal output only ever reaches
-Google Sheets, the HTML report, and this JSON snapshot). RSI is NOT
-filterable here — it is not one of the fields the advisory engine writes
-into the snapshot (see ``reporting/state_snapshot.py``); a ``max_rsi``
-criterion is accepted but logged as unsupported rather than silently
-no-op'd or fabricated.
+``OUTPUT_DIR/state_snapshot.json`` — no hardcoded tickers. This is the
+same file the Pilots API's ``/state`` endpoint reads (see
+``api/state_api.py``), not a raw SQL table: the legacy ``DailySignals``
+table defined in ``database_setup.py`` is not populated by the daemon's
+pipeline. RSI is NOT filterable here — it is not one of the per-signal
+fields ``main_orchestrator.py`` (the only snapshot writer) puts into the
+snapshot; a ``max_rsi`` criterion is accepted but logged as unsupported
+rather than silently no-op'd or fabricated.
 
 Security: an AST guard prevents any execution/order-submission module
 from appearing in the discovery call stack.

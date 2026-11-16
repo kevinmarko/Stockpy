@@ -1,6 +1,6 @@
 # discovery_skill.run_scan clobbered the scan_candidates.json name
 
-**Status:** Fixed (2026-10-05).
+**Status:** Fixed (2026-11-16). Found 2026-10-05.
 
 ## Problem
 `skills/discovery_skill.py::run_scan` is not market discovery: it filters signals already in
