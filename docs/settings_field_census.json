@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "a77cec581463826e03a46eb416425167ecaecb08",
+    "git_commit": "0f9a3b77effc3d41083ca2f64c57f0730a86e240",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2937,7 +2937,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 379,
+    "files_scanned": 381,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2965,11 +2965,11 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 734,
+      "total_reads": 738,
       "distinct_fields": 255,
       "counts": {
-        "OUTPUT_DIR": 109,
-        "LOCAL_DATA_ROOT": 26,
+        "OUTPUT_DIR": 111,
+        "LOCAL_DATA_ROOT": 28,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
         "DEFAULT_TICKERS": 11,
@@ -3226,7 +3226,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 301,
+      "total_reads": 302,
       "distinct_fields": 171,
       "counts": {
         "FMP_API_KEY": 15,
@@ -3254,6 +3254,7 @@
         "FORECAST_SKILL_WINDOW_DAYS": 3,
         "HISTORICAL_STORE_ENABLED": 3,
         "MCP_DATABASE_URL_RO": 3,
+        "OUTPUT_DIR": 3,
         "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": 3,
         "RAG_PORTFOLIO_CONTEXT_ENABLED": 3,
         "ROBINHOOD_EXECUTION_MODE": 3,
@@ -3278,7 +3279,6 @@
         "META_LABEL_MIN_CONFIDENCE": 2,
         "OPAL_RESEARCH_PROVIDER": 2,
         "OPTIONS_RISK_FREE_RATE": 2,
-        "OUTPUT_DIR": 2,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 2,
         "SENTIMENT_LLM_VERIFICATION_ENABLED": 2,
         "SNAPSHOT_CONVICTION_DELTA_THRESHOLD": 2,

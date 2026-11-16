@@ -183,8 +183,12 @@ class EvaluationEngine:
             std_dev = float(pct_returns.std()) if len(pct_returns) > 1 else 0.0
 
             # Log metrics as structured JSON telemetry
+            # "symbol" (logging only; None when the caller did not pass one)
+            # lets observability/trade_postmortem.py join a record to a trade
+            # by symbol instead of price + dates alone.
             log_payload = {
                 "metric": "post_trade_evaluation",
+                "symbol": str(symbol).upper() if symbol else None,
                 "trade_entry_price": float(trade_entry_price) if not pd.isna(trade_entry_price) else None,
                 "entry_date": str(entry_ts.date()),
                 "exit_date": str(exit_ts.date()),
