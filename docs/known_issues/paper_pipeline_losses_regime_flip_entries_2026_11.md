@@ -1,0 +1,162 @@
+# Pipeline paper losses: regime-flip batch entries that buy the most-extended names (2026-11)
+
+**Status: diagnosed, not fixed (2026-11-16).** Read-only analysis; no code or settings changed.
+Any fix changes trading behavior (entry gating, scoring or exits), so it is feature-freeze work that
+needs the operator's explicit OK and an Implementation Plan first (`CLAUDE.md`, "Feature freeze").
+
+## Symptom
+
+At 2026-11-16 the `main_pipeline` paper book had 23 counted closed trades (freeze minimum 30) with a
+39% win rate and realized P&L of **−$2,102.95** (−$1,996 before $107 of commissions), plus 8 open
+positions at **−$1,263** unrealized. `python scripts/feature_freeze_status.py` reports both.
+
+| | Count | Average return | Total |
+|---|---|---|---|
+| Winning closed trades | 9 | +1.0% ($55) | +$499 |
+| Losing closed trades | 14 | −8.0% ($186) | −$2,602 |
+
+At a 39% win rate the book needs winners about 1.6× the size of losers to break even; they were
+about 0.3×.
+
+## What is not the cause
+
+- **Execution.** Exits filled $108 in total below `exit_context_json.price_at_decision`, almost all
+  of it LITE (−7.3%) and AMD (−3.5%) gapping down between the decision and the fill. Commissions were
+  $107. Together that is about $215 of the $2,103.
+- **Earnings, for the biggest losers.** ASML (−12.9%), TSM (−11.8%), MPC (−11.4%), MS and SYF were
+  held through an earnings date (`earnings_events`), and the paper path has no earnings blackout (the
+  agentic preflight does). But the semiconductor drop (LITE −25.6%, AMAT −16.6%, SITM −11.8%,
+  AMD −6.7%) happened before those names reported.
+
+## Root cause 1: entries fire only on HMM risk-on flips, all at once
+
+The scorer emits plenty of buyable signals: snapshots in `OUTPUT_DIR/history/` show 15–29 symbols
+per cycle with a BUY action and a positive Kelly target almost every day from 2026-10-01. Almost
+none reach the ledger, because two HMM-driven gates are closed nearly every day:
+
+1. `MacroEconomicDTO` downgrades the rules-based regime: the daemon log shows
+   `rules-based regime is RISK ON but HMM risk_on_probability=0.000 < 0.30 -- downgrading to NEUTRAL`
+   on almost every in-hours cycle. The regime-scaled Kelly target then reaches
+   `BrokerExecutionStep` as 0, and it logs `Skipping BUY <sym> — cannot size order (kelly=0.0000 …)`
+   23–90 times a day from 2026-10-14 to 2026-10-30.
+2. `PreTradeRiskGate`'s `hmm_regime` check blocks pipeline buys outright when risk-off probability
+   is above 0.80 (`risk_gate_blocks.jsonl`: 2026-10-08, 2026-10-30, 2026-11-03..13).
+
+The HMM risk-on probability is close to binary (0.00 or 1.00, with brief readings of 0.09–0.16).
+On the rare cycles where it jumps to risk-on (2026-09-30, 2026-10-09, 2026-11-02) both gates open
+and **every pending BUY executes in the same cycle**: 15 entries on 2026-10-09 and 8 on 2026-11-02
+(`paper_orders`; the excess was refused by `max_order_rate`). The probability is back near zero
+the next session (0.002 on 2026-11-03).
+
+Result: all 23 counted trades come from 4 entry days, the largest single day holding 48% of
+entries. The book is effectively 4 correlated bets, each placed on a regime reading the model
+abandons within a day. That is also why the freeze's trade count grows slowly and in bursts.
+
+## Root cause 2: the score ranks the most-extended names highest
+
+Joining each `paper_entry_snapshots.signal_score` with the price history before entry
+(`price_bars`) and the trade's result (realized for closed trades, latest close for open ones):
+
+| Compared with the trade's result | Correlation (n=23) |
+|---|---|
+| `signal_score` at entry | **−0.61** |
+| Return over the 20 trading days before entry | **−0.66** |
+| Return over the 60 trading days before entry | −0.52 |
+
+The 7 entries scored ≥ 90 averaged **−12.2%**; the 16 below 90 averaged −1.7%. Examples:
+
+| Symbol | Entry | Score | 20d before | 60d before | Result |
+|---|---|---|---|---|---|
+| MPC | 2026-10-09 | 100 | +18.1% | +55.3% | −11.4% (open) |
+| LITE | 2026-10-09 | 97 | +12.1% | +39.4% | −25.6% |
+| AMAT | 2026-10-09 | 95 | +12.2% | −12.1% | −16.6% |
+| TSM | 2026-10-09 | 100 | +7.3% | +9.2% | −11.8% (open) |
+| ASML | 2026-10-09 | 100 | +4.9% | −2.5% | −12.9% |
+| AMD | 2026-10-09 | 70 | +23.2% | +17.3% | −6.7% |
+| SHEL | 2026-11-02 | 100 | +12.9% | +22.4% | −6.7% (open) |
+
+The composite is trend/momentum-heavy (exit rationales cite Aroon and "No Uptrend"; entries cite
+"Trend: Uptrend"), so it scores the names that have already run up the most. Combined with root
+cause 1, the batch that executes when the gate opens is the most extended part of the universe.
+
+After entry, 22 of 31 positions closed below their entry price on the first full session, and 13
+never traded more than 0.5% above it.
+
+## Contributing: exits are one lagging signal
+
+22 of 23 closes are `signal_risk_reduce`; there is no stop-loss or profit target in
+`BrokerExecutionStep` (`stop_loss_pct` is computed for the dashboard from `VaR 95` but unused). The
+risk-reduce signal fires after the trend has already broken (LITE closed 1103 → 995 → 988 → 896 →
+869 before it sold at 831), while low-volatility income names (business development companies, REITs, banks) are sold at about +1% when their trend score softens. Some
+positions gave back large open gains: PBF +19.6% → −7.8%, XOM +11.0% → −0.2%, AAL +8.7% → +0.2%,
+MPC +5.5% → −11.4%.
+
+A replay of the 31 positions (23 closed + 8 open) on daily OHLC under 11 stop rules:
+
+| Stop rule | Total P&L | vs actual | Stops hit |
+|---|---|---|---|
+| None (actual, before commissions) | −$3,258 | — | 0 |
+| 3% below entry | −$1,704 | +$1,554 | 21 of 31 |
+| 5% trailing from the highest high | −$2,214 | +$1,044 | 24 |
+| 5% below entry | −$2,271 | +$987 | 18 |
+| 2× ATR(14) at entry | −$2,543 | +$715 | 18 |
+| 7–10% fixed or trailing | −$2,818 to −$3,123 | +$135 to +$440 | 10–22 |
+| 15% fixed or trailing, 3× ATR(14) | −$3,417 to −$3,495 | worse | 6–13 |
+
+Every variant still loses money. Tight stops help mainly because almost every entry fell
+immediately; the trailing stop rescues the given-back gains (MPC +$305, XOM +$251) but costs the
+low-volatility names (JPM −$365, CGBD −$262). **Stops limit the damage; they do not fix the
+entries.**
+
+Replay conventions, all chosen to favor stops slightly: stops arm from the session after entry;
+a triggered stop fills at `min(stop, open)`; trailing stops trail the highest high of earlier
+sessions only; if a stop and the real exit fall on the same day the stop wins; untriggered closed
+trades keep their real exit and open positions are marked at the latest close; cash after a stop
+sits idle; commissions ignored.
+
+## Limits of this analysis
+
+- **Small, clustered sample.** 23 closed trades from 4 entry days, mostly in one bad October week
+  for semiconductors and a weak November for energy. The correlations are strong but cannot be
+  separated from that one episode.
+- **Hindsight in the stop table.** Eleven rules were tried on the same data; treat the ranking as a
+  direction, not a parameter to adopt.
+- **Partial history.** `DailySignals` is empty on this deployment, so signal history came from the
+  `OUTPUT_DIR/history/` state snapshots (two writers until the 2026-10-12 cutover). Daemon logs
+  only reach back to 2026-10-14. The 2026-09-30 and 2026-10-01 entries predate
+  `paper_entry_snapshots` (see `paper_pipeline_trades_missing_entry_exit_context.md`), so they have
+  no entry score and are absent from the correlation table (n=23 there is the 23 snapshot rows, not
+  the 23 counted closed trades).
+- **Daily bars.** The stop replay cannot see intraday paths.
+
+## Options (not decided; each needs the operator's OK under the freeze)
+
+1. **Regime persistence before entries.** Require the HMM to hold risk-on for N sessions (or use a
+   smoothed probability) before pipeline buys, so one flip does not release the whole backlog.
+2. **Stagger the backlog.** Cap new pipeline entries per day, ranked, so entries are spread across
+   days and regimes.
+3. **Penalize extension.** Down-weight or exclude names with large recent run-ups (e.g. 20-day
+   return or distance above SMA_50), or test whether the composite's ranking holds out of sample
+   at all (the `strategy-validation` harness).
+4. **Add a protective exit.** A stop (fixed ~5% or ~2× ATR) and/or a trailing stop for
+   higher-volatility names, alongside `signal_risk_reduce`.
+5. **Earnings blackout on the paper path**, matching the agentic preflight.
+
+Measuring before changing is allowed under the freeze: for example, adding the pre-entry run-up and
+entry score to `scripts/feature_freeze_status.py`'s quality report so the pattern is tracked as
+trades accumulate.
+
+## How to reproduce
+
+All inputs are in the live DB (`settings.LOCAL_DATA_ROOT/quant_platform.db`) and `OUTPUT_DIR`:
+
+- Trades: `PaperAccountStore(readonly=True).get_full_closed_trades()` filtered to
+  `strategy_id == "main_pipeline"` (excluding trade 2, SPY, as the freeze script does), plus
+  `paper_positions` and `paper_entry_snapshots` for the same strategy.
+- Exit lag: `exit_price` vs `json.loads(exit_context_json)["price_at_decision"]`.
+- Price paths, run-ups and the stop replay: `price_bars` (`open/high/low/close`) per symbol.
+- Gate evidence: `risk_gate_blocks.jsonl` (filter `strategy_id == "main_pipeline"`, `side == "buy"`),
+  `logs/investyo.log*` (grep `downgrading to NEUTRAL` and `Skipping BUY`), and
+  `OUTPUT_DIR/history/state_snapshot_*.json` (`hmm_risk_on_probability`, `signals[].action`,
+  `signals[].kelly_target`).
+- Earnings: `earnings_events.event_date` between each trade's entry and exit.
