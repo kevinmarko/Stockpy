@@ -1505,17 +1505,35 @@ def check_paper_trading_duration(min_days: int = 90) -> CheckResult:
     )
 
 
+_VALIDATION_SUMMARY_SUFFIX = "_validation_summary.json"
+
+
+def _summary_file_strategy_id(path: Path) -> str:
+    """Strategy id implied by a ``<id>_validation_summary.json`` file name.
+
+    Strips the whole ``_validation_summary.json`` suffix (``Path.stem`` would
+    keep ``_validation_summary``). A name without the suffix is returned as is.
+    """
+    name = path.name
+    if name.endswith(_VALIDATION_SUMMARY_SUFFIX):
+        return name[: -len(_VALIDATION_SUMMARY_SUFFIX)]
+    return name
+
+
 def check_validation_reports(
     max_age_days: int = 30,
     *,
     fire_alert: bool = False,
     send_alert_fn=None,
-    registered_only: bool = False,
+    registered_only: bool = True,
 ) -> CheckResult:
-    """Verify that every strategy has a current, deployable validation report.
+    """Verify that every registered strategy has a current, deployable validation report.
 
-    Reads all ``*_validation_summary.json`` files in ``reports/``, written by
+    Reads the ``*_validation_summary.json`` files in ``reports/``, written by
     ``validation.harness.StrategyValidationHarness._write_json_summary()``.
+    By default (``registered_only=True``) only the strategies in
+    ``scripts.refresh_validations.STRATEGY_REGISTRY`` are judged; summaries
+    left behind by archived strategies are ignored.
 
     Two conditions cause a FAIL:
     * ``deployable=False`` — the strategy failed one or more gates (PBO ≥ 0.5,
@@ -1547,13 +1565,20 @@ def check_validation_reports(
         ``observability`` and to match this repo's existing lazy-import
         convention for alert dispatch call sites).
     registered_only:
-        When True, only strategies in ``scripts.refresh_validations.STRATEGY_REGISTRY``
-        are judged, and a registered strategy with no report is a problem.
-        ``reports/`` also holds summaries of strategies archived out of the
-        registry (the options desk); they are never refreshed again, so
-        counting them fails the gate forever. When the registry cannot be
-        imported this falls back to judging every file (fail closed).
-        The default (False) judges every summary file, as before.
+        When True (the default), only strategies in
+        ``scripts.refresh_validations.STRATEGY_REGISTRY`` are judged, and a
+        registered strategy with no report is a problem. ``reports/`` also
+        holds summaries of strategies archived out of the registry (the
+        options desk); they are never refreshed again, so counting them would
+        fail the gate forever. A summary's id is its ``strategy_id`` field,
+        or, when that is missing or not a non-empty string, the id in its
+        file name. An unparseable summary is a problem only when its file-name
+        id is registered; an unparseable unregistered file is skipped so a
+        corrupt orphan can never keep the gate red.
+        If the registry cannot be imported, or is empty, the check FAILS
+        closed regardless of the files (the problem is listed first) and
+        every summary file is judged instead. ``False`` judges every summary
+        file and ignores the registry.
     """
     name = "validation_reports"
     reports_dir = _REPO_ROOT / "reports"
@@ -1574,30 +1599,64 @@ def check_validation_reports(
     problems: list[str] = []
     registered: set[str] | None = None
     if registered_only:
+        registry_problem: str | None = None
         try:
             from scripts.refresh_validations import STRATEGY_REGISTRY  # noqa: PLC0415
             registered = set(STRATEGY_REGISTRY)
-        except Exception as exc:  # fail closed: judge every file
-            logger.debug("check_validation_reports: registry unavailable (%s)", exc)
+            if not registered:
+                registry_problem = "STRATEGY_REGISTRY is empty"
+        except Exception as exc:
+            registry_problem = str(exc) or type(exc).__name__
+        if registry_problem is not None:
+            # Fail closed: an unreadable/empty registry means we cannot tell
+            # which summaries are archived, so judge every file AND fail.
+            registered = None
+            logger.warning(
+                "check_validation_reports: strategy registry unavailable (%s); "
+                "judging every summary file", registry_problem,
+            )
+            problems.append(
+                f"strategy registry unavailable ({registry_problem}); "
+                "judged every summary file instead"
+            )
     seen: set[str] = set()
+    judged = 0
+    ignored = 0
     # ISO date strings compare lexicographically, so string < string is correct
     # for YYYY-MM-DD format without parsing — an efficient and dependency-free
     # staleness check.
     cutoff = (date.today() - timedelta(days=max_age_days)).isoformat()
     for f in summaries:
+        file_id = _summary_file_strategy_id(f)
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
-            strat = data.get("strategy_id", f.stem)
-            seen.add(strat)
+            if not isinstance(data, dict):
+                raise TypeError(f"expected a JSON object, got {type(data).__name__}")
+            strat = data.get("strategy_id")
+            if not isinstance(strat, str) or not strat:
+                strat = file_id
             if registered is not None and strat not in registered:
+                ignored += 1
                 continue  # archived strategy: no longer validated, not judged
             if not data.get("deployable"):
                 problems.append(f"{strat}: deployable=False")
             report_date = data.get("report_date", "")
             if report_date < cutoff:
                 problems.append(f"{strat}: report is {report_date} (older than {max_age_days}d)")
+            judged += 1
+            seen.add(strat)
         except Exception as exc:
-            problems.append(f"{f.name}: could not parse — {exc}")
+            if registered is None:
+                problems.append(f"{f.name}: could not parse — {exc}")
+            elif file_id in registered:
+                problems.append(f"{file_id}: could not parse — {exc}")
+                seen.add(file_id)  # reported here, not also as "no validation report"
+            else:
+                ignored += 1
+                logger.debug(
+                    "check_validation_reports: skipping unparseable unregistered "
+                    "summary %s (%s)", f.name, exc,
+                )
     if registered is not None:
         for missing in sorted(registered - seen):
             problems.append(f"{missing}: no validation report")
@@ -1606,9 +1665,15 @@ def check_validation_reports(
             name, False, "; ".join(problems),
             fire_alert=fire_alert, send_alert_fn=send_alert_fn,
         )
+    if registered is not None:
+        return CheckResult(
+            name, True,
+            f"All {judged} registered strategy report(s) are deployable and recent "
+            f"({ignored} unregistered summary file(s) ignored)",
+        )
     return CheckResult(
         name, True,
-        f"All {len(summaries)} strategy report(s) are deployable and recent",
+        f"All {judged} strategy report(s) are deployable and recent",
     )
 
 

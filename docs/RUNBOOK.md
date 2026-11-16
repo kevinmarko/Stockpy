@@ -459,18 +459,25 @@ network/yfinance outage, etc.) rather than someone simply forgetting to run
 it — check `logs/validations.log` on the host first.
 
 `check_validation_reports` judges only strategies in
-`scripts/refresh_validations.py::STRATEGY_REGISTRY` (the full preflight and
-`--validation-staleness-only` both pass `registered_only=True`). Summary files
-left in `reports/` by archived strategies (e.g. the retired options desk) are
-ignored, and a registered strategy with no summary file is a FAIL. If the
-registry cannot be imported the check falls back to judging every file.
+`scripts/refresh_validations.py::STRATEGY_REGISTRY` (the default, used by both
+the full preflight and `--validation-staleness-only`). Every registered
+strategy must have a `reports/<id>_validation_summary.json` that is
+`deployable=True` and dated within 30 days; a registered strategy with no
+summary file is a FAIL. Summary files left in `reports/` by strategies no
+longer in the registry (e.g. the retired options desk) are ignored, unreadable
+ones included, and the PASS line says how many registered reports were judged
+and how many unregistered files were ignored. If the registry cannot be
+imported, or is empty, the check FAILs with "strategy registry unavailable …;
+judged every summary file instead" and judges every file (fail closed) — fix
+the registry import first. A harness run for a strategy that is not in the
+registry (e.g. `main_pipeline`) does not satisfy the check.
 
 **Immediate action**:
 
 1. Do NOT weight the strategy heavily until a fresh report is generated.
-2. Re-run the harness by hand rather than waiting for next month's cron slot:
+2. Re-run the validation by hand rather than waiting for next month's cron slot:
    ```bash
-   python -m validation.harness --strategy <name> --start 2015-01-01 --end 2024-12-31
+   python -m scripts.refresh_validations --strategies <name> --workers 4
    # or, to re-run every registered strategy at once:
    ./scripts/refresh_validations.sh
    ```
@@ -1157,9 +1164,10 @@ fresh and page you if it stops working:
   cadence happen instead of relying on someone remembering to run it.
 * **Daily staleness/deployability alert** (08:00 UTC) —
   `python scripts/preflight_check.py --validation-staleness-only` re-runs
-  just the `check_validation_reports` check (>30-day-old or non-deployable
-  report → FAIL) and fires a CRITICAL alert through whatever channel(s) are
-  configured (`ALERT_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`,
+  just the `check_validation_reports` check (a registered strategy's report
+  that is missing, >30 days old or non-deployable → FAIL) and fires a
+  CRITICAL alert through whatever channel(s) are configured
+  (`ALERT_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`,
   `SLACK_WEBHOOK_URL`, `NTFY_TOPIC` — see §1.1) if it fails. This flag
   deliberately bypasses the full preflight gate's `ADVISORY_ONLY` auto-skip
   (`check_validation_reports` is normally skipped there because it's framed

@@ -84,6 +84,8 @@ intentional and validated by the strategy harness.
   against the default MACD period settings.
 
 
+## Backtest Validation (`macd_trend`)
+
 ### 2026-08-18 Full Validation Run (`macd_trend`, rebased onto `main`)
 
 | Metric | Result |
@@ -95,16 +97,18 @@ intentional and validated by the strategy harness.
 | **Deployable** | ✅ True |
 
 
-## 2026-11-15 re-run: `macd_trend` is now `deployable=False`
+### 2026-11-15 re-run: `macd_trend` is now `deployable=False`
 
 Monthly refresh was overdue (last reports 2026-09-26), so `python -m scripts.refresh_validations --workers 4` was re-run against real FMP data for all 20 registered strategies (universe coverage 100% for every one, so this is not the concurrent-throttling artefact documented in `docs/VALIDATION_STRATEGY_FIX_LOG.md`). No threshold, filter or parameter was changed; this is a measured outcome of extending the sample to 2026-11-13.
 
-| Metric | Earlier run in this file (pre-09-26) | 2026-11-15 | Gate |
+| Metric | 2026-09-26 | 2026-11-15 | Gate |
 |---|---|---|---|
-| Sharpe | not recorded here | 0.560 | > 0.50 ✅ |
+| Sharpe | 0.568 | 0.560 | > 0.50 ✅ |
 | PBO | 0.0444 | 0.0444 | < 0.50 ✅ |
-| DSR | 0.9558 | **0.9493** | > 0.95 ❌ |
-| MaxDD | 14.8% | 15.5% | < 30% ✅ |
-| `deployable` | True (also True in the 2026-09-26 report) | **False** | |
+| DSR | 0.9519 | **0.9493** | > 0.95 ❌ |
+| MaxDD | 15.2% | 15.5% | < 30% ✅ |
+| `deployable` | True | **False** | |
 
-The only failing gate is DSR, by 0.0007 — a borderline miss, not a collapse. Reported honestly as `deployable=False`; the gate was not loosened.
+Source for the 2026-09-26 column: `reports/history/macd_trend_validation_history.jsonl`, 2026-09-26 row (measured: PBO 0.04444, DSR 0.95194, Sharpe 0.56774, MaxDD 0.15162).
+
+The only failing gate is DSR, by 0.0007 — a borderline miss, not a collapse. For context, the 2026-08-18 run above read DSR 0.9558 (Sharpe 0.5789, PBO 0.0444, MaxDD 14.80%), so DSR has read 0.9558 → 0.9519 → 0.9493 across the 2026-08-18, 2026-09-26 and 2026-11-15 runs with PBO unchanged at 0.0444. Reported honestly as `deployable=False`; the gate was not loosened.
