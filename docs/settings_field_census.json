@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "950fe1101aaff6a45a99ec0c558cb4156bf44475",
+    "git_commit": "878709843ab9abe5d1127940c105284cb0376534",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -929,8 +929,8 @@
     }
   },
   "env_io_lists": {
-    "allowed_keys_len": 345,
-    "allowed_keys_unique_len": 345,
+    "allowed_keys_len": 347,
+    "allowed_keys_unique_len": 347,
     "allowed_keys_duplicates": {},
     "allowed_keys_duplicate_total_extra": 0,
     "secret_keys_len": 42,
@@ -991,8 +991,8 @@
   "partition": {
     "counts": {
       "SECRET": 36,
-      "IN_ALLOWED_KEYS": 345,
-      "UNCLASSIFIED": 11
+      "IN_ALLOWED_KEYS": 347,
+      "UNCLASSIFIED": 9
     },
     "secret": [
       "ALERT_EMAIL_FROM",
@@ -1070,7 +1070,9 @@
       "DAEMON_AGENTIC_QUEUE_MODE",
       "DAEMON_SHUTDOWN_TIMEOUT_SECONDS",
       "DAILY_LOSS_LIMIT_PCT",
+      "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT",
       "DATA_FETCH_MAX_CONCURRENCY",
+      "DATA_FETCH_PARTIAL_MIN_COVERAGE",
       "DATA_FETCH_TASK_TIMEOUT_SECONDS",
       "DATA_FRESHNESS_TTL_SECONDS",
       "DB_MAX_OVERFLOW",
@@ -1381,8 +1383,6 @@
     ],
     "unclassified": [
       "ALERT_FILE_PATH",
-      "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT",
-      "DATA_FETCH_PARTIAL_MIN_COVERAGE",
       "GCLOUD_BIN",
       "GRAVITY_AI_RUNNER_OUTPUT_PATH",
       "LLM_COMMENTARY_CACHE_PATH",
@@ -1398,18 +1398,6 @@
         "in_excluded_from_gui": true,
         "settings_py_line": 1620,
         "description": "Absolute path for JSON-lines alert log file. None = disabled."
-      },
-      {
-        "field": "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT",
-        "in_excluded_from_gui": false,
-        "settings_py_line": 2424,
-        "description": "When a fundamentals or technical batch fetch in fetch_all_data_async() hits DATA_FETCH_TASK_TIMEOUT_SECONDS, keep the symbols that finished before the deadline instead of discarding the whole batch..."
-      },
-      {
-        "field": "DATA_FETCH_PARTIAL_MIN_COVERAGE",
-        "in_excluded_from_gui": false,
-        "settings_py_line": 2435,
-        "description": "Minimum fraction of requested symbols (benchmarks included) a timed-out technical-bars batch must have finished for DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT to keep it. Below this the batch is discarded ..."
       },
       {
         "field": "GCLOUD_BIN",
@@ -1471,10 +1459,7 @@
       "SYNC_WATCHLIST_FILES",
       "WATCH_RULES_FILE"
     ],
-    "unclassified_not_covered_anywhere": [
-      "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT",
-      "DATA_FETCH_PARTIAL_MIN_COVERAGE"
-    ]
+    "unclassified_not_covered_anywhere": []
   },
   "secret_sanity": {
     "phantom_secret_keys": [

@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `950fe1101aaff6a45a99ec0c558cb4156bf44475`
+- Measured at commit: `878709843ab9abe5d1127940c105284cb0376534`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -59,7 +59,7 @@ A future kind-derivation switch needs an explicit branch for each of these:
 
 | Name | len() | len(set()) | Note |
 |---|---|---|---|
-| `ALLOWED_KEYS` | 345 | 345 | 0 duplicate entries (clean) |
+| `ALLOWED_KEYS` | 347 | 347 | 0 duplicate entries (clean) |
 | `SECRET_KEYS` | 42 | 41 | 1 duplicate entries |
 | `_JSON_KEYS` | 11 | 11 | frozenset |
 | `EXCLUDED_FROM_GUI` | 9 | 9 | frozenset; third classification bucket |
@@ -73,18 +73,16 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 | Bucket | Count | Definition |
 |---|---|---|
 | `SECRET` | 36 | in `env_io.SECRET_KEYS` |
-| `IN_ALLOWED_KEYS` | 345 | in `env_io.ALLOWED_KEYS` |
-| `UNCLASSIFIED` | 11 | in neither |
+| `IN_ALLOWED_KEYS` | 347 | in `env_io.ALLOWED_KEYS` |
+| `UNCLASSIFIED` | 9 | in neither |
 
-Of the 11 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **2** are accounted for nowhere.
+Of the 9 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
 
 ### Every `UNCLASSIFIED` field
 
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
 | `ALERT_FILE_PATH` | L1620 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT` | L2424 | **no** | When a fundamentals or technical batch fetch in fetch_all_data_async() hits DATA_FETCH_TASK_TIMEOUT_SECONDS, keep the symbols that finished before the deadline instead of discarding the whole batch... |
-| `DATA_FETCH_PARTIAL_MIN_COVERAGE` | L2435 | **no** | Minimum fraction of requested symbols (benchmarks included) a timed-out technical-bars batch must have finished for DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT to keep it. Below this the batch is discarded ... |
 | `GCLOUD_BIN` | L5003 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
 | `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L4315 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
 | `LLM_COMMENTARY_CACHE_PATH` | L4116 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
