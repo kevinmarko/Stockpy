@@ -70,7 +70,14 @@ it on to the Scout, Analyst and Trader from its saved
 that every Robinhood/investyo MCP response is captured automatically during a
 cycle: instead of re-typing a response into a file they run
 `.venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool <tool name without prefix> --out <name>.json [--where key=value]`
-and fall back to writing the file by hand only if it exits 2.
+and fall back to writing the file by hand only if it exits 2. The capture hook
+is project-wide (another session's MAIN-account call made during the cycle is
+captured too), so for every account-scoped tool — `get_portfolio`,
+`get_equity_positions`, `get_equity_orders`, `get_trade_approvals`,
+`get_trade_approval_setting` — the assemble call **must** pass
+`--where account_number=<the Agentic account number>`; without it, assemble
+refuses (exit 2, nothing written) whenever the captured calls span several
+accounts.
 
 ### 2a. `risk` — `rh-risk-manager` (always first)
 
@@ -78,7 +85,10 @@ The queue's staleness clock is already running, so the live-account check goes
 first. Tell it: run_id; this is the unattended cycle; save its four input
 files, `open_orders.json` (ALL of the Agentic account's open orders from
 `get_equity_orders`, no `agent_initiated` filter so hand-placed resting BUYs
-count, every page) **and** `earnings.json` in this run's own folder
+count, every page; fetched **before** the quotes, because `quotes.json` must
+also quote every symbol with an open BUY in it — the preflight prices open BUYs
+from this cycle's quotes, and an unpriced open BUY vetoes every BUY as
+`open_orders_unavailable`) **and** `earnings.json` in this run's own folder
 `$OUTPUT_DIR/agentic/<run_id>/inputs/` (never the shared `agentic/inputs/`);
 **always** build `earnings.json` from `get_earnings_calendar` for every BUY
 symbol in the queue and run the preflight with

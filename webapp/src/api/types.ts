@@ -3240,6 +3240,13 @@ export interface AgenticApprovalRow {
   /** Quoted only when the run's validator accepted it; otherwise null. */
   thesis: string | null;
   invalidation: string | null;
+  /**
+   * Pending rows only: true when the latest event was recorded before today
+   * (UTC) or at an unreadable time. Only a running agent cycle refreshes
+   * approval states, so Robinhood has probably expired it; such rows are not
+   * counted in `n_pending`. Absent on decided (`recent`) rows.
+   */
+  unconfirmed?: boolean;
 }
 
 /** The latest unattended /rh-agentic-cycle run (cycle.json). */
@@ -3253,6 +3260,12 @@ export interface AgenticCycleStatus {
   failed_stage: string | null;
   reason: string | null;
   summary_title: string | null;
+  /**
+   * True when `status` is still "running" long past the launcher's hard
+   * timeout (+15 min): the launcher was likely interrupted. False when the
+   * start time is unreadable (never guessed).
+   */
+  stalled: boolean;
 }
 
 /**
@@ -3275,7 +3288,10 @@ export interface AgenticBurnin {
 export interface AgenticApprovals {
   pending: AgenticApprovalRow[];
   recent: AgenticApprovalRow[];
+  /** Pending rows recorded today (UTC) — the ones really waiting on the operator. */
   n_pending: number;
+  /** Pending rows last recorded on an earlier day (`unconfirmed: true`); not in `n_pending`. */
+  n_unconfirmed: number;
   last_cycle: AgenticCycleStatus | null;
   /** Null until the Reviewer has run once. */
   burnin: AgenticBurnin | null;

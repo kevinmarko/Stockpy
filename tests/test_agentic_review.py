@@ -123,6 +123,20 @@ class TestFills:
         fills, unresolved = ar.fills_from_mcp([order(symbol=None)])
         assert fills == [] and unresolved == 1
 
+    @pytest.mark.parametrize("state", ["ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_CANCELLED", "Cancelled"])
+    def test_prefixed_partial_fill_state_is_recognised(self, state):
+        row = order("F", state=state, qty="3", price="10.50", side="SIDE_BUY")
+        fills, unresolved = ar.fills_from_mcp([row])
+        assert unresolved == 0 and len(fills) == 1
+        assert (fills[0].symbol, fills[0].side, fills[0].quantity) == ("F", "buy", 3.0)
+        assert row["state"] == state and row["side"] == "SIDE_BUY"   # caller's dict untouched
+
+    def test_prefixed_states_in_traded_shares(self):
+        assert ar._traded_shares(order(state="ORDER_STATE_FILLED"))
+        assert ar._traded_shares(order(state="ORDER_STATE_CANCELLED", qty="2"))
+        assert not ar._traded_shares(order(state="ORDER_STATE_CANCELLED", qty="0"))
+        assert ar.fills_from_mcp([order(symbol=None, state="ORDER_STATE_PARTIALLY_FILLED", qty="2")]) == ([], 1)
+
     def test_pages_list_and_bare_dict(self):
         assert len(ar.orders_from_mcp([orders_payload(order()), orders_payload(order("F"))])) == 2
         assert len(ar.orders_from_mcp({"orders": [order()]})) == 1
@@ -424,6 +438,70 @@ class TestSince:
         _prior_review(tmp_path, rows=[order()], merged=False)
         assert ar.fetch_since(DAY, tmp_path)["since"] == "2026-11-18"
 
+    def _raw_fallback(self, tmp, since_json):
+        """A review whose merged cache was never written: only its raw orders.json is left."""
+        folder = _prior_review(tmp, rows=[order()], merged=False)
+        if since_json is not None:
+            (folder / "inputs" / ar.SINCE_FILENAME).write_text(since_json)
+        return folder
+
+    @pytest.mark.parametrize("since_json", ['{"since": "2026-11-15"}', "{corrupt"])
+    def test_raw_fallback_after_an_incremental_fetch_is_incomplete(self, tmp_path, since_json):
+        """A partial orders.json must never pass for the whole history."""
+        self._raw_fallback(tmp_path, since_json)
+        rows, complete, err = ar.load_order_cache(DAY0, tmp_path)
+        assert rows and complete is False and err is None
+        ans = ar.fetch_since(DAY, tmp_path)
+        assert ans["since"] is None and "incomplete" in ans["reason"]
+
+    @pytest.mark.parametrize("since_json", [None, '{"since": null, "cache_day": null}'])
+    def test_raw_fallback_after_a_full_fetch_is_complete(self, tmp_path, since_json):
+        self._raw_fallback(tmp_path, since_json)
+        assert ar.load_order_cache(DAY0, tmp_path)[1] is True
+        assert ar.fetch_since(DAY, tmp_path)["since"] == "2026-11-18"
+
+    def test_unsaved_merged_cache_after_incremental_fetch_refetches_everything(self, tmp_path):
+        """End to end: today's merged cache can't be written, so tomorrow fetches every order."""
+        _prior_review(tmp_path, rows=[order("F", id="o-old")])
+        ar.record_since(DAY, ar.fetch_since(DAY, tmp_path), tmp_path)        # incremental
+        save_inputs(tmp_path, orders_payload(order(id="o-T")))
+        real = ar._write_json_atomic
+
+        def failing(path, data):
+            if path.name == ar.ORDERS_CACHE_FILENAME:
+                raise OSError("disk full")
+            real(path, data)
+
+        with mock.patch.object(ar, "_write_json_atomic", side_effect=failing):
+            res = ar.run_review(day=DAY, output_dir=tmp_path, now=NOW, max_notional=200)
+        assert "merged cache not saved" in res.review["orders_cache"]["note"]
+        assert ar.fetch_since(date(2026, 11, 21), tmp_path)["since"] is None
+
+    @pytest.mark.parametrize("state", ["expired", "voided", "deleted", "ORDER_STATE_FILLED",
+                                       "ORDER_STATE_CANCELLED", "Rejected"])
+    def test_closed_states_do_not_pin_since(self, tmp_path, state):
+        _prior_review(tmp_path, rows=[order("A", state=state, created_at="2026-11-01T15:00:00+00:00")])
+        ans = ar.fetch_since(DAY, tmp_path)
+        assert ans["since"] == "2026-11-18" and ans["since_age_days"] == 0
+
+    def test_prefixed_open_state_still_pins_since(self, tmp_path):
+        _prior_review(tmp_path, rows=[order("A", state="ORDER_STATE_QUEUED",
+                                            created_at="2026-11-14T15:00:00+00:00")])
+        ans = ar.fetch_since(DAY, tmp_path)
+        assert ans["since"] == "2026-11-14" and ans["since_age_days"] == 4
+
+    def test_open_order_older_than_the_limit_fetches_everything(self, tmp_path):
+        """An order stuck open must not silently widen the window: null, with the reason."""
+        _prior_review(tmp_path, rows=[order("A", state="queued", created_at="2026-10-18T15:00:00+00:00")])
+        ans = ar.fetch_since(DAY, tmp_path)
+        assert ans["since"] is None and ans["since_age_days"] == 31
+        assert ans["reason"] == f"open order older than {ar.MAX_OPEN_ORDER_AGE_DAYS} days: fetch every order"
+
+    def test_open_order_at_the_limit_still_incremental(self, tmp_path):
+        _prior_review(tmp_path, rows=[order("A", state="queued", created_at="2026-10-19T15:00:00+00:00")])
+        ans = ar.fetch_since(DAY, tmp_path)
+        assert ans["since"] == "2026-10-19" and ans["since_age_days"] == ar.MAX_OPEN_ORDER_AGE_DAYS
+
     def test_cli_prints_and_records(self, tmp_path, capsys):
         _prior_review(tmp_path, rows=[order()])
         assert ar.main(["--output-dir", str(tmp_path), "since", "--day", DAY.isoformat()]) == 0
@@ -489,6 +567,22 @@ class TestMergeOrders:
         res = ar.run_review(day=DAY, output_dir=tmp_path, now=NOW, max_notional=200)
         assert res.review["orders_cache"]["status"] == "none"
         assert res.review["orders"]["from_cache"] == 0
+
+
+class TestQuotePages:
+    def test_two_page_quotes_give_last_prices(self, tmp_path):
+        """The Reviewer batches get_equity_quotes and saves the raw responses as a list."""
+        make_run(tmp_path, "20261110T150000Z", mode="live", verdicts=[
+            PASS_T, {**PASS_T, "client_order_id": "c-F", "symbol": "F"}])
+        place(tmp_path)
+        place(tmp_path, sym="F", coid="c-F", aid="a-F", ref="ref-2")
+        for aid in ("a-T", "a-F"):
+            rs.append_approval_event({"approval_id": aid, "state": "approved"}, output_dir=tmp_path)
+        save_inputs(tmp_path, orders_payload(order(), order("F", price="10.00")),
+                    [quotes_payload(T=22.0), quotes_payload(F=11.0)])
+        res = ar.run_review(day=DAY, output_dir=tmp_path, now=NOW, max_notional=200)
+        last = {o["symbol"]: o.get("last_price") for o in res.review["outcomes"]}
+        assert last == {"T": 22.0, "F": 11.0}
 
 
 class TestPush:

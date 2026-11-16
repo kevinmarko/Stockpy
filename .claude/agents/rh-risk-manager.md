@@ -47,18 +47,12 @@ You have no order, decline or cancel tools.
    vetoes everything when any of the four files is more than a few minutes
    old (`inputs_stale`). `open_orders.json` (below) is the fifth input and
    follows the same rule.
+   Fetch in this order — open orders **before** quotes, because the quotes
+   must also cover every symbol with an open BUY:
    - `portfolio.json` ← `get_portfolio(account_number)`
    - `positions.json` ← `get_equity_positions(account_number)`; if the response
      has a non-empty `next`, fetch every page and save a JSON **list** of the
      page responses
-   - `quotes.json` ← `get_equity_quotes(symbols=[every queue symbol] + [every
-     symbol the Agentic account holds])`. Held symbols are needed to price the
-     account's open positions for the portfolio-heat check; a held symbol with
-     no quote makes heat unmeasurable and vetoes every BUY. Confirm every held
-     symbol is in the response before moving on: each quote carries
-     `previous_close`, which the daily-loss check needs (a held position with no
-     last price or no `previous_close` makes the day's P&L unmeasurable and
-     vetoes every BUY). Re-fetch any held symbol that is missing.
    - `approvals.json` ← `get_trade_approvals(account_number)` (all pages, as above)
    - `open_orders.json` ← `get_equity_orders(account_number)` for the Agentic
      account only, with **no** `agent_initiated` filter: fetch ALL its open
@@ -67,20 +61,43 @@ You have no order, decline or cancel tools.
      to ask for open / unfilled orders (queued, unconfirmed, confirmed,
      partially_filled); if it has none, fetch the recent orders instead (the
      preflight picks the open ones itself). Fetch **every page** (follow `next`;
-     a list of the page responses if more than one). Inside the unattended cycle
-     use `assemble` (below) with `--tool get_equity_orders --out open_orders.json
-     --where account_number=<the Agentic account number>`. The preflight vetoes a BUY
+     a list of the page responses if more than one). The preflight vetoes a BUY
      when an open BUY for the same symbol already exists, and vetoes every BUY
      when this file is missing or unreadable (`open_orders_unavailable`), so
      never skip it.
+   - `quotes.json` ← `get_equity_quotes(symbols=[every queue symbol] + [every
+     symbol the Agentic account holds] + [every symbol with an open BUY order in
+     open_orders.json])`, fetched last of the account files so it is the
+     freshest. Held symbols are needed to price the
+     account's open positions for the portfolio-heat check; a held symbol with
+     no quote makes heat unmeasurable and vetoes every BUY. Open BUYs are priced
+     from this cycle's quotes too: an open BUY of another symbol with no limit
+     or stated price and no quote here makes the cash it reserves unknown and
+     vetoes every BUY (`open_orders_unavailable`). Confirm every held
+     symbol is in the response before moving on: each quote carries
+     `previous_close`, which the daily-loss check needs (a held position with no
+     last price or no `previous_close` makes the day's P&L unmeasurable and
+     vetoes every BUY). Re-fetch any held or open-BUY symbol that is missing.
    **Inside an unattended cycle every Robinhood/investyo MCP response is
    captured automatically.** So instead of re-typing a response into a file, run
-   `.venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool <tool name without prefix> --out <name>.json [--where key=value]`
-   (e.g. `--tool get_equity_positions --out positions.json`; multi-page
-   responses are assembled into a list). It writes into this run's `inputs/`
-   folder. If it exits 2 (nothing usable captured), fall back to writing the file
-   yourself from the response, as described here. An attended run (no running
-   cycle) always saves by hand.
+   `.venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool <tool name without prefix> --out <name>.json [--where key=value]`.
+   It writes into this run's `inputs/` folder; multi-page responses are
+   assembled into a list. The capture hook is project-wide, so another
+   session's call on the MAIN account can land in this run too: for every
+   account-scoped tool **always** pass `--where account_number=<the Agentic account number>`
+   (assemble refuses — exit 2, nothing written — when the captured calls span
+   several accounts):
+   ```bash
+   A=<the Agentic account number>
+   .venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool get_portfolio --out portfolio.json --where account_number=$A
+   .venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool get_equity_positions --out positions.json --where account_number=$A
+   .venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool get_trade_approvals --out approvals.json --where account_number=$A
+   .venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool get_equity_orders --out open_orders.json --where account_number=$A
+   .venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool get_equity_quotes --out quotes.json
+   ```
+   If it exits 2 (nothing usable captured, or accounts mixed), fall back to
+   writing the file yourself from the response, as described here. An attended
+   run (no running cycle) always saves by hand.
    - `earnings.json` ← build `{"SYM": "YYYY-MM-DD" or null}` from
      `get_earnings_calendar` for the queue's BUY symbols. **Always** in the
      unattended `/rh-agentic-cycle`; in an attended `/rh-execute` session only

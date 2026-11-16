@@ -1106,20 +1106,25 @@ def evaluate(
     # ──────────────────────────────────────────────────────────────────────────
     is_holding = position is not None and position.quantity > 0
     unrealized_pl_pct = 0.0
-    dividends_received = 0.0
+    # None = unknown (an Agentic-account position: the Robinhood MCP does not
+    # report per-position dividends; execution/agentic_holdings.py). Unknown
+    # means no dividend adjustment of the cost basis and no dividends-received
+    # hold bias -- the same decision as $0 -- and the rationale says
+    # "unknown" instead of citing a $0 that was never measured (CONSTRAINT #4).
+    dividends_received: Optional[float] = 0.0
     dividend_yield = fund_dto.dividend_yield or 0.0
 
     if is_holding:
         # Total-return cost basis: reduce raw avg cost by dividends-per-share so
         # the P&L reflects the full economic gain (price + income).
+        dividends_received = position.dividends_received
         divs_per_share = (
-            position.dividends_received / position.quantity
-            if position.quantity > 0
+            dividends_received / position.quantity
+            if dividends_received is not None and position.quantity > 0
             else 0.0
         )
         effective_cost = max(0.01, position.average_cost - divs_per_share)
         unrealized_pl_pct = ((current_price - effective_cost) / effective_cost) * 100.0
-        dividends_received = position.dividends_received
 
     # Classify forecast direction (symmetric — A3)
     is_bearish_forecast = False
@@ -1132,7 +1137,8 @@ def evaluate(
     # Derive flags for holding-aware rules
     _high_yield_holder = is_holding and (
         dividend_yield >= CONFIG["dividend_yield_hold_bias_threshold"]
-        or dividends_received >= CONFIG["dividend_total_received_hold_bias_usd"]
+        or (dividends_received is not None
+            and dividends_received >= CONFIG["dividend_total_received_hold_bias_usd"])
     )
     _significant_gain = (
         is_holding and unrealized_pl_pct >= CONFIG["unrealized_gain_hold_bias_pct"]
@@ -1190,7 +1196,7 @@ def evaluate(
                 final_conviction = max(final_conviction, CONFIG["conviction_hold"])
                 holding_override_reason = (
                     f"Forward dividend yield of {dividend_yield * 100:.1f}% "
-                    f"(${dividends_received:.0f} cumulative dividends received) "
+                    f"({_dividends_received_text(dividends_received)}) "
                     f"supports retaining this position on a neutral signal. "
                     f"Dividend compounding reduces effective cost basis over time."
                 )
@@ -1691,6 +1697,13 @@ def _clamp_and_report(
     return final_pct, binding is not None, binding
 
 
+def _dividends_received_text(dividends_received: Optional[float]) -> str:
+    """``$N cumulative dividends received``, or an honest "unknown" for None."""
+    if dividends_received is None:
+        return "cumulative dividends received unknown"
+    return f"${dividends_received:.0f} cumulative dividends received"
+
+
 def _build_rationale(
     symbol: str,
     action: str,
@@ -1701,7 +1714,7 @@ def _build_rationale(
     current_price: float,
     unrealized_pl_pct: float,
     dividend_yield: float,
-    dividends_received: float,
+    dividends_received: Optional[float],
     is_holding: bool,
     holding_override_reason: str,
     rsi: Optional[float],
@@ -1796,7 +1809,7 @@ def _build_rationale(
             drivers.append(
                 f"existing position shows a {abs(unrealized_pl_pct):.1f}% unrealised "
                 f"{gain_loss} on a dividend-adjusted cost basis "
-                f"(${dividends_received:.0f} cumulative dividends received)"
+                f"({_dividends_received_text(dividends_received)})"
             )
         if dividend_yield >= CONFIG["dividend_yield_hold_bias_threshold"] and not holding_override_reason:
             drivers.append(

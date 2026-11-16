@@ -13,6 +13,13 @@ write under ``settings.OUTPUT_DIR``:
 
 Honesty rules (CONSTRAINT #4): a state shown here is the **last state the agent
 recorded**, not a live Robinhood read; the response says when it was recorded.
+A ``pending`` row whose latest event was recorded before today (UTC), or at
+an unreadable time, is flagged ``unconfirmed``: only a running cycle refreshes
+approval states, so Robinhood has probably expired it; it is listed but not
+counted in ``n_pending`` (``n_unconfirmed`` counts it). ``last_cycle.stalled``
+is true when a cycle still says ``running`` long after any launch could have
+lasted (its launcher likely died); an unreadable ``started_at`` is never
+called stalled.
 A thesis is quoted only when that run's ``cycle.json`` lists it in
 ``valid_thesis_ids`` (the validator accepted it); otherwise ``thesis`` is null.
 Never raises (CONSTRAINT #6): a missing or corrupt file degrades to empty lists.
@@ -22,12 +29,27 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
 DECIDED_STATES = ("approved", "declined", "expired", "auto_approved", "unknown")
+# A "running" cycle older than the launcher's hard timeout plus this margin
+# cannot still be running: its launcher was interrupted before it could record
+# the outcome.
+STALLED_CYCLE_MARGIN = timedelta(minutes=15)
+
+
+def _parse_ts(ts: Any) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _out(output_dir: Optional[Any]) -> Path:
@@ -62,12 +84,19 @@ def _thesis_for(run_id: Optional[str], coid: Optional[str], out: Path,
             "invalidation": str(t.get("invalidation") or "") or None}
 
 
-def build_approvals_view(output_dir: Optional[Any] = None, *, recent_limit: int = 10) -> Dict[str, Any]:
-    """``{pending, recent, last_cycle, n_pending, note}`` for the webapp card."""
+def build_approvals_view(output_dir: Optional[Any] = None, *, recent_limit: int = 10,
+                         now: Optional[datetime] = None) -> Dict[str, Any]:
+    """``{pending, recent, last_cycle, n_pending, n_unconfirmed, burnin, note}`` for the webapp card.
+
+    ``n_pending`` counts only pending rows recorded today (UTC); older ones carry
+    ``unconfirmed: true`` and are counted in ``n_unconfirmed`` instead.
+    """
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     view: Dict[str, Any] = {
         "pending": [],
         "recent": [],
         "n_pending": 0,
+        "n_unconfirmed": 0,
         "last_cycle": None,
         "burnin": None,
         "note": ("States are the last ones the Trader agent recorded; the Robinhood app "
@@ -105,12 +134,22 @@ def build_approvals_view(output_dir: Optional[Any] = None, *, recent_limit: int 
             base.update(_thesis_for(p.get("run_id"), p.get("client_order_id"), out, cache))
             return base
 
-        pending = [row(a) for a, ev in latest.items() if ev.get("state") == "pending"]
+        today = now.date()
+        pending = []
+        for a, ev in latest.items():
+            if ev.get("state") != "pending":
+                continue
+            r = row(a)
+            seen = _parse_ts(ev.get("ts"))
+            # Unreadable time -> we cannot say it is fresh, so it is unconfirmed.
+            r["unconfirmed"] = seen is None or seen.astimezone(timezone.utc).date() != today
+            pending.append(r)
         pending.sort(key=lambda r: str(r.get("submitted_at") or ""), reverse=True)
         decided = [row(a) for a, ev in latest.items() if ev.get("state") in DECIDED_STATES]
         decided.sort(key=lambda r: str(r.get("recorded_at") or ""), reverse=True)
         view["pending"] = pending
-        view["n_pending"] = len(pending)
+        view["n_unconfirmed"] = sum(1 for r in pending if r["unconfirmed"])
+        view["n_pending"] = len(pending) - view["n_unconfirmed"]
         view["recent"] = decided[: max(0, recent_limit)]
 
         cyc = latest_cycle(out)
@@ -121,10 +160,25 @@ def build_approvals_view(output_dir: Optional[Any] = None, *, recent_limit: int 
             }
             summary = cyc.get("summary") if isinstance(cyc.get("summary"), Mapping) else None
             view["last_cycle"]["summary_title"] = summary.get("title") if summary else None
+            view["last_cycle"]["stalled"] = _is_stalled(cyc, now)
         view["burnin"] = _burnin_summary(out)
     except Exception as exc:
         logger.warning("agentic_approvals: view unavailable (%s)", exc)
     return view
+
+
+def _is_stalled(cyc: Mapping[str, Any], now: datetime) -> bool:
+    """True when the cycle still says ``running`` past the launcher's hard timeout + margin.
+
+    An unparseable ``started_at`` is never called stalled (we cannot tell).
+    """
+    if cyc.get("status") != "running":
+        return False
+    started = _parse_ts(cyc.get("started_at"))
+    if started is None:
+        return False
+    from execution.agentic_cycle import LAUNCH_TIMEOUT_SECONDS
+    return now - started > timedelta(seconds=LAUNCH_TIMEOUT_SECONDS) + STALLED_CYCLE_MARGIN
 
 
 def _burnin_summary(out: Path) -> Optional[Dict[str, Any]]:

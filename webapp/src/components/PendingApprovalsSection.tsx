@@ -1,8 +1,9 @@
 import { api } from "../api/client";
 import { useApi } from "../hooks/useApi";
+import { useAutoPoll } from "../hooks/useAutoPoll";
 import type { AgenticApprovalRow, AgenticApprovals, AgenticBurnin, AgenticCycleStatus } from "../api/types";
 import { Chip, EmptyState, ErrorState, Loading, Notice, StaleDataNotice } from "./ui";
-import { timeAgo } from "../format";
+import { fmtDate, timeAgo } from "../format";
 import { theme } from "../theme";
 
 /**
@@ -15,12 +16,23 @@ import { theme } from "../theme";
  * Robinhood app (an agent or API can never approve), and the states shown are
  * the last ones the Trader agent recorded, not a live Robinhood read, which
  * the card says.
+ *
+ * Refreshes itself on the shared "portfolio" auto-poll cadence (the endpoint
+ * only reads local files, so it is cheap and never logs in to Robinhood), and
+ * also whenever the parent bumps `refreshToken`. A background poll never
+ * blanks a card that already has data: <Loading> shows only before the first
+ * response.
+ *
+ * A pending row last recorded before today (UTC) is `unconfirmed`: only a
+ * running agent cycle refreshes approval states, so Robinhood has probably
+ * expired it. It is listed with a muted chip and NOT counted as waiting.
  */
 export function PendingApprovalsSection({ refreshToken }: { refreshToken: number }) {
   const { data, loading, error, status, stale, cachedAt, reload } = useApi<AgenticApprovals>(
     () => api.getAgenticApprovals(),
     [refreshToken]
   );
+  useAutoPoll(reload, "portfolio", { hasError: error != null });
 
   return (
     <section className="card card-pad" data-testid="pending-approvals" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
@@ -31,7 +43,14 @@ export function PendingApprovalsSection({ refreshToken }: { refreshToken: number
             <Chip
               label={`${data.n_pending} waiting`}
               tone={data.n_pending > 0 ? "caution" : "muted"}
-              title="Orders sent to your phone that you haven't approved or declined yet (as last recorded)."
+              title="Orders sent to your phone today that you haven't approved or declined yet (as last recorded)."
+            />
+          )}
+          {data && data.n_unconfirmed > 0 && (
+            <Chip
+              label={`${data.n_unconfirmed} unconfirmed`}
+              tone="muted"
+              title="Sent on an earlier day and last seen pending by the agent. The Robinhood app has the real state; they have probably expired."
             />
           )}
         </div>
@@ -41,9 +60,9 @@ export function PendingApprovalsSection({ refreshToken }: { refreshToken: number
       </div>
 
       {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
-      {loading && <Loading lines={2} />}
+      {loading && !data && <Loading lines={2} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         <>
           {data.burnin && <BurninLine burnin={data.burnin} />}
           {data.last_cycle && <CycleLine cycle={data.last_cycle} />}
@@ -93,6 +112,17 @@ function stateChip(state: string) {
   return <Chip label={s.label} tone={s.tone} title={`Recorded state: ${state}`} />;
 }
 
+function unconfirmedChip(row: AgenticApprovalRow) {
+  const since = fmtDate(row.recorded_at);
+  return (
+    <Chip
+      label={since === "—" ? "Unconfirmed (date unknown)" : `Unconfirmed since ${since}`}
+      tone="muted"
+      title="The agent last saw this pending. The Robinhood app has its real state; it has probably expired."
+    />
+  );
+}
+
 function ApprovalRow({ row, showThesis = false }: { row: AgenticApprovalRow; showThesis?: boolean }) {
   const side = (row.side ?? "").toUpperCase() || "—";
   const qty = row.qty == null ? "qty unknown" : `${row.qty}`;
@@ -118,7 +148,7 @@ function ApprovalRow({ row, showThesis = false }: { row: AgenticApprovalRow; sho
         )}
       </div>
       <div className="row-end" style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: "var(--s-0-5)" }}>
-        {stateChip(row.state)}
+        {row.state === "pending" && row.unconfirmed ? unconfirmedChip(row) : stateChip(row.state)}
         <span style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>
           {showThesis ? `sent ${timeAgo(row.submitted_at)}` : `recorded ${timeAgo(row.recorded_at)}`}
         </span>
@@ -127,9 +157,26 @@ function ApprovalRow({ row, showThesis = false }: { row: AgenticApprovalRow; sho
   );
 }
 
+function launcherLabel(launchedBy: AgenticCycleStatus["launched_by"]): string {
+  if (launchedBy === "timer") return "timer";
+  if (launchedBy === "manual") return "manual run";
+  return "launcher unknown";
+}
+
 function CycleLine({ cycle }: { cycle: AgenticCycleStatus }) {
   const when = timeAgo(cycle.finished_at ?? cycle.started_at);
-  const who = cycle.launched_by === "timer" ? "timer" : "manual run";
+  const who = launcherLabel(cycle.launched_by);
+  if (cycle.status === "running" && cycle.stalled) {
+    return (
+      <Notice variant="warn" style={{ marginBottom: "var(--s-2)" }} data-testid="cycle-stalled">
+        <span>⚠️</span>
+        <span>
+          Last agent cycle ({who}, started {timeAgo(cycle.started_at)}) never finished — it was likely
+          interrupted.
+        </span>
+      </Notice>
+    );
+  }
   if (cycle.status === "failed") {
     return (
       <Notice variant="warn" style={{ marginBottom: "var(--s-2)" }}>

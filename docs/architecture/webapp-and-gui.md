@@ -8,6 +8,8 @@
 
 > **2026-11 (four-agent Phase 4):** `components/PendingApprovalsSection.tsx` on the Agentic Trading screen (below the execution queue, `id="pending-approvals"`) reads `api.getAgenticApprovals()` (`AgenticApprovals` in `types.ts`; mock fixture `MOCK_AGENTIC_APPROVALS` covers a validated thesis, a missing one, an unknown state and a failed last cycle). It lists approvals waiting on the phone with their validated thesis and invalidation, recent decisions, and the last unattended cycle's status (a warning when it failed). It has no approve or decline buttons: that happens only in the Robinhood app. Phase 5 added a burn-in line (`BurninLine`, `AgenticBurnin` type; mock fixture mid-burn-in, NOT READY with unmet items): day n/10, a Ready/Not ready chip that says going live is the operator's call, the unmet items, and a warning instead when a safety invariant failed.
 
+> **2026-11-16 (agentic code-review fixes):** the Pending approvals card polls `GET /agentic/approvals` itself on the "portfolio" auto-refresh cadence and keeps its data on screen during background reloads. Pending rows recorded before today show a muted "Unconfirmed since <date>" chip and are not counted as waiting; a `stalled` cycle shows a "never finished" warning; an unknown launcher reads "launcher unknown". The Agentic Trading header's **Reload** button re-reads every card without a Robinhood login ("Refresh Data" still sends the device-approval push), and a failed Refresh Data still reloads the cards once.
+
 > Part of the split-out `CLAUDE.md` System Architecture reference. See [../../CLAUDE.md](../../CLAUDE.md) for the index.
 
 > **Frontend:** `webapp/` (the Pilots PWA) is the platform's only UI. The Streamlit

@@ -122,6 +122,16 @@ class TestCapture:
         assert capsys.readouterr().out == ""
         assert raw_files(d) == ["0001_get_equity_positions.json"]
 
+    def test_session_id_is_recorded(self, tmp_path):
+        make_cycle(tmp_path)
+        ev = event()
+        ev["session_id"] = "sess-abc"
+        rec = json.loads(ai.capture_event(ev, tmp_path, now=NOW).read_text())
+        assert rec["session_id"] == "sess-abc"
+        ev.pop("session_id")
+        rec = json.loads(ai.capture_event(ev, tmp_path, now=NOW).read_text())
+        assert rec["session_id"] is None
+
     def test_short_tool_name(self):
         assert ai.short_tool_name(TOOL) == "get_equity_positions"
         assert ai.short_tool_name("mcp__investyo-platform__get_signal_breakdown") == "get_signal_breakdown"
@@ -217,6 +227,75 @@ class TestAssemble:
                            output_dir=tmp_path)["n"] == 1
         assert "error" in ai.assemble(RUN_ID, "get_equity_quotes", "q.json", where=["symbols=MSFT"],
                                       output_dir=tmp_path)
+
+    def test_mixed_accounts_are_refused_and_nothing_written(self, tmp_path):
+        """Another session's MAIN-account call captured into this cycle must
+        never be merged into the Agentic positions file."""
+        d = make_cycle(tmp_path)
+        _capture(tmp_path,
+                 event(tool_input={"account_number": "AGENTIC"}, response={"data": {"who": "agentic"}}),
+                 event(tool_input={"account_number": "MAIN"}, response={"data": {"who": "main"}}))
+        res = ai.assemble(RUN_ID, "get_equity_positions", "positions.json", output_dir=tmp_path)
+        assert "error" in res and "--where account_number=" in res["error"]
+        assert res["accounts"] == ["AGENTIC", "MAIN"]
+        assert not (d / "inputs" / "positions.json").exists()
+
+    def test_account_and_no_account_mix_is_refused(self, tmp_path):
+        d = make_cycle(tmp_path)
+        _capture(tmp_path,
+                 event("mcp__Robinhood__get_portfolio", {"account_number": "AGENTIC"}, {"data": {"a": 1}}),
+                 event("mcp__Robinhood__get_portfolio", {}, {"data": {"a": 2}}))
+        res = ai.assemble(RUN_ID, "get_portfolio", "portfolio.json", output_dir=tmp_path)
+        assert res["accounts"] == ["AGENTIC", None]
+        assert "(no account_number)" in res["error"]
+        assert not (d / "inputs" / "portfolio.json").exists()
+
+    def test_mixed_accounts_cli_exits_2(self, tmp_path, capsys):
+        make_cycle(tmp_path)
+        _capture(tmp_path, event(tool_input={"account_number": "A"}), event(tool_input={"account_number": "B"}))
+        assert ai.main(["--output-dir", str(tmp_path), "assemble", RUN_ID, "--tool", "get_equity_positions",
+                        "--out", "positions.json"]) == ai.EXIT_NOTHING
+        assert json.loads(capsys.readouterr().out)["accounts"] == ["A", "B"]
+
+    def test_one_account_across_pages_merges(self, tmp_path):
+        d = make_cycle(tmp_path)
+        p1 = {"data": {"results": [{"symbol": "T"}], "next": "c2"}}
+        p2 = {"data": {"results": [{"symbol": "F"}], "next": None}}
+        _capture(tmp_path, event(tool_input={"account_number": "AGENTIC"}, response=p1),
+                 event(tool_input={"account_number": "AGENTIC", "cursor": "c2"}, response=p2))
+        res = ai.assemble(RUN_ID, "get_equity_positions", "positions.json", output_dir=tmp_path)
+        assert res["n"] == 2
+        assert json.loads((d / "inputs" / "positions.json").read_text()) == [p1, p2]
+
+    def test_where_selects_one_account_out_of_a_mix(self, tmp_path):
+        d = make_cycle(tmp_path)
+        _capture(tmp_path,
+                 event(tool_input={"account_number": "MAIN"}, response={"data": {"who": "main"}}),
+                 event(tool_input={"account_number": "AGENTIC"}, response={"data": {"who": "agentic"}}),
+                 event(tool_input={"account_number": "AGENTIC", "cursor": "c2"},
+                       response={"data": {"who": "agentic2"}}))
+        res = ai.assemble(RUN_ID, "get_equity_positions", "positions.json",
+                          where=["account_number=AGENTIC"], output_dir=tmp_path)
+        assert res["n"] == 2
+        assert json.loads((d / "inputs" / "positions.json").read_text()) == \
+            [{"data": {"who": "agentic"}}, {"data": {"who": "agentic2"}}]
+
+    def test_non_account_tool_merges_across_inputs(self, tmp_path):
+        """get_accounts / quotes are not account scoped: no account check."""
+        make_cycle(tmp_path)
+        _capture(tmp_path,
+                 event("mcp__Robinhood__get_equity_quotes", {"symbols": ["T"], "account_number": "A"}, {"q": 1}),
+                 event("mcp__Robinhood__get_equity_quotes", {"symbols": ["F"]}, {"q": 2}))
+        assert ai.assemble(RUN_ID, "get_equity_quotes", "quotes.json", output_dir=tmp_path)["n"] == 2
+        assert "get_accounts" not in ai.ACCOUNT_SCOPED_TOOLS
+
+    def test_session_ids_are_reported_not_filtered(self, tmp_path):
+        make_cycle(tmp_path)
+        e1, e2 = event(tool_input={"account_number": "A", "p": 1}), event(tool_input={"account_number": "A", "p": 2})
+        e1["session_id"], e2["session_id"] = "parent", "sub"
+        _capture(tmp_path, e1, e2)
+        res = ai.assemble(RUN_ID, "get_equity_positions", "positions.json", output_dir=tmp_path)
+        assert res["n"] == 2 and res["session_ids"] == ["parent", "sub"]
 
     def test_mtime_is_the_oldest_capture_time(self, tmp_path):
         """The preflight's inputs_stale check reads mtime: it must be the data's age."""

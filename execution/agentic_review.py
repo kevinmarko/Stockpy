@@ -58,7 +58,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from execution.agentic_preflight import PREFLIGHT_FILENAME, _output_dir, _parse_dt, _unwrap, quotes_from_mcp
+from execution.agentic_preflight import (
+    _CLOSED_ORDER_STATES, PREFLIGHT_FILENAME, _order_state, _output_dir, _parse_dt, _unwrap, quotes_from_mcp)
 
 logger = logging.getLogger(__name__)
 
@@ -83,12 +84,19 @@ COORDINATOR_MODEL = "opus"
 # fetch, so ``run`` knows whether today's ``orders.json`` is a full history.
 ORDERS_CACHE_FILENAME = "orders_merged.json"
 SINCE_FILENAME = "since.json"
-# Order states that never change again. Anything else (queued, confirmed,
-# partially_filled, unconfirmed, pending...) may still change, so ``since``
-# reaches back to its creation day.
-_FINAL_ORDER_STATES = frozenset({"filled", "cancelled", "canceled", "rejected", "failed"})
+# Order states that never change again are the preflight's
+# ``_CLOSED_ORDER_STATES`` (filled, cancelled, rejected, failed, expired,
+# voided, deleted), compared after its ``_order_state`` normalisation (so
+# ``ORDER_STATE_CANCELLED`` is ``cancelled``). Anything else (queued,
+# confirmed, partially_filled, unconfirmed, pending...) may still change, so
+# ``since`` reaches back to its creation day.
+# An open order older than this many days (before the cache day) stops the
+# incremental fetch: ``since`` becomes null (fetch every order) with a reason,
+# so an order stuck open can't silently widen the window day after day.
+MAX_OPEN_ORDER_AGE_DAYS = 30
 # Orders that ended without filling completely; with ``cumulative_quantity >
-# 0`` they still bought or sold shares (K4: partial fills).
+# 0`` they still bought or sold shares (K4: partial fills). Same set as
+# ``data.robinhood_orders._PARTIAL_FILL_STATES``, compared after normalisation.
 _PARTIAL_FILL_STATES = frozenset({"cancelled", "canceled", "partially_filled"})
 
 EXIT_READY = 0
@@ -121,6 +129,9 @@ def _read_json(path: Path) -> Any:
 
 
 def _write_json_atomic(path: Path, data: Any) -> None:
+    # Not ``reporting.atomic_write.atomic_write_json``: that one has no
+    # ``default=str`` (a stray datetime in a review would raise instead of
+    # being written) and no ``sort_keys``, so the files would change shape.
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True, default=str), encoding="utf-8")
@@ -170,6 +181,10 @@ def fills_from_mcp(orders: Sequence[Mapping[str, Any]]) -> Tuple[List[Any], int]
     ``partially_filled`` order with ``cumulative_quantity > 0`` bought or sold
     those shares at its ``average_price``, so it is a fill of that quantity.
     Without a price it is skipped, never priced from the limit.
+
+    ``parse_orders`` compares the raw lowercase ``state``/``side``, so each
+    row's copy carries the normalised values (``ORDER_STATE_FILLED`` →
+    ``filled``, ``SIDE_BUY`` → ``buy``); the caller's dicts are not changed.
     """
     from data.robinhood_orders import parse_orders
 
@@ -181,13 +196,14 @@ def fills_from_mcp(orders: Sequence[Mapping[str, Any]]) -> Tuple[List[Any], int]
             if _traded_shares(o):
                 unresolved += 1
             continue
-        rows.append({**o, "instrument": sym})
+        side = str(o.get("side") or "").strip().lower().replace("side_", "")
+        rows.append({**o, "instrument": sym, "state": _order_state(o.get("state")) or "", "side": side})
     return parse_orders(rows, lambda inst: inst or None, include_partial=True), unresolved
 
 
 def _traded_shares(o: Mapping[str, Any]) -> bool:
     """True when the order filled, or partially filled before it ended."""
-    state = str(o.get("state") or "").lower()
+    state = _order_state(o.get("state"))
     if state == "filled":
         return True
     if state not in _PARTIAL_FILL_STATES:
@@ -252,15 +268,33 @@ def previous_review_day(day: date, output_dir: Optional[Any] = None) -> Optional
     return None
 
 
+def _fetch_was_full(day: date, output_dir: Optional[Any] = None) -> bool:
+    """True when ``day``'s ``orders.json`` is a full fetch of the order history.
+
+    No ``inputs/since.json`` means the Reviewer was never told to stop early
+    (it fetched every order); a readable one with a null ``since`` likewise.
+    A non-null ``since`` was an incremental fetch, and an unreadable
+    ``since.json`` can't prove otherwise, so both count as partial (fail closed).
+    """
+    path = review_dir(day, output_dir) / "inputs" / SINCE_FILENAME
+    if not path.exists():
+        return True
+    doc = _read_json(path)
+    return isinstance(doc, Mapping) and not doc.get("since")
+
+
 def load_order_cache(day: date, output_dir: Optional[Any] = None) -> Tuple[Optional[List[Dict[str, Any]]], bool, Optional[str]]:
     """``(orders, complete, error)`` from ``day``'s order cache.
 
     The cache is ``inputs/orders_merged.json`` (written by :func:`run_review`),
-    or, for a review from before incremental fetches existed, that day's
-    ``inputs/orders.json`` (then always a full fetch). ``complete`` says the
-    cache holds the account's whole order history. ``orders`` is None with an
-    ``error`` when the cache is missing or unreadable; a corrupt merged cache
-    never falls back to that day's possibly partial ``orders.json``.
+    or, when that is absent (a review from before incremental fetches existed,
+    or one whose merged cache could not be written), that day's
+    ``inputs/orders.json``. That raw fetch is complete only when it was a full
+    fetch (:func:`_fetch_was_full`); an incremental one is returned as
+    incomplete so the next ``since`` asks for every order. ``complete`` says
+    the cache holds the account's whole order history. ``orders`` is None with
+    an ``error`` when the cache is missing or unreadable; a corrupt merged
+    cache never falls back to that day's possibly partial ``orders.json``.
     """
     inputs = review_dir(day, output_dir) / "inputs"
     merged = inputs / ORDERS_CACHE_FILENAME
@@ -275,7 +309,7 @@ def load_order_cache(day: date, output_dir: Optional[Any] = None) -> Tuple[Optio
         payload = _read_json(raw)
         if payload is None:
             return None, False, f"{day.isoformat()}/inputs/orders.json unreadable"
-        return orders_from_mcp(payload), True, None
+        return orders_from_mcp(payload), _fetch_was_full(day, output_dir), None
     return None, False, f"no order cache for {day.isoformat()}"
 
 
@@ -285,31 +319,41 @@ def fetch_since(day: date, output_dir: Optional[Any] = None) -> Dict[str, Any]:
     ``since`` is the day of the last completed review's order cache (orders
     created that day or later are fetched again, so nothing created after
     that review ran is missed), moved back to the creation day of any order
-    the cache still held in a non-final state. ``None`` means fetch the whole
-    history: no previous review, its cache unreadable or incomplete, or an
-    open order in it with no readable ``created_at``.
+    the cache still held in a non-final state (``_CLOSED_ORDER_STATES`` after
+    ``_order_state`` normalisation). ``None`` means fetch the whole history:
+    no previous review, its cache unreadable or incomplete, an open order in
+    it with no readable ``created_at``, or one created more than
+    :data:`MAX_OPEN_ORDER_AGE_DAYS` days before the cache day.
+    ``since_age_days`` is how many days ``since`` (or, when that last check
+    trips, the date it would have been) lies before the cache day; null when
+    no date was computed.
     """
     prev = previous_review_day(day, output_dir)
     if prev is None:
-        return {"since": None, "cache_day": None, "reason": "no previous review: fetch every order"}
+        return {"since": None, "cache_day": None, "since_age_days": None,
+                "reason": "no previous review: fetch every order"}
     rows, complete, err = load_order_cache(prev, output_dir)
     if rows is None:
-        return {"since": None, "cache_day": prev.isoformat(),
+        return {"since": None, "cache_day": prev.isoformat(), "since_age_days": None,
                 "reason": f"previous order cache unusable ({err}): fetch every order"}
     if not complete:
-        return {"since": None, "cache_day": prev.isoformat(),
+        return {"since": None, "cache_day": prev.isoformat(), "since_age_days": None,
                 "reason": "previous order cache is incomplete: fetch every order"}
     since = prev
     for o in rows:
-        if str(o.get("state") or "").lower() in _FINAL_ORDER_STATES:
+        if _order_state(o.get("state")) in _CLOSED_ORDER_STATES:
             continue
         created = _parse_dt(o.get("created_at"))
         if created is None:
-            return {"since": None, "cache_day": prev.isoformat(),
+            return {"since": None, "cache_day": prev.isoformat(), "since_age_days": None,
                     "reason": f"open order {o.get('id')!r} in the cache has no readable created_at: "
                               "fetch every order"}
         since = min(since, created.astimezone(timezone.utc).date())
-    return {"since": since.isoformat(), "cache_day": prev.isoformat(),
+    age = (prev - since).days
+    if age > MAX_OPEN_ORDER_AGE_DAYS:
+        return {"since": None, "cache_day": prev.isoformat(), "since_age_days": age,
+                "reason": f"open order older than {MAX_OPEN_ORDER_AGE_DAYS} days: fetch every order"}
+    return {"since": since.isoformat(), "cache_day": prev.isoformat(), "since_age_days": age,
             "reason": "orders created on or after this day (the rest are in the cache)"}
 
 
@@ -345,6 +389,11 @@ def merge_orders(today: Sequence[Mapping[str, Any]], cached: Sequence[Mapping[st
     return merged, n_from_cache, n_no_id
 
 
+def _since_text(since_doc: Any) -> Optional[str]:
+    """The ``since`` a since.json recorded, or None when it is unreadable."""
+    return since_doc.get("since") if isinstance(since_doc, Mapping) else None
+
+
 def _merge_with_cache(day: date, today_orders: List[Dict[str, Any]],
                       output_dir: Optional[Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Today's orders merged with the previous review's cache, plus what happened.
@@ -355,9 +404,9 @@ def _merge_with_cache(day: date, today_orders: List[Dict[str, Any]],
     """
     since_doc = _read_json(review_dir(day, output_dir) / "inputs" / SINCE_FILENAME)
     # No since.json: the Reviewer did not ask, so it fetched every order.
-    full_fetch = not (isinstance(since_doc, Mapping) and since_doc.get("since"))
+    full_fetch = _fetch_was_full(day, output_dir)
     info: Dict[str, Any] = {"cache_day": None, "status": "none", "n_from_cache": 0,
-                            "fetch_since": None if full_fetch else since_doc.get("since")}
+                            "fetch_since": None if full_fetch else _since_text(since_doc)}
     prev = previous_review_day(day, output_dir)
     if prev is None:
         info.update(complete=full_fetch,
@@ -369,7 +418,8 @@ def _merge_with_cache(day: date, today_orders: List[Dict[str, Any]],
         info.update(status="unreadable", complete=full_fetch,
                     note=f"previous order cache unreadable ({err}); today's fetch only"
                          + ("" if full_fetch else
-                            f": orders created before {since_doc.get('since')} are missing from this review"))
+                            f": orders created before {_since_text(since_doc) or 'an unrecorded date (since.json unreadable)'}"
+                            " are missing from this review"))
         return list(today_orders), info
     merged, n_cache, n_no_id = merge_orders(today_orders, rows)
     info.update(status="merged", n_from_cache=n_cache, n_cache_rows_without_id=n_no_id,
@@ -965,7 +1015,11 @@ def run_review(
         _write_json_atomic(folder / "inputs" / ORDERS_CACHE_FILENAME,
                            {"orders": all_orders, "complete": bool(cache_info.get("complete")),
                             "generated_at": now.isoformat(), "merge": cache_info})
-    except Exception as exc:  # the next review then sees no cache and fetches everything
+    except Exception as exc:
+        # The next review then falls back to today's raw orders.json, which
+        # load_order_cache counts as complete only after a full fetch (no
+        # since.json / null since); after an incremental one it is incomplete
+        # and the next ``since`` is null, so every order is fetched again.
         logger.warning("agentic_review: could not save the merged order cache (%s)", exc)
         cache_info["note"] = f"{cache_info.get('note')}; merged cache not saved ({exc})"
     agent_orders = [o for o in all_orders if _is_agent_initiated(o)]
@@ -1205,7 +1259,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             record_since(day, answer, args.output_dir)
         except Exception as exc:  # run then assumes a full fetch, so fetch one
             logger.warning("agentic_review: could not record since.json (%s)", exc)
-            answer = {"since": None, "cache_day": answer.get("cache_day"),
+            answer = {"since": None, "cache_day": answer.get("cache_day"), "since_age_days": None,
                       "reason": f"could not record the fetch window ({exc}): fetch every order"}
         print(json.dumps(answer))
         return 0

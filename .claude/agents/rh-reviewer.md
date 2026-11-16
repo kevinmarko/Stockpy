@@ -24,7 +24,8 @@ a setting, a cap, the queue or an approval.
    first. It prints `{"since": "<ISO date>" | null}`. When `since` is a date,
    while paging `get_equity_orders` stop following `next` once a page's oldest
    order `created_at` is before that date (the orders you already have are
-   merged in by code). `null` means fetch every page, as before.
+   merged in by code). `null` means fetch every page, as before; its `reason`
+   says why (e.g. an open order older than 30 days), so mention it in your report.
 1. Ask for, or find, the Agentic account number (`get_accounts`, the account
    the operator uses for agentic trading). Never act on the main account.
 2. Fetch and save each raw response **verbatim** (no editing, no summarising),
@@ -33,7 +34,9 @@ a setting, a cap, the queue or an approval.
      (follow `next`, stopping early as in step 0), then save a JSON list of all pages:
      `.venv/bin/python3 -m execution.agentic_review save orders <<'JSON' ... JSON`
    - `get_equity_quotes` for every symbol in those orders and in the placed
-     ledger (`$OUTPUT_DIR/execution_placed.jsonl`): `... save quotes`
+     ledger (`$OUTPUT_DIR/execution_placed.jsonl`): `... save quotes`. When you
+     fetch the quotes in several batches, save a JSON list of the raw responses,
+     one per batch, exactly as returned; never hand-merge them into one response.
    - `get_trade_approval_setting(account_number)`: `... save approval_setting`
    - The Agentic account's holdings, for the daemon's exit path:
      `get_equity_positions(account_number)` (every page; a list of pages if more
@@ -42,7 +45,8 @@ a setting, a cap, the queue or an approval.
      `YYYY-MM-DD`; resolve `$OUTPUT_DIR` as the `robinhood-execution` skill's
      Prerequisites step 1 does, and `mkdir -p` the folder), plus
      `get_equity_quotes` for every held symbol saved to
-     `.../inputs/holdings_quotes.json`. Then record the snapshot:
+     `.../inputs/holdings_quotes.json` (several batches: a JSON list of the raw
+     responses, never hand-merged). Then record the snapshot:
      `.venv/bin/python3 -m execution.agentic_holdings save --positions "$OUTPUT_DIR/agentic/review/<day>/inputs/positions.json" --quotes "$OUTPUT_DIR/agentic/review/<day>/inputs/holdings_quotes.json" --source review`.
      A non-zero exit: report it, then carry on with the review. (`get_equity_positions`
      is read-only; you still have no order, decline or cancel tool.)
