@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, List, Optional
 
 import pandas as pd
@@ -255,6 +255,48 @@ def _agentic_held_symbols() -> set:
         return set()
 
 
+_DISCOVERY_STALE_AFTER_DAYS = 7
+
+
+def _warn_if_discovery_stale(generated_at: Any) -> None:
+    """Observability only: WARN when the discovery candidates file is old.
+
+    Stale (or undated) candidates still merge into the universe exactly as
+    before -- this never changes which symbols enter it and never raises
+    (CONSTRAINT #6). See docs/known_issues/agentic_discovery_wrote_repo_relative_output.md.
+    """
+    try:
+        try:
+            from pilots.discovery import _default_path
+            path = str(_default_path())
+        except Exception:  # noqa: BLE001
+            path = "<scan_candidates.json under settings.OUTPUT_DIR>"
+        parsed = None
+        if isinstance(generated_at, str) and generated_at.strip():
+            try:
+                parsed = datetime.fromisoformat(generated_at.strip().replace("Z", "+00:00"))
+            except ValueError:
+                parsed = None
+        if parsed is None:
+            logger.warning(
+                "Universe: discovery candidates in %s have a missing or unparseable "
+                "generated_at (%r); cannot tell how old they are.", path, generated_at,
+            )
+            return
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        age_days = (datetime.now(timezone.utc) - parsed).total_seconds() / 86400.0
+        if age_days > _DISCOVERY_STALE_AFTER_DAYS:
+            logger.warning(
+                "Universe: discovery candidates in %s are %.1f days old (generated_at=%s, "
+                "threshold %d days); they are still merged into the universe. Re-run the "
+                "agentic-discovery skill if they should be fresh.",
+                path, age_days, generated_at, _DISCOVERY_STALE_AFTER_DAYS,
+            )
+    except Exception as exc:  # noqa: BLE001 -- observability must never break the build
+        logger.debug("discovery staleness check failed: %s", exc)
+
+
 def build_universe_detailed(
     snapshot: Optional[AccountSnapshot],
     *,
@@ -320,10 +362,12 @@ def build_universe_detailed(
     # 3. Discovered candidates
     discovered = set()
     try:
-        candidates = discovery(limit=None).get("candidates", [])
+        discovery_result = discovery(limit=None)
+        candidates = discovery_result.get("candidates", [])
         discovered = {c["symbol"].upper().strip() for c in candidates if c.get("symbol")}
         if discovered:
             logger.info("Loaded %d candidates from scan discovery.", len(discovered))
+            _warn_if_discovery_stale(discovery_result.get("generated_at"))
     except Exception as exc:
         logger.warning("Failed to load discovery candidates: %s", exc)
 
