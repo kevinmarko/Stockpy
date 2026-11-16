@@ -67,9 +67,11 @@ run `agentic_holdings save`. Final report: five lines or fewer.
 
 Add `--assume-market-open` only when the operator asked for it (outside
 regular hours the real preflight blocks the run with `market_closed`; the flag
-is recorded in `dryrun.json` and the sandbox `preflight.json`). Report the
-verdict: passed or vetoed, with the reason codes in plain words. A veto is a
-result, not a failure of the dry run.
+is recorded in `dryrun.json` and the sandbox `preflight.json`). Exit 3 =
+refused because a real cycle is running (or that can't be told): stop. Report
+the verdict: passed or vetoed, with the reason codes in plain words, plus the
+`unexercised_vetoes` caveat (step 5). A veto is a result, not a failure of the
+dry run.
 
 ## 4. Scout and Analyst — in parallel, on the sandbox run folder
 
@@ -93,9 +95,17 @@ report five lines or fewer.
 ```
 
 Exit 0 = both artifacts valid; 1 = validator errors (show them — that is the
-point of the dry run); 2 = unusable. Then report in a few lines: the dry-run
-id and folder, the preflight verdict, whether `research.json` and
-`theses.json` validated (and why not), and that nothing was placed or sent.
+point of the dry run); 2 = unusable; 3 = refused (a real cycle started — stop).
+Then report in a few lines: the dry-run id and folder, the preflight verdict
+("passed" or "vetoed", with reasons) **together with its caveat**:
+`ledger_checks_exercised` is false, so name the `unexercised_vetoes` the
+preflight output lists (the sandbox's placed/approvals ledgers are empty, so
+same-day dedup, the ledger half of the decline cooldown and the ledger
+fallback for pending-approval dollars never ran; with fixture inputs, the
+fixture-clean checks never ran either; with `--assume-market-open`, the
+market-hours check). Never present a dry-run "passed" as "this trade would
+pass". Then whether `research.json` and `theses.json` validated (and why not),
+and that nothing was placed or sent.
 End there. Never hand anything from the sandbox to `/rh-execute`,
 `/rh-agentic-cycle` or the Trader: every placing path refuses it anyway
 (`execution/dryrun_markers.py`).

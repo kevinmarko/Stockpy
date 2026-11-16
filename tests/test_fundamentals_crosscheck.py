@@ -240,3 +240,20 @@ class TestCLI:
         with pytest.raises(SystemExit) as e:
             fc.main(["--symbols", "AAPL", "--as-of", "nope"])
         assert e.value.code == 2
+
+
+class TestNoNoneReasons:
+    def test_unusable_ttm_payload_never_renders_none(self):
+        # A non-empty payload with no usable row: the client gave no reason.
+        api = fake_fmp(ttm=["garbage"], quarterly=["garbage"])
+        r = run(facts(), api)
+        reason = r.metrics["revenue_ttm"].fmp.unavailable_reason
+        assert reason and "None" not in reason
+        text = fc.render_text([r])
+        assert "None" not in text
+
+    def test_side_without_reason_gets_a_named_one(self):
+        assert fc._side((None, None), "fmp").unavailable_reason == "fmp_no_data"
+        assert fc._side((None, None), "sec_edgar").unavailable_reason == "edgar_unavailable"
+        assert fc._join_reasons(None, None) == "fmp_no_data"
+        assert fc._join_reasons(None, "fmp_ttm_incomplete") == "fmp_ttm_incomplete"

@@ -77,6 +77,23 @@ call, restored afterwards, recorded in the manifest and in the sandbox `prefligh
 but to `flatten_proposal.json`, which the skill never loads as its queue, so no real flow is
 blocked.
 
+## Audit follow-ups (additive commit after the PR #1171 audit)
+1. Every dry-run verdict carries `ledger_checks_exercised: false` and `unexercised_vetoes`
+   (manifest, `preflight` result, sandbox `preflight.json`): `already_submitted_today`,
+   `declined_recently` (ledger half), `pending_notional_unavailable` (ledger fallback) always;
+   the fixture-clean checks for `--inputs fixture`; `market_closed` with `--assume-market-open`.
+   Every listed code is pinned to a real `agentic_preflight` constant by a test. The command's
+   steps 3 and 5 report the caveat beside passed/vetoed.
+2. `ensure_no_running_cycle` runs at `create`, `preflight` and `validate`; a lookup error or an
+   unlistable `agentic/` folder is "can't tell" and refuses (exit 3). `agentic_inputs.py` untouched.
+3. `dryrun_markers.py` docstring: a plain `dry_run` key refuses only on mappings, never on an
+   `OrderIntent` (whose `.dry_run` is the simulate flag).
+4. Tests: OrderManager proceeds with `intent.dry_run=True` on a live manager; refuses a `dryrun-`
+   coid; both SKILL.md copies carry the guard hard stop; the command mentions order tools only on
+   prohibition lines.
+5. `fundamentals_crosscheck`: no reason string can read "None" (`_join_reasons`, named defaults in
+   `_side`, the text renderer).
+
 ## Integration items (not done here — files owned elsewhere)
 1. **`execution/agentic_cycle.py::begin`** (another agent is editing it): add
    `from execution.dryrun_markers import placement_refusal` and exit 3 (skip, reason

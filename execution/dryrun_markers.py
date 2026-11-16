@@ -15,9 +15,14 @@ ever reach Robinhood or the operator's phone. The guards built on this module:
   ``python -m execution.dryrun_markers guard --queue <queue>`` first and places
   nothing on a non-zero exit.
 
-``dry_run`` alone is a refusal marker on purpose, even though
-``execution/flatten_proposal.py`` also writes ``dry_run: true``: that file is a
-proposal the operator acts on by hand, never a queue the skill loads.
+A plain ``dry_run: true`` KEY is a refusal marker only on a queue, intent or
+ledger-record **mapping** (:func:`dry_run_reason` / :func:`placement_refusal`),
+on purpose, even though ``execution/flatten_proposal.py`` also writes it: that
+file is a proposal the operator acts on by hand, never a queue the skill loads.
+It is **never** a marker on an ``OrderIntent`` object: ``OrderIntent.dry_run``
+is ``OrderManager``'s own simulate-only flag, and :func:`intent_refusal` keys
+only on the dry-run strategy id, the ``dryrun-`` coid prefix and a marked
+``decision_context`` for those.
 
 Stdlib only (imported by ``receipts_store`` and ``order_manager``). Never
 raises: a malformed input reads as "not marked", and only the explicit markers

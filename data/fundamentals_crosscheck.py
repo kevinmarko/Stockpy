@@ -401,6 +401,9 @@ def fmp_ttm(fmp: _Fmp, field_name: str) -> Tuple[Optional[SourceValue], Optional
                                period_end=end.isoformat() if end else None,
                                filed=str(row.get("filingDate"))[:10] if row.get("filingDate") else None), None
         why_ttm = "fmp_no_data"
+    # A payload with no usable row (e.g. a list of non-objects) has no reason from
+    # the client: name it, so no reason string ever reads "None".
+    why_ttm = why_ttm or "fmp_no_data"
     payload, why_q = fmp.get("income-statement", "income_statement", "quarter", 4)
     rows = [r for r in (payload or []) if isinstance(r, Mapping)] if isinstance(payload, list) else []
     if why_q is None:
@@ -415,7 +418,13 @@ def fmp_ttm(fmp: _Fmp, field_name: str) -> Tuple[Optional[SourceValue], Optional
                                period_end=dated[0][0].isoformat(),
                                note=f"income-statement-ttm unavailable ({why_ttm})"), None
         why_q = "fmp_ttm_incomplete"
-    return None, f"{why_ttm}; {why_q}"
+    return None, _join_reasons(why_ttm, why_q)
+
+
+def _join_reasons(*reasons: Optional[str]) -> str:
+    """``"a; b"`` over the non-empty reasons; never renders ``None``."""
+    kept = [r for r in reasons if r]
+    return "; ".join(kept) if kept else "fmp_no_data"
 
 
 def fmp_shares(fmp: _Fmp) -> Tuple[Optional[SourceValue], Optional[str]]:
@@ -476,7 +485,10 @@ def compare(metric: str, edgar: SourceValue, fmp: SourceValue, *, tolerance: flo
 
 def _side(pair: Tuple[Optional[SourceValue], Optional[str]], source: str) -> SourceValue:
     value, why = pair
-    return value if value is not None else SourceValue(source=source, unavailable_reason=why)
+    if value is not None:
+        return value
+    default = "edgar_unavailable" if source == "sec_edgar" else "fmp_no_data"
+    return SourceValue(source=source, unavailable_reason=why or default)
 
 
 def crosscheck_symbol(symbol: str, *, tolerance: float = DEFAULT_TOLERANCE, as_of: Optional[date] = None,
@@ -527,7 +539,7 @@ def crosscheck_symbol(symbol: str, *, tolerance: float = DEFAULT_TOLERANCE, as_o
 
 def _fmt(v: SourceValue) -> str:
     if v.value is None:
-        return f"unavailable ({v.unavailable_reason})"
+        return f"unavailable ({v.unavailable_reason or 'reason not recorded'})"
     return f"{v.value:,.4g} [{v.endpoint}; period end {v.period_end or 'not reported'}]"
 
 

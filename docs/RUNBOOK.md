@@ -1491,7 +1491,12 @@ to the phone, and it never feeds the burn-in review (`execution/agentic_review.p
   as stale.
 - Outside regular hours the real preflight blocks with `market_closed`; `--assume-market-open`
   overrides only that check, and says so in the manifest and the sandbox `preflight.json`.
-- `create` refuses (exit 3) while a real `/rh-agentic-cycle` is running.
+- `create`, `preflight` and `validate` refuse (exit 3) while a real `/rh-agentic-cycle` is running,
+  or when the cycle state can't be read.
+- A dry-run "passed" is not "this trade would pass": the sandbox ledgers are empty, so same-day
+  dedup, the ledger half of the decline cooldown and the pending-approval dollar fallback never
+  run (`ledger_checks_exercised: false`, `unexercised_vetoes` in the output; fixture inputs and
+  `--assume-market-open` add their own entries).
 - Every placing path refuses dry-run objects in code: `python -m execution.dryrun_markers guard
   --queue <file>` exits 3 for a dry-run queue, `make_ref_id` returns None for a `dryrun-` id, and the
   ledger helpers refuse dry-run records. Never copy a sandbox queue over the real one.

@@ -99,6 +99,71 @@ NEVER = (
     "never write $OUTPUT_DIR/execution_queue.json or the real ledgers",
 )
 
+#: Preflight vetoes a dry run can NEVER trigger, whatever its inputs: the
+#: preflight reads the placed and approvals ledgers from ``--output-dir``, which
+#: is the sandbox, and the sandbox's ledgers are always empty. A "passed" dry-run
+#: verdict says nothing about these.
+LEDGER_UNEXERCISED_VETOES = (
+    {"code": "already_submitted_today",
+     "why": "same-day dedup reads the placed ledger; the sandbox ledger is empty"},
+    {"code": "declined_recently",
+     "why": "the decline cooldown reads the approvals ledger (empty in the sandbox); only declines "
+            "inside the saved get_trade_approvals payload are seen"},
+    {"code": "pending_notional_unavailable",
+     "why": "a pending BUY approval's dollar amount is filled from the placed ledger, which is empty, "
+            "so the ledger fallback is never exercised"},
+)
+
+#: Vetoes that ``--inputs fixture`` cannot trigger either: the synthetic account
+#: is built to be clean (no approvals, no open orders, no holdings, no earnings
+#: date, bid == ask == decision price, flat day, fresh timestamps).
+FIXTURE_UNEXERCISED_VETOES = (
+    {"code": "approval_already_pending", "why": "fixture approvals list is empty"},
+    {"code": "pending_approval_unidentified", "why": "fixture approvals list is empty"},
+    {"code": "approvals_unreadable", "why": "fixture approvals payload is well-formed"},
+    {"code": "open_buy_order_exists", "why": "fixture open-orders list is empty"},
+    {"code": "open_orders_unavailable", "why": "fixture open-orders payload is well-formed"},
+    {"code": "earnings_within_blackout", "why": "fixture earnings map has no date"},
+    {"code": "earnings_date_unavailable", "why": "fixture earnings map covers the symbol"},
+    {"code": "spread_too_wide", "why": "fixture bid == ask"},
+    {"code": "price_ran_up", "why": "fixture quote == decision price"},
+    {"code": "sector_limit", "why": "fixture account holds no positions"},
+    {"code": "daily_loss_limit", "why": "fixture previous close == price (flat day)"},
+    {"code": "portfolio_heat_over_limit", "why": "fixture account holds no positions"},
+    {"code": "quote_stale", "why": "fixture quote timestamp is the creation time"},
+    {"code": "inputs_stale", "why": "fixture files are written at creation time"},
+)
+
+
+def unexercised_vetoes(inputs_mode: str, *, market_open_assumed: bool = False) -> List[Dict[str, str]]:
+    """The preflight vetoes this dry run structurally could not trigger (for the report)."""
+    out = [dict(v) for v in LEDGER_UNEXERCISED_VETOES]
+    if inputs_mode == "fixture":
+        out += [dict(v) for v in FIXTURE_UNEXERCISED_VETOES]
+    if market_open_assumed:
+        out.append({"code": "market_closed", "why": "--assume-market-open read the market as open"})
+    return out
+
+
+def ensure_no_running_cycle(output_dir: Optional[Any] = None) -> None:
+    """Raise ``RuntimeError`` if a real cycle is running, or if that can't be told.
+
+    The MCP capture hook files every Robinhood call made while a real cycle is
+    running into that cycle's folder, so a dry run must not run beside one.
+    ``agentic_inputs.running_run_dir`` reads an unlistable folder as "nothing
+    running"; here that is "can't tell" and refuses (fail closed).
+    """
+    root = _output_dir(output_dir) / "agentic"
+    try:
+        if root.exists():
+            next(iter(root.iterdir()), None)  # can the run folders be listed at all?
+        from execution.agentic_inputs import running_run_dir
+        running = running_run_dir(output_dir)
+    except Exception as exc:  # noqa: BLE001 -- unknown cycle state -> refuse
+        raise RuntimeError(f"cannot tell whether a real agentic cycle is running ({exc}); refusing") from exc
+    if running is not None:
+        raise RuntimeError(f"a real agentic cycle is running ({running.name}); try the dry run after it ends")
+
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -292,12 +357,7 @@ def create(symbol: str, *, side: str = "buy", notional: float = DEFAULT_NOTIONAL
     if inputs_from is None and inputs == "fixture" and not (price and price > 0):
         raise ValueError("--inputs fixture needs --price > 0 (the synthetic quote is your number, never a guess)")
 
-    # The MCP capture hook files every Robinhood call made while a real cycle is
-    # running into that cycle's folder: a dry run then would mix into it.
-    from execution.agentic_inputs import running_run_dir
-    running = running_run_dir(output_dir)
-    if running is not None:
-        raise RuntimeError(f"a real agentic cycle is running ({running.name}); try the dry run after it ends")
+    ensure_no_running_cycle(output_dir)
 
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     dryrun_id = DRY_RUN_RUN_ID_PREFIX + now.strftime("%Y%m%dT%H%M%SZ")
@@ -347,6 +407,10 @@ def create(symbol: str, *, side: str = "buy", notional: float = DEFAULT_NOTIONAL
         "fixture_price": price if mode == "fixture" else None,
         "fixture_cash": fixture_cash if mode == "fixture" else None,
         "sector": sector,
+        # The sandbox ledgers are empty (and fixture inputs are clean by
+        # construction), so some vetoes can never fire here. Say which.
+        "ledger_checks_exercised": False,
+        "unexercised_vetoes": unexercised_vetoes(mode),
         "queue_generated_at": queue["generated_at"],
         "queue_run_id": queue_run_id,
         "never": list(NEVER),
@@ -400,11 +464,15 @@ def run_preflight(dryrun_id: str, *, assume_market_open: bool = False,
     (empty) ones. Returns ``{"exit_code", "report" | "error", ...}``.
     """
     loaded = _load(dryrun_id, output_dir)
+    ensure_no_running_cycle(output_dir)
     p = loaded["paths"]
+    inputs_mode = str(loaded["manifest"].get("inputs_mode") or "")
+    caveat = {"ledger_checks_exercised": False,
+              "unexercised_vetoes": unexercised_vetoes(inputs_mode, market_open_assumed=assume_market_open)}
     inputs = Path(p["inputs_dir"])
     missing = [f"{n}.json" for n in INPUT_FILES if not (inputs / f"{n}.json").is_file()]
     if missing:
-        result = {"exit_code": EXIT_UNUSABLE, "error": f"missing input files in {inputs}: {missing}"}
+        result = {"exit_code": EXIT_UNUSABLE, "error": f"missing input files in {inputs}: {missing}", **caveat}
         _record_step(dryrun_id, "preflight", result, output_dir)
         return result
     argv = ["--output-dir", p["sandbox"], "--queue", p["queue"],
@@ -424,7 +492,7 @@ def run_preflight(dryrun_id: str, *, assume_market_open: bool = False,
         # Mark the sandbox preflight itself, so any reader of the file sees it.
         doc = _read_json(Path(written))
         if isinstance(doc, dict):
-            doc.update(_markers(), dryrun_id=dryrun_id, market_open_assumed=bool(assume_market_open))
+            doc.update(_markers(), dryrun_id=dryrun_id, market_open_assumed=bool(assume_market_open), **caveat)
             _write_json_atomic(Path(written), doc)
     n_passed = None
     if isinstance(report, dict) and isinstance(report.get("verdicts"), list):
@@ -435,6 +503,7 @@ def run_preflight(dryrun_id: str, *, assume_market_open: bool = False,
         "market_open_assumed": bool(assume_market_open),
         "n_passed": n_passed,
         "run_blockers": (report or {}).get("run_blockers") if isinstance(report, dict) else None,
+        **caveat,
     }
     _record_step(dryrun_id, "preflight", result, output_dir)
     return {**result, "report": report}
@@ -443,6 +512,7 @@ def run_preflight(dryrun_id: str, *, assume_market_open: bool = False,
 def run_validate(dryrun_id: str, *, output_dir: Optional[Any] = None) -> Dict[str, Any]:
     """Run the REAL ``execution.agentic_research validate`` against the sandbox."""
     loaded = _load(dryrun_id, output_dir)
+    ensure_no_running_cycle(output_dir)
     p = loaded["paths"]
     from execution import agentic_research as ar
     buf = io.StringIO()

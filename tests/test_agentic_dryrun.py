@@ -267,3 +267,110 @@ class TestReviewExclusion:
         (Path(p["run_dir"]) / "cycle.json").write_text(json.dumps(
             {"status": "running", "started_at": datetime.now(timezone.utc).isoformat()}))
         assert running_run_dir(out) is None
+
+
+# ---------------------------------------------------------------------------
+# Audit follow-ups (PR #1171)
+# ---------------------------------------------------------------------------
+
+def _start_real_cycle(out):
+    run = out / "agentic" / "20261116T145900Z"
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "cycle.json").write_text(json.dumps(
+        {"status": "running", "started_at": datetime.now(timezone.utc).isoformat()}))
+
+
+class TestUnexercisedVetoCaveat:
+    def test_every_listed_code_is_a_real_preflight_reason(self):
+        from execution import agentic_preflight as ap
+        codes = {v for k, v in vars(ap).items() if k.isupper() and isinstance(v, str)}
+        listed = {v["code"] for v in dr.unexercised_vetoes("fixture", market_open_assumed=True)}
+        assert listed <= codes, listed - codes
+
+    def test_ledger_vetoes_always_listed_fixture_ones_only_for_fixture(self):
+        ledger = {"already_submitted_today", "declined_recently", "pending_notional_unavailable"}
+        live = {v["code"] for v in dr.unexercised_vetoes("live")}
+        fixture = {v["code"] for v in dr.unexercised_vetoes("fixture")}
+        assert live == ledger
+        assert ledger < fixture and "open_buy_order_exists" in fixture
+        assert "market_closed" not in fixture
+        assert "market_closed" in {v["code"] for v in dr.unexercised_vetoes("live", market_open_assumed=True)}
+
+    def test_manifest_and_preflight_carry_the_caveat(self, out):
+        p = make(out)
+        m = json.loads(Path(p["manifest"]).read_text())
+        assert m["ledger_checks_exercised"] is False
+        assert {"already_submitted_today", "spread_too_wide"} <= {v["code"] for v in m["unexercised_vetoes"]}
+        res = dr.run_preflight(p["dryrun_id"], assume_market_open=True, output_dir=out)
+        assert res["ledger_checks_exercised"] is False
+        assert "market_closed" in {v["code"] for v in res["unexercised_vetoes"]}
+        doc = json.loads(Path(res["written_to"]).read_text())
+        assert doc["ledger_checks_exercised"] is False and doc["unexercised_vetoes"] == res["unexercised_vetoes"]
+        step = json.loads(Path(p["manifest"]).read_text())["steps"]["preflight"]
+        assert step["ledger_checks_exercised"] is False
+
+    def test_missing_inputs_result_still_carries_the_caveat(self, out):
+        p = dr.create("F", output_dir=out, now=NOW, inputs="live")
+        res = dr.run_preflight(p["dryrun_id"], output_dir=out)
+        assert res["ledger_checks_exercised"] is False
+
+
+class TestRunningCycleRecheck:
+    def test_preflight_and_validate_refuse_once_a_real_cycle_starts(self, out):
+        p = make(out)
+        _start_real_cycle(out)
+        with pytest.raises(RuntimeError, match="real agentic cycle is running"):
+            dr.run_preflight(p["dryrun_id"], assume_market_open=True, output_dir=out)
+        with pytest.raises(RuntimeError, match="real agentic cycle is running"):
+            dr.run_validate(p["dryrun_id"], output_dir=out)
+        assert dr.main(["--output-dir", str(out), "preflight", p["dryrun_id"]]) == dr.EXIT_REFUSED
+        assert dr.main(["--output-dir", str(out), "validate", p["dryrun_id"]]) == dr.EXIT_REFUSED
+        assert not (Path(p["run_dir"]) / "preflight.json").exists()
+
+    def test_lookup_error_is_cant_tell_and_refuses(self, out, monkeypatch):
+        p = make(out)
+        import execution.agentic_inputs as ai
+
+        def boom(*a, **k):
+            raise OSError("permission denied")
+
+        monkeypatch.setattr(ai, "running_run_dir", boom)
+        with pytest.raises(RuntimeError, match="cannot tell"):
+            dr.run_preflight(p["dryrun_id"], output_dir=out)
+        with pytest.raises(RuntimeError, match="cannot tell"):
+            dr.ensure_no_running_cycle(out)
+
+    def test_unlistable_agentic_folder_refuses(self, out, monkeypatch):
+        make(out)
+        real_iterdir = Path.iterdir
+
+        def denied(self):
+            if self.name == "agentic":
+                raise PermissionError("denied")
+            return real_iterdir(self)
+
+        monkeypatch.setattr(Path, "iterdir", denied)
+        with pytest.raises(RuntimeError, match="cannot tell"):
+            dr.ensure_no_running_cycle(out)
+
+
+class TestPromptGuards:
+    ROOT = Path(__file__).resolve().parent.parent
+
+    @pytest.mark.parametrize("rel", [".claude/skills/robinhood-execution/SKILL.md",
+                                     ".agents/skills/robinhood-execution/SKILL.md"])
+    def test_both_skill_copies_carry_the_guard_hard_stop(self, rel):
+        text = (self.ROOT / rel).read_text(encoding="utf-8")
+        hard_stops = text.split("## Hard stops", 1)[1].split("\n## ", 1)[0]
+        assert "python3 -m execution.dryrun_markers guard" in hard_stops
+        assert "Never place from a dry run" in text
+
+    def test_dryrun_command_mentions_order_tools_only_to_forbid_them(self):
+        import re
+        text = (self.ROOT / ".claude/commands/rh-agentic-dryrun.md").read_text(encoding="utf-8")
+        tokens = ("place_equity_order", "decline_trade_approval", "review_equity_order", "rh-trader")
+        lines = [ln for ln in text.splitlines() if any(t in ln for t in tokens)]
+        assert lines, "the prohibition lines themselves must be present"
+        for ln in lines:
+            assert re.search(r"\b(never|no)\b", ln, re.IGNORECASE), f"not a prohibition: {ln!r}"
+
