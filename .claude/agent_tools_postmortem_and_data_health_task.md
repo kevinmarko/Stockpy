@@ -11,4 +11,5 @@
 - [x] Verification: targeted pytest + ruff genuine-bug lint
 - [x] Read-only sanity runs of both CLIs against the real OUTPUT_DIR; samples in the walkthrough
 - [x] Walkthrough with integration items
-- [ ] Commit, push, `gh pr create` (do not merge)
+- [x] Commit, push, `gh pr create` (do not merge) — PR #1172
+- [ ] Operator: run `make local-ci` before merging; then the integration items in the walkthrough
