@@ -305,7 +305,8 @@ class MacroEconomicDTO(BaseDTO):
                  date: Optional[datetime] = None, sahm_rule_indicator: float = 0.0,
                  vix_value: float = 15.0, hmm_risk_on_probability: Optional[float] = None,
                  hmm_regime_state: Optional[str] = None,
-                 data_unavailable: bool = False):
+                 data_unavailable: bool = False,
+                 sahm_used_fallback: Optional[bool] = None):
         self.date = date if date is not None else datetime.now()
         self.sahm_rule_indicator = sahm_rule_indicator
         self.yield_curve: float = self._to_float(yield_curve_10y_2y) # Yield spread (Negative = Inverted)
@@ -335,6 +336,15 @@ class MacroEconomicDTO(BaseDTO):
         # regime detector must degrade to risk-off, never silently pass as
         # risk-on).
         self.data_unavailable: bool = bool(data_unavailable)
+        # Reporting-only disclosure: True when sahm_rule_indicator is
+        # MacroEngine's fallback value rather than a real FRED-derived
+        # reading, False when it is real, None when the caller did not say.
+        # Read by the state snapshot writer (StateSnapshotStep) so a fallback
+        # Sahm is published as null. Not read by killSwitch/market_regime --
+        # data_unavailable above already carries this for the safety logic.
+        self.sahm_used_fallback: Optional[bool] = (
+            None if sahm_used_fallback is None else bool(sahm_used_fallback)
+        )
 
     @property
     def _rules_based_regime(self) -> str:
