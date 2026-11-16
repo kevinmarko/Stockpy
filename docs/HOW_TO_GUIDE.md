@@ -1475,7 +1475,7 @@ AAPL: Accumulate a new position. The multi-signal composite score is 72/100
 5.0% upside (target $105.00 vs current $100.00); Aroon oscillator (72) indicates
 a strong uptrend. (Raw strategy signal: BUY.)
 
-[A] Regime context: RISK ON — HMM strongly confirms risk-on (p=0.82).
+[A] Regime context: RISK ON — HMM strongly confirms risk-on (risk-on p=0.82).
 VIX=18.4, Sahm Rule=0.10, 10y-2y spread=+0.32.
 [B] Calibration: This multi-signal setup has shown a 64% win rate over 84 closed
 trades (payoff ratio 1.8:1; Kelly edge 0.45 — positive — edge exists).
