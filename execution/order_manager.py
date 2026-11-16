@@ -71,6 +71,7 @@ from execution.broker_base import (
     OrderResult,
     OrderStatus,
 )
+from execution.dryrun_markers import intent_refusal
 from execution.kill_switch import GlobalKillSwitch, KillSwitchActiveError
 from execution.leaky_bucket_queue import LeakyBucketQueue
 from execution.risk_gate import PreTradeRiskGate, RiskContext
@@ -237,6 +238,8 @@ class OrderManager:
         Order of operations
         -------------------
         1. Kill-switch check — raises ``KillSwitchActiveError`` if active.
+           1b. An agentic dry-run intent (``execution/dryrun_markers.py``) gets
+           an ERROR result here, before dedup, the risk gate or the broker.
         2. Derive ``client_order_id``; return ACCEPTED early if already submitted.
            Steps 2-4 run inside a per-coid ``asyncio.Lock`` so two concurrent
            calls for the same intent can't both pass the dedup check before
@@ -266,6 +269,23 @@ class OrderManager:
             raise KillSwitchActiveError(
                 f"Global kill switch is active — all order submission blocked. "
                 f"Reason: {reason or '(none)'}"
+            )
+
+        # 1b. Agentic dry-run refusal (execution/dryrun_markers.py). A synthetic
+        # dry-run intent must never reach any broker, paper or not. Checked
+        # before dedup so it is never registered as "submitted" either. This is
+        # NOT ``intent.dry_run`` (the manager's own simulate-only flag).
+        dry = intent_refusal(intent)
+        if dry is not None:
+            logger.critical(
+                "ORDER REFUSED — agentic dry-run intent (%s): %s %s x %.4f (strategy=%s)",
+                dry, intent.side.value, intent.symbol, intent.qty, intent.strategy_id,
+            )
+            return OrderResult(
+                client_order_id=intent.client_order_id or "",
+                broker_order_id=None,
+                status=OrderStatus.ERROR,
+                error_message=f"DRY-RUN REFUSED [{dry}]: agentic dry-run intents are never submitted",
             )
 
         # 2. Idempotency dedup.

@@ -874,6 +874,19 @@ def income_statement_ttm(symbol: str) -> Any:
     return _fmp_get("income-statement-ttm", {"symbol": _sym(symbol)})
 
 
+def income_statement(symbol: str, period: str = "quarter", limit: int = 4) -> Any:
+    """Reported income statements (``/income-statement``), newest first.
+
+    Each row carries its own period end (``date``), ``period`` and
+    ``fiscalYear`` — unlike ``key-metrics-ttm`` / ``ratios-ttm``, which carry
+    no date at all. Shape probed 2026-11-16 (FMP MCP connector, AAPL,
+    ``period=quarter``); whether THIS account's plan serves it was not
+    verified — an out-of-plan 402/403 latches the path like any other.
+    Consumer: ``data/fundamentals_crosscheck.py``.
+    """
+    return _fmp_get("income-statement", {"symbol": _sym(symbol), "period": period, "limit": int(limit)})
+
+
 def dividends(symbol: str) -> Any:
     """Historical dividend record (``/dividends``).
 

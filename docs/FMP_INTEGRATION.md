@@ -25,6 +25,8 @@ The integration was planned and probed against a **Starter** plan.
 
 **Confirmed blocked — verified `ACCESS DENIED`, requires Ultimate/Enterprise:** ETF & mutual-fund holdings, and **Form 13F / institutional ownership**.
 
+**TTM payloads carry no date (probed 2026-11-16, AAPL):** `key-metrics-ttm` and `ratios-ttm` return metrics only — no period end, no filing date — so they cannot be matched to a filing period. `data/fundamentals_crosscheck.py` therefore reports them as `not_comparable` against EDGAR and uses the dated `income-statement-ttm` (402 on this plan) or the reported quarterly `income-statement` rows (`fmp_client.income_statement`; whether this plan serves them is unverified — an out-of-plan answer latches the path) for like-period TTM checks.
+
 Two honest, permanent consequences follow, stated plainly so nobody re-discovers them later as if they were bugs:
 
 1. **`data/etf_holdings.py`'s SEC N-PORT path cannot be replaced by FMP.** ETF/mutual-fund holdings are Ultimate/Enterprise-only on this account. `data/etf_holdings.py` stays exactly as it is — SEC N-PORT via EDGAR, 1–5 months stale by the nature of that filing cadence. (The module was archived to `legacy/data/etf_holdings.py` in step 4d, 2026-09; this point now only records why FMP could not have replaced it.)
