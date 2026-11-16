@@ -360,6 +360,9 @@ class MacroStep(PipelineStep):
             hmm_risk_on_probability=hmm_risk_on_probability,
             hmm_regime_state=hmm_regime_state,
             data_unavailable=data_unavailable,
+            # Read by StateSnapshotStep so the snapshot's sahm_rule is null,
+            # never the 0.0 fallback, when no real Sahm reading was available.
+            sahm_used_fallback=bool(sahm_used_fallback),
         )
 
 
@@ -3507,7 +3510,10 @@ class StateSnapshotStep(PipelineStep):
             )
             return
 
-        from main_orchestrator import _write_state_snapshot, generate_plotly_volatility_bands, generate_html_report, json
+        from main_orchestrator import (
+            _write_state_snapshot, _macro_raw_reading, _snapshot_regime_label,
+            generate_plotly_volatility_bands, generate_html_report, json,
+        )
         
         out_dir = str(settings.OUTPUT_DIR)
         if ctx.symbols:
@@ -3521,10 +3527,24 @@ class StateSnapshotStep(PipelineStep):
                 except Exception as plot_err:
                     telemetry.warning(f"Failed to generate interactive Plotly chart: {plot_err}")
 
+        # The live MacroEconomicDTO's values, never re-derived from ctx.macro_raw
+        # (the raw FRED dict has no HMM / regime / Sahm keys -- see
+        # docs/known_issues/state_snapshot_macro_fields_from_raw_dict.md).
+        macro_dto = ctx.macro_dto
+        # Only a Sahm reading the DTO marks as real (sahm_used_fallback is
+        # False); unknown or fallback -> None, never the 0.0 placeholder.
+        sahm_rule = None
+        if macro_dto is not None and getattr(macro_dto, "sahm_used_fallback", None) is False:
+            sahm_rule = getattr(macro_dto, "sahm_rule_indicator", None)
         snapshot_kwargs = dict(
-            macro_kill_switch=getattr(ctx.macro_dto, "killSwitch", None),
-            hmm_regime_state=getattr(ctx.macro_dto, "hmm_regime_state", None),
+            macro_kill_switch=getattr(macro_dto, "killSwitch", None),
+            hmm_regime_state=getattr(macro_dto, "hmm_regime_state", None),
             universe_funnel=ctx.context_extras.get("universe_funnel"),
+            hmm_risk_on_probability=getattr(macro_dto, "hmm_risk_on_probability", None),
+            market_regime=getattr(macro_dto, "market_regime", None),
+            sahm_rule=sahm_rule,
+            macro_fabricated_keys=getattr(ctx.market, "last_macro_raw_fabricated_keys", None),
+            macro_data_unavailable=getattr(macro_dto, "data_unavailable", None),
         )
         # Step 5.3: once the daemon is the primary agentic writer, main.py
         # stopped writing its advisory snapshot, so this writer adds the two
@@ -3541,11 +3561,24 @@ class StateSnapshotStep(PipelineStep):
             for row in portfolio_dicts:
                 if "Max Drawdown" in row:
                     row["Max_Drawdown"] = row["Max Drawdown"]
-            yield_curve_val = float(ctx.macro_raw.get('T10Y2Y', 0.5))
-            credit_spread_val = float(ctx.macro_raw.get('BAMLH0A0HYM2', 3.5))
-            sahm_rule_val = float(ctx.macro_raw.get('SAHMREALTIME', 0.3))
-            real_yield_val = float(ctx.macro_raw.get('DGS10', 4.0)) - float(ctx.macro_raw.get('CPIAUCSL_YoY', 2.0))
-            regime_val = ctx.dashboard_df["Macro Status"].iloc[0] if "Macro Status" in ctx.dashboard_df.columns else "NEUTRAL"
+            # Same sourcing as the snapshot above: raw FRED readings unless
+            # missing or fabricated, Sahm only when the DTO marks it real,
+            # None otherwise -- the template renders None as "unavailable"
+            # (it used to fall back to 0.5 / 3.5 / 0.3 placeholders here).
+            # Real yield needs DGS10 and CPIAUCSL_YoY, which macro_raw never
+            # carries, so it is honestly None (the old 4.0 - 2.0 was invented).
+            fabricated_keys = snapshot_kwargs["macro_fabricated_keys"]
+            yield_curve_val = _macro_raw_reading(ctx.macro_raw, "T10Y2Y", fabricated_keys)
+            credit_spread_val = _macro_raw_reading(ctx.macro_raw, "BAMLH0A0HYM2", fabricated_keys)
+            sahm_rule_val = sahm_rule if isinstance(sahm_rule, (int, float)) and math.isfinite(sahm_rule) else None
+            dgs10 = _macro_raw_reading(ctx.macro_raw, "DGS10", fabricated_keys)
+            cpi_yoy = _macro_raw_reading(ctx.macro_raw, "CPIAUCSL_YoY", fabricated_keys)
+            real_yield_val = dgs10 - cpi_yoy if dgs10 is not None and cpi_yoy is not None else None
+            regime_val = (
+                ctx.dashboard_df["Macro Status"].iloc[0]
+                if "Macro Status" in ctx.dashboard_df.columns and not ctx.dashboard_df.empty
+                else (_snapshot_regime_label(snapshot_kwargs["market_regime"], {}))
+            )
             
             snapshot_diff_payload = None
             try:

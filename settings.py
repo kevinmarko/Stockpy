@@ -1518,6 +1518,25 @@ class Settings(BaseSettings):
         default=0.80,
         description="Block new long orders when HMM risk-off probability exceeds this. The Gaussian HMM models the underlying market regime. A higher value means the system is less likely to block trades (more aggressive), while a lower value makes it more sensitive to volatility and bear market conditions, halting long entries sooner.",
     )
+    # Agentic preflight regime re-check (execution/agentic_preflight.py,
+    # operator-approved 2026-11-16; plan
+    # .claude/agent_tools_regime_explainer_and_preflight_check_implementation_plan.md).
+    # The daemon's hmm_regime gate only runs when the queue is built (~hourly);
+    # this re-reads the HMM at preflight time. Off by default (default-value
+    # policy: a new trading-behavior setting keeps today's behavior until the
+    # operator turns it on). A DANGEROUS_KEYS member (settings_keysets.py).
+    AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "When True, the agentic Robinhood preflight (execution/agentic_preflight.py) "
+            "re-reads the live HMM risk-on probability and macro regime "
+            "(pipeline.advisory_inputs.build_macro_dto) and vetoes every BUY when HMM "
+            "risk-off (1 - risk-on) is above HMM_RISK_OFF_BLOCK_THRESHOLD, when the regime "
+            "worsened since the intent was queued (context.regime), or when either "
+            "reading is unavailable (fail closed). SELLs are never vetoed by it. "
+            "Read by each preflight run; no restart needed."
+        ),
+    )
     RISK_GATE_ENFORCE_MARKET_HOURS: bool = Field(
         default=True,
         description="Block orders outside NYSE RTH (09:30–16:00 ET).",

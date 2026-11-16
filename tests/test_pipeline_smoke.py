@@ -619,6 +619,7 @@ class TestNoOrderFunctions:
         "execution/agentic_review.py",
         "execution/agentic_dryrun.py",
         "execution/dryrun_markers.py",
+        "execution/regime_explainer.py",
     )
 
     _STRICT_FORBIDDEN_EXACT = frozenset({

@@ -70,7 +70,9 @@ Checks (numbered subset; see the note below)
                                   inactive (else the queue can never place).
                                   Non-live → pass.  Never auto-skipped.
    robinhood_queue_fresh        — when mode=live, output/execution_queue.json must
-                                  exist and its generated_at be < 30 min old.
+                                  exist and its generated_at be within the agentic
+                                  cycle's staleness budget (agentic_preflight.
+                                  DEFAULT_STALE_AFTER_MINUTES, 75 min).
                                   Non-live → pass.  Never auto-skipped.
    robinhood_session_present    — WARNING-only: a cached Robinhood device-
                                   approval session (~/.tokens/robinhood.pickle)
@@ -230,6 +232,7 @@ import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 # Resolve repo root so this script can be ``python scripts/preflight_check.py``-ed
 # from any working directory without requiring the venv to be on PYTHONPATH.
@@ -494,7 +497,7 @@ def check_robinhood_kill_switch_clear() -> CheckResult:
         return CheckResult(name, False, f"Check raised: {exc}")
 
 
-def check_robinhood_queue_fresh(max_age_minutes: float = 30.0) -> CheckResult:
+def check_robinhood_queue_fresh(max_age_minutes: Optional[float] = None) -> CheckResult:
     """When Robinhood is live, verify the proposed-order queue is present + fresh.
 
     ``execution/queue_builder.emit_execution_queue`` writes
@@ -504,7 +507,15 @@ def check_robinhood_queue_fresh(max_age_minutes: float = 30.0) -> CheckResult:
     queue — a stale queue reflects prices/signals that may have moved.
 
     FAILs in live mode when the queue file is missing OR its ``generated_at`` is
-    older than ``max_age_minutes`` (default 30).  Non-live modes → PASS.
+    older than ``max_age_minutes``.  Non-live modes → PASS.
+
+    The default is the agentic cycle's own budget,
+    ``execution.agentic_preflight.DEFAULT_STALE_AFTER_MINUTES`` (75 min since
+    2026-11-16; the daemon rewrites the queue hourly), so this readiness check
+    and the unattended cycle's gate + preflight agree on what "fresh" means.
+    The attended ``/rh-execute`` skill keeps its stricter ~30-minute hard stop
+    (it can refresh the queue first); that is a placement rule, not this
+    readiness check.
 
     Uses ``datetime.now(timezone.utc)`` (this module standardizes on tz-aware
     UTC).  ``max_age_minutes`` is parameterized for testing without datetime
@@ -515,6 +526,9 @@ def check_robinhood_queue_fresh(max_age_minutes: float = 30.0) -> CheckResult:
     """
     name = "robinhood_queue_fresh"
     try:
+        if max_age_minutes is None:
+            from execution.agentic_preflight import DEFAULT_STALE_AFTER_MINUTES
+            max_age_minutes = float(DEFAULT_STALE_AFTER_MINUTES)
         mode = _robinhood_mode()
     except Exception as exc:
         return CheckResult(name, False, f"Check raised: {exc}")

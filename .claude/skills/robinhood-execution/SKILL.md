@@ -173,6 +173,8 @@ not — read them a checklist only if they ask for one.
   `POST /run` when `DAEMON_AGENTIC_QUEUE_MODE=primary`; in any other mode there
   is no refresh you may trigger, so stop). This rule is unchanged in `primary`: a daemon cycle that
   succeeded but left an older queue in place does not make that queue fresh.
+  (Attended runs only. In the unattended cycle the preflight's `queue_stale`
+  run blocker replaces this rule; see "Unattended cycle" below.)
 - `get_accounts` does not show a dedicated **Agentic** account, or the operator
   has not confirmed which account is the agentic/execution account → refuse to
   place anything. Robinhood only allows agent orders in the separately-funded
@@ -212,6 +214,14 @@ overrides (the coordinator passes them verbatim):
 
 - Do not trigger a daemon run; use the queue as it is. If its `generated_at`
   is not the cycle's `queue_generated_at`, place nothing and report a failure.
+- **Queue staleness is the preflight's call, not the ~30-minute hard stop.**
+  The daemon rewrites the queue once an hour, so the cycle's budget is
+  `execution.agentic_preflight.DEFAULT_STALE_AFTER_MINUTES` (75 min), checked
+  by the gate before the cycle starts and by the preflight's `queue_stale` run
+  blocker. Do not re-measure the queue's age yourself: when this queue's
+  `preflight.json` has any run blocker, place nothing; otherwise place only its
+  passed intents. Quotes, spread and price drift were already checked fresh by
+  the preflight, and the market-open re-check below still applies.
 - Place only on the **approval path**. Never ask in chat: an order that would
   need in-chat confirmation is skipped with the note
   `in_chat_confirmation_unavailable`. With trade approvals off, place nothing.

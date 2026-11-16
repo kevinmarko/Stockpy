@@ -133,7 +133,8 @@ def test_find_claude_ignores_non_executables(tmp_path, monkeypatch):
 # assess
 # ---------------------------------------------------------------------------
 
-GOOD = dict(mode="review", cap=50.0, queue_mode="primary", flags_refresh=True, kill_switch_active=False)
+GOOD = dict(mode="review", cap=50.0, queue_mode="primary", flags_refresh=True, kill_switch_active=False,
+            local_tz_matches_et=True)
 
 
 def test_ready_setup_has_no_problems():
@@ -155,6 +156,36 @@ def test_ready_setup_has_no_problems():
 def test_each_blocker_is_reported(change, needle):
     r = at.assess(**{**GOOD, **change})
     assert len(r.problems) == 1 and needle in r.problems[0]
+
+
+def test_mac_not_on_eastern_time_is_a_problem():
+    r = at.assess(**{**GOOD, "local_tz_matches_et": False})
+    assert len(r.problems) == 1
+    assert "not on US Eastern time" in r.problems[0] and "09:30-15:30" in r.problems[0]
+
+
+def test_unknown_timezone_is_a_note_not_a_problem():
+    r = at.assess(**{**GOOD, "local_tz_matches_et": None})
+    assert r.problems == [] and any("assumes US Eastern" in n for n in r.notes)
+    # Older callers that don't pass it get the same note.
+    legacy = {k: v for k, v in GOOD.items() if k != "local_tz_matches_et"}
+    assert at.assess(**legacy).problems == []
+
+
+def test_local_tz_matches_schedule_compares_offsets(monkeypatch):
+    from datetime import datetime, timezone
+    when = datetime(2026, 11, 16, 15, 0, tzinfo=timezone.utc)
+    monkeypatch.setenv("TZ", "America/New_York")
+    import time
+    time.tzset()
+    try:
+        assert at.local_tz_matches_schedule(when) is True
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        time.tzset()
+        assert at.local_tz_matches_schedule(when) is False
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_live_and_refresh_off_are_notes_not_problems():
@@ -315,3 +346,40 @@ def test_install_dry_run_renders_both(tmp_path):
 def test_install_refuses_a_missing_claude(tmp_path):
     res = _run("--claude", str(tmp_path / "nope"), env_extra={"AGENTIC_TIMERS_TARGET_DIR": str(tmp_path)})
     assert res.returncode == 1 and not list(tmp_path.glob("*.plist"))
+
+
+# ---------------------------------------------------------------------------
+# The cycle's launchd schedule (weekday market hours, not 24/7)
+# ---------------------------------------------------------------------------
+
+def test_cycle_template_fires_only_in_weekday_market_hours():
+    d = plistlib.loads(TEMPLATES["com.investyo.rh-agentic-cycle"])
+    assert "StartInterval" not in d
+    assert d["StartCalendarInterval"] == at.cycle_schedule()
+
+
+def test_cycle_schedule_shape():
+    sched = at.cycle_schedule()
+    assert {e["Weekday"] for e in sched} == {1, 2, 3, 4, 5}           # Mon-Fri, never weekends
+    times = at.cycle_times()
+    assert times[0] == (9, 30) and times[-1] == (15, 30) and len(times) == 25
+    assert all((b[0] * 60 + b[1]) - (a[0] * 60 + a[1]) == 15 for a, b in zip(times, times[1:]))
+    assert len(sched) == 5 * 25 and len({tuple(sorted(e.items())) for e in sched}) == len(sched)
+
+
+def test_last_tick_is_before_the_gates_close_buffer():
+    """15:45/16:00 are left out because the gate never starts a cycle within
+    CLOSE_BUFFER_MINUTES of the 16:00 close; every scheduled tick is outside it,
+    and the next 15-minute tick would be inside it."""
+    from execution import agentic_cycle as ac
+    close = 16 * 60
+    last = at.CYCLE_LAST_HM[0] * 60 + at.CYCLE_LAST_HM[1]
+    first = at.CYCLE_FIRST_HM[0] * 60 + at.CYCLE_FIRST_HM[1]
+    assert first == 9 * 60 + 30
+    assert close - last > ac.CLOSE_BUFFER_MINUTES
+    assert close - (last + at.CYCLE_STEP_MINUTES) <= ac.CLOSE_BUFFER_MINUTES
+
+
+def test_rendered_cycle_plist_keeps_the_calendar():
+    d = _render("com.investyo.rh-agentic-cycle")
+    assert d["StartCalendarInterval"] == at.cycle_schedule() and "StartInterval" not in d

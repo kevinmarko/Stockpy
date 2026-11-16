@@ -753,10 +753,27 @@ def _isolate_rlhf_store_and_sync_report_in_tests(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(_ps, "_CACHE_PATH", tmp_path / "isolated_sync_report.json")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_analyst_revision_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Redirect every bare ``AnalystRevisionStore()`` (no explicit ``db_url``)
+    to a private per-test temp file instead of the operator's real
+    ``quant_platform.db``. ``data/analyst_revisions.py``'s snapshot CLI writes
+    the default store, so a test that drives it without naming a DB would
+    otherwise append fixture rows the revision report later reads as real
+    analyst history. A test passing its own ``db_url`` (or pointing
+    ``settings.DATABASE_URL`` at its own temp DB) still wins.
+    """
+    import data.analyst_revisions as _ar
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_analyst_revisions.db'}"
+    monkeypatch.setattr(_ar, "resolve_database_url", _redirect_default_db_url(_ar, isolated_url))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     """Session-wide baseline for the redirects the LOCAL_DATA_ROOT env var
-    above does NOT already give: the cap-audit and RLHF stores' database URL
+    above does NOT already give: the cap-audit, RLHF and analyst-revision
+    stores' database URL
     (an explicit DATABASE_URL in .env bypasses the temp root) and the
     runtime-flags store (hardcoded under ``~/.stockpy_local``).
 
@@ -772,6 +789,7 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     Path-only stores (PIT feature cache, sync report, rate-limiter state
     files) derive from ``settings.LOCAL_DATA_ROOT`` and need nothing here.
     """
+    import data.analyst_revisions as _ar
     import rlhf_calibration_store as _rlhf
     import runtime_flags as _rf
     import sizing.cap_audit_store as _cas
@@ -780,8 +798,10 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     mp = pytest.MonkeyPatch()
     cap_url = f"sqlite:///{base / 'session_cap_audit.db'}"
     rlhf_url = f"sqlite:///{base / 'session_rlhf.db'}"
+    analyst_url = f"sqlite:///{base / 'session_analyst_revisions.db'}"
     mp.setattr(_cas, "resolve_database_url", lambda: cap_url)
     mp.setattr(_rlhf, "resolve_database_url", _redirect_default_db_url(_rlhf, rlhf_url))
+    mp.setattr(_ar, "resolve_database_url", _redirect_default_db_url(_ar, analyst_url))
     mp.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(base / _rf.STORE_FILENAME))
     try:
         yield
