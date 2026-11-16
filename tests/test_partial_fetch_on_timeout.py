@@ -227,3 +227,119 @@ class TestRealFetchersFillTheSink:
                 patch("data.market_data.get_provider", return_value=MagicMock()):
             DataEngine(fred_api_key=None).fetch_technical_raw_cached(["AAPL"], sink=sink)
         assert fake_store.get_bars_bulk.call_args.kwargs["sink"] is sink
+
+
+class TestRequiredSymbolsAndReport:
+    @pytest.fixture(autouse=True)
+    def _on(self, monkeypatch, fast_timeout):
+        monkeypatch.setattr(mo.settings, "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT", True)
+        monkeypatch.setattr(mo.settings, "DATA_FETCH_PARTIAL_MIN_COVERAGE", 0.5)
+
+    def _run_with(self, engine, tickers, **kwargs):
+        timer = threading.Timer(0.6, engine.release.set)
+        timer.start()
+        try:
+            return asyncio.run(mo.fetch_all_data_async(engine, tickers, **kwargs))
+        finally:
+            engine.release.set()
+            timer.cancel()
+
+    def test_missing_benchmark_discards_even_above_coverage(self):
+        tickers = ["A", "B", "C", "D"]
+        engine = _StallingEngine(finish_tech=["A", "B", "C", "D"], finish_fund=[])  # no SPY
+        report: dict = {}
+        _, _, tech_raw = self._run_with(engine, tickers, partial_report=report)
+        assert tech_raw == {}
+        assert report["Technical pricing"]["missing_required"] == ["SPY"]
+        assert report["Technical pricing"]["salvaged"] is False
+
+    def test_missing_held_symbol_discards(self):
+        tickers = ["A", "B", "C", "HELD"]
+        engine = _StallingEngine(finish_tech=["A", "B", "C", "SPY"], finish_fund=[])
+        report: dict = {}
+        _, _, tech_raw = self._run_with(
+            engine, tickers, required_symbols={"held"}, partial_report=report,
+        )
+        assert tech_raw == {}
+        assert report["Technical pricing"]["missing_required"] == ["HELD"]
+
+    def test_salvage_is_reported(self):
+        tickers = ["A", "B", "HELD", "D"]
+        engine = _StallingEngine(finish_tech=["A", "HELD", "SPY"], finish_fund=["A"])
+        report: dict = {}
+        _, fund_raw, tech_raw = self._run_with(
+            engine, tickers, required_symbols={"HELD"}, partial_report=report,
+        )
+        assert set(tech_raw) == {"A", "HELD", "SPY"}
+        assert report["Technical pricing"] == {
+            "kept": 3, "requested": 5, "coverage": 0.6, "missing_required": [], "salvaged": True,
+        }
+        assert report["Fundamentals"]["salvaged"] is True
+        assert set(fund_raw) == {"A"}
+
+    def test_required_symbol_outside_the_request_is_ignored(self):
+        tickers = ["A", "B"]
+        engine = _StallingEngine(finish_tech=["A", "B", "SPY"], finish_fund=[])
+        _, _, tech_raw = self._run_with(engine, tickers, required_symbols={"NOT_REQUESTED"})
+        assert set(tech_raw) == {"A", "B", "SPY"}
+
+
+class TestUniverseBuildRecordsPaperPositions:
+    def test_pipeline_held_includes_open_paper_symbols(self, monkeypatch):
+        import pipeline.advisory_inputs as ai
+
+        monkeypatch.setattr(ai, "_open_pipeline_paper_symbols", lambda: {"ET"})
+        build = ai.build_universe_detailed(None, watchlist_file=None)
+        assert "ET" in build.pipeline_held
+        assert "ET" in build.symbols
+
+
+class TestStepMarksPartialCycle:
+    """AsyncDataFetchStep records a salvaged batch and skips the freshness stamp."""
+
+    def _drive(self, monkeypatch, tmp_path, fetch_fn, *, flag: bool):
+        from unittest import mock
+
+        from pipeline.production_steps import AsyncDataFetchStep
+        from tests.test_production_steps_universe import (
+            _inactive_kill_switch, _make_ctx, _set_universe_inputs, _snapshot,
+        )
+
+        monkeypatch.setattr("settings.settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT", flag, raising=False)
+        monkeypatch.setattr("pipeline.advisory_inputs._open_pipeline_paper_symbols", lambda: {"ET"})
+        ctx = _make_ctx()
+        ctx.watchlist_file = _set_universe_inputs(
+            watchlist_file_tickers=["AAPL"], tmp_path=tmp_path, monkeypatch=monkeypatch,
+        )
+        stamped: list = []
+        with mock.patch("main_orchestrator.fetch_account_snapshot", return_value=_snapshot(("MSFT",))), \
+             mock.patch("main_orchestrator.fetch_all_data_async", fetch_fn), \
+             mock.patch("main_orchestrator.GlobalKillSwitch", lambda *a, **k: _inactive_kill_switch()), \
+             mock.patch("main_orchestrator._mark_data_refreshed", lambda: stamped.append(1)):
+            asyncio.run(AsyncDataFetchStep().run(ctx))
+        return ctx, stamped
+
+    def test_salvaged_batch_is_recorded_and_not_stamped_fresh(self, monkeypatch, tmp_path):
+        seen: dict = {}
+
+        async def _partial_fetch(de, tickers, *, required_symbols=None, partial_report=None):
+            seen["required"] = set(required_symbols or ())
+            partial_report["Technical pricing"] = {
+                "kept": 3, "requested": 4, "coverage": 0.75, "missing_required": [], "salvaged": True,
+            }
+            return {}, {}, {t: _bars() for t in tickers}
+
+        ctx, stamped = self._drive(monkeypatch, tmp_path, _partial_fetch, flag=True)
+        assert {"MSFT", "ET"} <= seen["required"]  # held + open paper position
+        assert ctx.context_extras["data_fetch_partial"]["Technical pricing"]["salvaged"] is True
+        assert ctx.context_extras["universe_funnel"]["partial_fetch"]
+        assert stamped == []
+
+    def test_flag_off_keeps_two_argument_call_and_stamps(self, monkeypatch, tmp_path):
+        async def _plain_fetch(de, tickers):
+            return {}, {}, {t: _bars() for t in tickers}
+
+        ctx, stamped = self._drive(monkeypatch, tmp_path, _plain_fetch, flag=False)
+        assert "data_fetch_partial" not in ctx.context_extras
+        assert "partial_fetch" not in ctx.context_extras["universe_funnel"]
+        assert stamped == [1]

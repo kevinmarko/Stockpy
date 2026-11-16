@@ -45,4 +45,27 @@ trades on (a partial universe instead of no write at all). Abandoned worker thre
 to completion in the background, as before; late writes go to the sink after the snapshot
 was taken and are ignored.
 
+## Review follow-ups (same PR)
+
+An independent honesty review of the first version found two disclosure gaps. Both are fixed:
+
+- **Required symbols.** A salvaged technical batch must contain every benchmark (SPY) and
+  every symbol the platform holds:
+  - main-account held positions;
+  - Agentic-account holdings;
+  - open `main_pipeline` paper positions (`UniverseBuild.pipeline_held`, new).
+
+  If one did not finish, the batch is discarded even when the coverage floor is met. A held
+  position missing its bars would otherwise drop out of the cycle silently, and a missing
+  benchmark would remove every relative-strength input.
+- **Partial cycles are marked.** A salvaged cycle sets `context_extras["data_fetch_partial"]`
+  and `universe_funnel["partial_fetch"]`, which is persisted in `state_snapshot.json`. It
+  also never stamps the data-freshness marker, so the next interval run re-pulls the full
+  universe.
+
+**Disclosed, not changed.** In a salvaged cycle, cross-sectional `pre_compute` ranks run over
+the symbols that happened to finish. That set is decided by fetch timing, not by a universe
+rule, so the ranks are not comparable with a full cycle's. With the flag off,
+`AsyncDataFetchStep` keeps its exact two-argument `fetch_all_data_async` call.
+
 Tests: `tests/test_partial_fetch_on_timeout.py`.
