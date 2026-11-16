@@ -394,7 +394,7 @@ class DataEngine(IDataProvider):
             logger.error(f"Error fetching macro history from FRED: {e}")
             return pd.DataFrame(columns=_EMPTY_COLUMNS)
 
-    def fetch_technical_raw(self, tickers: List[str]) -> Dict[str, pd.DataFrame]:
+    def fetch_technical_raw(self, tickers: List[str], sink: Optional[Any] = None) -> Dict[str, pd.DataFrame]:
         """
         Fetches daily historical pricing (OHLCV) spanning the last 2 years, in
         parallel across tickers (network I/O bound -- yfinance's blocking HTTP
@@ -403,6 +403,12 @@ class DataEngine(IDataProvider):
         fetch is isolated in try/except so one bad symbol never aborts the
         batch (dead-letter resilience). Set settings.DATA_FETCH_MAX_CONCURRENCY=1
         to force the original sequential path.
+
+        ``sink`` (optional, ``data.partial_results.PartialResults``) receives
+        each symbol the moment it completes, so a caller that times out
+        waiting for the whole batch can still keep what finished
+        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Never changes the
+        return value.
         """
         def _fetch_one(symbol: str) -> tuple[str, Optional[pd.DataFrame]]:
             try:
@@ -411,6 +417,8 @@ class DataEngine(IDataProvider):
                 df = ticker.history(period="2y")
                 if not df.empty:
                     logger.info(f"Retrieved technical time series for {symbol}")
+                    if sink is not None:
+                        sink.put(symbol, df)
                     return symbol, df
                 logger.warning(f"No technical series found for {symbol}")
             except Exception as e:
@@ -425,7 +433,7 @@ class DataEngine(IDataProvider):
                 pairs = list(pool.map(_fetch_one, tickers))
         return {symbol: df for symbol, df in pairs if df is not None}
 
-    def fetch_technical_raw_cached(self, tickers: List[str]) -> Dict[str, pd.DataFrame]:
+    def fetch_technical_raw_cached(self, tickers: List[str], sink: Optional[Any] = None) -> Dict[str, pd.DataFrame]:
         """
         Like ``fetch_technical_raw()``, but routes each ticker through
         ``data.historical_store.HistoricalStore.get_bars()`` when
@@ -450,9 +458,15 @@ class DataEngine(IDataProvider):
         outer ``try/except`` now only ever triggers on a genuinely
         catastrophic failure (e.g. the whole DB unavailable), never on one
         bad symbol.
+
+        ``sink`` (optional, ``data.partial_results.PartialResults``) receives
+        each symbol the moment it completes, so a caller that times out
+        waiting for the whole batch can still keep what finished
+        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Never changes the
+        return value.
         """
         if not getattr(settings, "HISTORICAL_STORE_ENABLED", True):
-            return self.fetch_technical_raw(tickers)
+            return self.fetch_technical_raw(tickers, sink=sink)
 
         try:
             from data.historical_store import HistoricalStore
@@ -462,13 +476,15 @@ class DataEngine(IDataProvider):
             _provider = get_provider()
 
             lookback_days = int(getattr(settings, "BARS_BACKFILL_DAYS", 504))
-            bulk_map = _store.get_bars_bulk(tickers, lookback_days=lookback_days, provider=_provider)
+            bulk_map = _store.get_bars_bulk(
+                tickers, lookback_days=lookback_days, provider=_provider, sink=sink,
+            )
             return {sym: df for sym, df in bulk_map.items() if df is not None and not df.empty}
         except Exception as e:
             logger.error(f"Failed to fetch bulk cached technical series: {e}")
-            return self.fetch_technical_raw(tickers)
+            return self.fetch_technical_raw(tickers, sink=sink)
 
-    def fetch_fundamentals_raw(self, tickers: List[str]) -> Dict[str, Dict[str, Any]]:
+    def fetch_fundamentals_raw(self, tickers: List[str], sink: Optional[Any] = None) -> Dict[str, Dict[str, Any]]:
         """
         Fetches equity fundamentals through the shared
         ``data.market_data.CompositeProvider`` singleton (Yahoo
@@ -492,6 +508,12 @@ class DataEngine(IDataProvider):
         yfinance .info data. The provider's ``dividendYield`` is already
         correctly scaled (a fraction) by whichever backend is active
         internally — do NOT re-normalize it here.
+
+        ``sink`` (optional, ``data.partial_results.PartialResults``) receives
+        each symbol the moment it completes, so a caller that times out
+        waiting for the whole batch can still keep what finished
+        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Never changes the
+        return value.
         """
         from data.market_data import get_provider
 
@@ -509,6 +531,8 @@ class DataEngine(IDataProvider):
                     dividends = pd.Series(dtype='float64')
                 ticker_data = {'info': info, 'dividends': dividends}
                 logger.info(f"Fund data fetched: {idx}/{total} - {symbol}")
+                if sink is not None:
+                    sink.put(symbol, ticker_data)
                 return symbol, ticker_data
             except Exception as e:
                 logger.warning(f"Failed fundamental parsing for {symbol}: {e}")

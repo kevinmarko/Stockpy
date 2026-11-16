@@ -433,6 +433,8 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # Per-sub-fetch timeout bounding fetch_all_data_async()'s three concurrent
     # tasks -- see docs/known_issues/data_pipeline_fred_unbounded_timeout_stall.md.
     "DATA_FETCH_TASK_TIMEOUT_SECONDS",
+    "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT",  # bool — opt-in keep of symbols finished before a batch timeout (2026-11-16)
+    "DATA_FETCH_PARTIAL_MIN_COVERAGE",  # float 0-1 — coverage floor for a salvaged technical batch
     # Wall-clock ceiling on ProcessingEngine.calculate_fundamental_metrics()'s
     # per-ticker HistoricalStore.get_fundamentals() refresh loop -- see the same
     # known-issues doc's "Follow-up 3" section.

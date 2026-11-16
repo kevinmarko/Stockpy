@@ -217,8 +217,23 @@ class AsyncDataFetchStep(PipelineStep):
         if ctx.progress is not None:
             ctx.progress.start_stage("data", symbols_total=len(ctx.symbols))
 
+        # Symbols a salvaged partial batch must still contain (only used with
+        # settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT): everything the platform
+        # holds, so no position silently drops out of a partial cycle.
+        partial_required = set()
+        for _field in ("held", "agentic_held", "pipeline_held"):
+            partial_required |= set(getattr(build, _field, None) or ())
+        partial_report: dict = {}
+        # Flag off: the exact two-argument call this step always made.
+        partial_kwargs = (
+            {"required_symbols": partial_required, "partial_report": partial_report}
+            if bool(getattr(settings, "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT", False))
+            else {}
+        )
         try:
-            ctx.macro_raw, ctx.fund_raw, ctx.tech_raw = await main_orchestrator.fetch_all_data_async(de, ctx.symbols)
+            ctx.macro_raw, ctx.fund_raw, ctx.tech_raw = await main_orchestrator.fetch_all_data_async(
+                de, ctx.symbols, **partial_kwargs,
+            )
         except Exception as fetch_err:
             telemetry.critical(f"Asynchronous data gathering crashed: {fetch_err}")
             raise main_orchestrator.PipelineFatalError("Asynchronous data gathering crashed") from fetch_err
@@ -238,7 +253,24 @@ class AsyncDataFetchStep(PipelineStep):
             # synthetic (the first reason wins).
             mark_cycle_synthetic(ctx, REASON_EMPTY_PRICE_FETCH)
 
-        if not is_cycle_synthetic(ctx):
+        # A salvaged partial batch (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT) is real
+        # data but not the whole universe: record it in the funnel (persisted in
+        # state_snapshot.json) and context, and never stamp the freshness marker
+        # so the next interval run re-pulls the symbols that were missed.
+        partial_salvaged = {
+            label: entry for label, entry in partial_report.items() if entry.get("salvaged")
+        }
+        if partial_salvaged:
+            ctx.context_extras["data_fetch_partial"] = partial_salvaged
+            universe_funnel["partial_fetch"] = partial_salvaged
+
+        if not is_cycle_synthetic(ctx) and partial_salvaged:
+            telemetry.warning(
+                "Partial data cycle (timed-out batch kept: "
+                f"{', '.join(sorted(partial_salvaged))}); not stamping the data-freshness "
+                "marker so the next cycle re-pulls the full universe."
+            )
+        elif not is_cycle_synthetic(ctx):
             # Real (non-mock) data landed — stamp the cross-cycle freshness
             # marker so the daemon's interval gate (DATA_FRESHNESS_TTL_SECONDS)
             # can skip the next few pulls. A synthetic cycle (Mock engine OR
