@@ -109,7 +109,10 @@ class PortfolioPosition:
     market_value: float        # quantity * current_price (or Robinhood's equity field)
     unrealized_pl: float       # market_value - (quantity * average_cost)
     unrealized_pl_pct: float   # unrealized_pl / cost_basis * 100
-    dividends_received: float  # cumulative paid + reinvested dividends for this symbol
+    # Cumulative paid + reinvested dividends for this symbol. None = unknown
+    # (Agentic-account positions: the MCP reports no per-position dividends;
+    # engine.advisory treats None as no dividend adjustment, never a fake $0).
+    dividends_received: Optional[float]
     name: str                  # human-readable company name
 
     # ---- serialization ----
@@ -139,7 +142,8 @@ class PortfolioPosition:
             market_value=float(d["market_value"]),
             unrealized_pl=float(d["unrealized_pl"]),
             unrealized_pl_pct=float(d["unrealized_pl_pct"]),
-            dividends_received=float(d["dividends_received"]),
+            dividends_received=(None if d.get("dividends_received") is None
+                                else float(d["dividends_received"])),
             name=str(d["name"]),
         )
 

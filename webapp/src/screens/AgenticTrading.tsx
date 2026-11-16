@@ -111,6 +111,17 @@ export function AgenticTrading() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [brokerageRefresh.job?.job_id, brokerageRefresh.job?.state]);
 
+  // A refresh that fails with an error and no new terminal job (the start
+  // request itself failed, or the job's status poll lost the backend) never
+  // trips the effect above -- still reload once so the cards aren't left on
+  // whatever they showed before the click.
+  useEffect(() => {
+    if (brokerageRefresh.error) {
+      reloadAll();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [brokerageRefresh.error]);
+
   const refreshFailureNotice = brokerageRefresh.error
     ? brokerageRefresh.error
     : brokerageRefresh.job?.state === "timeout"
@@ -144,7 +155,19 @@ export function AgenticTrading() {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "var(--s-2-5)" }}>
-          <Button variant="neutral" onClick={refreshAll} pending={isRefreshingData}>
+          <Button
+            variant="neutral"
+            onClick={reloadAll}
+            title="Re-read this screen's data from the platform. Does not log in to Robinhood or send anything to your phone."
+          >
+            Reload
+          </Button>
+          <Button
+            variant="neutral"
+            onClick={refreshAll}
+            pending={isRefreshingData}
+            title="Log in to Robinhood again (a device-approval push to your phone) to pull a fresh account snapshot, then reload."
+          >
             {isRefreshingData ? "Refreshing Data…" : "Refresh Data 🔄"}
           </Button>
 

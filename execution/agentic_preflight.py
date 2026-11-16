@@ -34,6 +34,16 @@
 # in the pure function unless its parameter is passed; ``main()`` always
 # enforces all six. SELLs are never vetoed by them.
 #
+# 2026-11-16 review fixes (.claude/agentic_review_fixes_implementation_plan.md):
+# quotes parse a list of page responses (freshest row per symbol wins); a
+# symbol repeated across position pages makes the positions unreadable; the
+# day P&L prefers the portfolio's own previous-close equity (not returned by
+# today's MCP, so the per-position estimate runs: overnight shares vs the
+# previous close, today's shares (``intraday_quantity``) vs their cost; basis
+# in ``limits.daily_pnl_source``);
+# unknown-sector exposure is its own bucket instead of counting worst-case in
+# every sector; unpriced open orders are named in ``limits.open_orders_unpriced``.
+#
 # Honesty (CONSTRAINT #4) / fail-closed (CONSTRAINT #6): a value that cannot
 # be read is None, never 0.0; any check that needs a missing value VETOES the
 # intent with a reason instead of passing it. Parsers never raise.
@@ -198,6 +208,27 @@ class Holding:
     qty: Optional[float]
     sellable: Optional[float]   # Robinhood's shares_available_for_sells
     avg_cost: Optional[float] = None  # per-share cost basis; None = not reported
+    # Shares bought today (Robinhood ``intraday_quantity``; the MCP's guide:
+    # "Yesterday's quantity = quantity - intraday_quantity") and their average
+    # cost (``intraday_average_buy_price``, unconfirmed). None = not reported,
+    # never 0.0.
+    intraday_qty: Optional[float] = None
+    intraday_avg_cost: Optional[float] = None
+
+
+#: Robinhood portfolio fields holding the account's total equity (cash +
+#: positions) at the previous close, best first. The ``adjusted_`` variants
+#: come first because Robinhood adjusts them for intraday account events; this
+#: module does not rely on (and cannot verify) what exactly they adjust for.
+#: Each is the counterpart of ``total_value`` — NOT of ``equity_value``
+#: (positions only), against which every cash-funded buy would read as a gain.
+#: NOTE: the current Robinhood MCP ``get_portfolio`` returns none of these
+#: (only total/equity/options/crypto/... values, cash and buying power), so
+#: today the day P&L always runs on the per-position estimate; the portfolio
+#: path is kept for when the field appears.
+_PORTFOLIO_PREV_CLOSE_FIELDS = ("adjusted_equity_previous_close", "equity_previous_close",
+                                "adjusted_portfolio_equity_previous_close",
+                                "portfolio_equity_previous_close")
 
 
 @dataclass(frozen=True)
@@ -205,22 +236,39 @@ class AccountState:
     """The live Agentic account, as read over the MCP.
 
     ``positions is None`` means the positions could not be read (distinct from
-    ``{}`` = read fine, holds nothing).
+    ``{}`` = read fine, holds nothing). ``previous_close_value`` is the
+    account's total value at the previous close from the portfolio payload
+    (the first usable of :data:`_PORTFOLIO_PREV_CLOSE_FIELDS`, named in
+    ``previous_close_field``); ``None`` when the payload carries none.
     """
     total_value: Optional[float]
     equity_value: Optional[float]
     buying_power: Optional[float]
     positions: Optional[Dict[str, Holding]]
+    previous_close_value: Optional[float] = None
+    previous_close_field: Optional[str] = None
 
     @classmethod
     def from_mcp(cls, portfolio: Any, positions: Any) -> "AccountState":
+        """Parse ``get_portfolio`` + ``get_equity_positions`` (one response or a
+        list of pages). Never raises. Positions are unreadable (``None``,
+        logged) when a page has no ``positions`` list, a row has no symbol, or
+        a symbol appears twice: pagination never repeats a symbol, so a repeat
+        means two reads (or two accounts) were merged, and a silent overwrite
+        would keep whichever came last."""
         p = _unwrap(portfolio) if portfolio is not None else None
-        total = equity = bp = None
+        total = equity = bp = prev_close = None
+        prev_field: Optional[str] = None
         if isinstance(p, Mapping):
             total = _num(p.get("total_value"))
             equity = _num(p.get("equity_value"))
             raw_bp = p.get("buying_power")
             bp = _num(raw_bp.get("buying_power")) if isinstance(raw_bp, Mapping) else _num(raw_bp)
+            for key in _PORTFOLIO_PREV_CLOSE_FIELDS:
+                v = _num(p.get(key))
+                if v is not None:
+                    prev_close, prev_field = v, key
+                    break
 
         holdings: Optional[Dict[str, Holding]] = None
         if positions is not None:
@@ -234,6 +282,8 @@ class AccountState:
                         sym = str((row or {}).get("symbol") or "").upper()
                         if not sym:
                             raise ValueError("position without symbol")
+                        if sym in holdings:
+                            raise ValueError(f"symbol {sym} appears twice in the positions")
                         avg = _pos(row.get("average_buy_price"))
                         if avg is None:
                             avg = _pos(row.get("average_cost"))
@@ -241,11 +291,14 @@ class AccountState:
                             qty=_num(row.get("quantity")),
                             sellable=_num(row.get("shares_available_for_sells")),
                             avg_cost=avg,
+                            intraday_qty=_num(row.get("intraday_quantity")),
+                            intraday_avg_cost=_pos(row.get("intraday_average_buy_price")),
                         )
             except Exception as exc:  # unreadable → unknown, never "holds nothing"
                 logger.warning("agentic_preflight: positions unreadable (%s)", exc)
                 holdings = None
-        return cls(total_value=total, equity_value=equity, buying_power=bp, positions=holdings)
+        return cls(total_value=total, equity_value=equity, buying_power=bp, positions=holdings,
+                   previous_close_value=prev_close, previous_close_field=prev_field)
 
 
 @dataclass(frozen=True)
@@ -264,31 +317,56 @@ class Quote:
         return self.bid or self.last
 
 
+def _quote_pages(payload: Any) -> List[Any]:
+    """``get_equity_quotes`` saved as one response, a list of page responses
+    (``{"data": {"results": [...]}}``, what ``agentic_inputs assemble`` writes
+    for 2+ calls), or a list of bare payloads (``{"results": [...]}``). A list
+    whose elements aren't all pages is ONE page of bare rows."""
+    if isinstance(payload, list) and payload and all(
+            isinstance(p, Mapping) and ("data" in p or isinstance(p.get("results"), list)) for p in payload):
+        return [_unwrap(p) for p in payload]
+    return [_unwrap(payload)]
+
+
 def quotes_from_mcp(payload: Any) -> Dict[str, Quote]:
-    """Parse ``get_equity_quotes`` output. Halted / never-traded symbols are dropped."""
-    out: Dict[str, Quote] = {}
-    data = _unwrap(payload)
-    rows = data.get("results") if isinstance(data, Mapping) else data
-    if not isinstance(rows, list):
-        return out
-    for row in rows:
-        q = row.get("quote", row) if isinstance(row, Mapping) else None
-        if not isinstance(q, Mapping):
+    """Parse ``get_equity_quotes`` output (one response or a list of pages, see
+    :func:`_quote_pages`). Halted / never-traded / unpriced rows are dropped.
+
+    A symbol on several pages (or rows) keeps its FRESHEST row by quote
+    timestamp (:func:`_freshest_ts`); a row with no timestamp loses to one with
+    a timestamp, and a tie goes to the later row (pages are saved oldest
+    capture first). The freshest row decides even when it is halted: a newer
+    "halted" drops the symbol rather than keep an older active price.
+    """
+    best: Dict[str, Tuple[Optional[datetime], Optional[Quote]]] = {}
+    for data in _quote_pages(payload):
+        rows = data.get("results") if isinstance(data, Mapping) else data
+        if not isinstance(rows, list):
             continue
-        sym = str(q.get("symbol") or "").upper()
-        if not sym:
-            continue
-        if q.get("state") not in (None, "active") or q.get("has_traded") is False:
-            continue
-        prev = _pos(q.get("adjusted_previous_close"))
-        if prev is None:
-            prev = _pos(q.get("previous_close"))
-        quote = Quote(bid=_pos(q.get("bid_price")), ask=_pos(q.get("ask_price")),
-                      last=_pos(q.get("last_trade_price")),
-                      as_of=_freshest_ts(q), previous_close=prev)
-        if quote.bid or quote.ask or quote.last:
-            out[sym] = quote
-    return out
+        for row in rows:
+            q = row.get("quote", row) if isinstance(row, Mapping) else None
+            if not isinstance(q, Mapping):
+                continue
+            sym = str(q.get("symbol") or "").upper()
+            if not sym:
+                continue
+            as_of = _freshest_ts(q)
+            ts = _parse_dt(as_of)
+            quote: Optional[Quote] = None   # None = halted / never traded
+            if q.get("state") in (None, "active") and q.get("has_traded") is not False:
+                prev = _pos(q.get("adjusted_previous_close"))
+                if prev is None:
+                    prev = _pos(q.get("previous_close"))
+                quote = Quote(bid=_pos(q.get("bid_price")), ask=_pos(q.get("ask_price")),
+                              last=_pos(q.get("last_trade_price")),
+                              as_of=as_of, previous_close=prev)
+                if not (quote.bid or quote.ask or quote.last):
+                    continue   # an unpriced active row says nothing; it never displaces a priced one
+            prior = best.get(sym)
+            if prior is not None and prior[0] is not None and (ts is None or ts < prior[0]):
+                continue
+            best[sym] = (ts, quote)
+    return {sym: quote for sym, (_, quote) in best.items() if quote is not None}
 
 
 # Robinhood quote timestamp fields. ``venue_last_trade_time`` alone goes stale
@@ -809,28 +887,124 @@ def portfolio_heat(account: AccountState, quotes: Mapping[str, Quote]) -> Option
     return adverse / account.total_value
 
 
-def daily_pnl_pct(account: AccountState, quotes: Mapping[str, Quote]) -> Optional[float]:
-    """The Agentic account's day P&L in percent of its total value (veto 6).
+#: ``limits["daily_pnl_source"]`` values: which basis :func:`daily_pnl` used.
+DAILY_PNL_FROM_PORTFOLIO = "portfolio_previous_close"
+DAILY_PNL_FROM_POSITIONS = "positions_vs_previous_close"
 
-    ``Σ held qty × (last − previous_close) / total_value × 100`` over every
-    position with shares. ``0.0`` when nothing is held (a real reading).
-    ``None`` (unmeasurable → the caller vetoes BUYs) when the positions or a
-    usable total value can't be read, or any held position lacks a last trade
-    or a previous close — a P&L over only some positions could hide a loss.
+
+def daily_pnl(account: AccountState, quotes: Mapping[str, Quote]) -> Tuple[Optional[float], Optional[str]]:
+    """The Agentic account's day P&L in percent, and the basis used (veto 6).
+
+    Preferred — :data:`DAILY_PNL_FROM_PORTFOLIO` (NOT returned by the
+    current MCP ``get_portfolio``, so in practice the fallback below is what
+    runs; kept for when Robinhood adds the field): the portfolio's own day
+    change, ``(total_value − previous_close_value) / previous_close_value ×
+    100``. Like is compared with like: Robinhood's ``*equity_previous_close``
+    is the account's total equity (cash + positions) at the close, the same
+    quantity as ``total_value`` (``equity_value`` is positions only, so a
+    cash-funded buy would read as a gain). Total-vs-total marks shares bought
+    today at their fill (cash out = cost in) and keeps today's realized P&L
+    from positions already sold. Disclosed limit: a deposit or withdrawal made
+    today moves the total too and shows as P&L (a withdrawal can trip the
+    veto; a deposit can mask a loss), unless Robinhood's ``adjusted_`` field
+    already nets it out.
+
+    Fallback — :data:`DAILY_PNL_FROM_POSITIONS` (no usable previous-close
+    field, or one below the ``1e-12`` degenerate guard, or no total value to
+    compare it with — today, always): :func:`daily_pnl_pct_from_positions`,
+    which marks overnight shares vs the previous close and today's shares vs
+    their intraday cost; today's realized P&L is missing — an estimate,
+    recorded as such.
+
+    ``(None, None)`` when neither basis can be measured (the caller vetoes BUYs).
     """
-    if account.positions is None or account.total_value is None or account.total_value < _DEGENERATE:
+    prev, total = account.previous_close_value, account.total_value
+    if prev is not None and total is not None and prev >= _DEGENERATE:
+        return (total - prev) / prev * 100.0, DAILY_PNL_FROM_PORTFOLIO
+    est = daily_pnl_pct_from_positions(account, quotes)
+    return (est, DAILY_PNL_FROM_POSITIONS) if est is not None else (None, None)
+
+
+def daily_pnl_pct(account: AccountState, quotes: Mapping[str, Quote]) -> Optional[float]:
+    """:func:`daily_pnl`'s percentage alone (``None`` = unmeasurable)."""
+    return daily_pnl(account, quotes)[0]
+
+
+def _intraday_cost(h: Holding, q: Quote) -> Optional[float]:
+    """Per-share cost of the shares bought today: ``intraday_avg_cost`` if
+    reported; else, when the whole position was bought today, ``avg_cost``;
+    else ``max(avg_cost, previous_close)`` — the higher basis gives the larger
+    loss, so the loss veto can't fail open. ``None`` when that needs a missing
+    value."""
+    if h.intraday_avg_cost is not None:
+        return h.intraday_avg_cost
+    if h.qty is not None and h.intraday_qty is not None and abs(h.qty - h.intraday_qty) <= _EPS:
+        return h.avg_cost
+    if h.avg_cost is None or q.previous_close is None:
         return None
+    return max(h.avg_cost, q.previous_close)
+
+
+def _positions_day_pnl(account: AccountState, quotes: Mapping[str, Quote]
+                       ) -> Tuple[Optional[float], Optional[bool]]:
+    """``(pct, intraday_known)`` for :func:`daily_pnl_pct_from_positions`;
+    ``intraday_known`` = every held position carried ``intraday_quantity``
+    (``None`` when the P&L is unmeasurable)."""
+    if account.positions is None or account.total_value is None or account.total_value < _DEGENERATE:
+        return None, None
     pnl = 0.0
+    intraday_known = True
     for sym, h in account.positions.items():
         if h.qty is None:
-            return None
+            return None, None
         if h.qty <= _EPS:
             continue
         q = quotes.get(sym)
-        if q is None or q.last is None or q.previous_close is None:
-            return None
-        pnl += h.qty * (q.last - q.previous_close)
-    return pnl / account.total_value * 100.0
+        if q is None or q.last is None:
+            return None, None
+        today = h.intraday_qty
+        if today is None:
+            intraday_known = False
+            today = 0.0                      # treated as all overnight (the old estimate)
+        elif today < -_EPS or today > h.qty + _EPS:
+            return None, None                # impossible split → unmeasurable
+        today = min(max(today, 0.0), h.qty)
+        overnight = h.qty - today
+        if overnight > _EPS:
+            if q.previous_close is None:
+                return None, None
+            pnl += overnight * (q.last - q.previous_close)
+        if today > _EPS:
+            cost = _intraday_cost(h, q)
+            if cost is None:
+                return None, None
+            pnl += today * (q.last - cost)
+    return pnl / account.total_value * 100.0, intraday_known
+
+
+def daily_pnl_pct_from_positions(account: AccountState, quotes: Mapping[str, Quote]) -> Optional[float]:
+    """Day-P&L estimate in percent of total value — what actually runs today
+    (the MCP's ``get_portfolio`` carries no previous-close equity).
+
+    Per held position, split by Robinhood's ``intraday_quantity`` ("yesterday's
+    quantity = quantity − intraday_quantity"): overnight shares are marked
+    ``last − previous_close``; today's shares ``last − intraday cost``
+    (:func:`_intraday_cost`: ``intraday_average_buy_price`` if reported, else
+    ``avg_cost`` when the whole position was bought today, else the
+    conservative ``max(avg_cost, previous_close)``). Summed over every position
+    with shares, ÷ ``total_value`` × 100. ``0.0`` when nothing is held (a real
+    reading).
+
+    ``intraday_quantity`` absent → all shares treated as overnight (the old
+    estimate; disclosed per run in ``limits["daily_pnl_intraday_known"]``).
+    ``None`` (unmeasurable → BUYs vetoed) when the positions or a usable total
+    value can't be read, a held position lacks a last trade, a previous close
+    its overnight shares need, or an intraday cost its today shares need, or
+    ``intraday_quantity`` is < 0 or > the quantity — a P&L over only some
+    positions could hide a loss. Still not counted: realized P&L from positions
+    sold (fully or partly) today.
+    """
+    return _positions_day_pnl(account, quotes)[0]
 
 
 # The one "no sector" rule, shared with the producer (execution/queue_builder.py
@@ -1035,12 +1209,22 @@ def preflight(
        approvals, + this cycle's earlier surviving BUYs, highest conviction
        first) → :data:`SECTOR_LIMIT`; the BUY's sector unknown (map missing,
        symbol absent/null) or positions unreadable → :data:`SECTOR_UNAVAILABLE`.
-       Exposure with no known sector (listed in
-       ``limits["held_sector_unknown"]``) is counted worst-case: if adding all
-       of it to the BUY's sector would exceed the limit →
-       :data:`SECTOR_UNAVAILABLE` (missing input vetoes the BUY).
-    6. ``max_daily_loss_pct``: :func:`daily_pnl_pct` below ``-max`` →
+       Exposure with no known sector (ETFs, names the map lacks; listed in
+       ``limits["held_sector_unknown"]``) is its own bucket and does NOT count
+       against any known sector. (Counting it worst-case in every sector made
+       two unknown-sector holdings veto every BUY forever.) The cost: an
+       unknown-sector holding that really is in the BUY's sector is not
+       counted, so the limit can be exceeded by the unknown-sector names.
+    6. ``max_daily_loss_pct``: :func:`daily_pnl` below ``-max`` →
        :data:`DAILY_LOSS_LIMIT`; unmeasurable → :data:`DAILY_LOSS_UNAVAILABLE`.
+       ``limits["daily_pnl_source"]`` records the basis (the portfolio's own
+       previous close — not returned by today's MCP — else the per-position
+       estimate) and ``limits["daily_pnl_intraday_known"]`` whether every held
+       position reported ``intraday_quantity``.
+
+    An open order that makes the open BUY amount unknown (no symbol, no side,
+    or no price to value it) is listed in ``limits["open_orders_unpriced"]``
+    (its symbol, else its order id, else ``"unknown"``).
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     mode = str(queue.get("mode") or "off")
@@ -1049,7 +1233,9 @@ def preflight(
     gross_cap = max_portfolio_gross if max_portfolio_gross is not None else _settings_default("MAX_PORTFOLIO_GROSS")
     heat_cap = max_portfolio_heat if max_portfolio_heat is not None else _settings_default("MAX_PORTFOLIO_HEAT")
     heat = portfolio_heat(account, quotes)
-    day_pnl = daily_pnl_pct(account, quotes)
+    day_pnl, day_pnl_source = daily_pnl(account, quotes)
+    day_pnl_intraday_known = (_positions_day_pnl(account, quotes)[1]
+                              if day_pnl_source == DAILY_PNL_FROM_POSITIONS else None)
 
     # -- run-level blockers --------------------------------------------------
     blockers: List[str] = []
@@ -1083,12 +1269,14 @@ def preflight(
     open_reserved = 0.0
     n_open_matched = 0
     matched: set = set()
+    unpriced_orders: List[str] = []   # which open orders made the open BUY amount unknown
     if open_check and open_orders.readable:
         for o in open_orders.orders:
             amount = _open_order_notional(o, quotes) if o.symbol and o.side == "buy" else None
             if amount is None:
                 # an open order that might be a BUY of unknown symbol/size
                 open_unknown = True
+                unpriced_orders.append(o.symbol or o.order_id or "unknown")
                 continue
             open_by_symbol[o.symbol] = open_by_symbol.get(o.symbol, 0.0) + amount
             ids = {i for i in (o.order_id, o.ref_id) if i}
@@ -1132,6 +1320,8 @@ def preflight(
     # Exposure = held positions with shares (unknown qty counts, conservatively)
     # ∪ open resting BUY orders ∪ pending BUY phone approvals: each becomes a
     # position once it fills / is tapped. Sets dedup a symbol in several.
+    # Exposure with no known sector is its own bucket (held_sector_unknown,
+    # disclosed in the limits) and never counts against a known sector.
     exposure: set = set(open_by_symbol) | {p.symbol for p in pending_buys}
     if account.positions is not None:
         exposure |= {sym for sym, h in account.positions.items()
@@ -1321,10 +1511,6 @@ def preflight(
             if len(known) > max_positions_per_sector:
                 v.reasons.append(SECTOR_LIMIT)
                 continue
-            # worst case: every unknown-sector position could be in this sector
-            if len(known | held_sector_unknown) > max_positions_per_sector:
-                v.reasons.append(SECTOR_UNAVAILABLE)
-                continue
         if cumulative + v.est_notional > bp + _EPS:
             v.reasons.append(BUYING_POWER_EXHAUSTED)
             continue
@@ -1357,6 +1543,8 @@ def preflight(
                 "open_buy_notional_by_symbol": ({k: round(x, 2) for k, x in sorted(open_by_symbol.items())}
                                                 if open_check and not open_unknown else None),
                 "open_orders_matched_to_pending": n_open_matched if open_check else None,
+                "open_orders_unpriced": (sorted(unpriced_orders)
+                                         if open_check and open_orders.readable else None),
                 "reserved_notional_total": (None if pending_notional_unknown or open_unknown
                                             else round(reserved, 2)),
                 "max_spread_bps": max_spread_bps, "max_drift_pct": max_drift_pct,
@@ -1369,6 +1557,8 @@ def preflight(
                                         if account.positions is not None else None),
                 "symbol_sectors_available": sector_map is not None,
                 "daily_pnl_pct": round(day_pnl, 4) if day_pnl is not None else None,
+                "daily_pnl_source": day_pnl_source,
+                "daily_pnl_intraday_known": day_pnl_intraday_known,
                 "max_daily_loss_pct": max_daily_loss_pct,
                 "max_quote_age_minutes": max_quote_age_minutes,
                 "max_input_age_minutes": max_input_age_minutes,
@@ -1522,8 +1712,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-spread-bps", type=float, default=MAX_SPREAD_BPS,
                     help=f"veto a BUY whose bid/ask spread is wider than this (default {MAX_SPREAD_BPS:g})")
     ap.add_argument("--max-drift-pct", type=float, default=MAX_DRIFT_PCT,
-                    help="with no parseable buy zone, veto a BUY whose ask ran more than this %% above "
-                         f"the signal's decision price (default {MAX_DRIFT_PCT:g})")
+                    help="veto a BUY whose ask ran more than this %% above the signal's decision price "
+                         "(context.decision_price; no decision price vetoes it too). The buy zone "
+                         f"(context.buy_range) is recorded only, never a veto (default {MAX_DRIFT_PCT:g})")
     ap.add_argument("--queue", help="queue path (default: $OUTPUT_DIR/execution_queue.json)")
     ap.add_argument("--output-dir", help="override $OUTPUT_DIR")
     ap.add_argument("--no-write", action="store_true", help="print only; do not write preflight.json")

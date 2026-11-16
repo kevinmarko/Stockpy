@@ -16,10 +16,13 @@ deterministic code lives here, so no "should we run?", "did it finish?" or
   missing/stale (or within 10 minutes of stale, so the cycle can finish
   before the preflight's own staleness veto), has nothing actionable, this
   queue was already handled, or every actionable intent's symbol + side was
-  already sent today or is still awaiting the operator's tap
-  (``all_intents_handled``: a refreshed queue that only repeats orders
+  already sent today or was sent today and is still awaiting the operator's
+  tap (``all_intents_handled``: a refreshed queue that only repeats orders
   already sent would end in preflight vetoes, after four agents' worth of
-  MCP calls).
+  MCP calls). A ``pending`` approval recorded on an earlier UTC day does not
+  count: only a running cycle refreshes approval states, so a pending row
+  Robinhood has since expired would otherwise block that symbol + side
+  forever.
   Anything unreadable is a skip (CONSTRAINT #6: fail closed), except the
   ledger read behind ``all_intents_handled``: an unreadable ledger never
   skips, because the preflight dedups again.
@@ -333,7 +336,12 @@ def handled_intent_keys(output_dir: Optional[Any] = None, *,
     A pair is handled when today's placed ledger has it (its ``dedup_key`` is
     today's UTC key for that symbol + side, the preflight's own duplicate
     rule) or the latest approval event for some approval of that symbol +
-    side is ``pending`` (sent, still awaiting the operator's tap).
+    side is ``pending`` AND that event's ``ts`` falls on today's UTC date
+    (the same day rule as the dedup key). A pending event from an earlier
+    day, or one whose ``ts`` cannot be parsed, is NOT handled: only the
+    Trader inside a running cycle refreshes approval states, so a stale
+    "pending" (Robinhood may have expired it) must not block re-sending
+    forever. Never skip on an unknown.
 
     Returns ``None`` when the ledger or approval log cannot be read, so the
     gate never skips on an unknown: the preflight dedups again inside the
@@ -344,6 +352,7 @@ def handled_intent_keys(output_dir: Optional[Any] = None, *,
         from execution.receipts_store import latest_approval_states, make_dedup_key, read_placed_ledger
 
         out = _output_dir(output_dir)
+        today = now.astimezone(timezone.utc).date()
         keys: Set[Tuple[str, str]] = set()
         for rec in read_placed_ledger(out):
             sym = str(rec.get("symbol") or "").strip().upper()
@@ -353,7 +362,10 @@ def handled_intent_keys(output_dir: Optional[Any] = None, *,
         for rec in latest_approval_states(out).values():
             sym = str(rec.get("symbol") or "").strip().upper()
             side = str(rec.get("side") or "").strip().lower()
-            if rec.get("state") == "pending" and sym and side:
+            if rec.get("state") != "pending" or not sym or not side:
+                continue
+            ts = _parse_dt(rec.get("ts"))
+            if ts is not None and ts.astimezone(timezone.utc).date() == today:
                 keys.add((sym, side))
         return keys
     except Exception as exc:

@@ -230,10 +230,28 @@ class TestEvaluateGate:
     def test_pending_approval_skips_but_resolved_does_not(self, tmp_path):
         (tmp_path / "execution_queue.json").write_text(json.dumps(queue()))
         rs.append_approval_event({"approval_id": "a1", "state": "pending", "symbol": "T", "side": "buy",
-                                  "ts": "2026-11-09T19:00:00+00:00"}, tmp_path)
+                                  "ts": "2026-11-10T14:30:00+00:00"}, tmp_path)
         assert self._run(tmp_path).reason == ac.SKIP_ALL_INTENTS_HANDLED
-        rs.append_approval_event({"approval_id": "a1", "state": "declined", "symbol": "T", "side": "buy"},
-                                 tmp_path)
+        rs.append_approval_event({"approval_id": "a1", "state": "declined", "symbol": "T", "side": "buy",
+                                  "ts": "2026-11-10T14:40:00+00:00"}, tmp_path)
+        assert self._run(tmp_path).run
+
+    def test_yesterdays_pending_approval_does_not_skip(self, tmp_path):
+        """A pending row from an earlier UTC day may have expired at Robinhood;
+        only a running cycle refreshes it, so it must not block the gate forever."""
+        (tmp_path / "execution_queue.json").write_text(json.dumps(queue()))
+        rs.append_approval_event({"approval_id": "a1", "state": "pending", "symbol": "T", "side": "buy",
+                                  "ts": "2026-11-09T19:00:00+00:00"}, tmp_path)
+        assert ac.handled_intent_keys(tmp_path, now=NOW) == set()
+        assert self._run(tmp_path).run
+
+    def test_pending_approval_with_unparseable_ts_does_not_skip(self, tmp_path):
+        """Never skip on an unknown: a pending event whose ts can't be read isn't handled."""
+        (tmp_path / "execution_queue.json").write_text(json.dumps(queue()))
+        lines = [{"approval_id": "a1", "state": "pending", "symbol": "T", "side": "buy", "ts": "not-a-date"},
+                 {"approval_id": "a2", "state": "pending", "symbol": "T", "side": "buy"}]
+        (tmp_path / rs.APPROVALS_FILENAME).write_text("".join(json.dumps(x) + "\n" for x in lines))
+        assert ac.handled_intent_keys(tmp_path, now=NOW) == set()
         assert self._run(tmp_path).run
 
     def test_other_side_placed_does_not_skip(self, tmp_path):
@@ -252,10 +270,12 @@ class TestEvaluateGate:
     def test_handled_intent_keys(self, tmp_path):
         rs.append_placed({"symbol": "t", "side": "BUY", "ts": "2026-11-10T14:00:00+00:00"}, tmp_path)
         rs.append_placed({"symbol": "F", "side": "buy", "ts": "2026-11-09T14:00:00+00:00"}, tmp_path)
-        rs.append_approval_event({"approval_id": "a1", "state": "pending", "symbol": "msft", "side": "sell"},
-                                 tmp_path)
-        rs.append_approval_event({"approval_id": "a2", "state": "approved", "symbol": "AAPL", "side": "buy"},
-                                 tmp_path)
+        rs.append_approval_event({"approval_id": "a1", "state": "pending", "symbol": "msft", "side": "sell",
+                                  "ts": "2026-11-10T13:00:00+00:00"}, tmp_path)
+        rs.append_approval_event({"approval_id": "a2", "state": "approved", "symbol": "AAPL", "side": "buy",
+                                  "ts": "2026-11-10T13:00:00+00:00"}, tmp_path)
+        rs.append_approval_event({"approval_id": "a3", "state": "pending", "symbol": "NVDA", "side": "buy",
+                                  "ts": "2026-11-09T23:59:00+00:00"}, tmp_path)
         assert ac.handled_intent_keys(tmp_path, now=NOW) == {("T", "buy"), ("MSFT", "sell")}
 
     def test_state_error_fails_closed(self, tmp_path):

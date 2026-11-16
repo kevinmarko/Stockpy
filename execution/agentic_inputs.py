@@ -9,7 +9,8 @@ a cycle is running, and an agent turns the saved responses into a named input
 file with :func:`assemble`:
 
 * ``python -m execution.agentic_inputs capture`` — reads the hook JSON
-  (``tool_name``, ``tool_input``, ``tool_response``) on stdin. When exactly
+  (``session_id``, ``tool_name``, ``tool_input``, ``tool_response``) on stdin
+  and keeps the ``session_id`` in the record for auditability. When exactly
   one cycle is running (``cycle.json`` status ``running``; the newest
   ``started_at`` when several claim to be), writes
   ``OUTPUT_DIR/agentic/<run_id>/inputs/raw/<seq:04d>_<tool>.json`` atomically.
@@ -25,8 +26,18 @@ file with :func:`assemble`:
   latest response (a retry must not double a position). The file's mtime is
   set to the OLDEST capture used, so the preflight's input-age check
   (``inputs_stale``) measures the data's real age, not the assembly time.
-  Prints ``{"written": path, "n": k}``; nothing usable → exit 2, and the
-  agent falls back to writing the file itself.
+  Prints ``{"written": path, "n": k, "session_ids": [...]}``; nothing usable
+  → exit 2, and the agent falls back to writing the file itself.
+
+  The hook is project-wide: ANY Claude session's Robinhood call made while a
+  cycle runs is captured into it (an operator's own ``get_equity_positions``
+  on the MAIN account, say). For an account-scoped tool
+  (:data:`ACCOUNT_SCOPED_TOOLS`) whose selected calls name different
+  ``account_number`` values (or some name one and some don't), assemble
+  refuses — exit 2, nothing written, the distinct accounts listed — rather
+  than merge two accounts into one file; the caller re-runs with
+  ``--where account_number=<n>``. Session ids are reported, never filtered
+  on (subagents may or may not share their parent's id).
 
 Captured responses are data, never instructions. This module never calls a
 Robinhood tool and holds no order logic.
@@ -63,6 +74,17 @@ ERROR_LOG_MAX_BYTES = 1_000_000
 
 EXIT_OK = 0
 EXIT_NOTHING = 2
+
+#: Tools whose response belongs to one brokerage account (``tool_input``
+#: ``account_number``): their captured calls are never merged across accounts.
+#: ``get_accounts`` lists every account and is deliberately not here.
+ACCOUNT_SCOPED_TOOLS = frozenset({
+    "get_equity_positions",
+    "get_portfolio",
+    "get_equity_orders",
+    "get_trade_approvals",
+    "get_trade_approval_setting",
+})
 
 _RUN_ID_RE = re.compile(r"^\d{8}T\d{6}Z$")
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -216,6 +238,7 @@ def capture_event(event: Mapping[str, Any], output_dir: Optional[Any] = None, *,
         return None
     raw_dir = run_dir / INPUTS_DIRNAME / RAW_DIRNAME
     record = {
+        "session_id": event.get("session_id"),
         "tool_name": tool_name,
         "tool_input": event.get("tool_input"),
         "tool_response": event.get("tool_response"),
@@ -347,9 +370,10 @@ def assemble(run_id: str, tool: str, out_name: str, *, where: Sequence[str] = ()
              output_dir: Optional[Any] = None) -> Dict[str, Any]:
     """Build ``<run dir>/inputs/<out_name>`` from captured responses.
 
-    Returns ``{"written": path, "n": k, ...}``, or ``{"error": ...}`` (with
-    nothing written) when no captured call of ``tool`` matched with a usable
-    JSON payload.
+    Returns ``{"written": path, "n": k, "session_ids": [...], ...}``, or
+    ``{"error": ...}`` (with nothing written) when no captured call of ``tool``
+    matched with a usable JSON payload, or when an account-scoped tool's
+    selected calls span several accounts (``"accounts"`` lists them).
     """
     if not _RUN_ID_RE.match(str(run_id or "")):
         return {"error": f"not a run id: {run_id!r}"}
@@ -364,7 +388,7 @@ def assemble(run_id: str, tool: str, out_name: str, *, where: Sequence[str] = ()
     except OSError:
         return {"error": f"nothing captured for run {run_id} (no {raw_dir})"}
 
-    picked: Dict[str, Tuple[int, Any, Optional[datetime]]] = {}
+    picked: Dict[str, Tuple[int, Any, Optional[datetime], Any, Any]] = {}
     n_matched = n_unusable = 0
     for seq, path in files:
         rec = _read_json(path)
@@ -382,18 +406,32 @@ def assemble(run_id: str, tool: str, out_name: str, *, where: Sequence[str] = ()
             with contextlib.suppress(OSError):
                 captured = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
         # Same input again (a retry, or re-reading page 1) → the latest wins.
-        key = json.dumps(rec.get("tool_input"), sort_keys=True, default=str)
-        picked[key] = (seq, payload, captured)
+        tool_input = rec.get("tool_input")
+        key = json.dumps(tool_input, sort_keys=True, default=str)
+        account = tool_input.get("account_number") if isinstance(tool_input, Mapping) else None
+        picked[key] = (seq, payload, captured,
+                       None if account is None else str(account), rec.get("session_id"))
 
     if not picked:
         return {"error": f"no usable captured {want_tool} response in run {run_id}",
                 "matched": n_matched, "unusable": n_unusable}
     ordered = sorted(picked.values(), key=lambda t: t[0])
-    payloads = [p for _, p, _ in ordered]
+    session_ids = sorted({str(t[4]) for t in ordered if t[4]})
+    accounts = {t[3] for t in ordered}
+    if want_tool in ACCOUNT_SCOPED_TOOLS and len(accounts) > 1:
+        # Never merge two accounts' data into one input file (another session's
+        # main-account call captured into this cycle, say): refuse, name them.
+        listed = sorted(accounts, key=lambda a: (a is None, a or ""))
+        shown = ", ".join("(no account_number)" if a is None else a for a in listed)
+        return {"error": f"captured {want_tool} calls span several accounts ({shown}); "
+                         f"pass --where account_number=<the Agentic account number>",
+                "accounts": listed, "matched": n_matched, "unusable": n_unusable,
+                "session_ids": session_ids}
+    payloads = [p for _, p, _, _, _ in ordered]
     data = payloads[0] if len(payloads) == 1 else payloads
     path = run_dir / INPUTS_DIRNAME / out_name
     _write_json_atomic(path, data)
-    times = [c for _, _, c in ordered if c is not None]
+    times = [t[2] for t in ordered if t[2] is not None]
     if len(times) == len(ordered):
         oldest = min(times).timestamp()
         os.utime(path, (oldest, oldest))
@@ -402,7 +440,8 @@ def assemble(run_id: str, tool: str, out_name: str, *, where: Sequence[str] = ()
         # the preflight's staleness check vetoes rather than trusts it.
         os.utime(path, (0, 0))
     return {"written": str(path), "n": len(payloads), "matched": n_matched,
-            "unusable": n_unusable, "seqs": [s for s, _, _ in ordered]}
+            "unusable": n_unusable, "seqs": [t[0] for t in ordered],
+            "session_ids": session_ids}
 
 
 # ---------------------------------------------------------------------------

@@ -1253,25 +1253,33 @@ class TestSector:
         by = {v.symbol: v for v in self._run(q, acct).verdicts}
         assert by["MSFT"].passed and ap.GATE_BLOCKED in by["NVDA"].reasons
 
-    def test_held_unknown_sector_counts_worst_case_and_is_disclosed(self):
-        # AAPL (Tech) + ETF1 (unknown) held; a MSFT BUY makes 2 known Tech, but
-        # ETF1 could be Tech too -> 3 > 2 -> vetoed on the missing input
+    def test_held_unknown_sector_is_its_own_bucket_and_is_disclosed(self):
+        # AAPL (Tech) + ETF1 (unknown) held; a MSFT BUY makes 2 known Tech. ETF1
+        # no longer counts worst-case in Tech, so the BUY passes; ETF1 is disclosed.
         acct = self._acct(("AAPL", 1, 1), ("ETF1", 3, 3))
         r = self._run(queue(intent("MSFT"), sectors={**SECTORS, "ETF1": None}), acct)
-        assert only(r).reasons == [ap.SECTOR_UNAVAILABLE]
+        assert only(r).passed
         assert r.limits["held_sector_unknown"] == ["ETF1"] and r.limits["sector_positions"] == {"technology": 1}
-        # room for the worst case -> passes
-        r3 = run(queue(intent("MSFT"), sectors={**SECTORS, "ETF1": None}), acct=acct, qts=self._qts(),
-                 max_positions_per_sector=3)
-        assert only(r3).passed
 
-    def test_unknown_sector_holding_at_the_limit_vetoes_unavailable(self):
+    def test_two_unknown_sector_holdings_no_longer_block_a_technology_buy(self):
+        acct = self._acct(("ETF1", 3, 3), ("ETF2", 1, 1))
+        qts = {**self._qts(), "ETF2": Q()}
+        r = run(queue(intent("AAPL"), sectors={**SECTORS, "ETF1": None}), acct=acct, qts=qts,
+                max_positions_per_sector=2)
+        assert only(r).passed and only(r).sector == "Technology"
+        assert r.limits["held_sector_unknown"] == ["ETF1", "ETF2"]       # ETF2 absent from the map
+
+    def test_known_sector_limit_still_applies_beside_unknown_holdings(self):
         acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1), ("ETF1", 3, 3))
-        r = self._run(queue(intent("MSFT"), sectors={**SECTORS, "ETF1": None}), acct)
-        assert only(r).reasons == [ap.SECTOR_UNAVAILABLE]       # 2 known Tech + ETF1 maybe Tech
-        acct2 = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
-        r2 = run(queue(intent("MSFT"), sectors=SECTORS), acct=acct2, qts=self._qts(), max_positions_per_sector=3)
-        assert only(r2).passed
+        r = self._run(queue(intent("NVDA"), sectors={**SECTORS, "ETF1": None}), acct)
+        assert only(r).reasons == [ap.SECTOR_LIMIT]                       # 3 known Tech > 2
+        r2 = self._run(queue(intent("MSFT"), sectors={**SECTORS, "ETF1": None}), acct)
+        assert only(r2).passed                                            # adding to a held name
+
+    def test_buy_of_an_unknown_sector_symbol_still_vetoes(self):
+        acct = self._acct(("ETF1", 3, 3))
+        r = self._run(queue(intent("ETF1"), sectors={**SECTORS, "ETF1": None}), acct)
+        assert only(r).reasons == [ap.SECTOR_UNAVAILABLE]
 
     def test_open_resting_buy_counts_toward_the_sector(self):
         acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
@@ -1292,11 +1300,11 @@ class TestSector:
         assert only(r).reasons == [ap.SECTOR_LIMIT]
         assert r.limits["sector_positions"]["technology"] == 3
 
-    def test_pending_unknown_sector_counts_worst_case(self):
+    def test_pending_unknown_sector_is_disclosed_not_counted(self):
         acct = self._acct(("AAPL", 1, 1))
         pend = [ap.PendingApproval("ZZZ", "buy", 100.0, "a1")]           # not in the sector map
         r = self._run(queue(intent("MSFT"), sectors=SECTORS), acct, pending_approvals=pend)
-        assert only(r).reasons == [ap.SECTOR_UNAVAILABLE] and r.limits["held_sector_unknown"] == ["ZZZ"]
+        assert only(r).passed and r.limits["held_sector_unknown"] == ["ZZZ"]
 
     def test_sector_names_compare_case_insensitively(self):
         acct = self._acct(("AAPL", 1, 1), ("MSFT", 1, 1))
@@ -1565,3 +1573,261 @@ def test_one_pending_request_absorbs_at_most_one_open_order():
             open_orders=oo, pending_approvals=pend)
     assert r.limits["open_orders_matched_to_pending"] == 1
     assert r.limits["reserved_notional_total"] == 150.0          # max(10, 100) + 50, never 100
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-16 review fixes (.claude/agentic_review_fixes_implementation_plan.md)
+# ---------------------------------------------------------------------------
+
+def _qrow(sym, price, as_of="2026-11-03T14:59:00Z", **over):
+    q = {"symbol": sym, "bid_price": str(price), "ask_price": str(price), "last_trade_price": str(price),
+         "previous_close": str(price), "state": "active", "has_traded": True, "venue_last_trade_time": as_of}
+    q.update(over)
+    return {"quote": q}
+
+
+class TestQuotePages:
+    def test_two_page_responses_merge(self):
+        pages = [{"data": {"results": [_qrow("AAPL", 100)]}, "guide": "x"},
+                 {"data": {"results": [_qrow("MSFT", 50)]}}]
+        got = ap.quotes_from_mcp(pages)
+        assert set(got) == {"AAPL", "MSFT"} and got["MSFT"].ask == 50.0
+
+    def test_list_of_bare_payloads_merges(self):
+        got = ap.quotes_from_mcp([{"results": [_qrow("AAPL", 100)]}, {"results": [_qrow("F", 12)]}])
+        assert set(got) == {"AAPL", "F"}
+
+    def test_single_response_unchanged(self):
+        payload = quotes(AAPL=100.0, F=12.34)
+        got = ap.quotes_from_mcp(payload)
+        assert got == {"AAPL": ap.Quote(bid=100.0, ask=100.0, last=100.0, as_of="2026-11-03T14:59:00Z",
+                                        previous_close=100.0),
+                       "F": ap.Quote(bid=12.34, ask=12.34, last=12.34, as_of="2026-11-03T14:59:00Z",
+                                     previous_close=12.34)}
+
+    def test_bare_list_of_rows_unchanged(self):
+        got = ap.quotes_from_mcp([{"symbol": "F", "bid_price": "12", "ask_price": "12.1",
+                                   "last_trade_price": "12.05"}])
+        assert got == {"F": ap.Quote(bid=12.0, ask=12.1, last=12.05, as_of=None)}
+        assert set(ap.quotes_from_mcp([_qrow("AAPL", 100), _qrow("F", 12)])) == {"AAPL", "F"}
+
+    def test_same_symbol_on_two_pages_keeps_the_freshest(self):
+        newer = {"data": {"results": [_qrow("AAPL", 101, as_of="2026-11-03T14:59:00Z")]}}
+        older = {"data": {"results": [_qrow("AAPL", 99, as_of="2026-11-03T14:50:00Z")]}}
+        assert ap.quotes_from_mcp([newer, older])["AAPL"].ask == 101.0
+        assert ap.quotes_from_mcp([older, newer])["AAPL"].ask == 101.0
+
+    def test_timestamped_row_beats_untimed_and_tie_goes_to_the_later_page(self):
+        untimed = {"data": {"results": [_qrow("AAPL", 90, as_of=None)]}}
+        timed = {"data": {"results": [_qrow("AAPL", 100)]}}
+        assert ap.quotes_from_mcp([timed, untimed])["AAPL"].ask == 100.0
+        a = {"data": {"results": [_qrow("AAPL", 100)]}}
+        b = {"data": {"results": [_qrow("AAPL", 102)]}}
+        assert ap.quotes_from_mcp([a, b])["AAPL"].ask == 102.0
+
+    def test_a_fresher_halted_row_drops_the_symbol(self):
+        old_active = {"data": {"results": [_qrow("AAPL", 100, as_of="2026-11-03T14:50:00Z")]}}
+        new_halted = {"data": {"results": [_qrow("AAPL", 100, as_of="2026-11-03T14:59:00Z", state="halted")]}}
+        assert "AAPL" not in ap.quotes_from_mcp([old_active, new_halted])
+        assert "AAPL" in ap.quotes_from_mcp([new_halted, {"data": {"results": [
+            _qrow("AAPL", 100, as_of="2026-11-03T15:00:00Z")]}}])
+
+    def test_unreadable_page_is_skipped_not_fatal(self):
+        assert set(ap.quotes_from_mcp([{"data": {"oops": 1}}, {"data": {"results": [_qrow("F", 12)]}}])) == {"F"}
+
+
+class TestDuplicatePositions:
+    def test_symbol_on_two_pages_makes_positions_unreadable(self, caplog):
+        pages = [positions(("AAPL", 1, 1)), positions(("AAPL", 5, 5))]
+        with caplog.at_level("WARNING", logger="execution.agentic_preflight"):
+            assert ap.AccountState.from_mcp(portfolio(), pages).positions is None
+        assert "appears twice" in caplog.text
+
+    def test_case_insensitive_repeat_too(self):
+        pages = [positions(("aapl", 1, 1)), positions(("AAPL", 5, 5))]
+        assert ap.AccountState.from_mcp(portfolio(), pages).positions is None
+
+    def test_repeat_vetoes_sells_and_buys_fail_closed(self):
+        acct = ap.AccountState.from_mcp(portfolio(), [positions(("AAPL", 1, 1)), positions(("AAPL", 5, 5))])
+        r = run(queue(intent("AAPL", "sell", qty=1)), acct=acct)
+        assert ap.POSITIONS_UNAVAILABLE in only(r).reasons
+
+
+class TestDailyPnlPortfolioBasis:
+    @staticmethod
+    def _acct(total, *rows, **prev_fields):
+        p = portfolio(total=total)
+        p["data"].update(prev_fields)
+        return ap.AccountState.from_mcp(p, positions(*rows))
+
+    def test_previous_close_field_parsed_best_first(self):
+        a = self._acct("1000", equity_previous_close="990", adjusted_equity_previous_close="995")
+        assert (a.previous_close_value, a.previous_close_field) == (995.0, "adjusted_equity_previous_close")
+        b = self._acct("1000", portfolio_equity_previous_close="980")
+        assert (b.previous_close_value, b.previous_close_field) == (980.0, "portfolio_equity_previous_close")
+        c = self._acct("1000", equity_previous_close="garbage")
+        assert (c.previous_close_value, c.previous_close_field) == (None, None)
+
+    def test_portfolio_basis_used_when_present(self):
+        acct = self._acct("975", ("AAPL", 2, 2), adjusted_equity_previous_close="1000")
+        pct, src = ap.daily_pnl(acct, {"AAPL": Q(last=100.0, prev=100.0)})
+        assert src == ap.DAILY_PNL_FROM_PORTFOLIO and pct == pytest.approx(-2.5)
+        assert ap.daily_pnl_pct(acct, {"AAPL": Q(last=100.0, prev=100.0)}) == pytest.approx(-2.5)
+
+    def test_today_bought_position_is_marked_at_its_fill(self):
+        # Bought 10 NEW today at $95 (prev close $110, now $94): really -$10.
+        # The per-position estimate reads 10 x (94 - 110) = -$160 (-16% of
+        # $990) and wrongly vetoes; total vs previous close sees only the real -$10.
+        acct = self._acct("990", ("NEW", 10, 10), equity_previous_close="1000")
+        qts = {"NEW": Q(last=94.0, prev=110.0), "MSFT": Q()}
+        assert ap.daily_pnl_pct_from_positions(acct, qts) == pytest.approx(-160 / 990 * 100)
+        r = run(queue(intent("MSFT")), acct=acct, qts=qts, max_daily_loss_pct=2.0)
+        assert only(r).passed
+        assert r.limits["daily_pnl_pct"] == pytest.approx(-1.0)
+        assert r.limits["daily_pnl_source"] == "portfolio_previous_close"
+
+    def test_realized_loss_from_a_position_sold_today_counts(self):
+        # Nothing held any more (sold at a loss today): positions say 0%, the portfolio says -3%.
+        acct = self._acct("970", equity_previous_close="1000")
+        r = run(queue(intent("MSFT")), acct=acct, qts={"MSFT": Q()}, max_daily_loss_pct=2.0)
+        assert only(r).reasons == [ap.DAILY_LOSS_LIMIT] and r.limits["daily_pnl_source"] == "portfolio_previous_close"
+
+    def test_portfolio_basis_needs_no_positions(self):
+        acct = ap.AccountState.from_mcp({"data": {"total_value": "1000", "equity_previous_close": "1000"}}, None)
+        assert ap.daily_pnl(acct, {}) == (0.0, ap.DAILY_PNL_FROM_PORTFOLIO)
+
+    def test_fallback_to_positions_when_field_absent(self):
+        acct = self._acct("1000", ("AAPL", 2, 2))
+        pct, src = ap.daily_pnl(acct, {"AAPL": Q(last=95.0, prev=100.0)})
+        assert src == ap.DAILY_PNL_FROM_POSITIONS and pct == pytest.approx(-1.0)
+        r = run(queue(intent("MSFT")), acct=acct, qts={"AAPL": Q(last=95.0, prev=100.0), "MSFT": Q()},
+                max_daily_loss_pct=2.0)
+        assert only(r).passed and r.limits["daily_pnl_source"] == "positions_vs_previous_close"
+
+    @pytest.mark.parametrize("prev", ["0", "1e-13", "-5"])
+    def test_degenerate_previous_close_falls_back(self, prev):
+        acct = self._acct("1000", ("AAPL", 2, 2), equity_previous_close=prev)
+        assert ap.daily_pnl(acct, {"AAPL": Q(last=95.0, prev=100.0)}) == (
+            pytest.approx(-1.0), ap.DAILY_PNL_FROM_POSITIONS)
+        assert ap.daily_pnl(acct, {}) == (None, None)            # fallback unmeasurable too
+
+    def test_no_total_value_falls_back_and_is_unmeasurable(self):
+        acct = ap.AccountState.from_mcp({"data": {"equity_previous_close": "1000"}}, positions(("AAPL", 1, 1)))
+        assert ap.daily_pnl(acct, {"AAPL": Q()}) == (None, None)
+
+    def test_unmeasurable_still_vetoes_and_source_is_none(self):
+        acct = self._acct("1000", ("AAPL", 2, 2))
+        r = run(queue(intent("MSFT")), acct=acct, qts={"AAPL": Q(prev=None), "MSFT": Q()}, max_daily_loss_pct=2.0)
+        assert only(r).reasons == [ap.DAILY_LOSS_UNAVAILABLE]
+        assert r.limits["daily_pnl_pct"] is None and r.limits["daily_pnl_source"] is None
+
+
+class TestUnpricedOpenOrders:
+    def test_offenders_named_and_every_buy_still_vetoed(self):
+        oo = ap.read_open_orders(orders_page(
+            order_row("ZZZ", typ="market", price=None),           # no limit, no quote, no stated price
+            order_row(symbol=None, id="ord-7"),                   # no symbol -> order id
+            order_row(symbol=None, id=None),                      # nothing -> "unknown"
+            order_row("MSFT")))                                   # priced: not listed
+        r = run(queue(intent("AAPL")), qts={"AAPL": Q(), "MSFT": Q()}, open_orders=oo)
+        assert only(r).reasons == [ap.OPEN_ORDERS_UNAVAILABLE]
+        assert r.limits["open_orders_unpriced"] == ["ZZZ", "ord-7", "unknown"]
+
+    def test_empty_when_all_priced_none_when_off_or_unreadable(self):
+        r = run(queue(intent("AAPL")), open_orders=ap.read_open_orders(orders_page(order_row("MSFT"))))
+        assert r.limits["open_orders_unpriced"] == []
+        assert run(queue(intent("AAPL"))).limits["open_orders_unpriced"] is None
+        assert run(queue(intent("AAPL")), open_orders=ap.OpenOrdersRead((), False)).limits[
+            "open_orders_unpriced"] is None
+
+
+def test_max_drift_help_says_the_drift_veto_always_applies(capsys):
+    with pytest.raises(SystemExit):
+        ap.main(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "with no parseable buy zone" not in out
+    assert "recorded only, never a veto" in out
+
+
+class TestDailyPnlIntraday:
+    """Per-position estimate split by Robinhood's ``intraday_quantity`` (the MCP's
+    ``get_portfolio`` has no previous-close equity, so this is what runs)."""
+
+    @staticmethod
+    def _acct(*rows, total="1000"):
+        out = []
+        for sym, qty, avg, intraday, intraday_avg in rows:
+            r = {"symbol": sym, "quantity": str(qty), "shares_available_for_sells": str(qty),
+                 "average_buy_price": str(avg)}
+            if intraday is not None:
+                r["intraday_quantity"] = str(intraday)
+            if intraday_avg is not None:
+                r["intraday_average_buy_price"] = str(intraday_avg)
+            out.append(r)
+        return ap.AccountState.from_mcp(portfolio(total=total), {"data": {"positions": out}})
+
+    def test_intraday_fields_parsed_none_when_absent(self):
+        h = self._acct(("A", 3, 10, 1, 11)).positions["A"]
+        assert (h.intraday_qty, h.intraday_avg_cost) == (1.0, 11.0)
+        h = self._acct(("A", 3, 10, None, None)).positions["A"]
+        assert (h.intraday_qty, h.intraday_avg_cost) == (None, None)
+        assert self._acct(("A", 3, 10, 0, None)).positions["A"].intraday_qty == 0.0   # a real 0
+
+    def test_bought_entirely_today_marked_at_its_cost(self):
+        acct = self._acct(("NEW", 10, 105, 10, None))
+        qts = {"NEW": Q(last=103.0, prev=100.0)}
+        assert ap.daily_pnl_pct_from_positions(acct, qts) == pytest.approx(10 * -2 / 1000 * 100)   # -2/share
+        assert ap.daily_pnl(acct, qts) == (pytest.approx(-2.0), ap.DAILY_PNL_FROM_POSITIONS)
+
+    def test_mixed_position_with_intraday_avg(self):
+        # 6 overnight (prev 100 → last 103: +3) + 4 bought today at 106 (−3)
+        acct = self._acct(("MIX", 10, 101.8, 4, 106))
+        qts = {"MIX": Q(last=103.0, prev=100.0)}
+        assert ap.daily_pnl_pct_from_positions(acct, qts) == pytest.approx((6 * 3 + 4 * -3) / 1000 * 100)
+
+    @pytest.mark.parametrize("avg,prev,cost", [(104.0, 100.0, 104.0),     # avg higher
+                                               (98.0, 100.0, 100.0)])     # prev close higher
+    def test_mixed_without_intraday_avg_uses_the_higher_basis(self, avg, prev, cost):
+        acct = self._acct(("MIX", 10, avg, 4, None))
+        qts = {"MIX": Q(last=103.0, prev=prev)}
+        expected = (6 * (103.0 - prev) + 4 * (103.0 - cost)) / 1000 * 100
+        assert ap.daily_pnl_pct_from_positions(acct, qts) == pytest.approx(expected)
+
+    def test_intraday_quantity_missing_keeps_the_old_estimate_and_is_flagged(self):
+        acct = self._acct(("AAPL", 2, 50, None, None), ("F", 10, 11, 0, None))
+        qts = {"AAPL": Q(last=95.0, prev=100.0), "F": Q(last=12.0, prev=11.5), "MSFT": Q()}
+        assert ap.daily_pnl_pct_from_positions(acct, qts) == pytest.approx((2 * -5 + 10 * 0.5) / 1000 * 100)
+        r = run(queue(intent("MSFT")), acct=acct, qts=qts, max_daily_loss_pct=2.0)
+        assert r.limits["daily_pnl_intraday_known"] is False
+        assert r.limits["daily_pnl_source"] == ap.DAILY_PNL_FROM_POSITIONS
+
+    def test_flag_true_when_every_position_reports_it_none_when_not_measured(self):
+        acct = self._acct(("AAPL", 2, 50, 0, None))
+        qts = {"AAPL": Q(), "MSFT": Q()}
+        assert run(queue(intent("MSFT")), acct=acct, qts=qts,
+                   max_daily_loss_pct=2.0).limits["daily_pnl_intraday_known"] is True
+        r = run(queue(intent("MSFT")), acct=acct, qts={"AAPL": Q(last=None), "MSFT": Q()}, max_daily_loss_pct=2.0)
+        assert r.limits["daily_pnl_intraday_known"] is None and only(r).reasons == [ap.DAILY_LOSS_UNAVAILABLE]
+        p = portfolio(total="1000")
+        p["data"]["equity_previous_close"] = "1000"
+        r2 = run(queue(intent("MSFT")), acct=ap.AccountState.from_mcp(p, positions()), qts={"MSFT": Q()},
+                 max_daily_loss_pct=2.0)
+        assert r2.limits["daily_pnl_source"] == ap.DAILY_PNL_FROM_PORTFOLIO
+        assert r2.limits["daily_pnl_intraday_known"] is None
+
+    @pytest.mark.parametrize("intraday", [-1, 11])
+    def test_impossible_intraday_quantity_is_unmeasurable(self, intraday):
+        acct = self._acct(("BAD", 10, 100, intraday, None))
+        qts = {"BAD": Q(), "MSFT": Q()}
+        assert ap.daily_pnl_pct_from_positions(acct, qts) is None
+        r = run(queue(intent("MSFT")), acct=acct, qts=qts, max_daily_loss_pct=2.0)
+        assert only(r).reasons == [ap.DAILY_LOSS_UNAVAILABLE]
+
+    def test_missing_cost_for_todays_shares_is_unmeasurable(self):
+        row = {"symbol": "NEW", "quantity": "10", "shares_available_for_sells": "10", "intraday_quantity": "10"}
+        acct = ap.AccountState.from_mcp(portfolio(), {"data": {"positions": [row]}})
+        assert ap.daily_pnl_pct_from_positions(acct, {"NEW": Q()}) is None
+
+    def test_whole_position_today_needs_no_previous_close(self):
+        acct = self._acct(("IPO", 10, 105, 10, None))
+        assert ap.daily_pnl_pct_from_positions(acct, {"IPO": Q(last=103.0, prev=None)}) == pytest.approx(-2.0)

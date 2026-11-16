@@ -7453,8 +7453,10 @@ const MOCK_COMMAND_MANIFEST: CommandManifest = {
  */
 // Honest fixture for GET /agentic/approvals: one pending approval WITH a
 // validated thesis, one pending WITHOUT one (validator rejected it -> null,
-// never invented), a decided history including an "unknown" state, and a
-// last cycle that FAILED so the degraded shape is exercised.
+// never invented), one UNCONFIRMED pending row last recorded on an earlier
+// day (listed but not counted in n_pending), a decided history including an
+// "unknown" state, and a last cycle that FAILED so the degraded shape is
+// exercised.
 const MOCK_AGENTIC_APPROVALS: AgenticApprovals = {
   pending: [
     {
@@ -7468,6 +7470,7 @@ const MOCK_AGENTIC_APPROVALS: AgenticApprovals = {
       run_id: "20261110T150000Z",
       thesis: "Conviction 0.95 with momentum 0.42 leads the queue; regime is risk-on.",
       invalidation: "A close below the 50-day average.",
+      unconfirmed: false,
     },
     {
       approval_id: "mock-appr-2",
@@ -7480,6 +7483,20 @@ const MOCK_AGENTIC_APPROVALS: AgenticApprovals = {
       run_id: null,
       thesis: null,
       invalidation: null,
+      unconfirmed: false,
+    },
+    {
+      approval_id: "mock-appr-stale",
+      symbol: "AAPL",
+      side: "buy",
+      qty: 2,
+      state: "pending",
+      submitted_at: "2026-11-07T15:06:00+00:00",
+      recorded_at: "2026-11-07T15:06:30+00:00",
+      run_id: "20261107T150000Z",
+      thesis: null,
+      invalidation: null,
+      unconfirmed: true,
     },
   ],
   recent: [
@@ -7509,6 +7526,7 @@ const MOCK_AGENTIC_APPROVALS: AgenticApprovals = {
     },
   ],
   n_pending: 2,
+  n_unconfirmed: 1,
   last_cycle: {
     run_id: "20261110T153000Z",
     status: "failed",
@@ -7519,6 +7537,7 @@ const MOCK_AGENTIC_APPROVALS: AgenticApprovals = {
     failed_stage: "risk",
     reason: "preflight.json missing for this queue",
     summary_title: null,
+    stalled: false,
   },
   // Mid-burn-in: NOT READY with the unmet items spelled out (never a bare flag).
   burnin: {
@@ -11246,7 +11265,17 @@ export const mockApi = {
 
   // ---- Agentic Trading tab ----
   async getAgenticApprovals(): Promise<AgenticApprovals> {
-    return delay(MOCK_AGENTIC_APPROVALS);
+    // The backend only counts a pending row as "waiting" when it was recorded
+    // today (UTC); older ones are `unconfirmed`. Re-date the fixture's fresh
+    // pending rows to today so the mock never shows a days-old row as waiting.
+    const now = Date.now();
+    const minsAgo = (m: number) => new Date(now - m * 60_000).toISOString();
+    return delay({
+      ...MOCK_AGENTIC_APPROVALS,
+      pending: MOCK_AGENTIC_APPROVALS.pending.map((r, i) =>
+        r.unconfirmed ? r : { ...r, submitted_at: minsAgo(40 + 30 * i), recorded_at: minsAgo(39 + 30 * i) }
+      ),
+    });
   },
 
   async getAgenticStatus(): Promise<AgenticStatus> {

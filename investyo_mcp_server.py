@@ -2520,7 +2520,8 @@ def get_robinhood_account_snapshot() -> str:
                 "Current Price": f"${pos.current_price:.2f}",
                 "Market Value": f"${pos.market_value:,.2f}",
                 "Unrealized P&L": f"${pos.unrealized_pl:+,.2f} ({pos.unrealized_pl_pct:+.1f}%)",
-                "Dividends": f"${pos.dividends_received:,.2f}",
+                "Dividends": ("unknown" if pos.dividends_received is None
+                              else f"${pos.dividends_received:,.2f}"),
             }
             for sym, pos in sorted(snap.positions.items())
         ]

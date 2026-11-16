@@ -23,8 +23,13 @@ It parses with ``agentic_preflight.AccountState.from_mcp`` / ``quotes_from_mcp``
      "positions": {SYM: {"quantity", "sellable", "average_cost", "current_price"}}}
 
 Positions that cannot be read -> nothing is written, a JSON error is printed and
-the exit code is 2 (the previous file stays until it goes stale). A clean read
-that holds nothing writes an empty ``positions`` map: that IS a real reading.
+the exit code is 2 (the previous file stays until it goes stale). The same
+happens when ``--quotes`` is given but not one held symbol (quantity > 0) gets
+a price from it (an unreadable file, or a payload shape ``quotes_from_mcp``
+cannot use): such a book would hide every position from the daemon, so the
+previous good file is kept instead. A partial miss (some held symbols priced)
+is written and listed in ``missing_price``. A clean read that holds nothing
+writes an empty ``positions`` map: that IS a real reading.
 A missing cost basis or price is ``null``, never a guess (CONSTRAINT #4).
 ``current_price`` is the quote's last trade, else its bid.
 
@@ -36,7 +41,11 @@ returns ``{SYM: PortfolioPosition}``. It never raises: a missing, stale
 (older than ``MAX_AGE_HOURS``) or unparseable file gives ``{}`` with one
 WARNING. A position with no ``average_cost`` or no ``current_price`` (or a
 quantity <= 0) is skipped and logged -- it cannot be evaluated honestly.
-``dividends_received`` is 0.0 (the MCP does not report it per position).
+``dividends_received`` is ``None`` -- unknown, never a fabricated 0.0: the MCP
+does not report it per position. ``engine.advisory.evaluate`` reads None as "no
+dividend adjustment, no dividends-received hold bias" (the same decision as $0)
+and says "unknown" in the rationale. Agentic positions reach only the advisory
+overlay and the queue builder, never the main-account snapshot writers.
 
 Import-light on purpose: the daemon reads this every cycle, so the module
 imports only the standard library at load time; the parsers and the
@@ -128,6 +137,21 @@ def build_holdings(positions_payload: Any, quotes_payload: Any = None, *, source
     return {"fetched_at": when.isoformat(), "source": source, "positions": out}
 
 
+def unpriced_held_symbols(doc: Mapping[str, Any]) -> Optional[list]:
+    """Held symbols (quantity > 0) of a holdings document, when NONE has a price.
+
+    ``None`` when at least one held symbol is priced or nothing is held (an
+    empty book is a real reading); otherwise the sorted list of held symbols,
+    every one unpriced. Pure.
+    """
+    held = {s: p for s, p in (doc.get("positions") or {}).items()
+            if isinstance(p, Mapping) and (_finite(p.get("quantity")) or 0.0) > 0}
+    # A price the reader would also reject (<= 0) does not count as priced.
+    if not held or any((_finite(p.get("current_price")) or 0.0) > 0 for p in held.values()):
+        return None
+    return sorted(held)
+
+
 def write_holdings(doc: Mapping[str, Any], output_dir: Optional[Any] = None) -> Path:
     """Atomically write the holdings document (temp file + ``os.replace``)."""
     from reporting.atomic_write import atomic_write_json
@@ -147,7 +171,7 @@ def load_agentic_positions(output_dir: Optional[Any] = None, *, now: Optional[da
 
     Missing, stale, from-the-future or unparseable file -> ``{}`` and one
     WARNING. Positions without a cost basis or price, or with quantity <= 0,
-    are skipped (logged). ``dividends_received`` is 0.0.
+    are skipped (logged). ``dividends_received`` is ``None`` (unknown).
     """
     try:
         path = holdings_path(output_dir)
@@ -218,7 +242,7 @@ def load_agentic_positions(output_dir: Optional[Any] = None, *, now: Optional[da
             market_value=market_value,
             unrealized_pl=pl,
             unrealized_pl_pct=pl / basis * 100.0,
-            dividends_received=0.0,
+            dividends_received=None,  # unknown: the MCP has no per-position dividends
             name="",
         )
     if skipped:
@@ -267,6 +291,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if doc is None:
         print(json.dumps({"error": f"positions unreadable: {args.positions} (no positions list)"}))
         return 2
+    if quotes_payload is not None:
+        unpriced = unpriced_held_symbols(doc)
+        if unpriced is not None:
+            # Fail closed, like an unreadable quotes file: a book with every held
+            # price null would make load_agentic_positions skip every position,
+            # so the daemon could exit none of them. Keep the previous file.
+            print(json.dumps({"error": f"quotes unusable: {args.quotes} priced none of the held "
+                                       f"symbols {unpriced}", "unpriced": unpriced}))
+            return 2
     try:
         path = write_holdings(doc, args.output_dir)
     except Exception as exc:  # noqa: BLE001

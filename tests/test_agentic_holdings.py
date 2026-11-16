@@ -166,6 +166,52 @@ class TestWriterCli:
         assert rc == 2 and "quotes unreadable" in out["error"]
         assert not (tmp_path / "agentic" / "agentic_holdings.json").exists()
 
+    @pytest.mark.parametrize("quotes", [
+        {"data": {"results": []}},                             # shape with no rows
+        {"unexpected": "shape"},                               # shape quotes_from_mcp can't use
+        quotes_payload(MSFT=(400.0, 399.0)),                   # quotes, but not for a held name
+        quotes_payload(F=(None, None), GM=(None, None)),       # rows without any price
+    ])
+    def test_quotes_pricing_no_held_symbol_write_nothing_and_exit_2(self, tmp_path, capsys, quotes):
+        """A book with every held price null would hide every position from the
+        daemon: refuse and keep the previous good file."""
+        prev = _write_doc(tmp_path, {"F": _row()})
+        before = prev.read_text()
+        rc, out = _run_cli(tmp_path, positions_payload(("F", 3, 3, 12.5), ("GM", 2, 2, 30)), quotes,
+                           capsys=capsys)
+        assert rc == 2 and "quotes unusable" in out["error"]
+        assert out["unpriced"] == ["F", "GM"]
+        assert prev.read_text() == before
+
+    def test_quotes_pricing_no_held_symbol_with_no_previous_file(self, tmp_path, capsys):
+        rc, _ = _run_cli(tmp_path, positions_payload(("F", 3, 3, 12.5)), {"data": {"results": []}},
+                         capsys=capsys)
+        assert rc == 2
+        assert not (tmp_path / "agentic" / "agentic_holdings.json").exists()
+
+    def test_partially_priced_book_is_written(self, tmp_path, capsys):
+        prev = _write_doc(tmp_path, {"OLD": _row()})
+        rc, out = _run_cli(tmp_path, positions_payload(("F", 3, 3, 12.5), ("GM", 2, 2, 30)),
+                           quotes_payload(F=(11.0, None)), capsys=capsys)
+        assert rc == 0 and out["missing_price"] == ["GM"]
+        doc = json.loads(prev.read_text())
+        assert set(doc["positions"]) == {"F", "GM"}
+        assert doc["positions"]["F"]["current_price"] == 11.0
+
+    def test_empty_book_with_quotes_is_written(self, tmp_path, capsys):
+        prev = _write_doc(tmp_path, {"OLD": _row()})
+        rc, out = _run_cli(tmp_path, {"data": {"positions": []}}, {"data": {"results": []}}, capsys=capsys)
+        assert rc == 0 and out["n_positions"] == 0
+        assert json.loads(prev.read_text())["positions"] == {}
+
+    def test_unpriced_held_symbols_helper(self):
+        doc = {"positions": {"F": _row(price=None), "Z": _row(qty=0, price=None)}}
+        assert ah.unpriced_held_symbols(doc) == ["F"]
+        assert ah.unpriced_held_symbols({"positions": {"F": _row(), "G": _row(price=None)}}) is None
+        assert ah.unpriced_held_symbols({"positions": {}}) is None
+        # Only zero-quantity rows: nothing is held, so nothing to price.
+        assert ah.unpriced_held_symbols({"positions": {"Z": _row(qty=0, price=None)}}) is None
+
     def test_paginated_positions_are_merged(self, tmp_path, capsys):
         pages = [positions_payload(("F", 3, 3, 12.5)), positions_payload(("GM", 2, 2, 30))]
         rc, out = _run_cli(tmp_path, pages, capsys=capsys)
@@ -200,7 +246,8 @@ class TestReader:
         assert pos.market_value == pytest.approx(160.0)
         assert pos.unrealized_pl == pytest.approx(-40.0)
         assert pos.unrealized_pl_pct == pytest.approx(-20.0)
-        assert pos.dividends_received == 0.0
+        # Unknown (the MCP has no per-position dividends) -- never a fabricated 0.0.
+        assert pos.dividends_received is None
 
     def test_missing_file_is_empty_and_logged_at_info(self, tmp_path, caplog):
         # A missing file is the normal state until the agents first write one,
@@ -668,3 +715,91 @@ class TestAgenticSellPassesQueueGate:
         (intent,) = json.loads(path.read_text())["intents"]
         assert intent["holding_source"] == "agentic"
         assert intent["gate_allowed"] is True, intent.get("gate_reasons")
+
+
+# ===========================================================================
+# Unknown dividends (None) decide exactly like $0 in engine.advisory
+# ===========================================================================
+
+class TestUnknownDividendsMatchZero:
+    """An Agentic position carries ``dividends_received=None`` (unknown). The
+    advisory engine must reach the SAME decision as for 0.0 -- no dividend
+    cost-basis adjustment, no dividends-received hold bias -- and only the
+    rationale differs ("unknown" instead of a fabricated "$0")."""
+
+    @staticmethod
+    def _evaluate(dividends, *, cost, signal, score, forecast, fundamentals=None):
+        import unittest.mock as mock
+
+        from engine.advisory import evaluate
+        from tests.test_advisory import (
+            _MOCK_TECH,
+            _make_account_snapshot,
+            _make_bars,
+            _make_market_provider,
+            _PassthroughHistoricalStore,
+        )
+        from transactions_store import TransactionsStore
+
+        position = PortfolioPosition(
+            symbol="TEST", quantity=50.0, average_cost=cost, current_price=100.0,
+            market_value=5_000.0, unrealized_pl=50.0 * (100.0 - cost),
+            unrealized_pl_pct=(100.0 - cost) / cost * 100.0,
+            dividends_received=dividends, name="",
+        )
+        market = _make_market_provider(price=100.0, bars=_make_bars(252, 100.0), fundamentals=fundamentals)
+        ts = TransactionsStore(db_url="sqlite:///:memory:")
+        with mock.patch("engine.advisory.HistoricalStore", side_effect=_PassthroughHistoricalStore), \
+             mock.patch("engine.advisory._HISTORICAL_STORE", None), \
+             mock.patch("engine.advisory.ProcessingEngine") as MockPE, \
+             mock.patch("engine.advisory.ForecastingEngine") as MockFE, \
+             mock.patch("engine.advisory.GarchVolatilityEstimator") as MockTOE, \
+             mock.patch("engine.advisory.StrategyEngine") as MockSE:
+            MockPE.return_value.calculate_technical_metrics.return_value = {"TEST": _MOCK_TECH}
+            MockFE.return_value.generate_forecast.return_value = {"Forecast_30": forecast}
+            MockTOE.return_value.estimate_gjr_garch_volatility.return_value = 0.2
+            MockTOE.return_value.estimate_gjr_garch_volatility_term_structure.return_value = {
+                h: 0.2 for h in (1, 10, 30, 60, 90)}
+            MockSE.return_value.evaluate_security.return_value = {
+                "Action Signal": signal, "Score": score, "Kelly Target": 0.02}
+            return evaluate("TEST", position=position, market=market,
+                            snapshot=_make_account_snapshot(), transactions_store=ts)
+
+    @pytest.mark.parametrize("case", [
+        # loss + bearish forecast -> Case A SELL
+        dict(cost=120.0, signal="HOLD", score=40, forecast=94.0),
+        # gain + flat forecast -> Case C HOLD
+        dict(cost=80.0, signal="BUY", score=60, forecast=100.5),
+        # high forward yield on a weak BUY -> Case B HOLD (cites dividends)
+        dict(cost=95.0, signal="BUY", score=50, forecast=101.0,
+             fundamentals={"dividendYield": 0.06, "shortName": "Yield Co", "sector": "Utilities"}),
+        # plain held name, modest gain, no override
+        dict(cost=99.0, signal="RISK REDUCE", score=20, forecast=99.0),
+    ])
+    def test_none_decides_like_zero(self, case):
+        from dataclasses import asdict
+
+        def _norm(x):
+            # NaN key indicators (honest gaps) compare equal to themselves here.
+            if isinstance(x, float) and x != x:
+                return "NaN"
+            if isinstance(x, dict):
+                return {k: _norm(v) for k, v in x.items()}
+            if isinstance(x, (list, tuple)):
+                return [_norm(v) for v in x]
+            return x
+
+        unknown = asdict(self._evaluate(None, **case))
+        zero = asdict(self._evaluate(0.0, **case))
+        unknown_rationale, zero_rationale = unknown.pop("rationale"), zero.pop("rationale")
+        assert _norm(unknown) == _norm(zero)
+        assert "$0 cumulative dividends" not in unknown_rationale
+        if "cumulative dividends received" in zero_rationale:
+            assert "cumulative dividends received unknown" in unknown_rationale
+
+    def test_case_b_rationale_says_unknown(self):
+        rec = self._evaluate(None, cost=95.0, signal="BUY", score=50, forecast=101.0,
+                             fundamentals={"dividendYield": 0.06, "shortName": "Yield Co",
+                                           "sector": "Utilities"})
+        assert rec.action == "HOLD"
+        assert "cumulative dividends received unknown" in rec.rationale

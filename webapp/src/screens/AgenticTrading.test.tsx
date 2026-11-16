@@ -376,6 +376,43 @@ describe("Agentic Trading screen (real mock API)", () => {
     });
   });
 
+  it("header 'Reload' re-fetches the cards without starting a Robinhood login", async () => {
+    const user = userEvent.setup();
+    const approvalsSpy = vi.spyOn(api, "getAgenticApprovals");
+    const statusSpy = vi.spyOn(api, "getAgenticStatus");
+    const refreshSpy = vi.spyOn(api, "refreshBrokerage");
+    renderScreen();
+
+    const reload = await screen.findByRole("button", { name: "Reload" });
+    expect(reload).toHaveAttribute("title", expect.stringContaining("Does not log in to Robinhood"));
+    await waitFor(() => expect(approvalsSpy).toHaveBeenCalled());
+    const before = { approvals: approvalsSpy.mock.calls.length, status: statusSpy.mock.calls.length };
+
+    await user.click(reload);
+
+    await waitFor(() => {
+      expect(approvalsSpy.mock.calls.length).toBeGreaterThan(before.approvals);
+      expect(statusSpy.mock.calls.length).toBeGreaterThan(before.status);
+    });
+    expect(refreshSpy).not.toHaveBeenCalled();
+  });
+
+  it("a 'Refresh Data' that fails before any job exists still reloads the cards once", async () => {
+    const user = userEvent.setup();
+    const approvalsSpy = vi.spyOn(api, "getAgenticApprovals");
+    vi.spyOn(api, "refreshBrokerage").mockRejectedValue(new ApiError("backend down", 503));
+    renderScreen();
+
+    const refresh = await screen.findByRole("button", { name: /Refresh Data/ });
+    await waitFor(() => expect(approvalsSpy).toHaveBeenCalled());
+    const before = approvalsSpy.mock.calls.length;
+
+    await user.click(refresh);
+
+    expect(await screen.findByText("backend down")).toBeInTheDocument();
+    await waitFor(() => expect(approvalsSpy.mock.calls.length).toBeGreaterThan(before));
+  });
+
   it("a hard status failure renders the error state, never a blank/fabricated status", async () => {
     vi.spyOn(api, "getAgenticStatus").mockRejectedValueOnce(new ApiError("boom", 500));
     renderScreen();

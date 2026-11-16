@@ -2622,11 +2622,14 @@ def get_agentic_status() -> Dict[str, Any]:
 def get_agentic_approvals() -> Dict[str, Any]:
     """Robinhood trade approvals the agents sent to the operator's phone — READ ONLY.
 
-    Returns ``{pending, recent, n_pending, last_cycle, note}`` from
-    ``shared.agentic_approvals.build_approvals_view``: the last approval state
-    the Trader agent recorded per approval (not a live Robinhood read; ``note``
-    says so), the validated thesis when the run's validator accepted it (else
-    ``null``), and the latest unattended cycle's status. Nothing here can
+    Returns ``{pending, recent, n_pending, n_unconfirmed, last_cycle, burnin,
+    note}`` from ``shared.agentic_approvals.build_approvals_view``: the last
+    approval state the Trader agent recorded per approval (not a live Robinhood
+    read; ``note`` says so), the validated thesis when the run's validator
+    accepted it (else ``null``), and the latest unattended cycle's status. A
+    pending row last recorded before today (UTC) is flagged ``unconfirmed`` and
+    counted in ``n_unconfirmed``, not ``n_pending``; ``last_cycle.stalled`` marks
+    a cycle still ``running`` past the launcher's timeout. Nothing here can
     approve, decline or place: the operator does that in the Robinhood app.
     Never raises, never 500s (CONSTRAINT #6)."""
     return agentic_approvals.build_approvals_view()
