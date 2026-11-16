@@ -571,7 +571,14 @@ class TestPaperTradingDuration:
 # ---------------------------------------------------------------------------
 
 class TestValidationReports:
-    """All strategy validation summaries must be deployable and recent (< 30 d)."""
+    """All strategy validation summaries must be deployable and recent (< 30 d).
+
+    ``check_validation_reports`` now defaults to ``registered_only=True`` (judge
+    only ``STRATEGY_REGISTRY`` strategies). These tests are about the
+    judge-every-file behavior (``registered_only=False``), so they pass it
+    explicitly and never depend on the real registry; the registered-only
+    behavior is covered by ``TestValidationReportsRegisteredOnly``.
+    """
 
     def test_passes_with_fresh_deployable_report(self, tmp_path):
         """A single deployable, today-dated report → PASS."""
@@ -591,7 +598,7 @@ class TestValidationReports:
             json.dumps(summary), encoding="utf-8"
         )
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(max_age_days=30)
+            r = check_validation_reports(max_age_days=30, registered_only=False)
         assert r.passed
 
     def test_fails_not_deployable(self, tmp_path):
@@ -608,7 +615,7 @@ class TestValidationReports:
             json.dumps(summary), encoding="utf-8"
         )
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports()
+            r = check_validation_reports(registered_only=False)
         assert not r.passed
         assert "deployable=False" in r.reason
 
@@ -632,7 +639,7 @@ class TestValidationReports:
             json.dumps(summary), encoding="utf-8"
         )
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(max_age_days=30)
+            r = check_validation_reports(max_age_days=30, registered_only=False)
         assert not r.passed
         assert "older than" in r.reason
 
@@ -640,13 +647,18 @@ class TestValidationReports:
         """Missing ``reports/`` directory → FAIL (no harness has been run)."""
         from scripts.preflight_check import check_validation_reports
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports()
+            r = check_validation_reports(registered_only=False)
         assert not r.passed
 
 
 class TestValidationReportsRegisteredOnly:
-    """``registered_only=True`` judges only STRATEGY_REGISTRY strategies, so
-    summaries left behind by archived strategies stop failing the gate."""
+    """``registered_only=True`` (the default) judges only STRATEGY_REGISTRY
+    strategies, so summaries left behind by archived strategies stop failing
+    the gate. An unavailable or empty registry fails closed (judges every file
+    and says so), so a broken import can never silently turn the gate green."""
+
+    _REGISTRY_UNAVAILABLE = "strategy registry unavailable ("
+    _JUDGED_EVERY_FILE = "); judged every summary file instead"
 
     @staticmethod
     def _write(reports_dir, sid, *, deployable=True, age_days=0):
@@ -660,6 +672,22 @@ class TestValidationReportsRegisteredOnly:
             json.dumps(summary), encoding="utf-8"
         )
 
+    @staticmethod
+    def _write_raw(reports_dir, file_id, text):
+        """Write ``<file_id>_validation_summary.json`` with arbitrary text."""
+        reports_dir.mkdir(exist_ok=True)
+        (reports_dir / f"{file_id}_validation_summary.json").write_text(
+            text, encoding="utf-8"
+        )
+
+    @staticmethod
+    def _run(tmp_path, registry, **kwargs):
+        """Run the check against ``tmp_path`` with ``STRATEGY_REGISTRY`` patched."""
+        from scripts.preflight_check import check_validation_reports
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
+             patch("scripts.refresh_validations.STRATEGY_REGISTRY", registry):
+            return check_validation_reports(**kwargs)
+
     def test_orphan_report_ignored_when_registered_only(self, tmp_path):
         from scripts.preflight_check import check_validation_reports
         reports = tmp_path / "reports"
@@ -670,13 +698,24 @@ class TestValidationReportsRegisteredOnly:
             r = check_validation_reports(registered_only=True)
         assert r.passed, r.reason
 
-    def test_orphan_report_still_fails_by_default(self, tmp_path):
+    def test_default_is_registered_only(self, tmp_path):
+        """No flag at all -> registered-only: the archived orphan is ignored."""
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write(reports, "archived_strat", deployable=False, age_days=90)
+        r = self._run(tmp_path, {"live_strat": None})
+        assert r.passed, r.reason
+        assert "archived_strat" not in r.reason
+
+    def test_orphan_report_still_fails_when_not_registered_only(self, tmp_path):
+        """``registered_only=False`` judges every file, orphan included, and
+        never consults the registry."""
         from scripts.preflight_check import check_validation_reports
         reports = tmp_path / "reports"
         self._write(reports, "live_strat")
         self._write(reports, "archived_strat", deployable=False)
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports()
+            r = check_validation_reports(registered_only=False)
         assert not r.passed
         assert "archived_strat" in r.reason
 
@@ -702,12 +741,212 @@ class TestValidationReportsRegisteredOnly:
         assert not r.passed
         assert "new_strat: no validation report" in r.reason
 
+    # -- registry unavailable: fail closed --------------------------------
+
+    def test_empty_registry_fails_closed_even_when_every_file_is_fine(self, tmp_path):
+        """An empty registry must not make the gate vacuously green: every
+        file is judged and the reason leads with the registry-unavailable text,
+        even though the only report on disk is deployable and fresh."""
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        r = self._run(tmp_path, {})
+        assert not r.passed
+        assert r.reason.startswith(
+            "strategy registry unavailable (STRATEGY_REGISTRY is empty)"
+            "; judged every summary file instead"
+        )
+
+    def test_empty_registry_still_judges_every_file(self, tmp_path):
+        """With an empty registry the orphan is judged too (registry problem
+        first, then the file problems)."""
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write(reports, "archived_strat", deployable=False)
+        r = self._run(tmp_path, {})
+        assert not r.passed
+        assert r.reason.startswith(self._REGISTRY_UNAVAILABLE)
+        assert "archived_strat: deployable=False" in r.reason
+
+    def test_registry_import_failure_fails_closed(self, tmp_path):
+        """If ``scripts.refresh_validations`` cannot be imported, judge every
+        file, say why, and still list the per-file problems."""
+        from scripts.preflight_check import check_validation_reports
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write(reports, "archived_strat", deployable=False, age_days=90)
+        # ``None`` in sys.modules makes ``import scripts.refresh_validations`` raise.
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
+             patch.dict(sys.modules, {"scripts.refresh_validations": None}):
+            r = check_validation_reports(registered_only=True)
+        assert not r.passed
+        assert r.reason.startswith(self._REGISTRY_UNAVAILABLE)
+        assert self._JUDGED_EVERY_FILE in r.reason
+        # Unregistered-looking file is judged because the registry is unknown.
+        assert "archived_strat: deployable=False" in r.reason
+        assert "archived_strat: report is" in r.reason
+        # The good file is judged too, but raises no problem of its own.
+        assert "live_strat" not in r.reason.split(self._JUDGED_EVERY_FILE, 1)[1]
+
+    def test_registry_import_failure_fails_even_when_every_file_is_fine(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
+             patch.dict(sys.modules, {"scripts.refresh_validations": None}):
+            r = check_validation_reports()
+        assert not r.passed
+        assert r.reason.startswith(self._REGISTRY_UNAVAILABLE)
+
+    # -- strategy id resolution -------------------------------------------
+
+    _MISSING = object()
+
+    @pytest.mark.parametrize("sid_value", [_MISSING, None, "", 123])
+    def test_summary_without_usable_strategy_id_matched_by_file_name(
+        self, tmp_path, sid_value
+    ):
+        """A summary whose ``strategy_id`` is missing / non-str / empty falls
+        back to the file name minus ``_validation_summary.json``, so it counts
+        as the registered ``macd_trend`` report (no "no validation report")."""
+        reports = tmp_path / "reports"
+        summary = {
+            "deployable": True,
+            "report_date": date.today().isoformat(),
+        }
+        if sid_value is not self._MISSING:
+            summary["strategy_id"] = sid_value
+        self._write_raw(reports, "macd_trend", json.dumps(summary))
+        r = self._run(tmp_path, {"macd_trend": None})
+        assert r.passed, r.reason
+
+    def test_file_name_fallback_id_is_judged(self, tmp_path):
+        """The file-name id is the one named in problems when the report fails."""
+        reports = tmp_path / "reports"
+        self._write_raw(
+            reports, "macd_trend",
+            json.dumps({"deployable": False, "report_date": date.today().isoformat()}),
+        )
+        r = self._run(tmp_path, {"macd_trend": None})
+        assert not r.passed
+        assert "macd_trend: deployable=False" in r.reason
+        assert "macd_trend: no validation report" not in r.reason
+
+    def test_file_name_fallback_orphan_is_ignored(self, tmp_path):
+        """A strategy_id-less summary whose file-name id is unregistered is an orphan."""
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write_raw(
+            reports, "old_options",
+            json.dumps({"deployable": False, "report_date": "2020-01-01"}),
+        )
+        r = self._run(tmp_path, {"live_strat": None})
+        assert r.passed, r.reason
+
+    # -- parse failures ---------------------------------------------------
+
+    def test_corrupt_orphan_is_skipped(self, tmp_path):
+        """An unparseable file whose file-name id is not registered is skipped,
+        so a broken archived summary cannot fail the gate."""
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write_raw(reports, "archived_strat", "{not valid json")
+        r = self._run(tmp_path, {"live_strat": None})
+        assert r.passed, r.reason
+        assert "could not parse" not in r.reason
+
+    def test_corrupt_registered_file_reported_once(self, tmp_path):
+        """A corrupt file for a registered id is a parse problem and is NOT
+        also reported as a missing report."""
+        reports = tmp_path / "reports"
+        self._write_raw(reports, "live_strat", "{not valid json")
+        r = self._run(tmp_path, {"live_strat": None})
+        assert not r.passed
+        assert "live_strat: could not parse" in r.reason
+        assert "live_strat: no validation report" not in r.reason
+        assert r.reason.count("live_strat: could not parse") == 1
+
+    @pytest.mark.parametrize(
+        "payload", ["[1, 2, 3]", '"just a string"', "null", "42"],
+        ids=["list", "string", "null", "number"],
+    )
+    def test_non_dict_json_for_registered_id_is_a_parse_problem(
+        self, tmp_path, payload
+    ):
+        """Valid JSON that is not an object cannot be a summary: for a
+        registered id it is a parse problem (and not also "no validation report")."""
+        reports = tmp_path / "reports"
+        self._write_raw(reports, "live_strat", payload)
+        r = self._run(tmp_path, {"live_strat": None})
+        assert not r.passed
+        assert "live_strat: could not parse" in r.reason
+        assert "live_strat: no validation report" not in r.reason
+
+    def test_non_dict_json_for_orphan_is_skipped(self, tmp_path):
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write_raw(reports, "archived_strat", "[1, 2, 3]")
+        r = self._run(tmp_path, {"live_strat": None})
+        assert r.passed, r.reason
+
+    def test_parse_failure_message_unchanged_outside_registered_mode(self, tmp_path):
+        """``registered_only=False`` keeps the original ``<filename>: could not
+        parse`` message."""
+        from scripts.preflight_check import check_validation_reports
+        reports = tmp_path / "reports"
+        self._write_raw(reports, "live_strat", "{not valid json")
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
+            r = check_validation_reports(registered_only=False)
+        assert not r.passed
+        assert "live_strat_validation_summary.json: could not parse" in r.reason
+
+    # -- PASS reason ------------------------------------------------------
+
+    def test_pass_reason_reports_judged_and_ignored_counts(self, tmp_path):
+        """1 registered + 2 orphans -> judged count 1, ignored count 2."""
+        reports = tmp_path / "reports"
+        self._write(reports, "live_strat")
+        self._write(reports, "archived_a", deployable=False)
+        self._write(reports, "archived_b", age_days=90)
+        r = self._run(tmp_path, {"live_strat": None})
+        assert r.passed, r.reason
+        assert "All 1 registered" in r.reason
+        assert "2 unregistered" in r.reason
+        assert r.reason == (
+            "All 1 registered strategy report(s) are deployable and recent "
+            "(2 unregistered summary file(s) ignored)"
+        )
+
+    def test_pass_reason_counts_only_judged_files(self, tmp_path):
+        """Two registered reports + no orphans -> judged 2, ignored 0 (the
+        judged count is files evaluated, not files on disk)."""
+        reports = tmp_path / "reports"
+        self._write(reports, "live_a")
+        self._write(reports, "live_b")
+        r = self._run(tmp_path, {"live_a": None, "live_b": None})
+        assert r.passed, r.reason
+        assert "All 2 registered strategy report(s)" in r.reason
+        assert "(0 unregistered summary file(s) ignored)" in r.reason
+
+    def test_pass_reason_outside_registered_mode(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        reports = tmp_path / "reports"
+        self._write(reports, "strat_a")
+        self._write(reports, "strat_b")
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
+            r = check_validation_reports(registered_only=False)
+        assert r.passed, r.reason
+        assert r.reason == "All 2 strategy report(s) are deployable and recent"
+
 
 class TestValidationReportsFireAlert:
     """Phase O3: check_validation_reports(fire_alert=True) dispatches a
     CRITICAL alert on FAIL via observability.alerts.send_alert (injectable
     for tests, matching validation/drift.py's send_alert_fn pattern);
     fire_alert=False (the default) never dispatches, even on FAIL.
+
+    The direct-call tests are about alert dispatch, not strategy selection, so
+    they pass ``registered_only=False`` (judge every file) and never depend on
+    the real ``STRATEGY_REGISTRY``.
     """
 
     def _bad_reports_dir(self, tmp_path):
@@ -725,7 +964,9 @@ class TestValidationReportsFireAlert:
         self._bad_reports_dir(tmp_path)
         calls = []
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(fire_alert=False, send_alert_fn=calls.append)
+            r = check_validation_reports(
+                fire_alert=False, send_alert_fn=calls.append, registered_only=False,
+            )
         assert not r.passed
         assert calls == []
 
@@ -738,7 +979,9 @@ class TestValidationReportsFireAlert:
             calls.append((level, message, kwargs))
 
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(fire_alert=True, send_alert_fn=fake_send)
+            r = check_validation_reports(
+                fire_alert=True, send_alert_fn=fake_send, registered_only=False,
+            )
         assert not r.passed
         assert len(calls) == 1
         level, message, kwargs = calls[0]
@@ -757,7 +1000,9 @@ class TestValidationReportsFireAlert:
         )
         calls = []
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(fire_alert=True, send_alert_fn=calls.append)
+            r = check_validation_reports(
+                fire_alert=True, send_alert_fn=calls.append, registered_only=False,
+            )
         assert r.passed
         assert calls == []
 
@@ -770,7 +1015,9 @@ class TestValidationReportsFireAlert:
             raise RuntimeError("webhook down")
 
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(fire_alert=True, send_alert_fn=raising_send)
+            r = check_validation_reports(
+                fire_alert=True, send_alert_fn=raising_send, registered_only=False,
+            )
         assert not r.passed  # verdict unaffected by the alert failure
 
     def test_run_checks_threads_fire_alerts_flag(self, tmp_path):
@@ -781,12 +1028,17 @@ class TestValidationReportsFireAlert:
         ``fn.__name__.replace("check_", "")`` — an unrelated name would not
         be routed through the special-cased ``fire_alert=`` kwarg at all,
         silently making this test pass for the wrong reason.
+
+        ``run_checks`` must also pass ``registered_only=True`` so the go-live
+        gate judges only registered strategies (the stub defaults it to False,
+        so a call that omits the kwarg is caught).
         """
         from scripts.preflight_check import run_checks, CheckResult
         captured = {}
 
         def check_validation_reports(fire_alert=False, registered_only=False):
             captured["fire_alert"] = fire_alert
+            captured["registered_only"] = registered_only
             return CheckResult("validation_reports", True, "stub")
 
         # ADVISORY_ONLY defaults to True in this project, which would
@@ -797,6 +1049,7 @@ class TestValidationReportsFireAlert:
             with patch("scripts.preflight_check.ALL_CHECKS", [check_validation_reports]):
                 run_checks(fire_alerts=True)
         assert captured["fire_alert"] is True
+        assert captured["registered_only"] is True
 
     def test_run_checks_default_fire_alerts_false(self, tmp_path):
         from scripts.preflight_check import run_checks, CheckResult
@@ -804,6 +1057,7 @@ class TestValidationReportsFireAlert:
 
         def check_validation_reports(fire_alert=False, registered_only=False):
             captured["fire_alert"] = fire_alert
+            captured["registered_only"] = registered_only
             return CheckResult("validation_reports", True, "stub")
 
         s = _settings(tmp_path, ADVISORY_ONLY=False)
@@ -811,6 +1065,8 @@ class TestValidationReportsFireAlert:
             with patch("scripts.preflight_check.ALL_CHECKS", [check_validation_reports]):
                 run_checks()
         assert captured["fire_alert"] is False
+        # Registered-only is independent of fire_alerts: always on from run_checks.
+        assert captured["registered_only"] is True
 
 
 class TestValidationStalenessOnlyFlag:
@@ -892,6 +1148,29 @@ class TestValidationStalenessOnlyFlag:
                 side_effect=lambda *a, **kw: calls.append((a, kw)),
             ):
                 main(["--validation-staleness-only"])
+        assert calls == []
+
+    def test_ignores_unregistered_orphan_report(self, tmp_path):
+        """--validation-staleness-only judges registered strategies only: a
+        registered good report plus a stale, non-deployable summary left behind
+        by an archived (unregistered) strategy still exits 0 and does not alert."""
+        from scripts.preflight_check import main
+        self._good_reports_dir(tmp_path)
+        orphan = {
+            "strategy_id": "archived_strat", "deployable": False,
+            "report_date": (date.today() - timedelta(days=90)).isoformat(),
+        }
+        (tmp_path / "reports" / "archived_strat_validation_summary.json").write_text(
+            json.dumps(orphan), encoding="utf-8"
+        )
+        calls = []
+        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
+            with patch(
+                "observability.alerts.send_alert",
+                side_effect=lambda *a, **kw: calls.append((a, kw)),
+            ):
+                code = main(["--validation-staleness-only"])
+        assert code == 0
         assert calls == []
 
     def test_bypasses_advisory_only_auto_skip(self, tmp_path):

@@ -25,7 +25,9 @@
 # ── Daily: Strategy validation staleness/deployability alert (08:00 UTC) ────
 # Fires a CRITICAL alert (via ALERT_WEBHOOK_URL / DISCORD_WEBHOOK_URL /
 # SLACK_WEBHOOK_URL / NTFY_TOPIC, through observability.alerts.send_alert) if
-# any strategy's validation report is stale (>30 days) or non-deployable.
+# any *registered* strategy's validation report is missing, stale (>30 days) or
+# non-deployable (strategies not in refresh_validations.STRATEGY_REGISTRY are
+# ignored).
 # Runs independently of ADVISORY_ONLY — see
 # scripts/preflight_check.py::check_validation_reports's docstring for why
 # this bypasses that check's normal auto-skip in advisory mode: strategy

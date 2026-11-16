@@ -2849,9 +2849,9 @@ so the 2026-08-22 throttling artefact does not apply). No gate, threshold, filte
 
 | Strategy | 2026-09-26 | 2026-11-15 | Failing gate (measured) |
 |---|---|---|---|
-| `macd_trend` | deployable | **False** | DSR 0.9493 (< 0.95, by 0.0007) |
-| `deep_value_edgar_pit` | deployable | **False** | Sharpe 0.494 (< 0.50, by 0.006) |
-| `cross_sectional_momentum` | deployable | **False** | PBO 0.867 (≥ 0.50) |
+| `macd_trend` | deployable (DSR 0.9519) | **False** | DSR 0.9493 (< 0.95, by 0.0007) |
+| `deep_value_edgar_pit` | deployable (Sharpe 0.528) | **False** | Sharpe 0.494 (< 0.50, by 0.006) |
+| `cross_sectional_momentum` | deployable (PBO 0.356) | **False** | PBO 0.867 (≥ 0.50) |
 
 The other 17 are unchanged in verdict: 13 deployable, and 4 still honest FAILs
 (`forecast_direction_arima_hw`, `lgbm_ranker`, `pairs_trading`, `rsi14_extremes`). Per-strategy write-ups:

@@ -764,7 +764,7 @@ Runs 27 checks total. Behaviour depends on `ADVISORY_ONLY`:
 | `heartbeat_fresh` | **Yes** | `output/heartbeat.txt` is < 2 hours old (written by `main_orchestrator.py` only) | Run `python3 main_orchestrator.py` to generate it |
 | `db_exists` | No | `quant_platform.db` exists and is non-empty | Run `python3 database_setup.py` |
 | `paper_trading_duration` | **Yes** | ≥ 90 days since `PAPER_TRADING_START_DATE` | Wait — this is intentional; set your start date when you begin |
-| `validation_reports` | **Yes** | At least one report exists, deployable, and < 30 days old | Run `python -m validation.harness --strategy main_pipeline --start 2015-01-01 --end 2024-12-31` |
+| `validation_reports` | **Yes** | Every strategy in `scripts/refresh_validations.py::STRATEGY_REGISTRY` has a `reports/<id>_validation_summary.json` that is deployable and dated within 30 days (a registered strategy with no report FAILs; summaries of strategies not in the registry are ignored; if the registry can't be imported or is empty the check FAILs and judges every file instead) | Run `python -m scripts.refresh_validations --strategies <name>` (no `--strategies` refreshes every registered strategy; `--workers 4` speeds it up). A harness run for a strategy that is not in the registry, such as `main_pipeline`, does not satisfy the check |
 | `no_unexpected_risk_blocks` | **Yes** | No `minimum_validation` blocks in last 24 h | Generate a validation report — the minimum_validation risk gate is blocking because no deployable reports exist |
 
 ### JSON output (for automation)
@@ -1245,13 +1245,13 @@ Check if the macro kill switch is active: the pipeline forces BUY/STRONG BUY →
 
 ### "No validation summary JSON files found in reports/"
 
-Run the validation harness at least once:
+Refresh the registered strategies' validations at least once:
 
 ```bash
-python -m validation.harness --strategy main_pipeline --start 2015-01-01 --end 2024-12-31
+python -m scripts.refresh_validations --workers 4
 ```
 
-This creates `reports/main_pipeline_validation_summary.json`. The preflight check and risk gate's `minimum_validation` check both require this file to exist and be deployable.
+This writes `reports/<strategy>_validation_summary.json` for every strategy in `STRATEGY_REGISTRY`, which is what the preflight `validation_reports` check judges (a harness run for a strategy outside the registry, such as `main_pipeline`, does not satisfy it). The risk gate's `minimum_validation` check separately looks up the ordering strategy's own report and blocks one that is not deployable.
 
 ---
 
@@ -1964,8 +1964,10 @@ per-pilot validation results, and the **Report Library** lists each strategy's v
 summary and HTML report. Each summary has a **deployable** verdict plus the four standard
 gate values — **PBO**, **DSR**, **Sharpe**, and **Max Drawdown** — judged against the
 thresholds in `validation.thresholds` (PBO below its cap, DSR and net Sharpe above their
-floors, Max Drawdown below its limit). A strategy only counts toward the preflight `validation_reports`
-check once it is deployable **and** its report is less than 30 days old.
+floors, Max Drawdown below its limit). The preflight `validation_reports` check judges only strategies
+registered in `STRATEGY_REGISTRY` (`scripts/refresh_validations.py`): every registered strategy must be
+deployable **and** have a report less than 30 days old, and a registered strategy with no report fails
+the check. Summaries left by strategies no longer in the registry are ignored.
 
 ---
 
