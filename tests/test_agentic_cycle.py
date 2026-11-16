@@ -764,7 +764,7 @@ class TestLaunch:
         def runner(cmd, **kw):
             assert cmd[:3] == ["claude", "-p", "/rh-agentic-cycle --launched"]
             assert cmd[3] == "--allowedTools" and set(cmd[4].split(",")) == set(ac.allowed_tools())
-            assert cmd[5:] == ["--model", "sonnet"] and ac.COORDINATOR_MODEL == "sonnet"
+            assert cmd[5:] == ["--model", "opus"] and ac.COORDINATOR_MODEL == "opus"
             assert kw["timeout"] == ac.LAUNCH_TIMEOUT_SECONDS
             # The coordinator ran the whole cycle.
             started(tmp_path)

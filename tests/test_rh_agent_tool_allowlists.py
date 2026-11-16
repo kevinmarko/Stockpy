@@ -198,11 +198,11 @@ def test_rh_reviewer_is_read_only_and_has_positions_read():
 
 
 @pytest.mark.parametrize("agent,model", [
-    ("rh-research-scout.md", "sonnet"), ("rh-risk-manager.md", "sonnet"),
-    ("rh-reviewer.md", "sonnet"), ("rh-strategy-analyst.md", "opus"),
+    ("rh-research-scout.md", "opus"), ("rh-risk-manager.md", "opus"),
+    ("rh-reviewer.md", "opus"), ("rh-strategy-analyst.md", "opus"),
     ("rh-trader.md", "opus"),
 ])
-def test_agent_models_opus_only_for_judgment_and_money(agent, model):
+def test_every_rh_agent_runs_on_opus(agent, model):
     text = (REPO / ".claude" / "agents" / agent).read_text(encoding="utf-8")
     front = re.match(r"^---\n(.*?)\n---\n", text, re.S).group(1)
     assert f"\nmodel: {model}\n" in f"\n{front}\n"

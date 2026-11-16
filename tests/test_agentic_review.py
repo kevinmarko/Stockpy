@@ -563,7 +563,7 @@ class TestLaunch:
         notifier = mock.Mock()
         assert ar.launch(runner=runner, notifier=notifier, output_dir=tmp_path) == ar.EXIT_NOT_READY
         assert seen["cmd"][:3] == ["claude", "-p", "/rh-agentic-review"]
-        assert seen["cmd"][5:] == ["--model", "sonnet"] and ar.COORDINATOR_MODEL == "sonnet"
+        assert seen["cmd"][5:] == ["--model", "opus"] and ar.COORDINATOR_MODEL == "opus"
         assert seen["kw"]["timeout"] == ar.LAUNCH_TIMEOUT_SECONDS
         tools = set(seen["cmd"][4].split(","))
         assert tools == set(ac.agent_tools("rh-reviewer")) | set(ar.COORDINATOR_TOOLS)
