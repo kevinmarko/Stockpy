@@ -50,8 +50,9 @@ failed read is reported, never raised.
   Liveness: `live_safe` (read by each preflight run). Thresholds reuse `HMM_RISK_OFF_BLOCK_THRESHOLD`
   and `HMM_RISK_ON_DOWNGRADE_THRESHOLD`; no new threshold setting.
 - `preflight(..., regime_now=None, hmm_risk_off_block_threshold=None, hmm_flip_threshold=None)`.
-  `regime_now=None` keeps every existing caller and test byte-for-byte unchanged apart from two
-  additive fields (`IntentVerdict.regime_at_decision`, new `limits` keys).
+  `regime_now=None` (flag off) leaves `preflight.json` exactly as before the change: the regime
+  `limits` keys and `IntentVerdict.regime_at_decision` are emitted only with the check on. Pinned by a
+  golden generated from the pre-change module (`tests/fixtures/agentic_preflight_regime_check_flag_off.golden`).
 - BUY-only reason codes: `regime_risk_off`, `regime_flipped_risk_off`, `regime_unavailable`,
   `regime_flip_unverifiable`. SELLs are never vetoed by any of them.
 - **What `context` carries:** the queue's intent `context` has `regime` (the queue run's
@@ -73,6 +74,21 @@ failed read is reported, never raised.
   (risk-off 0.968). Both block, but the numbers differ.
 - **Cost:** with the setting on, each preflight run does a FRED read plus an HMM fit (a few seconds
   in the live smoke run below).
+
+## Audit follow-up (second commit)
+
+1. Flag-off parity: no regime keys / `regime_at_decision` when off; golden from the pre-change module.
+2. The CLI's live read runs on a daemon thread with an overall deadline of
+   `DATA_FETCH_TASK_TIMEOUT_SECONDS` (no new setting; 180 s fallback = that field's default if settings
+   are unreadable). Timeout → `RegimeNow(None, None, error="…timed out…")` → BUYs vetoed.
+3. Explainer `sizing.multiplier_is_default` (True when the 1.0 is the neutral stand-in); text shows
+   "1.000 (neutral default, HMM unavailable)".
+4. Explainer reads report `missing` vs `unreadable: <error>` (`queue_status`, `snapshot_status`,
+   `preflight_status`, `last_cycle_snapshot.status`); new `agentic_preflight.read_preflight_for_queue_detailed`
+   (the old `read_preflight_for_queue` wraps it, unchanged return).
+5. `_regime_check_enabled()` logs at ERROR on an unreadable settings object and stays off (commented why).
+6. End-to-end CLI test: `data_unavailable=True` DTO with a real HMM probability → only
+   `regime_flip_unverifiable`.
 
 ## Verification (run this session)
 

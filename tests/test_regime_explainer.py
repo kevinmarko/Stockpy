@@ -68,6 +68,9 @@ class TestHmmAndGate:
         assert "SKIPS" in h["risk_gate"]["arithmetic"]
         assert h["risk_gate"]["gate_verdict"]["passed"] is True   # the gate's real behaviour
         assert r["sizing"]["regime_multiplier"] == 1.0            # neutral, per regime_multiplier.py
+        assert r["sizing"]["multiplier_is_default"] is True
+        text = rex.render_text(r)
+        assert "regime multiplier: 1.000 (neutral default, HMM unavailable)" in text
 
     def test_read_failure_reports_error_and_nulls(self, env):
         r = rex.explain(live=live(None, error="RuntimeError: FRED down"), output_dir=env)
@@ -75,6 +78,7 @@ class TestHmmAndGate:
         assert r["hmm"]["risk_on_probability"] is None
         assert r["hmm"]["risk_gate"]["gate_verdict"] is None
         assert r["sizing"]["regime_multiplier"] is None
+        assert r["sizing"]["multiplier_is_default"] is None
         assert r["macro_kill_switch"]["macro_kill_switch_active"] is None
         assert r["agentic_preflight_regime_check"]["buy_vetoes_from_live_reading"] == [ap.REGIME_UNAVAILABLE]
 
@@ -95,6 +99,7 @@ class TestRegimeAndSizing:
     def test_multiplier_is_hmm_probability_and_scope_is_stated(self, env):
         s = rex.explain(live=live(dto(0.4)), output_dir=env)["sizing"]
         assert s["regime_multiplier"] == pytest.approx(0.4)
+        assert s["multiplier_is_default"] is False
         assert "suggested_position_pct" in s["not_applied_to"]
 
     def test_multiplier_disabled_module_is_one(self, env, monkeypatch):
@@ -102,6 +107,7 @@ class TestRegimeAndSizing:
         monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", ["regime_multiplier"], raising=False)
         s = rex.explain(live=live(dto(0.1)), output_dir=env)["sizing"]
         assert s["regime_multiplier"] == 1.0 and s["module_disabled"] is True
+        assert s["multiplier_is_default"] is True
 
 
 class TestMacroKillSwitch:
@@ -196,7 +202,35 @@ class TestSymbol:
     def test_no_queue_no_snapshot(self, env):
         r = rex.explain(symbol="AAPL", live=live(dto(0.95)), output_dir=env)
         assert r["symbol"]["queue_available"] is False
-        assert r["last_cycle_snapshot"] == {"available": False}
+        assert r["symbol"]["queue_status"] == "missing"
+        assert r["symbol"]["summary"] == ["execution_queue.json missing"]
+        assert r["last_cycle_snapshot"] == {"available": False, "status": "missing"}
+
+    def test_corrupt_files_are_reported_as_unreadable_not_missing(self, env):
+        (env / "execution_queue.json").write_text("{not json")
+        (env / "state_snapshot.json").write_text("[1, 2")
+        r = rex.explain(symbol="AAPL", live=live(dto(0.95)), output_dir=env)
+        assert r["symbol"]["queue_status"].startswith("unreadable: JSONDecodeError")
+        assert r["symbol"]["snapshot_status"].startswith("unreadable: JSONDecodeError")
+        assert r["last_cycle_snapshot"]["status"].startswith("unreadable: JSONDecodeError")
+        assert "unavailable (unreadable: JSONDecodeError" in rex.render_text(r)
+
+    def test_non_object_queue_is_unreadable(self, env):
+        (env / "execution_queue.json").write_text("[]")
+        s = rex.explain(symbol="AAPL", live=live(dto(0.95)), output_dir=env)["symbol"]
+        assert s["queue_status"] == "unreadable: top-level JSON is not an object"
+
+    def test_preflight_status_missing_vs_corrupt(self, env):
+        q = _write_queue(env)
+        s = rex.explain(symbol="WFC", live=live(dto(0.95)), output_dir=env)["symbol"]
+        assert s["preflight_status"] == "missing" and s["preflight_available"] is False
+        folder = env / "agentic" / ap.run_id_for(ap.PreflightReport(q["generated_at"], "", "", [], [], {}))
+        folder.mkdir(parents=True)
+        (folder / ap.PREFLIGHT_FILENAME).write_text("{oops")
+        s = rex.explain(symbol="WFC", live=live(dto(0.95)), output_dir=env)["symbol"]
+        assert s["preflight_status"].startswith("unreadable: JSONDecodeError")
+        # the public wrapper still returns None for both, unchanged
+        assert ap.read_preflight_for_queue(q, output_dir=env) is None
 
 
 class TestCliAndText:

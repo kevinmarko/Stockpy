@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -91,13 +91,18 @@ def _output_dir(output_dir: Optional[Any]) -> Optional[Path]:
     return Path(out) if out is not None else None
 
 
-def _read_json(path: Optional[Path]) -> Optional[Any]:
+def _read_json(path: Optional[Path]) -> Tuple[Optional[Any], str]:
+    """``(data, status)``. Status: ``"ok"``, ``"missing"`` (no file, or no
+    OUTPUT_DIR), or ``"unreadable: <error>"`` — a file that exists but can't be
+    read or parsed is reported as corrupt, never folded into "missing"."""
     if path is None:
-        return None
+        return None, "missing (OUTPUT_DIR unavailable)"
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 -- missing/unreadable file = unavailable
-        return None
+        return json.loads(path.read_text(encoding="utf-8")), "ok"
+    except FileNotFoundError:
+        return None, "missing"
+    except Exception as exc:  # noqa: BLE001 -- reported, never raised
+        return None, f"unreadable: {type(exc).__name__}: {exc}"
 
 
 def _fmt(x: Optional[float], digits: int = 3) -> str:
@@ -252,11 +257,14 @@ def _sizing_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
     disabled_list = _setting("DISABLED_SIGNAL_MODULES") or []
     disabled = "regime_multiplier" in set(disabled_list)
     multiplier: Optional[float] = None
+    # True when the 1.0 is the neutral stand-in, not a measured HMM probability
+    # (HMM unavailable, or the module disabled). None when there is no multiplier.
+    is_default: Optional[bool] = None
     why: str
     if dto is None:
         why = "live read failed: multiplier unavailable"
     elif disabled:
-        multiplier = 1.0
+        multiplier, is_default = 1.0, True
         why = ("regime_multiplier is in DISABLED_SIGNAL_MODULES: no module output, so "
                "strategy_engine.py uses 1.0")
     else:
@@ -264,11 +272,13 @@ def _sizing_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
             from signals.regime_multiplier import RegimeMultiplierSignal
             out = RegimeMultiplierSignal().compute(None, SimpleNamespace(macro=dto))
             multiplier = _finite(out.confidence)
+            is_default = (f["hmm_risk_on_probability"] is None) if multiplier is not None else None
             why = f"with this live reading: {out.explanation}"
         except Exception as exc:  # noqa: BLE001
             why = f"regime multiplier unavailable ({type(exc).__name__}: {exc})"
     return {
         "regime_multiplier": multiplier,
+        "multiplier_is_default": is_default,
         "module_disabled": disabled,
         "explanation": why,
         "applies_to": ("StrategyEngine's Kelly Target (sizing/position_sizer.py::size_position: "
@@ -323,11 +333,13 @@ def _preflight_section(regime_now: Any) -> Dict[str, Any]:
 
 
 def _snapshot_section(out_dir: Optional[Path]) -> Dict[str, Any]:
-    snap = _read_json(out_dir / "state_snapshot.json" if out_dir else None)
+    snap, status = _read_json(out_dir / "state_snapshot.json" if out_dir else None)
     if not isinstance(snap, Mapping):
-        return {"available": False}
+        return {"available": False,
+                "status": status if status != "ok" else "unreadable: top-level JSON is not an object"}
     return {
         "available": True,
+        "status": "ok",
         "timestamp": snap.get("timestamp"),
         "market_regime": snap.get("market_regime"),
         "hmm_risk_on_probability": _prob(snap.get("hmm_risk_on_probability")),
@@ -340,9 +352,13 @@ def _snapshot_section(out_dir: Optional[Path]) -> Dict[str, Any]:
 def _symbol_section(symbol: str, out_dir: Optional[Path], regime_now: Any) -> Dict[str, Any]:
     from execution import agentic_preflight as ap
     sym = symbol.strip().upper()
-    queue = _read_json(out_dir / "execution_queue.json" if out_dir else None)
-    result: Dict[str, Any] = {"symbol": sym, "queue_available": isinstance(queue, Mapping)}
-    snap = _read_json(out_dir / "state_snapshot.json" if out_dir else None)
+    queue, queue_status = _read_json(out_dir / "execution_queue.json" if out_dir else None)
+    if queue_status == "ok" and not isinstance(queue, Mapping):
+        queue_status = "unreadable: top-level JSON is not an object"
+    result: Dict[str, Any] = {"symbol": sym, "queue_available": isinstance(queue, Mapping),
+                              "queue_status": queue_status}
+    snap, snap_status = _read_json(out_dir / "state_snapshot.json" if out_dir else None)
+    result["snapshot_status"] = snap_status
     row = None
     if isinstance(snap, Mapping):
         row = next((s for s in snap.get("signals") or []
@@ -356,13 +372,10 @@ def _symbol_section(symbol: str, out_dir: Optional[Path], regime_now: Any) -> Di
     }
     if not isinstance(queue, Mapping):
         result["intents"] = []
-        result["summary"] = ["execution_queue.json unavailable"]
+        result["summary"] = [f"execution_queue.json {queue_status}"]
         return result
-    pre = None
-    try:
-        pre = ap.read_preflight_for_queue(queue, out_dir)
-    except Exception:  # noqa: BLE001
-        pre = None
+    pre, pre_status = ap.read_preflight_for_queue_detailed(queue, out_dir)  # never raises
+    result["preflight_status"] = pre_status
     verdicts = {str(v.get("client_order_id")): v for v in ((pre or {}).get("verdicts") or [])
                 if isinstance(v, Mapping)}
     cap = _finite(queue.get("max_notional_per_order"))
@@ -503,7 +516,11 @@ def render_text(report: Mapping[str, Any]) -> str:
                  f"(rules-based: {reg.get('rules_based_regime') or UNAVAILABLE})")
     lines.append(f"  {reg.get('explanation')}")
     lines.append("Sizing")
-    lines.append(f"  regime multiplier: {_fmt(siz.get('regime_multiplier'))}  ({siz.get('explanation')})")
+    mult = _fmt(siz.get("regime_multiplier"))
+    if siz.get("multiplier_is_default"):
+        mult += (" (neutral default, module disabled)" if siz.get("module_disabled")
+                 else " (neutral default, HMM unavailable)")
+    lines.append(f"  regime multiplier: {mult}  ({siz.get('explanation')})")
     lines.append(f"  applies to: {siz.get('applies_to')}")
     lines.append(f"  not applied to: {siz.get('not_applied_to')}")
     lines.append("Macro kill switch")
@@ -525,7 +542,7 @@ def render_text(report: Mapping[str, Any]) -> str:
         lines.append(f"  {snap.get('timestamp')}: regime {snap.get('market_regime')}, HMM risk-on "
                      f"{_fmt(snap.get('hmm_risk_on_probability'))}, state {snap.get('hmm_regime_state')}")
     else:
-        lines.append("  unavailable")
+        lines.append(f"  unavailable ({snap.get('status') or 'unknown'})")
     sym = report.get("symbol")
     if isinstance(sym, Mapping):
         lines.append(f"Symbol {sym.get('symbol')}")

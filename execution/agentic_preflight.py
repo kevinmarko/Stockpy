@@ -842,8 +842,11 @@ class IntentVerdict:
     sector: Optional[str] = None
     buy_zone_high: Optional[float] = None
     above_buy_zone: Optional[bool] = None
-    # The intent's decision-time ``context.regime`` (None when absent). Recorded
-    # for every intent; only the opt-in regime re-check vetoes on it.
+    # The intent's decision-time ``context.regime`` (None when absent). Set and
+    # serialised ONLY when the opt-in regime re-check ran: with it off,
+    # ``PreflightReport.to_dict()`` drops the key so preflight.json is exactly
+    # the pre-2026-11-16 output (golden test in
+    # tests/test_agentic_preflight_regime_check.py).
     regime_at_decision: Optional[str] = None
 
 
@@ -944,6 +947,10 @@ class PreflightReport:
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
+        if "regime_check_enabled" not in self.limits:
+            # Regime re-check off: keep the pre-change verdict shape exactly.
+            for v in d["verdicts"]:
+                v.pop("regime_at_decision", None)
         d["n_intents"] = len(self.verdicts)
         d["n_passed"] = self.n_passed
         return d
@@ -1480,7 +1487,7 @@ def preflight(
             sector=(sector_map or {}).get(symbol),
         )
         ctx_raw = intent.get("context")
-        if isinstance(ctx_raw, Mapping) and isinstance(ctx_raw.get("regime"), str):
+        if regime_check and isinstance(ctx_raw, Mapping) and isinstance(ctx_raw.get("regime"), str):
             v.regime_at_decision = ctx_raw["regime"]
         verdicts.append(v)
         if not symbol or side not in ("buy", "sell") or not v.client_order_id:
@@ -1659,13 +1666,7 @@ def preflight(
         v.passed = not blockers and not v.reasons
         v.placeable = v.passed and mode == "live"
 
-    return PreflightReport(
-        queue_generated_at=queue.get("generated_at"),
-        mode=mode,
-        evaluated_at=now.isoformat(),
-        run_blockers=blockers,
-        verdicts=verdicts,
-        limits={"critical_gap_fields": sorted(critical) or None,
+    limits: Dict[str, Any] = {"critical_gap_fields": sorted(critical) or None,
                 "max_notional_per_order": cap, "max_position_weight": weight_cap,
                 "max_portfolio_gross": gross_cap, "buying_power": bp,
                 "portfolio_heat": heat, "max_portfolio_heat": heat_cap,
@@ -1697,17 +1698,28 @@ def preflight(
                 "max_quote_age_minutes": max_quote_age_minutes,
                 "max_input_age_minutes": max_input_age_minutes,
                 "input_ages_s": dict(input_ages_s) if input_ages_s is not None else None,
-                "market_open": market_open,
-                "regime_check_enabled": regime_check,
-                "hmm_risk_on_probability_now": regime_p_now,
-                "hmm_risk_off_now": (round(1.0 - regime_p_now, 6)
-                                     if regime_p_now is not None else None),
-                "hmm_risk_off_block_threshold": regime_block_thr,
-                "hmm_flip_threshold": regime_flip_thr,
-                "market_regime_now": regime_now.market_regime if regime_check else None,
-                "regime_as_of": regime_now.as_of if regime_check else None,
-                "regime_source": regime_now.source if regime_check else None,
-                "regime_error": regime_now.error if regime_check else None},
+                "market_open": market_open}
+    if regime_check:
+        # Only with the re-check on: off, ``limits`` is exactly the pre-change dict.
+        limits.update({
+            "regime_check_enabled": True,
+            "hmm_risk_on_probability_now": regime_p_now,
+            "hmm_risk_off_now": round(1.0 - regime_p_now, 6) if regime_p_now is not None else None,
+            "hmm_risk_off_block_threshold": regime_block_thr,
+            "hmm_flip_threshold": regime_flip_thr,
+            "market_regime_now": regime_now.market_regime,
+            "regime_as_of": regime_now.as_of,
+            "regime_source": regime_now.source,
+            "regime_error": regime_now.error,
+        })
+
+    return PreflightReport(
+        queue_generated_at=queue.get("generated_at"),
+        mode=mode,
+        evaluated_at=now.isoformat(),
+        run_blockers=blockers,
+        verdicts=verdicts,
+        limits=limits,
     )
 
 
@@ -1742,14 +1754,29 @@ def write_preflight(report: PreflightReport, *, run_id: Optional[str] = None,
 
 def read_preflight_for_queue(queue: Mapping[str, Any], output_dir: Optional[Any] = None) -> Optional[Dict[str, Any]]:
     """The preflight written for THIS queue, or None (missing, unreadable, or another queue's)."""
+    return read_preflight_for_queue_detailed(queue, output_dir)[0]
+
+
+def read_preflight_for_queue_detailed(queue: Mapping[str, Any], output_dir: Optional[Any] = None
+                                      ) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Like :func:`read_preflight_for_queue`, plus why there is no report.
+
+    Status: ``"ok"``; ``"missing"`` (no file); ``"unreadable: <error>"``
+    (exists but can't be read or parsed — corrupt, not merely absent);
+    ``"other_queue"`` (written for a different queue). Never raises.
+    """
     gen = queue.get("generated_at")
     report_stub = PreflightReport(gen, "", "", [], [], {})
-    path = _output_dir(output_dir) / "agentic" / run_id_for(report_stub) / PREFLIGHT_FILENAME
     try:
+        path = _output_dir(output_dir) / "agentic" / run_id_for(report_stub) / PREFLIGHT_FILENAME
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    return data if data.get("queue_generated_at") == gen else None
+    except FileNotFoundError:
+        return None, "missing"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"unreadable: {type(exc).__name__}: {exc}"
+    if not isinstance(data, Mapping):
+        return None, f"unreadable: top-level JSON is {type(data).__name__}, not an object"
+    return (dict(data), "ok") if data.get("queue_generated_at") == gen else (None, "other_queue")
 
 
 def _load_json(path: Optional[str]) -> Any:
@@ -1788,23 +1815,70 @@ def _market_open_now(now: datetime) -> bool:
 def _regime_check_enabled() -> bool:
     """``settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED``; unreadable settings → False
     (the default: the check is opt-in, so an unreadable flag keeps today's behaviour)."""
+    # Failing to OFF (not to "on, every BUY vetoed") is deliberate: this is an
+    # opt-in check whose default is off, and a settings object that cannot be
+    # read also breaks the notional cap, the weight/gross/heat caps and the
+    # kill-switch path this same run depends on — those already veto or block
+    # with their own reasons, so this flag is not the run's last line of
+    # defence. The failure is logged at ERROR so it is not mistaken for an
+    # operator choice.
     try:
         from settings import settings
         return bool(settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("agentic_preflight: AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED unreadable (%s)", exc)
+        logger.error("agentic_preflight: AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED unreadable (%s); "
+                     "regime re-check treated as OFF", exc)
         return False
 
 
-def _live_regime_now() -> RegimeNow:
-    """The live HMM + macro regime (``execution.regime_explainer.live_regime_now``).
-    Any failure is a reading with both values None, so every BUY is vetoed."""
-    try:
-        from execution.regime_explainer import live_regime_now
-        return live_regime_now()
-    except Exception as exc:  # noqa: BLE001 -- fail closed
+#: Only used when ``settings.DATA_FETCH_TASK_TIMEOUT_SECONDS`` itself can't be
+#: read: that field's own default (seconds).
+_REGIME_READ_FALLBACK_TIMEOUT_S = 180.0
+
+
+def _regime_read_timeout_s() -> float:
+    """The live regime read's overall deadline: ``settings.DATA_FETCH_TASK_TIMEOUT_SECONDS``
+    (the per-sub-fetch budget the pipeline's own macro fetch gets)."""
+    v = _settings_default("DATA_FETCH_TASK_TIMEOUT_SECONDS")
+    return v if v is not None and v > 0 else _REGIME_READ_FALLBACK_TIMEOUT_S
+
+
+def _live_regime_now(timeout_s: Optional[float] = None) -> RegimeNow:
+    """The live HMM + macro regime (``execution.regime_explainer.live_regime_now``),
+    bounded by an overall deadline (default :func:`_regime_read_timeout_s`).
+
+    The read (FRED, the bars store, an HMM fit) runs on a daemon thread; on
+    timeout or any failure the result is a reading with both values None, so
+    every BUY is vetoed. A timed-out thread is abandoned, never joined again —
+    it can't hold the CLI open (daemon) and its late result is discarded.
+    """
+    import threading
+
+    budget = timeout_s if timeout_s is not None else _regime_read_timeout_s()
+    box: Dict[str, Any] = {}
+
+    def _work() -> None:
+        try:
+            from execution.regime_explainer import live_regime_now
+            box["value"] = live_regime_now()
+        except BaseException as exc:  # noqa: BLE001 -- reported below, fail closed
+            box["error"] = exc
+
+    worker = threading.Thread(target=_work, name="agentic-preflight-regime-read", daemon=True)
+    worker.start()
+    worker.join(budget)
+    if worker.is_alive():
+        logger.error("agentic_preflight: live regime read exceeded %.0fs; BUYs vetoed", budget)
+        return RegimeNow(None, None, error=f"live regime read timed out after {budget:g}s "
+                                           "(DATA_FETCH_TASK_TIMEOUT_SECONDS)")
+    if "error" in box:
+        exc = box["error"]
         logger.warning("agentic_preflight: live regime read failed (%s); BUYs vetoed", exc)
         return RegimeNow(None, None, error=f"{type(exc).__name__}: {exc}")
+    value = box.get("value")
+    if not isinstance(value, RegimeNow):
+        return RegimeNow(None, None, error=f"live regime read returned {type(value).__name__}")
+    return value
 
 
 def _file_age_s(path: Optional[str], now: datetime) -> Optional[float]:
