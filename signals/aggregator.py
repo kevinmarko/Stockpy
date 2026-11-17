@@ -42,11 +42,30 @@ docstring below. ``resolve_regime_weights()`` now also logs a WARNING (not a
 silent fallback) whenever ``market_regime`` doesn't resolve to a real
 override key and ``regime_weights`` is non-empty with no matching entry AND
 no ``"_default"`` catch-all.
+
+Non-finite guard (2026-11-17, plan
+``.claude/scoring_parity_and_input_defaults_implementation_plan.md`` Phase 0
+item 1): a module whose weighted contribution (``score × weight``) is not a
+finite number — a NaN/None/±inf score, or a non-finite weight — is EXCLUDED
+from the sum: it contributes exactly 0, the same as a module that scores
+"unavailable", and the ticker's ``warnings`` list gets a
+``"<module>: score unavailable (...)"`` line. ``last_unavailable_scores``
+holds the excluded module names per ticker for the most recent call (its
+length is the count). The weighted sum is NOT renormalized over the
+survivors — this aggregator is ``50 + Σ(score × weight)`` and a module that
+excludes itself always meant "+0", so renormalizing would change every
+decision. Before the guard, the per-ticker path's ``max(0, min(100, nan))``
+returned 100 (STRONG BUY) and the batch path's NaN reached
+``int(round(nan))`` in ``StrategyEngine`` and dead-lettered the ticker. A
+non-finite ``meta_label_proba`` is treated like a meta-labeler failure
+(1.0, no meta-label information) on both paths, with a warning line. Every
+finite input is summed exactly as before, so real scores are bit-identical
+(``tests/test_aggregator_nan_guard.py``).
 """
 
 import logging
 import math
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
@@ -89,6 +108,68 @@ CANONICAL_REGIMES: frozenset = frozenset({"RISK ON", "NEUTRAL", "RECESSION", "CR
 
 #: Reserved catch-all key recognized by ``resolve_regime_weights()``.
 _REGIME_DEFAULT_KEY: str = "_default"
+
+#: Text the non-finite guard puts in a ticker's warnings for an excluded
+#: module ("<module>: score unavailable (...)"). Tests and tools match on it.
+SCORE_UNAVAILABLE_TEXT: str = "score unavailable"
+
+
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    """``float(value)`` when it is a finite number, else ``None`` (NaN, ±inf,
+    ``None``, or anything ``float()`` rejects). Never raises."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _float_or_nan(value: Any) -> float:
+    """``float(value)``, or NaN when ``float()`` rejects it (e.g. ``None``).
+    Identical to ``float(value)`` for every numeric input. Never raises."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _weighted_contribution(score: Any, weight: Any) -> Optional[Any]:
+    """``score * weight`` when the product is finite, else ``None`` (the
+    module is excluded and contributes 0). The product object itself is
+    returned, unconverted, so a finite contribution is summed exactly as
+    before the guard existed."""
+    try:
+        contrib = score * weight
+    except TypeError:
+        return None
+    return contrib if _finite_float_or_none(contrib) is not None else None
+
+
+def _fmt_value(value: Any) -> str:
+    """Path-independent text for a value: None and NaN are both "missing"
+    (a None score is NaN once it sits in a batch DataFrame column), numpy
+    and Python floats print alike."""
+    if value is None:
+        return "missing"
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return repr(value)
+    return "missing" if math.isnan(f) else repr(f)
+
+
+def _score_unavailable_line(name: str, score: Any, weight: Any) -> str:
+    return (
+        f"{name}: {SCORE_UNAVAILABLE_TEXT} (module score={_fmt_value(score)}, "
+        f"weight={_fmt_value(weight)}); contributes 0 to the aggregate"
+    )
+
+
+def _meta_unavailable_line(name: str, value: Any) -> str:
+    return (
+        f"{name}: meta-label probability unavailable ({_fmt_value(value)}); "
+        "treated as 1.0 (no meta-label information)"
+    )
 
 # Memoization guard so ``validate_signal_weight_config()`` only logs once per
 # process by default (startup-time validation, not a per-cycle re-check).
@@ -303,6 +384,10 @@ class SignalAggregator:
     def __init__(self, registry: SignalRegistry, weights: Dict[str, float] = None):
         self.registry = registry
         self.weights = weights if weights is not None else settings.SIGNAL_WEIGHTS
+        # Non-finite guard bookkeeping for the most recent aggregate() /
+        # aggregate_vectorized() call: ticker -> names of the modules whose
+        # contribution was excluded as non-finite. Empty when none were.
+        self.last_unavailable_scores: Dict[str, List[str]] = {}
         # First-use validation (memoized inside validate_signal_weight_config
         # itself) — never raises; violations are logged as WARNINGs.
         try:
@@ -370,6 +455,7 @@ class SignalAggregator:
         meta_hard_gate: bool = False
 
         meta_registry = _get_meta_registry()
+        unavailable: List[str] = []
 
         for name, output in outputs.items():
             # Regime gate: a module that declares itself inactive this cycle
@@ -393,9 +479,17 @@ class SignalAggregator:
             # Tier 2.1: use regime-resolved weight (may differ from self.weights[name])
             weight = effective_weights.get(name, 0.0)
 
-            # Weighted contribution (clamped between -weight and +weight)
-            contrib = output.score * weight
-            score += contrib
+            # Weighted contribution (clamped between -weight and +weight).
+            # Non-finite guard: a NaN/None/inf score (or weight) is excluded
+            # and contributes 0 -- never renormalized over the other modules
+            # (see the module docstring). Without it max(0, min(100, nan))
+            # below returned 100, a STRONG BUY made of a missing value.
+            contrib = _weighted_contribution(output.score, weight)
+            if contrib is None:
+                unavailable.append(name)
+                warnings.append(_score_unavailable_line(name, output.score, weight))
+            else:
+                score += contrib
 
             # Meta-label probability: prefer MetaLabelerRegistry over the
             # SignalOutput default (1.0 placeholder). If a MetaLabeler is
@@ -414,6 +508,13 @@ class SignalAggregator:
                     )
                     mlp = 1.0
 
+                # A non-finite probability is treated like the failure
+                # above (1.0), matching aggregate_vectorized(); before the
+                # guard a NaN here became log(1e-9) on this path only.
+                if _finite_float_or_none(mlp) is None:
+                    warnings.append(_meta_unavailable_line(name, mlp))
+                    mlp = 1.0
+
                 # Hard gate: P < threshold → force composite to 0 (position zero)
                 if mlp < settings.META_LABEL_MIN_CONFIDENCE:
                     meta_hard_gate = True
@@ -429,7 +530,14 @@ class SignalAggregator:
                 # platform-wide sizing regression with no opt-in flag guarding
                 # it. The hard gate below still fires once a MetaLabeler IS
                 # registered for a signal and reports low confidence.
-                mlp = max(1e-9, min(1.0, float(output.meta_label_proba)))
+                # A non-finite placeholder (NaN already resolved to 1.0
+                # here via min(); None used to raise) is 1.0, reported.
+                _mlp_val = _finite_float_or_none(output.meta_label_proba)
+                if _mlp_val is None:
+                    warnings.append(_meta_unavailable_line(name, output.meta_label_proba))
+                    mlp = 1.0
+                else:
+                    mlp = max(1e-9, min(1.0, _mlp_val))
 
             # Accumulate in log-space only when the hard gate has not triggered.
             # After a hard gate, we still finish the loop to collect score/log
@@ -451,6 +559,15 @@ class SignalAggregator:
                         score_log.append(line)
 
         final_score = max(0.0, min(100.0, score))
+
+        row_key = str(row.get("Symbol") or row.get("ticker") or "")
+        self.last_unavailable_scores = {row_key: unavailable} if unavailable else {}
+        if unavailable:
+            logger.warning(
+                "SignalAggregator.aggregate[%s]: %d module score(s) unavailable "
+                "(non-finite), each contributes 0: %s",
+                row_key, len(unavailable), ", ".join(unavailable),
+            )
 
         # Geometric mean of active module meta_label_proba values.
         # Hard gate overrides to exactly 0.0 when any signal fell below threshold.
@@ -516,6 +633,7 @@ class SignalAggregator:
         # hard-gate/geometric-mean composite collapse to two matrix ops
         # instead of a per-ticker running accumulator.
         clamped_mlp_columns: Dict[str, pd.Series] = {}
+        unavailable_map: Dict[str, List[str]] = {}
 
         for name, df_out in outputs.items():
             # Finding 4 fix: gating (DISABLED_SIGNAL_MODULES / is_active_in_regime)
@@ -543,10 +661,27 @@ class SignalAggregator:
             # after its own gating `continue`).
             mlp_raw = df_out.get('meta_label_proba', pd.Series(1.0, index=universe_df.index)).astype(float)
 
+            # Tickers whose contribution from this module is excluded by the
+            # non-finite guard (same rule as aggregate(); see module docstring).
+            unavailable_tickers: set = set()
+            weight = None
+
             if not gated:
                 weight = effective_weights.get(name, 0.0)
 
-                contribs = df_out['score'] * weight
+                # Non-finite guard: a NaN/None/inf score (or a non-finite
+                # weight) contributes 0 instead of turning the ticker's final
+                # score into NaN (which int(round()) in StrategyEngine then
+                # raised on). Finite contributions are the same numbers as
+                # before, summed in the same order; no renormalization.
+                if _finite_float_or_none(weight) is None:
+                    contribs = pd.Series(np.nan, index=df_out.index)
+                else:
+                    contribs = pd.to_numeric(df_out['score'], errors='coerce') * weight
+                finite = np.isfinite(contribs.astype(float))
+                if not bool(finite.all()):
+                    unavailable_tickers = set(contribs.index[~finite])
+                    contribs = contribs.where(finite, 0.0)
                 final_scores += contribs
 
                 # Vectorize Meta Label Proba
@@ -564,7 +699,11 @@ class SignalAggregator:
                             "MetaLabelerRegistry vectorized predict failed: %s — defaulting to 1.0.", exc
                         )
 
-                clamped_mlp_columns[name] = mlp_raw.clip(lower=1e-9, upper=1.0)
+                # A non-finite probability is 1.0 (no meta-label information),
+                # as in aggregate(). A NaN already acted as 1.0 here (the
+                # log-sum below skips it); now it is explicit and reported.
+                mlp_finite = np.isfinite(mlp_raw)
+                clamped_mlp_columns[name] = mlp_raw.where(mlp_finite, 1.0).clip(lower=1e-9, upper=1.0)
 
             # Per-ticker SignalOutput construction happens for EVERY module,
             # regardless of gating -- matching aggregate()'s unconditional
@@ -580,8 +719,10 @@ class SignalAggregator:
                 mlp_raw,
             ):
                 out_obj = SignalOutput(
-                    score=float(score_val),
-                    confidence=float(conf_val),
+                    # _float_or_nan == float() for every number; a None used
+                    # to raise here and fail the whole universe's batch.
+                    score=_float_or_nan(score_val),
+                    confidence=_float_or_nan(conf_val),
                     explanation=str(expl_val),
                     meta_label_proba=float(mlp_val),
                 )
@@ -593,6 +734,14 @@ class SignalAggregator:
                 # `continue`.
                 if gated:
                     continue
+
+                # Same order as aggregate(): the guard's own lines first,
+                # then the module's explanation lines.
+                if ticker in unavailable_tickers:
+                    unavailable_map.setdefault(ticker, []).append(name)
+                    warnings_map[ticker].append(_score_unavailable_line(name, score_val, weight))
+                if not math.isfinite(out_obj.meta_label_proba):
+                    warnings_map[ticker].append(_meta_unavailable_line(name, mlp_val))
 
                 if out_obj.explanation:
                     lines = out_obj.explanation.strip().split("\n")
@@ -606,6 +755,19 @@ class SignalAggregator:
                             score_logs[ticker].append(line)
 
         final_scores = final_scores.clip(lower=0.0, upper=100.0)
+
+        self.last_unavailable_scores = unavailable_map
+        if unavailable_map:
+            per_module: Dict[str, int] = {}
+            for names in unavailable_map.values():
+                for n in names:
+                    per_module[n] = per_module.get(n, 0) + 1
+            logger.warning(
+                "SignalAggregator.aggregate_vectorized: non-finite module scores "
+                "excluded (each contributes 0) for %d ticker(s); per module: %s",
+                len(unavailable_map),
+                ", ".join(f"{n}={c}" for n, c in sorted(per_module.items())),
+            )
 
         # Vectorized meta-label composite (replaces the old per-ticker
         # meta_log_sum/meta_active_count/meta_hard_gate running accumulator):

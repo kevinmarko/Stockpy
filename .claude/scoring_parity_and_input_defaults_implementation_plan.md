@@ -65,7 +65,13 @@ divergence lives.
 2. Advisory and the StrategyEvalStep fallback pass the shared pre-computed context; copy every
    pre-computed field (`lgbm_scores`, `sector_quality_ranks`, …) into `sig_ctx` on both paths.
 3. Advisory technicals computed with SPY (relative strength measured, not neutral).
-4. Fix the RS-MACD → `edge_garch` mis-wire.
+4. Fix the RS-MACD → `edge_garch` mis-wire (F). **Must land together with item 3 (E)**: the
+   mis-wire is latent only because RS-MACD is NaN without SPY; fixing E alone switches it on.
+4a. (G, found by the Phase 0 parity harness) `advisory.py` trims bars to 252 rows but ROC_12M
+   needs 253, so `processing_engine` fills 0.0 and timeseries_momentum (weight 15) is 0 for
+   every symbol on the live queue — fetch/keep enough history.
+4b. (H) with < 30 bars the advisory path passes `trend_strength=50.0` (`or 50.0`), so
+   aroon_trend adds a fabricated "+10 Bullish" — pass NaN and let the module exclude itself.
 5. Gate: run the diff tool on the live universe, operator reviews, dated cutover note in
    `docs/RUNBOOK.md` and the freeze log. Parity test asserts advisory ≡ pipeline for the
    shared modules.
