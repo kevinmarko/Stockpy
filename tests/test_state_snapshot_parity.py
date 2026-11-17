@@ -907,3 +907,52 @@ class TestMacroStepDisclosesSahmFallback:
         MacroStep().run(ctx)
         assert ctx.macro_dto.sahm_used_fallback is used_fallback
         assert ctx.macro_dto.hmm_risk_on_probability == 0.0
+
+
+# ── Top-level orchestrator-only field: input_coverage ───────────────────────
+
+# Top-level snapshot keys written only by the (one) orchestrator writer. The
+# archived advisory writer never had StrategyEvalStep's per-cycle scoring
+# telemetry, so this is orchestrator-only by construction.
+ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS: set[str] = {
+    # StrategyEvalStep per-column missing-input counts (before any fill) +
+    # scoring_path ("vectorized" | "per_ticker_fallback"), scoring_path_error,
+    # per_ticker_scored -- pipeline/production_steps.py::_compute_input_coverage.
+    "input_coverage",
+}
+
+
+class TestInputCoverageTopLevelField:
+    def _write(self, tmp_path, monkeypatch, **kw):
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path / 'r.db'}")
+        df = pd.DataFrame([{"Symbol": "AAPL", "Action Signal": "BUY", "Price": 1.0}])
+        mo._write_state_snapshot({}, df, ["AAPL"], **kw)
+        text = (tmp_path / "state_snapshot.json").read_text(encoding="utf-8")
+        return json.loads(text), text
+
+    def test_round_trips_when_present(self, tmp_path, monkeypatch):
+        cov = {
+            "rows": 3,
+            "missing": {"Aroon Oscillator": 2, "GARCH_Vol": 0},
+            "absent_columns": [],
+            "scoring_path": "per_ticker_fallback",
+            "scoring_path_error": "KeyError",
+            "per_ticker_scored": 3,
+        }
+        snap, _ = self._write(tmp_path, monkeypatch, input_coverage=cov)
+        assert snap["input_coverage"] == cov
+
+    def test_null_when_absent_never_a_fabricated_all_present(self, tmp_path, monkeypatch):
+        snap, _ = self._write(tmp_path, monkeypatch)
+        assert "input_coverage" in snap and snap["input_coverage"] is None
+
+    def test_non_finite_values_are_null_and_file_is_strict_json(self, tmp_path, monkeypatch):
+        cov = {"rows": 1, "missing": {"x": float("nan")}, "scoring_path": "vectorized"}
+        snap, text = self._write(tmp_path, monkeypatch, input_coverage=cov)
+        assert snap["input_coverage"]["missing"]["x"] is None
+        assert "NaN" not in text
+
+    def test_documented_as_orchestrator_only(self, tmp_path, monkeypatch):
+        snap, _ = self._write(tmp_path, monkeypatch, input_coverage={"rows": 0})
+        assert ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS <= set(snap)

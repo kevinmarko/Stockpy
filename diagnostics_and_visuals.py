@@ -644,6 +644,11 @@ HTML_REPORT_TEMPLATE = """
             </div>
             <div class="exec-card">
                 <h3>🔥 Portfolio Heat</h3>
+                {% if avg_portfolio_heat is none %}
+                <h2>unavailable</h2>
+                <p class="subtext">Max Institutional Limit: 6.00%</p>
+                <div class="badge" style="margin-top: 8px;">HEAT NOT MEASURED</div>
+                {% else %}
                 <h2 style="color: {% if avg_portfolio_heat > 0.06 %}var(--danger){% elif avg_portfolio_heat > 0.04 %}var(--warning){% else %}var(--success){% endif %};">
                     {{ "%.2f"|format(avg_portfolio_heat * 100) }}%
                 </h2>
@@ -652,6 +657,7 @@ HTML_REPORT_TEMPLATE = """
                     <div class="badge badge-red" style="margin-top: 8px;">HALT THRESHOLD BREACHED</div>
                 {% else %}
                     <div class="badge badge-green" style="margin-top: 8px;">WITHIN SAFE BOUNDS</div>
+                {% endif %}
                 {% endif %}
             </div>
             <div class="exec-card">
@@ -1051,12 +1057,20 @@ def generate_html_report(
         row["GARCH_Vol"] = _num(row, "GARCH_Vol", "GARCH Vol")
         row["Max_Drawdown"] = _num(row, "Max_Drawdown", "Max Drawdown")
 
-    # 4. Portfolio heat (for the regime card) — averaged when supplied
-    total_heat, count = 0.0, 0
+    # 4. Portfolio heat (for the regime card) — averaged over the rows where
+    # it was MEASURED. A missing/NaN heat is skipped, and with none measured
+    # the card says "unavailable" (None), never a fabricated 0.00% that
+    # reads as "WITHIN SAFE BOUNDS" (CONSTRAINT #4).
+    measured_heat = []
     for row in cleaned_portfolio:
-        total_heat += float(row.get("Portfolio_Heat", row.get("Portfolio Heat", 0.0)) or 0.0)
-        count += 1
-    avg_heat = total_heat / count if count > 0 else 0.0
+        raw = row.get("Portfolio_Heat", row.get("Portfolio Heat"))
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(val):
+            measured_heat.append(val)
+    avg_heat = (sum(measured_heat) / len(measured_heat)) if measured_heat else None
 
     # 5. Enrich account_summary with derived signal tallies when present
     if account_summary is not None:
