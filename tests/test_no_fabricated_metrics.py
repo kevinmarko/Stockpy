@@ -339,12 +339,20 @@ class TestBaseDtoToInt:
 
 
 class TestFundamentalDataDtoDefaults:
-    """The three-way default asymmetry is the load-bearing contract here:
+    """The default asymmetry is the load-bearing contract here:
     pe_ratio/pb_ratio stay None on missing/unparseable input (Optional[float]
-    in the signature); every OTHER numeric field silently defaults to 0.0;
-    beta defaults to 1.0. This is intentional, documented behavior -- the
-    test exists so a future 'consistency cleanup' can't silently change it
-    without this test failing loudly."""
+    in the signature); the per-share and dividend fields (book_value,
+    eps_trailing, dividend_yield, dividend_growth_rate, payout_ratio) are NaN
+    ("not reported", FundamentalDataDTO.NOT_REPORTED); market_cap/price
+    default to 0.0; beta defaults to 1.0. The test exists so a future
+    'consistency cleanup' can't silently change it without failing loudly.
+
+    Updated 2026-11 (plan .claude/scoring_parity_and_input_defaults_
+    implementation_plan.md, Phase 2 item 3): the per-share/dividend fields
+    used to default to 0.0, which scored a missing Graham number -5 like a
+    real negative-EPS name and a missing payout ratio as "Sustainable +10".
+    NaN rather than None because strategy_engine/processing_engine read them
+    as plain floats (`> 0`, f"{:.2f}") where None would raise."""
 
     def test_pe_pb_stay_none_other_fields_default_per_documented_contract(self):
         dto = FundamentalDataDTO(
@@ -356,11 +364,14 @@ class TestFundamentalDataDtoDefaults:
         )
         assert dto.pe_ratio is None
         assert dto.pb_ratio is None
-        assert dto.book_value == 0.0
-        assert dto.eps_trailing == 0.0
-        assert dto.dividend_yield == 0.0
-        assert dto.dividend_growth_rate == 0.0
-        assert dto.payout_ratio == 0.0
+        # Was `== 0.0` for these five before 2026-11 (see class docstring).
+        assert math.isnan(dto.book_value)
+        assert math.isnan(dto.eps_trailing)
+        assert math.isnan(dto.dividend_yield)
+        assert math.isnan(dto.dividend_growth_rate)
+        assert math.isnan(dto.payout_ratio)
+        assert math.isnan(dto.graham_number)
+        assert dto.is_dividend_sustainable is None
         assert dto.market_cap == 0.0
         assert dto.price == 0.0
         assert dto.beta == 1.0  # distinct third default value
@@ -575,18 +586,22 @@ class TestEvaluatePortfolioDefaultInjection:
             assert result[col].isna().all(), col
 
     def test_missing_position_size_and_stop_loss_and_var_injects_documented_defaults(self):
-        """Missing position_size/stop_loss_pct/VaR 95 simultaneously triggers
-        silent numeric defaults (10000.0 / 0.05) for portfolio-heat sizing
-        purposes. This IS an intentional, pre-existing sizing fallback (not a
-        bug this sweep should flag) -- the test pins current behavior so a
-        future refactor can't silently change the sizing assumption."""
+        """Missing position_size/stop_loss_pct/VaR 95: unknown holdings and no
+        stop measure, so both are NaN and Portfolio_Heat is NaN.
+
+        Updated 2026-11-17 (scoring-parity plan Phase 2 item 5): this used to
+        pin silent 10000.0 / 0.05 defaults, which made "portfolio heat" the
+        universe-average stop of a fabricated $10k-per-symbol book instead of
+        the real book's heat (the halt was blind to real positions). The heat
+        halt treats NaN as "not measured" (no halt) -- see
+        EvaluationEngine.evaluate_portfolio."""
         ee = _patched_ee()
         df = pd.DataFrame({"Symbol": ["AAPL"], "sector": ["Technology"], "Relative_Strength": [0.05]})
         result = ee.evaluate_portfolio(df)
-        assert (result["position_size"] == 10000.0).all()
-        assert (result["stop_loss_pct"] == 0.05).all()
+        assert result["position_size"].isna().all()
+        assert result["stop_loss_pct"].isna().all()
         assert "Portfolio_Heat" in result.columns
-        assert not result["Portfolio_Heat"].isna().any()
+        assert result["Portfolio_Heat"].isna().all()
 
     def test_realized_slippage_is_nan_not_zero_with_no_trade_history(self):
         """Distinct from research_engine.calculate_realized_slippage's OWN

@@ -128,6 +128,16 @@ class TestDaemonShadowMatchesGolden:
     strength, the pipeline's bars window (ROC_12M measured, so
     timeseries_momentum scores) and no RS-MACD as Edge Ratio. Scores moved
     (e.g. AAPL 75 -> 57, NVDA 55 -> 80); every action stayed the same.
+
+    Regenerated again 2026-11-17 for Phase 2 item 3 (missing fundamentals
+    are not negative evidence). The frozen fundamentals carry no
+    ``trailingEps``/``bookValue``/``payoutRatio``, so they are the
+    missing-fundamentals case: graham_value went -5 -> 0 ("unavailable")
+    for every name, and dividend_quality +10 -> 0 ("sustainability
+    unknown": the absent payout key used to default to 0.0 = "sustainable")
+    for every payer. Payers moved -5 (AAPL 57 -> 52 and JNJ 59 -> 54: BUY ->
+    HOLD, so AAPL's buy intent left the queue; MSFT 65 -> 60, NVDA 80 -> 75,
+    KO 37 -> 32); INTC and XOM are clamped (0, 100) and did not move.
     ``REGEN_ADVISORY_GOLDEN=1`` rewrites them after a reviewed change."""
 
     def test_shadow_queue_and_recommendations_match_golden(self, tmp_path, monkeypatch):

@@ -67,12 +67,17 @@ rules:
     priority: default
 """
 
-# Prior watch state: INTC was a BUY and JNJ a HOLD last cycle, so both flip
-# this cycle (INTC -> SELL, JNJ -> BUY) and the action_change rule fires.
+# Prior watch state: INTC and JNJ were BUYs last cycle, so both flip this
+# cycle (INTC -> SELL, JNJ -> HOLD) and the action_change rule fires.
+# (JNJ's prior state was HOLD with a HOLD -> BUY flip until 2026-11-17: the
+# frozen fundamentals carry no EPS/book/payout, and since scoring-parity
+# Phase 2 item 3 that is "unavailable" (0) instead of graham -5 and
+# dividend "sustainable" +10, so JNJ scores 54 -> HOLD; the goldens and
+# tests/test_daemon_advisory_shadow_equivalence.py record the move.)
 _PRIOR_WATCH_STATE = {
     "INTC": {"action": "BUY", "conviction": 0.6, "alerted_conviction_above": {},
              "alerted_conviction_below": {}, "timestamp": "2026-07-16T15:00:00+00:00"},
-    "JNJ": {"action": "HOLD", "conviction": 0.5, "alerted_conviction_above": {},
+    "JNJ": {"action": "BUY", "conviction": 0.5, "alerted_conviction_above": {},
             "alerted_conviction_below": {}, "timestamp": "2026-07-16T15:00:00+00:00"},
 }
 
@@ -190,7 +195,7 @@ class TestPrimaryMatchesGolden:
         titles = [p[0] for p in pushes]
         assert titles[0] == "InvestYo ✓ Refresh Complete"
         assert any("Conviction" in t for t in titles), titles
-        # INTC (BUY -> SELL) and JNJ (HOLD -> BUY) flip against the prior state.
+        # INTC (BUY -> SELL) and JNJ (BUY -> HOLD) flip against the prior state.
         assert any("INTC" in t for t in titles) and any("JNJ" in t for t in titles), titles
         assert sum(t.startswith("InvestYo ✓") for t in titles) == 1
         assert sum(t.startswith("InvestYo — ") for t in titles) == 1
@@ -200,7 +205,7 @@ class TestPrimaryMatchesGolden:
         ctx = _run_daemon_primary(monkeypatch, _frozen_macro())
         state = json.loads((out / "watch_state.json").read_text())
         assert sorted(state) == sorted(r.symbol for r in ctx.recommendations)
-        assert state["INTC"]["action"] == "SELL" and state["JNJ"]["action"] == "BUY"
+        assert state["INTC"]["action"] == "SELL" and state["JNJ"]["action"] == "HOLD"
         assert len([p for p in pushes if _is_watch_push(p)]) >= 3
 
 

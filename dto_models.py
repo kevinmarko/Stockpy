@@ -130,9 +130,21 @@ class FundamentalDataDTO(BaseDTO):
     Standardized, strictly typed representation of an asset's fundamental sheet.
     Self-calculates intrinsic valuations like Graham numbers and payout health metrics.
     """
+    # "Not reported" marker for the per-share / dividend fields below. NaN, not
+    # None: these attributes are read as plain floats by code outside the
+    # signal modules (strategy_engine's range builder `graham_val > 0` and its
+    # STRONG BUY advice f-string, processing_engine's `dividend_yield > 0.03`
+    # and research_engine's valuation math), where NaN compares False and
+    # formats as "nan" but None raises TypeError and would dead-letter the
+    # ticker. Every pandas/JSON writer in the pipeline already maps NaN to
+    # null (`main_orchestrator._json_safe`, `execution/queue_builder._json_safe`,
+    # DataFrame.to_sql). Check with `FundamentalDataDTO.is_reported(x)`.
+    NOT_REPORTED: float = float("nan")
+
     def __init__(self, ticker: str, pe_ratio: Optional[float], pb_ratio: Optional[float],
-                 dividend_yield: float, book_value: float, eps_trailing: float,
-                 dividend_growth_rate: float, payout_ratio: float, sector: str, company_name: str,
+                 dividend_yield: Optional[float], book_value: Optional[float],
+                 eps_trailing: Optional[float], dividend_growth_rate: Optional[float],
+                 payout_ratio: Optional[float], sector: str, company_name: str,
                  market_cap: float = 0.0, price: float = 0.0, beta: float = 1.0):
         self.ticker: str = ticker.upper().strip()
         self.company_name: str = company_name.strip() if company_name else "Unknown Asset"
@@ -141,13 +153,20 @@ class FundamentalDataDTO(BaseDTO):
         # Valuation Metrics
         self.pe_ratio: Optional[float] = self._to_float(pe_ratio, None) if pe_ratio is not None else None
         self.pb_ratio: Optional[float] = self._to_float(pb_ratio, None) if pb_ratio is not None else None
-        self.book_value: float = self._to_float(book_value)
-        self.eps_trailing: float = self._to_float(eps_trailing)
+        # Missing fundamentals are NOT negative evidence (CONSTRAINT #4): a
+        # value the vendor did not report (None, "N/A", unparseable, NaN) is
+        # stored as NaN, never 0.0. A 0.0 here would score like a measured
+        # zero -- a missing EPS used to earn graham_value's "-5 No Intrinsic
+        # Graham Value possible", the same as a real loss-maker, and a missing
+        # payout ratio read as "Sustainable Dividend +10". An explicit 0.0
+        # passed by a caller is kept as a measured 0.0.
+        self.book_value: float = self._to_float(book_value, self.NOT_REPORTED)
+        self.eps_trailing: float = self._to_float(eps_trailing, self.NOT_REPORTED)
         
         # Dividend & Dividend Growth Model Parameters
-        self.dividend_yield: float = self._to_float(dividend_yield)
-        self.dividend_growth_rate: float = self._to_float(dividend_growth_rate)
-        self.payout_ratio: float = self._to_float(payout_ratio)
+        self.dividend_yield: float = self._to_float(dividend_yield, self.NOT_REPORTED)
+        self.dividend_growth_rate: float = self._to_float(dividend_growth_rate, self.NOT_REPORTED)
+        self.payout_ratio: float = self._to_float(payout_ratio, self.NOT_REPORTED)
 
         # Identity & Price info
         self.market_cap: float = self._to_float(market_cap)
@@ -210,11 +229,12 @@ class FundamentalDataDTO(BaseDTO):
             sector=info.get("sector", "N/A"),
             pe_ratio=info.get("trailingPE"),
             pb_ratio=info.get("priceToBook"),
-            book_value=info.get("bookValue", 0.0),
-            eps_trailing=info.get("trailingEps", 0.0),
-            dividend_yield=info.get("dividendYield", 0.0),
+            # Absent keys stay absent (-> NaN "not reported"), never 0.0.
+            book_value=info.get("bookValue"),
+            eps_trailing=info.get("trailingEps"),
+            dividend_yield=info.get("dividendYield"),
             dividend_growth_rate=calculated_dgr,
-            payout_ratio=info.get("payoutRatio", 0.0),
+            payout_ratio=info.get("payoutRatio"),
             market_cap=info.get("marketCap", 0.0),
             price=price,
             beta=info.get("beta", 1.0)
@@ -229,25 +249,90 @@ class FundamentalDataDTO(BaseDTO):
         return dto
 
 
+    @staticmethod
+    def is_reported(value: Any) -> bool:
+        """True when ``value`` is a measured finite number (not None/NaN/inf)."""
+        if value is None or isinstance(value, bool):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError):
+            return False
+
+    @classmethod
+    def unavailable(cls, ticker: str, sector: str = "Unknown",
+                    company_name: Optional[str] = None) -> "FundamentalDataDTO":
+        """The DTO for a ticker whose fundamentals could not be fetched.
+
+        Every per-share and dividend field is "not reported" (NaN), so
+        ``graham_number`` is NaN and ``is_dividend_sustainable`` is None, and
+        graham_value / dividend_quality score 0 ("unavailable") instead of the
+        -5 / silent / +10 that the old all-0.0 fallback object produced.
+        ``sector`` defaults to "Unknown"; ``macro_regime`` applies no sector
+        rotation adjustment to an unknown sector and says so.
+        """
+        return cls(
+            ticker=ticker, pe_ratio=None, pb_ratio=None,
+            dividend_yield=None, book_value=None, eps_trailing=None,
+            dividend_growth_rate=None, payout_ratio=None,
+            sector=sector, company_name=company_name or "Unknown",
+        )
+
     @property
     def graham_number(self) -> float:
         r"""
         Calculates Benjamin Graham's Intrinsic Value limit.
         Formula: $V_{Graham} = \sqrt{22.5 \cdot EPS \cdot BookValue}$
-        Returns 0.0 if calculations yield imaginary bounds (e.g. negative EPS).
-        """
 
-        if self.eps_trailing <= 0 or self.book_value <= 0:
+        Three outcomes, kept distinct (CONSTRAINT #4):
+          * a positive float -- both inputs measured and positive;
+          * ``0.0`` -- a MEASURED non-positive EPS or book value (imaginary
+            root): real negative evidence, scored -5 by graham_value. A
+            measured non-positive input decides this even if the other input
+            is not reported, because no positive Graham value can exist;
+          * ``NaN`` -- not computable because EPS or book value was not
+            reported. graham_value scores this 0 ("unavailable").
+        """
+        eps, bv = self.eps_trailing, self.book_value
+        eps_ok, bv_ok = self.is_reported(eps), self.is_reported(bv)
+        if (eps_ok and eps <= 0) or (bv_ok and bv <= 0):
             return 0.0
-        return math.sqrt(22.5 * self.eps_trailing * self.book_value)
+        if not (eps_ok and bv_ok):
+            return float("nan")
+        return math.sqrt(22.5 * eps * bv)
 
     @property
-    def is_dividend_sustainable(self) -> bool:
-        """Evaluates whether the asset is funding dividends via earnings vs. diluting capital."""
+    def is_dividend_sustainable(self) -> Optional[bool]:
+        """Whether the dividend is funded by earnings rather than by diluting capital.
+
+        Tri-state (CONSTRAINT #4):
+          * ``None`` -- payout ratio not reported: unknown. dividend_quality
+            scores 0 ("sustainability unknown"), not the -25 yield-trap
+            penalty and not the +10 sustainable credit.
+          * ``False`` -- a NEGATIVE payout ratio (the payer has negative
+            earnings, e.g. a loss-making mREIT: the dividend is not covered by
+            earnings at all), a zero payout ratio while a positive dividend
+            yield is reported (no earnings cover on record), or a payout at or
+            above the limit: 0.95 for REITs/BDCs/financials (90% statutory
+            distribution), 0.75 for everything else.
+          * ``True`` -- 0 <= payout below the limit (a zero payout with no
+            reported dividend is vacuously sustainable: nothing to fund).
+
+        Before this contract a negative payout counted as "Sustainable +10"
+        (``payout < 0.75`` is True for any negative number) and a missing
+        payout key defaulted to 0.0 and also scored +10.
+        """
+        payout = self.payout_ratio
+        if not self.is_reported(payout):
+            return None
+        if payout < 0:
+            return False
+        if payout == 0 and self.is_reported(self.dividend_yield) and self.dividend_yield > 0:
+            return False
         if "REIT" in self.sector or "Real Estate" in self.sector or "Financial" in self.sector:
             # REITs/BDCs operate under structurally high payouts (90% statutory distributions)
-            return self.payout_ratio < 0.95
-        return self.payout_ratio < 0.75
+            return payout < 0.95
+        return payout < 0.75
 
     def __repr__(self) -> str:
         return f"<FundamentalDataDTO {self.ticker} - EPS: {self.eps_trailing}, Graham Num: ${self.graham_number:.2f}>"

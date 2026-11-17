@@ -48,6 +48,15 @@ compared to starting with the macro environment and working down.
 
 **Normalization:** raw points divided by 45.0 → score ∈ [−1, +1].
 
+**Unknown sector (2026-11).** When the sector is not reported (`None`/NaN/`""`/`"Unknown"`/
+`"N/A"` — e.g. the pipeline's fallback DTO when fundamentals could not be fetched), the
+sector rotation rows above are **not applied in either direction**: the −15 is a
+sector-specific overlay on top of the regime penalty every name already gets, and applying it
+to a name not known to be a financial/REIT would fabricate a sector. This was already the
+score (an `"Unknown"` string matched neither branch); the explanation now says so in RECESSION /
+CREDIT EVENT ("0pts: Sector unknown -- sector rotation adjustment not applicable") instead of
+skipping silently. Pinned by `tests/test_signals_graham_dividend.py::TestMacroRegimeUnknownSector`.
+
 The kill switch is also wired *outside* this module: when `MacroEconomicDTO.killSwitch`
 is `True`, `engine/advisory.py` forces all BUY/STRONG BUY signals to HOLD before the
 holding-aware overlay even runs.

@@ -9,6 +9,16 @@ from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
 
 
+_UNKNOWN_SECTOR_LABELS = frozenset({"", "UNKNOWN", "N/A", "NA", "NONE", "NAN"})
+
+
+def _sector_unknown(sector) -> bool:
+    """True when the sector was not reported (None/NaN/""/"Unknown"/"N/A")."""
+    if not isinstance(sector, str):
+        return True
+    return sector.strip().upper() in _UNKNOWN_SECTOR_LABELS
+
+
 class MacroRegimeSignal(SignalModule):
     name = "macro_regime"
     required_features = ["sector"]
@@ -42,8 +52,18 @@ class MacroRegimeSignal(SignalModule):
 
         # Phase 2: Sector rotation
         sector = row.get("sector")
-        if regime in ["RECESSION", "CREDIT EVENT"] and sector:
-            if "Financial" in sector or "Real Estate" in sector:
+        if regime in ["RECESSION", "CREDIT EVENT"]:
+            if _sector_unknown(sector):
+                # Unknown sector (fundamentals unavailable: the pipeline's
+                # fallback DTO says "Unknown", the DTO default is "N/A"): the
+                # sector adjustment is NOT applied in either direction -- the
+                # -15 leveraged-sector penalty is a sector-specific overlay on
+                # top of the regime penalty above (which every name already
+                # gets), so applying it to a name that is not known to be a
+                # financial/REIT would fabricate a sector. Disclosed instead of
+                # silently skipped (docs/signals/macro_regime.md).
+                exps.append("0pts: Sector unknown -- sector rotation adjustment not applicable")
+            elif "Financial" in sector or "Real Estate" in sector:
                 exps.append("-15pts: Macro headwind penalty on highly leveraged asset")
                 points -= 15.0
             elif "Consumer Staples" in sector or "Healthcare" in sector:
