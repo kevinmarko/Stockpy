@@ -43,8 +43,12 @@ export function EdgeByStrategyChart() {
 
   return (
     <div data-testid="edge-by-strategy-chart">
+      {/* Bars show the MEDIAN, the same statistic the backend ranks rows by
+          (pilots/calibration.py::edge_by_strategy_view): MFE/MAE is heavy-tailed,
+          so one near-zero-MAE trade can dominate a mean. The mean stays in the
+          tooltip for context. */}
       <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginBottom: "var(--s-1-5)" }}>
-        Mean edge ratio by strategy
+        Median edge ratio by strategy
       </div>
       <div style={{ height: 200 }}>
         <ResponsiveContainer>
@@ -54,9 +58,14 @@ export function EdgeByStrategyChart() {
             <YAxis tick={chartAxisTick} {...chartAxisLine} />
             <Tooltip
               contentStyle={chartTooltipStyle}
-              formatter={(v) => [typeof v === "number" ? fmtNum(v, 2) : "—", "Mean edge ratio"]}
+              formatter={(v, _name, item) => {
+                const mean = (item?.payload as { mean_edge_ratio?: number | null } | undefined)?.mean_edge_ratio;
+                const median = typeof v === "number" ? fmtNum(v, 2) : "—";
+                const meanTxt = typeof mean === "number" ? fmtNum(mean, 2) : "—";
+                return [`${median} (mean ${meanTxt})`, "Median edge ratio"];
+              }}
             />
-            <RBar dataKey="mean_edge_ratio" name="Mean edge ratio" fill={seriesColor(0)} />
+            <RBar dataKey="median_edge_ratio" name="Median edge ratio" fill={seriesColor(0)} />
           </BarChart>
         </ResponsiveContainer>
       </div>

@@ -394,6 +394,80 @@ class TestEdgeByStrategyView:
         assert row["n_trades"] == 1  # only MSFT has a measurable ratio
         assert row["mean_edge_ratio"] == pytest.approx(2.0)
 
+    def test_ranks_by_median_not_outlier_driven_mean(self):
+        """One trade with a one-tick adverse move (MFE 0.05 / MAE 0.0001 = 500)
+        inflates 'lucky's MEAN past 'steady', but the ranking follows the median."""
+        closed = pd.DataFrame({
+            "symbol": ["A1", "A2", "A3", "B1", "B2", "B3"],
+            "entry_price": [100.0] * 6,
+            "entry_ts": [pd.Timestamp("2026-01-05")] * 6,
+            "exit_ts": [pd.Timestamp("2026-01-07")] * 6,
+            "strategy": ["lucky"] * 3 + ["steady"] * 3,
+        })
+        edges = {
+            # lucky: median 0.5, mean (0.5 + 0.5 + 500) / 3 ~ 167 (outlier-driven)
+            "A1": (0.01, 0.02), "A2": (0.01, 0.02), "A3": (0.05, 0.0001),
+            # steady: median 2.0, mean 2.0
+            "B1": (0.04, 0.02), "B2": (0.04, 0.02), "B3": (0.04, 0.02),
+        }
+
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                idx = pd.date_range("2026-01-05", periods=3, freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0,
+                                     "Close": 100.0, "Volume": 1000}, index=idx)
+
+        def _edge(bars, entry_price, entry_ts, exit_ts, symbol=None, side=None):
+            mfe, mae = edges[symbol]
+            return {"MFE": mfe, "MAE": mae, "Edge Ratio": mfe / mae}
+
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                with mock.patch("evaluation_engine.EvaluationEngine") as MockEE:
+                    MockEE.return_value.calculate_edge_ratio.side_effect = _edge
+                    out = cal.edge_by_strategy_view()
+
+        rows = out["rows"]
+        assert [r["strategy"] for r in rows] == ["steady", "lucky"]
+        lucky = rows[1]
+        # The mean is still reported (unchanged shape) and is the outlier-driven one.
+        assert lucky["mean_edge_ratio"] > rows[0]["mean_edge_ratio"]
+        assert lucky["median_edge_ratio"] == pytest.approx(0.5)
+        assert rows[0]["median_edge_ratio"] == pytest.approx(2.0)
+        assert set(rows[0]) == {"strategy", "n_trades", "mean_edge_ratio",
+                                "median_edge_ratio", "mean_mfe", "mean_mae"}
+
+    def test_median_ties_break_by_n_trades_then_name(self):
+        closed = pd.DataFrame({
+            "symbol": ["X"] * 4,
+            "entry_price": [100.0] * 4,
+            "entry_ts": [pd.Timestamp("2026-01-05")] * 4,
+            "exit_ts": [pd.Timestamp("2026-01-07")] * 4,
+            "strategy": ["zeta", "beta", "alpha", "alpha"],
+        })
+
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                idx = pd.date_range("2026-01-05", periods=3, freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0,
+                                     "Close": 100.0, "Volume": 1000}, index=idx)
+
+        edge_ret = {"MFE": 0.02, "MAE": 0.01, "Edge Ratio": 2.0}
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                with mock.patch("evaluation_engine.EvaluationEngine") as MockEE:
+                    MockEE.return_value.calculate_edge_ratio.return_value = edge_ret
+                    out = cal.edge_by_strategy_view()
+        assert [r["strategy"] for r in out["rows"]] == ["alpha", "beta", "zeta"]
+
     def test_never_raises_on_store_failure(self):
         with mock.patch(
             "transactions_store.TransactionsStore", side_effect=RuntimeError("db down")

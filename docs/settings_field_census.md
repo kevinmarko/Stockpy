@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `3cf46d3b981e43ff5583788bc73da7e3308c8218`
+- Measured at commit: `f1a28b1f4463158163db56f245c4520c5b67da95`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -222,7 +222,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **383** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **384** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -414,7 +414,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `data/robinhood_portfolio.py:84` | `getattr(_settings, name, None)` |
 | `execution/agentic_preflight.py:1065` | `getattr(settings, name)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
-| `observability/data_health.py:573` | `getattr(settings, name)` |
+| `observability/data_health.py:580` | `getattr(settings, name)` |
 | `runtime_flags_writer.py:884` | `getattr(settings_module.settings, key, None)` |
 | `runtime_flags_writer.py:893` | `getattr(settings_module.settings, key, None)` |
 | `scripts/scoring_parity_diff.py:453` | `getattr(settings, key)` |

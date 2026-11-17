@@ -105,7 +105,7 @@
     {
       "expr": "getattr(settings, name)",
       "file": "observability/data_health.py",
-      "line": 573,
+      "line": 580,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 383,
+  "files_scanned": 384,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",

@@ -82,7 +82,7 @@ describe("Strategy Insights screen", () => {
     // Edge per strategy — two stacked single-axis bar charts (never one
     // dual-axis chart).
     expect(await screen.findByTestId("edge-by-strategy-chart")).toBeInTheDocument();
-    expect(screen.getByText("Mean edge ratio by strategy")).toBeInTheDocument();
+    expect(screen.getByText("Median edge ratio by strategy")).toBeInTheDocument();
     expect(screen.getByText("Trade count by strategy")).toBeInTheDocument();
 
     // Price history + decision overlay, real functional symbol select.
