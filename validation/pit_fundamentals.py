@@ -438,46 +438,123 @@ def generate_coverage_report(store) -> pd.DataFrame:
         logger.warning("generate_coverage_report failed: %s", exc)
         return pd.DataFrame(columns=["symbol", "pit_rows", "earliest_report_date", "latest_report_date"])
 
+_AUDIT_INJECTION_SOURCE = "audit_injection"
+_AUDIT_INJECTION_OFFSET_DAYS = 30
+# How many consecutive days past the default offset to try before giving up on
+# finding a date with no existing row. A real symbol has at most a handful of
+# filings per quarter, so 60 free-slot probes is far more than ever needed.
+_AUDIT_INJECTION_MAX_PROBES = 60
+
+
+def _pick_free_injection_date(store, symbol: str, decision_dt: pd.Timestamp) -> str:
+    """Return a YYYY-MM-DD after *decision_dt* with NO existing fundamentals row.
+
+    ``fundamentals_history`` is keyed on ``(symbol, as_of)`` and
+    ``upsert_fundamentals_pit`` is an INSERT OR REPLACE with ``as_of =
+    report_date``. Injecting on a date that already holds a real filing would
+    therefore silently overwrite that filing, and the cleanup would then delete
+    it. Probing for a free date first makes the injection purely additive.
+    """
+    with store._lock:
+        conn = store._get_conn()
+        taken = {
+            row[0]
+            for row in conn.execute(
+                "SELECT as_of FROM fundamentals_history WHERE symbol = ?",
+                (symbol.upper(),),
+            ).fetchall()
+        }
+    for extra in range(_AUDIT_INJECTION_MAX_PROBES):
+        candidate = (
+            decision_dt + pd.Timedelta(days=_AUDIT_INJECTION_OFFSET_DAYS + extra)
+        ).strftime("%Y-%m-%d")
+        if candidate not in taken:
+            return candidate
+    raise RuntimeError(
+        f"no free injection date for {symbol.upper()} within "
+        f"{_AUDIT_INJECTION_MAX_PROBES} days after the default offset"
+    )
+
+
+def _delete_injection_committed(store, symbol: str, injection_date: str) -> None:
+    """Delete the audit's injected row and COMMIT the delete.
+
+    The store's cached connection is a plain sqlite3 connection in its default
+    (deferred) transaction mode: a bare ``DELETE`` opens a write transaction
+    that stays open until someone commits. Without the explicit ``commit()``
+    the connection keeps the database write lock (other writers get
+    "database is locked") and, when the connection is closed, the DELETE is
+    rolled back, leaving the fake ``pe_ratio=999`` row in the table for good.
+    """
+    with store._lock:
+        conn = store._get_conn()
+        try:
+            conn.execute(
+                "DELETE FROM fundamentals_history "
+                "WHERE symbol = ? AND as_of = ? AND source = ?",
+                (symbol.upper(), injection_date, _AUDIT_INJECTION_SOURCE),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def audit_no_lookahead_sample(store, symbol: str, decision_date: str) -> bool:
     """Verify that querying get_fundamentals_asof at decision_date is strictly
     unaffected by injecting a later report_date filing. Returns True if isolated.
+
+    The injected row is placed on a date with no existing row (so a real
+    filing is never overwritten) and is deleted with a committed DELETE (so it
+    never survives the audit). If the injection itself does not land, the
+    audit raises instead of reporting a vacuous "isolated".
     """
     import math
     decision_dt = pd.to_datetime(decision_date)
-    
+
     # 1. Baseline query
     before = store.get_fundamentals_asof(symbol, decision_dt)
-    
-    # 2. Inject future look-ahead data
-    future_date = (decision_dt + pd.Timedelta(days=30)).strftime("%Y-%m-%d")
+
+    # 2. Inject future look-ahead data on a date that holds no real filing
+    future_date = _pick_free_injection_date(store, symbol, decision_dt)
     store.upsert_fundamentals_pit(
         symbol,
         {"pe_ratio": 999.0},
         {},
         report_date=future_date,
-        source="audit_injection"
+        source=_AUDIT_INJECTION_SOURCE,
     )
-    
+
     try:
+        # upsert_fundamentals_pit swallows its own errors (logs a warning). If
+        # the row never landed, comparing before/after would trivially "pass"
+        # without having tested anything, so fail closed instead.
+        with store._lock:
+            conn = store._get_conn()
+            landed = conn.execute(
+                "SELECT 1 FROM fundamentals_history "
+                "WHERE symbol = ? AND as_of = ? AND source = ?",
+                (symbol.upper(), future_date, _AUDIT_INJECTION_SOURCE),
+            ).fetchone()
+        if landed is None:
+            raise RuntimeError(
+                f"lookahead injection for {symbol.upper()} on {future_date} did not "
+                "land; the audit is inconclusive"
+            )
+
         # 3. Post-injection query
         after = store.get_fundamentals_asof(symbol, decision_dt)
-        
+
         # 4. Compare
         def _is_same(a, b):
             if isinstance(a, float) and math.isnan(a) and isinstance(b, float) and math.isnan(b):
                 return True
             return a == b
-            
+
         for k in before:
             if not _is_same(before[k], after.get(k, float('nan'))):
                 return False
         return True
     finally:
-        # 5. Cleanup
-        with store._lock:
-            conn = store._get_conn()
-            conn.execute(
-                "DELETE FROM fundamentals_history WHERE symbol=? AND report_date=? AND source='audit_injection'", 
-                (symbol.upper(), future_date)
-            )
-
+        # 5. Cleanup (committed, so the fake row can never persist)
+        _delete_injection_committed(store, symbol, future_date)
