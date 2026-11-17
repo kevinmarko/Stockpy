@@ -185,6 +185,10 @@ missing-data change above does not move its gate. `signal_replay_balanced_blend`
 ticker/date moves from −5 to 0 here. That backtest was not re-run with this change; re-run
 `python -m scripts.refresh_validations --strategies signal_replay_balanced_blend` before
 citing its last result.
+**Status: PENDING re-run (needs network: FMP/EDGAR data).** No new result has been
+measured; the replay also now applies the aggregator's core-input coverage floor (its
+warm-up dates with fewer than 2 of 4 core technical inputs are held at 50). Tracked in
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-17 entry).
 
 ### 2026-11-15 re-run: `deep_value_edgar_pit` is now `deployable=False`
 

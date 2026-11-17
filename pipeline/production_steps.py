@@ -231,16 +231,12 @@ def _scoring_price(dashboard_df: pd.DataFrame) -> pd.Series:
 
 
 def _unavailable_fundamentals(ticker: str):
-    """The fundamentals DTO for a symbol with no fetched fundamentals: every
-    per-share/dividend field "not reported" (None -> NaN in
-    ``FundamentalDataDTO``), never the old all-0.0 object, which scored a
-    missing Graham number like a measured negative-EPS name."""
+    """The fundamentals DTO for a symbol with no fetched fundamentals
+    (``FundamentalDataDTO.unavailable``): every per-share/dividend field "not
+    reported" (NaN), never the old all-0.0 object, which scored a missing
+    Graham number like a measured negative-EPS name."""
     from dto_models import FundamentalDataDTO
-    return FundamentalDataDTO(
-        ticker=ticker, pe_ratio=None, pb_ratio=None, dividend_yield=None,
-        book_value=None, eps_trailing=None, dividend_growth_rate=None,
-        payout_ratio=None, sector="Unknown", company_name="Unknown",
-    )
+    return FundamentalDataDTO.unavailable(ticker)
 
 
 def _build_scoring_inputs(
@@ -3093,9 +3089,11 @@ class StrategyEvalStep(PipelineStep):
                 # portfolio gross cap excludes non-finite weights; the broker
                 # step's `float(nan or 0.0)` is NaN, and `nan > 0` / `nan <= 0`
                 # are both False, so it can neither size nor probe-size a buy.
-                if col == 'is_dividend_sustainable':
-                    default_val = 0
-                elif col.startswith('Robinhood'):
+                # is_dividend_sustainable included: an unscored ticker's
+                # sustainability is unknown (NaN, as for a scored ticker whose
+                # payout ratio is not reported), never a measured "0 = not
+                # sustainable". No consumer reads the column as an int.
+                if col.startswith('Robinhood'):
                     default_val = _rh_default
                 else:
                     default_val = float('nan')
@@ -3400,6 +3398,17 @@ def _empty_account_snapshot():
     )
 
 
+def _cycle_benchmark_bars(ctx: RunContext) -> Optional[pd.DataFrame]:
+    """The cycle's SPY bars from ``ctx.tech_raw`` (the frame the pipeline's
+    relative strength was measured against), or None when absent/empty."""
+    from pipeline.advisory_inputs import BENCHMARK_SYMBOL
+
+    bench = (getattr(ctx, "tech_raw", None) or {}).get(BENCHMARK_SYMBOL)
+    if isinstance(bench, pd.DataFrame) and not bench.empty:
+        return bench
+    return None
+
+
 class AdvisoryOverlayStep(PipelineStep):
     """Runs ``engine.advisory.evaluate()`` for every universe symbol, the same
     way main.py's run_once() (archived in step 5.5) did, and keeps the full ``Recommendation``
@@ -3417,7 +3426,11 @@ class AdvisoryOverlayStep(PipelineStep):
     * the context extras come from ``pipeline.advisory_inputs``'s
       ``fetch_bars_for_universe`` + ``build_context_extras`` -- the same
       functions main.py called. Before 5.2 this step passed only the pipeline's
-      xsec ranks and multifactor scores.
+      xsec ranks and multifactor scores. Since scoring-parity Phase 1
+      (2026-11-17) it hands ``build_context_extras`` the pipeline's own
+      pre-computed context (``ctx.context_extras["shared_context"]``) and SPY
+      bars (``ctx.tech_raw["SPY"]``), so the pass is not re-run and SPY is not
+      re-fetched.
 
     ``ctx.macro_dto`` is the daemon's own (built by ``RunPipelineStep``), so a
     difference from main.py's former macro inputs shows up here; see the plan's
@@ -3510,7 +3523,19 @@ class AdvisoryOverlayStep(PipelineStep):
 
         market = _get_market_provider()
         bars_dict = fetch_bars_for_universe(symbols, market)
-        context_extras = build_context_extras(symbols, bars_dict, ctx.macro_dto, market)
+        # One source of truth per cycle (scoring-parity plan Phase 1.2): the
+        # live queue scores with the SAME pre-computed context the paper
+        # pipeline scored with (StrategyEvalStep's run_pre_compute, lifted
+        # into ctx.context_extras["shared_context"] by RunPipelineStep) and
+        # measures relative strength against the SAME SPY bars
+        # (ctx.tech_raw["SPY"], fetched by AsyncDataFetchStep). Either one
+        # missing (pipeline step failed, SPY fetch failed) -> build_context_extras
+        # recomputes the pass / fetches SPY itself, as before.
+        context_extras = build_context_extras(
+            symbols, bars_dict, ctx.macro_dto, market,
+            benchmark_bars=_cycle_benchmark_bars(ctx),
+            shared_context=ctx.context_extras.get("shared_context"),
+        )
         ctx.bars_dict = bars_dict
         ctx.context_extras["advisory_context_extras"] = context_extras
 

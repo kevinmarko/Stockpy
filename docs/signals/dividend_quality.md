@@ -156,6 +156,10 @@ that never carry a payout ratio: every replayed payer moves from −25 (NaN payo
 trap") to 0. That backtest was not re-run with this change; re-run
 `python -m scripts.refresh_validations --strategies signal_replay_balanced_blend` before citing
 its last result.
+**Status: PENDING re-run (needs network: FMP/EDGAR data).** No new result has been
+measured; the replay also now applies the aggregator's core-input coverage floor (its
+warm-up dates with fewer than 2 of 4 core technical inputs are held at 50). Tracked in
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-17 entry).
 
 ### 2026-08-18 Full Validation Run (`dividend_yield_edgar_pit`, rebased onto `main`)
 

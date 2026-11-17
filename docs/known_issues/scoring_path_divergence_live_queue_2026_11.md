@@ -1,14 +1,24 @@
 # Known issue (2026-11-17): the live Robinhood queue scored with a different model than the paper pipeline
 
-**Status: Phase 1 fixed (live-queue inputs).** Reasons C (live-queue side), E, F,
-G and H are fixed in `strategy_engine.py`, `engine/advisory.py`,
-`pipeline/advisory_inputs.py` and `api/metrics_api.py`. Still open: reason A/A2
-(the paper pipeline's 0.0 fills, plan Phase 2), reason B (price source, Phase
-2.1), the StrategyEvalStep per-ticker fallback's missing context (C1, in
-`pipeline/production_steps.py`), and D (latent meta-label path difference).
+**Status: fixed on branch (Phases 1–2, 2026-11-17); pending merge and a daemon
+restart (cutover 2026-11-17, `docs/RUNBOOK.md` §3.16).** Phase 1 fixed the
+live-queue inputs (reasons C, E, F, G, H in `strategy_engine.py`,
+`engine/advisory.py`, `pipeline/advisory_inputs.py`, `api/metrics_api.py`).
+Phase 2 fixed the paper pipeline's inputs (reasons A, A2, B, C1 in
+`pipeline/production_steps.py`, `trend_indicators.py`, `processing_engine.py`),
+added the core-input coverage floor (`signals/aggregator.py`), made missing
+fundamentals "unknown" instead of negative evidence (`dto_models.py`,
+`signals/graham_value.py`, `signals/dividend_quality.py`,
+`signals/macro_regime.py`, `signals/edge_garch.py`), and measured portfolio
+heat on the real paper book (`evaluation_engine.py`). D (meta-label path) stays
+latent: no meta-labeler is deployable. On both parity fixtures the two paths
+now agree module by module and the expected-divergence tables in
+`tests/test_strategy_eval_scoring_path_parity.py` are empty.
 Plan: `.claude/scoring_parity_and_input_defaults_implementation_plan.md`.
-Pinned by `tests/test_strategy_eval_scoring_path_parity.py` (reason codes) and
-`tests/test_live_queue_scoring_parity_phase1.py` (one test per Phase 1 fix).
+Pinned by `tests/test_strategy_eval_scoring_path_parity.py` (reason codes),
+`tests/test_live_queue_scoring_parity_phase1.py` (Phase 1),
+`tests/test_pipeline_honest_inputs_phase2.py` and
+`tests/test_signals_graham_dividend.py` (Phase 2).
 
 ## What happened
 
@@ -83,9 +93,99 @@ one 20-bar symbol, the remaining differences are all reason A/A2 (the
 pipeline's 0.0 fills: relative_strength −10 for every symbol, and the 20-bar
 symbol's aroon "choppy −15" and MACD "bearish −15"), which Phase 2 removes.
 
-The committed advisory goldens (`tests/fixtures/run_once_advisory_golden/`)
-were regenerated: scores moved (AAPL 75 → 57, KO 50 → 37, NVDA 55 → 80, MSFT
-55 → 65), every action stayed the same.
+The committed advisory goldens were regenerated after Phase 2; see "Decision
+changes (Phases 1 + 2)" below for the combined table.
+
+## Fix (Phase 2: the paper pipeline's inputs)
+
+* **A** — `StrategyEvalStep`'s `vec_df` no longer fills a missing MACD line /
+  signal, Aroon Oscillator or RS vs SPY with 0.0 (which the modules scored as
+  "bearish crossover −15", "choppy −15", "underperforming −10" — a SPY outage
+  cost every symbol 10 points, and an all-missing row scored 15 = RISK REDUCE,
+  which closes open paper positions). They stay NaN and the modules score an
+  unmeasured input as 0. `SMA_200` is NaN on short history, so the RSI(2) long
+  cannot fire on a fabricated 0.0 trend filter.
+* **A2** — `trend_indicators.py` returns NaN Aroon under 22 bars (was 0.0);
+  `processing_engine.py` returns NaN `SMA_200` / ROC on short history.
+* **B / C1** — one input builder (`_build_scoring_inputs`), one price
+  (`_scoring_price`), one fundamentals DTO per symbol and one pre-computed
+  context (`_scoring_context_extras`) for the vectorized path and its
+  per-ticker fallback, which now scores exactly what the vectorized path does.
+* **Coverage floor** — `signals/aggregator.py::core_input_coverage`. Without
+  it, an all-missing row would score BUY 55 on macro + value alone. The four
+  core technical groups are trend (Aroon Oscillator, or Aroon Up),
+  MACD (line and signal), relative strength and 12-month momentum; a group
+  counts only when its module is registered, enabled and regime-active. Fewer
+  than half of the applicable groups measured (2 of 4 by default,
+  `MIN_CORE_COVERAGE_FRACTION`) → the score is held at 50, "HOLD (insufficient
+  data)": an existing position is kept, none is opened, and nothing is exited
+  on missing data. Applied identically by `aggregate()` and
+  `aggregate_vectorized()`, so both paths floor the same tickers; the dashboard
+  `Advice` says "HOLD (insufficient data)" with the unmeasured groups, and
+  `input_coverage.insufficient_data` counts them in the state snapshot.
+* **Fundamentals** — `FundamentalDataDTO` stores an unreported per-share or
+  dividend field as NaN (an explicit 0.0 stays a measured zero);
+  `graham_number` is NaN when EPS/book are not reported (graham_value 0
+  "unavailable"; −5 only for a measured non-positive input);
+  `is_dividend_sustainable` is tri-state (negative payout ratio → not
+  sustainable, −25 instead of "Sustainable +10"; unreported → unknown, 0);
+  `macro_regime` applies no sector adjustment to an unknown sector. A failed
+  fetch on either path is `FundamentalDataDTO.unavailable(...)`
+  (`engine/advisory.py::_default_fund_dto`, which before built 0.0 values and
+  a made-up 2% dividend growth; `pipeline/production_steps.py::_unavailable_fundamentals`).
+  An unscored ticker's `is_dividend_sustainable` dashboard value is NaN, not
+  0, and `research_engine.calculate_dividend_payback_horizon` returns NaN for
+  an unmeasured yield / growth (it reported a fabricated 40 years).
+* **Portfolio heat** — measured on the open `main_pipeline` positions of the
+  FMP paper ledger, not `position_size = 10000` per universe row; unknown
+  holdings → NaN heat and the halt keeps its neutral rule. The paper
+  cold-start probe refuses a BUY whose GARCH vol is unmeasured.
+* **One source of truth for the live queue's context** — `AdvisoryOverlayStep`
+  hands `build_context_extras` the pipeline's own pre-computed context
+  (`ctx.context_extras["shared_context"]`) and SPY bars
+  (`ctx.tech_raw["SPY"]`), so `run_pre_compute` does not run twice and SPY is
+  not fetched twice. On both parity fixtures the live-queue Recommendations
+  are identical with and without them (same universe, same context;
+  `tests/test_live_queue_scoring_parity_phase1.py`).
+
+## Decision changes (Phases 1 + 2)
+
+`scripts/scoring_parity_diff.py` after both phases (the two paths agree on
+every module on both fixtures):
+
+| fixture | symbol | pipeline | live queue |
+|---|---|---|---|
+| realistic | UPT | 100 STRONG BUY | 100 STRONG BUY → BUY |
+| realistic | DNT | 75 BUY | 75 BUY → BUY |
+| realistic | FLT | 4 RISK REDUCE | 4 RISK REDUCE → SELL |
+| realistic | MID | 86 STRONG BUY | 86 STRONG BUY → BUY |
+| realistic | UP2 | 95 STRONG BUY | 95 STRONG BUY → BUY |
+| spy_missing_short_history | UPT | 100 STRONG BUY | 100 STRONG BUY → BUY |
+| spy_missing_short_history | DNT | 85 BUY | 85 BUY → BUY |
+| spy_missing_short_history | FLT | 17 RISK REDUCE | 17 RISK REDUCE → SELL |
+| spy_missing_short_history | MID (20 bars) | 50 HOLD (insufficient data) | 50 HOLD (insufficient data) → HOLD |
+| spy_missing_short_history | UP2 | 100 STRONG BUY | 100 STRONG BUY → BUY |
+
+Before Phase 2, MID was RISK REDUCE on the pipeline (fabricated MACD and
+Aroon readings) and STRONG BUY on the live queue (fabricated "+10 Bullish"),
+and every symbol lost 10 points on the pipeline for the missing SPY.
+
+Live-queue goldens (`tests/fixtures/run_once_advisory_golden/`), origin/main →
+after Phases 1 + 2:
+
+| symbol | before | after |
+|---|---|---|
+| AAPL | 75 BUY (0.85) | 52 HOLD (0.55) |
+| INTC | 5 SELL (0.65) | 0 SELL (0.65) |
+| JNJ | 60 BUY (0.70) | 54 HOLD (0.55) |
+| KO | 50 SELL (0.80) | 32 SELL (0.80) |
+| MSFT | 55 BUY (0.70) | 60 BUY (0.70) |
+| NVDA | 55 BUY (0.85) | 75 BUY (0.85) |
+| XOM | 100 BUY (0.85) | 100 BUY (0.85) |
+
+Queue intents: AAPL, NVDA, XOM BUY $5,000 each → NVDA, XOM BUY $5,000 each
+(AAPL and JNJ lose the Graham −5 they scored for unreported EPS / book value
+and gain measured relative strength, which is negative for both).
 
 ## Operational notes
 
@@ -96,3 +196,11 @@ were regenerated: scores moved (AAPL 75 → 57, KO 50 → 37, NVDA 55 → 80, MS
   they match the pipeline's fit more closely.
 * Single-symbol callers that pass no `context_extras`
   (`engine/llm_commentary.py`) get no SPY: relative strength is NaN there.
+* `main_pipeline` paper decisions and live-queue decisions both change at the
+  2026-11-17 cutover; the feature-freeze outcome count is unchanged, and the
+  cutover date is recorded so trades opened before and after it can be
+  compared (`scripts/feature_freeze_status.py` docstring, `docs/RUNBOOK.md`).
+* `signal_replay_balanced_blend` replays graham_value / dividend_quality on
+  EDGAR fundamentals; its deployability result predates the "missing ≠
+  negative" change and needs a (network) re-run — PENDING, see
+  `docs/VALIDATION_STRATEGY_FIX_LOG.md`.

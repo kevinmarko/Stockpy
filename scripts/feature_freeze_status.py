@@ -16,6 +16,19 @@ Open positions are marked from stored ``price_bars`` closes (no network);
 
 Exit codes: 0 = the minimum (``--min``, default 30) is reached; 2 = still
 frozen. It never writes anything.
+
+Scoring cutovers (dated; the count and ``EXCLUDED_TRADES`` are NOT changed by
+them -- compare outcomes before/after by ``entry_ts``):
+
+* 2026-11-17 -- scoring parity and honest inputs (plan
+  ``.claude/scoring_parity_and_input_defaults_implementation_plan.md``,
+  Phases 1-2): ``main_pipeline`` paper decisions changed (missing technicals
+  score 0 instead of bearish readings, the "HOLD (insufficient data)"
+  coverage floor, missing fundamentals are unknown instead of Graham -5,
+  portfolio heat from the real paper book, no probe-size buy on unmeasured
+  vol). Trades entered before and after this date come from different
+  scoring models. ``docs/RUNBOOK.md`` section 3.16,
+  ``docs/known_issues/scoring_path_divergence_live_queue_2026_11.md``.
 """
 from __future__ import annotations
 

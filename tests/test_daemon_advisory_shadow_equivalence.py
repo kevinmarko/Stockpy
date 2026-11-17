@@ -516,8 +516,9 @@ def overlay_env(monkeypatch):
         calls["bars"] = list(symbols)
         return {}
 
-    def _fake_extras(symbols, bars, macro, market):
+    def _fake_extras(symbols, bars, macro, market, **kwargs):
         calls["extras"] = list(symbols)
+        calls["extras_kwargs"] = kwargs
         return {"xsec_percentile_ranks": {"AAPL": 0.9}}
 
     monkeypatch.setattr("engine.advisory.evaluate", _fake_evaluate)

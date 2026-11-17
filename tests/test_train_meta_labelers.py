@@ -478,8 +478,12 @@ def test_live_row_feature_whitelist_matches_the_real_live_row():
 
     src = Path(__file__).resolve().parent.parent / "strategy_engine.py"
     text = src.read_text()
-    match = re.search(r"row = pd\.Series\(\{(.*?)\}\)", text, re.DOTALL)
-    assert match, "Could not locate strategy_engine.py's `row = pd.Series({...})` construction"
+    # The live row is built by StrategyEngine.build_signal_row() (shared by
+    # evaluate_security and api/metrics_api.py since scoring-parity Phase 1).
+    start = text.find("def build_signal_row(")
+    assert start != -1, "Could not locate strategy_engine.py's build_signal_row()"
+    match = re.search(r"return pd\.Series\(\{(.*?)\}\)", text[start:], re.DOTALL)
+    assert match, "Could not locate build_signal_row()'s `return pd.Series({...})` construction"
     keys = set(re.findall(r'"([A-Za-z_0-9]+)":', match.group(1)))
     # The aggregator appends this key itself (signals/aggregator.py) before
     # querying the meta-labeler -- it's a real part of the live row shape.

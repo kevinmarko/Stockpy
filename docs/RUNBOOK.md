@@ -952,6 +952,23 @@ python -m observability.trade_postmortem --last 5 --json
 Anything that was never persisted (no entry snapshot before 2026-10-09, no `post_trade_evaluation`
 log record for MFE/MAE, no history snapshot near the event) prints as `unavailable (<reason>)`.
 
+**Cutover 2026-11-17 — scoring parity and honest inputs (Phases 1–2 of
+`.claude/scoring_parity_and_input_defaults_implementation_plan.md`).** From the first daemon cycle
+after this change is merged and the daemon restarted, both the `main_pipeline` paper decisions and
+the live Robinhood queue are scored differently: the live queue scores with the same inputs and
+pre-computed context as the paper pipeline (it lost up to 50 points of signal weight before), a
+missing technical input scores 0 instead of a bearish reading, a symbol with fewer than 2 of its 4
+core technical inputs measured is held at "HOLD (insufficient data)" (score 50: no entry, no
+data-driven exit), missing fundamentals are "unknown" instead of Graham −5, and portfolio heat is
+measured on the real paper book. **The freeze count is unchanged** (same `main_pipeline` rows, same
+`EXCLUDED_TRADES`), but trades opened before and after 2026-11-17 come from different scoring
+models: when judging outcomes, split the closed trades by entry date at the cutover (e.g.
+`python -m observability.trade_postmortem --json` and compare `entry_ts` before/after
+2026-11-17). Before/after decision tables: `docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`.
+To review the paths on the live universe before restarting:
+`python scripts/scoring_parity_diff.py` (read-only; `--fixture realistic` for the offline check).
+Rollback: revert the Phases 1–2 PR and restart the daemon.
+
 ### 3.17 Execution mode change says "Quarantine NOT engaged" / store conflict
 
 **Symptom:** after Settings > Execution Mode > "Advisory Only" (or another mode) and the typed

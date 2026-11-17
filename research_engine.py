@@ -131,7 +131,22 @@ class AdvancedResearchEngine:
         Calculates how many years of dividend payouts are needed to fully recover the cost of shares.
         Incorporates the 5-Year Dividend Growth Rate ($g$) compounding.
         Formula solves for $n$ where: $\sum_{t=1}^n D_0(1+g)^t \ge Price$
+
+        Returns NaN ("not computable") when the price, the dividend or its
+        growth rate is not measured (None/NaN/inf): before 2026-11-17 a
+        missing dividend yield (NaN since the fundamentals DTO stopped
+        storing 0.0 for "not reported") fell through the loop and reported a
+        fabricated 40-year horizon (CONSTRAINT #4). A MEASURED non-positive
+        dividend or price keeps the 99.0 "never pays back" sentinel.
         """
+        def _measured(x) -> bool:
+            try:
+                return x is not None and not isinstance(x, bool) and math.isfinite(float(x))
+            except (TypeError, ValueError):
+                return False
+
+        if not (_measured(price) and _measured(annual_div) and _measured(dgr_5y)):
+            return float("nan")
         if annual_div <= 0 or price <= 0:
             return 99.0 # Infinite horizon fallback
             

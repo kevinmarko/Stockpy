@@ -387,6 +387,40 @@ class TestSharedInputBuilder:
         assert not str(dash.loc["UPT", "Advice"]).startswith(INSUFFICIENT_DATA_TEXT)
 
 
+    def test_unavailable_fundamentals_is_the_dto_factory(self):
+        from dto_models import FundamentalDataDTO
+        from pipeline.production_steps import _unavailable_fundamentals
+
+        dto, ref = _unavailable_fundamentals("aaa"), FundamentalDataDTO.unavailable("aaa")
+        assert {k: repr(v) for k, v in vars(dto).items()} == {k: repr(v) for k, v in vars(ref).items()}
+        assert dto.is_dividend_sustainable is None and math.isnan(dto.graham_number)
+
+    def test_unscored_ticker_dividend_sustainability_is_unknown_not_zero(self, monkeypatch):
+        """A ticker StrategyEvalStep cannot score (no price) gets
+        is_dividend_sustainable NaN ("unknown"), not the old 0 ("measured:
+        not sustainable"), next to NaN eps/book/graham. A scored ticker keeps
+        its DTO's 1 / 0 / NaN."""
+        import pipeline.production_steps as ps
+        from scripts import scoring_parity_diff as spd
+        from transactions_store import TransactionsStore
+
+        orig = ps.ProcessingStep.run
+
+        def _no_price_for_flt(self, ctx):
+            orig(self, ctx)
+            ctx.dashboard_df.loc[ctx.dashboard_df["Symbol"] == "FLT", "Price"] = np.nan
+
+        monkeypatch.setattr(ps.ProcessingStep, "run", _no_price_for_flt)
+        inputs = spd.build_fixture_inputs("realistic")
+        with spd.read_only_mode():
+            res = spd.run_pipeline_path(inputs, transactions_store=TransactionsStore(db_url="sqlite:///:memory:"))
+        assert res["FLT"]["scored"] is False and res["UPT"]["scored"] is True
+        dash = res["__frame__"]["dashboard"].set_index("Symbol")
+        for col in ("is_dividend_sustainable", "eps_trailing", "book_value", "graham_number"):
+            assert math.isnan(float(dash.loc["FLT", col])), col  # was 0 for is_dividend_sustainable
+        assert float(dash.loc["UPT", "is_dividend_sustainable"]) in (0.0, 1.0)
+
+
 # ---------------------------------------------------------------------------
 # Portfolio heat from real holdings
 # ---------------------------------------------------------------------------

@@ -388,3 +388,166 @@ def test_live_queue_matches_the_pipeline_for_the_phase1_modules():
             pc = (p["modules"].get(module) or {}).get("contribution") or 0.0
             ac = (a["modules"].get(module) or {}).get("contribution") or 0.0
             assert ac == pytest.approx(pc, abs=1e-9), (sym, module, pc, ac)
+
+
+# ---------------------------------------------------------------------------
+# AdvisoryOverlayStep: one source of truth for the cycle's context and SPY
+# ---------------------------------------------------------------------------
+
+def _overlay_ctx(tech_raw: Dict[str, pd.DataFrame], shared_context: Any):
+    from pipeline.context import RunContext
+
+    ctx = RunContext(
+        force_account=False, started_at=pd.Timestamp("2026-11-17").to_pydatetime(),
+        watchlist_file="watchlist.txt",
+        fetch_account_snapshot_fn=lambda *a, **k: None, build_universe_fn=lambda *a, **k: [],
+        build_macro_dto_fn=lambda *a, **k: None, get_provider_fn=lambda *a, **k: None,
+        fetch_bars_fn=lambda *a, **k: {}, build_context_extras_fn=lambda *a, **k: {},
+        advisory_evaluate_fn=lambda *a, **k: None,
+    )
+    ctx.symbols = ["UPT", "DNT"]
+    ctx.dashboard_df = pd.DataFrame({"Symbol": ["UPT", "DNT"]})
+    ctx.tech_raw = tech_raw
+    ctx.macro_dto = _MACRO
+    if shared_context is not None:
+        ctx.context_extras["shared_context"] = shared_context
+    return ctx
+
+
+def _patch_overlay(monkeypatch) -> Dict[str, Any]:
+    from engine.advisory import Recommendation
+
+    seen: Dict[str, Any] = {}
+
+    def _extras(symbols, bars, macro, market, **kwargs):
+        seen.update(kwargs)
+        return {}
+
+    def _evaluate(**kw):
+        return Recommendation(symbol=kw["symbol"], action="HOLD", strategy="", conviction=0.0,
+                              rationale="", suggested_position_pct=0.0, forecast=None,
+                              key_indicators={}, data_quality="OK")
+
+    monkeypatch.setattr(settings, "ADVISORY_MAX_CONCURRENCY", 1, raising=False)
+    monkeypatch.setattr("pipeline.advisory_inputs.fetch_bars_for_universe", lambda s, m: {})
+    monkeypatch.setattr("pipeline.advisory_inputs.build_context_extras", _extras)
+    monkeypatch.setattr("engine.advisory.evaluate", _evaluate)
+    monkeypatch.setattr("data.market_data.get_provider", lambda: object())
+    monkeypatch.setattr("execution.agentic_holdings.load_agentic_positions", lambda: {})
+    return seen
+
+
+def test_advisory_overlay_step_hands_over_the_pipeline_context_and_spy(monkeypatch):
+    """AdvisoryOverlayStep passes build_context_extras the pipeline's own
+    pre-computed context and the cycle's SPY bars (no second pre_compute
+    pass, no second SPY fetch)."""
+    from pipeline.production_steps import AdvisoryOverlayStep
+
+    seen = _patch_overlay(monkeypatch)
+    spy = _ohlcv(300, 9, 0.05)
+    shared = object()
+    ctx = _overlay_ctx({"SPY": spy, "UPT": _ohlcv(300, 1, 0.1)}, shared)
+    AdvisoryOverlayStep().run(ctx)
+    assert ctx.context_extras.get("advisory_overlay_ok") is True
+    assert seen["shared_context"] is shared
+    assert seen["benchmark_bars"] is spy
+
+
+def test_advisory_overlay_step_without_pipeline_context_or_spy_lets_the_builder_fall_back(monkeypatch):
+    """No pipeline context (StrategyEvalStep failed) and no SPY in tech_raw:
+    both are passed as None, so build_context_extras recomputes / fetches."""
+    from pipeline.production_steps import AdvisoryOverlayStep
+
+    seen = _patch_overlay(monkeypatch)
+    ctx = _overlay_ctx({"UPT": _ohlcv(300, 1, 0.1), "SPY": pd.DataFrame()}, None)
+    AdvisoryOverlayStep().run(ctx)
+    assert ctx.context_extras.get("advisory_overlay_ok") is True
+    assert seen["shared_context"] is None and seen["benchmark_bars"] is None
+
+
+@pytest.mark.parametrize("scenario", ["realistic", "spy_missing_short_history"])
+def test_live_queue_recommendations_identical_with_and_without_the_pipeline_context(scenario, monkeypatch):
+    """The pipeline's context and SPY bars (what AdvisoryOverlayStep now hands
+    over) give exactly the Recommendations the advisory path's own pre_compute
+    and SPY fetch give on the same universe: same universe, same context, one
+    source of truth -- reusing it changes no decision."""
+    import dataclasses
+
+    import engine.advisory as adv
+    from scripts import scoring_parity_diff as spd
+    from transactions_store import TransactionsStore
+
+    recs: Dict[str, Dict[str, Any]] = {"with": {}, "without": {}}
+    mode = {"now": "with"}
+    original = adv.evaluate
+
+    def _recording(*a, **k):
+        rec = original(*a, **k)
+        recs[mode["now"]][k["symbol"]] = rec
+        return rec
+
+    monkeypatch.setattr(adv, "evaluate", _recording)
+    inputs = spd.build_fixture_inputs(scenario)
+    store = TransactionsStore(db_url="sqlite:///:memory:")
+    market = spd.FixtureMarket(inputs)
+    with spd.read_only_mode(store):
+        pipe = spd.run_pipeline_path(inputs, transactions_store=store)
+        frame = pipe.pop("__frame__")
+        assert frame["shared_context"] is not None
+        assert (frame["benchmark_bars"] is not None) == (scenario == "realistic")
+        with_ctx = spd.run_advisory_path(
+            inputs, market=market, transactions_store=store, dashboard_df=frame["dashboard"],
+            shared_context=frame["shared_context"], benchmark_bars=frame["benchmark_bars"],
+        )
+        mode["now"] = "without"
+        without_ctx = spd.run_advisory_path(
+            inputs, market=market, transactions_store=store, dashboard_df=frame["dashboard"],
+        )
+
+    assert set(recs["with"]) == set(recs["without"]) == set(inputs.symbols)
+    for sym in inputs.symbols:
+        a = dataclasses.asdict(recs["with"][sym])
+        b = dataclasses.asdict(recs["without"][sym])
+        # repr() so NaN key_indicators compare equal to NaN.
+        assert {k: repr(v) for k, v in a.items()} == {k: repr(v) for k, v in b.items()}, sym
+        assert with_ctx[sym]["modules"] == without_ctx[sym]["modules"], sym
+        assert with_ctx[sym]["score"] == without_ctx[sym]["score"], sym
+
+
+# ---------------------------------------------------------------------------
+# A failed fundamentals fetch is "unavailable", not 0.0 negative evidence
+# ---------------------------------------------------------------------------
+
+def test_default_fund_dto_is_the_unavailable_dto():
+    from engine.advisory import _default_fund_dto
+
+    dto = _default_fund_dto("acme")
+    ref = FundamentalDataDTO.unavailable("ACME", company_name="acme")
+    assert vars(dto).keys() == vars(ref).keys()
+    for k, v in vars(ref).items():
+        assert repr(getattr(dto, k)) == repr(v), k
+    assert dto.ticker == "ACME" and dto.sector == "Unknown"
+    for field in ("eps_trailing", "book_value", "dividend_yield", "dividend_growth_rate", "payout_ratio"):
+        assert math.isnan(getattr(dto, field)), field  # never the old 0.0 / made-up 2%
+    assert math.isnan(dto.graham_number)
+
+
+def test_failed_fundamentals_fetch_scores_graham_and_dividend_as_unavailable(monkeypatch):
+    """advisory.evaluate() with a provider whose fundamentals call raises:
+    graham_value and dividend_quality contribute 0 ("unavailable"), never the
+    old all-0.0 DTO's "-5 No Intrinsic Graham Value possible"."""
+    from signals.graham_value import UNAVAILABLE_EXPLANATION
+
+    def _boom(self, symbol):
+        raise RuntimeError("fundamentals endpoint down")
+
+    monkeypatch.setattr(_Market, "get_fundamentals", _boom)
+    bars = {"UPT": _ohlcv(300, 10, 0.4), "SPY": _ohlcv(300, 99, 0.1)}
+    call = _evaluate("UPT", bars, {"bars": {"UPT": bars["UPT"]}, "benchmark_bars": bars["SPY"]})
+    fund = call["kwargs"]["fundamentals"]
+    assert math.isnan(fund.graham_number) and math.isnan(fund.dividend_growth_rate)
+    comps = call["output"]["Score_Components"]
+    assert comps.get("graham_value", 0.0) == 0.0
+    assert comps.get("dividend_quality", 0.0) == 0.0
+    assert UNAVAILABLE_EXPLANATION in repr(call["output"])
+    assert "No Intrinsic Graham Value" not in repr(call["output"])

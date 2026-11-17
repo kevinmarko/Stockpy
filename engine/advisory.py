@@ -1599,8 +1599,9 @@ def evaluate(
         # GICS sector from the fundamentals DTO (source of truth). "" when the
         # fundamentals stage failed or the DTO carries no sector — never
         # fabricated (CONSTRAINT #4). Populated inside the existing try/except
-        # dead-letter structure: on any fundamentals failure fund_dto is the
-        # neutral _default_fund_dto() (sector="Unknown"), so this read is safe.
+        # dead-letter structure: on any fundamentals failure fund_dto is
+        # _default_fund_dto() (FundamentalDataDTO.unavailable, sector="Unknown"),
+        # so this read is safe.
         sector=(fund_dto.sector or ""),
         # Guardrail telemetry for THIS recommendation's own sizing path (Step 10
         # above) -- see the Recommendation.sizing_was_capped docstring note.
@@ -1651,19 +1652,17 @@ def _synthetic_bar_dto(symbol: str, price: float) -> MarketBarDTO:
 
 
 def _default_fund_dto(symbol: str) -> FundamentalDataDTO:
-    """Build a neutral FundamentalDataDTO when fundamentals cannot be fetched."""
-    return FundamentalDataDTO(
-        ticker=symbol,
-        pe_ratio=None,
-        pb_ratio=None,
-        dividend_yield=0.0,
-        book_value=0.0,
-        eps_trailing=0.0,
-        dividend_growth_rate=0.02,
-        payout_ratio=0.0,
-        sector="Unknown",
-        company_name=symbol,
-    )
+    """The FundamentalDataDTO for a symbol whose fundamentals could not be fetched.
+
+    ``FundamentalDataDTO.unavailable``: every per-share and dividend field is
+    "not reported" (NaN), so graham_value and dividend_quality score 0
+    ("unavailable") and the dividend yield shows as unknown. Before 2026-11-17
+    this built 0.0 EPS / book value / yield / payout plus a made-up 2%
+    dividend growth, so a failed fetch scored Graham "-5 No Intrinsic Graham
+    Value possible" like a real loss-maker (CONSTRAINT #4). Sector stays
+    "Unknown" (no sector rotation adjustment, no sector veto).
+    """
+    return FundamentalDataDTO.unavailable(symbol, company_name=symbol)
 
 
 def _compute_kelly_sizing(
