@@ -333,6 +333,67 @@ class TestEdgeByStrategyView:
         assert row["mean_mfe"] == pytest.approx(0.10)
         assert out["reason"] is None
 
+    @staticmethod
+    def _run_real_engine(closed, highs, lows):
+        """edge_by_strategy_view against the REAL EvaluationEngine and fixture bars."""
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                idx = pd.date_range("2026-01-05", periods=len(highs), freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": highs, "Low": lows,
+                                     "Close": 100.0, "Volume": 1000}, index=idx)
+
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                return cal.edge_by_strategy_view()
+
+    def test_short_trade_excursion_uses_the_trade_side(self):
+        closed = pd.DataFrame({
+            "symbol": ["AAPL"], "entry_price": [100.0], "side": ["short"],
+            "entry_ts": [pd.Timestamp("2026-01-05 14:30")],
+            "exit_ts": [pd.Timestamp("2026-01-07 15:00")], "strategy": ["s"],
+        })
+        out = self._run_real_engine(closed, [100.0, 110.0, 104.0], [100.0, 95.0, 99.0])
+        (row,) = out["rows"]
+        # Short at 100: favorable = drop to 95 (5%), adverse = rise to 110 (10%).
+        assert row["mean_mfe"] == pytest.approx(0.05)
+        assert row["mean_mae"] == pytest.approx(0.10)
+        assert row["mean_edge_ratio"] == pytest.approx(0.5)
+
+    def test_zero_mae_trade_is_excluded_not_counted_as_zero_or_huge(self):
+        closed = pd.DataFrame({
+            "symbol": ["AAPL", "MSFT"], "entry_price": [100.0, 100.0], "side": ["long", "long"],
+            "entry_ts": [pd.Timestamp("2026-01-05 14:30")] * 2,
+            "exit_ts": [pd.Timestamp("2026-01-07 15:00")] * 2, "strategy": ["s", "s"],
+        })
+
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        bars = {
+            # AAPL never trades below entry -> MAE 0 -> Edge Ratio NaN (no finite ratio).
+            "AAPL": ([101.0, 110.0, 104.0], [100.0, 101.0, 102.0]),
+            "MSFT": ([100.0, 110.0, 104.0], [100.0, 95.0, 99.0]),
+        }
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                h, l = bars[sym]
+                idx = pd.date_range("2026-01-05", periods=3, freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": h, "Low": l, "Close": 100.0,
+                                     "Volume": 1000}, index=idx)
+
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                out = cal.edge_by_strategy_view()
+        (row,) = out["rows"]
+        assert row["n_trades"] == 1  # only MSFT has a measurable ratio
+        assert row["mean_edge_ratio"] == pytest.approx(2.0)
+
     def test_never_raises_on_store_failure(self):
         with mock.patch(
             "transactions_store.TransactionsStore", side_effect=RuntimeError("db down")

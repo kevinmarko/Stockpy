@@ -343,7 +343,11 @@ def edge_by_strategy_view() -> Dict[str, Any]:
     3y) and compute ``EvaluationEngine.calculate_edge_ratio`` over the hold
     period, then group by the ``strategy`` tag recorded at entry →
     ``{strategy, n_trades, mean_edge_ratio, median_edge_ratio, mean_mfe,
-    mean_mae}``. Per-trade try/except (one bad trade never aborts the batch);
+    mean_mae}``. MFE/MAE follow the trade's ``side`` (short: favorable = the
+    drop). ``n_trades`` and every mean cover only trades with a measurable Edge
+    Ratio: a trade whose MAE is below 1e-12 (never moved against its entry) has
+    no finite MFE/MAE ratio (NaN) and is left out of that strategy's row rather
+    than counted as 0 or as a huge proxy. Per-trade try/except (one bad trade never aborts the batch);
     honest empty ``rows`` + ``reason`` when there are no closed trades or none
     with recoverable OHLC history. NaN aggregates → ``null`` (CONSTRAINT #4).
     Never raises (CONSTRAINT #6)."""
@@ -394,9 +398,11 @@ def edge_by_strategy_view() -> Dict[str, Any]:
                 if pd.isna(entry_price) or pd.isna(entry_ts) or pd.isna(exit_ts):
                     continue
                 # symbol only labels the post_trade_evaluation log record; with no
-                # intraday_provider the excursion math is unchanged (daily bars).
+                # intraday_provider the excursion math uses daily bars (entry day
+                # .. exit day inclusive). side makes MFE/MAE direction-aware for
+                # shorts; an unrecognized side yields NaN, dropped below.
                 edge = ee.calculate_edge_ratio(bars, float(entry_price), entry_ts, exit_ts,
-                                               symbol=sym)
+                                               symbol=sym, side=trade.get("side"))
                 per_trade.append(
                     {
                         "strategy": trade.get("strategy") or "(untagged)",

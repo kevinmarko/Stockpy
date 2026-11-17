@@ -102,21 +102,28 @@ def cycle_schedule() -> List[dict]:
 
 
 def local_tz_matches_schedule(now: Optional[Any] = None) -> Optional[bool]:
-    """Whether this Mac's local UTC offset equals US Eastern's at ``now``.
+    """Whether this Mac's local UTC offset equals US Eastern's, winter AND summer.
 
     launchd reads ``StartCalendarInterval`` in local time, so on a Mac set to
     another zone the cycle fires at the wrong hours (the gate still skips
     outside the session, so it fails safe, but part of the session is missed).
-    ``None`` when it can't be told.
+    The offsets are compared at ``now`` and at mid-January and mid-July of
+    ``now``'s year: a single instant is not enough, since a zone with no DST
+    (America/Cancun, Panama, Bogota: UTC-5 all year) matches Eastern in
+    winter and is an hour off all summer. ``None`` when it can't be told.
     """
     try:
         from datetime import datetime, timezone
         from zoneinfo import ZoneInfo
 
         now = now or datetime.now(timezone.utc)
-        local = now.astimezone().utcoffset()
-        eastern = now.astimezone(ZoneInfo(SCHEDULE_TZ)).utcoffset()
-        return local == eastern
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        eastern_tz = ZoneInfo(SCHEDULE_TZ)
+        instants = [now] + [datetime(now.year, month, 15, 12, 0, tzinfo=timezone.utc)
+                            for month in (1, 7)]
+        return all(t.astimezone().utcoffset() == t.astimezone(eastern_tz).utcoffset()
+                   for t in instants)
     except Exception:
         return None
 

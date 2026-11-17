@@ -912,6 +912,9 @@ def build_context_extras(
                 _res = _ee.calculate_edge_ratio(
                     _d, _entry_price, _latest["entry_ts"], _exit_ts,
                     symbol=_s, intraday_provider=_intraday_provider,
+                    # trades.side is 'long'/'short': a short's favourable
+                    # excursion is the drop below entry, not the rise above.
+                    side=_latest.get("side"),
                 )
                 _arrival_price = float(_d["Close"].iloc[-1])
                 _slippage = (

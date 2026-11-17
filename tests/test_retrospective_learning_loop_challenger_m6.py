@@ -987,7 +987,10 @@ class TestDegenerateExcursionBoundaryConditions:
         assert rec["excursion"]["mfe"] == 0.0
         assert "None" not in rec["narrative"]
 
-        # Case B: intraday time where no bars match the hold period slice
+        # Case B: intraday same-day trade on a day that HAS a daily bar. Daily
+        # bars are sliced by calendar day (entry day .. exit day inclusive), so
+        # the midnight-stamped 02-01 bar covers a 12:00 round trip -- it used to
+        # slice empty and report "unavailable" (evaluation_engine fix 2026-11-17).
         intraday_ts = datetime(2026, 2, 1, 12, 0, 0, tzinfo=timezone.utc)
         with session_scope(paper_store.Session) as session:
             session.add(PaperClosedTrade(
@@ -1005,8 +1008,30 @@ class TestDegenerateExcursionBoundaryConditions:
             ))
         rec_intra = composer.compose_trade_retrospective(99921, data_provider={"INSTANT_INTRADAY": history})
         assert rec_intra is not None
-        assert rec_intra["excursion"]["evaluation_status"] == "evaluation data unavailable"
-        assert "Hold-period pricing data missing or insufficient" in rec_intra["excursion"]["reason"]
+        assert rec_intra["excursion"]["evaluation_status"] == "available"
+        assert rec_intra["excursion"]["mae"] == 0.0 and rec_intra["excursion"]["mfe"] == 0.0
+        assert rec_intra["excursion"]["edge_ratio"] is None  # MAE 0: no finite ratio
+
+        # Case C: intraday trade on a day with NO bar -> honestly unavailable.
+        no_bar_ts = datetime(2026, 2, 2, 12, 0, 0, tzinfo=timezone.utc)
+        with session_scope(paper_store.Session) as session:
+            session.add(PaperClosedTrade(
+                trade_id=99922,
+                symbol="INSTANT_NOBAR",
+                side="BUY",
+                qty=10.0,
+                entry_ts=no_bar_ts,
+                entry_price=100.0,
+                exit_ts=no_bar_ts,
+                exit_price=100.0,
+                close_reason="scratch",
+                realized_pnl=0.0,
+                bridge_status="bridged",
+            ))
+        rec_nobar = composer.compose_trade_retrospective(99922, data_provider={"INSTANT_NOBAR": history})
+        assert rec_nobar is not None
+        assert rec_nobar["excursion"]["evaluation_status"] == "evaluation data unavailable"
+        assert "Hold-period pricing data missing or insufficient" in rec_nobar["excursion"]["reason"]
 
     def test_missing_ticker_in_historical_data_provider(
         self, composer: RetrospectiveComposer, paper_store: PaperAccountStore

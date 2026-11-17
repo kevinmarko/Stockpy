@@ -405,12 +405,18 @@ class DataEngine(IDataProvider):
         to force the original sequential path.
 
         ``sink`` (optional, ``data.partial_results.PartialResults``) receives
-        each symbol the moment it completes, so a caller that times out
-        waiting for the whole batch can still keep what finished
-        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Never changes the
-        return value.
+        each symbol the moment it completes (``mark_no_data`` for one that
+        finished empty or failed), so a caller that times out waiting for the
+        whole batch can still keep what finished
+        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Once the caller
+        closes the sink no new symbol is started. Never changes the return
+        value of a batch whose sink stays open.
         """
         def _fetch_one(symbol: str) -> tuple[str, Optional[pd.DataFrame]]:
+            # The caller closed the sink: it gave up on this batch (timeout),
+            # so don't start another request whose result nobody reads.
+            if sink is not None and sink.closed:
+                return symbol, None
             try:
                 # Require historical lookback window to calculate 200-day rolling states & indicators
                 ticker = yf.Ticker(symbol)
@@ -423,6 +429,8 @@ class DataEngine(IDataProvider):
                 logger.warning(f"No technical series found for {symbol}")
             except Exception as e:
                 logger.error(f"Failed to fetch technical series for {symbol}: {e}")
+            if sink is not None:
+                sink.mark_no_data(symbol)
             return symbol, None
 
         workers = max(1, int(getattr(settings, "DATA_FETCH_MAX_CONCURRENCY", 8)))
@@ -460,10 +468,12 @@ class DataEngine(IDataProvider):
         bad symbol.
 
         ``sink`` (optional, ``data.partial_results.PartialResults``) receives
-        each symbol the moment it completes, so a caller that times out
-        waiting for the whole batch can still keep what finished
-        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Never changes the
-        return value.
+        each symbol the moment it completes (``mark_no_data`` for one that
+        finished empty or failed), so a caller that times out waiting for the
+        whole batch can still keep what finished
+        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Once the caller
+        closes the sink no new symbol is started. Never changes the return
+        value of a batch whose sink stays open.
         """
         if not getattr(settings, "HISTORICAL_STORE_ENABLED", True):
             return self.fetch_technical_raw(tickers, sink=sink)
@@ -510,10 +520,12 @@ class DataEngine(IDataProvider):
         internally — do NOT re-normalize it here.
 
         ``sink`` (optional, ``data.partial_results.PartialResults``) receives
-        each symbol the moment it completes, so a caller that times out
-        waiting for the whole batch can still keep what finished
-        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Never changes the
-        return value.
+        each symbol the moment it completes (``mark_no_data`` for one that
+        finished empty or failed), so a caller that times out waiting for the
+        whole batch can still keep what finished
+        (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Once the caller
+        closes the sink no new symbol is started. Never changes the return
+        value of a batch whose sink stays open.
         """
         from data.market_data import get_provider
 
@@ -522,6 +534,9 @@ class DataEngine(IDataProvider):
 
         def _fetch_one(indexed_symbol: tuple[int, str]) -> tuple[str, Optional[Dict[str, Any]]]:
             idx, symbol = indexed_symbol
+            # The caller closed the sink: it gave up on this batch (timeout).
+            if sink is not None and sink.closed:
+                return symbol, None
             try:
                 info = provider.get_fundamentals(symbol) or {}
                 try:
@@ -536,6 +551,8 @@ class DataEngine(IDataProvider):
                 return symbol, ticker_data
             except Exception as e:
                 logger.warning(f"Failed fundamental parsing for {symbol}: {e}")
+            if sink is not None:
+                sink.mark_no_data(symbol)
             return symbol, None
 
         workers = max(1, int(getattr(settings, "DATA_FETCH_MAX_CONCURRENCY", 8)))

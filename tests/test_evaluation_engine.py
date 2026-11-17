@@ -139,33 +139,147 @@ class TestCalculateEdgeRatio:
         assert math.isnan(out["MFE"])
         assert math.isnan(out["MAE"])
 
-    def test_zero_mae_positive_mfe_gives_large_edge_proxy(self):
+    def test_zero_mae_positive_mfe_gives_nan_edge_not_proxy(self):
+        """MAE=0, MFE=0.12: there is no finite MFE/MAE ratio -> NaN, never the
+        old mfe/1e-6 proxy (which reported 120,000)."""
         eng = _engine()
         idx = pd.date_range("2026-06-20", periods=3, freq="D")
-        # Low never dips below entry → MAE == 0; MFE > 0 → edge = MFE/1e-6 (large).
         hist = _ohlc(idx, highs=[110.0, 112.0, 111.0], lows=[100.0, 101.0, 100.5],
                      closes=[105.0, 108.0, 107.0])
         out = eng.calculate_edge_ratio(hist, 100.0, "2026-06-20", "2026-06-22")
+        assert out["MFE"] == pytest.approx(0.12, abs=1e-12)
         assert out["MAE"] == pytest.approx(0.0, abs=1e-12)
-        assert out["Edge Ratio"] > 1e4
+        assert math.isnan(out["Edge Ratio"])
 
-    def test_zero_mae_zero_mfe_gives_zero_edge(self):
+    def test_float_noise_mae_gives_nan_edge(self):
+        """MAE of ~1.4e-16 (float noise) is below the 1e-12 guard -> NaN, not ~1e14."""
         eng = _engine()
         idx = pd.date_range("2026-06-20", periods=2, freq="D")
-        # Flat at entry: no favorable and no adverse move → edge 0.0.
+        entry = 0.1 + 0.2  # 0.30000000000000004
+        hist = _ohlc(idx, highs=[0.36, 0.33], lows=[0.3, 0.31], closes=[0.33, 0.32])
+        out = eng.calculate_edge_ratio(hist, entry, "2026-06-20", "2026-06-21")
+        assert 0.0 < out["MAE"] < 1e-12
+        assert math.isnan(out["Edge Ratio"])
+
+    def test_zero_mae_zero_mfe_gives_nan_edge(self):
+        eng = _engine()
+        idx = pd.date_range("2026-06-20", periods=2, freq="D")
+        # Flat at entry: no favorable and no adverse move -> ratio undefined (NaN, not 0.0).
         hist = _ohlc(idx, highs=[100.0, 100.0], lows=[100.0, 100.0], closes=[100.0, 100.0])
         out = eng.calculate_edge_ratio(hist, 100.0, "2026-06-20", "2026-06-21")
         assert out["MFE"] == pytest.approx(0.0, abs=1e-12)
         assert out["MAE"] == pytest.approx(0.0, abs=1e-12)
-        assert out["Edge Ratio"] == pytest.approx(0.0, abs=1e-12)
+        assert math.isnan(out["Edge Ratio"])
 
-    def test_single_bar_hold_std_dev_zero(self):
+    def test_nan_entry_price_gives_nan_everything_excursion(self):
+        eng = _engine()
+        out = eng.calculate_edge_ratio(self._history(), float("nan"), "2026-06-20", "2026-06-24")
+        assert math.isnan(out["MFE"]) and math.isnan(out["MAE"])
+        assert math.isnan(out["Edge Ratio"])  # never 0.0
+
+    def test_edge_ratio_helper_guards(self):
+        f = EvaluationEngine._edge_ratio_from
+        assert f(0.10, 0.05) == pytest.approx(2.0)
+        assert math.isnan(f(0.05, 0.0))
+        assert math.isnan(f(0.05, 1.4e-16))
+        assert math.isnan(f(float("nan"), 0.05))
+        assert math.isnan(f(0.05, float("nan")))
+        assert math.isnan(f(None, 0.05))
+
+    def test_single_bar_hold_std_dev_nan(self):
         eng = _engine()
         idx = pd.date_range("2026-06-20", periods=1, freq="D")
         hist = _ohlc(idx, highs=[110.0], lows=[95.0], closes=[105.0])
         out = eng.calculate_edge_ratio(hist, 100.0, "2026-06-20", "2026-06-20")
-        # <=1 return → std dev defaults to 0.0 (documented).
-        assert out["Return Std Dev"] == pytest.approx(0.0, abs=1e-12)
+        # < 2 returns -> std dev is unmeasurable: NaN, not a placeholder 0.0.
+        assert math.isnan(out["Return Std Dev"])
+        assert out["MFE"] == pytest.approx(0.10) and out["MAE"] == pytest.approx(0.05)
+
+    # -- hold window: daily bars sliced by calendar day, entry..exit inclusive --
+
+    def test_entry_day_bar_included_with_intraday_entry_timestamp(self):
+        """Entry at 14:30 on 06-20: the midnight-stamped 06-20 bar (Low 90)
+        must be in the window. The old exact-timestamp slice dropped it."""
+        eng = _engine()
+        idx = pd.date_range("2026-06-20", periods=3, freq="D")
+        hist = _ohlc(idx, highs=[101.0, 104.0, 103.0], lows=[90.0, 99.0, 98.0],
+                     closes=[100.0, 102.0, 101.0])
+        out = eng.calculate_edge_ratio(hist, 100.0, "2026-06-20 14:30:00", "2026-06-22 15:00:00")
+        assert out["MAE"] == pytest.approx(0.10, abs=1e-12)  # entry-day Low 90
+        assert out["MFE"] == pytest.approx(0.04, abs=1e-12)
+
+    def test_no_bar_after_exit_day_is_used(self):
+        """A spike on the day AFTER the exit day must never enter the window."""
+        eng = _engine()
+        idx = pd.date_range("2026-06-20", periods=4, freq="D")
+        hist = _ohlc(idx, highs=[101.0, 104.0, 103.0, 200.0], lows=[99.0, 98.0, 97.0, 50.0],
+                     closes=[100.0, 102.0, 101.0, 150.0])
+        out = eng.calculate_edge_ratio(hist, 100.0, "2026-06-20 14:30:00", "2026-06-22 15:00:00")
+        assert out["MFE"] == pytest.approx(0.04, abs=1e-12)
+        assert out["MAE"] == pytest.approx(0.03, abs=1e-12)
+
+    def test_same_day_round_trip_produces_a_record(self, monkeypatch):
+        """Entry 14:30 and exit 19:00 on the same day used to slice empty
+        (NaN everything); now the day's bar is used and a record is logged."""
+        payloads = self._logged_payloads(monkeypatch)
+        eng = _engine()
+        idx = pd.date_range("2026-06-19", periods=3, freq="D")
+        hist = _ohlc(idx, highs=[150.0, 103.0, 150.0], lows=[50.0, 98.0, 50.0],
+                     closes=[100.0, 101.0, 100.0])
+        out = eng.calculate_edge_ratio(hist, 100.0, "2026-06-20 14:30:00",
+                                       "2026-06-20 19:00:00", symbol="ABC")
+        assert out["MFE"] == pytest.approx(0.03, abs=1e-12)
+        assert out["MAE"] == pytest.approx(0.02, abs=1e-12)
+        assert out["Edge Ratio"] == pytest.approx(1.5, abs=1e-12)
+        assert math.isnan(out["Return Std Dev"])  # one bar -> no returns
+        (p,) = payloads()
+        assert p["entry_date"] == p["exit_date"] == "2026-06-20"
+        assert p["bars"] == "daily" and p["std_dev_returns"] is None
+
+    def test_intraday_history_is_sliced_on_exact_timestamps(self):
+        eng = _engine()
+        idx = pd.date_range("2026-06-20 09:00", periods=6, freq="h")
+        hist = _ohlc(idx, highs=[200.0, 101.0, 102.0, 103.0, 101.0, 200.0],
+                     lows=[10.0, 99.0, 98.0, 99.0, 99.5, 10.0],
+                     closes=[100.0] * 6)
+        out = eng.calculate_edge_ratio(hist, 100.0, "2026-06-20 10:00", "2026-06-20 13:00")
+        assert out["MFE"] == pytest.approx(0.03, abs=1e-12)
+        assert out["MAE"] == pytest.approx(0.02, abs=1e-12)
+
+    # -- side-aware MFE/MAE --
+
+    def test_short_side_swaps_mfe_and_mae(self):
+        """Short at 100, High 110 / Low 95: favorable is the drop (5%), adverse
+        the rise (10%) -> MFE 0.05, MAE 0.10, edge 0.5 (long gives 0.10/0.05/2.0)."""
+        eng = _engine()
+        for side in ("short", "SELL"):
+            out = eng.calculate_edge_ratio(self._history(), 100.0, "2026-06-20",
+                                           "2026-06-24", side=side)
+            assert out["MFE"] == pytest.approx(0.05, abs=1e-12)
+            assert out["MAE"] == pytest.approx(0.10, abs=1e-12)
+            assert out["Edge Ratio"] == pytest.approx(0.5, abs=1e-12)
+
+    def test_long_side_aliases_match_default(self):
+        eng = _engine()
+        base = eng.calculate_edge_ratio(self._history(), 100.0, "2026-06-20", "2026-06-24")
+        for side in ("long", "BUY", None):
+            out = eng.calculate_edge_ratio(self._history(), 100.0, "2026-06-20",
+                                           "2026-06-24", side=side)
+            assert out["MFE"] == base["MFE"] and out["MAE"] == base["MAE"]
+
+    def test_unrecognized_side_gives_nan_not_a_guess(self):
+        eng = _engine()
+        out = eng.calculate_edge_ratio(self._history(), 100.0, "2026-06-20", "2026-06-24",
+                                       side="sideways")
+        assert math.isnan(out["MFE"]) and math.isnan(out["MAE"])
+        assert math.isnan(out["Edge Ratio"])
+
+    def test_short_side_is_logged(self, monkeypatch):
+        payloads = self._logged_payloads(monkeypatch)
+        _engine().calculate_edge_ratio(self._history(), 100.0, "2026-06-20", "2026-06-24",
+                                       symbol="X", side="short")
+        (p,) = payloads()
+        assert p["side"] == "short" and p["mfe"] == pytest.approx(0.05)
 
     def test_tz_aware_index_is_handled(self):
         eng = _engine()
@@ -836,3 +950,42 @@ class TestEvaluatePortfolioWithHistory:
             assert math.isclose(processed_df.iloc[0]["Edge Ratio"], 2.0, abs_tol=1e-3)
         finally:
             transactions_store.TransactionsStore.__init__ = original_store_init
+
+    @staticmethod
+    def _run(side, highs, lows, entry_ts=datetime(2026, 6, 20, 14, 30, 0)):
+        store = transactions_store.TransactionsStore(db_url="sqlite:///:memory:")
+        store.record_trade(symbol="AAPL", side=side, entry_ts=entry_ts,
+                           entry_price=100.0, shares=50.0)
+        original_store_init = transactions_store.TransactionsStore.__init__
+
+        def mock_init(self, db_url=None, *, readonly=False, **kwargs):
+            self.engine = store.engine
+            self.Session = store.Session
+        try:
+            transactions_store.TransactionsStore.__init__ = mock_init
+            idx = pd.date_range(start="2026-06-20", periods=len(highs), freq="D")
+            hist = pd.DataFrame({"High": highs, "Low": lows,
+                                 "Close": [100.0] * len(highs)}, index=idx)
+            test_df = pd.DataFrame({"Symbol": ["AAPL"], "position_size": [5000.0],
+                                    "stop_loss_pct": [0.05]})
+            return EvaluationEngine().evaluate_portfolio(
+                test_df, pd.DataFrame(), data_provider={"AAPL": hist}).iloc[0]
+        finally:
+            transactions_store.TransactionsStore.__init__ = original_store_init
+
+    def test_short_trade_excursion_is_side_aware(self):
+        row = self._run("short", [100.0, 110.0, 104.0], [100.0, 95.0, 99.0])
+        assert math.isclose(row["MFE"], 0.05, abs_tol=1e-9)
+        assert math.isclose(row["MAE"], 0.10, abs_tol=1e-9)
+        assert math.isclose(row["Edge Ratio"], 0.5, abs_tol=1e-9)
+
+    def test_zero_mae_gives_nan_edge_not_proxy(self):
+        row = self._run("long", [100.0, 110.0, 104.0], [100.0, 101.0, 102.0])
+        assert math.isclose(row["MFE"], 0.10, abs_tol=1e-9)
+        assert row["MAE"] == 0.0
+        assert math.isnan(row["Edge Ratio"])
+
+    def test_entry_day_bar_included_for_intraday_entry(self):
+        # Entry 14:30 on 06-20; that day's bar has the only Low below entry.
+        row = self._run("long", [101.0, 103.0, 102.0], [92.0, 99.0, 98.0])
+        assert math.isclose(row["MAE"], 0.08, abs_tol=1e-9)

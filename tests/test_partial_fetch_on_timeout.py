@@ -16,7 +16,8 @@ Covers:
   - flag off: byte-identical behavior -- no sink passed, a timeout returns {}
   - flag on: a timed-out technical batch keeps finished symbols at/above the
     coverage floor and discards them below it
-  - flag on: a timed-out fundamentals batch keeps any finished symbols
+  - flag on: a timed-out fundamentals batch keeps finished symbols at/above
+    the same coverage floor (since 2026-11-17; was "any")
   - flag on: a NON-timeout failure never salvages (the batch itself broke)
   - engines whose fetchers take no ``sink`` (MockDataEngine) are called with
     their exact old signature
@@ -151,11 +152,19 @@ class TestFlagOn:
         _, _, tech_raw = _run(engine, tickers)
         assert tech_raw == {}  # 3/5 = 60% < 80%: today's behavior
 
-    def test_fundamentals_timeout_keeps_any_finished_symbols(self):
+    def test_fundamentals_timeout_keeps_finished_symbols_above_floor(self):
+        tickers = ["A", "B", "C", "D", "E"]
+        engine = _StallingEngine(finish_tech=[], finish_fund=["A", "B", "C", "D"])
+        _, fund_raw, _ = _run(engine, tickers)
+        assert set(fund_raw) == {"A", "B", "C", "D"}  # 4/5 = 80% >= 80%
+
+    def test_fundamentals_timeout_below_floor_discards(self):
+        # Fundamentals use the same floor as bars (2026-11-17 fix): one
+        # finished symbol of four would z-score every factor over n=1.
         tickers = ["A", "B", "C", "D"]
         engine = _StallingEngine(finish_tech=[], finish_fund=["A"])
         _, fund_raw, _ = _run(engine, tickers)
-        assert set(fund_raw) == {"A"}
+        assert fund_raw == {}
 
     def test_non_timeout_failure_never_salvages(self):
         tickers = ["A", "B"]
@@ -265,17 +274,18 @@ class TestRequiredSymbolsAndReport:
 
     def test_salvage_is_reported(self):
         tickers = ["A", "B", "HELD", "D"]
-        engine = _StallingEngine(finish_tech=["A", "HELD", "SPY"], finish_fund=["A"])
+        engine = _StallingEngine(finish_tech=["A", "HELD", "SPY"], finish_fund=["A", "HELD"])
         report: dict = {}
         _, fund_raw, tech_raw = self._run_with(
             engine, tickers, required_symbols={"HELD"}, partial_report=report,
         )
         assert set(tech_raw) == {"A", "HELD", "SPY"}
         assert report["Technical pricing"] == {
-            "kept": 3, "requested": 5, "coverage": 0.6, "missing_required": [], "salvaged": True,
+            "kept": 3, "requested": 5, "coverage": 0.6, "missing_required": [],
+            "required_no_data": [], "salvaged": True,
         }
-        assert report["Fundamentals"]["salvaged"] is True
-        assert set(fund_raw) == {"A"}
+        assert report["Fundamentals"]["salvaged"] is True  # 2/4 = 50% >= 50%
+        assert set(fund_raw) == {"A", "HELD"}
 
     def test_required_symbol_outside_the_request_is_ignored(self):
         tickers = ["A", "B"]

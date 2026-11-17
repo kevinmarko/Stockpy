@@ -53,7 +53,12 @@
 # settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED, default False), every BUY is
 # vetoed on HMM risk-off above HMM_RISK_OFF_BLOCK_THRESHOLD, on a regime that
 # worsened since the intent was queued (``context.regime``), or when either
-# reading is unavailable. SELLs are never vetoed by it.
+# reading is unavailable. SELLs are never vetoed by it. The CLI reads the
+# regime before taking ``now`` (the read can take minutes, and every age is
+# measured from ``now``), skips the read when the queue holds no BUY, and
+# accepts the reading's ``RegimeNow`` from either copy of this module (under
+# ``python -m`` this file is ``__main__`` and regime_explainer imports a second
+# copy; see :func:`_regime_now_classes`).
 #
 # Honesty (CONSTRAINT #4) / fail-closed (CONSTRAINT #6): a value that cannot
 # be read is None, never 0.0; any check that needs a missing value VETOES the
@@ -73,6 +78,7 @@ import os
 import re
 import sys
 from dataclasses import asdict, dataclass, field
+from dataclasses import fields as dataclass_fields
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -1890,9 +1896,51 @@ def _live_regime_now(timeout_s: Optional[float] = None) -> RegimeNow:
         logger.warning("agentic_preflight: live regime read failed (%s); BUYs vetoed", exc)
         return RegimeNow(None, None, error=f"{type(exc).__name__}: {exc}")
     value = box.get("value")
-    if not isinstance(value, RegimeNow):
+    if not isinstance(value, _regime_now_classes()):
         return RegimeNow(None, None, error=f"live regime read returned {type(value).__name__}")
-    return value
+    # Re-build as THIS module's class: under ``python -m`` the reading is an
+    # ``execution.agentic_preflight.RegimeNow`` while this copy is ``__main__``.
+    return RegimeNow(**{f.name: getattr(value, f.name) for f in dataclass_fields(RegimeNow)})
+
+
+def _regime_now_classes() -> Tuple[type, ...]:
+    """The ``RegimeNow`` classes a live reading may legitimately be an instance of.
+
+    ``python -m execution.agentic_preflight`` (how the rh-risk-manager runs this
+    CLI) executes this file as ``__main__``, while ``regime_explainer`` builds its
+    reading with ``from execution.agentic_preflight import RegimeNow`` — a second
+    import of this file, so a second, distinct ``RegimeNow`` class. Both are the
+    same dataclass; anything else is still rejected (fail closed). If the
+    canonical module can't be imported, only this module's class is accepted.
+    """
+    classes: List[type] = [RegimeNow]
+    try:
+        import importlib
+        canonical = getattr(importlib.import_module("execution.agentic_preflight"), "RegimeNow", None)
+    except Exception as exc:  # noqa: BLE001 -- fall back to this module's class only
+        logger.warning("agentic_preflight: canonical module import failed (%s)", exc)
+        canonical = None
+    if isinstance(canonical, type) and canonical is not RegimeNow:
+        classes.append(canonical)
+    return tuple(classes)
+
+
+def _queue_has_buy(queue: Any) -> bool:
+    """True when the queue holds an intent :func:`preflight` would treat as a BUY
+    (same normalisation: ``str(side).lower() == "buy"``). The regime re-check
+    only ever adds BUY vetoes, so with no BUY the live read cannot change any
+    verdict. Anything unexpected reads as True (read the regime; fail closed)."""
+    try:
+        for raw in queue.get("intents") or []:
+            if isinstance(raw, Mapping) and str(raw.get("side") or "").lower() == "buy":
+                return True
+        return False
+    except Exception:  # noqa: BLE001 -- unknown shape: do the read
+        return True
+
+
+#: ``RegimeNow.error`` when the CLI skips the live read because no BUY can be vetoed.
+REGIME_NOT_READ_NO_BUY = "not read: the queue holds no BUY intent (the regime check only vetoes BUYs)"
 
 
 def _file_age_s(path: Optional[str], now: datetime) -> Optional[float]:
@@ -1985,6 +2033,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"error": f"queue unreadable: {queue_path} ({exc})"}))
         return 2
 
+    # The live regime read (FRED, bars, an HMM fit) can take up to
+    # DATA_FETCH_TASK_TIMEOUT_SECONDS, so it runs BEFORE ``now`` is taken: every
+    # age below (queue, quotes, input files) and the market-hours check are
+    # measured after it, never against a clock that is minutes old. With no BUY
+    # in the queue there is nothing it could veto, so it is not read at all.
+    regime_now: Optional[RegimeNow] = None
+    if _regime_check_enabled():
+        regime_now = (_live_regime_now() if _queue_has_buy(queue)
+                      else RegimeNow(None, None, error=REGIME_NOT_READ_NO_BUY))
+
     now = datetime.now(timezone.utc)
     input_ages = {name: _file_age_s(getattr(args, name), now)
                   for name in ("portfolio", "positions", "quotes", "approvals")}
@@ -2046,7 +2104,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         decline_cooldown_days=DECLINE_COOLDOWN_DAYS,
         max_positions_per_sector=MAX_POSITIONS_PER_SECTOR,
         max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
-        regime_now=_live_regime_now() if _regime_check_enabled() else None,
+        regime_now=regime_now,
     )
     summary = report.to_dict()
     if not args.no_write:

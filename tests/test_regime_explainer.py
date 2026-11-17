@@ -102,12 +102,46 @@ class TestRegimeAndSizing:
         assert s["multiplier_is_default"] is False
         assert "suggested_position_pct" in s["not_applied_to"]
 
-    def test_multiplier_disabled_module_is_one(self, env, monkeypatch):
+    def test_multiplier_disabled_module_still_applies_hmm_probability(self, env, monkeypatch):
+        """Disabling regime_multiplier only drops its score weight in the aggregator;
+        the registry still computes it and strategy_engine.py still sizes with its
+        confidence, so the report must show the measured multiplier, not 1.0."""
         from settings import settings
         monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", ["regime_multiplier"], raising=False)
-        s = rex.explain(live=live(dto(0.1)), output_dir=env)["sizing"]
-        assert s["regime_multiplier"] == 1.0 and s["module_disabled"] is True
-        assert s["multiplier_is_default"] is True
+        r = rex.explain(live=live(dto(0.1)), output_dir=env)
+        s = r["sizing"]
+        assert s["regime_multiplier"] == pytest.approx(0.1) and s["module_disabled"] is True
+        assert s["multiplier_is_default"] is False
+        assert "still applies this multiplier" in s["explanation"]
+        text = rex.render_text(r)
+        assert "regime multiplier: 0.100 (module disabled for scoring only; sizing still applies it)" in text
+        assert "neutral default" not in text
+
+    def test_multiplier_matches_what_the_signal_pipeline_hands_strategy_engine(self, env, monkeypatch):
+        """Parity with the real consumer: the registered module's own compute() --
+        what registry.compute_all() puts in the outputs dict strategy_engine.py reads
+        ``['regime_multiplier'].confidence`` from, disabled or not (the aggregator
+        side is pinned by tests/test_vectorized_signal_parity.py)."""
+        from types import SimpleNamespace
+
+        import pandas as pd
+
+        from settings import settings
+        from signals.registry import global_registry
+        monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", ["regime_multiplier"], raising=False)
+        d = dto(0.1)
+        engine_mult = global_registry.get("regime_multiplier").compute(
+            pd.Series(dtype=float), SimpleNamespace(macro=d)).confidence
+        s = rex.explain(live=live(d), output_dir=env)["sizing"]
+        assert s["regime_multiplier"] == pytest.approx(engine_mult) == pytest.approx(0.1)
+
+    def test_multiplier_disabled_and_hmm_unavailable_is_neutral_default(self, env, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", ["regime_multiplier"], raising=False)
+        r = rex.explain(live=live(dto(None)), output_dir=env)
+        assert r["sizing"]["regime_multiplier"] == 1.0
+        assert r["sizing"]["multiplier_is_default"] is True
+        assert "(neutral default, HMM unavailable) (module disabled" in rex.render_text(r)
 
 
 class TestMacroKillSwitch:

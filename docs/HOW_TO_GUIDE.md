@@ -2147,7 +2147,7 @@ Tab 1 of the Retrospective Journal lists closed paper trades with multi-axis fil
 - **Excursion Analysis**:
   - **Maximum Adverse Excursion (MAE)**: The deepest unrealized drawdown experienced while the trade was open. Helps assess whether stop-losses were set too wide or entries were poorly timed.
   - **Maximum Favorable Excursion (MFE)**: The peak unrealized profit achieved during the trade life.
-  - **Edge Ratio**: Ratio of favorable to adverse excursion ($\text{MFE} / \text{MAE}$). An edge ratio $> 1.0$ indicates positive intraday directional edge.
+  - **Edge Ratio**: Ratio of favorable to adverse excursion ($\text{MFE} / \text{MAE}$). An edge ratio $> 1.0$ means the trade moved further in its favor than against it. It is shown as unavailable when the trade never moved against its entry (MAE of zero has no finite ratio). MFE/MAE follow the trade's direction (for a short, the favorable move is the drop) and, on daily bars, cover the whole entry and exit days, so they can include prices from just before the entry or after the exit.
   - **Holding Period Efficiency**: Realized P&L relative to MFE, measuring how effectively profit was captured before exit.
 - **Model Calibration Placement**: Compares the entry conviction score to the strategy's historical backtest validation reports (`ValidationReport`), placing the trade in its conviction decile bin to evaluate whether higher-conviction bets produce higher realized win rates.
 - **Deterministic Narrative Autopsy**: A rule-based post-mortem analysis generated without external LLM latency or hallucination risks, structured into Execution Summary, Conviction Calibration, Excursion Analysis, and Actionable Lessons.

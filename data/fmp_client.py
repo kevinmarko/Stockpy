@@ -135,9 +135,29 @@ _fmp_cooldown_logged: bool = False
 # on every symbol of every cycle, drowning the log in a message whose remedy is
 # a single one-time action.
 _fmp_auth_error_logged: bool = False
-# Endpoint paths that returned 403 / an entitlement body. A plan entitlement
-# does not change mid-run, so re-asking costs a guaranteed-failing request.
+# Endpoint latch keys that returned 403 / an entitlement body. A plan
+# entitlement does not change mid-run, so re-asking costs a guaranteed-failing
+# request. The key is the path, plus ``?period=<value>`` when the request
+# carried a ``period`` parameter (see `_latch_key`): FMP restricts some
+# endpoints per parameter (e.g. ``income-statement`` with ``period=quarter``
+# while serving the annual statements), and one refused variant must not
+# latch the others. A bare-path key still covers every variant.
 _fmp_dead_endpoints: set[str] = set()
+
+# Request parameters FMP is known to restrict per plan independently of the
+# path. Only these become part of the latch key; symbol/limit/date never do
+# (a per-symbol key would re-ask a dead endpoint once per symbol).
+_PLAN_RESTRICTED_PARAMS: tuple[str, ...] = ("period",)
+
+
+def _latch_key(path: str, params: Optional[Dict[str, Any]] = None) -> str:
+    """``path`` or ``path?period=quarter`` -- the plan-latch key of one request."""
+    extra = [
+        f"{name}={params[name]}"
+        for name in _PLAN_RESTRICTED_PARAMS
+        if params and params.get(name) not in (None, "")
+    ]
+    return f"{path}?{'&'.join(extra)}" if extra else path
 
 # Per-endpoint operator telemetry. `calls` counts requests actually ISSUED to
 # the network; `skipped` counts zero-network short-circuits (no key, dead
@@ -499,9 +519,16 @@ def _mark_endpoint_dead(path: str, reason: str) -> None:
 
 
 def is_endpoint_out_of_plan(path: str) -> bool:
-    """True once ``path`` has been latched as not on this account's plan."""
+    """True once ``path`` has been latched as not on this account's plan.
+
+    ``path`` may be a bare path (``"income-statement"``: True only when the
+    whole endpoint is latched) or a latch key with its restricting parameter
+    (``"income-statement?period=quarter"``: True when that variant OR the
+    whole endpoint is latched).
+    """
+    base = str(path).split("?", 1)[0]
     with _fmp_state_lock:
-        return path in _fmp_dead_endpoints
+        return path in _fmp_dead_endpoints or base in _fmp_dead_endpoints
 
 
 def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
@@ -525,11 +552,12 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             "FMP_API_KEY is not set (settings.FMP_API_KEY); request skipped."
         )
 
+    latch = _latch_key(path, params)
     with _fmp_state_lock:
-        endpoint_is_dead = path in _fmp_dead_endpoints
-    if endpoint_is_dead:
+        dead_key = next((k for k in (latch, path) if k in _fmp_dead_endpoints), None)
+    if dead_key is not None:
         _bump(path, "skipped")
-        raise FMPUnavailable(f"FMP endpoint '{path}' is out of plan; request skipped.")
+        raise FMPUnavailable(f"FMP endpoint '{dead_key}' is out of plan; request skipped.")
 
     if _fmp_in_cooldown():
         _bump(path, "skipped")
@@ -619,8 +647,8 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # plan entitlements, not host health: latch the endpoint, skip JSON.
             # (A 402 reaching here passed _is_plan_restriction_402 above.)
             _bump(path, "failures")
-            _mark_endpoint_dead(path, f"HTTP {status}")
-            raise FMPUnavailable(f"FMP endpoint '{path}' returned HTTP {status}.")
+            _mark_endpoint_dead(latch, f"HTTP {status}")
+            raise FMPUnavailable(f"FMP endpoint '{latch}' returned HTTP {status}.")
 
         if status == 404:
             # A bad symbol / bad query, not an unhealthy host. No retry, no
@@ -643,9 +671,9 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # least as often as with a 403. Same treatment as the 403 above,
             # for the same reason.
             _bump(path, "failures")
-            _mark_endpoint_dead(path, "HTTP 200 with an entitlement error body")
+            _mark_endpoint_dead(latch, "HTTP 200 with an entitlement error body")
             raise FMPUnavailable(
-                f"FMP endpoint '{path}' returned an entitlement error body."
+                f"FMP endpoint '{latch}' returned an entitlement error body."
             )
 
         # An empty [] / {} is returned as-is, NOT raised: "this symbol has no
@@ -975,8 +1003,9 @@ def income_statement(symbol: str, period: str = "quarter", limit: int = 4) -> An
     ``fiscalYear`` — unlike ``key-metrics-ttm`` / ``ratios-ttm``, which carry
     no date at all. Shape probed 2026-11-16 (FMP MCP connector, AAPL,
     ``period=quarter``); whether THIS account's plan serves it was not
-    verified — an out-of-plan 402/403 latches the path like any other.
-    Consumer: ``data/fundamentals_crosscheck.py``.
+    verified — an out-of-plan 402/403 latches only this ``period`` variant
+    (latch key ``income-statement?period=<period>``), never the annual
+    statements as well. Consumer: ``data/fundamentals_crosscheck.py``.
     """
     return _fmp_get("income-statement", {"symbol": _sym(symbol), "period": period, "limit": int(limit)})
 
