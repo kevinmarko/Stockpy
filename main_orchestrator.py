@@ -1175,6 +1175,7 @@ def _write_state_snapshot(
     sahm_rule: Optional[float] = None,
     macro_fabricated_keys: Optional[Any] = None,
     macro_data_unavailable: Optional[bool] = None,
+    input_coverage: Optional[dict] = None,
 ) -> None:
     """Persist a JSON state snapshot to OUTPUT_DIR/state_snapshot.json.
 
@@ -1245,6 +1246,15 @@ def _write_state_snapshot(
     null (never fabricated) for a symbol with no recommendation this cycle.
     When ``None`` (off/shadow, every other caller) neither key is written, so
     the file is unchanged.
+
+    ``input_coverage`` is ``StrategyEvalStep``'s per-cycle scoring telemetry
+    (``pipeline/production_steps.py::_compute_input_coverage``): per scoring
+    input, how many rows were missing before any fill, plus ``scoring_path``
+    (``"vectorized"`` or ``"per_ticker_fallback"``), ``scoring_path_error``
+    (the exception class when the fallback ran) and ``per_ticker_scored``.
+    Written as the top-level ``input_coverage`` key; ``null`` (never a
+    fabricated "all present") when the caller has none. Orchestrator-only
+    (pinned in ``tests/test_state_snapshot_parity.py``). Observability only.
     """
     import json
     recs_by_symbol: Optional[dict] = None
@@ -1539,6 +1549,9 @@ def _write_state_snapshot(
             # {} (never fabricated) rather than None so a consumer can always
             # safely call .get() on it without a None-check.
             "universe_funnel": universe_funnel or {},
+            # StrategyEvalStep's per-cycle missing-input counts + scoring path
+            # (see the docstring). null when not supplied.
+            "input_coverage": input_coverage if isinstance(input_coverage, dict) else None,
             "signals": signals,
         }
         # Atomic write-then-rename (2026-07 fix; mirrors execution/kill_switch.py's

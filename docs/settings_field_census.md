@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `6d32a5db4640a2389d47924fa9e81bfa0fa84e25`
+- Measured at commit: `f1a28b1f4463158163db56f245c4520c5b67da95`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -222,7 +222,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **383** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **384** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -235,9 +235,9 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 739 | 255 |
+| (a) `settings.KEY` | 744 | 256 |
 | (b) `getattr(settings, "KEY", default)` | 306 | 174 |
-| (c) `getattr(settings, <var>)` (dynamic) | 17 sites | n/a — key not statically known |
+| (c) `getattr(settings, <var>)` (dynamic) | 18 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
 Fields reached by at least one form: **384** of 393.
@@ -261,14 +261,13 @@ referenced by name somewhere and is probably read dynamically.
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1624`, `pilots/feature_flags.py:49` | likely read dynamically |
 
-### Fields reachable ONLY via form (b) or (d), never via (a) — **129**
+### Fields reachable ONLY via form (b) or (d), never via (a) — **128**
 
 These are exactly the keys an attribute-only static analysis would miss entirely.
 
 | Field | Reached via | (b) count | (d) count |
 |---|---|---|---|
 | `ADVISORY_MAX_CONCURRENCY` | b | 1 | 0 |
-| `ADVISORY_REUSE_PIPELINE_COMPUTE` | b | 1 | 0 |
 | `AI_CHAT_DEFAULT_MODEL` | b | 1 | 0 |
 | `AI_CHAT_DEFAULT_PROVIDER` | b | 2 | 0 |
 | `AI_GENERATION_API_ENABLED` | b | 1 | 0 |
@@ -397,7 +396,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED` | b | 2 | 0 |
 | `VALIDATION_HARNESS_OOS_GATE_ENABLED` | b | 1 | 0 |
 
-### Dynamic `getattr` sites (form c) — **17**
+### Dynamic `getattr` sites (form c) — **18**
 
 The key is not a literal, so no static analysis can attribute these to a field name.
 
@@ -418,6 +417,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `observability/data_health.py:580` | `getattr(settings, name)` |
 | `runtime_flags_writer.py:884` | `getattr(settings_module.settings, key, None)` |
 | `runtime_flags_writer.py:893` | `getattr(settings_module.settings, key, None)` |
+| `scripts/scoring_parity_diff.py:453` | `getattr(settings, key)` |
 | `scripts/step5_4_verify_cycle.py:167` | `getattr(settings, key, None)` |
 | `scripts/step5_4_verify_cycle.py:275` | `getattr(settings, name)` |
 

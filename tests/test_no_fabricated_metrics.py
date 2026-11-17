@@ -551,26 +551,28 @@ class TestEvaluatePortfolioDefaultInjection:
         result = ee.evaluate_portfolio(df)
         assert (result["CoVaR Proxy"] == 0.0).all()
 
-    def test_missing_sector_column_entirely_defaults_bf_to_zero(self):
+    def test_missing_sector_column_entirely_leaves_bf_nan(self):
         """Distinct from the zero-position-size case already covered
         elsewhere: here position_size IS nonzero, but 'sector' is absent
-        entirely, hitting the else-branch fallback."""
+        entirely, hitting the else-branch fallback. Attribution is
+        unavailable, so BF_* is NaN (-> JSON null), never a fabricated 0.0
+        effect (2026-11 display-honesty fix)."""
         ee = _patched_ee()
         df = self._minimal_df().drop(columns=["sector"])
         bench = pd.DataFrame({"sector": ["Technology"], "weight": [1.0], "return": [0.02]})
         result = ee.evaluate_portfolio(df, bench)
-        assert (result["BF_Allocation"] == 0.0).all()
-        assert (result["BF_Selection"] == 0.0).all()
+        for col in ("BF_Allocation", "BF_Selection", "BF_Interaction"):
+            assert result[col].isna().all(), col
 
-    def test_none_benchmark_df_defaults_bf_to_zero(self):
+    def test_none_benchmark_df_leaves_bf_nan(self):
         """benchmark_df=None triggers the function's own default-arg
         substitution to an empty DataFrame, which is .empty -- same
-        else-branch fallback as a missing sector column."""
+        else-branch fallback as a missing sector column: NaN, not 0.0."""
         ee = _patched_ee()
         df = self._minimal_df()
         result = ee.evaluate_portfolio(df, benchmark_df=None)
-        assert (result["BF_Allocation"] == 0.0).all()
-        assert (result["BF_Selection"] == 0.0).all()
+        for col in ("BF_Allocation", "BF_Selection", "BF_Interaction"):
+            assert result[col].isna().all(), col
 
     def test_missing_position_size_and_stop_loss_and_var_injects_documented_defaults(self):
         """Missing position_size/stop_loss_pct/VaR 95 simultaneously triggers

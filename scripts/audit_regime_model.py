@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sqlite3
 import sys
 from pathlib import Path
@@ -37,6 +38,34 @@ from validation.regime_diagnostics import (
 )
 
 logger = logging.getLogger("RegimeAudit")
+
+
+def _json_safe(obj):
+    """Recursively converts non-finite floats (NaN/+-inf) to None and numpy
+    scalars to Python ones, so the payload dumps with ``allow_nan=False``
+    as strict JSON (null, never the invalid tokens ``NaN``/``Infinity``)."""
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, np.generic):
+        obj = obj.item()
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
+
+
+def _dump_json(payload) -> str:
+    return json.dumps(_json_safe(payload), indent=2, allow_nan=False)
+
+
+def _fmt(value, spec: str) -> str:
+    """Formats ``value`` with ``spec``; an unmeasured (None/non-finite)
+    value renders as ``n/a`` right-aligned to the spec's width."""
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        width = "".join(ch for ch in spec.split(".")[0] if ch.isdigit())
+        return f"{'n/a':>{width}}" if width else "n/a"
+    return format(value, spec)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 
@@ -166,7 +195,7 @@ def main() -> int:
     }
 
     if args.json:
-        json_str = json.dumps(output_payload, indent=2)
+        json_str = _dump_json(output_payload)
         if args.output:
             Path(args.output).write_text(json_str)
             logger.info(f"Saved JSON audit to {args.output}")
@@ -193,11 +222,11 @@ def main() -> int:
             f"{state:<12} "
             f"{data['days_count']:<8} "
             f"{data['frequency']:<8.1%} "
-            f"{data['annualized_return']:>+8.2%}    "
-            f"{data['annualized_volatility']:>8.2%}    "
-            f"{data['sharpe_ratio']:>+6.2f}    "
-            f"{data['sortino_ratio']:>+6.2f}    "
-            f"{data['max_drawdown']:>8.2%}"
+            f"{_fmt(data['annualized_return'], '>+8.2%')}    "
+            f"{_fmt(data['annualized_volatility'], '>8.2%')}    "
+            f"{_fmt(data['sharpe_ratio'], '>+6.2f')}    "
+            f"{_fmt(data['sortino_ratio'], '>+6.2f')}    "
+            f"{_fmt(data['max_drawdown'], '>8.2%')}"
         )
     print("-" * 80)
 
@@ -215,14 +244,14 @@ def main() -> int:
                 f"{res['n_states']:<8} "
                 f"{res['covariance_type']:<12} "
                 f"{res['n_parameters']:<8} "
-                f"{res['log_likelihood']:>10.1f}  "
-                f"{res['aic']:>10.1f}  "
-                f"{res['bic']:>10.1f}"
+                f"{_fmt(res['log_likelihood'], '>10.1f')}  "
+                f"{_fmt(res['aic'], '>10.1f')}  "
+                f"{_fmt(res['bic'], '>10.1f')}"
             )
         print("-" * 80)
 
     if args.output:
-        Path(args.output).write_text(json.dumps(output_payload, indent=2))
+        Path(args.output).write_text(_dump_json(output_payload))
         logger.info(f"Saved audit results to {args.output}")
 
     print("\n" + "=" * 80 + "\n")

@@ -963,10 +963,24 @@ class EvaluationEngine:
                 df['stop_loss_pct'] = 0.05
 
         portfolio_heat = self.calculate_portfolio_heat(df)
+        # NaN (-> JSON null) when heat cannot be computed; never a fabricated 0.0.
         df['Portfolio_Heat'] = portfolio_heat
 
         # SYSTEMIC HALT LOGIC
-        if portfolio_heat > self.max_portfolio_heat:
+        # Explicit neutral for an unmeasured heat: NaN does NOT trigger the
+        # halt. That is exactly what `nan > limit` (False) always did here,
+        # and what the 0.0 the pipeline used to fill afterwards would have
+        # done, so decisions are unchanged. Real holdings-based heat (and a
+        # fail-closed policy for an unmeasured one) is plan Phase 2.
+        heat_measured = portfolio_heat is not None and not (
+            isinstance(portfolio_heat, float) and math.isnan(portfolio_heat)
+        )
+        if not heat_measured:
+            logger.warning(
+                "Portfolio heat unmeasured this cycle (NaN); the heat-limit halt "
+                "is not applied (unchanged behaviour)."
+            )
+        if heat_measured and portfolio_heat > self.max_portfolio_heat:
             logger.critical(f"🛑 PORTFOLIO HEAT BREACH: {portfolio_heat*100:.2f}% exceeds {self.max_portfolio_heat*100:.2f}% limit. Halting new trade allocations.")
             if 'Action Signal' in df.columns:
                 df['Action Signal'] = df['Action Signal'].apply(
@@ -1000,14 +1014,23 @@ class EvaluationEngine:
                     port_sector_weights, bench_weights, port_sector_returns, bench_returns
                 )
 
-                df['BF_Allocation'] = df['sector'].map(bf_df['BF_Allocation']).fillna(0.0).round(4)
-                df['BF_Selection'] = df['sector'].map(bf_df['BF_Selection']).fillna(0.0).round(4)
-                df['BF_Interaction'] = df['sector'].map(bf_df['BF_Interaction']).fillna(0.0).round(4)
+                # A row whose sector has no attribution (NaN sector) stays
+                # NaN, not a fabricated 0.0 effect.
+                df['BF_Allocation'] = df['sector'].map(bf_df['BF_Allocation']).round(4)
+                df['BF_Selection'] = df['sector'].map(bf_df['BF_Selection']).round(4)
+                df['BF_Interaction'] = df['sector'].map(bf_df['BF_Interaction']).round(4)
         else:
-            logger.warning("Missing sector or benchmark data. Defaulting Brinson-Fachler to 0.")
-            df['BF_Allocation'] = 0.0
-            df['BF_Selection'] = 0.0
-            df['BF_Interaction'] = 0.0
+            # No sector column or no benchmark: attribution is unavailable,
+            # not zero. NaN (-> JSON null), never an invented 0.0 effect.
+            # (The zero-capital branch above is different: a measured "no
+            # capital deployed" keeps its 0.0.)
+            logger.info(
+                "Brinson-Fachler attribution unavailable (no sector column or no "
+                "sector benchmark supplied); BF_* left NaN."
+            )
+            df['BF_Allocation'] = np.nan
+            df['BF_Selection'] = np.nan
+            df['BF_Interaction'] = np.nan
 
         # 5. Evaluate Tail Dependency Risk (CoVaR Proxy)
         var_key = 'VaR 95' if 'VaR 95' in df.columns else 'VaR_95' if 'VaR_95' in df.columns else None

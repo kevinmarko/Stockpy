@@ -281,3 +281,41 @@ def test_j2_templates_never_contain_the_old_neon_theme():
         # And confirm it now carries the canonical accent/base instead.
         assert "#38bdf8" in text
         assert "#0b0e11" in text
+
+
+# ---------------------------------------------------------------------------
+# Portfolio heat honesty (2026-11-17): an unmeasured heat must not render as
+# a fabricated "0.00% WITHIN SAFE BOUNDS" (CONSTRAINT #4).
+# ---------------------------------------------------------------------------
+
+def _heat_card(html: str) -> str:
+    start = html.index("Portfolio Heat</h3>")
+    return html[start:start + 800]
+
+
+def test_unmeasured_heat_renders_unavailable(tmp_path, advisory_rows):
+    rows = [dict(r, Portfolio_Heat=float("nan")) for r in advisory_rows]
+    out = tmp_path / "r.html"
+    generate_html_report(rows, "Risk-On", output_path=str(out))
+    card = _heat_card(out.read_text())
+    assert "unavailable" in card
+    assert "HEAT NOT MEASURED" in card
+    assert "WITHIN SAFE BOUNDS" not in card
+    assert "0.00%" not in card
+
+
+def test_heat_averages_only_measured_rows(tmp_path, advisory_rows):
+    rows = [dict(advisory_rows[0], Portfolio_Heat=0.03),
+            dict(advisory_rows[1], Portfolio_Heat=float("nan"))]
+    out = tmp_path / "r.html"
+    generate_html_report(rows, "Risk-On", output_path=str(out))
+    card = _heat_card(out.read_text())
+    assert "3.00%" in card  # NaN skipped, not averaged in as 0 (would be 1.50%)
+    assert "WITHIN SAFE BOUNDS" in card
+
+
+def test_measured_heat_over_limit_still_breaches(tmp_path, advisory_rows):
+    rows = [dict(r, Portfolio_Heat=0.08) for r in advisory_rows]
+    out = tmp_path / "r.html"
+    generate_html_report(rows, "Risk-On", output_path=str(out))
+    assert "HALT THRESHOLD BREACHED" in _heat_card(out.read_text())
