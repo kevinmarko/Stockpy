@@ -208,9 +208,8 @@ def test_neutral_inputs_nan_leave_every_decision_identical(monkeypatch, vectoriz
         assert fixed_vec.loc["GNO", col] != fixed_vec.loc["GNO", col], col  # NaN
         assert legacy_vec.loc["GNO", col] == 0.0, col
     # VOL's empty trend-vol dict hits the per-key chandelier default; FLT has
-    # no trend-vol entry at all. (SRT's short-history ROC_12M is already 0.0
-    # upstream -- processing_engine fills it -- which is out of this step's
-    # scope.)
+    # no trend-vol entry at all. (SRT's short-history ROC_12M is NaN upstream
+    # since Phase 2 -- processing_engine used to fill it with 0.0.)
     assert math.isnan(fixed_vec.loc["VOL", "chandelier_long"])
     assert math.isnan(fixed_vec.loc["FLT", "chandelier_short"])
     assert legacy_vec.loc["FLT", "chandelier_short"] == 0.0
@@ -288,7 +287,9 @@ def test_step_exposes_input_coverage_and_vectorized_path(monkeypatch):
     assert cov["missing"]["Relative Strength"] == len(_SYMS)
     assert cov["missing"]["GARCH_Vol"] == len(_SYMS) - 2  # only UPT/VOL set
     assert cov["missing"]["Forecast_30"] == 3  # GNO, DNT, ZRO
-    assert cov["missing"]["ROC_12M"] == 1  # GNO
+    # GNO, plus SRT: its short-history ROC_12M was a 0.0 fill upstream
+    # (processing_engine) until Phase 2 (2026-11-17) made it NaN.
+    assert cov["missing"]["ROC_12M"] == 2  # GNO, SRT
     assert cov["missing"]["Sortino Ratio"] == 1 and cov["missing"]["ATR"] == 1
     assert cov["missing"]["Price"] == 1  # ZRO
     # Rides on the frame's attrs for RunPipelineStep.

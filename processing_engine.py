@@ -27,6 +27,24 @@ from research_engine import AdvancedResearchEngine
 from config import COLUMN_SCHEMA, get_internal_keys
 from settings import settings
 
+
+def _finite_or_nan(value) -> float:
+    """``float(value)`` when it is a finite number, else NaN.
+
+    For the latest-bar indicator reads below: a value pandas_ta could not
+    compute (too little history -> NaN, or a whole column of ``None`` when
+    the series is shorter than the window) is "not measured", never a
+    plausible-looking 0.0 / 50.0 (CONSTRAINT #4). Never raises.
+    """
+    if value is None or isinstance(value, bool):
+        return float("nan")
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+    return f if math.isfinite(f) else float("nan")
+
+
 class ProcessingEngine:
     
     def __init__(self, data_provider=None):
@@ -234,15 +252,21 @@ class ProcessingEngine:
                     sortino = (avg_return * 252) / (downside_std * np.sqrt(252))
 
                 # --- C. AROON INDICATOR & OSCILLATOR ---
+                # NaN (never a fabricated 50/0 "neutral") when pandas_ta cannot
+                # produce the 25-bar Aroon: Aroon Up is the aroon_trend
+                # signal's documented fallback when the 14-bar oscillator is
+                # missing, and a fabricated 50.0 there scores "+10 Bullish"
+                # (plan .claude/scoring_parity_and_input_defaults_implementation_plan.md
+                # Phase 2).
                 aroon = ta.aroon(df['High'], df['Low'], length=25)
                 if aroon is not None and not aroon.empty:
-                    df['Aroon_Up'] = aroon.get('AROONU_25', 50.0)
-                    df['Aroon_Down'] = aroon.get('AROOND_25', 50.0)
-                    df['Aroon_Oscillator'] = aroon.get('AROONOSC_25', 0.0)
+                    df['Aroon_Up'] = aroon.get('AROONU_25', np.nan)
+                    df['Aroon_Down'] = aroon.get('AROOND_25', np.nan)
+                    df['Aroon_Oscillator'] = aroon.get('AROONOSC_25', np.nan)
                 else:
-                    df['Aroon_Up'] = 50.0
-                    df['Aroon_Down'] = 50.0
-                    df['Aroon_Oscillator'] = 0.0
+                    df['Aroon_Up'] = np.nan
+                    df['Aroon_Down'] = np.nan
+                    df['Aroon_Oscillator'] = np.nan
 
                 # --- NEW: COPPOCK CURVE ---
                 coppock = ta.coppock(df['Close'])
@@ -307,10 +331,19 @@ class ProcessingEngine:
                     'ATR': last_row.get('ATR', 0),
                     'SMA_5': float(last_row.get('SMA_5', 0.0)) if pd.notna(last_row.get('SMA_5')) else last_row['Close'],
                     'SMA_50': last_row.get('SMA_50', 0),
-                    'SMA_200': last_row.get('SMA_200', 0),
-                    'ROC_12M': float(last_row.get('ROC_12M', 0.0)) if pd.notna(last_row.get('ROC_12M')) else 0.0,
-                    'ROC_6M': float(last_row.get('ROC_6M', 0.0)) if pd.notna(last_row.get('ROC_6M')) else 0.0,
-                    'Momentum_Vol_Scaled': float(last_row.get('Momentum_Vol_Scaled', 0.0)) if pd.notna(last_row.get('Momentum_Vol_Scaled')) else 0.0,
+                    # Short history (< 200 / 253 / 127 bars): NaN, never 0.0.
+                    # SMA_200 = 0 made `Close > SMA_200` always True, a
+                    # fabricated uptrend that let the RSI(2) long fire on new
+                    # listings; ROC 0.0 read as a measured flat year and
+                    # entered the LightGBM ranker's cross-sectional ranks as a
+                    # real value. calculate_momentum_metrics already returns
+                    # NaN for these (see its docstring); this keeps it. Plan
+                    # .claude/scoring_parity_and_input_defaults_implementation_plan.md
+                    # Phase 2.
+                    'SMA_200': _finite_or_nan(last_row.get('SMA_200')),
+                    'ROC_12M': _finite_or_nan(last_row.get('ROC_12M')),
+                    'ROC_6M': _finite_or_nan(last_row.get('ROC_6M')),
+                    'Momentum_Vol_Scaled': _finite_or_nan(last_row.get('Momentum_Vol_Scaled')),
                     # NaN (not 0.0) when <60 valid daily returns are available -- this
                     # feeds signals/multifactor.py's low-volatility factor input and
                     # must never be fabricated as a fake "low vol" reading.
@@ -322,9 +355,9 @@ class ProcessingEngine:
                     'Sortino Ratio': sortino,
 
                     # Aroon & Relative Strength Keys mapped to Schema
-                    'Aroon Up': float(last_row.get('Aroon_Up', 50.0)) if pd.notna(last_row.get('Aroon_Up')) else 50.0,
-                    'Aroon Down': float(last_row.get('Aroon_Down', 50.0)) if pd.notna(last_row.get('Aroon_Down')) else 50.0,
-                    'Aroon Oscillator': float(last_row.get('Aroon_Oscillator', 0.0)) if pd.notna(last_row.get('Aroon_Oscillator')) else 0.0,
+                    'Aroon Up': _finite_or_nan(last_row.get('Aroon_Up')),
+                    'Aroon Down': _finite_or_nan(last_row.get('Aroon_Down')),
+                    'Aroon Oscillator': _finite_or_nan(last_row.get('Aroon_Oscillator')),
                     'Coppock Curve': float(last_row.get('Coppock_Curve', 0.0)) if pd.notna(last_row.get('Coppock_Curve')) else 0.0,
                     'Chandelier Exit': float(last_row.get('Chandelier_Exit', last_row['Close'])) if pd.notna(last_row.get('Chandelier_Exit')) else last_row['Close'],
                     'RS vs SPY': rs_vs_spy,

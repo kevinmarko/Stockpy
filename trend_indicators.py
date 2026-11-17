@@ -44,8 +44,16 @@ def calculate_trend_exit_indicators(df: pd.DataFrame) -> Dict[str, Any]:
     df_clean = GarchVolatilityEstimator.sanitize_ohlcv(df)
     if len(df_clean) < 22:
         logger.warning("Insufficient data points (< 22) for technical indicator calculations.")
+        # Aroon Oscillator is NaN ("not measured"), never 0.0: the
+        # aroon_trend signal reads a 0.0 oscillator as a measured "choppy
+        # market, -15" and it also switches macd_momentum scoring on
+        # (plan .claude/scoring_parity_and_input_defaults_implementation_plan.md
+        # Phase 2, reason A2). Coppock and the Chandelier stops keep their
+        # documented 0.0 "unavailable" sentinel: no signal module reads
+        # Coppock, and every Chandelier reader uses a stop only when it is
+        # `> 0`, which is False for 0.0 and NaN alike.
         return {
-            "Aroon_Oscillator": 0.0,
+            "Aroon_Oscillator": float("nan"),
             "Coppock_Curve": 0.0,
             "Chandelier_Long": 0.0,
             "Chandelier_Short": 0.0
@@ -53,13 +61,14 @@ def calculate_trend_exit_indicators(df: pd.DataFrame) -> Dict[str, Any]:
 
     high, low, close = df_clean['High'], df_clean['Low'], df_clean['Close']
 
-    # 1. Aroon Oscillator
+    # 1. Aroon Oscillator -- NaN when pandas_ta cannot produce it (same
+    # reason as the short-history branch above), never a fabricated 0.0.
+    aroon_osc = float("nan")
     aroon_df = ta.aroon(high, low, length=14)
     if aroon_df is not None and not aroon_df.empty:
         osc_col = [col for col in aroon_df.columns if "AROONOSC" in col]
-        aroon_osc = float(aroon_df[osc_col[0]].iloc[-1]) if osc_col else 0.0
-    else:
-        aroon_osc = 0.0
+        if osc_col:
+            aroon_osc = float(aroon_df[osc_col[0]].iloc[-1])
 
     # 2. Coppock Curve (length=10, fast=11, slow=14)
     coppock_series = ta.coppock(close, length=10, fast=11, slow=14)

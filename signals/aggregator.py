@@ -61,6 +61,15 @@ non-finite ``meta_label_proba`` is treated like a meta-labeler failure
 (1.0, no meta-label information) on both paths, with a warning line. Every
 finite input is summed exactly as before, so real scores are bit-identical
 (``tests/test_aggregator_nan_guard.py``).
+
+Core-input coverage floor (2026-11-17, same plan, Phase 2 item 2): when too
+few of the core technical trend/momentum inputs are MEASURED for a ticker,
+the ticker's final score is held at the neutral base ``50.0`` (strategy_engine
+maps it to HOLD) and a ``"<INSUFFICIENT_DATA_TEXT> ..."`` line leads its
+warnings and score_log. See ``CORE_COVERAGE_GROUPS`` /
+``MIN_CORE_COVERAGE_FRACTION`` for the set, the threshold and why. It runs
+identically on ``aggregate()`` and ``aggregate_vectorized()`` (one shared
+helper, ``core_input_coverage``), so both scoring paths agree.
 """
 
 import logging
@@ -112,6 +121,125 @@ _REGIME_DEFAULT_KEY: str = "_default"
 #: Text the non-finite guard puts in a ticker's warnings for an excluded
 #: module ("<module>: score unavailable (...)"). Tests and tools match on it.
 SCORE_UNAVAILABLE_TEXT: str = "score unavailable"
+
+#: Core-input coverage floor (plan
+#: ``.claude/scoring_parity_and_input_defaults_implementation_plan.md``
+#: Phase 2 item 2). The core set is the four technical trend/momentum
+#: modules -- the per-ticker price evidence every other score is read
+#: against. Each group is ``(module name, alternatives)``; a group is
+#: MEASURED when every input of at least one alternative is a finite number
+#: (an absent key, None, NaN or ±inf is "not measured"):
+#:
+#: * ``aroon_trend``: the 14-bar Aroon Oscillator, or (its documented
+#:   fallback) the 25-bar Aroon Up as ``trend_strength``;
+#: * ``macd_momentum``: MACD line and signal;
+#: * ``relative_strength``: return vs SPY;
+#: * ``timeseries_momentum``: 12-month ROC and GARCH vol (it needs both).
+#:
+#: Why these four: they are the inputs that go missing together when a data
+#: step fails (technicals, TrendVolatilityStep, the SPY benchmark, short
+#: history), and the rest of the score -- macro regime (45), value and
+#: dividend fundamentals, cross-sectional ranks -- says nothing about this
+#: ticker's own price action. With all four missing, keeping NaN honest made
+#: a ticker score BUY 55 on macro and value alone (and before that, the 0.0
+#: fills scored it RISK REDUCE 15 and closed paper positions). A missing-data
+#: BUY is as wrong as a missing-data exit.
+#:
+#: Only groups whose module is registered, not in
+#: ``settings.DISABLED_SIGNAL_MODULES`` and active in the cycle's regime are
+#: counted (an operator who disables a core module must not HOLD the whole
+#: universe); with none applicable the floor does not apply.
+CORE_COVERAGE_GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, ...], ...]], ...] = (
+    ("aroon_trend", (("aroon_osc",), ("trend_strength",))),
+    ("macd_momentum", (("macd_line", "macd_signal"),)),
+    ("relative_strength", (("relative_strength",),)),
+    ("timeseries_momentum", (("ROC_12M", "GARCH_Vol"),)),
+)
+
+#: At least this fraction (rounded UP) of the applicable core groups must be
+#: measured: 2 of 4 by default. Half, because one SPY outage (relative
+#: strength missing universe-wide) or short history (no 12-month ROC) must
+#: not HOLD a ticker whose trend and MACD are measured, while a ticker with
+#: only one measured core input has no corroborated price evidence. A module
+#: constant, not a settings flag (feature freeze; a fixed safety rule).
+MIN_CORE_COVERAGE_FRACTION: float = 0.5
+
+#: The neutral score a floored ticker is held at (strategy_engine: HOLD is
+#: ``35 <= score < 55``). HOLD keeps an existing position and opens none.
+INSUFFICIENT_DATA_SCORE: float = 50.0
+
+#: Text leading the floor's warning / score_log line; tools and tests match it.
+INSUFFICIENT_DATA_TEXT: str = "HOLD (insufficient data)"
+
+
+def _core_groups_applicable(registry: SignalRegistry, macro: Any) -> List[Tuple[str, Tuple[Tuple[str, ...], ...]]]:
+    """The core groups whose module is registered, enabled and regime-active."""
+    applicable = []
+    all_modules = registry.get_all()
+    for name, alternatives in CORE_COVERAGE_GROUPS:
+        if name not in all_modules or name in settings.DISABLED_SIGNAL_MODULES:
+            continue
+        try:
+            if not all_modules[name].is_active_in_regime(macro):
+                continue
+        except Exception:  # noqa: BLE001 -- a broken gate must not drop the floor
+            pass
+        applicable.append((name, alternatives))
+    return applicable
+
+
+def _finite_column(frame: pd.DataFrame, key: str) -> pd.Series:
+    """Boolean Series: the column holds a finite number (absent -> all False)."""
+    if key not in frame.columns:
+        return pd.Series(False, index=frame.index)
+    values = pd.to_numeric(frame[key], errors="coerce").astype(float)
+    return pd.Series(np.isfinite(values.to_numpy()), index=frame.index)
+
+
+def core_input_coverage(
+    frame: pd.DataFrame, registry: SignalRegistry, macro: Any
+) -> Dict[Any, List[str]]:
+    """Tickers (``frame`` index labels) that fail the core-input coverage
+    floor, each mapped to the names of its UNMEASURED core groups.
+
+    Column-wise over the whole frame (no per-row loop). ``aggregate()`` calls
+    it on a one-row frame and ``aggregate_vectorized()`` on the universe, so
+    both paths apply exactly the same rule. Empty when the floor does not
+    apply (no core module applicable) or every ticker passes.
+    """
+    groups = _core_groups_applicable(registry, macro)
+    if not groups or frame.empty:
+        return {}
+    required = math.ceil(MIN_CORE_COVERAGE_FRACTION * len(groups))
+    measured_cols: Dict[str, pd.Series] = {}
+    for name, alternatives in groups:
+        measured = pd.Series(False, index=frame.index)
+        for keys in alternatives:
+            alt = pd.Series(True, index=frame.index)
+            for key in keys:
+                alt = alt & _finite_column(frame, key)
+            measured = measured | alt
+        measured_cols[name] = measured
+    measured_df = pd.DataFrame(measured_cols, index=frame.index)
+    failing = measured_df.sum(axis=1) < required
+    if not bool(failing.any()):
+        return {}
+    names = list(measured_df.columns)
+    return {
+        label: [n for n, ok in zip(names, flags) if not ok]
+        for label, flags in zip(
+            measured_df.index[failing], measured_df[failing].to_numpy()
+        )
+    }
+
+
+def _insufficient_data_line(missing: List[str], n_groups: int, raw_score: float) -> str:
+    measured = n_groups - len(missing)
+    return (
+        f"{INSUFFICIENT_DATA_TEXT}: {measured} of {n_groups} core technical inputs measured "
+        f"(not measured: {', '.join(missing)}); score held at neutral "
+        f"{INSUFFICIENT_DATA_SCORE:.0f} instead of {raw_score:.1f}"
+    )
 
 
 def _finite_float_or_none(value: Any) -> Optional[float]:
@@ -388,6 +516,9 @@ class SignalAggregator:
         # aggregate_vectorized() call: ticker -> names of the modules whose
         # contribution was excluded as non-finite. Empty when none were.
         self.last_unavailable_scores: Dict[str, List[str]] = {}
+        # Core-input coverage floor bookkeeping for the most recent call:
+        # ticker -> names of its unmeasured core groups (floored tickers only).
+        self.last_insufficient_data: Dict[str, List[str]] = {}
         # First-use validation (memoized inside validate_signal_weight_config
         # itself) — never raises; violations are logged as WARNINGs.
         try:
@@ -561,6 +692,26 @@ class SignalAggregator:
         final_score = max(0.0, min(100.0, score))
 
         row_key = str(row.get("Symbol") or row.get("ticker") or "")
+
+        # Core-input coverage floor (see CORE_COVERAGE_GROUPS). Same helper
+        # as aggregate_vectorized(), on a one-row frame, so both paths floor
+        # exactly the same tickers.
+        self.last_insufficient_data = {}
+        try:
+            _floor = core_input_coverage(
+                pd.DataFrame([dict(row.items())], index=[row_key]), self.registry, context.macro
+            )
+        except Exception as exc:  # noqa: BLE001 -- never crash scoring (CONSTRAINT #6)
+            logger.warning("SignalAggregator.aggregate[%s]: coverage floor check failed: %s", row_key, exc)
+            _floor = {}
+        if row_key in _floor:
+            _missing = _floor[row_key]
+            _n_groups = len(_core_groups_applicable(self.registry, context.macro))
+            _line = _insufficient_data_line(_missing, _n_groups, final_score)
+            warnings.insert(0, _line)
+            score_log.insert(0, _line)
+            final_score = INSUFFICIENT_DATA_SCORE
+            self.last_insufficient_data = {row_key: _missing}
         self.last_unavailable_scores = {row_key: unavailable} if unavailable else {}
         if unavailable:
             logger.warning(
@@ -755,6 +906,29 @@ class SignalAggregator:
                             score_logs[ticker].append(line)
 
         final_scores = final_scores.clip(lower=0.0, upper=100.0)
+
+        # Core-input coverage floor (see CORE_COVERAGE_GROUPS) -- the same
+        # helper aggregate() uses, applied column-wise to the universe.
+        try:
+            insufficient = core_input_coverage(universe_df, self.registry, context.macro)
+        except Exception as exc:  # noqa: BLE001 -- never crash scoring (CONSTRAINT #6)
+            logger.warning("SignalAggregator.aggregate_vectorized: coverage floor check failed: %s", exc)
+            insufficient = {}
+        if insufficient:
+            n_groups = len(_core_groups_applicable(self.registry, context.macro))
+            for ticker, missing in insufficient.items():
+                line = _insufficient_data_line(missing, n_groups, float(final_scores.at[ticker]))
+                warnings_map[ticker].insert(0, line)
+                score_logs[ticker].insert(0, line)
+            floored_mask = universe_df.index.isin(list(insufficient.keys()))
+            final_scores = final_scores.where(~floored_mask, INSUFFICIENT_DATA_SCORE)
+            logger.warning(
+                "SignalAggregator.aggregate_vectorized: %d ticker(s) held at %s "
+                "(fewer than %.0f%% of core technical inputs measured): %s",
+                len(insufficient), INSUFFICIENT_DATA_TEXT,
+                MIN_CORE_COVERAGE_FRACTION * 100, ", ".join(map(str, insufficient)),
+            )
+        self.last_insufficient_data = insufficient
 
         self.last_unavailable_scores = unavailable_map
         if unavailable_map:

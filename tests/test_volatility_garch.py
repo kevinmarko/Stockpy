@@ -84,8 +84,14 @@ class TestSanitizeOhlcv:
 class TestCalculateIndicators:
     def test_insufficient_history_returns_zero_fallback_dict(self):
         result = calculate_trend_exit_indicators(_ohlcv(10, seed=3))
+        # Updated 2026-11-17 (scoring-parity plan Phase 2, reason A2): the
+        # Aroon Oscillator used to be 0.0 here, which aroon_trend scored as a
+        # measured "choppy -15"; it is NaN ("not measured") now. Coppock and
+        # the Chandelier stops keep their documented 0.0 "unavailable"
+        # sentinel (every Chandelier reader requires > 0).
+        assert math.isnan(result.pop("Aroon_Oscillator"))
         assert result == {
-            "Aroon_Oscillator": 0.0, "Coppock_Curve": 0.0,
+            "Coppock_Curve": 0.0,
             "Chandelier_Long": 0.0, "Chandelier_Short": 0.0,
         }
 
