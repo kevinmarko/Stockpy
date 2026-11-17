@@ -11,6 +11,9 @@ with five parallel agents split by file so no two edit the same code.
 | 4 | `pilots/calibration.py`, `main_orchestrator.py` + tests | mean-ranked heavy-tailed ratio; coverage denominator duplicates |
 | 5 | `shared/trade_side.py`, `observability/trade_postmortem.py` + tests | duplicated side normaliser |
 
+Follow-up (operator-approved after the first push): `webapp/src/components/EdgeByStrategyChart.tsx`
+bars switch from `mean_edge_ratio` to `median_edge_ratio` so the chart matches the backend ranking.
+
 Fixed contract between agents 1 and 5: `shared.trade_side.normalize_trade_side(side, *, none_means_long=False)`.
 
 Constraints: CONSTRAINT #4 (NaN, never a fabricated value), 1e-12 degenerate guard, no lookahead (no bar

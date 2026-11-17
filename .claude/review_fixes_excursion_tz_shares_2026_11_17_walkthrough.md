@@ -38,9 +38,12 @@ Plan/task: `.claude/review_fixes_excursion_tz_shares_2026_11_17_implementation_p
 
 ## 4. `pilots/calibration.py::edge_by_strategy_view` (finding 7)
 - Ranked by `median_edge_ratio` (ties: `n_trades` desc, then name) instead of the heavy-tailed mean.
-  Row fields unchanged. Known follow-up: the webapp's `EdgeByStrategyChart` still draws bar heights from
-  `mean_edge_ratio`, so order (median) and bar height (mean) can disagree — a webapp change, left for
-  the operator.
+  Row fields unchanged.
+- Webapp (operator-approved follow-up): `webapp/src/components/EdgeByStrategyChart.tsx` now draws bar
+  heights from `median_edge_ratio` (heading "Median edge ratio by strategy"), so the bar order and
+  bar heights use the same statistic; the tooltip shows the median with the mean in brackets.
+  `StrategyInsights.test.tsx` asserts the new heading. No API or mock shape change (the mock rows were
+  already in median order).
 
 ## 5. `main_orchestrator.py` partial-fetch coverage (finding 8)
 - Flag-on only: fundamentals list drops exact duplicates; both batches' `requested` and

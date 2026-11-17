@@ -13,4 +13,6 @@
 - [x] Docs (architecture + testing index)
 - [ ] `make local-ci` green on the combined tree
 - [ ] Commit, push, draft PR
-- [ ] Follow-up for the operator: EdgeByStrategyChart bar height still uses the mean
+- [x] Operator: m6 test change accepted (exact 8.0)
+- [x] Operator-approved: EdgeByStrategyChart bars use the median (matches ranking)
+- [ ] Operator review of this plan
