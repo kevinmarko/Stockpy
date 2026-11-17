@@ -318,3 +318,33 @@ class TestArgparseSmoke:
         assert args.states == 4
         assert args.cov == "full"
         assert args.output == out_path
+
+
+# ===========================================================================
+# 4. Honest rendering of unmeasured (None / non-finite) diagnostics
+# ===========================================================================
+
+class TestUnmeasuredRendering:
+    def test_fmt_renders_na_for_none_and_non_finite(self) -> None:
+        fmt = audit_regime_model._fmt
+        assert fmt(None, ">+6.2f").strip() == "n/a"
+        assert len(fmt(None, ">+6.2f")) == 6
+        assert fmt(float("inf"), ">10.1f").strip() == "n/a"
+        assert fmt(float("nan"), ">8.2%").strip() == "n/a"
+        assert fmt(1.234, ">+6.2f") == " +1.23"
+        assert fmt(-0.05, ">8.2%") == "  -5.00%"
+
+    def test_dump_json_is_strict_null_never_infinity(self) -> None:
+        import json
+        import numpy as np
+
+        payload = {
+            "aic": float("inf"),
+            "bic": None,
+            "nested": [float("nan"), np.float64(1.5), {"x": np.float64("-inf")}],
+            "count": np.int64(3),
+        }
+        out = audit_regime_model._dump_json(payload)
+        assert "Infinity" not in out and "NaN" not in out
+        parsed = json.loads(out)
+        assert parsed == {"aic": None, "bic": None, "nested": [None, 1.5, {"x": None}], "count": 3}

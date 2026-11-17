@@ -11071,13 +11071,16 @@ export const mockApi = {
         weight: 20,
         contribution: 12.4,
       },
+      // honest null: cross-sectional modules need the cycle's universe-wide
+      // pre_compute, which this per-symbol endpoint never runs (live
+      // api/metrics_api.py::_needs_cycle_context returns null for them)
       {
         name: "cross_sectional_momentum",
-        score: 0.31,
+        score: null,
         weight: 15,
-        contribution: 4.65,
+        contribution: null,
       },
-      { name: "multifactor", score: -0.18, weight: 15, contribution: -2.7 },
+      { name: "multifactor", score: null, weight: 15, contribution: null },
       { name: "macd_momentum", score: 0.44, weight: 12, contribution: 5.28 },
       // honest null: this module didn't run for the symbol this cycle
       {

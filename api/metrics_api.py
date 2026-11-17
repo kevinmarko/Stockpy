@@ -55,7 +55,7 @@ from sentiment_risk_engine import SentimentRiskEngine
 from signals.news_catalyst import get_symbol_news_catalyst_details
 from signals.registry import global_registry
 from signals.aggregator import SignalAggregator
-from signals.base import SignalContext
+from signals.base import SignalContext, SignalModule
 from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
 from pilots.scoring import load_snapshot, _coerce_float
 from pilots.symbols import find_signal
@@ -339,6 +339,17 @@ def _bar_dto(symbol: str, bars: pd.DataFrame, price: float) -> MarketBarDTO:
     )
 
 
+def _needs_cycle_context(module: Any) -> bool:
+    """True when ``module`` overrides ``SignalModule.pre_compute`` -- i.e. its
+    per-ticker ``compute`` reads universe-wide state (cross-sectional ranks,
+    multifactor z-scores, sector-quality percentiles, LGBM ranks, the cycle's
+    news scores) that only the pipeline's once-per-cycle
+    ``run_pre_compute(universe_df, ...)`` fills. A single-symbol view cannot
+    supply it honestly (a rank needs the whole universe)."""
+    pre = getattr(type(module), "pre_compute", None)
+    return pre is not None and pre is not SignalModule.pre_compute
+
+
 def _module_breakdown(symbol: str, provider: Any) -> Dict[str, Any]:
     """Run the SignalAggregator directly to produce ``final_score`` + per-module
     ``[{name, score, weight, contribution}]``.
@@ -346,6 +357,15 @@ def _module_breakdown(symbol: str, provider: Any) -> Dict[str, Any]:
     ``Recommendation`` has no ``.score``/``.signals``; the real per-module
     decomposition comes from ``SignalAggregator.aggregate()`` (6-tuple), whose
     ``outputs`` dict carries each module's raw ``.score`` in ``[-1, 1]``.
+
+    Modules that need cycle context (see ``_needs_cycle_context``:
+    cross_sectional_momentum, multifactor, news_catalyst,
+    sector_quality_rank, lgbm_ranker) never get their ``pre_compute`` run in
+    this single-symbol view, so their ``compute`` falls back to a neutral 0.0.
+    They are reported as ``score``/``contribution`` ``None`` ("unavailable:
+    needs cycle context", shown as a dash in the webapp) -- never a measured
+    0 (CONSTRAINT #4). ``final_score`` is the aggregator's sum, in which those
+    modules add 0, so it is a partial score that omits them.
     """
     bars = _fetch_bars(symbol, 252)
     if bars is None:
@@ -387,6 +407,8 @@ def _module_breakdown(symbol: str, provider: Any) -> Dict[str, Any]:
             "current_price": current_price,
             "Close": current_price,
             "ticker": symbol,
+            # Cross-sectional modules key their lookups on row["Symbol"].
+            "Symbol": symbol,
             "sector": fund_dto.sector,
             "roc_12m": float(tech.get("ROC_12M") or 0.0),
             "ROC_12M": float(tech.get("ROC_12M") or 0.0),
@@ -404,11 +426,18 @@ def _module_breakdown(symbol: str, provider: Any) -> Dict[str, Any]:
         logger.warning("metrics_api: aggregate failed for %s: %s", symbol, exc)
         return {"final_score": None, "modules": []}
 
+    registered = global_registry.get_all()
     modules: List[Dict[str, Any]] = []
     for name, out in outputs.items():
         weight = settings.SIGNAL_WEIGHTS.get(name, 0.0)
         score = getattr(out, "score", None) if out is not None else None
-        if score is None or (isinstance(score, float) and math.isnan(score)):
+        module = registered.get(name)
+        if module is not None and _needs_cycle_context(module):
+            # Unavailable (needs cycle context): its 0.0 here is the
+            # no-precomputed-rank fallback, not a measurement.
+            score = None
+            contribution = None
+        elif score is None or (isinstance(score, float) and math.isnan(score)):
             score = None
             contribution = None
         else:

@@ -449,3 +449,67 @@ def test_hmm_compute_diagnostics_degenerate_state_sharpe_is_none_not_zero():
 def test_hmm_compute_diagnostics_docstring_discloses_in_sample_smoothing():
     doc = HMMRegimeDetector.compute_diagnostics.__doc__ or ""
     assert "IN-SAMPLE" in doc and "SMOOTHED" in doc and "not a live" in doc
+
+
+def _fit_diag_detector(seed: int = 11):
+    n = 150
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range(end=pd.Timestamp("2024-01-01"), periods=n)
+    features_df = pd.DataFrame(
+        {
+            "spy_return": rng.normal(0.0005, 0.01, size=n),
+            "realized_vol_20d": rng.uniform(0.10, 0.25, size=n),
+            "vix_level": rng.uniform(12, 28, size=n),
+            "yield_curve_spread": rng.normal(0.5, 0.3, size=n),
+        },
+        index=dates,
+    )
+    detector = HMMRegimeDetector(n_states=3, covariance_type="diag", random_state=42)
+    detector.fit(features_df)
+    return detector, features_df
+
+
+def test_hmm_compute_diagnostics_non_finite_fit_is_null_not_infinity():
+    """A non-finite log-likelihood makes log_likelihood/aic/bic unmeasurable:
+    None (strict-JSON null), never +/-inf (json.dumps would write the invalid
+    token ``Infinity``)."""
+    import json
+
+    detector, features_df = _fit_diag_detector()
+    detector.model.score = lambda X: float("-inf")
+    diag = detector.compute_diagnostics(features_df)
+
+    assert diag["log_likelihood"] is None
+    assert diag["aic"] is None
+    assert diag["bic"] is None
+    # Whole payload dumps as strict JSON.
+    dumped = json.dumps(diag, allow_nan=False)
+    assert "Infinity" not in dumped and "NaN" not in dumped
+
+
+def test_hmm_compute_diagnostics_finite_fit_keeps_real_aic_bic():
+    detector, features_df = _fit_diag_detector()
+    diag = detector.compute_diagnostics(features_df)
+    for key in ("log_likelihood", "aic", "bic"):
+        assert isinstance(diag[key], float) and np.isfinite(diag[key]), key
+    assert diag["bic"] != diag["aic"]
+
+
+def test_hmm_compute_diagnostics_absorbing_state_duration_is_none():
+    """An absorbing state (self-transition 1.0) has no finite expected
+    duration: None in both expected_durations_days and state_metrics, never
+    inf or 0.0."""
+    import json
+
+    detector, features_df = _fit_diag_detector()
+    tm = np.array([[1.0, 0.0, 0.0], [0.1, 0.8, 0.1], [0.2, 0.2, 0.6]])
+    detector.model.transmat_ = tm
+    diag = detector.compute_diagnostics(features_df)
+
+    lbl0 = detector.state_labels.get(0, "state_0")
+    lbl1 = detector.state_labels.get(1, "state_1")
+    assert diag["expected_durations_days"][lbl0] is None
+    assert diag["state_metrics"][lbl0]["expected_duration_days"] is None
+    assert diag["expected_durations_days"][lbl1] == pytest.approx(5.0)
+    assert diag["state_metrics"][lbl1]["expected_duration_days"] == pytest.approx(5.0)
+    json.dumps(diag, allow_nan=False)
