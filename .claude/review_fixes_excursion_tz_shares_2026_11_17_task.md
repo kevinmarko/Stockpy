@@ -11,8 +11,9 @@
 - [x] 9. `shared/trade_side.py` shared side vocabulary
 - [x] m6 test: exact 8.0 instead of the rounded 8.0224…
 - [x] Docs (architecture + testing index)
-- [ ] `make local-ci` green on the combined tree
-- [ ] Commit, push, draft PR
+- [x] `make local-ci` green on the combined tree (head 6fab431)
+- [x] Commit, push, draft PR (#1180)
+- [x] Settings census/liveness docs regenerated
 - [x] Operator: m6 test change accepted (exact 8.0)
 - [x] Operator-approved: EdgeByStrategyChart bars use the median (matches ranking)
 - [ ] Operator review of this plan
