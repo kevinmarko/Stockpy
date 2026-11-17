@@ -36,6 +36,11 @@ with the skill, the skill wins.
 
 ## When the `/rh-agentic-cycle` coordinator runs you
 
+The queue is the one the coordinator gives you, `$QUEUE` (the run's snapshot
+`$RUN_DIR/execution_queue.json`): read it wherever the skill names the queue
+file, run `.venv/bin/python3 -m execution.agentic_cycle verify-queue <run_id>`
+before the first preview and place nothing if it exits non-zero. A newer live
+queue from the daemon is not a reason to stop: it waits for the next cycle.
 Follow the skill's "Unattended cycle" section, including its speed procedure:
 one `review_equity_order` per preflight-passed intent at the preflight's
 qty/limit price, no preview of vetoed intents, no quote/position re-fetch when

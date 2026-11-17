@@ -32,7 +32,7 @@ import pytest
 
 from execution import agentic_preflight as ap
 from tests.test_agentic_preflight import cli_env, intent, queue  # noqa: F401 -- fixture
-from tests.test_agentic_preflight_regime_check import _cli_setup, ctx
+from tests.test_agentic_preflight_regime_check import _cli_setup, ctx, today_bar
 
 _ = cli_env
 
@@ -61,7 +61,7 @@ class TestRunAsMainModule:
         def canonical_reading():
             seen["main_cls"] = getattr(sys.modules["__main__"], "RegimeNow", None)
             return ap.RegimeNow(0.95, "RISK ON", as_of="2026-11-17T15:00:00+00:00",
-                                source="canonical-stub")
+                                source="canonical-stub", data_as_of=today_bar())
 
         monkeypatch.setattr(rex, "live_regime_now", canonical_reading)
         # the __main__ copy has its own _market_open_now (cli_env patched the
@@ -83,6 +83,8 @@ class TestRunAsMainModule:
         assert out["limits"]["regime_source"] == "canonical-stub"
         assert out["limits"]["hmm_risk_on_probability_now"] == 0.95
         assert out["limits"]["market_regime_now"] == "RISK ON"
+        # data_as_of survives the __main__ rebuild (a dropped field would veto regime_data_age_unknown)
+        assert out["limits"]["regime_data_as_of"] == today_bar()
         assert not any(r.startswith("regime_") for r in v["reasons"]), v["reasons"]
         assert v["passed"] is True, v["reasons"]
 
@@ -98,11 +100,12 @@ class TestRunAsMainModule:
         assert other_cls is not ap.RegimeNow
         # the copy's _regime_now_classes resolves the canonical module -> ap.RegimeNow
         monkeypatch.setattr(rex, "live_regime_now",
-                            lambda: ap.RegimeNow(0.42, "NEUTRAL", as_of="t", source="s", error=None))
+                            lambda: ap.RegimeNow(0.42, "NEUTRAL", as_of="t", source="s", error=None,
+                                                 data_as_of="2026-11-13"))
         rn = main_copy["_live_regime_now"](timeout_s=5)
         assert type(rn) is other_cls
-        assert (rn.hmm_risk_on_probability, rn.market_regime, rn.as_of, rn.source, rn.error) == \
-            (0.42, "NEUTRAL", "t", "s", None)
+        assert (rn.hmm_risk_on_probability, rn.market_regime, rn.as_of, rn.source, rn.error,
+                rn.data_as_of) == (0.42, "NEUTRAL", "t", "s", None, "2026-11-13")
 
 
 class TestStillFailsClosedOnWrongType:
@@ -193,7 +196,8 @@ class TestClockTakenAfterRegimeRead:
         assert ap.QUOTE_STALE in v["reasons"]
 
     def test_fast_read_leaves_fresh_inputs_fresh(self, cli_env, regime_on, monkeypatch, capsys):
-        monkeypatch.setattr(ap, "_live_regime_now", lambda: ap.RegimeNow(0.97, "RISK ON"))
+        monkeypatch.setattr(ap, "_live_regime_now",
+                            lambda: ap.RegimeNow(0.97, "RISK ON", data_as_of=today_bar()))
         assert ap.main(_cli_setup(cli_env)) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["run_blockers"] == []

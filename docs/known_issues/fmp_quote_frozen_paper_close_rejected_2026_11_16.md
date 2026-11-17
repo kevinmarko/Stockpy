@@ -29,6 +29,11 @@ timestamp, `FMPPaperBroker._fresh_fallback_price` reads yfinance's latest 1-minu
 through `data/market_data.py::YFinanceProvider.get_latest_trade`. That function returns the
 bar's close together with the bar's **own** start time in UTC. It never uses the fetch time:
 `get_latest_quote`'s `timestamp` is the fetch time, which cannot prove freshness.
+It returns `None` when the newest bar's US/Eastern date is not today's (2026-11-17):
+Yahoo's `period="1d"` returns the most recent *session*, so before the open or on a
+weekend it used to hand back the previous session's last bar, contradicting its own
+docstring. The broker's age check would still have rejected that bar at the default limit,
+but the helper no longer depends on its caller for that.
 
 The broker fills at that price only if the bar is itself within
 `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`. If there is no bar, the bar is stale, or yfinance errors,

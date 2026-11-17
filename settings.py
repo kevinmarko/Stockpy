@@ -1548,8 +1548,10 @@ class Settings(BaseSettings):
             "re-reads the live HMM risk-on probability and macro regime "
             "(pipeline.advisory_inputs.build_macro_dto) and vetoes every BUY when HMM "
             "risk-off (1 - risk-on) is above HMM_RISK_OFF_BLOCK_THRESHOLD, when the regime "
-            "worsened since the intent was queued (context.regime), or when either "
-            "reading is unavailable (fail closed). SELLs are never vetoed by it. "
+            "worsened since the intent was queued (context.regime), when either "
+            "reading is unavailable, or when the SPY bars behind the HMM reading are "
+            "more than agentic_preflight.REGIME_DATA_MAX_AGE_DAYS old or undated "
+            "(fail closed). SELLs are never vetoed by it. "
             "Read by each preflight run; no restart needed."
         ),
     )

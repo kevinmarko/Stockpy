@@ -9,6 +9,8 @@ risk-gate code, not from a stand-in.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -19,10 +21,21 @@ from execution import regime_explainer as rex
 AT = "2026-11-16T15:00:00+00:00"
 
 
-def dto(p=0.002, *, vix=18.0, sahm=0.1, curve=0.5, oas=3.0, unavailable=False, state="bear"):
+def bar_date(days_ago=0):
+    """A last-SPY-bar date *days_ago* before today (US/Eastern) -- the explainer
+    and its preflight section measure data age against the wall clock."""
+    return (datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=days_ago)).isoformat()
+
+
+FRESH = object()
+
+
+def dto(p=0.002, *, vix=18.0, sahm=0.1, curve=0.5, oas=3.0, unavailable=False, state="bear",
+        data_as_of=FRESH):
     return MacroEconomicDTO(yield_curve_10y_2y=curve, high_yield_oas=oas, inflation_rate=2.5,
                             vix_value=vix, sahm_rule_indicator=sahm, hmm_risk_on_probability=p,
-                            hmm_regime_state=state, data_unavailable=unavailable)
+                            hmm_regime_state=state, data_unavailable=unavailable,
+                            hmm_data_as_of=bar_date() if data_as_of is FRESH else data_as_of)
 
 
 def live(d, error=None):
@@ -174,9 +187,10 @@ class TestPreflightSection:
         assert pf["buy_vetoes_from_live_reading"] == [ap.REGIME_RISK_OFF]
 
     def test_live_regime_now_conversion(self):
-        rn = rex.live_regime_now(live(dto(0.95)))
+        rn = rex.live_regime_now(live(dto(0.95, data_as_of="2026-11-13")))
         assert isinstance(rn, ap.RegimeNow)
         assert (rn.hmm_risk_on_probability, rn.market_regime, rn.as_of) == (0.95, "RISK ON", AT)
+        assert rn.data_as_of == "2026-11-13"   # last SPY bar, not the wall clock
         failed = rex.live_regime_now(live(None, error="x"))
         assert (failed.hmm_risk_on_probability, failed.market_regime, failed.error) == (None, None, "x")
 
@@ -303,3 +317,127 @@ class TestAdvisoryWording:
             aroon_osc=60.0, garch_vol=0.18, hmm_risk_on_probability=p)
         assert phrase in text
         assert "(p=" not in text
+
+
+class TestDataAsOf:
+    """The reading is labelled with BOTH the wall clock (computed_at) and the
+    trading date of the last SPY bar the HMM was fitted on (data_as_of)."""
+
+    def test_fresh_reading_reports_both_times_and_no_warning(self, env):
+        r = rex.explain(live=live(dto(0.95)), output_dir=env)
+        h = r["hmm"]
+        assert r["computed_at"] == AT and r["data_as_of"] == bar_date()
+        assert h["computed_at"] == AT and h["as_of"] == AT
+        assert h["data_as_of"] == bar_date() and h["data_age_days"] == 0
+        assert h["data_stale"] is False and h["max_data_age_days"] == ap.REGIME_DATA_MAX_AGE_DAYS
+        assert r["agentic_preflight_regime_check"]["buy_vetoes_from_live_reading"] == []
+        assert "WARNING" not in rex.render_text(r)
+
+    def test_stale_reading_is_flagged_and_vetoed(self, env):
+        old = bar_date(ap.REGIME_DATA_MAX_AGE_DAYS + 3)
+        r = rex.explain(live=live(dto(0.95, data_as_of=old)), output_dir=env)
+        h = r["hmm"]
+        assert h["data_as_of"] == old and h["data_age_days"] == ap.REGIME_DATA_MAX_AGE_DAYS + 3
+        assert h["data_stale"] is True and "STALE" in h["freshness_note"]
+        assert r["agentic_preflight_regime_check"]["buy_vetoes_from_live_reading"] == [ap.REGIME_DATA_STALE]
+        text = rex.render_text(r)
+        assert f"data as of          : {old}" in text
+        assert "WARNING" in text and "STALE" in text and old in text
+
+    def test_unknown_data_date_is_disclosed_and_vetoed(self, env):
+        r = rex.explain(live=live(dto(0.95, data_as_of=None)), output_dir=env)
+        h = r["hmm"]
+        assert h["data_as_of"] is None and h["data_age_days"] is None and h["data_stale"] is None
+        assert r["agentic_preflight_regime_check"]["buy_vetoes_from_live_reading"] == [
+            ap.REGIME_DATA_AGE_UNKNOWN]
+        text = rex.render_text(r)
+        assert "data as of          : unavailable" in text and "UNKNOWN" in text
+
+    def test_failed_read_has_no_data_date(self, env):
+        r = rex.explain(live=live(None, error="x"), output_dir=env)
+        assert r["data_as_of"] is None and r["hmm"]["data_as_of"] is None
+        assert "WARNING" not in rex.render_text(r)
+
+
+class TestReadOnly:
+    """``read_live_regime`` (the explainer and the preflight's live read) never
+    writes the shared DB and never refits the process-wide warm HMM."""
+
+    WRITERS = ("_upsert_bars", "_upsert_macro", "_upsert_fundamentals", "upsert_fundamentals_pit",
+               "upsert_analyst_snapshot", "upsert_earnings_events", "upsert_insider_stats",
+               "upsert_sector_snapshots")
+
+    @pytest.fixture
+    def wired(self, monkeypatch):
+        """A real MacroEngine + HistoricalStore path behind build_macro_dto, with
+        offline stand-ins for FRED and the bars provider, and every HistoricalStore
+        write method replaced by a recorder."""
+        import numpy as np
+        import pandas as pd
+
+        import data.historical_store as hs
+        import data_engine
+        import pipeline.advisory_inputs as ai
+        from settings import settings
+
+        writes = []
+        for name in self.WRITERS:
+            if hasattr(hs.HistoricalStore, name):
+                monkeypatch.setattr(hs.HistoricalStore, name,
+                                    lambda self, *a, _n=name, **k: writes.append(_n) or 0)
+        idx = pd.bdate_range(end=pd.Timestamp(bar_date()), periods=320)
+        rng = np.random.default_rng(7)
+        close = 400.0 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx))))
+        spy = pd.DataFrame({"Open": close, "High": close * 1.01, "Low": close * 0.99,
+                            "Close": close, "Volume": 1e6}, index=idx)
+        macro = pd.DataFrame({"VIXCLS": 15 + rng.normal(0, 2, len(idx)),
+                              "T10Y2Y": 0.3 + rng.normal(0, 0.1, len(idx)),
+                              "BAMLH0A0HYM2": 3.5 + rng.normal(0, 0.2, len(idx)),
+                              "T10YIE": 2.2 + rng.normal(0, 0.05, len(idx))}, index=idx)
+
+        class FakeDE:
+            fred = None  # Sahm falls back -> data_unavailable; the HMM still runs
+            last_macro_raw_fabricated_keys = frozenset()
+
+            def __init__(self, *_a, **_k):
+                pass
+
+            def fetch_macro_raw(self):
+                return {"T10Y2Y": 0.3, "BAMLH0A0HYM2": 3.5, "UNRATE": 4.0, "VIXCLS": 15.0}
+
+            def fetch_macro_history(self, *_a, **_k):
+                return macro.copy()
+
+            def fetch_technical_raw(self, tickers, *_a, **_k):
+                return {t: spy.copy() for t in tickers}
+
+        class FakeProvider:
+            source_name = "test"
+
+            def get_intraday_bars(self, symbol, lookback_days=504):
+                return spy.copy()
+
+        monkeypatch.setattr(data_engine, "DataEngine", FakeDE)
+        monkeypatch.setattr(ai, "get_provider", lambda: FakeProvider())
+        monkeypatch.setattr(settings, "FRED_API_KEY", "dummy-readonly-test", raising=False)
+        monkeypatch.setattr(settings, "HISTORICAL_STORE_ENABLED", True, raising=False)
+        ai.reset_macro_engine_cache()
+        yield ai, writes
+        ai.reset_macro_engine_cache()
+
+    def test_read_live_regime_performs_no_db_writes_and_keeps_warm_hmm(self, wired):
+        ai, writes = wired
+        live_reading = rex.read_live_regime()
+        assert live_reading.error is None and live_reading.dto is not None
+        assert writes == []
+        assert live_reading.data_as_of == bar_date()
+        assert live_reading.dto.hmm_risk_on_probability is not None   # the HMM really ran
+        # the cached process-wide detector was not fitted (the read fit a copy)
+        assert ai.get_macro_engine("dummy-readonly-test")._hmm_detector.model is None
+
+    def test_default_build_still_persists(self, wired):
+        """Control: the daemon's default (persist=True) path still writes, so the
+        recorder above is really watching the writes the explainer avoids."""
+        ai, writes = wired
+        ai.build_macro_dto()
+        assert writes, "persist=True must still top up the store"

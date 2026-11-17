@@ -439,11 +439,49 @@ def build_universe_detailed(
 # Macro context (FRED + HMM second opinion)
 # ---------------------------------------------------------------------------
 
-def build_macro_dto() -> MacroEconomicDTO:
+def _last_bar_date(df: Optional[pd.DataFrame]) -> Optional[str]:
+    """ISO date (US/Eastern trading day) of *df*'s last index row, or None.
+
+    Never raises and never guesses: an empty/None frame or an index that is
+    not a date gives None. A tz-aware index (yfinance) is converted to
+    America/New_York first, so a bar is dated by its trading day, not UTC.
+    """
+    if df is None or getattr(df, "empty", True):
+        return None
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return None  # a positional index is not a date; never cast ints to 1970
+    try:
+        ts = pd.Timestamp(df.index.max())
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("America/New_York")
+        return ts.date().isoformat()
+    except Exception as exc:  # noqa: BLE001 -- reporting only, never breaks the DTO
+        logger.debug("SPY last-bar date unreadable: %s", exc)
+        return None
+
+
+def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
     """Fetch FRED macro data and build MacroEconomicDTO with HMM probability.
 
     Degrades gracefully to neutral defaults when FRED_API_KEY is absent or
     FRED is unreachable.  Never raises.
+
+    ``persist=False`` (the repo's synthetic-gate / read-only convention) makes
+    the read leave nothing durable behind: the SPY bars come from a
+    ``HistoricalStore(readonly=True)`` (a stale cache is live-fetched, never
+    upserted into ``price_bars``), and
+    ``MacroEngine.compute_hmm_risk_on_probability(persist=False)`` reads the
+    macro history straight from the DataEngine (no ``macro_history`` upsert)
+    and fits a deep copy of the process-wide warm HMM (the cached detector is
+    not refitted). Used by ``execution/regime_explainer.py`` (and so the
+    agentic preflight's live regime read). The default ``True`` is the
+    daemon's unchanged behaviour.
+
+    The DTO's ``hmm_data_as_of`` is the trading date of the last SPY bar handed
+    to the HMM (None when there was none) -- the reading's data as-of, which a
+    stale bars cache can leave days behind the wall clock.
 
     data_unavailable is set True on every branch that returns a fully or
     partially fabricated DTO (no FRED_API_KEY, an exception mid-construction,
@@ -500,7 +538,9 @@ def build_macro_dto() -> MacroEconomicDTO:
         if settings.HISTORICAL_STORE_ENABLED:
             try:
                 from data.historical_store import HistoricalStore
-                _spy_store = HistoricalStore()
+                # persist=False: a database-level read-only store, so a stale
+                # cache's top-up is live-fetched instead of upserted.
+                _spy_store = HistoricalStore(readonly=True) if not persist else HistoricalStore()
                 market = get_provider()
                 _spy_candidate = _spy_store.get_bars("SPY", lookback_days=504, provider=market)
                 if _spy_candidate is not None and not _spy_candidate.empty:
@@ -520,7 +560,12 @@ def build_macro_dto() -> MacroEconomicDTO:
             except Exception as spy_exc:
                 logger.debug("SPY history for HMM unavailable: %s", spy_exc)
 
-        hmm_result = me.compute_hmm_risk_on_probability(spy_df)
+        hmm_data_as_of = _last_bar_date(spy_df)
+        if persist:
+            # The daemon path: exactly the call made before ``persist`` existed.
+            hmm_result = me.compute_hmm_risk_on_probability(spy_df)
+        else:
+            hmm_result = me.compute_hmm_risk_on_probability(spy_df, persist=False)
         hmm_prob = hmm_result["risk_on_probability"] if hmm_result else None
         hmm_state = hmm_result["regime_state_label"] if hmm_result else None
 
@@ -550,13 +595,16 @@ def build_macro_dto() -> MacroEconomicDTO:
             hmm_risk_on_probability=hmm_prob,
             hmm_regime_state=hmm_state,
             data_unavailable=data_unavailable,
+            hmm_data_as_of=hmm_data_as_of,
         )
         logger.info(
-            "Macro DTO built — regime=%s  VIX=%.1f  HMM=%.2f  data_unavailable=%s.",
+            "Macro DTO built — regime=%s  VIX=%.1f  HMM=%.2f  data_unavailable=%s  "
+            "SPY last bar=%s.",
             dto.market_regime,
             dto.vix,
             hmm_prob if hmm_prob is not None else float("nan"),
             data_unavailable,
+            hmm_data_as_of,
         )
         return dto
 

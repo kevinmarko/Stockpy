@@ -13,7 +13,9 @@ a BUY covering a held short). An entry BUY was sized and risk-gated on the
 frozen FMP price, so it keeps the stale-quote rejection (2026-11-17).
 
 Also covers YFinanceProvider.get_latest_trade(): the real bar timestamp,
-honest None on no data.
+honest None on no data, and None when Yahoo's period="1d" hands back the
+previous session's bars (before the open, weekends): only a bar dated today in
+US/Eastern counts (2026-11-17).
 """
 import asyncio
 import time
@@ -28,6 +30,8 @@ from execution.broker_base import OrderIntent, OrderSide, OrderStatus, OrderType
 from execution.fmp_paper_broker import FMPPaperBroker
 
 _LATEST_TRADE = "data.market_data.YFinanceProvider.get_latest_trade"
+# A moment in the 2026-11-16 US/Eastern session the fixture bars below are from.
+_SAME_SESSION_NOW = datetime(2026, 11, 16, 20, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture(autouse=True)
@@ -241,15 +245,57 @@ class TestGetLatestTrade:
         )
         df = pd.DataFrame({"Close": [19.20, 19.21]}, index=idx)
         with patch("yfinance.Ticker", return_value=self._ticker(df)):
-            price, ts = YFinanceProvider().get_latest_trade("ET")
+            price, ts = YFinanceProvider().get_latest_trade("ET", now=_SAME_SESSION_NOW)
         assert price == pytest.approx(19.21)
         assert ts == datetime(2026, 11, 16, 19, 35, tzinfo=timezone.utc)
 
     def test_tz_naive_index_is_treated_as_utc(self):
         df = pd.DataFrame({"Close": [5.0]}, index=pd.DatetimeIndex(["2026-11-16 19:35:00"]))
         with patch("yfinance.Ticker", return_value=self._ticker(df)):
-            _, ts = YFinanceProvider().get_latest_trade("X")
+            _, ts = YFinanceProvider().get_latest_trade("X", now=_SAME_SESSION_NOW)
         assert ts == datetime(2026, 11, 16, 19, 35, tzinfo=timezone.utc)
+
+    def test_previous_session_bar_before_the_open_returns_none(self):
+        # Yahoo's period="1d" before the open returns YESTERDAY's session: the
+        # last bar (16:00 ET on 11-16) must not come back as "today's trade".
+        idx = pd.DatetimeIndex(
+            ["2026-11-16 15:58:00", "2026-11-16 15:59:00"], tz="America/New_York"
+        )
+        df = pd.DataFrame({"Close": [19.20, 19.21]}, index=idx)
+        before_open = datetime(2026, 11, 17, 13, 0, tzinfo=timezone.utc)  # 08:00 ET 11-17
+        with patch("yfinance.Ticker", return_value=self._ticker(df)):
+            assert YFinanceProvider().get_latest_trade("ET", now=before_open) is None
+
+    def test_weekend_returns_friday_session_as_none(self):
+        idx = pd.DatetimeIndex(["2026-11-13 15:59:00"], tz="America/New_York")  # Friday
+        df = pd.DataFrame({"Close": [19.21]}, index=idx)
+        saturday = datetime(2026, 11, 14, 15, 0, tzinfo=timezone.utc)
+        with patch("yfinance.Ticker", return_value=self._ticker(df)):
+            assert YFinanceProvider().get_latest_trade("ET", now=saturday) is None
+
+    def test_today_is_the_us_eastern_date_not_the_utc_date(self):
+        # 2026-11-16 19:59 ET is 2026-11-17 00:59 UTC: still the 11-16 ET session.
+        idx = pd.DatetimeIndex(["2026-11-16 19:59:00"], tz="America/New_York")
+        df = pd.DataFrame({"Close": [19.21]}, index=idx)
+        after_utc_midnight = datetime(2026, 11, 17, 1, 0, tzinfo=timezone.utc)
+        with patch("yfinance.Ticker", return_value=self._ticker(df)):
+            out = YFinanceProvider().get_latest_trade("ET", now=after_utc_midnight)
+        assert out is not None and out[0] == pytest.approx(19.21)
+
+    def test_default_now_is_the_current_time(self):
+        # No `now`: a bar stamped a minute ago is today's, one from 3 days ago is not.
+        fresh = pd.Timestamp.now(tz="UTC").floor("min") - pd.Timedelta(minutes=1)
+        df = pd.DataFrame({"Close": [7.0]}, index=pd.DatetimeIndex([fresh]))
+        with patch("yfinance.Ticker", return_value=self._ticker(df)):
+            # A bar a minute old can straddle US/Eastern midnight only in that minute.
+            out = YFinanceProvider().get_latest_trade("X")
+        if fresh.tz_convert("America/New_York").date() == pd.Timestamp.now(
+            tz="America/New_York"
+        ).date():
+            assert out is not None and out[0] == pytest.approx(7.0)
+        old = pd.DataFrame({"Close": [7.0]}, index=pd.DatetimeIndex([fresh - pd.Timedelta(days=3)]))
+        with patch("yfinance.Ticker", return_value=self._ticker(old)):
+            assert YFinanceProvider().get_latest_trade("X") is None
 
     @pytest.mark.parametrize(
         "df",

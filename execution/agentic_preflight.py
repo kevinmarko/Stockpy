@@ -53,7 +53,10 @@
 # settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED, default False), every BUY is
 # vetoed on HMM risk-off above HMM_RISK_OFF_BLOCK_THRESHOLD, on a regime that
 # worsened since the intent was queued (``context.regime``), or when either
-# reading is unavailable. SELLs are never vetoed by it. The CLI reads the
+# reading is unavailable. 2026-11-17: also when the SPY bars the live HMM was
+# fitted on end more than REGIME_DATA_MAX_AGE_DAYS before ``now`` or their end
+# date is unknown (``RegimeNow.data_as_of``; a stale bars cache used to be
+# labelled with the read's wall-clock time). SELLs are never vetoed by it. The CLI reads the
 # regime before taking ``now`` (the read can take minutes, and every age is
 # measured from ``now``), skips the read when the queue holds no BUY, and
 # accepts the reading's ``RegimeNow`` from either copy of this module (under
@@ -186,6 +189,23 @@ REGIME_UNAVAILABLE = "regime_unavailable"
 REGIME_RISK_OFF = "regime_risk_off"
 REGIME_FLIPPED_RISK_OFF = "regime_flipped_risk_off"
 REGIME_FLIP_UNVERIFIABLE = "regime_flip_unverifiable"
+# The live HMM probability was fitted on SPY bars whose last trading date is
+# more than REGIME_DATA_MAX_AGE_DAYS old (a stale bars cache), or that date is
+# unknown. ``RegimeNow.as_of`` is only the wall-clock time the reading was
+# taken; ``RegimeNow.data_as_of`` is what the reading actually describes.
+REGIME_DATA_STALE = "regime_data_stale"
+REGIME_DATA_AGE_UNKNOWN = "regime_data_age_unknown"
+
+#: Oldest acceptable last SPY bar behind the live HMM reading, in calendar days
+#: before today (US/Eastern). 5 covers a normal weekend (Friday's bar read on
+#: Monday = 3), a Monday-holiday weekend read before Tuesday's open (4) and a
+#: Good Friday weekend (Thursday's bar on Monday = 4), with one day of slack;
+#: by 6 at least three regular sessions have no bar, which is a stale cache or
+#: a dead feed, not a calendar gap. Calendar days rather than a trading-day
+#: count because no exchange calendar is a dependency here (pandas'
+#: USFederalHolidayCalendar is not the NYSE calendar). A module constant, not a
+#: setting (feature freeze).
+REGIME_DATA_MAX_AGE_DAYS = 5
 
 #: The macro regime labels ``dto_models.MacroEconomicDTO.market_regime`` can
 #: return, ranked from most risk-on (0) to most risk-off. A label not in this
@@ -881,9 +901,16 @@ class RegimeNow:
     """
     hmm_risk_on_probability: Optional[float]
     market_regime: Optional[str]
+    # Wall-clock time the reading was TAKEN (not what it describes).
     as_of: Optional[str] = None
     source: Optional[str] = None
     error: Optional[str] = None
+    # ISO trading date of the last SPY bar the HMM was fitted on
+    # (``MacroEconomicDTO.hmm_data_as_of``); None = unknown. Read by
+    # :func:`regime_level_reasons`' staleness veto. Last field, with a default,
+    # so existing positional/keyword constructions are unchanged; it flows
+    # through ``_live_regime_now``'s field-by-field rebuild like every field.
+    data_as_of: Optional[str] = None
 
 
 def _probability(x: Any) -> Optional[float]:
@@ -900,18 +927,69 @@ def _regime_label(x: Any) -> Optional[str]:
     return label if label in REGIME_RANK else None
 
 
-def regime_level_reasons(regime_now: RegimeNow, block_threshold: Optional[float]) -> List[str]:
+def _bar_date(x: Any) -> Optional[date]:
+    """A trading date from ``"YYYY-MM-DD"``, a date, or a timestamp (taken in
+    US/Eastern); None when unparseable. Never raises."""
+    if isinstance(x, datetime):
+        return _et_date(x if x.tzinfo else x.replace(tzinfo=timezone.utc))
+    if isinstance(x, date):
+        return x
+    if not isinstance(x, str) or not x.strip():
+        return None
+    text = x.strip()
+    try:
+        return date.fromisoformat(text)          # a plain date: already a trading day
+    except ValueError:
+        pass
+    dt = _parse_dt(text)
+    return _et_date(dt) if dt is not None else None
+
+
+def _et_date(dt: datetime) -> date:
+    """*dt*'s calendar date in America/New_York (UTC's if the zone is unavailable)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.astimezone(ZoneInfo("America/New_York")).date()
+    except Exception:  # noqa: BLE001 -- no tz database: UTC is the honest fallback
+        return dt.astimezone(timezone.utc).date()
+
+
+def regime_data_age_days(data_as_of: Any, now: Optional[datetime] = None) -> Optional[int]:
+    """Calendar days from the reading's last SPY bar (``data_as_of``) to *now*'s
+    US/Eastern date; None when the date is missing, unparseable or in the future."""
+    bar = _bar_date(data_as_of)
+    if bar is None:
+        return None
+    now = now if now is not None else datetime.now(timezone.utc)
+    age = (_et_date(now if now.tzinfo else now.replace(tzinfo=timezone.utc)) - bar).days
+    return age if age >= 0 else None
+
+
+def regime_level_reasons(regime_now: RegimeNow, block_threshold: Optional[float], *,
+                         now: Optional[datetime] = None,
+                         max_data_age_days: int = REGIME_DATA_MAX_AGE_DAYS) -> List[str]:
     """BUY vetoes from the live HMM reading alone (no decision context).
 
     Same comparison as ``PreTradeRiskGate.hmm_regime_check`` (strict ``>``), but
     an unavailable probability or threshold vetoes (:data:`REGIME_UNAVAILABLE`)
-    where the daemon's gate skips the check.
+    where the daemon's gate skips the check. A usable probability also vetoes,
+    fail closed, when the SPY bars it was fitted on end more than
+    ``max_data_age_days`` before *now* (:data:`REGIME_DATA_STALE`) or their end
+    date is unknown (:data:`REGIME_DATA_AGE_UNKNOWN`): an old reading labelled
+    with today's wall clock is not today's regime. *now* defaults to the wall
+    clock.
     """
     p_now = _probability(regime_now.hmm_risk_on_probability)
     thr = _num(block_threshold)
     if p_now is None or thr is None:
         return [REGIME_UNAVAILABLE]
-    return [REGIME_RISK_OFF] if (1.0 - p_now) > thr else []
+    reasons = [REGIME_RISK_OFF] if (1.0 - p_now) > thr else []
+    age = regime_data_age_days(getattr(regime_now, "data_as_of", None), now)
+    if age is None:
+        reasons.append(REGIME_DATA_AGE_UNKNOWN)
+    elif age > max_data_age_days:
+        reasons.append(REGIME_DATA_STALE)
+    return reasons
 
 
 def regime_flip_reasons(context: Any, regime_now: RegimeNow,
@@ -946,9 +1024,10 @@ def regime_flip_reasons(context: Any, regime_now: RegimeNow,
 
 def regime_veto_reasons(context: Any, regime_now: RegimeNow, *,
                         block_threshold: Optional[float],
-                        flip_threshold: Optional[float]) -> List[str]:
+                        flip_threshold: Optional[float],
+                        now: Optional[datetime] = None) -> List[str]:
     """Every regime veto for one BUY: :func:`regime_level_reasons` + :func:`regime_flip_reasons`."""
-    return list(dict.fromkeys(regime_level_reasons(regime_now, block_threshold)
+    return list(dict.fromkeys(regime_level_reasons(regime_now, block_threshold, now=now)
                               + regime_flip_reasons(context, regime_now, flip_threshold)))
 
 
@@ -1368,7 +1447,9 @@ def preflight(
     (default ``settings.HMM_RISK_OFF_BLOCK_THRESHOLD``) and ``hmm_flip_threshold``
     (default ``settings.HMM_RISK_ON_DOWNGRADE_THRESHOLD``):
     :data:`REGIME_RISK_OFF`, :data:`REGIME_FLIPPED_RISK_OFF`, and, fail closed,
-    :data:`REGIME_UNAVAILABLE` / :data:`REGIME_FLIP_UNVERIFIABLE`.
+    :data:`REGIME_UNAVAILABLE` / :data:`REGIME_FLIP_UNVERIFIABLE` /
+    :data:`REGIME_DATA_STALE` / :data:`REGIME_DATA_AGE_UNKNOWN` (the HMM's last
+    SPY bar older than :data:`REGIME_DATA_MAX_AGE_DAYS` before ``now``, or unknown).
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     mode = str(queue.get("mode") or "off")
@@ -1536,7 +1617,7 @@ def preflight(
         if regime_check and side == "buy":
             v.reasons.extend(regime_veto_reasons(ctx_raw, regime_now,
                                                  block_threshold=regime_block_thr,
-                                                 flip_threshold=regime_flip_thr))
+                                                 flip_threshold=regime_flip_thr, now=now))
 
         holding = account.positions.get(symbol) if account.positions is not None else None
         if side == "sell" and account.positions is None:
@@ -1731,6 +1812,10 @@ def preflight(
             "regime_as_of": regime_now.as_of,
             "regime_source": regime_now.source,
             "regime_error": regime_now.error,
+            # What the reading describes (last SPY bar), vs regime_as_of (when it was taken).
+            "regime_data_as_of": regime_now.data_as_of,
+            "regime_data_age_days": regime_data_age_days(regime_now.data_as_of, now),
+            "regime_data_max_age_days": REGIME_DATA_MAX_AGE_DAYS,
         })
 
     return PreflightReport(

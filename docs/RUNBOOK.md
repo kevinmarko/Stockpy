@@ -1492,6 +1492,8 @@ to the phone, and it never feeds the burn-in review (`execution/agentic_review.p
 .venv/bin/python3 -m execution.agentic_dryrun preflight <dryrun_id> [--assume-market-open]
 #   (run the rh-research-scout / rh-strategy-analyst agents on the printed run_dir)
 .venv/bin/python3 -m execution.agentic_dryrun validate <dryrun_id>
+.venv/bin/python3 -m execution.agentic_dryrun guard <dryrun_id>   # before/after any step with live read calls
+.venv/bin/python3 -m execution.agentic_dryrun end <dryrun_id>     # ALWAYS last: lets real cycles start again
 .venv/bin/python3 -m execution.agentic_dryrun paths <dryrun_id>
 ```
 
@@ -1504,8 +1506,16 @@ to the phone, and it never feeds the burn-in review (`execution/agentic_review.p
   as stale.
 - Outside regular hours the real preflight blocks with `market_closed`; `--assume-market-open`
   overrides only that check, and says so in the manifest and the sandbox `preflight.json`.
-- `create`, `preflight` and `validate` refuse (exit 3) while a real `/rh-agentic-cycle` is running,
-  or when the cycle state can't be read.
+- `create`, `preflight`, `validate` and `guard` refuse (exit 3) while a real `/rh-agentic-cycle` is
+  running, or when the cycle state can't be read. The other direction: from `create` until `end`
+  the dry run holds `<sandbox>/active.json`, and the real cycle's gate skips with `dryrun_active`
+  (a normal skip, no push) while it is live, because the project-wide MCP capture hook would file
+  the dry run's Robinhood reads into the real cycle's inputs. A dry run that dies without `end`
+  stops blocking on its own: the marker is stale 30 min after its last heartbeat (`create`,
+  `guard`, `preflight` and `validate` refresh it) and 90 min after `create` at the latest
+  (`ACTIVE_STALE_AFTER_MINUTES` / `ACTIVE_MAX_LIFETIME_MINUTES`; no pid check, because every step
+  is its own short-lived process). To release it at once: `python -m execution.agentic_dryrun end
+  <dryrun_id>`.
 - A dry-run "passed" is not "this trade would pass": the sandbox ledgers are empty, so same-day
   dedup, the ledger half of the decline cooldown and the pending-approval dollar fallback never
   run (`ledger_checks_exercised: false`, `unexercised_vetoes` in the output; fixture inputs and
@@ -1709,6 +1719,20 @@ loaded again: `./scripts/install_agentic_timers.command` (it unloads the old
 copy and loads the new one; `--check` first if you want to see what it will
 report). Nothing in the repo reloads launchd for you.
 
+**Queue snapshot.** `begin` copies the queue it gated into the run folder,
+`$OUTPUT_DIR/agentic/<run_id>/execution_queue.json` (sha256 and `generated_at`
+in `cycle.json`'s `queue_snapshot`), before `cycle.json` exists. Every stage
+reads that copy: the preflight (`--queue`), the Scout and Analyst, the
+research validator, the Trader (`python -m execution.agentic_cycle
+verify-queue <run_id>` before its first preview) and the summary push. So when
+the daemon rewrites the live queue mid-cycle, the cycle carries on with the
+queue it was started for and places only what that queue's preflight passed;
+the new queue gets its own cycle on a later tick. `verify-queue` refuses (the
+Trader places nothing and the cycle fails) when the snapshot is missing,
+modified or a dry-run queue, or when a newer live queue says the kill switch is
+on or the mode is `off`. If the snapshot can't be written, `begin` exits 2,
+records the cycle as failed at stage `begin` and pushes one alert; nothing runs.
+
 **Queue age.** The daemon rewrites `execution_queue.json` about once an hour
 (`run_id`s ~:33 past the hour). The cycle starts only while the queue is at most
 65 minutes old (`DEFAULT_STALE_AFTER_MINUTES` 75 minus
@@ -1734,7 +1758,12 @@ orders but every one failed the daemon's risk gate; the JSON line's
 HMM regime model is risk-off), `no_placeable_intents` (live queue: orders passed the gate but none is `allow_place`; `not_placeable_reasons` counts why, e.g. `{"notional_cap_unset": 2}` when no per-order cap is set), `no_actionable_intents` (the queue has no orders at all),
 `already_handled` (one cycle per queue; a failed one is not retried, the next
 daemon queue gets a new run), `all_intents_handled` (every order was already
-sent today or awaits your tap), `cycle_in_progress`, `state_unavailable`.
+sent today or awaits your tap), `dryrun_active` (an `/rh-agentic-dryrun` is in
+progress; the JSON line names its `dryrun_id`; see "Agentic dry run" above),
+`cycle_in_progress`, `state_unavailable`. `gate_blocked_checks` counts only
+risk-gate checks: `notional_cap_unset`, which the queue builder adds to every
+live intent when no per-order cap is set, appears only in
+`not_placeable_reasons`.
 
 **When a cycle fails** you get one high-priority push ("Agentic cycle
 stopped"). Details: `$OUTPUT_DIR/agentic/<run_id>/cycle.json` (each stage's

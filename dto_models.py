@@ -306,7 +306,8 @@ class MacroEconomicDTO(BaseDTO):
                  vix_value: float = 15.0, hmm_risk_on_probability: Optional[float] = None,
                  hmm_regime_state: Optional[str] = None,
                  data_unavailable: bool = False,
-                 sahm_used_fallback: Optional[bool] = None):
+                 sahm_used_fallback: Optional[bool] = None,
+                 hmm_data_as_of: Optional[str] = None):
         self.date = date if date is not None else datetime.now()
         self.sahm_rule_indicator = sahm_rule_indicator
         self.yield_curve: float = self._to_float(yield_curve_10y_2y) # Yield spread (Negative = Inverted)
@@ -344,6 +345,17 @@ class MacroEconomicDTO(BaseDTO):
         # data_unavailable above already carries this for the safety logic.
         self.sahm_used_fallback: Optional[bool] = (
             None if sahm_used_fallback is None else bool(sahm_used_fallback)
+        )
+        # Reporting-only: ISO date ("YYYY-MM-DD", US/Eastern trading day) of
+        # the last SPY bar handed to the HMM that produced
+        # hmm_risk_on_probability -- the reading's DATA as-of, as opposed to
+        # ``date`` (when this DTO was built). None when no SPY history was
+        # available or the caller did not say (never a guessed "today"). Set
+        # by pipeline/advisory_inputs.py::build_macro_dto; read by the regime
+        # explainer and the agentic preflight's staleness veto. Not read by
+        # killSwitch/market_regime.
+        self.hmm_data_as_of: Optional[str] = (
+            str(hmm_data_as_of) if hmm_data_as_of else None
         )
 
     @property

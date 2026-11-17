@@ -24,6 +24,14 @@ To audit the regime model, use the following CLI command:
 python -m scripts.audit_regime_model
 ```
 
+The text report's per-state table is the walk-forward one (`validation/regime_diagnostics.py`,
+causal). The `model_diagnostics` block in `--json` output comes from
+`HMMRegimeDetector.compute_diagnostics()` and is **in-sample and smoothed**: the model is fit on
+the full window and each day's state is the argmax of hmmlearn's forward-backward posteriors over
+that whole window, so it uses data after the day. Read it as a fit audit (AIC/BIC, durations,
+how the states separate returns), not as tradeable per-regime performance. A state's
+`sharpe_ratio` there is `null` when its volatility is below `1e-12` (unmeasurable, never `0.0`).
+
 ## Testing
 `tests/test_audit_regime_model.py` covers the audit CLI itself (distinct from
 `tests/test_regime_diagnostics.py`, which covers the underlying

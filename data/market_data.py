@@ -255,7 +255,9 @@ class YFinanceProvider(MarketDataProvider):
             logger.error("YFinanceProvider.get_latest_quote(%s) failed: %s", symbol, exc)
             raise MarketDataError(f"yfinance quote fetch failed for {symbol}: {exc}") from exc
 
-    def get_latest_trade(self, symbol: str) -> Optional[Tuple[float, datetime]]:
+    def get_latest_trade(
+        self, symbol: str, *, now: Optional[datetime] = None
+    ) -> Optional[Tuple[float, datetime]]:
         """Last traded price with its REAL timestamp, from today's 1-minute bars.
 
         Unlike ``get_latest_quote`` (whose ``timestamp`` is the fetch time,
@@ -267,6 +269,12 @@ class YFinanceProvider(MarketDataProvider):
 
         Returns ``None`` (never raises) when there are no bars today (market
         closed, unknown symbol, outage) or the close is not a positive number.
+        "Today" is the US/Eastern calendar date of ``now`` (default: the
+        current time): Yahoo's ``period="1d"`` returns the most recent
+        SESSION's bars, so before the open (or on a weekend/holiday) it hands
+        back the previous session's last bar. That bar's US/Eastern date is
+        not today, so it returns None rather than a stale ``(price, ts)``.
+        A tz-naive bar index is read as UTC.
         """
         try:
             import yfinance as yf  # type: ignore
@@ -282,6 +290,17 @@ class YFinanceProvider(MarketDataProvider):
                 return None
             ts = pd.Timestamp(close.index[-1])
             ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            now_ts = pd.Timestamp(now if now is not None else datetime.now(timezone.utc))
+            now_ts = now_ts.tz_localize("UTC") if now_ts.tzinfo is None else now_ts
+            bar_day_et = ts.tz_convert("America/New_York").date()
+            today_et = now_ts.tz_convert("America/New_York").date()
+            if bar_day_et != today_et:
+                logger.info(
+                    "YFinanceProvider.get_latest_trade(%s): newest 1-minute bar is from %s "
+                    "(US/Eastern), not today %s -- no trade today",
+                    symbol, bar_day_et, today_et,
+                )
+                return None
             return price, ts.to_pydatetime()
         except Exception as exc:  # noqa: BLE001 - honest None, never a crash
             logger.warning("YFinanceProvider.get_latest_trade(%s) failed: %s", symbol, exc)

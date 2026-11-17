@@ -65,7 +65,7 @@ dependency upgrade re-introduced the old call signature.
 | Failure | Behaviour |
 |---------|-----------|
 | `arch` library API break (method= kwarg) | Falls back to 20-day historical std. Warning logged. Edge signal still computed from `edge_ratio`. |
-| `edge_ratio` not available | 0 pts from edge component — module still computes GARCH penalty. |
+| `edge_ratio` not available | 0 pts from edge component — module still computes GARCH penalty. In the daemon (`pipeline/production_steps.py::StrategyEvalStep`) the dashboard's `Edge Ratio` is NaN until `EvaluationEngine.evaluate_portfolio` measures a real trade (`MISSING_EDGE_RATIO`, 2026-11-17; it used to be a fabricated `0.0`). Both scoring paths treat NaN exactly as the old `0.0`: the vectorized input fills NaN with `0.0`, and `compute()` scores only `edge_ratio > 0.0`. |
 | Insufficient price history (< 20 bars) | GARCH estimator returns NaN → no GARCH penalty applied. Module does not fabricate a score. |
 | `garch_vol` between 0.25 and 0.40 | No penalty applied — the 0.40 threshold is intentionally conservative to avoid false positives on legitimately volatile growth stocks. |
 

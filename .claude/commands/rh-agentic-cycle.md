@@ -35,12 +35,22 @@ agent's prompt below so no agent re-resolves it.
 
 - Exit code **3** = skip (mode off, kill switch, market closed or about to
   close, stale queue, empty queue, every intent blocked by the daemon's risk
-  gate, nothing placeable, already handled, or another cycle running). Print
+  gate, nothing placeable, already handled, an agentic dry run in progress
+  (`dryrun_active`), or another cycle running). Print
   the reason in one line (with `gate_blocked_checks` / `not_placeable_reasons`
   when present) and end. A skip
   is not a failure; send nothing.
-- Exit code **0** prints `run_id` and `mode` (`review` or `live`). Use both
-  below. The run folder is `$OUTPUT_DIR/agentic/<run_id>/`.
+- Exit code **2** = the queue snapshot could not be written, so the cycle was
+  not started; `begin` already recorded the failure and sent the one alert.
+  Print the error in one line and end.
+- Exit code **0** prints `run_id`, `mode` (`review` or `live`) and `queue`.
+  Use them below. The run folder is `$OUTPUT_DIR/agentic/<run_id>/` (`$RUN_DIR`)
+  and `queue` is **this cycle's queue snapshot**, `$RUN_DIR/execution_queue.json`
+  (`$QUEUE`): the exact queue the gate passed, copied into the run folder.
+  **Every stage reads `$QUEUE`, never the live queue file**: the daemon
+  rewrites the live one about hourly and may do so mid-cycle. The snapshot is
+  what the preflight checks and what the Trader places; a newer live queue
+  waits for the next cycle.
 
 ## 2. Run the stages: risk first, then research, then the Trader
 
@@ -65,8 +75,10 @@ Tell every agent below that it is running inside the unattended cycle and that
 its final report must be **five lines or fewer**.
 
 **Pass the resolved context into every agent prompt** so none re-resolves it:
-`$OUTPUT_DIR`, the run folder `$OUTPUT_DIR/agentic/<run_id>/` (as `$RUN_DIR`) and
-the Agentic account number (the Risk Manager finds it with `get_accounts`; pass
+`$OUTPUT_DIR`, the run folder `$OUTPUT_DIR/agentic/<run_id>/` (as `$RUN_DIR`),
+the queue snapshot `$RUN_DIR/execution_queue.json` (as `$QUEUE`; tell each agent
+to read it wherever its instructions name the queue, and never the live queue
+in `$OUTPUT_DIR`) and the Agentic account number (the Risk Manager finds it with `get_accounts`; pass
 it on to the Scout, Analyst and Trader from its saved
 `$RUN_DIR/inputs/portfolio.json`). Also tell the Risk Manager, Scout and Analyst
 that every Robinhood/investyo MCP response is captured automatically during a
@@ -93,8 +105,10 @@ from this cycle's quotes, and an unpriced open BUY vetoes every BUY as
 `open_orders_unavailable`) **and** `earnings.json` in this run's own folder
 `$OUTPUT_DIR/agentic/<run_id>/inputs/` (never the shared `agentic/inputs/`);
 **always** build `earnings.json` from `get_earnings_calendar` for every BUY
-symbol in the queue and run the preflight with
-`--open-orders $OUTPUT_DIR/agentic/<run_id>/inputs/open_orders.json --earnings $OUTPUT_DIR/agentic/<run_id>/inputs/earnings.json --blackout-days 2`
+symbol in `$QUEUE` and run the preflight with
+`--queue $QUEUE --open-orders $OUTPUT_DIR/agentic/<run_id>/inputs/open_orders.json --earnings $OUTPUT_DIR/agentic/<run_id>/inputs/earnings.json --blackout-days 2`
+(`--queue $QUEUE` is required: without it the preflight reads the live queue,
+and a daemon rewrite would file its result under another run)
 (besides the earnings blackout it enforces the BUY-only trade-quality checks:
 spread, run-up since the signal, open order for the symbol, recent decline, sector
 limit, daily loss; a missing input vetoes the BUY); and, after saving `positions.json` and
@@ -131,10 +145,10 @@ only those client_order_ids / symbols:
 | `scout` | `rh-research-scout` | write `research.json` for the passed symbols; no discovery scans and do not load the `agentic-discovery` skill; do not add anything to `watchlist.txt` (no operator is here to name a symbol) |
 | `analyst` | `rh-strategy-analyst` | write `theses.json` for the passed client_order_ids, citing each intent's queue `context` first; don't wait for `research.json` (the Scout is running alongside — cite it only if it is already there); **skip `get_recommendation`** in this unattended cycle and cite each intent's queue `context` instead |
 
-When both have returned, validate once:
+When both have returned, validate once, against the snapshot:
 
 ```bash
-.venv/bin/python3 -m execution.agentic_research validate
+.venv/bin/python3 -m execution.agentic_research validate --queue $QUEUE
 ```
 
 - `scout` artifact check: `research.json` exists in the run folder and the
@@ -158,10 +172,20 @@ previewed, sent to the phone, and skipped. Record `trader` completed.
 The `robinhood-execution` skill applies, with these overrides for an
 unattended cycle:
 
-- **Do not trigger a daemon run.** Skip Prerequisites step 3's refresh and use
-  `$OUTPUT_DIR/execution_queue.json` as it is. If its `generated_at` differs
-  from this cycle's `queue_generated_at` (in `cycle.json`), place nothing and
-  report it as a failure.
+- **Do not trigger a daemon run.** Skip Prerequisites step 3's refresh. This
+  cycle's queue is its snapshot `$QUEUE` (`$RUN_DIR/execution_queue.json`):
+  wherever the skill reads the queue file (the dry-run guard, step 1,
+  `read_preflight_for_queue`, `load_run_artifacts`), read `$QUEUE` instead,
+  never the live file in `$OUTPUT_DIR`.
+- **Before the first preview, check the queue's identity:**
+  `.venv/bin/python3 -m execution.agentic_cycle verify-queue <run_id>`.
+  Exit 0 = the snapshot is intact and its `generated_at` is this cycle's
+  `queue_generated_at`. Any non-zero exit (snapshot missing, modified or for
+  another queue; a dry-run queue; or a newer live queue that says the
+  platform is paused or the mode is off) → place nothing and report it as a
+  failure with its `reason`. A newer live queue on its own is NOT a failure:
+  the snapshot is what the preflight checked and what you place; the newer
+  queue waits for the next cycle.
 - Run every Python command from the repo root with `.venv/bin/python3`, never
   a bare `python3`.
 - `review` mode: preview only, as the skill says. Never call `place_equity_order`.
