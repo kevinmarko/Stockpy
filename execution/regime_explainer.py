@@ -203,6 +203,17 @@ def _hmm_section(f: Mapping[str, Any], live: LiveRegime, dto: Any) -> Dict[str, 
     p = f["hmm_risk_on_probability"]
     thr = _finite(_setting("HMM_RISK_OFF_BLOCK_THRESHOLD"))
     risk_off = (1.0 - p) if p is not None else None
+    risk_off_basis = "1 - risk-on"
+    # HMM_GATE_BEAR_STATE_ONLY: the gate compares P(bear) only, so the
+    # report states that number (falls back to 1 - risk-on like the gate).
+    if p is not None and _setting("HMM_GATE_BEAR_STATE_ONLY") is True:
+        raw = getattr(dto, "hmm_risk_off_probability", None)
+        bear_only = _prob(raw) if isinstance(raw, (int, float)) else None
+        if bear_only is not None:
+            risk_off = bear_only
+            risk_off_basis = "P(bear) only"
+        else:
+            risk_off_basis = "1 - risk-on (bear-only value unavailable)"
     blocked: Optional[bool] = None
     if p is None:
         arithmetic = ("HMM risk-on probability unavailable: the daemon's hmm_regime gate SKIPS "
@@ -212,12 +223,15 @@ def _hmm_section(f: Mapping[str, Any], live: LiveRegime, dto: Any) -> Dict[str, 
         arithmetic = "HMM_RISK_OFF_BLOCK_THRESHOLD unavailable"
     else:
         blocked = risk_off > thr  # the gate's own comparison (strict >)
-        arithmetic = (f"risk-off {risk_off:.3f} = 1 - risk-on {p:.3f} "
+        basis_text = (f"1 - risk-on {p:.3f}" if risk_off_basis == "1 - risk-on"
+                      else risk_off_basis)
+        arithmetic = (f"risk-off {risk_off:.3f} = {basis_text} "
                       f"{'>' if blocked else '<='} block threshold {thr:.2f} -> new BUYs "
                       f"{'BLOCKED' if blocked else 'allowed'} by the hmm_regime gate")
     return {
         "risk_on_probability": p,
         "risk_off_probability": round(risk_off, 6) if risk_off is not None else None,
+        "risk_off_basis": risk_off_basis,
         "dominant_state": f["hmm_regime_state"],
         "as_of": live.computed_at,
         "source": live.source,
@@ -502,7 +516,8 @@ def render_text(report: Mapping[str, Any]) -> str:
     lines = [f"Regime explainer (computed {report.get('computed_at')})", ""]
     lines.append("HMM")
     lines.append(f"  risk-on probability : {_fmt(hmm.get('risk_on_probability'))}")
-    lines.append(f"  risk-off probability: {_fmt(hmm.get('risk_off_probability'))}  (= 1 - risk-on)")
+    lines.append(f"  risk-off probability: {_fmt(hmm.get('risk_off_probability'))}  "
+                 f"(= {hmm.get('risk_off_basis') or '1 - risk-on'})")
     lines.append(f"  dominant state      : {hmm.get('dominant_state') or UNAVAILABLE}")
     lines.append(f"  as of / source      : {hmm.get('as_of')} / {hmm.get('source')}")
     if hmm.get("read_error"):

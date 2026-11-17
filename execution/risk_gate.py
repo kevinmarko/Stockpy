@@ -167,6 +167,7 @@ class PreTradeRiskGate:
         daily_loss_limit_pct: Optional[float] = None,
         max_order_rate_per_min: Optional[int] = None,
         hmm_risk_off_block_threshold: Optional[float] = None,
+        hmm_gate_bear_state_only: Optional[bool] = None,
         enforce_market_hours: Optional[bool] = None,
         require_validation_report: bool = False,
         side_effects: bool = True,
@@ -196,6 +197,13 @@ class PreTradeRiskGate:
             hmm_risk_off_block_threshold
             if hmm_risk_off_block_threshold is not None
             else settings.HMM_RISK_OFF_BLOCK_THRESHOLD
+        )
+        # True: hmm_regime measures risk-off as P(bear) only, so "sideways"
+        # no longer blocks BUYs. False (default): 1 - P(bull), unchanged.
+        self.hmm_gate_bear_state_only = (
+            bool(hmm_gate_bear_state_only)
+            if hmm_gate_bear_state_only is not None
+            else bool(getattr(settings, "HMM_GATE_BEAR_STATE_ONLY", False))
         )
         self.enforce_market_hours = (
             enforce_market_hours
@@ -523,13 +531,29 @@ class PreTradeRiskGate:
     def hmm_regime_check(
         self, intent: OrderIntent, context: RiskContext
     ) -> RiskCheckResult:
-        """Block new longs when HMM risk-off probability > HMM_RISK_OFF_BLOCK_THRESHOLD."""
+        """Block new longs when HMM risk-off probability > HMM_RISK_OFF_BLOCK_THRESHOLD.
+
+        Risk-off is 1 - P(bull) by default, which counts the "sideways"
+        state as risk-off. With hmm_gate_bear_state_only (settings
+        HMM_GATE_BEAR_STATE_ONLY) it is P(bear) only, read from
+        MacroEconomicDTO.hmm_risk_off_probability; if that value is missing
+        the check falls back to 1 - P(bull) and says so in its reason.
+        """
         name = "hmm_regime"
         if context.macro is None or context.macro.hmm_risk_on_probability is None:
             return RiskCheckResult(name, True, "HMM probability unavailable — skipping")
         if intent.side != OrderSide.BUY:
             return RiskCheckResult(name, True, "SELL — HMM check skipped")
         risk_off = 1.0 - context.macro.hmm_risk_on_probability
+        basis = "1-P(bull)"
+        if self.hmm_gate_bear_state_only:
+            bear_only = getattr(context.macro, "hmm_risk_off_probability", None)
+            # isinstance, not float(): a MagicMock macro would coerce to 1.0.
+            if isinstance(bear_only, (int, float)) and not isinstance(bear_only, bool):
+                risk_off = float(bear_only)
+                basis = "P(bear)"
+            else:
+                basis = "1-P(bull), bear-only value unavailable"
         threshold_attr = getattr(context.macro, "hmm_risk_off_block_threshold", self.hmm_risk_off_block_threshold)
         try:
             threshold = float(threshold_attr)
@@ -539,10 +563,13 @@ class PreTradeRiskGate:
         if risk_off > threshold:
             return RiskCheckResult(
                 name, False,
-                f"HMM risk-off={risk_off:.3f} > block threshold {threshold:.2f}",
+                f"HMM risk-off={risk_off:.3f} > block threshold {threshold:.2f}"
+                + ("" if not self.hmm_gate_bear_state_only else f" [{basis}]"),
             )
         return RiskCheckResult(
-            name, True, f"HMM risk-off={risk_off:.3f} ≤ {threshold:.2f}"
+            name, True,
+            f"HMM risk-off={risk_off:.3f} ≤ {threshold:.2f}"
+            + ("" if not self.hmm_gate_bear_state_only else f" [{basis}]"),
         )
 
     def stress_scenario_check(

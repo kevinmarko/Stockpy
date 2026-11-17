@@ -1531,6 +1531,27 @@ class Settings(BaseSettings):
         default=0.80,
         description="Block new long orders when HMM risk-off probability exceeds this. The Gaussian HMM models the underlying market regime. A higher value means the system is less likely to block trades (more aggressive), while a lower value makes it more sensitive to volatility and bear market conditions, halting long entries sooner.",
     )
+    # Which HMM states count as "risk-off" for the risk gate's hmm_regime
+    # check (execution/risk_gate.py). Today the gate uses 1 - P(bull), so a
+    # confident "sideways" reading (calm-but-not-calmest market) blocks BUYs
+    # exactly like a "bear" reading does. Off by default (default-value
+    # policy: a new trading-behavior setting keeps today's behavior until the
+    # operator turns it on). A DANGEROUS_KEYS member (settings_keysets.py),
+    # so a GUI write needs typed confirmation.
+    HMM_GATE_BEAR_STATE_ONLY: bool = Field(
+        default=False,
+        description=(
+            "When True, the risk gate's hmm_regime check measures risk-off as the "
+            "HMM's probability of the 'bear' (highest-variance) state only "
+            "(MacroEconomicDTO.hmm_risk_off_probability), so a 'sideways' reading no "
+            "longer blocks BUYs. When False (default), risk-off is 1 - P(bull), "
+            "which counts 'sideways' as risk-off (unchanged behavior). Falls back "
+            "to 1 - P(bull) when the bear-only probability is unavailable. Compared "
+            "against HMM_RISK_OFF_BLOCK_THRESHOLD either way. Does not change the "
+            "kill-switch agreement, the RISK ON downgrade, or the agentic preflight "
+            "re-check, which still use 1 - P(bull)."
+        ),
+    )
     # Agentic preflight regime re-check (execution/agentic_preflight.py,
     # operator-approved 2026-11-16; plan
     # .claude/agent_tools_regime_explainer_and_preflight_check_implementation_plan.md).

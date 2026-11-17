@@ -523,6 +523,8 @@ def build_macro_dto() -> MacroEconomicDTO:
         hmm_result = me.compute_hmm_risk_on_probability(spy_df)
         hmm_prob = hmm_result["risk_on_probability"] if hmm_result else None
         hmm_state = hmm_result["regime_state_label"] if hmm_result else None
+        # Bear-state-only risk-off mass (see HMM_GATE_BEAR_STATE_ONLY).
+        hmm_risk_off = hmm_result.get("risk_off_probability") if hmm_result else None
 
         # NOTE: SAHMREALTIME is never a key in macro_raw -- de.fetch_macro_raw()
         # only ever populates T10Y2Y/BAMLH0A0HYM2/UNRATE/VIXCLS (see
@@ -549,6 +551,7 @@ def build_macro_dto() -> MacroEconomicDTO:
             sahm_rule_indicator=sahm_val,
             hmm_risk_on_probability=hmm_prob,
             hmm_regime_state=hmm_state,
+            hmm_risk_off_probability=hmm_risk_off,
             data_unavailable=data_unavailable,
         )
         logger.info(

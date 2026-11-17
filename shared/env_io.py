@@ -126,6 +126,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "EXECUTION_QUEUE_LEAK_RATE_PER_SEC",
     "EXCURSION_INTRADAY_ENABLED",
     "HMM_RISK_OFF_BLOCK_THRESHOLD",
+    "HMM_GATE_BEAR_STATE_ONLY",  # bool — hmm_regime gate counts only the bear state as risk-off; DANGEROUS_KEYS member (settings_keysets.py)
     "RISK_GATE_ENFORCE_MARKET_HOURS",
     "MACRO_REGIME_GATE_ENABLED",
     # Meta-labeling

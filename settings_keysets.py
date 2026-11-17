@@ -302,6 +302,13 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "BLOCKING pre-live failure when PAPER_TRADING=False, which is the "
         "repo's own statement that this is not a routine toggle."
     ),
+    "HMM_GATE_BEAR_STATE_ONLY": (
+        "Changes what the risk gate's hmm_regime BUY veto counts as risk-off: "
+        "True measures the HMM's bear state only, so a 'sideways' reading no "
+        "longer blocks BUYs. A silent flip to True loosens a BUY veto on "
+        "real-money orders, so it needs the same typed confirmation as "
+        "MACRO_REGIME_GATE_ENABLED."
+    ),
     "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED": (
         "A BUY veto in the agentic Robinhood preflight: re-reads the live HMM "
         "risk-on probability and macro regime and vetoes BUYs on risk-off, a "

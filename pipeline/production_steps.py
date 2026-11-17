@@ -371,6 +371,10 @@ class MacroStep(PipelineStep):
         )
         hmm_risk_on_probability = hmm_result["risk_on_probability"] if hmm_result else None
         hmm_regime_state = hmm_result["regime_state_label"] if hmm_result else None
+        # Bear-state-only risk-off mass; read by the risk gate only when
+        # settings.HMM_GATE_BEAR_STATE_ONLY is True. .get(): fakes and older
+        # callers may return a dict without the key.
+        hmm_risk_off_probability = hmm_result.get("risk_off_probability") if hmm_result else None
 
         # CONSTRAINT #4/#6: a caller substituting a benign literal default
         # (e.g. VIXCLS=15.0) for a genuinely missing FRED key must not let
@@ -391,6 +395,7 @@ class MacroStep(PipelineStep):
             sahm_rule_indicator=sahm_val,
             hmm_risk_on_probability=hmm_risk_on_probability,
             hmm_regime_state=hmm_regime_state,
+            hmm_risk_off_probability=hmm_risk_off_probability,
             data_unavailable=data_unavailable,
             # Read by StateSnapshotStep so the snapshot's sahm_rule is null,
             # never the 0.0 fallback, when no real Sahm reading was available.

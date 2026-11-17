@@ -2078,6 +2078,9 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "MACRO_REGIME_GATE_ENABLED",
   // 2026-11-16: opt-in agentic preflight HMM/regime BUY veto (#1170).
   "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",
+  // 2026-11-17: opt-in bear-state-only risk-off for the risk gate's
+  // hmm_regime BUY veto (a "sideways" HMM reading stops blocking BUYs).
+  "HMM_GATE_BEAR_STATE_ONLY",
   "AI_GENERATION_API_ENABLED",
   "AUTOMATION_WRITES_ENABLED",
   "BROKERAGE_REFRESH_ENABLED",
@@ -4147,6 +4150,15 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     default: false,
     description:
       "Opt-in agentic preflight regime re-check: re-reads the live HMM risk-on probability and macro regime at preflight time and vetoes BUYs that are now risk-off or whose regime flipped toward risk-off since queueing (fails closed when unavailable). SELLs are never vetoed.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "HMM_GATE_BEAR_STATE_ONLY",
+    type: "boolean",
+    value: false,
+    default: false,
+    description:
+      "Opt-in: the risk gate's HMM BUY veto counts only the bear (highest-volatility) state as risk-off, so a 'sideways' reading no longer blocks BUYs. Off = risk-off is 1 - P(bull), today's behavior.",
   },
   {
     group: "Write & Execution Gates",

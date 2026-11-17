@@ -55,6 +55,20 @@ class TestHmmAndGate:
         assert g["gate_verdict"]["passed"] is False
         assert "risk-off=0.998" in g["gate_verdict"]["reason"]
 
+    def test_bear_state_only_setting_reports_p_bear_and_matches_gate(self, env, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_GATE_BEAR_STATE_ONLY", True, raising=False)
+        d = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=3.0, inflation_rate=2.5,
+                             vix_value=18.0, sahm_rule_indicator=0.1, hmm_risk_on_probability=0.05,
+                             hmm_regime_state="sideways", hmm_risk_off_probability=0.03)
+        h = rex.explain(live=live(d), output_dir=env)["hmm"]
+        assert h["risk_off_probability"] == pytest.approx(0.03)
+        assert h["risk_off_basis"] == "P(bear) only"
+        g = h["risk_gate"]
+        assert g["buys_blocked"] is False
+        assert g["arithmetic"].startswith("risk-off 0.030 = P(bear) only <= block threshold 0.80")
+        assert g["gate_verdict"]["passed"] is True
+
     def test_risk_on_not_blocked(self, env):
         g = rex.explain(live=live(dto(0.95)), output_dir=env)["hmm"]["risk_gate"]
         assert g["buys_blocked"] is False and "<= block threshold" in g["arithmetic"]

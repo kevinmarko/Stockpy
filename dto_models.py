@@ -306,7 +306,8 @@ class MacroEconomicDTO(BaseDTO):
                  vix_value: float = 15.0, hmm_risk_on_probability: Optional[float] = None,
                  hmm_regime_state: Optional[str] = None,
                  data_unavailable: bool = False,
-                 sahm_used_fallback: Optional[bool] = None):
+                 sahm_used_fallback: Optional[bool] = None,
+                 hmm_risk_off_probability: Optional[float] = None):
         self.date = date if date is not None else datetime.now()
         self.sahm_rule_indicator = sahm_rule_indicator
         self.yield_curve: float = self._to_float(yield_curve_10y_2y) # Yield spread (Negative = Inverted)
@@ -324,6 +325,15 @@ class MacroEconomicDTO(BaseDTO):
             self._to_float(hmm_risk_on_probability, None) if hmm_risk_on_probability is not None else None
         )
         self.hmm_regime_state: Optional[str] = hmm_regime_state
+        # Probability mass on the HMM's "bear" (highest-variance) state only,
+        # from HMMRegimeDetector.predict_proba()['risk_off_probability'].
+        # Unlike 1 - hmm_risk_on_probability it does NOT count the
+        # "sideways" state as risk-off. Read only by the risk gate's
+        # hmm_regime check when settings.HMM_GATE_BEAR_STATE_ONLY is True.
+        # None means the HMM did not run or the caller did not supply it.
+        self.hmm_risk_off_probability: Optional[float] = (
+            self._to_float(hmm_risk_off_probability, None) if hmm_risk_off_probability is not None else None
+        )
         # True when the caller could not obtain one or more of the FRED
         # series feeding this DTO (T10Y2Y / BAMLH0A0HYM2 / VIXCLS, or the
         # Sahm reading fell back to MacroEngine.calculate_sahm_rule's

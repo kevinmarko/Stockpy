@@ -609,6 +609,12 @@ calls `bootstrap()` somewhere in its source.
 in a live-execution context this would block BUY orders with `"hmm_regime"` reason. In
 advisory mode this is surfaced as a macro-regime indicator only.
 
+**Check the dominant state first**: with 3 states, risk-off is `1 - P(bull)`, so a
+confident **sideways** reading also blocks BUYs. `python -m execution.regime_explainer`
+shows the dominant state. If it is sideways rather than bear, the opt-in
+`HMM_GATE_BEAR_STATE_ONLY=True` makes the gate count only the bear state as risk-off
+(a `DANGEROUS_KEYS` member: typed confirmation in the GUI).
+
 **Normal response**: Monitor. The gate clears automatically as the HMM model updates.
 SELL signals are never blocked by the HMM gate. Do not override unless you have high
 conviction the HMM is wrong AND documented reasoning.

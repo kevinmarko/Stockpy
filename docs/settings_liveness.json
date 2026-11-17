@@ -14,8 +14,8 @@
   "counts": {
     "live_safe": 313,
     "no_op": 2,
-    "restart_required": 78,
-    "total": 393
+    "restart_required": 79,
+    "total": 394
   },
   "dynamic_sites": [
     {
@@ -456,13 +456,13 @@
   "read_forms": {
     "attr": 831,
     "factory_param": 4,
-    "getattr_const": 306,
+    "getattr_const": 307,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 258,
     "factory_param": 4,
-    "getattr_const": 174,
+    "getattr_const": 175,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -494,7 +494,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "settings_keysets.py:312",
+        "site": "settings_keysets.py:319",
         "via": []
       }
     ],
@@ -563,7 +563,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:188",
+        "site": "execution/risk_gate.py:189",
         "via": []
       }
     ],
@@ -1600,6 +1600,17 @@
         "via": []
       }
     ],
+    "HMM_GATE_BEAR_STATE_ONLY": [
+      {
+        "discarded": false,
+        "form": "getattr_const",
+        "rules": [
+          "init_self_assign"
+        ],
+        "site": "execution/risk_gate.py:206",
+        "via": []
+      }
+    ],
     "HMM_N_INITS": [
       {
         "discarded": false,
@@ -1651,7 +1662,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:198",
+        "site": "execution/risk_gate.py:199",
         "via": []
       }
     ],
@@ -1847,7 +1858,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:183",
+        "site": "execution/risk_gate.py:184",
         "via": []
       }
     ],
@@ -1858,7 +1869,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:193",
+        "site": "execution/risk_gate.py:194",
         "via": []
       }
     ],
@@ -1869,7 +1880,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:180",
+        "site": "execution/risk_gate.py:181",
         "via": []
       }
     ],
@@ -1880,7 +1891,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:177",
+        "site": "execution/risk_gate.py:178",
         "via": []
       }
     ],
@@ -2373,7 +2384,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:203",
+        "site": "execution/risk_gate.py:211",
         "via": []
       }
     ],
@@ -2531,7 +2542,7 @@
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,
-    "init_self_assign": 41,
+    "init_self_assign": 42,
     "method_self_assign": 5,
     "module_level": 47,
     "os_environ": 2

@@ -483,9 +483,13 @@ class HMMRegimeDetector:
         Returns
         -------
         dict
-            {p_state_0, ..., p_state_{n-1}, dominant_state, risk_on_probability, regime_state_label}.
+            {p_state_0, ..., p_state_{n-1}, dominant_state, risk_on_probability,
+            risk_off_probability, regime_state_label}.
             risk_on_probability is the probability mass on the state(s)
-            labeled "bull" (the lowest-variance state).
+            labeled "bull" (the lowest-variance state). risk_off_probability
+            is the mass on the state(s) labeled "bear" (the highest-variance
+            state); for a 2-state model with no "bear" label it is
+            1 - risk_on_probability.
         """
         if self.model is None:
             raise RuntimeError("HMMRegimeDetector.predict_proba: model not fit yet. Call fit() first.")
@@ -511,6 +515,20 @@ class HMMRegimeDetector:
             if label == "bull"
         )
         result["risk_on_probability"] = float(risk_on_prob)
+        # risk_off_probability is the mass on the state(s) labeled "bear"
+        # (the highest-variance state) ONLY. "sideways" / generic middle
+        # states count as neither risk-on nor risk-off. A 2-state model has
+        # no "bear" label, so its risk-off mass is everything that is not
+        # "bull" (identical to 1 - risk_on_probability).
+        if any(label == "bear" for label in self.state_labels.values()):
+            risk_off_prob = sum(
+                float(last_probs[state_idx])
+                for state_idx, label in self.state_labels.items()
+                if label == "bear"
+            )
+        else:
+            risk_off_prob = 1.0 - float(risk_on_prob)
+        result["risk_off_probability"] = float(min(max(risk_off_prob, 0.0), 1.0))
         result["regime_state_label"] = self.state_labels[result["dominant_state"]]
         return result
 
