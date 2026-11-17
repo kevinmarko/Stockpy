@@ -7,11 +7,18 @@
 # Plan: .claude/agent_tools_regime_explainer_and_preflight_check_implementation_plan.md
 #
 # Where each number comes from (no new regime math lives here):
-#   * The live reading is ``pipeline.advisory_inputs.build_macro_dto()`` — the
-#     FRED read, Sahm reading, ``data_unavailable`` flag and
-#     ``MacroEngine.compute_hmm_risk_on_probability`` the pipeline uses. A fresh
-#     process fits the HMM fresh; the daemon's warm detector refits at most
-#     every ``HMM_RETRAIN_FREQ_DAYS``, so the two numbers can differ.
+#   * The live reading is ``pipeline.advisory_inputs.build_macro_dto(persist=False)``
+#     — the FRED read, Sahm reading, ``data_unavailable`` flag and
+#     ``MacroEngine.compute_hmm_risk_on_probability`` the pipeline uses, read-only:
+#     a read-only bars store (a stale SPY cache is live-fetched, never upserted),
+#     no ``macro_history`` upsert, and the HMM fitted on a copy of the
+#     process-wide detector. A fresh process fits the HMM fresh; the daemon's
+#     warm detector refits at most every ``HMM_RETRAIN_FREQ_DAYS``, so the two
+#     numbers can differ.
+#   * Two times are reported: ``computed_at`` (wall clock, when the read ran)
+#     and ``data_as_of`` (the trading date of the last SPY bar the HMM was
+#     fitted on). A stale bars cache makes them differ; the text says so, and
+#     the preflight vetoes BUYs on it (``regime_data_stale``).
 #   * Gate verdicts come from the real ``PreTradeRiskGate`` checks
 #     (``hmm_regime_check`` / ``macro_kill_switch_check``, side_effects=False).
 #   * The regime multiplier comes from ``signals/regime_multiplier.py``.
@@ -121,12 +128,22 @@ class LiveRegime:
     error: Optional[str] = None
     source: str = LIVE_SOURCE
 
+    @property
+    def data_as_of(self) -> Optional[str]:
+        """Trading date of the last SPY bar behind the HMM reading (the DTO's
+        ``hmm_data_as_of``); None when unknown. ``computed_at`` is only when
+        the read ran."""
+        v = getattr(self.dto, "hmm_data_as_of", None) if self.dto is not None else None
+        return str(v) if isinstance(v, str) and v else None
+
 
 def read_live_regime() -> LiveRegime:
-    """Build the live ``MacroEconomicDTO`` via ``build_macro_dto()``. Never raises."""
+    """Build the live ``MacroEconomicDTO`` via ``build_macro_dto(persist=False)``:
+    read-only, so this report (and the preflight's live regime read) never writes
+    ``price_bars``/``macro_history`` or refits the process-wide HMM. Never raises."""
     try:
         from pipeline.advisory_inputs import build_macro_dto
-        dto = build_macro_dto()
+        dto = build_macro_dto(persist=False)
     except Exception as exc:  # noqa: BLE001 -- reported, never raised
         logger.warning("regime_explainer: live macro read failed (%s)", exc)
         return LiveRegime(datetime.now(timezone.utc).isoformat(), None, f"{type(exc).__name__}: {exc}")
@@ -173,7 +190,35 @@ def live_regime_now(live: Optional[LiveRegime] = None):
     live = live if live is not None else read_live_regime()
     f = regime_fields(live.dto)
     return RegimeNow(f["hmm_risk_on_probability"], f["market_regime"],
-                     as_of=live.computed_at, source=live.source, error=live.error)
+                     as_of=live.computed_at, source=live.source, error=live.error,
+                     data_as_of=live.data_as_of)
+
+
+def data_freshness(live: LiveRegime, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """How old the data behind the HMM reading is, by the preflight's own rule
+    (``agentic_preflight.regime_data_age_days`` / ``REGIME_DATA_MAX_AGE_DAYS``).
+
+    ``stale`` is True when the last SPY bar is older than the limit, None when
+    its date is unknown (the preflight vetoes both)."""
+    from execution import agentic_preflight as ap
+    age = ap.regime_data_age_days(live.data_as_of, now)
+    limit = ap.REGIME_DATA_MAX_AGE_DAYS
+    stale: Optional[bool] = None if age is None else age > limit
+    if live.dto is None:
+        note = "no reading"
+    elif age is None:
+        note = ("data as-of UNKNOWN: the last SPY bar behind the HMM reading is not known, so "
+                "the reading may be old; the preflight regime check vetoes BUYs on it "
+                "(regime_data_age_unknown)")
+    elif stale:
+        note = (f"STALE: the HMM was fitted on SPY bars ending {live.data_as_of}, {age} days "
+                f"before today (limit {limit}); the reading describes that date, not "
+                f"{live.computed_at}. The preflight regime check vetoes BUYs on it "
+                "(regime_data_stale)")
+    else:
+        note = f"last SPY bar {live.data_as_of} ({age} days old, limit {limit})"
+    return {"data_as_of": live.data_as_of, "data_age_days": age, "max_data_age_days": limit,
+            "data_stale": stale, "freshness_note": note}
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +264,10 @@ def _hmm_section(f: Mapping[str, Any], live: LiveRegime, dto: Any) -> Dict[str, 
         "risk_on_probability": p,
         "risk_off_probability": round(risk_off, 6) if risk_off is not None else None,
         "dominant_state": f["hmm_regime_state"],
+        # ``as_of`` kept for compatibility: it is the wall clock, same as computed_at.
         "as_of": live.computed_at,
+        "computed_at": live.computed_at,
+        **data_freshness(live),
         "source": live.source,
         "read_error": live.error,
         "note": ("Fresh HMM fit in this process; the daemon's detector refits at most every "
@@ -473,7 +521,7 @@ def explain(*, symbol: Optional[str] = None, output_dir: Optional[Any] = None,
     f = regime_fields(dto)
     regime_now = live_regime_now(live)
     out_dir = _output_dir(output_dir)
-    report: Dict[str, Any] = {"computed_at": live.computed_at}
+    report: Dict[str, Any] = {"computed_at": live.computed_at, "data_as_of": live.data_as_of}
     sections = (
         ("hmm", lambda: _hmm_section(f, live, dto)),
         ("regime", lambda: _regime_section(f)),
@@ -507,12 +555,17 @@ def render_text(report: Mapping[str, Any]) -> str:
     pf, snap = g("agentic_preflight_regime_check"), g("last_cycle_snapshot")
     gate = hmm.get("risk_gate") if isinstance(hmm.get("risk_gate"), Mapping) else {}
     inputs = ks.get("inputs") if isinstance(ks.get("inputs"), Mapping) else {}
-    lines = [f"Regime explainer (computed {report.get('computed_at')})", ""]
+    lines = [f"Regime explainer (computed {report.get('computed_at')}; HMM data as of "
+             f"{report.get('data_as_of') or UNAVAILABLE})", ""]
     lines.append("HMM")
     lines.append(f"  risk-on probability : {_fmt(hmm.get('risk_on_probability'))}")
     lines.append(f"  risk-off probability: {_fmt(hmm.get('risk_off_probability'))}  (= 1 - risk-on)")
     lines.append(f"  dominant state      : {hmm.get('dominant_state') or UNAVAILABLE}")
-    lines.append(f"  as of / source      : {hmm.get('as_of')} / {hmm.get('source')}")
+    lines.append(f"  computed / source   : {hmm.get('computed_at')} / {hmm.get('source')}")
+    lines.append(f"  data as of          : {hmm.get('data_as_of') or UNAVAILABLE} "
+                 f"(last SPY bar the HMM was fitted on)")
+    if hmm.get("data_stale") is not False and hmm.get("freshness_note") not in (None, "no reading"):
+        lines.append(f"  WARNING             : {hmm.get('freshness_note')}")
     if hmm.get("read_error"):
         lines.append(f"  read error          : {hmm.get('read_error')}")
     lines.append(f"  note                : {hmm.get('note')}")

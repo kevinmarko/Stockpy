@@ -201,12 +201,32 @@ class TestGate:
     def test_counts_per_check_once_per_intent(self):
         q = self._blocked()
         q["intents"][0]["gate_reasons"] = ["hmm_regime: x", "hmm_regime: y", "macro_regime: z"]
-        q["intents"][1]["gate_reasons"] = ["notional_cap_unset"]          # no colon
+        q["intents"][1]["gate_reasons"] = ["vol_cap"]                     # no colon
         q["intents"][2]["gate_reasons"] = []                              # no reason given
         g = run_gate(q, settings_mode="review")
         assert g.reason == ac.SKIP_ALL_GATE_BLOCKED
         assert g.gate_blocked_checks == {"hmm_regime": 1, "macro_regime": 1,
-                                         "notional_cap_unset": 1, "unspecified": 1}
+                                         "vol_cap": 1, "unspecified": 1}
+
+    def test_notional_cap_unset_is_not_a_risk_gate_check(self):
+        """queue_builder appends notional_cap_unset to every live intent when no
+        per-order cap is set, whatever gate_allowed says: it is not a risk-gate
+        check, so it never shows in the gate-blocked counts."""
+        assert "notional_cap_unset" in ac.NON_RISK_GATE_REASONS
+        q = self._blocked("live")
+        q["intents"][0]["gate_reasons"] = ["hmm_regime: x", "notional_cap_unset"]
+        q["intents"][1]["gate_reasons"] = ["notional_cap_unset"]          # nothing else readable
+        g = run_gate(q)
+        assert g.reason == ac.SKIP_ALL_GATE_BLOCKED
+        assert g.gate_blocked_checks == {"hmm_regime": 2, "unspecified": 1}
+        # ...while it still explains allow_place on gate-passed intents.
+        q2 = queue()
+        q2["intents"][0].update(allow_place=False, gate_reasons=["notional_cap_unset"])
+        q2["intents"][1].update(gate_allowed=False, gate_reasons=["macro_regime: y", "notional_cap_unset"])
+        g2 = run_gate(q2)
+        assert g2.reason == ac.SKIP_NO_PLACEABLE
+        assert g2.gate_blocked_checks == {"macro_regime": 1}
+        assert g2.not_placeable_reasons == {"notional_cap_unset": 1}
 
     def test_count_helper_ignores_allowed_intents_and_junk_reasons(self):
         intents = [{"gate_allowed": True, "gate_reasons": ["hmm_regime: x"]},
@@ -645,8 +665,8 @@ class TestFailCycle:
 
 
 def test_latest_cycle_picks_newest(tmp_path):
-    for rid in ("20261110T140000Z", "20261110T150000Z"):
-        ac.start_cycle(ac.GateResult(True, None, run_id=rid, mode="live"), queue(), output_dir=tmp_path)
+    for rid, gen in (("20261110T140000Z", "2026-11-10T14:00:00+00:00"), ("20261110T150000Z", GEN)):
+        ac.start_cycle(ac.GateResult(True, None, run_id=rid, mode="live"), queue(gen=gen), output_dir=tmp_path)
     (tmp_path / "agentic" / "20261110T160000Z").mkdir()  # folder without cycle.json
     assert ac.latest_cycle(tmp_path)["run_id"] == "20261110T150000Z"
     assert ac.latest_cycle(tmp_path / "nowhere") is None

@@ -57,6 +57,11 @@ logger = logging.getLogger("ProductionPipeline")
 # docs/known_issues/universe_count_reporting_mismatch.md).
 _UNIVERSE_FUNNEL_DROP_WARN_FRACTION = 0.5
 
+# Edge Ratio for a symbol StrategyEvalStep has not (yet) measured: NaN, never a
+# fabricated 0.0 (CONSTRAINT #4). Every decision input that reads it treats
+# NaN exactly as the old 0.0 placeholder (see StrategyEvalStep.run).
+MISSING_EDGE_RATIO = float('nan')
+
 
 def _warn_on_universe_funnel_drop(before: int, after: int, stage_label: str) -> None:
     """Log a WARNING when *stage_label* dropped more than
@@ -2273,7 +2278,15 @@ class StrategyEvalStep(PipelineStep):
         for col in strategy_cols:
             ctx.dashboard_df[col] = ""
         ctx.dashboard_df['Kelly Target'] = 0.0
-        ctx.dashboard_df['Edge Ratio'] = 0.0
+        # Edge Ratio (MFE/MAE of a REAL trade) is not known here: it is written
+        # by ee.evaluate_portfolio() below and is NaN for a symbol with no
+        # trade history. NaN, never a fabricated 0.0 (CONSTRAINT #4). The two
+        # decision inputs read from this column keep their behavior: vec_df's
+        # 'edge_ratio' fills NaN with an explicit neutral 0.0, and the per-row
+        # edge_val below reaches signals/edge_garch.py, which scores only
+        # `edge_ratio > 0.0` (NaN and 0.0 both score nothing), and
+        # MetaLabeler._prepare_X, which fills NaN with 0.0.
+        ctx.dashboard_df['Edge Ratio'] = MISSING_EDGE_RATIO
         ctx.dashboard_df['Robinhood Shares'] = 0.0
         ctx.dashboard_df['Robinhood Avg Cost'] = 0.0
         ctx.dashboard_df['Robinhood Dividends'] = 0.0
@@ -2313,6 +2326,8 @@ class StrategyEvalStep(PipelineStep):
         vec_df['GARCH_Vol'] = vec_df['garch_vol']
         
         edge = ctx.dashboard_df.get('Edge Ratio', ctx.dashboard_df.get('Edge_Ratio', pd.Series(0.0, index=ctx.dashboard_df.index)))
+        # Decision-point neutral: an unmeasured Edge Ratio (NaN) scores exactly
+        # as the old 0.0 placeholder did (edge_garch ignores edge <= 0.0).
         vec_df['edge_ratio'] = edge.fillna(0.0).values
         
         vec_df['chandelier_long'] = ctx.dashboard_df['Symbol'].map(lambda x: trend_vol_indicators.get(x, {}).get('Chandelier_Long', 0.0)).values
@@ -2417,7 +2432,9 @@ class StrategyEvalStep(PipelineStep):
                 drawdown_val = float(row.get('Max Drawdown', row.get('Max_Drawdown', 0.0)))
                 rs_val = float(row.get('Relative_Strength', row.get('RS vs SPY', row.get('Relative Strength', 0.0))))
                 garch_val = float(row.get('GARCH_Vol', 0.0))
-                edge_val = float(row.get('Edge Ratio', row.get('Edge_Ratio', 0.0)))
+                # NaN when unmeasured (see the 'Edge Ratio' column note above);
+                # edge_garch and the meta-labelers treat it exactly like 0.0.
+                edge_val = float(row.get('Edge Ratio', row.get('Edge_Ratio', MISSING_EDGE_RATIO)))
                 rsi_2_val = float(row.get('RSI_2', 50.0)) if pd.notna(row.get('RSI_2', 50.0)) else 50.0
                 sma_5_val = float(row.get('SMA_5')) if pd.notna(row.get('SMA_5')) else None
                 roc_6m_val = float(row.get('ROC_6M')) if pd.notna(row.get('ROC_6M')) else 0.0
@@ -2479,7 +2496,8 @@ class StrategyEvalStep(PipelineStep):
                 # as if it were a real post-trade evaluation — misleading, since
                 # no real trade exists over that window, and wasted since the
                 # value was never read before being overwritten (removed).
-                edge_ratio_val = 0.0
+                # NaN until then: "not measured", never a fabricated 0.0.
+                edge_ratio_val = MISSING_EDGE_RATIO
 
                 stage = "results"
                 eval_results[ticker] = {
@@ -2605,7 +2623,13 @@ class StrategyEvalStep(PipelineStep):
             'Robinhood Dividends', 'Robinhood Advice', 'Score_Components',
             *_SIZING_DECOMPOSITION_COLS,
         ]:
-            if col in ['Edge Ratio', 'Kelly Target', 'Robinhood Shares', 'Robinhood Avg Cost', 'Robinhood Dividends', 'is_dividend_sustainable', 'eps_trailing', 'book_value', 'graham_number']:
+            if col == 'Edge Ratio':
+                # A ticker the evaluator did not score (dead-lettered) has no
+                # Edge Ratio: NaN (-> JSON null), never 0.0 (CONSTRAINT #4).
+                ctx.dashboard_df[col] = ctx.dashboard_df['Symbol'].map(
+                    lambda x: eval_results.get(x, {}).get(col, MISSING_EDGE_RATIO)
+                ).astype(float)
+            elif col in ['Kelly Target', 'Robinhood Shares', 'Robinhood Avg Cost', 'Robinhood Dividends', 'is_dividend_sustainable', 'eps_trailing', 'book_value', 'graham_number']:
                 default_val = 0.0 if col != 'is_dividend_sustainable' else 0
                 ctx.dashboard_df[col] = ctx.dashboard_df['Symbol'].map(lambda x: eval_results.get(x, {}).get(col, default_val))
             elif col == 'Score_Components':

@@ -29,7 +29,23 @@ deterministic code lives here, so no "should we run?", "did it finish?" or
   forever.
   Anything unreadable is a skip (CONSTRAINT #6: fail closed), except the
   ledger read behind ``all_intents_handled``: an unreadable ledger never
-  skips, because the preflight dedups again.
+  skips, because the preflight dedups again. A live agentic dry run
+  (``execution/agentic_dryrun.py``'s ``active.json`` marker) is a skip too
+  (``dryrun_active``): the project-wide MCP capture hook would file the dry
+  run's Robinhood reads into this cycle's ``inputs/raw/``.
+* **Queue snapshot.** ``begin`` reads ``OUTPUT_DIR/execution_queue.json``
+  ONCE, gates on those bytes and copies the same bytes atomically to
+  ``OUTPUT_DIR/agentic/<run_id>/execution_queue.json`` before ``cycle.json``
+  exists (its sha256 and ``generated_at`` go into ``cycle.json``'s
+  ``queue_snapshot``). Every later stage reads the snapshot (the preflight's
+  ``--queue``, the Scout/Analyst, the research validator, the Trader, the
+  summary), so a daemon rewrite of the live queue mid-cycle cannot make the
+  preflight check a different queue than the one this run_id names. The
+  snapshot is what is preflighted and what is placed; a newer live queue
+  waits for the next cycle. If the snapshot cannot be written the cycle never
+  starts (``begin`` records a ``begin`` failure and alerts).
+  :func:`verify_queue` (``verify-queue``) is the Trader's pre-placement
+  identity check.
 * ``cycle.json`` per run (``OUTPUT_DIR/agentic/<run_id>/``) — each stage's
   start, end, status and reason. It is the audit trail and how :func:`gate`
   knows a queue was already handled. Every read-modify-write holds a per-run
@@ -81,6 +97,11 @@ AGENTS_DIR = REPO_ROOT / ".claude" / "agents"
 CYCLE_FILENAME = "cycle.json"
 CYCLE_LOG_FILENAME = "cycles.jsonl"
 LOCK_FILENAME = "cycle.lock"
+LIVE_QUEUE_FILENAME = "execution_queue.json"
+# The run's own copy of the queue it was started for (same file name, inside
+# ``agentic/<run_id>/``). Every stage reads this, never the live queue.
+QUEUE_SNAPSHOT_FILENAME = "execution_queue.json"
+_RUN_ID_RE = re.compile(r"^\d{8}T\d{6}Z$")
 
 # Risk runs first: its preflight needs fresh quotes and decides which orders
 # the Scout and Analyst must cover. Scout and Analyst need only risk, so they
@@ -156,6 +177,19 @@ SKIP_ALREADY_HANDLED = "already_handled"
 SKIP_ALL_INTENTS_HANDLED = "all_intents_handled"
 SKIP_IN_PROGRESS = "cycle_in_progress"
 SKIP_STATE_UNAVAILABLE = "state_unavailable"
+# An agentic dry run (``/rh-agentic-dryrun``) holds a live ``active.json``
+# marker: its Robinhood read calls would be captured into this cycle's inputs.
+SKIP_DRYRUN_ACTIVE = "dryrun_active"
+
+# ``gate_reasons`` entries the queue builder appends that are NOT risk-gate
+# checks (``execution/queue_builder.py::_intent_dict``: ``notional_cap_unset``
+# is appended to every live intent when no per-order cap is configured,
+# whatever ``gate_allowed`` says). They explain ``allow_place``, never a
+# gate block, so :func:`count_gate_blocked_checks` leaves them out.
+NON_RISK_GATE_REASONS = frozenset({"notional_cap_unset"})
+
+# Stage name ``begin`` records when the queue snapshot cannot be written.
+STAGE_BEGIN = "begin"
 
 
 # ---------------------------------------------------------------------------
@@ -226,10 +260,14 @@ def count_gate_blocked_checks(intents: Sequence[Mapping[str, Any]]) -> Dict[str,
     Only intents whose ``gate_allowed`` is not ``True`` count. The check name is
     the text before the first ``:`` of each ``gate_reasons`` entry (the queue
     builder writes ``"<check_name>: <reason>"``); a reason with no colon is its
-    own name. Each check counts once per intent. A blocked intent with no
-    readable reason counts under ``unspecified``, never silently dropped.
+    own name. Each check counts once per intent. Names in
+    :data:`NON_RISK_GATE_REASONS` (``notional_cap_unset``, which the queue
+    builder appends on live queues regardless of ``gate_allowed``) are not
+    risk-gate checks and are left out. A blocked intent with no readable
+    risk-gate reason counts under ``unspecified``, never silently dropped.
     """
-    return _count_reason_names(i for i in intents if i.get("gate_allowed") is not True)
+    return _count_reason_names((i for i in intents if i.get("gate_allowed") is not True),
+                               exclude=NON_RISK_GATE_REASONS)
 
 
 def count_not_placeable_reasons(intents: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
@@ -246,9 +284,12 @@ def count_not_placeable_reasons(intents: Sequence[Mapping[str, Any]]) -> Dict[st
                                if i.get("gate_allowed") is True and i.get("allow_place") is not True)
 
 
-def _count_reason_names(intents: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
+def _count_reason_names(intents: Iterable[Mapping[str, Any]], *,
+                        exclude: Iterable[str] = ()) -> Dict[str, int]:
     """Per-name counts over ``intents``' ``gate_reasons``: the text before the
-    first ``:``, once per intent; an intent with none counts as ``unspecified``."""
+    first ``:``, once per intent; names in ``exclude`` are ignored; an intent
+    with no remaining name counts as ``unspecified``."""
+    skip = set(exclude)
     counts: Dict[str, int] = {}
     for intent in intents:
         reasons = intent.get("gate_reasons")
@@ -256,7 +297,7 @@ def _count_reason_names(intents: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
         if isinstance(reasons, (list, tuple)):
             for r in reasons:
                 name = str(r).split(":", 1)[0].strip() if r is not None else ""
-                if name:
+                if name and name not in skip:
                     names.add(name)
         if not names:
             names.add("unspecified")
@@ -283,6 +324,8 @@ class GateResult:
     # Why gate-allowed intents are not placeable (see
     # :func:`count_not_placeable_reasons`), set only on ``no_placeable_intents``.
     not_placeable_reasons: Optional[Dict[str, int]] = None
+    # The live dry run that blocked the start (``dryrun_active`` only).
+    dryrun_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -318,6 +361,7 @@ def gate(
     existing_cycle: Optional[Mapping[str, Any]] = None,
     queue_error: Optional[str] = None,
     handled: Optional[Set[Tuple[str, str]]] = None,
+    dryrun_active: Optional[Mapping[str, Any]] = None,
     stale_after_minutes: float = DEFAULT_STALE_AFTER_MINUTES,
     stale_headroom_minutes: float = QUEUE_STALE_HEADROOM_MINUTES,
     close_buffer_minutes: float = CLOSE_BUFFER_MINUTES,
@@ -349,6 +393,11 @@ def gate(
     today (see :func:`handled_intent_keys`). When every actionable intent is
     in it the cycle is skipped (``all_intents_handled``): the preflight would
     only veto them as duplicates. ``None`` (unknown) never skips.
+
+    ``dryrun_active`` is the live agentic dry-run marker, if any (see
+    ``execution.agentic_dryrun.active_dry_run``). It is checked last, so it is
+    the reason only when it is what stopped an otherwise runnable cycle
+    (``dryrun_active``, a skip, never a failure).
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     s_mode = str(settings_mode or "off").strip().lower()
@@ -405,6 +454,9 @@ def gate(
         return GateResult(False, SKIP_ALREADY_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act)
     if handled and all(_intent_key(i) in handled for i in actionable):
         return GateResult(False, SKIP_ALL_INTENTS_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act)
+    if dryrun_active is not None:
+        return GateResult(False, SKIP_DRYRUN_ACTIVE, run_id=run_id, mode=mode, n_actionable=n_act,
+                          dryrun_id=str(dryrun_active.get("dryrun_id") or "") or None)
     return GateResult(True, None, run_id=run_id, mode=mode, n_actionable=n_act)
 
 
@@ -457,25 +509,67 @@ def handled_intent_keys(output_dir: Optional[Any] = None, *,
         return None
 
 
-def _load_queue(output_dir: Optional[Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    path = _output_dir(output_dir) / "execution_queue.json"
-    if not path.exists():
-        return None, None
-    data = _read_json(path)
+@dataclass
+class QueueRead:
+    """One read of the live queue: the exact bytes and what they parse to."""
+    queue: Optional[Dict[str, Any]]
+    raw: Optional[bytes]
+    error: Optional[str]
+
+
+def live_queue_path(output_dir: Optional[Any] = None) -> Path:
+    return _output_dir(output_dir) / LIVE_QUEUE_FILENAME
+
+
+def read_live_queue(output_dir: Optional[Any] = None) -> QueueRead:
+    """Read ``OUTPUT_DIR/execution_queue.json`` once. Never raises.
+
+    Missing → ``QueueRead(None, None, None)`` (the gate's ``queue_missing``);
+    unreadable or not a JSON object → error ``queue_unreadable``.
+    """
+    path = live_queue_path(output_dir)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return QueueRead(None, None, None)
+    except Exception:
+        return QueueRead(None, None, SKIP_QUEUE_UNREADABLE)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return QueueRead(None, raw, SKIP_QUEUE_UNREADABLE)
     if not isinstance(data, dict):
-        return None, SKIP_QUEUE_UNREADABLE
-    return data, None
+        return QueueRead(None, raw, SKIP_QUEUE_UNREADABLE)
+    return QueueRead(data, raw, None)
 
 
-def evaluate_gate(output_dir: Optional[Any] = None, *, now: Optional[datetime] = None) -> GateResult:
-    """:func:`gate` fed from live state. Any failure reading state → skip."""
+def _load_queue(output_dir: Optional[Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    r = read_live_queue(output_dir)
+    return r.queue, r.error
+
+
+def _active_dry_run(output_dir: Optional[Any], now: datetime) -> Optional[Dict[str, Any]]:
+    """The live agentic dry-run marker, or None. Raises when it can't be told
+    (the gate's caller turns that into a ``state_unavailable`` skip)."""
+    from execution.agentic_dryrun import active_dry_run
+    return active_dry_run(output_dir, now=now)
+
+
+def evaluate_gate(output_dir: Optional[Any] = None, *, now: Optional[datetime] = None,
+                  queue_read: Optional[QueueRead] = None) -> GateResult:
+    """:func:`gate` fed from live state. Any failure reading state → skip.
+
+    ``queue_read`` is a queue already read by the caller (``begin`` passes the
+    read it then snapshots, so the gate and the snapshot see the same bytes).
+    """
     now = now or _now()
     try:
         from settings import settings
         from execution.kill_switch import GlobalKillSwitch
         from shared.market_hours import is_us_market_open_now
 
-        queue, q_err = _load_queue(output_dir)
+        qr = queue_read if queue_read is not None else read_live_queue(output_dir)
+        queue, q_err = qr.queue, qr.error
         existing = None
         if queue is not None:
             rid = run_id_for_queue(queue)
@@ -491,6 +585,7 @@ def evaluate_gate(output_dir: Optional[Any] = None, *, now: Optional[datetime] =
             existing_cycle=existing,
             queue_error=q_err,
             handled=handled,
+            dryrun_active=_active_dry_run(output_dir, now),
         )
     except Exception as exc:
         logger.warning("agentic_cycle: gate state unavailable (%s); skipping", exc)
@@ -598,12 +693,167 @@ def _stage_entry(state: Dict[str, Any], stage: str) -> Dict[str, Any]:
     return stages[stage]
 
 
+class QueueSnapshotError(RuntimeError):
+    """The run's queue snapshot could not be written or verified (the cycle must not start)."""
+
+
+def queue_snapshot_path(run_id: str, output_dir: Optional[Any] = None) -> Path:
+    return _agentic_dir(output_dir) / run_id / QUEUE_SNAPSHOT_FILENAME
+
+
+def _sha256(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Unique temp file in the same folder, fsync, ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def snapshot_queue(run_id: str, raw: bytes, *, now: Optional[datetime] = None,
+                   output_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """Copy the queue bytes the gate evaluated into ``agentic/<run_id>/``.
+
+    Atomic (temp + fsync + ``os.replace``), then read back and checked: the
+    bytes' sha256, that they parse to a queue object, and that its
+    ``generated_at`` maps to ``run_id``. Returns the ``queue_snapshot`` record
+    for ``cycle.json``. Raises :class:`QueueSnapshotError` on any failure (the
+    caller must not start the cycle).
+    """
+    path = queue_snapshot_path(run_id, output_dir)
+    try:
+        queue = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise QueueSnapshotError(f"queue bytes are not JSON ({exc})") from exc
+    if not isinstance(queue, dict):
+        raise QueueSnapshotError("queue is not a JSON object")
+    if run_id_for_queue(queue) != run_id:
+        raise QueueSnapshotError(f"queue generated_at {queue.get('generated_at')!r} is not run {run_id}")
+    digest = _sha256(raw)
+    try:
+        _write_bytes_atomic(path, raw)
+        back = path.read_bytes()
+    except Exception as exc:
+        raise QueueSnapshotError(f"could not write the queue snapshot {path} ({exc})") from exc
+    if _sha256(back) != digest:
+        raise QueueSnapshotError(f"queue snapshot {path} reads back different bytes")
+    return {
+        "path": str(path),
+        "sha256": digest,
+        "generated_at": queue.get("generated_at"),
+        "source": str(live_queue_path(output_dir)),
+        "captured_at": _iso(now or _now()),
+    }
+
+
+def load_queue_snapshot(run_id: str, output_dir: Optional[Any] = None,
+                        state: Optional[Mapping[str, Any]] = None
+                        ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The run's verified queue snapshot, or ``(None, reason)``. Never raises.
+
+    Verified = ``cycle.json`` records a ``queue_snapshot``, the file's sha256
+    matches it, and its ``generated_at`` is the cycle's ``queue_generated_at``.
+    Reasons: ``no_cycle``, ``no_queue_snapshot`` (a cycle started before
+    snapshots existed), ``snapshot_unreadable``, ``snapshot_modified``,
+    ``snapshot_queue_mismatch``.
+    """
+    state = state if state is not None else read_cycle(run_id, output_dir)
+    if not isinstance(state, Mapping):
+        return None, "no_cycle"
+    rec = state.get("queue_snapshot")
+    if not isinstance(rec, Mapping) or not rec.get("sha256"):
+        return None, "no_queue_snapshot"
+    try:
+        raw = queue_snapshot_path(run_id, output_dir).read_bytes()
+        queue = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, "snapshot_unreadable"
+    if _sha256(raw) != rec.get("sha256"):
+        return None, "snapshot_modified"
+    if not isinstance(queue, dict) or queue.get("generated_at") != state.get("queue_generated_at"):
+        return None, "snapshot_queue_mismatch"
+    return queue, None
+
+
+def verify_queue(run_id: str, output_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """The Trader's pre-placement queue identity check. Pure read; never raises.
+
+    ``ok`` only when the run's snapshot verifies (:func:`load_queue_snapshot`)
+    and is not a dry-run queue. The live queue is read for information: the
+    daemon rewriting it mid-cycle is expected and NOT a failure (the snapshot
+    is what the preflight checked and what is placed; the newer queue waits
+    for the next cycle), except that a newer live queue saying the platform is
+    paused (``kill_switch_active``) or the mode is ``off`` refuses (fail
+    closed: the operator stopped trading after the snapshot was taken).
+    """
+    out: Dict[str, Any] = {"ok": False, "run_id": run_id,
+                           "queue": str(queue_snapshot_path(run_id, output_dir)),
+                           "generated_at": None, "sha256": None, "reason": None, "live_queue": None}
+    state = read_cycle(run_id, output_dir)
+    queue, why = load_queue_snapshot(run_id, output_dir, state=state)
+    if queue is None:
+        out["reason"] = why
+        return out
+    out.update(generated_at=queue.get("generated_at"),
+               sha256=(state or {}).get("queue_snapshot", {}).get("sha256"))
+    try:
+        from execution.dryrun_markers import placement_refusal
+        refusal = placement_refusal(queue, out["queue"])
+    except Exception as exc:  # noqa: BLE001 -- can't tell → refuse
+        refusal = f"dry_run_guard_error: {exc}"
+    if refusal:
+        out["reason"] = f"dry_run_queue: {refusal}"
+        return out
+    live = read_live_queue(output_dir)
+    info: Dict[str, Any] = {"path": str(live_queue_path(output_dir)), "readable": live.queue is not None,
+                            "generated_at": None, "same_as_snapshot": None}
+    if live.queue is not None:
+        info["generated_at"] = live.queue.get("generated_at")
+        info["same_as_snapshot"] = live.raw is not None and _sha256(live.raw) == out["sha256"]
+        if not info["same_as_snapshot"]:
+            if live.queue.get("kill_switch_active"):
+                out.update(live_queue=info, reason="live_queue_kill_switch_active")
+                return out
+            if str(live.queue.get("mode") or "off").strip().lower() not in ("live", "review"):
+                out.update(live_queue=info, reason="live_queue_mode_off")
+                return out
+    out.update(ok=True, live_queue=info)
+    return out
+
+
 def start_cycle(gate_result: GateResult, queue: Mapping[str, Any], *, now: Optional[datetime] = None,
-                output_dir: Optional[Any] = None, launched: bool = False) -> Dict[str, Any]:
+                output_dir: Optional[Any] = None, launched: bool = False,
+                raw: Optional[bytes] = None) -> Dict[str, Any]:
+    """Snapshot the queue into the run folder, then write ``cycle.json`` (running).
+
+    ``raw`` is the exact bytes the gate evaluated (``begin`` passes them);
+    without it the ``queue`` mapping is serialised. The snapshot is written
+    first, so a running ``cycle.json`` never exists without one; a snapshot
+    failure raises :class:`QueueSnapshotError` and no ``cycle.json`` is written.
+    """
     now = now or _now()
+    run_id = str(gate_result.run_id)
+    if raw is None:
+        raw = json.dumps(dict(queue), indent=2, sort_keys=True).encode("utf-8")
+    snap = snapshot_queue(run_id, raw, now=now, output_dir=output_dir)
+    if snap["generated_at"] != queue.get("generated_at"):
+        raise QueueSnapshotError("queue snapshot does not match the queue the gate evaluated")
     state = {
         "run_id": gate_result.run_id,
-        "queue_generated_at": queue.get("generated_at"),
+        "queue_generated_at": snap["generated_at"],
+        "queue_snapshot": snap,
         "mode": gate_result.mode,
         "launched_by": "timer" if launched else "manual",
         "status": "running",
@@ -986,7 +1236,15 @@ def summary_for_run(run_id: str, output_dir: Optional[Any] = None) -> Tuple[str,
 
     state = read_cycle(run_id, output_dir) or {}
     mode = str(state.get("mode") or "review")
-    queue, _ = _load_queue(output_dir)
+    # The run's own queue snapshot; only a cycle started before snapshots
+    # existed falls back to the live queue (and only while it is still this
+    # run's queue).
+    if state.get("queue_snapshot"):
+        queue, snap_err = load_queue_snapshot(run_id, output_dir, state=state)
+        if snap_err:
+            logger.warning("agentic_cycle: queue snapshot for run %s unusable (%s)", run_id, snap_err)
+    else:
+        queue, _ = _load_queue(output_dir)
     same_queue = queue is not None and run_id_for_queue(queue) == run_id
     preflight = _read_json(_agentic_dir(output_dir) / run_id / PREFLIGHT_FILENAME)
     if not isinstance(preflight, dict) or (
@@ -1127,6 +1385,24 @@ def _said(proc: Any, limit: int = 300) -> str:
     return ""
 
 
+def _cycle_started_since(output_dir: Optional[Any], since: datetime, *, slack_s: float = 5.0,
+                         max_scan: int = 10) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """The newest timer-launched ``cycle.json`` started at/after ``since``. Never raises."""
+    try:
+        root = _agentic_dir(output_dir)
+        names = sorted((p.name for p in root.iterdir() if _RUN_ID_RE.match(p.name)), reverse=True)
+    except Exception:
+        return None
+    for name in names[:max_scan]:
+        state = read_cycle(name, output_dir)
+        if not state or state.get("launched_by") != "timer":
+            continue
+        started = _parse_dt(state.get("started_at"))
+        if started is not None and (started - since).total_seconds() >= -slack_s:
+            return name, state
+    return None
+
+
 def launch(*, output_dir: Optional[Any] = None, now: Optional[datetime] = None,
            runner: Callable[..., Any] = subprocess.run, claude_bin: str = "claude",
            notifier: Optional[Callable[..., bool]] = None) -> int:
@@ -1147,6 +1423,7 @@ def launch(*, output_dir: Optional[Any] = None, now: Optional[datetime] = None,
             return EXIT_ERROR
         cmd = [claude_bin, "-p", "/rh-agentic-cycle --launched", "--allowedTools", ",".join(tools),
                "--model", COORDINATOR_MODEL]
+        launch_started = _now()
         reason: Optional[str] = None
         proc: Any = None
         try:
@@ -1168,6 +1445,16 @@ def launch(*, output_dir: Optional[Any] = None, now: Optional[datetime] = None,
             reason = f"launch error: {exc}"
 
         state = read_cycle(str(g.run_id), output_dir)
+        if state is None:
+            # The daemon may have rewritten the queue between this gate and the
+            # coordinator's `begin`, which then started the NEWER queue's run.
+            # This launch holds the lock, so a timer-started cycle begun since
+            # it started is ours: track that one.
+            other = _cycle_started_since(output_dir, launch_started)
+            if other is not None:
+                logger.info("agentic_cycle: gate saw run %s, coordinator started run %s", g.run_id, other[0])
+                g = GateResult(True, None, run_id=other[0], mode=g.mode, n_actionable=g.n_actionable)
+                state = other[1]
         if state is None:
             if reason:  # it never got as far as starting the cycle
                 fail_cycle(g.run_id, "launch", reason, output_dir=output_dir, notifier=notifier)
@@ -1199,18 +1486,58 @@ def launch(*, output_dir: Optional[Any] = None, now: Optional[datetime] = None,
 # CLI (called by the coordinator command)
 # ---------------------------------------------------------------------------
 
+def _abandon_start(run_id: str, output_dir: Optional[Any]) -> None:
+    """Undo a :func:`start_cycle` nothing has run under yet (dry-run race)."""
+    run_dir = _agentic_dir(output_dir) / run_id
+    for name in (CYCLE_FILENAME, QUEUE_SNAPSHOT_FILENAME, CYCLE_FILENAME + ".lock"):
+        with contextlib.suppress(OSError):
+            (run_dir / name).unlink()
+    with contextlib.suppress(OSError):
+        run_dir.rmdir()  # only when empty: never removes anything else
+
+
 def _cmd_begin(args: argparse.Namespace) -> int:
     if not args.launched and not lock_is_free(args.output_dir):
         print(json.dumps({"run": False, "reason": SKIP_IN_PROGRESS}))
         return EXIT_SKIP
-    g = evaluate_gate(args.output_dir)
+    # ONE read of the live queue: the gate decides on these bytes and the
+    # snapshot is these bytes, so a daemon rewrite in between cannot split them.
+    qr = read_live_queue(args.output_dir)
+    g = evaluate_gate(args.output_dir, queue_read=qr)
     if not g.run:
         print(json.dumps(g.to_dict()))
         return EXIT_SKIP
-    queue, _ = _load_queue(args.output_dir)
-    start_cycle(g, queue or {}, output_dir=args.output_dir, launched=args.launched)
-    print(json.dumps(g.to_dict()))
+    run_id = str(g.run_id)
+    try:
+        start_cycle(g, qr.queue or {}, output_dir=args.output_dir, launched=args.launched, raw=qr.raw)
+    except (QueueSnapshotError, OSError, TimeoutError) as exc:
+        reason = f"queue snapshot not written, cycle not started: {exc}"
+        fail_cycle(run_id, STAGE_BEGIN, reason, output_dir=args.output_dir)
+        print(json.dumps({"run": False, "run_id": run_id, "error": reason}))
+        return EXIT_ERROR
+    # Set-then-check against a dry run starting at the same moment: the dry run
+    # writes its marker and then looks for a running cycle; this side writes
+    # cycle.json and then looks for a marker. At least one side sees the other.
+    try:
+        dry = _active_dry_run(args.output_dir, _now())
+    except Exception as exc:  # noqa: BLE001 -- can't tell → back out (fail closed)
+        dry = {"dryrun_id": None, "error": str(exc)}
+    if dry is not None:
+        _abandon_start(run_id, args.output_dir)
+        g = GateResult(False, SKIP_DRYRUN_ACTIVE, run_id=run_id, mode=g.mode, n_actionable=g.n_actionable,
+                       dryrun_id=dry.get("dryrun_id"))
+        print(json.dumps(g.to_dict()))
+        return EXIT_SKIP
+    out = g.to_dict()
+    out["queue"] = str(queue_snapshot_path(run_id, args.output_dir))
+    print(json.dumps(out))
     return EXIT_RUN
+
+
+def _cmd_verify_queue(args: argparse.Namespace) -> int:
+    res = verify_queue(args.run_id, args.output_dir)
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return EXIT_RUN if res["ok"] else EXIT_ERROR
 
 
 def _cmd_stage(args: argparse.Namespace) -> int:
@@ -1288,6 +1615,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     f.add_argument("--reason", required=True)
     pa = sub.add_parser("passed", help="print what this run's preflight passed (n_passed, ids, symbols)")
     pa.add_argument("run_id")
+    vq = sub.add_parser("verify-queue",
+                        help="check the run's queue snapshot before placing (exit 0 ok, 2 refuse)")
+    vq.add_argument("run_id")
     fi = sub.add_parser("finish", help="mark the cycle completed, then print (and push) the summary")
     fi.add_argument("run_id")
     fi.add_argument("--notify", action="store_true")
@@ -1306,7 +1636,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_RUN
     handlers = {"gate": _cmd_gate, "begin": _cmd_begin, "stage": _cmd_stage, "fail": _cmd_fail,
                 "passed": _cmd_passed, "finish": _cmd_finish, "summary": _cmd_summary,
-                "launch": _cmd_launch}
+                "launch": _cmd_launch, "verify-queue": _cmd_verify_queue}
     return handlers[args.cmd](args)
 
 

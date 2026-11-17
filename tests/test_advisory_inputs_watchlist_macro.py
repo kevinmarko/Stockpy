@@ -591,3 +591,73 @@ class TestBuildMacroDtoDataUnavailable:
             dto = ai.build_macro_dto()
         assert dto.data_unavailable is True
         assert dto.killSwitch is True
+
+
+class TestBuildMacroDtoReadOnlyAndDataAsOf:
+    """``build_macro_dto(persist=False)`` is the read-only path the regime
+    explainer / agentic preflight use; ``hmm_data_as_of`` is the trading date of
+    the last SPY bar handed to the HMM (never the wall clock)."""
+
+    def setup_method(self) -> None:
+        ai.reset_macro_engine_cache()
+
+    def teardown_method(self) -> None:
+        ai.reset_macro_engine_cache()
+
+    def _run(self, monkeypatch, spy_df, **kwargs):
+        monkeypatch.setattr(ai.settings, "FRED_API_KEY", "dummy_key_for_test")
+        monkeypatch.setattr(ai.settings, "HISTORICAL_STORE_ENABLED", True, raising=False)
+        with patch("data_engine.DataEngine") as MockDE, \
+             patch("macro_engine.MacroEngine") as MockME, \
+             patch("data.historical_store.HistoricalStore") as MockHS, \
+             patch("pipeline.advisory_inputs.get_provider"):
+            fake_de = MagicMock()
+            fake_de.fetch_macro_raw.return_value = {}
+            fake_de.fetch_technical_raw.return_value = {}
+            MockDE.return_value = fake_de
+            fake_me = MagicMock()
+            fake_me.data_engine = fake_de
+            fake_me.compute_hmm_risk_on_probability.return_value = None
+            fake_me._calculate_sahm_rule_detailed.return_value = (0.0, False)
+            MockME.return_value = fake_me
+            MockHS.return_value.get_bars.return_value = spy_df
+            dto = ai.build_macro_dto(**kwargs)
+        return dto, MockHS, fake_me
+
+    @staticmethod
+    def _spy(index):
+        return pd.DataFrame({"Close": [float(i) for i in range(len(index))]}, index=index)
+
+    def test_persist_false_uses_readonly_store_and_non_persisting_hmm(self, monkeypatch):
+        spy = self._spy(pd.to_datetime(["2026-11-12", "2026-11-13"]))
+        dto, MockHS, fake_me = self._run(monkeypatch, spy, persist=False)
+        MockHS.assert_called_once_with(readonly=True)
+        args, kwargs = fake_me.compute_hmm_risk_on_probability.call_args
+        assert args[0] is spy and kwargs == {"persist": False}
+        assert dto.hmm_data_as_of == "2026-11-13"
+
+    def test_default_path_is_unchanged(self, monkeypatch):
+        spy = self._spy(pd.to_datetime(["2026-11-12", "2026-11-13"]))
+        dto, MockHS, fake_me = self._run(monkeypatch, spy)
+        MockHS.assert_called_once_with()
+        args, kwargs = fake_me.compute_hmm_risk_on_probability.call_args
+        assert args == (spy,) and kwargs == {}
+        assert dto.hmm_data_as_of == "2026-11-13"
+
+    def test_tz_aware_bars_are_dated_by_the_us_trading_day(self, monkeypatch):
+        # 2026-11-14 03:00 UTC is still 2026-11-13 in New York
+        spy = self._spy(pd.DatetimeIndex(["2026-11-12 03:00", "2026-11-14 03:00"], tz="UTC"))
+        dto, _, _ = self._run(monkeypatch, spy, persist=False)
+        assert dto.hmm_data_as_of == "2026-11-13"
+
+    def test_no_spy_history_means_unknown_not_today(self, monkeypatch):
+        dto, _, _ = self._run(monkeypatch, pd.DataFrame())
+        assert dto.hmm_data_as_of is None
+
+    def test_non_date_index_is_unknown(self, monkeypatch):
+        dto, _, _ = self._run(monkeypatch, pd.DataFrame({"Close": [1.0, 2.0]}), persist=False)
+        assert dto.hmm_data_as_of is None
+
+    def test_fallback_dtos_have_no_data_date(self, monkeypatch):
+        monkeypatch.setattr(ai.settings, "FRED_API_KEY", "")
+        assert ai.build_macro_dto(persist=False).hmm_data_as_of is None

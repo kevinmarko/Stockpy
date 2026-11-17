@@ -405,3 +405,47 @@ def test_hmm_compute_diagnostics():
     assert len(diag["transition_matrix"]) == 3
     assert len(diag["expected_durations_days"]) == 3
 
+
+
+def test_hmm_compute_diagnostics_degenerate_state_sharpe_is_none_not_zero():
+    """A state whose spy_return is constant has no measurable Sharpe: None
+    (JSON null), never a fabricated 0.0 (CONSTRAINT #4)."""
+    import json
+
+    n = 150
+    rng = np.random.default_rng(7)
+    dates = pd.bdate_range(end=pd.Timestamp("2024-01-01"), periods=n)
+    features_df = pd.DataFrame(
+        {
+            "spy_return": rng.normal(0.0005, 0.01, size=n),
+            "realized_vol_20d": rng.uniform(0.10, 0.25, size=n),
+            "vix_level": rng.uniform(12, 28, size=n),
+            "yield_curve_spread": rng.normal(0.5, 0.3, size=n),
+        },
+        index=dates,
+    )
+    detector = HMMRegimeDetector(n_states=3, covariance_type="diag", random_state=42)
+    detector.fit(features_df)
+
+    # Pin every day into one state, then make spy_return constant: vol is 0.
+    detector.model.predict_proba = lambda X: np.tile([1.0, 0.0, 0.0], (len(X), 1))
+    flat = features_df.assign(spy_return=0.001)
+    diag = detector.compute_diagnostics(flat)
+
+    state0 = diag["state_metrics"][detector.state_labels.get(0, "state_0")]
+    assert state0["count"] == n
+    assert state0["ann_volatility"] < 1e-12
+    assert state0["sharpe_ratio"] is None
+    # JSON-safe (the audit CLI's --json dumps this dict): null, not NaN.
+    assert '"sharpe_ratio": null' in json.dumps(diag["state_metrics"])
+
+    # A measurable state keeps a real, finite Sharpe.
+    measured = detector.compute_diagnostics(features_df)
+    sharpe = measured["state_metrics"][detector.state_labels.get(0, "state_0")]["sharpe_ratio"]
+    assert sharpe is not None and np.isfinite(sharpe)
+    assert sharpe != 0.0
+
+
+def test_hmm_compute_diagnostics_docstring_discloses_in_sample_smoothing():
+    doc = HMMRegimeDetector.compute_diagnostics.__doc__ or ""
+    assert "IN-SAMPLE" in doc and "SMOOTHED" in doc and "not a live" in doc

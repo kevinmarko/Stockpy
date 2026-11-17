@@ -208,8 +208,14 @@ def test_mfe_join_match_dedup_and_ambiguity(world):
     assert cg["status"] == "ok" and cg["mfe_pct"] == 0.086 and cg["mae_pct"] == 0.02
     assert cg["n_log_records"] == 2  # the XYZ record with the same price/dates is not counted
     assert "bridged" in cg["source"] and "symbol" in cg["source"]
-    assert ids[11]["excursion"]["status"] == "unavailable"
-    assert "different" in ids[11]["excursion"]["reason"]
+    assert cg["logged_values_varied"] is False
+    # Two genuinely different AMAT payloads: the newest is reported, and the
+    # variation is disclosed with its range (never a silent pick).
+    amat = ids[11]["excursion"]
+    assert amat["status"] == "ok" and amat["mfe_pct"] == 0.05 and amat["mae_pct"] == 0.10
+    assert amat["logged_values_varied"] is True
+    assert amat["mfe_range_pct"] == [0.01, 0.05] and amat["mae_range_pct"] == [0.10, 0.17]
+    assert "varied" in amat["source"] and "newest" in amat["source"]
 
 
 def test_mfe_join_rejects_a_different_symbol_with_equal_price_and_dates(world):
@@ -491,3 +497,66 @@ def test_legacy_only_record_is_labelled():
     out = tp.match_excursion(long_trade, [_rec()], ["investyo.log"])
     assert out["status"] == "ok" and out["window"] == "legacy"
     assert "entry-day bar was left out" in out["source"]
+
+
+# ---------------------------------------------------------------------------
+# MFE/MAE: re-logged records -- float tolerance, newest wins, variation disclosed
+# ---------------------------------------------------------------------------
+
+_LONG_TRADE = dict(_SHORT_TRADE, side="BUY")
+
+
+def test_float_noise_between_relogs_is_one_measurement():
+    recs = [_rec(side="long", bars="daily", mfe=0.04, mae=0.02),
+            _rec(side="long", bars="daily", mfe=0.04 + 3e-7, mae=0.02 * (1 + 5e-5))]
+    out = tp.match_excursion(_LONG_TRADE, recs, ["investyo.log"])
+    assert out["status"] == "ok" and out["logged_values_varied"] is False
+    assert out["n_log_records"] == 2 and "varied" not in out["source"]
+    assert "mfe_range_pct" not in out
+
+
+def test_real_drift_reports_newest_with_range():
+    recs = [_rec(side="long", bars="daily", mfe=0.040, mae=0.020),
+            _rec(side="long", bars="daily", mfe=0.041, mae=0.020)]  # exit-day bar grew
+    out = tp.match_excursion(_LONG_TRADE, recs, ["investyo.log"])
+    assert out["status"] == "ok" and out["mfe_pct"] == 0.041 and out["mae_pct"] == 0.020
+    assert out["logged_values_varied"] is True
+    assert out["mfe_range_pct"] == [0.040, 0.041] and out["mae_range_pct"] == [0.020, 0.020]
+    assert "2 measured records" in out["source"] and "newest" in out["source"]
+
+
+def test_newer_window_wins_even_when_legacy_records_differ():
+    recs = [_rec(mfe=0.01, mae=0.01), _rec(mfe=0.02, mae=0.03),  # legacy, differing
+            _rec(side="long", bars="daily")]
+    out = tp.match_excursion(_LONG_TRADE, recs, ["investyo.log"])
+    assert out["status"] == "ok" and out["window"] == "daily"
+    assert out["mfe_pct"] == 0.04 and out["logged_values_varied"] is False
+
+
+def test_null_newest_record_falls_back_to_newest_measured():
+    recs = [_rec(side="long", bars="daily", mfe=0.04, mae=0.02),
+            _rec(side="long", bars="daily", mfe=None, mae=None)]  # a failed-fetch cycle
+    out = tp.match_excursion(_LONG_TRADE, recs, ["investyo.log"])
+    assert out["status"] == "ok" and out["mfe_pct"] == 0.04 and out["mae_pct"] == 0.02
+    assert out["logged_values_varied"] is False
+
+
+def test_rotations_are_read_oldest_first_so_the_live_log_is_newest(tmp_path):
+    def line(mfe):
+        payload = {"metric": "post_trade_evaluation", "symbol": "XYZ", "trade_entry_price": 50.0,
+                   "entry_date": "2026-11-02", "exit_date": "2026-11-04", "mfe": mfe,
+                   "mae": 0.02, "side": "long", "bars": "daily"}
+        return "2026-11-16 12:33:57  INFO      QuantTelemetry — " + json.dumps(payload) + "\n"
+    (tmp_path / "investyo.log.2").write_text(line(0.030))  # oldest
+    (tmp_path / "investyo.log.1").write_text(line(0.035))
+    (tmp_path / "investyo.log").write_text(line(0.040))    # newest
+    payloads, read = tp.read_post_trade_evaluations(tmp_path)
+    assert [p["mfe"] for p in payloads] == [0.030, 0.035, 0.040]
+    assert read == ["investyo.log", "investyo.log.1", "investyo.log.2"]
+    out = tp.match_excursion(_LONG_TRADE, payloads, read)
+    assert out["mfe_pct"] == 0.040 and out["mfe_range_pct"] == [0.030, 0.040]
+
+
+def test_varied_excursion_text_line_names_the_range(world):
+    line = "\n".join(tp.format_trade(_by_id(_collect(world, trade_id=11))[11]))
+    assert "varied" in line and "1.0000% to 5.0000%" in line

@@ -518,6 +518,20 @@ class HMMRegimeDetector:
         """Computes comprehensive regime model diagnostics including Log-Likelihood,
         AIC, BIC, transition matrix, expected durations, and empirical regime metrics.
 
+        These are IN-SAMPLE, SMOOTHED diagnostics, not a live (causal) signal:
+        the per-state ``state_metrics`` assign each day to the argmax of
+        ``self.model.predict_proba`` over the WHOLE ``features_df`` (hmmlearn's
+        forward-backward posteriors, so a day's state uses data after it), and
+        the model is usually fit on that same window. Use them to audit a fit,
+        never as evidence of tradeable per-regime returns; the walk-forward
+        numbers in ``validation/regime_diagnostics.py`` are the causal ones,
+        and the live path is :meth:`predict_proba` (forward-filtered, last row).
+
+        A state's ``sharpe_ratio`` is ``None`` (never a fabricated 0.0) when its
+        annualized volatility is below 1e-12 or the ratio is not finite; the
+        ``ann_return``/``ann_volatility``/``sharpe_ratio`` keys are absent when
+        the state has fewer than 2 days or ``spy_return`` is not a feature.
+
         Parameters
         ----------
         features_df : pd.DataFrame
@@ -580,7 +594,7 @@ class HMMRegimeDetector:
             expected_durations[lbl] = float(dur)
 
         # Compute empirical return and vol by state if spy_return is in features
-        state_metrics: Dict[str, Dict[str, float]] = {}
+        state_metrics: Dict[str, Dict[str, Any]] = {}
         posteriors = self.model.predict_proba(X_scaled)
         dominant_seq = np.argmax(posteriors, axis=1)
 
@@ -593,7 +607,7 @@ class HMMRegimeDetector:
             count = int(np.sum(mask))
             freq = float(count / max(1, n_samples))
 
-            m_dict: Dict[str, float] = {
+            m_dict: Dict[str, Any] = {
                 "state_index": s_idx,
                 "count": count,
                 "frequency": freq,
@@ -604,10 +618,16 @@ class HMMRegimeDetector:
                 ret_subset = spy_ret[mask]
                 mean_ret = float(np.mean(ret_subset) * 252)
                 vol_ret = float(np.std(ret_subset) * math.sqrt(252))
-                sharpe = float(mean_ret / vol_ret) if vol_ret > 1e-12 else 0.0
+                # Degenerate (constant-return) state: the ratio is unmeasurable,
+                # so None (JSON null), never 0.0 (CONSTRAINT #4).
+                sharpe: Optional[float] = (
+                    float(mean_ret / vol_ret) if vol_ret >= 1e-12 else None
+                )
                 m_dict["ann_return"] = mean_ret
                 m_dict["ann_volatility"] = vol_ret
-                m_dict["sharpe_ratio"] = sharpe if math.isfinite(sharpe) else 0.0
+                m_dict["sharpe_ratio"] = (
+                    sharpe if sharpe is not None and math.isfinite(sharpe) else None
+                )
 
             state_metrics[lbl] = m_dict
 

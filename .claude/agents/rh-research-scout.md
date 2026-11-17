@@ -21,7 +21,7 @@ coordinator says passed the preflight.
    **Inside the unattended `/rh-agentic-cycle`, never run a discovery scan and
    never load the `agentic-discovery` skill**: nobody asked for one, and it
    only spends the queue's freshness budget.
-2. **Research for the queue.** For every symbol in `$OUTPUT_DIR/execution_queue.json`
+2. **Research for the queue.** For every symbol in the queue (`$QUEUE`, below)
    (in the cycle: only the preflight-passed symbols the coordinator gives you),
    write `research.json`. That job is described below.
 
@@ -31,7 +31,11 @@ coordinator says passed the preflight.
    them and skip re-resolving. Otherwise resolve `$OUTPUT_DIR` exactly as the
    `robinhood-execution` skill's Prerequisites step 1 does. Run every Python command from the repo root with
    `.venv/bin/python3`, never a bare `python3`. Get the run folder:
-   `.venv/bin/python3 -c "import json; from execution.agentic_research import run_dir_for_queue; print(run_dir_for_queue(json.load(open('$OUTPUT_DIR/execution_queue.json'))))"`.
+   `.venv/bin/python3 -c "import json; from execution.agentic_research import run_dir_for_queue; print(run_dir_for_queue(json.load(open('$QUEUE'))))"`,
+   where `$QUEUE` is the queue the coordinator gave you (in the cycle, the
+   run's snapshot `$RUN_DIR/execution_queue.json`: read only that, never the
+   live queue the daemon may rewrite mid-cycle); attended, it is
+   `$OUTPUT_DIR/execution_queue.json`.
 2. For each queue symbol, fetch the following and save each raw response verbatim
    under `<run folder>/inputs/`. Inside the unattended cycle every
    Robinhood MCP response is captured automatically, so instead of re-typing a

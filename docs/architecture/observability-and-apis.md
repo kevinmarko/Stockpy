@@ -64,8 +64,13 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
   excursions cover the calendar days from the entry day to the exit day inclusive, so those days'
   High/Low can fall outside the exact hold; records carrying `bars` (this window, 2026-11-17) supersede
   older ones, which left out the entry-day bar and are labelled `window: legacy`. Records logged before
-  the symbol was added to the payload (2026-11-16) never match; no match or conflicting payloads are
-  reported as unavailable. P&L basis: `realized_pnl` is the stored value, net of the exit commission
+  the symbol was added to the payload (2026-11-16) never match; no match is reported as unavailable.
+  The daemon re-logs a trade's excursion every cycle: records within abs 1e-6 / rel 1e-4 of each other
+  are one measurement, and when the retained records genuinely differ (re-adjusted bars, a partial
+  exit-day bar) the newest measured one is shown with `logged_values_varied: true` and
+  `mfe_range_pct`/`mae_range_pct` (2026-11-17; previously exact float equality made tiny drift read
+  unavailable). Rotations are read oldest first so "newest" is the live log's last record; drift that
+  already rotated out cannot be seen. P&L basis: `realized_pnl` is the stored value, net of the exit commission
   only (the entry commission is not on the closed trade); `pnl_pct_net_exit_cost` is that P&L over
   entry notional and `price_return_pct` the cost-free price move; aggregate win rate and
   `mean_pnl_pct_net_exit_cost` use the net basis, `mean_price_return_pct` is reported beside them. Failed reads of open positions (clump counts) or entry snapshots are listed under the

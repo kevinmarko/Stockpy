@@ -43,8 +43,13 @@ that was never persisted is ``{"status": "unavailable", "reason": ...}``):
   entry date and exit date, and must have been measured in the trade's
   direction (a short needs a ``"side": "short"`` record; records without a
   side were long-only). Records carrying ``"bars"`` (the calendar-day window)
-  supersede older ones for the same key. No match or two different payloads
-  -> unavailable.
+  supersede older ones for the same key. The daemon re-logs the same trade
+  every cycle; values within ``_EXCURSION_REL_TOL``/``_EXCURSION_ABS_TOL`` of
+  each other are the same measurement. When the retained records genuinely
+  differ (re-adjusted bars, a partial exit-day bar), the newest measured one is
+  used and the report says the logged values varied, with their range. Only
+  the retained logs can be compared: drift that rotated out is not visible.
+  No match -> unavailable.
 * Entry-day clump: how many entries (every closed trade in scope, excluded ones
   included, plus still-open positions) share the trade's entry date in
   US/Eastern (the trade itself always counts) — the batching diagnosed in
@@ -61,6 +66,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import re
 import sys
 from collections import defaultdict
@@ -84,6 +90,14 @@ MAX_SNAPSHOT_AGE_HOURS = 72.0  # covers a weekend; older snapshots are "unavaila
 _SNAPSHOT_RE = re.compile(r"^state_snapshot_(\d{8}T\d{6}Z)\.json$")
 _MFE_MARKER = '"metric": "post_trade_evaluation"'
 _PRICE_REL_TOL = 1e-6
+# MFE/MAE are fractions of the entry price, shown to 0.1 percentage point
+# (0.001). Two logged values closer than abs 1e-6 (1/1000 of the displayed
+# precision) or rel 1e-4 are float noise / re-serialization of one
+# measurement; any real drift (a dividend re-adjustment moves the bars by a
+# yield-sized factor, >= ~1e-3 relative; a partial exit-day bar moves the
+# extreme by a price tick or more) is far larger and is reported as variation.
+_EXCURSION_ABS_TOL = 1e-6
+_EXCURSION_REL_TOL = 1e-4
 _LOG_NAMES = ("investyo.log", "investyo.log.1", "investyo.log.2", "investyo.log.3",
               "investyo.log.4", "investyo.log.5")
 
@@ -205,12 +219,19 @@ def parse_post_trade_evaluations(lines: Iterable[str]) -> List[Dict[str, Any]]:
 
 
 def read_post_trade_evaluations(log_dir: Optional[Path]) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Payloads from the daemon log and its rotations, plus the files read."""
+    """Payloads from the daemon log and its rotations, OLDEST FIRST, plus the files read.
+
+    ``RotatingFileHandler`` keeps the newest backup in ``investyo.log.1`` and
+    the oldest in the highest suffix, so the rotations are read from the
+    highest suffix down and ``investyo.log`` last: the payload list is then in
+    logging order and its last element is the newest record. The files-read
+    list keeps ``_LOG_NAMES`` order.
+    """
     if log_dir is None:
         return [], []
     payloads: List[Dict[str, Any]] = []
     read: List[str] = []
-    for name in _LOG_NAMES:
+    for name in reversed(_LOG_NAMES):
         p = log_dir / name
         try:
             with p.open("r", encoding="utf-8", errors="replace") as fh:
@@ -218,6 +239,7 @@ def read_post_trade_evaluations(log_dir: Optional[Path]) -> Tuple[List[Dict[str,
             read.append(name)
         except OSError:
             continue
+    read.reverse()
     return payloads, read
 
 
@@ -243,6 +265,19 @@ def _trade_side(value: Any) -> Optional[str]:
     return None
 
 
+def _same_excursion_value(a: Any, b: Any) -> bool:
+    """Equal within the excursion tolerance; two missing values are equal, one is not."""
+    fa, fb = _finite(a), _finite(b)
+    if fa is None or fb is None:
+        return fa is None and fb is None
+    return math.isclose(fa, fb, rel_tol=_EXCURSION_REL_TOL, abs_tol=_EXCURSION_ABS_TOL)
+
+
+def _value_range(records: Sequence[Dict[str, Any]], key: str) -> Optional[List[float]]:
+    vals = [v for v in (_finite(r.get(key)) for r in records) if v is not None]
+    return [min(vals), max(vals)] if vals else None
+
+
 def match_excursion(trade: Dict[str, Any], payloads: Sequence[Dict[str, Any]],
                     log_files: Sequence[str]) -> Dict[str, Any]:
     """MFE/MAE for one trade from logged payloads, or an honest unavailable.
@@ -251,6 +286,11 @@ def match_excursion(trade: Dict[str, Any], payloads: Sequence[Dict[str, Any]],
     bridged into, so the trade must be ``bridge_status == "bridged"``. A record
     matches only on symbol AND entry price AND UTC entry/exit dates; records
     logged before the symbol was added to the payload never match.
+
+    ``payloads`` must be in logging order (``read_post_trade_evaluations``):
+    when the matching records disagree beyond the excursion tolerance, the
+    LAST (newest) measured one is reported, with ``logged_values_varied`` and
+    the MFE/MAE ranges across the matching records, never a silent pick.
     """
     if not log_files:
         return _unavailable("daemon log not found; MFE/MAE are not stored in any table")
@@ -301,35 +341,54 @@ def match_excursion(trade: Dict[str, Any], payloads: Sequence[Dict[str, Any]],
     legacy_window = not windowed
     if windowed:
         hits = windowed
-    distinct = {(p.get("mfe"), p.get("mae")) for p in hits}
-    if len(distinct) > 1:
-        return _unavailable(
-            f"{len(distinct)} different post_trade_evaluation records match this trade's "
-            "symbol, entry price and dates; not choosing one")
-    mfe, mae = _finite(hits[-1].get("mfe")), _finite(hits[-1].get("mae"))
-    if mfe is None and mae is None:
+    # The newest record that measured anything (a null record is a cycle whose
+    # bar fetch failed, not a newer measurement).
+    measured = [p for p in hits
+                if _finite(p.get("mfe")) is not None or _finite(p.get("mae")) is not None]
+    if not measured:
         return _unavailable("matched post_trade_evaluation record has null MFE and MAE")
+    chosen = measured[-1]
+    mfe, mae = _finite(chosen.get("mfe")), _finite(chosen.get("mae"))
+    varied = any(not (_same_excursion_value(p.get("mfe"), chosen.get("mfe"))
+                      and _same_excursion_value(p.get("mae"), chosen.get("mae")))
+                 for p in measured)
     if legacy_window:
         window = ("older record: daily High/Low from the first bar after the entry timestamp "
                   "through the exit day, i.e. the entry-day bar was left out")
-    elif hits[-1].get("bars") == "intraday":
+    elif chosen.get("bars") == "intraday":
         window = "intraday High/Low between the entry and exit timestamps"
     else:
         window = ("daily High/Low over the calendar days from the entry day to the exit day "
                   "inclusive; extremes on those two days can fall before the entry fill or "
                   "after the exit fill")
+    variation = ""
+    out_extra: Dict[str, Any] = {"logged_values_varied": varied}
+    if varied:
+        mfe_range, mae_range = _value_range(measured, "mfe"), _value_range(measured, "mae")
+        out_extra["mfe_range_pct"] = mfe_range
+        out_extra["mae_range_pct"] = mae_range
+        variation = (f"; the {len(measured)} measured records of this trade varied (MFE "
+                     f"{_range_text(mfe_range)}, MAE {_range_text(mae_range)}), so the newest "
+                     "is shown")
     return {
         "status": "ok",
         "source": ("daemon log post_trade_evaluation for the TransactionsStore trade this paper "
                    "trade was bridged into (EvaluationEngine.calculate_edge_ratio via "
                    f"pipeline/advisory_inputs.py, {window}; {trade_side} excursion relative to "
-                   "entry price; joined on symbol, entry price and UTC dates)"),
+                   f"entry price; joined on symbol, entry price and UTC dates{variation})"),
         "side": trade_side,
-        "window": "legacy" if legacy_window else (hits[-1].get("bars") or "daily"),
+        "window": "legacy" if legacy_window else (chosen.get("bars") or "daily"),
         "mfe_pct": mfe,
         "mae_pct": mae,
         "n_log_records": len(hits),
+        **out_extra,
     }
+
+
+def _range_text(r: Optional[List[float]]) -> str:
+    if r is None:
+        return "n/a"
+    return f"{r[0]:.4%} to {r[1]:.4%}"
 
 
 # --------------------------------------------------------------------------
