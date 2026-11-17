@@ -20,9 +20,10 @@ metric                 EDGAR companyfacts (``filed <= as_of``)              FMP
                        the 4 quarters must span one fiscal year)            matching EDGAR's period end, also falls
                                                                             back to the quarterly sum)
 ``shares_outstanding`` ``dei:EntityCommonStockSharesOutstanding``           ``shares-float`` ``outstandingShares``
-                       (cover page, instant; several classes in one         (``date``)
-                       filing are summed and noted -- one record per
-                       class, equal counts included)
+                       (cover page, instant; every record of one filing    (``date``)
+                       is summed as a class -- no class dimension, so
+                       equal counts are never deduped, only noted as
+                       ambiguous; same-day amendments count one filing)
 ``debt_to_equity``     ``LongTermDebt`` (else noncurrent + current) /       ``ratios-ttm`` ``debtToEquityRatioTTM``
                        ``StockholdersEquity``, same balance-sheet date      (a fraction; NO date — see below)
 =====================  ===================================================  ==========================================
@@ -72,6 +73,7 @@ import json
 import logging
 import math
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -316,22 +318,27 @@ def edgar_shares(facts: Mapping[str, Any], as_of: date) -> Tuple[Optional[Source
     end = max(p["_end"] for p in latest)
     group = [p for p in latest if p["_end"] == end]
     # companyfacts carries no class/member dimension, so a class is one fact
-    # record. Two classes with the SAME count (Class A = Class B = 50M) are
-    # two records and must both be summed -- de-duplicating by value alone
-    # collapsed them. Only an exact duplicate record (same accession, frame,
-    # form, fiscal period and value) is dropped.
-    by_accn: Dict[Any, Dict[Tuple[Any, ...], Dict[str, Any]]] = {}
+    # record. Within ONE accession every record is summed as its own class:
+    # two classes with the same count (Class A = Class B = 50M) are
+    # indistinguishable from a repeated record, and SEC gives a ``frame`` to
+    # at most one fact per period (often none), so no key can tell them
+    # apart. Dropping "duplicates" silently halved such issuers; repeated
+    # values are summed and the ambiguity is noted instead.
+    by_accn: Dict[Any, List[Dict[str, Any]]] = {}
     for p in group:
-        ident = (p.get("frame"), p.get("form"), p.get("fy"), p.get("fp"), p["_val"])
-        by_accn.setdefault(p.get("accn"), {}).setdefault(ident, p)
+        by_accn.setdefault(p.get("accn"), []).append(p)
     # Two filings on the same day both carrying the cover page (e.g. a 10-K
     # and its 10-K/A) state the same classes twice: count one filing only --
     # the one with the most class records (ties: the highest accession).
     accn, records = max(by_accn.items(), key=lambda kv: (len(kv[1]), str(kv[0])))
-    vals = [p["_val"] for p in records.values()]
+    vals = [p["_val"] for p in records]
+    n_repeated = sum(c for c in Counter(vals).values() if c > 1)
     notes = []
     if len(vals) > 1:
         notes.append(f"{len(vals)} share classes on the cover page summed")
+    if n_repeated:
+        notes.append(f"{n_repeated} records with identical values in one filing; summed as separate "
+                     "classes (companyfacts carries no class dimension)")
     if len(by_accn) > 1:
         notes.append(f"{len(by_accn)} filings on {last_filed.isoformat()}; counted accession {accn}")
     return SourceValue(

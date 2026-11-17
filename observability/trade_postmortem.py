@@ -83,6 +83,7 @@ from scripts.feature_freeze_status import (
     _hold_days,
     _parse_ts,
 )
+from shared.trade_side import normalize_trade_side
 
 logger = logging.getLogger(__name__)
 
@@ -256,13 +257,12 @@ def _ledger_date(value: Any) -> Optional[str]:
 
 
 def _trade_side(value: Any) -> Optional[str]:
-    """``long``/``short`` from a paper (BUY/SELL) or ledger (long/short) side; None if unknown."""
-    s = str(value or "").strip().lower()
-    if s in ("long", "buy"):
-        return "long"
-    if s in ("short", "sell"):
-        return "short"
-    return None
+    """``long``/``short`` from a paper (BUY/SELL) or ledger (long/short/sell_short) side.
+
+    None when unknown or not supplied; thin wrapper over the shared vocabulary in
+    ``shared/trade_side.py`` (also used by ``EvaluationEngine``) so the two cannot drift.
+    """
+    return normalize_trade_side(value)
 
 
 def _same_excursion_value(a: Any, b: Any) -> bool:

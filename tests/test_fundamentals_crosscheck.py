@@ -331,10 +331,27 @@ class TestShareClasses:
         v, _ = fc.edgar_shares(f, TODAY)
         assert v.value == pytest.approx(100e6) and "2 share classes" in v.note
 
-    def test_exact_duplicate_record_counted_once(self):
+    def test_equal_count_classes_without_any_frame_are_both_summed(self):
+        # SEC usually gives neither class a frame: Class A = Class B = 50M must be 100M, not 50M.
+        cls = {"form": "10-Q", "fy": 2026, "fp": "Q3"}
+        f = facts(shares=[{**inst("2026-10-17", 50e6, "2026-10-31", "k"), **cls},
+                          {**inst("2026-10-17", 50e6, "2026-10-31", "k"), **cls}])
+        v, _ = fc.edgar_shares(f, TODAY)
+        assert v.value == pytest.approx(100e6)
+        assert "2 share classes" in v.note and "2 records with identical values" in v.note
+
+    def test_identical_records_in_one_filing_summed_as_classes_and_noted(self):
+        # companyfacts has no class dimension: a byte-identical repeat is indistinguishable from
+        # a second class with the same count, so it is summed and the ambiguity disclosed.
         row = {**inst("2026-10-17", 50e6, "2026-10-31", "k"), "form": "10-Q", "fy": 2026, "fp": "Q3"}
         v, _ = fc.edgar_shares(facts(shares=[row, dict(row)]), TODAY)
-        assert v.value == pytest.approx(50e6) and v.note is None
+        assert v.value == pytest.approx(100e6)
+        assert "identical values in one filing" in v.note and "no class dimension" in v.note
+
+    def test_distinct_class_counts_carry_no_ambiguity_note(self):
+        f = facts(shares=[inst("2026-10-17", 60.0, "2026-10-31", "k"), inst("2026-10-17", 40.0, "2026-10-31", "k")])
+        v, _ = fc.edgar_shares(f, TODAY)
+        assert v.value == pytest.approx(100.0) and "identical values" not in v.note
 
     def test_same_day_amendment_counts_one_filing(self):
         f = facts(shares=[inst("2026-10-17", 60.0, "2026-10-31", "k1"), inst("2026-10-17", 40.0, "2026-10-31", "k1"),

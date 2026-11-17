@@ -407,6 +407,13 @@ def file_age(path: Path, now: datetime, *, interval_seconds: Any,
     try:
         st = path.stat()
     except OSError:
+        if not expected:
+            # Never written is the normal state of a file the daemon is not
+            # configured to rewrite: it must not drag the overall verdict.
+            return {"exists": False, "status": NOT_EXPECTED,
+                    "reason": "file not found; " + (
+                        not_expected_reason
+                        or "the daemon is not configured to rewrite this file")}
         return {"exists": False, "status": UNKNOWN, "reason": "file not found"}
     mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
     out: Dict[str, Any] = {"exists": True, "mtime": mtime.isoformat(),
@@ -848,7 +855,7 @@ def format_report(r: Dict[str, Any]) -> List[str]:
                      f"generated {dl['generated_at']})")
     for name, f in r["output_files"].items():
         if not f.get("exists"):
-            lines.append(f"  {name}: unknown ({f.get('reason')})")
+            lines.append(f"  {name}: {f.get('status', UNKNOWN)} ({f.get('reason')})")
             continue
         stale = {True: "STALE", False: "fresh", None: "staleness unknown"}[f.get("stale")]
         lines.append(f"  {name}: {f['status']}, age {_age(f['age_seconds'])} ({stale})"

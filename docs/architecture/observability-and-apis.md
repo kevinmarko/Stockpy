@@ -105,7 +105,7 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
   `dead_letter.json` against 2x the daemon interval. With `ORCHESTRATOR_EXTENDED_HOURS_ONLY` that
   threshold is measured in 04:00-20:00 ET weekday window time (a file old by wall clock only is
   `informational`), and `execution_queue.json` counts only when `DAEMON_AGENTIC_QUEUE_MODE=primary`
-  (`off`/`shadow`: `not_expected`, age still shown; unreadable mode: `unknown`). Status words:
+  (`off`/`shadow`: `not_expected`, age still shown, and a never-written file is `not_expected` too, not `unknown`; unreadable mode: `unknown`). Status words:
   `degraded`, `no_degradation_logged` (read, nothing found; not a health guarantee), `unknown`
   (missing, unreadable or unattributable); output files also `not_expected` / `informational`, which
   never count; overall `degraded` > `unknown` > `no_degradation_detected`. Log `asctime` is machine-local time and is converted as such

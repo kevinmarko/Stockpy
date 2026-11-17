@@ -320,3 +320,82 @@ class TestSalvageClosesSink:
             assert de.fetch_fundamentals_raw(["AAPL", "MSFT"], sink=sink) == {}
         yf_ticker.assert_not_called()
         provider.get_fundamentals.assert_not_called()
+
+
+# ── Fix 5: coverage counts distinct upper-cased symbols on both sides ─────────
+
+class TestCoverageDistinctUpperBasis:
+    def test_duplicate_fund_tickers_do_not_understate_coverage(self, flag_on, monkeypatch):
+        """4 distinct symbols, each finished; duplicates in the input used to
+        make requested=8 -> 50% < 0.8 floor and discard a complete batch."""
+        monkeypatch.setattr(mo.settings, "DATA_FETCH_PARTIAL_MIN_COVERAGE", 0.8)
+        tickers = ["A", "B", "C", "D", "A", "B", "C", "D"]
+        engine = _Engine(fund=["A", "B", "C", "D"])
+        report: dict = {}
+        _, fund_raw, _ = _run(engine, tickers, partial_report=report)
+        assert set(fund_raw) == {"A", "B", "C", "D"}
+        assert report["Fundamentals"]["requested"] == 4
+        assert report["Fundamentals"]["kept"] == 4
+        assert report["Fundamentals"]["salvaged"] is True
+
+    def test_flag_on_fund_tickers_deduped_preserving_order(self, flag_on):
+        engine = _Engine(stall=False)
+        asyncio.run(mo.fetch_all_data_async(
+            engine, ["ZZ", "HELD", "AA", "ZZ", "HELD"], required_symbols={"HELD"},
+        ))
+        assert engine.fund_args == ["HELD", "ZZ", "AA"]
+
+    def test_case_variants_count_once_for_fundamentals(self, flag_on, monkeypatch):
+        monkeypatch.setattr(mo.settings, "DATA_FETCH_PARTIAL_MIN_COVERAGE", 0.8)
+        tickers = ["brk-b", "BRK-B", "AAPL", "MSFT", "NVDA"]  # 4 distinct symbols
+        # The fetcher upper-cases both variants onto one key (as the real one does)
+        # but a mis-cased extra key must not inflate the numerator either.
+        engine = _Engine(fund=["BRK-B", "brk-b", "AAPL", "MSFT"])
+        report: dict = {}
+        _, fund_raw, _ = _run(engine, tickers, partial_report=report)
+        entry = report["Fundamentals"]
+        assert entry["requested"] == 4
+        assert entry["kept"] == 3          # BRK-B, AAPL, MSFT
+        assert entry["coverage"] == pytest.approx(0.75)
+        assert entry["salvaged"] is False  # 3/4 < 0.8: a real gap, not a miscount
+        assert fund_raw == {}
+
+    def test_case_variants_complete_fund_batch_is_kept(self, flag_on, monkeypatch):
+        monkeypatch.setattr(mo.settings, "DATA_FETCH_PARTIAL_MIN_COVERAGE", 0.8)
+        tickers = ["brk-b", "BRK-B", "AAPL", "MSFT"]
+        engine = _Engine(fund=["BRK-B", "AAPL", "MSFT"])
+        report: dict = {}
+        _, fund_raw, _ = _run(engine, tickers, partial_report=report)
+        assert report["Fundamentals"]["requested"] == 3
+        assert report["Fundamentals"]["salvaged"] is True
+        assert set(fund_raw) == {"BRK-B", "AAPL", "MSFT"}
+
+    def test_technical_requested_uses_distinct_upper_basis(self, flag_on, monkeypatch):
+        monkeypatch.setattr(mo.settings, "DATA_FETCH_PARTIAL_MIN_COVERAGE", 0.8)
+        # tech symbols: SPY, brk-b, BRK-B, AAPL, MSFT -> 4 distinct upper-cased.
+        engine = _Engine(tech=["SPY", "BRK-B", "AAPL", "MSFT"])
+        report: dict = {}
+        _, _, tech_raw = _run(engine, ["brk-b", "BRK-B", "AAPL", "MSFT"], partial_report=report)
+        entry = report["Technical pricing"]
+        assert entry["requested"] == 4
+        assert entry["kept"] == 4
+        assert entry["salvaged"] is True
+        assert set(tech_raw) == {"SPY", "BRK-B", "AAPL", "MSFT"}
+
+    def test_salvage_partial_numerator_is_distinct_upper(self):
+        sink = PartialResults()
+        sink.put("BRK-B", 1)
+        sink.put("brk-b", 2)
+        sink.put("AAPL", 3)
+        report: dict = {}
+        mo._salvage_partial(TimeoutError(), sink, requested=2, label="X",
+                            min_coverage=0.8, report=report)
+        assert report["X"]["kept"] == 2
+        assert report["X"]["coverage"] == pytest.approx(1.0)
+
+    def test_flag_off_fund_args_unchanged_with_duplicates(self, monkeypatch):
+        monkeypatch.setattr(mo.settings, "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT", False)
+        engine = _Engine(stall=False)
+        tickers = ["ZZ", "AA", "ZZ", "aa"]
+        asyncio.run(mo.fetch_all_data_async(engine, tickers))
+        assert engine.fund_args == tickers
