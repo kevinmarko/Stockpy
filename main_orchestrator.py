@@ -343,13 +343,17 @@ def _salvage_partial(
     kept = sink.snapshot()
     no_data = {str(s).upper() for s in sink.no_data_snapshot()}
     kept_upper = {str(s).upper() for s in kept}
-    coverage = (len(kept) / requested) if requested > 0 else 0.0
+    # Numerator on the same basis as the caller's ``requested`` (distinct
+    # upper-cased symbols), so case variants like 'brk-b'/'BRK-B' count once
+    # on both sides of the coverage ratio.
+    kept_n = len(kept_upper)
+    coverage = (kept_n / requested) if requested > 0 else 0.0
     must_finish = set(required) | set(benchmarks)
     missing_required = sorted(must_finish - kept_upper - no_data)
     required_no_data = sorted(must_finish & no_data)
     benchmarks_no_data = sorted(set(benchmarks) & no_data)
     entry = {
-        "kept": len(kept),
+        "kept": kept_n,
         "requested": requested,
         "coverage": round(coverage, 4),
         "missing_required": missing_required,
@@ -360,21 +364,21 @@ def _salvage_partial(
         report[label] = entry
     if not kept or coverage < min_coverage:
         telemetry.warning(
-            f"{label} fetch timed out with {len(kept)}/{requested} symbols finished "
+            f"{label} fetch timed out with {kept_n}/{requested} symbols finished "
             f"({coverage:.0%} < DATA_FETCH_PARTIAL_MIN_COVERAGE {min_coverage:.0%}); "
             "discarding the partial batch."
         )
         return {}
     if missing_required:
         telemetry.warning(
-            f"{label} fetch timed out with {len(kept)}/{requested} symbols finished, but "
+            f"{label} fetch timed out with {kept_n}/{requested} symbols finished, but "
             f"required symbol(s) {', '.join(missing_required)} did not finish; "
             "discarding the partial batch."
         )
         return {}
     if benchmarks_no_data:
         telemetry.warning(
-            f"{label} fetch timed out with {len(kept)}/{requested} symbols finished, but "
+            f"{label} fetch timed out with {kept_n}/{requested} symbols finished, but "
             f"benchmark(s) {', '.join(benchmarks_no_data)} finished with no data; "
             "discarding the partial batch."
         )
@@ -386,7 +390,7 @@ def _salvage_partial(
             "data; they drop out of this cycle exactly as in a complete fetch."
         )
     telemetry.warning(
-        f"{label} fetch timed out; keeping the {len(kept)}/{requested} symbols that "
+        f"{label} fetch timed out; keeping the {kept_n}/{requested} symbols that "
         "finished before the deadline (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT)."
     )
     return kept
@@ -441,8 +445,11 @@ async def fetch_all_data_async(
             tickers + list(BENCHMARK_SYMBOLS), benchmarks=BENCHMARK_SYMBOLS, required=required_upper,
         )
         # Fundamentals: held symbols first, the caller's order otherwise
-        # (stable sort; duplicates kept, so ``requested`` is unchanged).
-        fund_tickers = sorted(tickers, key=lambda s: 0 if str(s).upper() in required_upper else 1)
+        # (stable sort). Exact-string duplicates are dropped; the salvage's
+        # ``requested`` counts distinct upper-cased symbols (see below).
+        fund_tickers = sorted(
+            dict.fromkeys(tickers), key=lambda s: 0 if str(s).upper() in required_upper else 1,
+        )
     else:
         # Flag off: today's exact arguments.
         tech_symbols = list(set(tickers + list(BENCHMARK_SYMBOLS)))
@@ -496,7 +503,12 @@ async def fetch_all_data_async(
         # (signals/multifactor.py z-scores) over a handful of symbols that
         # happened to finish are meaningless, so a thin batch stays {}.
         fund_raw = _salvage_partial(
-            fund_raw, fund_sink, requested=len(fund_tickers), label="Fundamentals",
+            fund_raw, fund_sink,
+            # Distinct upper-cased symbols: the same basis as the kept-count
+            # numerator in _salvage_partial, so duplicates/case variants
+            # cannot understate coverage and discard a complete batch.
+            requested=len({str(s).upper() for s in fund_tickers}),
+            label="Fundamentals",
             min_coverage=min_coverage,
             report=partial_report,
         )
@@ -508,7 +520,7 @@ async def fetch_all_data_async(
         tech_benchmarks = frozenset(BENCHMARK_SYMBOLS) & requested_upper
         tech_required = (required_upper & requested_upper) - tech_benchmarks
         tech_raw = _salvage_partial(
-            tech_raw, tech_sink, requested=len(tech_symbols), label="Technical pricing",
+            tech_raw, tech_sink, requested=len(requested_upper), label="Technical pricing",
             min_coverage=min_coverage,
             required=tech_required, benchmarks=tech_benchmarks, report=partial_report,
         )

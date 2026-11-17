@@ -560,3 +560,33 @@ def test_rotations_are_read_oldest_first_so_the_live_log_is_newest(tmp_path):
 def test_varied_excursion_text_line_names_the_range(world):
     line = "\n".join(tp.format_trade(_by_id(_collect(world, trade_id=11))[11]))
     assert "varied" in line and "1.0000% to 5.0000%" in line
+
+
+def test_sell_short_trade_matches_short_record():
+    # Review finding: EvaluationEngine maps sell_short -> short, so its excursion is
+    # logged with side "short"; the postmortem must accept the same vocabulary.
+    trade = dict(_SHORT_TRADE, side="sell_short")
+    out = tp.match_excursion(trade, [_rec(side="short", bars="daily", mfe=0.02, mae=0.04)],
+                             ["investyo.log"])
+    assert out["status"] == "ok" and out["side"] == "short"
+    assert out["mfe_pct"] == 0.02 and out["mae_pct"] == 0.04
+
+
+def test_sell_short_trade_rejects_long_only_record():
+    trade = dict(_SHORT_TRADE, side=" SELL_SHORT ")
+    out = tp.match_excursion(trade, [_rec()], ["investyo.log"])  # no side -> long-only
+    assert out["status"] == "unavailable" and "long excursion" in out["reason"]
+
+
+def test_missing_trade_side_is_unavailable_not_assumed_long():
+    trade = dict(_SHORT_TRADE, side=None)
+    out = tp.match_excursion(trade, [_rec(side="long", bars="daily")], ["investyo.log"])
+    assert out["status"] == "unavailable" and "side" in out["reason"]
+
+
+def test_trade_side_wrapper_uses_shared_vocabulary():
+    assert tp._trade_side("sell_short") == "short"
+    assert tp._trade_side("BUY") == "long"
+    assert tp._trade_side(None) is None
+    assert tp._trade_side("") is None
+    assert tp._trade_side("?") is None

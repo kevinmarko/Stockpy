@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "de8a84655a96d58f6c2707363bcccc716e95be9d",
+    "git_commit": "6d32a5db4640a2389d47924fa9e81bfa0fa84e25",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2947,7 +2947,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 382,
+    "files_scanned": 383,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3480,7 +3480,7 @@
         },
         {
           "file": "observability/data_health.py",
-          "line": 573,
+          "line": 580,
           "expr": "getattr(settings, name)"
         },
         {

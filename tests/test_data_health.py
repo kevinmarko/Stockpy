@@ -135,7 +135,10 @@ def test_clean_cycle_is_never_called_healthy(tmp_path):
 
 
 def test_missing_everything_is_unknown(tmp_path):
-    r = dh.build_report(output_dir=tmp_path / "none", log_dir=tmp_path / "nolog", now=NOW, log_tz=UTC)
+    # primary: the daemon should be writing execution_queue.json, so its absence
+    # is unknown (off/shadow make it not_expected; see the missing-queue tests).
+    r = dh.build_report(output_dir=tmp_path / "none", log_dir=tmp_path / "nolog", now=NOW, log_tz=UTC,
+                        queue_mode="primary")
     assert r["overall"] == "unknown"
     assert r["daemon"]["status"] == "unknown"
     assert r["latest_cycle"]["status"] == "unknown"
@@ -605,6 +608,54 @@ def test_unreadable_queue_mode_is_unknown(tmp_path, monkeypatch):
     r = dh.build_report(output_dir=out, log_dir=tmp_path / "logs", now=NOW, log_tz=UTC)
     q = r["output_files"]["execution_queue.json"]
     assert q["status"] == "unknown" and "could not be read" in q["reason"]
+
+
+def _report_without_queue_file(tmp_path, mode):
+    out = tmp_path / "output"
+    _make_output(out, skips=EMPTY_SKIPS)
+    (out / "execution_queue.json").unlink()
+    logs = tmp_path / "logs"
+    _write(logs / "investyo.log", "".join(EARLY + CLEAN_CYCLE))
+    return dh.build_report(output_dir=out, log_dir=logs, now=NOW, log_tz=UTC,
+                           queue_mode=mode, extended_hours_only=True)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_missing_queue_file_outside_primary_mode_does_not_drag_overall(tmp_path, mode):
+    r = _report_without_queue_file(tmp_path, mode)
+    q = r["output_files"]["execution_queue.json"]
+    assert q["exists"] is False and q["status"] == "not_expected"
+    assert "file not found" in q["reason"] and mode in q["reason"]
+    assert r["overall"] == "no_degradation_detected"
+    text = "\n".join(dh.format_report(r))
+    assert "execution_queue.json: not_expected (file not found" in text
+
+
+def test_missing_queue_file_in_primary_mode_is_unknown(tmp_path):
+    r = _report_without_queue_file(tmp_path, "primary")
+    q = r["output_files"]["execution_queue.json"]
+    assert q["exists"] is False and q["status"] == "unknown" and q["reason"] == "file not found"
+    assert r["overall"] == "unknown"
+    assert "execution_queue.json: unknown (file not found)" in "\n".join(dh.format_report(r))
+
+
+def test_missing_queue_file_with_unreadable_queue_mode_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(dh, "_settings_value", lambda name: None)
+    out = tmp_path / "output"
+    _make_output(out, skips=EMPTY_SKIPS)
+    (out / "execution_queue.json").unlink()
+    r = dh.build_report(output_dir=out, log_dir=tmp_path / "logs", now=NOW, log_tz=UTC)
+    q = r["output_files"]["execution_queue.json"]
+    assert q["status"] == "unknown" and "could not be read" in q["reason"]
+    assert r["overall"] == "unknown"
+
+
+def test_file_age_missing_not_expected_file():
+    r = dh.file_age(Path("/nonexistent/x.json"), NOW, interval_seconds=3600, expected=False,
+                    not_expected_reason="mode off")
+    assert r == {"exists": False, "status": "not_expected", "reason": "file not found; mode off"}
+    r2 = dh.file_age(Path("/nonexistent/x.json"), NOW, interval_seconds=3600)
+    assert r2 == {"exists": False, "status": "unknown", "reason": "file not found"}
 
 
 # Friday 2026-11-20; Saturday 2026-11-21 12:00 ET = 17:00 UTC.
