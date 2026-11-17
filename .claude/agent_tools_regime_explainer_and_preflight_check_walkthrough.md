@@ -22,9 +22,13 @@ failed read is reported, never raised.
 - **Gate verdicts are the real ones**: `PreTradeRiskGate(side_effects=False).hmm_regime_check` and
   `.macro_kill_switch_check` on a probe BUY with `RiskContext(macro=dto)`. The arithmetic line uses the
   gate's own strict `>`.
-- **Regime multiplier** comes from `signals/regime_multiplier.py::RegimeMultiplierSignal.compute` (1.0 when
-  the module is in `DISABLED_SIGNAL_MODULES`, because `strategy_engine.py:442` defaults to 1.0 when the
-  output is absent).
+- **Regime multiplier** comes from `signals/regime_multiplier.py::RegimeMultiplierSignal.compute`.
+  *Corrected 2026-11-17:* this originally reported 1.0 when the module is in `DISABLED_SIGNAL_MODULES`,
+  on the belief that the output is then absent. It is not: `signals/registry.py::compute_all` runs every
+  module, the aggregator only drops a disabled module's score/meta-label contribution, and
+  `strategy_engine.py` reads `outputs['regime_multiplier'].confidence` with no disabled check (pinned by
+  `tests/test_vectorized_signal_parity.py`). The explainer now reports the multiplier sizing really
+  applies, disabled or not; 1.0 (`multiplier_is_default`) only when the HMM is unavailable.
 - **Finding stated in the report:** the regime multiplier scales StrategyEngine's Kelly Target (paper
   `BrokerExecutionStep`); it is **not** part of the Robinhood queue's BUY dollars.
   `execution/queue_builder.py` sizes those as main-account equity × `engine/advisory.py`'s

@@ -69,13 +69,17 @@ def _write_snapshot(history: Path, stamp: str, state: str, prob=None, signals=()
         "market_regime": "NEUTRAL", "macro_kill_switch": False, "signals": list(signals)}))
 
 
-def _ptev(price, entry_date, exit_date, mfe, mae, symbol=None):
+def _ptev(price, entry_date, exit_date, mfe, mae, symbol=None, side=None, bars=None):
     payload = {"metric": "post_trade_evaluation"}
     if symbol is not None:  # records logged before the symbol was added have no key
         payload["symbol"] = symbol
     payload.update({"trade_entry_price": price, "entry_date": entry_date,
                     "exit_date": exit_date, "mfe": mfe, "mae": mae, "edge_ratio": None,
                     "std_dev_returns": 0.01})
+    if side is not None:  # records logged before side-aware excursions have no key
+        payload["side"] = side
+    if bars is not None:  # records logged before the calendar-day window have no key
+        payload["bars"] = bars
     return "2026-11-16 12:33:57  INFO      QuantTelemetry — " + json.dumps(payload) + "\n"
 
 
@@ -301,7 +305,8 @@ def test_empty_ledger_reports_nulls_not_zeros(tmp_path):
     assert r["trades"] == [] and r["n_closed_trades_in_scope"] == 0
     o = r["aggregate"]["overall"]
     assert o == {"n": 0, "n_with_pnl": 0, "total_pnl": None, "mean_pnl": None,
-                 "win_rate": None, "mean_pnl_pct": None}
+                 "win_rate": None, "n_with_pnl_pct": 0, "mean_pnl_pct_net_exit_cost": None,
+                 "mean_price_return_pct": None}
 
 
 def test_ledger_db_without_tables_is_an_empty_report(tmp_path):
@@ -360,13 +365,129 @@ def test_parse_post_trade_evaluations_skips_garbage():
 
 def test_null_mfe_and_mae_is_unavailable():
     trade = {"entry_ts": "2026-01-01T15:00:00+00:00", "exit_ts": "2026-01-02T15:00:00+00:00",
-             "entry_price": 1.0}
-    p = [{"trade_entry_price": 1.0, "entry_date": "2026-01-01", "exit_date": "2026-01-02",
-          "mfe": None, "mae": None}]
-    assert tp.match_excursion(trade, p, ["investyo.log"])["status"] == "unavailable"
+             "entry_price": 1.0, "symbol": "ABC", "side": "BUY", "bridge_status": "bridged"}
+    p = [{"symbol": "ABC", "trade_entry_price": 1.0, "entry_date": "2026-01-01",
+          "exit_date": "2026-01-02", "mfe": None, "mae": None}]
+    out = tp.match_excursion(trade, p, ["investyo.log"])
+    assert out["status"] == "unavailable" and "null MFE and MAE" in out["reason"]
+
+
+def test_unrecognized_trade_side_is_unavailable():
+    trade = {"entry_ts": "2026-01-01T15:00:00+00:00", "exit_ts": "2026-01-02T15:00:00+00:00",
+             "entry_price": 1.0, "symbol": "ABC", "side": "?", "bridge_status": "bridged"}
+    p = [{"symbol": "ABC", "trade_entry_price": 1.0, "entry_date": "2026-01-01",
+          "exit_date": "2026-01-02", "mfe": 0.1, "mae": 0.1}]
+    out = tp.match_excursion(trade, p, ["investyo.log"])
+    assert out["status"] == "unavailable" and "side" in out["reason"]
 
 
 def test_group_stats_ignores_unmeasured_pnl():
     g = tp._group_stats([{"realized_pnl": None, "realized_pnl_pct": None},
                          {"realized_pnl": 5.0, "realized_pnl_pct": 0.1}])
     assert g["n"] == 2 and g["n_with_pnl"] == 1 and g["win_rate"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Entry-day clump counts every entry, the trade itself included
+# ---------------------------------------------------------------------------
+
+def test_excluded_trade_clump_counts_itself(world):
+    ids = _by_id(_collect(world))
+    # SPY (excluded) and AGNC both entered 2026-09-30 ET: the excluded trade's
+    # clump must count itself (it used to report 1, i.e. only AGNC).
+    assert ids[2]["excluded"] is True
+    assert ids[2]["entry_day_et"] == ids[5]["entry_day_et"] == "2026-09-30"
+    assert ids[2]["entries_same_day"] == 2
+    assert ids[5]["entries_same_day"] == 2  # same day, same count for every trade on it
+
+
+def test_entry_day_counts_includes_every_row_passed():
+    rows = [{"entry_ts": "2026-10-09T15:01:09+00:00"}, {"entry_ts": "2026-10-09T15:01:08+00:00"}]
+    assert tp.entry_day_counts(rows, [{"entry_ts": "2026-10-09T18:00:00+00:00"}]) == {
+        "2026-10-09": 3}
+
+
+# ---------------------------------------------------------------------------
+# P&L basis: dollar P&L, win rate and mean % share one basis
+# ---------------------------------------------------------------------------
+
+def test_pnl_pct_uses_the_same_basis_as_dollar_pnl():
+    # Long 10 @ 100 -> 100.10: price return +0.10%, but the stored P&L is net of a
+    # $1.30 exit commission: 1.00 - 1.30 = -0.30 -> -0.03% of the $1,000 notional.
+    t = {"realized_pnl": -0.30, "realized_pnl_pct": 0.001, "entry_price": 100.0, "qty": 10.0}
+    assert tp.pnl_pct_net_exit_cost(t) == pytest.approx(-0.0003)
+    g = tp._group_stats([{"realized_pnl": -0.30, "pnl_pct_net_exit_cost": -0.0003,
+                          "price_return_pct": 0.001}])
+    # Win rate and mean % net agree in sign (both say "loss"); the price return is separate.
+    assert g["win_rate"] == 0.0
+    assert g["mean_pnl_pct_net_exit_cost"] == pytest.approx(-0.0003)
+    assert g["mean_price_return_pct"] == pytest.approx(0.001)
+
+
+def test_pnl_pct_unmeasurable_is_none_not_zero():
+    assert tp.pnl_pct_net_exit_cost({"realized_pnl": 5.0, "entry_price": 10.0, "qty": None}) is None
+    assert tp.pnl_pct_net_exit_cost({"realized_pnl": 5.0, "entry_price": 0.0, "qty": 3.0}) is None
+    assert tp.pnl_pct_net_exit_cost({"realized_pnl": None, "entry_price": 10.0, "qty": 3.0}) is None
+
+
+def test_built_trade_carries_both_labelled_pcts(world):
+    t = _by_id(_collect(world, trade_id=10))[10]
+    # LITE: P&L -291.78 on 10 x 1103.0 notional; stored price return -0.256.
+    assert t["pnl_pct_net_exit_cost"] == pytest.approx(-291.78 / 11030.0)
+    assert t["price_return_pct"] == pytest.approx(-0.256)
+    assert "realized_pnl_pct" not in t  # renamed: it was the price-only return
+
+
+def test_trade_line_labels_the_pnl_basis(world):
+    line = tp.format_trade_line(_by_id(_collect(world, trade_id=10))[10])
+    assert "net of exit cost" in line and "of entry notional" in line and "price return" in line
+
+
+# ---------------------------------------------------------------------------
+# MFE/MAE: side and window
+# ---------------------------------------------------------------------------
+
+_SHORT_TRADE = {"symbol": "XYZ", "side": "SELL", "bridge_status": "bridged",
+                "entry_ts": "2026-11-02T15:00:00+00:00", "exit_ts": "2026-11-04T15:00:00+00:00",
+                "entry_price": 50.0}
+
+
+def _rec(**kw):
+    base = {"metric": "post_trade_evaluation", "symbol": "XYZ", "trade_entry_price": 50.0,
+            "entry_date": "2026-11-02", "exit_date": "2026-11-04", "mfe": 0.04, "mae": 0.02}
+    base.update(kw)
+    return base
+
+
+def test_short_trade_rejects_long_only_record():
+    out = tp.match_excursion(_SHORT_TRADE, [_rec()], ["investyo.log"])  # no side -> long-only
+    assert out["status"] == "unavailable" and "long excursion" in out["reason"]
+
+
+def test_short_trade_uses_short_record():
+    out = tp.match_excursion(_SHORT_TRADE, [_rec(), _rec(side="short", bars="daily", mfe=0.02,
+                                                          mae=0.04)], ["investyo.log"])
+    assert out["status"] == "ok" and out["side"] == "short"
+    assert out["mfe_pct"] == 0.02 and out["mae_pct"] == 0.04
+    assert "short excursion" in out["source"] and "entry day to the exit day" in out["source"]
+
+
+def test_long_trade_rejects_short_record():
+    long_trade = dict(_SHORT_TRADE, side="BUY")
+    out = tp.match_excursion(long_trade, [_rec(side="short")], ["investyo.log"])
+    assert out["status"] == "unavailable"
+
+
+def test_calendar_day_window_record_supersedes_legacy():
+    long_trade = dict(_SHORT_TRADE, side="BUY")
+    out = tp.match_excursion(long_trade, [_rec(mfe=0.01, mae=0.01),  # legacy window
+                                          _rec(side="long", bars="daily")], ["investyo.log"])
+    assert out["status"] == "ok" and out["window"] == "daily" and out["mfe_pct"] == 0.04
+    assert "can fall before the entry fill or after the exit fill" in out["source"]
+
+
+def test_legacy_only_record_is_labelled():
+    long_trade = dict(_SHORT_TRADE, side="BUY")
+    out = tp.match_excursion(long_trade, [_rec()], ["investyo.log"])
+    assert out["status"] == "ok" and out["window"] == "legacy"
+    assert "entry-day bar was left out" in out["source"]

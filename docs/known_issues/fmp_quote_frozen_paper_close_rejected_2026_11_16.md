@@ -35,6 +35,16 @@ The broker fills at that price only if the bar is itself within
 the order is rejected exactly as before. Every fallback fill logs a WARNING naming both
 sources and the bar's age. Market cap for the cost model still comes from the FMP row.
 
+**Position-reducing orders only (2026-11-17).** The first version also filled BUY entries
+through the fallback. An entry was sized and risk-gated on the frozen FMP price, so filling it
+at a different live price had no drift bound (sized at $17, filled at $19 = about 12% more
+notional than the caps it was checked against). `FMPPaperBroker._reduces_existing_position`
+now limits the fallback to a SELL of at most the held long, or a BUY of at most the held short,
+for the same `(symbol, strategy_id)` the fill books against. Entries, adds, oversells, flips
+through zero and another strategy's position keep the stale-quote rejection, and a failed
+position lookup is treated as "not reducing" (fail closed). Single-leg equity fills cannot open
+a short on this ledger, so in practice the fallback serves SELL closes.
+
 The flag is off by default because of the default-value policy for execution behavior. It
 covers the paper ledger only; the Robinhood queue never uses this broker.
 

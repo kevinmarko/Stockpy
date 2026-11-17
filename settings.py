@@ -306,7 +306,10 @@ class Settings(BaseSettings):
             "When FMPPaperBroker's FMP quote is older than PAPER_FILL_MAX_QUOTE_AGE_SECONDS "
             "(or has no timestamp), try yfinance's latest 1-minute bar and fill at its close "
             "only if that bar's own timestamp is within the same age limit; otherwise reject "
-            "as before. Default False = always reject a stale FMP quote. Paper ledger only."
+            "as before. Applies only to position-reducing orders (closing a held long or "
+            "covering a held short for the same strategy); entries and adds, which were "
+            "sized on the stale price, keep the rejection. Default False = always reject a "
+            "stale FMP quote. Paper ledger only."
         ),
     )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(
@@ -2439,10 +2442,11 @@ class Settings(BaseSettings):
         description=(
             "When a fundamentals or technical batch fetch in fetch_all_data_async() "
             "hits DATA_FETCH_TASK_TIMEOUT_SECONDS, keep the symbols that finished "
-            "before the deadline instead of discarding the whole batch. Technical "
-            "bars are kept only when they cover at least DATA_FETCH_PARTIAL_MIN_COVERAGE "
-            "of the requested symbols (otherwise today's empty result, and so the "
-            "synthetic-data fallback, stands). Default False = today's behavior."
+            "before the deadline instead of discarding the whole batch. Each batch "
+            "(technical bars and fundamentals) is kept only when it covers at least "
+            "DATA_FETCH_PARTIAL_MIN_COVERAGE of the requested symbols (otherwise today's "
+            "empty result, and so the synthetic-data fallback, stands). Default False = "
+            "today's behavior."
         ),
     )
     DATA_FETCH_PARTIAL_MIN_COVERAGE: float = Field(
@@ -2451,8 +2455,9 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Minimum fraction of requested symbols (benchmarks included) a timed-out "
-            "technical-bars batch must have finished for DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT "
-            "to keep it. Below this the batch is discarded as before."
+            "technical-bars or fundamentals batch must have finished for "
+            "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT to keep it. Below this the batch is "
+            "discarded as before."
         ),
     )
     # Structural backstop for pipeline/runner.py::AsyncPipelineRunner.run()'s

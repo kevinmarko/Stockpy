@@ -356,6 +356,15 @@ def create(symbol: str, *, side: str = "buy", notional: float = DEFAULT_NOTIONAL
         raise ValueError(f"--inputs must be one of {INPUT_MODES}")
     if inputs_from is None and inputs == "fixture" and not (price and price > 0):
         raise ValueError("--inputs fixture needs --price > 0 (the synthetic quote is your number, never a guess)")
+    # Every input is validated BEFORE anything is written: a bad --inputs-from
+    # used to raise only after the sandbox folder and the marked queue existed,
+    # leaving an orphan folder that a same-second retry then hit as "already
+    # exists" (exit 3, which /rh-agentic-dryrun reads as a real cycle running).
+    src: Optional[Path] = None
+    if inputs_from is not None:
+        src = Path(inputs_from)
+        if not src.is_dir():
+            raise ValueError(f"--inputs-from {src} is not a folder")
 
     ensure_no_running_cycle(output_dir)
 
@@ -371,13 +380,29 @@ def create(symbol: str, *, side: str = "buy", notional: float = DEFAULT_NOTIONAL
     run_dir = sandbox / "agentic" / queue_run_id
     inputs_dir = run_dir / INPUTS_DIRNAME
     inputs_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        return _populate_sandbox(
+            sandbox, inputs_dir, queue, queue_run_id, dryrun_id=dryrun_id, symbol=symbol, side=side,
+            notional=notional, qty=qty, inputs=inputs, inputs_from=inputs_from, src=src, price=price,
+            fixture_cash=fixture_cash, sector=sector, output_dir=output_dir, now=now)
+    except BaseException:
+        # Never leave a half-written sandbox behind (it would block a retry in
+        # the same second and look like a dry run that exists). This folder
+        # did not exist before this call (checked above), so it is ours.
+        shutil.rmtree(sandbox, ignore_errors=True)
+        raise
+
+
+def _populate_sandbox(sandbox: Path, inputs_dir: Path, queue: Dict[str, Any], queue_run_id: str, *,
+                      dryrun_id: str, symbol: str, side: str, notional: float, qty: Optional[float],
+                      inputs: str, inputs_from: Optional[str], src: Optional[Path],
+                      price: Optional[float], fixture_cash: float, sector: Optional[str],
+                      output_dir: Optional[Any], now: datetime) -> Dict[str, Any]:
+    """Write the queue, inputs and manifest into a freshly created sandbox."""
     _write_json_atomic(sandbox / QUEUE_FILENAME, queue)
 
     copied: List[str] = []
-    if inputs_from is not None:
-        src = Path(inputs_from)
-        if not src.is_dir():
-            raise ValueError(f"--inputs-from {src} is not a folder")
+    if src is not None:
         for name in INPUT_FILES:
             f = src / f"{name}.json"
             if f.is_file():

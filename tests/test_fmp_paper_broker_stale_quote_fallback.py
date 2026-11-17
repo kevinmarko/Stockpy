@@ -8,6 +8,10 @@ FMPPaperBroker rejected every hourly close of the open ET paper position as a
 falls back to yfinance's latest 1-minute bar -- held to the same
 PAPER_FILL_MAX_QUOTE_AGE_SECONDS rule by that bar's own timestamp.
 
+The fallback applies ONLY to position-reducing orders (a SELL of a held long,
+a BUY covering a held short). An entry BUY was sized and risk-gated on the
+frozen FMP price, so it keeps the stale-quote rejection (2026-11-17).
+
 Also covers YFinanceProvider.get_latest_trade(): the real bar timestamp,
 honest None on no data.
 """
@@ -35,9 +39,9 @@ def _flag(monkeypatch, on: bool):
     monkeypatch.setattr("settings.settings.PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", on, raising=False)
 
 
-def _intent(coid: str):
+def _intent(coid: str, side=OrderSide.SELL, qty=5.0, strategy_id="main_pipeline"):
     return OrderIntent(
-        strategy_id="main_pipeline", symbol="ET", side=OrderSide.BUY, qty=5.0,
+        strategy_id=strategy_id, symbol="ET", side=side, qty=qty,
         order_type=OrderType.MARKET, client_order_id=coid,
     )
 
@@ -49,10 +53,39 @@ def _fmp(age_seconds=None, price=20.245):
     return [row]
 
 
-def _submit(coid, fmp_rows):
+def _broker(held_qty=5.0, strategy_id="main_pipeline"):
+    """A fresh in-memory paper broker holding ``held_qty`` ET (long > 0)."""
     broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    if held_qty > 0:
+        assert broker.store.apply_fill(
+            client_order_id="seed_long", symbol="ET", side="buy", qty=held_qty,
+            fill_price=20.0, strategy_id=strategy_id,
+        )
+    elif held_qty < 0:
+        # Seed a short directly: single-leg equity fills never open one.
+        from data.paper_account_store import PaperPosition
+        from db_config import session_scope
+
+        with session_scope(broker.store.Session) as session:
+            session.add(PaperPosition(
+                symbol="ET", strategy_id=strategy_id, qty=held_qty, avg_entry_price=20.0,
+            ))
+    return broker
+
+
+def _submit(coid, fmp_rows, *, side=OrderSide.SELL, qty=5.0, held_qty=5.0, broker=None):
+    broker = broker or _broker(held_qty)
     with patch("data.fmp_client.quote", return_value=fmp_rows):
-        return broker, asyncio.run(broker.submit_order(_intent(coid)))
+        return broker, asyncio.run(broker.submit_order(_intent(coid, side=side, qty=qty)))
+
+
+def _et_qty(broker, strategy_id="main_pipeline"):
+    from data.paper_account_store import PaperPosition
+    from db_config import session_scope
+
+    with session_scope(broker.store.Session) as session:
+        row = session.query(PaperPosition.qty).filter_by(symbol="ET", strategy_id=strategy_id).first()
+    return float(row[0]) if row else 0.0
 
 
 def _trade(age_seconds, price=19.21):
@@ -72,16 +105,92 @@ class TestBrokerFallback:
         assert result.status == OrderStatus.REJECTED
         assert "stale quote" in result.error_message.lower()
         latest.assert_not_called()
-        assert broker.store.get_open_positions() == []
+        assert _et_qty(broker) == pytest.approx(5.0)
 
-    def test_flag_on_fresh_yfinance_trade_fills_at_its_price(self, monkeypatch):
+    def test_flag_on_fresh_yfinance_trade_fills_close_at_its_price(self, monkeypatch):
         _flag(monkeypatch, True)
         with patch(_LATEST_TRADE, return_value=_trade(30, price=19.21)):
             broker, result = _submit("fb_fresh", _fmp(age_seconds=31 * 86400))
         assert result.status == OrderStatus.FILLED
         assert result.filled_avg_price == pytest.approx(19.21)
-        positions = broker.store.get_open_positions()
-        assert len(positions) == 1
+        assert _et_qty(broker) == pytest.approx(0.0)
+
+    def test_flag_on_partial_close_falls_back(self, monkeypatch):
+        _flag(monkeypatch, True)
+        with patch(_LATEST_TRADE, return_value=_trade(30, price=19.21)):
+            broker, result = _submit("fb_trim", _fmp(age_seconds=31 * 86400), qty=2.0)
+        assert result.status == OrderStatus.FILLED
+        assert _et_qty(broker) == pytest.approx(3.0)
+
+    def test_flag_on_entry_buy_never_falls_back(self, monkeypatch):
+        """An entry was sized on the frozen FMP price: no live-price fill."""
+        _flag(monkeypatch, True)
+        with patch(_LATEST_TRADE, return_value=_trade(30, price=19.21)) as latest:
+            broker, result = _submit(
+                "fb_entry", _fmp(age_seconds=31 * 86400), side=OrderSide.BUY, held_qty=0.0,
+            )
+        assert result.status == OrderStatus.REJECTED
+        assert "stale quote" in result.error_message.lower()
+        latest.assert_not_called()
+        assert broker.store.get_open_positions() == []
+
+    def test_flag_on_add_to_long_buy_never_falls_back(self, monkeypatch):
+        _flag(monkeypatch, True)
+        with patch(_LATEST_TRADE, return_value=_trade(30)) as latest:
+            broker, result = _submit(
+                "fb_add", _fmp(age_seconds=31 * 86400), side=OrderSide.BUY, held_qty=5.0,
+            )
+        assert result.status == OrderStatus.REJECTED
+        latest.assert_not_called()
+        assert _et_qty(broker) == pytest.approx(5.0)
+
+    def test_flag_on_sell_beyond_held_long_never_falls_back(self, monkeypatch):
+        _flag(monkeypatch, True)
+        with patch(_LATEST_TRADE, return_value=_trade(30)) as latest:
+            broker, result = _submit("fb_over", _fmp(age_seconds=31 * 86400), qty=6.0)
+        assert result.status == OrderStatus.REJECTED
+        latest.assert_not_called()
+        assert _et_qty(broker) == pytest.approx(5.0)
+
+    def test_flag_on_sell_of_other_strategys_long_never_falls_back(self, monkeypatch):
+        """The fill books against (symbol, strategy_id): a Quick Trade long
+        is not a main_pipeline position to reduce."""
+        _flag(monkeypatch, True)
+        broker = _broker(held_qty=5.0, strategy_id="Manual Trade")
+        with patch(_LATEST_TRADE, return_value=_trade(30)) as latest:
+            _, result = _submit("fb_other", _fmp(age_seconds=31 * 86400), broker=broker)
+        assert result.status == OrderStatus.REJECTED
+        latest.assert_not_called()
+
+    def test_flag_on_buy_covering_held_short_falls_back(self, monkeypatch):
+        _flag(monkeypatch, True)
+        broker = _broker(held_qty=-5.0)
+        with patch(_LATEST_TRADE, return_value=_trade(30, price=19.21)):
+            _, result = _submit(
+                "fb_cover", _fmp(age_seconds=31 * 86400), side=OrderSide.BUY, broker=broker,
+            )
+        assert result.status == OrderStatus.FILLED
+        assert result.filled_avg_price == pytest.approx(19.21)
+        assert _et_qty(broker) == pytest.approx(0.0)
+
+    def test_flag_on_buy_flipping_short_to_long_never_falls_back(self, monkeypatch):
+        _flag(monkeypatch, True)
+        broker = _broker(held_qty=-5.0)
+        with patch(_LATEST_TRADE, return_value=_trade(30)) as latest:
+            _, result = _submit(
+                "fb_flip", _fmp(age_seconds=31 * 86400), side=OrderSide.BUY, qty=8.0, broker=broker,
+            )
+        assert result.status == OrderStatus.REJECTED
+        latest.assert_not_called()
+        assert _et_qty(broker) == pytest.approx(-5.0)
+
+    def test_position_lookup_error_fails_closed(self, monkeypatch):
+        _flag(monkeypatch, True)
+        broker = _broker(held_qty=5.0)
+        monkeypatch.setattr(broker.store, "Session", None)
+        with patch(_LATEST_TRADE) as latest:
+            assert broker._reduces_existing_position(_intent("x")) is False
+        latest.assert_not_called()
 
     def test_flag_on_missing_fmp_timestamp_also_falls_back(self, monkeypatch):
         _flag(monkeypatch, True)
@@ -95,7 +204,7 @@ class TestBrokerFallback:
         with patch(_LATEST_TRADE, return_value=_trade(901)):
             broker, result = _submit("fb_stale_yf", _fmp(age_seconds=31 * 86400))
         assert result.status == OrderStatus.REJECTED
-        assert broker.store.get_open_positions() == []
+        assert _et_qty(broker) == pytest.approx(5.0)
 
     def test_flag_on_no_yfinance_trade_rejected(self, monkeypatch):
         _flag(monkeypatch, True)
@@ -112,7 +221,9 @@ class TestBrokerFallback:
     def test_flag_on_fresh_fmp_never_consults_yfinance(self, monkeypatch):
         _flag(monkeypatch, True)
         with patch(_LATEST_TRADE) as latest:
-            _, result = _submit("fb_fmp_ok", _fmp(age_seconds=5, price=20.0))
+            _, result = _submit(
+                "fb_fmp_ok", _fmp(age_seconds=5, price=20.0), side=OrderSide.BUY, held_qty=0.0,
+            )
         assert result.status == OrderStatus.FILLED
         assert result.filled_avg_price == pytest.approx(20.0)
         latest.assert_not_called()

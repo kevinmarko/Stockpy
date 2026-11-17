@@ -168,7 +168,19 @@ def run_scan(scan_id: str) -> str:
     criteria = _SCANS[scan_id]
 
     # Pull live advisory scores from the state snapshot
-    min_score = float(criteria.get("min_score", 0.0))
+    # ``min_score: None`` means "no floor" (as in _db_advisory_scores); an
+    # absent key keeps the 0.0 default. A non-numeric/non-finite value is a
+    # config error, reported rather than raised or silently ignored.
+    raw_min = criteria.get("min_score", 0.0)
+    if raw_min is None:
+        min_score: Optional[float] = None
+    else:
+        try:
+            min_score = float(raw_min)
+        except (TypeError, ValueError):
+            min_score = float("nan")
+        if not math.isfinite(min_score):
+            return f"Error: scan '{scan_id}' has an invalid min_score {raw_min!r} (use a number or null)."
     candidates = _db_advisory_scores(min_score=min_score)
 
     # max_rsi is NOT applied — RSI isn't one of the fields the advisory

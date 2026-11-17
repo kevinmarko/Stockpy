@@ -1022,8 +1022,10 @@ class HistoricalStore:
         succeeded, logging (not raising) on each individual failure.
 
         ``sink`` (optional ``data.partial_results.PartialResults``) gets each
-        non-empty frame as soon as its symbol finishes, so a caller whose
-        deadline expires mid-batch can keep the symbols that completed.
+        non-empty frame as soon as its symbol finishes (``mark_no_data`` for a
+        symbol that finished empty or failed), so a caller whose deadline
+        expires mid-batch can keep the symbols that completed. Once the
+        caller closes the sink no new symbol is started.
         """
         symbols = [s.upper() for s in symbols if isinstance(s, str) and s]
         results: Dict[str, pd.DataFrame] = {}
@@ -1031,13 +1033,22 @@ class HistoricalStore:
             return results
 
         def _fetch_one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
+            # The caller closed the sink: it gave up on this batch (timeout),
+            # so don't start another fetch whose result nobody reads.
+            if sink is not None and sink.closed:
+                return sym, None
             try:
                 df = self.get_bars(sym, lookback_days, provider=provider)
-                if sink is not None and df is not None and not df.empty:
-                    sink.put(sym, df)
+                if sink is not None:
+                    if df is not None and not df.empty:
+                        sink.put(sym, df)
+                    else:
+                        sink.mark_no_data(sym)
                 return sym, df
             except Exception as exc:  # noqa: BLE001 - per-ticker isolation, never abort the batch
                 logger.error(f"get_bars_bulk: failed to fetch {sym}: {exc}")
+                if sink is not None:
+                    sink.mark_no_data(sym)
                 return sym, None
 
         from settings import settings as _s  # avoid circular import

@@ -264,7 +264,17 @@ class FMPPaperBroker(BrokerBase):
                         "quote has no timestamp" if quote_age is None
                         else f"quote is {quote_age:.0f}s old (max {max_age:.0f}s)"
                     )
-                    fallback_price = self._fresh_fallback_price(intent.symbol, max_age, reason)
+                    # The yfinance fallback only ever prices a POSITION-
+                    # REDUCING order (a SELL of a held long, a BUY covering a
+                    # held short). An entry was sized and risk-gated on the
+                    # frozen FMP price, so filling it at a different live
+                    # price would breach the caps it was checked against
+                    # with no drift bound; entries keep the rejection.
+                    fallback_price = (
+                        self._fresh_fallback_price(intent.symbol, max_age, reason)
+                        if self._reduces_existing_position(intent)
+                        else None
+                    )
                     if fallback_price is None:
                         logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {reason}")
                         return self._error_result(
@@ -386,6 +396,42 @@ class FMPPaperBroker(BrokerBase):
             
         return result
 
+    def _reduces_existing_position(self, intent: OrderIntent) -> bool:
+        """True only when ``intent`` shrinks an existing paper position.
+
+        A SELL of at most the held long qty, or a BUY of at most the held
+        short qty, for the same ``(symbol, strategy_id)`` the fill would book
+        against (``PaperAccountStore.apply_fill``'s lookup). Anything else --
+        no position, an entry, an add, or an order that would flip the
+        position through zero -- is not reducing. Any lookup failure returns
+        False (fail closed: the order is rejected as stale, as before).
+        """
+        try:
+            from data.paper_account_store import PaperPosition, _QTY_EPSILON
+            from db_config import session_scope
+
+            qty = float(intent.qty)
+            if not qty > 0:
+                return False
+            strategy_id = getattr(intent, "strategy_id", "untagged")
+            with session_scope(self.store.Session) as session:
+                row = (
+                    session.query(PaperPosition.qty)
+                    .filter_by(symbol=str(intent.symbol).upper(), strategy_id=strategy_id)
+                    .first()
+                )
+            held = float(row[0]) if row is not None and row[0] is not None else 0.0
+            if intent.side == OrderSide.SELL:
+                return held > _QTY_EPSILON and qty <= held + _QTY_EPSILON
+            if intent.side == OrderSide.BUY:
+                return held < -_QTY_EPSILON and qty <= -held + _QTY_EPSILON
+            return False
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.warning(
+                f"FMPPaperBroker: could not tell whether {intent.symbol} order reduces a position: {exc}"
+            )
+            return False
+
     @staticmethod
     def _fresh_fallback_price(symbol: str, max_age: float, fmp_reason: str) -> Optional[float]:
         """A fill price from yfinance when FMP's quote is stale, else None.
@@ -393,7 +439,9 @@ class FMPPaperBroker(BrokerBase):
         Opt-in (``settings.PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED``, default
         off): FMP can stop updating one symbol's ``/quote`` (ET froze at
         2026-10-16 while it kept trading), which left that paper position
-        impossible to close. The fallback is held to the same freshness rule
+        impossible to close. The caller only asks for position-reducing
+        orders (``_reduces_existing_position``); entries keep the rejection.
+        The fallback is held to the same freshness rule
         as FMP -- the latest 1-minute bar's OWN timestamp must be within
         ``max_age`` -- so it never fills at a stale price either. Any failure
         returns None and the caller rejects exactly as before (fail closed).

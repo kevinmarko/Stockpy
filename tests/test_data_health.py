@@ -92,14 +92,15 @@ def _make_output(out: Path, *, dead_entries=(), dl_generated="2026-11-16T17:33:0
         _write(out / "fmp_plan_skips.json", skips)
 
 
-def _report(tmp_path, log_lines, **kw):
+def _report(tmp_path, log_lines, *, queue_mode="primary", extended_hours_only=True, now=NOW, **kw):
     out = tmp_path / "output"
     logs = tmp_path / "logs"
     if log_lines is not None:
         _write(logs / "investyo.log", "".join(log_lines))
     if not (out / "daemon.json").exists():
         _make_output(out, **kw)
-    return dh.build_report(output_dir=out, log_dir=logs, now=NOW, log_tz=UTC)
+    return dh.build_report(output_dir=out, log_dir=logs, now=now, log_tz=UTC,
+                           queue_mode=queue_mode, extended_hours_only=extended_hours_only)
 
 
 def test_degraded_cycle_reports_each_feed(tmp_path):
@@ -384,3 +385,261 @@ def test_v2_latches_split_daemon_and_script_for_the_same_endpoint(tmp_path):
     assert [(x["endpoint"], x["pid"]) for x in p["current_daemon_process"]] == [("news/stock", 3061)]
     assert [(x["endpoint"], x["pid"]) for x in p["other_or_earlier_processes"]] == [("news/stock", 777)]
     assert p["status"] == "degraded"
+
+
+# ---------------------------------------------------------------------------
+# Audit follow-ups (2026-11-17): sub-fetch failures, unfinished cycles, stale
+# quotes incl. the yfinance fill fallback, unattributable plan-skip latches,
+# file staleness vs queue mode and the extended-hours window.
+# ---------------------------------------------------------------------------
+
+def _cycle_with(*extra, end=True):
+    out = [_line("2026-11-16 17:29:08", "INFO", "QuantTelemetry",
+                 "Initiating concurrent data fetching for 37 tickers...")]
+    out += list(extra)
+    if end:
+        out.append(_line("2026-11-16 17:34:03", "INFO", "QuantTelemetry",
+                         "✅ Master Orchestration finished successfully."))
+    return EARLY + out
+
+
+SUBFETCH_TIMEOUTS = [
+    _line("2026-11-16 17:31:08", "WARNING", "QuantTelemetry",
+          "Macro data fetch failed (dead-letter): timed out after 120.0s "
+          "(settings.DATA_FETCH_TASK_TIMEOUT_SECONDS)"),
+    _line("2026-11-16 17:31:08", "WARNING", "QuantTelemetry",
+          "Fundamentals data fetch failed (dead-letter): timed out after 120.0s "
+          "(settings.DATA_FETCH_TASK_TIMEOUT_SECONDS)"),
+    _line("2026-11-16 17:31:08", "WARNING", "QuantTelemetry",
+          "Fundamentals fetch timed out; keeping the 30/37 symbols that finished before the "
+          "deadline (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT)."),
+    _line("2026-11-16 17:31:09", "WARNING", "QuantTelemetry",
+          "Technical pricing data fetch failed (dead-letter): boom"),
+    _line("2026-11-16 17:31:09", "WARNING", "QuantTelemetry",
+          "Technical pricing fetch timed out with 10/40 symbols finished (25% < "
+          "DATA_FETCH_PARTIAL_MIN_COVERAGE 80%); discarding the partial batch."),
+]
+
+
+def test_subfetch_failures_are_degraded_per_feed(tmp_path):
+    r = _report(tmp_path, _cycle_with(*SUBFETCH_TIMEOUTS), skips=EMPTY_SKIPS, kill_switch=True)
+    assert r["overall"] == "degraded"
+    f = r["feeds"]
+    macro = f["fred_macro"]["events_latest_cycle"]["macro_fetch_failed"]
+    assert f["fred_macro"]["status"] == "degraded" and macro["keys"] == ["timed out"]
+    fund = f["fundamentals"]["events_latest_cycle"]
+    assert f["fundamentals"]["status"] == "degraded"
+    assert fund["fetch_failed"]["keys"] == ["timed out"]
+    assert fund["partial_batch_kept"]["keys"] == ["30/37"]
+    tech = f["technical_bars"]["events_latest_cycle"]
+    assert tech["fetch_failed"]["count"] == 1 and tech["fetch_failed"]["keys"] == []
+    assert tech["partial_batch_discarded"]["keys"] == ["10/40"]
+    # The forced kill switch must not read as a real stress reading.
+    ks = f["fred_macro"]["snapshot_macro_kill_switch"]
+    assert ks["macro_fetch_failed_latest_cycle"] is True
+    assert "macro sub-fetch failed" in ks["note"] and "NOT a market-stress reading" in ks["note"]
+    text = "\n".join(dh.format_report(r))
+    assert "macro_fetch_failed: 1x" in text and "fundamentals: degraded" in text
+
+
+def test_partial_batch_variants():
+    lines = dh.parse_lines([
+        _line("2026-11-16 17:31:00", "WARNING", "QuantTelemetry",
+              "Technical pricing fetch timed out with 38/40 symbols finished, but required symbol(s) "
+              "SPY did not finish; discarding the partial batch."),
+        _line("2026-11-16 17:31:01", "WARNING", "QuantTelemetry",
+              "Technical pricing: required symbol(s) XOM, KO finished with no data; they drop out of "
+              "this cycle exactly as in a complete fetch."),
+    ], UTC)
+    ev = dh.match_rules(lines)["technical_bars"]
+    assert ev["partial_batch_discarded"]["keys"] == ["38/40"]
+    assert ev["kept_batch_required_symbols_no_data"]["keys"] == ["XOM, KO"]
+
+
+def test_kill_switch_false_with_macro_fetch_failure_says_snapshot_is_older(tmp_path):
+    r = _report(tmp_path, _cycle_with(SUBFETCH_TIMEOUTS[0]), skips=EMPTY_SKIPS, kill_switch=False)
+    assert r["feeds"]["fred_macro"]["snapshot_macro_kill_switch"]["note"].startswith(
+        "False, but the latest cycle's macro sub-fetch failed")
+
+
+def test_clean_cycle_has_new_feeds_clean(tmp_path):
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, skips=EMPTY_SKIPS)
+    assert r["overall"] == "no_degradation_detected"
+    assert r["feeds"]["fundamentals"]["status"] == "no_degradation_logged"
+    assert r["feeds"]["technical_bars"]["status"] == "no_degradation_logged"
+    assert r["latest_cycle"]["outcome"] == "finished"
+
+
+@pytest.mark.parametrize("tail", [
+    _line("2026-11-16 17:31:00", "ERROR", "OrchestratorDaemon",
+          "Run 4f2a FAILED (PipelineFatalError): Asynchronous data gathering crashed"),
+    _line("2026-11-16 17:31:00", "CRITICAL", "OrchestratorDaemon",
+          "Run 4f2a FAILED (unexpected exception): boom"),
+    _line("2026-11-16 17:31:00", "INFO", "OrchestratorDaemon",
+          "OrchestratorDaemon started: engines warm, data_engine=DataEngine, interval_seconds=3600"),
+])
+def test_aborted_cycle_is_degraded(tmp_path, tail):
+    r = _report(tmp_path, _cycle_with(tail, end=False), skips=EMPTY_SKIPS)
+    c = r["latest_cycle"]
+    assert c["finished"] is False and c["outcome"] == "aborted"
+    assert c["outcome_status"] == "degraded"
+    assert r["overall"] == "degraded"
+    assert "ABORTED" in "\n".join(dh.format_report(r))
+
+
+def test_unfinished_cycle_without_evidence_is_unknown_not_clean(tmp_path):
+    r = _report(tmp_path, _cycle_with(end=False), skips=EMPTY_SKIPS)
+    c = r["latest_cycle"]
+    assert c["outcome"] == "unfinished_unknown" and c["outcome_status"] == "unknown"
+    assert r["overall"] == "unknown"  # was "no_degradation_detected" before
+
+
+def test_cycle_still_running_per_progress_json(tmp_path):
+    out = tmp_path / "output"
+    _make_output(out, skips=EMPTY_SKIPS)
+    _write(out / "progress.json", {"state": "running", "stage": "ForecastingStep",
+                                   "started_at": "2026-11-16T17:29:00+00:00",
+                                   "updated_at": "2026-11-16T17:35:00+00:00"})
+    r = _report(tmp_path, _cycle_with(end=False))
+    c = r["latest_cycle"]
+    assert c["outcome"] == "possibly_still_running" and "ForecastingStep" in c["note"]
+    assert r["overall"] == "unknown"
+
+
+def test_progress_json_failed_is_aborted_and_old_progress_is_ignored(tmp_path):
+    out = tmp_path / "output"
+    _make_output(out, skips=EMPTY_SKIPS)
+    _write(out / "progress.json", {"state": "failed", "updated_at": "2026-11-16T17:33:00+00:00"})
+    assert _report(tmp_path, _cycle_with(end=False))["latest_cycle"]["outcome"] == "aborted"
+    # A progress.json from the previous cycle says nothing about this one.
+    _write(out / "progress.json", {"state": "running", "updated_at": "2026-11-16T16:33:00+00:00"})
+    assert _report(tmp_path, _cycle_with(end=False))["latest_cycle"]["outcome"] == "unfinished_unknown"
+
+
+BROKER_LINES = [
+    _line("2026-11-16 17:31:00", "WARNING", "FMPPaperBroker",
+          "FMPPaperBroker: rejecting ET: quote has no timestamp"),
+    _line("2026-11-16 17:31:01", "WARNING", "FMPPaperBroker",
+          "FMPPaperBroker: FMP quote is 2671118s old (max 900s) for XOM; filling at yfinance's "
+          "last 1-minute trade 110.5 (42s old) (PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED)"),
+    _line("2026-11-16 17:31:02", "WARNING", "FMPPaperBroker",
+          "FMPPaperBroker: FMP quote has no timestamp for WFC; yfinance has no trade today either"),
+    _line("2026-11-16 17:31:03", "WARNING", "FMPPaperBroker",
+          "FMPPaperBroker: FMP quote is 999s old (max 900s) for KO; yfinance's last trade is "
+          "1200s old too (max 900s)"),
+    _line("2026-11-16 17:31:04", "WARNING", "FMPPaperBroker",
+          "FMPPaperBroker: yfinance fallback for PEP failed: HTTP 500"),
+]
+
+
+def test_stale_quote_variants_and_yfinance_fill_fallback(tmp_path):
+    r = _report(tmp_path, _cycle_with(*BROKER_LINES), skips=EMPTY_SKIPS)
+    fmp = r["feeds"]["fmp"]["events_latest_cycle"]
+    assert fmp["stale_quote_rejected"]["keys"] == ["ET"]
+    assert fmp["stale_quote_filled_via_yfinance"]["keys"] == ["XOM"]
+    assert r["feeds"]["fmp"]["status"] == "degraded"
+    yf = r["feeds"]["yfinance_fallback"]["events_latest_cycle"]
+    assert yf["paper_fill_at_yfinance_price"]["keys"] == ["XOM"]  # same line, both feeds
+    assert yf["paper_fill_fallback_unusable"]["keys"] == ["WFC", "KO"]
+    assert yf["paper_fill_fallback_failed"]["keys"] == ["PEP"]
+    assert r["feeds"]["yfinance_fallback"]["status"] == "degraded"
+
+
+def test_one_rule_per_feed_per_line():
+    lines = dh.parse_lines([BROKER_LINES[1]], UTC)
+    ev = dh.match_rules(lines)
+    assert set(ev) == {"fmp", "yfinance_fallback"}
+    assert sum(k["count"] for k in ev["fmp"].values()) == 1
+    assert sum(k["count"] for k in ev["yfinance_fallback"].values()) == 1
+
+
+LATCHES = {"schema_version": 2, "endpoints": {"news/stock": {"latches": [
+    {"pid": 3061, "reason": "HTTP 402", "last_latched_at": "2026-11-16T13:00:00+00:00"}]}}}
+
+
+@pytest.mark.parametrize("daemon_json", [None, "{broken", {"state": "started", "interval_seconds": 3600},
+                                         {"pid": 3061, "interval_seconds": 3600}])
+def test_unattributable_plan_skip_latches_are_unknown(tmp_path, daemon_json):
+    out = tmp_path / "output"
+    _make_output(out, skips=LATCHES)
+    if daemon_json is None:
+        (out / "daemon.json").unlink()
+    else:
+        _write(out / "daemon.json", daemon_json)
+    r = dh.build_report(output_dir=out, log_dir=tmp_path / "logs", now=NOW, log_tz=UTC,
+                        queue_mode="primary", extended_hours_only=True)
+    p = r["feeds"]["fmp"]["plan_skips_persisted"]
+    assert p["status"] == "unknown" and "cannot be attributed" in p["reason"]
+    assert [x["endpoint"] for x in p["unattributed"]] == ["news/stock"]
+    assert p["current_daemon_process"] == [] and p["other_or_earlier_processes"] == []
+    assert "unattributed" in "\n".join(dh.format_report(r))
+
+
+def test_empty_plan_skip_record_without_daemon_json_is_unknown(tmp_path):
+    out = tmp_path / "output"
+    _make_output(out, skips=EMPTY_SKIPS)
+    (out / "daemon.json").unlink()
+    p = dh.plan_skips_record(out, dh.daemon_info(out))
+    assert p["status"] == "unknown" and "cannot be tied" in p["reason"]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_queue_file_not_expected_outside_primary_mode(tmp_path, mode):
+    old = datetime(2026, 11, 16, 9, 0, tzinfo=UTC)
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, skips=EMPTY_SKIPS, queue_mode=mode)
+    q = r["output_files"]["execution_queue.json"]
+    assert q["status"] == "not_expected" and mode in q["reason"] and q["queue_mode"] == mode
+    assert r["overall"] == "no_degradation_detected"
+    # Stale, but still not counted; its age is still reported.
+    r2 = _report(tmp_path / "stale", EARLY + CLEAN_CYCLE, skips=EMPTY_SKIPS, queue_mode=mode,
+                 file_time=old)
+    q2 = r2["output_files"]["execution_queue.json"]
+    assert q2["status"] == "not_expected" and q2["stale"] is True and q2["age_seconds"] > 0
+    assert r2["output_files"]["state_snapshot.json"]["status"] == "degraded"
+
+
+def test_unreadable_queue_mode_is_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(dh, "_settings_value", lambda name: None)
+    out = tmp_path / "output"
+    _make_output(out, skips=EMPTY_SKIPS)
+    r = dh.build_report(output_dir=out, log_dir=tmp_path / "logs", now=NOW, log_tz=UTC)
+    q = r["output_files"]["execution_queue.json"]
+    assert q["status"] == "unknown" and "could not be read" in q["reason"]
+
+
+# Friday 2026-11-20; Saturday 2026-11-21 12:00 ET = 17:00 UTC.
+SAT_NOON = datetime(2026, 11, 21, 17, 0, tzinfo=UTC)
+
+
+def test_off_hours_wall_clock_staleness_is_informational(tmp_path):
+    fri_1930_et = datetime(2026, 11, 21, 0, 30, tzinfo=UTC)  # Fri 19:30 ET
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, skips=EMPTY_SKIPS, now=SAT_NOON,
+                file_time=fri_1930_et)
+    for name in ("execution_queue.json", "state_snapshot.json", "dead_letter.json"):
+        f = r["output_files"][name]
+        assert f["stale_wall_clock"] is True and f["stale"] is False
+        assert f["status"] == "informational" and "wall clock" in f["reason"]
+        assert f["extended_hours_seconds_since_write"] == 1800
+    assert r["inside_extended_hours_window"] is False
+
+
+def test_file_stale_during_the_window_is_degraded_even_off_hours(tmp_path):
+    fri_10_et = datetime(2026, 11, 20, 15, 0, tzinfo=UTC)
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, skips=EMPTY_SKIPS, now=SAT_NOON, file_time=fri_10_et)
+    q = r["output_files"]["execution_queue.json"]
+    assert q["status"] == "degraded" and q["extended_hours_seconds_since_write"] == 10 * 3600
+
+
+def test_without_extended_hours_gate_wall_clock_counts(tmp_path):
+    fri_1930_et = datetime(2026, 11, 21, 0, 30, tzinfo=UTC)
+    r = _report(tmp_path, EARLY + CLEAN_CYCLE, skips=EMPTY_SKIPS, now=SAT_NOON,
+                file_time=fri_1930_et, extended_hours_only=False)
+    assert r["output_files"]["state_snapshot.json"]["status"] == "degraded"
+
+
+def test_extended_hours_seconds_between():
+    # Fri 03:00 ET -> Mon 05:00 ET: Fri 16h + Mon 1h, weekend excluded.
+    start = datetime(2026, 11, 20, 8, 0, tzinfo=UTC)
+    end = datetime(2026, 11, 23, 10, 0, tzinfo=UTC)
+    assert dh.extended_hours_seconds_between(start, end) == 17 * 3600
+    assert dh.extended_hours_seconds_between(end, start) == 0.0

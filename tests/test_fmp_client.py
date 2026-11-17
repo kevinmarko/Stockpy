@@ -680,6 +680,65 @@ class TestDeadEndpoint:
         assert get.call_count == 2  # endpoint never latched
 
 
+class TestPerParameterPlanLatch:
+    """FMP restricts some endpoints per parameter (``period=quarter``), not per
+    path: a refused quarterly income statement must not latch the annual one
+    (2026-11-17)."""
+
+    def test_quarter_refusal_does_not_latch_annual(self, clock, client_settings):
+        from data.fmp_client import income_statement, is_endpoint_out_of_plan
+
+        with patch("data.fmp_client.requests.get", return_value=_resp(403)) as get:
+            with pytest.raises(FMPUnavailable, match=r"income-statement\?period=quarter"):
+                income_statement("AAPL", period="quarter")
+        assert get.call_count == 1
+        assert is_endpoint_out_of_plan("income-statement?period=quarter")
+        assert not is_endpoint_out_of_plan("income-statement")
+        assert not is_endpoint_out_of_plan("income-statement?period=annual")
+
+        # Annual still goes to the network ...
+        with patch("data.fmp_client.requests.get", return_value=_resp(200, payload=[{"date": "x"}])) as get:
+            assert income_statement("AAPL", period="annual") == [{"date": "x"}]
+        assert get.call_count == 1
+        # ... while the refused quarterly variant is skipped with zero network.
+        with patch("data.fmp_client.requests.get", return_value=_resp(200)) as get:
+            with pytest.raises(FMPUnavailable, match="out of plan"):
+                income_statement("MSFT", period="quarter")
+        assert get.call_count == 0
+
+    def test_bare_path_latch_still_covers_every_variant(self, clock, client_settings):
+        from data import fmp_client
+
+        fmp_client._mark_endpoint_dead("income-statement", "HTTP 403")
+        assert fmp_client.is_endpoint_out_of_plan("income-statement?period=annual")
+        with patch("data.fmp_client.requests.get", return_value=_resp(200)) as get:
+            with pytest.raises(FMPUnavailable, match="out of plan"):
+                fmp_client.income_statement("AAPL", period="annual")
+        assert get.call_count == 0
+
+    def test_latch_key_only_uses_restricting_params(self):
+        from data.fmp_client import _latch_key
+
+        assert _latch_key("quote", {"symbol": "AAPL"}) == "quote"
+        assert _latch_key("income-statement", {"symbol": "AAPL", "period": "quarter", "limit": 4}) \
+            == "income-statement?period=quarter"
+        assert _latch_key("income-statement", None) == "income-statement"
+
+    def test_persisted_under_the_variant_key(self, clock, client_settings, tmp_path, monkeypatch):
+        import json as _json
+
+        from data.fmp_client import income_statement
+
+        target = tmp_path / "fmp_plan_skips.json"
+        monkeypatch.setattr("data.fmp_client._fmp_plan_skips_path_override", target)
+        with patch("data.fmp_client.requests.get", return_value=_resp(403)):
+            with pytest.raises(FMPUnavailable):
+                income_statement("AAPL", period="quarter")
+        rec = _json.loads(target.read_text())
+        assert list(rec["endpoints"]) == ["income-statement?period=quarter"]
+        assert rec["endpoints"]["income-statement?period=quarter"]["latches"][0]["reason"] == "HTTP 403"
+
+
 class TestPlanSkipPersistence:
     """The latch is also recorded in OUTPUT_DIR/fmp_plan_skips.json so
     observability/data_health.py can see it from outside the process."""

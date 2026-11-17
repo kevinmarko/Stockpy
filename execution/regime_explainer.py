@@ -257,17 +257,20 @@ def _sizing_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
     disabled_list = _setting("DISABLED_SIGNAL_MODULES") or []
     disabled = "regime_multiplier" in set(disabled_list)
     multiplier: Optional[float] = None
-    # True when the 1.0 is the neutral stand-in, not a measured HMM probability
-    # (HMM unavailable, or the module disabled). None when there is no multiplier.
+    # True when the 1.0 is the neutral stand-in for an unavailable HMM probability,
+    # not a measured one. None when there is no multiplier.
     is_default: Optional[bool] = None
     why: str
     if dto is None:
         why = "live read failed: multiplier unavailable"
-    elif disabled:
-        multiplier, is_default = 1.0, True
-        why = ("regime_multiplier is in DISABLED_SIGNAL_MODULES: no module output, so "
-               "strategy_engine.py uses 1.0")
     else:
+        # Computed the same way whether or not the module is disabled: the
+        # registry (signals/registry.py::compute_all) runs every module, the
+        # aggregator only drops a DISABLED module's score/meta-label
+        # contribution, and strategy_engine.py reads
+        # outputs['regime_multiplier'].confidence for sizing with no disabled
+        # check (pinned by tests/test_vectorized_signal_parity.py::
+        # test_regime_multiplier_readable_from_vectorized_outputs_even_when_disabled).
         try:
             from signals.regime_multiplier import RegimeMultiplierSignal
             out = RegimeMultiplierSignal().compute(None, SimpleNamespace(macro=dto))
@@ -276,6 +279,11 @@ def _sizing_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
             why = f"with this live reading: {out.explanation}"
         except Exception as exc:  # noqa: BLE001
             why = f"regime multiplier unavailable ({type(exc).__name__}: {exc})"
+        if disabled:
+            why += (" regime_multiplier is in DISABLED_SIGNAL_MODULES, but that only removes its "
+                    "score weight and meta-label input in the aggregator; the module "
+                    "is still computed and strategy_engine.py still applies this multiplier to "
+                    "the Kelly Target.")
     return {
         "regime_multiplier": multiplier,
         "multiplier_is_default": is_default,
@@ -518,8 +526,9 @@ def render_text(report: Mapping[str, Any]) -> str:
     lines.append("Sizing")
     mult = _fmt(siz.get("regime_multiplier"))
     if siz.get("multiplier_is_default"):
-        mult += (" (neutral default, module disabled)" if siz.get("module_disabled")
-                 else " (neutral default, HMM unavailable)")
+        mult += " (neutral default, HMM unavailable)"
+    if siz.get("module_disabled"):
+        mult += " (module disabled for scoring only; sizing still applies it)"
     lines.append(f"  regime multiplier: {mult}  ({siz.get('explanation')})")
     lines.append(f"  applies to: {siz.get('applies_to')}")
     lines.append(f"  not applied to: {siz.get('not_applied_to')}")

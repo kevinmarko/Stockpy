@@ -47,8 +47,9 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
 `.claude/agent_tools_postmortem_and_data_health_{implementation_plan,walkthrough}.md`.
 
 - **`observability/trade_postmortem.py`** — `python -m observability.trade_postmortem [--trade-id N | --symbol X | --last N] [--aggregate] [--strategy main_pipeline|all] [--json]`.
-  Per closed paper trade: entry/exit time and price, P&L, hold, close reason, entry-day clump (pipeline
-  entries on the same ET date, closed plus open), the decision-time entry record
+  Per closed paper trade: entry/exit time and price, P&L, hold, close reason, entry-day clump (entries
+  on the same ET date: every closed trade in scope, excluded ones included, plus open positions; the
+  trade itself always counts), the decision-time entry record
   (`paper_entry_snapshots.key_indicators_json`: score, `score_components`, Kelly before/after the regime
   multiplier, HMM risk-on probability, macro status), the exit record (`exit_context_json`, plus the fill's
   distance from the decision price), the regime at entry/exit from those records and from the newest
@@ -58,9 +59,16 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
   `{"metric": "post_trade_evaluation", "symbol": ..., ...}` records (`EvaluationEngine.calculate_edge_ratio`
   via `pipeline/advisory_inputs.py`), which measure the `TransactionsStore` trade a paper trade was bridged
   into, so only `bridge_status == "bridged"` trades qualify. The join requires symbol, entry price and the
-  UTC calendar entry/exit dates (the naive-UTC convention the log uses). Records logged before the symbol
-  was added to the payload (2026-11-16) never match; no match or conflicting payloads are reported as
-  unavailable. Failed reads of open positions (clump counts) or entry snapshots are listed under the
+  UTC calendar entry/exit dates (the naive-UTC convention the log uses), and the record's `side` must
+  match the trade's (records without `side` were long-only, so a short trade never uses them). Daily
+  excursions cover the calendar days from the entry day to the exit day inclusive, so those days'
+  High/Low can fall outside the exact hold; records carrying `bars` (this window, 2026-11-17) supersede
+  older ones, which left out the entry-day bar and are labelled `window: legacy`. Records logged before
+  the symbol was added to the payload (2026-11-16) never match; no match or conflicting payloads are
+  reported as unavailable. P&L basis: `realized_pnl` is the stored value, net of the exit commission
+  only (the entry commission is not on the closed trade); `pnl_pct_net_exit_cost` is that P&L over
+  entry notional and `price_return_pct` the cost-free price move; aggregate win rate and
+  `mean_pnl_pct_net_exit_cost` use the net basis, `mean_price_return_pct` is reported beside them. Failed reads of open positions (clump counts) or entry snapshots are listed under the
   report's `notes`. Aggregate mode: P&L by close reason, by entry day, and by regime at entry
   (decision `macro_status`, decision HMM risk-on bucket, snapshot HMM state). Exclusions come from
   `scripts/feature_freeze_status.py::EXCLUDED_TRADES` (its helpers are reused, not copied): shown and
@@ -68,9 +76,20 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
 - **`observability/data_health.py`** — `python -m observability.data_health [--json]`. For the latest
   daemon cycle in `LOCAL_DATA_ROOT/logs/investyo.log(.1)` (last `Initiating concurrent data fetching`
   line to the next `Master Orchestration finished successfully.`): FMP plan skips, cooldowns, retries,
-  404s and paper-broker stale-quote rejections; FRED/macro fallbacks; EDGAR and GDELT cooldowns/429s;
-  yfinance fallbacks; the synthetic-data marker. Matching is the documented `LOG_RULES` table. Also: the
-  `fmp_plan_skips.json` record matched to the running daemon by pid and start time (`daemon.json`), the
+  404s and paper-broker stale or undated quotes (rejected, or filled at yfinance's price by the
+  opt-in `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED` fallback, which counts for both `fmp` and
+  `yfinance_fallback`); FRED/macro fallbacks; the orchestrator's dead-lettered sub-fetches
+  (`Macro`/`Fundamentals`/`Technical pricing data fetch failed (dead-letter)`, and the
+  `DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT` keep/discard lines) under `fred_macro`, `fundamentals` and
+  `technical_bars`; EDGAR and GDELT cooldowns/429s; yfinance fallbacks; the synthetic-data marker.
+  Matching is the documented `LOG_RULES` table, at most one rule per feed per line. A cycle with no end
+  line gets an `outcome`: `aborted` (degraded: a `Run … FAILED`, fatal-error, daemon shutdown/restart
+  line, or `progress.json` state `failed` after the start), `possibly_still_running` (unknown:
+  `progress.json` says `running`) or `unfinished_unknown` (unknown); it is never clean. A True
+  `macro_kill_switch` with a failed macro sub-fetch is labelled the forced `data_unavailable` switch,
+  not a stress reading. Also: the
+  `fmp_plan_skips.json` record matched to the running daemon by pid and start time (`daemon.json`;
+  without its pid/started_at the latches are listed as `unattributed` and the record is `unknown`), the
   plan-skip latch lines logged since daemon start (`unknown` with a partial-coverage reason when the
   oldest retained log line is after the daemon start; FMP is `unknown` when neither this nor the record
   is readable), the cycle's `age_seconds` and a `possibly_not_latest` flag (older than 2x the daemon
@@ -78,9 +97,13 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
   `state_snapshot.json`'s `macro_kill_switch` (False
   proves `MacroEconomicDTO.data_unavailable` was not set), `dead_letter.json` (and whether it was written
   during the latest cycle), and the age of `execution_queue.json` / `state_snapshot.json` /
-  `dead_letter.json` against 2x the daemon interval. Status words: `degraded`, `no_degradation_logged`
-  (read, nothing found; not a health guarantee), `unknown`; overall `degraded` > `unknown` >
-  `no_degradation_detected`. Log `asctime` is machine-local time and is converted as such
+  `dead_letter.json` against 2x the daemon interval. With `ORCHESTRATOR_EXTENDED_HOURS_ONLY` that
+  threshold is measured in 04:00-20:00 ET weekday window time (a file old by wall clock only is
+  `informational`), and `execution_queue.json` counts only when `DAEMON_AGENTIC_QUEUE_MODE=primary`
+  (`off`/`shadow`: `not_expected`, age still shown; unreadable mode: `unknown`). Status words:
+  `degraded`, `no_degradation_logged` (read, nothing found; not a health guarantee), `unknown`
+  (missing, unreadable or unattributable); output files also `not_expected` / `informational`, which
+  never count; overall `degraded` > `unknown` > `no_degradation_detected`. Log `asctime` is machine-local time and is converted as such
   (`shared/observability_telemetry.py::parse_log_lines`, reused for the line format, labels it UTC).
   Limits: log lines have no pid or run id.
 - **`OUTPUT_DIR/fmp_plan_skips.json`** — written by `data/fmp_client.py::_mark_endpoint_dead` (once per

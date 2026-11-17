@@ -188,6 +188,39 @@ def test_local_tz_matches_schedule_compares_offsets(monkeypatch):
         time.tzset()
 
 
+@pytest.mark.parametrize("zone", ["America/Cancun", "America/Panama", "America/Bogota"])
+def test_local_tz_without_dst_is_not_eastern_even_in_winter(monkeypatch, zone):
+    # UTC-5 all year: equals Eastern's offset on a November/January instant,
+    # an hour off all summer. A single-instant check passed these in winter.
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    import time
+    winter = datetime(2026, 11, 16, 15, 0, tzinfo=timezone.utc)
+    summer = datetime(2026, 7, 15, 15, 0, tzinfo=timezone.utc)
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        # the trap: same offset as Eastern at this winter instant
+        assert winter.astimezone().utcoffset() == winter.astimezone(ZoneInfo("America/New_York")).utcoffset()
+        assert at.local_tz_matches_schedule(winter) is False
+        assert at.local_tz_matches_schedule(summer) is False
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_eastern_equivalent_zone_with_same_dst_rules_matches(monkeypatch):
+    from datetime import datetime, timezone
+    import time
+    monkeypatch.setenv("TZ", "America/Toronto")
+    time.tzset()
+    try:
+        assert at.local_tz_matches_schedule(datetime(2026, 11, 16, 15, 0, tzinfo=timezone.utc)) is True
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
 def test_live_and_refresh_off_are_notes_not_problems():
     r = at.assess(**{**GOOD, "mode": "live", "flags_refresh": False})
     assert r.problems == []

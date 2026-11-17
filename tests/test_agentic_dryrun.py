@@ -188,6 +188,34 @@ class TestIsolation:
         assert os.stat(Path(p["inputs_dir"]) / "quotes.json").st_mtime == 1_700_000_000
         assert p["inputs_mode"] == "copied"
 
+    def test_bad_inputs_from_writes_nothing_and_a_retry_is_not_blocked(self, out, tmp_path):
+        missing = tmp_path / "no_such_folder"
+        with pytest.raises(ValueError, match="is not a folder"):
+            dr.create("F", output_dir=out, now=NOW, inputs_from=str(missing))
+        assert not dr.sandbox_dir(DRY_ID, out).exists()
+        assert not out.exists() or not _all_files(out)
+        # CLI: exit 2 (unusable), never 3 (refused / "a real cycle is running").
+        rc = dr.main(["--output-dir", str(out), "create", "--symbol", "F",
+                      "--inputs-from", str(missing)])
+        assert rc == dr.EXIT_UNUSABLE
+        # The same-second retry with good inputs is not refused by an orphan folder.
+        src = tmp_path / "saved"
+        src.mkdir()
+        (src / "quotes.json").write_text("{}")
+        p = dr.create("F", output_dir=out, now=NOW, inputs_from=str(src))
+        assert p["inputs_mode"] == "copied"
+
+    def test_failure_while_populating_removes_the_partial_sandbox(self, out, monkeypatch):
+        def _boom(*a, **kw):
+            raise OSError("disk full")
+        real = dr.fixture_inputs
+        monkeypatch.setattr(dr, "fixture_inputs", _boom)
+        with pytest.raises(OSError, match="disk full"):
+            make(out)
+        assert not dr.sandbox_dir(DRY_ID, out).exists()
+        monkeypatch.setattr(dr, "fixture_inputs", real)
+        assert make(out)["inputs_mode"] == "fixture"  # retry in the same second works
+
     def test_live_mode_leaves_inputs_for_the_risk_manager_and_preflight_fails_closed(self, out):
         p = dr.create("F", output_dir=out, now=NOW, inputs="live")
         assert list(Path(p["inputs_dir"]).iterdir()) == []
