@@ -534,6 +534,83 @@ FORECAST_EFFECT_BULLISH_BOOST = "bullish_conviction_boost"
 # Public API
 # ---------------------------------------------------------------------------
 
+#: The benchmark relative strength is measured against (the pipeline's
+#: ``processing_engine.calculate_technical_metrics`` reads ``raw["SPY"]``).
+_BENCHMARK_SYMBOL = "SPY"
+
+#: ROC_12M is Close[t-1] / Close[t-253] - 1 (processing_engine.calculate_momentum_metrics),
+#: so the last row needs 254 bars. With fewer, calculate_technical_metrics
+#: reports a filled 0.0 that is not a measurement.
+ROC_12M_MIN_BARS = 254
+
+
+def _tech_num(tech: Dict[str, Any], key: str, missing: float) -> float:
+    """``float(tech[key])``; ``missing`` only when the key is absent/None or
+    not numeric. NaN stays NaN, and a real 0.0 stays 0.0 (the old
+    ``float(tech.get(key) or default)`` replaced a measured 0.0 too)."""
+    value = tech.get(key)
+    if value is None:
+        return missing
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return missing
+
+
+def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dict[str, Any]:
+    """Map one symbol's ``ProcessingEngine.calculate_technical_metrics`` dict
+    to ``StrategyEngine.evaluate_security``'s technical keyword arguments.
+
+    The single mapping for the advisory (live-queue) path and the
+    ``api/metrics_api.py`` per-module breakdown, so the two build the same
+    scoring row. ``tech`` is ``{}`` when the symbol had too little history
+    (``CONFIG["min_history_bars"]``) or the computation failed.
+
+    * ``trend_strength`` -- Aroon Up, the pipeline's trend-strength input
+      (aroon_trend's documented fallback when the oscillator is absent). NaN
+      when there are no technicals: aroon_trend then scores 0. It used to be
+      ``Aroon Oscillator or 50.0``, which on short history gave a fabricated
+      "+10 Bullish (Aroon >= 50)" (scoring-parity reason H).
+    * ``edge_ratio`` -- NaN. The pipeline scores with an unmeasured Edge Ratio
+      too (StrategyEvalStep sets it NaN before scoring; edge_garch scores only
+      ``edge_ratio > 0``). The RS-MACD slope used to be passed here as if it
+      were an Edge Ratio (reason F); with SPY now present it would have scored
+      +/-15 points of noise.
+    * ``roc_12m`` -- NaN with fewer than :data:`ROC_12M_MIN_BARS` bars (the
+      engine's 0.0 there is a fill, not a measurement).
+    * Everything else keeps its previous default (MACD/ATR/chandelier 0.0,
+      RSI_2 50.0, SMA_200/ROC 0.0 when absent; NaN passes through), except
+      that a measured 0.0 is no longer replaced by the default.
+    """
+    nan = float("nan")
+    roc_12m = _tech_num(tech, "ROC_12M", nan) if n_bars >= ROC_12M_MIN_BARS else nan
+    return {
+        "trend_strength": _tech_num(tech, "Aroon Up", nan),
+        "atr": _tech_num(tech, "ATR", 0.0),
+        "macd_line": _tech_num(tech, "MACD_Line", 0.0),
+        "macd_signal": _tech_num(tech, "MACD_Signal", 0.0),
+        "aroon_osc": tech.get("Aroon Oscillator"),
+        "rsi": tech.get("RSI"),
+        "sortino_ratio": tech.get("Sortino Ratio"),
+        "max_drawdown": tech.get("Max Drawdown"),
+        "relative_strength": tech.get("RS vs SPY"),
+        "edge_ratio": nan,
+        # Chandelier Exit from processing_engine is the long (bull) exit level.
+        "chandelier_long": _tech_num(tech, "Chandelier Exit", 0.0),
+        "chandelier_short": 0.0,
+        "roc_12m": roc_12m,
+        "sma_200": _tech_num(tech, "SMA_200", 0.0),
+        "rsi_2": _tech_num(tech, "RSI_2", 50.0),
+        "sma_5": tech.get("SMA_5"),
+        "roc_6m": _tech_num(tech, "ROC_6M", 0.0),
+        "vol_20": tech.get("Vol_20"),
+        "vol_50": tech.get("Vol_50"),
+        "vol_ratio": tech.get("Vol_Ratio"),
+        "roc_5": _tech_num(tech, "ROC_5", 0.0),
+        "roc_20": _tech_num(tech, "ROC_20", 0.0),
+    }
+
+
 def evaluate(
     symbol: str,
     position: Optional[PortfolioPosition],
@@ -689,17 +766,27 @@ def evaluate(
         logger.warning("advisory[%s]: quote fetch failed — %s", symbol, exc)
         partial_flags.append("quote_unavailable")
 
+    # The pipeline's bars window (pipeline.advisory_inputs.advisory_bars_lookback_days):
+    # the same history the paper pipeline computes its technicals on.
+    from pipeline.advisory_inputs import advisory_bars_lookback_days
+
+    bars_lookback_days = advisory_bars_lookback_days()
     try:
         # Check if bars can be retrieved from context_extras first to avoid a redundant fetch!
+        # Used whole: the pre-fetch already covers the pipeline's window. (It
+        # was trimmed to the last 252 rows, which left ROC_12M -- 254 rows --
+        # unmeasured and timeseries_momentum at 0 on every live-queue symbol,
+        # and measured RS/Sortino/drawdown over a different window than the
+        # pipeline: scoring-parity reason G.)
         if context_extras is not None and "bars" in context_extras and symbol in context_extras["bars"]:
             full_bars = context_extras["bars"][symbol]
             if full_bars is not None and not full_bars.empty:
-                bars_df = full_bars.iloc[-252:].copy() if len(full_bars) > 252 else full_bars.copy()
+                bars_df = full_bars.copy()
 
         if bars_df is None or bars_df.empty:
             if _hs is not None:
                 try:
-                    bars_df = _hs.get_bars(symbol, lookback_days=252, provider=market)
+                    bars_df = _hs.get_bars(symbol, lookback_days=bars_lookback_days, provider=market)
                     if bars_df is None or bars_df.empty:
                         # HistoricalStore is itself dead-letter safe (CONSTRAINT #6):
                         # a provider-level fetch failure inside it degrades to an
@@ -711,15 +798,15 @@ def evaluate(
                         # the pre-HistoricalStore-wiring data_quality semantics
                         # (PARTIAL only on an actual fetch exception, never on
                         # legitimately-empty data).
-                        bars_df = market.get_intraday_bars(symbol, lookback_days=252)
+                        bars_df = market.get_intraday_bars(symbol, lookback_days=bars_lookback_days)
                 except Exception as exc:
                     logger.warning(
                         "advisory[%s]: HistoricalStore bars fetch failed — %s; "
                         "falling back to direct provider.", symbol, exc,
                     )
-                    bars_df = market.get_intraday_bars(symbol, lookback_days=252)
+                    bars_df = market.get_intraday_bars(symbol, lookback_days=bars_lookback_days)
             else:
-                bars_df = market.get_intraday_bars(symbol, lookback_days=252)
+                bars_df = market.get_intraday_bars(symbol, lookback_days=bars_lookback_days)
 
         if bars_df is not None and not bars_df.empty and current_price == 0.0:
             # Fall back to the last bar's close when the quote endpoint failed.
@@ -811,7 +898,21 @@ def evaluate(
     if has_sufficient_history:
         try:
             pe = processing_engine if processing_engine is not None else _get_processing_engine()
-            tech_results = pe.calculate_technical_metrics({symbol: bars_df.copy()})
+            # With the cycle's SPY bars (context_extras["benchmark_bars"], from
+            # pipeline.advisory_inputs.build_context_extras) relative strength is
+            # measured exactly as the pipeline measures it; without them it is
+            # NaN (unmeasured), never 0.0. Before this, the call carried only
+            # the symbol and RS was neutral on every live-queue symbol
+            # (scoring-parity reason E).
+            tech_input: Dict[str, pd.DataFrame] = {symbol: bars_df.copy()}
+            benchmark = (context_extras or {}).get("benchmark_bars")
+            if (
+                symbol != _BENCHMARK_SYMBOL
+                and isinstance(benchmark, pd.DataFrame)
+                and not benchmark.empty
+            ):
+                tech_input[_BENCHMARK_SYMBOL] = benchmark.copy()
+            tech_results = pe.calculate_technical_metrics(tech_input)
             tech = tech_results.get(symbol, {})
         except Exception as exc:
             logger.warning("advisory[%s]: technical metrics failed — %s", symbol, exc)
@@ -957,35 +1058,17 @@ def evaluate(
             forecast_price=forecast_price or 0.0,
             # F2: a fallback forecast scores neutral in forecast_alignment.
             forecast_is_fallback=forecast_is_fallback,
-            # trend_strength: Aroon Oscillator serves as the best single-value
-            # trend proxy; fall back to 50 (neutral) when unavailable.
-            trend_strength=float(tech.get("Aroon Oscillator") or 50.0),
-            atr=float(tech.get("ATR") or 0.0),
-            macd_line=float(tech.get("MACD_Line") or 0.0),
-            macd_signal=float(tech.get("MACD_Signal") or 0.0),
-            aroon_osc=tech.get("Aroon Oscillator"),
-            rsi=tech.get("RSI"),
-            sortino_ratio=tech.get("Sortino Ratio"),
-            max_drawdown=tech.get("Max Drawdown"),
-            relative_strength=tech.get("RS vs SPY"),
             garch_vol=garch_vol,
-            edge_ratio=tech.get("RS-MACD"),
-            # Chandelier Exit from processing_engine is the long (bull) exit level.
-            chandelier_long=float(tech.get("Chandelier Exit") or 0.0),
-            chandelier_short=0.0,
-            roc_12m=float(tech.get("ROC_12M") or 0.0),
-            sma_200=float(tech.get("SMA_200") or 0.0),
-            rsi_2=float(tech.get("RSI_2") or 50.0),
-            sma_5=tech.get("SMA_5"),
-            roc_6m=float(tech.get("ROC_6M") or 0.0),
-            vol_20=tech.get("Vol_20"),
-            vol_50=tech.get("Vol_50"),
-            vol_ratio=tech.get("Vol_Ratio"),
-            roc_5=float(tech.get("ROC_5") or 0.0),
-            roc_20=float(tech.get("ROC_20") or 0.0),
-            # Pass pre-computed universe-wide ranks so cross-sectional momentum
-            # and multifactor signals score correctly (not neutral/0) when called
-            # per-symbol from the advisory path.
+            # Technical inputs from ProcessingEngine, mapped by the one helper
+            # api/metrics_api.py also uses (see security_inputs_from_technicals
+            # for each default and why). Edge Ratio is NaN there: the RS-MACD
+            # slope used to be passed as edge_ratio (scoring-parity reason F).
+            **security_inputs_from_technicals(
+                tech, n_bars=0 if bars_df is None else len(bars_df),
+            ),
+            # Pass every pre-computed universe-wide field (xsec ranks,
+            # multifactor, news, ...) so the cross-sectional modules score
+            # correctly (not neutral/0) when called per symbol.
             context_extras=context_extras,
         )
         raw_signal = strategy_out.get("Action Signal", "HOLD")
@@ -1442,8 +1525,9 @@ def evaluate(
         # broadcast to every symbol. NaN when <2 symbols had returns this cycle.
         "covar_proxy": _safe_float(_ce.get("covar_proxy"), nan),
         # Post-trade excursion (evaluation_engine Topic — MFE/MAE and the derived
-        # Edge Ratio, distinct from the RS-MACD "edge_ratio" fed into the strategy
-        # engine at Step 8). NaN when this symbol has no closed trade history.
+        # Edge Ratio of the latest closed trade; display only -- Step 8 scores
+        # with an unmeasured Edge Ratio, like the pipeline). NaN when this
+        # symbol has no closed trade history.
         "mfe": _safe_float(_excursion_sym.get("MFE"), nan),
         "mae": _safe_float(_excursion_sym.get("MAE"), nan),
         "edge_ratio": _safe_float(_excursion_sym.get("Edge Ratio"), nan),

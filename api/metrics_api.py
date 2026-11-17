@@ -60,6 +60,7 @@ from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
 from pilots.scoring import load_snapshot, _coerce_float
 from pilots.symbols import find_signal
 import engine.advisory
+from strategy_engine import StrategyEngine
 
 logger = logging.getLogger(__name__)
 
@@ -367,14 +368,26 @@ def _module_breakdown(symbol: str, provider: Any) -> Dict[str, Any]:
     0 (CONSTRAINT #4). ``final_score`` is the aggregator's sum, in which those
     modules add 0, so it is a partial score that omits them.
     """
-    bars = _fetch_bars(symbol, 252)
+    # Same bars window and benchmark as the live-queue advisory path
+    # (pipeline.advisory_inputs.advisory_bars_lookback_days / SPY), so ROC_12M
+    # and relative strength are measured here as they are there.
+    from pipeline.advisory_inputs import BENCHMARK_SYMBOL, advisory_bars_lookback_days
+
+    lookback_days = advisory_bars_lookback_days()
+    bars = _fetch_bars(symbol, lookback_days)
     if bars is None:
         return {"final_score": None, "modules": []}
     current_price = _current_price(symbol, bars)
 
+    tech_input: Dict[str, pd.DataFrame] = {symbol: bars}
+    if symbol != BENCHMARK_SYMBOL:
+        # None -> relative strength unmeasured (NaN), never 0.0.
+        benchmark = _fetch_bars(BENCHMARK_SYMBOL, lookback_days)
+        if benchmark is not None:
+            tech_input[BENCHMARK_SYMBOL] = benchmark
     tech: Dict[str, Any] = {}
     try:
-        tech = ProcessingEngine().calculate_technical_metrics({symbol: bars}).get(symbol, {})
+        tech = ProcessingEngine().calculate_technical_metrics(tech_input).get(symbol, {})
     except Exception as exc:
         logger.warning("metrics_api: technicals for signals failed for %s: %s", symbol, exc)
 
@@ -383,39 +396,19 @@ def _module_breakdown(symbol: str, provider: Any) -> Dict[str, Any]:
     macro_dto = _neutral_macro()
     bar_dto = _bar_dto(symbol, bars, current_price)
 
-    # Row shaped exactly like StrategyEngine.evaluate_security's internal row so
-    # the signal modules read the fields they expect (keys mapped from the
-    # ProcessingEngine metrics dict). forecast_price/garch_vol are unavailable in
-    # this lightweight view → left neutral (honest, never fabricated).
-    row = pd.Series(
-        {
-            "forecast_price": 0.0,
-            "trend_strength": float(tech.get("Aroon Oscillator") or 50.0),
-            "atr": float(tech.get("ATR") or 0.0),
-            "macd_line": float(tech.get("MACD_Line") or 0.0),
-            "macd_signal": float(tech.get("MACD_Signal") or 0.0),
-            "aroon_osc": tech.get("Aroon Oscillator"),
-            "rsi": tech.get("RSI"),
-            "sortino_ratio": tech.get("Sortino Ratio"),
-            "max_drawdown": tech.get("Max Drawdown"),
-            "relative_strength": tech.get("RS vs SPY"),
-            "garch_vol": float("nan"),
-            "GARCH_Vol": float("nan"),
-            "edge_ratio": tech.get("RS-MACD"),
-            "chandelier_long": float(tech.get("Chandelier Exit") or 0.0),
-            "chandelier_short": 0.0,
-            "current_price": current_price,
-            "Close": current_price,
-            "ticker": symbol,
-            # Cross-sectional modules key their lookups on row["Symbol"].
-            "Symbol": symbol,
-            "sector": fund_dto.sector,
-            "roc_12m": float(tech.get("ROC_12M") or 0.0),
-            "ROC_12M": float(tech.get("ROC_12M") or 0.0),
-            "SMA_200": float(tech.get("SMA_200") or 0.0),
-            "RSI_2": float(tech.get("RSI_2") or 50.0),
-            "SMA_5": tech.get("SMA_5"),
-        }
+    # The row StrategyEngine.evaluate_security scores, built by the same
+    # builder (StrategyEngine.build_signal_row) from the same technical-input
+    # mapping the advisory path uses (engine.advisory.security_inputs_from_technicals:
+    # Symbol present, Aroon Up as trend strength / NaN without technicals,
+    # Edge Ratio NaN, ROC_12M NaN under 254 bars). forecast_price/garch_vol
+    # are unavailable in this lightweight view: 0.0 (the advisory path's
+    # "no forecast" value) and NaN.
+    row = StrategyEngine.build_signal_row(
+        bar_dto,
+        fund_dto,
+        forecast_price=0.0,
+        garch_vol=float("nan"),
+        **engine.advisory.security_inputs_from_technicals(tech, n_bars=len(bars)),
     )
     context = SignalContext(bar=bar_dto, fundamentals=fund_dto, macro=macro_dto)
     try:

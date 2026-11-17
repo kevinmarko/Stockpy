@@ -65,6 +65,7 @@ Key properties:
 | `garch_vol` is 0 or NaN | Returns `score=0.0, confidence=0.0`. Division by zero is never attempted. |
 | 12-month momentum crash (sudden reversal of a high-momentum stock) | Score flips to negative on the next cycle. The `forecast_alignment` module may also flip, but the 30-day forecast horizon means the flip lags by up to 1 month. |
 | Risk-free rate misconfigured | `settings.RISK_FREE_RATE` defaults to a sensible value; the diff `ROC_12M - rf` is near-zero for small rf errors, so this failure has minimal practical impact on sign. |
+| Live Robinhood queue (`engine/advisory.py`) | Fixed 2026-11-17 (scoring-parity Phase 1, reason G): the advisory path trimmed bars to the last 252 rows; `ROC_12M` (Close[t-1]/Close[t-253]) needs 254, so it was unmeasured and the module scored 0 on every live-queue symbol. The advisory path now keeps the pipeline's bars window (`advisory_bars_lookback_days()` = `BARS_BACKFILL_DAYS`, at least 450 calendar days) and passes `ROC_12M` as NaN below 254 bars. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
 
 ---
 

@@ -68,6 +68,7 @@ non-deterministic if the universe list is mutable.
 | All tickers in universe show the same return | All ranks = 0.5 → all scores = 0.0. Correct behaviour. |
 | New symbol enters universe | First cycle will have rank from its available history; if < 253 bars, defaults to 0.5. Second cycle onward uses full 12-month window. |
 | Microcap ticker with wide bid-ask spread | The return computation uses closing prices (not mid-prices), which may embed a stale-price bias for illiquid names. The multifactor module excludes microcaps from cross-sectional z-scoring; XS momentum does not, so use with caution for sub-$300M market cap names. |
+| Live Robinhood queue (`engine/advisory.py` → `StrategyEngine.evaluate_security`) | Fixed 2026-11-17 (scoring-parity Phase 1, reason C): the per-symbol row had `ticker` but no `Symbol`, so `compute()` looked up `""` and scored 0 on every live-queue symbol although the ranks were in `context_extras`. The row now carries `Symbol` and every pre-computed `SignalContext` field is copied from `context_extras`. The StrategyEvalStep per-ticker fallback still passes no context (its own fix). See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
 
 ---
 

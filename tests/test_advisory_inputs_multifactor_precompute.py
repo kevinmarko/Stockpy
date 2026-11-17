@@ -127,7 +127,12 @@ class TestFetchBarsForUniverse:
 
                     assert "AAPL" in result
                     assert result["AAPL"] is mock_df
-                    market.get_intraday_bars.assert_called_once_with("AAPL", lookback_days=450)
+                    # The pipeline's bars window (scoring-parity Phase 1, reason G):
+                    # BARS_BACKFILL_DAYS, never below the 450-day xsec floor.
+                    market.get_intraday_bars.assert_called_once_with(
+                        "AAPL", lookback_days=ai.advisory_bars_lookback_days()
+                    )
+                    assert ai.advisory_bars_lookback_days() >= 450
 
                     mock_logger.assert_called_once()
                     msg = mock_logger.call_args[0][0]
