@@ -83,7 +83,7 @@ pytrends>=4.9.2
 # cosine_similarity computed by sector_selection_engine.py degrades to NaN,
 # never a fabricated value (CONSTRAINT #4) -- exactly like the CNN-LSTM/
 # FinBERT/RAG paths above without their own optional dependency.
-sentence-transformers>=2.2
+sentence-transformers>=5.6.0  # floor raised past PYSEC-2026-4164 (pip-audit/Dependabot, 2026-11-18)
 
 # playwright powers browser_diagnostics.py's real headless-Chromium captures
 # (console/page errors, Core Web Vitals, DOM node count, screenshots) for the
