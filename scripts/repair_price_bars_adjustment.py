@@ -9,7 +9,7 @@ command. See --help for the three ways to specify a ticker set.
 
 What it does per symbol
 ------------------------
-1. Finds the earliest date in `price_bars` written under --source (default 'fmpprovider') --
+1. Finds the earliest date in `price_bars` written under --source (default 'fmp') --
    i.e. the first date that could have been fetched under the bad adjustment convention.
 2. Deletes ALL rows for that symbol from that date forward (any source, not just --source) --
    the safe choice, because price_bars is keyed by (symbol, date) and a stale row from another
@@ -24,6 +24,17 @@ What it does per symbol
 
 If a symbol has no rows from --source at all, it's skipped (nothing to repair) and reported
 separately -- never silently treated as "processed".
+
+Which --source value to pass
+----------------------------
+`price_bars.source` names the bars backend that actually served the row: 'fmp'
+(FMPProvider.SOURCE, the default here) or 'yfinance' (the fallback). That holds only for rows
+written since the 2026-11-18 provenance fix (data-pipeline review). Rows written BEFORE it carry
+the label of the active FUNDAMENTALS provider instead -- 'fmpprovider' while FMP served
+fundamentals, else e.g. 'yahoo_computed' -- whichever backend served the bars, so
+that label does not say whether FMP served a row. To repair pre-fix rows pass that old label
+explicitly (e.g. --source fmpprovider) and read it as "rows written while that fundamentals
+config was active", not "rows FMP served".
 
 Never raises out of the per-symbol loop (dead-letter resilience, matching every other backfill
 script in scripts/) -- one bad symbol does not abort the batch.
@@ -124,8 +135,10 @@ def main():
              "row in price_bars) on top of --tickers. Skips symbols already selected.",
     )
     parser.add_argument(
-        "--source", default="fmpprovider",
-        help="price_bars.source value that identifies the affected rows (default: 'fmpprovider').",
+        "--source", default="fmp",
+        help="price_bars.source value that identifies the affected rows (default: 'fmp', the "
+             "label FMP-served rows carry since the 2026-11-18 provenance fix; rows written "
+             "before it carry the fundamentals provider's label, e.g. 'fmpprovider').",
     )
     parser.add_argument(
         "--dry-run", action="store_true",

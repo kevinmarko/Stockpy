@@ -2831,8 +2831,8 @@ class Settings(BaseSettings):
     BARS_BACKFILL_DAYS: int = Field(
         default=504,
         description=(
-            "Number of calendar days to backfill on first-ever fetch for a symbol "
-            "(≈ 2 years of trading days). Subsequent fetches are incremental."
+            "CALENDAR days of daily bars the pipeline reads (504 ≈ 1.4 years ≈ 347 trading days); the first-ever "
+            "fetch for a symbol asks the provider for this many BARS (≈ 2 years). Subsequent fetches are incremental."
         ),
     )
     FUNDAMENTALS_REFRESH_DAYS: int = Field(

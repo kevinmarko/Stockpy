@@ -606,7 +606,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:718",
+        "site": "data/historical_store.py:760",
         "via": []
       },
       {
@@ -770,7 +770,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:729",
+        "site": "data/historical_store.py:771",
         "via": []
       },
       {
@@ -779,7 +779,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:732",
+        "site": "data/historical_store.py:774",
         "via": []
       },
       {
@@ -1033,7 +1033,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:729",
+        "site": "data/historical_store.py:771",
         "via": []
       },
       {
@@ -1042,7 +1042,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:732",
+        "site": "data/historical_store.py:774",
         "via": []
       },
       {
@@ -1548,7 +1548,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2003",
+        "site": "data/market_data.py:2007",
         "via": []
       }
     ],
@@ -1577,7 +1577,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2004",
+        "site": "data/market_data.py:2008",
         "via": []
       }
     ],
@@ -1923,7 +1923,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:729",
+        "site": "data/historical_store.py:771",
         "via": []
       },
       {
