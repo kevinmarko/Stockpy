@@ -1445,6 +1445,36 @@ def _build_value_quality_adapter(
 # Regime Navigator (macro_regime_pit) -- real point-in-time macro reconstruction
 # ---------------------------------------------------------------------------
 
+def _sahm_from_unrate(unrate: pd.Series) -> pd.Series:
+    """Point-in-time Sahm-rule indicator from a monthly UNRATE series.
+
+    Definition (Sahm 2019; FRED ``SAHMREALTIME``): the current 3-month moving
+    average of the unemployment rate minus the MINIMUM of that 3-month MA over
+    the PREVIOUS 12 months (t-12..t-1; the current month is excluded from its
+    own reference window, otherwise the indicator can never go negative and
+    is understated while unemployment is rising).
+
+    Publication lag: BLS publishes the unemployment rate for month M in early
+    month M+1, but UNRATE observations are dated ``YYYY-MM-01``. The series is
+    therefore shifted by one observation (month) first, so a value is visible
+    to ``_asof_align`` (merge_asof backward) only from the following month's
+    date on -- no publication lookahead.
+
+    Warm-up: 1 lag + 3 (MA) + 12 (window) = 16 monthly rows are needed before
+    the first finite value; earlier dates are NaN (never fabricated -- a NaN
+    makes the caller degrade to ``market_regime=None``). Any NaN UNRATE month
+    inside a window makes that date's value NaN. The result is indexed like the
+    input, so the final observation is never emitted (it would only become
+    visible the following month). Empty/None input returns an empty float
+    Series.
+    """
+    if unrate is None or unrate.empty:
+        return pd.Series(dtype=float)
+    unrate_lagged = unrate.sort_index().shift(1)
+    ma3 = unrate_lagged.rolling(window=3).mean()
+    return ma3 - ma3.shift(1).rolling(window=12).min()
+
+
 def _asof_align(series: pd.Series, common_index: pd.DatetimeIndex) -> pd.Series:
     """Align *series* (arbitrary date frequency) onto *common_index* via
     ``pd.merge_asof(direction="backward")`` — the same PIT alignment
@@ -1505,15 +1535,9 @@ def _reconstruct_macro_regime_series(
     """
     from dto_models import MacroEconomicDTO
 
-    if unrate is not None and not unrate.empty:
-        # Lag UNRATE by 1 month: BLS unemployment statistics are published in
-        # the month following the reference month, so an observation dated
-        # YYYY-MM-01 is only available as-of the subsequent month (zero publication lookahead).
-        unrate_lagged = unrate.sort_index().shift(1)
-        ma3 = unrate_lagged.rolling(window=3).mean()
-        sahm = ma3 - ma3.rolling(window=12).min()
-    else:
-        sahm = pd.Series(dtype=float)
+    # Sahm rule with the 1-month BLS publication lag and the previous-12-month
+    # minimum window (see _sahm_from_unrate).
+    sahm = _sahm_from_unrate(unrate)
 
     vix_daily = _asof_align(vix, common_index)
     yc_daily = _asof_align(t10y2y, common_index)
@@ -2184,11 +2208,8 @@ def _build_signal_replay_adapter(
     t10y2y = store.get_macro("T10Y2Y")
     credit_spread = store.get_macro("BAMLH0A0HYM2")
     unrate = store.get_macro("UNRATE")
-    if not unrate.empty:
-        ma3 = unrate.sort_index().rolling(window=3).mean()
-        sahm = ma3 - ma3.rolling(window=12).min()
-    else:
-        sahm = pd.Series(dtype=float)
+    # Same lagged, previous-12-month-window Sahm as macro_regime_pit.
+    sahm = _sahm_from_unrate(unrate)
     vix_daily = _asof_align(vix, common_index)
     yc_daily = _asof_align(t10y2y, common_index)
     oas_daily = _asof_align(credit_spread, common_index)

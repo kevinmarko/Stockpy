@@ -7,6 +7,7 @@ import { ErrorState, Loading, MetricBadge, Notice, Select, StaleDataNotice } fro
 import { Toggle } from "../components/Toggle";
 import { timeAgo } from "../format";
 import { theme } from "../theme";
+import { TabGuide } from "../components/TabGuide";
 
 /**
  * AI Control Center — the write path over GET/PUT /llm/setting for the 5 AI
@@ -63,6 +64,8 @@ export function AIControlCenter() {
           </p>
         </div>
       </div>
+
+      <TabGuide tabKey="settings-ai" />
 
       {loading && <Loading lines={5} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}

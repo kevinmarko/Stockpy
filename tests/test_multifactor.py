@@ -294,3 +294,22 @@ def test_pre_compute_is_bit_identical_whatever_the_row_order():
             o = other[key]
             both_nan = isinstance(val, float) and math.isnan(val) and math.isnan(o)
             assert both_nan or val == o, (sym, key, val, o)  # exact, not approx
+
+
+def test_zscore_winsorize_is_bit_identical_under_any_row_order():
+    """The cross-sectional mean/std must not depend on row order: the pipeline
+    and the advisory path build the same universe in different row orders,
+    and an order-dependent float sum made their composites differ in the last
+    bit (tests/test_live_queue_scoring_parity_phase1.py failed under some
+    PYTHONHASHSEEDs). Every permutation must give identical z-scores."""
+    rng = np.random.default_rng(7)
+    values = pd.Series(rng.normal(0.1, 0.37, 23) * np.pi,
+                       index=[f"S{i:02d}" for i in range(23)])
+    reference = _zscore_winsorize(values)
+    for seed in range(25):
+        order = np.random.default_rng(seed).permutation(len(values))
+        shuffled = _zscore_winsorize(values.iloc[order]).reindex(reference.index)
+        assert shuffled.tolist() == reference.tolist(), seed
+    # The output keeps the caller's index order.
+    order = np.random.default_rng(1).permutation(len(values))
+    assert list(_zscore_winsorize(values.iloc[order]).index) == list(values.index[order])

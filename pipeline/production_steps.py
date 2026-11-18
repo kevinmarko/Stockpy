@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional
 from pipeline.base import PipelineStep
 from pipeline.context import RunContext
 from pipeline.synthetic_gate import (
+    REASON_ALL_BARS_STALE,
     REASON_EMPTY_PRICE_FETCH,
     REASON_MOCK_ENGINE,
     is_cycle_synthetic,
@@ -636,6 +637,106 @@ def _drop_benchmark_only_rows(dashboard_df: pd.DataFrame, universe, benchmarks) 
         return dashboard_df
 
 
+#: ``DataFrame.attrs`` key ``HistoricalStore.get_bars`` sets (to the ISO date of
+#: the frame's last bar) on a frame whose due top-up failed, i.e. a vendor
+#: outage left it ending on its last cached bar. Must equal
+#: ``data.historical_store.STALE_BARS_ATTR`` (kept local because that module is
+#: imported lazily here; pinned by tests/test_pipeline_stale_bars_and_macro_report.py).
+_STALE_BAR_ATTR = "stale_last_bar_date"
+#: Most symbols named in ``universe_funnel["stale_bars"]``.
+_STALE_BARS_SYMBOL_CAP = 50
+#: ``DataFrame.attrs`` key ``HistoricalStore.get_bars`` sets (to the ISO date of
+#: the frame's last bar) when that bar is a mid-session snapshot served after
+#: its day closed (the post-close refresh failed or the store is readonly).
+#: Disclosure only: NOT stale. Must equal ``data.historical_store.PARTIAL_BAR_ATTR``
+#: (local for the same lazy-import reason; pinned by
+#: tests/test_bar_store_partial_bar_disclosure.py).
+_PARTIAL_BAR_ATTR = "partial_last_bar_date"
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """True when ``fn``'s signature names the parameter ``name``.
+
+    Name only: a ``**kwargs`` catch-all does not count, so a test double or
+    mock stand-in keeps the exact call shape it was written against.
+    """
+    import inspect
+
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _collect_stale_bars(tech_raw: Any) -> Dict[str, str]:
+    """``{symbol: last_bar_date}`` for the frames in ``tech_raw`` marked stale.
+
+    A non-DataFrame value, or a frame without the marker, is not stale. Never
+    raises (CONSTRAINT #6): on bad input the result is ``{}``.
+    """
+    stale: Dict[str, str] = {}
+    try:
+        for sym, df in tech_raw.items():
+            if not isinstance(df, pd.DataFrame):
+                continue
+            marker = df.attrs.get(_STALE_BAR_ATTR)
+            if marker:
+                stale[str(sym)] = str(marker)
+    except Exception as exc:  # noqa: BLE001 - diagnostic helper must never raise
+        logger.warning("Stale-bar scan failed (treated as none stale): %s", exc)
+        return {}
+    return stale
+
+
+def _collect_partial_bars(tech_raw: Any) -> Dict[str, str]:
+    """``{symbol: last_bar_date}`` for the frames in ``tech_raw`` whose last bar
+    is a mid-session snapshot served after the close (``_PARTIAL_BAR_ATTR``).
+
+    Same shape and never-raise contract as ``_collect_stale_bars``.
+    """
+    partial: Dict[str, str] = {}
+    try:
+        for sym, df in tech_raw.items():
+            if not isinstance(df, pd.DataFrame):
+                continue
+            marker = df.attrs.get(_PARTIAL_BAR_ATTR)
+            if marker:
+                partial[str(sym)] = str(marker)
+    except Exception as exc:  # noqa: BLE001 - diagnostic helper must never raise
+        logger.warning("Partial-bar scan failed (treated as none partial): %s", exc)
+        return {}
+    return partial
+
+
+def _macro_fabricated_keys_for_snapshot(ctx: Any) -> Any:
+    """The cycle's macro fabricated keys for the state snapshot.
+
+    The set captured with this cycle's ``macro_raw`` when there is one, else
+    the engine attribute exactly as before (``None`` when the engine has none).
+    """
+    captured = ctx.context_extras.get("macro_raw_fabricated_keys")
+    if isinstance(captured, (set, frozenset)):
+        return captured
+    return getattr(ctx.market, "last_macro_raw_fabricated_keys", None)
+
+
+def _count_fund_raw_with_info(fund_raw: Any) -> tuple:
+    """``(with_info, empty_info)`` over the entries of ``fund_raw``.
+
+    A symbol whose ``info`` is ``{}`` (every fundamentals source failed for it)
+    has an entry but no fundamentals, so it is not counted as fetched.
+    """
+    try:
+        entries = list(fund_raw.values())
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    with_info = sum(
+        1 for v in entries
+        if isinstance(v, dict) and isinstance(v.get("info"), dict) and v["info"]
+    )
+    return with_info, len(entries) - with_info
+
+
 class AsyncDataFetchStep(PipelineStep):
     """Fetches macro, fundamentals, and technicals concurrently."""
     name = "data"
@@ -646,6 +747,7 @@ class AsyncDataFetchStep(PipelineStep):
         import data_engine as data_engine_mod
         from data_engine import DataEngine, MockDataEngine
         from dto_models import RobinhoodPositionDTO
+        from pipeline.advisory_inputs import macro_as_of_from_engine, macro_fabricated_keys_from_engine
 
         settings.warn_if_fred_key_leaked(telemetry)
 
@@ -757,6 +859,14 @@ class AsyncDataFetchStep(PipelineStep):
             if bool(getattr(settings, "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT", False))
             else {}
         )
+        # The macro fabricated-key set / as-of dates travel with macro_raw
+        # (fetch_all_data_async reads them in the fetch's own worker thread),
+        # so MacroStep does not have to read them later off an engine another
+        # fetch may have overwritten. Only passed to a callee that names the
+        # parameter, so a stand-in keeps its exact call shape.
+        macro_report: dict = {}
+        if _accepts_kwarg(main_orchestrator.fetch_all_data_async, "macro_report"):
+            partial_kwargs["macro_report"] = macro_report
         try:
             ctx.macro_raw, ctx.fund_raw, ctx.tech_raw = await main_orchestrator.fetch_all_data_async(
                 de, ctx.symbols, **partial_kwargs,
@@ -771,6 +881,12 @@ class AsyncDataFetchStep(PipelineStep):
             de = MockDataEngine()
             ctx.market = de
             ctx.macro_raw = de.fetch_macro_raw()
+            # The fallback's macro data comes from the mock engine: its
+            # fabricated keys replace the failed real fetch's (if any).
+            macro_report = {
+                "fabricated_keys": macro_fabricated_keys_from_engine(de),
+                "as_of": macro_as_of_from_engine(de),
+            }
             ctx.fund_raw = de.fetch_fundamentals_raw(ctx.symbols)
             ctx.tech_raw = de.fetch_technical_raw(ctx.symbols)
             # Synthetic-data marker (Finding 1): this cycle's figures are now
@@ -779,6 +895,60 @@ class AsyncDataFetchStep(PipelineStep):
             # (pipeline/synthetic_gate.py). No-op if the engine was already
             # synthetic (the first reason wins).
             mark_cycle_synthetic(ctx, REASON_EMPTY_PRICE_FETCH)
+
+        if "fabricated_keys" in macro_report:
+            ctx.context_extras["macro_raw_fabricated_keys"] = macro_report["fabricated_keys"]
+            ctx.context_extras["macro_raw_as_of"] = macro_report.get("as_of")
+        else:
+            # Macro fetch failed or timed out (macro_raw is {}), or the callee
+            # predates ``macro_report``: nothing travels with the data, so
+            # MacroStep falls back to reading the engine attribute.
+            ctx.context_extras.pop("macro_raw_fabricated_keys", None)
+            ctx.context_extras.pop("macro_raw_as_of", None)
+
+        # Stale bars (HistoricalStore.get_bars marks a frame whose due top-up
+        # failed): real data, but a cycle built on it is not a full successful
+        # fetch. Some stale -> record it and skip the freshness stamp so the
+        # next cycle re-pulls; every frame stale -> nothing current reached the
+        # cycle, so gate it like a synthetic one (nothing durable or outward).
+        stale_bars = _collect_stale_bars(ctx.tech_raw)
+        if stale_bars:
+            stale_summary = {
+                "count": len(stale_bars),
+                "symbols": sorted(stale_bars)[:_STALE_BARS_SYMBOL_CAP],
+                "oldest_last_bar": min(stale_bars.values()),
+            }
+            ctx.context_extras["data_fetch_stale_bars"] = stale_summary
+            universe_funnel["stale_bars"] = stale_summary
+            telemetry.warning(
+                f"Stale price bars: the vendor top-up failed for {len(stale_bars)} of "
+                f"{len(ctx.tech_raw)} symbols (oldest last bar {stale_summary['oldest_last_bar']}); "
+                "not stamping the data-freshness marker this cycle."
+            )
+            if len(stale_bars) == len(ctx.tech_raw) and not is_cycle_synthetic(ctx):
+                mark_cycle_synthetic(ctx, REASON_ALL_BARS_STALE)
+
+        # Partial last bars (a mid-session snapshot served after the close
+        # because the refresh failed): real but not final. Never synthetic and
+        # not counted as stale, so the cycle still runs and writes. The
+        # freshness marker is NOT stamped (below), exactly like stale bars: the
+        # next interval cycle must re-pull so the store can replace the snapshot
+        # with the final bar, instead of the interval gate skipping that pull.
+        partial_bars = _collect_partial_bars(ctx.tech_raw)
+        if partial_bars:
+            partial_summary = {
+                "count": len(partial_bars),
+                "symbols": sorted(partial_bars)[:_STALE_BARS_SYMBOL_CAP],
+                "oldest_last_bar": min(partial_bars.values()),
+            }
+            ctx.context_extras["data_fetch_partial_bars"] = partial_summary
+            universe_funnel["partial_last_bars"] = partial_summary
+            telemetry.warning(
+                f"Partial last bars: {len(partial_bars)} of {len(ctx.tech_raw)} symbols "
+                f"carry a mid-session snapshot as their last bar (oldest {partial_summary['oldest_last_bar']}); "
+                "the post-close refresh failed, so the price is real but not final; "
+                "not stamping the data-freshness marker so the next cycle re-pulls."
+            )
 
         # A salvaged partial batch (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT) is real
         # data but not the whole universe: record it in the funnel (persisted in
@@ -797,6 +967,10 @@ class AsyncDataFetchStep(PipelineStep):
                 f"{', '.join(sorted(partial_salvaged))}); not stamping the data-freshness "
                 "marker so the next cycle re-pulls the full universe."
             )
+        elif not is_cycle_synthetic(ctx) and (stale_bars or partial_bars):
+            # Warned above; the freshness marker stays unstamped so the next
+            # cycle re-pulls (stale: the missing session; partial: the final bar).
+            pass
         elif not is_cycle_synthetic(ctx):
             # Real (non-mock) data landed — stamp the cross-cycle freshness
             # marker so the daemon's interval gate (DATA_FRESHNESS_TTL_SECONDS)
@@ -806,7 +980,11 @@ class AsyncDataFetchStep(PipelineStep):
             main_orchestrator._mark_data_refreshed()
 
         universe_funnel["tech_raw_count"] = len(ctx.tech_raw)
-        universe_funnel["fund_raw_count"] = len(ctx.fund_raw)
+        # Symbols with real fundamentals only: an entry whose ``info`` is {}
+        # (every source failed for it) is not a fetched symbol.
+        fund_with_info, fund_empty_info = _count_fund_raw_with_info(ctx.fund_raw)
+        universe_funnel["fund_raw_count"] = fund_with_info
+        universe_funnel["fund_raw_empty_info_count"] = fund_empty_info
         _warn_on_universe_funnel_drop(
             universe_funnel["tracked_universe_total"], universe_funnel["tech_raw_count"], "technical data fetch",
         )
@@ -832,6 +1010,16 @@ class RunPipelineStep(PipelineStep):
     def run(self, ctx: RunContext) -> None:
         """Execute the synchronous run_pipeline stage over the fetched data."""
         import main_orchestrator
+        # MacroStep runs on run_pipeline's own inner RunContext and cannot see
+        # this one's context_extras, so the fabricated-key set captured with
+        # macro_raw is handed over as an argument. Only to a callee that names
+        # the parameter (a stand-in keeps its exact call shape).
+        extra_kwargs: dict = {}
+        fabricated = ctx.context_extras.get("macro_raw_fabricated_keys")
+        if isinstance(fabricated, (set, frozenset)) and _accepts_kwarg(
+            main_orchestrator.run_pipeline, "macro_raw_fabricated_keys",
+        ):
+            extra_kwargs["macro_raw_fabricated_keys"] = frozenset(fabricated)
         try:
             final_df, macro_dto, shared_context = main_orchestrator.run_pipeline(
                 tickers=ctx.symbols,
@@ -846,6 +1034,7 @@ class RunPipelineStep(PipelineStep):
                 # synthetic-data flag over so their durable writers skip too.
                 data_is_synthetic=is_cycle_synthetic(ctx),
                 synthetic_reason=synthetic_reason(ctx),
+                **extra_kwargs,
             )
         except Exception as pipe_err:
             main_orchestrator.telemetry.critical(f"Platform execution pipeline crashed: {pipe_err}", exc_info=True)
@@ -895,7 +1084,15 @@ class MacroStep(PipelineStep):
         # spot: DataEngine.fetch_macro_raw()'s hardcoded emergency fallback
         # populates EVERY key with a benign literal, so a plain presence check
         # alone would report "available" even during a total FRED outage.
-        macro_raw_fabricated_keys = getattr(ctx.market, "last_macro_raw_fabricated_keys", frozenset())
+        #
+        # Prefer the set captured WITH macro_raw (run_pipeline hands it to this
+        # inner context): the daemon reuses one engine across cycles, so the
+        # engine attribute holds whichever fetch_macro_raw call wrote last,
+        # e.g. a straggler thread from a timed-out earlier fetch. Fall back to
+        # the attribute for a caller that did not capture it.
+        macro_raw_fabricated_keys = ctx.context_extras.get("macro_raw_fabricated_keys")
+        if not isinstance(macro_raw_fabricated_keys, (set, frozenset)):
+            macro_raw_fabricated_keys = getattr(ctx.market, "last_macro_raw_fabricated_keys", frozenset())
         macro_data = me.run_macro_killswitch(
             ctx.macro_raw, sahm_val, fabricated_keys=macro_raw_fabricated_keys,
         )
@@ -4131,7 +4328,7 @@ class StateSnapshotStep(PipelineStep):
             hmm_risk_on_probability=getattr(macro_dto, "hmm_risk_on_probability", None),
             market_regime=getattr(macro_dto, "market_regime", None),
             sahm_rule=sahm_rule,
-            macro_fabricated_keys=getattr(ctx.market, "last_macro_raw_fabricated_keys", None),
+            macro_fabricated_keys=_macro_fabricated_keys_for_snapshot(ctx),
             macro_data_unavailable=getattr(macro_dto, "data_unavailable", None),
             # StrategyEvalStep's per-cycle missing-input counts and scoring
             # path (lifted from the inner run by RunPipelineStep). None when

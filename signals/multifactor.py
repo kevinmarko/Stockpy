@@ -99,6 +99,15 @@ def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Seri
     valid = series.dropna()
     if len(valid) < 2:
         return pd.Series(float("nan"), index=series.index)
+    # Floating-point sums depend on summation order, so the mean/std are taken
+    # over a symbol-sorted copy: the z-scores are then identical however the
+    # universe frame's rows happen to be ordered (the pipeline's and the
+    # advisory path's universe frames differ in row order, which made their
+    # composites differ in the last bit under some PYTHONHASHSEEDs).
+    try:
+        valid = valid.sort_index(kind="mergesort")
+    except TypeError:  # an unorderable mixed-type index: keep the given order
+        pass
 
     mean = valid.mean()
     std = valid.std(ddof=1)
@@ -161,13 +170,7 @@ class MultifactorSignal(SignalModule):
             )
             return
 
-        # Sorted by symbol so the cross-sectional mean/std (and so every
-        # z-score) is bit-identical whatever order the universe arrives in.
-        # The pipeline and the live-queue context builder hand over the same
-        # names in different orders (one depends on set iteration, which
-        # varies with PYTHONHASHSEED), and float sums are not associative:
-        # the two paths' scores differed in the last bit on some seeds.
-        df = universe_df.set_index(SYMBOL_COL).sort_index(kind="stable")
+        df = universe_df.set_index(SYMBOL_COL)
         market_cap = df.get(MARKET_CAP_COL, pd.Series(float("nan"), index=df.index))
 
         microcap_threshold = settings.MULTIFACTOR_MICROCAP_THRESHOLD

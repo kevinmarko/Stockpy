@@ -3301,6 +3301,128 @@ export interface AgenticStatus {
   kill_switch: { active: boolean; reason: string | null };
   queue: AgenticQueueSummary;
   agent_loop: AgentLoopStatus;
+  /** `settings.DAEMON_AGENTIC_QUEUE_MODE` as THIS API process reads it — a
+   * running daemon may hold a different value until it re-reads its flags.
+   * Distinct from `mode`/`queue.mode` (the queue file's execution mode).
+   * Optional only so an older backend without the field still type-checks;
+   * render "unknown" when absent, never a default. */
+  daemon_queue_mode?: "off" | "shadow" | "primary";
+}
+
+// ---------------------------------------------------------------------------
+// GET /readiness (pilots/readiness.py) — feature-freeze progress + the 90-day
+// track-record gate. Each block is EITHER `{available:false, reason}` (and
+// nothing else) OR the full measured shape. A missing paper_closed_trades
+// table is "unavailable", never a 0 count (CONSTRAINT #4).
+// ---------------------------------------------------------------------------
+
+export interface ReadinessUnavailable {
+  available: false;
+  reason: string;
+}
+
+export interface FreezeExcludedTrade {
+  trade_id: number | null;
+  symbol: string | null;
+  reason: string;
+}
+
+export interface FreezeOpenPosition {
+  symbol: string;
+  side: "long" | "short" | null;
+  qty: number | null;
+  avg_entry_price: number | null;
+  entry_ts: string | null;
+  days_held: number | null;
+  mark_price: number | null;
+  /** "stored_close" | "live_quote" | "unavailable" */
+  mark_source: string;
+  mark_date: string | null;
+  mark_age_days: number | null;
+  unrealized_pnl: number | null;
+  unrealized_pnl_pct: number | null;
+  /** Sector name or the literal "unavailable". */
+  sector: string;
+}
+
+export interface FreezeQuality {
+  holding_period: {
+    n_closed: number;
+    n_measured: number;
+    n_unmeasured: number;
+    median_days: number | null;
+    mean_days: number | null;
+    share_under_1d: number | null;
+    buckets: Record<"<1d" | "1-3d" | "3-7d" | ">=7d", number>;
+  };
+  close_reasons: Record<string, number>;
+  entries: {
+    distinct_entry_dates: number | null;
+    entries_per_date: Record<string, number>;
+    max_entries_single_date: number | null;
+    max_single_date_share: number | null;
+    n_entries_without_ts: number;
+  };
+  open_positions: FreezeOpenPosition[];
+  open_summary: {
+    n_open: number;
+    n_marked: number;
+    n_unmarked: number;
+    total_unrealized_pnl: number | null;
+    median_days_held: number | null;
+  };
+  sector_concentration: {
+    basis: "cost_basis_notional";
+    by_sector: Record<string, { n_positions: number; share: number | null }>;
+    top_sector: string | null;
+    top_sector_share: number | null;
+    n_unknown_sector: number;
+    closed_trades_by_sector: Record<string, number>;
+  };
+  closed_vs_open: { closed_pipeline_trades: number; open_pipeline_positions: number };
+  mark_source: string;
+}
+
+export interface FreezeStatusAvailable {
+  available: true;
+  reason: null;
+  closed_pipeline_trades: number;
+  excluded_pipeline_trades: FreezeExcludedTrade[];
+  min_trades: number;
+  target_trades: number;
+  freeze_can_end: boolean;
+  win_rate: number | null;
+  total_realized_pnl: number | null;
+  unmeasured_pnl_trades: number;
+  /** null when the open-positions read failed (never [] for a failure);
+   * `open_positions_error` then carries the reason. */
+  open_pipeline_positions: string[] | null;
+  open_positions_error: string | null;
+  /** Informational only — never affects `freeze_can_end`. `{error}` when the
+   * quality report itself failed. */
+  quality: FreezeQuality | { error: string };
+}
+
+export interface TrackRecordAvailable {
+  available: true;
+  reason: null;
+  start_date: string;
+  gate_days: number;
+  /** Can be negative when the start date is in the future. */
+  days_elapsed: number;
+  days_remaining: number | null;
+  gate_met: boolean;
+  go_live_date: string | null;
+  note: string;
+}
+
+export type FreezeStatus = FreezeStatusAvailable | ReadinessUnavailable;
+export type TrackRecordStatus = TrackRecordAvailable | ReadinessUnavailable;
+
+export interface ReadinessResponse {
+  generated_at: string;
+  freeze: FreezeStatus;
+  track_record: TrackRecordStatus;
 }
 
 /**
@@ -3805,13 +3927,14 @@ export interface DeadLetterRetryResult {
 
 export interface MacroIndicatorItem {
   subject: string;
-  // 0-100 health score; null when the snapshot's underlying value is
-  // missing, fabricated or a fallback (never scored as 0 = maximum calm).
+  // 0-100 health score. The live endpoint OMITS an indicator whose snapshot
+  // value is missing, fabricated or a fallback (never scores it as 0 =
+  // maximum calm); null is tolerated defensively and renders "—".
   value: number | null;
-  // "flat" whenever either side of the comparison is unavailable.
+  // "flat" whenever the previous value is unavailable.
   trend: "up" | "down" | "flat";
-  // Why `value` is null; null for a measured row.
-  reason: string | null;
+  // Optional per-row note; the live endpoint does not send it today.
+  reason?: string | null;
 }
 
 export interface MacroSentimentResponse {
@@ -3820,7 +3943,9 @@ export interface MacroSentimentResponse {
   // codebase's own kill-switch/regime thresholds — see
   // api/data_api.py::get_macro_sentiment. Empty when no snapshot exists yet
   // (see `reason`), not fabricated. Market Regime is present only when the
-  // snapshot's regime string is a recognized value.
+  // snapshot's regime string is a recognized value; each numeric indicator is
+  // present only when the snapshot holds a real value for it (a FRED outage
+  // omits it rather than scoring it as 0.0).
   macro_data: MacroIndicatorItem[];
   // False now that this reads real macro telemetry; kept (rather than
   // removed) for symmetry with the other synthetic-data endpoints and so a

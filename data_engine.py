@@ -76,6 +76,63 @@ def _bounded_fred_timeout(seconds: float):
         socket.setdefaulttimeout(previous)
 
 
+def fred_series(fred: Any, series_id: str, **kwargs: Any) -> pd.Series:
+    """A FRED series' observations, bounded by ``settings.FRED_REQUEST_TIMEOUT_SECONDS``
+    and returned in ascending date order.
+
+    For callers that need the full history (or a FRED-side window passed via
+    ``**kwargs``, e.g. ``observation_start=``). Values are returned as FRED
+    served them: an unpublished observation (FRED's ``'.'``, which fredapi
+    turns into NaN) stays NaN, so the caller decides how a gap is handled.
+    Raises whatever ``fred.get_series`` raises (fredapi raises ``ValueError``
+    for an unknown series; a stalled socket raises ``TimeoutError``).
+
+    Takes the ``fred`` client object itself (``DataEngine.fred``, or any
+    stand-in exposing ``get_series``), not a DataEngine.
+    """
+    with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
+        series = fred.get_series(series_id, **kwargs)
+    if series is None:
+        raise ValueError(f"FRED {series_id}: no data returned")
+    return series.sort_index()
+
+
+def fred_latest_observation(fred: Any, series_id: str, n: int = 10) -> Tuple[float, Optional[str]]:
+    """The newest finite observation of a FRED series and its ISO date.
+
+    2026-11-18 fix (data-pipeline review): FRED's ``series/observations``
+    endpoint defaults to ``sort_order=asc`` with ``limit`` capping the
+    response from the OLDEST end, and fredapi 0.5.2's ``get_series`` forwards
+    extra kwargs straight into that request and builds its ``pd.Series`` in
+    response order. So ``get_series(id, limit=1)`` -- what the macro snapshot
+    used to call -- returns the series' first-ever observation (T10Y2Y 1976,
+    UNRATE 1948, SAHMREALTIME 1959), not the latest one.
+
+    This asks for the newest ``n`` rows (``sort_order='desc', limit=n``),
+    which arrive newest-FIRST, then drops non-finite values (an unpublished
+    ``'.'`` observation, e.g. a market holiday) and sorts ascending before
+    taking the last row -- ``.iloc[-1]`` on the unsorted desc response would
+    be the OLDEST of the ``n``. The window lets a holiday or a missing
+    release fall back to the previous real observation; the returned date is
+    that observation's own date, never the request date.
+
+    Raises ``ValueError`` when no finite value is in the window (never a
+    NaN reading or a placeholder), and whatever ``fred.get_series`` raises.
+    Bounded by ``settings.FRED_REQUEST_TIMEOUT_SECONDS`` via ``fred_series``
+    (fredapi has no timeout of its own; see ``_bounded_fred_timeout``).
+    """
+    # The desc window arrives newest-first; fred_series sorts it ascending
+    # (and the sort below keeps that true whatever fred_series does).
+    raw = fred_series(fred, series_id, sort_order='desc', limit=int(n))
+    values = pd.to_numeric(pd.Series(raw), errors='coerce')
+    window = values[np.isfinite(values.to_numpy(dtype=float))].sort_index()
+    if window.empty:
+        raise ValueError(
+            f"FRED {series_id}: no finite observation among the latest {n} rows"
+        )
+    return float(window.iloc[-1]), _observation_date(window)
+
+
 # =============================================================================
 # 1. ABSTRACT DATA PROVIDER INTERFACE
 # =============================================================================
@@ -170,7 +227,8 @@ def _dividends_for(provider: Any, symbol: str, info: Dict[str, Any]) -> pd.Serie
        (FMP served it; an empty Series means FMP reported no dividends) --
        no request at all.
     2. Otherwise ``provider.get_dividends(symbol)`` (``CompositeProvider``:
-       FMP first, yfinance only as its logged fallback).
+       FMP first, yfinance only as its logged fallback), through the per-symbol
+       TTL cache (:func:`_fetch_dividends_cached`).
     3. An empty float Series when neither yields a Series. The consumer reads
        an empty series as "growth not measured" (NaN), never as 0% growth.
 
@@ -181,8 +239,7 @@ def _dividends_for(provider: Any, symbol: str, info: Dict[str, Any]) -> pd.Serie
     if isinstance(series, pd.Series):
         return series
     try:
-        get_dividends = getattr(provider, "get_dividends", None)
-        series = get_dividends(symbol) if callable(get_dividends) else None
+        series = _fetch_dividends_cached(symbol, provider)
     except Exception as e:  # noqa: BLE001 - dividends are optional
         logger.debug(f"No dividend history for {symbol}: {e}")
         series = None
@@ -285,30 +342,30 @@ class DataEngine(IDataProvider):
             logger.warning("FRED API not initialized. Returning baseline defaults.")
         else:
             try:
-                # Yield Curve, OAS Corporate Spread, Unemployment, VIX.
-                # Bounded (2026-08): fredapi has no per-call timeout of its
-                # own -- see _bounded_fred_timeout's docstring.
-                with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
-                    _s = self.fred.get_series('T10Y2Y', limit=1)
-                    t10y2y, fred_as_of['T10Y2Y'] = _s.iloc[-1], _observation_date(_s)
-                    _s = self.fred.get_series('BAMLH0A0HYM2', limit=1)
-                    oas, fred_as_of['BAMLH0A0HYM2'] = _s.iloc[-1], _observation_date(_s)
-                    _s = self.fred.get_series('UNRATE', limit=1)
-                    unrate, fred_as_of['UNRATE'] = _s.iloc[-1], _observation_date(_s)
-                    try:
-                        _s = self.fred.get_series('VIXCLS', limit=5).dropna()
-                        vix, fred_as_of['VIXCLS'] = _s.iloc[-1], _observation_date(_s)
-                    except Exception:
-                        # A narrower, silent VIX-only sub-fallback INSIDE an
-                        # otherwise-successful FRED read: T10Y2Y/OAS/UNRATE are
-                        # real, but VIX -- the single most load-bearing field for
-                        # MacroEconomicDTO.killSwitch (vix > 30.0 fires it
-                        # directly, no HMM agreement needed) -- is fabricated.
-                        # Tracked below via vix_fabricated so this doesn't read
-                        # as a fully-healthy fetch.
-                        vix = 15.0
-                        vix_fabricated = True
-                        fred_as_of['VIXCLS'] = None
+                # Yield Curve, OAS Corporate Spread, Unemployment, VIX -- the
+                # NEWEST finite observation of each (2026-11-18 fix: the old
+                # get_series(id, limit=1) read each series' first-ever row,
+                # since FRED sorts ascending by default). Each call is bounded
+                # by settings.FRED_REQUEST_TIMEOUT_SECONDS inside the helper
+                # (fredapi has no per-call timeout; see _bounded_fred_timeout).
+                # A raise here (incl. no finite value in the window) fails the
+                # whole snapshot over to the fallback path below.
+                t10y2y, fred_as_of['T10Y2Y'] = fred_latest_observation(self.fred, 'T10Y2Y')
+                oas, fred_as_of['BAMLH0A0HYM2'] = fred_latest_observation(self.fred, 'BAMLH0A0HYM2')
+                unrate, fred_as_of['UNRATE'] = fred_latest_observation(self.fred, 'UNRATE')
+                try:
+                    vix, fred_as_of['VIXCLS'] = fred_latest_observation(self.fred, 'VIXCLS')
+                except Exception:
+                    # A narrower, silent VIX-only sub-fallback INSIDE an
+                    # otherwise-successful FRED read: T10Y2Y/OAS/UNRATE are
+                    # real, but VIX -- the single most load-bearing field for
+                    # MacroEconomicDTO.killSwitch (vix > 30.0 fires it
+                    # directly, no HMM agreement needed) -- is fabricated.
+                    # Tracked below via vix_fabricated so this doesn't read
+                    # as a fully-healthy fetch.
+                    vix = 15.0
+                    vix_fabricated = True
+                    fred_as_of['VIXCLS'] = None
                 fred_result = {
                     'T10Y2Y': float(t10y2y),
                     'BAMLH0A0HYM2': float(oas),
@@ -558,12 +615,25 @@ class DataEngine(IDataProvider):
         ``HistoricalStore`` entirely, unlike ``pipeline/advisory_inputs.py``'s
         ``fetch_bars_for_universe()`` (ex-``main.py``) which already routes through it.
 
-        Falls back to the EXACT ``fetch_technical_raw()`` behavior (same
-        ``{symbol: DataFrame}`` shape with Open/High/Low/Close/Volume columns
-        and a tz-naive ``DatetimeIndex``) on any ``HistoricalStore``/provider
-        construction or import failure, or entirely when
-        ``settings.HISTORICAL_STORE_ENABLED`` is False -- byte-identical
-        output either way. Never modifies ``fetch_technical_raw()`` itself.
+        Two paths return DIFFERENT shapes, on purpose:
+
+        * ``settings.HISTORICAL_STORE_ENABLED`` False -- exactly
+          ``fetch_technical_raw()``: ``yf.Ticker(symbol).history(period="2y")``
+          (~502 rows, a tz-aware index, plus yfinance's extra Dividends /
+          Stock Splits columns). This intentionally reproduces the pre-store
+          behavior and is not normalized.
+        * Store path (the default) -- ``HistoricalStore.get_bars_bulk()``: the
+          trailing ``settings.BARS_BACKFILL_DAYS`` CALENDAR days (~361 rows for
+          504) as Open/High/Low/Close/Volume with a tz-naive ``DatetimeIndex``.
+
+        A catastrophic ``HistoricalStore``/provider construction or import
+        failure falls back to ``fetch_technical_raw()`` but then normalizes
+        each frame to the store path's contract -- tz-naive index, rows at or
+        after the same calendar cutoff ``HistoricalStore._read_from_db`` uses
+        -- so a scoring-parity-sensitive caller sees the same window whichever
+        path served it (the frames kept in ``sink`` are the normalized ones).
+        The fallback's frames still carry yfinance's extra columns. Never
+        modifies ``fetch_technical_raw()`` itself.
 
         Delegates the actual per-symbol concurrency to
         ``HistoricalStore.get_bars_bulk()``, which already isolates each
@@ -597,7 +667,7 @@ class DataEngine(IDataProvider):
             return {sym: df for sym, df in bulk_map.items() if df is not None and not df.empty}
         except Exception as e:
             logger.error(f"Failed to fetch bulk cached technical series: {e}")
-            return self.fetch_technical_raw(tickers, sink=sink)
+            return _fetch_technical_raw_in_store_window(self, tickers, sink)
 
     def fetch_fundamentals_raw(self, tickers: List[str], sink: Optional[Any] = None) -> Dict[str, Dict[str, Any]]:
         """
@@ -643,6 +713,15 @@ class DataEngine(IDataProvider):
         (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Once the caller
         closes the sink no new symbol is started. Never changes the return
         value of a batch whose sink stays open.
+
+        A symbol whose provider returned an empty ``info`` (every source
+        failed) is reported to the sink via ``mark_no_data`` -- never ``put``
+        -- but is still included in the returned dict, as before.
+
+        Dividend history the fundamentals did not carry comes from
+        ``_fetch_dividends_cached()`` (a per-symbol TTL cache around the
+        provider's ``get_dividends``): a fallback dividend fetch can download
+        the symbol's whole daily price history, so it must not run per cycle.
         """
         from data.market_data import get_provider
 
@@ -658,6 +737,21 @@ class DataEngine(IDataProvider):
                 info = provider.get_fundamentals(symbol) or {}
                 dividends = _dividends_for(provider, symbol, info)
                 ticker_data = {'info': info, 'dividends': dividends}
+                if not info:
+                    # CompositeProvider.get_fundamentals() never raises: it
+                    # returns {} when every source failed. That is "no data",
+                    # not a completed fetch -- recording it with put() let a
+                    # timed-out batch's salvage count an outage's empty
+                    # entries toward DATA_FETCH_PARTIAL_MIN_COVERAGE. The entry
+                    # is still returned so a complete batch's downstream
+                    # decisions are unchanged.
+                    logger.warning(
+                        f"No fundamentals from any source for {symbol} "
+                        f"({idx}/{total}); recording as no-data"
+                    )
+                    if sink is not None:
+                        sink.mark_no_data(symbol)
+                    return symbol, ticker_data
                 logger.info(f"Fund data fetched: {idx}/{total} - {symbol}")
                 if sink is not None:
                     sink.put(symbol, ticker_data)
@@ -692,6 +786,158 @@ class DataEngine(IDataProvider):
             if expiration is None:
                 return []
             return None
+
+
+# -----------------------------------------------------------------------------
+# DataEngine helpers: dividends TTL cache + store-window fallback normalizer
+# -----------------------------------------------------------------------------
+from threading import Lock as _ThreadLock  # noqa: E402  (helper region; keeps the top import block untouched)
+
+# A dividend-history fetch the fundamentals did not already carry (the provider's
+# ``get_dividends``: FMP first; its yfinance fallback downloads the symbol's
+# ENTIRE daily price history each time) runs outside the 6 h fundamentals cache. The only consumer is
+# FundamentalDataDTO.from_raw_dict (display-only dividend-growth columns), so the
+# Series is cached per symbol with the fundamentals TTLs. Same data, same period.
+_DIVIDENDS_CACHE: Dict[str, Tuple[float, pd.Series]] = {}  # key -> (expires_at, Series)
+_DIVIDENDS_CACHE_LOCK = _ThreadLock()
+_DIVIDENDS_CACHE_PURGE_THRESHOLD = 1024
+
+
+def _dividends_clock() -> float:
+    """Monotonic seconds for the dividends cache (a seam tests replace)."""
+    import time
+
+    return time.monotonic()
+
+
+def reset_dividends_cache() -> None:
+    """Drop every cached dividends Series (tests; also safe to call at runtime)."""
+    with _DIVIDENDS_CACHE_LOCK:
+        _DIVIDENDS_CACHE.clear()
+
+
+def _raw_dividends(symbol: str, provider: Any = None) -> Any:
+    """One uncached dividend-history fetch through the market-data provider
+    (``CompositeProvider``: FMP first, yfinance only as its logged fallback;
+    ``get_provider()`` when no provider is passed). The fetch seam
+    :func:`_fetch_dividends_cached` wraps -- feature code never calls
+    ``yfinance`` directly (``tests/test_no_direct_yfinance_in_feature_code.py``)."""
+    if provider is None:
+        from data.market_data import get_provider
+        provider = get_provider()
+    return provider.get_dividends(symbol)
+
+
+def _fetch_dividends_cached(symbol: str, provider: Any = None) -> pd.Series:
+    """The symbol's dividend history, cached per upper-cased symbol.
+
+    TTL is ``settings.FUNDAMENTALS_CACHE_TTL_SECONDS`` for a non-empty Series and
+    ``settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS`` for an empty one or a failed
+    fetch (a failure is an empty Series, exactly as before the cache existed, so
+    a briefly-down source is retried sooner than a real payer's history).
+    A cache hit returns a copy, and the stored Series is its own copy, so a
+    consumer mutating what it was handed can never poison the cache. The lock
+    guards only the dict -- the network call runs outside it. A value that is not
+    a ``pd.Series`` is passed through untouched and never cached.
+    """
+    key = str(symbol).upper()
+    now = _dividends_clock()
+    with _DIVIDENDS_CACHE_LOCK:
+        hit = _DIVIDENDS_CACHE.get(key)
+        if hit is not None:
+            if hit[0] > now:
+                return hit[1].copy()
+            del _DIVIDENDS_CACHE[key]
+
+    try:
+        dividends = _raw_dividends(symbol, provider)
+    except Exception as e:
+        logger.debug(f"No dividend history for {symbol}: {e}")
+        dividends = pd.Series(dtype='float64')
+
+    if isinstance(dividends, pd.Series):
+        ttl = float(
+            (settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS if dividends.empty
+             else settings.FUNDAMENTALS_CACHE_TTL_SECONDS) or 0
+        )
+        if ttl > 0:
+            with _DIVIDENDS_CACHE_LOCK:
+                if len(_DIVIDENDS_CACHE) >= _DIVIDENDS_CACHE_PURGE_THRESHOLD:
+                    for stale in [k for k, (exp, _) in _DIVIDENDS_CACHE.items() if exp <= now]:
+                        del _DIVIDENDS_CACHE[stale]
+                _DIVIDENDS_CACHE[key] = (now + ttl, dividends.copy())
+    return dividends
+
+
+def _store_window_cutoff(lookback_days: int) -> pd.Timestamp:
+    """The calendar cutoff ``HistoricalStore._read_from_db`` applies (``date >= cutoff``)."""
+    return pd.Timestamp(
+        (pd.Timestamp.now(tz=None) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    )
+
+
+def _to_store_window(df: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    """A tz-naive copy of ``df`` holding only rows dated on/after ``cutoff``."""
+    if getattr(df.index, "tz", None) is not None:
+        df = df.tz_localize(None)
+    return df.loc[df.index >= cutoff]
+
+
+class _StoreWindowSink:
+    """Sink adapter for ``fetch_technical_raw`` that normalizes each frame to the
+    store window before it is recorded, so the frames kept in the caller's sink
+    and the frames returned to the caller are the very same objects.
+
+    ``fetch_technical_raw`` only touches ``closed``, ``put`` and ``mark_no_data``.
+    ``inner`` may be None (no caller sink). A frame that is empty after trimming,
+    or that cannot be normalized, is recorded as no-data rather than kept.
+    """
+
+    def __init__(self, inner: Optional[Any], cutoff: pd.Timestamp) -> None:
+        self._inner = inner
+        self._cutoff = cutoff
+        self._lock = _ThreadLock()
+        self.frames: Dict[str, pd.DataFrame] = {}
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner is not None and self._inner.closed)
+
+    def put(self, symbol: str, df: Optional[pd.DataFrame]) -> None:
+        if df is None:
+            return
+        try:
+            windowed = _to_store_window(df, self._cutoff)
+        except Exception as e:
+            logger.warning(f"Could not normalize fallback bars for {symbol}: {e}")
+            windowed = None
+        if windowed is None or windowed.empty:
+            self.mark_no_data(symbol)
+            return
+        with self._lock:
+            self.frames[symbol] = windowed
+        if self._inner is not None:
+            self._inner.put(symbol, windowed)
+
+    def mark_no_data(self, symbol: str) -> None:
+        if self._inner is not None:
+            self._inner.mark_no_data(symbol)
+
+
+def _fetch_technical_raw_in_store_window(
+    engine: "DataEngine", tickers: List[str], sink: Optional[Any]
+) -> Dict[str, pd.DataFrame]:
+    """``engine.fetch_technical_raw`` whose frames honour the store path's contract.
+
+    Used only by ``fetch_technical_raw_cached``'s catastrophic-failure fallback:
+    tz-naive index and the trailing ``BARS_BACKFILL_DAYS`` CALENDAR days, the
+    same cutoff ``HistoricalStore._read_from_db`` applies. Result order follows
+    ``tickers``.
+    """
+    lookback_days = int(getattr(settings, "BARS_BACKFILL_DAYS", 504))
+    adapter = _StoreWindowSink(sink, _store_window_cutoff(lookback_days))
+    raw = engine.fetch_technical_raw(tickers, sink=adapter)
+    return {sym: adapter.frames[sym] for sym in raw if sym in adapter.frames}
 
 
 # =============================================================================

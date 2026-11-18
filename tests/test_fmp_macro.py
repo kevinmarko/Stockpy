@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 
 from data.fmp_client import FMPUnavailable
@@ -215,6 +216,29 @@ class TestResolveDataEngineRegression:
 _HARDCODED_FALLBACK = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0}
 
 
+class _OrderFaithfulFred:
+    """Stand-in for fredapi.Fred honouring FRED's series/observations
+    semantics: ascending by date unless ``sort_order='desc'``, ``limit``
+    applied after ordering. Each series' oldest row differs from its latest,
+    so a read of the wrong end shows up as a wrong value."""
+
+    def __init__(self, latest, raise_on=frozenset()):
+        # latest: series_id -> the value of its newest observation.
+        self._latest = latest
+        self._raise_on = raise_on
+
+    def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
+        if series_id in self._raise_on:
+            raise ConnectionError(f"{series_id} endpoint down")
+        idx = pd.DatetimeIndex([pd.Timestamp("1990-01-02"), pd.Timestamp("2026-11-13")])
+        series = pd.Series([-99.0, self._latest[series_id]], index=idx)
+        if kwargs.get("sort_order", "asc") == "desc":
+            series = series.iloc[::-1]
+        if kwargs.get("limit") is not None:
+            series = series.iloc[: int(kwargs["limit"])]
+        return series
+
+
 class TestFetchMacroRawFmpWiring:
     def _engine(self):
         # fred_api_key=None -> self.fred is None -> FRED "fails" immediately,
@@ -285,18 +309,10 @@ class TestFetchMacroRawFmpWiring:
         monkeypatch.setattr(settings, "FMP_MACRO_ENABLED", True)
         engine = DataEngine(fred_api_key=None)
 
-        fake_fred = MagicMock()
-        fake_series = MagicMock()
-        fake_series.iloc = [4.5]
-        # get_series(...).iloc[-1] must resolve to a float-able value for all
-        # four calls (T10Y2Y, BAMLH0A0HYM2, UNRATE, then VIXCLS via .dropna()).
-        result_series = MagicMock()
-        result_series.iloc.__getitem__.return_value = 4.5
-        dropna_series = MagicMock()
-        dropna_series.iloc.__getitem__.return_value = 15.5
-        result_series.dropna.return_value = dropna_series
-        fake_fred.get_series.return_value = result_series
-        engine.fred = fake_fred
+        # All four series (T10Y2Y, BAMLH0A0HYM2, UNRATE, VIXCLS) are served.
+        engine.fred = _OrderFaithfulFred(
+            {"T10Y2Y": 4.5, "BAMLH0A0HYM2": 4.5, "UNRATE": 4.5, "VIXCLS": 15.5}
+        )
 
         with patch("data.fmp_client.requests.get") as get:
             result = engine.fetch_macro_raw()
@@ -356,14 +372,9 @@ class TestFetchMacroRawFabricatedKeys:
 
     def test_healthy_fred_fetch_reports_nothing_fabricated(self, monkeypatch, api_key):
         engine = self._engine()
-        fake_fred = MagicMock()
-        result_series = MagicMock()
-        result_series.iloc.__getitem__.return_value = 4.5
-        dropna_series = MagicMock()
-        dropna_series.iloc.__getitem__.return_value = 15.5
-        result_series.dropna.return_value = dropna_series
-        fake_fred.get_series.return_value = result_series
-        engine.fred = fake_fred
+        engine.fred = _OrderFaithfulFred(
+            {"T10Y2Y": 4.5, "BAMLH0A0HYM2": 4.5, "UNRATE": 4.5, "VIXCLS": 15.5}
+        )
 
         result, fabricated = engine.fetch_macro_raw_detailed()
 
@@ -372,7 +383,7 @@ class TestFetchMacroRawFabricatedKeys:
 
     def test_vix_only_silent_sub_fallback_is_reported_fabricated(self, monkeypatch, api_key):
         """T10Y2Y/BAMLH0A0HYM2/UNRATE succeed, but the VIXCLS-specific
-        get_series(...).dropna() call raises -- fred_result is still built
+        latest-observation read raises -- fred_result is still built
         and returned as a "successful" fetch (the outer try/except never
         fires), so only fabricated={'VIXCLS'} distinguishes this from a
         fully-healthy read. This is the narrow gap the investigation found:
@@ -381,18 +392,10 @@ class TestFetchMacroRawFabricatedKeys:
         other series is real, invisible to a plain fetch_macro_raw() caller.
         """
         engine = self._engine()
-        fake_fred = MagicMock()
-
-        good_series = MagicMock()
-        good_series.iloc.__getitem__.return_value = 4.5
-
-        def _get_series(series_id, limit=None):
-            if series_id == "VIXCLS":
-                raise ConnectionError("VIXCLS endpoint down")
-            return good_series
-
-        fake_fred.get_series.side_effect = _get_series
-        engine.fred = fake_fred
+        engine.fred = _OrderFaithfulFred(
+            {"T10Y2Y": 4.5, "BAMLH0A0HYM2": 4.5, "UNRATE": 4.5},
+            raise_on=frozenset({"VIXCLS"}),
+        )
 
         result, fabricated = engine.fetch_macro_raw_detailed()
 

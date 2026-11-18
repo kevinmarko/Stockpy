@@ -47,11 +47,20 @@ def _make_history_df(rows=3):
     )
 
 
+def _recent_history_df(rows=3):
+    # Recent dates on purpose: the HistoricalStore-failure fallback trims to
+    # the same BARS_BACKFILL_DAYS calendar window as the store path
+    # (data-pipeline review 2026-11-18), so a fixed 2025 frame ages out of it.
+    return _make_history_df(rows).set_axis(
+        pd.date_range(end=pd.Timestamp.now().normalize(), periods=rows)
+    )
+
+
 def _bars_provider(bars_for=None):
     """A fake CompositeProvider whose get_intraday_bars serves canned bars."""
     provider = MagicMock()
     provider.get_intraday_bars.side_effect = (
-        bars_for or (lambda symbol, lookback_days=None, **_kw: _make_history_df())
+        bars_for or (lambda symbol, lookback_days=None, **_kw: _recent_history_df())
     )
     return provider
 
@@ -210,7 +219,12 @@ class TestFetchTechnicalRawCached:
 
     def _ticker_factory(self, symbol):
         m = MagicMock()
-        m.history.return_value = _make_history_df()
+        # Recent dates on purpose: the HistoricalStore-failure fallback now trims
+        # to the same BARS_BACKFILL_DAYS calendar window as the store path
+        # (data-pipeline review 2026-11-18), so a fixed 2025 frame ages out of it.
+        m.history.return_value = _make_history_df().set_axis(
+            pd.date_range(end=pd.Timestamp.now().normalize(), periods=3)
+        )
         return m
 
     def test_flag_disabled_falls_back_to_direct_fetch(self, monkeypatch):

@@ -49,28 +49,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3116,
+      "line": 3157,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4350,
+      "line": 4391,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4455,
+      "line": 4496,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5265,
+      "line": 5306,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 386,
+  "files_scanned": 387,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -468,9 +468,9 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 844,
+    "attr": 846,
     "factory_param": 4,
-    "getattr_const": 308,
+    "getattr_const": 309,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
@@ -499,7 +499,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4880",
+        "site": "api/pilots_api.py:4921",
         "via": []
       },
       {
@@ -519,7 +519,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4110",
+        "site": "api/pilots_api.py:4151",
         "via": []
       }
     ],
@@ -606,7 +606,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:747",
+        "site": "data/historical_store.py:813",
         "via": []
       },
       {
@@ -770,7 +770,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:758",
+        "site": "data/historical_store.py:824",
         "via": []
       },
       {
@@ -779,7 +779,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:761",
+        "site": "data/historical_store.py:827",
         "via": []
       },
       {
@@ -1033,7 +1033,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:758",
+        "site": "data/historical_store.py:824",
         "via": []
       },
       {
@@ -1042,7 +1042,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:761",
+        "site": "data/historical_store.py:827",
         "via": []
       },
       {
@@ -1271,7 +1271,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4831",
+        "site": "api/pilots_api.py:4872",
         "via": []
       }
     ],
@@ -1282,7 +1282,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4830",
+        "site": "api/pilots_api.py:4871",
         "via": []
       }
     ],
@@ -1328,7 +1328,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4951",
+        "site": "api/pilots_api.py:4992",
         "via": []
       }
     ],
@@ -1557,7 +1557,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2149",
+        "site": "data/market_data.py:2153",
         "via": []
       },
       {
@@ -1566,7 +1566,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2294",
+        "site": "data/market_data.py:2298",
         "via": []
       }
     ],
@@ -1604,7 +1604,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2150",
+        "site": "data/market_data.py:2154",
         "via": []
       },
       {
@@ -1613,7 +1613,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2295",
+        "site": "data/market_data.py:2299",
         "via": []
       }
     ],
@@ -1646,7 +1646,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:148",
+        "site": "macro_engine.py:176",
         "via": []
       }
     ],
@@ -1657,7 +1657,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:151",
+        "site": "macro_engine.py:179",
         "via": []
       }
     ],
@@ -1668,7 +1668,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:149",
+        "site": "macro_engine.py:177",
         "via": []
       }
     ],
@@ -1679,7 +1679,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:146",
+        "site": "macro_engine.py:174",
         "via": []
       }
     ],
@@ -1690,7 +1690,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:147",
+        "site": "macro_engine.py:175",
         "via": []
       }
     ],
@@ -1712,7 +1712,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:150",
+        "site": "macro_engine.py:178",
         "via": []
       }
     ],
@@ -1959,7 +1959,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:758",
+        "site": "data/historical_store.py:824",
         "via": []
       },
       {
@@ -2069,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6532",
+        "site": "investyo_mcp_server.py:6530",
         "via": []
       }
     ],
@@ -2089,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6477",
+        "site": "investyo_mcp_server.py:6475",
         "via": []
       }
     ],
@@ -2129,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6485",
+        "site": "investyo_mcp_server.py:6483",
         "via": []
       }
     ],

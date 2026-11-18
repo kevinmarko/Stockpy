@@ -2581,6 +2581,12 @@ def get_agentic_status() -> Dict[str, Any]:
     cadence state. (The ``follows`` block went with Follow-a-Pilot, 2026-09,
     step 4c.)
 
+    ``daemon_queue_mode`` is THIS API process's
+    ``settings.DAEMON_AGENTIC_QUEUE_MODE`` (``off``/``shadow``/``primary``); a
+    running daemon may hold a different value, so it is a hint, not the
+    daemon's live state. It is not ``mode``/``queue.mode`` (those come from
+    the queue file).
+
     Never raises, never 500s (CONSTRAINT #6) — every sub-read already degrades
     to an honest empty/``None`` shape on its own failure."""
     queue = execution_panel.read_execution_queue()
@@ -2615,7 +2621,42 @@ def get_agentic_status() -> Dict[str, Any]:
         },
         "queue": queue_summary,
         "agent_loop": agentic.agent_loop_status(),
+        # This API process's settings.DAEMON_AGENTIC_QUEUE_MODE (off|shadow|
+        # primary) -- a running daemon may have a different value (it re-reads
+        # the runtime flags store on its own schedule). Distinct from ``mode``
+        # / ``queue.mode``, which come from the queue file itself.
+        "daemon_queue_mode": settings.DAEMON_AGENTIC_QUEUE_MODE,
     }
+
+
+@app.get("/readiness", dependencies=[Depends(require_read_token)])
+def get_readiness() -> Dict[str, Any]:
+    """Feature-freeze progress and the paper-trading go-live gate — READ ONLY.
+
+    Returns ``{generated_at, freeze, track_record}`` from
+    ``pilots.readiness.readiness``. ``freeze`` is
+    ``scripts/feature_freeze_status.py::collect_status`` (the CLI's own entry
+    point: same count, same ``EXCLUDED_TRADES``, a read-only store, stored
+    closes, no network); ``track_record`` is the 90-day gate only
+    (``compute_gate_status``). Each block is ``{"available": false, "reason"}``
+    when it cannot be measured — a missing ``paper_closed_trades`` table is
+    unavailable, never ``0`` trades (CONSTRAINT #4) — and degrades
+    independently of the other. Lazily imported so a broken helper degrades
+    this route instead of the API's import.
+
+    Never raises, never 500s (CONSTRAINT #6)."""
+    try:
+        from pilots import readiness as readiness_reader
+
+        return readiness_reader.readiness()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /readiness failed: %s", exc)
+        reason = f"readiness unavailable ({type(exc).__name__}: {exc})"
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "freeze": {"available": False, "reason": reason},
+            "track_record": {"available": False, "reason": reason},
+        }
 
 
 @app.get("/agentic/approvals", dependencies=[Depends(require_read_token)])

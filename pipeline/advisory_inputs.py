@@ -57,6 +57,8 @@ __all__ = [
     "fetch_fundamentals_for_universe",
     "get_macro_engine",
     "load_watchlist",
+    "macro_as_of_from_engine",
+    "macro_fabricated_keys_from_engine",
     "recently_closed_universe_symbols",
     "reset_macro_engine_cache",
 ]
@@ -462,6 +464,34 @@ def _last_bar_date(df: Optional[pd.DataFrame]) -> Optional[str]:
         return None
 
 
+def macro_fabricated_keys_from_engine(de: Any) -> FrozenSet[str]:
+    """``de.last_macro_raw_fabricated_keys`` as a frozenset, validated.
+
+    ``DataEngine.fetch_macro_raw()`` publishes the macro keys that hold a
+    hardcoded placeholder as this attribute. Read it right after the fetch,
+    on the same thread. Anything that is not a collection of keys (a missing
+    attribute, a test double's auto-attribute) reads as ``frozenset()``,
+    which is what the plain ``getattr(de, ..., frozenset())`` it replaces
+    gave for a missing attribute.
+    """
+    value = getattr(de, "last_macro_raw_fabricated_keys", None)
+    if isinstance(value, (set, frozenset, list, tuple)):
+        return frozenset(str(k) for k in value)
+    return frozenset()
+
+
+def macro_as_of_from_engine(de: Any) -> Optional[Dict[str, Optional[str]]]:
+    """``de.last_macro_raw_as_of`` (key -> ISO date or None) as a dict, else None.
+
+    Reporting-only: the observation date behind each macro value. A missing or
+    mistyped attribute reads as ``None`` (unknown), never an invented date.
+    """
+    value = getattr(de, "last_macro_raw_as_of", None)
+    if isinstance(value, dict):
+        return dict(value)
+    return None
+
+
 def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
     """Fetch FRED macro data and build MacroEconomicDTO with HMM probability.
 
@@ -522,11 +552,9 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
         # macro_killswitch_data_unavailable()'s plain presence check alone
         # would report "available" even during a total FRED outage. See
         # data_engine.py::fetch_macro_raw_detailed()'s docstring.
-        macro_raw_fabricated_keys = getattr(de, "last_macro_raw_fabricated_keys", frozenset())
+        macro_raw_fabricated_keys = macro_fabricated_keys_from_engine(de)
         # Reporting-only: the observation date behind each FRED value.
-        macro_data_as_of = getattr(de, "last_macro_raw_as_of", None)
-        if not isinstance(macro_data_as_of, dict):
-            macro_data_as_of = None
+        macro_data_as_of = macro_as_of_from_engine(de)
 
         # SPY history for the HMM regime detector now routes through
         # HistoricalStore.get_bars() (mirroring fetch_bars_for_universe's

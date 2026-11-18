@@ -2920,6 +2920,7 @@ def trigger_macro_engine() -> str:
         from data_engine import DataEngine
         from dto_models import MacroEconomicDTO
         from macro_engine import MacroEngine, macro_killswitch_data_unavailable
+        from pipeline.advisory_inputs import macro_fabricated_keys_from_engine
         from settings import settings
 
         de = DataEngine(fred_api_key=settings.FRED_API_KEY)
@@ -2929,9 +2930,7 @@ def trigger_macro_engine() -> str:
         # emergency fallback populates EVERY key with a benign literal, so a
         # plain key-presence check alone would report "available" even during
         # a total FRED outage. See data_engine.py::fetch_macro_raw_detailed().
-        macro_raw_fabricated_keys = getattr(
-            de, "last_macro_raw_fabricated_keys", frozenset()
-        )
+        macro_raw_fabricated_keys = macro_fabricated_keys_from_engine(de)
         sahm_val, sahm_used_fallback = engine._calculate_sahm_rule_detailed()
         data_unavailable = (
             macro_killswitch_data_unavailable(
@@ -3123,6 +3122,7 @@ def trigger_full_pipeline(tickers: str = "") -> str:
     try:
         from data_engine import DataEngine
         from macro_engine import MacroEngine
+        from pipeline.advisory_inputs import macro_fabricated_keys_from_engine
 
         de = DataEngine(fred_api_key=settings.FRED_API_KEY)
         engine = MacroEngine(de)
@@ -3130,9 +3130,7 @@ def trigger_full_pipeline(tickers: str = "") -> str:
         # See trigger_macro_engine's identical comment above: fetch_macro_raw()'s
         # hardcoded fallback populates every key, so plain presence checking
         # can't see a fabricated-but-populated snapshot on its own.
-        macro_raw_fabricated_keys = getattr(
-            de, "last_macro_raw_fabricated_keys", frozenset()
-        )
+        macro_raw_fabricated_keys = macro_fabricated_keys_from_engine(de)
         sahm_val = engine.calculate_sahm_rule()
         macro_df = engine.run_macro_killswitch(
             macro_raw,

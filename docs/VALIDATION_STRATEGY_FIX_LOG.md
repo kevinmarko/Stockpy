@@ -2883,6 +2883,51 @@ call these modules, so their gates are unaffected.
 and recorded here and in `docs/signals/graham_value.md` / `docs/signals/dividend_quality.md`, its last
 recorded result predates this change and must not be cited as current.
 
+## 2026-11-18 — `macro_regime_pit` and `signal_replay_balanced_blend`: Sahm window (previous 12 months) and UNRATE publication lag
+
+No validation was run for this entry and no gate, threshold or strategy parameter changed.
+
+**Code change** (`scripts/refresh_validations.py`): one helper, `_sahm_from_unrate()`, now builds the Sahm
+indicator at both sites. It shifts UNRATE by one month (BLS publishes month M in early M+1; the series
+is dated `YYYY-MM-01`), takes the 3-month moving average, and subtracts the minimum of that average over
+the **previous** 12 months (`ma3.shift(1).rolling(12).min()`), the FRED `SAHMREALTIME` definition the live
+engine adopted earlier today. Two defects are fixed:
+
+- *Window (both strategies):* the old `ma3.rolling(12).min()` included the current month, so Sahm was
+  understated whenever unemployment was rising and could never be negative.
+- *Lag (`signal_replay_balanced_blend` only):* its adapter did not shift UNRATE, so the print for month M
+  was visible from `YYYY-MM-01`, about one month of lookahead. `macro_regime_pit` already had the lag.
+
+New warm-up: 1 lag + 3 + 12 = 16 monthly rows before the first value; earlier dates are NaN and degrade
+to `market_regime=None` (never fabricated). Tests: `tests/test_refresh_validations_sahm_window_2026_11.py`
+(hand-computed definition, equality with the live-engine expression, perturbation/lookahead test,
+both call sites); `tests/test_validation_macro_regime.py` mirrors the corrected formula.
+
+**Input-level impact**, measured from the FRED public CSV on 2026-11-18 (UNRATE, VIXCLS, T10Y2Y, BAA10Y,
+BAMLH0A0HYM2; business days 2005-01-01 → 2026-11-17 = 5,707; BAMLH0A0HYM2 public history starts 2023-11,
+BAA10Y is the in-function fallback before that). This is how the reconstructed regime inputs change, not a
+backtest result:
+
+| Reconstruction | Business days changed | Spans |
+|---|---|---|
+| `macro_regime_pit` `market_regime` (all RISK ON → RECESSION) | 44 | 2010-06-01..06-30, 2021-04-01..04-30 |
+| `macro_regime_pit` `kill_switch` (off → on; on-days 1,072 → 1,138) | 66 | 2021-04-01..04-30, 2024-08-01..08-02, 2024-08-06..08-30, 2024-10-01..10-31 |
+| signal-replay Sahm vs 0.5 (old unlagged → new) | 154 | 2008-02, 2010-06, 2020-04, 2021-03..04, 2024-09..10 |
+| signal-replay Sahm vs 0.6 | 132 | 2008-05, 2010-05..06, 2020-04, 2021-03..04 |
+
+Max |Sahm difference|: 2.4 on the `macro_regime_pit` series (2021-04-01), 3.73 on the signal-replay series
+(2020-04-01). Of the signal-replay threshold changes, the lag alone accounts for 131 (0.5) / 88 (0.6) days
+and the window alone for 67 / 44. Only one UNRATE month is NaN (2025-10, unpublished) and it is the same
+under both formulas.
+
+**Status: PENDING.** The harness re-run needs FMP/FRED access that this container lacks (Yahoo is
+rate-limited). Run on the operator's machine:
+`python -m scripts.refresh_validations --strategies macro_regime_pit signal_replay_balanced_blend --workers 4`
+and record the results here, in `docs/signals/macro_regime.md`, and in the signal-replay entries above.
+The previously recorded numbers for both strategies were produced with the old Sahm (and, for
+`signal_replay_balanced_blend`, with ~1 month of UNRATE lookahead); they are left unchanged above as
+history and should not be treated as current until the re-run is recorded.
+
 ## 2026-11-18 — Validation honesty fixes: horizon annualization, real `lgbm_ranker` returns, DSR sample count, family-wise DSR, stand-in values
 
 No threshold, filter or strategy parameter changed, and **no validation was re-run for this entry**: this
@@ -3022,4 +3067,3 @@ itself; but two adapters TRADE on it -- `sortino_drawdown` (Sortino > 2.0) and
 so their recorded numbers predate the fix. Re-run:
 `python -m scripts.refresh_validations --strategies sortino_drawdown signal_replay_balanced_blend`.
 Tests: `tests/test_sortino_downside_deviation.py`.
-

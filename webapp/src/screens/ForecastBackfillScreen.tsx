@@ -8,6 +8,7 @@ import { ErrorState, Loading, MetricBadge } from "../components/ui";
 import { fmtDate, fmtNum } from "../format";
 import { theme } from "../theme";
 import { PHASE_LABEL, formatBackfillCountdown, backfillFailureMessage, formatEligibilityReason } from "../forecastBackfillCopy";
+import { TabGuide } from "../components/TabGuide";
 
 export function ForecastBackfillScreen() {
   const nav = useNavigate();
@@ -135,9 +136,11 @@ export function ForecastBackfillScreen() {
         </h1>
         <p style={{ color: theme.textSecondary, fontSize: "var(--t-body)", marginTop: "var(--s-1)" }}>
           Multi-horizon (10d, 30d, 60d, 90d) confidence forecast backfilling across quantitative strategies,
-          momentum, quality factors, and options volatility signals.
+          momentum, and quality factor signals.
         </p>
       </header>
+
+      <TabGuide tabKey="forecast-backfill" />
 
       {(job || jobError || starting || notice) && (
         <div

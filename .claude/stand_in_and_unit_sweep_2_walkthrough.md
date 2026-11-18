@@ -27,7 +27,7 @@ A third kind showed up repeatedly this time:
 
 | Bug | Worked example | Fix |
 |---|---|---|
-| Split/dividend seam in cached bars | After NVDA's 10:1 split the cached history stayed on the old basis while each top-up arrived on the new one: a fake −89% day. | The top-up compares overlapping closes; if the basis moved by more than 1e-4 it re-fetches and replaces the symbol's bars in one transaction (never shrinks the span, keeps history on an empty fetch). |
+| Split/dividend seam in cached bars | After NVDA's 10:1 split the cached history stayed on the old basis while each top-up arrived on the new one: a fake −89% day. | **Superseded on merge:** `main` fixed the same bug independently (PRs #1185/#1187: adjustment-drift re-backfill plus a one-time deep scale check that also repairs splices already stored deep in history). This branch's version (`_adjustment_basis_moved`) and its tests were dropped in favour of main's; the EDGAR D/E migration and the unpriced-holding read in the same file were kept. |
 | Yahoo dividend window anchored at the last payment | A company that stopped paying two years ago still showed its old trailing yield (e.g. 10%). | The trailing 365-day window ends at **now**; no payment in it is a measured 0.0. |
 | EDGAR mixed periods | P/E used the latest *quarter's* EPS (≈¼ of the annual figure), so P/E read ~4× too high; dividend yield saw-toothed with year-to-date sums. | Flow facts are TTM (four discrete quarters or the 10-K); NaN when neither can be formed. |
 | EDGAR D/E ×100 | `compute_pit_ratios` stored 150.0 where the live writer stores 1.5. | Stored as a ratio; a one-time migration divides old `source='edgar'` rows by 100. |

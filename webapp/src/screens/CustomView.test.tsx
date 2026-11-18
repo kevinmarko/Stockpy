@@ -10,7 +10,7 @@
  * component's own Delete button) degrades to the same honest empty state
  * rather than crashing.
  */
-import { render, screen, act } from "@testing-library/react";
+import { render, screen, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,6 +32,10 @@ function widgets(overrides: Partial<CustomViewWidgets> = {}): CustomViewWidgets 
     portfolioHeat: false,
     signalBreakdown: false,
     macroRegime: false,
+    systemHealth: false,
+    needsAttention: false,
+    todayDecisions: false,
+    freezeProgress: false,
     ...overrides,
   };
 }
@@ -142,5 +146,37 @@ describe("CustomView screen", () => {
 
     expect(screen.getByText("Data App not found")).toBeInTheDocument();
     expect(screen.queryByText("Edge per strategy")).not.toBeInTheDocument();
+  });
+
+  it("Set as home / Unset home toggles the home slug under its own storage key", async () => {
+    const user = userEvent.setup();
+    addOrUpdateView({ name: "Homey", widgets: widgets({ edgeByStrategy: true }) });
+    renderAt("homey");
+
+    const toggle = screen.getByTestId("custom-view-home-toggle");
+    expect(toggle).toHaveTextContent("Set as home");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+
+    await user.click(toggle);
+    expect(screen.getByTestId("custom-view-home-toggle")).toHaveTextContent("Unset home");
+    expect(screen.getByTestId("custom-view-home-toggle")).toHaveAttribute("aria-pressed", "true");
+    expect(localStorage.getItem("stockpy.custom-views.home:v1")).toBe("homey");
+    expect(screen.getByTestId("custom-view-is-home")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("custom-view-home-toggle"));
+    expect(screen.getByTestId("custom-view-home-toggle")).toHaveTextContent("Set as home");
+    expect(localStorage.getItem("stockpy.custom-views.home:v1")).toBeNull();
+  });
+
+  it("renders the Today-cockpit widgets in a custom view (one shared fetch via the cockpit provider)", async () => {
+    addOrUpdateView({
+      name: "Ops",
+      widgets: widgets({ systemHealth: true, freezeProgress: true }),
+    });
+    renderAt("ops");
+    const health = screen.getByRole("heading", { name: "System health" }).closest("section") as HTMLElement;
+    expect(await within(health).findByTestId("system-health-verdict")).toBeInTheDocument();
+    const freeze = screen.getByRole("heading", { name: "Feature-freeze progress" }).closest("section") as HTMLElement;
+    expect(await within(freeze).findByTestId("freeze-count")).toHaveTextContent("7 / 30");
   });
 });

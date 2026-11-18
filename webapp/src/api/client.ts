@@ -17,6 +17,7 @@ import type { StrategyReportCardSnapshot,
   BridgeReliabilityResponse,
   AgenticDiscovery,
   AgenticApprovals,
+  ReadinessResponse,
   AgenticStatus,
   AiChartResponse,
   AiCommentaryResponse,
@@ -850,6 +851,9 @@ const liveApi = {
   // ---- Agentic Trading tab ----
   getAgenticStatus: () => http<AgenticStatus>("/agentic/status"),
   getAgenticApprovals: () => http<AgenticApprovals>("/agentic/approvals"),
+  /** GET /readiness — feature-freeze progress + the 90-day track-record gate
+   * (read tier). Each block may be `{available:false, reason}`. */
+  getReadiness: () => http<ReadinessResponse>("/readiness"),
   getAgenticDiscovery: () => http<AgenticDiscovery>("/agentic/discovery"),
   putScanConfig: (req: ScanConfigRequest) =>
     http<ScanConfigResult>("/agentic/scan-config", {

@@ -17,26 +17,35 @@ from settings import settings
 
 
 class _FakeFred:
+    """Order-faithful FRED: ascending by date unless ``sort_order='desc'``,
+    ``limit`` applied after ordering (real FRED's documented defaults)."""
+
     def __init__(self, series, fail=frozenset()):
         self._series = series
         self._fail = fail
 
-    def get_series(self, series_id, **kwargs):
+    def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
         if series_id in self._fail:
             raise RuntimeError(f"{series_id} unavailable")
-        return self._series[series_id]
+        series = self._series[series_id].sort_index()
+        if kwargs.get("sort_order", "asc") == "desc":
+            series = series.iloc[::-1]
+        if kwargs.get("limit") is not None:
+            series = series.iloc[: int(kwargs["limit"])]
+        return series
 
 
-def _s(date, value):
-    return pd.Series([value], index=pd.DatetimeIndex([pd.Timestamp(date)]))
+def _s(rows):
+    """Series from (date, value) pairs; FRED starts each series decades back,
+    so every fixture's oldest row differs from its latest one."""
+    return pd.Series([v for _, v in rows], index=pd.DatetimeIndex([pd.Timestamp(d) for d, _ in rows]))
 
 
 SERIES = {
-    "T10Y2Y": _s("2026-11-16", 0.42),
-    "BAMLH0A0HYM2": _s("2026-11-14", 3.1),
-    "UNRATE": _s("2026-10-01", 4.2),
-    "VIXCLS": pd.Series([17.0, float("nan")],
-                        index=pd.DatetimeIndex([pd.Timestamp("2026-11-13"), pd.Timestamp("2026-11-16")])),
+    "T10Y2Y": _s([("1976-06-01", 0.68), ("2026-11-13", 0.40), ("2026-11-16", 0.42)]),
+    "BAMLH0A0HYM2": _s([("1996-12-31", 3.13), ("2026-11-13", 3.0), ("2026-11-14", 3.1)]),
+    "UNRATE": _s([("1948-01-01", 3.4), ("2026-09-01", 4.2), ("2026-10-01", 4.1)]),
+    "VIXCLS": _s([("1990-01-02", 17.24), ("2026-11-13", 17.0), ("2026-11-16", float("nan"))]),
 }
 
 
@@ -49,7 +58,8 @@ def test_reports_each_series_observation_date(monkeypatch):
     de = _engine(monkeypatch, _FakeFred(SERIES))
     raw, fabricated = de.fetch_macro_raw_detailed()
     assert not fabricated
-    assert raw["VIXCLS"] == 17.0
+    # The LATEST observation of each series, never the first-ever row.
+    assert raw == {"T10Y2Y": 0.42, "BAMLH0A0HYM2": 3.1, "UNRATE": 4.1, "VIXCLS": 17.0}
     # VIX's last row is NaN and dropped: its date is that of the value used.
     assert de.last_macro_raw_as_of == {
         "T10Y2Y": "2026-11-16", "BAMLH0A0HYM2": "2026-11-14",
