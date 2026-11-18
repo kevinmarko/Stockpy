@@ -14,6 +14,7 @@ import type { StrategyReportCardSnapshot,
   BridgeReliabilityResponse,
   AgenticDiscovery,
   AgenticApprovals,
+  ReadinessResponse,
   AgenticStatus,
   AgentLoopStatus,
   AiChartResponse,
@@ -7462,6 +7463,101 @@ const MOCK_COMMAND_MANIFEST: CommandManifest = {
  * `sources` (a Pilot-follow intent has no underlying news/sentiment sources
  * of its own) to exercise the "field genuinely absent" rendering path too.
  */
+// Honest fixtures for GET /readiness (pilots/readiness.py). The default is the
+// REALISTIC current state: still frozen (7 of 30 closed main_pipeline trades),
+// one operator-excluded trade, a low-sample win rate, one open position with
+// no stored mark (unmeasured, never 0), and the track-record block UNAVAILABLE
+// (PAPER_TRADING_START_DATE unset) so the degraded path always renders.
+export const MOCK_READINESS: ReadinessResponse = {
+  generated_at: "2026-11-18T16:30:00+00:00",
+  freeze: {
+    available: true,
+    reason: null,
+    closed_pipeline_trades: 7,
+    excluded_pipeline_trades: [
+      {
+        trade_id: 2,
+        symbol: "SPY",
+        reason:
+          "2026-10-11 operator: SPY was only fetched as the benchmark and leaked into the daemon universe (docs/known_issues/daemon_benchmark_spy_leak.md)",
+      },
+    ],
+    min_trades: 30,
+    target_trades: 50,
+    freeze_can_end: false,
+    win_rate: 0.5714,
+    total_realized_pnl: 182.4,
+    unmeasured_pnl_trades: 0,
+    open_pipeline_positions: ["AAPL", "MSFT", "NVDA"],
+    quality: {
+      holding_period: {
+        n_closed: 7,
+        n_measured: 7,
+        n_unmeasured: 0,
+        median_days: 3.2,
+        mean_days: 4.1,
+        share_under_1d: 0.1429,
+        buckets: { "<1d": 1, "1-3d": 2, "3-7d": 3, ">=7d": 1 },
+      },
+      close_reasons: { "RISK REDUCE": 4, SELL: 3 },
+      entries: {
+        distinct_entry_dates: 5,
+        entries_per_date: { "2026-11-03": 2, "2026-11-05": 1, "2026-11-10": 2, "2026-11-12": 1, "2026-11-14": 1 },
+        max_entries_single_date: 2,
+        max_single_date_share: 0.2857,
+        n_entries_without_ts: 0,
+      },
+      open_positions: [
+        {
+          symbol: "AAPL", side: "long", qty: 4, avg_entry_price: 226.1, entry_ts: "2026-11-12T15:02:00+00:00",
+          days_held: 6.1, mark_price: 229.4, mark_source: "stored_close", mark_date: "2026-11-17",
+          mark_age_days: 1, unrealized_pnl: 13.2, unrealized_pnl_pct: 0.0146, sector: "Technology",
+        },
+        {
+          symbol: "MSFT", side: "long", qty: 2, avg_entry_price: 412.5, entry_ts: "2026-11-14T15:10:00+00:00",
+          days_held: 4.1, mark_price: 409.9, mark_source: "stored_close", mark_date: "2026-11-17",
+          mark_age_days: 1, unrealized_pnl: -5.2, unrealized_pnl_pct: -0.0063, sector: "Technology",
+        },
+        {
+          symbol: "NVDA", side: "long", qty: 3, avg_entry_price: 141.2, entry_ts: "2026-11-17T15:05:00+00:00",
+          days_held: 1.1, mark_price: null, mark_source: "unavailable", mark_date: null,
+          mark_age_days: null, unrealized_pnl: null, unrealized_pnl_pct: null, sector: "unavailable",
+        },
+      ],
+      open_summary: { n_open: 3, n_marked: 2, n_unmarked: 1, total_unrealized_pnl: 8.0, median_days_held: 4.1 },
+      sector_concentration: {
+        basis: "cost_basis_notional",
+        by_sector: { Technology: { n_positions: 2, share: 0.7 }, unavailable: { n_positions: 1, share: 0.3 } },
+        top_sector: "Technology",
+        top_sector_share: 0.7,
+        n_unknown_sector: 1,
+        closed_trades_by_sector: { Technology: 4, Healthcare: 2, Financials: 1 },
+      },
+      closed_vs_open: { closed_pipeline_trades: 7, open_pipeline_positions: 3 },
+      mark_source: "stored_close",
+    },
+  },
+  track_record: {
+    available: false,
+    reason: "PAPER_TRADING_START_DATE is not set -- the 90-day gate cannot be measured.",
+  },
+};
+
+/** Both blocks unmeasurable (fresh install: no paper DB table, no start
+ * date). Exported for tests of the degraded cockpit rendering. */
+export const MOCK_READINESS_UNAVAILABLE: ReadinessResponse = {
+  generated_at: "2026-11-18T16:30:00+00:00",
+  freeze: {
+    available: false,
+    reason:
+      "the paper_closed_trades table does not exist in the paper account database (no paper trade has been recorded there yet), so the closed-trade count is unknown",
+  },
+  track_record: {
+    available: false,
+    reason: "PAPER_TRADING_START_DATE is not set -- the 90-day gate cannot be measured.",
+  },
+};
+
 // Honest fixture for GET /agentic/approvals: one pending approval WITH a
 // validated thesis, one pending WITHOUT one (validator rejected it -> null,
 // never invented), one UNCONFIRMED pending row last recorded on an earlier
@@ -11306,7 +11402,12 @@ export const mockApi = {
         age_seconds: MOCK_EXECUTION_QUEUE.age_seconds,
       },
       agent_loop: MOCK_AGENT_LOOP,
+      daemon_queue_mode: "primary",
     });
+  },
+
+  async getReadiness(): Promise<ReadinessResponse> {
+    return delay({ ...MOCK_READINESS, generated_at: new Date().toISOString() });
   },
 
   async getAgenticDiscovery(): Promise<AgenticDiscovery> {

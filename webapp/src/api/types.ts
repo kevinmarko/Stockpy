@@ -3309,6 +3309,125 @@ export interface AgenticStatus {
   kill_switch: { active: boolean; reason: string | null };
   queue: AgenticQueueSummary;
   agent_loop: AgentLoopStatus;
+  /** `settings.DAEMON_AGENTIC_QUEUE_MODE` as THIS API process reads it — a
+   * running daemon may hold a different value until it re-reads its flags.
+   * Distinct from `mode`/`queue.mode` (the queue file's execution mode).
+   * Optional only so an older backend without the field still type-checks;
+   * render "unknown" when absent, never a default. */
+  daemon_queue_mode?: "off" | "shadow" | "primary";
+}
+
+// ---------------------------------------------------------------------------
+// GET /readiness (pilots/readiness.py) — feature-freeze progress + the 90-day
+// track-record gate. Each block is EITHER `{available:false, reason}` (and
+// nothing else) OR the full measured shape. A missing paper_closed_trades
+// table is "unavailable", never a 0 count (CONSTRAINT #4).
+// ---------------------------------------------------------------------------
+
+export interface ReadinessUnavailable {
+  available: false;
+  reason: string;
+}
+
+export interface FreezeExcludedTrade {
+  trade_id: number | null;
+  symbol: string | null;
+  reason: string;
+}
+
+export interface FreezeOpenPosition {
+  symbol: string;
+  side: "long" | "short" | null;
+  qty: number | null;
+  avg_entry_price: number | null;
+  entry_ts: string | null;
+  days_held: number | null;
+  mark_price: number | null;
+  /** "stored_close" | "live_quote" | "unavailable" */
+  mark_source: string;
+  mark_date: string | null;
+  mark_age_days: number | null;
+  unrealized_pnl: number | null;
+  unrealized_pnl_pct: number | null;
+  /** Sector name or the literal "unavailable". */
+  sector: string;
+}
+
+export interface FreezeQuality {
+  holding_period: {
+    n_closed: number;
+    n_measured: number;
+    n_unmeasured: number;
+    median_days: number | null;
+    mean_days: number | null;
+    share_under_1d: number | null;
+    buckets: Record<"<1d" | "1-3d" | "3-7d" | ">=7d", number>;
+  };
+  close_reasons: Record<string, number>;
+  entries: {
+    distinct_entry_dates: number | null;
+    entries_per_date: Record<string, number>;
+    max_entries_single_date: number | null;
+    max_single_date_share: number | null;
+    n_entries_without_ts: number;
+  };
+  open_positions: FreezeOpenPosition[];
+  open_summary: {
+    n_open: number;
+    n_marked: number;
+    n_unmarked: number;
+    total_unrealized_pnl: number | null;
+    median_days_held: number | null;
+  };
+  sector_concentration: {
+    basis: "cost_basis_notional";
+    by_sector: Record<string, { n_positions: number; share: number | null }>;
+    top_sector: string | null;
+    top_sector_share: number | null;
+    n_unknown_sector: number;
+    closed_trades_by_sector: Record<string, number>;
+  };
+  closed_vs_open: { closed_pipeline_trades: number; open_pipeline_positions: number };
+  mark_source: string;
+}
+
+export interface FreezeStatusAvailable {
+  available: true;
+  reason: null;
+  closed_pipeline_trades: number;
+  excluded_pipeline_trades: FreezeExcludedTrade[];
+  min_trades: number;
+  target_trades: number;
+  freeze_can_end: boolean;
+  win_rate: number | null;
+  total_realized_pnl: number | null;
+  unmeasured_pnl_trades: number;
+  open_pipeline_positions: string[];
+  /** Informational only — never affects `freeze_can_end`. `{error}` when the
+   * quality report itself failed. */
+  quality: FreezeQuality | { error: string };
+}
+
+export interface TrackRecordAvailable {
+  available: true;
+  reason: null;
+  start_date: string;
+  gate_days: number;
+  /** Can be negative when the start date is in the future. */
+  days_elapsed: number;
+  days_remaining: number | null;
+  gate_met: boolean;
+  go_live_date: string | null;
+  note: string;
+}
+
+export type FreezeStatus = FreezeStatusAvailable | ReadinessUnavailable;
+export type TrackRecordStatus = TrackRecordAvailable | ReadinessUnavailable;
+
+export interface ReadinessResponse {
+  generated_at: string;
+  freeze: FreezeStatus;
+  track_record: TrackRecordStatus;
 }
 
 /**
