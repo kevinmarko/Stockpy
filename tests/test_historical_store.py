@@ -307,6 +307,11 @@ class TestGetBars:
         full = _make_ohlcv(205)
         df_seed = full.iloc[:-5]
         store._upsert_bars("AAPL", df_seed, source="yfinance")
+        # Seeded by hand (not through a get_bars cold start, which records it):
+        # mark the history as already deep-scale-checked, so this pins the
+        # steady-state rule. An UNCHECKED symbol's first top-up fetches its
+        # whole stored span once -- tests/test_bar_store_scale_check_backfill.py.
+        store._record_scale_check("AAPL")
 
         assert store.latest_bar_date("AAPL") is not None
 

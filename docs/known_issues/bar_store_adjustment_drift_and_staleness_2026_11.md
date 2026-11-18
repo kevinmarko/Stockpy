@@ -60,15 +60,39 @@ See the `data/historical_store.py` 2026-11-18 note in `docs/architecture/data-la
 ## Review round (2026-11-18, same PR)
 Three independent reviewers re-read the diff. Fixed here: a lagging feed is now marked stale, and a
 readonly outage serves stored rows (both above; `tests/test_historical_store_review_fixes_2026_11_18.py`,
-7 of its 13 tests fail without the fix). Open, for the operator:
-- **An intraday snapshot is served unmarked after its session ends** when its post-close refresh
-  fails. The bar's date is today, so no completed session is missing and the stale rule does not
-  fire, but its close is an intraday price. The existing test
-  `test_failed_refresh_of_an_in_progress_bar_is_not_stale[17]` pins this as intended. It is no worse
-  than before (that bar used to be frozen for good). Marking it stale would gate an after-close cycle
-  whose refreshes all fail.
-- **Splices stored before this fix are not repaired**: drift is only checked on the ~7-row top-up
-  overlap. A one-time re-backfill (`scripts/repair_price_bars_adjustment.py`) repairs them.
+7 of its 13 tests fail without the fix). Two items it left open were closed in the follow-up PR #1187
+(below); one stays open:
 - Unconfirmed: a transient DB read error in `latest_bar_date()` looks like a cold start, whose
   backfill is an upsert without the drift check.
+
+## Follow-up (2026-11-18, PR #1187)
+- **An after-close mid-session bar is disclosed, not hidden.** When the last bar a frame serves from the
+  DB was stored before its session's 16:30 ET cutoff and the clock is now past that cutoff (its refresh
+  failed, or a readonly store never refreshes), `get_bars` sets
+  `df.attrs[PARTIAL_BAR_ATTR]` (`"partial_last_bar_date"`) and logs a WARNING. It is *not* stale, so an
+  after-close cycle whose refreshes all fail still runs (the reason the review round pinned "not stale",
+  `test_failed_refresh_of_an_in_progress_bar_is_not_stale[17]`, which still passes). `AsyncDataFetchStep`
+  records such symbols in `universe_funnel["partial_last_bars"]` and `context_extras["data_fetch_partial_bars"]`,
+  and does not stamp the data-freshness marker, so the next interval cycle re-pulls and the store can replace
+  the snapshot with the final bar. Intraday the in-progress bar is expected and not marked.
+  Tests: `tests/test_bar_store_partial_bar_disclosure.py`.
+- **Old splices are repaired automatically, once per symbol.** A new table,
+  `price_bars_scale_check(symbol, version, checked_at)`, records which symbols' whole stored history has been
+  compared with the vendor's current scale (`_SCALE_CHECK_VERSION = 1`). The first write-mode top-up of an
+  unrecorded symbol makes its one provider call cover the whole stored span (`_scale_check_bars`: the NYSE
+  sessions since its first stored bar plus 5, at least `BARS_BACKFILL_DAYS`), runs the same drift comparison
+  over all of it, and on a breach replaces the symbol's rows with that frame (no second fetch). A failed fetch
+  or write keeps the rows and records nothing, so it retries next time; readonly stores never check; a cold
+  start records the check. Bump `_SCALE_CHECK_VERSION` to re-check every symbol after a future convention
+  change. `scripts/repair_price_bars_adjustment.py` stays for forcing a repair immediately.
+  Tests: `tests/test_bar_store_scale_check_backfill.py`.
+- **A drift re-backfill keeps long histories.** It replaces all of a symbol's rows, and it used to fetch one
+  `BARS_BACKFILL_DAYS` window, so a new split cut a history that had grown past ~504 bars back to that
+  window (several readers use 750+ calendar days). It is now sized with `_scale_check_bars` too.
+
+**On the first cycles after the daemon restarts:** every existing symbol makes one larger bars fetch on its
+next top-up (one call per symbol, as before). Histories stored before the #1185 drift check never picked up
+dividend re-adjustments, so many dividend payers log the one-time "deep scale check found a pre-existing
+splice" WARNING and are re-written on the vendor's current scale; their indicators and scores move to the
+correct values.
 
