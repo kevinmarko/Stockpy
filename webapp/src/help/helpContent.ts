@@ -265,10 +265,10 @@ export const TAB_HELP: Record<string, TabHelp> = {
     ],
   },
   dashboard: {
-    title: "Dashboard",
+    title: "Today",
     description:
-      "Your at-a-glance advisory home: today's action signals, holdings, and conviction per name. Everything here is advisory-only — the platform recommends and you decide; no orders are ever placed for you.",
-    keyConcepts: ["advisory only", "action signal", "conviction", "kelly target"],
+      "Your operator cockpit. Four cards on top answer \"does anything need me?\": Needs attention lists each open item (phone approvals waiting, a stale queue, the daemon offline, the kill switch on, Mission Control alerts, burn-in safety failures) with a link to the screen that resolves it; System health shows the daemon, last run, kill switch, heartbeat, queue mode and queue age, and says \"Systems healthy\" only when every input was read live and is healthy (that is about the machinery; open work items are in Needs attention) — anything it could not read shows as unknown, never green; Today's decisions groups today's journal entries (UTC day) by what you did — acted, modified, passed — next to the current queue's intent counts; Feature-freeze progress shows closed pipeline paper trades against the freeze minimum and target from the readiness payload, excluded trades with their reasons, a low-sample-labelled win rate and P&L, the agentic burn-in days and the track-record gate (the feature_freeze_status.py CLI stays the canonical count). Below them: your portfolio summary, account performance and activity feed. A saved Data App can replace this screen via its \"Set as home\" button; Today stays reachable at /today. Everything here is advisory-only — no orders are ever placed from this screen.",
+    keyConcepts: ["advisory only", "kill switch", "win rate", "realized p&l"],
   },
   pilots: {
     title: "Pilots",

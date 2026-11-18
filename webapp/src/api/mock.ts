@@ -7489,6 +7489,7 @@ export const MOCK_READINESS: ReadinessResponse = {
     total_realized_pnl: 182.4,
     unmeasured_pnl_trades: 0,
     open_pipeline_positions: ["AAPL", "MSFT", "NVDA"],
+    open_positions_error: null,
     quality: {
       holding_period: {
         n_closed: 7,
@@ -7500,11 +7501,12 @@ export const MOCK_READINESS: ReadinessResponse = {
         buckets: { "<1d": 1, "1-3d": 2, "3-7d": 3, ">=7d": 1 },
       },
       close_reasons: { "RISK REDUCE": 4, SELL: 3 },
+      // entry_date_stats counts closed + open entries (7 + 3 = 10), ET dates.
       entries: {
-        distinct_entry_dates: 5,
-        entries_per_date: { "2026-11-03": 2, "2026-11-05": 1, "2026-11-10": 2, "2026-11-12": 1, "2026-11-14": 1 },
+        distinct_entry_dates: 6,
+        entries_per_date: { "2026-11-03": 2, "2026-11-05": 1, "2026-11-10": 2, "2026-11-12": 2, "2026-11-14": 2, "2026-11-17": 1 },
         max_entries_single_date: 2,
-        max_single_date_share: 0.2857,
+        max_single_date_share: 0.2,
         n_entries_without_ts: 0,
       },
       open_positions: [
@@ -7525,11 +7527,13 @@ export const MOCK_READINESS: ReadinessResponse = {
         },
       ],
       open_summary: { n_open: 3, n_marked: 2, n_unmarked: 1, total_unrealized_pnl: 8.0, median_days_held: 4.1 },
+      // Unknown sectors are counted in n_unknown_sector and excluded from the
+      // notional (sector_concentration), so Technology is 100% of the known.
       sector_concentration: {
         basis: "cost_basis_notional",
-        by_sector: { Technology: { n_positions: 2, share: 0.7 }, unavailable: { n_positions: 1, share: 0.3 } },
+        by_sector: { Technology: { n_positions: 2, share: 1.0 } },
         top_sector: "Technology",
-        top_sector_share: 0.7,
+        top_sector_share: 1.0,
         n_unknown_sector: 1,
         closed_trades_by_sector: { Technology: 4, Healthcare: 2, Financials: 1 },
       },

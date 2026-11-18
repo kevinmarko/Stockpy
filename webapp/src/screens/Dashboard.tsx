@@ -1,89 +1,99 @@
-import { useState, useEffect, useMemo } from "react";
-import { useNavigate } from "react-router";
+import { useState, useEffect, type ReactNode } from "react";
+import { Link } from "react-router";
 import { api } from "../api/client";
-import type { Portfolio, PilotSummary, PerfRange, CurvePoint, ObservabilitySummary } from "../api/types";
+import type { Portfolio, PerfRange, CurvePoint } from "../api/types";
 import { useApi } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
+import { CockpitDataProvider } from "../hooks/useCockpitData";
 import { ErrorState, Loading, Notice, Tile } from "../components/ui";
-import { Toggle } from "../components/Toggle";
 import { TabGuide } from "../components/TabGuide";
 import { ActivityFeed } from "../components/ActivityFeed";
 import { NotebookMLExport } from "../components/NotebookMLExport";
-import { Sparkline } from "../components/charts";
 import { RangeToggle } from "../components/RangeToggle";
-import { Modal } from "../components/Modal";
+import { SystemHealthWidget } from "../components/cockpit/SystemHealthWidget";
+import { NeedsAttentionWidget } from "../components/cockpit/NeedsAttentionWidget";
+import { TodayDecisionsWidget } from "../components/cockpit/TodayDecisionsWidget";
+import { FreezeProgressWidget } from "../components/cockpit/FreezeProgressWidget";
 import { theme } from "../theme";
 import { fmtUsd, fmtSignedUsd } from "../format";
-import { deriveAttentionItems } from "../observabilityAttention";
 import AccountPerformanceChart from "../components/AccountPerformanceChart";
 import { PortfolioPieChart } from "../components/PortfolioPieChart";
 
+/** Card frame shared by every Today section (same chrome the old Dashboard
+ * widgets used). */
+function CockpitCard({
+  title,
+  testId,
+  className,
+  children,
+}: {
+  title: string;
+  testId: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      className={`card card-pad ${className ?? ""}`}
+      style={{ display: "flex", flexDirection: "column", border: `1px solid ${theme.borderStrong}`, minWidth: 0 }}
+      data-testid={testId}
+      aria-label={title}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          borderBottom: `1px solid ${theme.border}`,
+          paddingBottom: 8,
+          marginBottom: "var(--s-3)",
+        }}
+      >
+        <h2 style={{ fontWeight: 700, fontSize: "var(--t-body)", margin: 0, color: theme.textPrimary }}>{title}</h2>
+      </div>
+      <div style={{ flex: 1, minWidth: 0 }}>{children}</div>
+    </section>
+  );
+}
 
-
+/**
+ * `/` (and `/today`) — the operator's Today cockpit.
+ *
+ * Top: the four operator widgets (components/cockpit/*), fed by ONE
+ * `CockpitDataProvider` so `/automation/status`, `/agentic/status` and
+ * `/agentic/approvals` are each polled once for all four (plan revision 9).
+ * Below: the existing portfolio summary, account performance chart, activity
+ * feed and NotebookML export.
+ *
+ * Moved off this screen: Liquidate/Rebalance (now on Portfolio's summary),
+ * the count-only attention banner (superseded by NeedsAttentionWidget) and
+ * Top Pilots + compare (the Pilots marketplace's "Top Performers" rail and
+ * the Compare screen cover both; a link card stays here).
+ */
 export function Dashboard() {
-  const navigate = useNavigate();
+  return (
+    <CockpitDataProvider>
+      <DashboardBody />
+    </CockpitDataProvider>
+  );
+}
 
+function DashboardBody() {
   const [range, setRange] = useState<PerfRange>("3M");
   const port = useApi<Portfolio>(() => api.getPortfolio(), []);
   const equity = useApi<{ range: PerfRange; curve: CurvePoint[] | null }>(
     () => api.getEquityCurve(range),
     [range]
   );
-  const pilots = useApi<PilotSummary[]>(() => api.listPilots(), []);
-
-  // Feeds the "needs attention" banner below — reuses the exact same
-  // GET /observability/summary + deriveAttentionItems() Mission Control
-  // itself renders (observabilityAttention.ts), so the two screens can never
-  // disagree about what's notable. range/horizon here don't affect any field
-  // deriveAttentionItems reads (only equity_curve/forecast_skill vary by
-  // those params), so the choice is arbitrary.
-  const obs = useApi<ObservabilitySummary>(() => api.getObservabilitySummary("1M", 30), []);
-  const attentionItems = useMemo(
-    () => (obs.data ? deriveAttentionItems(obs.data) : []),
-    [obs.data]
-  );
 
   useAutoPoll(
     () => {
       port.reload();
       equity.reload();
-      pilots.reload();
-      obs.reload();
     },
     "dashboard",
     { hasError: port.error != null }
   );
-
-  const [selectedTopPilots, setSelectedTopPilots] = useState<string[]>([]);
-  const [sortBy, setSortBy] = useState<"sr" | "strategy" | "active">("sr");
-  const [manualActionModal, setManualActionModal] = useState<"Liquidate" | "Rebalance" | null>(null);
-
-  const sortedPilots = useMemo(() => {
-    if (!pilots.data) return [];
-    return [...pilots.data].sort((a, b) => {
-      if (sortBy === "sr") {
-        // null values sort to the bottom (they represent missing data, not 0)
-        const aVal = a.headline.sharpe;
-        const bVal = b.headline.sharpe;
-        if (aVal === null && bVal === null) return 0;
-        if (aVal === null) return 1;
-        if (bVal === null) return -1;
-        return bVal - aVal;
-      } else if (sortBy === "strategy") {
-        return a.category.localeCompare(b.category);
-      } else {
-        // deployable: true ranks first, then null (not yet validated --
-        // "unknown", not "known-bad"), then false (measured, failed the
-        // deployability gate) last. Coercing null and false to the same 0
-        // would conflate "we don't know yet" with "we know it failed" --
-        // the same distinction the "sr" branch above already makes for a
-        // missing vs. a real 0 Sharpe.
-        const activeScore = (d: boolean | null) => (d === true ? 2 : d === null ? 1 : 0);
-        return activeScore(b.headline.deployable) - activeScore(a.headline.deployable);
-      }
-    });
-  }, [pilots.data, sortBy]);
-
 
   // Retain the last successfully-loaded portfolio so a FAILED refresh keeps the
   // stale snapshot on screen behind an "offline: using cached data" notice,
@@ -104,54 +114,28 @@ export function Dashboard() {
   // Local for clean type-narrowing of the (nullable) equity curve in the JSX.
   const equityCurve: CurvePoint[] | null = equity.data?.curve ?? null;
 
-  const handleToggleTopPilot = (id: string) => {
-    setSelectedTopPilots(prev =>
-      prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]
-    );
-  };
-
-  const handleCompareSelected = () => {
-    localStorage.setItem("comparison_selected_ids", JSON.stringify(selectedTopPilots));
-    navigate("/compare");
-  };
-
   return (
     <div className="screen" data-testid="dashboard-screen">
       <div style={{ marginBottom: "var(--s-4)" }}>
-        <h1 className="screen-title" data-testid="dashboard-title">Dashboard</h1>
+        <h1 className="screen-title" data-testid="dashboard-title">Today</h1>
       </div>
 
       <TabGuide tabKey="dashboard" />
 
-      {/* Only rendered when something's actually notable — an all-clear
-          banner on the one screen already opened every session would just be
-          new noise (see the published Mission Control research: the whole
-          point of this pointer is giving that screen a reason to be opened,
-          not turning this one into a second copy of it). */}
-      {attentionItems.length > 0 && (
-        <Notice
-          variant="warn"
-          style={{ marginBottom: "var(--s-4)" }}
-          data-testid="dashboard-attention-banner"
-        >
-          {attentionItems.length} item{attentionItems.length === 1 ? "" : "s"} need
-          {attentionItems.length === 1 ? "s" : ""} attention —{" "}
-          <button
-            onClick={() => navigate("/observability")}
-            style={{
-              background: "none",
-              border: "none",
-              color: theme.accent,
-              cursor: "pointer",
-              textDecoration: "underline",
-              padding: 0,
-              font: "inherit",
-            }}
-          >
-            view in Mission Control →
-          </button>
-        </Notice>
-      )}
+      <div className="cockpit-grid" style={{ marginBottom: "var(--s-4)" }} data-testid="cockpit-grid">
+        <CockpitCard title="Needs attention" testId="widget-needs-attention">
+          <NeedsAttentionWidget />
+        </CockpitCard>
+        <CockpitCard title="System health" testId="widget-system-health">
+          <SystemHealthWidget />
+        </CockpitCard>
+        <CockpitCard title="Today's decisions" testId="widget-today-decisions">
+          <TodayDecisionsWidget />
+        </CockpitCard>
+        <CockpitCard title="Feature-freeze progress" testId="widget-freeze-progress">
+          <FreezeProgressWidget />
+        </CockpitCard>
+      </div>
 
       <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>
         {/* Portfolio Summary */}
@@ -204,8 +188,6 @@ export function Dashboard() {
                     {fmtUsd(shownPortfolio.total_equity)}
                   </div>
                   <div style={{ display: 'flex', gap: 'var(--s-1)' }}>
-                    <button className="btn" onClick={() => setManualActionModal("Liquidate")} style={{ fontSize: 10, padding: "var(--s-0-5) var(--s-1-5)" }}>Liquidate</button>
-                    <button className="btn" onClick={() => setManualActionModal("Rebalance")} style={{ fontSize: 10, padding: "var(--s-0-5) var(--s-1-5)" }}>Rebalance</button>
                     <button
                       className="btn"
                       onClick={port.reload}
@@ -292,62 +274,13 @@ export function Dashboard() {
           </div>
         </div>
 
-        {/* Top Pilots */}
-        <div
-          key="pilots"
-          className="card card-pad dashboard-widget-wide"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            border: `1px solid ${theme.borderStrong}`,
-            height: "100%",
-          }}
-          data-testid={`widget-top-pilots`}
-        >
-          <div className="drag-handle" style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            borderBottom: `1px solid ${theme.border}`,
-            paddingBottom: 8,
-            marginBottom: "var(--s-3)",
-          }}>
-            <span style={{ fontWeight: 700, color: theme.textPrimary }}>Top Pilots</span>
-          </div>
-          <div style={{ flex: 1, overflow: "auto" }}>
-            {pilots.loading ? (
-              <Loading lines={2} />
-            ) : pilots.error || !pilots.data ? (
-              <ErrorState message={pilots.error ?? "No data"} status={pilots.status} onRetry={pilots.reload} />
-            ) : (
-              <div>
-                <div style={{ display: 'flex', gap: 'var(--s-2)', marginBottom: 'var(--s-3)' }}>
-                  <span style={{ fontSize: 'var(--t-caption)', color: theme.textSecondary, alignSelf: 'center' }}>Sort by:</span>
-                  <button className={`btn ${sortBy === 'sr' ? 'btn-primary' : ''}`} style={{ fontSize: 10 }} onClick={() => setSortBy('sr')}>SR</button>
-                  <button className={`btn ${sortBy === 'strategy' ? 'btn-primary' : ''}`} style={{ fontSize: 10 }} onClick={() => setSortBy('strategy')}>Strategy</button>
-                  <button className={`btn ${sortBy === 'active' ? 'btn-primary' : ''}`} style={{ fontSize: 10 }} onClick={() => setSortBy('active')}>Active</button>
-                </div>
-                <div className="list" style={{ marginBottom: "var(--s-3)" }}>
-                  {sortedPilots.slice(0, 5).map(p => (
-                    <PilotRow 
-                      key={p.id} 
-                      pilot={p} 
-                      isChecked={selectedTopPilots.includes(p.id)}
-                      onToggle={() => handleToggleTopPilot(p.id)} 
-                    />
-                  ))}
-                </div>
-                <button
-                  className="btn btn-primary"
-                  onClick={handleCompareSelected}
-                  disabled={selectedTopPilots.length === 0}
-                  data-testid="compare-selected-btn"
-                  style={{ width: "100%", fontSize: "var(--t-caption)" }}
-                >
-                  Compare Selected
-                </button>
-              </div>
-            )}
+        {/* Top Pilots + compare moved to the Pilots marketplace ("Top
+            Performers" rail) and the Compare screen; this card points there. */}
+        <div className="card card-pad" style={{ border: `1px solid ${theme.borderStrong}` }} data-testid="widget-top-pilots-link">
+          <div style={{ fontWeight: 700, marginBottom: "var(--s-1)" }}>Top Pilots</div>
+          <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>
+            Ranked strategies live on <Link to="/marketplace">Pilots → Top Performers</Link>; pick several to{" "}
+            <Link to="/compare">compare</Link>.
           </div>
         </div>
 
@@ -379,65 +312,6 @@ export function Dashboard() {
         </div>
       </div>
 
-      {manualActionModal && (
-        <Modal ariaLabel={`${manualActionModal} Portfolio`} onClose={() => setManualActionModal(null)}>
-          <div style={{ padding: "var(--s-4)" }}>
-            <h2 style={{ marginBottom: "var(--s-4)" }}>{manualActionModal} Portfolio</h2>
-            <p style={{ marginBottom: "var(--s-4)" }}>
-              Stockpy is an advisory-only platform. To <strong>{manualActionModal.toLowerCase()}</strong> your portfolio, you must manually open your Robinhood app and execute the trades.
-            </p>
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button className="btn btn-primary" onClick={() => setManualActionModal(null)}>Understood</button>
-            </div>
-          </div>
-        </Modal>
-      )}
-    </div>
-  );
-}
-
-function PilotRow({
-  pilot,
-  isChecked,
-  onToggle,
-}: {
-  pilot: PilotSummary;
-  isChecked: boolean;
-  onToggle: () => void;
-}) {
-  const perf = useApi(() => api.getPerformance(pilot.id, "3M"), [pilot.id]);
-  const curve = perf.data?.curve;
-  const isUp = curve && curve.length > 0 && curve[curve.length - 1].value >= curve[0].value;
-
-  return (
-    <div className="row" style={{ padding: "var(--s-2) 0", display: "flex", alignItems: "center", gap: "var(--s-2)" }}>
-      <div style={{ flexShrink: 0 }}>
-        <Toggle
-          label=""
-          checked={isChecked}
-          onChange={() => onToggle()}
-          dataTestId={`top-pilot-checkbox-${pilot.id}`}
-        />
-      </div>
-      <div className="row-main" style={{ flex: 1, minWidth: 100 }}>
-        <span className="row-title">{pilot.name}</span>
-        <span className="row-sub" style={{ fontSize: "var(--t-micro)", color: theme.textSecondary }}>{pilot.category}</span>
-      </div>
-      <div style={{ flex: "0 0 60px", height: 32 }}>
-        {curve && curve.length > 0 ? (
-          <Sparkline data={curve} positive={!!isUp} />
-        ) : perf.loading ? (
-          <div className="skeleton" style={{ width: "100%", height: "100%" }} />
-        ) : null}
-      </div>
-      <div className="row-end" style={{ flexShrink: 0, width: 70, textAlign: "right" }}>
-        <div className="num" style={{ fontWeight: 700 }}>
-          {/* !== null, not a truthy check -- a genuine Sharpe of exactly 0
-              is real, meaningful data (falsy in JS) and must not render
-              identically to a missing/null value. */}
-          {pilot.headline.sharpe !== null ? `SR: ${pilot.headline.sharpe.toFixed(2)}` : "SR: —"}
-        </div>
-      </div>
     </div>
   );
 }

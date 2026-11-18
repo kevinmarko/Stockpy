@@ -1625,6 +1625,21 @@ button:focus-visible {
   }
 }
 
+/* ---- Today cockpit: the four operator widgets ----
+   Stacked on a phone, 2x2 from the same 768px breakpoint as .dashboard-grid. */
+.cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-4);
+  align-items: stretch;
+}
+
+@media (min-width: 768px) {
+  .cockpit-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 /* ---- Split layouts (rail + content, or two equal columns) ----
    These were inline styles (`display: flex` with a fixed 250px sidebar, or
    `gridTemplateColumns: "1fr 1fr"`), and an inline style cannot carry a media

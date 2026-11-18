@@ -1,10 +1,12 @@
+import type { ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { MessageCircle, Trash2 } from "lucide-react";
+import { Home as HomeIcon, MessageCircle, Trash2 } from "lucide-react";
 import { Button, EmptyState } from "../components/ui";
 import { TabGuide } from "../components/TabGuide";
 import { useChat } from "../chat/ChatContext";
-import { useCustomViews } from "../customViews";
-import { WIDGET_COMPONENTS, type NonChatWidgetKey } from "../widgetRegistry";
+import { setHomeSlug, useCustomViews, useHomeSlug } from "../customViews";
+import { COCKPIT_WIDGET_KEYS, WIDGET_COMPONENTS, type NonChatWidgetKey } from "../widgetRegistry";
+import { CockpitDataProvider } from "../hooks/useCockpitData";
 import { theme } from "../theme";
 import toast from "react-hot-toast";
 
@@ -14,11 +16,16 @@ import toast from "react-hot-toast";
  * StrategyInsights.tsx renders -- no bespoke chart/chat implementation of
  * its own, so none of PR #670's original bugs (fabricated simulation,
  * unauthenticatable bespoke chat endpoint) have anywhere to reappear.
+ *
+ * `slug` as a prop renders the view outside its /app/:slug route -- the
+ * "Set as home" path (screens/Home.tsx renders it at `/`).
  */
-export function CustomView() {
-  const { slug = "" } = useParams();
+export function CustomView({ slug: slugProp }: { slug?: string } = {}) {
+  const params = useParams();
+  const slug = slugProp ?? params.slug ?? "";
   const navigate = useNavigate();
   const { views, removeView } = useCustomViews();
+  const homeSlug = useHomeSlug();
   const { openChat } = useChat();
 
   const view = views.find((v) => v.slug === slug);
@@ -49,18 +56,44 @@ export function CustomView() {
     } else {
       toast.error(`Removed "${view.name}" for this session, but your browser didn't allow the removal to be saved permanently.`);
     }
+    // A deleted home view needs no cleanup: `/` renders it only while it
+    // still exists, and falls back to the Today cockpit otherwise.
     navigate("/create-data-app");
   };
+
+  const isHome = homeSlug === view.slug;
+  const handleToggleHome = () => {
+    const { persisted } = setHomeSlug(isHome ? null : view.slug);
+    const what = isHome ? `"${view.name}" is no longer your home screen.` : `"${view.name}" is now your home screen.`;
+    if (persisted) toast.success(what);
+    else toast.error(`${what} Your browser didn't allow saving it, so it lasts only for this session.`);
+  };
+
+  // The Today-cockpit widgets share one fetch + poll (useCockpitData), the
+  // same way the Dashboard serves them.
+  const hasCockpitWidget = view.widgetOrder.some((k) => COCKPIT_WIDGET_KEYS.includes(k));
 
   return (
     <div className="screen">
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "var(--s-3)" }}>
         <h1 className="screen-title">{view.name}</h1>
-        <Button variant="neutral" onClick={handleDelete} data-testid="custom-view-delete">
-          <span aria-hidden style={{ display: "inline-flex", alignItems: "center", gap: "var(--s-1-5)" }}>
-            <Trash2 size={16} strokeWidth={2.5} /> Delete
-          </span>
-        </Button>
+        <div style={{ display: "flex", gap: "var(--s-2)", flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <Button
+            variant="neutral"
+            onClick={handleToggleHome}
+            aria-pressed={isHome}
+            data-testid="custom-view-home-toggle"
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "var(--s-1-5)" }}>
+              <HomeIcon size={16} strokeWidth={2.5} aria-hidden /> {isHome ? "Unset home" : "Set as home"}
+            </span>
+          </Button>
+          <Button variant="neutral" onClick={handleDelete} data-testid="custom-view-delete">
+            <span aria-hidden style={{ display: "inline-flex", alignItems: "center", gap: "var(--s-1-5)" }}>
+              <Trash2 size={16} strokeWidth={2.5} /> Delete
+            </span>
+          </Button>
+        </div>
       </div>
       <p style={{ color: theme.textMuted, fontSize: "var(--t-body)", marginTop: "var(--s-1)" }}>
         A custom Data App you saved. Manage all of your Data Apps from{" "}
@@ -69,6 +102,13 @@ export function CustomView() {
 
       <TabGuide tabKey="custom-view" />
 
+      {isHome && (
+        <p style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-1)" }} data-testid="custom-view-is-home">
+          This view is your home screen. <Link to="/today">Open the Today cockpit</Link>.
+        </p>
+      )}
+
+      <MaybeCockpitProvider enabled={hasCockpitWidget}>
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)", marginTop: "var(--s-4)" }}>
         {view.widgetOrder.map((key) => {
           const config = view.widgetConfigs?.[key] || {};
@@ -107,6 +147,11 @@ export function CustomView() {
           );
         })}
       </div>
+      </MaybeCockpitProvider>
     </div>
   );
+}
+
+function MaybeCockpitProvider({ enabled, children }: { enabled: boolean; children: ReactNode }) {
+  return enabled ? <CockpitDataProvider>{children}</CockpitDataProvider> : <>{children}</>;
 }

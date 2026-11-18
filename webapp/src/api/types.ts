@@ -3402,7 +3402,10 @@ export interface FreezeStatusAvailable {
   win_rate: number | null;
   total_realized_pnl: number | null;
   unmeasured_pnl_trades: number;
-  open_pipeline_positions: string[];
+  /** null when the open-positions read failed (never [] for a failure);
+   * `open_positions_error` then carries the reason. */
+  open_pipeline_positions: string[] | null;
+  open_positions_error: string | null;
   /** Informational only — never affects `freeze_can_end`. `{error}` when the
    * quality report itself failed. */
   quality: FreezeQuality | { error: string };

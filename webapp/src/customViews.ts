@@ -40,6 +40,13 @@ export interface CustomViewWidgets {
   portfolioHeat: boolean;
   signalBreakdown: boolean;
   macroRegime: boolean;
+  // Today-cockpit operator widgets (components/cockpit/*). A view saved
+  // before these existed loads with them off: sanitizeWidgets defaults every
+  // missing key to false, so no storage migration is needed.
+  systemHealth: boolean;
+  needsAttention: boolean;
+  todayDecisions: boolean;
+  freezeProgress: boolean;
 }
 
 export interface CustomView {
@@ -66,10 +73,11 @@ const STORAGE_KEY = "stockpy.custom-views:v1";
 const ALL_WIDGET_KEYS: (keyof CustomViewWidgets)[] = [
   "edgeByStrategy", "symbolOverlay", "aiChat", "pilotsTable", "sentimentMini",
   "portfolioHeat", "signalBreakdown", "macroRegime",
+  "systemHealth", "needsAttention", "todayDecisions", "freezeProgress",
 ];
 
 /** Coerces an arbitrary (possibly foreign, possibly hand-edited) value into
- * a well-formed `CustomViewWidgets` -- exactly the known 8 keys, each a real
+ * a well-formed `CustomViewWidgets` -- exactly the known keys, each a real
  * boolean. Unknown keys are dropped; a missing/malformed key defaults to
  * `false` rather than crashing the whole import (CONSTRAINT #6-style
  * degrade, applied to client-side schema drift). */
@@ -404,6 +412,74 @@ export function useCustomViews(): {
   return { views: list, addOrUpdateView, removeView, importViews };
 }
 
+// ---------------------------------------------------------------------------
+// "Set as home": which saved view `/` renders instead of the Today cockpit.
+//
+// Its own localStorage key (plan revision 8), separate from the views list,
+// with the same module-store + useSyncExternalStore + cross-tab `storage`
+// listener shape as the views store above. The slug is only a preference:
+// `/` renders the view only while it still exists (see screens/Home.tsx), so
+// deleting the home view falls back to the cockpit without any cleanup step.
+// Every storage access is wrapped -- a blocked/full storage degrades to
+// "no home set" (read) or a session-only setting (write), never a throw.
+// ---------------------------------------------------------------------------
+
+const HOME_STORAGE_KEY = "stockpy.custom-views.home:v1";
+
+function loadHomeSlug(): string | null {
+  try {
+    const raw = localStorage.getItem(HOME_STORAGE_KEY);
+    return raw && raw.trim() ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+let homeSlug: string | null = loadHomeSlug();
+const homeListeners = new Set<() => void>();
+
+function notifyHome() {
+  for (const listener of homeListeners) listener();
+}
+
+function subscribeHome(listener: () => void): () => void {
+  homeListeners.add(listener);
+  return () => homeListeners.delete(listener);
+}
+
+function getHomeSnapshot(): string | null {
+  return homeSlug;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key !== HOME_STORAGE_KEY) return;
+    homeSlug = loadHomeSlug();
+    notifyHome();
+  });
+}
+
+/** Sets (slug) or clears (null) the home view. `persisted: false` means the
+ * choice holds for this tab's session only -- callers must say so. */
+export function setHomeSlug(slug: string | null): { persisted: boolean } {
+  homeSlug = slug && slug.trim() ? slug : null;
+  let persisted = true;
+  try {
+    if (homeSlug) localStorage.setItem(HOME_STORAGE_KEY, homeSlug);
+    else localStorage.removeItem(HOME_STORAGE_KEY);
+  } catch {
+    persisted = false;
+  }
+  notifyHome();
+  return { persisted };
+}
+
+/** The saved home slug (may name a view that no longer exists -- resolve it
+ * against `useCustomViews().views` before rendering). */
+export function useHomeSlug(): string | null {
+  return useSyncExternalStore(subscribeHome, getHomeSnapshot);
+}
+
 /** Exposed for tests to reset the shared in-memory store between cases --
  * mirrors help/thresholds.ts's `__resetThresholdsCache`. Necessary because
  * `views` is module-level state: the test-setup's `afterEach` clears real
@@ -412,4 +488,6 @@ export function useCustomViews(): {
 export function __resetCustomViewsForTests() {
   views = loadFromStorage();
   notify();
+  homeSlug = loadHomeSlug();
+  notifyHome();
 }
