@@ -600,8 +600,14 @@ class ProcessingEngine:
                     info.get('regularMarketPrice')
                     or info.get('previousClose')
                     or dto.price
-                    or 0.0
+                    or float('nan')
                 )
+                # A non-positive price is not a price (CONSTRAINT #4): $0 made
+                # `yield_dragged_val > price` award a fabricated +10
+                # "undervalued" Quality Score bump and showed Price_Fund $0.
+                # NaN -> the merge falls back to the technical price.
+                if not price > 0:
+                    price = float('nan')
 
                 # F-01 FIX: Dead inline Gordon block removed.
                 # The inline block incorrectly assigned dto.dividend_growth_rate (e.g. 0.04)

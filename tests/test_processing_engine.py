@@ -955,3 +955,16 @@ class TestUnmeasuredTrendFieldsAreNaN:
         atr = ta.atr(df["High"], df["Low"], df["Close"], length=14)
         expected = df["High"].rolling(22).max().iloc[-1] - 3.0 * atr.iloc[-1]
         assert result["AAPL"]["Chandelier Exit"] == pytest.approx(expected, rel=1e-9)
+
+    def test_zero_price_is_nan_not_a_free_undervalued_bump(self):
+        # A vendor-reported $0 price used to survive as 0.0: any positive
+        # Graham value then beat it (`yield_dragged_val > price`), adding a
+        # fabricated +10 "undervalued" to the Quality Score.
+        engine = ProcessingEngine()
+        zero = engine.calculate_fundamental_metrics({"AAPL": _fund_dto(price=0.0)})["AAPL"]
+        assert math.isnan(zero["Price_Fund"])
+        # Same inputs with no price at all score identically: the $0 adds nothing.
+        missing = engine.calculate_fundamental_metrics({"AAPL": _fund_dto(price=None)})["AAPL"]
+        assert zero["Quality Score"] == missing["Quality Score"]
+        real = engine.calculate_fundamental_metrics({"AAPL": _fund_dto(price=150.0)})["AAPL"]
+        assert real["Price_Fund"] == pytest.approx(150.0)
