@@ -73,9 +73,11 @@ coordinator says passed the preflight.
    - **No `news` field.** None of your tools returns news, so there is nothing
      to source it from: leave it out (the validator rejects a non-empty `news`
      list). This is a permanent, stated gap, not something to fill from memory.
-4. Validate, and fix until clean:
-   `.venv/bin/python3 -m execution.agentic_research validate`
-   (`research_errors` must be empty; theses errors are the Analyst's).
+4. Validate against the same queue, and fix until clean:
+   `.venv/bin/python3 -m execution.agentic_research validate --queue "$QUEUE"`
+   (`$QUEUE` is the queue from step 1: in the cycle the run's snapshot, never
+   the live queue the daemon may have rewritten since; `research_errors` must be
+   empty and `research_required_ok` true; theses errors are the Analyst's).
 5. Tell the operator what's notable: earnings inside the next few days, a
    ratings skew, a fresh 8-K. Don't call any of it a buy or sell signal.
    Inside the unattended cycle, keep this final report to five lines or fewer.

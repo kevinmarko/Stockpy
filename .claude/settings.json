@@ -68,6 +68,17 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "mcp__.*[Rr]obinhood.*__(place_|decline_|cancel_|exercise_).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash .claude/hooks/guard_agentic_orders.sh",
+            "timeout": 15,
+            "onFailure": "block"
+          }
+        ]
       }
     ],
     "PostToolUse": [

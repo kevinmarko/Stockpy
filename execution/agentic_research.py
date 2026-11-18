@@ -19,6 +19,18 @@
 # number with no source, a dangling cite, or a mismatch is an error, so a
 # made-up figure cannot reach the operator's phone as if it were measured.
 #
+# Cite provenance: in an unattended CYCLE run (the run folder holds
+# `cycle.json`) a `file:` cite only counts when the file is exactly what
+# `execution.agentic_inputs.assemble` wrote from captured MCP responses
+# (`verify_assembled`, checked against `inputs/.assembled.json`). An agent with
+# the Write tool could otherwise save `inputs/regime.json` with any number in it
+# and cite that. An unverified file in a cycle run is a thesis error, and the
+# push says "thesis unavailable" for that order. If the verifier cannot be
+# imported, every file counts as unverified there (fail closed). In an ATTENDED
+# run (no `cycle.json`), hand-saved files stay allowed; they are listed in
+# `unverified_cite_files`. Dotfiles (the `.assembled.json` manifest) are never
+# cite sources. `queue:` cites are unaffected.
+#
 # Path grammar (after the `queue:` / `file:<name>:` prefix): dot-separated keys,
 # with `[N]` (list index) or `[field=value]` (first list element whose `field`
 # equals `value`, compared as strings). Example:
@@ -48,6 +60,8 @@ logger = logging.getLogger(__name__)
 RESEARCH_FILENAME = "research.json"
 THESES_FILENAME = "theses.json"
 INPUTS_DIRNAME = "inputs"
+# Present in a run folder only for an unattended cycle run (execution/agentic_cycle.py).
+CYCLE_FILENAME = "cycle.json"
 
 THESIS_MAX_CHARS = 280
 INVALIDATION_MAX_CHARS = 160
@@ -125,8 +139,14 @@ def resolve_path(doc: Any, path: str) -> Any:
     return cur
 
 
-def resolve_cite(cite: Any, queue: Mapping[str, Any], cite_sources: Mapping[str, Any]) -> Tuple[Any, Optional[str]]:
-    """Resolve a ``queue:...`` or ``file:<name>:...`` cite. Returns ``(value, error)``."""
+def resolve_cite(cite: Any, queue: Mapping[str, Any], cite_sources: Mapping[str, Any], *,
+                 rejected_files: Optional[Mapping[str, str]] = None) -> Tuple[Any, Optional[str]]:
+    """Resolve a ``queue:...`` or ``file:<name>:...`` cite. Returns ``(value, error)``.
+
+    ``rejected_files`` maps an ``inputs/`` file name to the reason it may not be
+    cited (a cycle run's file that ``assemble`` did not write); a ``file:``
+    cite to one is an error even when the path resolves.
+    """
     if not isinstance(cite, str) or ":" not in cite:
         return _MISSING, f"cite {cite!r} is not 'queue:<path>' or 'file:<name>:<path>'"
     kind, rest = cite.split(":", 1)
@@ -140,6 +160,8 @@ def resolve_cite(cite: Any, queue: Mapping[str, Any], cite_sources: Mapping[str,
             return _MISSING, f"cite {cite!r}: file name must be a plain *.json name in inputs/"
         if name not in cite_sources:
             return _MISSING, f"cite {cite!r}: inputs/{name} was not saved"
+        if rejected_files and name in rejected_files:
+            return _MISSING, f"inputs/{name} is not a captured tool response ({rejected_files[name]})"
         value = resolve_path(cite_sources[name], path)
     else:
         return _MISSING, f"cite {cite!r}: unknown source {kind!r}"
@@ -324,6 +346,9 @@ def research_symbol_errors(doc: Any, *, today: Optional[date] = None) -> Dict[st
     return out
 
 
+_COVERAGE_PREFIX = "research: no entry for queue symbol(s) "
+
+
 def validate_research(doc: Any, queue: Mapping[str, Any], *,
                       preflight: Optional[Mapping[str, Any]] = None,
                       today: Optional[date] = None) -> List[str]:
@@ -333,24 +358,71 @@ def validate_research(doc: Any, queue: Mapping[str, Any], *,
     Coverage follows :func:`required_coverage`: with this queue's
     ``preflight``, only the symbols of passed intents must have an entry.
     """
+    doc_errors, by_symbol = research_error_parts(doc, queue, preflight=preflight, today=today)
+    # Same order as before the split: queue mismatch / shape, then entries,
+    # then the coverage line (always last when present).
+    coverage = [e for e in doc_errors if e.startswith(_COVERAGE_PREFIX)]
+    errors = [e for e in doc_errors if not e.startswith(_COVERAGE_PREFIX)]
+    for errs in by_symbol.values():
+        errors.extend(errs)
+    return errors + coverage
+
+
+def research_error_parts(doc: Any, queue: Mapping[str, Any], *,
+                         preflight: Optional[Mapping[str, Any]] = None,
+                         today: Optional[date] = None) -> Tuple[List[str], Dict[str, List[str]]]:
+    """``(document_errors, errors_by_symbol)`` for a ``research.json``.
+
+    Document-level: not an object, wrong queue, no ``symbols`` object, and the
+    coverage gap (required symbols with no entry). Per-symbol: as
+    :func:`research_symbol_errors`. :func:`validate_research` is these two
+    flattened.
+    """
     if not isinstance(doc, Mapping):
-        return ["research: not a JSON object"]
+        return ["research: not a JSON object"], {}
     errors = _check_queue_match(doc, queue, "research")
     symbols = doc.get("symbols")
     if not isinstance(symbols, Mapping):
-        return errors + ["research: 'symbols' must be an object keyed by symbol"]
-    for errs in research_symbol_errors(doc, today=today).values():
-        errors.extend(errs)
+        return errors + ["research: 'symbols' must be an object keyed by symbol"], {}
+    by_symbol = research_symbol_errors(doc, today=today)
     _, required = required_coverage(queue, preflight)
     missing = sorted(required - {str(s).upper() for s in symbols})
     if missing:
-        errors.append(f"research: no entry for queue symbol(s) {', '.join(missing)}")
-    return errors
+        errors.append(f"{_COVERAGE_PREFIX}{', '.join(missing)}")
+    return errors, by_symbol
 
 
-def validate_theses(doc: Any, queue: Mapping[str, Any], cite_sources: Mapping[str, Any]) -> Dict[str, List[str]]:
+def research_required_ok(doc: Any, doc_errors: Sequence[str],
+                         by_symbol: Mapping[str, Sequence[str]], required: Set[str]) -> bool:
+    """The research stage verdict for the cycle: ``research.json`` was read,
+    is for this queue, and every REQUIRED symbol has an entry with no errors.
+    Errors on extra (non-required) symbols do not fail it.
+
+    ``doc_errors`` is the document-level list (incl. a missing/unreadable
+    file); any of them fails the verdict, since each one (wrong queue, no
+    ``symbols``, a required symbol with no entry) concerns the required set.
+    """
+    if doc_errors or not isinstance(doc, Mapping):
+        return False
+    symbols = doc.get("symbols")
+    if not isinstance(symbols, Mapping):
+        return False
+    present = {str(s).upper() for s in symbols}
+    if not required <= present:
+        return False
+    # A key that upper-cases to a required symbol ("t" for T) counts as that
+    # symbol's entry, so its errors (incl. "must be upper case") fail it.
+    return not any(by_symbol.get(str(s)) for s in symbols if str(s).upper() in required)
+
+
+def validate_theses(doc: Any, queue: Mapping[str, Any], cite_sources: Mapping[str, Any], *,
+                    rejected_files: Optional[Mapping[str, str]] = None) -> Dict[str, List[str]]:
     """Errors in an Analyst ``theses.json``, keyed by ``client_order_id``
-    (``"_doc"`` for document-level problems). An empty dict means clean."""
+    (``"_doc"`` for document-level problems). An empty dict means clean.
+
+    ``rejected_files`` (``{name: reason}``): ``inputs/`` files that may not be
+    cited (a cycle run's files that ``assemble`` did not write); a driver
+    citing one is an error, see :func:`resolve_cite`."""
     out: Dict[str, List[str]] = {}
 
     def err(key: str, msg: str) -> None:
@@ -415,7 +487,8 @@ def validate_theses(doc: Any, queue: Mapping[str, Any], cite_sources: Mapping[st
                 if name not in gaps:
                     err(coid, f"driver {name!r} is missing/NaN but not listed in data_gaps")
                 continue
-            source, cite_err = resolve_cite(d.get("cite"), queue, cite_sources)
+            source, cite_err = resolve_cite(d.get("cite"), queue, cite_sources,
+                                            rejected_files=rejected_files)
             if cite_err:
                 err(coid, f"driver {name!r}: {cite_err}")
             elif not values_match(value, source):
@@ -465,19 +538,57 @@ def earnings_dates_from_research(doc: Any) -> Dict[str, Optional[date]]:
 
 
 def load_cite_sources(run_dir: Path) -> Tuple[Dict[str, Any], List[str]]:
-    """Every ``inputs/*.json`` the agents saved, by file name."""
+    """Every ``inputs/*.json`` the agents saved, by file name.
+
+    Dotfiles are never cite sources: ``pathlib`` globs match them, and
+    ``inputs/.assembled.json`` is the assemble manifest, not a tool response.
+    """
     sources: Dict[str, Any] = {}
     errors: List[str] = []
     inputs = run_dir / INPUTS_DIRNAME
     if not inputs.is_dir():
         return sources, errors
     for p in sorted(inputs.glob("*.json")):
+        if p.name.startswith(".") or not p.is_file():
+            continue
         data, e = _read_json(p)
         if e:
             errors.append(f"inputs/{e}")
         else:
             sources[p.name] = data
     return sources, errors
+
+
+def is_cycle_run(run_dir: Path) -> bool:
+    """True for an unattended cycle's run folder (it holds ``cycle.json``)."""
+    try:
+        return (run_dir / CYCLE_FILENAME).exists()
+    except OSError:
+        return False
+
+
+def unverified_cite_files(run_dir: Path, names: Sequence[str]) -> Dict[str, str]:
+    """``{name: reason}`` for the ``inputs/`` files that are not exactly what
+    ``execution.agentic_inputs.assemble`` wrote from captured MCP responses.
+
+    Uses ``agentic_inputs.verify_assembled(run_dir, name)`` (None = verified).
+    Fails closed: if the verifier cannot be imported or raises, the file counts
+    as unverified with that reason. Never raises.
+    """
+    try:
+        from execution.agentic_inputs import verify_assembled
+    except Exception as exc:  # noqa: BLE001 -- no verifier = nothing is verified
+        reason = f"assemble manifest verifier unavailable ({type(exc).__name__})"
+        return {n: reason for n in names}
+    out: Dict[str, str] = {}
+    for n in names:
+        try:
+            reason = verify_assembled(run_dir, n)
+        except Exception as exc:  # noqa: BLE001 -- a crashing check is not a pass
+            reason = f"verification failed ({type(exc).__name__})"
+        if reason is not None:
+            out[n] = str(reason) or "not verified"
+    return out
 
 
 def _preflight_for(queue: Mapping[str, Any], output_dir: Optional[Any]) -> Optional[Mapping[str, Any]]:
@@ -498,8 +609,16 @@ def load_run_artifacts(queue: Mapping[str, Any], output_dir: Optional[Any] = Non
 
     Returns ``{"research", "theses", "research_errors", "thesis_errors",
     "valid_thesis_ids", "input_errors", "required_client_order_ids",
-    "missing_thesis_ids", "valid_research_symbols", "has_preflight"}``; a
+    "missing_thesis_ids", "valid_research_symbols", "has_preflight",
+    "research_doc_errors", "research_errors_by_symbol", "required_symbols",
+    "research_required_ok", "is_cycle_run", "unverified_cite_files"}``; a
     missing file is reported as an error and its document is ``None``.
+
+    ``research_required_ok`` is the research stage verdict in code (see
+    :func:`research_required_ok`); ``research_errors`` stays the flat list.
+    ``unverified_cite_files``: ``inputs/`` files ``assemble`` did not write
+    (or that changed since). In a cycle run citing one is a thesis error; in an
+    attended run it is only reported.
 
     ``preflight`` defaults to this queue's ``preflight.json`` on disk (pass
     ``None`` to ignore it): with one, only its passed intents must be covered
@@ -512,13 +631,23 @@ def load_run_artifacts(queue: Mapping[str, Any], output_dir: Optional[Any] = Non
         preflight = _preflight_for(queue, output_dir)
     today = today or _today_et()
     sources, input_errors = load_cite_sources(run_dir)
+    unverified = unverified_cite_files(run_dir, sorted(sources))
+    cycle_run = is_cycle_run(run_dir)
     research, r_err = _read_json(run_dir / RESEARCH_FILENAME)
     theses, t_err = _read_json(run_dir / THESES_FILENAME)
-    research_errors = ([r_err] if r_err
-                       else validate_research(research, queue, preflight=preflight, today=today))
-    thesis_errors = {"_doc": [t_err]} if t_err else validate_theses(theses, queue, sources)
+    if r_err:
+        research_doc_errors, research_by_symbol = [r_err], {}
+        research_errors = [r_err]
+    else:
+        research_doc_errors, research_by_symbol = research_error_parts(
+            research, queue, preflight=preflight, today=today)
+        research_errors = validate_research(research, queue, preflight=preflight, today=today)
+    # Cycle run: a file the agents wrote themselves may not back a number.
+    thesis_errors = ({"_doc": [t_err]} if t_err else
+                     validate_theses(theses, queue, sources,
+                                     rejected_files=unverified if cycle_run else None))
     valid_ids = valid_thesis_ids(theses, thesis_errors) if not t_err else []
-    required_ids, _ = required_coverage(queue, preflight)
+    required_ids, required_syms = required_coverage(queue, preflight)
 
     valid_symbols: List[str] = []
     if not r_err and isinstance(research, Mapping) and isinstance(research.get("symbols"), Mapping) \
@@ -536,6 +665,13 @@ def load_run_artifacts(queue: Mapping[str, Any], output_dir: Optional[Any] = Non
         "required_client_order_ids": required_ids,
         "missing_thesis_ids": [c for c in required_ids if c not in valid_ids],
         "valid_research_symbols": valid_symbols,
+        "research_doc_errors": research_doc_errors,
+        "research_errors_by_symbol": research_by_symbol,
+        "required_symbols": sorted(required_syms),
+        "research_required_ok": (not r_err and research_required_ok(
+            research, research_doc_errors, research_by_symbol, required_syms)),
+        "is_cycle_run": cycle_run,
+        "unverified_cite_files": sorted(unverified),
     }
 
 
@@ -565,6 +701,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "has_preflight": res["has_preflight"],
         "required_client_order_ids": res["required_client_order_ids"],
         "missing_thesis_ids": res["missing_thesis_ids"],
+        "research_doc_errors": res["research_doc_errors"],
+        "research_errors_by_symbol": res["research_errors_by_symbol"],
+        "required_symbols": res["required_symbols"],
+        "research_required_ok": res["research_required_ok"],
+        "is_cycle_run": res["is_cycle_run"],
+        "unverified_cite_files": res["unverified_cite_files"],
     }, indent=2, sort_keys=True))
     return 0 if ok else 1
 

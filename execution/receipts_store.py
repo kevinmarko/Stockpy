@@ -37,11 +37,17 @@
 #     the same day is recognised as already-placed.
 #
 # Everything is dead-letter resilient (CONSTRAINT #6): blank/corrupt JSONL lines
-# are skipped on read (logged at DEBUG), reconciliation never raises (returns an
+# are skipped on read (logged at DEBUG; a non-UTF-8 line at WARNING — the file
+# is decoded line by line, so one bad byte loses one line, never the ledger),
+# reconciliation never raises (returns an
 # error-shaped report with ok=False on any failure), and the append helpers
 # never raise on I/O: they return True on a durable write and False otherwise,
 # so the skill's one-liners can exit non-zero and stop instead of carrying on
-# with an unrecorded placement.
+# with an unrecorded placement. The tolerant readers return ``[]`` for a ledger
+# that exists but can't be read; ``read_placed_ledger_checked`` /
+# ``read_approval_events_checked`` return ``(records, error)`` so a caller that
+# gates an order on the ledger can fail closed instead (agentic preflight,
+# 2026-11-18 review fix).
 #
 # The one thing that DOES raise is an unresolvable output directory: with no
 # explicit `output_dir` and no importable `settings`, `_resolve_output_dir`
@@ -69,7 +75,7 @@ import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from execution.dryrun_markers import dry_run_reason, is_dry_run_client_order_id
 
@@ -133,21 +139,35 @@ def _resolve_output_dir(output_dir: Optional[Any]) -> Path:
 # JSONL read helper (tolerant of blank / corrupt lines)
 # ---------------------------------------------------------------------------
 
-def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
-    """Parse a JSONL file into a list of dicts, skipping blank/corrupt lines.
+def _read_jsonl_checked(path: Path) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Parse a JSONL file into ``(records, error)``.
 
-    Never raises: a missing file yields ``[]``; a malformed line is logged at
-    DEBUG and skipped so one bad line never voids the whole ledger.
+    ``error`` is ``None`` when the file was read (or is absent: a missing
+    ledger is an honest empty one), and a short ``"<ExcType>: <message>"``
+    string when the path exists but can't be opened or read (a permission
+    error, a directory where the file should be, any other ``OSError``) —
+    ``records`` is then ``[]`` and means "unknown", NOT "nothing recorded".
+
+    The file is read as bytes and decoded LINE BY LINE, so one undecodable
+    byte (a torn write, a stray editor encoding) loses only the line it sits
+    on (logged at WARNING), never the whole ledger. Blank lines are skipped;
+    a line that is not valid JSON or not a JSON object is skipped and logged
+    at DEBUG (a line torn by an older crash is expected to look like that).
     """
-    if not path.exists():
-        return []
-    records: List[Dict[str, Any]] = []
     try:
-        text = path.read_text(encoding="utf-8")
-    except Exception as exc:
-        logger.debug("receipts_store: could not read %s (%s)", path, exc)
-        return []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return [], None
+    except Exception as exc:  # noqa: BLE001 -- reported to the caller, never raised
+        return [], f"{type(exc).__name__}: {exc}"
+    records: List[Dict[str, Any]] = []
+    for lineno, raw in enumerate(data.split(b"\n"), start=1):
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            logger.warning("receipts_store: skipping undecodable (non-UTF-8) line %d in %s (%s)",
+                           lineno, path, exc)
+            continue
         stripped = line.strip()
         if not stripped:
             continue
@@ -160,6 +180,20 @@ def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
             records.append(obj)
         else:
             logger.debug("receipts_store: skipping non-object line %d in %s", lineno, path)
+    return records, None
+
+
+def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
+    """Tolerant :func:`_read_jsonl_checked`: the records alone.
+
+    Never raises: a missing file yields ``[]``; a malformed or undecodable
+    line is skipped so one bad line never voids the whole ledger. An existing
+    file that can't be read also yields ``[]`` (logged at WARNING) — callers
+    that must not read that as "empty" use the ``*_checked`` readers.
+    """
+    records, error = _read_jsonl_checked(path)
+    if error is not None:
+        logger.warning("receipts_store: could not read %s (%s)", path, error)
     return records
 
 
@@ -213,6 +247,21 @@ def read_placed_ledger(output_dir: Optional[Any] = None) -> List[Dict[str, Any]]
     """
     path = _resolve_output_dir(output_dir) / PLACED_FILENAME
     return _read_jsonl(path)
+
+
+def read_placed_ledger_checked(output_dir: Optional[Any] = None
+                               ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """:func:`read_placed_ledger` that says whether the ledger could be read.
+
+    Returns ``(records, error)``: ``error`` is ``None`` when the file is fine
+    or absent, else a short reason (the file exists but can't be opened or
+    read) and ``records`` is ``[]`` — unknown, not empty. Callers that gate an
+    order on the ledger (the agentic preflight's same-day dedup, its pending
+    reservation) must fail closed on an error. Bad lines are skipped one at a
+    time exactly as in the tolerant reader. An unresolvable output directory
+    raises ``RuntimeError`` (a setup error, as everywhere in this module).
+    """
+    return _read_jsonl_checked(_resolve_output_dir(output_dir) / PLACED_FILENAME)
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +504,13 @@ def read_approval_events(output_dir: Optional[Any] = None) -> List[Dict[str, Any
     return _read_jsonl(_resolve_output_dir(output_dir) / APPROVALS_FILENAME)
 
 
+def read_approval_events_checked(output_dir: Optional[Any] = None
+                                 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """:func:`read_approval_events` as ``(records, error)``; same contract as
+    :func:`read_placed_ledger_checked` (``error`` ``None`` = fine or absent)."""
+    return _read_jsonl_checked(_resolve_output_dir(output_dir) / APPROVALS_FILENAME)
+
+
 def latest_approval_states(output_dir: Optional[Any] = None) -> Dict[str, Dict[str, Any]]:
     """Return ``{approval_id: latest event}`` — the last line per id wins."""
     latest: Dict[str, Dict[str, Any]] = {}
@@ -490,21 +546,28 @@ def already_placed(
     ``symbol``/``side`` on the given UTC date (default: today).
 
     Uses the ``dedup_key`` contract, so it is robust to the 60s
-    ``client_order_id`` bucketing. A read failure of an existing ledger returns
-    ``False`` (the operator is prompted rather than silently skipped), but an
-    unresolvable output directory raises ``RuntimeError``: answering "not
-    placed" about a ledger we could not even locate is how a duplicate order
-    gets sent.
+    ``client_order_id`` bucketing. A read failure of an existing ledger still
+    returns ``False`` — this helper serves the ATTENDED path, where every
+    order waits for the operator's per-trade confirmation, so "not placed"
+    means "ask the operator" rather than "skip silently" — but it is now
+    logged at WARNING (it was DEBUG) so it can't pass unnoticed. Unattended
+    callers that gate an order on the ledger use
+    :func:`read_placed_ledger_checked` and fail closed instead (the agentic
+    preflight blocks the run). An unresolvable output directory raises
+    ``RuntimeError``: answering "not placed" about a ledger we could not even
+    locate is how a duplicate order gets sent.
     """
     out_dir = _resolve_output_dir(output_dir)
     try:
         key = make_dedup_key(symbol, side, on_date)
-        for rec in read_placed_ledger(out_dir):
-            if rec.get("dedup_key") == key:
-                return True
-        return False
+        records, error = read_placed_ledger_checked(out_dir)
+        if error is not None:
+            logger.warning("receipts_store: placed ledger in %s is unreadable (%s); already_placed "
+                           "answers False and the operator must confirm", out_dir, error)
+            return False
+        return any(rec.get("dedup_key") == key for rec in records)
     except Exception as exc:
-        logger.debug("receipts_store: already_placed check failed (%s); returning False", exc)
+        logger.warning("receipts_store: already_placed check failed (%s); returning False", exc)
         return False
 
 

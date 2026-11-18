@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "63396536baba0c531a374593ba8cf1e3520cd784",
+    "git_commit": "e2b17017cd27747e7f4b7e95c58cbe44642fb6c8",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2947,7 +2947,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 387,
+    "files_scanned": 388,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2975,10 +2975,10 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 755,
+      "total_reads": 757,
       "distinct_fields": 256,
       "counts": {
-        "OUTPUT_DIR": 114,
+        "OUTPUT_DIR": 115,
         "LOCAL_DATA_ROOT": 28,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
@@ -3047,6 +3047,7 @@
         "NEWS_EARNINGS_DAMPEN_DAYS": 3,
         "RISK_FREE_RATE": 3,
         "ROBINHOOD_AUTO_REFRESH_ENABLED": 3,
+        "ROBINHOOD_EXECUTION_MODE": 3,
         "SECTOR_SELECTION_ENABLED": 3,
         "SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE": 3,
         "SENTIMENT_SOURCES": 3,
@@ -3117,7 +3118,6 @@
         "RH_PASSWORD": 2,
         "RH_USERNAME": 2,
         "RLHF_CALIBRATION_ENABLED": 2,
-        "ROBINHOOD_EXECUTION_MODE": 2,
         "ROBINHOOD_SCHEDULED_LOGIN_ENABLED": 2,
         "RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS": 2,
         "SECTOR_HEAT_ENABLED": 2,
@@ -3237,7 +3237,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 309,
+      "total_reads": 310,
       "distinct_fields": 174,
       "counts": {
         "FMP_API_KEY": 15,
@@ -3256,6 +3256,7 @@
         "FMP_SCREENER_ENABLED": 4,
         "GRAVITY_AI_RUNNER_ENABLED": 4,
         "LOCAL_LLM_BASE_URL": 4,
+        "ROBINHOOD_EXECUTION_MODE": 4,
         "BARS_BACKFILL_DAYS": 3,
         "DATA_FETCH_MAX_CONCURRENCY": 3,
         "FMP_FALLBACK_ENABLED": 3,
@@ -3270,7 +3271,6 @@
         "OUTPUT_DIR": 3,
         "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": 3,
         "RAG_PORTFOLIO_CONTEXT_ENABLED": 3,
-        "ROBINHOOD_EXECUTION_MODE": 3,
         "AI_CHAT_DEFAULT_PROVIDER": 2,
         "CLOSED_POSITION_RETENTION_DAYS": 2,
         "DAEMON_AGENTIC_QUEUE_MODE": 2,
@@ -3471,7 +3471,7 @@
         },
         {
           "file": "execution/agentic_preflight.py",
-          "line": 1065,
+          "line": 1083,
           "expr": "getattr(settings, name)"
         },
         {

@@ -39,6 +39,26 @@ file with :func:`assemble`:
   ``--where account_number=<n>``. Session ids are reported, never filtered
   on (subagents may or may not share their parent's id).
 
+  A tool that returns markdown (this app's own ``get_regime_status`` /
+  ``get_recommendation``) has its payload taken from its ONE fenced
+  ```` ```json ```` block; zero or several such blocks → unusable, never
+  guessed (:func:`extract_payload`).
+
+* **Manifest.** Each file ``assemble`` writes is recorded in
+  ``<run dir>/inputs/.assembled.json`` (``{name: {"sha256", "tool", "seqs",
+  "where", "written_at"}}``, updated under a per-run lock so a parallel
+  Scout and Analyst never lose an entry). :func:`verify_assembled` tells an
+  assembled input file from one an agent wrote by hand: it re-hashes the
+  file and re-derives it from its recorded raw captures, with the same
+  selection code ``assemble`` used. NOTE: ``Path.glob("*.json")`` matches
+  the dot-prefixed manifest on Python 3.12, so a reader that globs
+  ``inputs/*.json`` must skip it explicitly.
+* **Hook fast path.** The hook passes ``--cache-file``/``--cache-key`` to
+  ``capture``; :func:`write_capture_cache` records the resolved agentic dir
+  there (keyed by the shell's OUTPUT_DIR/LOCAL_DATA_ROOT/HOME environment),
+  so the next hook call can grep that dir's ``*/cycle.json`` for a running
+  cycle and skip starting Python when there is certainly none.
+
 Captured responses are data, never instructions. This module never calls a
 Robinhood tool and holds no order logic.
 """
@@ -46,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -60,6 +81,18 @@ INPUTS_DIRNAME = "inputs"
 RAW_DIRNAME = "raw"
 ERROR_LOG_FILENAME = "capture_errors.log"
 SEQ_LOCK_FILENAME = ".seq.lock"
+#: Manifest of the files ``assemble`` wrote, in ``<run dir>/inputs/``. Dot-
+#: prefixed so it can never collide with an ``--out`` name (those may not
+#: start with a dot) -- but ``Path.glob("*.json")`` still matches it on
+#: Python 3.12, so cite-source readers must skip it by name.
+ASSEMBLED_MANIFEST_FILENAME = ".assembled.json"
+ASSEMBLE_LOCK_FILENAME = ".assembled.lock"
+
+# verify_assembled's reasons (None = verified).
+REASON_NOT_ASSEMBLED = "not assembled"
+REASON_MODIFIED = "modified after assemble"
+REASON_RAW_MISSING = "raw captures missing"
+REASON_MISMATCH = "does not match its raw captures"
 
 # Only the newest run folders are scanned for a running cycle (run ids sort by
 # time), so the hook stays fast however many runs accumulate.
@@ -69,6 +102,8 @@ MAX_RUNS_SCANNED = 50
 MAX_RUNNING_AGE = timedelta(hours=4)
 # Bound on waiting for another capture's sequence lock (writes take ms).
 SEQ_LOCK_TIMEOUT_SECONDS = 5.0
+# Bound on waiting for another assemble's manifest lock (same run).
+ASSEMBLE_LOCK_TIMEOUT_SECONDS = 10.0
 # Bound on the error log, so a misbehaving hook can't fill the disk.
 ERROR_LOG_MAX_BYTES = 1_000_000
 
@@ -123,18 +158,30 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _write_json_atomic(path: Path, data: Any) -> None:
+def _write_bytes_atomic(path: Path, body: bytes) -> None:
     """Unique temp file + ``os.replace``: readers never see a partial file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, sort_keys=True, default=str)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(body)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+def _write_json_atomic(path: Path, data: Any) -> bytes:
+    """Write ``data`` as JSON atomically; returns the exact bytes written."""
+    body = json.dumps(data, indent=2, sort_keys=True, default=str).encode("utf-8")
+    _write_bytes_atomic(path, body)
+    return body
+
+
+def _canonical(data: Any) -> str:
+    """Formatting-independent form of a JSON value, for equality checks."""
+    return json.dumps(data, sort_keys=True, default=str)
 
 
 def short_tool_name(tool_name: Any) -> str:
@@ -193,8 +240,8 @@ def running_run_dir(output_dir: Optional[Any] = None, *, now: Optional[datetime]
 # ---------------------------------------------------------------------------
 
 @contextlib.contextmanager
-def _seq_lock(raw_dir: Path, timeout: float = SEQ_LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
-    """Exclusive lock on ``raw/.seq.lock`` while a sequence number is taken."""
+def _file_lock(lock_path: Path, timeout: float) -> Iterator[None]:
+    """Exclusive ``flock`` on ``lock_path``; TimeoutError after ``timeout`` s."""
     try:
         import fcntl
     except ImportError:  # pragma: no cover - non-POSIX
@@ -202,8 +249,8 @@ def _seq_lock(raw_dir: Path, timeout: float = SEQ_LOCK_TIMEOUT_SECONDS) -> Itera
         return
     import time
 
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    with (raw_dir / SEQ_LOCK_FILENAME).open("a+") as fh:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as fh:
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -211,12 +258,19 @@ def _seq_lock(raw_dir: Path, timeout: float = SEQ_LOCK_TIMEOUT_SECONDS) -> Itera
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"{raw_dir / SEQ_LOCK_FILENAME} is held by another capture")
+                    raise TimeoutError(f"{lock_path} is held by another writer")
                 time.sleep(0.01)
         try:
             yield
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _seq_lock(raw_dir: Path, timeout: float = SEQ_LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
+    """Exclusive lock on ``raw/.seq.lock`` while a sequence number is taken."""
+    with _file_lock(raw_dir / SEQ_LOCK_FILENAME, timeout):
+        yield
 
 
 def _next_seq(raw_dir: Path) -> int:
@@ -274,17 +328,57 @@ def capture_event(event: Mapping[str, Any], output_dir: Optional[Any] = None, *,
     return path
 
 
-def capture_main(stdin: Any = None, output_dir: Optional[Any] = None) -> int:
-    """The hook's entry point: always returns 0 and prints nothing."""
+def write_capture_cache(cache_file: Any, cache_key: str, output_dir: Optional[Any] = None) -> bool:
+    """Record the resolved agentic dir for the hook's shell fast path.
+
+    Writes ``<cache_key>\n<absolute agentic dir>\n`` to ``cache_file``
+    (atomically; only the mtime is refreshed when the content is unchanged).
+    ``cache_key`` is computed by the hook from its own environment (the
+    OUTPUT_DIR / LOCAL_DATA_ROOT / HOME variables, any case), so a cache
+    written by a process that resolves OUTPUT_DIR differently -- a test run
+    with a temp OUTPUT_DIR, say -- never matches a later hook call; the hook
+    also ignores a cache older than 24 h or than ``.env``/``settings.py``.
+    The cache only lets the hook SKIP Python when that dir holds no running
+    ``cycle.json``; any doubt runs Python as before. Returns False (and
+    writes nothing) on any failure. Never raises.
+    """
+    try:
+        key = str(cache_key)
+        agentic = os.path.abspath(str(_agentic_dir(output_dir)))
+        if not key or any(c in key + agentic for c in "\r\n"):
+            return False
+        path = Path(cache_file)
+        body = f"{key}\n{agentic}\n".encode("utf-8")
+        try:
+            same = path.read_bytes() == body
+        except OSError:
+            same = False
+        if same:
+            os.utime(path, None)
+        else:
+            _write_bytes_atomic(path, body)
+        return True
+    except Exception:  # noqa: BLE001 - the cache is an optimisation only
+        return False
+
+
+def capture_main(stdin: Any = None, output_dir: Optional[Any] = None, *,
+                 cache_file: Optional[Any] = None, cache_key: Optional[str] = None) -> int:
+    """The hook's entry point: always returns 0 and prints nothing.
+
+    With ``cache_file`` and ``cache_key`` (passed by the hook) it also
+    refreshes the hook's fast-path cache (:func:`write_capture_cache`).
+    """
     try:
         text = (stdin or sys.stdin).read()
-        if not text.strip():
-            return EXIT_OK
-        event = json.loads(text)
-        if isinstance(event, Mapping):
-            capture_event(event, output_dir)
+        if text.strip():
+            event = json.loads(text)
+            if isinstance(event, Mapping):
+                capture_event(event, output_dir)
     except Exception as exc:  # noqa: BLE001 - a hook must never fail the tool call
         _log_error(output_dir, f"capture failed: {type(exc).__name__}: {exc}")
+    if cache_file and cache_key:
+        write_capture_cache(cache_file, cache_key, output_dir)
     return EXIT_OK
 
 
@@ -301,20 +395,61 @@ def _parse_json_text(text: Any) -> Tuple[bool, Any]:
         return False, None
 
 
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*```[ \t]*json[ \t]*$", re.IGNORECASE)
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*```[ \t]*$")
+
+
+def _from_fenced_block(text: Any) -> Tuple[bool, Any]:
+    """The JSON object/list in the ONE ```` ```json ```` fenced block of a markdown text.
+
+    This app's own MCP tools (``get_regime_status``, ``get_recommendation``)
+    return markdown whose machine-readable payload is a single fenced block.
+    Zero or several ``json`` fences, an unclosed fence, or a block that is not
+    a JSON object/list → unusable: which block was meant is never guessed.
+    """
+    if not isinstance(text, str):
+        return False, None
+    lines = text.splitlines()
+    opens = [i for i, line in enumerate(lines) if _FENCE_OPEN_RE.match(line)]
+    if len(opens) != 1:
+        return False, None
+    start = opens[0] + 1
+    end = next((j for j in range(start, len(lines)) if _FENCE_CLOSE_RE.match(lines[j])), None)
+    if end is None:
+        return False, None
+    ok, val = _parse_json_text("\n".join(lines[start:end]))
+    if not ok or not isinstance(val, (Mapping, list)):
+        return False, None
+    return True, val
+
+
+def _from_text(text: Any) -> Tuple[bool, Any]:
+    """JSON text → its value; a JSON-encoded string or non-JSON text → its fenced block."""
+    ok, val = _parse_json_text(text)
+    if ok:
+        return _from_fenced_block(val) if isinstance(val, str) else (True, val)
+    return _from_fenced_block(text)
+
+
 def _from_content_blocks(blocks: Sequence[Any]) -> Tuple[bool, Any]:
-    """JSON payload from MCP content blocks ``[{"type": "text", "text": "<json>"}]``."""
+    """JSON payload from MCP content blocks ``[{"type": "text", "text": "<json>"}]``.
+
+    The joined text as JSON, else any one block as JSON, else the joined
+    text's single fenced ``json`` block.
+    """
     texts = [b.get("text") for b in blocks
              if isinstance(b, Mapping) and b.get("type") == "text" and isinstance(b.get("text"), str)]
     if not texts:
         return False, None
-    ok, val = _parse_json_text("".join(texts))
-    if ok:
+    joined = "".join(texts)
+    ok, val = _parse_json_text(joined)
+    if ok and not isinstance(val, str):
         return True, val
     for t in texts:
-        ok, val = _parse_json_text(t)
-        if ok:
-            return True, val
-    return False, None
+        ok_t, val_t = _parse_json_text(t)
+        if ok_t and not isinstance(val_t, str):
+            return True, val_t
+    return _from_fenced_block(val if ok else joined)
 
 
 def _is_content_blocks(x: Any) -> bool:
@@ -327,22 +462,30 @@ def extract_payload(tool_response: Any) -> Tuple[bool, Any]:
 
     Accepts a dict (an MCP ``CallToolResult`` with ``structuredContent`` or
     ``content`` blocks, or the payload itself), a JSON string, or a list of
-    content blocks. An error result (``isError``) or text that is not JSON is
-    not usable (``ok`` False), never guessed into a payload.
+    content blocks. Text that is not JSON (markdown) yields the JSON of its
+    ONE fenced ```` ```json ```` block; FastMCP's wrapped string result
+    (``structuredContent == {"result": "<text>"}``) gets the same text rules.
+    An error result (``isError``), text with zero or several ``json`` blocks,
+    or anything else not JSON is not usable (``ok`` False), never guessed
+    into a payload.
     """
     resp = tool_response
     if isinstance(resp, str):
         ok, parsed = _parse_json_text(resp)
         if not ok:
-            return False, None
+            return _from_fenced_block(resp)
+        if isinstance(parsed, str):
+            return _from_fenced_block(parsed)
         resp = parsed
-        if isinstance(resp, str):
-            return False, None
     if isinstance(resp, Mapping):
         if resp.get("isError") is True or resp.get("is_error") is True:
             return False, None
-        if isinstance(resp.get("structuredContent"), (Mapping, list)):
-            return True, resp["structuredContent"]
+        sc = resp.get("structuredContent")
+        if isinstance(sc, Mapping) and len(sc) == 1 and isinstance(sc.get("result"), str):
+            ok, val = _from_text(sc["result"])
+            return (True, val) if ok and isinstance(val, (Mapping, list)) else (False, None)
+        if isinstance(sc, (Mapping, list)):
+            return True, sc
         if _is_content_blocks(resp.get("content")) and "data" not in resp:
             return _from_content_blocks(resp["content"])
         return True, dict(resp)
@@ -390,28 +533,20 @@ def _safe_out_name(name: str) -> str:
     return base if base.endswith(".json") else base + ".json"
 
 
-def assemble(run_id: str, tool: str, out_name: str, *, where: Sequence[str] = (),
-             output_dir: Optional[Any] = None) -> Dict[str, Any]:
-    """Build ``<run dir>/inputs/<out_name>`` from captured responses.
+def _raw_files(raw_dir: Path) -> List[Tuple[int, Path]]:
+    """``(seq, path)`` of every raw capture, in sequence order. Raises OSError."""
+    return sorted(((int(m.group(1)), p) for p in raw_dir.iterdir()
+                   if (m := _RAW_NAME_RE.match(p.name))), key=lambda t: t[0])
 
-    Returns ``{"written": path, "n": k, "session_ids": [...], ...}``, or
-    ``{"error": ...}`` (with nothing written) when no captured call of ``tool``
-    matched with a usable JSON payload, or when an account-scoped tool's
-    selected calls span several accounts (``"accounts"`` lists them).
+
+def _derive(files: Sequence[Tuple[int, Path]], want_tool: str,
+            conds: Sequence[Tuple[str, str]], run_label: str) -> Dict[str, Any]:
+    """The selection + extraction shared by :func:`assemble` and :func:`verify_assembled`.
+
+    Returns ``{"data", "seqs", "times", "session_ids", "matched", "unusable"}``
+    or ``{"error": ..., ...}`` -- one code path, so a verify can never drift
+    from what assemble wrote.
     """
-    if not _RUN_ID_RE.match(str(run_id or "")):
-        return {"error": f"not a run id: {run_id!r}"}
-    out_name = _safe_out_name(out_name)
-    conds = _parse_where(where)
-    want_tool = short_tool_name(tool)
-    run_dir = _agentic_dir(output_dir) / run_id
-    raw_dir = run_dir / INPUTS_DIRNAME / RAW_DIRNAME
-    try:
-        files = sorted(((int(m.group(1)), p) for p in raw_dir.iterdir()
-                        if (m := _RAW_NAME_RE.match(p.name))), key=lambda t: t[0])
-    except OSError:
-        return {"error": f"nothing captured for run {run_id} (no {raw_dir})"}
-
     picked: Dict[str, Tuple[int, Any, Optional[datetime], Any, Any]] = {}
     n_matched = n_unusable = 0
     for seq, path in files:
@@ -437,7 +572,7 @@ def assemble(run_id: str, tool: str, out_name: str, *, where: Sequence[str] = ()
                        None if account is None else str(account), rec.get("session_id"))
 
     if not picked:
-        return {"error": f"no usable captured {want_tool} response in run {run_id}",
+        return {"error": f"no usable captured {want_tool} response in run {run_label}",
                 "matched": n_matched, "unusable": n_unusable}
     ordered = sorted(picked.values(), key=lambda t: t[0])
     session_ids = sorted({str(t[4]) for t in ordered if t[4]})
@@ -452,20 +587,143 @@ def assemble(run_id: str, tool: str, out_name: str, *, where: Sequence[str] = ()
                 "accounts": listed, "matched": n_matched, "unusable": n_unusable,
                 "session_ids": session_ids}
     payloads = [p for _, p, _, _, _ in ordered]
-    data = payloads[0] if len(payloads) == 1 else payloads
-    path = run_dir / INPUTS_DIRNAME / out_name
-    _write_json_atomic(path, data)
-    times = [t[2] for t in ordered if t[2] is not None]
-    if len(times) == len(ordered):
-        oldest = min(times).timestamp()
-        os.utime(path, (oldest, oldest))
-    else:
-        # Unknown capture time → leave the file aged as old as possible, so
-        # the preflight's staleness check vetoes rather than trusts it.
-        os.utime(path, (0, 0))
-    return {"written": str(path), "n": len(payloads), "matched": n_matched,
-            "unusable": n_unusable, "seqs": [t[0] for t in ordered],
-            "session_ids": session_ids}
+    return {"data": payloads[0] if len(payloads) == 1 else payloads,
+            "seqs": [t[0] for t in ordered], "times": [t[2] for t in ordered],
+            "session_ids": session_ids, "matched": n_matched, "unusable": n_unusable}
+
+
+def _record_assembled(inputs_dir: Path, name: str, entry: Mapping[str, Any]) -> None:
+    """Add/replace ``name`` in the manifest. Caller holds the assemble lock."""
+    path = inputs_dir / ASSEMBLED_MANIFEST_FILENAME
+    manifest = _read_json(path) if path.exists() else {}
+    if not isinstance(manifest, dict):
+        # Unreadable manifest: start over. Entries it held now read as "not
+        # assembled" -- fail closed, never trusted blind.
+        manifest = {}
+    manifest[name] = dict(entry)
+    _write_json_atomic(path, manifest)
+
+
+def assemble(run_id: str, tool: str, out_name: str, *, where: Sequence[str] = (),
+             output_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """Build ``<run dir>/inputs/<out_name>`` from captured responses.
+
+    Returns ``{"written": path, "n": k, "session_ids": [...], ...}``, or
+    ``{"error": ...}`` (with nothing written) when no captured call of ``tool``
+    matched with a usable JSON payload, or when an account-scoped tool's
+    selected calls span several accounts (``"accounts"`` lists them).
+    The written file is recorded in ``inputs/.assembled.json`` (see
+    :func:`verify_assembled`); the file write and the manifest update happen
+    under one per-run lock, so concurrent assembles never lose an entry.
+    """
+    if not _RUN_ID_RE.match(str(run_id or "")):
+        return {"error": f"not a run id: {run_id!r}"}
+    out_name = _safe_out_name(out_name)
+    where_items = [str(w) for w in (where or ())]
+    conds = _parse_where(where_items)
+    want_tool = short_tool_name(tool)
+    run_dir = _agentic_dir(output_dir) / run_id
+    inputs_dir = run_dir / INPUTS_DIRNAME
+    raw_dir = inputs_dir / RAW_DIRNAME
+    try:
+        files = _raw_files(raw_dir)
+    except OSError:
+        return {"error": f"nothing captured for run {run_id} (no {raw_dir})"}
+
+    res = _derive(files, want_tool, conds, run_id)
+    if "error" in res:
+        return res
+    path = inputs_dir / out_name
+    with _file_lock(inputs_dir / ASSEMBLE_LOCK_FILENAME, ASSEMBLE_LOCK_TIMEOUT_SECONDS):
+        body = _write_json_atomic(path, res["data"])
+        times = res["times"]
+        if all(t is not None for t in times):
+            oldest = min(times).timestamp()
+            os.utime(path, (oldest, oldest))
+        else:
+            # Unknown capture time → leave the file aged as old as possible, so
+            # the preflight's staleness check vetoes rather than trusts it.
+            os.utime(path, (0, 0))
+        _record_assembled(inputs_dir, out_name, {
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "tool": want_tool,
+            "seqs": list(res["seqs"]),
+            "where": where_items,
+            "written_at": _now().isoformat(),
+        })
+    return {"written": str(path), "n": len(res["seqs"]), "matched": res["matched"],
+            "unusable": res["unusable"], "seqs": res["seqs"],
+            "session_ids": res["session_ids"]}
+
+
+def _verify_assembled(run_dir: Path, name: str) -> Optional[str]:
+    try:
+        name = _safe_out_name(name)
+    except ValueError:
+        return REASON_NOT_ASSEMBLED
+    inputs_dir = run_dir / INPUTS_DIRNAME
+    manifest = _read_json(inputs_dir / ASSEMBLED_MANIFEST_FILENAME)
+    entry = manifest.get(name) if isinstance(manifest, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return REASON_NOT_ASSEMBLED
+    sha, tool, seqs, where = (entry.get("sha256"), entry.get("tool"),
+                              entry.get("seqs"), entry.get("where", []))
+    if (not isinstance(sha, str) or not isinstance(tool, str) or not tool
+            or not isinstance(seqs, list) or not seqs
+            or not all(isinstance(q, int) and not isinstance(q, bool) for q in seqs)
+            or not isinstance(where, list) or not all(isinstance(w, str) for w in where)):
+        return REASON_NOT_ASSEMBLED
+    try:
+        conds = _parse_where(where)
+    except ValueError:
+        return REASON_NOT_ASSEMBLED
+    try:
+        body = (inputs_dir / name).read_bytes()
+    except OSError:
+        return REASON_MODIFIED
+    if hashlib.sha256(body).hexdigest() != sha:
+        return REASON_MODIFIED
+    wanted = set(seqs)
+    try:
+        files = [(q, p) for q, p in _raw_files(inputs_dir / RAW_DIRNAME) if q in wanted]
+    except OSError:
+        return REASON_RAW_MISSING
+    if {q for q, _ in files} != wanted:
+        return REASON_RAW_MISSING
+    res = _derive(files, short_tool_name(tool), conds, run_dir.name)
+    if "error" in res or res["seqs"] != seqs:
+        return REASON_MISMATCH
+    try:
+        on_disk = json.loads(body.decode("utf-8"))
+    except ValueError:
+        return REASON_MISMATCH
+    if _canonical(on_disk) != _canonical(res["data"]):
+        return REASON_MISMATCH
+    return None
+
+
+def verify_assembled(run_dir: Path, name: str) -> Optional[str]:
+    """None when ``<run_dir>/inputs/<name>`` is exactly what ``assemble`` wrote.
+
+    Verified means: ``name`` is in ``inputs/.assembled.json``, the file's
+    sha256 equals the recorded one, and re-running assemble's own selection
+    and extraction over the recorded raw captures (``inputs/raw/<seq>_*.json``
+    for the recorded seqs, with the recorded tool and ``--where``) selects
+    the same seqs and reproduces the file's JSON. Otherwise a short reason:
+    ``"not assembled"`` (no / malformed manifest entry -- a hand-written
+    file), ``"modified after assemble"`` (hash differs or file gone),
+    ``"raw captures missing"``, or ``"does not match its raw captures"``.
+    Never raises (an unexpected error → ``"verification failed: <Type>"``).
+
+    This proves the file came from captured MCP responses through
+    ``assemble``; it does not prove the raw captures were written by the
+    hook (an agent able to write ``inputs/raw/`` and the manifest could forge
+    both).
+    """
+    try:
+        return _verify_assembled(Path(run_dir), name)
+    except Exception as exc:  # noqa: BLE001 - a verifier must never raise
+        return f"verification failed: {type(exc).__name__}"
 
 
 # ---------------------------------------------------------------------------
@@ -476,7 +734,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Capture / assemble MCP responses for the agentic cycle.")
     ap.add_argument("--output-dir", help="override $OUTPUT_DIR")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("capture", help="hook entry: save the PostToolUse JSON on stdin (always exits 0)")
+    c = sub.add_parser("capture", help="hook entry: save the PostToolUse JSON on stdin (always exits 0)")
+    c.add_argument("--cache-file", help="(hook) refresh the hook's fast-path cache at this path")
+    c.add_argument("--cache-key", help="(hook) the hook's environment key for --cache-file")
     a = sub.add_parser("assemble", help="write <run>/inputs/<out> from captured responses (exit 2: nothing usable)")
     a.add_argument("run_id")
     a.add_argument("--tool", required=True, help="tool name without the mcp__<server>__ prefix")
@@ -485,7 +745,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="only calls whose tool_input[KEY] equals VALUE (or contains it, for a list)")
     args = ap.parse_args(argv)
     if args.cmd == "capture":
-        return capture_main(output_dir=args.output_dir)
+        return capture_main(output_dir=args.output_dir, cache_file=args.cache_file,
+                            cache_key=args.cache_key)
     try:
         res = assemble(args.run_id, args.tool, args.out, where=args.where, output_dir=args.output_dir)
     except Exception as exc:  # noqa: BLE001 - report, exit 2, let the agent fall back

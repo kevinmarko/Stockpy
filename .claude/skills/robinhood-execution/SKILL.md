@@ -156,7 +156,8 @@ not — read them a checklist only if they ask for one.
 - **Agentic dry-run queue.** Before anything else (and before any
   `review_equity_order`), run the placement guard on the queue you are about
   to use:
-  `.venv/bin/python3 -m execution.dryrun_markers guard --queue $OUTPUT_DIR/execution_queue.json`.
+  `.venv/bin/python3 -m execution.dryrun_markers guard --queue $OUTPUT_DIR/execution_queue.json`
+  (in the unattended cycle: `--queue "$QUEUE"`, the run's snapshot).
   A non-zero exit (or a queue or intent carrying `dry_run`, `synthetic` or
   `agentic_dry_run: true`, a `client_order_id` starting `dryrun-`, or a queue
   file under `$OUTPUT_DIR/agentic/dryrun/`) → refuse everything: never call
@@ -234,6 +235,18 @@ overrides (the coordinator passes them verbatim):
   `in_chat_confirmation_unavailable`. With trade approvals off, place nothing.
 - Never call `decline_trade_approval` unattended; stale approvals go into the
   cycle's summary push for the operator.
+- **Order guard.** While a cycle runs, a `PreToolUse` hook
+  (`.claude/hooks/guard_agentic_orders.sh` → `execution/agentic_order_guard.py`)
+  re-checks every Robinhood place/decline/cancel/exercise call in code: it
+  denies everything except a `place_equity_order` that matches a
+  preflight-passed verdict of this cycle exactly (`ref_id`, symbol, side, at
+  most its `qty`, its `limit_price` or better) in a `live` cycle whose
+  `verify-queue` passes, with the market open, no kill switch (no soft halt
+  for a BUY) and no same-day ledger entry. A denial is a failure to report,
+  never something to retry around: record a `skipped` receipt with the note
+  `order_guard_denied: <reason>`, send nothing more and report it. (It also
+  applies to an attended session while a cycle runs; with no cycle running it
+  allows everything and this skill's confirmation flow is the gate.)
 - Record `run_id` in every placed record, check approvals once, and don't wait
   for the operator's tap.
 - **Re-check that the market is open immediately before each send** (the
@@ -368,8 +381,10 @@ overrides (the coordinator passes them verbatim):
      `.venv/bin/python3 -m execution.agentic_preflight`.
    - Load it with
      `.venv/bin/python3 -c "import json; from execution.agentic_preflight import read_preflight_for_queue; print(json.dumps(read_preflight_for_queue(json.load(open('$OUTPUT_DIR/execution_queue.json')))))"`.
-     It returns the preflight only if its `queue_generated_at` equals this
-     queue's `generated_at`; anything else prints `null`.
+     In the unattended cycle, replace `$OUTPUT_DIR/execution_queue.json` in
+     that one-liner with `$QUEUE` (the run's snapshot). It returns the
+     preflight only if its `queue_generated_at` equals this queue's
+     `generated_at`; anything else prints `null`.
    - **A preflight veto is final.** Place only intents whose verdict has
      `passed: true`, using the verdict's `qty` and `limit_price` (it sized them
      from the live quote and the account's real cash). Never place a vetoed
@@ -382,8 +397,9 @@ overrides (the coordinator passes them verbatim):
 4c. **Thesis per order (narration only).** Load the Strategy Analyst's
    validated theses for this queue:
    `.venv/bin/python3 -c "import json; from execution.agentic_research import load_run_artifacts; a=load_run_artifacts(json.load(open('$OUTPUT_DIR/execution_queue.json'))); t=(a['theses'] or {}).get('theses', {}); print(json.dumps({c: t[c] for c in a['valid_thesis_ids']}))"`.
-   Only theses that pass `execution/agentic_research.py`'s validator are
-   printed; every number in them is checked against its cited source.
+   In the unattended cycle, replace `$OUTPUT_DIR/execution_queue.json` there
+   with `$QUEUE` (the run's snapshot). Only theses that pass
+   `execution/agentic_research.py`'s validator are printed; every number in them is checked against its cited source.
    Before each order goes to the operator's phone, say its **thesis**,
    **invalidation** and any **flags** in one or two lines, and put the one-line
    thesis in the ntfy text. For an order with no valid thesis, say

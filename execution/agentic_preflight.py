@@ -63,6 +63,15 @@
 # ``python -m`` this file is ``__main__`` and regime_explainer imports a second
 # copy; see :func:`_regime_now_classes`).
 #
+# 2026-11-18 review fixes (.claude/agentic_agent_review_2026_11_18_fixes_implementation_plan.md):
+# the kill switch's SOFT_HALT (risk_gate blocks risk-increasing BUYs under it)
+# now vetoes every BUY here too (``soft_halt_active`` → SOFT_HALT_ACTIVE; SELLs
+# pass, they reduce risk; an unreadable sentinel reads as active), and a placed
+# or approvals ledger that exists but can't be read blocks the run
+# (``ledger_readable=False`` → LEDGER_UNREADABLE) instead of reading as empty,
+# which silently disabled the same-day dedup, the pending reservation and the
+# decline cooldown. ``write_preflight`` writes through a unique temp file.
+#
 # Honesty (CONSTRAINT #4) / fail-closed (CONSTRAINT #6): a value that cannot
 # be read is None, never 0.0; any check that needs a missing value VETOES the
 # intent with a reason instead of passing it. Parsers never raise.
@@ -80,6 +89,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
 from dataclasses import fields as dataclass_fields
 from datetime import date, datetime, timedelta, timezone
@@ -140,8 +150,16 @@ APPROVALS_UNREADABLE = "approvals_unreadable"
 INPUTS_STALE = "inputs_stale"
 # Outside regular US hours (holiday-aware, shared/market_hours.py).
 MARKET_CLOSED = "market_closed"
+# The placed ledger (execution_placed.jsonl) or the approvals ledger
+# (execution_approvals.jsonl) exists but can't be read: the same-day dedup,
+# the pending-BUY dollar reservation and the decline cooldown would all read
+# "nothing recorded", so nothing may pass (receipts_store.*_checked readers).
+LEDGER_UNREADABLE = "ledger_unreadable"
 # Per-intent vetoes.
 GATE_BLOCKED = "gate_blocked"
+# The kill switch's SOFT_HALT sentinel is set (execution/kill_switch.py): like
+# the daemon's risk gate, every risk-increasing BUY is vetoed; SELLs pass.
+SOFT_HALT_ACTIVE = "soft_halt_active"
 ALREADY_SUBMITTED_TODAY = "already_submitted_today"
 APPROVAL_ALREADY_PENDING = "approval_already_pending"
 QUOTE_UNAVAILABLE = "quote_unavailable"
@@ -1130,11 +1148,22 @@ def daily_pnl(account: AccountState, quotes: Mapping[str, Quote]) -> Tuple[Optio
 
     ``(None, None)`` when neither basis can be measured (the caller vetoes BUYs).
     """
+    pct, source, _ = _daily_pnl_detail(account, quotes)
+    return pct, source
+
+
+def _daily_pnl_detail(account: AccountState, quotes: Mapping[str, Quote]
+                      ) -> Tuple[Optional[float], Optional[str], Optional[bool]]:
+    """:func:`daily_pnl` plus ``intraday_known`` from the same single pass over
+    the positions: ``(pct, source, intraday_known)``. ``intraday_known`` is
+    only meaningful for :data:`DAILY_PNL_FROM_POSITIONS` (else ``None``)."""
     prev, total = account.previous_close_value, account.total_value
     if prev is not None and total is not None and prev >= _DEGENERATE:
-        return (total - prev) / prev * 100.0, DAILY_PNL_FROM_PORTFOLIO
-    est = daily_pnl_pct_from_positions(account, quotes)
-    return (est, DAILY_PNL_FROM_POSITIONS) if est is not None else (None, None)
+        return (total - prev) / prev * 100.0, DAILY_PNL_FROM_PORTFOLIO, None
+    est, intraday_known = _positions_day_pnl(account, quotes)
+    if est is None:
+        return None, None, None
+    return est, DAILY_PNL_FROM_POSITIONS, intraday_known
 
 
 def daily_pnl_pct(account: AccountState, quotes: Mapping[str, Quote]) -> Optional[float]:
@@ -1343,6 +1372,8 @@ def preflight(
     approvals_readable: bool = True,
     placed_dedup_keys: Iterable[str] = (),
     kill_switch_active: bool,
+    soft_halt_active: bool = False,
+    ledger_readable: bool = True,
     max_notional: Optional[float] = None,
     max_position_weight: Optional[float] = None,
     max_portfolio_gross: Optional[float] = None,
@@ -1381,6 +1412,13 @@ def preflight(
     only VALID theses, keyed by client_order_id), was rejected by
     ``execution.agentic_research.validate_theses`` (``invalid_thesis_ids``),
     or lists one of those fields in its ``data_gaps``.
+
+    Kill switch: ``kill_switch_active`` (or the queue's own flag) blocks the
+    run (:data:`KILL_SWITCH_ACTIVE`); ``soft_halt_active`` vetoes every BUY
+    (:data:`SOFT_HALT_ACTIVE`) and leaves SELLs alone, as the daemon's risk
+    gate does. ``ledger_readable=False`` (the placed or approvals ledger exists
+    but can't be read) blocks the run (:data:`LEDGER_UNREADABLE`). Both are
+    recorded in ``limits``.
 
     Approvals: ``pending_approvals`` holds :class:`PendingApproval` items (or
     legacy ``(sym, side)`` / ``(sym, side, notional)`` tuples).
@@ -1458,9 +1496,7 @@ def preflight(
     gross_cap = max_portfolio_gross if max_portfolio_gross is not None else _settings_default("MAX_PORTFOLIO_GROSS")
     heat_cap = max_portfolio_heat if max_portfolio_heat is not None else _settings_default("MAX_PORTFOLIO_HEAT")
     heat = portfolio_heat(account, quotes)
-    day_pnl, day_pnl_source = daily_pnl(account, quotes)
-    day_pnl_intraday_known = (_positions_day_pnl(account, quotes)[1]
-                              if day_pnl_source == DAILY_PNL_FROM_POSITIONS else None)
+    day_pnl, day_pnl_source, day_pnl_intraday_known = _daily_pnl_detail(account, quotes)
     regime_check = regime_now is not None
     regime_block_thr = regime_flip_thr = None
     regime_p_now = None
@@ -1486,6 +1522,8 @@ def preflight(
         blockers.append(PENDING_APPROVAL_UNIDENTIFIED)
     if not approvals_readable:
         blockers.append(APPROVALS_UNREADABLE)
+    if not ledger_readable:
+        blockers.append(LEDGER_UNREADABLE)
     if market_open is False:
         blockers.append(MARKET_CLOSED)
     if max_input_age_minutes is not None and input_ages_s is not None:
@@ -1599,6 +1637,9 @@ def preflight(
         gate_ok = intent.get("allow_place") is True if mode == "live" else intent.get("gate_allowed") is True
         if not gate_ok:
             v.reasons.append(GATE_BLOCKED)
+        # 1b. SOFT_HALT: no new risk (BUYs), exits still allowed
+        if soft_halt_active and side == "buy":
+            v.reasons.append(SOFT_HALT_ACTIVE)
         # 2. one request per order
         if make_dedup_key(symbol, side, now) in placed:
             v.reasons.append(ALREADY_SUBMITTED_TODAY)
@@ -1799,7 +1840,9 @@ def preflight(
                 "max_quote_age_minutes": max_quote_age_minutes,
                 "max_input_age_minutes": max_input_age_minutes,
                 "input_ages_s": dict(input_ages_s) if input_ages_s is not None else None,
-                "market_open": market_open}
+                "market_open": market_open,
+                "soft_halt_active": bool(soft_halt_active),
+                "ledger_readable": bool(ledger_readable)}
     if regime_check:
         # Only with the re-check on: off, ``limits`` is exactly the pre-change dict.
         limits.update({
@@ -1847,13 +1890,30 @@ def run_id_for(report: PreflightReport) -> str:
 
 def write_preflight(report: PreflightReport, *, run_id: Optional[str] = None,
                     output_dir: Optional[Any] = None) -> Path:
-    """Atomically write ``<OUTPUT_DIR>/agentic/<run_id>/preflight.json``."""
+    """Atomically write ``<OUTPUT_DIR>/agentic/<run_id>/preflight.json``.
+
+    Through a temp file unique to this call (``tempfile.mkstemp`` in the same
+    folder, so ``os.replace`` stays atomic): two writers for the same run can
+    never write into one shared temp file. The temp file is removed if the
+    write fails. (``reporting.atomic_write.atomic_write_json`` is not used: it
+    does not sort keys, and this file's output is ``indent=2, sort_keys=True``.)
+    """
     folder = _output_dir(output_dir) / "agentic" / (run_id or run_id_for(report))
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / PREFLIGHT_FILENAME
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)
+    text = json.dumps(report.to_dict(), indent=2, sort_keys=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{PREFLIGHT_FILENAME}.", suffix=".tmp", dir=str(folder))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o644)   # mkstemp's 0600 → the mode write_text gave it
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -2039,6 +2099,18 @@ def _file_age_s(path: Optional[str], now: datetime) -> Optional[float]:
     return round((now - mtime).total_seconds(), 1)
 
 
+def _soft_halt_now() -> bool:
+    """``GlobalKillSwitch().is_soft_halt_active()``; a failed read counts as ACTIVE
+    (fail closed, as ``risk_gate.kill_switch_halt_check`` does): BUYs are vetoed."""
+    try:
+        from execution.kill_switch import GlobalKillSwitch
+        return bool(GlobalKillSwitch().is_soft_halt_active())
+    except Exception as exc:  # noqa: BLE001 -- fail closed
+        logger.error("agentic_preflight: SOFT_HALT sentinel unreadable (%s); treating soft halt as "
+                     "ACTIVE (every BUY vetoed)", exc)
+        return True
+
+
 def _with_ledger_notionals(pending: Iterable[PendingApproval], placed: Sequence[Mapping[str, Any]],
                            now: datetime) -> List[PendingApproval]:
     """Fill a pending BUY's unknown dollar amount from the placed ledger.
@@ -2108,7 +2180,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     from execution.kill_switch import GlobalKillSwitch
-    from execution.receipts_store import read_approval_events, read_placed_ledger
+    from execution.receipts_store import read_approval_events_checked, read_placed_ledger_checked
 
     out_dir = _output_dir(args.output_dir)
     queue_path = Path(args.queue) if args.queue else out_dir / "execution_queue.json"
@@ -2144,12 +2216,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         logger.warning("agentic_preflight: approvals file unreadable (%s)", exc)
         approvals_payload = None
     approvals = read_approvals(approvals_payload)
-    placed = read_placed_ledger(out_dir)
+    # Checked reads: a ledger that exists but can't be read is UNKNOWN, never
+    # "nothing placed / nothing declined" — it blocks the run (LEDGER_UNREADABLE).
+    placed, placed_error = read_placed_ledger_checked(out_dir)
+    events, events_error = read_approval_events_checked(out_dir)
+    for label, err in (("placed", placed_error), ("approvals", events_error)):
+        if err is not None:
+            logger.error("agentic_preflight: %s ledger unreadable (%s); run blocked (%s)",
+                         label, err, LEDGER_UNREADABLE)
+    ledger_readable = placed_error is None and events_error is None
     pending = _with_ledger_notionals(approvals.pending, placed, now)
     try:
-        declines = recent_declines_from(read_approval_events(out_dir), approvals_payload)
-    except Exception as exc:  # noqa: BLE001 -- the ledger read is tolerant; this is belt and braces
-        logger.warning("agentic_preflight: approvals ledger unreadable (%s); payload declines only", exc)
+        declines = recent_declines_from(events, approvals_payload)
+    except Exception as exc:  # noqa: BLE001 -- belt and braces: a malformed row never crashes the run
+        logger.warning("agentic_preflight: approvals ledger rows unusable (%s); payload declines only", exc)
         declines = recent_declines_from((), approvals_payload)
     critical = [f.strip() for f in args.critical_gaps.split(",") if f.strip()]
     earnings = _earnings_from_json(_load_json(args.earnings)) if args.earnings else None
@@ -2173,6 +2253,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         approvals_readable=approvals.readable,
         placed_dedup_keys=[r.get("dedup_key") for r in placed if r.get("dedup_key")],
         kill_switch_active=GlobalKillSwitch().is_active(),
+        soft_halt_active=_soft_halt_now(),
+        ledger_readable=ledger_readable,
         earnings_dates=earnings or {},
         earnings_blackout_days=args.blackout_days,
         theses=theses,

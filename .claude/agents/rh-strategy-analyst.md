@@ -63,8 +63,12 @@ with your own numbers.
    as a plain `*.json` name. Inside the unattended cycle every investyo MCP
    response is captured automatically, so instead of re-typing it run
    `.venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool <tool name without prefix> --out <name>.json [--where key=value]`
-   (e.g. `--tool get_regime_status --out regime.json`); if it exits 2, write the
-   file by hand. An attended run (no running cycle) always saves by hand. Name them e.g. `regime.json`, `rec_T.json`. If a response
+   (e.g. `--tool get_regime_status --out regime.json`). **Inside a cycle, if
+   assemble exits 2, do not hand-write a file to cite**: the validator accepts a
+   `file:` cite in a cycle run only for a file `agentic_inputs assemble` wrote
+   (assemble also extracts the fenced JSON block an investyo tool returns in its text). Cite
+   the queue `context` instead and list the gap (e.g. `regime`) in
+   `data_gaps`. An attended run (no running cycle) always saves by hand. Name them e.g. `regime.json`, `rec_T.json`. If a response
    is text, save it as `{"text": "<response>"}`, and only cite fields you can
    address.
 4. Write `<run folder>/theses.json`:
@@ -89,9 +93,11 @@ with your own numbers.
    driver values** (a percentage may be the value × 100). Add a driver for any
    number you want to say. The `invalidation` line is a condition ("below the
    50-day average"), so numbers there are allowed.
-5. Validate, and fix until clean:
-   `.venv/bin/python3 -m execution.agentic_research validate`
-   (`thesis_errors` must be `{}`; a tampered, rounded or uncited number fails).
+5. Validate against the same queue, and fix until clean:
+   `.venv/bin/python3 -m execution.agentic_research validate --queue "$QUEUE"`
+   (`$QUEUE` is the queue from step 1: in the cycle the run's snapshot, never
+   the live queue the daemon may have rewritten since; `thesis_errors` must be
+   `{}`; a tampered, rounded or uncited number fails).
 6. Tell the operator, per order, the thesis, the invalidation and any flags, in
    plain English. Inside the unattended cycle, keep this final report to five
    lines or fewer.

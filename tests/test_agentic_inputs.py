@@ -394,7 +394,9 @@ def test_hook_registered_for_robinhood_and_investyo_mcp_tools():
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 def test_hook_script_is_silent_and_exits_0_without_a_running_cycle(tmp_path):
     payload = json.dumps(event())
+    # The hook refreshes its fast-path cache; keep it out of the real repo's .claude/.
+    env = dict(os.environ, AGENTIC_CAPTURE_CACHE_FILE=str(tmp_path / "capture_cache"))
     proc = subprocess.run(["bash", str(HOOK)], input=payload, capture_output=True, text=True,
-                          cwd=str(REPO), timeout=30)
+                          cwd=str(REPO), env=env, timeout=30)
     assert proc.returncode == 0
     assert proc.stdout == "" and proc.stderr == ""

@@ -444,7 +444,10 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   with per-trade human confirmation, places orders. Paper first. With Robinhood trade approvals on
   for the Agentic account, that confirmation is the operator's tap in the Robinhood app (an agent can
   decline but never approve); the skill picks the path per order from `review_equity_order`'s
-  `customer_approval_required`. Only `.claude/agents/rh-trader.md` may list order-power tools.
+  `customer_approval_required`. Only `.claude/agents/rh-trader.md` may list order-power tools;
+  while a cycle runs, the `PreToolUse` hook `.claude/hooks/guard_agentic_orders.sh`
+  (`execution/agentic_order_guard.py`) enforces it in code, allowing only a `place_equity_order`
+  that matches a passed preflight verdict of that run.
   `/rh-agentic-cycle` runs the four `rh-*` agents unattended (`execution/agentic_cycle.py` gates it;
   optional launchd timer `scripts/com.investyo.rh-agentic-cycle.plist`, never auto-installed;
   `scripts/install_agentic_timers.command [--burnin]` installs both agentic timers): it
