@@ -12854,7 +12854,9 @@ export function mockForecastBackfill(): ForecastBackfillSummary {
       },
       rsi2_mean_reversion_10d: {
         accuracy: 0.518,
-        auc: 0.531,
+        // Honest degraded fixture: no CPCV fold could measure AUC (the live
+        // backend writes null, never a 0.5 stand-in).
+        auc: null,
         n_train: 6820,
         n_test: 0,
         split_date: "CPCV",

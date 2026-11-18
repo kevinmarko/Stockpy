@@ -799,8 +799,9 @@ describe("mock API — async forecast backfill job contract", () => {
     // completed run's ForecastBackfillModelMetrics.
     const firstKey = midStatus.partial_summary!.trained[0];
     const firstMetrics = midStatus.partial_summary!.metrics_so_far[firstKey];
-    expect(typeof firstMetrics.accuracy).toBe("number");
-    expect(typeof firstMetrics.auc).toBe("number");
+    // accuracy/auc are a number, or null when unmeasured.
+    expect(firstMetrics.accuracy === null || typeof firstMetrics.accuracy === "number").toBe(true);
+    expect(firstMetrics.auc === null || typeof firstMetrics.auc === "number").toBe(true);
     expect(typeof firstMetrics.n_train).toBe("number");
     expect(typeof firstMetrics.n_test).toBe("number");
     expect(typeof firstMetrics.split_date).toBe("string");

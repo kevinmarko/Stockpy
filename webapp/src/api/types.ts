@@ -3854,8 +3854,10 @@ export interface OrderBookLadderResponse {
 }
 
 export interface ForecastBackfillModelMetrics {
-  accuracy: number;
-  auc: number;
+  // null when no CPCV fold could measure it (e.g. a single-class test fold
+  // has no AUC) -- never a 0.5 / 0.0 stand-in. The screen shows "—".
+  accuracy: number | null;
+  auc: number | null;
   n_train: number;
   n_test: number;
   split_date: string;
