@@ -38,6 +38,19 @@ describe("VarEsCard", () => {
     expect(screen.getByText(/VaR is the loss a bad day should stay under/)).toBeInTheDocument();
   });
 
+  it("every number cell names its column (data-label), so the phone card layout stays readable", async () => {
+    vi.spyOn(api, "getRiskVarEs").mockResolvedValue(MOCK_VAR_ES);
+    render(<VarEsCard />);
+    const rows = await screen.findAllByTestId("var-es-position-row");
+    expect(rows).toHaveLength(MOCK_VAR_ES.positions.length);
+    for (const row of rows) {
+      const labels = Array.from(row.querySelectorAll("td[data-label]")).map((td) => td.getAttribute("data-label"));
+      expect(labels).toEqual(["Value", "Weight", "VaR", "ES", "Days"]);
+      expect(row.querySelector("td.var-es-sym")).not.toBeNull();
+    }
+    expect(screen.getByTestId("var-es-positions").querySelector("table")?.className).toContain("var-es-table");
+  });
+
   it("the 99 % selector re-requests at 0.99 and labels the tiles 99 %", async () => {
     const spy = vi.spyOn(api, "getRiskVarEs");
     render(<VarEsCard />);

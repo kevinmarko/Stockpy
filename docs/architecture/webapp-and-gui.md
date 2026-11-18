@@ -150,6 +150,14 @@
 Screens are mostly inline-styled, and an inline `style` cannot hold a media query. A multi-column layout written inline (a flex row with a fixed-width sidebar, or `gridTemplateColumns: "1fr 1fr"`) therefore has no phone layout: it squeezes or overflows. Put such layouts in `webapp/src/index.css` instead, **mobile-first** with the `min-width: 768px` breakpoint that `.dashboard-grid` already uses.
 - `.split-pane` / `.split-rail` / `.split-content` (rail + content; `SettingsLayout.tsx`) and `.split-cols` (two equal columns; `CreateDataApp.tsx`). Stacked below 768px, side by side from it. Use `minmax(0, 1fr)`, not a bare `1fr`: a bare `1fr` cannot shrink below its content's minimum width and widens the page.
 - A card header that holds a title plus chips or a toggle needs `flexWrap: "wrap"`, or a long label pushes the page sideways.
+- **A wide table inside a card switches on the card's width, not the window's.** From 768px the sidebar appears, and a dashboard card is only about 454px wide until the window passes about 850px. So a 768px media query re-introduces sideways clipping on tablets. Use a container query instead. `.var-es-table` (the VaR/ES per-position table in `components/VarEsCard.tsx`) is the pattern:
+  - the wrapper sets `container-type: inline-size`;
+  - by default each row is a two-column card, and each cell shows its column name from `data-label`;
+  - `@container (min-width: 520px)` restores the real table.
+
+  It stays one `<table>`, so screen readers and tests see the same cells. On a phone the header is visually hidden, not `display: none`. Measured at 360–1440px: nothing scrolls sideways at any width. Two cautions:
+  - The restore rule must match the phone rule's specificity. The phone rule names `td.num` to beat `.table .num`, and a plain `td` restore lost to it, which stacked every number into one column on desktop.
+  - jsdom cannot see either problem. Check the real computed style of a number cell in a browser.
 - A fixed-position off-canvas element (the AI chat drawer) must not keep its `box-shadow` while closed, because the blur reaches back into the viewport.
 - `src/responsiveLayout.test.ts` pins the stylesheet's mobile-first shape and `SettingsLayout.test.tsx` pins that the shell uses those classes. jsdom has no layout engine, so neither can measure a real page. To check for real, load each route at 390px in a browser and compare `document.documentElement.scrollWidth` with `clientWidth`; the 2026-10-30 pass found 17 of 54 routes scrolling sideways that way (all Settings pages, `/sentiment`, `/create-data-app`) and 0 after the fix.
 - Not a bug: the top status bar (`TopStatusBar.tsx`) is `overflow-x: auto; white-space: nowrap`, so below about 1440px its last control (Trip Kill Switch) is reached by scrolling the bar.

@@ -2027,3 +2027,107 @@ button:focus-visible {
 .drag-handle {
   cursor: default !important;
 }
+
+/* ---- VaR/ES per-position table (components/VarEsCard.tsx) ----
+   Mobile-first. On a phone each row is a small card: the symbol and its badges
+   on top, then VaR and ES side by side (the numbers that matter), then value,
+   weight and days. Each cell shows its own column name from `data-label`.
+   Once the card itself is 520px wide it is a normal table. One <table> either
+   way, so screen readers and tests see the same cells. The header row is
+   visually hidden (not display:none) on a phone so it stays in the
+   accessibility tree.
+   A CONTAINER query, not the usual 768px media query: from 768px the sidebar
+   appears and the card is only ~454px wide until the window passes ~850px, so a
+   viewport breakpoint brought the sideways-clipped table back on tablets. */
+.var-es-table-wrap {
+  container-type: inline-size;
+  overflow-x: auto;
+}
+.var-es-table,
+.var-es-table tbody {
+  display: block;
+}
+.var-es-table thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.var-es-table tr {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-2) var(--s-3);
+  padding: var(--s-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+/* td only: `th.num` must keep its table-cell display from 768px. `td.num` is
+   listed so it out-ranks `.table .num`'s right-align on a phone. */
+.var-es-table td,
+.var-es-table td.num {
+  display: block;
+  padding: 0;
+  border-bottom: 0;
+  text-align: left;
+}
+.var-es-table td[data-label]::before {
+  content: attr(data-label);
+  display: block;
+  font-size: var(--t-micro);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.var-es-table .var-es-sym {
+  grid-column: 1 / -1;
+  order: 0;
+  font-weight: 600;
+}
+.var-es-table .var-es-var { order: 1; }
+.var-es-table .var-es-es { order: 2; }
+.var-es-table .var-es-value { order: 3; }
+.var-es-table .var-es-weight { order: 4; }
+.var-es-table .var-es-days { order: 5; }
+
+@container (min-width: 520px) {
+  .var-es-table {
+    display: table;
+    min-width: 520px;
+  }
+  .var-es-table thead {
+    display: table-header-group;
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+  }
+  .var-es-table tbody {
+    display: table-row-group;
+  }
+  .var-es-table tr {
+    display: table-row;
+    padding: 0;
+    border-bottom: 0;
+  }
+  /* Same values as `.table th, .table td` / `.table td` above. `td.num` is
+     listed (and the right-align uses it) because the phone rule above names
+     `td.num`, which out-ranks a plain `td` selector here. */
+  .var-es-table td,
+  .var-es-table td.num {
+    display: table-cell;
+    padding: var(--s-2) var(--s-2);
+    border-bottom: 1px solid var(--border);
+  }
+  .var-es-table td.num {
+    text-align: right;
+  }
+  .var-es-table td[data-label]::before {
+    content: none;
+  }
+  .var-es-table .var-es-sym {
+    font-weight: inherit;
+  }
+}

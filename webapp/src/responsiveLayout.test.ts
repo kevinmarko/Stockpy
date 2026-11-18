@@ -79,3 +79,53 @@ describe("index.css split layouts are mobile-first", () => {
     expect(wide).toMatch(/overflow-y:\s*auto/);
   });
 });
+
+describe("index.css .var-es-table (VaR/ES positions) is mobile-first", () => {
+  /** Body of `selector` inside the 520px container block that restores the table. */
+  function varEsWideRule(selector: string): string {
+    const block = /@container \(min-width: 520px\)\s*\{\s*\.var-es-table\s*\{[\s\S]*?\n\}\n/.exec(css);
+    if (!block) throw new Error("no @container (min-width: 520px) block starting with .var-es-table in index.css");
+    const m = new RegExp(`${selector.replace(/[.>]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(block[0]);
+    if (!m) throw new Error(`no ${selector} rule inside the .var-es-table 768px block`);
+    return m[1];
+  }
+
+  it("the switch keys on the card's own width (a container query), not the window", () => {
+    // From 768px the sidebar leaves the card ~454px wide until ~850px, so a 768px
+    // media query brought the clipped table back on tablets (browser-measured).
+    expect(baseRule(".var-es-table-wrap")).toMatch(/container-type:\s*inline-size/);
+    expect(/@media \(min-width: 768px\)\s*\{\s*\.var-es-table\s*\{/.test(css)).toBe(false);
+  });
+
+  it("on a phone each row is a two-column card, not a 520px table", () => {
+    expect(baseRule(".var-es-table tr")).toMatch(/display:\s*grid/);
+    expect(baseRule(".var-es-table tr")).toMatch(/repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+    // The 520px minimum that forced sideways scrolling belongs to the wide layout only.
+    expect(baseRule(".var-es-table,\n.var-es-table tbody")).not.toMatch(/min-width/);
+    expect(varEsWideRule(".var-es-table")).toMatch(/min-width:\s*520px/);
+  });
+
+  it("VaR and ES come first after the symbol on a phone", () => {
+    expect(baseRule(".var-es-table .var-es-sym")).toMatch(/grid-column:\s*1\s*\/\s*-1/);
+    const order = (cls: string) => Number(/order:\s*(\d+)/.exec(css.split(`.var-es-table .${cls} {`)[1] ?? "")?.[1]);
+    expect(order("var-es-var")).toBeLessThan(order("var-es-value"));
+    expect(order("var-es-es")).toBeLessThan(order("var-es-value"));
+  });
+
+  it("the header row is visually hidden on a phone (kept for screen readers) and a real table header from 768px", () => {
+    const thead = baseRule(".var-es-table thead");
+    expect(thead).not.toMatch(/display:\s*none/);
+    expect(thead).toMatch(/clip:/);
+    expect(varEsWideRule(".var-es-table thead")).toMatch(/display:\s*table-header-group/);
+    expect(varEsWideRule(".var-es-table tr")).toMatch(/display:\s*table-row/);
+  });
+
+  it("from 768px the number cells are restored too, at the phone rule's specificity", () => {
+    // The phone rule names `td.num` (to beat `.table .num`'s right-align). A plain
+    // `td` restore loses to it, which stacked every number into one column on
+    // desktop (caught by the 2026-11-18 browser check, not by jsdom).
+    expect(varEsWideRule(".var-es-table td,\n  .var-es-table td.num")).toMatch(/display:\s*table-cell/);
+    const align = /\.var-es-table td\.num\s*\{\s*text-align:\s*right;\s*\}/;
+    expect(align.test(css)).toBe(true);
+  });
+});
