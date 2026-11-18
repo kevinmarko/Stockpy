@@ -465,14 +465,22 @@ def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = F
     closed = store.get_full_closed_trades(limit=1_000_000)
     # Database only: get_open_positions() would mark every position over the
     # network, and this read-only status check must never depend on quotes.
+    open_positions_error: Optional[str] = None
     try:
         open_positions = [
             SimpleNamespace(symbol=sym, strategy_id=PIPELINE_STRATEGY_ID)
             for sym in store.open_position_symbols(PIPELINE_STRATEGY_ID)
         ]
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        # A failed read is NOT "no open positions" (CONSTRAINT #4): report the
+        # list as unknown with its reason. The gate never depends on it.
+        logger.warning("feature_freeze_status: open positions unreadable: %s", exc)
         open_positions = []
+        open_positions_error = f"{type(exc).__name__}: {exc}"
     s = summarize(closed, open_positions, min_trades=min_trades)
+    if open_positions_error is not None:
+        s["open_pipeline_positions"] = None
+    s["open_positions_error"] = open_positions_error
     # Quality report: informational only. A failure here must never change the
     # gate result or the exit code, both of which are fixed by ``s`` above.
     try:
@@ -501,8 +509,11 @@ def main(argv: Optional[List[str]] = None) -> int:
               f"trades (min {s['min_trades']}, target {s['target_trades']}).")
         wr = "n/a" if s["win_rate"] is None else f"{s['win_rate']:.0%}"
         pnl = "n/a" if s["total_realized_pnl"] is None else f"${s['total_realized_pnl']:,.2f}"
-        print(f"Win rate {wr}; realized P&L {pnl}; open pipeline positions: "
-              f"{', '.join(s['open_pipeline_positions']) or 'none'}")
+        if s["open_pipeline_positions"] is None:
+            open_txt = f"unavailable ({s.get('open_positions_error')})"
+        else:
+            open_txt = ", ".join(s["open_pipeline_positions"]) or "none"
+        print(f"Win rate {wr}; realized P&L {pnl}; open pipeline positions: {open_txt}")
         for ex in s["excluded_pipeline_trades"]:
             print(f"Excluded from the count: trade {ex['trade_id']} {ex['symbol']} -- {ex['reason']}")
         for line in format_quality(s["quality"]):

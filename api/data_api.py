@@ -1296,8 +1296,13 @@ def get_account() -> Dict[str, Any]:
     try:
         snapshot = fetch_account_snapshot(force=False, allow_live_fetch=False)
     except Exception as exc:
+        # A read FAILURE is not "no snapshot yet": 503 with the reason, so a
+        # client can tell the two apart (the 404 below means cold state).
         logger.warning("data_api: account snapshot fetch failed: %s", exc)
-        snapshot = None
+        raise HTTPException(
+            status_code=503,
+            detail=f"Account snapshot read failed ({type(exc).__name__})",
+        )
     if snapshot is None:
         raise HTTPException(status_code=404, detail="No account snapshot available")
     return _clean_nan(snapshot.to_dict())

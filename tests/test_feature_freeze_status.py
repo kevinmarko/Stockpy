@@ -95,6 +95,38 @@ def test_main_reads_open_positions_from_the_database_only(monkeypatch, capsys):
     assert '"AGNC"' in out
 
 
+def test_unreadable_open_positions_are_unknown_not_none(monkeypatch, capsys):
+    """A failed open-positions read must never read as 'no open positions'
+    (CONSTRAINT #4): the list becomes null with a reason, the gate is unchanged,
+    and the text report says 'unavailable', not 'none'."""
+    import data.paper_account_store as pas
+
+    def _boom(self, sid):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(pas.PaperAccountStore, "get_full_closed_trades", lambda self, **kw: [])
+    monkeypatch.setattr(pas.PaperAccountStore, "open_position_symbols", _boom)
+    s = ffs.collect_status()
+    assert s["open_pipeline_positions"] is None
+    assert "db locked" in s["open_positions_error"]
+    assert s["freeze_can_end"] is False and s["closed_pipeline_trades"] == 0
+
+    rc = ffs.main([])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "open pipeline positions: unavailable (RuntimeError: db locked)" in out
+    assert "open pipeline positions: none" not in out
+
+
+def test_readable_open_positions_carry_a_null_error(monkeypatch):
+    import data.paper_account_store as pas
+
+    monkeypatch.setattr(pas.PaperAccountStore, "get_full_closed_trades", lambda self, **kw: [])
+    monkeypatch.setattr(pas.PaperAccountStore, "open_position_symbols", lambda self, sid: set())
+    s = ffs.collect_status()
+    assert s["open_pipeline_positions"] == [] and s["open_positions_error"] is None
+
+
 # ---------------------------------------------------------------------------
 # Trade-quality report (observability only; the gate must be unaffected)
 # ---------------------------------------------------------------------------
