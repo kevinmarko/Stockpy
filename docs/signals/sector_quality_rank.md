@@ -410,6 +410,23 @@ follow-up, not attempted here.
 
 *Note: The 2026-08-17 run verifies stability following a systemic parser fix. The `Deployable: False` outcome and its underlying causal reasoning remain exactly as previously documented.*
 
+### 2026-11-18: the EDGAR inputs mixed reporting periods — every number above is stale (PENDING re-run)
+
+`data/sneqr_quality_facts.py` read each fact's latest FILED point regardless of
+its period. A 10-Q tags net income per quarter but operating cash flow only
+year-to-date, so after a Q3 10-Q the accrual ratio was a 3-month net income minus
+a 9-month cash flow (worked example in `tests/test_sneqr_quality_facts_periods.py`:
+the true FY ratio is −0.0167, the old read gave +0.0333, the opposite sign), and
+gross profitability used a lone quarter's gross profit against total assets
+(~¼ of the annual figure, and seasonal). Both inputs now use one shared
+twelve-month period (trailing twelve months, else the matching 10-K totals,
+else NaN). This changes the signal's raw inputs for every filing date that
+followed a 10-Q, so the validation results recorded above (and the Forecast
+Backfill meta-labeler, which reads the same module) were measured on the
+mixed-period inputs. The verdict has to be re-measured (needs network for
+EDGAR): `python -m scripts.refresh_validations --strategies sector_quality_rank`.
+Status: **PENDING** until that run is recorded here.
+
 ## Backfill-Screen Live Meta-Labeler Bridge
 
 This signal is eligible for the `ml/forecast_backfill.py` meta-labeler bridge.

@@ -241,44 +241,6 @@ def fetch_companyfacts(cik: str) -> Dict[str, Any]:
         logger.warning("Failed to fetch facts for CIK %s: %s", cik, exc)
         return {}
 
-def extract_latest_fact(us_gaap: Dict[str, Any], fact_name: str, max_date: str) -> Optional[float]:
-    """Extract the latest fact value filed ON OR BEFORE max_date.
-
-    Duration-agnostic: it ignores ``start``/``end``, so for a flow fact it can
-    return a 3-month, year-to-date or annual figure depending on the latest
-    filing. ``compute_pit_ratios`` uses :func:`extract_ttm_fact` /
-    :func:`extract_latest_instant` instead; this stays for its other caller
-    (``data/sneqr_quality_facts.py``).
-    """
-    if fact_name not in us_gaap:
-        return None
-
-    units = us_gaap[fact_name].get("units", {})
-    if "USD" in units:
-        data = units["USD"]
-    elif "shares" in units:
-        data = units["shares"]
-    elif "USD/shares" in units:
-        data = units["USD/shares"]
-    elif "pure" in units:
-        data = units["pure"]
-    else:
-        # Get the first available unit array
-        if not units:
-            return None
-        data = list(units.values())[0]
-
-    latest_val = None
-    latest_filed = ""
-
-    for point in data:
-        filed = point.get("filed", "")
-        if filed and filed <= max_date:
-            if filed >= latest_filed:
-                latest_filed = filed
-                latest_val = point.get("val")
-
-    return latest_val
 
 def _as_of_day(max_date: str) -> Optional[date]:
     """``YYYY-MM-DD`` (or a longer ISO string) -> ``date``; ``None`` if unparseable."""

@@ -2967,3 +2967,18 @@ python -m scripts.refresh_validations --workers 4
 ```
 
 Per-strategy write-up: `docs/signals/lgbm_ranker.md` (Backtest Validation, 2026-11-18 entry).
+
+## 2026-11-18 — `sector_quality_rank`: EDGAR inputs read over one twelve-month period (PENDING re-run)
+
+`data/sneqr_quality_facts.py` took each EDGAR fact's latest filed point whatever
+its period, so a 10-Q's 3-month net income was netted against its 9-month
+year-to-date operating cash flow (the accrual ratio could flip sign) and gross
+profitability used a single quarter. It now reads every flow over one shared
+twelve-month period (TTM, else matching 10-K totals, else NaN); the
+duration-agnostic `extract_latest_fact` was removed. Every recorded
+`sector_quality_rank` number predates this and is stale (the last recorded
+verdict was `Deployable: False`; the module stays dormant in production, and
+the post-fix verdict is unmeasured until the re-run). Re-run:
+`python -m scripts.refresh_validations --strategies sector_quality_rank`.
+Per-strategy write-up: `docs/signals/sector_quality_rank.md` (Backtest
+Validation, 2026-11-18 entry).

@@ -20,24 +20,6 @@ def test_get_cik(mock_tickers):
     assert edgar_fundamentals.get_cik("MSFT") == "0000789019"
     assert edgar_fundamentals.get_cik("UNKNOWN") is None
 
-def test_extract_latest_fact():
-    us_gaap = {
-        "EarningsPerShareBasic": {
-            "units": {
-                "USD/shares": [
-                    {"val": 1.0, "filed": "2019-10-30"},
-                    {"val": 1.5, "filed": "2020-01-30"},
-                    {"val": 2.0, "filed": "2020-04-30"}
-                ]
-            }
-        }
-    }
-    
-    assert edgar_fundamentals.extract_latest_fact(us_gaap, "EarningsPerShareBasic", "2019-01-01") is None
-    assert edgar_fundamentals.extract_latest_fact(us_gaap, "EarningsPerShareBasic", "2019-11-01") == 1.0
-    assert edgar_fundamentals.extract_latest_fact(us_gaap, "EarningsPerShareBasic", "2020-02-01") == 1.5
-    assert edgar_fundamentals.extract_latest_fact(us_gaap, "EarningsPerShareBasic", "2020-05-01") == 2.0
-
 def _fy(val, filed="2020-01-15", start="2019-01-01", end="2019-12-31"):
     """A fiscal-year (10-K) duration point."""
     return {"val": val, "start": start, "end": end, "filed": filed, "form": "10-K", "fp": "FY"}
