@@ -534,6 +534,36 @@ export const TAB_HELP: Record<string, TabHelp> = {
       "A complete read-only catalog of every platform configuration setting across 13 functional domains. Surfaces default values, live process values (secrets masked), liveness behavior (immediately, restart required, no-op, or env-pinned), and direct links to active settings editor screens.",
     keyConcepts: ["advisory only", "liveness", "settings reference"],
   },
+  "pilots-manager": {
+    title: "Pilots Manager",
+    description:
+      "The operator's working view of the Pilots' discovery and execution side: the Robinhood scanner profiles you can switch on or off, a glance at realized performance from closed trades, and the gated execution queue the pipeline writes. Nothing here places an order by itself; queued trades still need per-trade human confirmation, and a section with no data says so instead of showing a placeholder.",
+    keyConcepts: ["advisory only", "execution mode", "kill switch"],
+  },
+  "strategy-report-card": {
+    title: "Strategy Report Card",
+    description:
+      "Each Pilot's validated backtest (Predicted) shown beside its live paper-trading track record (Actual). They are two independent measurements with different methodology, so they are never blended into one verdict. A value that cannot be measured shows '—', and a strategy seen only in closed paper trades has no Predicted side.",
+    keyConcepts: ["deployable", "pbo", "dsr", "sharpe ratio", "max drawdown"],
+  },
+  "forecast-backfill": {
+    title: "Forecast Backfill & Meta-Labeling",
+    description:
+      "Run a multi-horizon forecast backfill job and its meta-labeling step over the tracked universe, with live job status. A run that times out or fails reports what was and was not saved rather than implying success; combinations checkpointed before a timeout are listed separately.",
+    keyConcepts: ["forecast", "meta-label composite"],
+  },
+  "settings-strategy": {
+    title: "Signal Modules (Strategy Matrix)",
+    description:
+      "Per-module weights and enabled state for the signal aggregator that scores every symbol, plus the meta-label distribution. Advisory only: tuning changes what the platform recommends, never places an order. Saving writes to the host's configuration and does not reach the running process until it restarts, so the screen keeps showing the server's current values until then.",
+    keyConcepts: ["signal weight", "meta-label composite", "advisory only"],
+  },
+  "settings-ai": {
+    title: "AI Control Center",
+    description:
+      "Which LLM-backed capabilities are switched on, which provider serves each one, and what happened on its last real call. Several capabilities share one switch, so flipping it affects all of them. Writes are refused unless AI writes are enabled on the server, and a missing or invalid provider key is reported as such rather than hidden.",
+    keyConcepts: ["analyst note", "chart-pattern read", "research brief"],
+  },
   "symbol-detail": {
     title: "Symbol Detail",
     description:

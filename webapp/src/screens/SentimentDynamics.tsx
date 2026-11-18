@@ -448,7 +448,7 @@ export function SentimentDynamics() {
     () => api.getSentimentDynamics(symbol),
     [symbol]
   );
-  useAutoPoll(reload, "options", { hasError: error != null });
+  useAutoPoll(reload, "market", { hasError: error != null });
   const back = () => (window.history.length > 1 ? nav(-1) : nav("/"));
 
   return (

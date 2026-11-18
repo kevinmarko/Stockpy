@@ -122,7 +122,7 @@ export function DataExplorer() {
       bars.reload();
       fundamentals.reload();
     },
-    "options",
+    "market",
     { hasError: bars.error != null }
   );
   const back = () => (window.history.length > 1 ? nav(-1) : nav("/"));
