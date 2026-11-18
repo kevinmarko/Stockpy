@@ -118,3 +118,42 @@ anything they cannot read, never a plausible default. Plan and walkthrough:
 - **`OUTPUT_DIR/fmp_plan_skips.json`** — written by `data/fmp_client.py::_mark_endpoint_dead` (once per
   endpoint per process; schema v2 keeps one latch per pid per endpoint so a script cannot overwrite the
   daemon's); see `docs/FMP_INTEGRATION.md` §2.
+
+## Unavailable values in Pilots API and MCP reads (2026-11)
+
+These reads pass a gap through as `None`/null with a reason, never as 0.0 (CONSTRAINT #4):
+
+- **Robinhood positions** (`data/robinhood_portfolio.py::PortfolioPosition`). If Robinhood returned no
+  price, or a price of 0 or less, `current_price`, `market_value`, `unrealized_pl` and
+  `unrealized_pl_pct` are all `None` (`position_values()`); quantity and average cost are kept. A cost
+  basis of 0 or less makes the two P&L fields `None`. These used to be `price or 0.0`, which gave a
+  -100 % P&L.
+  - `HistoricalStore.latest_account_snapshot` passes `None` through. It also reads a legacy row with
+    price 0.0 back as unpriced.
+  - `pilots/portfolio.py` (`GET /portfolio`) already passed the fields through and skipped `None` in
+    `total_unrealized_pl`.
+  - Consumers treat `None` as unpriced. `queue_builder` / `flatten_proposal` coerce it with `_f`;
+    `portfolio_exposure`, `pilots/simulation.py` and `pilots/observability.py` skip it;
+    `portfolio_sync` uses NaN.
+  - `engine/advisory.py` reads only quantity, cost and dividends from a position, so it needed no
+    change.
+  - Tests: `tests/test_robinhood_portfolio.py::TestUnpricedPositionIsNotFabricated`,
+    `tests/test_historical_store_unpriced_positions.py`, and new cases in `test_portfolio_sync.py`,
+    `test_queue_builder.py` and `test_investyo_mcp_server.py`.
+- **`GET /pilots/paper-broker/orders`** (`PaperAccountStore.get_full_orders`). `price` is the fill
+  price, or `None` for an unfilled or rejected order; it was `0.0`. Test:
+  `tests/test_paper_orders_rejected_price_null.py`.
+- **`GET /strategy/report-card`** (`pilots/strategy_report_card.py::_actual_side`). A closed trade whose
+  `realized_pnl` is missing, None or NaN is unmeasured.
+  - It counts in `trade_count` and in the new `unmeasured_trade_count`.
+  - It is excluded from the `win_rate` denominator, the P&L and drawdown sums, and the
+    `MIN_TRADES_FOR_VERDICT` floor (which now counts measured trades).
+  - It used to be coerced to 0.0 and counted as a non-win.
+- **MCP tools** (`investyo_mcp_server.py`):
+  - `get_robinhood_account_snapshot` prints "unavailable" for an unpriced position.
+  - `run_stress_scenario_simulation` leaves unpriced holdings out of the weighting and lists them as
+    excluded.
+  - `plot_portfolio_equity` omits the SPY line and series when the SPY fetch fails or no SPY bars
+    overlap the portfolio window. In that case `benchmark_return_pct` is null,
+    `benchmark_unavailable_reason` says why, and the text reads "SPY Benchmark: unavailable". It used
+    to `fillna(0.0)` and draw a flat $100k line.
