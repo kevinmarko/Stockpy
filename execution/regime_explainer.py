@@ -305,9 +305,13 @@ def _sizing_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
     disabled_list = _setting("DISABLED_SIGNAL_MODULES") or []
     disabled = "regime_multiplier" in set(disabled_list)
     multiplier: Optional[float] = None
-    # True when the 1.0 is the neutral stand-in for an unavailable HMM probability,
-    # not a measured one. None when there is no multiplier.
+    # Kept for the report's shape: there is no neutral stand-in any more
+    # (2026-11). False for a measured multiplier, None when there is none.
     is_default: Optional[bool] = None
+    # True when the live reading has no HMM probability: the multiplier is
+    # unmeasured and size_position() sizes new entries at 0 (operator
+    # decision, 2026-11; it used to read as a neutral 1.0, i.e. full size).
+    zero_new_entries: Optional[bool] = None
     why: str
     if dto is None:
         why = "live read failed: multiplier unavailable"
@@ -323,7 +327,8 @@ def _sizing_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
             from signals.regime_multiplier import RegimeMultiplierSignal
             out = RegimeMultiplierSignal().compute(None, SimpleNamespace(macro=dto))
             multiplier = _finite(out.confidence)
-            is_default = (f["hmm_risk_on_probability"] is None) if multiplier is not None else None
+            is_default = False if multiplier is not None else None
+            zero_new_entries = multiplier is None
             why = f"with this live reading: {out.explanation}"
         except Exception as exc:  # noqa: BLE001
             why = f"regime multiplier unavailable ({type(exc).__name__}: {exc})"
@@ -335,6 +340,7 @@ def _sizing_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
     return {
         "regime_multiplier": multiplier,
         "multiplier_is_default": is_default,
+        "new_entries_sized_at_zero": zero_new_entries,
         "module_disabled": disabled,
         "explanation": why,
         "applies_to": ("StrategyEngine's Kelly Target (sizing/position_sizer.py::size_position: "
@@ -589,8 +595,8 @@ def render_text(report: Mapping[str, Any]) -> str:
     lines.append(f"  {reg.get('explanation')}")
     lines.append("Sizing")
     mult = _fmt(siz.get("regime_multiplier"))
-    if siz.get("multiplier_is_default"):
-        mult += " (neutral default, HMM unavailable)"
+    if siz.get("new_entries_sized_at_zero"):
+        mult += " (HMM unavailable: unmeasured, new entries sized at 0)"
     if siz.get("module_disabled"):
         mult += " (module disabled for scoring only; sizing still applies it)"
     lines.append(f"  regime multiplier: {mult}  ({siz.get('explanation')})")

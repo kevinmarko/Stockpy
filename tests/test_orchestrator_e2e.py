@@ -265,6 +265,12 @@ class TestStateSnapshot:
             "kelly_target_pre_regime", "kelly_target_post_regime",
         ):
             assert key in aapl_signal, f"state_snapshot.json signal missing {key!r}"
+            if key == "regime_multiplier" and aapl_signal[key] is None:
+                # The HMM did not run in this fixture: since 2026-11 the
+                # multiplier is honestly unmeasured (NaN -> JSON null), not a
+                # fabricated neutral 1.0, and the new entry sizes at 0.
+                assert aapl_signal["kelly_target_post_regime"] == 0.0
+                continue
             # Real strategy-engine output for a scored symbol: a real float,
             # never a fabricated placeholder and never a string/NaN leak.
             assert isinstance(aapl_signal[key], float), (

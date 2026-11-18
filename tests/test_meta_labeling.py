@@ -63,3 +63,25 @@ def test_load_latest_namespace_isolation(monkeypatch):
         loaded_custom = MetaLabeler.load_latest("test_signal", prefix="backfill_meta")
         assert loaded_custom is not None
         assert loaded_custom._feature_names == ["f2"]
+
+
+def test_registry_inference_failure_is_nan_not_one():
+    """A registered labeler whose inference raises is UNMEASURED (NaN), so
+    the aggregator's composite is NaN and the new entry sizes at 0 (operator
+    decision, 2026-11). It used to return 1.0, which bypassed the hard gate.
+    No labeler registered still returns the 1.0 no-op."""
+    import math
+
+    from ml.meta_labeling import MetaLabelerRegistry
+
+    class _Broken:
+        signal_id = "broken"
+
+        def predict_proba_scalar(self, X):
+            raise RuntimeError("feature mismatch")
+
+    reg = MetaLabelerRegistry()
+    reg.register(_Broken())
+    feat = pd.DataFrame([{"f1": 1.0}])
+    assert math.isnan(reg.get_proba("broken", feat))
+    assert reg.get_proba("not_registered", feat) == 1.0

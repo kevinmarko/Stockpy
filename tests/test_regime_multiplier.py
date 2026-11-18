@@ -7,6 +7,7 @@ hmm_risk_on_probability as a position-sizing multiplier via its confidence
 field, with a neutral (1.0) default when the HMM didn't run.
 """
 
+import math
 from datetime import datetime
 
 import pandas as pd
@@ -53,12 +54,22 @@ def test_score_is_always_zero_regardless_of_hmm_value():
 # =============================================================================
 # Edge case: HMM unavailable -> neutral multiplier, never penalized
 # =============================================================================
-def test_neutral_multiplier_when_hmm_unavailable():
+def test_unmeasured_multiplier_when_hmm_unavailable():
+    # Operator decision (2026-11): a missing HMM opinion is unmeasured (NaN),
+    # not a neutral 1.0 -- size_position() then sizes new entries at 0.
     ctx = _make_context(hmm_risk_on_probability=None)
     module = RegimeMultiplierSignal()
     output = module.compute(pd.Series({"Symbol": "TEST"}), ctx)
     assert output.score == 0.0
-    assert output.confidence == 1.0
+    assert math.isnan(output.confidence)
+    assert "unmeasured" in output.explanation
+
+
+def test_non_finite_hmm_probability_is_unmeasured():
+    ctx = _make_context(hmm_risk_on_probability=float("nan"))
+    output = RegimeMultiplierSignal().compute(pd.Series({"Symbol": "TEST"}), ctx)
+    assert output.score == 0.0
+    assert math.isnan(output.confidence)
 
 
 # =============================================================================

@@ -528,12 +528,17 @@ class StrategyEngine:
         # final Kelly Target down when the HMM's risk_on_probability is low --
         # it never adds directional alpha (its own score contribution is
         # always 0.0; see settings.SIGNAL_WEIGHTS['regime_multiplier']=0.0).
-        # Defaults to 1.0 (no-op) if the signal didn't run or HMM is unavailable.
+        # NaN (unmeasured) if the signal didn't run or the HMM is unavailable;
+        # size_position() then sizes the new entry at 0 (operator decision,
+        # 2026-11 -- it used to default to 1.0, i.e. full size).
         regime_multiplier_output = outputs.get('regime_multiplier')
-        regime_multiplier = regime_multiplier_output.confidence if regime_multiplier_output else 1.0
+        regime_multiplier = (
+            regime_multiplier_output.confidence if regime_multiplier_output else float("nan")
+        )
 
         # meta_label_composite is the geometric mean of active signal modules'
-        # meta_label_proba values (Stage 4 placeholder, always 1.0 currently).
+        # meta_label_proba values (1.0 while no MetaLabeler is registered),
+        # 0.0 on the hard gate, NaN when a registered MetaLabeler failed.
         # Applied multiplicatively alongside the HMM regime multiplier.
         #
         # Cap-aware escalation (opt-in, settings.SIZING_CAP_ESCALATION_ENABLED,

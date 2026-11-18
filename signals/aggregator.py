@@ -21,6 +21,14 @@ When ``global_meta_registry`` is empty (the default until real MetaLabelers are
 registered), the behavior is identical to the pre-Stage-4 code: every module's
 ``meta_label_proba`` defaults to 1.0 and the composite is 1.0.
 
+Unmeasured meta-label (operator decision, 2026-11): when a MetaLabeler IS
+registered for an active module but its inference fails (raises) or returns a
+non-finite probability, ``meta_label_composite`` is NaN for that ticker -- not
+1.0, which used to bypass the hard gate. ``sizing.position_sizer.size_position``
+sizes a new entry at 0 on a NaN composite. The hard gate (0.0) still wins when
+another module reports low confidence. A module with NO registered
+MetaLabeler keeps the placeholder behaviour above (1.0, no meta gate).
+
 Tier 2.1 addition (regime-conditional weights): ``resolve_regime_weights()``
 merges per-regime weight overrides from ``settings.REGIME_SIGNAL_WEIGHTS`` onto
 the flat ``settings.SIGNAL_WEIGHTS`` base.  An empty ``REGIME_SIGNAL_WEIGHTS``
@@ -57,8 +65,9 @@ excludes itself always meant "+0", so renormalizing would change every
 decision. Before the guard, the per-ticker path's ``max(0, min(100, nan))``
 returned 100 (STRONG BUY) and the batch path's NaN reached
 ``int(round(nan))`` in ``StrategyEngine`` and dead-lettered the ticker. A
-non-finite ``meta_label_proba`` is treated like a meta-labeler failure
-(1.0, no meta-label information) on both paths, with a warning line. Every
+non-finite placeholder ``meta_label_proba`` (no MetaLabeler registered) is
+1.0 (no meta-label information) on both paths, with a warning line; a
+registered MetaLabeler's failure makes the composite NaN (above). Every
 finite input is summed exactly as before, so real scores are bit-identical
 (``tests/test_aggregator_nan_guard.py``).
 
@@ -297,6 +306,13 @@ def _meta_unavailable_line(name: str, value: Any) -> str:
     return (
         f"{name}: meta-label probability unavailable ({_fmt_value(value)}); "
         "treated as 1.0 (no meta-label information)"
+    )
+
+
+def _meta_inference_failed_line(name: str, value: Any) -> str:
+    return (
+        f"{name}: registered meta-labeler gave no usable probability "
+        f"({_fmt_value(value)}); meta-label composite unmeasured, new entries sized at 0"
     )
 
 # Memoization guard so ``validate_signal_weight_config()`` only logs once per
@@ -584,6 +600,9 @@ class SignalAggregator:
         # Hard gate: True if any active module's MetaLabeler returned P < threshold.
         # When True, meta_label_composite is forced to 0.0 (position zeroed).
         meta_hard_gate: bool = False
+        # True if a REGISTERED MetaLabeler failed / gave a non-finite value:
+        # the composite is then unmeasured (NaN) -- see the module docstring.
+        meta_unmeasured: bool = False
 
         meta_registry = _get_meta_registry()
         unavailable: List[str] = []
@@ -635,15 +654,18 @@ class SignalAggregator:
                 except Exception as exc:
                     import logging as _logging
                     _logging.getLogger(__name__).warning(
-                        "MetaLabelerRegistry.get_proba[%s] failed: %s — defaulting to 1.0.", name, exc
+                        "MetaLabelerRegistry.get_proba[%s] failed: %s — meta-label "
+                        "composite unmeasured (new entries sized at 0).", name, exc
                     )
-                    mlp = 1.0
+                    mlp = float("nan")
 
-                # A non-finite probability is treated like the failure
-                # above (1.0), matching aggregate_vectorized(); before the
-                # guard a NaN here became log(1e-9) on this path only.
+                # A failed or non-finite probability from a REGISTERED
+                # labeler is unmeasured: the composite becomes NaN below
+                # (it used to be 1.0, which bypassed the hard gate). The 1.0
+                # here only keeps the log-sum finite; it is never reported.
                 if _finite_float_or_none(mlp) is None:
-                    warnings.append(_meta_unavailable_line(name, mlp))
+                    warnings.append(_meta_inference_failed_line(name, mlp))
+                    meta_unmeasured = True
                     mlp = 1.0
 
                 # Hard gate: P < threshold → force composite to 0 (position zero)
@@ -724,8 +746,12 @@ class SignalAggregator:
         # Hard gate overrides to exactly 0.0 when any signal fell below threshold.
         # When no modules were active (shouldn't happen in normal operation),
         # default to 1.0 (neutral) to avoid division-by-zero.
+        # A registered meta-labeler that gave no usable probability leaves
+        # the composite unmeasured (NaN); the hard gate still wins (0.0).
         if meta_hard_gate:
             meta_label_composite = 0.0
+        elif meta_unmeasured:
+            meta_label_composite = float("nan")
         elif meta_active_count > 0:
             meta_label_composite = math.exp(meta_log_sum / meta_active_count)
         else:
@@ -785,6 +811,9 @@ class SignalAggregator:
         # instead of a per-ticker running accumulator.
         clamped_mlp_columns: Dict[str, pd.Series] = {}
         unavailable_map: Dict[str, List[str]] = {}
+        # Tickers for which a REGISTERED meta-labeler gave no usable
+        # probability: their composite is NaN (unmeasured), as in aggregate().
+        meta_unmeasured = pd.Series(False, index=universe_df.index)
 
         for name, df_out in outputs.items():
             # Finding 4 fix: gating (DISABLED_SIGNAL_MODULES / is_active_in_regime)
@@ -816,6 +845,10 @@ class SignalAggregator:
             # non-finite guard (same rule as aggregate(); see module docstring).
             unavailable_tickers: set = set()
             weight = None
+            # Tickers whose registered labeler gave no usable probability
+            # for this module, and whether inference raised outright.
+            meta_failed_tickers: set = set()
+            meta_raised = False
 
             if not gated:
                 weight = effective_weights.get(name, 0.0)
@@ -836,7 +869,8 @@ class SignalAggregator:
                 final_scores += contribs
 
                 # Vectorize Meta Label Proba
-                if meta_registry.has(name):
+                registered = meta_registry.has(name)
+                if registered:
                     try:
                         feat_df = universe_df.copy()
                         feat_df["primary_score"] = df_out['score']
@@ -847,14 +881,27 @@ class SignalAggregator:
                             mlp_raw = df_out['meta_label_proba'].astype(float)
                     except Exception as exc:
                         logger.warning(
-                            "MetaLabelerRegistry vectorized predict failed: %s — defaulting to 1.0.", exc
+                            "MetaLabelerRegistry vectorized predict failed: %s — meta-label "
+                            "composite unmeasured (new entries sized at 0).", exc
                         )
+                        meta_raised = True
 
-                # A non-finite probability is 1.0 (no meta-label information),
-                # as in aggregate(). A NaN already acted as 1.0 here (the
-                # log-sum below skips it); now it is explicit and reported.
                 mlp_finite = np.isfinite(mlp_raw)
+                if registered:
+                    # A registered labeler that raised, or gave a non-finite
+                    # value, leaves the composite unmeasured (NaN), as in
+                    # aggregate(). The 1.0 below only keeps the log-sum finite.
+                    failed = (
+                        pd.Series(True, index=universe_df.index) if meta_raised
+                        else ~pd.Series(mlp_finite, index=universe_df.index)
+                    )
+                    meta_failed_tickers = set(failed.index[failed])
+                    meta_unmeasured = meta_unmeasured | failed
+                # Otherwise (no labeler registered) a non-finite placeholder
+                # is 1.0 (no meta-label information), as in aggregate().
                 clamped_mlp_columns[name] = mlp_raw.where(mlp_finite, 1.0).clip(lower=1e-9, upper=1.0)
+                if meta_raised:
+                    clamped_mlp_columns[name] = pd.Series(1.0, index=universe_df.index)
 
             # Per-ticker SignalOutput construction happens for EVERY module,
             # regardless of gating -- matching aggregate()'s unconditional
@@ -891,7 +938,11 @@ class SignalAggregator:
                 if ticker in unavailable_tickers:
                     unavailable_map.setdefault(ticker, []).append(name)
                     warnings_map[ticker].append(_score_unavailable_line(name, score_val, weight))
-                if not math.isfinite(out_obj.meta_label_proba):
+                if ticker in meta_failed_tickers:
+                    warnings_map[ticker].append(_meta_inference_failed_line(
+                        name, float("nan") if meta_raised else mlp_val,
+                    ))
+                elif not math.isfinite(out_obj.meta_label_proba):
                     warnings_map[ticker].append(_meta_unavailable_line(name, mlp_val))
 
                 if out_obj.explanation:
@@ -959,7 +1010,10 @@ class SignalAggregator:
             hard_gate = (mlp_df < settings.META_LABEL_MIN_CONFIDENCE).any(axis=1)
             log_sum = np.log(mlp_df).sum(axis=1)
             meta_composite = pd.Series(
-                np.where(hard_gate, 0.0, np.exp(log_sum / n_active)),
+                np.where(
+                    hard_gate, 0.0,
+                    np.where(meta_unmeasured.to_numpy(), np.nan, np.exp(log_sum / n_active)),
+                ),
                 index=universe_df.index,
             )
         else:

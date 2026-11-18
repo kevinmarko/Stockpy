@@ -80,10 +80,13 @@ class TestHmmAndGate:
         assert h["risk_gate"]["buys_blocked"] is None
         assert "SKIPS" in h["risk_gate"]["arithmetic"]
         assert h["risk_gate"]["gate_verdict"]["passed"] is True   # the gate's real behaviour
-        assert r["sizing"]["regime_multiplier"] == 1.0            # neutral, per regime_multiplier.py
-        assert r["sizing"]["multiplier_is_default"] is True
+        # Since 2026-11 an unavailable HMM is an UNMEASURED multiplier (not a
+        # neutral 1.0) and size_position() sizes new entries at 0.
+        assert r["sizing"]["regime_multiplier"] is None
+        assert r["sizing"]["multiplier_is_default"] is None
+        assert r["sizing"]["new_entries_sized_at_zero"] is True
         text = rex.render_text(r)
-        assert "regime multiplier: 1.000 (neutral default, HMM unavailable)" in text
+        assert "(HMM unavailable: unmeasured, new entries sized at 0)" in text
 
     def test_read_failure_reports_error_and_nulls(self, env):
         r = rex.explain(live=live(None, error="RuntimeError: FRED down"), output_dir=env)
@@ -152,9 +155,9 @@ class TestRegimeAndSizing:
         from settings import settings
         monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", ["regime_multiplier"], raising=False)
         r = rex.explain(live=live(dto(None)), output_dir=env)
-        assert r["sizing"]["regime_multiplier"] == 1.0
-        assert r["sizing"]["multiplier_is_default"] is True
-        assert "(neutral default, HMM unavailable) (module disabled" in rex.render_text(r)
+        assert r["sizing"]["regime_multiplier"] is None
+        assert r["sizing"]["new_entries_sized_at_zero"] is True
+        assert "(HMM unavailable: unmeasured, new entries sized at 0) (module disabled" in rex.render_text(r)
 
 
 class TestMacroKillSwitch:
