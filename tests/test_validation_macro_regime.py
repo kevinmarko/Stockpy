@@ -119,8 +119,10 @@ class TestReconstructMacroRegimeSeries:
 
         aligned_yc = _asof_align(t10y2y, idx).loc[probe_date]
         aligned_oas = _asof_align(oas, idx).loc[probe_date]
-        ma3 = unrate.sort_index().rolling(3).mean()
-        sahm = ma3 - ma3.rolling(12).min()
+        # Explicit definition: 1-month publication lag, then ma3 minus the
+        # min of ma3 over the PREVIOUS 12 months.
+        ma3 = unrate.sort_index().shift(1).rolling(3).mean()
+        sahm = ma3 - ma3.shift(1).rolling(12).min()
         aligned_sahm = _asof_align(sahm, idx).loc[probe_date]
         aligned_vix = _asof_align(vix, idx).loc[probe_date]
 
