@@ -200,7 +200,7 @@ Factor` report column, so it is left for the operator to decide.
    cycle the freeze's trade count will stall.
 3. **Re-run the affected validations** (needs network):
    ```
-   python -m scripts.refresh_validations --strategies lgbm_ranker sortino_drawdown signal_replay_balanced_blend sector_quality_rank
+   python -m scripts.refresh_validations --strategies lgbm_ranker,sortino_drawdown,signal_replay_balanced_blend,sector_quality_rank
    python -m scripts.refresh_validations --workers 4   # rewrites dsr_inputs and the BH "not tested" flags for every strategy
    python scripts/train_lgbm.py                        # re-computes the registry row with the horizon fix
    ```

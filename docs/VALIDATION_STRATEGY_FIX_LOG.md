@@ -3129,5 +3129,5 @@ deployability-gate metric, so no verdict moves from the reported Sortino
 itself; but two adapters TRADE on it -- `sortino_drawdown` (Sortino > 2.0) and
 `signal_replay_balanced_blend` (replays the live `sortino_drawdown` module) --
 so their recorded numbers predate the fix. Re-run:
-`python -m scripts.refresh_validations --strategies sortino_drawdown signal_replay_balanced_blend`.
+`python -m scripts.refresh_validations --strategies sortino_drawdown,signal_replay_balanced_blend`.
 Tests: `tests/test_sortino_downside_deviation.py`.
