@@ -1188,7 +1188,9 @@ def evaluate(
     # Step 9 — Holding-aware overlay
     # ──────────────────────────────────────────────────────────────────────────
     is_holding = position is not None and position.quantity > 0
-    unrealized_pl_pct = 0.0
+    # None = unknown for a holder whose cost basis is missing (see below):
+    # every rule that reads it treats None as "not applicable".
+    unrealized_pl_pct: Optional[float] = 0.0
     # None = unknown (an Agentic-account position: the Robinhood MCP does not
     # report per-position dividends; execution/agentic_holdings.py). Unknown
     # means no dividend adjustment of the cost basis and no dividends-received
@@ -1206,8 +1208,28 @@ def evaluate(
             if dividends_received is not None and position.quantity > 0
             else 0.0
         )
-        effective_cost = max(0.01, position.average_cost - divs_per_share)
-        unrealized_pl_pct = ((current_price - effective_cost) / effective_cost) * 100.0
+        # No real cost basis (average_cost <= 0, or dividends that exhaust it)
+        # -> the gain/loss is unknown (None), never a P&L against an invented
+        # $0.01 basis (avg cost 0 at $100 read as +999,900%, which flipped a
+        # BUY to HOLD via case C). Mirrors execution/agentic_holdings.py,
+        # which skips a position with cost <= 0.
+        try:
+            _avg_cost = float(position.average_cost)
+        except (TypeError, ValueError):
+            _avg_cost = float("nan")
+        effective_cost = _avg_cost - divs_per_share
+        if (
+            math.isfinite(_avg_cost) and _avg_cost > 0
+            and math.isfinite(effective_cost) and effective_cost >= 1e-12
+        ):
+            unrealized_pl_pct = ((current_price - effective_cost) / effective_cost) * 100.0
+        else:
+            unrealized_pl_pct = None
+            logger.warning(
+                "advisory[%s]: no usable cost basis (average_cost=%r, dividends/share=%r); "
+                "unrealized P&L unknown, gain/loss rules not applied.",
+                symbol, position.average_cost, divs_per_share,
+            )
 
     # Classify forecast direction (symmetric — A3)
     is_bearish_forecast = False
@@ -1224,10 +1246,12 @@ def evaluate(
             and dividends_received >= CONFIG["dividend_total_received_hold_bias_usd"])
     )
     _significant_gain = (
-        is_holding and unrealized_pl_pct >= CONFIG["unrealized_gain_hold_bias_pct"]
+        is_holding and unrealized_pl_pct is not None
+        and unrealized_pl_pct >= CONFIG["unrealized_gain_hold_bias_pct"]
     )
     _significant_loss = (
-        is_holding and unrealized_pl_pct <= CONFIG["unrealized_loss_sell_threshold_pct"]
+        is_holding and unrealized_pl_pct is not None
+        and unrealized_pl_pct <= CONFIG["unrealized_loss_sell_threshold_pct"]
     )
 
     # Map raw StrategyEngine signal → base action and conviction
@@ -1481,7 +1505,9 @@ def evaluate(
             nan if forecast_is_fallback is None
             else (1.0 if forecast_is_fallback else 0.0)
         ),
-        "unrealized_pl_pct": unrealized_pl_pct,
+        # NaN (not a number that was never measured) when the cost basis is
+        # unknown; every key_indicators value goes through math.isnan().
+        "unrealized_pl_pct": nan if unrealized_pl_pct is None else unrealized_pl_pct,
         "dividend_yield": dividend_yield,
         # REUSE: surface the liquidity ratio (Agent 2 added dto.current_ratio to
         # FundamentalDataDTO). getattr-guarded so it never raises if the DTO field
@@ -1502,8 +1528,8 @@ def evaluate(
         # the per-module Score_Components dict itself is NOT numeric so it
         # cannot live in this flat float dict — it is threaded separately via
         # _write_state_snapshot's "score_components" per-signal key below.
-        "meta_label_composite": _safe_float(strategy_out.get("Meta_Label_Composite"), 1.0),
-        "regime_multiplier": _safe_float(strategy_out.get("Regime_Multiplier"), 1.0),
+        "meta_label_composite": _safe_float(strategy_out.get("Meta_Label_Composite"), nan),
+        "regime_multiplier": _safe_float(strategy_out.get("Regime_Multiplier"), nan),
         "kelly_target_pre_regime": _safe_float(strategy_out.get("Kelly_Target_Pre_Regime"), nan),
         "kelly_target_post_regime": _safe_float(strategy_out.get("Kelly_Target_Post_Regime"), nan),
         # Fama-French factor Z-scores (signals/multifactor.py) — see _mf_scores
@@ -1795,7 +1821,7 @@ def _build_rationale(
     macro_regime: str,
     forecast_price: Optional[float],
     current_price: float,
-    unrealized_pl_pct: float,
+    unrealized_pl_pct: Optional[float],
     dividend_yield: float,
     dividends_received: Optional[float],
     is_holding: bool,
@@ -1887,6 +1913,9 @@ def _build_rationale(
         if holding_override_reason:
             # The override already contains the key insight — use a condensed form.
             drivers.append(holding_override_reason)
+        elif unrealized_pl_pct is None:
+            # Unknown cost basis: say so, never cite a percentage.
+            drivers.append("unrealised gain/loss unknown (no cost basis on record)")
         elif abs(unrealized_pl_pct) >= 2.0:
             gain_loss = "gain" if unrealized_pl_pct >= 0 else "loss"
             drivers.append(
