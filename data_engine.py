@@ -27,6 +27,27 @@ logger = logging.getLogger("Data_Engine")
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 
+def _iso_date_or_none(value: Any) -> Optional[str]:
+    """``YYYY-MM-DD`` for a date-like value, None when it is missing or unparseable."""
+    if value is None:
+        return None
+    try:
+        ts = pd.Timestamp(value)
+    except Exception:
+        return None
+    if pd.isna(ts):
+        return None
+    return ts.date().isoformat()
+
+
+def _observation_date(series: Any) -> Optional[str]:
+    """The index date of a FRED series' last observation, or None."""
+    try:
+        return _iso_date_or_none(series.index[-1])
+    except Exception:
+        return None
+
+
 @contextmanager
 def _bounded_fred_timeout(seconds: float):
     """Bounds every socket opened inside the ``with`` block to ``seconds``.
@@ -166,6 +187,12 @@ class DataEngine(IDataProvider):
         # (CONSTRAINT #4/#6: a populated-but-fabricated key must never read
         # as real data for a safety-critical gate).
         self.last_macro_raw_fabricated_keys: FrozenSet[str] = frozenset()
+        # Reporting-only: key -> ISO date of the observation each value of the
+        # most recent fetch_macro_raw() came from (None for a fabricated
+        # placeholder). FRED series are released with a lag (UNRATE monthly,
+        # the others daily but a day or more behind), so the snapshot's own
+        # as-of is not "now". Read by build_macro_dto -> the regime explainer.
+        self.last_macro_raw_as_of: Dict[str, Optional[str]] = {}
 
     # The hardcoded emergency snapshot -- a known CONSTRAINT #4 violation kept
     # only as the LAST resort when neither FRED nor (if enabled) FMP can serve
@@ -218,6 +245,7 @@ class DataEngine(IDataProvider):
         WARNING (CONSTRAINT #4 known exception, last resort).
         """
         fred_result: Optional[Dict[str, Any]] = None
+        fred_as_of: Dict[str, Optional[str]] = {}
         vix_fabricated = False
         if not self.fred:
             logger.warning("FRED API not initialized. Returning baseline defaults.")
@@ -227,11 +255,15 @@ class DataEngine(IDataProvider):
                 # Bounded (2026-08): fredapi has no per-call timeout of its
                 # own -- see _bounded_fred_timeout's docstring.
                 with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
-                    t10y2y = self.fred.get_series('T10Y2Y', limit=1).iloc[-1]
-                    oas = self.fred.get_series('BAMLH0A0HYM2', limit=1).iloc[-1]
-                    unrate = self.fred.get_series('UNRATE', limit=1).iloc[-1]
+                    _s = self.fred.get_series('T10Y2Y', limit=1)
+                    t10y2y, fred_as_of['T10Y2Y'] = _s.iloc[-1], _observation_date(_s)
+                    _s = self.fred.get_series('BAMLH0A0HYM2', limit=1)
+                    oas, fred_as_of['BAMLH0A0HYM2'] = _s.iloc[-1], _observation_date(_s)
+                    _s = self.fred.get_series('UNRATE', limit=1)
+                    unrate, fred_as_of['UNRATE'] = _s.iloc[-1], _observation_date(_s)
                     try:
-                        vix = self.fred.get_series('VIXCLS', limit=5).dropna().iloc[-1]
+                        _s = self.fred.get_series('VIXCLS', limit=5).dropna()
+                        vix, fred_as_of['VIXCLS'] = _s.iloc[-1], _observation_date(_s)
                     except Exception:
                         # A narrower, silent VIX-only sub-fallback INSIDE an
                         # otherwise-successful FRED read: T10Y2Y/OAS/UNRATE are
@@ -242,6 +274,7 @@ class DataEngine(IDataProvider):
                         # as a fully-healthy fetch.
                         vix = 15.0
                         vix_fabricated = True
+                        fred_as_of['VIXCLS'] = None
                 fred_result = {
                     'T10Y2Y': float(t10y2y),
                     'BAMLH0A0HYM2': float(oas),
@@ -254,6 +287,7 @@ class DataEngine(IDataProvider):
         if fred_result is not None:
             fabricated: FrozenSet[str] = frozenset({'VIXCLS'}) if vix_fabricated else frozenset()
             self.last_macro_raw_fabricated_keys = fabricated
+            self.last_macro_raw_as_of = {k: fred_as_of.get(k) for k in fred_result}
             return fred_result, fabricated
 
         # FRED could not serve a full snapshot. Flag-off (the default) is a
@@ -264,10 +298,12 @@ class DataEngine(IDataProvider):
             fallback = dict(self._MACRO_HARDCODED_FALLBACK)
             fabricated = frozenset(self._MACRO_HARDCODED_FALLBACK.keys())
             self.last_macro_raw_fabricated_keys = fabricated
+            self.last_macro_raw_as_of = {k: None for k in fallback}
             return fallback, fabricated
 
         result = dict(self._MACRO_HARDCODED_FALLBACK)
         fabricated_keys = set(self._MACRO_HARDCODED_FALLBACK.keys())
+        fmp_as_of: Dict[str, Optional[str]] = {k: None for k in result}
         fmp_error: Optional[Exception] = None
         try:
             from data.fmp_macro import fetch_treasury_curve, fetch_unemployment_rate
@@ -284,11 +320,13 @@ class DataEngine(IDataProvider):
             if curve_rows:
                 result['T10Y2Y'] = float(curve_rows[-1]['value'])
                 fabricated_keys.discard('T10Y2Y')
+                fmp_as_of['T10Y2Y'] = _iso_date_or_none(curve_rows[-1].get('date'))
 
             unrate_rows = fetch_unemployment_rate(from_str, to_str)
             if unrate_rows:
                 result['UNRATE'] = float(unrate_rows[-1]['value'])
                 fabricated_keys.discard('UNRATE')
+                fmp_as_of['UNRATE'] = _iso_date_or_none(unrate_rows[-1].get('date'))
         except Exception as e:
             # fetch_treasury_curve / fetch_unemployment_rate never raise
             # (CONSTRAINT #6) -- this guards the import itself and any other
@@ -307,6 +345,7 @@ class DataEngine(IDataProvider):
             )
         fabricated = frozenset(fabricated_keys)
         self.last_macro_raw_fabricated_keys = fabricated
+        self.last_macro_raw_as_of = fmp_as_of
         return result, fabricated
 
     def fetch_macro_history(self) -> pd.DataFrame:
@@ -616,6 +655,8 @@ class MockDataEngine(IDataProvider):
         # preset_macro is an explicit test fixture, never a live-data outage
         # fallback, so it's never "fabricated" in the CONSTRAINT #4 sense.
         self.last_macro_raw_fabricated_keys: FrozenSet[str] = frozenset()
+        # Fixture data has no observation dates: nothing to report.
+        self.last_macro_raw_as_of: Dict[str, Optional[str]] = {}
 
     def fetch_macro_raw(self) -> Dict[str, Any]:
         return self.preset_macro

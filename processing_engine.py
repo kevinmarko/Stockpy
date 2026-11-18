@@ -81,7 +81,11 @@ class ProcessingEngine:
             if dividend_yield is None or pd.isna(dividend_yield) or dividend_yield <= 0:
                 return float('nan')
             if div_growth_rate is None or pd.isna(div_growth_rate):
-                div_growth_rate = 0.0
+                # Growth not measured (too little dividend history): no fair
+                # value, rather than one priced on an assumed growth rate (a
+                # 0% assumption here, a fabricated 2% in dto_models before
+                # 2026-11-18). CONSTRAINT #4; display-only column.
+                return float('nan')
 
             # BUG-FIX: Cap the growth rate BEFORE using it anywhere.
             # Previously g was capped for the denominator but div_growth_rate
@@ -548,10 +552,27 @@ class ProcessingEngine:
                     # A genuine 0.0 reading (field present, no net change) must be
                     # preserved as-is -- only a truly absent field (None) triggers
                     # the proxy fallback (CONSTRAINT #4: don't overwrite real data).
-                    short_prior = float(info.get('sharesShortPriorMonth', 0.0) or 0.0)
-                    short_curr  = float(info.get('sharesShort', 0.0) or 0.0)
-                    shares_out  = float(info.get('sharesOutstanding', 1.0) or 1.0)
-                    inst_change = (short_prior - short_curr) / shares_out if shares_out > 0 else 0.0
+                    # All three fields must be measured: a missing short
+                    # interest used to read as 0 shares (a fabricated "no
+                    # change" or a full-position swing) and a missing share
+                    # count as ONE share, scaling the proxy by ~1e9. Not
+                    # measurable -> None, which calculate_institutional_velocity
+                    # reports as NaN (CONSTRAINT #4; display-only column).
+                    def _finite(v):
+                        try:
+                            f = float(v)
+                        except (TypeError, ValueError):
+                            return None
+                        return f if math.isfinite(f) else None
+                    short_prior = _finite(info.get('sharesShortPriorMonth'))
+                    short_curr  = _finite(info.get('sharesShort'))
+                    shares_out  = _finite(info.get('sharesOutstanding'))
+                    inst_change = (
+                        (short_prior - short_curr) / shares_out
+                        if short_prior is not None and short_curr is not None
+                        and shares_out is not None and shares_out > 0
+                        else None
+                    )
 
                 # 1. Calculate Sector-Adjusted Graham
                 adj_graham = self.research_engine.calculate_sector_adjusted_valuation(
@@ -565,8 +586,14 @@ class ProcessingEngine:
                 # 3-6. Calculate the remaining fundamental metrics
                 dps         = self.research_engine.calculate_dividend_premium_spread(dto.dividend_yield)
                 inst_vel    = self.research_engine.calculate_institutional_velocity(inst_own, inst_change)
+                # DPH takes the annual dividend in DOLLARS; dividend_yield is a
+                # FRACTION (0.03 = 3%). Passing the fraction as dollars (before
+                # 2026-11-18) made every payer's horizon the 40-year cap
+                # (3 cents a year never recovers a $100 share). NaN yield or
+                # price -> NaN dollars -> DPH NaN ("not computable").
+                annual_div_dollars = price * dto.dividend_yield
                 dph         = self.research_engine.calculate_dividend_payback_horizon(
-                                  price, dto.dividend_yield, dto.dividend_growth_rate
+                                  price, annual_div_dollars, dto.dividend_growth_rate
                               )
                 lev_distress = self.research_engine.calculate_leverage_distress_factor(
                                   dto.sector, debt_to_equity
@@ -637,7 +664,8 @@ class ProcessingEngine:
                     'Gordon Fair Value':         gordon_val,   # single authoritative source
                     'Quality Score':            score,
                     'Div Yield':                dto.dividend_yield,
-                    'P/E':                      dto.pe_ratio if dto.pe_ratio is not None else 0.0,
+                    # Not reported -> NaN (null in the DB), never a measured-looking 0.0.
+                    'P/E':                      dto.pe_ratio if dto.pe_ratio is not None else float('nan'),
                     'Book Value':               dto.book_value,
                     'Beta':                     dto.beta,
                     'book_to_market':           book_to_market,

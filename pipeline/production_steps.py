@@ -2574,11 +2574,9 @@ class StrategyEvalStep(PipelineStep):
         ctx.dashboard_df['XSec_Momentum_Rank'] = ctx.dashboard_df['Symbol'].map(xsec_rank_series)
 
         stub_bar = MarketBarDTO(datetime.now(), "__UNIVERSE__", 100.0, 100.0, 100.0, 100.0, 0)
-        stub_fund = FundamentalDataDTO(
-            ticker="__UNIVERSE__", pe_ratio=None, pb_ratio=None, dividend_yield=0.0,
-            book_value=0.0, eps_trailing=0.0, dividend_growth_rate=0.0,
-            payout_ratio=0.0, sector="Unknown", company_name="Unknown"
-        )
+        # Universe stub: no ticker's fundamentals (pre_compute reads the
+        # universe frame, never this), so every field is "not reported".
+        stub_fund = FundamentalDataDTO.unavailable("__UNIVERSE__")
         shared_context = SignalContext(
             bar=stub_bar,
             fundamentals=stub_fund,
@@ -2834,7 +2832,10 @@ class StrategyEvalStep(PipelineStep):
         from signals import global_registry, SignalAggregator
         from dto_models import MarketBarDTO, FundamentalDataDTO
         dummy_bar = MarketBarDTO(date=datetime.now(), ticker="DUMMY", open_price=0.0, high_price=0.0, low_price=0.0, close_price=0.0, volume=0)
-        dummy_fund = FundamentalDataDTO(ticker="DUMMY", pe_ratio=None, pb_ratio=None, dividend_yield=0.0, book_value=0.0, eps_trailing=0.0, dividend_growth_rate=0.0, payout_ratio=0.0, sector="Unknown", company_name="Unknown")
+        # The vectorized modules read fundamentals from vec_df, never from this
+        # context (only the per-ticker compute() reads context.fundamentals,
+        # and evaluate_security builds its own); "not reported", not zeros.
+        dummy_fund = FundamentalDataDTO.unavailable("DUMMY")
         # Finding 2: without the pre-computed ranks every ticker hit
         # cross_sectional_momentum's "ticker not in ranks" branch (score 0).
         sig_ctx = SignalContext(

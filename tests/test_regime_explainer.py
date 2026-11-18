@@ -180,6 +180,24 @@ class TestMacroKillSwitch:
         assert k["macro_regime_gate_enabled"] is False and k["gate_verdict"]["passed"] is True
 
 
+class TestFredInputsAsOf:
+    """The observation date behind each FRED kill-switch input (2026-11-18)."""
+
+    def test_reported_in_json_and_text(self, env):
+        d = dto(0.9)
+        d.macro_data_as_of = {"T10Y2Y": "2026-11-16", "UNRATE": "2026-10-01", "VIXCLS": None}
+        r = rex.explain(live=live(d), output_dir=env)
+        assert r["macro_kill_switch"]["inputs_as_of"] == {
+            "T10Y2Y": "2026-11-16", "UNRATE": "2026-10-01", "VIXCLS": None}
+        text = rex.render_text(r)
+        assert "FRED data as of: T10Y2Y 2026-11-16, UNRATE 2026-10-01, VIXCLS " + rex.UNAVAILABLE in text
+
+    def test_unknown_is_none_not_guessed(self, env):
+        r = rex.explain(live=live(dto(0.9)), output_dir=env)
+        assert r["macro_kill_switch"]["inputs_as_of"] is None
+        assert "FRED data as of: " + rex.UNAVAILABLE in rex.render_text(r)
+
+
 class TestPreflightSection:
     def test_off_by_default_and_live_vetoes(self, env):
         pf = rex.explain(live=live(dto(0.002)), output_dir=env)["agentic_preflight_regime_check"]

@@ -372,9 +372,10 @@ class TestFundamentalDataDtoDefaults:
         assert math.isnan(dto.payout_ratio)
         assert math.isnan(dto.graham_number)
         assert dto.is_dividend_sustainable is None
-        assert dto.market_cap == 0.0
-        assert dto.price == 0.0
-        assert dto.beta == 1.0  # distinct third default value
+        # Were $0 / $0 / 1.0 before 2026-11-18: not reported is NaN too.
+        assert math.isnan(dto.market_cap)
+        assert math.isnan(dto.price)
+        assert math.isnan(dto.beta)
 
     def test_unparseable_pe_ratio_string_also_stays_none(self):
         """_to_float(value, None) returns the caller-supplied default (None)
