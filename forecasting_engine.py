@@ -349,10 +349,21 @@ class ForecastingEngine:
         consequence of this formula (lognormal mean), not something to
         subtract out of the simulated path.
         """
+        nan_triplet = (float('nan'), float('nan'), float('nan'))
         try:
             from settings import settings as _settings
             if days_forward <= 0 or simulations <= 0:
                 return start_price, start_price, start_price
+
+            # No measured drift/vol (no price history) -> no Monte Carlo
+            # forecast. NaN, never an invented mu/sigma: generate_forecast's
+            # `m_res > 0` test then excludes Monte Carlo from the blend, the
+            # ledger and the Forecast_{h}_Is_Fallback count (CONSTRAINT #4).
+            try:
+                if not (math.isfinite(float(mu)) and math.isfinite(float(sigma))) or float(sigma) < 0:
+                    return nan_triplet
+            except (TypeError, ValueError):
+                return nan_triplet
 
             # F-05 GUARD: if mu looks annualized (|mu| >> typical daily range),
             # normalize to daily to prevent silent 252x drift explosion.
@@ -395,8 +406,10 @@ class ForecastingEngine:
                 float(np.percentile(terminal_prices, 95)),
             )
         except Exception as e:
+            # NaN, not start_price x3: a flat 0% "forecast" here would be
+            # read downstream as genuine model output (CONSTRAINT #4/#6).
             logger.error(f"Monte Carlo simulation failed: {e}")
-            return start_price, start_price, start_price
+            return nan_triplet
 
     def _get_last_forecast_value(self, forecast):
         """Extracts the last value from a forecast result."""
@@ -1458,8 +1471,13 @@ class ForecastingEngine:
                 sigma = float(log_returns.std())
                 close_prices = history.values
             else:
-                mu = 0.0002
-                sigma = 0.015
+                # No price history: drift and vol are unmeasured. NaN (never
+                # the old invented mu=0.0002 / sigma=0.015), so Monte Carlo
+                # returns NaN and is excluded; with no other model the
+                # horizon is published as current_price with
+                # Forecast_{h}_Is_Fallback=True (CONSTRAINT #4).
+                mu = float('nan')
+                sigma = float('nan')
                 close_prices = np.array([])
 
             # 2. Multi-Horizon Forecasts (horizons defined up front so the
