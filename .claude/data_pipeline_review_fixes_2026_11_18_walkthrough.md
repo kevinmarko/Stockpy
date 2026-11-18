@@ -22,7 +22,7 @@ consumer, regenerated the census, liveness and command-manifest artifacts, and w
 - `sahm_rule_indicator` may be negative. 265 of 802 FRED readings are negative, and the old `ge=0`
   bound would have crashed every cycle once the latest value was read. NaN is still rejected.
 - The UNRATE-based Sahm fallback reports "unavailable" on a NaN result. FRED's UNRATE is missing
-  2025-10, so this fallback fails closed until about 2026-12.
+  2025-10, so this fallback fails closed until about 2027-01.
 - Tests: `tests/test_fred_latest_observation_order.py`. Every FRED fake now models FRED's ordering.
 
 ## 2. Bar store (`data/historical_store.py`, `data/market_data.py`) — findings 3, 5, 6, 9, 10, 12
@@ -95,7 +95,37 @@ consumer, regenerated the census, liveness and command-manifest artifacts, and w
 - `execution/macro_snapshot.py` reads SAHMREALTIME from the `HistoricalStore` macro cache, which
   `fetch_macro_history` never fills. That read may always be empty; unverified.
 - The fallback technical frames still carry yfinance's `Dividends` and `Stock Splits` columns.
-- A readonly store with a stale cache and a failed live fetch still returns an empty frame.
+
+## Review round (operator request, after the first local-ci run)
+The first `local_ci --profile pr` run failed on 2 offline tests, both fixed in 7c4a646:
+- **Stale `completions/investyo.zsh`.** It had not been regenerated after the command manifest.
+- **The live-queue scoring-parity test.** This failure was pre-existing on `main`: the same
+  PYTHONHASHSEEDs fail at bad24fb. The pipeline and the advisory path build the multifactor
+  universe frame in different row orders. Float sums depend on order, so the composites differed
+  in the last bit (`…116` vs `…118`) for about a third of hash seeds. `_zscore_winsorize` now takes
+  its mean and std over a symbol-sorted copy.
+
+Three independent reviewers then re-read the diff, split by file area. Each had to reproduce a bug
+with a failing test before fixing it, and the parent re-ran each test against the pre-fix code.
+
+| Area | Finding | Outcome |
+|---|---|---|
+| FRED/macro (Opus) | The UNRATE Sahm fallback's minimum covered t-11..t instead of the previous 12 months, so it could never go negative and understated rises (0.367 vs 0.733) | Fixed: `ma3.shift(1).rolling(12).min()`. 4 of 6 new tests fail without it |
+| Bar store (Opus) | A lagging EOD feed (bars returned, none for the missing session) was never marked stale | Fixed: `_mark_if_behind` after the upsert and after a re-backfill. 7 of 13 new tests fail without it (both bar-store fixes together) |
+| Bar store | A readonly store returned an empty frame on an outage while holding history | Fixed: it serves stored rows, marked stale |
+| Pipeline/API (Sonnet) | `/data/macro/sentiment` read a null macro input as 0.0, so a FRED outage showed VIX 0.0 as the calmest score | Fixed: unavailable inputs are omitted and a real 0.0 is kept. 3 of 5 new tests fail without it |
+| Pipeline/API | Redaction order (literal key before the `apikey=` pattern); all-stale alert wording | Hardened; both changes mutation-checked |
+
+Open items for the operator are listed in the two known-issue docs:
+- An intraday snapshot is served unmarked after its session ends when its refresh fails.
+- Splices stored before this fix are not repaired.
+- The `macro_regime_pit` backtest still uses the unshifted Sahm window. Changing it needs a
+  harness re-run.
+
+Pre-existing and not changed:
+- `_bounded_fred_timeout` swaps the process-wide socket timeout. That is racy if two FRED calls
+  overlap; none do in the pipeline.
+- Non-dividend payers re-fetch dividends on the short negative-cache TTL. This is a cost only.
 
 ## Verification
 `scripts/local_ci.py --profile pr` on the merged head; the table is in PR #1185.

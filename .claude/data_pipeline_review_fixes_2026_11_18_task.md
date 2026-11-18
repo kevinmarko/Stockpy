@@ -21,8 +21,9 @@ Walkthrough: `.claude/data_pipeline_review_fixes_2026_11_18_walkthrough.md`.
   stale `completions/investyo.zsh` (regenerated); the live-queue scoring-parity test, which was
   pre-existing on main (same PYTHONHASHSEEDs fail at bad24fb). Its root cause was an
   order-dependent float sum in `signals/multifactor.py::_zscore_winsorize`, now row-order invariant.
-- [ ] Review round (operator request): three independent reviewers (bar store; FRED/macro +
-  fundamentals; pipeline wiring + FMP/API + multifactor). Each reproduces a bug with a failing
-  test before fixing it.
+- [x] Review round (operator request): three independent reviewers (bar store; FRED/macro +
+  fundamentals; pipeline wiring + FMP/API + multifactor). Each reproduced a bug with a failing
+  test before fixing it. Fixes in 9535406, 31f1993 and a61b999, each re-checked against the
+  pre-fix code; docs updated. See the walkthrough's "Review round" section.
 - [ ] `python scripts/local_ci.py --profile pr` green on the merged head
 - [ ] Push, draft PR, subscribe; mark ready and squash-merge; fast-forward local main

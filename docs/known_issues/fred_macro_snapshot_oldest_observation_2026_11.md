@@ -18,8 +18,8 @@ FRED API documents `sort_order` as "optional, default: asc". So `limit=1` return
 observation in each series' history. Each value was therefore a frozen constant: T10Y2Y from 1976,
 UNRATE from 1948, the 5th trading day of January 1990 for VIX, and the first day of FRED's trailing
 window for the HY OAS. The VIX > 30 kill switch and the Sahm ≥ 0.5 / ≥ 0.6 branches could never fire
-on live data. The SAHMREALTIME read always succeeded, so the correct UNRATE-based fallback below it
-was never reached.
+on live data. The SAHMREALTIME read always succeeded, so the UNRATE-based fallback below it
+was never reached (that fallback had its own off-by-one window; see Fix).
 
 The test suite could not see the bug, because every fake `get_series` ignored `limit` and
 `sort_order` and returned a fixed "latest" series.
@@ -39,8 +39,17 @@ fredapi source and the FRED API documentation.
     `data_pipeline_fred_unbounded_timeout_stall.md`). A hang there used to stall the cycle until
     `PIPELINE_STEP_TIMEOUT_SECONDS` (30 min); it is now bounded too.
   - The UNRATE-based Sahm fallback now reports "unavailable" when its result is NaN. FRED's UNRATE
-    has no 2025-10 value, so this fallback fails closed until about 2026-12. The primary
-    SAHMREALTIME read is unaffected.
+    has no 2025-10 value, so this fallback fails closed until about 2027-01 (the window spans 15
+    monthly rows). The primary SAHMREALTIME read is unaffected.
+  - Review round: the fallback's minimum now covers the **previous** 12 months
+    (`ma3.shift(1).rolling(12).min()`), as SAHMREALTIME defines it. The old window (t-11..t)
+    included the current month, so the fallback could never go negative and missed a low exactly
+    12 months back: a reading that should be 0.733 came out 0.367, below the 0.6 RECESSION line.
+    Tests: `tests/test_macro_fundamentals_review_fixes_2026_11_18.py` (values computed by hand from
+    the definition). **Not changed:** `scripts/refresh_validations.py` (two sites) and
+    `tests/test_validation_macro_regime.py` still use the unshifted window in the
+    `macro_regime_pit` backtest. Changing them changes a registered strategy's validation numbers,
+    so it needs a harness re-run and the two-place validation write-up; it is a follow-up.
 - `macro_killswitch_data_unavailable` treats a NaN or non-numeric value as unavailable, so the regime
   fails closed. Before, NaN compared False everywhere and fell through to "RISK ON".
   `run_macro_killswitch` treats such a value like a missing key rather than raising a schema error.

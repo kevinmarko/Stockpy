@@ -36,9 +36,12 @@ See the `data/historical_store.py` 2026-11-18 note in `docs/architecture/data-la
 - **Drift.** A 5e-4 relative and $0.005 absolute mismatch on overlapping final rows triggers a full
   re-backfill in one transaction. A failed re-backfill keeps the old rows and marks them stale.
 - **Partial bars.** A last bar stored on its own date before 16:30 ET is re-fetched. The clock seam
-  is `_now_et()`. Readonly stores are unchanged.
+  is `_now_et()`. Readonly stores make no refresh call.
 - **Calendar.** `holidays.NYSE()`.
-- **Staleness.** `STALE_BARS_ATTR` is set only when a *completed* session is missing, so an intraday
+- **Staleness.** `STALE_BARS_ATTR` is set when a top-up was due and a *completed* session is still
+  missing after it: the provider failed, returned nothing, or (review round) answered with bars but
+  none for that session, i.e. a lagging EOD feed, including after a re-backfill. It is set only when a
+  *completed* session is missing, so an intraday
   outage does not flag correct data.
 - **Window.** One calendar cutoff for every read path.
 - **Provenance.** `bars.attrs["source"]`. The repair script now defaults to `--source fmp`; rows
@@ -48,6 +51,24 @@ See the `data/historical_store.py` 2026-11-18 note in `docs/architecture/data-la
 ## Cost and notes
 - During market hours each write-mode cycle makes one extra 7-bar fetch per symbol while the last
   bar is partial (`CompositeProvider` has a 300 s in-process cache). Watch the FMP request budget.
-- A readonly store whose cache is stale and whose live fetch fails still returns an empty frame, as
-  before, because API handlers do not read `attrs`.
+- A readonly store whose cache is stale and whose live fetch fails now serves its stored rows,
+  marked stale under the write-mode rule (review round). It used to return an empty frame while the
+  DB held the history. Its only `get_bars` caller, `pilots/simulation.py`, uses the 252-day history,
+  not a current price.
 - `pd.concat` and similar operations may drop `attrs`. Read the stale marker before combining frames.
+
+## Review round (2026-11-18, same PR)
+Three independent reviewers re-read the diff. Fixed here: a lagging feed is now marked stale, and a
+readonly outage serves stored rows (both above; `tests/test_historical_store_review_fixes_2026_11_18.py`,
+7 of its 13 tests fail without the fix). Open, for the operator:
+- **An intraday snapshot is served unmarked after its session ends** when its post-close refresh
+  fails. The bar's date is today, so no completed session is missing and the stale rule does not
+  fire, but its close is an intraday price. The existing test
+  `test_failed_refresh_of_an_in_progress_bar_is_not_stale[17]` pins this as intended. It is no worse
+  than before (that bar used to be frozen for good). Marking it stale would gate an after-close cycle
+  whose refreshes all fail.
+- **Splices stored before this fix are not repaired**: drift is only checked on the ~7-row top-up
+  overlap. A one-time re-backfill (`scripts/repair_price_bars_adjustment.py`) repairs them.
+- Unconfirmed: a transient DB read error in `latest_bar_date()` looks like a cold start, whose
+  backfill is an upsert without the drift check.
+
