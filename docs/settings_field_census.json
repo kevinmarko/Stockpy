@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "afd25477001d65fd6a96f8edb0472e68ca0606de",
+    "git_commit": "68eaaf15abe5411b984160fa2672c0e1f562a0cb",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2975,7 +2975,7 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 746,
+      "total_reads": 747,
       "distinct_fields": 256,
       "counts": {
         "OUTPUT_DIR": 113,
@@ -2985,8 +2985,8 @@
         "DISABLED_SIGNAL_MODULES": 12,
         "DEFAULT_TICKERS": 11,
         "FORECAST_SKILL_WINDOW_DAYS": 11,
+        "BARS_BACKFILL_DAYS": 9,
         "REGIME_SIGNAL_WEIGHTS": 9,
-        "BARS_BACKFILL_DAYS": 8,
         "FORECAST_SKILL_MIN_OBS": 8,
         "KELLY_CAP": 7,
         "MAX_LEVERAGE": 7,
