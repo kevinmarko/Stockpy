@@ -22,6 +22,7 @@ import type { StrategyReportCardSnapshot,
   PitCoverageResponse,
   PitAuditResponse,
   AgenticHoldingsResponse,
+  DataAccountSnapshot,
   AgenticStatus,
   AiChartResponse,
   AiCommentaryResponse,
@@ -64,6 +65,7 @@ import type { StrategyReportCardSnapshot,
   PerfRange,
   PerformanceResponse,
   PilotDetail,
+  PilotTrade,
   PilotSimulationRequest,
   PilotSimulationResult,
   PilotSummary,
@@ -200,11 +202,12 @@ function baseFor(path: string): string {
   // Data API (:8603) alongside the other "/data/*" Phase-6 endpoints, but
   // keep their own top-level paths ("/api/chat", "/ws/ticks/*", "/ws/chat/*")
   // rather than a "/data/" prefix, so they need an explicit match here.
+  // "/risk/*" is NOT here: the only such route, GET /risk/var-es, is served by
+  // the Pilots API (api/pilots_api.py); the Data API has no /risk route.
   if (
     path === "/api/chat" ||
     path.startsWith("/ws/ticks/") ||
-    path.startsWith("/ws/chat/") ||
-    path.startsWith("/risk/")
+    path.startsWith("/ws/chat/")
   ) {
     return DATA_BASE_URL;
   }
@@ -332,7 +335,8 @@ async function http<T>(
     let msg = `${resp.status} ${resp.statusText}`;
     try {
       const body = await resp.json();
-      if (body?.detail) msg = String(body.detail);
+      const detail = describeErrorDetail(body?.detail);
+      if (detail) msg = detail;
     } catch {
       /* non-JSON error body */
     }
@@ -344,6 +348,31 @@ async function http<T>(
   const data = (await resp.json()) as T;
   if (cacheable) writeCacheEntry(path, data);
   return data;
+}
+
+/**
+ * Readable text for a FastAPI error body's `detail`: a plain string as-is; a
+ * structured `{message}` / `{detail}` object (e.g. GET /validation/pit-audit's
+ * 422 `{error, message}`) by its message; FastAPI's own request-validation
+ * list (`[{loc, msg, type}]`) by its joined `msg`s. Anything else returns null
+ * so the caller keeps the HTTP status line, instead of the old
+ * `String(detail)` that rendered "[object Object]".
+ */
+function describeErrorDetail(detail: unknown): string | null {
+  if (detail == null || detail === "") return null;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((d) => (d && typeof d === "object" && typeof (d as { msg?: unknown }).msg === "string" ? (d as { msg: string }).msg : null))
+      .filter((m): m is string => m !== null);
+    return msgs.length > 0 ? msgs.join("; ") : null;
+  }
+  if (typeof detail === "object") {
+    const d = detail as Record<string, unknown>;
+    if (typeof d.message === "string") return d.message;
+    if (typeof d.detail === "string") return d.detail;
+  }
+  return null;
 }
 
 /**
@@ -871,6 +900,15 @@ const liveApi = {
     ),
   /** GET /agentic/holdings — the Agentic account's saved holdings file. */
   getAgenticHoldings: () => http<AgenticHoldingsResponse>("/agentic/holdings"),
+  /** GET /data/account (Data API, :8603) — the cached Robinhood account
+   * snapshot (never a live login). 404 = none stored, 503 = read failed. */
+  getDataAccount: () => http<DataAccountSnapshot>("/data/account"),
+  /** GET /pilots/{id}/trades — the Pilot's model-portfolio change trail
+   * (ENTER/EXIT/REWEIGHT diffed across daily snapshots, 30-day window, most
+   * recent LAST). `[]` = fewer than two snapshots or no change. 404 = unknown
+   * Pilot. Server caps `limit` at 500. */
+  getPilotTrades: (id: string, limit = 100) =>
+    http<PilotTrade[]>(`/pilots/${encodeURIComponent(id)}/trades?limit=${limit}`),
   getAgenticDiscovery: () => http<AgenticDiscovery>("/agentic/discovery"),
   putScanConfig: (req: ScanConfigRequest) =>
     http<ScanConfigResult>("/agentic/scan-config", {

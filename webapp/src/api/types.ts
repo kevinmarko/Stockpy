@@ -3564,6 +3564,51 @@ export interface AgenticHoldingsResponse {
   positions: AgenticHoldingPosition[];
 }
 
+// ---- Phase D1: existing routes wired into the UI ----
+
+/** One position of GET /data/account —
+ *  `data/robinhood_portfolio.py::PortfolioPosition.to_dict()`. The Data API
+ *  runs the payload through `_clean_nan`, so a non-finite number arrives as
+ *  `null` (never a fabricated 0). */
+export interface DataAccountPosition {
+  symbol: string;
+  quantity: number | null;
+  average_cost: number | null;
+  current_price: number | null;
+  market_value: number | null;
+  unrealized_pl: number | null;
+  /** Percent units: 12.5 means +12.5 %. */
+  unrealized_pl_pct: number | null;
+  /** null = unknown (e.g. Agentic-account positions), never a fake $0. */
+  dividends_received: number | null;
+  name: string;
+}
+
+/**
+ * GET /data/account (Data API, :8603) — `AccountSnapshot.to_dict()` of the
+ * best CACHED snapshot (DB first, then the JSON cache; `allow_live_fetch=False`,
+ * so a read never starts a Robinhood login). No staleness field is sent: the
+ * age is computed from `fetched_at`. Errors: 404 "No account snapshot
+ * available", 503 "Account snapshot read failed (<ExceptionType>)". In
+ * practice a never-stored snapshot also surfaces as 503 (the cached-only read
+ * raises instead of returning None), so a 503 does not prove the store is
+ * broken.
+ */
+export interface DataAccountSnapshot {
+  /** symbol -> position. */
+  positions: Record<string, DataAccountPosition>;
+  buying_power: number | null;
+  total_equity: number | null;
+  total_dividends: number | null;
+  /** ISO 8601 with offset; always present on a 200. */
+  fetched_at: string;
+}
+
+// GET /metrics/signals/registry is deliberately not wired: it returns
+// `{registry: [{id, weight, disabled}], count}`, a strict subset of
+// `StrategyMatrix.modules` (GET /strategy-matrix), which the Strategy Matrix
+// screen already renders with effective regime weights too.
+
 /**
  * One scan-discovered candidate (output/scan_candidates.json, written by the
  * `.claude/skills/agentic-discovery/` Claude Code skill — this API never

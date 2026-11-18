@@ -2,7 +2,7 @@ import { api } from "../api/client";
 import type { ObservabilitySummary } from "../api/types";
 import { useApi } from "../hooks/useApi";
 import { EmptyState, ErrorState, Loading, Notice } from "./ui";
-import { fmtNum } from "../format";
+import { fmtNum, fmtPct } from "../format";
 import { theme } from "../theme";
 
 /**
@@ -11,7 +11,8 @@ import { theme } from "../theme";
  * into any screen, including the Create Data App `/app/:slug` renderer.
  *
  * Reads ONLY the `regime` (`RegimeOverlay`) key of `ObservabilitySummary`.
- * Renders a single-row summary (market regime + VIX) plus a warn-variant
+ * Renders a single-row summary (market regime, VIX and the HMM risk-on
+ * probability, "unavailable" when the snapshot has none) plus a warn-variant
  * `Notice` when a macro kill event is BOTH real AND enforced -- per
  * `RegimeOverlay.macro_kill_switch`'s own doc comment, new BUY orders are
  * actually paused for macro reasons only when `macro_kill_switch` AND
@@ -60,6 +61,14 @@ export function MacroRegimeBanner() {
         <div>
           <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>VIX</div>
           <div style={{ fontSize: "var(--t-subhead)", fontWeight: 700 }}>{fmtNum(regime.vix, 1)}</div>
+        </div>
+        <div>
+          <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>HMM risk-on</div>
+          <div style={{ fontSize: "var(--t-subhead)", fontWeight: 700 }} data-testid="macroRegime-hmm">
+            {regime.hmm_risk_on_probability == null
+              ? "unavailable"
+              : fmtPct(regime.hmm_risk_on_probability, 0, { fromFraction: true })}
+          </div>
         </div>
       </div>
 

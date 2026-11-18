@@ -233,6 +233,16 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
     "A forward-only capture of what the platform knew at the moment a trade was opened — its provenance (manual vs. an automated strategy), conviction, macro regime, and named factors. Only trades opened by a writer that's been wired into this capture show one; a trade with none honestly reports 'unknown' on the Trade Journal, never a guess inferred from its strategy name.",
   "evaluation bridge":
     "A best-effort, non-blocking copy of each closed paper trade into transactions_store, so downstream evaluation tooling built for that older table can see paper trades too. Off by default; a trade that closes while it's off is never retroactively bridged. The Trade Journal's 'Evaluation bridge' figure is measured empirically by matching real rows, never fabricated — a real 0% (measured, bridge never ran) reads differently from a 'nothing to check yet' cold start.",
+  // Phase D (operator cockpit): Portfolio risk card, Mission Control data
+  // integrity card, Agent tab holdings section.
+  "value at risk":
+    "Value at Risk (VaR) at 95 % is the one-day loss that only the worst 5 % of past days went beyond. Put simply: on about 19 days out of 20, the day's loss should be smaller than this. It comes from the stored daily returns of the positions you hold now, so it describes the past, not a guarantee, and it says nothing about how bad the bad days get.",
+  "expected shortfall":
+    "Expected Shortfall (ES), also called CVaR, is the average loss on the days that went past VaR — the 'how bad do the bad days get' number VaR leaves out. It is always at least as large as VaR at the same confidence. A position without enough stored history is left out and listed as not measured, never counted as a zero loss.",
+  "point-in-time audit":
+    "A check that a fundamentals row (revenue, EPS, ...) was public by the decision date. PASS: the report date is on or before that day. FAIL: the report came out later, so using it would be lookahead. Can't verify (UNVERIFIABLE): there is no cached row or no report date to compare — that is not a pass.",
+  "agentic holdings":
+    "The Agentic account's positions as the rh-* agents last saved them. The daemon folds them into the tracked universe while the file is younger than the age limit shown, and skips any row without a positive quantity, cost basis and price. Older files are still shown here, marked stale.",
 };
 
 /** tabKey → help. Keyed by a stable per-screen slug (see each screen's usage). */

@@ -19,6 +19,8 @@ import { fmtNum, fmtPct, fmtSignedUsd, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
 import { ExplainTickerButton } from "../components/ExplainTickerButton";
 import { Modal } from "../components/Modal";
+import { AccountSnapshotStrip } from "../components/AccountSnapshotStrip";
+import { VarEsCard } from "../components/VarEsCard";
 
 /**
  * ReconciliationSection — "held vs. signal" reconciliation, the webapp port
@@ -150,6 +152,9 @@ export function Portfolio() {
     return (
       <div className="screen">
         <h1 className="screen-title">Portfolio</h1>
+        <div style={{ marginBottom: "var(--s-3)" }}>
+          <AccountSnapshotStrip />
+        </div>
         <ErrorState
           message={port.error ?? "No account snapshot"}
           status={port.status}
@@ -182,6 +187,10 @@ export function Portfolio() {
 
       <TabGuide tabKey="portfolio" />
 
+      <div style={{ marginBottom: "var(--s-4)" }}>
+        <AccountSnapshotStrip />
+      </div>
+
       <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)", paddingBottom: "var(--s-8)" }}>
         <style>{`
           .dashboard-layout > section, .dashboard-layout > div { min-height: 0; }
@@ -193,6 +202,7 @@ export function Portfolio() {
               align-items: start;
             }
             .dashboard-layout > [data-grid-area="summary"] { grid-column: span 12; }
+            .dashboard-layout > [data-grid-area="risk"] { grid-column: span 12; }
             .dashboard-layout > [data-grid-area="equity"] { grid-column: span 12; height: 400px; }
             .dashboard-layout > [data-grid-area="reconciliation"] { grid-column: span 12; }
             .dashboard-layout > [data-grid-area="realized"] { grid-column: span 12; height: 100%; }
@@ -240,6 +250,11 @@ export function Portfolio() {
               <Tile label="Dividends" value={fmtUsd(p.total_dividends)} />
               <Tile label="Positions" value={p.position_count} />
             </div>
+          </div>
+
+          {/* Risk: one-day VaR / ES of the held positions (GET /risk/var-es) */}
+          <div data-grid-area="risk">
+            <VarEsCard />
           </div>
 
           {/* Equity curve */}
