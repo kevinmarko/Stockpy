@@ -15,7 +15,6 @@ from typing import Callable, List, Dict, Any, Tuple, Optional
 import numpy as np
 import pandas as pd
 import jinja2
-import yfinance as yf
 
 from universe_engine import get_universe_with_survivorship_warning
 from execution.cost_model import TieredCostModel
@@ -108,15 +107,20 @@ def _spy_return_series_yfinance(
     oos_index: "pd.Index", start_date: str, end_date: str
 ) -> Optional["pd.Series"]:
     """Fetch SPY daily returns over ``[start_date, end_date]`` reindexed to
-    ``oos_index`` via yfinance (CONSTRAINT #7, the same library the harness/
-    tests already use). Returns ``None`` (never raises, never fabricates —
-    CONSTRAINT #6/#4) on any download failure or empty response.
+    ``oos_index`` through ``data.market_data.get_provider()
+    .get_daily_bars_between`` (FMP, then yfinance as that provider's logged
+    fallback; until 2026-11 this called ``yf.download`` directly, and the
+    name is kept because the tier still ends in yfinance and tests patch it).
+    Returns ``None`` (never raises, never fabricates — CONSTRAINT #6/#4) on
+    any fetch failure or empty response.
 
     This is the FALLBACK tier — see :func:`_spy_return_series` below, which
     tries FMP first and only calls this when FMP is unconfigured/unavailable.
     """
     try:
-        df = yf.download("SPY", start=start_date, end=end_date, progress=False)
+        from data.market_data import get_provider
+
+        df = get_provider().get_daily_bars_between("SPY", start_date, end_date)
         if df is None or df.empty:
             return None
         df.index = pd.to_datetime(df.index)
@@ -863,9 +867,12 @@ class StrategyValidationHarness:
             logger.info("No input data provided. Fetching SPY benchmark data for validation...")
             # Default to SPY for CLI/benchmark validation
             try:
-                df = yf.download("SPY", start=start_date, end=end_date, progress=False)
+                from data.market_data import get_provider
+
+                # FMP first, yfinance only as the provider's logged fallback.
+                df = get_provider().get_daily_bars_between("SPY", start_date, end_date)
             except Exception as exc:
-                logger.warning("yf.download failed: %s", exc)
+                logger.warning("SPY validation bars fetch failed: %s", exc)
                 df = pd.DataFrame()
             if df.empty:
                 raise RuntimeError("Failed to download validation data.")

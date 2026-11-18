@@ -394,6 +394,76 @@ class YFinanceProvider(MarketDataProvider):
             return {}
 
 
+    def get_daily_bars_between(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        """Daily OHLCV over ``[start, end]`` (both inclusive) from yfinance's
+        ``Ticker.history(start, end, auto_adjust=True)`` -- the date-bounded
+        request ``yf.download(start, end)`` used to make from feature code,
+        now reached only through ``CompositeProvider.get_daily_bars_between``
+        (as the FMP chain's fallback, or as primary when bars are not
+        FMP-served). Same shape contract as :meth:`get_intraday_bars`.
+        Raises ``MarketDataError`` on any failure or an empty window.
+        """
+        try:
+            import yfinance as yf  # type: ignore
+
+            df = yf.Ticker(symbol).history(
+                start=start.isoformat(),
+                end=(end + timedelta(days=1)).isoformat(),  # yfinance's end is exclusive
+                interval="1d",
+                auto_adjust=True,
+            )
+            if df is None or df.empty:
+                raise MarketDataError(
+                    f"yfinance returned no daily bars for {symbol} between {start} and {end}"
+                )
+            keep = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
+            df = df[keep].copy()
+            if "Volume" not in df.columns:
+                df["Volume"] = 0
+            if df.index.tz is not None:
+                df.index = df.index.tz_localize(None)
+            df.index = pd.to_datetime(df.index).normalize()
+            df.sort_index(inplace=True)
+            window = df[(df.index >= pd.Timestamp(start)) & (df.index <= pd.Timestamp(end))]
+            if window.empty:
+                raise MarketDataError(
+                    f"yfinance returned no daily bars for {symbol} between {start} and {end}"
+                )
+            return window
+        except MarketDataError:
+            raise
+        except Exception as exc:
+            logger.error("YFinanceProvider.get_daily_bars_between(%s) failed: %s", symbol, exc)
+            raise MarketDataError(f"yfinance ranged bars fetch failed for {symbol}: {exc}") from exc
+
+    def get_dividends(self, symbol: str) -> pd.Series:
+        """Split-adjusted dividend-per-share history from yfinance's
+        ``Ticker.dividends``, re-indexed tz-naive and ascending (the same
+        shape as ``FMPProvider.get_dividends``). An empty Series means Yahoo
+        reported no dividends. Raises ``MarketDataError`` on any failure.
+
+        Only ever reached as ``CompositeProvider.get_dividends``'s fallback
+        (or as its primary when fundamentals are not FMP-sourced).
+        """
+        try:
+            import yfinance as yf  # type: ignore
+
+            raw = yf.Ticker(symbol).dividends
+            if raw is None:
+                raise MarketDataError(f"yfinance returned no dividends object for {symbol}")
+            series = pd.Series(raw, dtype="float64")
+            idx = pd.DatetimeIndex(series.index)
+            if idx.tz is not None:
+                idx = idx.tz_localize(None)
+            series.index = idx.normalize()
+            return series.sort_index()
+        except MarketDataError:
+            raise
+        except Exception as exc:
+            logger.warning("YFinanceProvider.get_dividends(%s) failed: %s", symbol, exc)
+            raise MarketDataError(f"yfinance dividends fetch failed for {symbol}: {exc}") from exc
+
+
 # ---------------------------------------------------------------------------
 # Yahoo-derived statement-computed fundamentals provider
 # ---------------------------------------------------------------------------
@@ -1226,6 +1296,76 @@ class FMPProvider(MarketDataProvider):
             return {}
 
 
+    def get_daily_bars_between(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        """Daily OHLCV over ``[start, end]`` (both inclusive) via
+        ``fmp_client.historical_eod_full_range``, which paginates past FMP's
+        silent 5,000-row-per-request cap, with the ``FMP_BARS_ADJUSTMENT``
+        variant (default ``dividend-adjusted``). Same shape contract as
+        :meth:`get_intraday_bars` (``Open..Volume``, tz-naive midnight-normalized
+        ascending index). Mirrors ``validation/harness.py::_spy_return_series_fmp``.
+        Raises ``MarketDataError`` on any failure or an empty window.
+        """
+        try:
+            from data import fmp_client
+
+            variant = str(
+                getattr(settings, "FMP_BARS_ADJUSTMENT", "dividend-adjusted")
+                or "dividend-adjusted"
+            )
+            _warn_once_if_fmp_bars_adjustment_mismatched(variant)
+            payload = fmp_client.historical_eod_full_range(
+                symbol,
+                variant=variant,
+                from_date=start.isoformat(),
+                to_date=end.isoformat(),
+            )
+            df = _fmp_bars_payload_to_df(payload)
+            if df is None or df.empty:
+                raise MarketDataError(
+                    f"FMP returned no EOD bars for {symbol} between {start} and {end} "
+                    f"(variant={variant!r})"
+                )
+            df.index = df.index.normalize()
+            df.sort_index(inplace=True)
+            window = df[(df.index >= pd.Timestamp(start)) & (df.index <= pd.Timestamp(end))]
+            if window.empty:
+                raise MarketDataError(
+                    f"FMP returned no EOD bars for {symbol} between {start} and {end}"
+                )
+            return window
+        except MarketDataError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — converted to MarketDataError below
+            raise MarketDataError(
+                f"FMP ranged bars fetch failed for {symbol}: {exc}"
+            ) from exc
+
+    def get_dividends(self, symbol: str) -> pd.Series:
+        """Split-adjusted dividend-per-share history via FMP ``/dividends``
+        (``data.fmp_fundamentals._dividends_to_series``: ``adjDividend``,
+        tz-naive ascending index) -- the same series
+        :meth:`get_fundamentals` puts in ``info["_dividends_series"]``. An
+        empty Series means FMP reported no dividends. Raises
+        ``MarketDataError`` on any failure (``FMPUnavailable``, a non-list
+        payload), never anything else.
+        """
+        try:
+            from data import fmp_client
+            from data.fmp_fundamentals import _dividends_to_series
+
+            payload = fmp_client.dividends(symbol)
+            if not isinstance(payload, list):
+                raise MarketDataError(
+                    f"FMP returned a malformed /dividends payload for {symbol} "
+                    f"({type(payload).__name__})"
+                )
+            return _dividends_to_series(payload)
+        except MarketDataError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — converted to MarketDataError below
+            raise MarketDataError(f"FMP dividends fetch failed for {symbol}: {exc}") from exc
+
+
 # ---------------------------------------------------------------------------
 # In-process TTL fundamentals cache
 # ---------------------------------------------------------------------------
@@ -1425,6 +1565,12 @@ class CompositeProvider(MarketDataProvider):
         # chain so neither backend is re-hammered within the TTL window,
         # regardless of which source produced the final dict.
         self._fundamentals_cache = _FundamentalsCache(
+            ttl_seconds=int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS),
+            neg_ttl_seconds=int(settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS),
+        )
+        # Same TTLs for get_dividends (dividend history is as slow-moving as
+        # the fundamentals it feeds).
+        self._dividends_cache = _FundamentalsCache(
             ttl_seconds=int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS),
             neg_ttl_seconds=int(settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS),
         )
@@ -2043,6 +2189,151 @@ class CompositeProvider(MarketDataProvider):
         self._fundamentals_cache.put(sym, fund)
         return fund
 
+    def get_daily_bars_between(self, symbol: str, start: Any, end: Any) -> pd.DataFrame:
+        """Daily OHLCV over the calendar window ``[start, end]`` (both
+        inclusive; ``date``/``str``/``Timestamp`` accepted), same shape
+        contract as :meth:`get_intraday_bars`.
+
+        For callers that need a historical window rather than "the last N
+        trading days" (backtests, the validation harness, the dual-momentum
+        allocator), which used to call ``yf.download``/``yf.Ticker().history``
+        with ``start``/``end`` directly.
+
+        Chain, when bars are FMP-served (``MARKET_DATA_PROVIDER=fmp`` with
+        ``FMP_BARS_ENABLED``, the defaults): ``FMPProvider.get_daily_bars_between``
+        (exact window, paginated), then -- only when ``FMP_FALLBACK_ENABLED``
+        -- ``YFinanceProvider.get_daily_bars_between`` (a date-bounded
+        ``Ticker.history``). Otherwise the effective bars provider alone.
+        WARNING per fallback step and the ``("bars", source)`` serve counter,
+        like the other chains. Not cached. Raises ``MarketDataError`` when
+        every provider fails or the window is empty.
+        """
+        start_ts = pd.Timestamp(start).normalize()
+        end_ts = pd.Timestamp(end).normalize()
+        if start_ts.tzinfo is not None:
+            start_ts = start_ts.tz_localize(None)
+        if end_ts.tzinfo is not None:
+            end_ts = end_ts.tz_localize(None)
+        if end_ts < start_ts:
+            raise MarketDataError(
+                f"get_daily_bars_between({symbol}): end {end_ts.date()} is before start {start_ts.date()}"
+            )
+        sym = symbol.upper()
+
+        def _fetch(provider: Any) -> pd.DataFrame:
+            ranged = getattr(provider, "get_daily_bars_between", None)
+            if callable(ranged):
+                return ranged(sym, start_ts.date(), end_ts.date())
+            # A provider without a ranged call (none today): request enough
+            # trading days back from today to reach `start` -- ~0.69 per
+            # calendar day, padded to 0.75 + 10 -- and slice to the window.
+            calendar_days = max(1, (pd.Timestamp(date.today()) - start_ts).days)
+            lookback = int(math.ceil(calendar_days * 0.75)) + 10
+            bars = provider.get_intraday_bars(symbol=sym, lookback_days=lookback, interval="1d")
+            if bars is None or bars.empty:
+                raise MarketDataError(f"no daily bars for {sym}")
+            window = bars[(bars.index >= start_ts) & (bars.index <= end_ts)]
+            if window.empty:
+                raise MarketDataError(
+                    f"no daily bars for {sym} between {start_ts.date()} and {end_ts.date()}"
+                )
+            return window
+
+        primary = self._effective_bars_provider
+        steps: List[MarketDataProvider] = []
+        if isinstance(primary, FMPProvider):
+            steps.append(primary)
+            steps.extend(self._build_fmp_fallback_tail())
+        else:
+            steps.append(primary if primary is not None else YFinanceProvider())
+
+        last_exc: Optional[BaseException] = None
+        for provider in steps:
+            source = str(getattr(provider, "SOURCE", type(provider).__name__.lower()))
+            try:
+                bars = _fetch(provider)
+            except Exception as exc:  # providers raise MarketDataError; defense-in-depth
+                last_exc = exc
+                logger.warning(
+                    "CompositeProvider: bars provider %s raised for %s (%s); "
+                    "trying next in chain.",
+                    source, sym, exc,
+                )
+                continue
+            _bump_provider_serve_count("bars", source)
+            return bars
+
+        raise MarketDataError(
+            f"All bars providers failed for {sym} between {start_ts.date()} and "
+            f"{end_ts.date()}: {last_exc}"
+        ) from last_exc
+
+    def get_dividends(self, symbol: str) -> Optional[pd.Series]:
+        """Dividend-per-share history (split-adjusted, tz-naive ascending
+        ``DatetimeIndex``), or ``None`` when no provider could answer.
+
+        Chain: ``[FMPProvider, YFinanceProvider]`` when fundamentals are
+        FMP-served (``FUNDAMENTALS_SOURCE=fmp`` with ``FMP_FUNDAMENTALS_ENABLED``,
+        the defaults), ``[FMPProvider]`` alone when ``FMP_FALLBACK_ENABLED`` is
+        ``False``, and ``[YFinanceProvider]`` when the operator configured
+        non-FMP fundamentals (the pre-2026-11 behavior of
+        ``DataEngine.fetch_fundamentals_raw``). Same observability as the
+        other chains: a WARNING per fallback step and the
+        ``("dividends", source)`` serve counter on success.
+
+        An empty Series is a real answer ("no dividends reported") and is
+        cached for ``FUNDAMENTALS_CACHE_TTL_SECONDS``; ``None`` (every
+        provider failed) is cached for ``FUNDAMENTALS_NEG_CACHE_TTL_SECONDS``
+        so a failing symbol is not re-requested every cycle. Never raises.
+        Callers on the pipeline path should read ``_dividends_series`` from
+        an FMP fundamentals dict first (``data_engine._dividends_for``); this
+        is the fallback for dicts without one.
+        """
+        if not hasattr(self, "_dividends_cache"):
+            self._dividends_cache = _FundamentalsCache(
+                ttl_seconds=int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS),
+                neg_ttl_seconds=int(settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS),
+            )
+        sym = symbol.upper()
+        cached = self._dividends_cache.get(sym)
+        if cached is not None:
+            series = cached.get("series")
+            return series.copy() if isinstance(series, pd.Series) else None
+
+        primary = self._effective_fundamentals_provider
+        chain: List[Any] = []
+        if isinstance(primary, FMPProvider):
+            chain.append(primary)
+            if bool(getattr(settings, "FMP_FALLBACK_ENABLED", True)):
+                chain.append(YFinanceProvider())
+        else:
+            chain.append(YFinanceProvider())
+
+        for provider in chain:
+            source = str(getattr(provider, "SOURCE", type(provider).__name__.lower()))
+            try:
+                series = provider.get_dividends(sym)
+            except Exception as exc:  # providers raise MarketDataError; defense-in-depth
+                logger.warning(
+                    "CompositeProvider: dividends provider %s raised for %s (%s); "
+                    "trying next in chain.",
+                    source, sym, exc,
+                )
+                continue
+            if not isinstance(series, pd.Series):
+                logger.warning(
+                    "CompositeProvider: dividends provider %s returned nothing "
+                    "for %s; trying next in chain.",
+                    source, sym,
+                )
+                continue
+            _bump_provider_serve_count("dividends", source)
+            self._dividends_cache.put(sym, {"series": series})
+            return series.copy()
+
+        self._dividends_cache.put(sym, {})
+        return None
+
     # ------------------------------------------------------------------
     # Convenience accessors
     # ------------------------------------------------------------------
@@ -2115,6 +2406,8 @@ class CompositeProvider(MarketDataProvider):
         """Wipe the in-process fundamentals cache (e.g. on session restart)."""
         if hasattr(self, "_fundamentals_cache"):
             self._fundamentals_cache.clear()
+        if hasattr(self, "_dividends_cache"):
+            self._dividends_cache.clear()
         # Also reset the inner provider's caches so a forced refresh actually
         # re-issues the network calls. Both are guarded — harmless when the
         # active provider doesn't expose them (e.g. the Yahoo provider's

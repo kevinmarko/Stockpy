@@ -188,13 +188,12 @@ class TestRealFetchersFillTheSink:
     def test_fetch_technical_raw_fills_sink(self, monkeypatch):
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 2)
 
-        def _ticker(symbol):
-            m = MagicMock()
-            m.history.return_value = pd.DataFrame() if symbol == "BAD" else _bars()
-            return m
-
+        provider = MagicMock()
+        provider.get_intraday_bars.side_effect = (
+            lambda symbol, lookback_days=None, **_kw: pd.DataFrame() if symbol == "BAD" else _bars()
+        )
         sink = PartialResults()
-        with patch("yfinance.Ticker", side_effect=_ticker):
+        with patch("data.market_data.get_provider", return_value=provider):
             out = DataEngine(fred_api_key=None).fetch_technical_raw(["AAPL", "MSFT", "BAD"], sink=sink)
         assert set(out) == {"AAPL", "MSFT"}
         assert set(sink.snapshot()) == {"AAPL", "MSFT"}
@@ -203,11 +202,9 @@ class TestRealFetchersFillTheSink:
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 2)
         provider = MagicMock()
         provider.get_fundamentals.side_effect = lambda s: {"trailingPE": 10.0}
-        div = MagicMock()
-        div.dividends = pd.Series(dtype="float64")
+        provider.get_dividends.return_value = pd.Series(dtype="float64")
         sink = PartialResults()
-        with patch("data.market_data.get_provider", return_value=provider), \
-                patch("yfinance.Ticker", return_value=div):
+        with patch("data.market_data.get_provider", return_value=provider):
             out = DataEngine(fred_api_key=None).fetch_fundamentals_raw(["AAPL", "MSFT"], sink=sink)
         assert set(out) == set(sink.snapshot()) == {"AAPL", "MSFT"}
 

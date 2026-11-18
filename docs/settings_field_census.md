@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `68eaaf15abe5411b984160fa2672c0e1f562a0cb`
+- Measured at commit: `8ee2baadde9758d6918e0a95988da3c21d0f5957`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -235,8 +235,8 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 747 | 256 |
-| (b) `getattr(settings, "KEY", default)` | 306 | 174 |
+| (a) `settings.KEY` | 751 | 256 |
+| (b) `getattr(settings, "KEY", default)` | 308 | 174 |
 | (c) `getattr(settings, <var>)` (dynamic) | 18 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
@@ -301,7 +301,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `FMP_EARNINGS_ENABLED` | b | 1 | 0 |
 | `FMP_EARNINGS_REFRESH_HOURS` | b | 1 | 0 |
 | `FMP_ECON_CALENDAR_ENABLED` | b | 1 | 0 |
-| `FMP_FALLBACK_ENABLED` | b | 2 | 0 |
+| `FMP_FALLBACK_ENABLED` | b | 3 | 0 |
 | `FMP_FUNDAMENTALS_ENABLED` | b | 1 | 0 |
 | `FMP_INSIDER_ENABLED` | b | 1 | 0 |
 | `FMP_INSIDER_MIN_LAG_DAYS` | b | 1 | 0 |

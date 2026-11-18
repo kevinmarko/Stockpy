@@ -441,11 +441,19 @@ def fetch_returns_for_clustering(
     symbols: List[str],
     lookback_days: int = 60,
 ) -> pd.DataFrame:
-    """Download daily close prices and return a returns DataFrame.
+    """Fetch daily closes and return a daily-returns DataFrame.
 
-    Uses yfinance (already a project dependency) and gracefully handles
-    missing symbols — columns with all-NaN closes are dropped before
-    return computation.
+    Bars come from ``data.market_data.get_provider().get_intraday_bars()``
+    (the shared ``CompositeProvider``: FMP first, yfinance only as its logged
+    fallback). Until 2026-11 this called ``yf.download`` directly. The
+    trading-day window matches the yfinance period strings it used to request
+    (``3mo``/``6mo``/``1y`` -> 63/126/252 trading days). Each symbol is
+    fetched independently; a symbol that fails or returns no closes is left
+    out (never zero-filled), and columns with all-NaN closes are dropped
+    before return computation.
+
+    Not on the Pilots attribution path any more: ``api/pilots_api.py``'s
+    ``_attribution_returns_df`` reads ``HistoricalStore`` bars instead.
 
     Parameters
     ----------
@@ -462,34 +470,39 @@ def fetch_returns_for_clustering(
     """
     if not symbols:
         return pd.DataFrame()
+    log = logging.getLogger("ResearchEngine.cluster")
     try:
-        import yfinance as yf  # type: ignore
-        period = "3mo" if lookback_days <= 90 else ("6mo" if lookback_days <= 180 else "1y")
-        raw = yf.download(
-            list(symbols),
-            period=period,
-            auto_adjust=True,
-            progress=False,
-            threads=True,
-        )
-        if raw.empty:
-            return pd.DataFrame()
-        # Handle single-symbol (no MultiIndex) and multi-symbol (MultiIndex)
-        if isinstance(raw.columns, pd.MultiIndex):
-            closes = raw["Close"] if "Close" in raw.columns.get_level_values(0) else raw.iloc[:, :len(symbols)]
-        else:
-            closes = raw[["Close"]] if "Close" in raw.columns else raw.iloc[:, :1]
-            closes.columns = symbols[:closes.shape[1]]
+        from data.market_data import get_provider
 
+        provider = get_provider()
+        if lookback_days <= 90:
+            bars_days = 63
+        elif lookback_days <= 180:
+            bars_days = 126
+        else:
+            bars_days = 252
+        closes_by_symbol: Dict[str, pd.Series] = {}
+        for sym in symbols:
+            key = str(sym)
+            try:
+                bars = provider.get_intraday_bars(key, lookback_days=bars_days)
+            except Exception as exc:  # noqa: BLE001 - dead-letter per symbol
+                log.debug("fetch_returns_for_clustering: %s unavailable: %s", key, exc)
+                continue
+            if bars is None or bars.empty or "Close" not in bars.columns:
+                continue
+            closes_by_symbol[key] = bars["Close"]
+        if not closes_by_symbol:
+            return pd.DataFrame()
+
+        closes = pd.DataFrame(closes_by_symbol).sort_index()
         closes = closes.dropna(axis=1, how="all")
         if closes.empty:
             return pd.DataFrame()
         returns = closes.pct_change().dropna(how="all")
         return returns
     except Exception as exc:
-        logging.getLogger("ResearchEngine.cluster").warning(
-            "fetch_returns_for_clustering: %s", exc
-        )
+        log.warning("fetch_returns_for_clustering: %s", exc)
         return pd.DataFrame()
 
 

@@ -5,8 +5,10 @@ Covers the parallelization of DataEngine.fetch_technical_raw() and
 fetch_fundamentals_raw() (data_engine.py). Both were originally a serial
 `for symbol in tickers:` loop making one blocking yfinance HTTP call at a
 time; they now run through a ThreadPoolExecutor sized by
-settings.DATA_FETCH_MAX_CONCURRENCY. All yfinance network calls are
-monkeypatched -- no real network I/O.
+settings.DATA_FETCH_MAX_CONCURRENCY. Since 2026-11 both read through the
+shared data.market_data.get_provider() (FMP first, yfinance only as its
+fallback) instead of calling yfinance directly; the provider is mocked -- no
+real network I/O.
 
 Verifies:
   - happy path returns the same shape/content as before, regardless of
@@ -45,6 +47,15 @@ def _make_history_df(rows=3):
     )
 
 
+def _bars_provider(bars_for=None):
+    """A fake CompositeProvider whose get_intraday_bars serves canned bars."""
+    provider = MagicMock()
+    provider.get_intraday_bars.side_effect = (
+        bars_for or (lambda symbol, lookback_days=None, **_kw: _make_history_df())
+    )
+    return provider
+
+
 class TestFetchTechnicalRawConcurrency:
     def _engine(self):
         return DataEngine(fred_api_key=None)
@@ -52,12 +63,7 @@ class TestFetchTechnicalRawConcurrency:
     def test_happy_path_all_symbols_returned(self, monkeypatch):
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 4)
 
-        def _ticker_factory(symbol):
-            m = MagicMock()
-            m.history.return_value = _make_history_df()
-            return m
-
-        with patch("yfinance.Ticker", side_effect=_ticker_factory):
+        with patch("data.market_data.get_provider", return_value=_bars_provider()):
             result = self._engine().fetch_technical_raw(["AAPL", "MSFT", "GOOG"])
 
         assert set(result.keys()) == {"AAPL", "MSFT", "GOOG"}
@@ -67,14 +73,12 @@ class TestFetchTechnicalRawConcurrency:
     def test_one_bad_symbol_does_not_abort_batch(self, monkeypatch):
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 4)
 
-        def _ticker_factory(symbol):
+        def _bars_for(symbol, lookback_days=None, **_kw):
             if symbol == "BADCO":
                 raise RuntimeError("network error")
-            m = MagicMock()
-            m.history.return_value = _make_history_df()
-            return m
+            return _make_history_df()
 
-        with patch("yfinance.Ticker", side_effect=_ticker_factory):
+        with patch("data.market_data.get_provider", return_value=_bars_provider(_bars_for)):
             result = self._engine().fetch_technical_raw(["AAPL", "BADCO", "MSFT"])
 
         assert "BADCO" not in result
@@ -82,20 +86,14 @@ class TestFetchTechnicalRawConcurrency:
 
     def test_empty_history_omitted_not_fabricated(self, monkeypatch):
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 4)
-        m = MagicMock()
-        m.history.return_value = pd.DataFrame()
-        with patch("yfinance.Ticker", return_value=m):
+        provider = _bars_provider(lambda symbol, lookback_days=None, **_kw: pd.DataFrame())
+        with patch("data.market_data.get_provider", return_value=provider):
             result = self._engine().fetch_technical_raw(["EMPTY"])
         assert result == {}
 
     def test_sequential_path_worker_1_matches_parallel_result(self, monkeypatch):
-        def _ticker_factory(symbol):
-            m = MagicMock()
-            m.history.return_value = _make_history_df()
-            return m
-
         tickers = ["AAPL", "MSFT", "GOOG"]
-        with patch("yfinance.Ticker", side_effect=_ticker_factory):
+        with patch("data.market_data.get_provider", return_value=_bars_provider()):
             monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 1)
             sequential = self._engine().fetch_technical_raw(tickers)
             monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 4)
@@ -105,23 +103,18 @@ class TestFetchTechnicalRawConcurrency:
 
 
 class TestFetchFundamentalsRawConcurrency:
-    """fetch_fundamentals_raw() now routes through the shared
-    data.market_data.CompositeProvider singleton (Yahoo statement-derived
-    engine, primary) instead of calling yf.Ticker(symbol).info directly --
-    closing the one fundamentals path that used to bypass CompositeProvider.
-    A direct yf.Ticker(symbol).dividends call is preserved alongside it (the
-    provider doesn't surface the raw dividends Series), still monkeypatched.
+    """fetch_fundamentals_raw() routes through the shared
+    data.market_data.CompositeProvider singleton instead of calling
+    yf.Ticker(symbol).info directly. Since 2026-11 its dividend history also
+    comes from the provider (info["_dividends_series"], else
+    provider.get_dividends) instead of a direct yf.Ticker(symbol).dividends
+    call; the fake provider's get_dividends is a MagicMock attribute, which
+    _dividends_for coerces to an empty Series because it is not a Series.
     """
 
     def _engine(self):
         return DataEngine(fred_api_key=None)
 
-    def _patch_dividends(self, dividends=None):
-        def _ticker_factory(symbol):
-            m = MagicMock()
-            m.dividends = dividends if dividends is not None else pd.Series(dtype="float64")
-            return m
-        return patch("yfinance.Ticker", side_effect=_ticker_factory)
 
     def test_happy_path_all_symbols_returned(self, monkeypatch):
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 4)
@@ -131,8 +124,7 @@ class TestFetchFundamentalsRawConcurrency:
             lambda symbol: {"trailingPE": 20.0, "dividendYield": 0.015}
         )
 
-        with patch("data.market_data.get_provider", return_value=fake_provider), \
-                self._patch_dividends():
+        with patch("data.market_data.get_provider", return_value=fake_provider):
             result = self._engine().fetch_fundamentals_raw(["AAPL", "MSFT"])
 
         assert set(result.keys()) == {"AAPL", "MSFT"}
@@ -152,8 +144,7 @@ class TestFetchFundamentalsRawConcurrency:
             "trailingPE": 20.0, "dividendYield": 0.0267, "debtToEquity": 150.0,
         }
 
-        with patch("data.market_data.get_provider", return_value=fake_provider), \
-                self._patch_dividends():
+        with patch("data.market_data.get_provider", return_value=fake_provider):
             result = self._engine().fetch_fundamentals_raw(["AAPL"])
 
         assert result["AAPL"]["info"] == {
@@ -171,8 +162,7 @@ class TestFetchFundamentalsRawConcurrency:
             return {"trailingPE": 20.0}
         fake_provider.get_fundamentals.side_effect = _get_fundamentals
 
-        with patch("data.market_data.get_provider", return_value=fake_provider), \
-                self._patch_dividends():
+        with patch("data.market_data.get_provider", return_value=fake_provider):
             result = self._engine().fetch_fundamentals_raw(["AAPL", "BADCO"])
 
         assert "BADCO" not in result
@@ -185,9 +175,9 @@ class TestFetchFundamentalsRawConcurrency:
 
         fake_provider = MagicMock()
         fake_provider.get_fundamentals.return_value = {"trailingPE": 20.0}
+        fake_provider.get_dividends.side_effect = RuntimeError("no dividend data")
 
-        with patch("data.market_data.get_provider", return_value=fake_provider), \
-                patch("yfinance.Ticker", side_effect=RuntimeError("no dividend data")):
+        with patch("data.market_data.get_provider", return_value=fake_provider):
             result = self._engine().fetch_fundamentals_raw(["AAPL"])
 
         assert "AAPL" in result
@@ -199,8 +189,7 @@ class TestFetchFundamentalsRawConcurrency:
         fake_provider.get_fundamentals.side_effect = lambda symbol: {"trailingPE": 20.0}
 
         tickers = ["AAPL", "MSFT", "GOOG"]
-        with patch("data.market_data.get_provider", return_value=fake_provider), \
-                self._patch_dividends():
+        with patch("data.market_data.get_provider", return_value=fake_provider):
             monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 1)
             sequential = self._engine().fetch_fundamentals_raw(tickers)
             monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 4)
@@ -230,7 +219,7 @@ class TestFetchTechnicalRawCached:
         monkeypatch.setattr("data_engine.settings.HISTORICAL_STORE_ENABLED", False)
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 4)
 
-        with patch("yfinance.Ticker", side_effect=self._ticker_factory):
+        with patch("data.market_data.get_provider", return_value=_bars_provider()):
             engine = self._engine()
             direct = engine.fetch_technical_raw(["AAPL", "MSFT"])
             cached = engine.fetch_technical_raw_cached(["AAPL", "MSFT"])
@@ -246,7 +235,7 @@ class TestFetchTechnicalRawCached:
         monkeypatch.setattr("data_engine.settings.HISTORICAL_STORE_ENABLED", True)
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 4)
 
-        with patch("yfinance.Ticker", side_effect=self._ticker_factory), \
+        with patch("data.market_data.get_provider", return_value=_bars_provider()), \
                 patch("data.historical_store.HistoricalStore", side_effect=RuntimeError("db down")):
             engine = self._engine()
             direct = engine.fetch_technical_raw(["AAPL"])
@@ -257,7 +246,9 @@ class TestFetchTechnicalRawCached:
 
     def test_get_provider_failure_falls_back(self, monkeypatch):
         """A working HistoricalStore but a broken get_provider() singleton
-        must ALSO degrade to the direct fetch -- both are needed."""
+        must ALSO degrade to the direct fetch -- both are needed. With the
+        singleton broken, fetch_technical_raw() itself degrades to a bare
+        YFinanceProvider (yfinance.Ticker is mocked here)."""
         monkeypatch.setattr("data_engine.settings.HISTORICAL_STORE_ENABLED", True)
 
         with patch("yfinance.Ticker", side_effect=self._ticker_factory), \

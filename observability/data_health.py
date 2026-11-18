@@ -157,7 +157,7 @@ LOG_RULES: Tuple[LogRule, ...] = (
     _r("gdelt", "http_429", r"GDELT (returned )?HTTP 429"),
     _r("gdelt", "budget_exhausted", r"GDELTSource\.fetch\((?P<key>[^)]*)\): wall-clock budget reached"),
     _r("yfinance_fallback", "provider_chain_fallback",
-       r"CompositeProvider: (quote|bars|fundamentals) provider (?P<key>\S+) "
+       r"CompositeProvider: (quote|bars|fundamentals|dividends) provider (?P<key>\S+) "
        r"(raised for|returned nothing for)"),
     _r("yfinance_fallback", "fundamentals_yfinance_info",
        r"falling back to raw yfinance \.info"),
