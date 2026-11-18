@@ -60,8 +60,10 @@ import hashlib
 import logging
 import math
 import time
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -493,11 +495,51 @@ def fetch_company_headlines(symbol: str, lookback_days: int) -> List[Dict[str, A
         return []
 
 
+_DATE_ONLY_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\s*$")
+_US_MARKET_TZ = ZoneInfo("America/New_York")
+_US_SESSION_CLOSE = dt_time(16, 0)
+
+
+def _parse_earnings_datetime(value: Any) -> Optional[datetime]:
+    """Parse one FMP earnings ``date`` into a UTC-aware datetime.
+
+    A date-only value (``"2026-11-20"``) carries no report time, so it is
+    read as the END of that US session (16:00 America/New_York, converted to
+    UTC: 21:00 UTC in winter, 20:00 UTC in summer). Reading it as 00:00 UTC
+    put an after-the-close report ~21h early, so the 48h suppress window and
+    the 24h post-earnings window were both off by most of a day. A value
+    that already has a time is unchanged (naive -> UTC, as before). None
+    when unparseable.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if _DATE_ONLY_RE.match(text):
+            d = date.fromisoformat(text)
+            local = datetime.combine(d, _US_SESSION_CLOSE, tzinfo=_US_MARKET_TZ)
+            return local.astimezone(timezone.utc)
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def fetch_next_earnings_any(symbol: str) -> Optional[datetime]:
     """Next-earnings-date fetch via FMP (``data.fmp_feeds_company.
-    fetch_earnings_rows``): a UTC-aware ``datetime`` of the soonest future
-    earnings date, or ``None``. Never raises; ``None`` when FMP is off,
-    unconfigured or has no upcoming date.
+    fetch_earnings_rows``): a UTC-aware ``datetime`` of the soonest earnings
+    date that is in the future or at most 24h past (the post-earnings
+    window of :func:`_earnings_proximity_multiplier`), or ``None``. Never
+    raises; ``None`` when FMP is off, unconfigured or has no such date.
+
+    Date-only rows are read as the end of that US session
+    (:func:`_parse_earnings_datetime`).
+
+    Known limit: a failed earnings fetch also returns ``None``, which the
+    caller treats as "not near earnings" (full-strength signal). The signal
+    cannot tell "no earnings soon" from "could not check".
     """
     from settings import settings as _settings
 
@@ -512,15 +554,20 @@ def fetch_next_earnings_any(symbol: str) -> Optional[datetime]:
                 date_str = row.get("event_date") or row.get("date") or ""
                 if not date_str:
                     continue
-                try:
-                    dt = datetime.fromisoformat(str(date_str)).replace(tzinfo=timezone.utc)
-                except ValueError:
+                dt = _parse_earnings_datetime(date_str)
+                if dt is None:
                     continue
+                # Keep reports up to 24h past: that is exactly the
+                # post-earnings window (multiplier 0.5). With date-only rows
+                # now anchored at the session close, yesterday's after-close
+                # report is still inside it instead of being dropped.
                 if dt >= now_utc - timedelta(hours=24):
                     future.append(dt)
             if future:
                 return min(future)
         except Exception as exc:
+            # Known limit (see docstring): a fetch failure is reported as
+            # None, i.e. "not near earnings", not as a separate unknown state.
             logger.debug(
                 "fetch_next_earnings_any: FMP earnings fetch failed for %s: %s", symbol, exc
             )
@@ -1038,8 +1085,10 @@ class NewsCatalystSignal(SignalModule):
 
         Gracefully degrades to headline-only (``News_Sentiment``'s own
         meaning is unchanged) when no multi-source social documents exist
-        for this symbol this trading day -- never a fabricated social score
-        (CONSTRAINT #4). See ``settings.SENTIMENT_SOCIAL_BLEND_WEIGHT``.
+        for this symbol this trading day, and to social-only when no
+        headline was scored this cycle -- never a fabricated score on
+        either side (CONSTRAINT #4). See
+        ``settings.SENTIMENT_SOCIAL_BLEND_WEIGHT``.
         """
         symbol = str(row.get("Symbol", row.get("Ticker", ""))).upper()
         headline_score = self._news_scores.get(symbol, 0.0)
@@ -1057,24 +1106,33 @@ class NewsCatalystSignal(SignalModule):
         confidence = 0.75 if had_real_headlines else 0.5
 
         social_entry = self._sentiment_credibility.get(symbol)
-        blend_suffix = ""
+        social_score = float("nan")
         if social_entry is not None:
-            social_score = social_entry.get("credibility_weighted_sentiment", 0.0)
-            # Defensive NaN guard, mirroring _build_archive_scores' identical
-            # read of this same field: credibility_weighted_sentiment can be
-            # NaN when HistoricalStore.get_sentiment_aggregate_by_symbol's
-            # weight_sum underflows (<= 1e-12) with a document still present.
-            # Not currently reachable (credibility_weight floors at 0.1), but
-            # an unguarded NaN here would corrupt final_score for every other
-            # signal module this cycle via the aggregator's unguarded
-            # score * weight multiply -- degrade to headline-only instead of
-            # ever returning a NaN score (CONSTRAINT #4/#6).
-            if isinstance(social_score, float) and math.isnan(social_score):
-                score = headline_score
-            else:
-                headline_weight, social_weight = _resolve_social_blend_weights()
-                score = headline_weight * headline_score + social_weight * social_score
-                blend_suffix = f" [social blend w={social_weight:.2f}]"
+            # credibility_weighted_sentiment can be NaN when
+            # HistoricalStore.get_sentiment_aggregate_by_symbol's weight_sum
+            # underflows (<= 1e-12) with a document still present; treated
+            # as "no social reading" (an unguarded NaN would corrupt every
+            # module's contribution via the aggregator's score * weight).
+            try:
+                social_score = float(social_entry.get("credibility_weighted_sentiment", float("nan")))
+            except (TypeError, ValueError):
+                social_score = float("nan")
+        has_social = math.isfinite(social_score)
+
+        # Graduated degrade over the two inputs (the same rule as
+        # _build_archive_scores): blend only when BOTH were measured. An
+        # unmeasured headline score is a 0.0 placeholder in _news_scores,
+        # and blending it in diluted a real social reading by
+        # headline_weight. Neither measured -> the module's existing "no
+        # signal" result (headline_score, the 0.0 neutral).
+        blend_suffix = ""
+        if had_real_headlines and has_social:
+            headline_weight, social_weight = _resolve_social_blend_weights()
+            score = headline_weight * headline_score + social_weight * social_score
+            blend_suffix = f" [social blend w={social_weight:.2f}]"
+        elif has_social:
+            score = social_score
+            blend_suffix = " [social only]"
         else:
             score = headline_score
 
