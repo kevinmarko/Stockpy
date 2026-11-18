@@ -331,11 +331,15 @@ def test_training_produces_model_and_real_metrics(trained_model_fixture):
     assert row["cpcv_dsr"] is not None
     assert row["pbo"] is not None
     assert row["n_train"] == summary["n_train"]
-    # The real CPCV out-of-sample Sharpe / max drawdown flow all the way
-    # through compute_cpcv_metrics -> update_model_metrics -> the YAML row
+    # The real CPCV out-of-sample Sharpe flows all the way through
+    # compute_cpcv_metrics -> update_model_metrics -> the YAML row
     # (previously silently discarded before reaching the registry).
     assert row["cpcv_mean_oos_sharpe"] is not None
-    assert row["cpcv_mean_oos_max_dd"] is not None
+    # Max drawdown is an honest null (2026-11-18): this path's long-short
+    # series is a forward-return RANK spread, not a return, so a compounded
+    # drawdown of it measures nothing (it used to be a rank spread x an
+    # invented 0.02). Sharpe/DSR/PBO are scale-invariant and still real.
+    assert row["cpcv_mean_oos_max_dd"] is None
     assert row["cpcv_mean_oos_sharpe"] == pytest.approx(summary["mean_oos_sharpe"])
 
 
