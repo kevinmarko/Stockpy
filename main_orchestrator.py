@@ -271,6 +271,21 @@ def _new_sink_if_supported(fetch_fn):
     return PartialResults() if "sink" in params else None
 
 
+def _fetch_macro_with_report(de) -> tuple:
+    """``de.fetch_macro_raw()`` plus the engine's side-effect attributes.
+
+    Runs in ONE worker thread: reads ``last_macro_raw_fabricated_keys`` and
+    ``last_macro_raw_as_of`` immediately after the fetch returns, before
+    another cycle's call (the daemon reuses one engine) can overwrite them.
+    Returns ``(macro_raw, fabricated_keys, as_of)``; a mistyped attribute (a
+    test double's auto-attribute, say) reads as ``frozenset()`` / ``None``.
+    """
+    from pipeline.advisory_inputs import macro_as_of_from_engine, macro_fabricated_keys_from_engine
+
+    macro_raw = de.fetch_macro_raw()
+    return macro_raw, macro_fabricated_keys_from_engine(de), macro_as_of_from_engine(de)
+
+
 def _fetch_order(symbols, *, benchmarks=(), required=frozenset()) -> list:
     """Deterministic fetch order: benchmarks, then required symbols, then the rest.
 
@@ -402,10 +417,24 @@ async def fetch_all_data_async(
     *,
     required_symbols: Optional[set] = None,
     partial_report: Optional[dict] = None,
+    macro_report: Optional[dict] = None,
 ) -> tuple:
     """
     Fetches macroeconomic, fundamental, and technical pricing data concurrently
     using asyncio.gather to avoid blocking the event loop.
+
+    ``macro_report`` (optional, filled only on a successful macro fetch) gets
+    ``"fabricated_keys"`` (a frozenset: the macro keys that hold a hardcoded
+    placeholder) and ``"as_of"`` (dict key -> ISO date, or None), read from
+    the engine in the SAME worker thread, immediately after
+    ``de.fetch_macro_raw()`` returns. ``DataEngine`` publishes both as
+    attributes written by whichever ``fetch_macro_raw`` call finished last,
+    and the daemon reuses one engine across cycles, so a later reader of the
+    attributes (``MacroStep`` runs in a different step) can see another call's
+    values -- e.g. a straggler thread from a timed-out earlier fetch. The
+    report travels with ``macro_raw`` instead. A failed or timed-out macro
+    fetch leaves it empty (``macro_raw`` is ``{}``, which reads as
+    unavailable). ``None`` keeps the exact ``de.fetch_macro_raw`` call.
 
     ``required_symbols`` / ``partial_report`` only matter with
     ``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT`` on: both batches are
@@ -460,7 +489,11 @@ async def fetch_all_data_async(
     def _sink_kwargs(sink) -> dict:
         return {"sink": sink} if sink is not None else {}
 
-    macro_task = asyncio.wait_for(asyncio.to_thread(de.fetch_macro_raw), timeout=_timeout)
+    if macro_report is None:
+        macro_call = asyncio.to_thread(de.fetch_macro_raw)
+    else:
+        macro_call = asyncio.to_thread(_fetch_macro_with_report, de)
+    macro_task = asyncio.wait_for(macro_call, timeout=_timeout)
     fund_task = asyncio.wait_for(
         asyncio.to_thread(de.fetch_fundamentals_raw, fund_tickers, **_sink_kwargs(fund_sink)),
         timeout=_timeout,
@@ -495,6 +528,14 @@ async def fetch_all_data_async(
     if isinstance(macro_raw, Exception):
         telemetry.warning(f"Macro data fetch failed (dead-letter): {_describe(macro_raw)}")
         macro_raw = {}
+        if macro_report is not None:
+            macro_report.pop("fabricated_keys", None)
+            macro_report.pop("as_of", None)
+    elif macro_report is not None:
+        # The worker returned (macro_raw, fabricated_keys, as_of); it never
+        # writes ``macro_report`` itself, so a straggler thread from a
+        # timed-out fetch cannot fill it later.
+        macro_raw, macro_report["fabricated_keys"], macro_report["as_of"] = macro_raw
 
     fund_raw = results[1]
     if isinstance(fund_raw, Exception):
@@ -594,6 +635,7 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
                   *,
                   data_is_synthetic: bool = False,
                   synthetic_reason: Optional[str] = None,
+                  macro_raw_fabricated_keys: Optional[frozenset] = None,
 ) -> tuple:
     """
     Synchronous execution of the quantitative engines:
@@ -606,6 +648,13 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
     snapshot, dead-letter report, cap-audit and symbol-rating rows, the
     sizing-cap alert). ``RunPipelineStep`` passes them; a direct caller that
     omits them gets today's behavior.
+
+    ``macro_raw_fabricated_keys`` is the set of ``macro_raw`` keys holding a
+    hardcoded placeholder, captured with the data by ``fetch_all_data_async``
+    (``macro_report``). ``MacroStep`` runs on the inner ``RunContext`` and
+    prefers it over reading ``last_macro_raw_fabricated_keys`` off the shared
+    engine, which another fetch may have overwritten since. ``None`` (a direct
+    caller) keeps the engine-attribute read.
     """
     from pipeline.context import RunContext
     from pipeline.runner import PipelineRunner
@@ -631,6 +680,8 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
     ctx.market = data_engine
     ctx.engine_context = engines
     ctx.context_extras["robinhood_positions"] = robinhood_positions
+    if isinstance(macro_raw_fabricated_keys, (set, frozenset)):
+        ctx.context_extras["macro_raw_fabricated_keys"] = frozenset(macro_raw_fabricated_keys)
     if data_is_synthetic:
         from pipeline.synthetic_gate import propagate_synthetic_flag
 

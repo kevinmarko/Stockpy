@@ -1,0 +1,133 @@
+# FRED macro snapshot read each series' oldest observation (2026-11)
+
+**Status:** Fixed in code (2026-11-18, PR #1185). Needs a daemon restart. Expect the macro kill switch
+and regime to change on the first cycle after deploy, because they now see real current readings.
+
+## Symptom
+Nothing looked wrong. The macro snapshot behind `MacroEconomicDTO` (kill switch, rules-based regime,
+Data Explorer, regime explainer) carried plausible numbers that never moved: T10Y2Y ≈ 0.68,
+UNRATE ≈ 3.4, VIX ≈ 20, a Sahm reading near 0. The `last_macro_raw_as_of` dates added in #1184 would
+have shown 1976, 1948 and 1990 had anyone looked.
+
+## Root cause
+`DataEngine.fetch_macro_raw_detailed` called `fred.get_series('T10Y2Y', limit=1)`. The same pattern
+was used for BAMLH0A0HYM2 and UNRATE, VIXCLS used `limit=5`, and
+`MacroEngine._calculate_sahm_rule_detailed` read SAHMREALTIME the same way with `limit=5`.
+fredapi 0.5.2 url-encodes extra keyword arguments straight into `fred/series/observations`, and the
+FRED API documents `sort_order` as "optional, default: asc". So `limit=1` returned the **first**
+observation in each series' history. Each value was therefore a frozen constant: T10Y2Y from 1976,
+UNRATE from 1948, the 5th trading day of January 1990 for VIX, and the first day of FRED's trailing
+window for the HY OAS. The VIX > 30 kill switch and the Sahm ≥ 0.5 / ≥ 0.6 branches could never fire
+on live data. The SAHMREALTIME read always succeeded, so the UNRATE-based fallback below it
+was never reached (that fallback had its own off-by-one window; see Fix).
+
+The test suite could not see the bug, because every fake `get_series` ignored `limit` and
+`sort_order` and returned a fixed "latest" series.
+
+Found by: the 2026-11-18 xhigh data-pipeline review. The bug was confirmed against the pinned
+fredapi source and the FRED API documentation.
+
+## Fix
+- `data_engine.fred_series(fred, id, **kw)` runs `get_series` inside
+  `_bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS)` and returns the series sorted by
+  date.
+- `data_engine.fred_latest_observation(fred, id, n)` asks for `sort_order='desc', limit=n`. It drops
+  non-finite values, which is how fredapi decodes FRED's `'.'` holiday rows, and returns
+  `(value, iso_date)`. It raises when the window holds no finite value.
+- The snapshot (T10Y2Y, BAMLH0A0HYM2, UNRATE, VIXCLS) and the Sahm read use these helpers.
+  - The Sahm read was the one FRED call outside the 2026-08 timeout fix (see
+    `data_pipeline_fred_unbounded_timeout_stall.md`). A hang there used to stall the cycle until
+    `PIPELINE_STEP_TIMEOUT_SECONDS` (30 min); it is now bounded too.
+  - The UNRATE-based Sahm fallback now reports "unavailable" when its result is NaN. FRED's UNRATE
+    has no 2025-10 value, so this fallback fails closed until about 2027-01 (the window spans 15
+    monthly rows). The primary SAHMREALTIME read is unaffected.
+  - Review round: the fallback's minimum now covers the **previous** 12 months
+    (`ma3.shift(1).rolling(12).min()`), as SAHMREALTIME defines it. The old window (t-11..t)
+    included the current month, so the fallback could never go negative and missed a low exactly
+    12 months back: a reading that should be 0.733 came out 0.367, below the 0.6 RECESSION line.
+    Tests: `tests/test_macro_fundamentals_review_fixes_2026_11_18.py` (values computed by hand from
+    the definition). **Not changed:** `scripts/refresh_validations.py` (two sites) and
+    `tests/test_validation_macro_regime.py` still use the unshifted window in the
+    `macro_regime_pit` backtest. Changing them changes a registered strategy's validation numbers,
+    so it needs a harness re-run and the two-place validation write-up; it is a follow-up.
+- `macro_killswitch_data_unavailable` treats a NaN or non-numeric value as unavailable, so the regime
+  fails closed. Before, NaN compared False everywhere and fell through to "RISK ON".
+  `run_macro_killswitch` treats such a value like a missing key rather than raising a schema error.
+- The `sahm_rule_indicator` schema bound `ge=0.0` was removed. The real-time Sahm indicator compares
+  the current 3-month average with the *prior* 12-month minimum, so it is legitimately negative:
+  265 of 802 FRED readings are, including 2026-07 and 2026-08. Once the latest value was read, the
+  bound would have raised on every cycle. NaN is still rejected.
+- The fabricated-keys flag now travels with this cycle's data (`fetch_all_data_async(macro_report=…)`
+  → `context_extras` → `run_pipeline(macro_raw_fabricated_keys=…)` → `MacroStep`). Before, it was a
+  mutable attribute on the long-lived engine, which a late-finishing fetch thread could overwrite.
+- `GET /data/macro` returns fabricated keys as `null`.
+- Test fakes now model FRED's ordering; regression tests are in
+  `tests/test_fred_latest_observation_order.py`.
+
+## Follow-up (PR #1186, 2026-11-18)
+A second session fixed the same bug independently on PR #1186 (branch
+`callingallships/amazing-hamilton-vov6af`, from the `/code-review` of #1184, with a second review
+round). The merge with #1185 kept **one** helper, `fred_latest_observation`, with #1185's name and
+raise-on-no-reading contract, and folded #1186's extra behaviour into it and around it. Its own
+write-up (`fred_limit_one_oldest_observation_2026_11.md`) was folded in here and deleted.
+
+- **Staleness bound.** A paused or discontinued series keeps serving its last value forever, and the
+  newest-finite read would hand that value to the kill switch as current.
+  `fred_latest_observation(fred, id, n=FRED_SNAPSHOT_WINDOW, *, now=None, max_age_days=None)` now
+  also raises `FredNoCurrentObservation` (a `ValueError`, so every #1185 caller fails closed the
+  same way) when the newest finite observation is older than
+  `data_engine.FRED_MAX_OBSERVATION_AGE_DAYS[id]` calendar days, compared as UTC dates against `now`
+  (default `_utc_now()`, which tests pin). With a bound, an undated observation counts as stale. A
+  series with no bound (anything not listed) is never stale. The bounds:
+  - **Daily series (T10Y2Y, BAMLH0A0HYM2, VIXCLS): 10 days.** FRED posts them one to two business
+    days late. The longest normal gap is a holiday weekend (a Friday or Monday holiday, 3 missing
+    days) read before the next post, about 5–6 days. Christmas and New Year are a week apart, so
+    they never stack. 10 days leaves several days of margin and still catches a series that stopped
+    within two weeks.
+  - **Monthly series (UNRATE, SAHMREALTIME): 100 days.** The observation is dated the 1st of its
+    reference month and published about 5 weeks later, so just before the next release the newest
+    value is normally 65–67 days old (worst case about 68). A 75-day bound would leave only about
+    8 days of margin, and one delayed BLS release (the October 2025 shutdown skip) would force the
+    kill switch on for weeks over data a few weeks late. 100 days (about 68 plus a one-month slip)
+    tolerates that and still rejects a series that has stopped. A BLS delay longer than about a
+    month forces the kill switch on, by design.
+  - A module constant, not a settings flag: an opt-in bound would leave the fail-open in place.
+- **Per-key degrade.** #1185 kept the old whole-snapshot fallback: a raise on T10Y2Y, OAS or UNRATE
+  threw all four real readings away (only VIX had its own sub-fallback). Now each series is read on
+  its own. A series that errors, has no finite value, or is stale costs only its own key: FMP for
+  T10Y2Y / UNRATE when `FMP_MACRO_ENABLED`, else its `_MACRO_HARDCODED_FALLBACK` placeholder,
+  reported fabricated with as-of None. The other keys keep their real, dated readings. An UNRATE
+  gap (not a kill-switch input) no longer forces the kill switch on. A total outage still gives
+  exactly the old all-placeholder result.
+- **`MacroRawSnapshot`.** `DataEngine.fetch_macro_raw_snapshot()` returns a frozen
+  `MacroRawSnapshot(values, fabricated_keys, as_of)` from one read. `IDataProvider` has a default
+  (reads the optional attributes right after `fetch_macro_raw()`), and `MockDataEngine` overrides
+  it. `fetch_macro_raw()` and `fetch_macro_raw_detailed()` delegate to it and still set the
+  `last_macro_raw_*` attributes. `pipeline/advisory_inputs.build_macro_dto` reads it through
+  `_read_macro_snapshot` (duck-typed, checked with `inspect.getattr_static`, fails closed on a
+  malformed snapshot, never a second fetch).
+- **Sahm.** SAHMREALTIME reads through the same helper, so a stale SAHMREALTIME falls to the UNRATE
+  computation. That manual UNRATE path (bounded by #1185's `fred_series`) now applies the same
+  staleness bound to its newest observation and returns the flagged fallback when it is stale or
+  undated.
+- **NaN.** Both PRs added NaN fail-closed handling to `macro_killswitch_data_unavailable` and
+  `run_macro_killswitch`. One implementation is kept, `macro_engine.is_finite_macro_value` (it also
+  rejects bools and `±inf`), and it passes both PRs' test cases.
+- **Tests.** The FRED fakes in `tests/test_fred_latest_observation_order.py`,
+  `test_macro_fundamentals_review_fixes_2026_11_18.py` and
+  `test_pipeline_stale_bars_and_macro_report.py` now pin `data_engine._utc_now`, so their fixed
+  2026-09..11 fixture dates do not go stale as the calendar moves. `test_fmp_macro.py`'s fake dates
+  its newest row yesterday (UTC). #1186's helper tests (`test_data_engine_macro_raw_as_of.py`)
+  expect a raise rather than `(None, None)`, and #1185's whole-snapshot test now expects the
+  per-key result.
+
+## Open
+- `execution/macro_snapshot.py` reads SAHMREALTIME from the `HistoricalStore` macro cache, but
+  `fetch_macro_history` never fetches that series, so that read may always be empty. This was
+  flagged during the fix and not verified.
+- `pipeline/production_steps.py`, `main_orchestrator.py` and `investyo_mcp_server.py` still call
+  `fetch_macro_raw()` and then read the `last_macro_raw_*` attributes (through
+  `macro_fabricated_keys_from_engine` / `macro_as_of_from_engine`, on the fetching thread). They
+  could move to `fetch_macro_raw_snapshot()`.
+- Kill-switch and regime decisions made before this fix ran on the old values. Nothing in the paper
+  ledger records which macro inputs each decision used, so the effect cannot be replayed exactly.

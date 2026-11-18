@@ -39,28 +39,6 @@ from data_engine import DataEngine
 from settings import settings
 
 
-def _fred_series(value):
-    """A FRED-shaped newest-first window: one finite reading on the newest
-    date (the ``desc`` order DataEngine requests), dated yesterday (UTC) so it
-    is always within DataEngine's staleness bound."""
-    yesterday = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
-    return pd.Series([value], index=pd.DatetimeIndex([yesterday]))
-
-
-def _fake_fred(values, fail=frozenset()):
-    """A ``fredapi.Fred`` stand-in whose get_series accepts the real keyword
-    arguments (``limit``, ``sort_order``) and returns real Series."""
-    fake = MagicMock()
-
-    def _get_series(series_id, **kwargs):
-        if series_id in fail:
-            raise ConnectionError(f"{series_id} endpoint down")
-        return _fred_series(values[series_id])
-
-    fake.get_series.side_effect = _get_series
-    return fake
-
-
 def _resp(status: int = 200, payload=None) -> MagicMock:
     resp = MagicMock()
     resp.status_code = status
@@ -238,6 +216,32 @@ class TestResolveDataEngineRegression:
 _HARDCODED_FALLBACK = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0}
 
 
+class _OrderFaithfulFred:
+    """Stand-in for fredapi.Fred honouring FRED's series/observations
+    semantics: ascending by date unless ``sort_order='desc'``, ``limit``
+    applied after ordering. Each series' oldest row differs from its latest,
+    so a read of the wrong end shows up as a wrong value. The newest row is
+    dated yesterday (UTC), so it is always inside DataEngine's staleness
+    bound (``FRED_MAX_OBSERVATION_AGE_DAYS``) whatever day the suite runs."""
+
+    def __init__(self, latest, raise_on=frozenset()):
+        # latest: series_id -> the value of its newest observation.
+        self._latest = latest
+        self._raise_on = raise_on
+
+    def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
+        if series_id in self._raise_on:
+            raise ConnectionError(f"{series_id} endpoint down")
+        yesterday = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
+        idx = pd.DatetimeIndex([pd.Timestamp("1990-01-02"), yesterday])
+        series = pd.Series([-99.0, self._latest[series_id]], index=idx)
+        if kwargs.get("sort_order", "asc") == "desc":
+            series = series.iloc[::-1]
+        if kwargs.get("limit") is not None:
+            series = series.iloc[: int(kwargs["limit"])]
+        return series
+
+
 class TestFetchMacroRawFmpWiring:
     def _engine(self):
         # fred_api_key=None -> self.fred is None -> FRED "fails" immediately,
@@ -308,7 +312,8 @@ class TestFetchMacroRawFmpWiring:
         monkeypatch.setattr(settings, "FMP_MACRO_ENABLED", True)
         engine = DataEngine(fred_api_key=None)
 
-        engine.fred = _fake_fred(
+        # All four series (T10Y2Y, BAMLH0A0HYM2, UNRATE, VIXCLS) are served.
+        engine.fred = _OrderFaithfulFred(
             {"T10Y2Y": 4.5, "BAMLH0A0HYM2": 4.5, "UNRATE": 4.5, "VIXCLS": 15.5}
         )
 
@@ -370,7 +375,7 @@ class TestFetchMacroRawFabricatedKeys:
 
     def test_healthy_fred_fetch_reports_nothing_fabricated(self, monkeypatch, api_key):
         engine = self._engine()
-        engine.fred = _fake_fred(
+        engine.fred = _OrderFaithfulFred(
             {"T10Y2Y": 4.5, "BAMLH0A0HYM2": 4.5, "UNRATE": 4.5, "VIXCLS": 15.5}
         )
 
@@ -381,18 +386,18 @@ class TestFetchMacroRawFabricatedKeys:
 
     def test_vix_only_silent_sub_fallback_is_reported_fabricated(self, monkeypatch, api_key):
         """T10Y2Y/BAMLH0A0HYM2/UNRATE succeed, but the VIXCLS-specific
-        get_series() call raises -- fred_result is still built
-        and returned as a "successful" fetch (the outer try/except never
-        fires), so only fabricated={'VIXCLS'} distinguishes this from a
+        latest-observation read raises -- per-key degrade keeps the other
+        three real readings and puts the placeholder in VIXCLS only, so only
+        fabricated={'VIXCLS'} distinguishes this from a
         fully-healthy read. This is the narrow gap the investigation found:
         VIX -- the single most load-bearing field for killSwitch (vix > 30.0
         fires it directly) -- could be silently fabricated even when every
         other series is real, invisible to a plain fetch_macro_raw() caller.
         """
         engine = self._engine()
-        engine.fred = _fake_fred(
+        engine.fred = _OrderFaithfulFred(
             {"T10Y2Y": 4.5, "BAMLH0A0HYM2": 4.5, "UNRATE": 4.5},
-            fail=frozenset({"VIXCLS"}),
+            raise_on=frozenset({"VIXCLS"}),
         )
 
         result, fabricated = engine.fetch_macro_raw_detailed()
@@ -413,8 +418,8 @@ class TestFetchMacroRawFabricatedKeys:
         both-sources-failed WARNING is still logged."""
         monkeypatch.setattr(settings, "FMP_MACRO_ENABLED", True)
         engine = self._engine()
-        engine.fred = _fake_fred(
-            {"BAMLH0A0HYM2": 4.5, "VIXCLS": 31.0}, fail=frozenset({"T10Y2Y", "UNRATE"})
+        engine.fred = _OrderFaithfulFred(
+            {"BAMLH0A0HYM2": 4.5, "VIXCLS": 31.0}, raise_on=frozenset({"T10Y2Y", "UNRATE"})
         )
 
         with patch("data.fmp_client.requests.get", side_effect=ConnectionError("down")):

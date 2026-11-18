@@ -59,6 +59,8 @@ __all__ = [
     "fetch_fundamentals_for_universe",
     "get_macro_engine",
     "load_watchlist",
+    "macro_as_of_from_engine",
+    "macro_fabricated_keys_from_engine",
     "recently_closed_universe_symbols",
     "reset_macro_engine_cache",
 ]
@@ -464,6 +466,34 @@ def _last_bar_date(df: Optional[pd.DataFrame]) -> Optional[str]:
         return None
 
 
+def macro_fabricated_keys_from_engine(de: Any) -> FrozenSet[str]:
+    """``de.last_macro_raw_fabricated_keys`` as a frozenset, validated.
+
+    ``DataEngine.fetch_macro_raw()`` publishes the macro keys that hold a
+    hardcoded placeholder as this attribute. Read it right after the fetch,
+    on the same thread. Anything that is not a collection of keys (a missing
+    attribute, a test double's auto-attribute) reads as ``frozenset()``,
+    which is what the plain ``getattr(de, ..., frozenset())`` it replaces
+    gave for a missing attribute.
+    """
+    value = getattr(de, "last_macro_raw_fabricated_keys", None)
+    if isinstance(value, (set, frozenset, list, tuple)):
+        return frozenset(str(k) for k in value)
+    return frozenset()
+
+
+def macro_as_of_from_engine(de: Any) -> Optional[Dict[str, Optional[str]]]:
+    """``de.last_macro_raw_as_of`` (key -> ISO date or None) as a dict, else None.
+
+    Reporting-only: the observation date behind each macro value. A missing or
+    mistyped attribute reads as ``None`` (unknown), never an invented date.
+    """
+    value = getattr(de, "last_macro_raw_as_of", None)
+    if isinstance(value, dict):
+        return dict(value)
+    return None
+
+
 #: The keys a fail-closed snapshot read reports fabricated: every key of the
 #: current macro snapshot (data_engine.DataEngine._MACRO_HARDCODED_FALLBACK).
 _MACRO_SNAPSHOT_KEYS: FrozenSet[str] = frozenset({"T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"})
@@ -516,14 +546,13 @@ def _read_macro_snapshot(de: Any) -> Tuple[Dict[str, Any], Any, Optional[Dict[st
     ``MagicMock`` (which would auto-create the method) or a hand-written
     double with only ``fetch_macro_raw()`` gets the older path instead --
     ``fetch_macro_raw()`` and then the ``last_macro_raw_*`` attributes, read
-    exactly as before. ``as_of`` is None unless it is a dict.
+    through ``macro_fabricated_keys_from_engine`` / ``macro_as_of_from_engine``
+    (#1185's validated readers). ``as_of`` is None unless it is a dict.
     """
     if callable(inspect.getattr_static(de, "fetch_macro_raw_snapshot", None)):
         return _snapshot_triple(de.fetch_macro_raw_snapshot())
     macro_raw = de.fetch_macro_raw()
-    fabricated_keys = getattr(de, "last_macro_raw_fabricated_keys", frozenset())
-    as_of = getattr(de, "last_macro_raw_as_of", None)
-    return macro_raw, fabricated_keys, as_of if isinstance(as_of, dict) else None
+    return macro_raw, macro_fabricated_keys_from_engine(de), macro_as_of_from_engine(de)
 
 
 def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:

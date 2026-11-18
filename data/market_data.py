@@ -1831,6 +1831,7 @@ class CompositeProvider(MarketDataProvider):
             bars = provider.get_intraday_bars(
                 symbol=sym, lookback_days=lookback_days, interval=interval
             )
+            _stamp_bars_source(bars, provider)
         self._bars_cache.put(sym, lookback_days, bars, interval)
         return bars
 
@@ -1902,11 +1903,13 @@ class CompositeProvider(MarketDataProvider):
         ``FMP_FALLBACK_ENABLED`` gate, used ONLY when ``self._quote_provider``
         is an ``FMPProvider``.
 
-        Bars have no per-row source field (a documented limitation — see the
-        plan's "Bars have no per-row source field" note), so observability
-        relies entirely on ``_PROVIDER_SERVE_COUNTS[("bars", source)]`` plus
-        the WARNING logged on every fallback step; there is no analogue to
-        ``Quote.source`` or the fundamentals dict's ``"_source"`` key here.
+        Bars have no per-row source field, so the winning provider's
+        ``SOURCE`` is stamped on the returned frame as ``bars.attrs["source"]``
+        (the analogue of ``Quote.source`` / the fundamentals dict's
+        ``"_source"`` key; ``data/historical_store.py`` stores it as
+        ``price_bars.source``), alongside
+        ``_PROVIDER_SERVE_COUNTS[("bars", source)]`` and the WARNING logged on
+        every fallback step. ``_BarsCache`` copies keep ``attrs``.
         """
         chain: List[MarketDataProvider] = [self._quote_provider]
         chain.extend(self._build_fmp_fallback_tail())
@@ -1927,6 +1930,7 @@ class CompositeProvider(MarketDataProvider):
                 )
                 continue
             _bump_provider_serve_count("bars", source)
+            _stamp_bars_source(bars, provider)
             return bars
 
         raise MarketDataError(
@@ -2157,6 +2161,25 @@ def _bump_provider_serve_count(kind: str, source: str) -> None:
     with _provider_serve_counts_lock:
         key = (kind, source)
         _PROVIDER_SERVE_COUNTS[key] = _PROVIDER_SERVE_COUNTS.get(key, 0) + 1
+
+
+def _stamp_bars_source(bars: Any, provider: Any) -> None:
+    """Record which bars backend served *bars*: ``bars.attrs["source"] =
+    provider.SOURCE`` (e.g. ``"fmp"``, ``"yfinance"``).
+
+    ``CompositeProvider.source_name`` names the FUNDAMENTALS provider, so a
+    bars consumer (``data/historical_store.py`` -> ``price_bars.source``)
+    needs this to know whether FMP or the yfinance fallback served the rows.
+    No-op for a non-DataFrame result; never raises.
+    """
+    if not isinstance(bars, pd.DataFrame):
+        return
+    try:
+        bars.attrs["source"] = str(
+            getattr(provider, "SOURCE", type(provider).__name__.lower())
+        )
+    except Exception as exc:  # noqa: BLE001 - provenance is best-effort
+        logger.debug("_stamp_bars_source: could not stamp attrs (%s).", exc)
 
 
 def get_provider_serve_counts() -> Dict[Tuple[str, str], int]:

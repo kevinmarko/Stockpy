@@ -993,6 +993,32 @@ force**. The warning lists each key with its reason.
 4. Never hand-edit the store while the daemon is running; use
    `runtime_flags_writer.write_override`/`delete_override` with an `actor` naming you.
 
+### 3.18 Macro kill switch or regime changed right after the 2026-11-18 data-pipeline fixes
+
+**Symptom:** after deploying PR #1185 and restarting the daemon, BUYs start being blocked, or
+`market_regime` changes, although nothing else changed.
+
+**Why:** before #1185 the macro snapshot read each FRED series' oldest observation (T10Y2Y 1976,
+UNRATE 1948, VIX Jan-1990; Sahm likewise), so the kill switch never saw a live value. It now reads
+the latest one. A kill switch that fires now is the gate working for the first time, not a
+regression (`docs/known_issues/fred_macro_snapshot_oldest_observation_2026_11.md`).
+
+**Check:**
+1. Look at the regime explainer or `state_snapshot.json`. The macro as-of dates should be recent
+   (days, or about a month for UNRATE), not decades old.
+2. Compare the readings with FRED's own pages for VIXCLS, T10Y2Y, BAMLH0A0HYM2 and SAHMREALTIME.
+3. `data_unavailable=True` means a series was missing, NaN, stale or fabricated, and the gate failed
+   closed. Find which in the `Error fetching economic data from FRED` / `FRED ... no finite
+   observation` / `FRED ... older than the N-day maximum age` log lines. Stale means older than
+   `data_engine.FRED_MAX_OBSERVATION_AGE_DAYS` (10 days for the daily series, 100 for UNRATE and
+   SAHMREALTIME; PR #1186): a series FRED has stopped updating fails closed rather than feeding an
+   old value to the gate.
+
+**Do not** roll back to silence the gate. If you disagree with a threshold, change it deliberately:
+the HMM-agreement levels are settings (`KILLSWITCH_VIX_THRESHOLD_AGREED`,
+`KILLSWITCH_SAHM_THRESHOLD_AGREED`), and the base VIX > 30 / Sahm ≥ 0.5 levels are in
+`dto_models.MacroEconomicDTO.killSwitch`.
+
 ---
 
 ## 4. Contacts

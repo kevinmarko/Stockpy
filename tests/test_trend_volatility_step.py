@@ -63,9 +63,18 @@ def _fred_order(series, limit=None, sort_order="asc"):
 class _FakeFred:
     def __init__(self, series_map=None):
         self._series_map = series_map or {}
+        self._raise_on = set()
 
-    def get_series(self, series_id, limit=None, sort_order="asc"):
-        return _fred_order(self._series_map.get(series_id, pd.Series(dtype=float)), limit, sort_order)
+    def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
+        """fredapi's real signature; FRED series/observations semantics
+        (ascending by date unless ``sort_order='desc'``; ``limit`` applied
+        after that ordering) via ``_fred_order``."""
+        if series_id in self._raise_on:
+            raise RuntimeError(f"FRED unavailable for {series_id}")
+        return _fred_order(
+            self._series_map.get(series_id, pd.Series(dtype=float)),
+            kwargs.get("limit"), kwargs.get("sort_order", "asc"),
+        )
 
 
 class _FakeEngineWithFred:

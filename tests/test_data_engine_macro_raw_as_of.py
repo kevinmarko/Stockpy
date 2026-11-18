@@ -28,8 +28,9 @@ from data_engine import (
     MockDataEngine,
     _bounded_fred_timeout,
     _iso_date_or_none,
+    FredNoCurrentObservation,
+    fred_latest_observation,
     fred_observation_is_stale,
-    latest_finite_fred_observation,
 )
 from dto_models import MacroEconomicDTO
 from macro_engine import macro_killswitch_data_unavailable
@@ -104,7 +105,8 @@ def test_reports_each_series_observation_date(monkeypatch):
     de = _engine(monkeypatch, _FakeFred(SERIES))
     raw, fabricated = de.fetch_macro_raw_detailed()
     assert not fabricated
-    assert raw["VIXCLS"] == 17.0
+    # The LATEST observation of each series, never the first-ever row.
+    assert raw == {"T10Y2Y": 0.42, "BAMLH0A0HYM2": 3.1, "UNRATE": 4.2, "VIXCLS": 17.0}
     # VIX's last row is NaN and dropped: its date is that of the value used.
     assert de.last_macro_raw_as_of == {
         "T10Y2Y": "2026-11-16", "BAMLH0A0HYM2": "2026-11-14",
@@ -426,16 +428,27 @@ def test_staleness_compares_utc_dates():
     assert fred_observation_is_stale("T10Y2Y", "2026-11-17", now=datetime(2026, 11, 27, 23, 0)) is False
 
 
-def test_latest_observation_injectable_now_and_stale_returns_none():
+def test_latest_observation_injectable_now_and_stale_raises():
+    """Merge with #1185: the unified ``fred_latest_observation`` keeps #1185's
+    raise-on-no-reading contract, so a stale reading RAISES (a ValueError
+    subclass) instead of returning ``(None, None)``; its value is never
+    returned and its date is only named in the error message."""
     fred = _FakeFred({"VIXCLS": _hist(("2026-11-02", 22.0))})
-    assert latest_finite_fred_observation(fred, "VIXCLS", now=date(2026, 11, 12)) == (22.0, "2026-11-02")
-    # 11 days later than the observation: stale, and its date is not reported.
-    assert latest_finite_fred_observation(fred, "VIXCLS", now=date(2026, 11, 13)) == (None, None)
+    assert fred_latest_observation(fred, "VIXCLS", now=date(2026, 11, 12)) == (22.0, "2026-11-02")
+    # 11 days later than the observation: stale.
+    with pytest.raises(FredNoCurrentObservation, match="maximum age"):
+        fred_latest_observation(fred, "VIXCLS", now=date(2026, 11, 13))
+    assert issubclass(FredNoCurrentObservation, ValueError)
+    # An explicit max_age_days overrides the per-series bound.
+    assert fred_latest_observation(
+        fred, "VIXCLS", now=date(2026, 11, 13), max_age_days=11,
+    ) == (22.0, "2026-11-02")
 
 
 def test_undated_observation_is_no_reading():
     fred = _FakeFred({"SAHMREALTIME": pd.Series([0.1, 0.2, 0.35])})
-    assert latest_finite_fred_observation(fred, "SAHMREALTIME") == (None, None)
+    with pytest.raises(FredNoCurrentObservation, match="undated"):
+        fred_latest_observation(fred, "SAHMREALTIME")
 
 
 @pytest.mark.parametrize("series_id", ["T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"])
@@ -541,7 +554,7 @@ def test_flag_on_no_fmp_call_when_only_vix_or_oas_missing(monkeypatch):
 
 
 def test_fred_read_is_bounded_and_nested_bounds_restore(monkeypatch):
-    """The timeout bound lives inside latest_finite_fred_observation, so every
+    """The timeout bound lives inside fred_latest_observation (via fred_series), so every
     caller is covered; nested inside a caller's own bound, each level restores
     the default it found."""
     monkeypatch.setattr(settings, "FRED_REQUEST_TIMEOUT_SECONDS", 7.0)
@@ -555,10 +568,10 @@ def test_fred_read_is_bounded_and_nested_bounds_restore(monkeypatch):
     original = socket.getdefaulttimeout()
     try:
         socket.setdefaulttimeout(None)
-        latest_finite_fred_observation(_Recording(SERIES), "T10Y2Y")
+        fred_latest_observation(_Recording(SERIES), "T10Y2Y")
         assert seen == [7.0] and socket.getdefaulttimeout() is None
         with _bounded_fred_timeout(3.0):
-            latest_finite_fred_observation(_Recording(SERIES), "T10Y2Y")
+            fred_latest_observation(_Recording(SERIES), "T10Y2Y")
             assert socket.getdefaulttimeout() == 3.0
         assert seen == [7.0, 7.0] and socket.getdefaulttimeout() is None
     finally:

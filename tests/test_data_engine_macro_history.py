@@ -40,12 +40,19 @@ class _FakeFred:
         self._series_map = series_map
         self._raise_on = raise_on
 
-    def get_series(self, series_id: str) -> pd.Series:
+    def get_series(self, series_id: str, observation_start=None, observation_end=None, **kwargs) -> pd.Series:
+        """FRED series/observations semantics: ascending by date unless
+        ``sort_order='desc'``; ``limit`` applied after that ordering."""
         if series_id in self._raise_on:
             raise RuntimeError(f"FRED unavailable for {series_id}")
         series = self._series_map.get(series_id)
         if series is None:
             raise KeyError(f"_FakeFred has no series configured for {series_id!r}")
+        series = series.sort_index()
+        if kwargs.get("sort_order", "asc") == "desc":
+            series = series.iloc[::-1]
+        if kwargs.get("limit") is not None:
+            series = series.iloc[: int(kwargs["limit"])]
         return series
 
 
@@ -366,7 +373,7 @@ class TestFetchMacroCallsBoundedByRequestTimeout:
         return pd.Series([4.0] * 12 + [4.5, 5.0, 5.5], index=idx)
 
     def test_sahm_direct_sahmrealtime_read_is_bounded(self, monkeypatch):
-        """A hung SAHMREALTIME read (latest_finite_fred_observation) bounds
+        """A hung SAHMREALTIME read (fred_latest_observation) bounds
         out and the manual UNRATE computation still produces a reading."""
         from macro_engine import MacroEngine
 

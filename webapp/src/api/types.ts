@@ -3823,7 +3823,9 @@ export interface MacroSentimentResponse {
   // codebase's own kill-switch/regime thresholds — see
   // api/data_api.py::get_macro_sentiment. Empty when no snapshot exists yet
   // (see `reason`), not fabricated. Market Regime is present only when the
-  // snapshot's regime string is a recognized value.
+  // snapshot's regime string is a recognized value; each numeric indicator is
+  // present only when the snapshot holds a real value for it (a FRED outage
+  // omits it rather than scoring it as 0.0).
   macro_data: MacroIndicatorItem[];
   // False now that this reads real macro telemetry; kept (rather than
   // removed) for symmetry with the other synthetic-data endpoints and so a

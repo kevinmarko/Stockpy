@@ -9,10 +9,11 @@ explainer). Plan: `.claude/review_1184_followup_fixes_implementation_plan.md`.
 `get_series(id, limit=N)` went to FRED with its default `sort_order=asc`, so it returned each
 series' **first** observation. T10Y2Y ≈ 1976, HY OAS ≈ 1996, UNRATE 1948, VIX 1990 and SAHMREALTIME
 1959 fed `MacroEconomicDTO`, so the rules-based kill switch and regime ran on decades-old benign
-values. The fix is `data_engine.py::latest_finite_fred_observation()` (`limit=10,
+values. The fix was `data_engine.py::latest_finite_fred_observation()` (`limit=10,
 sort_order="desc"`, newest finite value, as-of = that value's date), used for all five reads
-including `macro_engine._calculate_sahm_rule_detailed`. Write-up:
-`docs/known_issues/fred_limit_one_oldest_observation_2026_11.md`.
+including `macro_engine._calculate_sahm_rule_detailed`. (After the merge with #1185 this helper is
+`fred_latest_observation`; see "Merge with #1185" below.) Write-up, now folded into #1185's:
+`docs/known_issues/fred_macro_snapshot_oldest_observation_2026_11.md`.
 
 ## 2. NaN read as "available" (fail-open) — Agent A
 A core series with no finite value in the window is now a failed fetch (fabricated keys / fallback),
@@ -72,7 +73,7 @@ A second high-effort `/code-review` of `bad24fb..HEAD` found 8 more issues, fixe
 (A2 Opus: FRED; B2 Opus: dividend growth rate; C2 Sonnet: cleanups).
 
 1. **Sahm FRED reads had no timeout** (A2). `_bounded_fred_timeout` moved inside
-   `latest_finite_fred_observation` (nesting-safe, tested), and the manual UNRATE path is bounded too. Hung-call tests cover both
+   `latest_finite_fred_observation` (now `fred_latest_observation`; nesting-safe, tested), and the manual UNRATE path is bounded too. Hung-call tests cover both
    Sahm paths.
 2. **No staleness bound** (A2). `FRED_MAX_OBSERVATION_AGE_DAYS`: 10 days daily, 100 days monthly
    (monthly raised from a first-draft 75 after lead review: the newest observation is normally 65-68 days old just
@@ -96,3 +97,33 @@ A second high-effort `/code-review` of `bad24fb..HEAD` found 8 more issues, fixe
 
 Generated artifacts regenerated: `docs/settings_liveness.json`, `docs/settings_field_census.{json,md}`
 (line-number drift from the edits; this was the one `make ci` failure in round 1).
+
+# Merge with #1185
+
+#1185 (`fe48e90`, the 2026-11-18 data-pipeline review) fixed the same FRED bug independently, with
+`data_engine.fred_series()` and `data_engine.fred_latest_observation()`. Merging `origin/main` left
+13 conflicted files. The reconciliation:
+
+- **One helper.** `latest_finite_fred_observation` is gone. `fred_latest_observation(fred, id,
+  n=FRED_SNAPSHOT_WINDOW, *, now=None, max_age_days=None)` keeps #1185's name and its
+  raise-on-no-reading contract, reads through #1185's bounded `fred_series`, and gains this PR's
+  staleness bound. No finite value, or a stale / undated newest value, raises
+  `FredNoCurrentObservation` (a `ValueError`), so every caller fails closed the same way.
+- **Kept from this PR:** per-key degrade in `_compute_macro_raw_snapshot` (now catching
+  `FredNoCurrentObservation` as "no reading for this key"), `MacroRawSnapshot` /
+  `fetch_macro_raw_snapshot`, `_read_macro_snapshot` / `_snapshot_triple`, and the staleness check on
+  the manual UNRATE Sahm path. `_read_macro_snapshot`'s legacy path now uses #1185's validated
+  `macro_fabricated_keys_from_engine` / `macro_as_of_from_engine`.
+- **Kept from #1185:** `fred_series`, Sahm `n=12` and the previous-12-months UNRATE window, the
+  NaN-Sahm warning, the removed `sahm >= 0` schema bound, the fabricated-keys flag carried through
+  `context_extras`, `/data/macro` nulls, and everything outside the macro path.
+- **NaN fail-closed:** one implementation, `is_finite_macro_value` (#1185's `_finite_float_or_none`
+  removed), which passes both PRs' tests.
+- **Test expectations changed:** #1185's whole-snapshot T10Y2Y test now expects per-key degrade;
+  this PR's helper tests expect a raise instead of `(None, None)`; #1185's UNRATE literal 4.1 is now
+  4.2 to match this PR's shared fixture (same "latest, not oldest" check). #1185's date-fixed FRED
+  fakes now pin `data_engine._utc_now` (or date the newest row yesterday) so the staleness bound
+  does not fail them as the calendar moves.
+- **Docs:** this PR's known-issue write-up was folded into #1185's as a "Follow-up (PR #1186)"
+  section and deleted; one README row; `docs/architecture/data-layer.md` describes the unified
+  behaviour once. The settings census / liveness files were regenerated after the code merge.
