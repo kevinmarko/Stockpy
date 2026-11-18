@@ -459,8 +459,8 @@ class DataEngine(IDataProvider):
 
         try:
             # Bounded (2026-08), per-call: fredapi has no timeout of its own --
-            # see _bounded_fred_timeout's docstring. 8 series calls here, so
-            # worst case is 8x settings.FRED_REQUEST_TIMEOUT_SECONDS, not a
+            # see _bounded_fred_timeout's docstring. 9 series calls here, so
+            # worst case is 9x settings.FRED_REQUEST_TIMEOUT_SECONDS, not a
             # whole-function budget.
             with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
                 vix_series = self.fred.get_series('VIXCLS').rename('VIXCLS')
@@ -471,6 +471,21 @@ class DataEngine(IDataProvider):
                 t10yie_series = self.fred.get_series('T10YIE').rename('T10YIE')
                 bamlc0a0cm_series = self.fred.get_series('BAMLC0A0CM').rename('BAMLC0A0CM')
                 fedfunds_series = self.fred.get_series('FEDFUNDS').rename('FEDFUNDS')
+                # SAHMREALTIME (2026-11-18): the macro cache must hold it or
+                # execution/macro_snapshot.py::load_cached_macro_dto (which reads
+                # it from HistoricalStore) can never build a DTO. Isolated: a
+                # failure here drops only this column (macro_snapshot then
+                # returns None, never a fabricated 0.0) instead of discarding
+                # the eight series above. Same bounded block; 9th per-call
+                # timeout, not a second client.
+                sahm_series = None
+                try:
+                    sahm_series = self.fred.get_series('SAHMREALTIME').rename('SAHMREALTIME')
+                except Exception as sahm_exc:
+                    logger.warning(
+                        "FRED SAHMREALTIME history unavailable (%s); macro cache "
+                        "will lack it.", sahm_exc,
+                    )
             history_df = pd.concat(
                 [
                     vix_series,
@@ -481,7 +496,7 @@ class DataEngine(IDataProvider):
                     t10yie_series,
                     bamlc0a0cm_series,
                     fedfunds_series,
-                ],
+                ] + ([sahm_series] if sahm_series is not None else []),
                 axis=1,
             )
             history_df.index = pd.to_datetime(history_df.index)
