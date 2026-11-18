@@ -49,10 +49,8 @@ import { ReportLibrary } from "./screens/ReportLibrary";
 import { PromptRegistry } from "./screens/PromptRegistry";
 import { AgenticTrading } from "./screens/AgenticTrading";
 import { PilotsManager } from "./screens/PilotsManager";
-import { ResearchHub } from "./screens/ResearchHub";
 import { TrendsAttention } from "./screens/TrendsAttention";
-import { TradingHub } from "./screens/TradingHub";
-import { OperationsHub } from "./screens/OperationsHub";
+import { SectionHub } from "./screens/SectionHub";
 import { Help } from "./screens/Help";
 import { Onboarding } from "./screens/Onboarding";
 import { PaperBroker } from "./screens/PaperBroker";
@@ -86,107 +84,33 @@ import { useApi } from "./hooks/useApi";
 import { api } from "./api/client";
 import type { CommandManifest, LlmStatus } from "./api/types";
 
-import { theme } from "./theme";
 import AIChatInterface from "./components/AIChatInterface";
 import { useChat } from "./chat/ChatContext";
 import { MessageSquare } from "lucide-react";
-import { BottomNav, Sidebar } from "./components/BottomNavigation";
+import { BottomNav, Sidebar, type SettingsAttention } from "./components/BottomNavigation";
+import { LEGACY_REDIRECTS } from "./navigation";
 
-function SettingsButton() {
-  const nav = useNavigate();
+/**
+ * Status notes for the Settings nav entry (a waiting app update, an AI
+ * capability that needs attention), read once here and shown as dots on the
+ * Settings item in the Sidebar and the mobile More sheet (and on the More
+ * button itself). They used to ride on a floating gear button that covered
+ * screen content; Settings is in the nav now, so the gear is gone.
+ */
+function useSettingsAttention(): SettingsAttention {
   const pwa = usePwaStatus();
   const { data: llm } = useApi<LlmStatus>(() => api.getLlmStatus(), []);
-  const llmAttention = llm?.attention === true;
-  const stateNotes = [
-    pwa.needRefresh ? "update available" : null,
-    llmAttention ? "AI capability needs attention" : null,
-  ].filter((n): n is string => n != null);
-  const settingsLabel = stateNotes.length > 0 ? `Settings (${stateNotes.join(", ")})` : "Settings";
-  return (
-    <button
-      className="btn"
-      onClick={() => nav("/settings")}
-      aria-label={settingsLabel}
-      data-testid="settings-button"
-      style={{
-        position: "fixed",
-        right: 16,
-        bottom: 76,
-        zIndex: 40,
-        width: 40,
-        height: 40,
-        borderRadius: "50%",
-        padding: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        background: theme.surface2,
-        border: `1px solid ${theme.borderStrong}`,
-      }}
-    >
-      <span aria-hidden style={{ fontSize: 16 }}>
-        ⚙
-      </span>
-      {pwa.needRefresh && (
-        <span
-          aria-hidden
-          data-testid="pwa-update-dot"
-          style={{
-            position: "absolute",
-            top: 2,
-            right: 2,
-            width: 9,
-            height: 9,
-            borderRadius: "50%",
-            background: theme.caution,
-            border: `2px solid ${theme.base}`,
-          }}
-        />
-      )}
-      {llmAttention && (
-        <span
-          aria-hidden
-          data-testid="llm-config-dot"
-          style={{
-            position: "absolute",
-            top: 2,
-            left: 2,
-            width: 9,
-            height: 9,
-            borderRadius: "50%",
-            background: "transparent",
-            border: `2px solid ${theme.caution}`,
-            boxShadow: `0 0 0 1px ${theme.base}`,
-          }}
-        />
-      )}
-    </button>
-  );
+  return { needRefresh: pwa.needRefresh, llmAttention: llm?.attention === true };
 }
 
+/** Mobile-only floating chat toggle (hidden from 900px, where the Sidebar footer carries it). */
 function ChatButton({ isOpen, onOpen, onClose }: { isOpen: boolean; onOpen: () => void; onClose: () => void }) {
   return (
     <button
-      className="btn"
+      className="btn chat-fab"
       onClick={() => (isOpen ? onClose() : onOpen())}
       aria-label="Toggle AI Chat"
       data-testid="chat-button"
-      style={{
-        position: "fixed",
-        right: 64,
-        bottom: 76,
-        zIndex: 40,
-        width: 40,
-        height: 40,
-        borderRadius: "50%",
-        padding: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        background: theme.surface2,
-        border: `1px solid ${theme.borderStrong}`,
-        color: theme.textPrimary,
-      }}
     >
       <MessageSquare size={18} />
     </button>
@@ -204,6 +128,7 @@ export default function App() {
   const navigate = useNavigate();
 
   const { data: commandManifest } = useApi<CommandManifest>(() => api.getCommands(), []);
+  const settingsAttention = useSettingsAttention();
 
   useEffect(() => {
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
@@ -240,7 +165,7 @@ export default function App() {
           <SearchDefaultProvider>
           <ExplainTickerProvider>
           <div className="app app-shell">
-            <Sidebar />
+            <Sidebar settingsAttention={settingsAttention} />
             <div className="app-main">
               <TopStatusBar />
               <ErrorBoundary key={location.pathname}>
@@ -273,15 +198,18 @@ export default function App() {
                   <Route path="/operations/reports" element={<ReportLibrary />} />
                   <Route path="/agentic" element={<AgenticTrading />} />
                   <Route path="/pilots-manager" element={<PilotsManager />} />
-                  <Route path="/research" element={<ResearchHub />} />
+                  <Route path="/trade" element={<SectionHub section="trade" />} />
+                  <Route path="/strategies" element={<SectionHub section="strategies" />} />
+                  <Route path="/research" element={<SectionHub section="research" />} />
+                  <Route path="/system" element={<SectionHub section="system" />} />
+                  {Object.entries(LEGACY_REDIRECTS).map(([from, to]) => (
+                    <Route key={from} path={from} element={<Navigate to={to} replace />} />
+                  ))}
                   <Route path="/research/trends" element={<TrendsAttention />} />
-                  <Route path="/trading" element={<TradingHub />} />
-                  <Route path="/operations" element={<OperationsHub />} />
                   <Route path="/universe" element={<UniverseTransparency />} />
                   <Route path="/portfolio" element={<Portfolio />} />
-          <Route path="/paper-broker" element={<PaperBroker />} />
+                  <Route path="/paper-broker" element={<PaperBroker />} />
                   <Route path="/live-trade-approvals" element={<LiveTradeApprovals />} />
-
                   <Route path="/strategy-insights" element={<StrategyInsights />} />
                   <Route path="/create-data-app" element={<CreateDataApp />} />
                   <Route path="/app/:slug" element={<CustomView />} />
@@ -292,14 +220,12 @@ export default function App() {
                     <Route path="universe" element={<SettingsUniverse />} />
                     <Route path="brokers" element={<SettingsBrokers />} />
                     <Route path="modules" element={<SettingsModules />} />
-                    
                     <Route path="strategy" element={<StrategyMatrix />} />
                     <Route path="tunables" element={<SettingsManager />} />
                     <Route path="sentiment" element={<SentimentSettings />} />
                     <Route path="sector-selection" element={<SectorSelectionSettings />} />
                     <Route path="fmp" element={<FmpSettings />} />
-            <Route path="paper-broker" element={<SettingsPaperBroker />} />
-
+                    <Route path="paper-broker" element={<SettingsPaperBroker />} />
                     <Route path="feature-flags" element={<FeatureFlagsScreen />} />
                     <Route path="reference" element={<SettingsReference />} />
                     <Route path="ai" element={<AIControlCenter />} />
@@ -309,9 +235,8 @@ export default function App() {
                 </Routes>
               </ErrorBoundary>
             </div>
-            <BottomNav />
+            <BottomNav settingsAttention={settingsAttention} />
             <ChatButton isOpen={isChatOpen} onOpen={() => openChat()} onClose={closeChat} />
-            <SettingsButton />
             <AIChatInterface isOpen={isChatOpen} onClose={closeChat} contextText={chatContextText} />
 
             <CommandPaletteModal

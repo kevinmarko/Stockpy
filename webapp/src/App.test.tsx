@@ -1,14 +1,13 @@
 /**
- * App.test.tsx — nav/gear wiring for the ⚙️ General & Execution fold-in, plus the
- * 2026-07 navigation rework: the gear button navigates to /settings (instead
- * of opening a local sheet), it still carries the needRefresh "update
- * available" dot from any screen, the /settings route resolves to the real
- * Settings screen, and BottomNav shows a primary 4 (Dashboard/Portfolio/
- * Activity per the usage-frequency audit, plus Agent per a later
- * `/user-research` pass) plus a "More" button whose sheet groups
- * every other screen into labeled sections (Research / Trading Tools /
- * Operations / Settings) -- Settings now has two entry points, the same as
- * every other screen (the sheet) plus the always-on gear shortcut.
+ * App.test.tsx — the app shell's navigation wiring (operator-cockpit overhaul,
+ * Phase C1): the Settings entry in the nav carries the "update available" and
+ * "AI capability needs attention" dots that used to ride on a floating gear
+ * button (removed: it covered screen content); the /settings route resolves
+ * to the real Settings screen; the mobile BottomNav shows Today, Trade,
+ * Strategies, Research plus a "More" button whose sheet groups every screen
+ * by section (System / Settings / Today / Trade / Strategies / Research), each
+ * heading linking to its hub; the desktop Sidebar's section headings link to
+ * the same hubs; and every old path still resolves (LEGACY_REDIRECTS).
  */
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -20,7 +19,7 @@ import { api } from "./api/client";
 import type { LlmProviderName, LlmStatus } from "./api/types";
 import { writeOnboarding } from "./onboarding";
 import { ChatProvider } from "./chat/ChatContext";
-import { NAV_ITEMS } from "./navigation";
+import { LEGACY_REDIRECTS, NAV_ITEMS, SECTION_ROUTE } from "./navigation";
 
 const _noCall = (provider: LlmProviderName) => ({
   provider,
@@ -118,21 +117,30 @@ describe("App — Settings gear + nav", () => {
     vi.clearAllMocks();
   });
 
-  it("the gear navigates to /settings instead of opening a local sheet", async () => {
+  it("the sidebar's Settings item navigates to /settings (the floating gear is gone)", async () => {
     const user = userEvent.setup();
     renderApp("/");
 
-    await user.click(screen.getByTestId("settings-button"));
+    expect(screen.queryByTestId("settings-button")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("sidebar-settings"));
 
     expect(await screen.findByText("⚙️ General & Execution")).toBeInTheDocument();
     // No sheet/backdrop scaffold left behind by the old drawer pattern.
     expect(screen.queryByTestId("pwa-status-sheet")).not.toBeInTheDocument();
   });
 
-  it("shows the needRefresh update dot on the gear from any screen", () => {
+  it("shows the needRefresh update dot on the Settings nav entry and the mobile More button from any screen", () => {
     needRefresh = true;
     renderApp("/marketplace");
     expect(screen.getByTestId("pwa-update-dot")).toBeInTheDocument();
+    expect(screen.getByTestId("pwa-update-dot-more")).toBeInTheDocument();
+    expect(screen.getByTestId("sidebar-settings")).toHaveAccessibleName("Settings (update available)");
+  });
+
+  it("only one floating button remains (mobile chat), and the desktop chat toggle lives in the sidebar", () => {
+    renderApp("/");
+    expect(screen.getByTestId("chat-button")).toHaveClass("chat-fab");
+    expect(screen.getByTestId("sidebar-chat-button")).toBeInTheDocument();
   });
 
   it("no update dot when the app is up to date", () => {
@@ -144,6 +152,7 @@ describe("App — Settings gear + nav", () => {
     vi.spyOn(api, "getLlmStatus").mockResolvedValue(LLM_ATTENTION);
     renderApp("/marketplace");
     expect(await screen.findByTestId("llm-config-dot")).toBeInTheDocument();
+    expect(screen.getByTestId("llm-config-dot-more")).toBeInTheDocument();
   });
 
   it("no LLM-config dot in the honest default (attention: false)", async () => {
@@ -176,74 +185,61 @@ describe("App — Settings gear + nav", () => {
     expect(await screen.findByText("App status")).toBeInTheDocument();
   });
 
-  it("BottomNav shows the primary 4 plus a More button", () => {
+  it("BottomNav shows Today, Trade, Strategies, Research plus a More button", () => {
     const { container } = renderApp("/");
     const bottomNav = container.querySelector(".bottom-nav");
     expect(bottomNav).not.toBeNull();
     const items = bottomNav!.querySelectorAll(".nav-item");
-    // Today (the home cockpit), Portfolio, Activity (2026-07 usage-frequency audit), Agent
-    // (a later `/user-research` pass -- an "active operational surface" the
-    // operator drives from mobile, not an occasional deep-dive) + More.
-    expect(items).toHaveLength(5);
-    const nav = within(bottomNav as HTMLElement);
-    expect(nav.getByText("Today")).toBeInTheDocument();
-    expect(nav.getByText("Portfolio")).toBeInTheDocument();
-    expect(nav.getByText("Activity")).toBeInTheDocument();
-    expect(nav.getByText("Agent")).toBeInTheDocument();
-    expect(nav.getByText("More")).toBeInTheDocument();
-    // Pilots was checked less often than Portfolio in the audit -- it moved
-    // out of the primary group into the More sheet's Research section.
-    expect(nav.queryByText("Pilots")).not.toBeInTheDocument();
+    expect(Array.from(items).map((b) => b.textContent)).toEqual(["Today", "Trade", "Strategies", "Research", "More"]);
+    // On "/", Today is the active tab.
+    expect(within(bottomNav as HTMLElement).getByText("Today").closest("button")).toHaveClass("active");
   });
 
-  it("the More sheet groups every secondary screen into labeled sections, including Settings", async () => {
+  it.each([
+    ["Trade", "Trade"],
+    ["Strategies", "Strategies"],
+    ["Research", "Research"],
+  ])("the %s tab opens its hub and is marked active there", async (tab, heading) => {
+    const user = userEvent.setup();
+    const { container } = renderApp("/");
+    const bottomNav = container.querySelector(".bottom-nav") as HTMLElement;
+    await user.click(within(bottomNav).getByText(tab));
+    expect(await screen.findByRole("heading", { name: heading, level: 1 })).toBeInTheDocument();
+    expect(within(bottomNav).getByText(tab).closest("button")).toHaveClass("active");
+  });
+
+  it("a screen inside a section lights up that section's tab (Strategy Matrix -> Strategies)", () => {
+    const { container } = renderApp("/settings/strategy");
+    const bottomNav = container.querySelector(".bottom-nav") as HTMLElement;
+    expect(within(bottomNav).getByText("Strategies").closest("button")).toHaveClass("active");
+    expect(within(bottomNav).getByText("More").closest("button")).not.toHaveClass("active");
+  });
+
+  it("the More sheet groups every screen by section, System and Settings first", async () => {
     const user = userEvent.setup();
     renderApp("/");
 
     await user.click(screen.getByTestId("more-nav-button"));
 
     const dialog = await screen.findByRole("dialog", { name: "More sections" });
-    // Section headers (h3s -- distinct from the "Settings" nav-item button
-    // text below, which shares the same string).
-    for (const section of ["Research", "Trading Tools", "Operations", "Settings"]) {
-      expect(
-        within(dialog).getByRole("heading", { name: section, level: 3 })
-      ).toBeInTheDocument();
+    const headings = within(dialog)
+      .getAllByRole("heading", { level: 3 })
+      .map((h) => h.textContent);
+    expect(headings).toEqual(["System", "Settings", "Today", "Trade", "Strategies", "Research"]);
+    // Every nav item except Today itself (it's on the bar) is in the sheet.
+    for (const item of NAV_ITEMS.filter((it) => it.to !== "/")) {
+      expect(within(dialog).getByRole("button", { name: item.label })).toBeInTheDocument();
     }
-    // Pilots moved out of the primary 3 into Research, alongside the rest of
-    // the research/vetting screens.
-    for (const label of [
-      "Pilots",
-      "Compare",
-      "Models",
-      "Strategy Health",
-      "Signal Breakdown",
-      "Forecasts",
-      "Data Explorer",
-    ]) {
-      expect(within(dialog).getByText(label)).toBeInTheDocument();
-    }
-    for (const label of ["Attribution", "Calibration", "Commands"]) {
-      expect(within(dialog).getByText(label)).toBeInTheDocument();
-    }
-    for (const label of ["Mission Control", "Pipeline", "Console", "Help & Glossary"]) {
-      expect(within(dialog).getByText(label)).toBeInTheDocument();
-    }
-    // Settings is now listed like any other screen, not gear-only.
-    expect(within(dialog).getByRole("button", { name: "Settings" })).toBeInTheDocument();
-    // Portfolio and Agent are primary now -- neither should also appear
-    // inside the sheet (Agent moved out of Trading Tools into the bottom bar).
-    expect(within(dialog).queryByText("Portfolio")).not.toBeInTheDocument();
-    expect(within(dialog).queryByText("Agent")).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Today" })).not.toBeInTheDocument();
   });
 
-  it("Pilots (moved out of primary) is reachable on mobile via More -> Research", async () => {
+  it("Pilots is reachable on mobile via More -> Research", async () => {
     const user = userEvent.setup();
     renderApp("/");
 
     await user.click(screen.getByTestId("more-nav-button"));
     const dialog = await screen.findByRole("dialog", { name: "More sections" });
-    await user.click(within(dialog).getByText("Pilots"));
+    await user.click(within(dialog).getByRole("button", { name: "Pilots" }));
 
     // Landed on the Marketplace/Pilots screen and the sheet is gone.
     expect(
@@ -254,7 +250,7 @@ describe("App — Settings gear + nav", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("Settings is reachable from the More sheet, in addition to the gear shortcut", async () => {
+  it("Settings is reachable from the More sheet", async () => {
     const user = userEvent.setup();
     renderApp("/");
 
@@ -269,23 +265,22 @@ describe("App — Settings gear + nav", () => {
   });
 
   it.each([
-    ["Research", "Research"],
-    ["Trading Tools", "Trading Tools"],
-    ["Operations", "Operations"],
+    ["trade", "Trade"],
+    ["strategies", "Strategies"],
+    ["research", "Research"],
+    ["system", "System"],
   ])(
-    "clicking the %s section header in the More sheet navigates to its hub and closes the sheet",
-    async (sectionLabel, hubHeading) => {
+    "clicking the %s section heading in the More sheet opens its hub and closes the sheet",
+    async (section, hubHeading) => {
       const user = userEvent.setup();
       renderApp("/");
 
       await user.click(screen.getByTestId("more-nav-button"));
-      const dialog = await screen.findByRole("dialog", { name: "More sections" });
-      await user.click(
-        within(dialog).getByRole("heading", { name: sectionLabel, level: 3 })
-      );
+      await screen.findByRole("dialog", { name: "More sections" });
+      await user.click(screen.getByTestId(`more-section-${section}`));
 
       expect(
-        await screen.findByRole("heading", { name: hubHeading })
+        await screen.findByRole("heading", { name: hubHeading, level: 1 })
       ).toBeInTheDocument();
       expect(
         screen.queryByRole("dialog", { name: "More sections" })
@@ -293,60 +288,48 @@ describe("App — Settings gear + nav", () => {
     }
   );
 
-  it("clicking the Settings section header in the More sheet has no navigation side effect (no hub screen)", async () => {
+  it("the More sheet's Settings heading opens the Settings shell", async () => {
     const user = userEvent.setup();
     renderApp("/");
 
     await user.click(screen.getByTestId("more-nav-button"));
-    const dialog = await screen.findByRole("dialog", { name: "More sections" });
-    const settingsHeading = within(dialog).getByRole("heading", {
-      name: "Settings",
-      level: 3,
-    });
-    await user.click(settingsHeading);
+    await screen.findByRole("dialog", { name: "More sections" });
+    await user.click(screen.getByTestId("more-section-settings"));
 
-    // Still on Dashboard, sheet still open -- the header did nothing.
-    expect(
-      await screen.findByRole("dialog", { name: "More sections" })
-    ).toBeInTheDocument();
-    expect(screen.queryByText("⚙️ General & Execution")).not.toBeInTheDocument();
+    expect(await screen.findByText("⚙️ General & Execution")).toBeInTheDocument();
   });
 
   it.each([
+    ["Trade", "Trade"],
+    ["Strategies", "Strategies"],
     ["Research", "Research"],
-    ["Trading Tools", "Trading Tools"],
-    ["Operations", "Operations"],
+    ["System", "System"],
   ])(
-    "desktop Sidebar's %s section header is clickable and navigates to its hub",
+    "desktop Sidebar's %s section heading is a button that opens its hub",
     async (sectionLabel, hubHeading) => {
       const user = userEvent.setup();
       const { container } = renderApp("/");
 
       const sidebar = container.querySelector(".sidebar");
       expect(sidebar).not.toBeNull();
-      // getAllByText(...)[0]: the section header div renders before its item
-      // buttons in the DOM. Only "Settings" collides with an item label
-      // (the lone Settings nav item shares its section's name) -- [0] always
-      // resolves to the header itself, which is what should be clicked.
-      const header = within(sidebar as HTMLElement).getAllByText(sectionLabel)[0];
-      await user.click(header);
+      await user.click(within(sidebar as HTMLElement).getByRole("button", { name: sectionLabel }));
 
       expect(
-        await screen.findByRole("heading", { name: hubHeading })
+        await screen.findByRole("heading", { name: hubHeading, level: 1 })
       ).toBeInTheDocument();
     }
   );
 
-  it("desktop Sidebar's Settings section header is not clickable (no hub screen)", async () => {
+  it("desktop Sidebar's Settings section heading is plain text (the Settings item below it is the link)", async () => {
     const user = userEvent.setup();
     const { container } = renderApp("/");
 
-    const sidebar = container.querySelector(".sidebar");
-    expect(sidebar).not.toBeNull();
-    const header = within(sidebar as HTMLElement).getAllByText("Settings")[0];
+    const sidebar = container.querySelector(".sidebar") as HTMLElement;
+    // Exactly one "Settings" button: the item, not the heading.
+    expect(within(sidebar).getAllByRole("button", { name: "Settings" })).toHaveLength(1);
+    const header = within(sidebar).getAllByText("Settings")[0];
     await user.click(header);
 
-    // Still on Dashboard -- clicking the plain-text header did nothing.
     expect(screen.queryByText("⚙️ General & Execution")).not.toBeInTheDocument();
   });
 });
@@ -406,4 +389,79 @@ describe("App — route table integrity (regression: 5 corrupted route paths)", 
       expect(observedPathname).toBe(to);
     }
   );
+});
+
+/** Renders the app at `path` and resolves with the pathname it settles on. */
+async function settledPath(path: string): Promise<string> {
+  let observed: string | null = null;
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <ChatProvider>
+        <App />
+        <LocationProbe
+          onLocation={(p) => {
+            observed = p;
+          }}
+        />
+      </ChatProvider>
+    </MemoryRouter>
+  );
+  await waitFor(() => expect(observed).not.toBeNull());
+  // Let a <Navigate> settle before reading the final location.
+  await new Promise((r) => setTimeout(r, 0));
+  return observed as unknown as string;
+}
+
+/**
+ * Every path App.tsx routed BEFORE the Phase C1 nav rework (2026-11-18),
+ * copied by hand from the old route table. Each must still resolve: to itself,
+ * or to its LEGACY_REDIRECTS target -- never through the "*" catch-all to "/".
+ * Bookmarks and deep links depend on this list never shrinking.
+ */
+const PRE_C1_PATHS = [
+  "/", "/today", "/marketplace", "/compare", "/pilots/momentum", "/symbol/AAPL", "/activity",
+  "/models", "/retrospective", "/attribution", "/observability", "/strategy-health",
+  "/strategy-report-card", "/calibration", "/pipeline", "/data-explorer", "/symbol-screener",
+  "/trade-history", "/signals", "/sentiment", "/forecast", "/forecast/backfill",
+  "/sector-selection", "/commands", "/console", "/operations/reports", "/agentic",
+  "/pilots-manager", "/research", "/research/trends", "/trading", "/operations", "/universe",
+  "/portfolio", "/paper-broker", "/live-trade-approvals", "/strategy-insights",
+  "/create-data-app", "/help", "/settings", "/settings/data", "/settings/universe",
+  "/settings/brokers", "/settings/modules", "/settings/strategy", "/settings/tunables",
+  "/settings/sentiment", "/settings/sector-selection", "/settings/fmp",
+  "/settings/paper-broker", "/settings/feature-flags", "/settings/reference", "/settings/ai",
+  "/settings/prompts",
+];
+
+describe("App — legacy paths and hubs (Phase C1 redirect table)", () => {
+  beforeEach(() => {
+    writeOnboarding({ completed: true });
+    Object.defineProperty(navigator, "serviceWorker", {
+      value: {},
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    delete (navigator as { serviceWorker?: unknown }).serviceWorker;
+    vi.clearAllMocks();
+  });
+
+  it.each(Object.entries(LEGACY_REDIRECTS))("%s redirects to %s", async (from, to) => {
+    expect(await settledPath(from)).toBe(to);
+  });
+
+  it.each(Object.values(SECTION_ROUTE))("hub %s resolves directly", async (hub) => {
+    expect(await settledPath(hub)).toBe(hub);
+  });
+
+  it.each(PRE_C1_PATHS)("old path %s still resolves (itself or its redirect, never the catch-all)", async (path) => {
+    const expected = LEGACY_REDIRECTS[path] ?? path;
+    expect(await settledPath(path)).toBe(expected);
+  });
+
+  it("an unknown path still falls through the catch-all to /", async () => {
+    expect(await settledPath("/no-such-screen")).toBe("/");
+  });
 });

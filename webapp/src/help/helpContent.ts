@@ -267,7 +267,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   dashboard: {
     title: "Today",
     description:
-      "Your operator cockpit. Four cards on top answer \"does anything need me?\": Needs attention lists each open item (phone approvals waiting, a stale queue, the daemon offline, the kill switch on, Mission Control alerts, burn-in safety failures) with a link to the screen that resolves it; System health shows the daemon, last run, kill switch, heartbeat, queue mode and queue age, and says \"Systems healthy\" only when every input was read live and is healthy (that is about the machinery; open work items are in Needs attention) — anything it could not read shows as unknown, never green; Today's decisions groups today's journal entries (UTC day) by what you did — acted, modified, passed — next to the current queue's intent counts; Feature-freeze progress shows closed pipeline paper trades against the freeze minimum and target from the readiness payload, excluded trades with their reasons, a low-sample-labelled win rate and P&L, the agentic burn-in days and the track-record gate (the feature_freeze_status.py CLI stays the canonical count). Below them: your portfolio summary, account performance and activity feed. A saved Data App can replace this screen via its \"Set as home\" button; Today stays reachable at /today. Everything here is advisory-only — no orders are ever placed from this screen.",
+      "Your morning check. Needs attention lists what is waiting on you, each with a link to fix it. System health says \"Systems healthy\" only when every part of the machinery was read live and is fine — anything unreadable shows as unknown, never green. Today's decisions counts what you recorded today (UTC). Feature-freeze progress counts closed pipeline paper trades toward the minimum (scripts/feature_freeze_status.py stays canonical). Advisory only: nothing here places an order. Any saved Data App can replace this screen via \"Set as home\"; Today stays at /today.",
     keyConcepts: ["advisory only", "kill switch", "win rate", "realized p&l"],
   },
   pilots: {
@@ -583,6 +583,33 @@ export const TAB_HELP: Record<string, TabHelp> = {
     description:
       "Inspect the operational status of your tracked tickers. The top-line metrics show a three-number distinction: Tracked (the total symbols processed), Forecast-covered (those with enough history for price projections), and Full coverage (those with both quotes and fundamentals). For symbols not yet tracked in the wider market, use the Symbol Screener.",
     keyConcepts: ["tracked universe", "forecast-covered", "data coverage", "explain this ticker", "symbol rating", "symbol screener"],
+  },
+  // Section hubs (screens/SectionHub.tsx). Each hub's cards come from
+  // navigation.tsx's NAV_ITEMS for that section, so these describe the
+  // section, not a fixed card list.
+  "hub-trade": {
+    title: "Trade",
+    description:
+      "Everything that touches money, real or paper: the agent loop and its gated queue, the live-trade approvals only you can act on, the paper broker, your real holdings, the closed-trade record and its autopsies, attribution, and the command composer. Each card opens one screen; the list is the nav's own Trade section, so it always matches the sidebar.",
+    keyConcepts: ["advisory only", "live trade proposal", "paper broker", "kill switch"],
+  },
+  "hub-strategies": {
+    title: "Strategies",
+    description:
+      "Whether each strategy deserves its place: its Deployable verdict against the validation gates, its backtest next to its live paper record, per-Pilot insights, the signal weights the aggregator uses, and whether stated conviction matches realized outcomes. Each card opens one screen; the list is the nav's own Strategies section.",
+    keyConcepts: ["deployable", "pbo", "dsr", "signal weight", "calibration"],
+  },
+  "hub-research": {
+    title: "Research",
+    description:
+      "Looking before acting: the Pilots and their manager, side-by-side comparison, the model registry and published forecasts, per-symbol signal and sentiment breakdowns, sector and search-attention research, and the raw data layer. Nothing here places an order. Each card opens one screen; the list is the nav's own Research section.",
+    keyConcepts: ["forecast", "skill vs naive", "sentiment score", "symbol screener"],
+  },
+  "hub-system": {
+    title: "System",
+    description:
+      "The platform itself: Mission Control's attention summary, the orchestrator daemon and its runs, background-job launchers, why each ticker is tracked, generated reports, your saved Data Apps, and the glossary. Each card opens one screen; the list is the nav's own System section, including any Data App you save.",
+    keyConcepts: ["orchestrator daemon", "circuit breaker", "tracked universe"],
   },
 };
 
