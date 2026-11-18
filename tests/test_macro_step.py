@@ -33,16 +33,28 @@ from pipeline.production_steps import MacroStep
 
 
 class _FakeFred:
-    """Minimal stand-in for fredapi.Fred with a controllable get_series."""
+    """Stand-in for fredapi.Fred with a controllable, order-faithful get_series."""
 
     def __init__(self, series_map=None, raise_on=None):
         self._series_map = series_map or {}
         self._raise_on = raise_on or set()
 
-    def get_series(self, series_id, limit=None):
+    def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
+        """FRED series/observations semantics: ascending by date unless
+        ``sort_order='desc'``; ``limit`` applied after that ordering."""
         if series_id in self._raise_on:
             raise RuntimeError(f"FRED unavailable for {series_id}")
-        return self._series_map.get(series_id, pd.Series(dtype=float))
+        series = self._series_map.get(series_id, pd.Series(dtype=float)).sort_index()
+        if kwargs.get("sort_order", "asc") == "desc":
+            series = series.iloc[::-1]
+        if kwargs.get("limit") is not None:
+            series = series.iloc[: int(kwargs["limit"])]
+        return series
+
+
+def _monthly(values, end="2026-10-01"):
+    """A month-start-dated series ending at *end* (oldest row first)."""
+    return pd.Series(values, index=pd.date_range(end=end, periods=len(values), freq="MS"))
 
 
 class _FakeEngineWithFred:
@@ -78,7 +90,7 @@ class TestMacroStepMacroDataUnavailable:
         macro_raw plus a real (non-fallback) Sahm reading must NOT set
         data_unavailable -- this is the case the original fix's landmine
         (an always-True formula) would have silently broken."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
 
@@ -89,7 +101,7 @@ class TestMacroStepMacroDataUnavailable:
         assert ctx.macro_dto.killSwitch is False
 
     def test_empty_macro_raw_sets_data_unavailable(self):
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
 
         ctx = _make_ctx({}, me)
@@ -100,7 +112,7 @@ class TestMacroStepMacroDataUnavailable:
         assert ctx.macro_dto.market_regime == "RECESSION"
 
     def test_missing_vixcls_alone_sets_data_unavailable(self):
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0}  # no VIXCLS
 
@@ -130,7 +142,7 @@ class TestMacroStepMacroDataUnavailable:
         it -- every key present, non-None) but ctx.market reports those keys
         as fabricated via last_macro_raw_fabricated_keys. Plain key-presence
         checking alone (the pre-existing PR #854 fix) can't see this."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0}
 
@@ -150,7 +162,7 @@ class TestMacroStepMacroDataUnavailable:
         """ctx.market lacking last_macro_raw_fabricated_keys entirely (an
         older/duck-typed provider) must degrade to frozenset() via getattr's
         default, not raise -- byte-identical to today's behavior."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
 
@@ -168,7 +180,7 @@ class TestMacroStepMacroDataUnavailable:
         reading when available, not a hardcoded 0.0 -- confirms
         MacroStep correctly threads _calculate_sahm_rule_detailed's
         value through, mirroring the wiring already fixed in main.py."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.37])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.37])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
 

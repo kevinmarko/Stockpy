@@ -76,6 +76,63 @@ def _bounded_fred_timeout(seconds: float):
         socket.setdefaulttimeout(previous)
 
 
+def fred_series(fred: Any, series_id: str, **kwargs: Any) -> pd.Series:
+    """A FRED series' observations, bounded by ``settings.FRED_REQUEST_TIMEOUT_SECONDS``
+    and returned in ascending date order.
+
+    For callers that need the full history (or a FRED-side window passed via
+    ``**kwargs``, e.g. ``observation_start=``). Values are returned as FRED
+    served them: an unpublished observation (FRED's ``'.'``, which fredapi
+    turns into NaN) stays NaN, so the caller decides how a gap is handled.
+    Raises whatever ``fred.get_series`` raises (fredapi raises ``ValueError``
+    for an unknown series; a stalled socket raises ``TimeoutError``).
+
+    Takes the ``fred`` client object itself (``DataEngine.fred``, or any
+    stand-in exposing ``get_series``), not a DataEngine.
+    """
+    with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
+        series = fred.get_series(series_id, **kwargs)
+    if series is None:
+        raise ValueError(f"FRED {series_id}: no data returned")
+    return series.sort_index()
+
+
+def fred_latest_observation(fred: Any, series_id: str, n: int = 10) -> Tuple[float, Optional[str]]:
+    """The newest finite observation of a FRED series and its ISO date.
+
+    2026-11-18 fix (data-pipeline review): FRED's ``series/observations``
+    endpoint defaults to ``sort_order=asc`` with ``limit`` capping the
+    response from the OLDEST end, and fredapi 0.5.2's ``get_series`` forwards
+    extra kwargs straight into that request and builds its ``pd.Series`` in
+    response order. So ``get_series(id, limit=1)`` -- what the macro snapshot
+    used to call -- returns the series' first-ever observation (T10Y2Y 1976,
+    UNRATE 1948, SAHMREALTIME 1959), not the latest one.
+
+    This asks for the newest ``n`` rows (``sort_order='desc', limit=n``),
+    which arrive newest-FIRST, then drops non-finite values (an unpublished
+    ``'.'`` observation, e.g. a market holiday) and sorts ascending before
+    taking the last row -- ``.iloc[-1]`` on the unsorted desc response would
+    be the OLDEST of the ``n``. The window lets a holiday or a missing
+    release fall back to the previous real observation; the returned date is
+    that observation's own date, never the request date.
+
+    Raises ``ValueError`` when no finite value is in the window (never a
+    NaN reading or a placeholder), and whatever ``fred.get_series`` raises.
+    Bounded by ``settings.FRED_REQUEST_TIMEOUT_SECONDS`` via ``fred_series``
+    (fredapi has no timeout of its own; see ``_bounded_fred_timeout``).
+    """
+    # The desc window arrives newest-first; fred_series sorts it ascending
+    # (and the sort below keeps that true whatever fred_series does).
+    raw = fred_series(fred, series_id, sort_order='desc', limit=int(n))
+    values = pd.to_numeric(pd.Series(raw), errors='coerce')
+    window = values[np.isfinite(values.to_numpy(dtype=float))].sort_index()
+    if window.empty:
+        raise ValueError(
+            f"FRED {series_id}: no finite observation among the latest {n} rows"
+        )
+    return float(window.iloc[-1]), _observation_date(window)
+
+
 # =============================================================================
 # 1. ABSTRACT DATA PROVIDER INTERFACE
 # =============================================================================
@@ -251,30 +308,30 @@ class DataEngine(IDataProvider):
             logger.warning("FRED API not initialized. Returning baseline defaults.")
         else:
             try:
-                # Yield Curve, OAS Corporate Spread, Unemployment, VIX.
-                # Bounded (2026-08): fredapi has no per-call timeout of its
-                # own -- see _bounded_fred_timeout's docstring.
-                with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
-                    _s = self.fred.get_series('T10Y2Y', limit=1)
-                    t10y2y, fred_as_of['T10Y2Y'] = _s.iloc[-1], _observation_date(_s)
-                    _s = self.fred.get_series('BAMLH0A0HYM2', limit=1)
-                    oas, fred_as_of['BAMLH0A0HYM2'] = _s.iloc[-1], _observation_date(_s)
-                    _s = self.fred.get_series('UNRATE', limit=1)
-                    unrate, fred_as_of['UNRATE'] = _s.iloc[-1], _observation_date(_s)
-                    try:
-                        _s = self.fred.get_series('VIXCLS', limit=5).dropna()
-                        vix, fred_as_of['VIXCLS'] = _s.iloc[-1], _observation_date(_s)
-                    except Exception:
-                        # A narrower, silent VIX-only sub-fallback INSIDE an
-                        # otherwise-successful FRED read: T10Y2Y/OAS/UNRATE are
-                        # real, but VIX -- the single most load-bearing field for
-                        # MacroEconomicDTO.killSwitch (vix > 30.0 fires it
-                        # directly, no HMM agreement needed) -- is fabricated.
-                        # Tracked below via vix_fabricated so this doesn't read
-                        # as a fully-healthy fetch.
-                        vix = 15.0
-                        vix_fabricated = True
-                        fred_as_of['VIXCLS'] = None
+                # Yield Curve, OAS Corporate Spread, Unemployment, VIX -- the
+                # NEWEST finite observation of each (2026-11-18 fix: the old
+                # get_series(id, limit=1) read each series' first-ever row,
+                # since FRED sorts ascending by default). Each call is bounded
+                # by settings.FRED_REQUEST_TIMEOUT_SECONDS inside the helper
+                # (fredapi has no per-call timeout; see _bounded_fred_timeout).
+                # A raise here (incl. no finite value in the window) fails the
+                # whole snapshot over to the fallback path below.
+                t10y2y, fred_as_of['T10Y2Y'] = fred_latest_observation(self.fred, 'T10Y2Y')
+                oas, fred_as_of['BAMLH0A0HYM2'] = fred_latest_observation(self.fred, 'BAMLH0A0HYM2')
+                unrate, fred_as_of['UNRATE'] = fred_latest_observation(self.fred, 'UNRATE')
+                try:
+                    vix, fred_as_of['VIXCLS'] = fred_latest_observation(self.fred, 'VIXCLS')
+                except Exception:
+                    # A narrower, silent VIX-only sub-fallback INSIDE an
+                    # otherwise-successful FRED read: T10Y2Y/OAS/UNRATE are
+                    # real, but VIX -- the single most load-bearing field for
+                    # MacroEconomicDTO.killSwitch (vix > 30.0 fires it
+                    # directly, no HMM agreement needed) -- is fabricated.
+                    # Tracked below via vix_fabricated so this doesn't read
+                    # as a fully-healthy fetch.
+                    vix = 15.0
+                    vix_fabricated = True
+                    fred_as_of['VIXCLS'] = None
                 fred_result = {
                     'T10Y2Y': float(t10y2y),
                     'BAMLH0A0HYM2': float(oas),
