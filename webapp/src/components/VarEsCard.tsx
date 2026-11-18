@@ -223,9 +223,12 @@ export function VarEsBody({ d }: { d: VarEsResponse }) {
 }
 
 function PositionsTable({ positions }: { positions: VarEsPosition[] }) {
+  // Layout lives in index.css (.var-es-table): stacked cards until the card
+  // itself is 520px wide, then a table (a container query on the wrapper; an
+  // inline style cannot hold a breakpoint).
   return (
-    <div style={{ overflowX: "auto" }} data-testid="var-es-positions">
-      <Table style={{ fontSize: "var(--t-caption)", minWidth: 520 }}>
+    <div className="var-es-table-wrap" data-testid="var-es-positions">
+      <Table className="table var-es-table" style={{ fontSize: "var(--t-caption)" }}>
         <thead>
           <tr>
             <th>Symbol</th>
@@ -238,8 +241,8 @@ function PositionsTable({ positions }: { positions: VarEsPosition[] }) {
         </thead>
         <tbody>
           {positions.map((p) => (
-            <tr key={p.symbol}>
-              <td>
+            <tr key={p.symbol} data-testid="var-es-position-row">
+              <td className="var-es-sym">
                 {p.symbol}
                 {(p.partial_last_bar_date || p.stale_last_bar_date) && (
                   <span className="badge badge-warn" style={{ marginLeft: 6, padding: "1px 6px" }}>
@@ -249,15 +252,21 @@ function PositionsTable({ positions }: { positions: VarEsPosition[] }) {
                   </span>
                 )}
               </td>
-              <td className="num">{fmtUsd(p.market_value)}</td>
-              <td className="num">{p.weight == null ? "—" : fmtPct(p.weight, 0, { fromFraction: true })}</td>
-              <td className="num">
+              <td className="num var-es-value" data-label="Value">
+                {fmtUsd(p.market_value)}
+              </td>
+              <td className="num var-es-weight" data-label="Weight">
+                {p.weight == null ? "—" : fmtPct(p.weight, 0, { fromFraction: true })}
+              </td>
+              <td className="num var-es-var" data-label="VaR">
                 {pct(p.var_return)} · {fmtUsd(p.var_dollars)}
               </td>
-              <td className="num">
+              <td className="num var-es-es" data-label="ES">
                 {pct(p.es_return)} · {fmtUsd(p.es_dollars)}
               </td>
-              <td className="num">{p.sample_size}</td>
+              <td className="num var-es-days" data-label="Days">
+                {p.sample_size}
+              </td>
             </tr>
           ))}
         </tbody>
