@@ -171,12 +171,12 @@ class TestMacroStepMacroDataUnavailable:
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0}
 
-        class _FakeMarket:
-            last_macro_raw_fabricated_keys = frozenset(
-                {"T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"}
-            )
-
-        ctx = _make_ctx(macro_raw, me, market=_FakeMarket())
+        ctx = _make_ctx(macro_raw, me, market=object())
+        # Captured with macro_raw by AsyncDataFetchStep (the engine attribute is
+        # racy and no longer read).
+        ctx.context_extras["macro_raw_fabricated_keys"] = frozenset(
+            {"T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"}
+        )
         MacroStep().run(ctx)
 
         assert ctx.macro_dto.data_unavailable is True

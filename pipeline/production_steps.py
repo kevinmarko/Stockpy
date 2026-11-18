@@ -662,13 +662,16 @@ def _collect_stale_bars(tech_raw: Any) -> Dict[str, str]:
 def _macro_fabricated_keys_for_snapshot(ctx: Any) -> Any:
     """The cycle's macro fabricated keys for the state snapshot.
 
-    The set captured with this cycle's ``macro_raw`` when there is one, else
-    the engine attribute exactly as before (``None`` when the engine has none).
+    The set captured with this cycle's ``macro_raw``; ``None`` when there is
+    none. The engine attribute is never read here: a straggler fetch from a
+    timed-out earlier cycle may have overwritten it. ``AsyncDataFetchStep``
+    always records either the captured set or the fail-closed all-keys set, so
+    ``None`` only reaches a caller that never ran that step.
     """
     captured = ctx.context_extras.get("macro_raw_fabricated_keys")
     if isinstance(captured, (set, frozenset)):
         return captured
-    return getattr(ctx.market, "last_macro_raw_fabricated_keys", None)
+    return None
 
 
 def _count_fund_raw_with_info(fund_raw: Any) -> tuple:
@@ -698,7 +701,7 @@ class AsyncDataFetchStep(PipelineStep):
         import data_engine as data_engine_mod
         from data_engine import DataEngine, MockDataEngine
         from dto_models import RobinhoodPositionDTO
-        from pipeline.advisory_inputs import macro_as_of_from_engine, macro_fabricated_keys_from_engine
+        from pipeline.advisory_inputs import read_macro_snapshot
 
         settings.warn_if_fred_key_leaked(telemetry)
 
@@ -831,13 +834,11 @@ class AsyncDataFetchStep(PipelineStep):
             telemetry.warning("Fetched pricing data is empty (likely due to network offline). Falling back to MockDataEngine for verification.")
             de = MockDataEngine()
             ctx.market = de
-            ctx.macro_raw = de.fetch_macro_raw()
             # The fallback's macro data comes from the mock engine: its
-            # fabricated keys replace the failed real fetch's (if any).
-            macro_report = {
-                "fabricated_keys": macro_fabricated_keys_from_engine(de),
-                "as_of": macro_as_of_from_engine(de),
-            }
+            # fabricated keys replace the failed real fetch's (if any). One
+            # snapshot read, so values and metadata belong together.
+            ctx.macro_raw, _mock_fabricated, _mock_as_of = read_macro_snapshot(de)
+            macro_report = {"fabricated_keys": _mock_fabricated, "as_of": _mock_as_of}
             ctx.fund_raw = de.fetch_fundamentals_raw(ctx.symbols)
             ctx.tech_raw = de.fetch_technical_raw(ctx.symbols)
             # Synthetic-data marker (Finding 1): this cycle's figures are now
@@ -852,9 +853,12 @@ class AsyncDataFetchStep(PipelineStep):
             ctx.context_extras["macro_raw_as_of"] = macro_report.get("as_of")
         else:
             # Macro fetch failed or timed out (macro_raw is {}), or the callee
-            # predates ``macro_report``: nothing travels with the data, so
-            # MacroStep falls back to reading the engine attribute.
-            ctx.context_extras.pop("macro_raw_fabricated_keys", None)
+            # predates ``macro_report``: nothing travels with the data, so which
+            # keys are placeholders is unknown. Fail closed (CONSTRAINT #6):
+            # report every macro key fabricated rather than reading the shared
+            # engine's racy ``last_macro_raw_*`` attribute after the fact.
+            from pipeline.advisory_inputs import MACRO_SNAPSHOT_KEYS
+            ctx.context_extras["macro_raw_fabricated_keys"] = MACRO_SNAPSHOT_KEYS
             ctx.context_extras.pop("macro_raw_as_of", None)
 
         # Stale bars (HistoricalStore.get_bars marks a frame whose due top-up
@@ -1016,11 +1020,13 @@ class MacroStep(PipelineStep):
         # Prefer the set captured WITH macro_raw (run_pipeline hands it to this
         # inner context): the daemon reuses one engine across cycles, so the
         # engine attribute holds whichever fetch_macro_raw call wrote last,
-        # e.g. a straggler thread from a timed-out earlier fetch. Fall back to
-        # the attribute for a caller that did not capture it.
+        # e.g. a straggler thread from a timed-out earlier fetch. A caller that
+        # did not capture it (never ran AsyncDataFetchStep, which always records
+        # either the set or the fail-closed all-keys set) gets frozenset(); the
+        # racy engine attribute is never read here.
         macro_raw_fabricated_keys = ctx.context_extras.get("macro_raw_fabricated_keys")
         if not isinstance(macro_raw_fabricated_keys, (set, frozenset)):
-            macro_raw_fabricated_keys = getattr(ctx.market, "last_macro_raw_fabricated_keys", frozenset())
+            macro_raw_fabricated_keys = frozenset()
         macro_data = me.run_macro_killswitch(
             ctx.macro_raw, sahm_val, fabricated_keys=macro_raw_fabricated_keys,
         )

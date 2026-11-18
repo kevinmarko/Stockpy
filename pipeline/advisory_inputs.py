@@ -59,8 +59,10 @@ __all__ = [
     "fetch_fundamentals_for_universe",
     "get_macro_engine",
     "load_watchlist",
+    "MACRO_SNAPSHOT_KEYS",
     "macro_as_of_from_engine",
     "macro_fabricated_keys_from_engine",
+    "read_macro_snapshot",
     "recently_closed_universe_symbols",
     "reset_macro_engine_cache",
 ]
@@ -553,6 +555,13 @@ def _read_macro_snapshot(de: Any) -> Tuple[Dict[str, Any], Any, Optional[Dict[st
         return _snapshot_triple(de.fetch_macro_raw_snapshot())
     macro_raw = de.fetch_macro_raw()
     return macro_raw, macro_fabricated_keys_from_engine(de), macro_as_of_from_engine(de)
+
+
+#: Public names for cross-module callers (``main_orchestrator``,
+#: ``pipeline/production_steps.py``); the underscored names stay for existing
+#: importers.
+read_macro_snapshot = _read_macro_snapshot
+MACRO_SNAPSHOT_KEYS = _MACRO_SNAPSHOT_KEYS
 
 
 def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
