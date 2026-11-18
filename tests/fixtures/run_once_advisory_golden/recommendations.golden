@@ -30,15 +30,15 @@
       "rs_vs_spy": -0.050904,
       "rsi": 50.939492,
       "rsi_2": 60.857239,
-      "score": 52.0,
+      "score": 49.0,
       "size_z": -1.078495,
-      "sortino": 0.041818,
+      "sortino": 0.036485,
       "unrealized_pl_pct": 25.0,
       "value_z": -0.42823,
       "xsec_12_1m": -0.062063,
-      "xsec_momentum_rank": 0.285714
+      "xsec_momentum_rank": 0.166667
     },
-    "rationale": "AAPL: Maintain existing exposure without adding capital. The multi-signal composite score is 52/100 (neutral; regime: RISK ON); the 30-day blended forecast implies 6.0% upside (target $157.67 vs current $148.75); existing position shows a 25.0% unrealised gain on a dividend-adjusted cost basis ($0 cumulative dividends received). (Raw strategy signal: HOLD.)",
+    "rationale": "AAPL: Maintain existing exposure without adding capital. The multi-signal composite score is 49/100 (neutral; regime: RISK ON); the 30-day blended forecast implies 6.0% upside (target $157.67 vs current $148.75); existing position shows a 25.0% unrealised gain on a dividend-adjusted cost basis ($0 cumulative dividends received). (Raw strategy signal: HOLD.)",
     "suggested_exit_pct": 0.0,
     "suggested_position_pct": 0.0,
     "symbol": "AAPL"
@@ -76,11 +76,11 @@
       "rsi_2": 50.607792,
       "score": 0.0,
       "size_z": 1.226533,
-      "sortino": -5.078493,
+      "sortino": -4.13187,
       "unrealized_pl_pct": 0.0,
       "value_z": 0.463323,
       "xsec_12_1m": -0.562796,
-      "xsec_momentum_rank": 0.142857
+      "xsec_momentum_rank": 0.0
     },
     "rationale": "INTC: Exit or reduce the position. The multi-signal composite score is 0/100 (bearish; regime: RISK ON); the 30-day blended forecast implies 5.0% downside (target $11.49 vs current $12.10); Aroon oscillator (-48) indicates a choppy/neutral trend. (Raw strategy signal: RISK REDUCE.)",
     "suggested_exit_pct": 0.0,
@@ -118,15 +118,15 @@
       "rs_vs_spy": -0.128461,
       "rsi": 26.856854,
       "rsi_2": 4.6727,
-      "score": 54.0,
+      "score": 52.0,
       "size_z": 0.564726,
-      "sortino": -1.127821,
+      "sortino": -0.911332,
       "unrealized_pl_pct": 0.0,
       "value_z": 0.362191,
       "xsec_12_1m": 0.017228,
-      "xsec_momentum_rank": 0.714286
+      "xsec_momentum_rank": 0.666667
     },
-    "rationale": "JNJ: Maintain existing exposure without adding capital. The multi-signal composite score is 54/100 (neutral; regime: RISK ON); the 30-day blended forecast implies 1.0% upside (target $146.05 vs current $144.61); Aroon oscillator (-40) indicates a choppy/neutral trend. (Raw strategy signal: HOLD.)",
+    "rationale": "JNJ: Maintain existing exposure without adding capital. The multi-signal composite score is 52/100 (neutral; regime: RISK ON); the 30-day blended forecast implies 1.0% upside (target $146.05 vs current $144.61); Aroon oscillator (-40) indicates a choppy/neutral trend. (Raw strategy signal: HOLD.)",
     "suggested_exit_pct": 0.0,
     "suggested_position_pct": 0.0,
     "symbol": "JNJ"
@@ -162,15 +162,15 @@
       "rs_vs_spy": -0.250906,
       "rsi": 39.590378,
       "rsi_2": 52.052515,
-      "score": 32.0,
+      "score": 29.0,
       "size_z": 0.876955,
-      "sortino": -2.260353,
+      "sortino": -1.888648,
       "unrealized_pl_pct": -12.968025,
       "value_z": -0.219936,
       "xsec_12_1m": -0.057497,
-      "xsec_momentum_rank": 0.428571
+      "xsec_momentum_rank": 0.333333
     },
-    "rationale": "KO: Exit or reduce the position. The multi-signal composite score is 32/100 (bearish; regime: RISK ON); the 30-day blended forecast implies 7.0% downside (target $46.04 vs current $49.51); Position is -13.0% below the dividend-adjusted cost basis and the 30-day forecast implies further downside. Cutting losses is warranted. (Raw strategy signal: RISK REDUCE.)",
+    "rationale": "KO: Exit or reduce the position. The multi-signal composite score is 29/100 (bearish; regime: RISK ON); the 30-day blended forecast implies 7.0% downside (target $46.04 vs current $49.51); Position is -13.0% below the dividend-adjusted cost basis and the 30-day forecast implies further downside. Cutting losses is warranted. (Raw strategy signal: RISK REDUCE.)",
     "suggested_exit_pct": 1.0,
     "suggested_position_pct": 0.0,
     "symbol": "KO"
@@ -206,15 +206,15 @@
       "rs_vs_spy": 0.03184,
       "rsi": 54.518316,
       "rsi_2": 79.506674,
-      "score": 60.0,
+      "score": 57.0,
       "size_z": -1.13526,
-      "sortino": 0.72515,
+      "sortino": 0.594175,
       "unrealized_pl_pct": 7.014912,
       "value_z": -0.458777,
       "xsec_12_1m": -0.027633,
-      "xsec_momentum_rank": 0.571429
+      "xsec_momentum_rank": 0.5
     },
-    "rationale": "MSFT: Accumulate a new position. The multi-signal composite score is 60/100 (moderately bullish; regime: RISK ON); the 30-day blended forecast implies 0.0% upside (target $321.53 vs current $321.53); existing position shows a 7.0% unrealised gain on a dividend-adjusted cost basis ($40 cumulative dividends received). (Raw strategy signal: BUY.)",
+    "rationale": "MSFT: Accumulate a new position. The multi-signal composite score is 57/100 (moderately bullish; regime: RISK ON); the 30-day blended forecast implies 0.0% upside (target $321.53 vs current $321.53); existing position shows a 7.0% unrealised gain on a dividend-adjusted cost basis ($40 cumulative dividends received). (Raw strategy signal: BUY.)",
     "suggested_exit_pct": 0.0,
     "suggested_position_pct": 0.05,
     "symbol": "MSFT"
@@ -252,7 +252,7 @@
       "rsi_2": 24.207423,
       "score": 75.0,
       "size_z": -0.880076,
-      "sortino": 5.959193,
+      "sortino": 5.809125,
       "unrealized_pl_pct": 0.0,
       "value_z": -0.799781,
       "xsec_12_1m": 2.438581,
@@ -296,11 +296,11 @@
       "rsi_2": 95.702011,
       "score": 100.0,
       "size_z": 0.425617,
-      "sortino": 4.965588,
+      "sortino": 4.427363,
       "unrealized_pl_pct": 0.0,
       "value_z": 1.081211,
       "xsec_12_1m": 0.535024,
-      "xsec_momentum_rank": 0.857143
+      "xsec_momentum_rank": 0.833333
     },
     "rationale": "XOM: Accumulate a new position. The multi-signal composite score is 100/100 (strongly bullish; regime: RISK ON); the 30-day blended forecast implies 5.0% upside (target $212.46 vs current $202.34); Aroon oscillator (100) indicates a strong uptrend. (Raw strategy signal: STRONG BUY.)",
     "suggested_exit_pct": 0.0,
