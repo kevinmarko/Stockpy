@@ -32,9 +32,24 @@ from pipeline.production_steps import TrendVolatilityStep
 class _FakeFred:
     def __init__(self, series_map=None):
         self._series_map = series_map or {}
+        self._raise_on = set()
 
-    def get_series(self, series_id, limit=None):
-        return self._series_map.get(series_id, pd.Series(dtype=float))
+    def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
+        """FRED series/observations semantics: ascending by date unless
+        ``sort_order='desc'``; ``limit`` applied after that ordering."""
+        if series_id in self._raise_on:
+            raise RuntimeError(f"FRED unavailable for {series_id}")
+        series = self._series_map.get(series_id, pd.Series(dtype=float)).sort_index()
+        if kwargs.get("sort_order", "asc") == "desc":
+            series = series.iloc[::-1]
+        if kwargs.get("limit") is not None:
+            series = series.iloc[: int(kwargs["limit"])]
+        return series
+
+
+def _monthly(values, end="2026-10-01"):
+    """A month-start-dated series ending at *end* (oldest row first)."""
+    return pd.Series(values, index=pd.date_range(end=end, periods=len(values), freq="MS"))
 
 
 class _FakeEngineWithFred:
@@ -59,7 +74,7 @@ def _short_ohlcv(n: int, seed: int = 1) -> pd.DataFrame:
 
 
 def _make_ctx(symbols, tech_raw) -> RunContext:
-    fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+    fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
     me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
     macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
     return RunContext(
