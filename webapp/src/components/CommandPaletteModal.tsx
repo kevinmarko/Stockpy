@@ -15,6 +15,7 @@ import { theme } from "../theme";
 import { Button } from "./ui";
 import { api } from "../api/client";
 import { loadUniverse } from "./universeCache";
+import { useNavItems, HUB_SECTIONS, SECTION_LABEL, SECTION_ROUTE } from "../navigation";
 
 interface CommandPaletteModalProps {
   isOpen: boolean;
@@ -36,20 +37,20 @@ interface CommandPaletteModalProps {
   strategyRegistry?: string[];
 }
 
-/** Real, in-app routes only — never invented paths. Kept in sync with
- *  App.tsx's <Routes> by hand (small, stable list). */
-const NAV_TARGETS: { label: string; path: string }[] = [
-  { label: "Today", path: "/" },
-  { label: "Portfolio", path: "/portfolio" },
-  { label: "Activity Feed", path: "/activity" },
-  { label: "Agentic Trading", path: "/agentic" },
-  { label: "Commands", path: "/commands" },
-  { label: "Forecasts", path: "/forecast" },
-  { label: "Signal Breakdown", path: "/signals" },
-  { label: "Observability / Mission Control", path: "/observability" },
-  { label: "Console / Terminal", path: "/console" },
-  { label: "Settings", path: "/settings" },
-];
+/** Real, in-app routes only — never invented paths. Derived from
+ *  navigation.tsx (the section hubs plus every nav item and saved Data App),
+ *  so the palette lists exactly what the Sidebar does. A query matches the
+ *  label or the path (so "observability" still finds Mission Control). */
+function useNavTargets(): { label: string; path: string }[] {
+  const items = useNavItems();
+  return useMemo(
+    () => [
+      ...HUB_SECTIONS.map((section) => ({ label: `${SECTION_LABEL[section]} hub`, path: SECTION_ROUTE[section] })),
+      ...items.map((it) => ({ label: it.label, path: it.to })),
+    ],
+    [items]
+  );
+}
 
 const MAX_TICKER_MATCHES = 6;
 const MAX_REPORT_MATCHES = 5;
@@ -118,10 +119,11 @@ export function CommandPaletteModal({
     if (!q) return [];
     return reports.filter((r) => r.name.toLowerCase().includes(q)).slice(0, MAX_REPORT_MATCHES);
   }, [q, reports]);
+  const navTargets = useNavTargets();
   const navMatches = useMemo(() => {
     if (!q) return [];
-    return NAV_TARGETS.filter((n) => n.label.toLowerCase().includes(q));
-  }, [q]);
+    return navTargets.filter((n) => n.label.toLowerCase().includes(q) || n.path.toLowerCase().includes(q));
+  }, [q, navTargets]);
   const hasOmniMatches = tickerMatches.length > 0 || reportMatches.length > 0 || navMatches.length > 0;
 
   if (!isOpen) return null;

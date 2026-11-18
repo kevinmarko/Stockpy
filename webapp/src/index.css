@@ -303,7 +303,10 @@ button {
 }
 
 .screen {
-  padding: calc(var(--safe-top) + 12px) 16px 96px; /* bottom room for nav */
+  /* Bottom room for the tab bar (76px incl. its padding) AND the floating chat
+     button that sits above it (bottom 76px + 40px tall), plus a gap, so the
+     last content on every screen scrolls clear of both. */
+  padding: calc(var(--safe-top) + 12px) 16px calc(132px + var(--safe-bottom));
 }
 
 @media (min-width: 900px) {
@@ -866,10 +869,11 @@ button:focus-visible {
   line-height: 1;
 }
 
-/* Hide nav labels below ~400px so a full 6-item bottom nav doesn't clip its
-   text on very narrow phones -- the active item's label stays visible (via
-   :not(.active)) so there is always at least one legible label on screen. */
-@media (max-width: 400px) {
+/* Hide nav labels on very narrow phones (below 360px) so the 5-item bottom nav
+   doesn't clip its text -- the active item's label stays visible (via
+   :not(.active)) so there is always at least one legible label on screen.
+   At 360px and up (every current phone width) all five labels fit. */
+@media (max-width: 359px) {
   .nav-item:not(.active) .nav-label {
     display: none;
   }
@@ -925,6 +929,98 @@ button:focus-visible {
     background: var(--surface-2);
     color: var(--text-primary);
   }
+  .sidebar .sidebar-section.active {
+    color: var(--text-primary);
+  }
+  /* The AI chat toggle lives at the foot of the sidebar on desktop, so no
+     floating button covers screen content there. */
+  .sidebar-footer {
+    margin-top: auto;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .chat-fab {
+    display: none !important;
+  }
+}
+
+/* ---- Floating AI chat button (mobile only; desktop uses .sidebar-footer) ----
+   Sits above the bottom tab bar; .screen's bottom padding reserves its footprint. */
+.chat-fab {
+  position: fixed;
+  right: 16px;
+  bottom: calc(76px + var(--safe-bottom));
+  z-index: 40;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+}
+
+/* ---- Section hubs (screens/SectionHub.tsx): cards rendered from NAV_ITEMS ---- */
+.hub-grid {
+  list-style: none;
+  margin: var(--s-4) 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-3);
+}
+@media (min-width: 600px) {
+  .hub-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1024px) {
+  .hub-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.hub-grid > li {
+  display: flex;
+  min-width: 0;
+}
+.hub-card {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--s-2);
+  text-align: left;
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.hub-card:hover,
+.hub-card:focus-visible {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+.hub-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+.hub-card-ico {
+  display: inline-flex;
+  color: var(--growth);
+}
+.hub-card-label {
+  font-weight: 700;
+  font-size: var(--t-subhead);
+}
+.hub-card-desc {
+  color: var(--text-muted);
+  font-size: var(--t-label);
+  line-height: 1.5;
 }
 
 /* ---- Lists ---- */
@@ -1680,6 +1776,25 @@ button:focus-visible {
   white-space: nowrap;
 }
 
+/* Group labels inside the Settings rail (General / Data / Trading / Models & AI).
+   On a phone they sit inline in the scrolling strip as small dividers. */
+.split-rail-links > .split-rail-group {
+  flex: 0 0 auto;
+  align-self: center;
+  font-size: var(--t-micro, 11px);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  white-space: nowrap;
+  padding-left: var(--s-2);
+  border-left: 1px solid var(--border);
+}
+.split-rail-links > .split-rail-group:first-child {
+  padding-left: 0;
+  border-left: none;
+}
+
 .split-content {
   min-width: 0;
   padding-bottom: var(--s-8);
@@ -1717,6 +1832,16 @@ button:focus-visible {
   .split-rail-links > a {
     flex: 0 0 auto;
     white-space: normal;
+  }
+
+  .split-rail-links > .split-rail-group {
+    align-self: stretch;
+    padding: var(--s-3) var(--s-3) 0;
+    border-left: none;
+  }
+
+  .split-rail-links > .split-rail-group:first-child {
+    padding-top: 0;
   }
 
   .split-content {
@@ -1853,9 +1978,8 @@ button:focus-visible {
    set `cursor: "grab"` inline on their `.drag-handle` header elements --
    left over from when grabbing a header dragged the card in a grid layout. An
    inline style needs `!important` to override here. `.drag-handle` still
-   has a real, unrelated job (the click/navigation-target split covered by
-   ResearchHub.test.tsx/TradingHub.test.tsx) -- this only removes the
-   now-stale "grab" affordance. */
+   marks the non-clickable half of a card whose body is the click target --
+   this only removes the now-stale "grab" affordance. */
 .drag-handle {
   cursor: default !important;
 }

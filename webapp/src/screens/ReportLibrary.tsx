@@ -16,11 +16,8 @@
  * Streamlit panel. A validation summary renders as a collapsed-by-default
  * `<details>` JSON view, matching `st.expander`.
  *
- * Not registered in App.tsx / NAV_ITEMS by this PR (Agent A owns App.tsx
- * exclusively) — recommended placement: `/operations/reports`, carded on
- * OperationsHub next to Console, per this repo's "read-only research/
- * analytics screen" nav-placement convention (see
- * .claude/skills/new-pwa-screen/SKILL.md).
+ * Routed at `/operations/reports` (path kept for bookmarks); a System-section
+ * NAV_ITEMS entry, so it is carded on the System hub next to Console.
  */
 import { useRef, useState, type SyntheticEvent } from "react";
 import { useNavigate } from "react-router";
