@@ -174,3 +174,41 @@ was removed in 2026-08 and the FMP fallback needs an unconfigured API key in thi
 environment). See `docs/VALIDATION_STRATEGY_FIX_LOG.md`'s 2026-08-21 entry for the full
 before/after table across all 7 affected strategies and the complete scope statement.
 
+
+### 2026-11-18 correction: Sahm window and UNRATE publication lag — recorded results above are STALE until re-run
+
+Every result recorded in this section was produced by the old Sahm reconstruction in
+`scripts/refresh_validations.py`: `ma3 - ma3.rolling(12).min()`, a window that includes the current
+month, so the indicator was understated while unemployment was rising (and could never go negative).
+The definition (FRED `SAHMREALTIME`, matching the live engine since the 2026-11-18 review fix) is the
+current 3-month average minus the minimum 3-month average over the **previous** 12 months. Both
+backtest sites now call one helper, `_sahm_from_unrate()` (1-month BLS publication lag, then
+`ma3 - ma3.shift(1).rolling(12).min()`; first finite value after 16 monthly rows, earlier dates are
+NaN and the adapter degrades them to `market_regime=None`):
+
+- `macro_regime_pit` (`_reconstruct_macro_regime_series`): window fixed; it already had the lag.
+- `signal_replay_balanced_blend` (`_build_signal_replay_adapter`, whose `macro_regime` module reads
+  the same DTO): window fixed **and** the 1-month lag added — it previously used UNRATE dated
+  `YYYY-MM-01` from that day, about one month before BLS publishes it.
+
+**Input-level impact** (measured from the FRED public CSV on 2026-11-18; business days 2005-01-01 →
+2026-11-17, `BAMLH0A0HYM2` only exists there from 2023-11, `BAA10Y` is the fallback before that;
+this is the change in the reconstructed *inputs/classification*, not a validation result):
+
+| Quantity | Days changed | Spans |
+|---|---|---|
+| `market_regime` (macro_regime_pit), all RISK ON → RECESSION | 44 of 5,707 | 2010-06, 2021-04 |
+| `kill_switch` (macro_regime_pit) | 66 of 5,707 (kill-on days 1,072 → 1,138) | 2021-04, 2024-08-01..08-30 (ex 08-05), 2024-10 |
+| Sahm crosses 0.5 differently (signal replay, old unlagged → new) | 154 | 2008-02, 2010-06, 2020-04, 2021-03..04, 2024-09..10 |
+| Sahm crosses 0.6 differently (signal replay) | 132 | 2008-05, 2010-05..06, 2020-04, 2021-03..04 |
+
+The largest single-day Sahm difference on the `macro_regime_pit` series is 2.4 (2021-04-01: old
+0.0, new 2.4 — the old window had already dropped the pre-COVID low, the correct window still
+contains it); on the signal-replay series it is 3.73 (2020-04-01: old 4.0 from the unlagged April
+print, new 0.27).
+
+**Harness status: PENDING.** No `macro_regime_pit` / `signal_replay_balanced_blend` validation has been
+run since this change (no FMP/FRED keys here, Yahoo rate-limited). Re-run on a networked machine:
+`python -m scripts.refresh_validations --strategies macro_regime_pit signal_replay_balanced_blend --workers 4`.
+Until then the Sharpe/PBO/DSR/MaxDD tables above must not be cited as current. See
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 entry).
