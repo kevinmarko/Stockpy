@@ -686,9 +686,9 @@ _SELECT_COLS = "open, high, low, close, adj_close, volume"
 _DF_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 
 # ``DataFrame.attrs`` key ``get_bars()`` sets when it had to serve DB rows that
-# are known to be behind: a top-up was due (at least one COMPLETED NYSE session
-# is missing) and the provider failed or returned nothing, or an adjustment
-# drift re-backfill failed. The value is the ISO date (``YYYY-MM-DD``) of the
+# are known to be behind: a top-up was due and at least one COMPLETED NYSE
+# session is still missing after it (the provider failed, returned nothing, or
+# returned no bar for that session), or an adjustment drift re-backfill failed. The value is the ISO date (``YYYY-MM-DD``) of the
 # last bar returned. Absent means the frame is as current as the store could
 # make it. The pipeline reads this exact key — do not rename it.
 STALE_BARS_ATTR = "stale_last_bar_date"
@@ -1052,12 +1052,14 @@ class HistoricalStore:
 
         Staleness
         ---------
-        When the store has to serve DB rows that are behind — a completed
+        When the store has to serve rows that are behind — a completed
         session is missing and the provider failed / returned nothing / was
-        unavailable, or a drift re-backfill failed — the frame carries
+        unavailable / answered without a bar for that session (a lagging
+        feed), or a drift re-backfill failed — the frame carries
         ``df.attrs[STALE_BARS_ATTR]`` (the ISO date of its last bar) and a
-        WARNING is logged. A failed refresh of an in-progress bar alone is
-        not stale.
+        WARNING is logged. A readonly store whose live fetch fails serves its
+        stored rows under the same rule (never an empty frame while it holds
+        history). A failed refresh of an in-progress bar alone is not stale.
 
         Fallback hierarchy
         ------------------
@@ -3849,8 +3851,20 @@ class HistoricalStore:
                     "attempt, live-fetching directly.",
                     symbol,
                 )
-                return _trim_to_lookback(
+                live = _trim_to_lookback(
                     self._live_fetch(symbol, lookback_days, provider), lookback_days
+                )
+                if not live.empty:
+                    return self._mark_if_behind(
+                        live, symbol, now_et, behind=topup_due,
+                        reason="the bars provider returned no bar for the missing session(s)",
+                    )
+                # The live fetch failed: serve the stored rows (marked stale
+                # under the same rule as a write-mode store) rather than an
+                # empty frame while the store holds the symbol's history.
+                return self._serve_db_bars(
+                    symbol, lookback_days, now_et,
+                    behind=topup_due, reason="the bars provider failed or returned no bars",
                 )
             return self._serve_db_bars(
                 symbol, lookback_days, now_et,
@@ -3883,7 +3897,11 @@ class HistoricalStore:
                     _ADJUSTMENT_DRIFT_TOLERANCE * 100.0, backfill_bars,
                 )
                 if self._rebackfill_bars(symbol, backfill_bars, provider):
-                    return self._read_from_db(symbol, lookback_days)
+                    return self._mark_if_behind(
+                        self._read_from_db(symbol, lookback_days), symbol, now_et,
+                        behind=topup_due,
+                        reason="the re-backfill returned no bar for the missing session(s)",
+                    )
                 return self._serve_db_bars(
                     symbol, lookback_days, now_et,
                     behind=True, always_stale=True,
@@ -3894,7 +3912,39 @@ class HistoricalStore:
                 )
 
         self._upsert_bars(symbol, raw_df, source=_bars_source_label(raw_df, provider))
-        return self._read_from_db(symbol, lookback_days)
+        # A vendor can answer the top-up with bars yet none for the missing
+        # session(s) (a lagging EOD feed): the store is then exactly as far
+        # behind as after a failed fetch, so the same stale rule applies.
+        return self._mark_if_behind(
+            self._read_from_db(symbol, lookback_days), symbol, now_et,
+            behind=topup_due,
+            reason="the bars provider returned no bar for the missing session(s)",
+        )
+
+    def _mark_if_behind(
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        now_et: datetime,
+        *,
+        behind: bool,
+        reason: str,
+    ) -> pd.DataFrame:
+        """Mark *df* stale when a top-up was due (``behind``) and its last bar
+        still leaves a COMPLETED NYSE session missing. Silent (no log) when
+        nothing is missing, so a successful top-up logs nothing extra."""
+        if df.empty or not behind:
+            return df
+        last_bar = pd.Timestamp(df.index[-1]).normalize()
+        if _completed_sessions_after(last_bar, now_et) <= 0:
+            return df
+        last_iso = last_bar.strftime("%Y-%m-%d")
+        df.attrs[STALE_BARS_ATTR] = last_iso
+        logger.warning(
+            "HistoricalStore: serving STALE bars for %s -- %s; last bar %s.",
+            symbol, reason, last_iso,
+        )
+        return df
 
     def _serve_db_bars(
         self,
@@ -3922,20 +3972,22 @@ class HistoricalStore:
         if df.empty or not (behind or always_stale):
             return df
         last_bar = pd.Timestamp(df.index[-1]).normalize()
-        if not always_stale and _completed_sessions_after(last_bar, now_et) <= 0:
+        if always_stale:
+            last_iso = last_bar.strftime("%Y-%m-%d")
+            df.attrs[STALE_BARS_ATTR] = last_iso
+            logger.warning(
+                "HistoricalStore: serving STALE bars for %s -- %s; last bar %s.",
+                symbol, reason, last_iso,
+            )
+            return df
+        if _completed_sessions_after(last_bar, now_et) <= 0:
             logger.info(
                 "HistoricalStore: %s for %s; serving stored bars through %s "
                 "(only today's in-progress session is missing, not stale).",
                 reason, symbol, last_bar.date(),
             )
             return df
-        last_iso = last_bar.strftime("%Y-%m-%d")
-        df.attrs[STALE_BARS_ATTR] = last_iso
-        logger.warning(
-            "HistoricalStore: serving STALE bars for %s -- %s; last bar %s.",
-            symbol, reason, last_iso,
-        )
-        return df
+        return self._mark_if_behind(df, symbol, now_et, behind=True, reason=reason)
 
     def _last_bar_needs_refresh(
         self, symbol: str, max_date: pd.Timestamp, today: pd.Timestamp
