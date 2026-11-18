@@ -41,8 +41,10 @@ from settings import settings
 
 def _fred_series(value):
     """A FRED-shaped newest-first window: one finite reading on the newest
-    date (the ``desc`` order DataEngine requests)."""
-    return pd.Series([value], index=pd.DatetimeIndex([pd.Timestamp("2026-11-16")]))
+    date (the ``desc`` order DataEngine requests), dated yesterday (UTC) so it
+    is always within DataEngine's staleness bound."""
+    yesterday = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
+    return pd.Series([value], index=pd.DatetimeIndex([yesterday]))
 
 
 def _fake_fred(values, fail=frozenset()):
@@ -401,6 +403,30 @@ class TestFetchMacroRawFabricatedKeys:
         assert result["VIXCLS"] == 15.0  # the silent placeholder
         assert fabricated == frozenset({"VIXCLS"})
         assert engine.last_macro_raw_fabricated_keys == frozenset({"VIXCLS"})
+
+    def test_flag_on_partial_fred_failure_keeps_real_oas_and_vix(
+        self, monkeypatch, api_key, caplog,
+    ):
+        """Per-key degrade (review 2 of #1184): FRED serves OAS and VIX but
+        not T10Y2Y/UNRATE, and FMP fails too. Only T10Y2Y/UNRATE are
+        placeholders; the real OAS/VIX readings are kept, and the
+        both-sources-failed WARNING is still logged."""
+        monkeypatch.setattr(settings, "FMP_MACRO_ENABLED", True)
+        engine = self._engine()
+        engine.fred = _fake_fred(
+            {"BAMLH0A0HYM2": 4.5, "VIXCLS": 31.0}, fail=frozenset({"T10Y2Y", "UNRATE"})
+        )
+
+        with patch("data.fmp_client.requests.get", side_effect=ConnectionError("down")):
+            with caplog.at_level(logging.WARNING, logger="Data_Engine"):
+                result, fabricated = engine.fetch_macro_raw_detailed()
+
+        assert fabricated == frozenset({"T10Y2Y", "UNRATE"})
+        assert result["VIXCLS"] == pytest.approx(31.0)
+        assert result["BAMLH0A0HYM2"] == pytest.approx(4.5)
+        assert result["T10Y2Y"] == _HARDCODED_FALLBACK["T10Y2Y"]
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("Both FRED and the FMP macro fallback failed" in m for m in warnings), warnings
 
     def test_mock_data_engine_always_reports_nothing_fabricated(self):
         from data_engine import MockDataEngine

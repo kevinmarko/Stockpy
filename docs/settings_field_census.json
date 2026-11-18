@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "afd25477001d65fd6a96f8edb0472e68ca0606de",
+    "git_commit": "97c3d6fe9ad38cce3c63ba04d6c0fc7a77a2369d",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2975,7 +2975,7 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 746,
+      "total_reads": 747,
       "distinct_fields": 256,
       "counts": {
         "OUTPUT_DIR": 113,
@@ -3033,6 +3033,7 @@
         "BROWSER_DIAGNOSTICS_TIMEOUT_SECONDS": 3,
         "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT": 3,
         "FORECAST_NAIVE_GATE_MIN_OBS": 3,
+        "FRED_REQUEST_TIMEOUT_SECONDS": 3,
         "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": 3,
         "FUNDAMENTALS_REFRESH_DAYS": 3,
         "GEMINI_API_KEY": 3,
@@ -3072,7 +3073,6 @@
         "FMP_PAPER_STARTING_CASH": 2,
         "FORECAST_BACKFILL_DEADLINE_SECONDS": 2,
         "FORECAST_USE_GARCH_SIGMA": 2,
-        "FRED_REQUEST_TIMEOUT_SECONDS": 2,
         "FUNDAMENTALS_CACHE_TTL_SECONDS": 2,
         "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 2,
         "GOOGLE_TRENDS_OVERLAP_DAYS": 2,

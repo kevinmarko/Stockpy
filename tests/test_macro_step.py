@@ -25,11 +25,31 @@ from datetime import datetime, timezone
 import pandas as pd
 import pytest
 
+import data_engine
 from data_engine import MockDataEngine
 from macro_engine import MacroEngine
 from main_orchestrator import EngineContext
 from pipeline.context import RunContext
 from pipeline.production_steps import MacroStep
+
+
+#: Pinned "now" for the FRED staleness bound (data_engine.
+#: FRED_MAX_OBSERVATION_AGE_DAYS): the dated fakes below are relative to it,
+#: so the result does not depend on the day the suite runs. A real fredapi
+#: Series is always dated; an undated one is rejected (fail closed).
+PINNED_NOW = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+#: The newest monthly observation date a just-published release carries.
+LATEST_MONTH = "2026-10-01"
+
+
+@pytest.fixture(autouse=True)
+def _pin_now(monkeypatch):
+    monkeypatch.setattr(data_engine, "_utc_now", lambda: PINNED_NOW)
+
+
+def _monthly(values, end=LATEST_MONTH):
+    """A FRED monthly series (dated the 1st) whose newest row is ``end``."""
+    return pd.Series(list(values), index=pd.date_range(end=end, periods=len(values), freq="MS"))
 
 
 def _fred_order(series, limit=None, sort_order="asc"):
@@ -89,7 +109,7 @@ class TestMacroStepMacroDataUnavailable:
         macro_raw plus a real (non-fallback) Sahm reading must NOT set
         data_unavailable -- this is the case the original fix's landmine
         (an always-True formula) would have silently broken."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
 
@@ -100,7 +120,7 @@ class TestMacroStepMacroDataUnavailable:
         assert ctx.macro_dto.killSwitch is False
 
     def test_empty_macro_raw_sets_data_unavailable(self):
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
 
         ctx = _make_ctx({}, me)
@@ -111,7 +131,7 @@ class TestMacroStepMacroDataUnavailable:
         assert ctx.macro_dto.market_regime == "RECESSION"
 
     def test_missing_vixcls_alone_sets_data_unavailable(self):
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0}  # no VIXCLS
 
@@ -141,7 +161,7 @@ class TestMacroStepMacroDataUnavailable:
         it -- every key present, non-None) but ctx.market reports those keys
         as fabricated via last_macro_raw_fabricated_keys. Plain key-presence
         checking alone (the pre-existing PR #854 fix) can't see this."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0}
 
@@ -161,7 +181,7 @@ class TestMacroStepMacroDataUnavailable:
         """ctx.market lacking last_macro_raw_fabricated_keys entirely (an
         older/duck-typed provider) must degrade to frozenset() via getattr's
         default, not raise -- byte-identical to today's behavior."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
 
@@ -179,7 +199,7 @@ class TestMacroStepMacroDataUnavailable:
         reading when available, not a hardcoded 0.0 -- confirms
         MacroStep correctly threads _calculate_sahm_rule_detailed's
         value through, mirroring the wiring already fixed in main.py."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.37])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.37])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
 

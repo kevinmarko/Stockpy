@@ -65,3 +65,34 @@ normaliser.
 ## Verification
 The agents' targeted runs: A 159 + 948 + 408 passed, B 460 passed, C 206 passed, D 38 passed.
 `make ci`: see the PR.
+
+# Round 2 — second review of the fixes (8 findings)
+
+A second high-effort `/code-review` of `bad24fb..HEAD` found 8 more issues, fixed by three agents
+(A2 Opus: FRED; B2 Opus: dividend growth rate; C2 Sonnet: cleanups).
+
+1. **Sahm FRED reads had no timeout** (A2). `_bounded_fred_timeout` moved inside
+   `latest_finite_fred_observation` (nesting-safe, tested), and the manual UNRATE path is bounded too. Hung-call tests cover both
+   Sahm paths.
+2. **No staleness bound** (A2). `FRED_MAX_OBSERVATION_AGE_DAYS`: 10 days daily, 100 days monthly
+   (monthly raised from a first-draft 75 after lead review: the newest observation is normally 65-68 days old just
+   before a jobs report, and 75 left about 8 days of margin, so a delayed BLS release would force the kill switch on for weeks).
+   An undated or older reading counts as no reading. It is a module constant, not an opt-in flag (an opt-in bound would keep the
+   fail-open). Also applied to the manual UNRATE Sahm path.
+3. **An UNRATE gap discarded valid kill-switch data** (A2). Per-key degrade: only the failing key is
+   fabricated (FMP for T10Y2Y/UNRATE when enabled), and the other real readings are kept. A total outage is unchanged.
+   Four as-of tests changed meaning accordingly (listed in the A2 report / commit).
+4. **The snapshot reader could fetch twice** (A2). Duck-typed `_snapshot_triple`, which never does a second read; a malformed result
+   fails closed (all keys fabricated). `inspect.getattr_static` keeps bare-MagicMock doubles on the old
+   single-read path.
+5. **Duplicate finite helpers** (C2). `_finite_or_none` is the single core and `_finite_or_nan` wraps it; no behaviour change.
+6. **DGR clock mismatch** (B2). Everything is compared in naive UTC, and the default `as_of` is UTC now. A test checks the result is the same under
+   the UTC+14, UTC-11 and UTC host time zones.
+7. **A special dividend blanked the DGR for a year** (B2). Specials (off schedule by more than a quarter interval AND more than 2x the
+   prior-year regular median, judged only from earlier payments) are screened out first. On-schedule raises
+   (even doublings) are kept, and frequency changes still give NaN. A perturbation test covers the screen.
+8. **The DPH loop never tested year 40** (C2). `range(1, CAP+1)`. A payer not recovered by year 40 now returns the 99.0
+   `DPH_NO_PAYBACK` sentinel instead of sharing 40.0 with the "pays back in year 40" case.
+
+Generated artifacts regenerated: `docs/settings_liveness.json`, `docs/settings_field_census.{json,md}`
+(line-number drift from the edits; this was the one `make ci` failure in round 1).

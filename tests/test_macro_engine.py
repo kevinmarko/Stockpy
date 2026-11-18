@@ -18,12 +18,14 @@ and its offline proxy-factor fallback.
 """
 
 import math
+from datetime import datetime, timezone
 from unittest import mock
 
 import numpy as np
 import pandas as pd
 import pytest
 
+import data_engine
 from data_engine import MockDataEngine
 from macro_engine import (
     MacroDataSchema,
@@ -37,6 +39,25 @@ from macro_engine import (
 # ============================================================================
 # Fixtures / helpers
 # ============================================================================
+
+#: Pinned "now" for the FRED staleness bound (data_engine.
+#: FRED_MAX_OBSERVATION_AGE_DAYS): the dated fakes below are relative to it,
+#: so the result does not depend on the day the suite runs. A real fredapi
+#: Series is always dated; an undated one is rejected (fail closed).
+PINNED_NOW = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+#: The newest monthly observation date a just-published release carries.
+LATEST_MONTH = "2026-10-01"
+
+
+@pytest.fixture(autouse=True)
+def _pin_now(monkeypatch):
+    monkeypatch.setattr(data_engine, "_utc_now", lambda: PINNED_NOW)
+
+
+def _monthly(values, end=LATEST_MONTH):
+    """A FRED monthly series (dated the 1st) whose newest row is ``end``."""
+    return pd.Series(list(values), index=pd.date_range(end=end, periods=len(values), freq="MS"))
+
 
 def _fred_order(series, limit=None, sort_order="asc"):
     """Like FRED's series/observations: ``sort_order`` (default ``asc``)
@@ -88,7 +109,7 @@ class TestCalculateSahmRule:
         assert me.calculate_sahm_rule(fallback_val=0.0) == 0.0
 
     def test_direct_sahmrealtime_series_is_used_when_available(self):
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.35])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.35])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         assert me.calculate_sahm_rule() == 0.35
 
@@ -96,7 +117,7 @@ class TestCalculateSahmRule:
         # 15 months of UNRATE: flat 4.0 then a jump to 5.0 for the last 3 months,
         # producing a positive (rising) Sahm reading via the 3mo-MA - min(3mo-MA) formula.
         unrate_values = [4.0] * 12 + [4.5, 5.0, 5.5]
-        idx = pd.date_range("2024-01-01", periods=len(unrate_values), freq="MS")
+        idx = pd.date_range(end=LATEST_MONTH, periods=len(unrate_values), freq="MS")
         unrate = pd.Series(unrate_values, index=idx)
         fred = _FakeFred(series_map={"UNRATE": unrate}, raise_on={"SAHMREALTIME"})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
@@ -140,7 +161,7 @@ class TestCalculateSahmRuleDetailed:
         assert used_fallback is True
 
     def test_direct_sahmrealtime_series_reports_fallback_not_used(self):
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.35])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.35])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         value, used_fallback = me._calculate_sahm_rule_detailed()
         assert value == 0.35
@@ -148,7 +169,7 @@ class TestCalculateSahmRuleDetailed:
 
     def test_unrate_computation_reports_fallback_not_used(self):
         unrate_values = [4.0] * 12 + [4.5, 5.0, 5.5]
-        idx = pd.date_range("2024-01-01", periods=len(unrate_values), freq="MS")
+        idx = pd.date_range(end=LATEST_MONTH, periods=len(unrate_values), freq="MS")
         unrate = pd.Series(unrate_values, index=idx)
         fred = _FakeFred(series_map={"UNRATE": unrate}, raise_on={"SAHMREALTIME"})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
@@ -195,8 +216,53 @@ class TestCalculateSahmRuleDetailed:
         """A missing month inside the trailing windows leaves the computed
         Sahm value NaN: reported as the fallback, never as a reading."""
         unrate_values = [4.0] * 13 + [float("nan"), 5.5]
-        idx = pd.date_range("2024-01-01", periods=len(unrate_values), freq="MS")
+        idx = pd.date_range(end=LATEST_MONTH, periods=len(unrate_values), freq="MS")
         fred = _FakeFred(series_map={"UNRATE": pd.Series(unrate_values, index=idx)},
+                         raise_on={"SAHMREALTIME"})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        assert me._calculate_sahm_rule_detailed(fallback_val=0.0) == (0.0, True)
+
+    # -- staleness bound (review 2 of #1184) --------------------------------
+
+    def test_stale_sahmrealtime_falls_to_the_unrate_computation(self):
+        """A SAHMREALTIME whose newest value is past the 100-day bound is no
+        reading: the manual UNRATE path runs on current data instead."""
+        unrate_values = [4.0] * 12 + [4.5, 5.0, 5.5]
+        fred = _FakeFred(series_map={
+            "SAHMREALTIME": _monthly([0.1, 0.2, 9.9], end="2026-07-01"),  # 140 days old
+            "UNRATE": _monthly(unrate_values),
+        })
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        value, used_fallback = me._calculate_sahm_rule_detailed()
+        assert used_fallback is False
+        assert value != 9.9 and value > 0.0
+
+    def test_undated_sahmrealtime_falls_to_the_unrate_computation(self):
+        unrate_values = [4.0] * 15
+        fred = _FakeFred(series_map={
+            "SAHMREALTIME": pd.Series([0.1, 0.2, 0.9]),  # RangeIndex: undatable
+            "UNRATE": _monthly(unrate_values),
+        })
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        assert me._calculate_sahm_rule_detailed() == (0.0, False)
+
+    def test_sahmrealtime_within_the_bound_is_used(self):
+        """Just before a release (and with a one-month slip) the newest
+        monthly value is up to ~100 days old and is still a reading."""
+        idx = pd.DatetimeIndex(["2026-07-10", "2026-08-10"])  # newest exactly 100 days old
+        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.2, 0.3], index=idx)})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        assert me._calculate_sahm_rule_detailed() == (0.3, False)
+
+    def test_stale_unrate_manual_path_reports_fallback(self):
+        unrate_values = [4.0] * 12 + [4.5, 5.0, 5.5]
+        fred = _FakeFred(series_map={"UNRATE": _monthly(unrate_values, end="2026-07-01")},
+                         raise_on={"SAHMREALTIME"})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        assert me._calculate_sahm_rule_detailed(fallback_val=0.0) == (0.0, True)
+
+    def test_undated_unrate_manual_path_reports_fallback(self):
+        fred = _FakeFred(series_map={"UNRATE": pd.Series([4.0] * 12 + [4.5, 5.0, 5.5])},
                          raise_on={"SAHMREALTIME"})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         assert me._calculate_sahm_rule_detailed(fallback_val=0.0) == (0.0, True)
@@ -205,7 +271,7 @@ class TestCalculateSahmRuleDetailed:
         """calculate_sahm_rule() must return exactly the float half of
         _calculate_sahm_rule_detailed()'s tuple across every path above --
         the refactor must not change any existing caller's observed value."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.44])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.44])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         detailed_value, _ = me._calculate_sahm_rule_detailed()
         assert me.calculate_sahm_rule() == detailed_value == 0.44

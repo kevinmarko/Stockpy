@@ -58,10 +58,9 @@ have hit on the first holiday once the sort order was fixed.
   coerce to numeric, keep finite values, `sort_index()`, take the newest. 10 rows is enough to step
   past holidays and skipped releases. The as-of date is the date of the value actually used.
   `SAHMREALTIME` uses the same helper.
-- A core series (T10Y2Y / BAMLH0A0HYM2 / UNRATE) with no finite value in the window is treated as a
-  failed fetch: the snapshot falls back to FMP or the hardcoded values, with those keys reported
-  fabricated. A VIXCLS with no finite value uses the existing VIX-only placeholder and is reported
-  fabricated. A NaN is never put into the snapshot.
+- **Per-key degrade (second review, 2026-11-18):** each series is read on its own. A series with an error, no finite value, or a stale value loses only its own key: that key gets FMP (T10Y2Y / UNRATE, only when `FMP_MACRO_ENABLED`) or else its hardcoded placeholder, is marked fabricated with as-of None, and every other real reading is kept. (The first fix discarded the whole snapshot, so an UNRATE gap -- not a kill-switch input -- forced the kill switch on.) A total outage still gives exactly the old result.
+- **Staleness bound (second review):** `data_engine.FRED_MAX_OBSERVATION_AGE_DAYS` -- 10 days for the daily series (T10Y2Y, BAMLH0A0HYM2, VIXCLS: FRED posts 1-2 business days late, the longest normal gap is about 5-6 days), 100 days for the monthly ones (UNRATE, SAHMREALTIME: dated the 1st, published about 5 weeks later, so the newest is normally 65-68 days old just before a release; 100 tolerates a one-month release slip). An older or undated reading counts as no reading (fail closed), with a WARNING. A module constant, not a settings flag: an opt-in bound would leave the fail-open in place. A BLS delay longer than about a month forces the kill switch on, by design.
+- **Timeout everywhere:** `_bounded_fred_timeout` now sits inside `latest_finite_fred_observation`, so the SAHMREALTIME read is bounded, and the manual UNRATE Sahm path is bounded too (they were unbounded).
 - `macro_engine.is_finite_macro_value()` — `macro_killswitch_data_unavailable` and
   `run_macro_killswitch` treat None / NaN / ±inf / bool / non-numeric the same as missing, so they
   fail closed (`data_unavailable=True`).
@@ -78,9 +77,6 @@ have hit on the first holiday once the sort order was fixed.
 - `pipeline/production_steps.py`, `main_orchestrator.py` and `investyo_mcp_server.py` still call
   `fetch_macro_raw()` and then read `last_macro_raw_fabricated_keys` (the old side-channel). They
   should move to `fetch_macro_raw_snapshot()`.
-- There is no staleness bound: the newest finite value among the last 10 observations is used however
-  old it is. A series that stopped updating would still read as live. The as-of dates are now
-  reported (regime explainer, `inputs_as_of`) so the operator can see it, but no gate acts on it.
 - Kill-switch / regime decisions made before this fix ran on the old values. Nothing in the paper
   ledger records which macro inputs each decision used, so the effect can't be replayed exactly.
 

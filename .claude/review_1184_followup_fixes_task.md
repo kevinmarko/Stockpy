@@ -6,7 +6,9 @@
 - [x] C (Sonnet): DPH rescale removed, processing price chain, shared finite helper
 - [x] D (Sonnet): regime explainer as-of single normaliser
 - [x] Docs: known issue + README index, data-layer.md, signal-engines.md
-- [ ] `make ci` green (result in the PR)
+- [x] Round 1 `make ci`: 13892 passed, 1 failed (stale settings_liveness.json, regenerated)
+- [x] Round 2: 8 second-review findings fixed (A2/B2/C2)
+- [ ] Final `make ci` + `make local-ci --profile quick` green
 - [ ] Draft PR opened, subscribed
 - [ ] Follow-ups (not in this PR): move production_steps / main_orchestrator / MCP server to
       `fetch_macro_raw_snapshot()`; FRED staleness bound; remaining NaN-truthy `or` chains in

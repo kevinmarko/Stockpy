@@ -30,7 +30,9 @@ is unchanged (the archived ``pipeline/steps.py`` used the same logger for the sa
 
 from __future__ import annotations
 
+import inspect
 import logging
+from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
@@ -462,25 +464,62 @@ def _last_bar_date(df: Optional[pd.DataFrame]) -> Optional[str]:
         return None
 
 
-def _read_macro_snapshot(de: Any) -> Tuple[Dict[str, Any], Any, Optional[Dict[str, Optional[str]]]]:
-    """``(macro_raw, fabricated_keys, as_of)`` from one macro read of ``de``.
+#: The keys a fail-closed snapshot read reports fabricated: every key of the
+#: current macro snapshot (data_engine.DataEngine._MACRO_HARDCODED_FALLBACK).
+_MACRO_SNAPSHOT_KEYS: FrozenSet[str] = frozenset({"T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"})
 
-    Uses ``de.fetch_macro_raw_snapshot()`` when it returns a real
-    ``data_engine.MacroRawSnapshot`` (``DataEngine``, ``MockDataEngine`` and
-    every ``IDataProvider``), so the three parts always belong to the same
-    fetch. Any other object (a hand-written test double, a ``MagicMock``)
-    gets the older path: ``fetch_macro_raw()`` and then the
-    ``last_macro_raw_*`` attributes, read exactly as before. ``as_of`` is None
-    unless it is a dict.
+
+def _snapshot_triple(snapshot: Any) -> Tuple[Dict[str, Any], FrozenSet[str], Optional[Dict[str, Optional[str]]]]:
+    """``(values, fabricated_keys, as_of)`` from a ``MacroRawSnapshot``-shaped
+    object, checked by duck typing so it survives an
+    ``importlib.reload(data_engine)`` (which makes ``isinstance`` against the
+    reloaded class fail for a snapshot built by an engine created before it).
+
+    Fails closed rather than reading again: ``values`` that is not a Mapping
+    (a ``MagicMock`` auto-creates every attribute) gives an empty dict with
+    every snapshot key reported fabricated; ``fabricated_keys`` that is not a
+    set/list/tuple of strings reports every key of ``values`` fabricated.
     """
-    from data_engine import MacroRawSnapshot
+    values = getattr(snapshot, "values", None)
+    if not isinstance(values, Mapping):
+        logger.warning(
+            "fetch_macro_raw_snapshot() returned no usable snapshot (%s); "
+            "treating every macro key as fabricated.", type(snapshot).__name__,
+        )
+        return {}, _MACRO_SNAPSHOT_KEYS, None
+    values = dict(values)
+    raw_fabricated = getattr(snapshot, "fabricated_keys", None)
+    if isinstance(raw_fabricated, (AbstractSet, list, tuple)) and all(
+        isinstance(k, str) for k in raw_fabricated
+    ):
+        fabricated_keys = frozenset(raw_fabricated)
+    else:
+        logger.warning(
+            "fetch_macro_raw_snapshot() returned unusable fabricated_keys (%s); "
+            "treating every macro key as fabricated.", type(raw_fabricated).__name__,
+        )
+        fabricated_keys = frozenset(values) | _MACRO_SNAPSHOT_KEYS
+    raw_as_of = getattr(snapshot, "as_of", None)
+    as_of = dict(raw_as_of) if isinstance(raw_as_of, Mapping) else None
+    return values, fabricated_keys, as_of
 
-    fetch_snapshot = getattr(de, "fetch_macro_raw_snapshot", None)
-    if callable(fetch_snapshot):
-        snapshot = fetch_snapshot()
-        if isinstance(snapshot, MacroRawSnapshot):
-            as_of = snapshot.as_of if isinstance(snapshot.as_of, dict) else None
-            return snapshot.values, snapshot.fabricated_keys, as_of
+
+def _read_macro_snapshot(de: Any) -> Tuple[Dict[str, Any], Any, Optional[Dict[str, Optional[str]]]]:
+    """``(macro_raw, fabricated_keys, as_of)`` from ONE macro read of ``de``.
+
+    An engine that really defines ``fetch_macro_raw_snapshot`` (``DataEngine``,
+    ``MockDataEngine``, every ``IDataProvider``) is read through it, so the
+    three parts always belong to the same fetch; its result is used as-is or,
+    if malformed, fails closed (see ``_snapshot_triple``) -- never a second
+    ``fetch_macro_raw()`` network read. "Really defines" is checked with
+    ``inspect.getattr_static``, which does not trigger ``__getattr__``: a
+    ``MagicMock`` (which would auto-create the method) or a hand-written
+    double with only ``fetch_macro_raw()`` gets the older path instead --
+    ``fetch_macro_raw()`` and then the ``last_macro_raw_*`` attributes, read
+    exactly as before. ``as_of`` is None unless it is a dict.
+    """
+    if callable(inspect.getattr_static(de, "fetch_macro_raw_snapshot", None)):
+        return _snapshot_triple(de.fetch_macro_raw_snapshot())
     macro_raw = de.fetch_macro_raw()
     fabricated_keys = getattr(de, "last_macro_raw_fabricated_keys", frozenset())
     as_of = getattr(de, "last_macro_raw_as_of", None)

@@ -19,7 +19,13 @@ import pandera.pandas as pa
 from pandera.typing import Series, DateTime
 
 # Core project imports
-from data_engine import DataEngine, latest_finite_fred_observation
+from data_engine import (
+    DataEngine,
+    _bounded_fred_timeout,
+    _observation_date,
+    fred_observation_is_stale,
+    latest_finite_fred_observation,
+)
 from dto_models import MacroEconomicDTO
 from regime.hmm_regime import HMMRegimeDetector, build_feature_matrix
 
@@ -349,9 +355,11 @@ class MacroEngine:
 
         try:
             # Dual-path verification: First try to fetch the pre-computed FRED Sahm indicator
-            # The newest finite observation: a bare limit=N would return
-            # FRED's N OLDEST rows (default sort_order=asc), and a trailing
-            # "." would read as NaN (see latest_finite_fred_observation).
+            # The newest finite, current observation: a bare limit=N would
+            # return FRED's N OLDEST rows (default sort_order=asc), a trailing
+            # "." would read as NaN, and a stale reading (older than
+            # data_engine.FRED_MAX_OBSERVATION_AGE_DAYS) is no reading -- see
+            # latest_finite_fred_observation, which also bounds the request.
             try:
                 sahm_value, _ = latest_finite_fred_observation(
                     self.data_engine.fred, 'SAHMREALTIME',
@@ -361,13 +369,31 @@ class MacroEngine:
             except Exception as e:
                 logger.debug(f"Direct SAHMREALTIME fetch omitted: {e}. Computing manually.")
 
-            # Fallback to computing from UNRATE series history
-            unrate_series = self.data_engine.fred.get_series('UNRATE')
+            # Fallback to computing from UNRATE series history. Bounded like
+            # every FRED read: fredapi's bare urlopen() has no timeout of its
+            # own (docs/known_issues/data_pipeline_fred_unbounded_timeout_stall.md).
+            from settings import settings as _settings
+            with _bounded_fred_timeout(_settings.FRED_REQUEST_TIMEOUT_SECONDS):
+                unrate_series = self.data_engine.fred.get_series('UNRATE')
             if unrate_series is None or unrate_series.empty:
                 return fallback_val, True
 
             # Sort index just in case of order issues
             unrate_series = unrate_series.sort_index()
+
+            # A paused or discontinued UNRATE would otherwise yield a Sahm
+            # value computed on old months that reads as current: the newest
+            # observation must pass the same staleness bound as the snapshot
+            # read (data_engine.FRED_MAX_OBSERVATION_AGE_DAYS; an undatable
+            # index fails closed).
+            unrate_as_of = _observation_date(unrate_series.dropna())
+            if fred_observation_is_stale('UNRATE', unrate_as_of):
+                logger.warning(
+                    "UNRATE history for the manual Sahm computation is stale or "
+                    "undated (newest %s). Using fallback: %s",
+                    unrate_as_of or "undated", fallback_val,
+                )
+                return fallback_val, True
 
             # Calculate 3-month moving average
             ma3 = unrate_series.rolling(window=3).mean()

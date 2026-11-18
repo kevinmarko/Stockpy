@@ -348,11 +348,68 @@ class TestFetchMacroCallsBoundedByRequestTimeout:
             elapsed = time.monotonic() - started
 
             assert elapsed < 1.0
-            # The hung call raises before ever reaching a real value -- the
-            # whole snapshot degrades to the documented hardcoded fallback
-            # (CONSTRAINT #4: an honest, always-fabricated sentinel, never a
-            # value that LOOKS real), exactly like any other FRED exception.
-            assert fabricated  # non-empty: every key is a placeholder
+            # The hung call raises before ever reaching a real value -- that
+            # key (and here every key: the others are unconfigured and raise)
+            # degrades to the documented hardcoded placeholder (CONSTRAINT #4:
+            # an honest, always-fabricated sentinel, never a value that LOOKS
+            # real), exactly like any other FRED exception.
+            assert "T10Y2Y" in fabricated
+        finally:
+            server.close()
+
+    @staticmethod
+    def _current_unrate() -> pd.Series:
+        """15 months of UNRATE ending this month's 1st (always within the
+        staleness bound), rising at the end so the Sahm value is positive."""
+        this_month = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize().replace(day=1)
+        idx = pd.date_range(end=this_month, periods=15, freq="MS")
+        return pd.Series([4.0] * 12 + [4.5, 5.0, 5.5], index=idx)
+
+    def test_sahm_direct_sahmrealtime_read_is_bounded(self, monkeypatch):
+        """A hung SAHMREALTIME read (latest_finite_fred_observation) bounds
+        out and the manual UNRATE computation still produces a reading."""
+        from macro_engine import MacroEngine
+
+        monkeypatch.setattr(settings, "FRED_REQUEST_TIMEOUT_SECONDS", 0.1)
+        server = _BlackHoleServer()
+        try:
+            fred = _RealSocketFakeFred(
+                {"UNRATE": self._current_unrate()},
+                hang_on=frozenset({"SAHMREALTIME"}), port=server.port,
+            )
+            me = MacroEngine(data_engine=type("E", (), {"fred": fred})())
+
+            started = time.monotonic()
+            value, used_fallback = me._calculate_sahm_rule_detailed()
+            elapsed = time.monotonic() - started
+
+            assert elapsed < 1.0
+            assert used_fallback is False and value > 0.0
+        finally:
+            server.close()
+
+    def test_sahm_manual_unrate_read_is_bounded(self, monkeypatch):
+        """Both Sahm paths hang: each is bounded, and the result is the
+        reported fallback (data unavailable), never a stalled cycle."""
+        from macro_engine import MacroEngine
+
+        monkeypatch.setattr(settings, "FRED_REQUEST_TIMEOUT_SECONDS", 0.1)
+        server = _BlackHoleServer()
+        try:
+            fred = _RealSocketFakeFred(
+                {"UNRATE": self._current_unrate()},
+                hang_on=frozenset({"SAHMREALTIME", "UNRATE"}), port=server.port,
+            )
+            me = MacroEngine(data_engine=type("E", (), {"fred": fred})())
+            default_before = socket.getdefaulttimeout()
+
+            started = time.monotonic()
+            result = me._calculate_sahm_rule_detailed(fallback_val=0.0)
+            elapsed = time.monotonic() - started
+
+            assert elapsed < 1.5
+            assert result == (0.0, True)
+            assert socket.getdefaulttimeout() == default_before  # every bound restored
         finally:
             server.close()
 
