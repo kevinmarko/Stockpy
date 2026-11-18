@@ -11,8 +11,9 @@
 - [ ] Final `make ci` + `make local-ci --profile quick` green
 - [ ] Draft PR opened, subscribed
 - [x] FRED staleness bound (round 2)
-- [ ] Round 3 (plan section "Round 3"): cached macro DTO derives Sahm from UNRATE + staleness (A),
+- [x] Round 3 (plan section "Round 3"): cached macro DTO derives Sahm from UNRATE + staleness (A),
       MCP full-pipeline Sahm fallback (B), orchestrator/production_steps snapshot reads (C),
       leftovers sweep (D)
+- [x] Fable independent review of round 3; F1-F8 and D3-D5 fixed (agents E-H)
 - [ ] Final `make local-ci` green on the round-3 head, table in PR #1186
 - [ ] Merge PR #1186 (operator asked, 2026-11-18)

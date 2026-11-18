@@ -127,3 +127,58 @@ Generated artifacts regenerated: `docs/settings_liveness.json`, `docs/settings_f
 - **Docs:** this PR's known-issue write-up was folded into #1185's as a "Follow-up (PR #1186)"
   section and deleted; one README row; `docs/architecture/data-layer.md` describes the unified
   behaviour once. The settings census / liveness files were regenerated after the code merge.
+
+# Round 3: the shared-field readers and the macro cache
+
+Plan: the "Round 3" section of `.claude/review_1184_followup_fixes_implementation_plan.md`. Four agents
+(A Opus, B/C/D Sonnet), then an independent Fable review and four more agents (E/H Opus, F/G Sonnet).
+
+## Round 3 (agents A-D)
+- **R3-1/R3-2, cached macro DTO (`b979b70`).** `execution/macro_snapshot.load_cached_macro_dto`
+  required SAHMREALTIME, which the cache's only writer never stores, so it returned None on every
+  production call, and the risk gate's macro checks silently passed on kill-switch flatten
+  proposals and the compose fallback. It now reads only series the writer stores (contract
+  constant `FRED_MACRO_HISTORY_SERIES`), derives Sahm through the new pure
+  `macro_engine.sahm_from_unrate`, applies the FRED staleness bound against `now`, and returns a
+  `data_unavailable` DTO when the cache is partial or stale (None only when there is no cache).
+- **R3-3, MCP full pipeline (`8cdfd1b`).** Step 3 dropped Sahm's fallback flag and printed
+  `Sahm=0.0` as measured. It now uses `_calculate_sahm_rule_detailed`, prints `unavailable` and
+  reports DEGRADED, failing closed.
+- **R3-4, the shared-attribute race (`29bb731`).** `main_orchestrator._fetch_macro_with_report`
+  reads values and metadata from one `read_macro_snapshot` call. A cycle that captured no metadata
+  records every macro key as fabricated instead of reading `last_macro_raw_*` afterwards.
+- **R3-5, leftovers (`ddf162a`).** Finite checks replace `x or 0` / truthiness in the fundamentals
+  path (NaN is truthy; a measured 0 is falsy). `from_raw_dict`'s currentRatio None becomes NaN.
+  The parity test compares float trees with 1e-12 tolerance (the hash-seed flake did not
+  reproduce on seeds 0-44). Lead fix: `numbers.Real` so numpy scalars count as measured.
+
+## Fable review findings and fixes (agents E-H)
+| # | Finding | Fix (commit) |
+|---|---------|--------------|
+| F1 | A true Sahm 0.50 computed as 0.4999…, missing the `>= 0.5/0.6` thresholds (FRED 2001-06, 2003-07, 2024-07) | rounded to FRED's 2 decimals (`3925754`) |
+| F2 | The cached DTO could not be measured until ~2027-02 (2025-10 UNRATE gap in the 15-month window) | SAHMREALTIME cached as an optional history column and preferred when fresh; UNRATE derivation is the fallback (`3925754`) |
+| F3 | REIT/BDC valuation floor fabricated ~$0.04; standard branch a $0.00 sentinel | NaN in every branch; real-yield drag passes NaN (`d80de5c`) |
+| F4 | MacroStep defaulted "unknown" to "nothing fabricated" | fails closed like AsyncDataFetchStep (`d79bdd2`) |
+| F5 | A cache read error looked like an empty cache, so the gate skipped | all-unavailable DTO; only a missing DB/table/rows is None (`3925754`) |
+| F6 | `trigger_macro_engine` printed fallback Sahm/placeholder values | nulled (`d79bdd2`) |
+| F7 | DEGRADED line could say RISK ON | RECESSION whenever data_unavailable (`d79bdd2`) |
+| F8 | The live UNRATE fallback had no month-grid guard | grid inside `sahm_series_from_unrate` (`3925754`) |
+| D3 | No Sahm-fallback input to the kill switch | `run_macro_killswitch(..., *, sahm_used_fallback=False)` (`3925754`) |
+| D4 | Validation Sahm used the unshifted formula, no publication lag, positional windows over the gap, and a calm DTO on missing inputs | live formula indexed by release date (month M visible from the last day of M+1), month grid, fail-closed DTOs; lead added the BAA10Y fallback to the signal replay so pre-2023 dates are not all RECESSION (`40ef3d2`) |
+| D5 | The flatten-proposal macro test passed only because the DTO was unavailable | measured-kill / measured-calm / partial-cache tests through the real writer (`3925754`) |
+
+## Operator follow-ups
+- **Re-run validations.** `python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend`
+  and review verdict flips (`docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-11-18 entry, PENDING). Stored
+  results use the old Sahm formula.
+- **Unverified release date.** `_UNRATE_LATE_RELEASES` maps the September 2025 jobs report to 2025-11-20, from the agent's
+  memory of the BLS schedule. Confirm it against BLS's release calendar.
+- **Rollout.** The cache gets SAHMREALTIME rows on the next `get_macro` top-up (`MACRO_REFRESH_HOURS`).
+  Until then the cached path derives Sahm from UNRATE and reports `data_unavailable` while the 2025-10
+  gap is in the window.
+
+## Noticed, not fixed
+- The cached-DTO as-of filter uses the observation date, not the publication date. That's fine for live
+  "now" reads, but not point-in-time for historical as-of reads; no production caller does those.
+- `data/historical_store.py` / `data/robinhood_*.py` use `or 0.0` on broker/portfolio values (out of
+  scope, needs an operator decision).
