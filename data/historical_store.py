@@ -1026,20 +1026,28 @@ class HistoricalStore:
     def latest_bar_date(self, symbol: str) -> Optional[pd.Timestamp]:
         """Return the most-recent stored date for *symbol*, or ``None``.
 
-        Never raises — returns ``None`` on any DB error.
+        Never raises — returns ``None`` on any DB error, so ``None`` here does
+        NOT prove the symbol has no rows. Code that would write on "no rows"
+        (``get_bars``'s cold start) uses ``_latest_bar_date_strict`` instead.
         """
         try:
-            with self._lock:
-                conn = self._get_conn()
-                row = conn.execute(
-                    "SELECT MAX(date) FROM price_bars WHERE symbol = ?",
-                    (symbol.upper(),),
-                ).fetchone()
-            raw = row[0] if row else None
-            return pd.Timestamp(raw) if raw else None
+            return self._latest_bar_date_strict(symbol)
         except Exception as exc:
             logger.debug("latest_bar_date(%s) failed: %s", symbol, exc)
             return None
+
+    def _latest_bar_date_strict(self, symbol: str) -> Optional[pd.Timestamp]:
+        """Like ``latest_bar_date`` but a DB error (or an unparseable stored
+        date) RAISES instead of returning ``None``: ``None`` means only "no
+        stored rows for *symbol*"."""
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute(
+                "SELECT MAX(date) FROM price_bars WHERE symbol = ?",
+                (symbol.upper(),),
+            ).fetchone()
+        raw = row[0] if row else None
+        return pd.Timestamp(raw) if raw else None
 
     def get_bars(
         self,
@@ -1066,7 +1074,9 @@ class HistoricalStore:
 
         Fetch logic
         -----------
-        1. Read the most-recent stored date (``latest_bar_date``).
+        1. Read the most-recent stored date (``_latest_bar_date_strict``: a
+           failed lookup raises into the DB-error fallback below, never reads
+           as "no rows").
         2. If the DB is empty for this symbol, request a full
            ``settings.BARS_BACKFILL_DAYS`` backfill (that many BARS) from the
            provider.
@@ -1120,7 +1130,10 @@ class HistoricalStore:
         Fallback hierarchy
         ------------------
         * DB error: log WARNING, fall back to a direct provider fetch
-          (trimmed to the same calendar window).
+          (trimmed to the same calendar window, never persisted). This
+          includes a failed latest-stored-date lookup, so a transient DB
+          error never runs a cold-start backfill (or records the scale check)
+          over a symbol's existing history.
         * Total failure (DB error + provider error): return empty DataFrame
           (CONSTRAINT #4 — no fabricated rows).
         """
@@ -3817,7 +3830,19 @@ class HistoricalStore:
         # BARS.
         backfill_bars = int(settings.BARS_BACKFILL_DAYS)
 
-        max_date = self.latest_bar_date(symbol)
+        # Strict lookup: a failed lookup must not read as "no rows". A cold
+        # start on a symbol that HAS history would upsert BARS_BACKFILL_DAYS
+        # bars over it with no adjustment-drift check (an old/new-scale
+        # splice after a vendor re-adjustment) and record the deep scale
+        # check as done. The error propagates to get_bars' DB-error fallback
+        # (an unpersisted live fetch, WARNING logged): nothing is written.
+        try:
+            max_date = self._latest_bar_date_strict(symbol)
+        except Exception as exc:
+            raise RuntimeError(
+                f"latest stored bar date lookup failed ({exc}); not writing, "
+                "since a cold-start backfill could splice over stored history"
+            ) from exc
         # Market-timezone (America/New_York) date, NOT UTC. Daily OHLCV bars are
         # dated by the US trading day, and UTC is 4-5 hours AHEAD of ET -- a raw
         # `datetime.now(timezone.utc).date()` flips to the next calendar date
