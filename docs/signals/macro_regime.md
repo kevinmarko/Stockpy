@@ -174,3 +174,31 @@ was removed in 2026-08 and the FMP fallback needs an unconfigured API key in thi
 environment). See `docs/VALIDATION_STRATEGY_FIX_LOG.md`'s 2026-08-21 entry for the full
 before/after table across all 7 affected strategies and the complete scope statement.
 
+
+### 2026-11-18: Sahm rule in the replays fixed — results above are stale (PENDING re-run)
+
+The numbers above were measured with a Sahm reading that did not match the live one. Both replays
+that rebuild this module's inputs (`macro_regime_pit` here, and `signal_replay_balanced_blend`, which
+runs this module's `compute()` through the real aggregator) now share
+`scripts/refresh_validations.py::_sahm_point_in_time`:
+
+- **Formula:** the live `macro_engine.sahm_series_from_unrate` (3-month mean minus the minimum over
+  the *previous* 12 months). The old `ma3 - ma3.rolling(12).min()` disagreed with FRED's
+  `SAHMCURRENT` in 232 of 429 months and missed real triggers such as 2024-07 (0.47 vs FRED 0.50).
+- **Publication lag:** month M is visible from the last day of M+1 (the shutdown-delayed September
+  2025 report from its real date, 2025-11-20). Before, `macro_regime_pit` saw M from the first of
+  M+1 (about a week early) and the signal replay saw it from the first of M (no lag at all).
+- **Gaps:** the unpublished October 2025 month makes the Sahm reading NaN instead of stretching the
+  window across it. `macro_regime_pit` treats those dates as an unknown regime (cash), as it already
+  did for any missing input.
+- **Signal replay only:** a date with a missing input now gets `data_unavailable=True` (RECESSION plus
+  kill switch), not the old calm placeholder (Sahm 0.0, VIX 15, RISK ON). `BAMLH0A0HYM2` only
+  reaches back to 2023-08-08, so the replay now uses the Baa spread (`BAA10Y`) before then, the same
+  fallback `_reconstruct_macro_regime_series` uses; only dates with neither credit series fail
+  closed.
+
+Expected direction, not measured: the kill switch and the RECESSION branch fire on more days and
+somewhat later, so `macro_regime_pit` should hold more cash. Its gate may flip. **The operator must
+re-run** `python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend`
+(needs network) and review any flips before citing either result. Details:
+[`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md), 2026-11-18 entry.

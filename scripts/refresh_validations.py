@@ -68,7 +68,10 @@ Real point-in-time macro regime (Regime Navigator)
 ``HistoricalStore.get_macro()`` (VIXCLS, T10Y2Y, BAMLH0A0HYM2, UNRATE — the
 latter two added to ``DataEngine.fetch_macro_history()`` specifically for this
 adapter), reusing the REAL live DTO class rather than re-deriving its branch
-logic. Two documented v1 caveats (see ``_build_macro_regime_adapter``'s own
+logic. The Sahm reading is the live ``macro_engine.sahm_series_from_unrate``
+formula, visible only from the end of the month after its reference month
+(``_sahm_point_in_time``, shared with ``signal_replay_balanced_blend``).
+Two documented v1 caveats (see ``_build_macro_regime_adapter``'s own
 docstring): the HMM regime-downgrade overlay is not replayed, and sector is a
 CURRENT snapshot (``_load_ticker_sectors``, ``forecasting/data/ticker_sectors.csv``)
 applied across the full backtest history.
@@ -1463,6 +1466,74 @@ def _asof_align(series: pd.Series, common_index: pd.DatetimeIndex) -> pd.Series:
     return aligned["value"]
 
 
+# UNRATE reference months whose BLS Employment Situation release came out AFTER
+# the end of the following month, so the month-end rule in
+# ``_unrate_release_dates`` below would make them visible too early. Only
+# release dates known from the BLS release schedule are listed; every other
+# month uses the rule. The 2025 federal shutdown delayed the September 2025
+# report to 2025-11-20 (October 2025 was never published, hence the UNRATE
+# gap). Earlier shutdown delays (Dec 1995 data on 1996-01-19, Sep 2013 data on
+# 2013-10-22) still landed inside the following month, so the rule covers them.
+_UNRATE_LATE_RELEASES: Dict[pd.Timestamp, pd.Timestamp] = {
+    pd.Timestamp("2025-09-01"): pd.Timestamp("2025-11-20"),
+}
+
+
+def _unrate_release_dates(reference_months: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """Conservative first date on which UNRATE for each reference month M is
+    public: the LAST calendar day of month M+1, or the actual release date for
+    the late months in ``_UNRATE_LATE_RELEASES``.
+
+    BLS publishes month M's unemployment rate in the Employment Situation
+    report, normally the first Friday of M+1 (always by about the 10th). The
+    month-end rule waits until every regular release, and the 1996 and 2013
+    shutdown-delayed ones, are out, at the price of using each reading up to
+    about three weeks later than the live pipeline would have. A reading used
+    late can only make the replayed kill switch react later; a reading used
+    early is lookahead, so later is the safe side.
+    """
+    months = pd.DatetimeIndex(reference_months)
+    release = (months.to_period("M") + 1).to_timestamp(how="end").normalize()
+    month_starts = months.to_period("M").to_timestamp()
+    return pd.DatetimeIndex([
+        _UNRATE_LATE_RELEASES.get(ms, rel) for ms, rel in zip(month_starts, release)
+    ])
+
+
+def _sahm_point_in_time(unrate: Optional[pd.Series]) -> pd.Series:
+    """The live Sahm rule series, re-indexed to the date each value became
+    public. Used by every validation replay that needs the Sahm reading (the
+    macro-regime and signal-replay adapters), so both use the same formula and
+    the same publication lag.
+
+    * Formula: ``macro_engine.sahm_series_from_unrate`` -- the single live
+      definition (3-month mean of UNRATE minus the minimum of that mean over
+      the PREVIOUS 12 months, matching FRED's SAHMCURRENT to rounding). It
+      also reindexes onto a contiguous month-start grid, so a month FRED never
+      published (``HistoricalStore.get_macro`` omits it) is a NaN row and any
+      Sahm window that contains it is NaN, never a window stretched across
+      the gap.
+    * Lag: each reference month's value is indexed at
+      ``_unrate_release_dates`` (end of the following month), so an as-of
+      lookup at date d sees only months already published by d.
+
+    NaN rows are kept on purpose: an as-of lookup that lands on a NaN row
+    returns NaN (the reading is unknown), rather than carrying an older value
+    across the gap. Empty or missing input gives an empty Series.
+    """
+    if unrate is None or unrate.empty:
+        return pd.Series(dtype=float)
+    from macro_engine import sahm_series_from_unrate
+
+    series = unrate.copy()
+    series.index = pd.DatetimeIndex(series.index)
+    sahm = sahm_series_from_unrate(series.sort_index())
+    if sahm is None or sahm.empty:
+        return pd.Series(dtype=float)
+    out = pd.Series(sahm.to_numpy(dtype=float), index=_unrate_release_dates(sahm.index))
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
 def _reconstruct_macro_regime_series(
     common_index: pd.DatetimeIndex,
     vix: pd.Series,
@@ -1503,15 +1574,8 @@ def _reconstruct_macro_regime_series(
     """
     from dto_models import MacroEconomicDTO
 
-    if unrate is not None and not unrate.empty:
-        # Lag UNRATE by 1 month: BLS unemployment statistics are published in
-        # the month following the reference month, so an observation dated
-        # YYYY-MM-01 is only available as-of the subsequent month (zero publication lookahead).
-        unrate_lagged = unrate.sort_index().shift(1)
-        ma3 = unrate_lagged.rolling(window=3).mean()
-        sahm = ma3 - ma3.rolling(window=12).min()
-    else:
-        sahm = pd.Series(dtype=float)
+    # Live Sahm formula, indexed by publication date (see _sahm_point_in_time).
+    sahm = _sahm_point_in_time(unrate)
 
     vix_daily = _asof_align(vix, common_index)
     yc_daily = _asof_align(t10y2y, common_index)
@@ -2104,6 +2168,64 @@ def _pit_row_to_fundamentals_dto(ticker: str, sector: str, raw: Dict[str, Any]):
     )
 
 
+def _build_replay_macro_dtos(
+    common_index: pd.DatetimeIndex,
+    vix: pd.Series,
+    t10y2y: pd.Series,
+    credit_spread: pd.Series,
+    unrate: pd.Series,
+    baa_spread: Optional[pd.Series] = None,
+) -> Dict[pd.Timestamp, Any]:
+    """One point-in-time ``MacroEconomicDTO`` per date in *common_index* for
+    ``_build_signal_replay_adapter``'s ``SignalContext.macro``.
+
+    The Sahm reading comes from ``_sahm_point_in_time`` -- the live formula
+    with the UNRATE publication lag -- so this replay and
+    ``_reconstruct_macro_regime_series`` see the same Sahm value on every
+    date.
+
+    HY OAS (BAMLH0A0HYM2) falls back to Moody's Baa spread (``BAA10Y``) on a
+    date it is missing, exactly as ``_reconstruct_macro_regime_series`` does
+    (local HY-OAS coverage starts in 2023; Baa goes back to 1986), so both
+    validation sites see the same credit input and the replay is not forced
+    into RECESSION for every pre-2023 date.
+
+    A date with any input missing (VIX, T10Y2Y, both credit spreads or Sahm -- e.g. before
+    the history starts, or the 2025-10 UNRATE gap) gets a DTO with the
+    missing values as NaN and ``data_unavailable=True``, the same fail-closed
+    shape the live pipeline builds when a FRED series is missing
+    (``pipeline/advisory_inputs.py::build_macro_dto``): ``market_regime`` is
+    RECESSION and ``killSwitch`` is True. It is never a calm placeholder
+    (CONSTRAINT #4/#6). The replay's consumers (``signals/macro_regime.py``,
+    ``signals/rsi2_mean_reversion.py``'s regime gate and the aggregator's
+    regime weights) read only ``market_regime``/``killSwitch`` first, so the
+    NaN fields are never scored as real readings.
+    """
+    from dto_models import MacroEconomicDTO
+
+    vix_daily = _asof_align(vix, common_index)
+    yc_daily = _asof_align(t10y2y, common_index)
+    oas_daily = _asof_align(credit_spread, common_index)
+    if baa_spread is not None:
+        # Same substitution as _reconstruct_macro_regime_series: HY OAS when
+        # present, else the Baa spread, else NaN (fails closed below).
+        oas_daily = oas_daily.where(oas_daily.notna(), _asof_align(baa_spread, common_index))
+    sahm_daily = _asof_align(_sahm_point_in_time(unrate), common_index)
+
+    macro_dtos: Dict[pd.Timestamp, Any] = {}
+    for dt, yc, oas, sahm_val, vix_val in zip(
+        common_index, yc_daily, oas_daily, sahm_daily, vix_daily
+    ):
+        missing = pd.isna(yc) or pd.isna(oas) or pd.isna(sahm_val) or pd.isna(vix_val)
+        macro_dtos[dt] = MacroEconomicDTO(
+            yield_curve_10y_2y=float(yc), high_yield_oas=float(oas), inflation_rate=2.0,
+            sahm_rule_indicator=float(sahm_val), vix_value=float(vix_val),
+            hmm_risk_on_probability=None,
+            data_unavailable=bool(missing),
+        )
+    return macro_dtos
+
+
 def _build_signal_replay_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
@@ -2152,7 +2274,7 @@ def _build_signal_replay_adapter(
     same fixed, precedented convention as ``_build_lowvol_size_adapter``.
     """
     from data.historical_store import HistoricalStore
-    from dto_models import MacroEconomicDTO, MarketBarDTO
+    from dto_models import MarketBarDTO
     from settings import settings
     from signals.aggregator import SignalAggregator
     from signals.base import SignalContext
@@ -2181,32 +2303,11 @@ def _build_signal_replay_adapter(
     vix = store.get_macro("VIXCLS")
     t10y2y = store.get_macro("T10Y2Y")
     credit_spread = store.get_macro("BAMLH0A0HYM2")
+    baa_spread = store.get_macro("BAA10Y")
     unrate = store.get_macro("UNRATE")
-    if not unrate.empty:
-        ma3 = unrate.sort_index().rolling(window=3).mean()
-        sahm = ma3 - ma3.rolling(window=12).min()
-    else:
-        sahm = pd.Series(dtype=float)
-    vix_daily = _asof_align(vix, common_index)
-    yc_daily = _asof_align(t10y2y, common_index)
-    oas_daily = _asof_align(credit_spread, common_index)
-    sahm_daily = _asof_align(sahm, common_index)
-
-    macro_dtos: Dict[pd.Timestamp, MacroEconomicDTO] = {}
-    for dt, yc, oas, sahm_val, vix_val in zip(
-        common_index, yc_daily, oas_daily, sahm_daily, vix_daily
-    ):
-        if pd.isna(yc) or pd.isna(oas) or pd.isna(sahm_val) or pd.isna(vix_val):
-            macro_dtos[dt] = MacroEconomicDTO(
-                yield_curve_10y_2y=0.0, high_yield_oas=0.0, inflation_rate=2.0,
-                sahm_rule_indicator=0.0, vix_value=15.0, hmm_risk_on_probability=None,
-            )
-            continue
-        macro_dtos[dt] = MacroEconomicDTO(
-            yield_curve_10y_2y=float(yc), high_yield_oas=float(oas), inflation_rate=2.0,
-            sahm_rule_indicator=float(sahm_val), vix_value=float(vix_val),
-            hmm_risk_on_probability=None,
-        )
+    macro_dtos = _build_replay_macro_dtos(
+        common_index, vix, t10y2y, credit_spread, unrate, baa_spread=baa_spread
+    )
 
     # --- Sector map + OHLCV + PIT fundamentals ------------------------------
     sectors = _load_ticker_sectors()
