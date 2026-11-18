@@ -461,6 +461,28 @@ def _paper_pipeline_holdings() -> Optional[Dict[str, float]]:
         return None
 
 
+def _paper_account_equity() -> Optional[float]:
+    """Total equity of the FMP paper ledger (cash + marked positions), the
+    portfolio-heat denominator; None when unknown (unreadable ledger, or a
+    non-finite / non-positive value).
+
+    ``MAX_PORTFOLIO_HEAT`` is a fraction of ACCOUNT equity, so heat must be
+    divided by it (the order-time ``PreTradeRiskGate.portfolio_heat_check``
+    uses the same paper ``get_account().equity``). Marking goes through the
+    paper store's shared quote seam (cached, FMP -> yfinance); a position
+    with no live quote is valued at cost, as the risk gate's equity is."""
+    try:
+        from data.paper_account_store import PaperAccountStore
+
+        equity = float(PaperAccountStore(readonly=True).get_account().equity)
+    except Exception as exc:  # noqa: BLE001 -- unknown equity, never a crash
+        telemetry.warning("Paper account equity unreadable for portfolio heat (%s); heat unmeasured.", exc)
+        return None
+    if not (math.isfinite(equity) and equity > 0):
+        return None
+    return equity
+
+
 def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Dict[str, float]]) -> None:
     """Write ``position_size`` (|qty| × Price, the held market value) and
     ``stop_loss_pct`` (|1-day VaR 95|) for ``EvaluationEngine``'s portfolio
@@ -3160,7 +3182,13 @@ class StrategyEvalStep(PipelineStep):
         # exists. Attribution is display-only: nothing decides on BF_*.
         benchmark_df = pd.DataFrame()
 
-        ctx.dashboard_df = ee.evaluate_portfolio(ctx.dashboard_df, benchmark_df, data_provider=ctx.tech_raw)
+        # Heat is a fraction of the paper account's EQUITY (the unit of
+        # MAX_PORTFOLIO_HEAT), not of the held notional; None -> heat NaN
+        # when anything is held (see EvaluationEngine.calculate_portfolio_heat).
+        ctx.dashboard_df = ee.evaluate_portfolio(
+            ctx.dashboard_df, benchmark_df, data_provider=ctx.tech_raw,
+            account_equity=_paper_account_equity(),
+        )
 
         # NaN (-> JSON null) when uncomputable, never a fabricated 0.0. The
         # heat halt (BUY/STRONG BUY -> "AVOID (HEAT LIMIT)") already ran inside
