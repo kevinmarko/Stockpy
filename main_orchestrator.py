@@ -272,18 +272,20 @@ def _new_sink_if_supported(fetch_fn):
 
 
 def _fetch_macro_with_report(de) -> tuple:
-    """``de.fetch_macro_raw()`` plus the engine's side-effect attributes.
+    """One macro read of ``de``: ``(macro_raw, fabricated_keys, as_of)``.
 
-    Runs in ONE worker thread: reads ``last_macro_raw_fabricated_keys`` and
-    ``last_macro_raw_as_of`` immediately after the fetch returns, before
-    another cycle's call (the daemon reuses one engine) can overwrite them.
-    Returns ``(macro_raw, fabricated_keys, as_of)``; a mistyped attribute (a
-    test double's auto-attribute, say) reads as ``frozenset()`` / ``None``.
+    Goes through ``pipeline.advisory_inputs.read_macro_snapshot``: an engine
+    with ``fetch_macro_raw_snapshot()`` (``DataEngine``, ``MockDataEngine``)
+    returns values and metadata frozen together in one call, so a straggler
+    thread from a timed-out earlier fetch (the daemon reuses one engine) can
+    never swap in another call's ``last_macro_raw_*`` attributes between the
+    fetch and the read. An engine without it (a legacy test double) takes the
+    older path: ``fetch_macro_raw()`` then the validated attribute readers in
+    this same worker thread. Never a second network fetch.
     """
-    from pipeline.advisory_inputs import macro_as_of_from_engine, macro_fabricated_keys_from_engine
+    from pipeline.advisory_inputs import read_macro_snapshot
 
-    macro_raw = de.fetch_macro_raw()
-    return macro_raw, macro_fabricated_keys_from_engine(de), macro_as_of_from_engine(de)
+    return read_macro_snapshot(de)
 
 
 def _fetch_order(symbols, *, benchmarks=(), required=frozenset()) -> list:
@@ -426,8 +428,9 @@ async def fetch_all_data_async(
     ``macro_report`` (optional, filled only on a successful macro fetch) gets
     ``"fabricated_keys"`` (a frozenset: the macro keys that hold a hardcoded
     placeholder) and ``"as_of"`` (dict key -> ISO date, or None), read from
-    the engine in the SAME worker thread, immediately after
-    ``de.fetch_macro_raw()`` returns. ``DataEngine`` publishes both as
+    the engine in ONE call (``_fetch_macro_with_report``: the engine's frozen
+    ``fetch_macro_raw_snapshot()``, or ``fetch_macro_raw()`` plus the
+    attributes for a legacy double). ``DataEngine`` also publishes both as
     attributes written by whichever ``fetch_macro_raw`` call finished last,
     and the daemon reuses one engine across cycles, so a later reader of the
     attributes (``MacroStep`` runs in a different step) can see another call's
@@ -652,9 +655,11 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
     ``macro_raw_fabricated_keys`` is the set of ``macro_raw`` keys holding a
     hardcoded placeholder, captured with the data by ``fetch_all_data_async``
     (``macro_report``). ``MacroStep`` runs on the inner ``RunContext`` and
-    prefers it over reading ``last_macro_raw_fabricated_keys`` off the shared
+    uses it instead of reading ``last_macro_raw_fabricated_keys`` off the shared
     engine, which another fetch may have overwritten since. ``None`` (a direct
-    caller) keeps the engine-attribute read.
+    caller that captured nothing) leaves the provenance unknown, and
+    ``MacroStep`` fails closed on that: every macro key is treated as
+    fabricated. Pass ``frozenset()`` to assert the data is measured.
     """
     from pipeline.context import RunContext
     from pipeline.runner import PipelineRunner

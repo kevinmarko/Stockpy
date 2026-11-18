@@ -35,7 +35,9 @@ from datetime import datetime, timezone
 from unittest import mock
 
 import pandas as pd
+import pytest
 
+import data_engine
 import main_orchestrator as mo
 from data_engine import MockDataEngine
 from macro_engine import MacroEngine
@@ -52,6 +54,17 @@ from pipeline.production_steps import (
 )
 
 STALE_ATTR = "stale_last_bar_date"
+
+#: Pinned "now" for the FRED staleness bound (data_engine.
+#: FRED_MAX_OBSERVATION_AGE_DAYS, folded in by the merge with #1186): the
+#: SAHMREALTIME fake below ends 2026-09-01, which the 100-day monthly bound
+#: would reject from 2026-12-11 on.
+PINNED_NOW = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _pin_fred_now(monkeypatch):
+    monkeypatch.setattr(data_engine, "_utc_now", lambda: PINNED_NOW)
 
 
 # ── shared builders ───────────────────────────────────────────────────────────
@@ -299,17 +312,83 @@ class TestMacroStepPrefersContextValue:
         MacroStep().run(ctx)
         assert ctx.macro_dto.data_unavailable is False
 
-    def test_falls_back_to_the_engine_attribute_without_a_context_value(self):
-        market = types.SimpleNamespace(last_macro_raw_fabricated_keys=frozenset({"VIXCLS"}))
-        ctx = _macro_ctx(market)
+    def test_no_captured_keys_fails_closed_whatever_the_engine_attribute_says(self):
+        # Unknown provenance fails closed (same as AsyncDataFetchStep): the
+        # racy engine attribute is never consulted, even when it says measured.
+        for attr in (frozenset({"VIXCLS"}), frozenset()):
+            market = types.SimpleNamespace(last_macro_raw_fabricated_keys=attr)
+            ctx = _macro_ctx(market)
+            MacroStep().run(ctx)
+            assert ctx.macro_dto.data_unavailable is True
+            assert ctx.macro_dto.killSwitch is True
+
+    def test_a_mistyped_context_value_is_ignored_and_fails_closed(self):
+        market = types.SimpleNamespace(last_macro_raw_fabricated_keys=frozenset())
+        ctx = _macro_ctx(market, {"macro_raw_fabricated_keys": "VIXCLS"})
         MacroStep().run(ctx)
         assert ctx.macro_dto.data_unavailable is True
 
-    def test_a_mistyped_context_value_is_ignored(self):
-        market = types.SimpleNamespace(last_macro_raw_fabricated_keys=frozenset({"VIXCLS"}))
-        ctx = _macro_ctx(market, {"macro_raw_fabricated_keys": "VIXCLS"})
-        MacroStep().run(ctx)
-        assert ctx.macro_dto.data_unavailable is True  # fell back to the attribute
+
+class TestMacroSnapshotRaceAndFallbacks:
+    """fetch_macro_raw_snapshot() closes the attribute race; uncaptured
+    fabricated keys fail closed instead of reading the racy attribute."""
+
+    class _SnapshotEngine:
+        # Legacy attributes say "nothing fabricated" (a straggler overwrote
+        # them); the snapshot, frozen with the values, says VIXCLS is a placeholder.
+        last_macro_raw_fabricated_keys = frozenset()
+        last_macro_raw_as_of = {}
+
+        def __init__(self):
+            self.raw_calls = 0
+
+        def fetch_macro_raw(self):
+            self.raw_calls += 1
+            return {"VIXCLS": 99.0}
+
+        def fetch_macro_raw_snapshot(self):
+            return types.SimpleNamespace(
+                values={"T10Y2Y": 0.5, "VIXCLS": 15.0},
+                fabricated_keys=frozenset({"VIXCLS"}),
+                as_of={"VIXCLS": None, "T10Y2Y": "2026-11-17"},
+            )
+
+    def test_fetch_macro_with_report_uses_the_snapshot_not_the_attributes(self):
+        engine = self._SnapshotEngine()
+        values, fabricated, as_of = mo._fetch_macro_with_report(engine)
+        assert values == {"T10Y2Y": 0.5, "VIXCLS": 15.0}
+        assert fabricated == frozenset({"VIXCLS"})
+        assert as_of == {"VIXCLS": None, "T10Y2Y": "2026-11-17"}
+        assert engine.raw_calls == 0  # never a second fetch
+
+    def test_fetch_all_data_async_report_carries_the_snapshot_keys(self):
+        class _E(self._SnapshotEngine):
+            def fetch_fundamentals_raw(self, tickers):
+                return {}
+
+            def fetch_technical_raw_cached(self, tickers):
+                return {}
+
+        report: dict = {}
+        asyncio.run(mo.fetch_all_data_async(_E(), ["AAPL"], macro_report=report))
+        assert report["fabricated_keys"] == frozenset({"VIXCLS"})
+
+    def test_legacy_engine_without_snapshot_method_still_works(self):
+        engine = _MacroEngine(fabricated={"VIXCLS"}, as_of={"VIXCLS": None})
+        values, fabricated, as_of = mo._fetch_macro_with_report(engine)
+        assert values["VIXCLS"] == 15.0
+        assert fabricated == frozenset({"VIXCLS"})
+        assert as_of == {"VIXCLS": None}
+        assert engine.macro_calls == 1
+
+    def test_snapshot_fallback_never_reads_the_attribute(self):
+        from pipeline.production_steps import _macro_fabricated_keys_for_snapshot
+
+        market = types.SimpleNamespace(last_macro_raw_fabricated_keys=frozenset())
+        ctx = types.SimpleNamespace(market=market, context_extras={})
+        assert _macro_fabricated_keys_for_snapshot(ctx) is None
+        ctx.context_extras["macro_raw_fabricated_keys"] = frozenset({"VIXCLS"})
+        assert _macro_fabricated_keys_for_snapshot(ctx) == frozenset({"VIXCLS"})
 
 
 # ── 1c. run_pipeline / RunPipelineStep threading ──────────────────────────────
@@ -455,17 +534,21 @@ class TestAsyncDataFetchStepMacroReport:
         h = _Harness(monkeypatch, _old_style)
         ctx = h.run()
         assert len(calls) == 1
-        assert "macro_raw_fabricated_keys" not in ctx.context_extras
+        # Nothing travelled with the data: unknown -> fail closed (all keys).
+        from pipeline.advisory_inputs import MACRO_SNAPSHOT_KEYS
+        assert ctx.context_extras["macro_raw_fabricated_keys"] == MACRO_SNAPSHOT_KEYS
         assert "macro_raw_as_of" not in ctx.context_extras
 
-    def test_failed_macro_fetch_leaves_nothing_in_the_context(self, monkeypatch):
+    def test_failed_macro_fetch_fails_closed_in_the_context(self, monkeypatch):
         async def _fetch(de, tickers, *, macro_report=None, **kwargs):
             return {}, {}, {"AAA": _bars()}  # macro failed: report left empty
 
         h = _Harness(monkeypatch, _fetch)
         ctx = h.run()
         assert ctx.macro_raw == {}
-        assert "macro_raw_fabricated_keys" not in ctx.context_extras
+        from pipeline.advisory_inputs import MACRO_SNAPSHOT_KEYS
+        assert ctx.context_extras["macro_raw_fabricated_keys"] == MACRO_SNAPSHOT_KEYS
+        assert "macro_raw_as_of" not in ctx.context_extras
 
     def test_mock_fallback_branch_reports_the_mock_engines_keys(self, monkeypatch):
         h = _Harness(monkeypatch, _fetch_returning({"AAA": pd.DataFrame()}))

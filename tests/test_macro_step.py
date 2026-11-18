@@ -25,11 +25,42 @@ from datetime import datetime, timezone
 import pandas as pd
 import pytest
 
+import data_engine
 from data_engine import MockDataEngine
 from macro_engine import MacroEngine
 from main_orchestrator import EngineContext
 from pipeline.context import RunContext
 from pipeline.production_steps import MacroStep
+
+
+#: Pinned "now" for the FRED staleness bound (data_engine.
+#: FRED_MAX_OBSERVATION_AGE_DAYS): the dated fakes below are relative to it,
+#: so the result does not depend on the day the suite runs. A real fredapi
+#: Series is always dated; an undated one is rejected (fail closed).
+PINNED_NOW = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+#: The newest monthly observation date a just-published release carries.
+LATEST_MONTH = "2026-10-01"
+
+
+@pytest.fixture(autouse=True)
+def _pin_now(monkeypatch):
+    monkeypatch.setattr(data_engine, "_utc_now", lambda: PINNED_NOW)
+
+
+def _monthly(values, end=LATEST_MONTH):
+    """A FRED monthly series (dated the 1st) whose newest row is ``end``."""
+    return pd.Series(list(values), index=pd.date_range(end=end, periods=len(values), freq="MS"))
+
+
+def _fred_order(series, limit=None, sort_order="asc"):
+    """Like FRED's series/observations: ``sort_order`` (default ``asc``)
+    then ``limit`` rows of that order, returned in API order."""
+    rows = series.sort_index()
+    if sort_order == "desc":
+        rows = rows.iloc[::-1]
+    if limit is not None:
+        rows = rows.iloc[: int(limit)]
+    return rows
 
 
 class _FakeFred:
@@ -40,21 +71,15 @@ class _FakeFred:
         self._raise_on = raise_on or set()
 
     def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
-        """FRED series/observations semantics: ascending by date unless
-        ``sort_order='desc'``; ``limit`` applied after that ordering."""
+        """fredapi's real signature; FRED series/observations semantics
+        (ascending by date unless ``sort_order='desc'``; ``limit`` applied
+        after that ordering) via ``_fred_order``."""
         if series_id in self._raise_on:
             raise RuntimeError(f"FRED unavailable for {series_id}")
-        series = self._series_map.get(series_id, pd.Series(dtype=float)).sort_index()
-        if kwargs.get("sort_order", "asc") == "desc":
-            series = series.iloc[::-1]
-        if kwargs.get("limit") is not None:
-            series = series.iloc[: int(kwargs["limit"])]
-        return series
-
-
-def _monthly(values, end="2026-10-01"):
-    """A month-start-dated series ending at *end* (oldest row first)."""
-    return pd.Series(values, index=pd.date_range(end=end, periods=len(values), freq="MS"))
+        return _fred_order(
+            self._series_map.get(series_id, pd.Series(dtype=float)),
+            kwargs.get("limit"), kwargs.get("sort_order", "asc"),
+        )
 
 
 class _FakeEngineWithFred:
@@ -62,10 +87,13 @@ class _FakeEngineWithFred:
         self.fred = fred
 
 
-def _make_ctx(macro_raw, macro_engine, market=None) -> RunContext:
+def _make_ctx(macro_raw, macro_engine, market=None, fabricated_keys=frozenset()) -> RunContext:
     """Minimal RunContext exercising only MacroStep.run()'s macro
-    DTO construction -- symbols=[] keeps every downstream engine untouched."""
-    return RunContext(
+    DTO construction -- symbols=[] keeps every downstream engine untouched.
+
+    ``fabricated_keys`` is the captured provenance; ``frozenset()`` asserts
+    measured data. ``None`` captures nothing (MacroStep then fails closed)."""
+    ctx = RunContext(
         force_account=False,
         started_at=datetime.now(timezone.utc),
         watchlist_file="watchlist.txt",
@@ -82,9 +110,20 @@ def _make_ctx(macro_raw, macro_engine, market=None) -> RunContext:
         macro_raw=macro_raw,
         engine_context=EngineContext(macro_engine=macro_engine),
     )
+    if fabricated_keys is not None:
+        ctx.context_extras["macro_raw_fabricated_keys"] = fabricated_keys
+    return ctx
 
 
 class TestMacroStepMacroDataUnavailable:
+    def test_no_captured_fabricated_keys_fails_closed(self):
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
+        ctx = _make_ctx(macro_raw, me, fabricated_keys=None)
+        MacroStep().run(ctx)
+        assert ctx.macro_dto.data_unavailable is True
+
     def test_healthy_macro_raw_and_real_sahm_reading_is_available(self):
         """The byte-identical-when-healthy regression guard: a fully populated
         macro_raw plus a real (non-fallback) Sahm reading must NOT set
@@ -146,12 +185,12 @@ class TestMacroStepMacroDataUnavailable:
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0}
 
-        class _FakeMarket:
-            last_macro_raw_fabricated_keys = frozenset(
-                {"T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"}
-            )
-
-        ctx = _make_ctx(macro_raw, me, market=_FakeMarket())
+        ctx = _make_ctx(macro_raw, me, market=object())
+        # Captured with macro_raw by AsyncDataFetchStep (the engine attribute is
+        # racy and no longer read).
+        ctx.context_extras["macro_raw_fabricated_keys"] = frozenset(
+            {"T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"}
+        )
         MacroStep().run(ctx)
 
         assert ctx.macro_dto.data_unavailable is True

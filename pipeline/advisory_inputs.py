@@ -30,10 +30,12 @@ is unchanged (the archived ``pipeline/steps.py`` used the same logger for the sa
 
 from __future__ import annotations
 
+import inspect
 import logging
+from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import pandas as pd
 
@@ -57,8 +59,10 @@ __all__ = [
     "fetch_fundamentals_for_universe",
     "get_macro_engine",
     "load_watchlist",
+    "MACRO_SNAPSHOT_KEYS",
     "macro_as_of_from_engine",
     "macro_fabricated_keys_from_engine",
+    "read_macro_snapshot",
     "recently_closed_universe_symbols",
     "reset_macro_engine_cache",
 ]
@@ -492,6 +496,74 @@ def macro_as_of_from_engine(de: Any) -> Optional[Dict[str, Optional[str]]]:
     return None
 
 
+#: The keys a fail-closed snapshot read reports fabricated: every key of the
+#: current macro snapshot (data_engine.DataEngine._MACRO_HARDCODED_FALLBACK).
+_MACRO_SNAPSHOT_KEYS: FrozenSet[str] = frozenset({"T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"})
+
+
+def _snapshot_triple(snapshot: Any) -> Tuple[Dict[str, Any], FrozenSet[str], Optional[Dict[str, Optional[str]]]]:
+    """``(values, fabricated_keys, as_of)`` from a ``MacroRawSnapshot``-shaped
+    object, checked by duck typing so it survives an
+    ``importlib.reload(data_engine)`` (which makes ``isinstance`` against the
+    reloaded class fail for a snapshot built by an engine created before it).
+
+    Fails closed rather than reading again: ``values`` that is not a Mapping
+    (a ``MagicMock`` auto-creates every attribute) gives an empty dict with
+    every snapshot key reported fabricated; ``fabricated_keys`` that is not a
+    set/list/tuple of strings reports every key of ``values`` fabricated.
+    """
+    values = getattr(snapshot, "values", None)
+    if not isinstance(values, Mapping):
+        logger.warning(
+            "fetch_macro_raw_snapshot() returned no usable snapshot (%s); "
+            "treating every macro key as fabricated.", type(snapshot).__name__,
+        )
+        return {}, _MACRO_SNAPSHOT_KEYS, None
+    values = dict(values)
+    raw_fabricated = getattr(snapshot, "fabricated_keys", None)
+    if isinstance(raw_fabricated, (AbstractSet, list, tuple)) and all(
+        isinstance(k, str) for k in raw_fabricated
+    ):
+        fabricated_keys = frozenset(raw_fabricated)
+    else:
+        logger.warning(
+            "fetch_macro_raw_snapshot() returned unusable fabricated_keys (%s); "
+            "treating every macro key as fabricated.", type(raw_fabricated).__name__,
+        )
+        fabricated_keys = frozenset(values) | _MACRO_SNAPSHOT_KEYS
+    raw_as_of = getattr(snapshot, "as_of", None)
+    as_of = dict(raw_as_of) if isinstance(raw_as_of, Mapping) else None
+    return values, fabricated_keys, as_of
+
+
+def _read_macro_snapshot(de: Any) -> Tuple[Dict[str, Any], Any, Optional[Dict[str, Optional[str]]]]:
+    """``(macro_raw, fabricated_keys, as_of)`` from ONE macro read of ``de``.
+
+    An engine that really defines ``fetch_macro_raw_snapshot`` (``DataEngine``,
+    ``MockDataEngine``, every ``IDataProvider``) is read through it, so the
+    three parts always belong to the same fetch; its result is used as-is or,
+    if malformed, fails closed (see ``_snapshot_triple``) -- never a second
+    ``fetch_macro_raw()`` network read. "Really defines" is checked with
+    ``inspect.getattr_static``, which does not trigger ``__getattr__``: a
+    ``MagicMock`` (which would auto-create the method) or a hand-written
+    double with only ``fetch_macro_raw()`` gets the older path instead --
+    ``fetch_macro_raw()`` and then the ``last_macro_raw_*`` attributes, read
+    through ``macro_fabricated_keys_from_engine`` / ``macro_as_of_from_engine``
+    (#1185's validated readers). ``as_of`` is None unless it is a dict.
+    """
+    if callable(inspect.getattr_static(de, "fetch_macro_raw_snapshot", None)):
+        return _snapshot_triple(de.fetch_macro_raw_snapshot())
+    macro_raw = de.fetch_macro_raw()
+    return macro_raw, macro_fabricated_keys_from_engine(de), macro_as_of_from_engine(de)
+
+
+#: Public names for cross-module callers (``main_orchestrator``,
+#: ``pipeline/production_steps.py``); the underscored names stay for existing
+#: importers.
+read_macro_snapshot = _read_macro_snapshot
+MACRO_SNAPSHOT_KEYS = _MACRO_SNAPSHOT_KEYS
+
+
 def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
     """Fetch FRED macro data and build MacroEconomicDTO with HMM probability.
 
@@ -546,15 +618,16 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
         # refit every single cycle.
         me = get_macro_engine(fred_key)
         de = me.data_engine
-        macro_raw = de.fetch_macro_raw()
         # Populated-but-fabricated blind spot: de.fetch_macro_raw()'s hardcoded
         # emergency fallback populates EVERY key with a benign literal, so
         # macro_killswitch_data_unavailable()'s plain presence check alone
         # would report "available" even during a total FRED outage. See
-        # data_engine.py::fetch_macro_raw_detailed()'s docstring.
-        macro_raw_fabricated_keys = macro_fabricated_keys_from_engine(de)
-        # Reporting-only: the observation date behind each FRED value.
-        macro_data_as_of = macro_as_of_from_engine(de)
+        # data_engine.py::fetch_macro_raw_detailed()'s docstring. The values,
+        # the fabricated keys and the reporting-only observation dates all
+        # come from ONE read (_read_macro_snapshot): ``de`` is shared across
+        # cycles and callers, so its last_macro_raw_* attributes can belong to
+        # a different, overlapping fetch.
+        macro_raw, macro_raw_fabricated_keys, macro_data_as_of = _read_macro_snapshot(de)
 
         # SPY history for the HMM regime detector now routes through
         # HistoricalStore.get_bars() (mirroring fetch_bars_for_universe's
@@ -627,6 +700,7 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
             hmm_risk_on_probability=hmm_prob,
             hmm_regime_state=hmm_state,
             data_unavailable=data_unavailable,
+            sahm_used_fallback=bool(sahm_used_fallback),
             hmm_data_as_of=hmm_data_as_of,
             macro_data_as_of=macro_data_as_of,
         )

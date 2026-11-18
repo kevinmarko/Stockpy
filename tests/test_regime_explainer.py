@@ -197,6 +197,34 @@ class TestFredInputsAsOf:
         assert r["macro_kill_switch"]["inputs_as_of"] is None
         assert "FRED data as of: " + rex.UNAVAILABLE in rex.render_text(r)
 
+    def test_attribute_missing_on_dto_is_unavailable(self, env):
+        class Bare:  # older object / test fake without macro_data_as_of
+            pass
+        assert rex._macro_inputs_as_of(Bare()) is None
+        assert rex._macro_inputs_as_of(None) is None
+        d = dto(0.9)
+        del d.macro_data_as_of
+        r = rex.explain(live=live(d), output_dir=env)
+        assert r["macro_kill_switch"]["inputs_as_of"] is None
+        assert "FRED data as of: " + rex.UNAVAILABLE in rex.render_text(r)
+
+    def test_real_dto_constructor_is_the_single_normaliser(self, env):
+        """The explainer passes through what MacroEconomicDTO normalised: a
+        truthy non-str is str()-cast by the DTO (not dropped to None by the
+        explainer), a falsy value is None, and the result is a copy."""
+        import datetime as _dt
+        d = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=3.0, inflation_rate=2.5,
+                             vix_value=18.0, sahm_rule_indicator=0.1,
+                             macro_data_as_of={"T10Y2Y": "2026-11-16", "UNRATE": _dt.date(2026, 10, 1),
+                                               "VIXCLS": None})
+        assert d.macro_data_as_of == {"T10Y2Y": "2026-11-16", "UNRATE": "2026-10-01", "VIXCLS": None}
+        got = rex._macro_inputs_as_of(d)
+        assert got == d.macro_data_as_of and got is not d.macro_data_as_of
+        r = rex.explain(live=live(d), output_dir=env)
+        assert r["macro_kill_switch"]["inputs_as_of"] == d.macro_data_as_of
+        assert ("FRED data as of: T10Y2Y 2026-11-16, UNRATE 2026-10-01, VIXCLS " + rex.UNAVAILABLE
+                in rex.render_text(r))
+
 
 class TestPreflightSection:
     def test_off_by_default_and_live_vetoes(self, env):
