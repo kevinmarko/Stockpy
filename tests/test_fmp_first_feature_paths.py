@@ -16,7 +16,7 @@ touches the network. ``DataEngine(fred_api_key=None)`` is constructed the way
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -98,17 +98,25 @@ class TestFetchFundamentalsRawDividends:
 
     def test_fmp_series_feeds_dividend_growth_rate(self):
         """The FMP series' shape (tz-naive DatetimeIndex) works in the DTO's
-        CAGR math exactly like the yfinance series did."""
+        CAGR math exactly like the yfinance series did.
+
+        A current quarterly payer raising 10% a year, with a fixed ``as_of``:
+        the DGR rule compares trailing-12-month sums anchored at the last
+        regular payment and is NaN for a stale payer (no payment for 1.5
+        intervals + 30 days), so the fixture must not age with the calendar."""
         from data.fmp_fundamentals import _dividends_to_series
         from dto_models import FundamentalDataDTO
 
-        this_year = date.today().year
+        as_of = datetime(2026, 11, 18)
+        last = pd.Timestamp("2026-10-10")
         rows = []
-        for year, amount in ((this_year - 3, 0.20), (this_year - 2, 0.22), (this_year - 1, 0.242)):
-            for month in (3, 6, 9, 12):
-                rows.append({"date": f"{year}-{month:02d}-10", "adjDividend": amount / 4,
-                             "dividend": amount / 4})
-        dgr = FundamentalDataDTO._calculate_dividend_growth_rate({}, _dividends_to_series(rows))
+        for i in range(16):  # four years of quarterly payments, newest first
+            paid = last - pd.DateOffset(months=3 * i)
+            amount = 0.0605 / (1.10 ** (i // 4))
+            rows.append({"date": paid.strftime("%Y-%m-%d"), "adjDividend": amount,
+                         "dividend": amount})
+        dgr = FundamentalDataDTO._calculate_dividend_growth_rate(
+            {}, _dividends_to_series(rows), as_of=as_of)
         assert dgr == pytest.approx(0.10, abs=1e-6)
 
 
