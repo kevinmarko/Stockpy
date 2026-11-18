@@ -161,7 +161,13 @@ class MultifactorSignal(SignalModule):
             )
             return
 
-        df = universe_df.set_index(SYMBOL_COL)
+        # Sorted by symbol so the cross-sectional mean/std (and so every
+        # z-score) is bit-identical whatever order the universe arrives in.
+        # The pipeline and the live-queue context builder hand over the same
+        # names in different orders (one depends on set iteration, which
+        # varies with PYTHONHASHSEED), and float sums are not associative:
+        # the two paths' scores differed in the last bit on some seeds.
+        df = universe_df.set_index(SYMBOL_COL).sort_index(kind="stable")
         market_cap = df.get(MARKET_CAP_COL, pd.Series(float("nan"), index=df.index))
 
         microcap_threshold = settings.MULTIFACTOR_MICROCAP_THRESHOLD

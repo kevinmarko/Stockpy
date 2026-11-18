@@ -114,6 +114,7 @@ Microcap tickers:
 | Earnings not yet reported (stale) | `earnings_yield` may lag by up to 1 quarter. `FUNDAMENTALS_REFRESH_DAYS=1` ensures daily fundamentals updates, but the underlying data source (yfinance trailing-12M EPS) lags earnings releases by 1–2 days. |
 | One extreme outlier distorts z-scores | Winsorisation at ±3 standard deviations prevents any single outlier from collapsing the cross-sectional distribution. |
 | Live Robinhood queue (`engine/advisory.py` → `StrategyEngine.evaluate_security`) | Fixed 2026-11-17 (scoring-parity Phase 1, reason C): the per-symbol row had no `Symbol` key, so the composite lookup missed and the module scored 0 on every live-queue symbol. The row now carries `Symbol`; `context_extras["multifactor_scores"]` reaches the context as before. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
+| Universe rows arrive in a different order (pipeline vs live-queue context) | Fixed 2026-11-18: `pre_compute` sorts by symbol before z-scoring. The cross-sectional mean/std used to follow the input row order, and float sums are not associative, so the two paths' scores differed in the last bit on some `PYTHONHASHSEED` values (the scoring-parity test failed on seeds 3 and 7). Pinned by `tests/test_multifactor.py::test_pre_compute_is_bit_identical_whatever_the_row_order`. |
 
 ---
 

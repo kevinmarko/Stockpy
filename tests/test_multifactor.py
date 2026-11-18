@@ -269,3 +269,28 @@ def test_module_conforms_to_signal_module_abc():
 def test_module_is_registered():
     from signals.registry import global_registry
     assert "multifactor" in global_registry._modules
+
+
+def test_pre_compute_is_bit_identical_whatever_the_row_order():
+    """The pipeline and the live-queue context builder hand pre_compute the
+    same universe in different row orders (one follows set iteration, which
+    varies with PYTHONHASHSEED). Float sums are not associative, so the
+    cross-sectional mean/std -- and every score -- used to differ in the last
+    bit on some seeds (tests/test_live_queue_scoring_parity_phase1.py failed
+    on PYTHONHASHSEED=3 and 7). pre_compute now sorts by symbol first."""
+    df = _synthetic_universe()
+    module = MultifactorSignal()
+
+    ctx_a = _make_context()
+    module.pre_compute(df, ctx_a)
+    shuffled = df.sample(frac=1.0, random_state=123).reset_index(drop=True)
+    ctx_b = _make_context()
+    module.pre_compute(shuffled, ctx_b)
+
+    assert set(ctx_a.multifactor_scores) == set(ctx_b.multifactor_scores)
+    for sym, scores in ctx_a.multifactor_scores.items():
+        other = ctx_b.multifactor_scores[sym]
+        for key, val in scores.items():
+            o = other[key]
+            both_nan = isinstance(val, float) and math.isnan(val) and math.isnan(o)
+            assert both_nan or val == o, (sym, key, val, o)  # exact, not approx
