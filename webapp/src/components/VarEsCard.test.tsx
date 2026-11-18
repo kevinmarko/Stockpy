@@ -18,8 +18,8 @@ describe("VarEsCard", () => {
     vi.spyOn(api, "getRiskVarEs").mockResolvedValue(MOCK_VAR_ES);
     render(<VarEsCard />);
 
-    expect(await screen.findByTestId("var-es-portfolio-var")).toHaveTextContent("1.98% · $653.50");
-    expect(screen.getByTestId("var-es-portfolio-es")).toHaveTextContent("2.91% · $960.45");
+    expect(await screen.findByTestId("var-es-portfolio-var")).toHaveTextContent("-1.98% · -$653.50");
+    expect(screen.getByTestId("var-es-portfolio-es")).toHaveTextContent("-2.91% · -$960.45");
     expect(screen.getByTestId("var-es-coverage")).toHaveTextContent(
       "Measured $33,005.20 of $38,021.20 held (87%) — 5 of 6 positions."
     );
@@ -48,7 +48,7 @@ describe("VarEsCard", () => {
     await waitFor(() => expect(spy).toHaveBeenLastCalledWith(0.99, 252));
     expect(await screen.findByText("1-day VaR (99%)")).toBeInTheDocument();
     // The mock's 99 % book is deeper than its 95 % one (not the same figures relabelled).
-    expect(await screen.findByTestId("var-es-portfolio-var")).toHaveTextContent("3.22% · $1,062.77");
+    expect(await screen.findByTestId("var-es-portfolio-var")).toHaveTextContent("-3.22% · -$1,062.77");
   });
 
   it("available:false shows the reason and no number at all", async () => {

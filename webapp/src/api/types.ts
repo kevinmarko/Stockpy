@@ -3427,8 +3427,11 @@ export interface ReadinessResponse {
 
 // ---- Phase D2: read-only risk / validation / agentic-holdings routes ----
 
-/** One measured position in GET /risk/var-es. Returns are positive loss
- *  fractions (0.021 = a 2.1 % one-day loss at the given confidence). */
+/** One measured position in GET /risk/var-es. Returns are SIGNED, as
+ *  validation/var_es.py computes them: VaR is the return at the (1 - confidence)
+ *  quantile and ES the mean of the returns at or below it, so a loss is
+ *  NEGATIVE (-0.021 = a 2.1 % one-day loss) and es_return <= var_return.
+ *  The dollar fields are return x market value, signed the same way. */
 export interface VarEsPosition {
   symbol: string;
   market_value: number;

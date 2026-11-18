@@ -21,7 +21,10 @@ describe("MOCK_VAR_ES", () => {
       close(p.var_dollars, p.var_return * p.market_value);
       close(p.es_dollars, p.es_return * p.market_value);
       close(p.weight ?? NaN, p.market_value / covered);
-      expect(p.es_return).toBeGreaterThanOrEqual(p.var_return);
+      // Signed like validation/var_es.py: a loss is negative, ES is the tail
+      // mean so it sits at or below VaR.
+      expect(p.var_return).toBeLessThan(0);
+      expect(p.es_return).toBeLessThanOrEqual(p.var_return);
     }
     const port = MOCK_VAR_ES.portfolio!;
     close(port.covered_market_value, covered);
@@ -56,6 +59,12 @@ describe("MOCK_PIT_COVERAGE / mockPitAudit", () => {
   });
 
   it("PASS when the report predates the decision, FAIL after it, UNVERIFIABLE for an unknown symbol", () => {
+    // Live shapes: fields_checked is [] (audit_from_historical_store passes
+    // None) and the stored report_date column is the source key.
+    const pass = mockPitAudit("AAPL", "2026-11-18");
+    expect(pass.fields_checked).toEqual([]);
+    expect(pass.report_date_source_key).toBe("report_date");
+    expect(pass.reason).toMatch(/no look-ahead detected/);
     expect(mockPitAudit("aapl", "2026-11-18").verdict).toBe("PASS");
     const fail = mockPitAudit("AAPL", "2026-01-02");
     expect(fail.verdict).toBe("FAIL");

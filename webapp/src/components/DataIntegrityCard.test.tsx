@@ -59,7 +59,7 @@ describe("DataIntegrityCard", () => {
     await screen.findByTestId("pit-coverage");
     await audit("aapl", "2026-11-18");
     expect(await screen.findByTestId("pit-audit-verdict")).toHaveTextContent("PASS");
-    expect(screen.getByTestId("pit-audit-result")).toHaveTextContent(/report_date 2026-10-30 is on or before 2026-11-18/);
+    expect(screen.getByTestId("pit-audit-result")).toHaveTextContent(/Report date 2026-10-30 \(from report_date\) is on\/before decision date 2026-11-18/);
   });
 
   it("FAIL reads as lookahead", async () => {
@@ -77,7 +77,7 @@ describe("DataIntegrityCard", () => {
     expect(verdict).toHaveTextContent("Can't verify");
     expect(verdict).not.toHaveTextContent("PASS");
     expect(verdict.className).toContain("badge-warn");
-    expect(screen.getByTestId("pit-audit-result")).toHaveTextContent(/no cached fundamentals row for ZZZZ/);
+    expect(screen.getByTestId("pit-audit-result")).toHaveTextContent(/No cached fundamentals_history row found for ZZZZ/);
   });
 
   it("a malformed date shows the server's 422 message and no verdict", async () => {

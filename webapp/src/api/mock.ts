@@ -7621,7 +7621,7 @@ export const MOCK_READINESS: ReadinessResponse = {
 
 // ---- Phase D2 fixtures: read-only risk / PIT / agentic holdings ----
 // Honest shapes: one position without enough stored history (left out of the
-// portfolio, weights renormalize over the measured two), a partial last bar
+// portfolio, weights renormalize over the measured positions), a partial last bar
 // disclosed, the PIT table with undated rows, a stale-but-used holdings file
 // with one row the daemon would skip.
 
@@ -7630,22 +7630,25 @@ export const MOCK_READINESS: ReadinessResponse = {
  * mockDataAccount), so the risk card and the positions table agree. DUK has
  * too little stored history and is left out (graduated degrade: weights
  * renormalize over the measured five; coverage < 100 %). NVDA's newest bar is
- * a mid-session partial. Per-symbol one-day loss fractions are fixed
- * illustrative values; every dollar figure is return x market value, as in
+ * a mid-session partial; COST's stored bars are a session behind (stale).
+ * Per-symbol one-day returns are fixed illustrative
+ * values, signed (a loss is negative); every dollar figure is return x market value, as in
  * pilots/var_es.py. 99 % uses deeper losses and a thinner tail so switching
  * the selector shows a different number, not the 95 % figures relabelled.
  */
 const MOCK_VAR_ES_RETURNS: Record<string, { 0.95: [number, number]; 0.99: [number, number] }> = {
-  // symbol: { conf: [var_return, es_return] }
-  AAPL: { 0.95: [0.0231, 0.0342], 0.99: [0.0372, 0.0488] },
-  MSFT: { 0.95: [0.0219, 0.0321], 0.99: [0.0351, 0.0463] },
-  NVDA: { 0.95: [0.0412, 0.0598], 0.99: [0.0655, 0.0841] },
-  V: { 0.95: [0.0168, 0.0247], 0.99: [0.0274, 0.0362] },
-  COST: { 0.95: [0.0177, 0.0262], 0.99: [0.0289, 0.0388] },
+  // symbol: { conf: [var_return, es_return] }, SIGNED like the backend's
+  // validation/var_es.py: the return at the quantile, so a loss is NEGATIVE
+  // and ES (the tail mean) is at or below VaR.
+  AAPL: { 0.95: [-0.0231, -0.0342], 0.99: [-0.0372, -0.0488] },
+  MSFT: { 0.95: [-0.0219, -0.0321], 0.99: [-0.0351, -0.0463] },
+  NVDA: { 0.95: [-0.0412, -0.0598], 0.99: [-0.0655, -0.0841] },
+  V: { 0.95: [-0.0168, -0.0247], 0.99: [-0.0274, -0.0362] },
+  COST: { 0.95: [-0.0177, -0.0262], 0.99: [-0.0289, -0.0388] },
 };
-// Portfolio-level losses sit below the weighted average of the members
-// (diversification), as a real historical portfolio VaR does.
-const MOCK_VAR_ES_PORTFOLIO_RETURNS = { 0.95: [0.0198, 0.0291], 0.99: [0.0322, 0.0427] } as const;
+// Portfolio-level losses are smaller in magnitude than the weighted average
+// of the members (diversification), as a real historical portfolio VaR is.
+const MOCK_VAR_ES_PORTFOLIO_RETURNS = { 0.95: [-0.0198, -0.0291], 0.99: [-0.0322, -0.0427] } as const;
 const MOCK_VAR_ES_SHORT_HISTORY: Record<string, number> = { DUK: 141 };
 
 function buildMockVarEs(confidence: 0.95 | 0.99): VarEsResponse {
@@ -7676,7 +7679,8 @@ function buildMockVarEs(confidence: 0.95 | 0.99): VarEsResponse {
       tail_count: tail,
       window_start: "2025-11-17",
       window_end: "2026-11-17",
-      stale_last_bar_date: null,
+      // COST: the store is a session behind (offline read, no top-up).
+      stale_last_bar_date: p.symbol === "COST" ? "2026-11-14" : null,
       partial_last_bar_date: p.symbol === "NVDA" ? "2026-11-17" : null,
     };
   });
@@ -7774,31 +7778,32 @@ export function mockPitAudit(symbol: string, date: string): PitAuditResponse {
     report_date: null,
     report_date_source_key: null,
     fields_checked: [],
-    reason: `no cached fundamentals row for ${sym}`,
+    reason: `No cached fundamentals_history row found for ${sym}.`,
     error: null,
     generated_at: new Date().toISOString(),
     source: "newest cached fundamentals_history row (offline)",
   };
   if (!row || !row.latest_report_date) return base;
-  const fields = ["revenue", "eps", "free_cash_flow"];
+  // Live: audit_from_historical_store passes fields_checked=None (so []), and
+  // the stored report_date column is the source key.
   if (row.latest_report_date <= date) {
     return {
       ...base,
       verdict: "PASS",
       passed: true,
       report_date: row.latest_report_date,
-      report_date_source_key: "acceptedDate",
-      fields_checked: fields,
-      reason: `report_date ${row.latest_report_date} is on or before ${date}`,
+      report_date_source_key: "report_date",
+      fields_checked: [],
+      reason: `Report date ${row.latest_report_date} (from report_date) is on/before decision date ${date} — no look-ahead detected.`,
     };
   }
   return {
     ...base,
     verdict: "FAIL",
     report_date: row.latest_report_date,
-    report_date_source_key: "acceptedDate",
-    fields_checked: fields,
-    reason: `report_date ${row.latest_report_date} is after decision date ${date} (lookahead)`,
+    report_date_source_key: "report_date",
+    fields_checked: [],
+    reason: `Report date ${row.latest_report_date} (from report_date) is AFTER decision date ${date} — fundamentals were NOT public knowledge at the decision date (look-ahead bias).`,
   };
 }
 
@@ -7806,7 +7811,8 @@ export const MOCK_AGENTIC_HOLDINGS: AgenticHoldingsResponse = {
   available: true,
   reason: "holdings are 96.0 h old: at the 96 h limit",
   source: "rh-risk-manager",
-  fetched_at: "2026-11-14T18:17:00+00:00",
+  // Exactly at the limit: stale (>= 96 h) but still read by the daemon (<= 96 h).
+  fetched_at: new Date(Date.now() - 96 * 3600_000).toISOString(),
   age_hours: 96.0,
   stale: true,
   max_age_hours: 96,

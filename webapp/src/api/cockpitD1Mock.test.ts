@@ -85,13 +85,13 @@ describe("MOCK_VAR_ES_99", () => {
     const port = MOCK_VAR_ES_99.portfolio!;
     close(port.var_dollars, port.var_return * port.covered_market_value);
     close(port.es_dollars, port.es_return * port.covered_market_value);
-    expect(port.var_return).toBeGreaterThan(MOCK_VAR_ES.portfolio!.var_return);
-    expect(port.es_return).toBeGreaterThanOrEqual(port.var_return);
+    expect(port.var_return).toBeLessThan(MOCK_VAR_ES.portfolio!.var_return); // signed: deeper = more negative
+    expect(port.es_return).toBeLessThanOrEqual(port.var_return);
     MOCK_VAR_ES_99.positions.forEach((p, i) => {
       close(p.var_dollars, p.var_return * p.market_value);
       close(p.es_dollars, p.es_return * p.market_value);
-      expect(p.es_return).toBeGreaterThanOrEqual(p.var_return);
-      expect(p.var_return).toBeGreaterThan(MOCK_VAR_ES.positions[i].var_return);
+      expect(p.es_return).toBeLessThanOrEqual(p.var_return);
+      expect(p.var_return).toBeLessThan(MOCK_VAR_ES.positions[i].var_return);
     });
   });
 
