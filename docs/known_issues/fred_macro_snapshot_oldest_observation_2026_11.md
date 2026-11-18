@@ -67,7 +67,23 @@ fredapi source and the FRED API documentation.
 - Test fakes now model FRED's ordering; regression tests are in
   `tests/test_fred_latest_observation_order.py`.
 
-## Open
-`execution/macro_snapshot.py` reads SAHMREALTIME from the `HistoricalStore` macro cache, but
-`fetch_macro_history` never fetches that series, so that read may always be empty. This was flagged
-during the fix and not verified.
+## Follow-up (PR #1189): the cached macro snapshot could never be built
+Confirmed. `execution/macro_snapshot.py::load_cached_macro_dto` needs VIXCLS, T10Y2Y, BAMLH0A0HYM2 and
+SAHMREALTIME from the `HistoricalStore` macro cache, whose only writer (`get_macro()`'s top-up, from
+`DataEngine.fetch_macro_history`) fetched eight series without SAHMREALTIME, and `get_macro` has no
+per-series fetch. So the loader returned None on every call, and its consumers (`execution/compose.py`'s
+fallback when the cycle's live macro DTO is missing, `execution/flatten_proposal.py`, `execution/kill_switch.py`
+activation) always ran with `RiskContext.macro=None`: the macro kill-switch, stress-scenario and HMM-regime
+checks were skipped there. `tests/test_macro_snapshot.py` hid it by seeding a hand-built frame that already
+had the column.
+
+- `fetch_macro_history` now also fetches SAHMREALTIME, inside the same `_bounded_fred_timeout` block and
+  client, in its own try/except: a failure drops only that column (WARNING) instead of the other eight.
+- The cache is topped up only by `get_macro()` callers (the data API's macro chart, `refresh_validations`),
+  never by the daemon, so a cached value can be months old. The loader now also returns None (WARNING naming
+  the series and its last observation) when a daily series' latest real observation is more than 7 days old
+  or SAHMREALTIME's is more than 70 (`_MAX_OBS_AGE_DAYS`), measured against its `now` argument. A stale value
+  is never presented as current. In practice the loader therefore still returns None unless the cache was
+  refreshed within the last week.
+- Tests: `tests/test_macro_snapshot_sahm_source.py` (the real writer against a fake FRED client, the
+  isolated SAHMREALTIME failure, the age limits and boundaries).
