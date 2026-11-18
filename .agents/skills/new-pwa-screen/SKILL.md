@@ -59,26 +59,29 @@ those PRs before they were caught.
    field renders "—" not "0"/"NaN"; empty-with-reason renders the reason;
    error/cold-start (404) renders the honest empty state.
 
-## Nav placement — the mobile-reachability trap
+## Nav placement — one NAV_ITEMS entry, everything else follows
 
-`BottomNav` (mobile) renders **only `NAV_ITEMS.slice(0, 3)`** — adding an
-entry to `NAV_ITEMS` does NOT make a screen reachable on mobile unless it's
-one of the first three, which you should essentially never reorder to force
-(it evicts something else). Three real doors exist; pick based on what kind
-of screen this is:
+`webapp/src/navigation.tsx`'s `NAV_ITEMS` is the single source for the
+desktop Sidebar, the mobile bottom bar's More sheet, the section hubs
+(`screens/SectionHub.tsx` renders its cards from `NAV_ITEMS` filtered by
+section) and the command palette. Adding a screen means ONE entry with:
 
-- **Read-only analytics/research screen** (no writes): a tile in
-  Marketplace's "Explore" row (`webapp/src/screens/Marketplace.tsx`) — the
-  door `/models`, `/calibration`, and `/sector-selection` all use. Also add a `NAV_ITEMS`
-  entry so desktop's sidebar (which renders the full list) reaches it too.
-- **Settings/config/write screen**: a link card under `/settings`
-  (`webapp/src/screens/Settings.tsx`'s `SectionCard` pattern) — the door
-  `/settings/strategy` uses. Every `.env`-write surface in this PWA lives
-  under Settings; don't put a write screen in top-level nav, it miscategorizes
-  it as research. No `NAV_ITEMS` change needed — Settings' `match: (p) =>
-  p.startsWith("/settings")` already highlights for a sub-route.
-- **Core top-level section**: a `NAV_ITEMS` entry in the first three slots —
-  rare; only for something as fundamental as Dashboard/Pilots/Activity.
+- `section`: `today` | `trade` | `strategies` | `research` | `system` |
+  `settings`. Pick by what the operator is doing: acting on money (trade),
+  judging a strategy (strategies), looking before acting (research), the
+  platform itself (system).
+- `ico`: a lucide icon no other entry uses (`src/navigation.test.ts` fails on a
+  duplicate or an inline SVG).
+- `description`: one line, no numbers — it is the hub card copy.
+- `match`: must make this the ONLY active item on its own path (tested).
+
+The mobile bar is fixed (Today, Trade, Strategies, Research, More); a new
+screen is reachable on mobile through its hub and the More sheet
+automatically — never reorder the bar to force it. Settings/config/write
+screens are a child route under `/settings` instead, and must be added to
+`SETTINGS_RAIL` in `screens/SettingsLayout.tsx` (a test parses `App.tsx` and
+fails on a settings route missing from the rail). If a screen's path ever
+moves, keep the old one working with an entry in `LEGACY_REDIRECTS`.
 
 ## Verification gates (all four, every time)
 

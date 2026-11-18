@@ -42,8 +42,7 @@ import { categoryColor, theme } from "../theme";
  * `<button>` or an `<a>`/`<Link>`) is invalid HTML and breaks keyboard/
  * screen-reader behavior. This component's own onClick/onKeyDown always
  * `stopPropagation()`, so it's safe to nest inside a non-native clickable
- * row (`role="button"` on a `div`/`section`, per TradingHub.tsx's existing
- * pattern) — but a call site that can't avoid a REAL ancestor `<button>`/
+ * row (`role="button"` on a `div`/`section`) — but a call site that can't avoid a REAL ancestor `<button>`/
  * `<a>` (e.g. `DeployableBadge` inside a Marketplace `<Link>` card) must not
  * use this component there at all; see `DeployableBadge`'s `interactive`
  * prop.

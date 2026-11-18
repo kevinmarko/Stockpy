@@ -255,7 +255,21 @@ already running (attach to it), a 423 means the kill switch is on.
 
 ### The web app — visual control panel
 
-The web app is a graphical front-end over the same pipeline. Its main screens:
+The web app is a graphical front-end over the same pipeline. Its screens are grouped into five
+sections: **Today** (`/`, plus the Activity feed), **Trade** (`/trade`: Agent, Live Trade Approvals,
+Paper Broker, Portfolio, Trade History, Retrospective Journal, Attribution, Commands), **Strategies**
+(`/strategies`: Strategy Health, Strategy Report Card, Strategy Insights, Strategy Matrix,
+Calibration), **Research** (`/research`: Pilots, Pilots Manager, Compare, Models, Forecasts, Forecast
+Backfill, Signal Breakdown, Sentiment Dynamics, Sector Selection, Search Attention, Data Explorer,
+Symbol Screener) and **System** (`/system`: Mission Control, Pipeline, Console, Universe Transparency,
+Report Library, Create Data App, your saved Data Apps, Help & Glossary), plus **Settings**. Each
+section heading in the desktop sidebar opens that section's hub, a page of cards for every screen in
+it. On a phone the bottom bar has Today, Trade, Strategies, Research and **More**; More lists every
+screen by section, System and Settings first. The old hub paths `/trading` and `/operations` redirect
+to `/trade` and `/system`. The AI chat toggle is at the foot of the desktop sidebar (a round button
+above the tab bar on a phone). A dot on the Settings entry (and on More, on a phone) means an app
+update is waiting or an AI capability needs attention. The Settings rail lists every settings page,
+grouped as General, Data, Trading and Models & AI. Its main screens:
 
 - **Today** (`/`) is the home screen and the first place to look each morning. It has four cards:
   - **Needs attention** lists each open item with a link to fix it: phone approvals waiting, a stale queue, the daemon down, the kill switch on, alerts and burn-in safety failures.
@@ -2137,8 +2151,8 @@ The **Retrospective Learning Loop** provides systematic post-mortem trade autops
 You can explore retrospective autopsies and cohort analytics through multiple interfaces:
 
 1. **Pilots PWA (Web Application)**:
-   - Navigate to **Trading > Retrospective Journal** (`/retrospective`) via the desktop sidebar or mobile "More" menu.
-   - Alternatively, open **Trading > Trading Hub** and select the "Retrospective Journal" card.
+   - Navigate to **Trade > Retrospective Journal** (`/retrospective`) via the desktop sidebar or mobile "More" menu.
+   - Alternatively, open the **Trade** hub (`/trade`) and select the "Retrospective Journal" card.
    - From the **Paper Broker** (`/paper-broker`) screen, click the "View Retrospective Journal →" link above the Closed Trades table or click the **Autopsy →** button on any closed trade row.
 2. **REST API**:
    - `GET /pilots/paper-broker/trades/{trade_id}/retrospective`: Fetch full post-mortem autopsy for a single trade.
