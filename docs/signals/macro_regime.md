@@ -266,3 +266,30 @@ and leaves MaxDD about the same. That fits the expected direction: more days in 
 little later. Every gate still passes with a wide margin, so the verdict does not change. The
 `signal_replay_balanced_blend` re-run from the same command is recorded in
 `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 re-run entry): also `deployable=True`.
+
+#### Addendum: how much of the move is the Sahm fix (A/B, 2026-11-18)
+
+The comparison above mixes several changes, so the 0.07 drop against the 2026-11-15 refresh is not
+all Sahm. A controlled A/B on the operator's machine separates it. Both arms ran at the same commit
+(`9bc70c3b8`) with the same FMP + FRED data and the same window (2005-01-01 → 2026-11-18). Only the
+worker count differed (4 vs 2), which changes scheduling, not results. Arm B swapped
+only `_sahm_from_unrate` back to the pre-#1187 formulas, wrote its reports to a separate folder, and
+recorded nothing in `validation_runs`.
+
+The pre-#1187 formulas, one per call site:
+- `macro_regime_pit`: a one-row UNRATE shift, then `ma3 - ma3.rolling(12).min()`.
+- The signal replay: no lag, the same window.
+
+| `macro_regime_pit` | Sharpe | PBO | DSR | MaxDD | `deployable` |
+|---|---|---|---|---|---|
+| B: old Sahm, everything else at `9bc70c3b8` | 0.804 | 0.000 | 0.99989 | 13.19% | True |
+| A: live Sahm (the re-run above) | 0.740 | 0.000 | 0.99966 | 13.68% | True |
+| **Effect of the Sahm fix alone (A − B)** | **−0.063** | 0 | −0.0002 | **+0.49 pp** | no flip |
+
+So about 0.063 of the drop is the Sahm fix. The remaining ~0.01 (0.81 on 2026-11-15 → 0.804 in arm B)
+comes from the other changes merged since that refresh and from three more trading days of data.
+
+Why the correct indicator scores lower: the input-impact table above shows the corrected Sahm turning
+the regime to RECESSION, or the kill switch on, on more days (2010-06, 2021-04, 2024-08/10). On net
+those extra defensive days cost return, so part of the earlier Sharpe came from the old formula's
+measurement error, not from the strategy. Which span contributed most was not measured.

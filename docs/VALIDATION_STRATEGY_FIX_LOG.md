@@ -3177,3 +3177,42 @@ were read from that run's saved reports (`reports/validation_macro_regime_pit_20
   inputs, Phase 2 scoring parity and the Sortino fix all at once, so this comparison cannot
   separate their effects. It only shows that the combined change did not hurt the gate.
 - The generated `reports/*.json` / `*.html` files are untracked and were not committed.
+
+### Addendum (2026-11-18): Sahm-only A/B attribution for the re-run above
+
+The entry above says its comparison cannot separate the Sahm fix from the other changes that landed
+since 2026-11-15. A controlled A/B on the operator's machine does. Both arms ran at `9bc70c3b8` with the
+same FMP + FRED data and window (2005-01-01 → 2026-11-18; arm A `--workers 4`, arm B 2 workers, which
+only changes scheduling, not results). Arm B swapped only
+`scripts/refresh_validations.py::_sahm_from_unrate` back to the pre-#1187 formula at each call site:
+- `_reconstruct_macro_regime_series`: a one-row UNRATE shift, then `ma3 - ma3.rolling(12).min()`.
+- `_build_replay_macro_dtos`: no lag, the same window.
+
+Arm B wrote to a separate reports folder and skipped `validation_runs`, so the live record still holds
+the real run. Everything else (the BAA10Y fallback, fail-closed DTOs, Phase 2 scoring parity, the
+Sortino fix, #1194's validation-unit changes) was identical in both arms.
+
+| Strategy | Arm | Sharpe | PBO | DSR | MaxDD | `deployable` |
+|---|---|---|---|---|---|---|
+| `macro_regime_pit` | B: old Sahm | 0.8038 | 0.000 | 0.99989 | 13.19% | True |
+| `macro_regime_pit` | A: live Sahm | 0.7405 | 0.000 | 0.99966 | 13.68% | True |
+| `signal_replay_balanced_blend` | B: old Sahm (unlagged) | 0.8680 | 0.000 | 0.99993 | 16.06% | True |
+| `signal_replay_balanced_blend` | A: live Sahm | 0.8712 | 0.000 | 0.99993 | 15.91% | True |
+
+**Reading:**
+- **`macro_regime_pit`:** the Sahm fix alone costs **−0.063 Sharpe** and **+0.49 pp MaxDD**. The other
+  changes and the three extra trading days account for the remaining ≈ −0.01 against the 2026-11-15
+  refresh (0.81 → 0.804). The corrected indicator turns the regime to RECESSION, or the kill switch
+  on, on more days (2010-06, 2021-04, 2024-08/10 in the #1187 input-impact table), and on net those
+  extra defensive days cost return. In other words, the old formula's understatement flattered this
+  backtest. Which of those spans contributed most was not measured.
+- **`signal_replay_balanced_blend`:** the Sahm fix (window plus removing ~1 month of lookahead) is
+  **+0.003 Sharpe** and **−0.14 pp MaxDD**, which is negligible. Removing the lookahead did not hurt it:
+  `macro_regime` is one module of several in the blend, so one month of early UNRATE was not where its
+  return came from. The other changes together moved it by ≈ −0.004 (0.872 → 0.868).
+- **Reproducibility:** the same command ran twice at this commit within seconds, once from this
+  session's separate worktree and once from the operator's checkout (the entry above). `macro_regime_pit`
+  matched to every printed digit. `signal_replay_balanced_blend` differed in the fourth decimal (Sharpe
+  0.87118 vs 0.87132; MaxDD identical). Both runs happened during market hours with an end date of
+  today, so the most likely cause is a different mid-session bar for 2026-11-18 in each fetch. That is
+  not verified. Running validation after the close avoids it.
