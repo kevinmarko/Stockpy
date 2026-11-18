@@ -34,3 +34,28 @@ none of them edits the same file.
 ## Verification
 The targeted tests per agent, then `make ci` (and `make local-ci ARGS="--profile quick"` if time
 allows), with the results pasted into the PR.
+
+# Round 3: the shared-field readers and the macro cache (operator-approved 2026-11-18)
+
+Source: the lead's review of the "still open" follow-ups, plus the question carried over from #1185
+(does `execution/macro_snapshot.py` read Sahm from a cache that never stores it? Confirmed: yes).
+
+| # | Finding | Owner | Files |
+|---|---------|-------|-------|
+| R3-1 | `load_cached_macro_dto` requires SAHMREALTIME, which the cache never stores, so it always returns None and the risk gate's macro checks skip on flatten proposals / compose | A (Opus) | `execution/macro_snapshot.py`, `macro_engine.py` (pure `sahm_from_unrate`), `data_engine.py` (series constant) |
+| R3-2 | The same loader has no staleness bound (`now` unused), `data_unavailable` or `macro_data_as_of` | A (Opus) | as above |
+| R3-3 | MCP `trigger_full_pipeline` step 3 drops Sahm's fallback flag, so it reports a placeholder `Sahm=0.0` as measured and feeds it to the kill switch | B (Sonnet) | `investyo_mcp_server.py` |
+| R3-4 | `main_orchestrator._fetch_macro_with_report` reads the racy `last_macro_raw_*` attributes after the fetch, and production_steps falls back to them (`frozenset()` = fail-open) | C (Sonnet) | `main_orchestrator.py`, `pipeline/production_steps.py`, `pipeline/advisory_inputs.py` |
+| R3-5 | Round 1/2 leftovers: NaN-truthy `or` chains in processing_engine, `from_raw_dict` None vs NaN, the hash-seed-dependent parity test tolerance; a sweep for other leftovers | D (Sonnet) | `processing_engine.py`, `dto_models.py`, `tests/test_live_queue_scoring_parity_phase1.py` |
+
+Design: Sahm in the cache path is derived from cached UNRATE through ONE pure function that
+`macro_engine`'s manual path also uses (no drift between the two, zero network). A cache that exists
+but is stale/partial produces `data_unavailable=True` (fails closed); no cache at all stays None.
+SAHMREALTIME is not added to `fetch_macro_history()` because that feeds the HMM's feature history.
+
+Documentation: `docs/architecture/execution.md` (macro_snapshot), `signal-engines.md` (Sahm),
+`observability-and-apis.md` (MCP), the FRED known-issue write-up (follow-up subsection), plus this
+plan, the walkthrough and the task tracker.
+
+Verification: each agent's targeted tests, then `make local-ci` on the final head, pasted into PR #1186
+before merging.

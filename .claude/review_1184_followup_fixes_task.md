@@ -10,6 +10,9 @@
 - [x] Round 2: 8 second-review findings fixed (A2/B2/C2)
 - [ ] Final `make ci` + `make local-ci --profile quick` green
 - [ ] Draft PR opened, subscribed
-- [ ] Follow-ups (not in this PR): move production_steps / main_orchestrator / MCP server to
-      `fetch_macro_raw_snapshot()`; FRED staleness bound; remaining NaN-truthy `or` chains in
-      processing_engine; tolerance in `test_live_queue_scoring_parity_phase1`
+- [x] FRED staleness bound (round 2)
+- [ ] Round 3 (plan section "Round 3"): cached macro DTO derives Sahm from UNRATE + staleness (A),
+      MCP full-pipeline Sahm fallback (B), orchestrator/production_steps snapshot reads (C),
+      leftovers sweep (D)
+- [ ] Final `make local-ci` green on the round-3 head, table in PR #1186
+- [ ] Merge PR #1186 (operator asked, 2026-11-18)
