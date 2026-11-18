@@ -29,6 +29,7 @@ import pandas as pd
 from validation.metrics import (
     profit_factor,
     sharpe_ratio,
+    sortino_ratio,
     ulcer_index,
     ulcer_performance_index,
     walk_forward_efficiency_ratio,
@@ -410,13 +411,10 @@ def run_walk_forward_analysis(
     agg_oos_upi = ulcer_performance_index(agg_oos_returns)
     agg_oos_dd = compute_max_drawdown(agg_oos_returns)
 
-    downside = agg_oos_returns[agg_oos_returns < 0]
-    downside_std = downside.std()
-    agg_sortino = (
-        float(agg_oos_returns.mean() / downside_std * np.sqrt(252))
-        if downside_std >= 1e-12
-        else (np.inf if agg_oos_returns.mean() > 0 else float("nan"))
-    )
+    # True downside deviation over all periods (validation.metrics.
+    # sortino_ratio). NaN when it is degenerate (no losing period): an
+    # unmeasured ratio, not the infinitely-good inf this used to report.
+    agg_sortino = sortino_ratio(agg_oos_returns, freq=252)
 
     agg_ann_return = float(agg_oos_returns.mean() * 252) if len(agg_oos_returns) > 0 else float("nan")
 

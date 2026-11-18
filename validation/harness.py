@@ -22,6 +22,7 @@ from validation.metrics import (
     run_cpcv_evaluation, sharpe_ratio, deflated_sharpe_ratio,
     probability_of_backtest_overfitting, infer_annualization_freq,
     describe_signal_sparsity, horizon_annualization_freq, overlap_path_scale,
+    sortino_ratio,
 )
 from validation.stress_scenarios import (
     StressResult,
@@ -1155,18 +1156,10 @@ class StrategyValidationHarness:
         # Standard Performance calculations
         sharpe = sharpe_ratio(full_returns, freq=inferred_freq)
 
-        # Sortino
-        downside_returns = full_returns[full_returns < 0]
-        downside_std = downside_returns.std()
-        # Same degenerate-std guard as validation.metrics.sharpe_ratio -- a
-        # near-zero (but not exactly zero) downside std is floating-point
-        # noise from a constant/near-constant downside series (e.g. an
-        # all-zero book after a flat per-day cost deduction), not real
-        # signal; dividing by it would explode into an absurd ratio.
-        sortino = (
-            (full_returns.mean() / downside_std * np.sqrt(inferred_freq))
-            if downside_std >= 1e-12 else np.nan
-        )
+        # Sortino: true downside deviation over all periods
+        # (validation.metrics.sortino_ratio, the one shared formula); NaN on
+        # a degenerate (< 1e-12) downside deviation, e.g. an all-zero book.
+        sortino = sortino_ratio(full_returns, freq=inferred_freq)
         
         # Max Drawdown — reuse the shared computation (returns NaN, not a
         # fabricated 0.0, on empty input; the Calmar guard below tolerates NaN).

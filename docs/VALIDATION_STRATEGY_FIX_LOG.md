@@ -3001,3 +3001,25 @@ Validation, 2026-11-18 entry).
   also declares its h-day outcome horizon (`freq = 252/h`, effective T). The
   backfill AUC/accuracy and the bridge's DSR/PBO can only get less optimistic;
   they change on the next backfill run.
+
+## 2026-11-18 — One Sortino formula everywhere (PENDING re-run: `sortino_drawdown`, `signal_replay_balanced_blend`)
+
+`validation.metrics.downside_deviation` (`sqrt(mean(min(r, 0)^2))` over all
+periods, Sortino & Price 1994) with `rolling_downside_deviation` and
+`sortino_ratio` is now the only implementation. Before this, the harness, the
+CPCV per-path metric, walk-forward, the numba backtest and both
+`refresh_validations` replay adapters took `std()` of the negative returns
+alone (a strategy losing exactly 1% every down day had "zero" downside risk),
+and regime diagnostics averaged the squared losses over the down days only
+(overstated by 1/√(share of down days)); walk-forward and the numba backtest
+also reported `inf` (and the numba path `0.0`) when there was no losing day
+-- now NaN, as is the numba hit rate with no closed trade. The live
+`processing_engine` Sortino already used the true formula (2026-11-18,
+scoring fixes) and now delegates here, unchanged. Sortino is not a
+deployability-gate metric, so no verdict moves from the reported Sortino
+itself; but two adapters TRADE on it -- `sortino_drawdown` (Sortino > 2.0) and
+`signal_replay_balanced_blend` (replays the live `sortino_drawdown` module) --
+so their recorded numbers predate the fix. Re-run:
+`python -m scripts.refresh_validations --strategies sortino_drawdown signal_replay_balanced_blend`.
+Tests: `tests/test_sortino_downside_deviation.py`.
+

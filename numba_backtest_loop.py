@@ -250,6 +250,7 @@ def compute_numba_backtest_metrics(
     import pandas as pd
     from validation.metrics import (
         sharpe_ratio,
+        sortino_ratio,
         profit_factor,
         ulcer_index,
         ulcer_performance_index,
@@ -266,19 +267,17 @@ def compute_numba_backtest_metrics(
     upi = ulcer_performance_index(returns, freq=freq)
     pf = profit_factor(returns)
 
-    # Downside Sortino
-    downside = returns[returns < 0]
-    downside_std = downside.std()
-    sortino = (
-        float(returns.mean() / downside_std * np.sqrt(freq))
-        if downside_std >= 1e-12 else (np.inf if returns.mean() > 0 else 0.0)
-    )
+    # Sortino on the true downside deviation (validation.metrics.sortino_ratio,
+    # the one shared formula). NaN when it is degenerate -- not the inf
+    # ("infinitely good") or 0.0 ("no edge") stand-ins this used to return.
+    sortino = sortino_ratio(returns, freq=freq)
 
     # Trade statistics
     closed_trades = trades_log[trades_log[:, 2] < 0]
     n_trades = len(closed_trades)
     winning_trades = closed_trades[closed_trades[:, 4] > 0]
-    hit_rate = float(len(winning_trades) / n_trades) if n_trades > 0 else 0.0
+    # No closed trade: the hit rate is unmeasured (NaN), not a 0% record.
+    hit_rate = float(len(winning_trades) / n_trades) if n_trades > 0 else float("nan")
 
     ann_return = float(returns.mean() * freq)
     calmar = float(ann_return / max_dd) if max_dd > 1e-6 else np.nan

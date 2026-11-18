@@ -138,6 +138,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from validation.metrics import rolling_downside_deviation
 from validation.thresholds import (
     PBO_MAX,
     DSR_MIN,
@@ -1154,12 +1155,13 @@ def _build_sortino_drawdown_adapter(
     daily_ret = spy_close.pct_change()
 
     avg_return = daily_ret.rolling(window).mean()
-    # Only ~half the values in each 504-row window survive the < 0 mask, so the
-    # default min_periods=window (504 NON-NaN values required) would never be met
-    # and every row would be NaN. min_periods=60 mirrors this codebase's existing
-    # "≥60-obs guard" convention (data/yahoo_fundamentals.py's Beta estimator) —
-    # enough downside observations for a meaningful deviation estimate.
-    downside_std = daily_ret.where(daily_ret < 0).rolling(window, min_periods=60).std()
+    # True downside deviation, sqrt(mean(min(r, 0)^2)) over ALL the window's
+    # returns -- the SAME formula the live signal's input uses
+    # (processing_engine -> validation.metrics.downside_deviation). It used to
+    # be std() of the negative returns alone, so this replay validated a
+    # different Sortino from the one the live signal trades on.
+    # min_periods=60 mirrors this codebase's "≥60-obs guard" convention.
+    downside_std = rolling_downside_deviation(daily_ret, window, min_periods=60)
     # NaN (never a fabricated 0.0) when downside deviation is zero/undefined —
     # mirrors signals/sortino_drawdown.py's "abstain on NaN" contract. 1e-12
     # (not an exact `> 0`) guards against a near-zero-but-nonzero downside_std
@@ -2241,7 +2243,9 @@ def _build_signal_replay_adapter(
 
         window = 504
         avg_return = ret.rolling(window).mean()
-        downside_std = ret.where(ret < 0).rolling(window, min_periods=60).std()
+        # True downside deviation over all the window's returns (see
+        # _build_sortino_drawdown_adapter).
+        downside_std = rolling_downside_deviation(ret, window, min_periods=60)
         # Same degenerate-std guard as _build_sortino_drawdown_adapter above.
         sortino = ((avg_return * 252.0) / (downside_std * np.sqrt(252.0))).where(downside_std >= 1e-12)
         rolling_peak = close.rolling(window, min_periods=1).max()

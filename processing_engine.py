@@ -101,12 +101,12 @@ def downside_deviation(returns: pd.Series) -> float:
     The old ``returns[returns < 0].std()`` measured the spread of the
     negative returns around their own mean, which is not the downside
     deviation and inflated the Sortino ratio (by ~17% on roughly normal
-    returns). NaN when there are no valid returns.
+    returns). NaN when there are no valid returns. Delegates to
+    ``validation.metrics.downside_deviation``, the one implementation every
+    Sortino in the codebase shares.
     """
-    r = pd.Series(returns, dtype=float).dropna()
-    if len(r) == 0:
-        return float("nan")
-    return float(np.sqrt(np.mean(np.minimum(r.to_numpy(), 0.0) ** 2)))
+    from validation.metrics import downside_deviation as _shared_downside_deviation
+    return _shared_downside_deviation(returns)
 
 
 class ProcessingEngine:

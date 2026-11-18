@@ -238,6 +238,50 @@ def effective_n_observations(
 _DEGENERATE_STD = 1e-12
 
 
+def downside_deviation(returns: Any) -> float:
+    """Downside deviation with target 0 over ALL periods (Sortino & Price
+    1994): ``sqrt(mean(min(r, 0)^2))``. NaN when there are no finite returns.
+
+    The ONE implementation every Sortino in this codebase uses (live
+    ``processing_engine``, the validation harness, CPCV paths, walk-forward,
+    the numba backtest, regime diagnostics and the ``refresh_validations``
+    signal-replay adapters). The formula used to be ``std()`` of the
+    NEGATIVE returns alone, which measures how much the losses vary around
+    their own mean, not how big they are: a strategy losing exactly 1% on
+    every down day had a "zero" downside deviation. Averaging over the down
+    days only (another variant) overstates it by 1/sqrt(share of down days).
+    """
+    r = pd.Series(returns, dtype=float)
+    r = r[np.isfinite(r.to_numpy())]
+    if len(r) == 0:
+        return float("nan")
+    return float(np.sqrt(np.mean(np.minimum(r.to_numpy(), 0.0) ** 2)))
+
+
+def rolling_downside_deviation(returns: pd.Series, window: int, min_periods: int) -> pd.Series:
+    """Rolling :func:`downside_deviation`: at each row, ``sqrt(mean(min(r,
+    0)^2))`` over the trailing ``window`` returns (at least ``min_periods``
+    of them, else NaN). Causal: row t reads only rows <= t."""
+    r = pd.Series(returns, dtype=float)
+    sq = np.minimum(r, 0.0) ** 2
+    return np.sqrt(sq.rolling(window, min_periods=min_periods).mean())
+
+
+def sortino_ratio(returns: Any, freq: float = 252) -> float:
+    """Annualized Sortino ratio: ``mean(r) / downside_deviation(r) *
+    sqrt(freq)``. NaN (never 0.0 or inf) when there are no returns or the
+    downside deviation is degenerate (< ``_DEGENERATE_STD``, e.g. no losing
+    period at all) -- an unmeasured ratio, not an infinitely good one."""
+    r = pd.Series(returns, dtype=float)
+    r = r[np.isfinite(r.to_numpy())]
+    if len(r) == 0:
+        return float("nan")
+    dd = downside_deviation(r)
+    if not np.isfinite(dd) or dd < _DEGENERATE_STD:
+        return float("nan")
+    return float(r.mean() / dd * np.sqrt(freq))
+
+
 def sharpe_ratio(returns: pd.Series, freq: int = 252) -> float:
     """
     Calculates the standard annualized Sharpe Ratio.
@@ -798,16 +842,9 @@ def run_cpcv_evaluation(
         per_path_max_dd.append(
             compute_max_drawdown(oos_returns * dd_scale if dd_scale != 1.0 else oos_returns)
         )
-        downside = oos_returns[oos_returns < 0]
-        downside_std = downside.std()
-        # Same degenerate-std guard as sharpe_ratio() above -- a near-zero
-        # (but not exactly zero) downside std is floating-point noise from a
-        # constant/near-constant downside series, not real signal.
-        sortino = (
-            (oos_returns.mean() / downside_std * np.sqrt(freq))
-            if downside_std >= 1e-12 else np.nan
-        )
-        per_path_sortino.append(sortino)
+        # True downside deviation over all periods (sortino_ratio); NaN on a
+        # degenerate one, as before.
+        per_path_sortino.append(sortino_ratio(oos_returns, freq=freq))
         trade_days = oos_returns != 0
         per_path_hit_rate.append(float((oos_returns[trade_days] > 0).mean()) if trade_days.any() else np.nan)
         per_path_avg_trade.append(float(oos_returns[trade_days].mean()) if trade_days.any() else np.nan)

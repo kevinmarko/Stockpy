@@ -132,3 +132,21 @@ frame from a real 5,000-row SPY fetch. See `docs/VALIDATION_STRATEGY_FIX_LOG.md`
 DSR=0.985, MaxDD=25.3%, `deployable=True` (unchanged conclusion; the ~10 additional months of
 2005-2006 data moved the point estimate slightly but not the gate outcome). See
 `docs/VALIDATION_STRATEGY_FIX_LOG.md`'s "FMP `historical_eod` 5,000-row cap fixed" entry.
+
+### 2026-11-18: the validation replay now uses the live Sortino formula — PENDING re-run
+
+The live input moved to the true downside deviation, `sqrt(mean(min(r, 0)^2))`
+over all periods, on 2026-11-18 (see the note near the top of this page). The
+replay adapter that validates this signal
+(`scripts/refresh_validations.py::_build_sortino_drawdown_adapter`) still used
+the old `std()` of the negative returns, so every recorded number on this page
+validated a different Sortino from the one the signal trades on. It now uses
+`validation.metrics.rolling_downside_deviation`, the same formula as the live
+`processing_engine` (pinned by
+`tests/test_sortino_downside_deviation.py::test_sortino_replay_adapter_matches_the_live_formula`).
+The two formulas give different values (the old one is not a scaled version of
+the new one), so which dates clear the Sortino > 2.0 reward changes and the
+verdict has to be re-measured (needs network):
+`python -m scripts.refresh_validations --strategies sortino_drawdown`.
+Status: **PENDING** until that run is recorded here.
+
