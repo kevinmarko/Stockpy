@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import pandas as pd
 
@@ -462,6 +462,31 @@ def _last_bar_date(df: Optional[pd.DataFrame]) -> Optional[str]:
         return None
 
 
+def _read_macro_snapshot(de: Any) -> Tuple[Dict[str, Any], Any, Optional[Dict[str, Optional[str]]]]:
+    """``(macro_raw, fabricated_keys, as_of)`` from one macro read of ``de``.
+
+    Uses ``de.fetch_macro_raw_snapshot()`` when it returns a real
+    ``data_engine.MacroRawSnapshot`` (``DataEngine``, ``MockDataEngine`` and
+    every ``IDataProvider``), so the three parts always belong to the same
+    fetch. Any other object (a hand-written test double, a ``MagicMock``)
+    gets the older path: ``fetch_macro_raw()`` and then the
+    ``last_macro_raw_*`` attributes, read exactly as before. ``as_of`` is None
+    unless it is a dict.
+    """
+    from data_engine import MacroRawSnapshot
+
+    fetch_snapshot = getattr(de, "fetch_macro_raw_snapshot", None)
+    if callable(fetch_snapshot):
+        snapshot = fetch_snapshot()
+        if isinstance(snapshot, MacroRawSnapshot):
+            as_of = snapshot.as_of if isinstance(snapshot.as_of, dict) else None
+            return snapshot.values, snapshot.fabricated_keys, as_of
+    macro_raw = de.fetch_macro_raw()
+    fabricated_keys = getattr(de, "last_macro_raw_fabricated_keys", frozenset())
+    as_of = getattr(de, "last_macro_raw_as_of", None)
+    return macro_raw, fabricated_keys, as_of if isinstance(as_of, dict) else None
+
+
 def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
     """Fetch FRED macro data and build MacroEconomicDTO with HMM probability.
 
@@ -516,17 +541,16 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
         # refit every single cycle.
         me = get_macro_engine(fred_key)
         de = me.data_engine
-        macro_raw = de.fetch_macro_raw()
         # Populated-but-fabricated blind spot: de.fetch_macro_raw()'s hardcoded
         # emergency fallback populates EVERY key with a benign literal, so
         # macro_killswitch_data_unavailable()'s plain presence check alone
         # would report "available" even during a total FRED outage. See
-        # data_engine.py::fetch_macro_raw_detailed()'s docstring.
-        macro_raw_fabricated_keys = getattr(de, "last_macro_raw_fabricated_keys", frozenset())
-        # Reporting-only: the observation date behind each FRED value.
-        macro_data_as_of = getattr(de, "last_macro_raw_as_of", None)
-        if not isinstance(macro_data_as_of, dict):
-            macro_data_as_of = None
+        # data_engine.py::fetch_macro_raw_detailed()'s docstring. The values,
+        # the fabricated keys and the reporting-only observation dates all
+        # come from ONE read (_read_macro_snapshot): ``de`` is shared across
+        # cycles and callers, so its last_macro_raw_* attributes can belong to
+        # a different, overlapping fetch.
+        macro_raw, macro_raw_fabricated_keys, macro_data_as_of = _read_macro_snapshot(de)
 
         # SPY history for the HMM regime detector now routes through
         # HistoricalStore.get_bars() (mirroring fetch_bars_for_universe's

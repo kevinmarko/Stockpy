@@ -32,6 +32,17 @@ from pipeline.context import RunContext
 from pipeline.production_steps import MacroStep
 
 
+def _fred_order(series, limit=None, sort_order="asc"):
+    """Like FRED's series/observations: ``sort_order`` (default ``asc``)
+    then ``limit`` rows of that order, returned in API order."""
+    rows = series.sort_index()
+    if sort_order == "desc":
+        rows = rows.iloc[::-1]
+    if limit is not None:
+        rows = rows.iloc[: int(limit)]
+    return rows
+
+
 class _FakeFred:
     """Minimal stand-in for fredapi.Fred with a controllable get_series."""
 
@@ -39,10 +50,10 @@ class _FakeFred:
         self._series_map = series_map or {}
         self._raise_on = raise_on or set()
 
-    def get_series(self, series_id, limit=None):
+    def get_series(self, series_id, limit=None, sort_order="asc"):
         if series_id in self._raise_on:
             raise RuntimeError(f"FRED unavailable for {series_id}")
-        return self._series_map.get(series_id, pd.Series(dtype=float))
+        return _fred_order(self._series_map.get(series_id, pd.Series(dtype=float)), limit, sort_order)
 
 
 class _FakeEngineWithFred:

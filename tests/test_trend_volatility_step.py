@@ -29,12 +29,23 @@ from pipeline.context import RunContext
 from pipeline.production_steps import TrendVolatilityStep
 
 
+def _fred_order(series, limit=None, sort_order="asc"):
+    """Like FRED's series/observations: ``sort_order`` (default ``asc``)
+    then ``limit`` rows of that order, returned in API order."""
+    rows = series.sort_index()
+    if sort_order == "desc":
+        rows = rows.iloc[::-1]
+    if limit is not None:
+        rows = rows.iloc[: int(limit)]
+    return rows
+
+
 class _FakeFred:
     def __init__(self, series_map=None):
         self._series_map = series_map or {}
 
-    def get_series(self, series_id, limit=None):
-        return self._series_map.get(series_id, pd.Series(dtype=float))
+    def get_series(self, series_id, limit=None, sort_order="asc"):
+        return _fred_order(self._series_map.get(series_id, pd.Series(dtype=float)), limit, sort_order)
 
 
 class _FakeEngineWithFred:

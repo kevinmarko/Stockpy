@@ -10,6 +10,7 @@
 import copy
 import logging
 import datetime
+import math
 from typing import Dict, Any, FrozenSet, Optional, List, Tuple
 import numpy as np
 import pandas as pd
@@ -18,7 +19,7 @@ import pandera.pandas as pa
 from pandera.typing import Series, DateTime
 
 # Core project imports
-from data_engine import DataEngine
+from data_engine import DataEngine, latest_finite_fred_observation
 from dto_models import MacroEconomicDTO
 from regime.hmm_regime import HMMRegimeDetector, build_feature_matrix
 
@@ -107,10 +108,39 @@ def macro_killswitch_data_unavailable(
     ``getattr(de, "last_macro_raw_fabricated_keys", frozenset())`` after a
     plain ``fetch_macro_raw()`` call). Default ``frozenset()`` reproduces
     every pre-existing call site's behavior exactly.
+
+    A value that is present but not a finite number (NaN -- FRED's "."
+    missing-observation marker as fredapi parses it --, +/-inf, a
+    non-numeric string, a bool) counts as missing too: every killSwitch
+    comparison against NaN is False, so letting it through would fail the
+    gate OPEN.
     """
     if any(k in fabricated_keys for k in keys):
         return True
-    return any(k not in macro_raw or macro_raw.get(k) is None for k in keys)
+    return any(k not in macro_raw or not is_finite_macro_value(macro_raw.get(k)) for k in keys)
+
+
+def is_finite_macro_value(value: Any) -> bool:
+    """True only for a real, finite number (int/float/numpy scalar or a
+    numeric string). None, NaN, +/-inf, bools and anything ``float()`` can't
+    read are False. Never raises."""
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _finite_or_placeholder(value: Any, placeholder: float) -> float:
+    """``float(value)`` when it is a finite number, else ``placeholder``.
+
+    Only for run_macro_killswitch's output frame, where a missing key has
+    always been written as the placeholder with ``data_unavailable=True``
+    beside it; a non-finite value is the same case (and a NaN would also
+    fail MacroDataSchema's non-null columns and crash the call).
+    """
+    return float(value) if is_finite_macro_value(value) else placeholder
 
 
 # ==============================================================================
@@ -319,10 +349,15 @@ class MacroEngine:
 
         try:
             # Dual-path verification: First try to fetch the pre-computed FRED Sahm indicator
+            # The newest finite observation: a bare limit=N would return
+            # FRED's N OLDEST rows (default sort_order=asc), and a trailing
+            # "." would read as NaN (see latest_finite_fred_observation).
             try:
-                sahm_series = self.data_engine.fred.get_series('SAHMREALTIME', limit=5)
-                if sahm_series is not None and not sahm_series.empty:
-                    return float(sahm_series.iloc[-1]), False
+                sahm_value, _ = latest_finite_fred_observation(
+                    self.data_engine.fred, 'SAHMREALTIME',
+                )
+                if sahm_value is not None:
+                    return sahm_value, False
             except Exception as e:
                 logger.debug(f"Direct SAHMREALTIME fetch omitted: {e}. Computing manually.")
 
@@ -343,6 +378,10 @@ class MacroEngine:
                 return fallback_val, True
 
             sahm_indicator = ma3.iloc[-1] - min_ma3.iloc[-1]
+            if not is_finite_macro_value(sahm_indicator):
+                # A missing month inside the trailing windows leaves NaN:
+                # not a reading, so report the fallback (fail closed).
+                return fallback_val, True
             return float(sahm_indicator), False
 
         except Exception as e:
@@ -382,8 +421,10 @@ class MacroEngine:
             macro_raw, keys=REGIME_CRITICAL_MACRO_KEYS, fabricated_keys=fabricated_keys,
         )
 
-        yield_curve = float(macro_raw.get('T10Y2Y', 0.5))
-        credit_spread = float(macro_raw.get('BAMLH0A0HYM2', 3.5))
+        # A missing or non-finite value takes the placeholder; data_unavailable
+        # (computed above with the same finiteness rule) is then True.
+        yield_curve = _finite_or_placeholder(macro_raw.get('T10Y2Y'), 0.5)
+        credit_spread = _finite_or_placeholder(macro_raw.get('BAMLH0A0HYM2'), 3.5)
 
         # Determine Market Regime with relaxed thresholds and compound logic
         if (yield_curve < -0.25 and credit_spread > 6.0) or sahm_rule_val >= 0.6:

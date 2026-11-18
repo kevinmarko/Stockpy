@@ -401,6 +401,35 @@ class TestCalculateFundamentalMetrics:
         assert row["Symbol"] == "AAPL"
         assert row["sector"] == "Technology"
 
+    def test_nan_regular_market_price_falls_back_to_previous_close(self, engine):
+        # NaN is truthy: `a or b` used to pick the NaN and block the measured
+        # previousClose.
+        dto = _fund_dto(price=150.0)
+        dto.raw_info["regularMarketPrice"] = float("nan")
+        dto.raw_info["previousClose"] = 148.0
+        result = engine.calculate_fundamental_metrics({"AAPL": dto})
+        assert result["AAPL"]["Price_Fund"] == 148.0
+
+    def test_nan_candidates_fall_through_to_dto_price(self, engine):
+        dto = _fund_dto(price=150.0)
+        dto.raw_info["regularMarketPrice"] = float("nan")
+        dto.raw_info["previousClose"] = 0.0
+        result = engine.calculate_fundamental_metrics({"AAPL": dto})
+        assert result["AAPL"]["Price_Fund"] == 150.0
+
+    def test_all_prices_missing_is_nan_not_zero_and_ticker_kept(self, engine):
+        dto = _fund_dto(price=None)
+        dto.raw_info["regularMarketPrice"] = float("nan")
+        dto.raw_info["previousClose"] = None
+        result = engine.calculate_fundamental_metrics({"AAPL": dto})
+        assert "AAPL" in result  # per-ticker try/except must not drop it
+        assert math.isnan(result["AAPL"]["Price_Fund"])
+        # compile_dashboard falls back to the technical price for NaN.
+        df = engine.compile_dashboard(
+            {"AAPL": {"Price_Tech": 99.0}}, result, {"Regime": "RISK ON"}
+        )
+        assert df[df["Symbol"] == "AAPL"].iloc[0]["Price"] == 99.0
+
     def test_none_dto_is_skipped(self, engine):
         dtos = {"AAPL": _fund_dto(), "MISSING": None}
         result = engine.calculate_fundamental_metrics(dtos)

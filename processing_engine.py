@@ -28,6 +28,15 @@ from config import COLUMN_SCHEMA, get_internal_keys
 from settings import settings
 
 
+def _finite_or_none(v) -> Optional[float]:
+    """``float(v)`` when ``v`` is a measured finite number, else None.
+
+    Single module-level helper (reuses ``FundamentalDataDTO.is_reported``) for
+    the fundamentals price selection and the short-interest proxy.
+    """
+    return float(v) if FundamentalDataDTO.is_reported(v) else None
+
+
 def _finite_or_nan(value) -> float:
     """``float(value)`` when it is a finite number, else NaN.
 
@@ -521,11 +530,21 @@ class ProcessingEngine:
                                 "ProcessingEngine[%s]: HistoricalStore fundamentals "
                                 "overlay failed: %s (continuing with DTO).", ticker, _exc,
                             )
-                price = float(
-                    info.get('regularMarketPrice')
-                    or info.get('previousClose')
-                    or dto.price
-                    or 0.0
+                # First candidate that is MEASURED (finite) and positive.
+                # `a or b or c` treats NaN as truthy (FMP sets missing price
+                # fields to NaN) and a trailing `or 0.0` fabricated a $0 price;
+                # none usable -> NaN (CONSTRAINT #4), which every downstream
+                # use below degrades to NaN/False rather than raising.
+                price = next(
+                    (
+                        f for f in (
+                            _finite_or_none(info.get('regularMarketPrice')),
+                            _finite_or_none(info.get('previousClose')),
+                            _finite_or_none(dto.price),
+                        )
+                        if f is not None and f > 0
+                    ),
+                    float('nan'),
                 )
 
                 # F-01 FIX: Dead inline Gordon block removed.
@@ -558,15 +577,9 @@ class ProcessingEngine:
                     # count as ONE share, scaling the proxy by ~1e9. Not
                     # measurable -> None, which calculate_institutional_velocity
                     # reports as NaN (CONSTRAINT #4; display-only column).
-                    def _finite(v):
-                        try:
-                            f = float(v)
-                        except (TypeError, ValueError):
-                            return None
-                        return f if math.isfinite(f) else None
-                    short_prior = _finite(info.get('sharesShortPriorMonth'))
-                    short_curr  = _finite(info.get('sharesShort'))
-                    shares_out  = _finite(info.get('sharesOutstanding'))
+                    short_prior = _finite_or_none(info.get('sharesShortPriorMonth'))
+                    short_curr  = _finite_or_none(info.get('sharesShort'))
+                    shares_out  = _finite_or_none(info.get('sharesOutstanding'))
                     inst_change = (
                         (short_prior - short_curr) / shares_out
                         if short_prior is not None and short_curr is not None

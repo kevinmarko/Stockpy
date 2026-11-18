@@ -124,7 +124,7 @@ class AdvancedResearchEngine:
         except Exception:
             return float('nan')
 
-    # EXPLANATION: Estimate the payback period based on compounded dividend growth, handling scale mismatches.
+    # EXPLANATION: Estimate the payback period based on compounded dividend growth (annual_div in dollars per share).
     def calculate_dividend_payback_horizon(self, price: float, annual_div: float, dgr_5y: float) -> float:
         r"""
         [Topic 25] Dividend Payback Horizon (DPH).
@@ -138,6 +138,12 @@ class AdvancedResearchEngine:
         storing 0.0 for "not reported") fell through the loop and reported a
         fabricated 40-year horizon (CONSTRAINT #4). A MEASURED non-positive
         dividend or price keeps the 99.0 "never pays back" sentinel.
+
+        ``annual_div`` MUST be dollars per share (not a yield fraction or
+        percent) in the same currency as ``price``. The legacy "scaling
+        mismatch auto-correction" (``annual_div > price*0.5`` -> rescale as a
+        percent) was removed: callers pass dollars, so it corrupted every
+        high-yield input (a $6 dividend on a $10 stock became $0.60).
         """
         def _measured(x) -> bool:
             try:
@@ -150,12 +156,6 @@ class AdvancedResearchEngine:
         if annual_div <= 0 or price <= 0:
             return 99.0 # Infinite horizon fallback
             
-        # --- FIX: Scaling mismatch auto-correction ---
-        # If annual_div was mistakenly passed as the Yield Percentage (e.g., 5.0 for 5%), 
-        # it would instantly trigger a 1-year payback. Convert it back to a dollar amount.
-        if annual_div > price * 0.5: 
-            annual_div = (annual_div / 100.0) * price
-
         g = max(-0.2, min(0.15, dgr_5y)) # Clamp growth rate between -20% and +15%
         cumulative_payout = 0.0
         current_div = annual_div
@@ -507,9 +507,9 @@ if __name__ == "__main__":
     dragged_val = engine.calculate_real_yield_drag(adjusted_val)
     print(f"✅ Real Yield Dragged Valuation: ${dragged_val:.2f} (Macro inflation pressure accounted for)")
     
-    # Verify Dividend Payback Horizon with Auto-Scaling (Passing 5.0% instead of $0.52 cash)
-    payback = engine.calculate_dividend_payback_horizon(price=10.50, annual_div=5.0, dgr_5y=0.04)
-    print(f"✅ Compounded Capital Recovery Horizon: {payback:.1f} Years (Auto-scaled % input)")
+    # Verify Dividend Payback Horizon (annual_div is dollars per share)
+    payback = engine.calculate_dividend_payback_horizon(price=10.50, annual_div=0.52, dgr_5y=0.04)
+    print(f"✅ Compounded Capital Recovery Horizon: {payback:.1f} Years (dollar dividend input)")
     
     # Verify Leverage Missing Data Override
     leverage = engine.calculate_leverage_distress_factor(sector="Financial", debt_to_equity=0.0)

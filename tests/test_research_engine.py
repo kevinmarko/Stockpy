@@ -151,7 +151,7 @@ class TestInstitutionalVelocityKnownAnswer:
 # =============================================================================
 class TestDividendPaybackHorizonKnownAnswer:
     def test_flat_growth_counts_years_to_recover_cost(self, engine):
-        # g=0, price=100, div=30 (< price*0.5 so no auto-scale): cumulative 30,60,90,120
+        # g=0, price=100, div=30: cumulative 30,60,90,120
         # → first ≥100 at year 4.
         assert engine.calculate_dividend_payback_horizon(100.0, 30.0, 0.0) == 4.0
 
@@ -174,6 +174,11 @@ class TestDividendPaybackHorizonKnownAnswer:
     def test_unmeasured_input_is_nan_not_a_fabricated_horizon(self, engine, price, div, g):
         # Before 2026-11-17 a NaN yield fell through the loop and reported 40.0.
         assert math.isnan(engine.calculate_dividend_payback_horizon(price, div, g))
+
+    def test_high_yield_dollar_input_is_not_rescaled(self, engine):
+        # annual_div is DOLLARS: $6 on a $10 stock, g=0 -> 6, 12 >= 10 at
+        # year 2. The removed legacy heuristic turned this into $0.60 (~13y).
+        assert engine.calculate_dividend_payback_horizon(10.0, 6.0, 0.0) == 2.0
 
     def test_measured_non_payer_keeps_the_never_pays_back_sentinel(self, engine):
         assert engine.calculate_dividend_payback_horizon(100.0, 0.0, 0.05) == 99.0

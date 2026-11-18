@@ -11,6 +11,7 @@ It provides both the live DataEngine and the deterministic MockDataEngine.
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import socket
 import pandas as pd
 import numpy as np
@@ -41,11 +42,72 @@ def _iso_date_or_none(value: Any) -> Optional[str]:
 
 
 def _observation_date(series: Any) -> Optional[str]:
-    """The index date of a FRED series' last observation, or None."""
+    """The index date of a FRED series' last observation, or None.
+
+    None unless the index is a real ``DatetimeIndex``: a positional index is
+    not a date, and ``pd.Timestamp(2)`` would read as 1970-01-01 (never guess).
+    """
     try:
+        if not isinstance(series.index, pd.DatetimeIndex):
+            return None
         return _iso_date_or_none(series.index[-1])
     except Exception:
         return None
+
+
+#: How many of a FRED series' most recent observations the current-snapshot
+#: read asks for. FRED marks a missing observation with "." (fredapi turns it
+#: into NaN): a market holiday for the daily series, or a skipped release
+#: such as UNRATE's October 2025 gap. Ten is enough to step past those to the
+#: newest real reading.
+FRED_SNAPSHOT_WINDOW = 10
+
+
+def latest_finite_fred_observation(
+    fred: Any, series_id: str, window: int = FRED_SNAPSHOT_WINDOW,
+) -> Tuple[Optional[float], Optional[str]]:
+    """The newest finite observation of a FRED series: ``(value, as_of)``.
+
+    Returns ``(None, None)`` when the window holds no finite observation (an
+    empty response, or every value missing). A fetch error propagates to the
+    caller, which decides how to degrade.
+
+    ``fredapi.Fred.get_series`` passes extra keyword arguments straight into
+    the FRED ``series/observations`` URL, and FRED's default ``sort_order``
+    is ``asc``. A bare ``limit=N`` therefore returns the N OLDEST
+    observations (T10Y2Y from 1976, UNRATE from 1948), not the latest. The
+    call asks for ``sort_order='desc'`` so the window is the newest N rows.
+    fredapi builds its Series in the order the API returns rows, so the
+    result is newest-first; ``sort_index()`` puts it in date order whichever
+    order comes back, and the last row is then the newest. ``as_of`` is the
+    date of that row, the value actually used.
+    """
+    raw = fred.get_series(series_id, limit=int(window), sort_order="desc")
+    if raw is None:
+        return None, None
+    series = pd.to_numeric(pd.Series(raw), errors="coerce")
+    series = series[np.isfinite(series.to_numpy(dtype=float))].sort_index()
+    if series.empty:
+        return None, None
+    return float(series.iloc[-1]), _observation_date(series)
+
+
+@dataclass(frozen=True)
+class MacroRawSnapshot:
+    """One current-snapshot macro read, with its own bookkeeping.
+
+    ``values`` is the dict ``fetch_macro_raw()`` returns; ``fabricated_keys``
+    are the keys of ``values`` holding a placeholder rather than a real
+    reading; ``as_of`` maps each key to the ISO date of the observation its
+    value came from (None for a placeholder). All three come from the same
+    fetch, so a caller reading them never pairs one fetch's values with
+    another fetch's flags or dates, which the ``last_macro_raw_*`` instance
+    attributes on a shared engine cannot promise.
+    """
+
+    values: Dict[str, Any]
+    fabricated_keys: FrozenSet[str] = frozenset()
+    as_of: Dict[str, Optional[str]] = field(default_factory=dict)
 
 
 @contextmanager
@@ -89,6 +151,25 @@ class IDataProvider(ABC):
     def fetch_macro_raw(self) -> Dict[str, Any]:
         """Fetches raw macroeconomic indicators (e.g., FRED indicators)."""
         pass
+
+    def fetch_macro_raw_snapshot(self) -> "MacroRawSnapshot":
+        """``fetch_macro_raw()`` plus the fabricated keys and observation
+        dates of that same read, as one ``MacroRawSnapshot``.
+
+        Default for providers that only implement ``fetch_macro_raw()``: it
+        reads the optional ``last_macro_raw_fabricated_keys`` /
+        ``last_macro_raw_as_of`` attributes right after the call (empty when
+        a provider has neither). ``DataEngine`` and ``MockDataEngine``
+        override it so the snapshot never depends on those attributes.
+        """
+        values = self.fetch_macro_raw()
+        fabricated = getattr(self, "last_macro_raw_fabricated_keys", frozenset())
+        as_of = getattr(self, "last_macro_raw_as_of", None)
+        return MacroRawSnapshot(
+            values=values,
+            fabricated_keys=frozenset(fabricated or ()),
+            as_of=dict(as_of) if isinstance(as_of, dict) else {},
+        )
 
     @abstractmethod
     def fetch_macro_history(self) -> pd.DataFrame:
@@ -208,13 +289,13 @@ class DataEngine(IDataProvider):
         Pulls macroeconomic indices from FRED (unchanged, still the primary,
         higher-quality unrevised-vintage source where it works).
 
-        Thin, byte-identical delegate over fetch_macro_raw_detailed() -- kept
+        Thin, byte-identical delegate over fetch_macro_raw_snapshot() -- kept
         for every existing caller/test that only wants the plain dict. See
         fetch_macro_raw_detailed()'s docstring for the fabrication-tracking
         this method's callers may want (self.last_macro_raw_fabricated_keys
         is set as a side effect of this call too).
         """
-        return self.fetch_macro_raw_detailed()[0]
+        return self.fetch_macro_raw_snapshot().values
 
     def fetch_macro_raw_detailed(self) -> Tuple[Dict[str, Any], FrozenSet[str]]:
         """Same computation as fetch_macro_raw, but also reports which of the
@@ -234,6 +315,25 @@ class DataEngine(IDataProvider):
         the result) can still recover this signal afterward via
         getattr(de, "last_macro_raw_fabricated_keys", frozenset()).
 
+        Thin delegate over fetch_macro_raw_snapshot(), which also carries
+        the observation dates and is the race-free way to read all three.
+        """
+        snapshot = self.fetch_macro_raw_snapshot()
+        return snapshot.values, snapshot.fabricated_keys
+
+    def fetch_macro_raw_snapshot(self) -> MacroRawSnapshot:
+        """The current FRED macro snapshot with its fabricated keys and
+        observation dates, all from this one read (see ``MacroRawSnapshot``).
+
+        Each FRED series is read with ``latest_finite_fred_observation``: the
+        newest finite observation among the most recent
+        ``FRED_SNAPSHOT_WINDOW``, dated by that observation. A series that
+        returns no finite observation counts as a failed fetch of that
+        series, never as a NaN reading: for T10Y2Y / BAMLH0A0HYM2 / UNRATE
+        the whole FRED snapshot falls through to the fallbacks below, as any
+        FRED error does; for VIXCLS the VIX-only placeholder applies and
+        VIXCLS is reported fabricated.
+
         When settings.FMP_MACRO_ENABLED is True (default False -- a complete
         no-op) AND the FRED snapshot above could not be produced at all, this
         falls back to data/fmp_macro.py's fetch_treasury_curve /
@@ -243,7 +343,18 @@ class DataEngine(IDataProvider):
         BOTH FRED and (if enabled) FMP fail to improve on the hardcoded
         snapshot does that fabricated dict apply, and that case is logged at
         WARNING (CONSTRAINT #4 known exception, last resort).
+
+        Also sets ``self.last_macro_raw_fabricated_keys`` /
+        ``self.last_macro_raw_as_of`` for callers that still read them.
         """
+        snapshot = self._compute_macro_raw_snapshot()
+        self.last_macro_raw_fabricated_keys = snapshot.fabricated_keys
+        self.last_macro_raw_as_of = dict(snapshot.as_of)
+        return snapshot
+
+    def _compute_macro_raw_snapshot(self) -> MacroRawSnapshot:
+        """The computation behind fetch_macro_raw_snapshot(); touches no
+        instance state."""
         fred_result: Optional[Dict[str, Any]] = None
         fred_as_of: Dict[str, Optional[str]] = {}
         vix_fabricated = False
@@ -255,15 +366,24 @@ class DataEngine(IDataProvider):
                 # Bounded (2026-08): fredapi has no per-call timeout of its
                 # own -- see _bounded_fred_timeout's docstring.
                 with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
-                    _s = self.fred.get_series('T10Y2Y', limit=1)
-                    t10y2y, fred_as_of['T10Y2Y'] = _s.iloc[-1], _observation_date(_s)
-                    _s = self.fred.get_series('BAMLH0A0HYM2', limit=1)
-                    oas, fred_as_of['BAMLH0A0HYM2'] = _s.iloc[-1], _observation_date(_s)
-                    _s = self.fred.get_series('UNRATE', limit=1)
-                    unrate, fred_as_of['UNRATE'] = _s.iloc[-1], _observation_date(_s)
+                    readings: Dict[str, float] = {}
+                    for series_id in ('T10Y2Y', 'BAMLH0A0HYM2', 'UNRATE'):
+                        value, as_of = latest_finite_fred_observation(self.fred, series_id)
+                        if value is None:
+                            # No finite observation: a failed fetch of this
+                            # series, handled like any other FRED error.
+                            raise ValueError(
+                                f"FRED {series_id}: no finite observation in the "
+                                f"latest {FRED_SNAPSHOT_WINDOW}"
+                            )
+                        readings[series_id], fred_as_of[series_id] = value, as_of
                     try:
-                        _s = self.fred.get_series('VIXCLS', limit=5).dropna()
-                        vix, fred_as_of['VIXCLS'] = _s.iloc[-1], _observation_date(_s)
+                        vix, fred_as_of['VIXCLS'] = latest_finite_fred_observation(self.fred, 'VIXCLS')
+                        if vix is None:
+                            raise ValueError(
+                                f"FRED VIXCLS: no finite observation in the "
+                                f"latest {FRED_SNAPSHOT_WINDOW}"
+                            )
                     except Exception:
                         # A narrower, silent VIX-only sub-fallback INSIDE an
                         # otherwise-successful FRED read: T10Y2Y/OAS/UNRATE are
@@ -276,9 +396,9 @@ class DataEngine(IDataProvider):
                         vix_fabricated = True
                         fred_as_of['VIXCLS'] = None
                 fred_result = {
-                    'T10Y2Y': float(t10y2y),
-                    'BAMLH0A0HYM2': float(oas),
-                    'UNRATE': float(unrate),
+                    'T10Y2Y': float(readings['T10Y2Y']),
+                    'BAMLH0A0HYM2': float(readings['BAMLH0A0HYM2']),
+                    'UNRATE': float(readings['UNRATE']),
                     'VIXCLS': float(vix),
                 }
             except Exception as e:
@@ -286,9 +406,11 @@ class DataEngine(IDataProvider):
 
         if fred_result is not None:
             fabricated: FrozenSet[str] = frozenset({'VIXCLS'}) if vix_fabricated else frozenset()
-            self.last_macro_raw_fabricated_keys = fabricated
-            self.last_macro_raw_as_of = {k: fred_as_of.get(k) for k in fred_result}
-            return fred_result, fabricated
+            return MacroRawSnapshot(
+                values=fred_result,
+                fabricated_keys=fabricated,
+                as_of={k: fred_as_of.get(k) for k in fred_result},
+            )
 
         # FRED could not serve a full snapshot. Flag-off (the default) is a
         # byte-identical no-op: return the EXACT hardcoded dict FRED-failure
@@ -296,10 +418,11 @@ class DataEngine(IDataProvider):
         # ZERO FMP network activity.
         if not getattr(settings, "FMP_MACRO_ENABLED", False):
             fallback = dict(self._MACRO_HARDCODED_FALLBACK)
-            fabricated = frozenset(self._MACRO_HARDCODED_FALLBACK.keys())
-            self.last_macro_raw_fabricated_keys = fabricated
-            self.last_macro_raw_as_of = {k: None for k in fallback}
-            return fallback, fabricated
+            return MacroRawSnapshot(
+                values=fallback,
+                fabricated_keys=frozenset(self._MACRO_HARDCODED_FALLBACK.keys()),
+                as_of={k: None for k in fallback},
+            )
 
         result = dict(self._MACRO_HARDCODED_FALLBACK)
         fabricated_keys = set(self._MACRO_HARDCODED_FALLBACK.keys())
@@ -343,10 +466,9 @@ class DataEngine(IDataProvider):
                 "placeholder macro values (known CONSTRAINT #4 exception, "
                 "last resort)." + suffix
             )
-        fabricated = frozenset(fabricated_keys)
-        self.last_macro_raw_fabricated_keys = fabricated
-        self.last_macro_raw_as_of = fmp_as_of
-        return result, fabricated
+        return MacroRawSnapshot(
+            values=result, fabricated_keys=frozenset(fabricated_keys), as_of=fmp_as_of,
+        )
 
     def fetch_macro_history(self) -> pd.DataFrame:
         """
@@ -660,6 +782,13 @@ class MockDataEngine(IDataProvider):
 
     def fetch_macro_raw(self) -> Dict[str, Any]:
         return self.preset_macro
+
+    def fetch_macro_raw_snapshot(self) -> MacroRawSnapshot:
+        """``fetch_macro_raw()``'s fixture dict, with nothing fabricated and no
+        observation dates (see the attributes set in ``__init__``). Goes
+        through ``self.fetch_macro_raw()`` so a test that patches that method
+        on an instance still controls the snapshot."""
+        return MacroRawSnapshot(values=self.fetch_macro_raw(), fabricated_keys=frozenset(), as_of={})
 
     def fetch_macro_history(self) -> pd.DataFrame:
         """Deterministic synthetic VIXCLS/T10Y2Y history for tests -- long enough

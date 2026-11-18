@@ -38,6 +38,17 @@ from macro_engine import (
 # Fixtures / helpers
 # ============================================================================
 
+def _fred_order(series, limit=None, sort_order="asc"):
+    """Like FRED's series/observations: ``sort_order`` (default ``asc``)
+    then ``limit`` rows of that order, returned in API order."""
+    rows = series.sort_index()
+    if sort_order == "desc":
+        rows = rows.iloc[::-1]
+    if limit is not None:
+        rows = rows.iloc[: int(limit)]
+    return rows
+
+
 class _FakeFred:
     """Minimal stand-in for fredapi.Fred with a controllable get_series."""
 
@@ -45,10 +56,10 @@ class _FakeFred:
         self._series_map = series_map or {}
         self._raise_on = raise_on or set()
 
-    def get_series(self, series_id, limit=None):
+    def get_series(self, series_id, limit=None, sort_order="asc"):
         if series_id in self._raise_on:
             raise RuntimeError(f"FRED unavailable for {series_id}")
-        return self._series_map.get(series_id, pd.Series(dtype=float))
+        return _fred_order(self._series_map.get(series_id, pd.Series(dtype=float)), limit, sort_order)
 
 
 class _FakeEngineWithFred:
@@ -164,6 +175,32 @@ class TestCalculateSahmRuleDetailed:
         assert value == 0.0
         assert used_fallback is True
 
+    def test_direct_sahmrealtime_uses_newest_dated_observation_not_oldest(self):
+        """FRED's default order is ascending, so a bare ``limit`` returned
+        SAHMREALTIME's 1959 values. The newest observation is the one used."""
+        idx = pd.DatetimeIndex(["1959-12-01", "1960-01-01", "2026-09-01", "2026-10-01"])
+        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.0, 0.03, 0.4, 0.63], index=idx)})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        value, used_fallback = me._calculate_sahm_rule_detailed()
+        assert value == 0.63
+        assert used_fallback is False
+
+    def test_direct_sahmrealtime_trailing_nan_uses_newest_finite(self):
+        idx = pd.DatetimeIndex(["2026-08-01", "2026-09-01", "2026-10-01"])
+        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.3, 0.4, float("nan")], index=idx)})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        assert me._calculate_sahm_rule_detailed() == (0.4, False)
+
+    def test_nan_unrate_computation_reports_fallback_used(self):
+        """A missing month inside the trailing windows leaves the computed
+        Sahm value NaN: reported as the fallback, never as a reading."""
+        unrate_values = [4.0] * 13 + [float("nan"), 5.5]
+        idx = pd.date_range("2024-01-01", periods=len(unrate_values), freq="MS")
+        fred = _FakeFred(series_map={"UNRATE": pd.Series(unrate_values, index=idx)},
+                         raise_on={"SAHMREALTIME"})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        assert me._calculate_sahm_rule_detailed(fallback_val=0.0) == (0.0, True)
+
     def test_calculate_sahm_rule_is_a_byte_identical_delegate(self):
         """calculate_sahm_rule() must return exactly the float half of
         _calculate_sahm_rule_detailed()'s tuple across every path above --
@@ -277,6 +314,18 @@ class TestRunMacroKillswitch:
         as a real "not stressed" measurement -- market_regime is forced to
         RECESSION and data_unavailable is reported True."""
         df = engine.run_macro_killswitch({}, sahm_rule_val=0.0)
+        assert df["market_regime"].iloc[0] == "RECESSION"
+        assert df["data_unavailable"].iloc[0] == True  # noqa: E712
+
+    @pytest.mark.parametrize("key", ["T10Y2Y", "BAMLH0A0HYM2"])
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), "n/a"])
+    def test_non_finite_macro_value_fails_closed_without_raising(self, engine, key, bad):
+        """A present-but-NaN reading (FRED's "." marker) is missing data, not
+        a measurement: data_unavailable=True and the regime fails closed. It
+        must not crash the schema check (NaN in a non-null column) either."""
+        raw = {"T10Y2Y": 1.0, "BAMLH0A0HYM2": 2.0}
+        raw[key] = bad
+        df = engine.run_macro_killswitch(raw, sahm_rule_val=0.0)
         assert df["market_regime"].iloc[0] == "RECESSION"
         assert df["data_unavailable"].iloc[0] == True  # noqa: E712
 
