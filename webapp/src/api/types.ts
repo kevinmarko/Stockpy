@@ -3994,7 +3994,8 @@ export interface PaperBrokerOrder {
   symbol: string;
   side: "BUY" | "SELL";
   qty: number;
-  price: number;
+  // The fill price; null for an unfilled/rejected order (never 0.0).
+  price: number | null;
   status: "filled" | "pending" | "cancelled" | "rejected";
   filled_qty: number;
   filled_avg_price: number | null;

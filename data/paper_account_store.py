@@ -2278,7 +2278,7 @@ class PaperAccountStore:
                     "symbol": po.symbol,
                     "side": po.side.upper(),
                     "qty": po.qty,
-                    "price": po.filled_avg_price or 0.0,
+                    "price": po.filled_avg_price,  # None when unfilled/rejected, never $0.00
                     "status": po.status,
                     "filled_qty": po.filled_qty,
                     "filled_avg_price": po.filled_avg_price,

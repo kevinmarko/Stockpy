@@ -126,6 +126,52 @@ describe("PaperBroker", () => {
     expect(screen.getByText("10.00%")).toBeInTheDocument(); // realized P&L %
   });
 
+  it("a rejected order with a null price renders '—', never '$0.00'", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 100000, cash: 100000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerClosedTrades).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([
+      {
+        order_id: "rej_1",
+        symbol: "TSLA",
+        side: "BUY",
+        qty: 10000,
+        price: null,
+        status: "rejected",
+        filled_qty: 0,
+        filled_avg_price: null,
+        created_at: "2026-11-17T15:02:00Z",
+        strategy_id: "main_pipeline",
+        pilot_id: null,
+        experiment_arm: null,
+      },
+      {
+        order_id: "fill_1",
+        symbol: "AAPL",
+        side: "BUY",
+        qty: 10,
+        price: 227.5,
+        status: "filled",
+        filled_qty: 10,
+        filled_avg_price: 227.5,
+        created_at: "2026-11-17T15:01:00Z",
+        strategy_id: "main_pipeline",
+        pilot_id: null,
+        experiment_arm: null,
+      },
+    ]);
+
+    render(
+      <MemoryRouter>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId("paper-order-price-rej_1")).toHaveTextContent("—");
+    expect(screen.getByTestId("paper-order-price-fill_1")).toHaveTextContent("$227.50");
+    expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
+  });
+
   it("opens reset modal and calls reset", async () => {
     vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({
       equity: 105000,

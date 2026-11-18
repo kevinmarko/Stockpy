@@ -12981,7 +12981,25 @@ function ensureMockPaperAccountSeeded(): void {
   }
 }
 let paperPositions: PaperBrokerPosition[] = [];
-let paperOrders: PaperBrokerOrder[] = [];
+// Honesty fixture: a REJECTED order (insufficient buying power) has no fill,
+// so data/paper_account_store.py::get_full_orders returns price null and
+// filled_avg_price null -- the Orders table must render "—", never "$0.00".
+let paperOrders: PaperBrokerOrder[] = [
+  {
+    order_id: "mock_rejected_tsla_1",
+    symbol: "TSLA",
+    side: "BUY",
+    qty: 10000,
+    price: null,
+    status: "rejected",
+    filled_qty: 0,
+    filled_avg_price: null,
+    created_at: "2026-11-17T15:02:00Z",
+    strategy_id: "main_pipeline",
+    pilot_id: null,
+    experiment_arm: null,
+  },
+];
 let paperClosedTrades: PaperBrokerClosedTrade[] = MOCK_RETROSPECTIVE_TRADES.map(t => ({
   trade_id: t.trade_id,
   strategy_id: t.strategy_id,
