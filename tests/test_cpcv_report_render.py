@@ -80,3 +80,30 @@ def test_validation_harness_renders_cpcv_report(tmp_path, monkeypatch):
     # The general validation report must still be rendered unchanged.
     validation_files = glob.glob(str(tmp_path / "validation_cpcv_report_render_test_*.html"))
     assert len(validation_files) == 1
+
+
+def _render_cpcv_template(paths, ann_freq):
+    import jinja2
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader("reports"), autoescape=True)
+    return env.get_template("cpcv_report.html.j2").render(
+        dsr=0.5, pbo=0.2, mean_oos_sharpe=1.0, n_trials=3, paths=paths,
+        distribution=[1.0], ann_freq=ann_freq,
+    )
+
+
+def test_cpcv_report_annualizes_with_the_run_frequency_not_252():
+    # Four 21-day returns averaging 1% each, annualized with 252/21 = 12
+    # observations a year: 0.01 * 12 = 12.00%. The old hard-coded 252 gave 252.00%.
+    paths = [{"path_id": 0, "sharpe": 1.0, "params": "p",
+              "returns": [0.01, 0.02, 0.0, 0.01]}]
+    html = _render_cpcv_template(paths, ann_freq=12.0)
+    assert "12.00%" in html
+    assert "252.00%" not in html
+
+
+def test_cpcv_report_unknown_frequency_or_empty_path_is_na():
+    full = [{"path_id": 0, "sharpe": 1.0, "params": "p", "returns": [0.01]}]
+    empty = [{"path_id": 1, "sharpe": 0.0, "params": "p", "returns": []}]
+    assert "N/A" in _render_cpcv_template(full, ann_freq=None)
+    # An empty path used to divide by zero inside the template.
+    assert "N/A" in _render_cpcv_template(empty, ann_freq=252.0)

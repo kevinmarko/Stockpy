@@ -679,11 +679,14 @@ def run_cpcv_evaluation(
             continue
         selected_oos_returns.extend(selected_test_returns.tolist())
     all_oos_returns = pd.Series(selected_oos_returns)
-    skew = all_oos_returns.skew() if len(all_oos_returns) > 2 else 0.0
-    kurt = all_oos_returns.kurtosis() + 3.0 if len(all_oos_returns) > 2 else 3.0 # convert to non-excess
-
-    if np.isnan(skew): skew = 0.0
-    if np.isnan(kurt): kurt = 3.0
+    # Higher moments need >= 3 (skew) / >= 4 (kurtosis) observations. When
+    # they are unmeasurable they stay NaN -- DSR is then NaN and the gate
+    # fails closed -- instead of the old normal-distribution stand-ins
+    # (skew 0, kurtosis 3), which assumed away exactly the fat tails DSR
+    # exists to penalize (2026-11-18). pandas returns NaN below those counts
+    # and for a constant series. Non-excess kurtosis = pandas' excess + 3.
+    skew = float(all_oos_returns.skew()) if len(all_oos_returns) > 2 else float("nan")
+    kurt = float(all_oos_returns.kurtosis()) + 3.0 if len(all_oos_returns) > 3 else float("nan")
 
     # Observed Sharpe ratio is the mean OOS Sharpe of the selected strategy.
     # NaN-aware: a path where the selected trial's OOS Sharpe itself came out
@@ -941,16 +944,25 @@ def walk_forward_efficiency_ratio(is_returns: pd.Series, oos_returns: pd.Series)
     Target:
         WFE > 0.50 confirms that the strategy edge remains stable and does not
         substantially decay out-of-sample.
+
+    Unmeasurable cases are NaN, never a stand-in (2026-11-18; they used to
+    return 0.0 -- "the edge fully decayed" -- or a capped 1.0):
+
+    * either profit factor NaN (no returns): NaN;
+    * IS profit factor ~0 (no in-sample gains -- no edge to retain): NaN;
+    * IS profit factor inf (no in-sample losses -- no finite baseline): NaN;
+    * OOS profit factor inf with a finite IS one (no out-of-sample losses):
+      inf, the same convention ``profit_factor`` itself uses.
     """
     pf_is = profit_factor(is_returns)
     pf_oos = profit_factor(oos_returns)
 
-    if np.isnan(pf_is) or np.isnan(pf_oos) or pf_is <= 1e-6:
-        return 0.0
-    if np.isinf(pf_is):
-        return 1.0 if not np.isinf(pf_oos) and pf_oos > 1.0 else 0.0
+    if np.isnan(pf_is) or np.isnan(pf_oos):
+        return float("nan")
+    if np.isinf(pf_is) or pf_is <= 1e-6:
+        return float("nan")
     if np.isinf(pf_oos):
-        return 1.0
+        return float("inf")
 
     return float(pf_oos / pf_is)
 

@@ -1611,6 +1611,15 @@ class StrategyValidationHarness:
         env = jinja2.Environment(loader=loader, autoescape=True)
         template = env.get_template(template_file)
 
+        # Annualize the per-path mean return with the frequency the CPCV run
+        # actually used (observations per year: the sampling interval, or
+        # 252/h for a declared return horizon -- persisted in dsr_inputs),
+        # not a hard-coded 252, which overstated it for any adapter sampled
+        # less than daily. None (unknown) -> the template shows N/A.
+        ann_freq = None
+        if isinstance(getattr(report, "dsr_inputs", None), dict):
+            ann_freq = _json_float(report.dsr_inputs.get("freq"))
+
         html_out = template.render(
             dsr=report.dsr,
             pbo=report.pbo,
@@ -1618,6 +1627,7 @@ class StrategyValidationHarness:
             n_trials=report.n_trials,
             paths=report.paths,
             distribution=report.distribution.tolist(),
+            ann_freq=ann_freq,
         )
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

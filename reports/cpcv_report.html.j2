@@ -282,7 +282,7 @@
                     <tr>
                         <th>Path ID (Test Splits)</th>
                         <th>OOS Sharpe Ratio</th>
-                        <th>OOS Mean Return</th>
+                        <th>OOS Mean Return (annualized)</th>
                         <th>Strategy Config Parameters</th>
                     </tr>
                 </thead>
@@ -293,7 +293,7 @@
                         <td style="color: {% if path.sharpe >= 0 %}var(--success-color){% else %}var(--danger-color){% endif %};">
                             {{ "%.2f"|format(path.sharpe) }}
                         </td>
-                        <td>{{ "%.2f"|format(path.returns|sum / path.returns|length * 252 * 100) }}%</td>
+                        <td>{% if ann_freq is not none and path.returns|length > 0 %}{{ "%.2f"|format(path.returns|sum / path.returns|length * ann_freq * 100) }}%{% else %}N/A{% endif %}</td>
                         <td><code>{{ path.params }}</code></td>
                     </tr>
                     {% endfor %}

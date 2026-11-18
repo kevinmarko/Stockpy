@@ -318,3 +318,27 @@ def test_survivorship_label_says_cumulative(capsys):
     out = capsys.readouterr().out
     assert "cumulative" in out
     assert "annualized bias" not in out
+
+
+def test_cpcv_dsr_is_nan_not_normal_moments_when_oos_too_short():
+    """With too few OOS observations to measure skew/kurtosis, DSR used the
+    normal-distribution stand-ins (0, 3). It is now NaN (the gate fails
+    closed) -- and with enough observations the measured moments are used."""
+    from validation.metrics import run_cpcv_evaluation
+
+    idx = pd.bdate_range("2021-01-01", periods=10)
+    X = pd.DataFrame({"f": np.arange(10.0)}, index=idx)
+    y = pd.Series(0.0, index=idx)
+
+    def fn_short(X_tr, y_tr, X_te, y_te):
+        # Exactly one OOS return per path -> 3 pooled per strategy at most.
+        mk = lambda s: pd.Series([s], index=X_te.index[:1])
+        return [{"params": "a", "train_returns": pd.Series([0.01, -0.005, 0.02], index=X_tr.index[:3]),
+                 "test_returns": mk(0.01)},
+                {"params": "b", "train_returns": pd.Series([0.0, 0.01, -0.01], index=X_tr.index[:3]),
+                 "test_returns": mk(-0.01)}]
+
+    res = run_cpcv_evaluation(fn_short, X, y, n_splits=3, n_test_splits=1)
+    assert res["paths"], "expected CPCV paths"
+    assert np.isnan(res["dsr_inputs"]["kurtosis"])
+    assert np.isnan(res["dsr"])
