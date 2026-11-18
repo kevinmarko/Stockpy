@@ -11120,50 +11120,31 @@ export const mockApi = {
       // never a fabricated 0, and never silently absent from the list.
       "news_catalyst",
     ];
-    // Believable static settings.SIGNAL_WEIGHTS stand-ins -- not fetched
-    // from the real config (the mock has no live Python process to import
-    // from), but a plausible per-module weight so the tooltip's "Absolute
-    // Config Weight" line has something real-looking to show.
-    const CONFIG_WEIGHTS: Record<string, number> = {
-      timeseries_momentum: 0.12,
-      cross_sectional_momentum: 0.1,
-      multifactor: 0.15,
-      macd_momentum: 0.08,
-      rsi2_mean_reversion: 0.06,
-      news_catalyst: 0.05,
+    // mean_abs_contribution is in SCORE POINTS, like the live endpoint
+    // (api/metrics_api.py::_signal_importance): mean(|score| * weight) with
+    // score in [-1, 1] and the settings.SIGNAL_WEIGHTS defaults (10-45
+    // points per module), so a value is at most that module's weight. The
+    // live rows carry only name / mean_abs_contribution / n_symbols_scored,
+    // so this fixture carries nothing else either (no normalized share or
+    // config weight the real backend never sends).
+    const DEFAULT_WEIGHTS: Record<string, number> = {
+      timeseries_momentum: 15,
+      cross_sectional_momentum: 15,
+      multifactor: 15,
+      macd_momentum: 15,
+      rsi2_mean_reversion: 10,
     };
     const rows: SignalImportanceRow[] = names.map((name) => {
       if (name === "news_catalyst") {
-        return {
-          name,
-          mean_abs_contribution: null,
-          n_symbols_scored: 0,
-          normalized_contribution: null,
-          config_weight: CONFIG_WEIGHTS[name] ?? null,
-        };
+        return { name, mean_abs_contribution: null, n_symbols_scored: 0 };
       }
+      const weight = DEFAULT_WEIGHTS[name] ?? 10;
       return {
         name,
-        mean_abs_contribution: +(rng() * 8).toFixed(2),
+        mean_abs_contribution: +(weight * (0.15 + 0.7 * rng())).toFixed(2),
         n_symbols_scored: Math.max(1, requested.length - Math.floor(rng() * 2)),
-        config_weight: CONFIG_WEIGHTS[name] ?? null,
       };
     });
-    // normalized_contribution = each row's mean_abs_contribution divided by
-    // the sum of all non-null mean_abs_contribution values, so the non-null
-    // rows sum to ~1.0 -- computed AFTER the raw values above are fixed, not
-    // interleaved with them, so the denominator is stable regardless of
-    // rounding order.
-    const totalContribution = rows.reduce(
-      (sum, r) => sum + (r.mean_abs_contribution ?? 0),
-      0,
-    );
-    for (const r of rows) {
-      r.normalized_contribution =
-        r.mean_abs_contribution == null || totalContribution <= 0
-          ? null
-          : +(r.mean_abs_contribution / totalContribution).toFixed(4);
-    }
     rows.sort(
       (a, b) =>
         (b.mean_abs_contribution ?? -1) - (a.mean_abs_contribution ?? -1),

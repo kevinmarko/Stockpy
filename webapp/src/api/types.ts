@@ -2661,22 +2661,14 @@ export interface SignalBreakdown {
  */
 export interface SignalImportanceRow {
   name: string;
-  // mean(|score * weight|) across symbols where this module scored — `null`
-  // when n_symbols_scored is 0 (never a fabricated 0, which would read as
-  // "definitely unimportant" rather than "no data this batch").
+  // mean(|score * weight|) across symbols where this module scored, in
+  // SCORE POINTS (score in [-1, 1] x a settings.SIGNAL_WEIGHTS entry of
+  // ~10-45) -- not a fraction or a percent. `null` when n_symbols_scored is
+  // 0 (never a fabricated 0, which would read as "definitely unimportant"
+  // rather than "no data this batch"). The live endpoint sends only these
+  // three fields per row (no normalized share, no config weight).
   mean_abs_contribution: number | null;
   n_symbols_scored: number;
-  // `mean_abs_contribution` normalized so every non-null row in a batch
-  // sums to ~1.0 -- a relative "share of total contribution" figure the
-  // absolute mean_abs_contribution alone doesn't give. Optional/undefined
-  // on a backend that hasn't been updated to serve it yet; `null` under the
-  // same condition mean_abs_contribution is null (nothing to normalize).
-  normalized_contribution?: number | null;
-  // The static settings.SIGNAL_WEIGHTS entry for this module -- a DIFFERENT
-  // number from mean_abs_contribution (a measured, symbol-averaged
-  // score*weight): this is the configured absolute weight itself. Optional/
-  // undefined on a backend that hasn't been updated to serve it yet.
-  config_weight?: number | null;
 }
 
 /**

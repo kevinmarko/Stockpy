@@ -19,8 +19,8 @@ import SignalDriverWeights, { SignalDriverTooltip, type SHAPFeature } from "./Si
 describe("SignalDriverWeights", () => {
   it("renders the chart section for a fixed data prop, bypassing the live fetch", () => {
     const data: SHAPFeature[] = [
-      { name: "timeseries_momentum", value: 5.2, normalizedContribution: 0.62, configWeight: 0.12 },
-      { name: "multifactor", value: 3.1, normalizedContribution: 0.38, configWeight: 0.15 },
+      { name: "timeseries_momentum", value: 5.2 },
+      { name: "multifactor", value: 3.1 },
     ];
     render(<SignalDriverWeights data={data} />);
     expect(screen.getByTestId("signal-driver-weights-chart")).toBeInTheDocument();
@@ -35,24 +35,21 @@ describe("SignalDriverWeights", () => {
     ).toBeInTheDocument();
   });
 
-  it("tooltip shows both Normalized Contribution and Absolute Config Weight when config_weight is present", () => {
-    const point: SHAPFeature = {
-      name: "timeseries_momentum",
-      value: 5.2,
-      normalizedContribution: 0.62,
-      configWeight: 0.12,
-    };
+  it("tooltip shows the value in score points, never x100 as a percent", () => {
+    // mean_abs_contribution is |score| x weight (weights ~10-45 points), so
+    // 36 points used to render as "3600.0%".
+    const point: SHAPFeature = { name: "macro_regime", value: 36 };
     render(<SignalDriverTooltip active payload={[{ payload: point }]} />);
-    expect(screen.getByText("timeseries_momentum")).toBeInTheDocument();
-    expect(screen.getByText(/Mean \|Contribution\|: 520\.0%/)).toBeInTheDocument();
-    expect(screen.getByText(/Normalized Contribution: 62\.0%/)).toBeInTheDocument();
-    expect(screen.getByText(/Absolute Config Weight: 0\.120/)).toBeInTheDocument();
+    expect(screen.getByText("macro_regime")).toBeInTheDocument();
+    expect(screen.getByText(/Mean \|Contribution\|: 36\.00 points/)).toBeInTheDocument();
+    expect(screen.queryByText(/3600/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/%/)).not.toBeInTheDocument();
   });
 
-  it("tooltip omits the normalized/config-weight lines when neither is present, never fabricating a value", () => {
+  it("tooltip never shows a normalized share or config weight the live endpoint does not send", () => {
     const point: SHAPFeature = { name: "macd_momentum", value: 2.0 };
     render(<SignalDriverTooltip active payload={[{ payload: point }]} />);
-    expect(screen.getByText("macd_momentum")).toBeInTheDocument();
+    expect(screen.getByText(/2\.00 points/)).toBeInTheDocument();
     expect(screen.queryByText(/Normalized Contribution/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Absolute Config Weight/)).not.toBeInTheDocument();
   });
