@@ -173,6 +173,27 @@ class TestPitAudit:
         body = client.get("/validation/pit-audit?symbol=AAPL&date=2024-06-01").json()
         assert body["verdict"] == "UNVERIFIABLE" and body["error"] == "db"
 
+    def test_errored_fail_is_unverifiable_not_lookahead(self, monkeypatch):
+        """validation.pit_fundamentals fails closed with verdict FAIL when the
+        audit itself errors; the display route must not show that as a
+        detected look-ahead."""
+        import validation.pit_fundamentals as pf
+
+        crashed = pf.PITAuditResult(
+            symbol="AAPL", decision_date="2024-06-01", verdict="FAIL",
+            fields_checked=[], reason="Audit raised an unexpected exception: bad row",
+            error="bad row",
+        )
+        monkeypatch.setattr(pf, "audit_from_historical_store", mock.Mock(return_value=crashed))
+        body = client.get("/validation/pit-audit?symbol=AAPL&date=2024-06-01").json()
+        assert body["verdict"] == "UNVERIFIABLE" and body["passed"] is False
+        assert body["error"] == "bad row"
+
+    def test_real_lookahead_fail_without_error_stays_fail(self):
+        _seed(_store())
+        body = client.get("/validation/pit-audit?symbol=AAPL&date=2024-02-15").json()
+        assert body["verdict"] == "FAIL" and body["error"] is None
+
     def test_never_500(self, monkeypatch):
         monkeypatch.setattr(pit_validation, "pit_audit", mock.Mock(side_effect=RuntimeError("x")))
         resp = client.get("/validation/pit-audit?symbol=AAPL&date=2024-06-01")

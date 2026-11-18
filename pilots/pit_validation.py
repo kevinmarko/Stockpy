@@ -169,6 +169,13 @@ def pit_audit(symbol: str, decision_date: str, *, db_path: Optional[str] = None)
         return base
 
     verdict = str(getattr(result, "verdict", "UNVERIFIABLE") or "UNVERIFIABLE")
+    error = _str_or_none(getattr(result, "error", None))
+    if verdict == "FAIL" and error is not None:
+        # validation.pit_fundamentals fails CLOSED with verdict FAIL when the
+        # audit itself errors (unparsable date, unexpected exception) — right
+        # for a gate, wrong for a display: an operator reads FAIL as "look-ahead
+        # detected". A crashed audit verified nothing either way.
+        verdict = "UNVERIFIABLE"
     base.update({
         "symbol": str(getattr(result, "symbol", sym) or sym).upper(),
         "decision_date": str(getattr(result, "decision_date", decision_date)),
@@ -178,6 +185,6 @@ def pit_audit(symbol: str, decision_date: str, *, db_path: Optional[str] = None)
         "report_date_source_key": _str_or_none(getattr(result, "report_date_source_key", None)),
         "fields_checked": [str(f) for f in (getattr(result, "fields_checked", None) or [])],
         "reason": str(getattr(result, "reason", "") or ""),
-        "error": _str_or_none(getattr(result, "error", None)),
+        "error": error,
     })
     return base

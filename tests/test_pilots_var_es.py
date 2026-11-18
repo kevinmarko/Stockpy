@@ -234,6 +234,38 @@ class TestVarEsRoute:
         assert body["available"] is False and "boom" in body["reason"]
         assert var_es_mod._cache == {}
 
+    def test_unavailable_result_is_not_cached_so_a_new_snapshot_shows_at_once(self):
+        """No snapshot yet -> unavailable; the daemon then stores one. The next
+        request must measure it, not repeat the cached 'no snapshot' for 300 s."""
+        first = client.get("/risk/var-es").json()
+        assert first["available"] is False and "no stored" in first["reason"]
+        assert var_es_mod._cache == {}
+        store = _store()
+        store._upsert_bars("AAA", _bars(400, seed=1), source="test")
+        _seed_snapshot(store, {"AAA": (10, 100.0)})
+        second = client.get("/risk/var-es").json()
+        assert second["available"] is True and second["cached"] is False
+
+    def test_snapshot_read_failure_is_reported_as_a_failure_not_cold_state(self, monkeypatch):
+        """latest_account_snapshot used to swallow every error into None, so a
+        locked or corrupt DB read as 'no stored Robinhood account snapshot'."""
+        import data.historical_store as hs
+
+        real = hs.HistoricalStore.latest_account_snapshot
+
+        def _locked(self, *, raise_on_error=False):
+            exc = RuntimeError("database is locked")
+            if raise_on_error:
+                raise exc
+            return None
+
+        monkeypatch.setattr(hs.HistoricalStore, "latest_account_snapshot", _locked)
+        body = client.get("/risk/var-es").json()
+        assert body["available"] is False
+        assert "read failed" in body["reason"] and "database is locked" in body["reason"]
+        assert "no stored" not in body["reason"]
+        assert real is not None
+
     def test_route_survives_helper_crash(self, monkeypatch):
         monkeypatch.setattr(var_es_mod, "var_es_view", mock.Mock(side_effect=RuntimeError("x")))
         resp = client.get("/risk/var-es")

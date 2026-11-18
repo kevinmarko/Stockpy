@@ -670,7 +670,7 @@ def fetch_account_snapshot(
             _db_error: Optional[Exception] = None
             try:
                 from data.historical_store import HistoricalStore
-                _db_snap = HistoricalStore().latest_account_snapshot()
+                _db_snap = HistoricalStore().latest_account_snapshot(raise_on_error=True)
                 if _db_snap is not None:
                     return _db_snap
             except Exception as _exc:

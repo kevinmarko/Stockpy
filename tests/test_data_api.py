@@ -1009,9 +1009,13 @@ def _real_fetch_with_empty_stores(monkeypatch, tmp_path, *, db=None, cache_text=
     import data.historical_store as hs
     import data.robinhood_portfolio as rp
 
-    def _latest(self):
+    def _latest(self, *, raise_on_error=False):
+        # Mirrors the real method: an error is re-raised only when asked,
+        # otherwise swallowed into None.
         if isinstance(db, Exception):
-            raise db
+            if raise_on_error:
+                raise db
+            return None
         return db
 
     monkeypatch.setattr(hs.HistoricalStore, "latest_account_snapshot", _latest)

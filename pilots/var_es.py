@@ -156,10 +156,12 @@ def _compute(confidence: float, lookback: int, db_path: Optional[str]) -> Dict[s
         return out
 
     try:
-        snap = store.latest_account_snapshot()
+        snap = store.latest_account_snapshot(raise_on_error=True)
     except Exception as exc:  # noqa: BLE001
+        # A read FAILURE, not "nothing stored": say so (CONSTRAINT #4).
         logger.warning("var_es_view: account snapshot read failed: %s", exc)
-        snap = None
+        out["reason"] = f"account snapshot read failed ({type(exc).__name__}: {exc})"
+        return out
     if snap is None:
         out["reason"] = (
             "no stored Robinhood account snapshot (positions unknown); "
@@ -325,6 +327,12 @@ def var_es_view(
         payload["reason"] = f"VaR/ES computation failed ({type(exc).__name__}: {exc})"
         return payload  # a failure is not cached: the next request retries
 
+    if not payload.get("available"):
+        # Only a measured result is cached. An unavailable one (no snapshot
+        # yet, store locked, short history) is re-checked on the next request,
+        # so a snapshot the daemon stores is picked up at once instead of the
+        # card repeating a stale "unavailable" for CACHE_TTL_SECONDS.
+        return payload
     with _cache_lock:
         _cache[key] = (now + CACHE_TTL_SECONDS, copy.deepcopy(payload))
     return payload
