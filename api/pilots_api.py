@@ -2659,6 +2659,154 @@ def get_readiness() -> Dict[str, Any]:
         }
 
 
+@app.get("/risk/var-es", dependencies=[Depends(require_read_token)])
+def get_risk_var_es(
+    confidence: float = Query(0.95, gt=0.5, le=0.999),
+    lookback: int = Query(252, ge=60, le=1260),
+) -> Dict[str, Any]:
+    """One-day historical VaR / Expected Shortfall per held position and for
+    the weighted portfolio — READ ONLY.
+
+    ``pilots.var_es.var_es_view``: the math is ``validation.var_es`` (shared
+    with the MCP tool ``get_var_es_metrics``); positions come from the latest
+    stored account snapshot (``positions_source``/``as_of``); bars come from
+    ``HistoricalStore(readonly=True)`` with no network top-up. ``lookback`` is
+    trailing daily returns. A position without enough stored history is in
+    ``unavailable`` with a reason and left out of the portfolio, never
+    zero-filled. Cached in-process for 300 s (``cached``). 422 outside the
+    bounds; never 500s (CONSTRAINT #6)."""
+    try:
+        from pilots import var_es as var_es_reader
+
+        return var_es_reader.var_es_view(confidence=confidence, lookback=lookback)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /risk/var-es failed: %s", exc)
+        return {
+            "available": False,
+            "reason": f"VaR/ES unavailable ({type(exc).__name__}: {exc})",
+            "method": "historical",
+            "confidence": confidence,
+            "lookback": lookback,
+            "positions_source": "robinhood_account_snapshot",
+            "as_of": None,
+            "snapshot_age_hours": None,
+            "computed_at": datetime.now(timezone.utc).isoformat(),
+            "cached": False,
+            "portfolio": None,
+            "positions": [],
+            "unavailable": [],
+        }
+
+
+_PIT_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+_PIT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+@app.get("/validation/pit-coverage", dependencies=[Depends(require_read_token)])
+def get_validation_pit_coverage() -> Dict[str, Any]:
+    """Point-in-time fundamentals coverage per symbol — READ ONLY (the MCP
+    tool ``get_pit_coverage_report``, on a read-only store).
+
+    ``pilots.pit_validation.pit_coverage``: ``available`` is false only when
+    ``fundamentals_history`` cannot be read; an empty table is ``rows: []``
+    with a ``reason``. Never 500s (CONSTRAINT #6)."""
+    try:
+        from pilots import pit_validation
+
+        return pit_validation.pit_coverage()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /validation/pit-coverage failed: %s", exc)
+        return {
+            "available": False,
+            "reason": f"PIT coverage unavailable ({type(exc).__name__}: {exc})",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "fundamentals_history (rows with a report_date)",
+            "n_symbols": None,
+            "rows_with_report_date": None,
+            "rows_without_report_date": None,
+            "rows": [],
+        }
+
+
+@app.get("/validation/pit-audit", dependencies=[Depends(require_read_token)])
+def get_validation_pit_audit(
+    symbol: str = Query(..., min_length=1, max_length=10),
+    date: str = Query(..., min_length=10, max_length=10),
+) -> Dict[str, Any]:
+    """PASS / FAIL / UNVERIFIABLE point-in-time audit of the newest cached
+    fundamentals row for ``symbol`` at decision ``date`` (YYYY-MM-DD) — READ
+    ONLY, offline (the MCP tool ``run_pit_audit``, on a read-only store).
+
+    422 on a malformed symbol or date. A failure is ``UNVERIFIABLE`` with
+    ``error`` set, never a PASS; never 500s (CONSTRAINT #6)."""
+    sym = symbol.strip().upper()
+    if not _PIT_SYMBOL_RE.match(sym):
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "invalid_symbol", "message": "symbol must be a ticker like AAPL or BRK.B"},
+        )
+    raw_date = date.strip()
+    try:
+        if not _PIT_DATE_RE.match(raw_date):
+            raise ValueError(raw_date)
+        decision = datetime.strptime(raw_date, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "invalid_date", "message": "date must be YYYY-MM-DD"},
+        ) from None
+    try:
+        from pilots import pit_validation
+
+        return pit_validation.pit_audit(sym, decision.isoformat())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /validation/pit-audit failed: %s", exc)
+        return {
+            "symbol": sym,
+            "decision_date": decision.isoformat(),
+            "verdict": "UNVERIFIABLE",
+            "passed": False,
+            "report_date": None,
+            "report_date_source_key": None,
+            "fields_checked": [],
+            "reason": f"audit could not run ({type(exc).__name__})",
+            "error": str(exc),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "newest cached fundamentals_history row (offline)",
+        }
+
+
+@app.get("/agentic/holdings", dependencies=[Depends(require_read_token)])
+def get_agentic_holdings() -> Dict[str, Any]:
+    """The Agentic account's saved holdings
+    (``OUTPUT_DIR/agentic/agentic_holdings.json``) — READ ONLY.
+
+    ``pilots.agentic_holdings.agentic_holdings_view``: a stale file (>= 96 h)
+    is still shown with ``stale: true`` and ``used_by_daemon`` saying whether
+    the daemon still reads it; positions the daemon would skip are listed with
+    ``evaluable: false`` and a ``skip_reason``. A missing/corrupt file is
+    ``available: false`` with a reason. Never 500s (CONSTRAINT #6)."""
+    try:
+        from pilots import agentic_holdings as agentic_holdings_reader
+
+        return agentic_holdings_reader.agentic_holdings_view()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GET /agentic/holdings failed: %s", exc)
+        return {
+            "available": False,
+            "reason": f"agentic holdings unavailable ({type(exc).__name__}: {exc})",
+            "source": None,
+            "fetched_at": None,
+            "age_hours": None,
+            "stale": None,
+            "max_age_hours": None,
+            "used_by_daemon": False,
+            "n_positions": None,
+            "n_evaluable": None,
+            "positions": [],
+        }
+
+
 @app.get("/agentic/approvals", dependencies=[Depends(require_read_token)])
 def get_agentic_approvals() -> Dict[str, Any]:
     """Robinhood trade approvals the agents sent to the operator's phone — READ ONLY.

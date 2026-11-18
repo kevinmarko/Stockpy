@@ -27,6 +27,7 @@ import {
 } from "../components/ui";
 import { ExecutionQueueSection } from "../components/ExecutionQueueSection";
 import { PendingApprovalsSection } from "../components/PendingApprovalsSection";
+import { AgenticHoldingsSection } from "../components/AgenticHoldingsSection";
 import { CopyCommandBlock } from "../components/CopyCommandBlock";
 import { DecisionModal } from "../components/DecisionModal";
 import { KillSwitchToggle } from "../components/KillSwitchToggle";
@@ -229,6 +230,7 @@ export function AgenticTrading() {
             .dashboard-layout > [data-grid-area="discovery"] { grid-column: span 12; }
             .dashboard-layout > [data-grid-area="execution"] { grid-column: span 12; }
             .dashboard-layout > [data-grid-area="approvals"] { grid-column: span 12; }
+            .dashboard-layout > [data-grid-area="holdings"] { grid-column: span 12; }
             .dashboard-layout > [data-grid-area="advanced_visuals"] { grid-column: span 12; }
             .dashboard-layout > [data-grid-area="rlhf"] { grid-column: span 12; }
             .dashboard-layout > [data-grid-area="decision"] { grid-column: span 6; }
@@ -256,6 +258,12 @@ export function AgenticTrading() {
           {/* Pending approvals (four-agent cycle; read-only, approve in the Robinhood app) */}
           <div id="pending-approvals" data-grid-area="approvals" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
             <PendingApprovalsSection refreshToken={refreshToken} />
+          </div>
+
+          {/* Agentic holdings file (GET /agentic/holdings): age, stale badge,
+              whether the daemon still reads it, skipped rows greyed out */}
+          <div id="agentic-holdings" data-grid-area="holdings" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+            <AgenticHoldingsSection refreshToken={refreshToken} />
           </div>
 
           {/* Advanced Quantitative Visualizations Section */}

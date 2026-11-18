@@ -1369,11 +1369,32 @@ class HistoricalStore:
             logger.warning("HistoricalStore.save_account_snapshot failed: %s", exc)
             return -1
 
-    def latest_account_snapshot(self) -> Optional["AccountSnapshot"]:
+    def _sqlite_file_missing(self) -> bool:
+        """True when this store's SQLite file does not exist (a bare path or a
+        ``sqlite:///`` URL); False for any other backend or an in-memory DB."""
+        path = self._db_path
+        if path.startswith("sqlite:///"):
+            path = path[len("sqlite:///"):]
+        elif "://" in path:
+            return False
+        if not path or path == ":memory:":
+            return False
+        return not os.path.exists(path)
+
+    def latest_account_snapshot(
+        self, *, raise_on_error: bool = False
+    ) -> Optional["AccountSnapshot"]:
         """Return the most-recently stored ``AccountSnapshot``, or ``None``.
 
         Reconstructs a fully-typed ``AccountSnapshot`` (including the positions
-        dict) from the DB.  Returns ``None`` on empty DB or any error.
+        dict) from the DB.  Returns ``None`` on an empty DB (no row, or no
+        ``account_snapshots`` table yet — nothing was ever stored).
+
+        Any other error is logged and returns ``None`` by default, which
+        callers that only need *a* snapshot rely on. ``raise_on_error=True``
+        re-raises it instead, for callers that must tell "nothing stored" from
+        "could not read" (``fetch_account_snapshot``'s cold-state check behind
+        ``GET /data/account``'s 404 vs 503, and ``pilots/var_es.py``).
         """
         try:
             with self._lock:
@@ -1444,7 +1465,17 @@ class HistoricalStore:
             )
 
         except Exception as exc:
+            if "no such table" in str(exc).lower():
+                # Schema never created: a cold store, not a read failure.
+                return None
+            if self._readonly and self._sqlite_file_missing():
+                # A read-only open of a DB file that does not exist yet:
+                # nothing was ever stored. (The same sqlite error for a file
+                # that DOES exist — permissions, a bad path — stays an error.)
+                return None
             logger.warning("HistoricalStore.latest_account_snapshot failed: %s", exc)
+            if raise_on_error:
+                raise
             return None
 
     def account_snapshot_history(

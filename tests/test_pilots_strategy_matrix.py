@@ -631,6 +631,23 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # track_record_status.build_status (evaluation_engine + a writable
         # TransactionsStore).
         allowed = allowed | {"data", "datetime", "scripts", "sqlalchemy"}
+    if module_name == "var_es":
+        # GET /risk/var-es: every project import is lazy, inside a function --
+        # data.historical_store.HistoricalStore(readonly=True) (account
+        # snapshot + stored bars, offline provider: no network top-up),
+        # validation.var_es (numpy/pandas/scipy math shared with the MCP
+        # tool, no project imports) and pandas. copy/threading/time back the
+        # in-process TTL cache.
+        allowed = allowed | {"copy", "data", "datetime", "pandas", "threading", "time", "validation"}
+    if module_name == "pit_validation":
+        # GET /validation/pit-coverage + /validation/pit-audit: lazy
+        # data.historical_store.HistoricalStore(readonly=True) and
+        # validation.pit_fundamentals (pandas + stdlib only at module scope).
+        allowed = allowed | {"data", "datetime", "validation"}
+    if module_name == "agentic_holdings":
+        # GET /agentic/holdings: lazy execution.agentic_holdings (stdlib-only
+        # at module scope by design; the daemon imports it every cycle).
+        allowed = allowed | {"datetime", "execution"}
     if module_name == "settings_meta":
         allowed = allowed | {"importlib", "runtime_flags", "settings_keysets", "threading"}
     if module_name == "symbols":

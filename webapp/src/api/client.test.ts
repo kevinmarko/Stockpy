@@ -588,6 +588,64 @@ describe("client.ts — live client (mocked fetch)", () => {
     });
   });
 
+  it("operator-cockpit Phase D routes hit the origin that serves them", async () => {
+    const mod = await importLiveClient();
+    const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+
+    // GET /risk/var-es is a PILOTS API route (api/pilots_api.py) — it must not
+    // be captured by a "/risk/" rule for the Data API, which has no such route.
+    fetchMock.mockResolvedValueOnce(jsonResponse({ available: false }));
+    await mod.api.getRiskVarEs(0.99, 252);
+    expect(fetchMock.mock.calls[0][0]).toBe("http://localhost:8602/risk/var-es?confidence=0.99&lookback=252");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ positions: {}, fetched_at: "2026-11-18T13:05:00+00:00" }));
+    await mod.api.getDataAccount();
+    expect(fetchMock.mock.calls[1][0]).toBe("http://localhost:8603/data/account");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([]));
+    await mod.api.getPilotTrades("trend following", 500);
+    expect(fetchMock.mock.calls[2][0]).toBe("http://localhost:8602/pilots/trend%20following/trades?limit=500");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ available: true }));
+    await mod.api.getAgenticHoldings();
+    expect(fetchMock.mock.calls[3][0]).toBe("http://localhost:8602/agentic/holdings");
+  });
+
+  it("a structured or FastAPI-validation 422 detail surfaces as readable text, not [object Object]", async () => {
+    const mod = await importLiveClient();
+    const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ detail: { error: "invalid_date", message: "date must be YYYY-MM-DD" } }, { status: 422 })
+    );
+    await expect(mod.api.getPitAudit("AAPL", "x")).rejects.toMatchObject({
+      status: 422,
+      message: "date must be YYYY-MM-DD",
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        { detail: [{ loc: ["query", "symbol"], msg: "String should have at least 1 character", type: "string_too_short" }] },
+        { status: 422 }
+      )
+    );
+    await expect(mod.api.getPitAudit("", "2026-11-18")).rejects.toMatchObject({
+      status: 422,
+      message: "String should have at least 1 character",
+    });
+
+    // An unrecognisable structured detail keeps the HTTP status line.
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: { code: 7 } }, { status: 503 }));
+    await expect(mod.api.getDataAccount()).rejects.toMatchObject({ status: 503, message: "503 " });
+
+    // A plain-string detail is unchanged (the 404 vs 503 distinction on /data/account).
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: "No account snapshot available" }, { status: 404 }));
+    await expect(mod.api.getDataAccount()).rejects.toMatchObject({
+      status: 404,
+      message: "No account snapshot available",
+    });
+  });
+
   describe("offline localStorage cache fallback (Web App Resilience gap)", () => {
     it("a successful GET is persisted to localStorage under a namespaced key", async () => {
       const mod = await importLiveClient();

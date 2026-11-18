@@ -64,7 +64,7 @@ from api.cors import LAN_TAILSCALE_ORIGIN_REGEX
 from data.fmp_client import company_profile
 from data.historical_store import HistoricalStore
 from data.market_data import get_provider
-from data.robinhood_portfolio import fetch_account_snapshot
+from data.robinhood_portfolio import NoCachedAccountSnapshot, fetch_account_snapshot
 from data.portfolio_sync import async_sync_now, build_sync_report
 from data.symbol_view_store import SymbolViewStore
 from data_engine import DataEngine
@@ -1295,6 +1295,9 @@ def get_account() -> Dict[str, Any]:
     this request for up to RH_LOGIN_DEADLINE_SECONDS."""
     try:
         snapshot = fetch_account_snapshot(force=False, allow_live_fetch=False)
+    except NoCachedAccountSnapshot:
+        # Every cache tier was read and was empty: cold state, not a failure.
+        raise HTTPException(status_code=404, detail="No account snapshot available") from None
     except Exception as exc:
         # A read FAILURE is not "no snapshot yet": 503 with the reason, so a
         # client can tell the two apart (the 404 below means cold state).

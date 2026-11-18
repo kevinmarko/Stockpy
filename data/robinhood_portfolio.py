@@ -554,6 +554,17 @@ def _read_cache() -> Optional[AccountSnapshot]:
 # Public API
 # ---------------------------------------------------------------------------
 
+class NoCachedAccountSnapshot(RuntimeError):
+    """No stored account snapshot exists and a live fetch was not allowed.
+
+    Raised by :func:`fetch_account_snapshot` only when every cache tier was
+    READ SUCCESSFULLY and was empty — a cold state, not a failure. A cache
+    read that itself fails raises a plain ``RuntimeError`` instead, so a
+    caller (e.g. ``GET /data/account``: 404 vs 503) can tell "nothing stored
+    yet" from "could not read". Subclasses ``RuntimeError`` so every existing
+    ``except RuntimeError`` caller keeps working."""
+
+
 def fetch_account_snapshot(
     max_age_hours: float = 20.0,
     force: bool = False,
@@ -656,17 +667,31 @@ def fetch_account_snapshot(
                 "weekday-morning login.",
                 reason,
             )
+            _db_error: Optional[Exception] = None
             try:
                 from data.historical_store import HistoricalStore
-                _db_snap = HistoricalStore().latest_account_snapshot()
+                _db_snap = HistoricalStore().latest_account_snapshot(raise_on_error=True)
                 if _db_snap is not None:
                     return _db_snap
             except Exception as _exc:
+                _db_error = _exc
                 logger.debug("DB snapshot read failed, falling through: %s", _exc)
             cached = _read_cache()
             if cached is not None:
                 return cached
-            raise RuntimeError(
+            if _db_error is None and _CACHE_PATH.exists():
+                # The JSON cache file is there but did not parse (_read_cache
+                # logged why): unreadable, not absent.
+                _db_error = ValueError(f"{_CACHE_PATH.name} exists but is unreadable")
+            if _db_error is not None:
+                # A tier could not be READ: that is a failure, not a cold
+                # state, so it must not surface as "no snapshot yet".
+                raise RuntimeError(
+                    "Account snapshot store unreadable "
+                    f"({type(_db_error).__name__}: {_db_error}) and no JSON cache; "
+                    f"{reason} prevents a live fetch."
+                ) from _db_error
+            raise NoCachedAccountSnapshot(
                 f"No cached Robinhood account snapshot available and {reason} "
                 "prevents a live fetch. Open Settings → Brokers and press "
                 "Refresh (approve the device prompt on your phone), or enable "

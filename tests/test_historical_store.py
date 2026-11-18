@@ -2226,3 +2226,47 @@ class TestEtfHoldingsTableRetired:
         with sqlite3.connect(db) as conn:
             rows = conn.execute("SELECT etf_symbol, holding_symbol, weight FROM etf_holdings").fetchall()
         assert rows == [("SPY", "AAPL", 0.07)]
+
+
+class TestLatestAccountSnapshotRaiseOnError:
+    """``raise_on_error`` lets a caller tell "nothing stored" from "could not
+    read" (GET /data/account 404 vs 503; /risk/var-es reasons)."""
+
+    def test_empty_store_is_none_either_way(self):
+        from data.historical_store import HistoricalStore
+
+        store = HistoricalStore()
+        assert store.latest_account_snapshot() is None
+        assert store.latest_account_snapshot(raise_on_error=True) is None
+
+    def test_missing_table_is_cold_state_not_an_error(self, monkeypatch):
+        import sqlite3
+
+        from data.historical_store import HistoricalStore
+
+        store = HistoricalStore()
+
+        class _Conn:
+            def execute(self, *a, **k):
+                raise sqlite3.OperationalError("no such table: account_snapshots")
+
+        monkeypatch.setattr(store, "_get_conn", lambda: _Conn())
+        assert store.latest_account_snapshot(raise_on_error=True) is None
+
+    def test_read_error_is_swallowed_by_default_and_raised_on_request(self, monkeypatch):
+        import sqlite3
+
+        import pytest
+
+        from data.historical_store import HistoricalStore
+
+        store = HistoricalStore()
+
+        class _Conn:
+            def execute(self, *a, **k):
+                raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(store, "_get_conn", lambda: _Conn())
+        assert store.latest_account_snapshot() is None
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            store.latest_account_snapshot(raise_on_error=True)

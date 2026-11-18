@@ -156,6 +156,14 @@ describe("Observability (Mission Control) screen (real mock API)", () => {
     expect(within(badges).getByText(/As of: \d+m ago/)).toBeInTheDocument();
   });
 
+  it("shows the snapshot's macro kill verdict (separate from the manual kill-switch file) and the data integrity card", async () => {
+    renderScreen();
+    const badges = await screen.findByTestId("regime-badges");
+    expect(within(badges).getByTestId("regime-macro-kill-verdict")).toHaveTextContent("Macro kill verdict: clear");
+    expect(await screen.findByTestId("data-integrity-card")).toBeInTheDocument();
+    expect(await screen.findByTestId("pit-coverage")).toBeInTheDocument();
+  });
+
   it("a cold-start regime (reason set) never fabricates an as_of badge", async () => {
     vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce(COLD_START);
     renderScreen();

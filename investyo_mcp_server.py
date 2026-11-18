@@ -5295,8 +5295,6 @@ def get_var_es_metrics(ticker: str, method: str = "historical") -> str:
             and standard deviation instead of the empirical percentile.
     """
     try:
-        import numpy as np
-
         from data.historical_store import HistoricalStore
 
         ticker = ticker.upper()
@@ -5308,19 +5306,20 @@ def get_var_es_metrics(ticker: str, method: str = "historical") -> str:
         if len(returns) < 252:
             return f"insufficient history for ticker {ticker}: need at least 252 days of return data"
 
-        std_ret = returns.std()
-        if np.isnan(std_ret) or std_ret < 1e-12:
-            return f"insufficient history for ticker {ticker}: degenerate return standard deviation ({std_ret})"
+        # The math lives in validation/var_es.py, shared with the Pilots
+        # API's GET /risk/var-es (pilots/var_es.py) so the two cannot drift.
+        from validation.var_es import var_es_from_returns
 
-        if method == "historical":
-            var_95 = np.percentile(returns, 5)
-            es_95 = returns[returns <= var_95].mean()
-        else:
-            from scipy.stats import norm
-
-            mu = returns.mean()
-            var_95 = norm.ppf(0.05, mu, std_ret)
-            es_95 = mu - std_ret * norm.pdf(norm.ppf(0.05)) / 0.05
+        res = var_es_from_returns(
+            returns, confidence=0.95,
+            method="historical" if method == "historical" else "parametric",
+        )
+        if not res.available:
+            return (
+                f"insufficient history for ticker {ticker}: degenerate return "
+                f"standard deviation ({res.std})"
+            )
+        var_95, es_95 = res.var, res.es
 
         text_response = (
             f"Ticker: {ticker}\n"

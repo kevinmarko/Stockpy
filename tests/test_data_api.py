@@ -996,10 +996,61 @@ def test_account_read_failure_is_503_not_cold_state_404(monkeypatch):
 
 
 def test_account_404_on_cold_state(monkeypatch):
+    """The handler's None branch (defensive: the real function never returns None)."""
     monkeypatch.setattr(data_api, "fetch_account_snapshot", lambda **kw: None)
     with mock.patch.object(settings, "STATE_API_TOKEN", None):
         resp = client.get("/data/account")
     assert resp.status_code == 404
+
+
+def _real_fetch_with_empty_stores(monkeypatch, tmp_path, *, db=None, cache_text=None):
+    """Run the REAL fetch_account_snapshot (not a mock of it) over an empty or
+    broken DB tier and a JSON cache path under tmp_path."""
+    import data.historical_store as hs
+    import data.robinhood_portfolio as rp
+
+    def _latest(self, *, raise_on_error=False):
+        # Mirrors the real method: an error is re-raised only when asked,
+        # otherwise swallowed into None.
+        if isinstance(db, Exception):
+            if raise_on_error:
+                raise db
+            return None
+        return db
+
+    monkeypatch.setattr(hs.HistoricalStore, "latest_account_snapshot", _latest)
+    cache = tmp_path / "robinhood_account_cache.json"
+    if cache_text is not None:
+        cache.write_text(cache_text, encoding="utf-8")
+    monkeypatch.setattr(rp, "_CACHE_PATH", cache)
+    monkeypatch.setattr(data_api, "fetch_account_snapshot", rp.fetch_account_snapshot)
+
+
+def test_account_cold_state_through_the_real_reader_is_404(monkeypatch, tmp_path):
+    """Regression: fetch_account_snapshot(allow_live_fetch=False) RAISES on a cold
+    store (it never returns None), so the 404 branch was unreachable and a
+    never-stored snapshot showed as a 503 read failure."""
+    _real_fetch_with_empty_stores(monkeypatch, tmp_path, db=None)
+    with mock.patch.object(settings, "STATE_API_TOKEN", None):
+        resp = client.get("/data/account")
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "No account snapshot available"
+
+
+def test_account_unreadable_db_through_the_real_reader_is_503_not_404(monkeypatch, tmp_path):
+    """A DB tier that cannot be READ is a failure, never 'no snapshot yet'."""
+    _real_fetch_with_empty_stores(monkeypatch, tmp_path, db=OSError("disk I/O error"))
+    with mock.patch.object(settings, "STATE_API_TOKEN", None):
+        resp = client.get("/data/account")
+    assert resp.status_code == 503
+    assert "read failed" in resp.json()["detail"]
+
+
+def test_account_corrupt_json_cache_through_the_real_reader_is_503_not_404(monkeypatch, tmp_path):
+    _real_fetch_with_empty_stores(monkeypatch, tmp_path, db=None, cache_text="{not json")
+    with mock.patch.object(settings, "STATE_API_TOKEN", None):
+        resp = client.get("/data/account")
+    assert resp.status_code == 503
 
 
 # TestCORSLanTailscale (the LAN/Tailscale-origin reflection contract) lives

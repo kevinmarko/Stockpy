@@ -49,28 +49,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3157,
+      "line": 3305,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4391,
+      "line": 4539,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4496,
+      "line": 4644,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5306,
+      "line": 5454,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 387,
+  "files_scanned": 391,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -499,7 +499,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4921",
+        "site": "api/pilots_api.py:5069",
         "via": []
       },
       {
@@ -519,7 +519,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4151",
+        "site": "api/pilots_api.py:4299",
         "via": []
       }
     ],
@@ -1271,7 +1271,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4872",
+        "site": "api/pilots_api.py:5020",
         "via": []
       }
     ],
@@ -1282,7 +1282,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4871",
+        "site": "api/pilots_api.py:5019",
         "via": []
       }
     ],
@@ -1328,7 +1328,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4992",
+        "site": "api/pilots_api.py:5140",
         "via": []
       }
     ],
@@ -2069,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6588",
+        "site": "investyo_mcp_server.py:6587",
         "via": []
       }
     ],
@@ -2089,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6533",
+        "site": "investyo_mcp_server.py:6532",
         "via": []
       }
     ],
@@ -2129,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6541",
+        "site": "investyo_mcp_server.py:6540",
         "via": []
       }
     ],
