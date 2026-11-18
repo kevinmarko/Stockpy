@@ -160,6 +160,34 @@ The first run (on `03708bea`) failed six tests, all resolved:
   `PYTHONHASHSEED` 3 and 7): multifactor z-scores followed the universe row
   order. Fixed by sorting by symbol (bit-identical regardless of order).
 
+### Second merge with main (#1186, #1191)
+
+`main` moved again during the gate. Merge `3b72234e` resolved:
+
+- `processing_engine.py` price: took main's "first finite, positive candidate".
+  It is stricter than this branch's `a or b or c`, because `or` treats NaN as
+  truthy and so a NaN `regularMarketPrice` skipped the real `previousClose`.
+- `processing_engine.py` quality factor: main's `_finite_or_none` parsing plus
+  this branch's removal of the `-debt_to_equity` fallback.
+- `research_engine.py` real-yield drag: both guards (NaN fair value -> NaN;
+  unmeasured real yield -> no drag).
+- `docs/architecture/data-layer.md`: main's FRED bullet plus this branch's
+  market-data additions; census and liveness files regenerated.
+
+One real semantic conflict: #1186's
+`test_debt_to_equity_nan_is_unreported_and_zero_is_measured` observed its D/E
+parsing fix through the `-D/E` quality fallback that this branch removed. Both
+changes are right, so the test now records the value handed to the only
+consumer, `calculate_leverage_distress_factor` (NaN and None arrive as `None`,
+0 as `0.0`, 150 as `1.5`). It still fails on the old `x/100 if x` parse.
+
+**Not changed (operator decision):** `calculate_leverage_distress_factor`
+returns a "neutral" 0.5 for a *missing* D/E, the same value as for zero debt.
+By CONSTRAINT #4 a missing input should give NaN. It is pinned on purpose by
+`tests/test_no_fabricated_metrics.py::TestLeverageDistressFactor` (a fix for an
+older "zero debt = perfect 1.0" bug) and only feeds the `Leverage Distress
+Factor` report column, so it is left for the operator to decide.
+
 ## Operator follow-ups
 
 1. **Restart the daemon** after merge so the running process picks up the fixes.

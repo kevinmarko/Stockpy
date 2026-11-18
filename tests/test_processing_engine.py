@@ -590,23 +590,27 @@ class TestCalculateFundamentalMetrics:
         assert math.isnan(row["Graham Num"])
         assert row["Quality Score"] == 50  # yield 2%, beta 1.1: no bonus applies
 
-    def test_debt_to_equity_nan_is_unreported_and_zero_is_measured(self, engine):
+    def test_debt_to_equity_nan_is_unreported_and_zero_is_measured(self, engine, monkeypatch):
         """`x/100 if x`: NaN (truthy) leaked NaN/100 and a measured 0 (falsy)
-        was read as missing. The quality-factor fallback (-D/E, used only when
-        no profitability metric is present) exposes the difference."""
-        no_prof = {"returnOnEquity": None, "operatingMargins": None, "grossMargins": None}
-        nan_row = engine.calculate_fundamental_metrics(
-            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": float("nan")})})["A"]
-        none_row = engine.calculate_fundamental_metrics(
-            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": None})})["A"]
-        zero_row = engine.calculate_fundamental_metrics(
-            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": 0.0})})["A"]
-        pos_row = engine.calculate_fundamental_metrics(
-            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": 150.0})})["A"]
-        assert math.isnan(nan_row["quality_factor_score"])
-        assert math.isnan(none_row["quality_factor_score"])
-        assert zero_row["quality_factor_score"] == 0.0   # debt-free is measured, not missing
-        assert pos_row["quality_factor_score"] == pytest.approx(-1.5)
+        was read as missing. The parsed value reaches exactly one consumer,
+        the leverage distress factor, so record what it is handed. (The
+        quality-factor -D/E fallback this test first observed through was
+        removed: see test_quality_factor_score_has_no_debt_to_equity_fallback.)"""
+        seen = []
+        real = engine.research_engine.calculate_leverage_distress_factor
+
+        def _spy(sector, debt_to_equity):
+            seen.append(debt_to_equity)
+            return real(sector, debt_to_equity)
+
+        monkeypatch.setattr(engine.research_engine, "calculate_leverage_distress_factor", _spy)
+        for raw in (float("nan"), None, 0.0, 150.0):
+            engine.calculate_fundamental_metrics(
+                {"A": _fund_dto(extra_info={"debtToEquity": raw})})
+        assert seen[0] is None                    # NaN is unreported, not NaN/100
+        assert seen[1] is None
+        assert seen[2] == 0.0                     # debt-free is measured, not missing
+        assert seen[3] == pytest.approx(1.5)      # percent -> ratio
 
     def test_zero_institutional_change_is_kept_and_nan_falls_through(self, engine):
         """First MEASURED candidate wins: a real 0.0 net-insider reading is
