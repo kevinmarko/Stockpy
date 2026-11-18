@@ -1,11 +1,11 @@
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { render, screen, fireEvent, act, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "./Dashboard";
 import { Comparison } from "./Comparison";
 import { Observability } from "./Observability";
 import { api } from "../api/client";
-import { ApiError, type PilotSummary } from "../api/types";
+import { ApiError } from "../api/types";
 import { theme } from "../theme";
 
 describe("Dashboard Integration & E2E Scenarios (T3 & T4)", () => {
@@ -23,26 +23,8 @@ describe("Dashboard Integration & E2E Scenarios (T3 & T4)", () => {
     });
   });
 
-  // T3.2: Widget to Comparison Redirection (R1+R2)
-  it("redirects to Comparison page with selected pilots pre-populated", async () => {
-    // Top Pilots now sorts (default: Sharpe descending) and shows only the
-    // top 5 (Dashboard.tsx's sortedPilots.slice(0, 5)) -- the full default
-    // mock catalog has 15+ pilots, and "dip-buyer" (sharpe 0.83) doesn't
-    // rank inside the top 5 there. Pin a small, self-contained fixture
-    // guaranteeing both pilots this test needs render, independent of the
-    // full catalog's exact composition drifting later. `getPilot` (used by
-    // the Comparison screen this test navigates to) is untouched -- it
-    // still resolves "trend-following"/"dip-buyer" from the real catalog.
-    const pilot = (id: string, name: string, sharpe: number): PilotSummary => ({
-      id, name, category: "Momentum", description: "",
-      headline: { sharpe, dsr: 0.97, pbo: 0.3, max_drawdown: -0.15, deployable: true },
-      holdings_count: 0, top_holdings: [], long_only: true,
-    });
-    vi.spyOn(api, "listPilots").mockResolvedValue([
-      pilot("trend-following", "Trend Follower", 1.12),
-      pilot("dip-buyer", "Dip Buyer", 0.83),
-    ]);
-
+  // T3.2: Top Pilots moved off home -- its link card reaches Compare.
+  it("navigates from the Top Pilots link card to the Compare screen", async () => {
     render(
       <MemoryRouter initialEntries={["/"]}>
         <Routes>
@@ -52,22 +34,10 @@ describe("Dashboard Integration & E2E Scenarios (T3 & T4)", () => {
       </MemoryRouter>
     );
 
-    const cb1 = await screen.findByTestId("top-pilot-checkbox-trend-following");
-    const cb2 = screen.getByTestId("top-pilot-checkbox-dip-buyer");
-
-    fireEvent.click(cb1);
-    fireEvent.click(cb2);
-
-    const compareBtn = screen.getByTestId("compare-selected-btn");
-    fireEvent.click(compareBtn);
+    const card = await screen.findByTestId("widget-top-pilots-link");
+    fireEvent.click(within(card).getByRole("link", { name: "compare" }));
 
     expect(await screen.findByTestId("comparison-title")).toBeInTheDocument();
-
-    // Checkboxes render once the pilots list resolves — wait for the first.
-    const trendFollowingCheckbox = (await screen.findByTestId("comparison-checkbox-trend-following"));
-    const dipBuyerCheckbox = screen.getByTestId("comparison-checkbox-dip-buyer");
-    expect(trendFollowingCheckbox).toHaveAttribute("aria-checked", "true");
-    expect(dipBuyerCheckbox).toHaveAttribute("aria-checked", "true");
   });
 
   // T3.4: Context-Sensitive Comparative Alerts (R2+R3)
@@ -102,8 +72,8 @@ describe("Dashboard Integration & E2E Scenarios (T3 & T4)", () => {
     expect(screen.queryByText("Dip Buyer executed SELL order")).not.toBeInTheDocument();
   });
 
-  // Mission Control attention banner: real cross-screen navigation
-  it("navigates from the Dashboard attention banner straight to Mission Control", async () => {
+  // Needs-attention row: real cross-screen navigation
+  it("navigates from a Needs-attention row straight to Mission Control", async () => {
     render(
       <MemoryRouter initialEntries={["/"]}>
         <Routes>
@@ -113,7 +83,7 @@ describe("Dashboard Integration & E2E Scenarios (T3 & T4)", () => {
       </MemoryRouter>
     );
 
-    const link = await screen.findByText("view in Mission Control →");
+    const link = await screen.findByTestId("attention-item-obs-circuit-critical");
     fireEvent.click(link);
 
     expect(await screen.findByRole("heading", { name: "Mission Control" })).toBeInTheDocument();

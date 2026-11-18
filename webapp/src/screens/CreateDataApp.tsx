@@ -21,6 +21,7 @@ const WIDGET_CATEGORIES = {
   "Visualizations & Charts": ["edgeByStrategy", "symbolOverlay", "sentimentMini", "signalBreakdown"] as const,
   "Portfolios & Holdings": ["pilotsTable", "portfolioHeat"] as const,
   "Metrics & Intelligence": ["macroRegime", "aiChat"] as const,
+  "Operator cockpit": ["systemHealth", "needsAttention", "todayDecisions", "freezeProgress"] as const,
 };
 
 const TEMPLATES = [
@@ -77,7 +78,18 @@ const DEFAULT_WIDGETS: CustomViewWidgets = {
   portfolioHeat: false,
   signalBreakdown: false,
   macroRegime: false,
+  systemHealth: false,
+  needsAttention: false,
+  todayDecisions: false,
+  freezeProgress: false,
 };
+
+/** Every widget off -- templates list only the widgets they turn on and are
+ * spread over this, so adding a widget key never leaves a template's
+ * checkbox `undefined`. */
+const NO_WIDGETS: CustomViewWidgets = Object.fromEntries(
+  Object.keys(DEFAULT_WIDGETS).map((k) => [k, false])
+) as unknown as CustomViewWidgets;
 
 
 /**
@@ -158,7 +170,7 @@ export function CreateDataApp() {
     // does. Discard the in-progress edit explicitly instead.
     setEditingId(null);
     setName(template.name);
-    setWidgets(template.widgets as CustomViewWidgets);
+    setWidgets({ ...NO_WIDGETS, ...template.widgets } as CustomViewWidgets);
 
     // Reconstruct masterOrder placing the template's order first
     const active = template.widgetOrder;

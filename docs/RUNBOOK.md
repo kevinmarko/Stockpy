@@ -917,6 +917,8 @@ python scripts/feature_freeze_status.py --json     # machine output, adds a "qua
 python scripts/feature_freeze_status.py --live-quotes   # opt in: mark open positions from live quotes (network)
 ```
 
+The same numbers are on the webapp's **Today** screen (`/`, Freeze progress tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
+
 **The gate is unchanged:** exit 0 once `closed_pipeline_trades >= --min` (default 30), exit 2 while
 frozen. Only `paper_closed_trades` rows with `strategy_id == "main_pipeline"` count.
 

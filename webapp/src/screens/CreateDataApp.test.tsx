@@ -40,6 +40,10 @@ function widgets(overrides: Partial<CustomViewWidgets> = {}): CustomViewWidgets 
     portfolioHeat: false,
     signalBreakdown: false,
     macroRegime: false,
+    systemHealth: false,
+    needsAttention: false,
+    todayDecisions: false,
+    freezeProgress: false,
     ...overrides,
   };
 }

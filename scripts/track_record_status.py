@@ -60,10 +60,12 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-# Venv re-exec + .env loading -- must run before any third-party/project
-# import below (see scripts/_bootstrap.py's module docstring for why).
-from scripts._bootstrap import bootstrap  # noqa: E402
-bootstrap()
+# Venv re-exec + .env loading runs only in the ``__main__`` block at the bottom
+# (daily_briefing.py's pattern): this module is also imported as a library by
+# ``pilots/readiness.py`` (the Pilots API's ``GET /readiness``), and a
+# module-top bootstrap() would fire the venv re-exec check on that import --
+# outside pytest that can ``sys.exit`` the API process into a re-exec.
+# Nothing at module scope below needs a third-party import or ``.env``.
 
 logger = logging.getLogger(__name__)
 
@@ -382,4 +384,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # Venv re-exec + .env loading -- here, not at module top, so importing
+    # this module as a library has no side effects (see the note near the
+    # top of this file and scripts/_bootstrap.py's module docstring).
+    from scripts._bootstrap import bootstrap
+    bootstrap()
     sys.exit(main())

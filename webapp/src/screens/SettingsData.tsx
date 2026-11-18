@@ -860,7 +860,7 @@ function AutoRefreshSection({
     dashboardRefreshEnabled,
     signalsRefreshEnabled,
     observabilityRefreshEnabled,
-    optionsRefreshEnabled,
+    marketRefreshEnabled,
     robinhoodRefreshEnabled,
     safetyTelemetryEnabled,
     isTabVisible,
@@ -916,7 +916,7 @@ function AutoRefreshSection({
     dashboardRefreshEnabled,
     signalsRefreshEnabled,
     observabilityRefreshEnabled,
-    optionsRefreshEnabled,
+    marketRefreshEnabled,
   ].filter(Boolean).length;
 
   // Three real states with real precedence (market-closed outlasts a tab
@@ -1067,10 +1067,10 @@ function AutoRefreshSection({
           <label style={{ display: "flex", alignItems: "center", gap: "var(--s-2)", fontSize: "var(--t-caption)", cursor: "pointer" }}>
             <input
               type="checkbox"
-              checked={optionsRefreshEnabled}
-              onChange={(e) => setCategoryRefreshEnabled("options", e.target.checked)}
+              checked={marketRefreshEnabled}
+              onChange={(e) => setCategoryRefreshEnabled("market", e.target.checked)}
             />
-            Options &amp; Market Analytics
+            Market data &amp; analytics
           </label>
         </div>
       </div>

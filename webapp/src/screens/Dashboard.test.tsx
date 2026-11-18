@@ -1,10 +1,9 @@
 import { render, screen, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Dashboard } from "./Dashboard";
 import { api } from "../api/client";
-import { ApiError, type ObservabilitySummary, type PilotSummary } from "../api/types";
+import { ApiError, type ObservabilitySummary } from "../api/types";
 import {
   mockForecastSkillBySymbolEmpty,
   mockHeartbeatNoData,
@@ -72,14 +71,36 @@ describe("Dashboard screen (R1)", () => {
   });
 
   // T1.1: Mount and render checking
-  it("renders dashboard title and standard widgets", async () => {
+  it("renders the Today title, the four cockpit widgets on top, and the standard widgets below", async () => {
     renderDashboard();
-    expect(await screen.findByTestId("dashboard-title")).toBeInTheDocument();
+    const title = await screen.findByTestId("dashboard-title");
+    expect(title).toHaveTextContent("Today");
+    const grid = screen.getByTestId("cockpit-grid");
+    for (const id of [
+      "widget-needs-attention",
+      "widget-system-health",
+      "widget-today-decisions",
+      "widget-freeze-progress",
+    ]) {
+      expect(within(grid).getByTestId(id)).toBeInTheDocument();
+    }
     expect(screen.getByTestId("widget-portfolio-summary")).toBeInTheDocument();
     expect(screen.getByTestId("widget-performance-curve")).toBeInTheDocument();
     expect(screen.getByTestId("widget-activity-feed")).toBeInTheDocument();
-    expect(screen.getByTestId("widget-top-pilots")).toBeInTheDocument();
     expect(screen.getByTestId("widget-notebook-export")).toBeInTheDocument();
+    // The cockpit sits ABOVE the portfolio summary.
+    expect(
+      grid.compareDocumentPosition(screen.getByTestId("widget-portfolio-summary")) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+  });
+
+  it("Top Pilots moved off home: only a link card to the marketplace and Compare remains", async () => {
+    renderDashboard();
+    const card = await screen.findByTestId("widget-top-pilots-link");
+    expect(within(card).getByRole("link", { name: /Top Performers/ })).toHaveAttribute("href", "/marketplace");
+    expect(within(card).getByRole("link", { name: "compare" })).toHaveAttribute("href", "/compare");
+    expect(screen.queryByTestId("compare-selected-btn")).not.toBeInTheDocument();
   });
 
 
@@ -105,164 +126,37 @@ describe("Dashboard screen (R1)", () => {
 
 });
 
-describe("Dashboard screen — Mission Control attention banner", () => {
+describe("Dashboard screen — Needs attention (replaces the count-only banner)", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("shows the attention banner when the shared derivation finds something notable (the default mock's real circuit-breaker trips + risk-gate blocks)", async () => {
+  it("lists the actual attention items from the shared derivation (the default mock's circuit-breaker trips + risk-gate blocks), each linking to Mission Control", async () => {
     renderDashboard();
-    const banner = await screen.findByTestId("dashboard-attention-banner");
-    // 3 items in the default mock: 1 critical + 1 warning circuit-breaker
-    // bucket, plus 1 risk-gate-blocks bucket -- see observabilityAttention
-    // .test.ts for the derivation itself; this only confirms Dashboard wires
-    // it up and surfaces the count.
-    expect(banner.textContent).toMatch(/3 items? needs? attention/);
-  });
-
-  it("renders no banner at all when the summary is fully all-clear — never a fabricated alert", async () => {
-    vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce(ALL_CLEAR);
-    renderDashboard();
-    expect(await screen.findByTestId("dashboard-title")).toBeInTheDocument();
+    const critical = await screen.findByTestId("attention-item-obs-circuit-critical");
+    expect(critical).toHaveAttribute("href", "/observability");
+    expect(screen.getByTestId("attention-item-obs-circuit-warning")).toBeInTheDocument();
+    expect(screen.getByTestId("attention-item-obs-risk-gate-blocks")).toBeInTheDocument();
+    // The old count-only banner is gone.
     expect(screen.queryByTestId("dashboard-attention-banner")).not.toBeInTheDocument();
   });
+
+  it("adds no Mission Control item when the summary is fully all-clear — never a fabricated alert", async () => {
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue(ALL_CLEAR);
+    renderDashboard();
+    await screen.findByTestId("needs-attention-widget");
+    // Wait for the phone-approvals item (mock has a pending approval) so every source has resolved.
+    await screen.findByTestId("attention-item-approvals-pending");
+    expect(screen.queryByTestId("attention-item-obs-circuit-critical")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("attention-item-obs-risk-gate-blocks")).not.toBeInTheDocument();
+  });
 });
 
-function makePilot(overrides: Partial<PilotSummary> & Pick<PilotSummary, "id" | "name" | "category">): PilotSummary {
-  return {
-    description: "",
-    headline: { sharpe: null, dsr: null, pbo: null, max_drawdown: null, deployable: null },
-    holdings_count: 0,
-    top_holdings: [],
-    long_only: true,
-    ...overrides,
-  };
-}
-
-// Three pilots chosen so all three sort modes ("sr" / "strategy" / "active")
-// produce a DIFFERENT, individually distinguishable order from this same
-// fixture array — [Alpha, Beta, Gamma] as returned by the mocked API.
-const ALPHA = makePilot({
-  id: "p-alpha", name: "Alpha Strategy", category: "Momentum",
-  headline: { sharpe: 1.5, dsr: 0.98, pbo: 0.1, max_drawdown: -0.1, deployable: true },
-});
-const BETA = makePilot({
-  id: "p-beta", name: "Beta Strategy", category: "Blend",
-  // Cold-start pilot: no backtest yet, so `sharpe`/`deployable` are `null`
-  // (not `0`/`false`) — must sort to the very bottom on "sr", never a
-  // fabricated middling rank (CONSTRAINT #4).
-  headline: { sharpe: null, dsr: null, pbo: null, max_drawdown: null, deployable: null },
-});
-const GAMMA = makePilot({
-  id: "p-gamma", name: "Gamma Strategy", category: "Factor",
-  headline: { sharpe: 0.8, dsr: 0.6, pbo: 0.4, max_drawdown: -0.2, deployable: false },
-});
-
-describe("Dashboard screen — Top Pilots sorting", () => {
+describe("Dashboard screen — Liquidate/Rebalance moved to Portfolio", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  function pilotOrder(): string[] {
-    return Array.from(document.querySelectorAll(".row-title")).map((el) => el.textContent ?? "");
-  }
-
-  it("defaults to Sharpe descending, with a cold-start (null Sharpe) pilot sorted to the bottom and shown as SR: —", async () => {
-    vi.spyOn(api, "listPilots").mockResolvedValue([ALPHA, BETA, GAMMA]);
+  it("has no Liquidate or Rebalance button once the portfolio has loaded", async () => {
     renderDashboard();
-
-    await screen.findByText("Alpha Strategy");
-    expect(pilotOrder()).toEqual(["Alpha Strategy", "Gamma Strategy", "Beta Strategy"]);
-    expect(screen.getByText("SR: 1.50")).toBeInTheDocument();
-    expect(screen.getByText("SR: 0.80")).toBeInTheDocument();
-    expect(screen.getByText("SR: —")).toBeInTheDocument();
-  });
-
-  it("displays a genuine Sharpe of exactly 0.00 as a real value, not as missing (SR: —)", async () => {
-    // Regression: 0 is falsy in JS -- a naive `pilot.headline.sharpe ? ... :
-    // "SR: —"` check renders a real, meaningful sharpe: 0 identically
-    // to a null/missing value. `sortedPilots`'s own comparator already
-    // distinguishes `=== null` from a real 0; the display must too.
-    const ZERO = makePilot({
-      id: "p-zero", name: "Zero Strategy", category: "Risk",
-      headline: { sharpe: 0, dsr: 0.9, pbo: 0.2, max_drawdown: -0.05, deployable: true },
-    });
-    vi.spyOn(api, "listPilots").mockResolvedValue([ZERO, BETA]);
-    renderDashboard();
-
-    await screen.findByText("Zero Strategy");
-    expect(screen.getByText("SR: 0.00")).toBeInTheDocument();
-  });
-
-  it("sorts alphabetically by category (Strategy) when that sort button is clicked", async () => {
-    vi.spyOn(api, "listPilots").mockResolvedValue([ALPHA, BETA, GAMMA]);
-    const user = userEvent.setup();
-    renderDashboard();
-    await screen.findByText("Alpha Strategy");
-
-    await user.click(screen.getByRole("button", { name: "Strategy" }));
-
-    // Blend < Factor < Momentum, alphabetically.
-    expect(pilotOrder()).toEqual(["Beta Strategy", "Gamma Strategy", "Alpha Strategy"]);
-  });
-
-  it("sorts deployable pilots first (Active) when that sort button is clicked, ranking a cold-start null above a measured failed gate", async () => {
-    vi.spyOn(api, "listPilots").mockResolvedValue([ALPHA, BETA, GAMMA]);
-    const user = userEvent.setup();
-    renderDashboard();
-    await screen.findByText("Alpha Strategy");
-
-    await user.click(screen.getByRole("button", { name: "Active" }));
-
-    // ALPHA (deployable: true) sorts first; BETA (null — not yet validated,
-    // "unknown") sorts above GAMMA (false — measured, failed the
-    // deployability gate). Unknown must never be conflated with known-bad.
-    expect(pilotOrder()).toEqual(["Alpha Strategy", "Beta Strategy", "Gamma Strategy"]);
-  });
-
-  it("Active sort still ranks a null (unvalidated) pilot above a false (failed-gate) one when the failed-gate pilot comes first in the source list", async () => {
-    // Distinguishes "null ranks above false" from the coincidental "stable
-    // sort preserved BETA-before-GAMMA source order" outcome above — feeding
-    // the API in the OPPOSITE order (GAMMA, then BETA) would leave a stable
-    // sort's original relative order unchanged if null and false were tied,
-    // but must still produce Beta (null) before Gamma (false) now that the
-    // two are ranked distinctly.
-    vi.spyOn(api, "listPilots").mockResolvedValue([ALPHA, GAMMA, BETA]);
-    const user = userEvent.setup();
-    renderDashboard();
-    await screen.findByText("Alpha Strategy");
-
-    await user.click(screen.getByRole("button", { name: "Active" }));
-
-    expect(pilotOrder()).toEqual(["Alpha Strategy", "Beta Strategy", "Gamma Strategy"]);
-  });
-});
-
-describe("Dashboard screen — Liquidate/Rebalance advisory modal", () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it("opens a safe advisory-only modal on Liquidate — never a live order action", async () => {
-    const user = userEvent.setup();
-    renderDashboard();
-    // findBy* polls until the portfolio finishes loading and the button
-    // actually exists -- widget-portfolio-summary's container div is
-    // present from the very first (loading-skeleton) render.
-    const liquidateBtn = await screen.findByRole("button", { name: "Liquidate" });
-
-    await user.click(liquidateBtn);
-
-    const dialog = await screen.findByRole("dialog", { name: "Liquidate Portfolio" });
-    expect(within(dialog).getByText(/advisory-only platform/i)).toBeInTheDocument();
-    expect(within(dialog).getByText(/manually open your Robinhood app/i)).toBeInTheDocument();
-
-    await user.click(within(dialog).getByRole("button", { name: "Understood" }));
-    expect(screen.queryByRole("dialog", { name: "Liquidate Portfolio" })).not.toBeInTheDocument();
-  });
-
-  it("opens the same advisory modal, correctly labeled, on Rebalance", async () => {
-    const user = userEvent.setup();
-    renderDashboard();
-    const rebalanceBtn = await screen.findByRole("button", { name: "Rebalance" });
-
-    await user.click(rebalanceBtn);
-
-    const dialog = await screen.findByRole("dialog", { name: "Rebalance Portfolio" });
-    expect(within(dialog).getByText(/advisory-only platform/i)).toBeInTheDocument();
+    await screen.findByTestId("portfolio-refresh-btn");
+    expect(screen.queryByRole("button", { name: "Liquidate" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Rebalance" })).not.toBeInTheDocument();
   });
 });

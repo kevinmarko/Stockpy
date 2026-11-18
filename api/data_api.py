@@ -1286,12 +1286,23 @@ def explain_ticker(symbol: str) -> Dict[str, Any]:
 
 @app.get("/data/account", dependencies=[Depends(require_token)])
 def get_account() -> Dict[str, Any]:
-    """Robinhood account snapshot (DB → JSON cache → live). 404 on cold state."""
+    """Robinhood account snapshot (DB → JSON cache; never live). 404 on cold state.
+
+    Cached snapshot only (allow_live_fetch=False), like GET /data/sync-report:
+    a read endpoint must never start a Robinhood device-approval login. With
+    ROBINHOOD_AUTO_REFRESH_ENABLED and a snapshot older than 20 h, the default
+    path would spawn a login, push an approval prompt to the phone and block
+    this request for up to RH_LOGIN_DEADLINE_SECONDS."""
     try:
-        snapshot = fetch_account_snapshot(force=False)
+        snapshot = fetch_account_snapshot(force=False, allow_live_fetch=False)
     except Exception as exc:
+        # A read FAILURE is not "no snapshot yet": 503 with the reason, so a
+        # client can tell the two apart (the 404 below means cold state).
         logger.warning("data_api: account snapshot fetch failed: %s", exc)
-        snapshot = None
+        raise HTTPException(
+            status_code=503,
+            detail=f"Account snapshot read failed ({type(exc).__name__})",
+        )
     if snapshot is None:
         raise HTTPException(status_code=404, detail="No account snapshot available")
     return _clean_nan(snapshot.to_dict())

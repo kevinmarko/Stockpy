@@ -181,12 +181,12 @@ describe("App — Settings gear + nav", () => {
     const bottomNav = container.querySelector(".bottom-nav");
     expect(bottomNav).not.toBeNull();
     const items = bottomNav!.querySelectorAll(".nav-item");
-    // Dashboard, Portfolio, Activity (2026-07 usage-frequency audit), Agent
+    // Today (the home cockpit), Portfolio, Activity (2026-07 usage-frequency audit), Agent
     // (a later `/user-research` pass -- an "active operational surface" the
     // operator drives from mobile, not an occasional deep-dive) + More.
     expect(items).toHaveLength(5);
     const nav = within(bottomNav as HTMLElement);
-    expect(nav.getByText("Dashboard")).toBeInTheDocument();
+    expect(nav.getByText("Today")).toBeInTheDocument();
     expect(nav.getByText("Portfolio")).toBeInTheDocument();
     expect(nav.getByText("Activity")).toBeInTheDocument();
     expect(nav.getByText("Agent")).toBeInTheDocument();

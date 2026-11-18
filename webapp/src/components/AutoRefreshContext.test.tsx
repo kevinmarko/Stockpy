@@ -85,6 +85,27 @@ describe("AutoRefreshContext", () => {
     expect(localStorage.getItem("stockpy.auto_refresh.portfolio_enabled")).toBe("0");
   });
 
+  it("carries a saved pre-rename 'options' preference over to the 'market' category", () => {
+    localStorage.setItem("stockpy.auto_refresh.options_enabled", "0");
+    const { result } = renderHook(() => useAutoRefresh(), { wrapper });
+    expect(result.current.marketRefreshEnabled).toBe(false);
+
+    // The new key wins once written, and the legacy key is left untouched.
+    act(() => {
+      result.current.setCategoryRefreshEnabled("market", true);
+    });
+    expect(result.current.marketRefreshEnabled).toBe(true);
+    expect(localStorage.getItem("stockpy.auto_refresh.market_enabled")).toBe("1");
+    expect(localStorage.getItem("stockpy.auto_refresh.options_enabled")).toBe("0");
+  });
+
+  it("a written 'market' preference takes precedence over a stale legacy 'options' key", () => {
+    localStorage.setItem("stockpy.auto_refresh.options_enabled", "0");
+    localStorage.setItem("stockpy.auto_refresh.market_enabled", "1");
+    const { result } = renderHook(() => useAutoRefresh(), { wrapper });
+    expect(result.current.marketRefreshEnabled).toBe(true);
+  });
+
   it("provides defensive fallback when used outside provider", () => {
     const { result } = renderHook(() => useAutoRefresh());
     expect(result.current.autoRefreshEnabled).toBe(false);
@@ -114,7 +135,7 @@ describe("AutoRefreshContext", () => {
     expect(result.current.dashboardRefreshEnabled).toBe(true);
     expect(result.current.signalsRefreshEnabled).toBe(true);
     expect(result.current.observabilityRefreshEnabled).toBe(true);
-    expect(result.current.optionsRefreshEnabled).toBe(true);
+    expect(result.current.marketRefreshEnabled).toBe(true);
     expect(result.current.robinhoodRefreshEnabled).toBe(false);
     expect(result.current.safetyTelemetryEnabled).toBe(true);
     expect(result.current.isTabVisible).toBe(true);
@@ -226,7 +247,7 @@ describe("AutoRefreshContext", () => {
     expect(result.current.dashboardRefreshEnabled).toBe(true);
     expect(result.current.signalsRefreshEnabled).toBe(true);
     expect(result.current.observabilityRefreshEnabled).toBe(true);
-    expect(result.current.optionsRefreshEnabled).toBe(true);
+    expect(result.current.marketRefreshEnabled).toBe(true);
 
     act(() => {
       result.current.setCategoryRefreshEnabled("robinhood", true);
