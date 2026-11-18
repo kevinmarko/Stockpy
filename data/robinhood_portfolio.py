@@ -40,11 +40,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import robin_stocks.robinhood as r
 
@@ -100,15 +101,22 @@ class PortfolioPosition:
 
     All monetary fields are in USD.  ``unrealized_pl_pct`` is expressed as a
     percentage (e.g. 12.5 means +12.5 %).
+
+    ``current_price``/``market_value``/``unrealized_pl``/``unrealized_pl_pct``
+    are ``None`` when Robinhood returned no usable price for the holding (an
+    unpriced position, CONSTRAINT #4) -- never 0.0, which made the P&L read
+    -100 %. ``unrealized_pl``/``unrealized_pl_pct`` are also ``None`` when
+    the cost basis is 0 or less (no real average cost to measure against).
+    Consumers must treat ``None`` as "unpriced", not as zero.
     """
 
     symbol: str
     quantity: float
     average_cost: float        # per-share average cost basis
-    current_price: float       # last known price from Robinhood build_holdings
-    market_value: float        # quantity * current_price (or Robinhood's equity field)
-    unrealized_pl: float       # market_value - (quantity * average_cost)
-    unrealized_pl_pct: float   # unrealized_pl / cost_basis * 100
+    current_price: Optional[float]      # last known price from build_holdings; None = unpriced
+    market_value: Optional[float]       # qty * current_price (or RH's equity field); None = unpriced
+    unrealized_pl: Optional[float]      # market_value - (qty * average_cost); None = unpriced/no basis
+    unrealized_pl_pct: Optional[float]  # unrealized_pl / cost_basis * 100; None = unpriced/no basis
     # Cumulative paid + reinvested dividends for this symbol. None = unknown
     # (Agentic-account positions: the MCP reports no per-position dividends;
     # engine.advisory treats None as no dividend adjustment, never a fake $0).
@@ -138,14 +146,49 @@ class PortfolioPosition:
             symbol=str(d["symbol"]),
             quantity=float(d["quantity"]),
             average_cost=float(d["average_cost"]),
-            current_price=float(d["current_price"]),
-            market_value=float(d["market_value"]),
-            unrealized_pl=float(d["unrealized_pl"]),
-            unrealized_pl_pct=float(d["unrealized_pl_pct"]),
+            current_price=_opt_float(d.get("current_price")),
+            market_value=_opt_float(d.get("market_value")),
+            unrealized_pl=_opt_float(d.get("unrealized_pl")),
+            unrealized_pl_pct=_opt_float(d.get("unrealized_pl_pct")),
             dividends_received=(None if d.get("dividends_received") is None
                                 else float(d["dividends_received"])),
             name=str(d["name"]),
         )
+
+
+def _opt_float(value: Any) -> Optional[float]:
+    """``float(value)``, or ``None`` for a missing/null/NaN value."""
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def position_values(
+    qty: float, avg_cost: float, price: Any, rh_equity: Any = None
+) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """``(current_price, market_value, unrealized_pl, unrealized_pl_pct)`` for
+    one holding, honest about gaps (CONSTRAINT #4).
+
+    A missing or non-positive ``price`` makes all four ``None`` (the old
+    ``price or 0.0`` gave market_value 0 and a fabricated -100 % P&L). A cost
+    basis of 0 or less makes the two P&L fields ``None`` (no real basis to
+    measure against). ``rh_equity`` (Robinhood's own pre-computed equity) is
+    preferred for market_value when it is a finite positive number.
+    """
+    current_price = _opt_float(price)
+    if current_price is None or current_price <= 0.0:
+        return None, None, None, None
+    equity = _opt_float(rh_equity)
+    market_value = equity if equity is not None and equity > 0.0 else qty * current_price
+    cost_basis = qty * avg_cost
+    if not math.isfinite(cost_basis) or cost_basis <= 0.0:
+        return current_price, market_value, None, None
+    unrealized_pl = market_value - cost_basis
+    return current_price, market_value, unrealized_pl, unrealized_pl / cost_basis * 100.0
 
 
 @dataclass(frozen=True)
@@ -429,14 +472,11 @@ def _fetch_live_snapshot() -> AccountSnapshot:
         try:
             qty = float(data.get("quantity") or 0.0)
             avg_cost = float(data.get("average_buy_price") or 0.0)
-            current_price = float(data.get("price") or 0.0)
-            # Use Robinhood's pre-computed equity value when available;
-            # fall back to qty * price if the field is missing or null.
-            market_value = float(data.get("equity") or (qty * current_price))
-            cost_basis = qty * avg_cost
-            unrealized_pl = market_value - cost_basis
-            unrealized_pl_pct = (
-                (unrealized_pl / cost_basis * 100.0) if cost_basis > 0.0 else 0.0
+            # Robinhood's pre-computed equity is used for market_value when
+            # available, else qty * price. No usable price -> all four value
+            # fields None (unpriced), never 0.0 (see position_values).
+            current_price, market_value, unrealized_pl, unrealized_pl_pct = position_values(
+                qty, avg_cost, data.get("price"), data.get("equity")
             )
             divs = dividends_by_symbol.get(symbol, 0.0)
 

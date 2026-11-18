@@ -593,7 +593,7 @@ class MacroEconomicDTO(BaseDTO):
             return self.KILLSWITCH_SAHM_THRESHOLD_AGREED
 
     def __init__(self, yield_curve_10y_2y: float, high_yield_oas: float,
-                 inflation_rate: float, nominal_10y: float = 4.0,
+                 inflation_rate: float, nominal_10y: float = float("nan"),
                  date: Optional[datetime] = None, sahm_rule_indicator: float = 0.0,
                  vix_value: float = 15.0, hmm_risk_on_probability: Optional[float] = None,
                  hmm_regime_state: Optional[str] = None,
@@ -734,6 +734,9 @@ class MacroEconomicDTO(BaseDTO):
 
     @property
     def real_yield(self) -> float:
+        """Nominal 10Y minus inflation, percentage points. NaN when either input
+        is unmeasured: ``nominal_10y`` defaults to NaN (it used to default to a
+        fabricated 4.0), and no production site fetches DGS10/CPIAUCSL_YoY."""
         return self.nominal_10y - self.inflation
 
     @cached_property

@@ -375,10 +375,14 @@ class TestYahooFundamentalsProvider:
         )
 
     def _dividends(self):
+        # Dated relative to today: compute_fundamentals anchors the trailing
+        # 365-day dividend window at NOW (not at the last payment), so fixed
+        # calendar dates would age out of the window and read as a 0.0 yield.
+        today = pd.Timestamp.now().normalize()
         return pd.Series(
             [1.0, 1.0, 1.0, 1.0],
-            index=pd.to_datetime(
-                ["2025-01-15", "2025-04-15", "2025-07-15", "2025-10-15"]
+            index=pd.DatetimeIndex(
+                [today - pd.Timedelta(days=d) for d in (300, 210, 120, 30)]
             ),
         )
 

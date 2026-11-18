@@ -1865,6 +1865,7 @@ def get_macro_sentiment() -> Dict[str, Any]:
             "subject": "Market Regime",
             "value": _REGIME_SCORE[regime],
             "trend": regime_trend,
+            "reason": None,
         })
 
     if not macro_data:
@@ -1880,7 +1881,9 @@ def get_order_book_ladder(symbol: str) -> Dict[str, Any]:
     """Active Trader order book depth ladder for a symbol.
 
     ``current_price`` is a REAL quote (via CompositeProvider, same source
-    api/ws_api.py's REST fallback uses) when available. The depth ladder
+    api/ws_api.py's REST fallback uses) when available; with no quote it is
+    ``None``, ``bids``/``asks`` are empty and ``reason`` says why (never a
+    fixed placeholder price -- CONSTRAINT #4). The depth ladder
     itself (bid/ask sizes at each price level) is SYNTHETIC
     (``is_synthetic: True``) -- this platform has no Level 2 / consolidated
     order book feed to compute real depth from (FMP and yfinance quotes are
@@ -1901,8 +1904,18 @@ def get_order_book_ladder(symbol: str) -> Dict[str, Any]:
     except Exception as exc:
         logger.warning("get_order_book_ladder: quote fetch failed for %s: %s", sym, exc)
 
-    if current_price is None:
-        current_price = 450.00 if sym == "SPY" else 150.00
+    if current_price is None or current_price <= 0:
+        # CONSTRAINT #4: no fixed fallback price. A fabricated $150 used to
+        # beat the caller's real snapshot price in ActiveTraderLadder and
+        # stage LIMIT orders around it; with no quote there are no levels.
+        return {
+            "symbol": sym,
+            "current_price": None,
+            "bids": [],
+            "asks": [],
+            "is_synthetic": True,
+            "reason": "No live quote available for this symbol; depth levels are not built around an unknown price.",
+        }
 
     bids = [
         {"price": round(current_price - 0.05 * i - 0.05, 2), "size": 1000 - i * 100, "type": "bid"}
@@ -1918,6 +1931,7 @@ def get_order_book_ladder(symbol: str) -> Dict[str, Any]:
         "bids": bids,
         "asks": asks,
         "is_synthetic": True,
+        "reason": None,
     }
 
 

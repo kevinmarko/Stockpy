@@ -222,14 +222,17 @@ def _latest_filed(points: Sequence[Mapping[str, Any]], key: Callable[[Mapping[st
     return best
 
 
-def edgar_ttm(facts: Mapping[str, Any], concept: str, as_of: date) -> Tuple[Optional[SourceValue], Optional[str]]:
+def edgar_ttm(facts: Mapping[str, Any], concept: str, as_of: date, *,
+              unit: str = "USD", namespace: str = "us-gaap") -> Tuple[Optional[SourceValue], Optional[str]]:
     """TTM of a duration concept from the 4 latest consecutive discrete quarters.
 
     Returns ``(value, None)`` or ``(None, reason)``. A Q4 that is only tagged
     inside the fiscal-year total is derived as FY − (Q1 + Q2 + Q3) when the
-    three quarters tile the year from its start.
+    three quarters tile the year from its start. ``unit`` selects the XBRL
+    unit array (``"USD/shares"`` for EPS); only points filed on or before
+    ``as_of`` are read.
     """
-    pts = [p for p in _points(facts, "us-gaap", concept, "USD", as_of) if p["_start"] and p["_end"]]
+    pts = [p for p in _points(facts, namespace, concept, unit, as_of) if p["_start"] and p["_end"]]
     if not pts:
         return None, "edgar_concept_missing"
     by_span = _latest_filed(pts, lambda p: (p["_start"], p["_end"]))
@@ -265,11 +268,68 @@ def edgar_ttm(facts: Mapping[str, Any], concept: str, as_of: date) -> Tuple[Opti
         return None, "edgar_ttm_incomplete"
     derived = any(q["derived"] for q in chain)
     return SourceValue(
-        value=sum(q["val"] for q in chain), source="sec_edgar", endpoint=f"us-gaap:{concept}",
+        value=sum(q["val"] for q in chain), source="sec_edgar", endpoint=f"{namespace}:{concept}",
         period_start=chain[-1]["start"].isoformat(), period_end=latest["end"].isoformat(),
         filed=max(q["filed"] for q in chain).isoformat(),
         note="Q4 derived as FY minus Q1-Q3" if derived else None,
     ), None
+
+
+def edgar_latest_annual(facts: Mapping[str, Any], concept: str, as_of: date, *,
+                        unit: str = "USD", namespace: str = "us-gaap") -> Optional[SourceValue]:
+    """The latest fiscal-year (~365-day, :data:`_ANNUAL_DAYS`) duration point
+    filed on or before ``as_of``; a later filing of the same span (a
+    restatement) replaces the original. ``None`` when there is none."""
+    pts = [p for p in _points(facts, namespace, concept, unit, as_of)
+           if p["_start"] and p["_end"]
+           and _ANNUAL_DAYS[0] <= (p["_end"] - p["_start"]).days <= _ANNUAL_DAYS[1]]
+    if not pts:
+        return None
+    by_span = _latest_filed(pts, lambda p: (p["_start"], p["_end"]))
+    fy = max(by_span.values(), key=lambda p: (p["_end"], p["_filed"]))
+    return SourceValue(
+        value=fy["_val"], source="sec_edgar", endpoint=f"{namespace}:{concept}",
+        period_start=fy["_start"].isoformat(), period_end=fy["_end"].isoformat(),
+        filed=fy["_filed"].isoformat(), note="fiscal-year total",
+    )
+
+
+def edgar_flow_ttm(facts: Mapping[str, Any], concept: str, as_of: date, *,
+                   unit: str = "USD", namespace: str = "us-gaap") -> Tuple[Optional[SourceValue], Optional[str]]:
+    """Trailing-twelve-month value of a flow (income-statement / cash-flow)
+    concept as of ``as_of``: the 4-quarter TTM (:func:`edgar_ttm`) or the
+    latest fiscal-year total (:func:`edgar_latest_annual`), whichever period
+    ends later (a tie goes to the reported fiscal-year total). Never a lone
+    quarter or a year-to-date figure. Point-in-time: only points filed on or
+    before ``as_of`` are read. ``(None, reason)`` when neither is complete.
+    """
+    ttm, why = edgar_ttm(facts, concept, as_of, unit=unit, namespace=namespace)
+    annual = edgar_latest_annual(facts, concept, as_of, unit=unit, namespace=namespace)
+    if ttm is not None and annual is not None:
+        return (ttm if (ttm.period_end or "") > (annual.period_end or "") else annual), None
+    if annual is not None:
+        return annual, None
+    if ttm is not None:
+        return ttm, None
+    return None, why or "edgar_ttm_incomplete"
+
+
+def edgar_latest_instant(facts: Mapping[str, Any], concept: str, as_of: date, *,
+                         unit: str = "USD", namespace: str = "us-gaap") -> Optional[SourceValue]:
+    """The instant (balance-sheet / cover-page) value with the latest ``end``
+    date among points filed on or before ``as_of``; a later filing of the same
+    date (a restatement) replaces the original. A 10-K/10-Q also restates the
+    prior year-end balance as a comparative with the SAME ``filed`` date, so
+    "latest filed" alone can pick the stale comparative -- ``end`` decides.
+    ``None`` when there is none."""
+    pts = [p for p in _points(facts, namespace, concept, unit, as_of) if p["_end"] and not p["_start"]]
+    by_end = _latest_filed(pts, lambda p: p["_end"])
+    if not by_end:
+        return None
+    end = max(by_end)
+    p = by_end[end]
+    return SourceValue(value=p["_val"], source="sec_edgar", endpoint=f"{namespace}:{concept}",
+                       period_end=end.isoformat(), filed=p["_filed"].isoformat())
 
 
 def _previous_quarter(quarters: Mapping[Tuple[date, date], Mapping[str, Any]], start: date) -> Optional[Dict[str, Any]]:

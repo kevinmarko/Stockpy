@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -1923,9 +1924,19 @@ def execute_paper_trade(
 
     from transactions_store import TransactionsStore
 
-    store = TransactionsStore()
     symbol_upper = symbol.upper().strip()
     side_lower = side.lower().strip()
+
+    # The trades ledger feeds production Kelly sizing: a 0/NaN/inf price
+    # would poison its payoff ratio, so refuse it before touching the store.
+    try:
+        _price_f = float(price)
+    except (TypeError, ValueError):
+        _price_f = float("nan")
+    if not (math.isfinite(_price_f) and _price_f > 0):
+        return f"Refused paper trade: price must be a finite number > 0, got {price!r}."
+
+    store = TransactionsStore()
 
     if side_lower in ["buy", "long", "sell", "short"]:
         db_side = "long" if side_lower in ["buy", "long"] else "short"
@@ -2517,9 +2528,16 @@ def get_robinhood_account_snapshot() -> str:
                 "Symbol": sym,
                 "Qty": pos.quantity,
                 "Avg Cost": f"${pos.average_cost:.2f}",
-                "Current Price": f"${pos.current_price:.2f}",
-                "Market Value": f"${pos.market_value:,.2f}",
-                "Unrealized P&L": f"${pos.unrealized_pl:+,.2f} ({pos.unrealized_pl_pct:+.1f}%)",
+                # An unpriced holding carries None (never 0.0) -- show "unavailable".
+                "Current Price": ("unavailable" if pos.current_price is None
+                                  else f"${pos.current_price:.2f}"),
+                "Market Value": ("unavailable" if pos.market_value is None
+                                 else f"${pos.market_value:,.2f}"),
+                "Unrealized P&L": (
+                    "unavailable" if pos.unrealized_pl is None
+                    else f"${pos.unrealized_pl:+,.2f}"
+                    + ("" if pos.unrealized_pl_pct is None else f" ({pos.unrealized_pl_pct:+.1f}%)")
+                ),
                 "Dividends": ("unknown" if pos.dividends_received is None
                               else f"${pos.dividends_received:,.2f}"),
             }
@@ -2688,14 +2706,29 @@ def plot_portfolio_equity(period: str = "1y") -> str:
         portfolio_equity = 100000.0 * np.cumprod(1.0 + combined_returns.values)
         portfolio_series = pd.Series(portfolio_equity, index=combined_returns.index)
 
+        # SPY benchmark. CONSTRAINT #4: when the SPY fetch fails (or yields no
+        # bars overlapping the portfolio window) the benchmark line is OMITTED
+        # and the text says so -- the old `.fillna(0.0)` over an empty frame
+        # drew a flat $100k "SP500 (SPY)" line that looked like a real 0 %.
+        spy_series = None
+        spy_unavailable_reason = None
         try:
             spy_df = provider.get_intraday_bars("SPY", lookback_days=lookback_days)
-        except MarketDataError:
-            spy_df = pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
-        spy_returns = spy_df["Close"].pct_change().dropna()
-        spy_aligned = spy_returns.reindex(portfolio_series.index).fillna(0.0)
-        spy_equity = 100000.0 * np.cumprod(1.0 + spy_aligned.values)
-        spy_series = pd.Series(spy_equity, index=portfolio_series.index)
+        except Exception as spy_exc:  # noqa: BLE001 -- benchmark is optional
+            spy_df = None
+            spy_unavailable_reason = f"SPY bars could not be fetched ({spy_exc})"
+        if spy_df is not None:
+            if spy_df.empty or "Close" not in spy_df.columns:
+                spy_unavailable_reason = "no SPY bars were returned"
+            else:
+                spy_returns = spy_df["Close"].pct_change().dropna()
+                overlap = spy_returns.reindex(portfolio_series.index)
+                if overlap.notna().any():
+                    spy_aligned = overlap.fillna(0.0)
+                    spy_equity = 100000.0 * np.cumprod(1.0 + spy_aligned.values)
+                    spy_series = pd.Series(spy_equity, index=portfolio_series.index)
+                else:
+                    spy_unavailable_reason = "no SPY bars overlap the portfolio window"
 
         plt.figure(figsize=(12, 6))
         plt.plot(
@@ -2705,15 +2738,18 @@ def plot_portfolio_equity(period: str = "1y") -> str:
             color="blue",
             linewidth=2,
         )
-        plt.plot(
-            spy_series.index,
-            spy_series.values,
-            label="SP500 (SPY)",
-            color="orange",
-            linestyle="--",
-            linewidth=1.5,
-        )
-        plt.title(f"Portfolio Strategy vs. SPY Benchmark ({period})")
+        if spy_series is not None:
+            plt.plot(
+                spy_series.index,
+                spy_series.values,
+                label="SP500 (SPY)",
+                color="orange",
+                linestyle="--",
+                linewidth=1.5,
+            )
+            plt.title(f"Portfolio Strategy vs. SPY Benchmark ({period})")
+        else:
+            plt.title(f"Portfolio Strategy ({period}) -- SPY benchmark unavailable")
         plt.xlabel("Date")
         plt.ylabel("Portfolio Value ($)")
         plt.grid(True, linestyle="--", alpha=0.5)
@@ -2729,34 +2765,45 @@ def plot_portfolio_equity(period: str = "1y") -> str:
         plt.close()
 
         port_ret = (portfolio_series.iloc[-1] / 100000.0 - 1.0) * 100
-        spy_ret = (spy_series.iloc[-1] / 100000.0 - 1.0) * 100
+        spy_ret = (spy_series.iloc[-1] / 100000.0 - 1.0) * 100 if spy_series is not None else None
 
+        if spy_ret is not None:
+            benchmark_line = f"- **SPY Benchmark Return**: {spy_ret:+.2f}%\n\n"
+        else:
+            benchmark_line = (
+                f"- **SPY Benchmark**: unavailable -- {spy_unavailable_reason}; "
+                "the benchmark line is omitted from the chart.\n\n"
+            )
         markdown_response = (
             f"### Portfolio Strategy Performance vs SPY Benchmark ({period})\n"
             f"- **Unified Strategy Return**: {port_ret:+.2f}%\n"
-            f"- **SPY Benchmark Return**: {spy_ret:+.2f}%\n\n"
+            f"{benchmark_line}"
             f"![Portfolio vs SPY](file://{img_path})\n"
         )
 
         # Structured payload for the equity-curve widget (ui://widgets/equity-curve.html)
         # -- the exact real portfolio/benchmark series just plotted above,
-        # never a re-derived or fabricated series.
+        # never a re-derived or fabricated series (no benchmark series when
+        # SPY was unavailable).
+        series = [
+            {
+                "label": "InvestYo Portfolio Strategy",
+                "values": [float(v) for v in portfolio_series.values],
+            },
+        ]
+        if spy_series is not None:
+            series.append({
+                "label": "SPY Benchmark",
+                "values": [float(v) for v in spy_series.values],
+            })
         chart_payload = {
             "symbol": None,
             "period": period,
             "dates": [d.strftime("%Y-%m-%d") for d in portfolio_series.index],
-            "series": [
-                {
-                    "label": "InvestYo Portfolio Strategy",
-                    "values": [float(v) for v in portfolio_series.values],
-                },
-                {
-                    "label": "SPY Benchmark",
-                    "values": [float(v) for v in spy_series.values],
-                },
-            ],
+            "series": series,
             "portfolio_return_pct": float(port_ret),
-            "benchmark_return_pct": float(spy_ret),
+            "benchmark_return_pct": float(spy_ret) if spy_ret is not None else None,
+            "benchmark_unavailable_reason": spy_unavailable_reason,
         }
         markdown_response += (
             "\n```json\n" + json.dumps(chart_payload, indent=2, default=str) + "\n```"
@@ -5356,7 +5403,19 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
             return "No positions in the cached portfolio snapshot to stress test."
 
         # AccountSnapshot.positions is a dict of symbol -> PortfolioPosition.
-        positions = list(snapshot.positions.values())
+        # An unpriced holding (current_price None) has no weight to give it,
+        # so it is left out of the weighting (graduated degrade), not zeroed.
+        positions = [
+            p for p in snapshot.positions.values()
+            if p.current_price is not None and p.current_price > 0
+        ]
+        unpriced_note = "".join(
+            f"\nExcluded (no price in snapshot): {sym}"
+            for sym, p in sorted(snapshot.positions.items())
+            if p.current_price is None or p.current_price <= 0
+        )
+        if not positions:
+            return "No priced positions in the cached portfolio snapshot to stress test."
 
         def returns_fn(start: str, end: str) -> pd.Series:
             store = HistoricalStore()
@@ -5400,6 +5459,7 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
             f"Final Return: {result.final_return:.4%}\n"
             f"Survived: {result.survived}\n"
             f"Expected DD for short vol: {result.expected_max_dd_for_short_vol:.4%}"
+            f"{unpriced_note}"
         )
     except Exception as e:
         return f"failed to run stress scenario: {e!s}"

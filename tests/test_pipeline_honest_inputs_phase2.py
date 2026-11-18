@@ -439,19 +439,22 @@ class TestRealPortfolioHeat:
         from evaluation_engine import EvaluationEngine
         from pipeline.production_steps import _apply_real_position_sizes
 
-        # OLD: $10,000 per universe row -> heat = mean |VaR| = 0.07 > 0.06 -> halt.
+        # Heat is open risk over ACCOUNT equity (2026-11; the denominator was
+        # Σ position_size). OLD book: $10,000 per universe row = $30,000 of
+        # open risk base; in a $30,000 account heat = 2100/30000 = 0.07 -> halt.
         old = _universe()
         old["position_size"] = 10000.0
         old["stop_loss_pct"] = old["VaR 95"].abs()
-        old_out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(old)
+        old_out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(old, account_equity=30_000.0)
         assert old_out["Portfolio_Heat"].iloc[0] == pytest.approx(0.07)
         assert (old_out["Action Signal"] == "AVOID (HEAT LIMIT)").all()
 
-        # NEW: only LOW is held (100 shares) -> heat = its VaR 0.01 -> no halt.
+        # NEW: only LOW is held (100 shares x $50) -> 5000 x 0.01 / 5000 = 0.01
+        # in a $5,000 account -> no halt.
         new = _universe()
         _apply_real_position_sizes(new, {"LOW": 100.0})
         assert new["position_size"].tolist() == [0.0, 0.0, 5000.0]
-        new_out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(new)
+        new_out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(new, account_equity=5_000.0)
         assert new_out["Portfolio_Heat"].iloc[0] == pytest.approx(0.01)
         assert new_out["Action Signal"].tolist() == ["BUY", "STRONG BUY", "BUY"]
 
@@ -461,7 +464,8 @@ class TestRealPortfolioHeat:
 
         df = _universe(var=(0.10, 0.01, 0.01))  # universe mean 0.04 (old: no halt)
         _apply_real_position_sizes(df, {"HI1": 50.0})
-        out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(df)
+        # HI1: 50 x $10 = $500 at 10% VaR = $50 open risk; $500 account -> 0.10.
+        out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(df, account_equity=500.0)
         assert out["Portfolio_Heat"].iloc[0] == pytest.approx(0.10)
         assert (out["Action Signal"] == "AVOID (HEAT LIMIT)").all()
 
@@ -500,9 +504,10 @@ class TestRealPortfolioHeat:
 
         ee = EvaluationEngine()
         df = pd.DataFrame({"position_size": [0.0, 1000.0], "stop_loss_pct": [np.nan, 0.02]})
-        assert ee.calculate_portfolio_heat(df) == pytest.approx(0.02)
+        # 1000 x 0.02 / 1000 equity.
+        assert ee.calculate_portfolio_heat(df, account_equity=1000.0) == pytest.approx(0.02)
         df = pd.DataFrame({"position_size": [1000.0, 1000.0], "stop_loss_pct": [np.nan, 0.02]})
-        assert math.isnan(ee.calculate_portfolio_heat(df))  # old: 0.01 (understated)
+        assert math.isnan(ee.calculate_portfolio_heat(df, account_equity=2000.0))  # old: 0.01 (understated)
 
     def test_paper_holdings_reads_only_main_pipeline_positions(self):
         from data.paper_account_store import PaperAccountStore, PaperPosition
@@ -516,6 +521,35 @@ class TestRealPortfolioHeat:
             s.add(PaperPosition(symbol="BBB", strategy_id="manual", qty=5.0, avg_entry_price=10.0))
             s.add(PaperPosition(symbol="CCC", strategy_id="main_pipeline", qty=0.0, avg_entry_price=10.0))
         assert _paper_pipeline_holdings() == {"AAA": 3.0}
+
+    def test_paper_account_equity_is_ledger_equity(self):
+        from data.paper_account_store import PaperAccountStore, PaperPosition
+        from db_config import session_scope
+        from pipeline.production_steps import _paper_account_equity
+        from settings import settings
+
+        store = PaperAccountStore()  # per-test temp DB (root conftest isolation)
+        start = float(settings.FMP_PAPER_STARTING_CASH)
+        assert _paper_account_equity() == pytest.approx(start)
+        with session_scope(store.Session) as s:
+            # Marking is stubbed in tests (no quote) -> valued at cost: 3 x $10.
+            s.add(PaperPosition(symbol="AAA", strategy_id="main_pipeline", qty=3.0, avg_entry_price=10.0))
+        assert _paper_account_equity() == pytest.approx(start + 30.0)
+
+    def test_paper_account_equity_unreadable_or_non_positive_is_none(self, monkeypatch):
+        from pipeline import production_steps as ps
+        from execution.broker_base import AccountSnapshot
+
+        monkeypatch.setattr(
+            "data.paper_account_store.PaperAccountStore.get_account",
+            lambda self: AccountSnapshot(equity=0.0, cash=0.0, buying_power=0.0),
+        )
+        assert ps._paper_account_equity() is None
+        monkeypatch.setattr(
+            "data.paper_account_store.PaperAccountStore.__init__",
+            lambda self, *a, **k: (_ for _ in ()).throw(RuntimeError("db down")),
+        )
+        assert ps._paper_account_equity() is None
 
     def test_paper_holdings_unreadable_is_none(self, monkeypatch):
         from pipeline import production_steps as ps

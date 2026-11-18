@@ -1651,6 +1651,9 @@ class TestSentimentCredibilityBlend:
     def test_compute_blends_headline_and_social(self):
         sig = _make_signal()
         sig._news_scores = {"AAPL": 0.8}
+        # A MEASURED headline score: pre_compute always sets the archive
+        # score next to the live one, and compute() blends only then.
+        sig._news_archive_scores = {"AAPL": 0.8}
         sig._earnings_dt = {}
         sig._sentiment_credibility = {
             "AAPL": {"credibility_weighted_sentiment": 0.0, "bot_activity_ratio": 0.0,
@@ -1676,6 +1679,7 @@ class TestSentimentCredibilityBlend:
     def test_compute_blend_weight_zero_is_headline_only(self):
         sig = _make_signal()
         sig._news_scores = {"AAPL": 0.6}
+        sig._news_archive_scores = {"AAPL": 0.6}
         sig._earnings_dt = {}
         sig._sentiment_credibility = {
             "AAPL": {"credibility_weighted_sentiment": 0.9, "bot_activity_ratio": 0.0,
@@ -1689,6 +1693,7 @@ class TestSentimentCredibilityBlend:
     def test_compute_blend_weight_one_is_social_only(self):
         sig = _make_signal()
         sig._news_scores = {"AAPL": 0.6}
+        sig._news_archive_scores = {"AAPL": 0.6}
         sig._earnings_dt = {}
         sig._sentiment_credibility = {
             "AAPL": {"credibility_weighted_sentiment": 0.9, "bot_activity_ratio": 0.0,
@@ -2083,3 +2088,155 @@ print("COEXIST_OK")
             f"stdout:\n{proc.stdout[-1500:]}\nstderr:\n{proc.stderr[-1500:]}"
         )
         assert "COEXIST_OK" in proc.stdout
+
+
+
+# ===========================================================================
+# Graduated degrade of the headline/social blend
+# ===========================================================================
+
+class TestHeadlineSocialGraduatedDegrade:
+    """compute() used to blend 0.6*headline + 0.4*social even when the
+    headline score was the unmeasured 0.0 placeholder, diluting a real
+    social reading by 40%. Now: both measured -> blend; one measured ->
+    that one alone; neither -> the existing "no signal" 0.0."""
+
+    def _social(self, value):
+        return {"AAPL": {"credibility_weighted_sentiment": value, "bot_activity_ratio": 0.0,
+                         "aggregated_source_credibility": 1.0}}
+
+    def test_unmeasured_headline_with_social_is_social_alone(self):
+        sig = _make_signal()
+        sig._news_scores = {"AAPL": 0.0}          # zero-headline placeholder
+        sig._news_archive_scores = {"AAPL": float("nan")}  # honest: unmeasured
+        sig._sentiment_credibility = self._social(0.5)
+        row = pd.Series({"Symbol": "AAPL"})
+        with patch("settings.settings.SENTIMENT_SOCIAL_BLEND_WEIGHT", 0.4):
+            out = sig.compute(row, _make_context())
+        # Old: 0.6*0.0 + 0.4*0.5 = 0.20. New: 0.5.
+        assert out.score == pytest.approx(0.5)
+        assert "social blend" not in out.explanation
+
+    def test_no_provider_at_all_with_social_is_social_alone(self):
+        """No headline provider configured: _news_scores and the archive are
+        both empty for the symbol."""
+        sig = _make_signal()
+        sig._sentiment_credibility = self._social(-0.3)
+        out = sig.compute(pd.Series({"Symbol": "AAPL"}), _make_context())
+        assert out.score == pytest.approx(-0.3)
+
+    def test_measured_headline_without_social_is_headline_alone(self):
+        sig = _make_signal()
+        sig._news_scores = {"AAPL": 0.7}
+        sig._news_archive_scores = {"AAPL": 0.7}
+        out = sig.compute(pd.Series({"Symbol": "AAPL"}), _make_context())
+        assert out.score == pytest.approx(0.7)
+
+    def test_nan_social_with_measured_headline_is_headline_alone(self):
+        sig = _make_signal()
+        sig._news_scores = {"AAPL": 0.7}
+        sig._news_archive_scores = {"AAPL": 0.7}
+        sig._sentiment_credibility = self._social(float("nan"))
+        out = sig.compute(pd.Series({"Symbol": "AAPL"}), _make_context())
+        assert out.score == pytest.approx(0.7)
+
+    def test_both_measured_blends(self):
+        sig = _make_signal()
+        sig._news_scores = {"AAPL": 0.5}
+        sig._news_archive_scores = {"AAPL": 0.5}
+        sig._sentiment_credibility = self._social(-0.5)
+        with patch("settings.settings.SENTIMENT_SOCIAL_BLEND_WEIGHT", 0.4):
+            out = sig.compute(pd.Series({"Symbol": "AAPL"}), _make_context())
+        # 0.6*0.5 + 0.4*(-0.5) = 0.10
+        assert out.score == pytest.approx(0.10)
+        assert "social blend" in out.explanation
+
+    def test_neither_measured_is_the_existing_no_signal_result(self):
+        sig = _make_signal()
+        sig._news_scores = {"AAPL": 0.0}
+        sig._news_archive_scores = {"AAPL": float("nan")}
+        out = sig.compute(pd.Series({"Symbol": "AAPL"}), _make_context())
+        assert out.score == 0.0
+        assert out.confidence == 0.5
+        assert "neutral" in out.explanation
+
+    def test_live_score_matches_archived_score(self):
+        """compute() and _build_archive_scores now apply the same rule."""
+        sig = _make_signal()
+        sig._news_scores = {"AAPL": 0.0}
+        sig._news_archive_scores = {"AAPL": float("nan")}
+        sig._sentiment_credibility = self._social(0.5)
+        with patch("settings.settings.SENTIMENT_SOCIAL_BLEND_WEIGHT", 0.4):
+            live = sig.compute(pd.Series({"Symbol": "AAPL"}), _make_context()).score
+            archived = sig._build_archive_scores(["AAPL"])["AAPL"]
+        assert live == pytest.approx(archived)
+
+
+# ===========================================================================
+# Date-only earnings dates = end of that US session
+# ===========================================================================
+
+def _fixed_now_datetime(fixed_utc):
+    """A datetime subclass whose now() is pinned, for patching
+    signals.news_catalyst.datetime (fromisoformat/combine still work)."""
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_utc.astimezone(tz) if tz is not None else fixed_utc.replace(tzinfo=None)
+    return _FixedDateTime
+
+
+class TestEarningsDateOnlySessionClose:
+
+    def test_date_only_is_16_00_new_york_in_utc(self):
+        from signals.news_catalyst import _parse_earnings_datetime
+        # November: EST (UTC-5) -> 21:00 UTC. July: EDT (UTC-4) -> 20:00 UTC.
+        assert _parse_earnings_datetime("2026-11-20") == datetime(2026, 11, 20, 21, 0, tzinfo=timezone.utc)
+        assert _parse_earnings_datetime("2026-07-20") == datetime(2026, 7, 20, 20, 0, tzinfo=timezone.utc)
+
+    def test_value_with_a_time_is_unchanged(self):
+        from signals.news_catalyst import _parse_earnings_datetime
+        assert _parse_earnings_datetime("2026-11-20 08:30:00") == datetime(2026, 11, 20, 8, 30, tzinfo=timezone.utc)
+        assert _parse_earnings_datetime("2026-11-20T13:00:00+00:00") == datetime(2026, 11, 20, 13, 0, tzinfo=timezone.utc)
+
+    def test_unparseable_is_none(self):
+        from signals.news_catalyst import _parse_earnings_datetime
+        assert _parse_earnings_datetime("not-a-date") is None
+        assert _parse_earnings_datetime("") is None
+
+    def _next_earnings_at(self, now_utc, rows):
+        with patch("signals.news_catalyst.datetime", _fixed_now_datetime(now_utc)):
+            with patch("settings.settings.FMP_NEWS_ENABLED", True):
+                with patch("settings.settings.FMP_API_KEY", "test-fmp-key"):
+                    with patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=rows):
+                        return fetch_next_earnings_any("AAPL")
+
+    def test_report_49h_away_is_dampened_not_suppressed(self):
+        """Hand-worked: now = 2026-11-18 20:00 UTC; report "2026-11-20"
+        (after the close = 21:00 UTC). Hours to earnings = 49 > 48 ->
+        multiplier 0.5 (dampen). Read as 00:00 UTC it was 28h away ->
+        multiplier 0.0 (suppressed)."""
+        now = datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+        nxt = self._next_earnings_at(now, [{"event_date": "2026-11-20"}])
+        assert nxt == datetime(2026, 11, 20, 21, 0, tzinfo=timezone.utc)
+        assert (nxt - now).total_seconds() / 3600.0 == pytest.approx(49.0)
+        assert _earnings_proximity_multiplier(nxt, now, 48.0, 7.0) == 0.5
+
+    def test_yesterdays_after_close_report_stays_in_post_window(self):
+        """Hand-worked: report "2026-11-20" after the close (21:00 UTC);
+        now = 2026-11-21 14:00 UTC (9am ET next day), 17h after it. It is
+        kept (>= now-24h) and dampened 0.5 (post-earnings window). Read as
+        00:00 UTC it was 38h old, dropped by the filter -> None -> 1.0."""
+        now = datetime(2026, 11, 21, 14, 0, tzinfo=timezone.utc)
+        nxt = self._next_earnings_at(
+            now, [{"event_date": "2026-11-20"}, {"event_date": "2027-02-19"}]
+        )
+        assert nxt == datetime(2026, 11, 20, 21, 0, tzinfo=timezone.utc)
+        assert _earnings_proximity_multiplier(nxt, now, 48.0, 7.0) == 0.5
+
+    def test_report_more_than_24h_past_is_dropped(self):
+        now = datetime(2026, 11, 21, 22, 0, tzinfo=timezone.utc)  # 25h after 21:00 UTC
+        nxt = self._next_earnings_at(
+            now, [{"event_date": "2026-11-20"}, {"event_date": "2027-02-19"}]
+        )
+        assert nxt == datetime(2027, 2, 19, 21, 0, tzinfo=timezone.utc)

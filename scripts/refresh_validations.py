@@ -141,6 +141,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from validation.metrics import rolling_downside_deviation
 from validation.thresholds import (
     PBO_MAX,
     DSR_MIN,
@@ -1157,12 +1158,13 @@ def _build_sortino_drawdown_adapter(
     daily_ret = spy_close.pct_change()
 
     avg_return = daily_ret.rolling(window).mean()
-    # Only ~half the values in each 504-row window survive the < 0 mask, so the
-    # default min_periods=window (504 NON-NaN values required) would never be met
-    # and every row would be NaN. min_periods=60 mirrors this codebase's existing
-    # "≥60-obs guard" convention (data/yahoo_fundamentals.py's Beta estimator) —
-    # enough downside observations for a meaningful deviation estimate.
-    downside_std = daily_ret.where(daily_ret < 0).rolling(window, min_periods=60).std()
+    # True downside deviation, sqrt(mean(min(r, 0)^2)) over ALL the window's
+    # returns -- the SAME formula the live signal's input uses
+    # (processing_engine -> validation.metrics.downside_deviation). It used to
+    # be std() of the negative returns alone, so this replay validated a
+    # different Sortino from the one the live signal trades on.
+    # min_periods=60 mirrors this codebase's "≥60-obs guard" convention.
+    downside_std = rolling_downside_deviation(daily_ret, window, min_periods=60)
     # NaN (never a fabricated 0.0) when downside deviation is zero/undefined —
     # mirrors signals/sortino_drawdown.py's "abstain on NaN" contract. 1e-12
     # (not an exact `> 0`) guards against a near-zero-but-nonzero downside_std
@@ -1474,6 +1476,12 @@ def _asof_align(series: pd.Series, common_index: pd.DatetimeIndex) -> pd.Series:
 # report to 2025-11-20 (October 2025 was never published, hence the UNRATE
 # gap). Earlier shutdown delays (Dec 1995 data on 1996-01-19, Sep 2013 data on
 # 2013-10-22) still landed inside the following month, so the rule covers them.
+# Verified 2026-11-18 against BLS's revised release schedule
+# (https://www.bls.gov/bls/2025-lapse-revised-release-dates.htm): September 2025
+# on 2025-11-20; October 2025 household survey never collected, so no October
+# rate; November 2025 on 2025-12-16 and January 2026 on 2026-02-11 (the
+# 2026-01-31..02-03 lapse) both fall inside the following month, so the rule
+# already covers them.
 _UNRATE_LATE_RELEASES: Dict[pd.Timestamp, pd.Timestamp] = {
     pd.Timestamp("2025-09-01"): pd.Timestamp("2025-11-20"),
 }
@@ -2347,7 +2355,9 @@ def _build_signal_replay_adapter(
 
         window = 504
         avg_return = ret.rolling(window).mean()
-        downside_std = ret.where(ret < 0).rolling(window, min_periods=60).std()
+        # True downside deviation over all the window's returns (see
+        # _build_sortino_drawdown_adapter).
+        downside_std = rolling_downside_deviation(ret, window, min_periods=60)
         # Same degenerate-std guard as _build_sortino_drawdown_adapter above.
         sortino = ((avg_return * 252.0) / (downside_std * np.sqrt(252.0))).where(downside_std >= 1e-12)
         rolling_peak = close.rolling(window, min_periods=1).max()
@@ -2951,6 +2961,15 @@ class _ClosesOnlyDataEngine:
         return out
 
 
+# lgbm_ranker's label geometry: each panel row's target is the forward return
+# over LGBM_RANKER_HORIZON_DAYS trading days, and panel dates are thinned to
+# every LGBM_RANKER_STEP_DAYS-th trading date (so consecutive observations
+# overlap). Declared on the adapter's strategy_fn so the validation harness
+# annualizes/costs/deflates on the horizon, not the sampling interval.
+LGBM_RANKER_HORIZON_DAYS = 21
+LGBM_RANKER_STEP_DAYS = 5
+
+
 def _build_lgbm_ranker_adapter(
     closes: pd.DataFrame,
     shares: Optional[Dict[str, float]] = None,
@@ -2989,8 +3008,11 @@ def _build_lgbm_ranker_adapter(
       flipped with nothing behind it.
 
     Long-short returns are computed via ``scripts.train_lgbm._long_short_returns``
-    (imported, NOT duplicated, per this module's reuse convention) — top-half
-    minus bottom-half mean forward-return rank, grouped by date.  That helper
+    (imported, NOT duplicated, per this module's reuse convention) — names
+    sorted by the ranker's prediction, top-half minus bottom-half mean REAL
+    21-trading-day forward return (``ml.feature_engineering.build_forward_returns``
+    over the panel's own ``price_history``; since 2026-11-18 -- previously the
+    [0, 1] rank spread x an invented 0.02), grouped by date.  That helper
     expects a FLAT (repeated-date, one row per (date, ticker)) index with
     values aligned 1:1 to a features frame, exactly what
     ``scripts/train_lgbm.py::compute_cpcv_metrics`` already feeds it — this
@@ -3031,7 +3053,7 @@ def _build_lgbm_ranker_adapter(
     dead-letter shape every adapter here uses (``run_validations`` raises a
     per-strategy ``RuntimeError``, never crashes the whole sweep).
     """
-    from ml.feature_engineering import FEATURE_COLUMNS
+    from ml.feature_engineering import FEATURE_COLUMNS, build_forward_returns
     from ml.lgbm_ranker import LGBMCrossSectionalRanker
     from ml.training_data import build_training_panel
     from scripts.train_lgbm import _long_short_returns
@@ -3052,13 +3074,29 @@ def _build_lgbm_ranker_adapter(
     end = pd.Timestamp(full_index[-1])
 
     data_engine = _ClosesOnlyDataEngine(closes[universe])
-    X_panel, y_panel, t1_panel, _price_history = build_training_panel(
+    X_panel, y_panel, t1_panel, price_history = build_training_panel(
         start, end, universe,
-        data_engine=data_engine, horizon_days=21, step_days=5,
+        data_engine=data_engine,
+        horizon_days=LGBM_RANKER_HORIZON_DAYS, step_days=LGBM_RANKER_STEP_DAYS,
         historical_store=False,
     )
     if X_panel.empty:
         return pd.DataFrame(), pd.Series(dtype=float), {}
+
+    # REAL simple forward returns over the SAME horizon the rank label `y` is
+    # built from (ml.feature_engineering.build_forward_returns shares the one
+    # forward-return loop build_forward_return_ranks uses), aligned 1:1 to
+    # the panel rows. The long/short legs are measured on these, in return
+    # units -- never the [0, 1] rank spread times an invented scale.
+    panel_dates_all = pd.DatetimeIndex(X_panel.index.get_level_values(0).unique())
+    fwd_wide = build_forward_returns(
+        price_history, panel_dates_all, horizon_days=LGBM_RANKER_HORIZON_DAYS,
+    )
+    fwd_panel = (
+        fwd_wide.stack(future_stack=True).reindex(X_panel.index)
+        if not fwd_wide.empty
+        else pd.Series(np.nan, index=X_panel.index)
+    ).astype(float)
 
     feat_cols = [c for c in FEATURE_COLUMNS if c in X_panel.columns]
     # Same two honesty filters scripts/train_lgbm.py::build_training_panel
@@ -3071,6 +3109,7 @@ def _build_lgbm_ranker_adapter(
     X_panel = X_panel.loc[valid, feat_cols]
     y_panel = y_panel.loc[valid]
     t1_panel = t1_panel.reindex(X_panel.index)
+    fwd_panel = fwd_panel.reindex(X_panel.index)
 
     dates = X_panel.index.get_level_values(0).unique().sort_values()
     if len(dates) < 15:
@@ -3105,6 +3144,7 @@ def _build_lgbm_ranker_adapter(
             mask_te = panel_dates.isin(test_dates)
             X_tr_mi, y_tr_mi, t1_tr = X_panel.loc[mask_tr], y_panel.loc[mask_tr], t1_panel.loc[mask_tr]
             X_te_mi, y_te_mi = X_panel.loc[mask_te], y_panel.loc[mask_te]
+            fwd_tr, fwd_te = fwd_panel.loc[mask_tr], fwd_panel.loc[mask_te]
 
             if len(X_tr_mi) < 20 or len(X_te_mi) < 4:
                 return []
@@ -3123,8 +3163,16 @@ def _build_lgbm_ranker_adapter(
             X_te_flat = X_te_mi.set_axis(X_te_mi.index.get_level_values(0))
             y_te_flat = pd.Series(y_te_mi.values, index=X_te_flat.index)
 
-            train_ret = _long_short_returns(ranker, X_tr_flat, y_tr_flat, feat_cols)
-            test_ret = _long_short_returns(ranker, X_te_flat, y_te_flat, feat_cols)
+            # Legs measured on the REAL 21-day forward returns (aligned 1:1
+            # to the same rows), so each observation is a genuine 21-trading-
+            # day long-short return -- the unit the declared horizon below
+            # annualizes, costs and compounds.
+            train_ret = _long_short_returns(
+                ranker, X_tr_flat, y_tr_flat, feat_cols, fwd_returns=fwd_tr.to_numpy(),
+            )
+            test_ret = _long_short_returns(
+                ranker, X_te_flat, y_te_flat, feat_cols, fwd_returns=fwd_te.to_numpy(),
+            )
             if train_ret.empty or test_ret.empty:
                 return []
 
@@ -3137,6 +3185,17 @@ def _build_lgbm_ranker_adapter(
         except Exception as exc:  # CONSTRAINT #6 — a bad fold must not abort CPCV
             logger.debug("lgbm_ranker strategy_fn fold failed: %s", exc)
             return []
+
+    # Declared return horizon (read by StrategyValidationHarness): every
+    # observation is a 21-TRADING-day forward long-short return, sampled every
+    # 5 trading days. The harness therefore annualizes with 252/21 (not the
+    # ~52/yr the 7-calendar-day sampling gap implies -- a ~2.08x Sharpe
+    # overstatement), charges the per-day turnover cost for all 21 days each
+    # observation covers, counts T*5/21 independent observations for DSR, and
+    # compounds MaxDD on the overlapping-cohort series r*5/21. See
+    # validation.metrics.horizon_annualization_freq / overlap_path_scale.
+    strategy_fn.return_horizon_days = LGBM_RANKER_HORIZON_DAYS
+    strategy_fn.sampling_step_days = LGBM_RANKER_STEP_DAYS
 
     return X_outer, y_outer, strategy_fn
 
@@ -3859,8 +3918,10 @@ def _validate_single_strategy(
             summary.get("deployable"),
             f"{summary.get('sharpe', float('nan')):.3f}"
             if summary.get("sharpe") is not None else "  —  ",
-            f"{summary.get('pbo', float('nan')):.3f}",
-            f"{summary.get('dsr', float('nan')):.3f}",
+            # pbo/dsr are JSON null (None) when unmeasured -- never format
+            # None as a number (it would raise and dead-letter the strategy).
+            f"{summary['pbo']:.3f}" if summary.get("pbo") is not None else "  —  ",
+            f"{summary['dsr']:.3f}" if summary.get("dsr") is not None else "  —  ",
             f"{summary.get('max_drawdown'):.3f}"
             if summary.get("max_drawdown") is not None else "  —  ",
         )

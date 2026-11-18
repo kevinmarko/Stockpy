@@ -739,9 +739,17 @@ def _kelly_target_qty(kelly_weight: float, equity: float, price: float) -> float
     high-priced names aren't silently floored to zero; this mirrors the SELL
     path, which already submits fractional quantities.
     """
-    if kelly_weight <= 0.0 or equity <= 0.0 or price <= 0.0:
+    # `not (x > 0)` (and an isfinite check): NaN is False for `x <= 0` too,
+    # so the old guard let a NaN weight/equity/price through to a NaN qty.
+    try:
+        values = (float(kelly_weight), float(equity), float(price))
+    except (TypeError, ValueError):
         return 0.0
-    return round((kelly_weight * equity) / price, 6)
+    if not all(math.isfinite(v) and v > 0.0 for v in values):
+        return 0.0
+    kelly_weight, equity, price = values
+    qty = round((kelly_weight * equity) / price, 6)
+    return qty if math.isfinite(qty) and qty > 0.0 else 0.0
 
 
 # strategy_id stamped on every order the pipeline itself submits.
@@ -912,11 +920,26 @@ async def _execute_broker_orders(
         ).astype(float)
         prices: dict[str, float] = dict(zip(_symbols, _prices))
 
+        # Start-of-day equity for the daily loss limit (execution/
+        # start_of_day_equity.py): the first finite equity > 0 seen this ET
+        # session is saved and reused for the rest of it. Without one the
+        # gate blocks BUYs (fail closed); SELLs still pass. Not recorded from
+        # a book with a cost-basis-estimated mark (its equity is a guess).
+        # This function is only reached on a real-data cycle
+        # (BrokerExecutionStep returns first on a synthetic one).
+        from execution import start_of_day_equity as _sod_store
+        _now_sod = datetime.now(timezone.utc)
+        if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
+            start_of_day_equity = _sod_store.record_if_new_session(account.equity, _now_sod)
+        else:
+            start_of_day_equity = _sod_store.get(_now_sod)
+
         risk_ctx = RiskContext(
             macro=macro_dto,
             open_positions=open_pos,
             account=account,
             current_prices=prices,
+            start_of_day_equity=start_of_day_equity,
             is_premium_sell_strategy=False,
         )
 

@@ -311,10 +311,17 @@ class TestSizingWiring:
         out = self._run(garch_vol=0.20, hmm=None)
         assert out["Kelly_Target_Pre_Regime"] == pytest.approx(0.5, rel=1e-6)
 
-    def test_neutral_multiplier_when_hmm_absent(self):
-        out = self._run(hmm=None)
-        assert out["Regime_Multiplier"] == pytest.approx(1.0)
-        assert out["Kelly_Target_Post_Regime"] == pytest.approx(out["Kelly_Target_Pre_Regime"])
+    def test_unmeasured_multiplier_when_hmm_absent_sizes_new_entry_at_zero(self):
+        # Operator decision (2026-11): a missing HMM opinion is unmeasured
+        # (NaN), and size_position() sizes the new entry at 0. It used to be
+        # a neutral 1.0 (Post == Pre, full size).
+        out = self._run(garch_vol=0.20, hmm=None)
+        assert math.isnan(out["Regime_Multiplier"])
+        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(0.5, rel=1e-6)
+        assert out["Kelly_Target_Post_Regime"] == 0.0
+        assert out["Kelly Target"] == 0.0
+        # Not a hard-ceiling cap event.
+        assert out["Sizing_Was_Capped"] is False
 
     def test_regime_multiplier_scales_kelly_target(self):
         """hmm_risk_on_probability=0.5 -> Regime_Multiplier==0.5, Post = Pre * 0.5."""
@@ -343,8 +350,9 @@ class TestSizingWiring:
     def test_kelly_target_clamped_to_max_position_weight(self):
         """garch_vol=0.01 -> vol-target 0.10/0.01=10 capped at MAX_LEVERAGE(2.0); the
         MAX_POSITION_WEIGHT(1.0) clamp inside _calculate_kelly_sizing brings Pre to 1.0,
-        so the surfaced Kelly Target is 1.0 (never 2.0)."""
-        out = self._run(garch_vol=0.01, hmm=None)
+        so the surfaced Kelly Target is 1.0 (never 2.0). hmm=1.0 (a measured,
+        neutral regime opinion; a missing one would size the entry at 0)."""
+        out = self._run(garch_vol=0.01, hmm=1.0)
         assert out["Kelly_Target_Pre_Regime"] == pytest.approx(settings.MAX_POSITION_WEIGHT)
         assert out["Kelly Target"] == pytest.approx(1.0)
         assert out["Kelly Target"] <= settings.MAX_POSITION_WEIGHT + 1e-12

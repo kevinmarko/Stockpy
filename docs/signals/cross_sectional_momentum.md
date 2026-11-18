@@ -43,7 +43,9 @@ using `skip_days=22` and `lookback_days=252`.
 ```
 pre_compute(universe_df, context):
     1. Compute 12−1M return for each symbol in the universe.
-    2. Rank all symbols by return → percentile rank ∈ [0, 1].
+    2. Rank all symbols by return → (rank - 1) / (N - 1) ∈ [0, 1]
+       (signals/rank_utils.py::unit_rank, average ranks for ties). N < 2 valid
+       returns → no ranks stored (every symbol scores 0).
     3. Store rank in context.xsec_percentile_ranks[symbol].
     (Runs ONCE per cycle — not once per ticker)
 
@@ -63,7 +65,8 @@ non-deterministic if the universe list is mutable.
 
 | Failure | Behaviour |
 |---------|-----------|
-| Universe has < 3 tickers | `pre_compute` still runs but ranks have low information content (a 3-stock rank is essentially random). The module should be disabled (`DISABLED_SIGNAL_MODULES`) for single-ticker or very-small universes. |
+| Universe has < 2 tickers with a 12-1M return | No ranks; every ticker scores 0 (neutral). Until 2026-11-18 the rank was `rank(pct=True)`, in [1/N, 1], so a one-ticker universe scored +1.0 (+15 pts) and every universe's mean score was +1/N instead of 0 (+0.25 for the default 4-ticker universe). Now `(rank - 1)/(N - 1)`: lowest 0 → −1, highest 1 → +1, mean exactly 0. The backfill fast path (`ml/forecast_backfill.py`, `unit_rank_rows`) uses the same formula. |
+| Universe has 2–3 tickers | Ranks are computed, but have low information content (a 3-stock rank is essentially random). The module should be disabled (`DISABLED_SIGNAL_MODULES`) for very small universes. The code minimum is 2 (a cross-section needs two names); the ≥ 20 in Empirical Notes is a literature guideline, not enforced. |
 | `XSec_12_1M` column missing (< 253 bars) | Symbol's rank defaults to 0.5 (median) → score = 0.0. The module does not fabricate a rank. |
 | All tickers in universe show the same return | All ranks = 0.5 → all scores = 0.0. Correct behaviour. |
 | New symbol enters universe | First cycle will have rank from its available history; if < 253 bars, defaults to 0.5. Second cycle onward uses full 12-month window. |

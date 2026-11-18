@@ -133,6 +133,18 @@ positioning rather than confirmed fundamentals. The multiplier suppresses the si
 Configurable via `NEWS_EARNINGS_SUPPRESS_HOURS` (default 48) and
 `NEWS_EARNINGS_DAMPEN_DAYS` (default 7).
 
+**Date-only earnings dates.** FMP's earnings `date` is usually date-only (`"2026-11-20"`).
+Since 2026-11-18 `_parse_earnings_datetime` reads it as the END of that US session,
+16:00 America/New_York converted to UTC (21:00 UTC in winter, 20:00 UTC in summer); a value
+that already carries a time is unchanged. Reading it as 00:00 UTC (the old behaviour) put an
+after-the-close report ~21 h early: with `now` = 2026-11-18 20:00 UTC, a 2026-11-20 report is
+49 h away (dampened, 0.5), not 28 h (suppressed, 0.0); and the morning after an after-close
+report it is still inside the 24 h post-earnings window (kept by `fetch_next_earnings_any`'s
+`dt >= now - 24h` filter, 0.5) instead of being dropped (1.0).
+
+**Known limit:** a failed earnings fetch returns `None`, which is read as "not near
+earnings" (multiplier 1.0). The module cannot tell "no earnings soon" from "could not check".
+
 ---
 
 ## FinBERT vs Lexicon Fallback
@@ -329,9 +341,20 @@ score = (1 - w) * headline_score + w * credibility_weighted_social_score
 ```
 
 where `w = settings.SENTIMENT_SOCIAL_BLEND_WEIGHT` (default 0.4) — the two weights always sum
-to 1.0 by construction. When no social documents exist for a symbol this trading day, `w`'s
-contribution is skipped entirely and the score is headline-only (`News_Sentiment`'s own meaning
-is never altered by this blend).
+to 1.0 by construction. The blend is used only when BOTH sides were measured this cycle
+(graduated degrade, the same rule `_build_archive_scores` uses for `news_history`):
+
+| Headline scored this cycle (`_news_archive_scores` not NaN) | Social aggregate present (finite) | Score |
+|---|---|---|
+| yes | yes | `(1 - w) * headline + w * social` |
+| yes | no | headline alone |
+| no | yes | social alone |
+| no | no | 0.0, the existing "no signal" result (confidence 0.5) |
+
+Until 2026-11-18 an unmeasured headline (the `0.0` placeholder `_news_scores` keeps on a
+zero-headline / fetch-error / no-provider day) was still blended in, so a real social reading
+of 0.5 scored `0.6*0 + 0.4*0.5 = 0.20` instead of 0.5. `News_Sentiment`'s own meaning is
+never altered by this blend.
 
 Institutional/editorial sources (FMP, Yahoo RSS, GDELT, EDGAR) carry no author/follower
 metadata and are treated as fully credible (`credibility_weight = 1.0`) by policy, not by a

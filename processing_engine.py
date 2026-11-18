@@ -51,6 +51,70 @@ def _finite_or_nan(value) -> float:
     return float("nan") if f is None else f
 
 
+def _naive_datetime_index(index) -> Optional[pd.DatetimeIndex]:
+    """``index`` as tz-naive calendar DATES (wall-clock date kept, time of
+    day dropped), or None when it is not a DatetimeIndex. These are daily
+    bars: a tz-aware frame, or one stamped with a fetch time of day
+    (MockDataEngine), must still match another frame's bar for the same
+    trading day."""
+    if not isinstance(index, pd.DatetimeIndex):
+        return None
+    naive = index.tz_localize(None) if index.tz is not None else index
+    return naive.normalize()
+
+
+def benchmark_return_over_window(stock_index, benchmark_close: Optional[pd.Series]) -> float:
+    """The benchmark's simple return over the STOCK's own date window.
+
+    Start = the benchmark close on or before the stock's first date; end =
+    the benchmark close on or before the stock's last date. Relative strength
+    must compare the stock and the benchmark over the same dates: a 63-bar
+    stock measured against two years of SPY compares a quarter with two
+    years.
+
+    NaN (CONSTRAINT #4) when either index is not a DatetimeIndex, the
+    benchmark has no close on or before the stock's first date, the two
+    share no dates inside the stock's window, or the start close is not a
+    positive finite number. Never raises.
+    """
+    try:
+        if benchmark_close is None or len(benchmark_close) == 0 or len(stock_index) == 0:
+            return float("nan")
+        s_idx = _naive_datetime_index(pd.Index(stock_index))
+        b = benchmark_close.dropna()
+        b_idx = _naive_datetime_index(b.index)
+        if s_idx is None or b_idx is None or len(b) == 0:
+            return float("nan")
+        b = pd.Series(b.to_numpy(dtype=float), index=b_idx).sort_index()
+        b = b[~b.index.duplicated(keep="last")]
+        first, last = s_idx.min(), s_idx.max()
+        # Must share at least one date inside the stock's window.
+        if not s_idx.isin(b.index).any():
+            return float("nan")
+        start = b.asof(first)
+        end = b.asof(last)
+        if not (math.isfinite(start) and math.isfinite(end)) or start <= 0:
+            return float("nan")
+        return float((end - start) / start)
+    except Exception:
+        return float("nan")
+
+
+def downside_deviation(returns: pd.Series) -> float:
+    """Downside deviation with target 0 over ALL periods:
+    ``sqrt(mean(min(r, 0)^2))`` (Sortino & Price 1994).
+
+    The old ``returns[returns < 0].std()`` measured the spread of the
+    negative returns around their own mean, which is not the downside
+    deviation and inflated the Sortino ratio (by ~17% on roughly normal
+    returns). NaN when there are no valid returns. Delegates to
+    ``validation.metrics.downside_deviation``, the one implementation every
+    Sortino in the codebase shares.
+    """
+    from validation.metrics import downside_deviation as _shared_downside_deviation
+    return _shared_downside_deviation(returns)
+
+
 class ProcessingEngine:
     
     def __init__(self, data_provider=None):
@@ -131,7 +195,10 @@ class ProcessingEngine:
                 macro_dto = MacroEconomicDTO(
                     yield_curve_10y_2y=macro_dto.get('T10Y2Y', 0.5),
                     high_yield_oas=macro_dto.get('BAMLH0A0HYM2', 3.5),
-                    inflation_rate=macro_dto.get('CPIAUCSL_YoY', 2.0),
+                    # CPIAUCSL_YoY / DGS10 are never fetched; NaN (unmeasured)
+                    # rather than a fabricated 2.0 / 4.0 -> real_yield NaN.
+                    inflation_rate=macro_dto.get('CPIAUCSL_YoY', float('nan')),
+                    nominal_10y=macro_dto.get('DGS10', float('nan')),
                     vix_value=macro_dto.get('VIXCLS', 15.0),
                     sahm_rule_indicator=macro_dto.get('SAHMREALTIME', 0.0),
                     data_unavailable=macro_killswitch_data_unavailable(macro_dto),
@@ -147,7 +214,8 @@ class ProcessingEngine:
             }
         except Exception as e:
             logging.error(f"Macro Processing Error: {e}")
-            return {"Regime": "Neutral", "Real_Yield": 0.0, "HMM_Risk_On_Probability": None}
+            # Real yield is unmeasured on this failure path: NaN, never 0.0.
+            return {"Regime": "Neutral", "Real_Yield": float("nan"), "HMM_Risk_On_Probability": None}
 
 
     # ==========================================================================
@@ -159,16 +227,15 @@ class ProcessingEngine:
         """
         results = {}
         
-        # Pre-calculate SPY return for relative strength comparison
+        # SPY closes for relative strength. The benchmark return is measured
+        # PER STOCK over that stock's own date window (see
+        # benchmark_return_over_window); measuring it over SPY's whole frame
+        # compared a short-history stock's quarter with two years of SPY.
+        # No SPY history -> RS is NaN (never a fabricated 0.0).
         spy_df = raw_tech_data.get('SPY')
-        if spy_df is not None and not spy_df.empty:
-            spy_df = spy_df.sort_index()
-            spy_return = (spy_df['Close'].iloc[-1] - spy_df['Close'].iloc[0]) / spy_df['Close'].iloc[0]
-        else:
-            # No SPY benchmark history available -> relative strength is undefined.
-            # NaN (never a fabricated 0.0) so rs_vs_spy below becomes NaN rather than
-            # misreporting the stock's raw return as relative outperformance.
-            spy_return = float('nan')
+        spy_close = None
+        if spy_df is not None and not spy_df.empty and 'Close' in spy_df.columns:
+            spy_close = spy_df.sort_index()['Close']
 
         # Calculate realized slippage (Topic 28)
         # EXPLANATION: The research engine returns a float directly for the slippage metric now.
@@ -244,19 +311,19 @@ class ProcessingEngine:
                 max_drawdown = drawdown.min()
                 
                 # 3. Sortino Ratio (Annualized)
-                # Mean Return / Downside Deviation
+                # Mean Return / Downside Deviation, where the downside
+                # deviation is sqrt(mean(min(r, 0)^2)) over ALL periods with
+                # target 0 (downside_deviation above) -- not the std of the
+                # negative returns alone, which overstated Sortino by ~17%.
                 avg_return = df['Pct_Change'].mean()
-                downside_returns = df.loc[df['Pct_Change'] < 0, 'Pct_Change']
-                downside_std = downside_returns.std()
-                
+                downside_std = downside_deviation(df['Pct_Change'])
+
                 # NaN (never a fabricated 0.0) when downside deviation is zero or
-                # undefined -- an honest "insufficient/zero downside" reading.
+                # undefined (no negative return at all) -- an honest
+                # "insufficient/zero downside" reading.
                 # signals/sortino_drawdown.py treats NaN as "abstain". 1e-12
-                # (not an exact `> 0`) guards against a near-zero-but-nonzero
-                # downside_std that's floating-point noise from a near-constant
-                # downside series, not real signal -- the same degenerate-std
-                # convention as legacy/risk/etf_transmission.py and
-                # validation/metrics.py::sharpe_ratio.
+                # (not an exact `> 0`) is the codebase's degenerate-std guard
+                # (validation/metrics.py::_DEGENERATE_STD).
                 sortino = float('nan')
                 if downside_std >= 1e-12:
                     sortino = (avg_return * 252) / (downside_std * np.sqrt(252))
@@ -280,31 +347,39 @@ class ProcessingEngine:
 
                 # --- NEW: COPPOCK CURVE ---
                 coppock = ta.coppock(df['Close'])
+                # NaN, never 0.0, when unmeasurable (CONSTRAINT #4): a 0.0
+                # Coppock reads as a real "momentum turning" crossover.
                 if coppock is not None and not coppock.dropna().empty:
                     df['Coppock_Curve'] = coppock
                 else:
-                    df['Coppock_Curve'] = 0.0
+                    df['Coppock_Curve'] = np.nan
 
                 # --- NEW: CHANDELIER EXIT ---
                 if 'ATR' in df.columns and not df['ATR'].isna().all():
                     rolling_max_high = df['High'].rolling(window=22).max()
                     df['Chandelier_Exit'] = rolling_max_high - 3.0 * df['ATR']
                 else:
-                    df['Chandelier_Exit'] = df['Close']
+                    # NaN, not the close: a stop AT the current price is a
+                    # zero-distance stop that looks like a real level.
+                    # strategy_engine treats a non-positive/NaN chandelier as
+                    # absent and falls back to its ATR-based stop.
+                    df['Chandelier_Exit'] = np.nan
 
                 # --- D. RELATIVE STRENGTH vs SPY (NEW) ---
+                # Stock return minus SPY's return over the SAME dates (the
+                # stock's first..last bar). NaN when unmeasurable.
+                rs_vs_spy = float('nan')
                 if len(df) >= 2:
                     stock_return = (df['Close'].iloc[-1] - df['Close'].iloc[0]) / df['Close'].iloc[0]
-                    rs_vs_spy = stock_return - spy_return
-                else:
-                    rs_vs_spy = 0.0
+                    spy_return = benchmark_return_over_window(df.index, spy_close)
+                    rs_vs_spy = float(stock_return - spy_return)
 
                 # --- E. RS MOMENTUM SLOPE & OPTIONS IV EDGE (NEW) ---
                 spy_df = raw_tech_data.get('SPY')
                 if spy_df is not None and not spy_df.empty:
                     rs_slope = self.research_engine.calculate_relative_strength_momentum_slope(df['Close'], spy_df['Close'])
                 else:
-                    rs_slope = 0.0
+                    rs_slope = float('nan')  # no SPY: unmeasured, never a flat 0.0
 
                 # Compute time-series momentum metrics
                 df = self.calculate_momentum_metrics(df)
@@ -368,8 +443,8 @@ class ProcessingEngine:
                     'Aroon Up': _finite_or_nan(last_row.get('Aroon_Up')),
                     'Aroon Down': _finite_or_nan(last_row.get('Aroon_Down')),
                     'Aroon Oscillator': _finite_or_nan(last_row.get('Aroon_Oscillator')),
-                    'Coppock Curve': float(last_row.get('Coppock_Curve', 0.0)) if pd.notna(last_row.get('Coppock_Curve')) else 0.0,
-                    'Chandelier Exit': float(last_row.get('Chandelier_Exit', last_row['Close'])) if pd.notna(last_row.get('Chandelier_Exit')) else last_row['Close'],
+                    'Coppock Curve': float(last_row['Coppock_Curve']) if pd.notna(last_row.get('Coppock_Curve')) else float('nan'),
+                    'Chandelier Exit': float(last_row['Chandelier_Exit']) if pd.notna(last_row.get('Chandelier_Exit')) else float('nan'),
                     'RS vs SPY': rs_vs_spy,
 
                     # Advanced Research Keys mapped to Schema
@@ -543,6 +618,12 @@ class ProcessingEngine:
                     ),
                     float('nan'),
                 )
+                # A non-positive price is not a price (CONSTRAINT #4): $0 made
+                # `yield_dragged_val > price` award a fabricated +10
+                # "undervalued" Quality Score bump and showed Price_Fund $0.
+                # NaN -> the merge falls back to the technical price.
+                if not price > 0:
+                    price = float('nan')
 
                 # F-01 FIX: Dead inline Gordon block removed.
                 # The inline block incorrectly assigned dto.dividend_growth_rate (e.g. 0.04)
@@ -663,14 +744,17 @@ class ProcessingEngine:
                     _qf = _finite_or_none(_q)
                     if _qf is not None:
                         _quality_inputs.append(_qf)
-                if _quality_inputs:
-                    quality_factor_score = sum(_quality_inputs) / len(_quality_inputs)
-                else:
-                    # Fallback proxy: lower leverage = higher quality. debt_to_equity
-                    # is already parsed above (None when yfinance omits the field).
-                    quality_factor_score = (
-                        -float(debt_to_equity) if debt_to_equity is not None else float('nan')
-                    )
+                # NaN when none of the three is available. There is no
+                # -debt_to_equity fallback: a leverage ratio (e.g. -1.5) is in
+                # different units from margin fractions (0.15-0.35), and
+                # signals/multifactor.py z-scores this column across tickers,
+                # so mixing the two put a fallback ticker at an arbitrary
+                # extreme. multifactor drops a NaN Quality factor for that
+                # ticker and averages the factors it does have.
+                quality_factor_score = (
+                    sum(_quality_inputs) / len(_quality_inputs)
+                    if _quality_inputs else float('nan')
+                )
 
                 vol_60d = realized_vol_60d_map.get(ticker)
                 low_vol_score = (

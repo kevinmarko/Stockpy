@@ -38,6 +38,20 @@ class TestKellyTargetQty:
         # fabricated 1-share default.
         assert _kelly_target_qty(kelly, equity, price) == 0.0
 
+    @pytest.mark.parametrize("kelly,equity,price", [
+        (float("nan"), 100_000.0, 50.0),
+        (0.05, float("nan"), 50.0),
+        (0.05, 100_000.0, float("nan")),
+        (float("inf"), 100_000.0, 50.0),
+        (0.05, float("inf"), 50.0),
+        (0.05, 100_000.0, float("inf")),
+        (None, 100_000.0, 50.0),
+    ])
+    def test_non_finite_input_returns_zero(self, kelly, equity, price):
+        # NaN is False for `x <= 0`, so the old guard let it through and
+        # produced a NaN share quantity; now it is a SKIP (0.0).
+        assert _kelly_target_qty(kelly, equity, price) == 0.0
+
     def test_max_weight_full_equity(self):
         # A 100% weight (MAX_POSITION_WEIGHT) buys the whole account's worth.
         assert _kelly_target_qty(1.0, 20_000.0, 100.0) == 200.0

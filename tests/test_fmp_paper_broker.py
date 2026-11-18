@@ -156,6 +156,26 @@ def test_submit_order_rejects_non_positive_quantity():
     assert "invalid order quantity" in result.error_message.lower()
 
 
+@pytest.mark.parametrize("qty", [float("nan"), float("inf"), -1.0])
+def test_submit_order_rejects_non_finite_quantity(qty):
+    # NaN is False for `qty <= 0`, so a NaN qty used to slip through to the fill.
+    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    with patch("data.fmp_client.quote") as mock_quote:
+        result = asyncio.run(broker.submit_order(_intent(qty=qty)))
+        mock_quote.assert_not_called()
+    assert result.status == OrderStatus.REJECTED
+    assert "invalid order quantity" in result.error_message.lower()
+
+
+def test_submit_order_rejects_nan_quote_price():
+    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": float("nan")}]):
+        result = asyncio.run(broker.submit_order(_intent()))
+    assert result.status == OrderStatus.ERROR
+    assert "invalid price" in result.error_message.lower()
+    assert broker.store.get_open_positions() == []
+
+
 def test_submit_order_marketable_limit_buy_fills_at_quote():
     # BUY limit at $160, quote is $150 -- already marketable (better than
     # asked), fills for real like a real broker's price improvement.

@@ -3,19 +3,14 @@ import { Activity, Loader2 } from 'lucide-react';
 import { useApi } from '../hooks/useApi';
 import { api } from '../api/client';
 import { theme } from '../theme';
+import { fmtNum } from '../format';
 
 export interface SHAPFeature {
   name: string;
+  // Mean |score x weight| in SCORE POINTS (score in [-1, 1] x a
+  // settings.SIGNAL_WEIGHTS entry of ~10-45) -- not a fraction, so it is
+  // never multiplied by 100 or shown with a "%".
   value: number;
-  // Optional SignalImportanceRow.normalized_contribution (score*weight
-  // normalized so every non-null row in a batch sums to ~1.0) -- undefined
-  // for a caller-supplied `data` override that doesn't carry it, null when
-  // the backend/mock computed it as null (nothing to normalize).
-  normalizedContribution?: number | null;
-  // Optional SignalImportanceRow.config_weight -- the static
-  // settings.SIGNAL_WEIGHTS entry for this module, a DIFFERENT number from
-  // `value` (a measured, symbol-averaged score*weight).
-  configWeight?: number | null;
 }
 
 /**
@@ -37,8 +32,6 @@ function useUniverseWideImportance(): { data: SHAPFeature[] | null; loading: boo
       .map((r) => ({
         name: r.name,
         value: r.mean_abs_contribution as number,
-        normalizedContribution: r.normalized_contribution ?? null,
-        configWeight: r.config_weight ?? null,
       }));
   }, []);
   return { data, loading, error };
@@ -56,8 +49,6 @@ export function SignalDriverTooltip({ active, payload }: any) {
   if (active && payload && payload.length) {
     const point = payload[0].payload as SHAPFeature;
     const isPositive = point.value >= 0;
-    const normalizedPct =
-      point.normalizedContribution != null ? (point.normalizedContribution * 100).toFixed(1) : null;
     return (
       <div
         style={{
@@ -70,18 +61,8 @@ export function SignalDriverTooltip({ active, payload }: any) {
       >
         <p style={{ margin: 0, fontWeight: 600, color: theme.textPrimary }}>{point.name}</p>
         <p style={{ margin: "var(--s-1) 0 0", fontSize: "var(--t-body)", color: isPositive ? theme.growth : theme.decline }}>
-          Mean |Contribution|: {(point.value * 100).toFixed(1)}%
+          Mean |Contribution|: {fmtNum(point.value, 2)} points
         </p>
-        {normalizedPct != null && (
-          <p style={{ margin: "var(--s-1) 0 0", fontSize: "var(--t-caption)", color: theme.textSecondary }}>
-            Normalized Contribution: {normalizedPct}%
-          </p>
-        )}
-        {point.configWeight != null && (
-          <p style={{ margin: "var(--s-1) 0 0", fontSize: "var(--t-caption)", color: theme.textSecondary }}>
-            Absolute Config Weight: {point.configWeight.toFixed(3)}
-          </p>
-        )}
       </div>
     );
   }
@@ -108,7 +89,7 @@ export default function SignalDriverWeights({ data: overrideData }: { data?: SHA
         <h3 style={{ margin: 0, fontWeight: 600, color: theme.textPrimary }}>Signal Driver Weights</h3>
       </div>
       <p style={{ fontSize: "var(--t-body)", color: theme.textSecondary, marginBottom: "var(--s-6)" }}>
-        Mean absolute contribution (score × weight) per signal module across the universe.
+        Mean absolute contribution (score × weight, in score points) per signal module across the universe.
         Linear weight decomposition — not Shapley marginal contributions.
       </p>
 
@@ -130,7 +111,12 @@ export default function SignalDriverWeights({ data: overrideData }: { data?: SHA
               margin={{ top: 5, right: 30, left: 100, bottom: 5 }}
             >
               <CartesianGrid strokeDasharray="3 3" horizontal={true} vertical={true} stroke={theme.chartGrid} />
-              <XAxis type="number" tickFormatter={(val) => `${(val * 100).toFixed(0)}%`} tick={{ fill: theme.textMuted, fontSize: 12 }} />
+              <XAxis
+                type="number"
+                tickFormatter={(val) => fmtNum(val, 0)}
+                tick={{ fill: theme.textMuted, fontSize: 12 }}
+                label={{ value: "points", position: "insideBottomRight", offset: -2, fill: theme.textMuted, fontSize: 12 }}
+              />
               <YAxis dataKey="name" type="category" width={120} tick={{ fill: theme.textMuted, fontSize: 12 }} />
               <Tooltip content={<SignalDriverTooltip />} cursor={{ fill: theme.border }} />
               <Bar dataKey="value" radius={[0, 4, 4, 0]}>

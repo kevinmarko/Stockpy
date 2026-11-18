@@ -705,7 +705,9 @@ def build_sync_report(
             # almost always means RH didn't refresh the field — treat it as
             # unknown so held_total_equity() falls back to cost basis instead
             # of fabricating an at-zero valuation).
-            rh_mv = float(getattr(pos, "market_value", float("nan")))
+            # None = an unpriced Robinhood holding (never coerced to 0.0).
+            rh_mv_raw = getattr(pos, "market_value", None)
+            rh_mv = float(rh_mv_raw) if rh_mv_raw is not None else float("nan")
             mkt_val = rh_mv if (_isfinite(rh_mv) and rh_mv > 0) else float("nan")
         else:
             mkt_val = float("nan")

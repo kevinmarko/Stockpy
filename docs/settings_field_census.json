@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "fd28547064a02404fc7385299a7482788eec314f",
+    "git_commit": "63396536baba0c531a374593ba8cf1e3520cd784",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2918,7 +2918,7 @@
           "route": "/api/chat",
           "method": "POST",
           "function": "chat_endpoint",
-          "line": 2220,
+          "line": 2234,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -2947,7 +2947,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 385,
+    "files_scanned": 387,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2975,10 +2975,10 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 750,
+      "total_reads": 755,
       "distinct_fields": 256,
       "counts": {
-        "OUTPUT_DIR": 113,
+        "OUTPUT_DIR": 114,
         "LOCAL_DATA_ROOT": 28,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
@@ -2992,6 +2992,7 @@
         "MAX_LEVERAGE": 7,
         "MAX_POSITION_WEIGHT": 7,
         "DRY_RUN": 6,
+        "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": 6,
         "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 6,
         "HISTORICAL_STORE_ENABLED": 6,
         "ORCHESTRATOR_API_PORT": 6,
@@ -3000,6 +3001,7 @@
         "AI_CHAT_TIMEOUT_SECONDS": 5,
         "CORS_ALLOWED_ORIGINS": 5,
         "FINBERT_ENABLED": 5,
+        "FUNDAMENTALS_CACHE_TTL_SECONDS": 5,
         "GOOGLE_TRENDS_ENABLED": 5,
         "KELLY_FRACTION": 5,
         "PAPER_TRADING": 5,
@@ -3007,7 +3009,6 @@
         "SIZING_CAP_ESCALATION_ENABLED": 5,
         "SYMBOL_RATING_DROP_THRESHOLD_CYCLES": 5,
         "ADVISORY_ONLY": 4,
-        "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": 4,
         "HMM_N_ITER": 4,
         "HMM_RETRAIN_FREQ_DAYS": 4,
         "JULES_API_KEY": 4,
@@ -3035,7 +3036,6 @@
         "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT": 3,
         "FORECAST_NAIVE_GATE_MIN_OBS": 3,
         "FRED_REQUEST_TIMEOUT_SECONDS": 3,
-        "FUNDAMENTALS_CACHE_TTL_SECONDS": 3,
         "FUNDAMENTALS_REFRESH_DAYS": 3,
         "GEMINI_API_KEY": 3,
         "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 3,
@@ -3237,7 +3237,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 307,
+      "total_reads": 309,
       "distinct_fields": 174,
       "counts": {
         "FMP_API_KEY": 15,
@@ -3246,18 +3246,19 @@
         "LLM_COMMENTARY_TIMEOUT_SECONDS": 7,
         "OPENAI_API_KEY": 7,
         "ADVISORY_ONLY": 6,
+        "FMP_BARS_ADJUSTMENT": 5,
         "FMP_MAX_SECONDS_PER_CYCLE": 5,
         "FORECAST_NAIVE_GATE_ENABLED": 5,
         "LLM_COMMENTARY_ENABLED": 5,
         "OPAL_RESEARCH_ENABLED": 5,
         "PROMPT_REGISTRY_ENABLED": 5,
         "ANTHROPIC_API_KEY": 4,
-        "FMP_BARS_ADJUSTMENT": 4,
         "FMP_SCREENER_ENABLED": 4,
         "GRAVITY_AI_RUNNER_ENABLED": 4,
         "LOCAL_LLM_BASE_URL": 4,
         "BARS_BACKFILL_DAYS": 3,
         "DATA_FETCH_MAX_CONCURRENCY": 3,
+        "FMP_FALLBACK_ENABLED": 3,
         "FMP_NEWS_MAX_PAGES": 3,
         "FMP_NEWS_PAGE_LIMIT": 3,
         "FORECAST_BACKFILL_HORIZONS": 3,
@@ -3276,7 +3277,6 @@
         "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT": 2,
         "DB_MAX_OVERFLOW": 2,
         "DB_POOL_SIZE": 2,
-        "FMP_FALLBACK_ENABLED": 2,
         "FMP_PROFILE_ENABLED": 2,
         "FORECAST_MAX_CONCURRENCY": 2,
         "FORECAST_MODEL_PERSISTENCE_ENABLED": 2,
@@ -3466,7 +3466,7 @@
         },
         {
           "file": "data/robinhood_portfolio.py",
-          "line": 84,
+          "line": 85,
           "expr": "getattr(_settings, name, None)"
         },
         {

@@ -369,6 +369,53 @@ class TestPortfolioHeatCheck:
         assert result.passed
 
 
+def _estimated(symbol: str) -> PositionSnapshot:
+    """A paper position with no live quote: marked at cost, unrealized 0."""
+    return PositionSnapshot(
+        symbol=symbol, qty=10.0, avg_entry_price=100.0, market_value=1_000.0,
+        unrealized_pl=0.0, mark_is_estimated=True,
+    )
+
+
+class TestEstimatedMarksFailClosedForBuys:
+    """data/paper_account_store.py marks an unpriced position at cost
+    (mark_is_estimated=True), so its unrealized P&L reads 0 -- not a measured
+    "no loss". A BUY against such a book is blocked by both checks that read
+    marked values; SELLs are unaffected."""
+
+    def _ctx(self):
+        # Without the flag this book is 500/100000 = 0.5% heat (a pass).
+        return RiskContext(
+            open_positions=[_position("MSFT", unrealized_pl=-500.0), _estimated("ZZZ")],
+            account=_account(100_000),
+            current_prices={"AAPL": 100.0},
+        )
+
+    def test_heat_check_blocks_buy(self):
+        result = PreTradeRiskGate(max_portfolio_heat=0.06).portfolio_heat_check(_buy(), self._ctx())
+        assert not result.passed
+        assert "ZZZ" in result.reason and "failing closed" in result.reason
+
+    def test_position_size_check_blocks_buy(self):
+        result = PreTradeRiskGate(max_position_size_pct=0.5).max_position_size_check(_buy(), self._ctx())
+        assert not result.passed
+        assert "ZZZ" in result.reason
+
+    def test_sells_pass_both_checks(self):
+        gate = PreTradeRiskGate(max_portfolio_heat=0.06, max_position_size_pct=0.5)
+        assert gate.portfolio_heat_check(_sell(), self._ctx()).passed
+        assert gate.max_position_size_check(_sell(), self._ctx()).passed
+
+    def test_all_live_marks_unchanged(self):
+        gate = PreTradeRiskGate(max_portfolio_heat=0.06, max_position_size_pct=0.5)
+        ctx = RiskContext(
+            open_positions=[_position("MSFT", unrealized_pl=-500.0)],
+            account=_account(100_000), current_prices={"AAPL": 100.0},
+        )
+        assert gate.portfolio_heat_check(_buy(), ctx).passed
+        assert gate.max_position_size_check(_buy(), ctx).passed
+
+
 class TestPortfolioHeatAlertDispatch:
     """Phase O3: a blocked portfolio_heat_check must fire a WARNING alert via
     observability.alerts.send_alert; a passing check must not (that would be
@@ -558,11 +605,41 @@ class TestDailyLossLimitCheck:
         result = gate.daily_loss_limit_check(_sell(), ctx)
         assert result.passed
 
-    def test_conservative_pass_missing_start_equity(self):
+    # Operator decision (2026-11): a missing start-of-day equity fails CLOSED
+    # for a BUY (it used to pass, so the limit never ran on the paper path);
+    # a SELL still passes.
+    def test_missing_start_equity_blocks_buy(self):
         gate = PreTradeRiskGate()
         ctx = RiskContext(account=_account(95_000.0))
         result = gate.daily_loss_limit_check(_buy(), ctx)
-        assert result.passed
+        assert not result.passed
+        assert "start-of-day equity unavailable" in result.reason
+
+    def test_missing_start_equity_still_allows_sell(self):
+        gate = PreTradeRiskGate()
+        ctx = RiskContext(account=_account(95_000.0))
+        assert gate.daily_loss_limit_check(_sell(), ctx).passed
+
+    @pytest.mark.parametrize("sod", [0.0, -5.0, float("nan"), float("inf")])
+    def test_unusable_start_equity_blocks_buy(self, sod):
+        gate = PreTradeRiskGate()
+        ctx = RiskContext(account=_account(95_000.0), start_of_day_equity=sod)
+        assert not gate.daily_loss_limit_check(_buy(), ctx).passed
+
+    def test_missing_current_equity_blocks_buy(self):
+        gate = PreTradeRiskGate()
+        ctx = RiskContext(account=None, start_of_day_equity=100_000.0)
+        result = gate.daily_loss_limit_check(_buy(), ctx)
+        assert not result.passed
+        assert "current account equity unavailable" in result.reason
+
+    def test_hand_worked_breach_and_pass(self):
+        # SOD $100,000, limit 2%: $97,999 is -2.001% -> block; $98,001 passes.
+        gate = PreTradeRiskGate(daily_loss_limit_pct=0.02)
+        breach = RiskContext(account=_account(97_999.0), start_of_day_equity=100_000.0)
+        ok = RiskContext(account=_account(98_001.0), start_of_day_equity=100_000.0)
+        assert not gate.daily_loss_limit_check(_buy(), breach).passed
+        assert gate.daily_loss_limit_check(_buy(), ok).passed
 
 
 # ---------------------------------------------------------------------------

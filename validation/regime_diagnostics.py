@@ -16,7 +16,7 @@ import pandas as pd
 
 from regime.hmm_regime import HMMRegimeDetector
 
-from validation.metrics import _DEGENERATE_STD
+from validation.metrics import _DEGENERATE_STD, downside_deviation
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +198,11 @@ def evaluate_state_performance(
         if len(downside) == 0:
             reasons["sortino_ratio"] = "no_down_days"
         else:
-            downside_std = float(np.sqrt(np.mean(downside ** 2))) * math.sqrt(252)
+            # Downside deviation over ALL of the state's days (the shared
+            # validation.metrics.downside_deviation), annualized. It used to
+            # average the squared losses over the down days only, which
+            # overstates it by 1/sqrt(share of down days).
+            downside_std = downside_deviation(rets) * math.sqrt(252)
             if downside_std < _DEGENERATE_STD:
                 reasons["sortino_ratio"] = "degenerate_downside_deviation"
             else:

@@ -209,7 +209,7 @@ print, new 0.27).
 
 **Harness status: PENDING.** No `macro_regime_pit` / `signal_replay_balanced_blend` validation has been
 run since this change (no FMP/FRED keys here, Yahoo rate-limited). Re-run on a networked machine:
-`python -m scripts.refresh_validations --strategies macro_regime_pit signal_replay_balanced_blend --workers 4`.
+`python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend --workers 4`.
 Until then the Sharpe/PBO/DSR/MaxDD tables above must not be cited as current. See
 `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 entry).
 

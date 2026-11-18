@@ -197,15 +197,15 @@ class TestRealFetchersRecordNoData:
     def test_fetch_technical_raw_marks_empty_and_failed(self, monkeypatch):
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 2)
 
-        def _ticker(symbol):
+        def _bars_for(symbol, lookback_days=None, **_kw):
             if symbol == "BOOM":
                 raise RuntimeError("boom")
-            m = MagicMock()
-            m.history.return_value = pd.DataFrame() if symbol == "EMPTY" else _bars()
-            return m
+            return pd.DataFrame() if symbol == "EMPTY" else _bars()
 
+        provider = MagicMock()
+        provider.get_intraday_bars.side_effect = _bars_for
         sink = PartialResults()
-        with patch("yfinance.Ticker", side_effect=_ticker):
+        with patch("data.market_data.get_provider", return_value=provider):
             out = DataEngine(fred_api_key=None).fetch_technical_raw(["AAPL", "EMPTY", "BOOM"], sink=sink)
         assert set(out) == {"AAPL"}
         assert sink.no_data_snapshot() == frozenset({"EMPTY", "BOOM"})
@@ -220,11 +220,9 @@ class TestRealFetchersRecordNoData:
             return {"trailingPE": 10.0}
 
         provider.get_fundamentals.side_effect = _fund
-        div = MagicMock()
-        div.dividends = pd.Series(dtype="float64")
+        provider.get_dividends.return_value = pd.Series(dtype="float64")
         sink = PartialResults()
-        with patch("data.market_data.get_provider", return_value=provider), \
-                patch("yfinance.Ticker", return_value=div):
+        with patch("data.market_data.get_provider", return_value=provider):
             out = DataEngine(fred_api_key=None).fetch_fundamentals_raw(["AAPL", "BAD"], sink=sink)
         assert set(out) == {"AAPL"}
         assert sink.no_data_snapshot() == frozenset({"BAD"})
@@ -313,13 +311,13 @@ class TestSalvageClosesSink:
         sink = PartialResults()
         sink.close()
         provider = MagicMock()
-        with patch("yfinance.Ticker") as yf_ticker, \
-                patch("data.market_data.get_provider", return_value=provider):
+        with patch("data.market_data.get_provider", return_value=provider):
             de = DataEngine(fred_api_key=None)
             assert de.fetch_technical_raw(["AAPL", "MSFT"], sink=sink) == {}
             assert de.fetch_fundamentals_raw(["AAPL", "MSFT"], sink=sink) == {}
-        yf_ticker.assert_not_called()
+        provider.get_intraday_bars.assert_not_called()
         provider.get_fundamentals.assert_not_called()
+        provider.get_dividends.assert_not_called()
 
 
 # ── Fix 5: coverage counts distinct upper-cased symbols on both sides ─────────

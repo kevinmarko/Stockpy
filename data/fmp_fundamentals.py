@@ -160,12 +160,23 @@ def _to_float(value: object) -> float:
 
 
 def _dividends_to_series(dividends: Optional[List[Any]]) -> pd.Series:
-    """Convert FMP's ``/dividends`` payload (a list of ``{date, dividend}``
-    -shaped records) into a ``pandas.Series`` indexed by date, ascending.
+    """Convert FMP's ``/dividends`` payload (a list of ``{date, adjDividend,
+    dividend}``-shaped records) into a ``pandas.Series`` indexed by date
+    (tz-naive), ascending.
 
-    Rows missing either field, or with an unparseable date, are skipped
-    individually rather than aborting the whole conversion. Never raises —
-    returns an empty float Series on any structural problem.
+    The value is ``adjDividend`` (split-adjusted) when present, else
+    ``dividend``. ``dividend`` is the amount as declared, NOT split-adjusted:
+    verified live 2026-11-18 on NVDA, whose 2024-03 row reads
+    ``dividend=0.04, adjDividend=0.004`` across the 2024 10:1 split. The
+    consumer (``dto_models.FundamentalDataDTO._calculate_dividend_growth_rate``)
+    computes a multi-year CAGR, so an unadjusted series reads every split as
+    a dividend cut. ``adjDividend`` matches the split-adjusted convention of
+    yfinance's ``Ticker.dividends``, the series this one replaces in
+    ``DataEngine.fetch_fundamentals_raw``.
+
+    Rows missing a date or both amount fields, or with an unparseable date,
+    are skipped individually rather than aborting the whole conversion.
+    Never raises — returns an empty float Series on any structural problem.
     """
     try:
         dates: List[Any] = []
@@ -174,7 +185,9 @@ def _dividends_to_series(dividends: Optional[List[Any]]) -> pd.Series:
             if not isinstance(row, dict):
                 continue
             d = row.get("date")
-            v = row.get("dividend")
+            v = row.get("adjDividend")
+            if v is None:
+                v = row.get("dividend")
             if d is None or v is None:
                 continue
             dates.append(d)

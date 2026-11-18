@@ -1995,3 +1995,72 @@ class TestBuildForecastingEngineTrackerAlwaysAttached:
         monkeypatch.setattr("settings.settings.FORECAST_SKILL_WEIGHTING_ENABLED", True)
         fe = mod._build_forecasting_engine()
         assert fe._tracker is not None
+
+
+class TestUnknownCostBasis:
+    """A held position with no real cost basis (average_cost <= 0) has an
+    UNKNOWN gain/loss. It used to be priced against an invented $0.01 basis:
+    avg cost 0 at $100 read as +999,900%, which flipped a BUY to HOLD through
+    case C (significant gain + flat forecast)."""
+
+    def _evaluate(self, *, average_cost, forecast, signal="BUY", dividends=0.0):
+        import unittest.mock as mock
+        from engine.advisory import evaluate
+        from transactions_store import TransactionsStore
+
+        position = _StubPortfolioPosition(
+            symbol="TEST", quantity=10.0, average_cost=average_cost, current_price=100.0,
+            market_value=1_000.0, unrealized_pl=0.0, unrealized_pl_pct=0.0,
+            dividends_received=dividends, name="Test Corp",
+        )
+        market = _make_market_provider(
+            price=100.0, bars=_make_bars(252, 100.0),
+            fundamentals={"shortName": "Test Corp", "sector": "Industrials",
+                          "dividendYield": 0.0, "trailingEps": 5.0, "bookValue": 30.0},
+        )
+        ts = TransactionsStore(db_url="sqlite:///:memory:")
+        with mock.patch("engine.advisory.ProcessingEngine") as MockPE, \
+             mock.patch("engine.advisory.ForecastingEngine") as MockFE, \
+             mock.patch("engine.advisory.GarchVolatilityEstimator") as MockTOE, \
+             mock.patch("engine.advisory.StrategyEngine") as MockSE:
+            pe = MagicMock()
+            pe.calculate_technical_metrics.return_value = {"TEST": {**_MOCK_TECH}}
+            MockPE.return_value = pe
+            fe = MagicMock()
+            fe.generate_forecast.return_value = {"Forecast_30": forecast}
+            MockFE.return_value = fe
+            toe = MagicMock()
+            toe.estimate_gjr_garch_volatility.return_value = 0.18
+            toe.estimate_gjr_garch_volatility_term_structure.return_value = {h: 0.18 for h in (1, 10, 30, 60, 90)}
+            MockTOE.return_value = toe
+            se = MagicMock()
+            se.evaluate_security.return_value = {"Action Signal": signal, "Score": 65, "Kelly Target": 0.02}
+            MockSE.return_value = se
+            return evaluate(symbol="TEST", position=position, market=market,
+                            snapshot=_make_account_snapshot(), transactions_store=ts)
+
+    @pytest.mark.parametrize("avg_cost", [0.0, -5.0])
+    def test_zero_cost_basis_does_not_flip_buy_to_hold(self, avg_cost):
+        rec = self._evaluate(average_cost=avg_cost, forecast=101.0)  # flat forecast
+        assert rec.action == "BUY"
+        assert math.isnan(rec.key_indicators["unrealized_pl_pct"])
+        assert "999" not in rec.rationale
+        assert "unknown" in rec.rationale.lower()
+
+    def test_zero_cost_basis_never_triggers_loss_sell(self):
+        # Bearish forecast + HOLD signal: case A (loss + bearish -> SELL)
+        # needs a measured loss, which an unknown basis is not.
+        rec = self._evaluate(average_cost=0.0, forecast=90.0, signal="HOLD")
+        assert rec.action == "HOLD"
+
+    def test_dividends_exhausting_cost_basis_is_unknown(self):
+        # $5 cost, $60 dividends on 10 shares = $6/share -> effective cost < 0.
+        rec = self._evaluate(average_cost=5.0, forecast=101.0, dividends=60.0)
+        assert math.isnan(rec.key_indicators["unrealized_pl_pct"])
+        assert rec.action == "BUY"
+
+    def test_real_cost_basis_unchanged(self):
+        # $80 cost at $100 = +25% (hand-worked): case C still fires on a flat forecast.
+        rec = self._evaluate(average_cost=80.0, forecast=101.0)
+        assert rec.key_indicators["unrealized_pl_pct"] == pytest.approx(25.0)
+        assert rec.action == "HOLD"

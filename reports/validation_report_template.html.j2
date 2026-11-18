@@ -332,7 +332,7 @@
                 <div>
                     <div class="card-header">Deflated Sharpe Ratio (DSR)</div>
                     <div class="card-value {% if dsr > 0.95 %}success{% else %}danger{% endif %}">
-                        {{ "%.2f"|format(dsr * 100) }}%
+                        {{ ("%.2f"|format(dsr * 100) ~ "%") if dsr is not none and dsr == dsr else "N/A" }}
                     </div>
                 </div>
                 <div class="card-footer">
@@ -348,7 +348,7 @@
                 <div>
                     <div class="card-header">Probability of Overfitting (PBO)</div>
                     <div class="card-value {% if pbo < 0.5 %}success{% else %}danger{% endif %}">
-                        {{ "%.2f"|format(pbo * 100) }}%
+                        {{ ("%.2f"|format(pbo * 100) ~ "%") if pbo is not none and pbo == pbo else "N/A" }}
                     </div>
                 </div>
                 <div class="card-footer">
@@ -361,7 +361,7 @@
                 <div>
                     <div class="card-header">Net Sharpe Ratio</div>
                     <div class="card-value {% if sharpe > 0.5 %}success{% else %}danger{% endif %}">
-                        {{ "%.2f"|format(sharpe) }}
+                        {{ ("%.2f"|format(sharpe) ~ "") if sharpe is not none and sharpe == sharpe else "N/A" }}
                     </div>
                 </div>
                 <div class="card-footer">
@@ -374,7 +374,7 @@
                 <div>
                     <div class="card-header">Max Drawdown</div>
                     <div class="card-value {% if max_dd < 0.30 %}success{% else %}danger{% endif %}">
-                        {{ "%.2f"|format(max_dd * 100) }}%
+                        {{ ("%.2f"|format(max_dd * 100) ~ "%") if max_dd is not none and max_dd == max_dd else "N/A" }}
                     </div>
                 </div>
                 <div class="card-footer">
@@ -415,7 +415,7 @@
                 <div>
                     <div class="card-header">Hit Rate</div>
                     <div class="card-value highlight-pink">
-                        {{ "%.2f"|format(hit_rate * 100) }}%
+                        {{ ("%.2f"|format(hit_rate * 100) ~ "%") if hit_rate is not none and hit_rate == hit_rate else "N/A" }}
                     </div>
                 </div>
                 <div class="card-footer">
@@ -497,7 +497,7 @@
             <h2>Average Trade Details</h2>
             <div class="split-row">
                 <span class="split-name">Average Trade Return</span>
-                <span class="split-value">{{ "%.2f"|format(avg_trade_pct * 100) }}%</span>
+                <span class="split-value">{{ ("%.2f"|format(avg_trade_pct * 100) ~ "%") if avg_trade_pct is not none and avg_trade_pct == avg_trade_pct else "N/A" }}</span>
             </div>
         </section>
 
@@ -525,9 +525,9 @@
                     {% set rejected = bh[loop.index0] if bh is not none and loop.index0 < bh|length else none %}
                     <tr>
                         <td>{{ entry.strategy_id }}</td>
-                        <td>{{ "%.2f"|format(entry.sharpe_observed) }}</td>
-                        <td class="{% if entry.dsr_single_strategy > 0.95 %}success{% else %}danger{% endif %}">{{ "%.2f"|format(entry.dsr_single_strategy * 100) }}%</td>
-                        <td class="{% if entry.dsr_family_corrected > 0.95 %}success{% else %}danger{% endif %}">{{ "%.2f"|format(entry.dsr_family_corrected * 100) }}%</td>
+                        <td>{{ ("%.2f"|format(entry.sharpe_observed) ~ "") if entry.sharpe_observed is not none and entry.sharpe_observed == entry.sharpe_observed else "N/A" }}</td>
+                        <td class="{% if entry.dsr_single_strategy > 0.95 %}success{% else %}danger{% endif %}">{{ ("%.2f"|format(entry.dsr_single_strategy * 100) ~ "%") if entry.dsr_single_strategy is not none and entry.dsr_single_strategy == entry.dsr_single_strategy else "N/A" }}</td>
+                        <td class="{% if entry.dsr_family_corrected > 0.95 %}success{% else %}danger{% endif %}">{{ ("%.2f"|format(entry.dsr_family_corrected * 100) ~ "%") if entry.dsr_family_corrected is not none and entry.dsr_family_corrected == entry.dsr_family_corrected else "N/A" }}</td>
                         {% if rejected is none %}
                         <td>—</td>
                         {% else %}

@@ -27,7 +27,9 @@ This matches real-world end-of-month rebalancing on the next open.
 
 CONSTRAINTS
 -----------
-- All data fetched via yfinance (free, open-source).
+- Prices come from the caller's ``price_data`` (the pipeline passes its own
+  bars) or, when none is given, from ``data.market_data.get_provider()``
+  (FMP first, yfinance only as that provider's logged fallback).
 - No iterrows() or inplace DataFrame mutation over price series.
 - Returns NaN, not a fabricated value, when history is insufficient.
 - The allocator produces a dict of {ticker: weight} whose weights sum to 1.0.
@@ -40,9 +42,25 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional
 
 import pandas as pd
-import yfinance as yf
 
 logger = logging.getLogger(__name__)
+
+def _provider_daily_bars(ticker: str, start: date, end: date) -> pd.DataFrame:
+    """Daily OHLCV for ``ticker`` over ``[start, end]`` (inclusive, tz-naive
+    index) via ``data.market_data.get_provider().get_daily_bars_between()``
+    -- the shared ``CompositeProvider`` (FMP dividend-adjusted bars first,
+    yfinance only as its logged fallback). Replaces the direct
+    ``yf.Ticker(...).history(start, end)`` calls this module made before
+    2026-11. Raises on provider failure (``MarketDataError``); the callers
+    isolate each ticker.
+    """
+    from data.market_data import get_provider
+
+    df = get_provider().get_daily_bars_between(ticker, start, end)
+    if df is None or df.empty:
+        return pd.DataFrame()
+    return df
+
 
 # ---------------------------------------------------------------------------
 # Module-level defaults
@@ -231,16 +249,13 @@ class DualMomentumAllocator:
             # Need at least one risky asset + safe to make a decision
             return series if len(series) >= 2 else None
 
-        # Fallback: live yfinance fetch for the specific as_of_date window
+        # No price_data: fetch the as_of_date window through the provider
+        # layer (FMP first, yfinance only as its logged fallback).
         fetch_start = as_of_date - timedelta(days=self.lookback_months * 31 + 60)
         result: Dict[str, pd.Series] = {}
         for ticker in self._all_tickers:
             try:
-                t = yf.Ticker(ticker)
-                df = t.history(
-                    start=fetch_start.isoformat(),
-                    end=(as_of_date + timedelta(days=1)).isoformat(),
-                )
+                df = _provider_daily_bars(ticker, fetch_start, as_of_date)
                 if df.empty or "Close" not in df.columns:
                     continue
                 s = df["Close"].sort_index()
@@ -254,16 +269,12 @@ class DualMomentumAllocator:
         return result if len(result) >= 2 else None
 
     def _fetch_history(self, start: date, end: date) -> Dict[str, pd.DataFrame]:
-        """Batch-fetch full OHLCV history for backtesting."""
+        """Batch-fetch full OHLCV history for backtesting (provider layer)."""
         fetch_start = start - timedelta(days=self.lookback_months * 31 + 60)
         result: Dict[str, pd.DataFrame] = {}
         for ticker in self._all_tickers:
             try:
-                t = yf.Ticker(ticker)
-                df = t.history(
-                    start=fetch_start.isoformat(),
-                    end=(end + timedelta(days=1)).isoformat(),
-                )
+                df = _provider_daily_bars(ticker, fetch_start, end)
                 if not df.empty:
                     if df.index.tz is not None:
                         df.index = df.index.tz_localize(None)

@@ -330,7 +330,9 @@ def print_survivorship_bias_warning(bias_report: Dict[str, Any]) -> None:
     print(f"   - Current S&P 500 constituents: {bias_report['n_current']}")
     print(f"   - Constituents at target date:  {bias_report['n_at_date']}")
     print(f"   - Delisted tickers in period:  {bias_report['n_delisted_in_period']}")
-    print(f"   - Estimated annualized bias:    {bias_report['estimated_bias_pct']}%")
+    # estimated_bias_pct is CUMULATIVE over the whole window (~1%/yr x years
+    # since the start date, clamped 0.5-15%) -- not a per-year figure.
+    print(f"   - Estimated cumulative bias:    {bias_report['estimated_bias_pct']}% (whole period)")
     print("=" * 80)
 
 def main() -> None:

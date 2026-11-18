@@ -691,6 +691,24 @@ CREATE TABLE IF NOT EXISTS schema_version (
 )
 """
 
+# One-time DATA migrations (value rewrites, not schema shape). Additive
+# `_migrate_*` DDL helpers self-detect via `PRAGMA table_info`; a value
+# rewrite cannot (a row looks the same before and after), so each one records
+# its name here once applied and never runs again -- the marker row and the
+# rewrite commit in ONE transaction, so a crash leaves neither.
+_DATA_MIGRATIONS_DDL = """
+CREATE TABLE IF NOT EXISTS data_migrations (
+    name       TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+)
+"""
+
+# data/edgar_fundamentals.py::compute_pit_ratios stored debt_to_equity as
+# (debt / equity) * 100 until 2026-11-18, while the live writer
+# (_raw_to_typed_fundamentals) stores the plain ratio (1.5). This divides the
+# existing source='edgar' rows (typed column AND the raw_json copy) by 100.
+_EDGAR_DE_RATIO_MIGRATION = "2026_11_18_edgar_debt_to_equity_plain_ratio"
+
 # Column order returned by SELECT for price_bars reconstruction.
 _SELECT_COLS = "open, high, low, close, adj_close, volume"
 
@@ -901,9 +919,11 @@ class HistoricalStore:
                 conn.execute(_SECTOR_SNAPSHOTS_DDL)
                 conn.execute(_SECTOR_SNAPSHOTS_INDEX_DDL)
                 conn.execute(_SCHEMA_VERSION_DDL)
+                conn.execute(_DATA_MIGRATIONS_DDL)
                 conn.commit()
                 self._migrate_add_report_date_column(conn)
                 self._migrate_add_verification_method_column(conn)
+                self._migrate_edgar_debt_to_equity_to_ratio(conn)
                 self._ensure_schema_version(conn)
             finally:
                 raw_conn.close()
@@ -1015,6 +1035,79 @@ class HistoricalStore:
                 "HistoricalStore._migrate_add_verification_method_column failed (non-fatal): %s", exc
             )
 
+    def _migrate_edgar_debt_to_equity_to_ratio(self, conn: sqlite3.Connection) -> None:
+        """One-time data migration: divide ``source='edgar'``
+        ``fundamentals_history.debt_to_equity`` (and the same key inside that
+        row's ``raw_json``) by 100, converting the old ``(debt/equity)*100``
+        EDGAR convention to the plain ratio every other writer stores.
+
+        Idempotent and safe to run twice or from two processes at once: a
+        cheap read of the ``data_migrations`` marker skips it on every
+        construction after the first; otherwise ``BEGIN IMMEDIATE`` takes the
+        write lock, ``INSERT OR IGNORE`` of the marker decides (a second
+        process blocked on the lock finds the marker already there and does
+        nothing), and the marker and the rewrite commit together. Never raises
+        (CONSTRAINT #6): a failure rolls back both, leaving the rows and the
+        marker untouched for the next startup to retry.
+        """
+        try:
+            done = conn.execute(
+                "SELECT 1 FROM data_migrations WHERE name = ?", (_EDGAR_DE_RATIO_MIGRATION,)
+            ).fetchone()
+            if done is not None:
+                return
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            claimed = conn.execute(
+                "INSERT OR IGNORE INTO data_migrations (name, applied_at) VALUES (?, ?)",
+                (_EDGAR_DE_RATIO_MIGRATION, self._now_utc_iso()),
+            ).rowcount
+            if claimed != 1:
+                conn.rollback()
+                return
+            rows = conn.execute(
+                "SELECT symbol, as_of, debt_to_equity, raw_json FROM fundamentals_history "
+                "WHERE source = 'edgar'"
+            ).fetchall()
+            updates = []
+            for symbol, as_of, de, raw in rows:
+                new_de = de / 100.0 if isinstance(de, (int, float)) else de
+                new_raw = raw
+                if raw:
+                    try:
+                        blob = json.loads(raw)
+                    except (TypeError, ValueError):
+                        blob = None
+                    if isinstance(blob, dict):
+                        v = blob.get("debt_to_equity")
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                            blob["debt_to_equity"] = v / 100.0
+                            new_raw = json.dumps(blob, default=str)
+                if new_de != de or new_raw != raw:
+                    updates.append((new_de, new_raw, symbol, as_of))
+            conn.executemany(
+                "UPDATE fundamentals_history SET debt_to_equity = ?, raw_json = ? "
+                "WHERE symbol = ? AND as_of = ? AND source = 'edgar'",
+                updates,
+            )
+            conn.commit()
+            logger.info(
+                "HistoricalStore: data migration %s applied -- %d EDGAR "
+                "fundamentals_history rows' debt_to_equity divided by 100 "
+                "(x100 percent -> plain ratio).",
+                _EDGAR_DE_RATIO_MIGRATION, len(updates),
+            )
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.warning(
+                "HistoricalStore._migrate_edgar_debt_to_equity_to_ratio failed "
+                "(non-fatal; retried next startup): %s", exc,
+            )
+
     @staticmethod
     def _now_utc_iso() -> str:
         return datetime.now(timezone.utc).isoformat()
@@ -1026,20 +1119,28 @@ class HistoricalStore:
     def latest_bar_date(self, symbol: str) -> Optional[pd.Timestamp]:
         """Return the most-recent stored date for *symbol*, or ``None``.
 
-        Never raises — returns ``None`` on any DB error.
+        Never raises — returns ``None`` on any DB error, so ``None`` here does
+        NOT prove the symbol has no rows. Code that would write on "no rows"
+        (``get_bars``'s cold start) uses ``_latest_bar_date_strict`` instead.
         """
         try:
-            with self._lock:
-                conn = self._get_conn()
-                row = conn.execute(
-                    "SELECT MAX(date) FROM price_bars WHERE symbol = ?",
-                    (symbol.upper(),),
-                ).fetchone()
-            raw = row[0] if row else None
-            return pd.Timestamp(raw) if raw else None
+            return self._latest_bar_date_strict(symbol)
         except Exception as exc:
             logger.debug("latest_bar_date(%s) failed: %s", symbol, exc)
             return None
+
+    def _latest_bar_date_strict(self, symbol: str) -> Optional[pd.Timestamp]:
+        """Like ``latest_bar_date`` but a DB error (or an unparseable stored
+        date) RAISES instead of returning ``None``: ``None`` means only "no
+        stored rows for *symbol*"."""
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute(
+                "SELECT MAX(date) FROM price_bars WHERE symbol = ?",
+                (symbol.upper(),),
+            ).fetchone()
+        raw = row[0] if row else None
+        return pd.Timestamp(raw) if raw else None
 
     def get_bars(
         self,
@@ -1066,7 +1167,9 @@ class HistoricalStore:
 
         Fetch logic
         -----------
-        1. Read the most-recent stored date (``latest_bar_date``).
+        1. Read the most-recent stored date (``_latest_bar_date_strict``: a
+           failed lookup raises into the DB-error fallback below, never reads
+           as "no rows").
         2. If the DB is empty for this symbol, request a full
            ``settings.BARS_BACKFILL_DAYS`` backfill (that many BARS) from the
            provider.
@@ -1120,7 +1223,10 @@ class HistoricalStore:
         Fallback hierarchy
         ------------------
         * DB error: log WARNING, fall back to a direct provider fetch
-          (trimmed to the same calendar window).
+          (trimmed to the same calendar window, never persisted). This
+          includes a failed latest-stored-date lookup, so a transient DB
+          error never runs a cold-start backfill (or records the scale check)
+          over a symbol's existing history.
         * Total failure (DB error + provider error): return empty DataFrame
           (CONSTRAINT #4 — no fabricated rows).
         """
@@ -1304,20 +1410,27 @@ class HistoricalStore:
                 qty = qty or 0.0
                 avg_cost = avg_cost or 0.0
                 cost_basis = qty * avg_cost
-                unrealized_pl_pct = (
-                    (unrealized_pl / cost_basis) * 100.0
-                    if cost_basis and cost_basis > 0
-                    else 0.0
-                )
+                # CONSTRAINT #4: an unpriced position stays unpriced. NULL
+                # (and a legacy 0.0 price written before the fix, which was
+                # always the `price or 0.0` stand-in) -> all four value
+                # fields None, never 0.0 / a -100 % P&L. No real cost basis
+                # -> no P&L either.
+                if current_price is None or current_price <= 0:
+                    current_price = market_value = unrealized_pl = None
+                if unrealized_pl is None or not cost_basis or cost_basis <= 0:
+                    unrealized_pl = None
+                    unrealized_pl_pct = None
+                else:
+                    unrealized_pl_pct = (unrealized_pl / cost_basis) * 100.0
                 positions[sym] = PortfolioPosition(
                     symbol=sym,
                     quantity=qty,
                     average_cost=avg_cost,
-                    current_price=current_price or 0.0,
-                    market_value=market_value or 0.0,
-                    unrealized_pl=unrealized_pl or 0.0,
+                    current_price=current_price,
+                    market_value=market_value,
+                    unrealized_pl=unrealized_pl,
                     unrealized_pl_pct=unrealized_pl_pct,
-                    dividends_received=divs or 0.0,
+                    dividends_received=divs,
                     name=name or sym,
                 )
 
@@ -3817,7 +3930,19 @@ class HistoricalStore:
         # BARS.
         backfill_bars = int(settings.BARS_BACKFILL_DAYS)
 
-        max_date = self.latest_bar_date(symbol)
+        # Strict lookup: a failed lookup must not read as "no rows". A cold
+        # start on a symbol that HAS history would upsert BARS_BACKFILL_DAYS
+        # bars over it with no adjustment-drift check (an old/new-scale
+        # splice after a vendor re-adjustment) and record the deep scale
+        # check as done. The error propagates to get_bars' DB-error fallback
+        # (an unpersisted live fetch, WARNING logged): nothing is written.
+        try:
+            max_date = self._latest_bar_date_strict(symbol)
+        except Exception as exc:
+            raise RuntimeError(
+                f"latest stored bar date lookup failed ({exc}); not writing, "
+                "since a cold-start backfill could splice over stored history"
+            ) from exc
         # Market-timezone (America/New_York) date, NOT UTC. Daily OHLCV bars are
         # dated by the US trading day, and UTC is 4-5 hours AHEAD of ET -- a raw
         # `datetime.now(timezone.utc).date()` flips to the next calendar date

@@ -201,10 +201,34 @@ def test_walk_forward_insufficient_data_degrades_gracefully():
     empty = pd.DataFrame()
     res = run_walk_forward_analysis(empty)
     assert res["n_windows"] == 0
-    assert res["wfe"] == 0.0
+    # Unmeasurable -> NaN, never a 0.0 that reads as a real measurement
+    # (CONSTRAINT #4, 2026-11-18).
+    for key in ("wfe", "is_sharpe", "oos_sharpe", "oos_max_drawdown",
+                "oos_sortino", "oos_annualized_return"):
+        assert np.isnan(res[key]), key
     assert res["windows"] == []
 
     short_series = pd.Series([10.0, 10.5, 10.2])
     res_short = run_walk_forward_analysis(short_series)
     assert res_short["n_windows"] == 0
-    assert res_short["wfe"] == 0.0
+    assert np.isnan(res_short["wfe"])
+
+
+def test_walk_forward_flat_returns_keep_nan_metrics_not_zero():
+    """A strategy that returns a constant (zero-variance) OOS series has an
+    unmeasurable Sharpe (sharpe_ratio's degenerate-std guard -> NaN). The
+    walk-forward aggregate and per-window rows must carry that NaN through,
+    not coerce it to 0.0."""
+    idx = pd.date_range("2020-01-01", periods=200, freq="B")
+    series = pd.Series(np.linspace(100.0, 120.0, len(idx)), index=idx)
+
+    def flat_strategy(is_data, oos_data):
+        return (pd.Series(0.0, index=is_data.index), pd.Series(0.0, index=oos_data.index))
+
+    res = run_walk_forward_analysis(series, is_ratio=0.80, n_windows=3, strategy_fn=flat_strategy)
+    assert res["n_windows"] > 0
+    assert np.isnan(res["oos_sharpe"])
+    assert np.isnan(res["is_sharpe"])
+    for w in res["windows"]:
+        assert np.isnan(w["oos_sharpe"])
+        assert np.isnan(w["is_sharpe"])

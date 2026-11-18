@@ -387,6 +387,9 @@ export function Portfolio() {
         </div>
         <div style={{ flex: 1, overflowY: 'auto', display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gridAutoRows: "max-content", gap: "var(--s-3)" }}>
           {p.positions.map((pos) => {
+            // An unpriced holding (no Robinhood price) arrives with null
+            // market_value / unrealized_pl -- "—", never $0 or a -100% loss.
+            const plUnknown = pos.unrealized_pl == null;
             const isPositive = (pos.unrealized_pl ?? 0) >= 0;
             const bgColor = isPositive ? "rgba(16, 185, 129, 0.05)" : "rgba(239, 68, 68, 0.05)";
             const borderColor = isPositive ? "rgba(16, 185, 129, 0.2)" : "rgba(239, 68, 68, 0.2)";
@@ -420,12 +423,15 @@ export function Portfolio() {
                   </span>
                   <div
                     className="num"
+                    data-testid={`portfolio-position-pl-${pos.symbol}`}
                     style={{
-                      color: isPositive ? theme.growth : theme.decline,
+                      color: plUnknown ? theme.textMuted : isPositive ? theme.growth : theme.decline,
                       fontWeight: 600
                     }}
                   >
-                    {fmtSignedUsd(pos.unrealized_pl)} ({fmtPct(pos.unrealized_pl_pct, 1, { signed: true })})
+                    {plUnknown
+                      ? "—"
+                      : `${fmtSignedUsd(pos.unrealized_pl)} (${fmtPct(pos.unrealized_pl_pct, 1, { signed: true })})`}
                   </div>
                 </div>
               </Link>

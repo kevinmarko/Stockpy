@@ -22,6 +22,7 @@ submits equity market orders exclusively):
 
 import asyncio
 import logging
+import math
 import time
 from typing import AsyncIterator, Optional, List
 from datetime import datetime, timezone
@@ -86,8 +87,13 @@ class FMPPaperBroker(BrokerBase):
                 submitted_at=datetime.now(timezone.utc),
             )
 
-        # 2. Check quantity
-        if intent.qty <= 0:
+        # 2. Check quantity. `not (finite and > 0)`: a NaN qty is False for
+        # `qty <= 0` too, and used to slip through to the fill.
+        try:
+            _qty_ok = math.isfinite(float(intent.qty)) and float(intent.qty) > 0
+        except (TypeError, ValueError):
+            _qty_ok = False
+        if not _qty_ok:
             return self._error_result(
                 client_order_id, f"Invalid order quantity {intent.qty}", OrderStatus.REJECTED
             )
@@ -244,7 +250,7 @@ class FMPPaperBroker(BrokerBase):
 
             quote_data = resp[0]
             raw_price = float(quote_data.get("price", 0.0))
-            if raw_price <= 0:
+            if not (math.isfinite(raw_price) and raw_price > 0):  # NaN-safe
                 logger.error(f"FMPPaperBroker: Invalid price {raw_price} for {intent.symbol}")
                 return self._error_result(client_order_id, f"Invalid price {raw_price}")
 

@@ -1178,6 +1178,22 @@ class TestExecutePaperTrade:
 
         assert "Failed to record paper trade" in result
 
+    @pytest.mark.parametrize("side", ["buy", "short", "close"])
+    @pytest.mark.parametrize("price", [0.0, -1.0, float("nan"), float("inf")])
+    def test_non_positive_or_non_finite_price_is_refused(self, monkeypatch, side, price):
+        # The trades ledger feeds production Kelly: one 0/NaN/inf price
+        # poisons the payoff ratio, so the tool refuses it before any write.
+        import transactions_store
+
+        fake_store = MagicMock()
+        monkeypatch.setattr(transactions_store, "TransactionsStore", lambda: fake_store)
+
+        result = srv.execute_paper_trade("aapl", side, price, 10.0)
+
+        assert "Refused paper trade" in result
+        fake_store.record_trade.assert_not_called()
+        fake_store.close_trade.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # propose_paper_trade_for_review
@@ -1654,6 +1670,24 @@ class TestGetRobinhoodAccountSnapshot:
         assert "AAPL" in result
         assert "$1,500.00" in result  # market value
         assert "+$500.00" in result or "500.00" in result  # unrealized P&L
+
+    def test_unpriced_position_renders_unavailable_not_crash(self, monkeypatch):
+        """CONSTRAINT #4: an unpriced holding carries None value fields; the
+        table says "unavailable" rather than raising on a None format."""
+        import data.robinhood_portfolio as rhp
+
+        unpriced = self._position(
+            symbol="UNPX", current_price=None, market_value=None,
+            unrealized_pl=None, unrealized_pl_pct=None, dividends_received=None,
+        )
+        snap = self._snapshot(positions={"UNPX": unpriced})
+        monkeypatch.setattr(rhp, "fetch_account_snapshot", lambda *a, **k: snap)
+
+        result = srv.get_robinhood_account_snapshot()
+
+        assert "UNPX" in result
+        assert "unavailable" in result
+        assert "-100" not in result
 
     def test_stale_snapshot_is_flagged(self, monkeypatch):
         import data.robinhood_portfolio as rhp
@@ -4062,6 +4096,46 @@ class TestArtifactDirectoryRegression:
         expected_dir = tmp_path / "output" / "artifacts"
         assert str(expected_dir) in result
         assert any(expected_dir.glob("portfolio_equity_vs_spy.png"))
+        assert "SPY Benchmark Return" in result
+        assert '"label": "SPY Benchmark"' in result
+
+    def test_plot_portfolio_equity_omits_benchmark_when_spy_fetch_fails(self, monkeypatch, tmp_path):
+        """CONSTRAINT #4 regression: a failed SPY fetch used to draw a flat
+        $100k "SP500 (SPY)" line (fillna(0.0) over an empty frame) and report
+        a +0.00% benchmark return. The benchmark must be omitted and the text
+        must say so."""
+        monkeypatch.chdir(tmp_path)
+        from settings import settings
+        import data.market_data as md_mod
+        from data.market_data import MarketDataError
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path / "output")
+        idx = pd.bdate_range("2024-01-01", periods=120)
+        hist = pd.DataFrame(
+            {
+                "Open": 100.0, "High": 101.0, "Low": 99.0,
+                "Close": 100.0 + 0.01 * np.arange(len(idx)), "Volume": 1000,
+            },
+            index=idx,
+        )
+
+        def _bars(symbol, lookback_days):
+            if symbol == "SPY":
+                raise MarketDataError("SPY unavailable")
+            return hist.copy()
+
+        fake_provider = MagicMock()
+        fake_provider.get_intraday_bars.side_effect = _bars
+        monkeypatch.setattr(md_mod, "get_provider", lambda *a, **k: fake_provider, raising=False)
+
+        result = srv.plot_portfolio_equity("6mo")
+
+        assert "Unified Strategy Return" in result
+        assert "SPY Benchmark**: unavailable" in result
+        assert "omitted" in result
+        assert "SPY Benchmark Return" not in result
+        assert '"label": "SPY Benchmark"' not in result
+        assert '"benchmark_return_pct": null' in result
 
     def test_plot_portfolio_equity_no_tickers_simulated_returns_error(self, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)

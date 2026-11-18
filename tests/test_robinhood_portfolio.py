@@ -741,13 +741,75 @@ class TestPositionIsolation:
                          portfolio={"equity": "0.00"},
                          account={"buying_power": "0.00"})
         snap = _fetch_live_snapshot()
-        # All-None fields → zero-filled position is built, not skipped.
-        # The module uses ``data.get(...) or 0.0`` guards before float().
+        # All-None fields → the position is built, not skipped. Quantity/cost
+        # still default to 0.0, but a missing price is NOT coerced: every
+        # price-derived value field is None (CONSTRAINT #4).
         assert "JUNK" in snap.positions
         pos = snap.positions["JUNK"]
         assert pos.quantity == 0.0
-        assert pos.market_value == 0.0
+        assert pos.current_price is None
+        assert pos.market_value is None
+        assert pos.unrealized_pl is None
+        assert pos.unrealized_pl_pct is None
         assert pos.name == "JUNK"  # falls back to symbol when name is None
+
+
+class TestUnpricedPositionIsNotFabricated:
+    """CONSTRAINT #4 regression: ``price or 0.0`` used to give market_value 0,
+    unrealized_pl = -cost_basis and unrealized_pl_pct = -100.0 for a holding
+    Robinhood returned no price for."""
+
+    @pytest.mark.parametrize("price", [None, "", "0.00", "-1.0"])
+    def test_missing_or_nonpositive_price_gives_none_values(self, monkeypatch, price) -> None:
+        holdings = {
+            "UNPX": {
+                "quantity": "4.0",
+                "average_buy_price": "50.00",
+                "equity": None,
+                "price": price,
+                "name": "Unpriced Co",
+                "id": "unpx-uuid",
+            }
+        }
+        _patch_robinhood(monkeypatch, holdings=holdings, dividends=[],
+                         portfolio={"equity": "200.00"},
+                         account={"buying_power": "0.00"})
+        pos = _fetch_live_snapshot().positions["UNPX"]
+        assert pos.quantity == pytest.approx(4.0)
+        assert pos.average_cost == pytest.approx(50.0)
+        assert pos.current_price is None
+        assert pos.market_value is None
+        assert pos.unrealized_pl is None
+        assert pos.unrealized_pl_pct is None
+
+    def test_zero_cost_basis_gives_none_pl(self, monkeypatch) -> None:
+        holdings = {
+            "FREE": {
+                "quantity": "3.0",
+                "average_buy_price": None,   # no real cost basis
+                "equity": None,
+                "price": "20.00",
+                "name": "Free Shares",
+                "id": "free-uuid",
+            }
+        }
+        _patch_robinhood(monkeypatch, holdings=holdings, dividends=[],
+                         portfolio={"equity": "60.00"},
+                         account={"buying_power": "0.00"})
+        pos = _fetch_live_snapshot().positions["FREE"]
+        assert pos.current_price == pytest.approx(20.0)
+        assert pos.market_value == pytest.approx(60.0)
+        assert pos.unrealized_pl is None
+        assert pos.unrealized_pl_pct is None
+
+    def test_none_values_round_trip_through_json_cache(self) -> None:
+        pos = PortfolioPosition(
+            symbol="UNPX", quantity=4.0, average_cost=50.0, current_price=None,
+            market_value=None, unrealized_pl=None, unrealized_pl_pct=None,
+            dividends_received=None, name="Unpriced Co",
+        )
+        restored = PortfolioPosition.from_dict(json.loads(json.dumps(pos.to_dict())))
+        assert restored == pos
 
 
 # ---------------------------------------------------------------------------

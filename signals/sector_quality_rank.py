@@ -124,8 +124,12 @@ MultifactorSignal:
       ``accrual_ratio``, ``gross_profitability`` from universe_df. Excludes
       sectors with fewer than MIN_SECTOR_SIZE names this cycle (never
       force-ranks a thin sector). Z-scores each raw input *within sector*,
-      averages into a composite, converts to a percentile rank, and stores
-      {ticker: percentile} in context.sector_quality_ranks.
+      averages into a composite, converts to a within-sector rank
+      (rank - 1) / (N - 1) in [0, 1] (signals/rank_utils.py::unit_rank; N =
+      names in that sector with a composite), and stores
+      {ticker: percentile} in context.sector_quality_ranks. rank(pct=True)
+      was in [1/N, 1], which put the sector-mean score at +1/N (+0.2 for a
+      5-name sector) instead of 0.
 
   compute(row, context)              -- once PER TICKER
       Looks up the ticker's percentile from context.sector_quality_ranks.
@@ -174,6 +178,7 @@ import pandas as pd
 
 from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.multifactor import _zscore_winsorize
+from signals.rank_utils import unit_rank
 from signals.registry import global_registry
 from settings import settings
 
@@ -314,7 +319,7 @@ class SectorNeutralQualitySignal(SignalModule):
         composite_z = pd.concat([accrual_z, gp_z], axis=1).mean(axis=1, skipna=True)
         # A ticker with BOTH inputs NaN yields a NaN mean (skipna=True over an
         # all-NaN row is NaN, not a fabricated 0) -- excluded from ranking
-        # below by rank(pct=True)'s own NaN handling.
+        # below by unit_rank's NaN handling (and not counted in N).
         #
         # The percentile rank is taken WITHIN EACH SECTOR GROUP (not
         # globally across the whole eligible universe) -- this is the
@@ -326,7 +331,7 @@ class SectorNeutralQualitySignal(SignalModule):
         # z-scoring step is what makes averaging accrual_z and gp_z fair
         # (both already on a comparable, sector-relative scale) before this
         # final within-sector rank is taken.
-        sector_percentile = composite_z.groupby(eligible_sector).rank(pct=True)
+        sector_percentile = composite_z.groupby(eligible_sector).transform(unit_rank)
 
         ranks: Dict[str, float] = {
             str(ticker): float(pct)

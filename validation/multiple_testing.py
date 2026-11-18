@@ -178,16 +178,33 @@ class FamilyDSRResult:
     family_correction_applied: bool = True
 
 
+def _broadcast_per_strategy(value, n: int, name: str) -> List[float]:
+    """A scalar is shared by every strategy; a sequence gives one value per
+    strategy (``None`` -> NaN, i.e. unmeasured). Raises ``ValueError`` on a
+    length mismatch (a caller bug that must surface, not silently truncate)."""
+    if isinstance(value, (list, tuple, np.ndarray)):
+        if len(value) != n:
+            raise ValueError(f"{name} (len={len(value)}) must match sharpe_ratios (len={n}).")
+        out: List[float] = []
+        for v in value:
+            try:
+                out.append(float(v) if v is not None else float("nan"))
+            except (TypeError, ValueError):
+                out.append(float("nan"))
+        return out
+    return [float(value)] * n
+
+
 def deflated_sharpe_family(
     sharpe_ratios: Sequence[float],
     n_trials_per_strategy: Sequence[int],
     *,
     strategy_ids: Optional[Sequence[str]] = None,
-    sr_variance: float = 1.0,
-    skew: float = 0.0,
-    kurtosis: float = 3.0,
-    n_observations: int = 252,
-    freq: int = 252,
+    sr_variance: "float | Sequence[Optional[float]]" = 1.0,
+    skew: "float | Sequence[Optional[float]]" = 0.0,
+    kurtosis: "float | Sequence[Optional[float]]" = 3.0,
+    n_observations: "float | Sequence[Optional[float]]" = 252,
+    freq: "float | Sequence[Optional[float]]" = 252,
 ) -> List[FamilyDSRResult]:
     """Compute family-wise-corrected Deflated Sharpe Ratios for a family of
     independently-tested strategies (e.g. the ~17 ``signals/`` modules).
@@ -211,13 +228,16 @@ def deflated_sharpe_family(
         sequences. Defaults to ``"strategy_0", "strategy_1", ...`` when
         omitted.
     sr_variance, skew, kurtosis, n_observations, freq:
-        Passed straight through to ``deflated_sharpe_ratio`` for every
-        strategy. In a real deployment these would typically differ per
-        strategy (each has its own return-distribution moments); accepting
-        them as scalars here keeps the signature simple for the common case
-        of an opportunistic aggregate report computed from summary
-        statistics already on hand — callers needing per-strategy moments
-        can call ``deflated_sharpe_ratio`` directly per row instead.
+        Passed through to ``deflated_sharpe_ratio``. Each is EITHER a scalar
+        shared by every strategy OR a sequence with one value per strategy
+        (same order as *sharpe_ratios*). The scalar defaults (variance 1.0,
+        skew 0, kurtosis 3, T=252, freq 252) are generic placeholders, NOT
+        any strategy's measured moments -- a real report must pass each
+        strategy's own values (``validation.harness.
+        compute_family_multiple_testing_report`` passes the ``dsr_inputs``
+        each harness run persists). A strategy whose value is ``None``/NaN
+        (unmeasured) gets NaN for BOTH DSRs -- never a DSR computed on a
+        stand-in moment (CONSTRAINT #4).
 
     Family-wide no-op edge case
     ----------------------------
@@ -269,6 +289,12 @@ def deflated_sharpe_family(
             f"sharpe_ratios (len={n})."
         )
 
+    sr_variance_l = _broadcast_per_strategy(sr_variance, n, "sr_variance")
+    skew_l = _broadcast_per_strategy(skew, n, "skew")
+    kurtosis_l = _broadcast_per_strategy(kurtosis, n, "kurtosis")
+    n_obs_l = _broadcast_per_strategy(n_observations, n, "n_observations")
+    freq_l = _broadcast_per_strategy(freq, n, "freq")
+
     n_trials_family_total = int(sum(int(t) for t in n_trials_per_strategy))
 
     # Mirror validation/metrics.py::deflated_sharpe_ratio's own
@@ -298,16 +324,34 @@ def deflated_sharpe_family(
         )
 
     results: List[FamilyDSRResult] = []
-    for sid, sr, n_own in zip(strategy_ids, sharpe_ratios, n_trials_per_strategy):
+    for i, (sid, sr, n_own) in enumerate(zip(strategy_ids, sharpe_ratios, n_trials_per_strategy)):
+        s_var, s_skew, s_kurt, s_nobs, s_freq = (
+            sr_variance_l[i], skew_l[i], kurtosis_l[i], n_obs_l[i], freq_l[i],
+        )
+        if not all(np.isfinite(v) for v in (s_var, s_skew, s_kurt, s_nobs, s_freq)):
+            # A moment/sample size this strategy never measured: report NaN
+            # for both DSRs rather than deflate on a stand-in value.
+            results.append(
+                FamilyDSRResult(
+                    strategy_id=sid,
+                    sharpe_observed=float(sr) if sr is not None else float("nan"),
+                    n_trials_own=int(n_own),
+                    n_trials_family=n_trials_family_total,
+                    dsr_single_strategy=float("nan"),
+                    dsr_family_corrected=float("nan"),
+                    family_correction_applied=family_correction_applied,
+                )
+            )
+            continue
         try:
             dsr_own = deflated_sharpe_ratio(
                 sr_observed=sr,
                 n_trials=int(n_own),
-                sr_variance=sr_variance,
-                skew=skew,
-                kurtosis=kurtosis,
-                n_observations=n_observations,
-                freq=freq,
+                sr_variance=s_var,
+                skew=s_skew,
+                kurtosis=s_kurt,
+                n_observations=s_nobs,
+                freq=s_freq,
             )
         except Exception as exc:  # noqa: BLE001 - dead-letter resilience (CONSTRAINT #6)
             logger.warning(
@@ -319,11 +363,11 @@ def deflated_sharpe_family(
             dsr_family = deflated_sharpe_ratio(
                 sr_observed=sr,
                 n_trials=n_trials_family_total,
-                sr_variance=sr_variance,
-                skew=skew,
-                kurtosis=kurtosis,
-                n_observations=n_observations,
-                freq=freq,
+                sr_variance=s_var,
+                skew=s_skew,
+                kurtosis=s_kurt,
+                n_observations=s_nobs,
+                freq=s_freq,
             )
         except Exception as exc:  # noqa: BLE001 - dead-letter resilience (CONSTRAINT #6)
             logger.warning(
@@ -364,20 +408,35 @@ def format_multiple_testing_summary(
         lines.append("=" * 64)
         return "\n".join(lines)
 
+    def _num(v, width: int, digits: int) -> str:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return f"{'n/a':>{width}}"
+        return f"{f:>{width}.{digits}f}" if np.isfinite(f) else f"{'n/a':>{width}}"
+
     if bh_rejected:
         ids = strategy_ids if strategy_ids is not None else [f"strategy_{i}" for i in range(len(bh_rejected))]
-        n_rejected = sum(bh_rejected)
-        lines.append(f" Benjamini-Hochberg: {n_rejected}/{len(bh_rejected)} significant after FDR correction")
+        # None = excluded as "not tested" (no real p-value, e.g. a
+        # single-trial DSR shortcut) -- not part of the BH family at all.
+        tested = [r for r in bh_rejected if r is not None]
+        n_rejected = sum(bool(r) for r in tested)
+        n_untested = len(bh_rejected) - len(tested)
+        lines.append(
+            f" Benjamini-Hochberg: {n_rejected}/{len(tested)} significant after FDR correction"
+            + (f" ({n_untested} not tested)" if n_untested else "")
+        )
         for sid, rej in zip(ids, bh_rejected):
-            lines.append(f"   {sid:<24} {'SIGNIFICANT' if rej else 'not significant'}")
+            label = "not tested" if rej is None else ("SIGNIFICANT" if rej else "not significant")
+            lines.append(f"   {sid:<24} {label}")
         lines.append("-" * 64)
 
     if family_dsr_results:
         lines.append(f" {'Strategy':<24} {'SR':>7} {'DSR(own)':>10} {'DSR(family)':>12}")
         for r in family_dsr_results:
             lines.append(
-                f" {r.strategy_id:<24} {r.sharpe_observed:>7.2f} "
-                f"{r.dsr_single_strategy:>10.3f} {r.dsr_family_corrected:>12.3f}"
+                f" {r.strategy_id:<24} {_num(r.sharpe_observed, 7, 2)} "
+                f"{_num(r.dsr_single_strategy, 10, 3)} {_num(r.dsr_family_corrected, 12, 3)}"
             )
 
     lines.append("=" * 64)

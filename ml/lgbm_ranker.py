@@ -336,7 +336,8 @@ class LGBMCrossSectionalRanker(Model):
     # ── inference ─────────────────────────────────────────────────────────────
 
     def predict_score(self, X_today: pd.DataFrame) -> pd.Series:
-        """Score today's cross-section.  Returns rank ∈ [0, 1] per ticker.
+        """Score today's cross-section.  Returns rank ∈ [0, 1] per ticker
+        (``(rank - 1) / (N - 1)``; NaN when fewer than 2 tickers).
 
         If the model has never been trained, returns a neutral 0.5 Series
         (logged as a warning) rather than raising.
@@ -355,9 +356,19 @@ class LGBMCrossSectionalRanker(Model):
 
         X_df = X_today[self._feature_names].fillna(0.0)
         raw_scores = self._model.predict(X_df)
-        # Normalise to [0, 1] percentile rank within this cross-section
-        ranks = pd.Series(raw_scores, index=X_today.index).rank(pct=True)
-        return ranks
+        # Normalise to a [0, 1] rank within this cross-section:
+        # (rank - 1) / (N - 1), so the lowest name is 0, the highest 1 and
+        # the mean 0.5 -- signals/lgbm_ranker.py maps it with 2*(r - 0.5),
+        # and rank(pct=True) (in [1/N, 1]) biased that score by +1/N and
+        # scored a one-name cross-section +1.0. Same formula as
+        # signals/rank_utils.py::unit_rank (not imported: importing the
+        # signals package registers every module). N < 2 -> NaN, which the
+        # signal maps to neutral.
+        raw = pd.Series(raw_scores, index=X_today.index, dtype=float)
+        n = int(raw.notna().sum())
+        if n < 2:
+            return pd.Series(np.nan, index=X_today.index, dtype=float)
+        return (raw.rank(method="average") - 1.0) / (n - 1.0)
 
     # ── Model ABC conformance wrappers ────────────────────────────────────────
     # ``train()`` is the primary method; fit/predict satisfy the abstract base.

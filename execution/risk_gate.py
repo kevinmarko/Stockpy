@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -82,7 +83,12 @@ class RiskContext:
     Per-call context supplied to ``PreTradeRiskGate.run_all()``.
 
     All fields are optional.  A ``None`` field causes the associated check
-    to pass conservatively — never blocks due to missing data.
+    to pass conservatively, EXCEPT ``start_of_day_equity`` (and ``account``
+    for the daily loss check): a BUY with either missing is blocked by
+    ``daily_loss_limit_check`` (fail closed, operator decision 2026-11);
+    SELLs are unaffected. A BUY is also blocked by ``max_position_size`` and
+    ``portfolio_heat`` while any open position's mark is a cost-basis
+    estimate (``PositionSnapshot.mark_is_estimated``).
 
     Parameters
     ----------
@@ -95,7 +101,9 @@ class RiskContext:
     returns_df : pd.DataFrame | None
         Daily-return history; columns = ticker symbols.  Used by correlation check.
     start_of_day_equity : float | None
-        Account equity at market open (daily loss-limit check).
+        Account equity at the start of the ET session (daily loss-limit
+        check; ``execution/start_of_day_equity.py`` saves it for the paper
+        path). Missing / non-finite / <= 0 blocks a BUY.
     validation_reports : dict[str, bool]
         Maps strategy_id → deployable flag.  Missing key = pass.
     is_premium_sell_strategy : bool
@@ -294,13 +302,43 @@ class PreTradeRiskGate:
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("risk_gate: send_alert on kill_switch_halt failed (%s)", exc)
 
+    @staticmethod
+    def _estimated_mark_symbols(context: RiskContext) -> list[str]:
+        """Open positions whose mark is a cost-basis placeholder (no live quote).
+
+        ``data/paper_account_store.py`` values such a position at its average
+        cost (``mark_is_estimated=True``), so its unrealized P&L reads 0 and
+        it inflates/deflates equity by an unknown amount. A BUY sized or
+        heat-checked against that book would rest on an invented number.
+        """
+        out = []
+        for p in context.open_positions or []:
+            try:
+                if bool(getattr(p, "mark_is_estimated", False)):
+                    out.append(str(p.symbol).upper())
+            except Exception:  # noqa: BLE001 -- an unreadable row is treated as estimated
+                out.append(str(getattr(p, "symbol", "?")).upper())
+        return sorted(set(out))
+
     def max_position_size_check(
         self, intent: OrderIntent, context: RiskContext
     ) -> RiskCheckResult:
-        """Block BUY when notional > max_position_size_pct * account equity."""
+        """Block BUY when notional > max_position_size_pct * account equity.
+
+        Fails closed for a BUY while any open position is marked at cost
+        (``mark_is_estimated``): the equity it is sized against is then an
+        estimate.
+        """
         name = "max_position_size"
         if intent.side != OrderSide.BUY:
             return RiskCheckResult(name, True, "SELL — position-size check skipped")
+        estimated = self._estimated_mark_symbols(context)
+        if estimated:
+            return RiskCheckResult(
+                name, False,
+                "open position(s) " + ", ".join(estimated) + " have no live mark "
+                "(valued at cost basis) — account equity is an estimate; failing closed for BUY",
+            )
         if context.account is None or context.account.equity <= 0:
             return RiskCheckResult(name, True, "no account snapshot — skipping")
         price = context.current_prices.get(intent.symbol.upper())
@@ -319,12 +357,25 @@ class PreTradeRiskGate:
     def portfolio_heat_check(
         self, intent: OrderIntent, context: RiskContext
     ) -> RiskCheckResult:
-        """Block new BUY when aggregate adverse open P&L > MAX_PORTFOLIO_HEAT."""
+        """Block new BUY when aggregate adverse open P&L > MAX_PORTFOLIO_HEAT.
+
+        Fails closed for a BUY while any open position is marked at cost
+        (``mark_is_estimated``): its unrealized P&L reads 0, which is not a
+        measured "no loss".
+        """
         name = "portfolio_heat"
         if intent.side != OrderSide.BUY:
             return RiskCheckResult(name, True, "SELL — heat check skipped")
         if not context.open_positions:
             return RiskCheckResult(name, True, "no open positions — heat = 0%")
+        estimated = self._estimated_mark_symbols(context)
+        if estimated:
+            return RiskCheckResult(
+                name, False,
+                "open position(s) " + ", ".join(estimated) + " have no live mark "
+                "(valued at cost basis, unrealized P&L unknown) — heat unmeasured; "
+                "failing closed for BUY",
+            )
         if context.account is None or context.account.equity <= 0:
             return RiskCheckResult(name, True, "no account snapshot — skipping")
         adverse_pl = sum(
@@ -454,15 +505,39 @@ class PreTradeRiskGate:
     def daily_loss_limit_check(
         self, intent: OrderIntent, context: RiskContext
     ) -> RiskCheckResult:
-        """Block BUY when today's P&L < -DAILY_LOSS_LIMIT_PCT of start-of-day equity."""
+        """Block BUY when today's P&L < -DAILY_LOSS_LIMIT_PCT of start-of-day equity.
+
+        Fails closed for a BUY (operator decision, 2026-11): a missing,
+        non-finite or non-positive start-of-day equity, or a missing /
+        non-finite current equity, blocks it -- the limit cannot be measured,
+        and it used to pass silently. SELLs always pass.
+        """
         name = "daily_loss_limit"
         if intent.side != OrderSide.BUY:
             return RiskCheckResult(name, True, "SELL — loss limit skipped")
-        if context.start_of_day_equity is None or context.account is None:
-            return RiskCheckResult(name, True, "start-of-day equity unavailable — skipping")
-        if context.start_of_day_equity <= 0:
-            return RiskCheckResult(name, True, "start-of-day equity ≤ 0 — skipping")
-        pnl_pct = (context.account.equity - context.start_of_day_equity) / context.start_of_day_equity
+        sod = context.start_of_day_equity
+        try:
+            sod_ok = sod is not None and math.isfinite(float(sod)) and float(sod) > 0
+        except (TypeError, ValueError):
+            sod_ok = False
+        if not sod_ok:
+            return RiskCheckResult(
+                name, False,
+                f"start-of-day equity unavailable ({sod!r}) — daily loss limit unmeasured; "
+                "failing closed for BUY",
+            )
+        current = getattr(context.account, "equity", None) if context.account is not None else None
+        try:
+            current_ok = current is not None and math.isfinite(float(current))
+        except (TypeError, ValueError):
+            current_ok = False
+        if not current_ok:
+            return RiskCheckResult(
+                name, False,
+                "current account equity unavailable — daily loss limit unmeasured; "
+                "failing closed for BUY",
+            )
+        pnl_pct = (float(current) - float(sod)) / float(sod)
         if pnl_pct < -self.daily_loss_limit_pct:
             return RiskCheckResult(
                 name, False,

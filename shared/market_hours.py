@@ -7,7 +7,7 @@ Moved verbatim from ``engine/advisory_agent.py`` in shrink step 5.5, when that m
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo
 
@@ -105,6 +105,15 @@ def reset_market_open_cache() -> None:
     """Clear the 60 s market-open cache (tests)."""
     _MARKET_OPEN_CACHE["at"] = None
     _MARKET_OPEN_CACHE["value"] = None
+
+
+def et_session_date(now_utc: datetime) -> date:
+    """The America/New_York calendar date of ``now_utc`` -- the key of one
+    ET trading session (a naive datetime is read as UTC). Used to key
+    once-per-session state such as ``execution/start_of_day_equity.py``."""
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    return now_utc.astimezone(_ET).date()
 
 
 def is_extended_hours(now_utc: datetime) -> bool:

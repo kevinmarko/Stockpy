@@ -369,3 +369,44 @@ def test_module_is_registered():
 def test_weight_registered_in_settings():
     from settings import settings
     assert "sector_quality_rank" in settings.SIGNAL_WEIGHTS
+
+
+
+# =============================================================================
+# Unbiased within-sector rank: (rank - 1) / (N - 1)
+# =============================================================================
+
+def test_five_name_sector_ranks_are_unbiased_hand_worked():
+    """Hand-worked, one sector of exactly MIN_SECTOR_SIZE = 5 names with
+    strictly increasing quality on both inputs: ranks 1..5 ->
+    (r-1)/4 = 0, 0.25, 0.5, 0.75, 1.0 -> scores -1, -0.5, 0, +0.5, +1
+    (mean 0). rank(pct=True) gave 0.2..1.0 -> -0.6, -0.2, +0.2, +0.6, +1.0,
+    a +0.2 mean bias (+1/N) for every sector."""
+    assert MIN_SECTOR_SIZE == 5
+    df = pd.DataFrame({
+        SYMBOL_COL: [f"Q{i}" for i in range(5)],
+        SECTOR_COL: ["Industrials"] * 5,
+        ACCRUAL_RATIO_COL: [0.0, 0.1, 0.2, 0.3, 0.4],
+        GROSS_PROFITABILITY_COL: [0.1, 0.2, 0.3, 0.4, 0.5],
+    })
+    ctx = _make_context()
+    module = SectorNeutralQualitySignal()
+    module.pre_compute(df, ctx)
+    ranks = ctx.sector_quality_ranks
+    assert len(ranks) == 5
+    ordered = sorted(ranks.values())
+    assert ordered == pytest.approx([0.0, 0.25, 0.5, 0.75, 1.0], abs=1e-12)
+    scores = [module.compute(pd.Series({SYMBOL_COL: t}), ctx).score for t in ranks]
+    assert sorted(scores) == pytest.approx([-1.0, -0.5, 0.0, 0.5, 1.0], abs=1e-12)
+    assert sum(scores) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_sector_mean_score_is_zero_for_every_sector():
+    df = _synthetic_universe()
+    ctx = _make_context()
+    module = SectorNeutralQualitySignal()
+    module.pre_compute(df, ctx)
+    for prefix in ("FIN_", "TECH_"):
+        vals = [2.0 * (v - 0.5) for t, v in ctx.sector_quality_ranks.items() if t.startswith(prefix)]
+        assert vals, prefix
+        assert sum(vals) / len(vals) == pytest.approx(0.0, abs=1e-12)

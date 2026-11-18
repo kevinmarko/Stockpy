@@ -875,14 +875,19 @@ def test_evaluation_engine_evaluate_portfolio():
     assert processed_df.loc[processed_df['Symbol'] == 'AAPL', 'MAE'].isna().all()
     assert processed_df.loc[processed_df['Symbol'] == 'AAPL', 'MFE'].isna().all()
 
+    # Without an account equity the heat (a fraction of EQUITY since
+    # 2026-11) is unmeasured whenever anything is held.
+    assert math.isnan(processed_df['Portfolio_Heat'].iloc[0])
+
     # Verify Portfolio Heat:
     # Apple risk = 15000 * 0.03 = 450
     # AGNC risk = 5000 * 0.15 = 750
     # XOM risk = 10000 * 0.08 = 800
     # Total risk = 2000
-    # Total capital = 30000
-    # Heat = 2000 / 30000 = 0.0667
-    assert math.isclose(processed_df['Portfolio_Heat'].iloc[0], 0.0667, abs_tol=1e-3)
+    # Account equity = 50000 (it was divided by the 30000 held notional)
+    # Heat = 2000 / 50000 = 0.04
+    processed_df = engine.evaluate_portfolio(test_df, test_benchmark, account_equity=50_000.0)
+    assert math.isclose(processed_df['Portfolio_Heat'].iloc[0], 0.04, abs_tol=1e-9)
 
 
 def test_aroon_oscillator_chop_filter():
@@ -1038,7 +1043,11 @@ def test_garch_and_edge_scoring(monkeypatch):
     )
     assert res_strong_edge["Score"] == 100
     assert res_strong_edge["Action Signal"] == "STRONG BUY"
-    assert math.isclose(res_strong_edge["Kelly Target"], 2.0 / 3.0, rel_tol=1e-6)
+    assert math.isclose(res_strong_edge["Kelly_Target_Pre_Regime"], 2.0 / 3.0, rel_tol=1e-6)
+    # This macro DTO carries no HMM probability: since 2026-11 the regime
+    # multiplier is unmeasured and the NEW entry is sized at 0 (operator
+    # decision), not at the full pre-regime weight.
+    assert res_strong_edge["Kelly Target"] == 0.0
     assert "Strong Mathematical Edge" in res_strong_edge["Strategy Explainer Notes"]
 
     # Case B: High GARCH penalty (> 40% vol) -> Deducts 20pts
@@ -1081,4 +1090,5 @@ def test_garch_and_edge_scoring(monkeypatch):
         garch_vol=0.15, edge_ratio=0.9
     )
     assert res_restricted_kelly["Action Signal"] == "STRONG BUY"
-    assert math.isclose(res_restricted_kelly["Kelly Target"], 2.0 / 3.0, rel_tol=1e-6)
+    assert math.isclose(res_restricted_kelly["Kelly_Target_Pre_Regime"], 2.0 / 3.0, rel_tol=1e-6)
+    assert res_restricted_kelly["Kelly Target"] == 0.0  # no HMM in this macro: new entry sized at 0

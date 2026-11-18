@@ -7,15 +7,17 @@ Data-pipeline review 2026-11-18, Agent 4 -- three fixes in
 A. An EMPTY ``info`` from ``CompositeProvider.get_fundamentals()`` (it never
    raises; ``{}`` means every source failed) is recorded as ``mark_no_data`` on
    the sink, never ``put`` -- but the entry is still returned in the batch dict.
-B. ``yf.Ticker(symbol).dividends`` (which downloads the symbol's whole daily
-   price history) is fetched once per symbol per TTL: the fundamentals TTL for
+B. The dividend history (the provider's ``get_dividends`` via the
+   ``data_engine._raw_dividends`` seam -- FMP first; its yfinance fallback
+   downloads the symbol's whole daily price history) is fetched once per
+   symbol per TTL: the fundamentals TTL for
    a non-empty Series, the negative TTL for an empty one or a failed fetch.
 C. ``fetch_technical_raw_cached``'s except-fallback returns the same window as
    the HistoricalStore path (tz-naive index, calendar-day cutoff); the flag-off
    path stays exactly ``fetch_technical_raw()``.
 
-No network: ``yfinance.Ticker``, ``get_provider`` and ``HistoricalStore`` are
-patched everywhere.
+No network: ``data_engine._raw_dividends``, ``get_provider`` (or the bare
+``YFinanceProvider`` fallback) and ``HistoricalStore`` are patched everywhere.
 """
 import logging
 from unittest.mock import MagicMock, patch
@@ -63,6 +65,28 @@ class _TickerFactory:
         return self.calls.count(symbol)
 
 
+def _dividends_seam(factory):
+    """Serve ``factory``'s canned dividends through ``data_engine._raw_dividends``
+    (the provider fetch seam the cache wraps: FMP first, never a direct
+    ``yf.Ticker``), counting calls exactly as a ``yf.Ticker`` patch did."""
+    def _fetch(symbol, provider=None):
+        return factory(symbol).dividends
+    return _fetch
+
+
+def _bars_provider(histories):
+    """A market-data provider whose ``get_intraday_bars`` serves canned frames
+    (a dict, or a callable symbol -> frame that may raise). The technical-bars
+    fetch goes through the provider layer (FMP first), not ``yf.Ticker``."""
+    provider = MagicMock()
+
+    def _bars(symbol, lookback_days=None, **_kw):
+        return histories(symbol) if callable(histories) else histories[symbol]
+
+    provider.get_intraday_bars.side_effect = _bars
+    return provider
+
+
 class _FakeClock:
     def __init__(self, now=1000.0):
         self.now = now
@@ -92,7 +116,7 @@ class TestEmptyInfoIsNoData:
         provider = _provider({"AAPL": {"trailingPE": 20.0}, "MSFT": {"trailingPE": 30.0}})
         sink = PartialResults()
         with patch("data.market_data.get_provider", return_value=provider), \
-                patch("yfinance.Ticker", side_effect=_TickerFactory()):
+                patch("data_engine._raw_dividends", side_effect=_dividends_seam(_TickerFactory())):
             out = _engine().fetch_fundamentals_raw(["AAPL", "EMPTY", "MSFT"], sink=sink)
 
         # Returned exactly as before: the entry exists, with the empty info.
@@ -110,7 +134,7 @@ class TestEmptyInfoIsNoData:
         provider.get_fundamentals.return_value = None
         sink = PartialResults()
         with patch("data.market_data.get_provider", return_value=provider), \
-                patch("yfinance.Ticker", side_effect=_TickerFactory()):
+                patch("data_engine._raw_dividends", side_effect=_dividends_seam(_TickerFactory())):
             out = _engine().fetch_fundamentals_raw(["AAPL"], sink=sink)
         assert out["AAPL"]["info"] == {}
         assert sink.snapshot() == {}
@@ -121,7 +145,7 @@ class TestEmptyInfoIsNoData:
         info = {"trailingPE": 20.0, "dividendYield": 0.0267}
         sink = PartialResults()
         with patch("data.market_data.get_provider", return_value=_provider({"AAPL": info})), \
-                patch("yfinance.Ticker", side_effect=_TickerFactory()):
+                patch("data_engine._raw_dividends", side_effect=_dividends_seam(_TickerFactory())):
             out = _engine().fetch_fundamentals_raw(["AAPL"], sink=sink)
         assert out["AAPL"]["info"] == info
         assert sink.snapshot()["AAPL"] is out["AAPL"]
@@ -130,7 +154,7 @@ class TestEmptyInfoIsNoData:
     def test_no_sink_returns_same_dict_as_before(self, monkeypatch):
         monkeypatch.setattr("data_engine.settings.DATA_FETCH_MAX_CONCURRENCY", 1)
         with patch("data.market_data.get_provider", return_value=_provider({})), \
-                patch("yfinance.Ticker", side_effect=_TickerFactory()):
+                patch("data_engine._raw_dividends", side_effect=_dividends_seam(_TickerFactory())):
             out = _engine().fetch_fundamentals_raw(["AAPL"])
         assert out["AAPL"]["info"] == {}
 
@@ -139,7 +163,7 @@ class TestEmptyInfoIsNoData:
         provider = _provider({"AAPL": {"trailingPE": 20.0}})
         with caplog.at_level(logging.WARNING, logger="Data_Engine"), \
                 patch("data.market_data.get_provider", return_value=provider), \
-                patch("yfinance.Ticker", side_effect=_TickerFactory()):
+                patch("data_engine._raw_dividends", side_effect=_dividends_seam(_TickerFactory())):
             _engine().fetch_fundamentals_raw(["AAPL", "EMPTY"])
         msgs = [r.getMessage() for r in caplog.records if "No fundamentals from any source" in r.getMessage()]
         assert len(msgs) == 1
@@ -152,7 +176,7 @@ class TestDividendsCache:
     def _run(self, tickers, factory, info=None):
         info = info if info is not None else {t: {"trailingPE": 1.0} for t in tickers}
         with patch("data.market_data.get_provider", return_value=_provider(info)), \
-                patch("yfinance.Ticker", side_effect=factory):
+                patch("data_engine._raw_dividends", side_effect=_dividends_seam(factory)):
             return _engine().fetch_fundamentals_raw(tickers)
 
     def test_fetched_once_per_symbol_within_ttl(self, monkeypatch, clock):
@@ -210,14 +234,14 @@ class TestDividendsCache:
 
     def test_key_is_upper_cased_symbol(self, monkeypatch, clock):
         factory = _TickerFactory({"aapl": _dividend_series()})
-        with patch("yfinance.Ticker", side_effect=factory):
+        with patch("data_engine._raw_dividends", side_effect=_dividends_seam(factory)):
             data_engine._fetch_dividends_cached("aapl")
             data_engine._fetch_dividends_cached("AAPL")
         assert factory.calls == ["aapl"]  # the second, differently-cased call was a hit
 
     def test_cache_hit_returns_a_copy_and_stored_series_is_isolated(self, clock):
         factory = _TickerFactory({"AAPL": _dividend_series()})
-        with patch("yfinance.Ticker", side_effect=factory):
+        with patch("data_engine._raw_dividends", side_effect=_dividends_seam(factory)):
             first = data_engine._fetch_dividends_cached("AAPL")
             first.iloc[0] = 999.0  # consumer mutates what it was handed
             second = data_engine._fetch_dividends_cached("AAPL")
@@ -228,7 +252,7 @@ class TestDividendsCache:
 
     def test_reset_dividends_cache_forces_a_refetch(self, clock):
         factory = _TickerFactory({"AAPL": _dividend_series()})
-        with patch("yfinance.Ticker", side_effect=factory):
+        with patch("data_engine._raw_dividends", side_effect=_dividends_seam(factory)):
             data_engine._fetch_dividends_cached("AAPL")
             reset_dividends_cache()
             data_engine._fetch_dividends_cached("AAPL")
@@ -237,7 +261,7 @@ class TestDividendsCache:
     def test_zero_ttl_disables_caching(self, monkeypatch, clock):
         monkeypatch.setattr("data_engine.settings.FUNDAMENTALS_CACHE_TTL_SECONDS", 0)
         factory = _TickerFactory({"AAPL": _dividend_series()})
-        with patch("yfinance.Ticker", side_effect=factory):
+        with patch("data_engine._raw_dividends", side_effect=_dividends_seam(factory)):
             data_engine._fetch_dividends_cached("AAPL")
             data_engine._fetch_dividends_cached("AAPL")
         assert len(factory.calls) == 2
@@ -246,15 +270,15 @@ class TestDividendsCache:
         sentinel = object()
         m = MagicMock()
         m.dividends = sentinel
-        with patch("yfinance.Ticker", return_value=m) as ticker:
+        with patch("data_engine._raw_dividends", return_value=m.dividends) as fetch:
             assert data_engine._fetch_dividends_cached("AAPL") is sentinel
             assert data_engine._fetch_dividends_cached("AAPL") is sentinel
-        assert ticker.call_count == 2
+        assert fetch.call_count == 2
 
     def test_expired_entries_are_purged_when_the_cache_is_large(self, monkeypatch, clock):
         monkeypatch.setattr(data_engine, "_DIVIDENDS_CACHE_PURGE_THRESHOLD", 3)
         factory = _TickerFactory({s: _dividend_series() for s in ("A", "B", "C", "D")})
-        with patch("yfinance.Ticker", side_effect=factory):
+        with patch("data_engine._raw_dividends", side_effect=_dividends_seam(factory)):
             for s in ("A", "B", "C"):
                 data_engine._fetch_dividends_cached(s)
             clock.advance(101)  # A, B, C all expired
@@ -291,12 +315,7 @@ class TestStoreFallbackWindow:
         monkeypatch.setattr("data_engine.settings.BARS_BACKFILL_DAYS", 504)
 
     def _fallback(self, tickers, histories, sink=None, monkeypatch=None):
-        def _factory(symbol):
-            m = MagicMock()
-            m.history.return_value = histories[symbol]
-            return m
-
-        with patch("yfinance.Ticker", side_effect=_factory), \
+        with patch("data.market_data.get_provider", return_value=_bars_provider(histories)), \
                 patch("data.historical_store.HistoricalStore", side_effect=RuntimeError("db down")):
             return _engine().fetch_technical_raw_cached(tickers, sink=sink)
 
@@ -354,14 +373,12 @@ class TestStoreFallbackWindow:
         monkeypatch.setattr("data_engine.settings.HISTORICAL_STORE_ENABLED", True)
         sink = PartialResults()
 
-        def _factory(symbol):
+        def _bars(symbol):
             if symbol == "BOOM":
                 raise RuntimeError("boom")
-            m = MagicMock()
-            m.history.return_value = _yf_style_history() if symbol == "AAPL" else pd.DataFrame()
-            return m
+            return _yf_style_history() if symbol == "AAPL" else pd.DataFrame()
 
-        with patch("yfinance.Ticker", side_effect=_factory), \
+        with patch("data.market_data.get_provider", return_value=_bars_provider(_bars)), \
                 patch("data.historical_store.HistoricalStore", side_effect=RuntimeError("db down")):
             out = _engine().fetch_technical_raw_cached(["AAPL", "EMPTY", "BOOM"], sink=sink)
         assert set(out) == {"AAPL"}
@@ -371,22 +388,20 @@ class TestStoreFallbackWindow:
         monkeypatch.setattr("data_engine.settings.HISTORICAL_STORE_ENABLED", True)
         sink = PartialResults()
         sink.close()
-        with patch("yfinance.Ticker") as ticker, \
+        provider = _bars_provider({})
+        with patch("data.market_data.get_provider", return_value=provider), \
                 patch("data.historical_store.HistoricalStore", side_effect=RuntimeError("db down")):
             out = _engine().fetch_technical_raw_cached(["AAPL", "MSFT"], sink=sink)
         assert out == {}
-        ticker.assert_not_called()
+        provider.get_intraday_bars.assert_not_called()
 
     def test_provider_failure_fallback_is_also_windowed(self, monkeypatch):
         monkeypatch.setattr("data_engine.settings.HISTORICAL_STORE_ENABLED", True)
         raw = _yf_style_history()
 
-        def _factory(symbol):
-            m = MagicMock()
-            m.history.return_value = raw
-            return m
-
-        with patch("yfinance.Ticker", side_effect=_factory), \
+        # get_provider() itself fails: fetch_technical_raw falls back to a bare
+        # YFinanceProvider (the provider layer, never a direct yf.Ticker).
+        with patch("data.market_data.YFinanceProvider", return_value=_bars_provider({"AAPL": raw})), \
                 patch("data.historical_store.HistoricalStore", return_value=MagicMock()), \
                 patch("data.market_data.get_provider", side_effect=RuntimeError("init failed")):
             out = _engine().fetch_technical_raw_cached(["AAPL"])
@@ -403,16 +418,11 @@ class TestStoreFallbackWindow:
 
     def test_flag_off_path_is_unchanged_tz_aware_full_frame(self, monkeypatch):
         """HISTORICAL_STORE_ENABLED=False intentionally reproduces the pre-store
-        behavior: the raw ``history(period="2y")`` frame, tz-aware, untrimmed."""
+        behavior: the provider's raw frame, tz-aware, untrimmed."""
         monkeypatch.setattr("data_engine.settings.HISTORICAL_STORE_ENABLED", False)
         raw = _yf_style_history()
 
-        def _factory(symbol):
-            m = MagicMock()
-            m.history.return_value = raw
-            return m
-
-        with patch("yfinance.Ticker", side_effect=_factory), \
+        with patch("data.market_data.get_provider", return_value=_bars_provider({"AAPL": raw})), \
                 patch("data.historical_store.HistoricalStore") as store:
             out = _engine().fetch_technical_raw_cached(["AAPL"])
             direct = _engine().fetch_technical_raw(["AAPL"])
@@ -430,9 +440,9 @@ class TestStoreFallbackWindow:
         )
         fake_store = MagicMock()
         fake_store.get_bars_bulk.return_value = {"AAPL": frame}
+        provider = MagicMock()
         with patch("data.historical_store.HistoricalStore", return_value=fake_store), \
-                patch("data.market_data.get_provider", return_value=MagicMock()), \
-                patch("yfinance.Ticker") as ticker:
+                patch("data.market_data.get_provider", return_value=provider):
             out = _engine().fetch_technical_raw_cached(["AAPL"])
         assert out["AAPL"] is frame  # not trimmed to a cutoff here: the store owns that window
-        ticker.assert_not_called()
+        provider.get_intraday_bars.assert_not_called()

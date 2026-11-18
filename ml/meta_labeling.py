@@ -374,6 +374,10 @@ class MetaLabelerRegistry:
         Returns
         -------
         float in [0, 1].  Returns 1.0 if no labeler registered for signal_id.
+        NaN if the registered labeler's inference raised: an unmeasured
+        probability, which the aggregator turns into an unmeasured (NaN)
+        meta-label composite so a new entry is sized at 0 (operator decision,
+        2026-11). It used to return 1.0, which bypassed the hard gate.
         """
         labeler = self._labelers.get(signal_id)
         if labeler is None:
@@ -382,10 +386,10 @@ class MetaLabelerRegistry:
             return labeler.predict_proba_scalar(features)
         except Exception as exc:
             logger.warning(
-                "MetaLabelerRegistry.get_proba[%s] raised %s — returning 1.0.",
+                "MetaLabelerRegistry.get_proba[%s] raised %s — returning NaN (unmeasured).",
                 signal_id, exc,
             )
-            return 1.0
+            return float("nan")
 
     def __repr__(self) -> str:
         return f"MetaLabelerRegistry({list(self._labelers.keys())})"
