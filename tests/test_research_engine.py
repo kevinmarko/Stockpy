@@ -110,6 +110,29 @@ class TestSectorAdjustedValuationKnownAnswer:
         assert nan_eps == pytest.approx(math.sqrt(22.5 * (30.0 / 15.0) * 8.0))
 
 
+class TestSectorAdjustedValuationNaNOnMissing:
+    @pytest.mark.parametrize("sector", ["Technology", "Real Estate (mREIT)", "Financial (BDC)"])
+    def test_missing_inputs_give_nan(self, engine, sector):
+        nan = float("nan")
+        assert math.isnan(engine.calculate_sector_adjusted_valuation(
+            sector=sector, pe=nan, pb=nan, book_value=nan, eps=nan, price=nan))
+
+    @pytest.mark.parametrize("sector", ["REIT", "BDC", "Industrials"])
+    def test_negative_eps_without_pe_gives_nan(self, engine, sector):
+        assert math.isnan(engine.calculate_sector_adjusted_valuation(
+            sector=sector, pe=0.0, pb=1.0, book_value=10.0, eps=-3.0, price=10.0))
+
+    def test_valid_inputs_keep_exact_answers(self, engine):
+        assert engine.calculate_sector_adjusted_valuation(
+            "REIT", 10.0, 0.85, 12.5, 1.2, 10.5) == pytest.approx(math.sqrt(22.5 * 1.2 * 1.35 * 12.5 * 1.05))
+        assert engine.calculate_sector_adjusted_valuation(
+            "BDC", 8.0, 0.9, 20.0, 1.0, 18.0) == pytest.approx(math.sqrt(15.0 * 1.15 * 20.0))
+
+    def test_real_yield_drag_nan_is_nan(self, engine):
+        assert math.isnan(engine.calculate_real_yield_drag(float("nan")))
+        assert math.isnan(AdvancedResearchEngine(real_yield=0.01).calculate_real_yield_drag(float("nan")))
+
+
 # =============================================================================
 # Topic 22 — calculate_real_yield_drag
 # =============================================================================

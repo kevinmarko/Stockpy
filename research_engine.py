@@ -48,6 +48,7 @@ class AdvancedResearchEngine:
     def calculate_sector_adjusted_valuation(self, sector: str, pe: float, pb: float, book_value: float, eps: float, price: float = 0.0) -> float:
         """
         [Topic 21] FFO/NII Sector-Adjusted Valuation Guard.
+        Returns NaN when EPS or book value is non-positive after reverse-engineering.
         REITs and BDCs have high non-cash depreciation which penalizes standard GAAP EPS.
         If Real Estate or Financials, we apply a cash-flow proxy adjustment to fair value.
         """
@@ -69,23 +70,26 @@ class AdvancedResearchEngine:
         if book_value <= 0 and pb > 0 and price > 0:
             book_value = price / pb
 
-        if pe <= 0:
-            pe = 12.0 # Baseline industry average multiplier fallback
-            
+        # CONSTRAINT #4: after reverse-engineering, a non-positive EPS or book
+        # value means the valuation is unmeasurable (a reported-loss REIT, an
+        # all-missing row). Return NaN in EVERY branch -- never a floored
+        # sqrt(k * 0.01 * 0.01) dollar figure and never a 0.0 that reads as a
+        # measured "$0.00". Consumers treat NaN as "not computable".
+        if eps <= 0 or book_value <= 0:
+            return float('nan')
+
         if "Real Estate" in str(sector) or "REIT" in str(sector):
             # Cash Flow Proxy: Adjust EPS upward by 35% to emulate Funds From Operations (FFO)
             adjusted_eps = eps * 1.35
             adjusted_bv = book_value * 1.05
-            return math.sqrt(22.5 * max(0.01, adjusted_eps) * max(0.01, adjusted_bv))
+            return math.sqrt(22.5 * adjusted_eps * adjusted_bv)
         
         elif "Financial" in str(sector) or "BDC" in str(sector):
             # BDC Adjustment: Value predominantly focused on Net Asset Value (Book Value)
             adjusted_eps = eps * 1.15
-            return math.sqrt(15.0 * max(0.01, adjusted_eps) * max(0.01, book_value))
+            return math.sqrt(15.0 * adjusted_eps * book_value)
             
         # Standard Benjamin Graham Number for industrial/tech assets
-        if eps <= 0 or book_value <= 0:
-            return 0.0 # Only return 0 if reverse-engineering completely failed
         return math.sqrt(22.5 * eps * book_value)
 
     # EXPLANATION: Calculate the real yield valuation drag on assets when real yields exceed 2%.
@@ -96,6 +100,10 @@ class AdvancedResearchEngine:
         When Real Yields are restrictive (> 2.0%), high-yielders experience valuation pressure.
         Formula: $V_{adjusted} = V_{fair} \cdot (1 - \text{RealYield})$
         """
+        # NaN (an unmeasurable fair value) passes through unchanged:
+        # max(0.0, nan) is 0.0 in Python, which would fabricate a "$0.00".
+        if isinstance(fair_value, numbers.Real) and math.isnan(fair_value):
+            return float('nan')
         ry = self.real_yield / 100.0 if self.real_yield > 0.2 else self.real_yield
         if ry > 0.02:
             drag_factor = 1.0 - (ry - 0.02)

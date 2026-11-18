@@ -433,19 +433,26 @@ class TestCalculateFundamentalMetrics:
 
     def test_reit_with_nan_eps_does_not_get_a_floor_eps(self, engine):
         """max(0.01, nan) == 0.01 used to fabricate a tiny EPS in REIT/BDC
-        branches. With no PE/PB/price to derive from, the result is the
-        documented 'cannot compute' value, never a sqrt of the 0.01 floors
-        times a NaN."""
+        branches (all-missing gave ~$0.047). With nothing to derive from the
+        valuation is NaN (CONSTRAINT #4), for NaN and 0 "missing" alike."""
         from research_engine import AdvancedResearchEngine
         r = AdvancedResearchEngine().calculate_sector_adjusted_valuation(
             sector="REIT", pe=float("nan"), pb=float("nan"),
             book_value=float("nan"), eps=float("nan"), price=float("nan"),
         )
-        assert math.isfinite(r)
-        # Identical to the all-missing (0) case: NaN is "missing", nothing else.
-        assert r == AdvancedResearchEngine().calculate_sector_adjusted_valuation(
+        assert math.isnan(r)
+        assert math.isnan(AdvancedResearchEngine().calculate_sector_adjusted_valuation(
             sector="REIT", pe=0.0, pb=0.0, book_value=0.0, eps=0.0, price=0.0,
-        )
+        ))
+
+    def test_loss_making_reit_without_pe_graham_num_is_nan_and_not_cheap(self, engine):
+        """Reported-loss REIT, no usable P/E: Graham Num is NaN (not a floored
+        dollar figure) and the +10 'undervalued' quality bump does not fire."""
+        dto = _fund_dto(sector="Real Estate", pe_ratio=None, pb_ratio=None,
+                        eps_trailing=-2.0, book_value=10.0, price=5.0)
+        row = engine.calculate_fundamental_metrics({"R": dto})["R"]
+        assert math.isnan(row["Graham Num"])
+        assert row["Quality Score"] == 50  # yield 2%, beta 1.1: no bonus applies
 
     def test_debt_to_equity_nan_is_unreported_and_zero_is_measured(self, engine):
         """`x/100 if x`: NaN (truthy) leaked NaN/100 and a measured 0 (falsy)
