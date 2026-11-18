@@ -7650,6 +7650,7 @@ const MOCK_VAR_ES_RETURNS: Record<string, { 0.95: [number, number]; 0.99: [numbe
 // of the members (diversification), as a real historical portfolio VaR is.
 const MOCK_VAR_ES_PORTFOLIO_RETURNS = { 0.95: [-0.0198, -0.0291], 0.99: [-0.0322, -0.0427] } as const;
 const MOCK_VAR_ES_SHORT_HISTORY: Record<string, number> = { DUK: 141 };
+const MOCK_VAR_ES_STALE_END = "2026-11-14";
 
 function buildMockVarEs(confidence: 0.95 | 0.99): VarEsResponse {
   const lookback = 252;
@@ -7678,9 +7679,10 @@ function buildMockVarEs(confidence: 0.95 | 0.99): VarEsResponse {
       sample_size: lookback,
       tail_count: tail,
       window_start: "2025-11-17",
-      window_end: "2026-11-17",
-      // COST: the store is a session behind (offline read, no top-up).
-      stale_last_bar_date: p.symbol === "COST" ? "2026-11-14" : null,
+      // COST: the store is a session behind (offline read, no top-up), so its
+      // own window, like stale_last_bar_date, ends at its last stored bar.
+      window_end: p.symbol === "COST" ? MOCK_VAR_ES_STALE_END : "2026-11-17",
+      stale_last_bar_date: p.symbol === "COST" ? MOCK_VAR_ES_STALE_END : null,
       partial_last_bar_date: p.symbol === "NVDA" ? "2026-11-17" : null,
     };
   });
@@ -7710,8 +7712,10 @@ function buildMockVarEs(confidence: 0.95 | 0.99): VarEsResponse {
       es_dollars: pe * covered,
       sample_size: lookback,
       tail_count: tail,
-      window_start: "2025-11-17",
-      window_end: "2026-11-17",
+      window_start: "2025-11-12",
+      // pilots/var_es.py inner-joins the measured series, so the stale COST
+      // history pulls the portfolio window back to its last bar.
+      window_end: MOCK_VAR_ES_STALE_END,
       covered_market_value: covered,
       total_market_value: total,
       coverage_fraction: covered / total,

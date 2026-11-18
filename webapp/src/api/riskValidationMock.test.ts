@@ -37,6 +37,17 @@ describe("MOCK_VAR_ES", () => {
     expect(port.n_positions).toBe(MOCK_VAR_ES.positions.length + MOCK_VAR_ES.unavailable.length);
   });
 
+  it("a stale position bounds the portfolio window (the backend inner-joins the measured series)", () => {
+    const port = MOCK_VAR_ES.portfolio!;
+    const stale = MOCK_VAR_ES.positions.filter((p) => p.stale_last_bar_date);
+    expect(stale.length).toBeGreaterThan(0);
+    for (const p of stale) {
+      expect(p.window_end).toBe(p.stale_last_bar_date);
+      expect(port.window_end! <= p.stale_last_bar_date!).toBe(true);
+    }
+    for (const p of MOCK_VAR_ES.positions) expect(port.window_end! <= p.window_end!).toBe(true);
+  });
+
   it("the unavailable fixture has no numbers at all, only a reason", () => {
     expect(MOCK_VAR_ES_UNAVAILABLE.available).toBe(false);
     expect(MOCK_VAR_ES_UNAVAILABLE.reason).toBeTruthy();
