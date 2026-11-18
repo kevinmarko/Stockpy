@@ -91,7 +91,7 @@
     {
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
-      "line": 1065,
+      "line": 1083,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 387,
+  "files_scanned": 388,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -468,9 +468,9 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 847,
+    "attr": 849,
     "factory_param": 4,
-    "getattr_const": 309,
+    "getattr_const": 310,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
@@ -2069,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6588",
+        "site": "investyo_mcp_server.py:6646",
         "via": []
       }
     ],
@@ -2089,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6533",
+        "site": "investyo_mcp_server.py:6591",
         "via": []
       }
     ],
@@ -2129,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6541",
+        "site": "investyo_mcp_server.py:6599",
         "via": []
       }
     ],
