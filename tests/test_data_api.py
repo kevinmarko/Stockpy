@@ -967,6 +967,34 @@ def test_account_snapshot(monkeypatch):
     assert resp.json()["total_equity"] == 12345.0
 
 
+def test_account_never_starts_a_robinhood_login(monkeypatch):
+    """GET /data/account is a read: it must ask for the cached snapshot only.
+    With ROBINHOOD_AUTO_REFRESH_ENABLED and a snapshot older than 20 h, the
+    default live path would push a device-approval prompt to the operator's
+    phone and block the request (same bug the sync-report/explain test pins)."""
+    calls = []
+
+    def _fetch(*args, **kwargs):
+        calls.append(kwargs)
+        return None
+
+    monkeypatch.setattr(data_api, "fetch_account_snapshot", _fetch)
+    with mock.patch.object(settings, "STATE_API_TOKEN", None):
+        client.get("/data/account")
+    assert calls and all(c.get("allow_live_fetch") is False for c in calls), calls
+
+
+def test_account_read_failure_is_503_not_cold_state_404(monkeypatch):
+    def _boom(**kw):
+        raise RuntimeError("cache corrupt")
+
+    monkeypatch.setattr(data_api, "fetch_account_snapshot", _boom)
+    with mock.patch.object(settings, "STATE_API_TOKEN", None):
+        resp = client.get("/data/account")
+    assert resp.status_code == 503
+    assert "read failed" in resp.json()["detail"]
+
+
 def test_account_404_on_cold_state(monkeypatch):
     monkeypatch.setattr(data_api, "fetch_account_snapshot", lambda **kw: None)
     with mock.patch.object(settings, "STATE_API_TOKEN", None):

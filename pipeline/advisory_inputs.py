@@ -30,10 +30,12 @@ is unchanged (the archived ``pipeline/steps.py`` used the same logger for the sa
 
 from __future__ import annotations
 
+import inspect
 import logging
+from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import pandas as pd
 
@@ -57,6 +59,10 @@ __all__ = [
     "fetch_fundamentals_for_universe",
     "get_macro_engine",
     "load_watchlist",
+    "MACRO_SNAPSHOT_KEYS",
+    "macro_as_of_from_engine",
+    "macro_fabricated_keys_from_engine",
+    "read_macro_snapshot",
     "recently_closed_universe_symbols",
     "reset_macro_engine_cache",
 ]
@@ -439,11 +445,145 @@ def build_universe_detailed(
 # Macro context (FRED + HMM second opinion)
 # ---------------------------------------------------------------------------
 
-def build_macro_dto() -> MacroEconomicDTO:
+def _last_bar_date(df: Optional[pd.DataFrame]) -> Optional[str]:
+    """ISO date (US/Eastern trading day) of *df*'s last index row, or None.
+
+    Never raises and never guesses: an empty/None frame or an index that is
+    not a date gives None. A tz-aware index (yfinance) is converted to
+    America/New_York first, so a bar is dated by its trading day, not UTC.
+    """
+    if df is None or getattr(df, "empty", True):
+        return None
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return None  # a positional index is not a date; never cast ints to 1970
+    try:
+        ts = pd.Timestamp(df.index.max())
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("America/New_York")
+        return ts.date().isoformat()
+    except Exception as exc:  # noqa: BLE001 -- reporting only, never breaks the DTO
+        logger.debug("SPY last-bar date unreadable: %s", exc)
+        return None
+
+
+def macro_fabricated_keys_from_engine(de: Any) -> FrozenSet[str]:
+    """``de.last_macro_raw_fabricated_keys`` as a frozenset, validated.
+
+    ``DataEngine.fetch_macro_raw()`` publishes the macro keys that hold a
+    hardcoded placeholder as this attribute. Read it right after the fetch,
+    on the same thread. Anything that is not a collection of keys (a missing
+    attribute, a test double's auto-attribute) reads as ``frozenset()``,
+    which is what the plain ``getattr(de, ..., frozenset())`` it replaces
+    gave for a missing attribute.
+    """
+    value = getattr(de, "last_macro_raw_fabricated_keys", None)
+    if isinstance(value, (set, frozenset, list, tuple)):
+        return frozenset(str(k) for k in value)
+    return frozenset()
+
+
+def macro_as_of_from_engine(de: Any) -> Optional[Dict[str, Optional[str]]]:
+    """``de.last_macro_raw_as_of`` (key -> ISO date or None) as a dict, else None.
+
+    Reporting-only: the observation date behind each macro value. A missing or
+    mistyped attribute reads as ``None`` (unknown), never an invented date.
+    """
+    value = getattr(de, "last_macro_raw_as_of", None)
+    if isinstance(value, dict):
+        return dict(value)
+    return None
+
+
+#: The keys a fail-closed snapshot read reports fabricated: every key of the
+#: current macro snapshot (data_engine.DataEngine._MACRO_HARDCODED_FALLBACK).
+_MACRO_SNAPSHOT_KEYS: FrozenSet[str] = frozenset({"T10Y2Y", "BAMLH0A0HYM2", "UNRATE", "VIXCLS"})
+
+
+def _snapshot_triple(snapshot: Any) -> Tuple[Dict[str, Any], FrozenSet[str], Optional[Dict[str, Optional[str]]]]:
+    """``(values, fabricated_keys, as_of)`` from a ``MacroRawSnapshot``-shaped
+    object, checked by duck typing so it survives an
+    ``importlib.reload(data_engine)`` (which makes ``isinstance`` against the
+    reloaded class fail for a snapshot built by an engine created before it).
+
+    Fails closed rather than reading again: ``values`` that is not a Mapping
+    (a ``MagicMock`` auto-creates every attribute) gives an empty dict with
+    every snapshot key reported fabricated; ``fabricated_keys`` that is not a
+    set/list/tuple of strings reports every key of ``values`` fabricated.
+    """
+    values = getattr(snapshot, "values", None)
+    if not isinstance(values, Mapping):
+        logger.warning(
+            "fetch_macro_raw_snapshot() returned no usable snapshot (%s); "
+            "treating every macro key as fabricated.", type(snapshot).__name__,
+        )
+        return {}, _MACRO_SNAPSHOT_KEYS, None
+    values = dict(values)
+    raw_fabricated = getattr(snapshot, "fabricated_keys", None)
+    if isinstance(raw_fabricated, (AbstractSet, list, tuple)) and all(
+        isinstance(k, str) for k in raw_fabricated
+    ):
+        fabricated_keys = frozenset(raw_fabricated)
+    else:
+        logger.warning(
+            "fetch_macro_raw_snapshot() returned unusable fabricated_keys (%s); "
+            "treating every macro key as fabricated.", type(raw_fabricated).__name__,
+        )
+        fabricated_keys = frozenset(values) | _MACRO_SNAPSHOT_KEYS
+    raw_as_of = getattr(snapshot, "as_of", None)
+    as_of = dict(raw_as_of) if isinstance(raw_as_of, Mapping) else None
+    return values, fabricated_keys, as_of
+
+
+def _read_macro_snapshot(de: Any) -> Tuple[Dict[str, Any], Any, Optional[Dict[str, Optional[str]]]]:
+    """``(macro_raw, fabricated_keys, as_of)`` from ONE macro read of ``de``.
+
+    An engine that really defines ``fetch_macro_raw_snapshot`` (``DataEngine``,
+    ``MockDataEngine``, every ``IDataProvider``) is read through it, so the
+    three parts always belong to the same fetch; its result is used as-is or,
+    if malformed, fails closed (see ``_snapshot_triple``) -- never a second
+    ``fetch_macro_raw()`` network read. "Really defines" is checked with
+    ``inspect.getattr_static``, which does not trigger ``__getattr__``: a
+    ``MagicMock`` (which would auto-create the method) or a hand-written
+    double with only ``fetch_macro_raw()`` gets the older path instead --
+    ``fetch_macro_raw()`` and then the ``last_macro_raw_*`` attributes, read
+    through ``macro_fabricated_keys_from_engine`` / ``macro_as_of_from_engine``
+    (#1185's validated readers). ``as_of`` is None unless it is a dict.
+    """
+    if callable(inspect.getattr_static(de, "fetch_macro_raw_snapshot", None)):
+        return _snapshot_triple(de.fetch_macro_raw_snapshot())
+    macro_raw = de.fetch_macro_raw()
+    return macro_raw, macro_fabricated_keys_from_engine(de), macro_as_of_from_engine(de)
+
+
+#: Public names for cross-module callers (``main_orchestrator``,
+#: ``pipeline/production_steps.py``); the underscored names stay for existing
+#: importers.
+read_macro_snapshot = _read_macro_snapshot
+MACRO_SNAPSHOT_KEYS = _MACRO_SNAPSHOT_KEYS
+
+
+def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
     """Fetch FRED macro data and build MacroEconomicDTO with HMM probability.
 
     Degrades gracefully to neutral defaults when FRED_API_KEY is absent or
     FRED is unreachable.  Never raises.
+
+    ``persist=False`` (the repo's synthetic-gate / read-only convention) makes
+    the read leave nothing durable behind: the SPY bars come from a
+    ``HistoricalStore(readonly=True)`` (a stale cache is live-fetched, never
+    upserted into ``price_bars``), and
+    ``MacroEngine.compute_hmm_risk_on_probability(persist=False)`` reads the
+    macro history straight from the DataEngine (no ``macro_history`` upsert)
+    and fits a deep copy of the process-wide warm HMM (the cached detector is
+    not refitted). Used by ``execution/regime_explainer.py`` (and so the
+    agentic preflight's live regime read). The default ``True`` is the
+    daemon's unchanged behaviour.
+
+    The DTO's ``hmm_data_as_of`` is the trading date of the last SPY bar handed
+    to the HMM (None when there was none) -- the reading's data as-of, which a
+    stale bars cache can leave days behind the wall clock.
 
     data_unavailable is set True on every branch that returns a fully or
     partially fabricated DTO (no FRED_API_KEY, an exception mid-construction,
@@ -478,13 +618,16 @@ def build_macro_dto() -> MacroEconomicDTO:
         # refit every single cycle.
         me = get_macro_engine(fred_key)
         de = me.data_engine
-        macro_raw = de.fetch_macro_raw()
         # Populated-but-fabricated blind spot: de.fetch_macro_raw()'s hardcoded
         # emergency fallback populates EVERY key with a benign literal, so
         # macro_killswitch_data_unavailable()'s plain presence check alone
         # would report "available" even during a total FRED outage. See
-        # data_engine.py::fetch_macro_raw_detailed()'s docstring.
-        macro_raw_fabricated_keys = getattr(de, "last_macro_raw_fabricated_keys", frozenset())
+        # data_engine.py::fetch_macro_raw_detailed()'s docstring. The values,
+        # the fabricated keys and the reporting-only observation dates all
+        # come from ONE read (_read_macro_snapshot): ``de`` is shared across
+        # cycles and callers, so its last_macro_raw_* attributes can belong to
+        # a different, overlapping fetch.
+        macro_raw, macro_raw_fabricated_keys, macro_data_as_of = _read_macro_snapshot(de)
 
         # SPY history for the HMM regime detector now routes through
         # HistoricalStore.get_bars() (mirroring fetch_bars_for_universe's
@@ -500,7 +643,9 @@ def build_macro_dto() -> MacroEconomicDTO:
         if settings.HISTORICAL_STORE_ENABLED:
             try:
                 from data.historical_store import HistoricalStore
-                _spy_store = HistoricalStore()
+                # persist=False: a database-level read-only store, so a stale
+                # cache's top-up is live-fetched instead of upserted.
+                _spy_store = HistoricalStore(readonly=True) if not persist else HistoricalStore()
                 market = get_provider()
                 _spy_candidate = _spy_store.get_bars("SPY", lookback_days=504, provider=market)
                 if _spy_candidate is not None and not _spy_candidate.empty:
@@ -520,7 +665,12 @@ def build_macro_dto() -> MacroEconomicDTO:
             except Exception as spy_exc:
                 logger.debug("SPY history for HMM unavailable: %s", spy_exc)
 
-        hmm_result = me.compute_hmm_risk_on_probability(spy_df)
+        hmm_data_as_of = _last_bar_date(spy_df)
+        if persist:
+            # The daemon path: exactly the call made before ``persist`` existed.
+            hmm_result = me.compute_hmm_risk_on_probability(spy_df)
+        else:
+            hmm_result = me.compute_hmm_risk_on_probability(spy_df, persist=False)
         hmm_prob = hmm_result["risk_on_probability"] if hmm_result else None
         hmm_state = hmm_result["regime_state_label"] if hmm_result else None
         # Bear-state-only risk-off mass (see HMM_GATE_BEAR_STATE_ONLY).
@@ -553,13 +703,18 @@ def build_macro_dto() -> MacroEconomicDTO:
             hmm_regime_state=hmm_state,
             hmm_risk_off_probability=hmm_risk_off,
             data_unavailable=data_unavailable,
+            sahm_used_fallback=bool(sahm_used_fallback),
+            hmm_data_as_of=hmm_data_as_of,
+            macro_data_as_of=macro_data_as_of,
         )
         logger.info(
-            "Macro DTO built — regime=%s  VIX=%.1f  HMM=%.2f  data_unavailable=%s.",
+            "Macro DTO built — regime=%s  VIX=%.1f  HMM=%.2f  data_unavailable=%s  "
+            "SPY last bar=%s.",
             dto.market_regime,
             dto.vix,
             hmm_prob if hmm_prob is not None else float("nan"),
             data_unavailable,
+            hmm_data_as_of,
         )
         return dto
 
@@ -580,43 +735,102 @@ def build_macro_dto() -> MacroEconomicDTO:
 # Context pre-compute (cross-sectional ranks + multifactor composites)
 # ---------------------------------------------------------------------------
 
+#: The benchmark the pipeline's relative strength is measured against
+#: (``processing_engine.calculate_technical_metrics`` reads ``raw['SPY']``).
+BENCHMARK_SYMBOL = "SPY"
+
+#: Floor on the advisory bars window: the 12-1m cross-sectional momentum in
+#: ``build_context_extras`` needs ``252 + 22 + 1 = 275`` *trading* days, and
+#: 450 calendar days (~310 trading days) clears that with headroom (it also
+#: maps yfinance to its "2y" period, avoiding a "1y" pull that tops out near
+#: 252 rows).
+_MIN_BARS_LOOKBACK_DAYS = 450
+
+
+def advisory_bars_lookback_days() -> int:
+    """Calendar-day bars window for the advisory (live-queue) path.
+
+    The pipeline computes its technicals on ``DataEngine.fetch_technical_raw_cached``
+    bars, ``settings.BARS_BACKFILL_DAYS`` calendar days. The advisory path uses
+    the same window so the indicators that depend on the window length are the
+    same numbers on both paths: ROC_12M needs 254 rows (a 252-row window left it
+    unmeasured, so timeseries_momentum scored 0 on every live-queue symbol --
+    scoring-parity reason G), and "RS vs SPY", Sortino and max drawdown are
+    measured over the whole window. Never below ``_MIN_BARS_LOOKBACK_DAYS``.
+    """
+    try:
+        configured = int(settings.BARS_BACKFILL_DAYS)
+    except (TypeError, ValueError, AttributeError):
+        configured = 0
+    return max(_MIN_BARS_LOOKBACK_DAYS, configured)
+
+
+def _fetch_bars_one(sym: str, market: MarketDataProvider, store: Any, lookback_days: int) -> Optional[pd.DataFrame]:
+    """One symbol's bars: HistoricalStore when given, else the provider."""
+    if store is not None:
+        return store.get_bars(sym, lookback_days=lookback_days, provider=market)
+    return market.get_intraday_bars(sym, lookback_days=lookback_days)
+
+
+def _bars_store() -> Any:
+    if not settings.HISTORICAL_STORE_ENABLED:
+        return None
+    try:
+        from data.historical_store import HistoricalStore
+        return HistoricalStore()
+    except Exception as exc:
+        logger.warning("HistoricalStore unavailable; using direct provider. %s", exc)
+        return None
+
+
 def fetch_bars_for_universe(
     symbols: List[str],
     market: MarketDataProvider,
 ) -> Dict[str, pd.DataFrame]:
-    """Fetch ~450-day OHLCV history for all symbols via the market provider.
-
-    The 12-1m cross-sectional momentum in ``build_context_extras`` needs
-    ``252 + 22 + 1 = 275`` *trading* days; fetching only 252 leaves every
-    symbol below that floor, so the xsec rank pass silently yields nothing.
-    Request 450 calendar days (~310 trading days) to clear the floor with
-    headroom (this also maps yfinance to its "2y" period, avoiding a short
-    "1y" pull that tops out near 252 rows).
+    """Fetch OHLCV history for all symbols via the market provider, over
+    :func:`advisory_bars_lookback_days` calendar days (the pipeline's window).
 
     Returns a dict symbol → DataFrame.  Failures are dead-lettered per symbol
     so one bad ticker never aborts the pre-compute pass.
     """
-    _store = None
-    if settings.HISTORICAL_STORE_ENABLED:
-        try:
-            from data.historical_store import HistoricalStore
-            _store = HistoricalStore()
-        except Exception as exc:
-            logger.warning("HistoricalStore unavailable; using direct provider. %s", exc)
+    _store = _bars_store()
+    lookback_days = advisory_bars_lookback_days()
 
     bars: Dict[str, pd.DataFrame] = {}
     for sym in symbols:
         try:
-            if _store is not None:
-                df = _store.get_bars(sym, lookback_days=450, provider=market)
-            else:
-                df = market.get_intraday_bars(sym, lookback_days=450)
+            df = _fetch_bars_one(sym, market, _store, lookback_days)
             if df is not None and not df.empty:
                 bars[sym] = df
         except Exception as exc:
             logger.debug("Bars pre-fetch skipped for %s: %s", sym, exc)
     logger.info("Pre-fetched bars for %d / %d symbols.", len(bars), len(symbols))
     return bars
+
+
+def fetch_benchmark_bars(
+    market: MarketDataProvider,
+    bars_dict: Optional[Dict[str, pd.DataFrame]] = None,
+) -> Optional[pd.DataFrame]:
+    """The benchmark's (SPY) bars over the advisory window, for relative
+    strength on the advisory path. Reuses ``bars_dict['SPY']`` when the
+    universe already holds SPY. ``None`` when unavailable (relative strength
+    is then unmeasured -- NaN, never a fabricated 0.0). Never raises."""
+    if bars_dict:
+        held = bars_dict.get(BENCHMARK_SYMBOL)
+        if held is not None and not held.empty:
+            return held
+    try:
+        df = _fetch_bars_one(BENCHMARK_SYMBOL, market, _bars_store(), advisory_bars_lookback_days())
+    except Exception as exc:
+        logger.warning("Benchmark %s bars unavailable for the advisory path (%s); "
+                       "relative strength is unmeasured this cycle.", BENCHMARK_SYMBOL, exc)
+        return None
+    if df is None or df.empty:
+        logger.warning("Benchmark %s bars empty for the advisory path; relative strength "
+                       "is unmeasured this cycle.", BENCHMARK_SYMBOL)
+        return None
+    return df
 
 
 def fetch_fundamentals_for_universe(
@@ -692,6 +906,9 @@ def build_context_extras(
     bars_dict: Dict[str, pd.DataFrame],
     macro_dto: MacroEconomicDTO,
     market: MarketDataProvider,
+    *,
+    benchmark_bars: Optional[pd.DataFrame] = None,
+    shared_context: Optional[SignalContext] = None,
 ) -> Dict[str, Any]:
     """Build universe-wide pre-computed signal context for injection into advisory.
 
@@ -700,6 +917,22 @@ def build_context_extras(
     universe DataFrame.  The result is passed as context_extras to each
     advisory.evaluate() call so cross-sectional and multifactor signals score
     with real data instead of their neutral-0 fallback.
+
+    Every pre-computed ``SignalContext`` field
+    (``strategy_engine.precomputed_context_fields()``) is exported under its
+    own name, so ``StrategyEngine.evaluate_security`` hands the advisory path
+    the same context the pipeline scores with.
+
+    ``shared_context``: the pipeline's own context after its
+    ``run_pre_compute`` this cycle (``ctx.context_extras["shared_context"]``).
+    When given, its pre-computed fields are used as-is and the pass is not run
+    a second time (one source of truth for the cycle's ranks). When ``None``
+    the pass runs here over ``symbols`` -- the cycle universe.
+
+    ``benchmark_bars``: the cycle's SPY bars (``ctx.tech_raw["SPY"]``). When
+    ``None`` they are fetched over the advisory window; exported as
+    ``"benchmark_bars"`` (absent when unavailable) so the advisory path's
+    technicals measure relative strength against SPY like the pipeline's.
 
     Returns an empty dict (and logs a warning) if pre_compute raises.
     """
@@ -790,27 +1023,33 @@ def build_context_extras(
             close_price=100.0,
             volume=0,
         )
-        stub_fund = FundamentalDataDTO(
-            ticker="__UNIVERSE__",
-            pe_ratio=None,
-            pb_ratio=None,
-            dividend_yield=0.0,
-            book_value=0.0,
-            eps_trailing=0.0,
-            dividend_growth_rate=0.0,
-            payout_ratio=0.0,
-            sector="Unknown",
-            company_name="Universe stub",
-        )
-        shared_ctx = SignalContext(bar=stub_bar, fundamentals=stub_fund, macro=macro_dto)
-        global_registry.run_pre_compute(universe_df, shared_ctx)
+        # Universe stub for pre_compute (which reads the universe frame, never
+        # this): every fundamentals field "not reported", not fabricated zeros.
+        stub_fund = FundamentalDataDTO.unavailable("__UNIVERSE__", company_name="Universe stub")
+        if shared_context is not None:
+            # The pipeline already ran the pass over the same universe this
+            # cycle: reuse its context rather than recompute it.
+            shared_ctx = shared_context
+            _ctx_source = "pipeline shared_context"
+        else:
+            shared_ctx = SignalContext(bar=stub_bar, fundamentals=stub_fund, macro=macro_dto)
+            global_registry.run_pre_compute(universe_df, shared_ctx)
+            _ctx_source = "advisory pre_compute"
 
         logger.info(
-            "Context pre-compute: %d xsec ranks, %d multifactor scores.",
+            "Context pre-compute (%s): %d xsec ranks, %d multifactor scores.",
+            _ctx_source,
             len(shared_ctx.xsec_percentile_ranks),
             len(shared_ctx.multifactor_scores),
         )
+        from strategy_engine import precomputed_context_fields
+
         extras: Dict[str, Any] = {
+            # Every pre-computed SignalContext field under its own name
+            # (xsec_percentile_ranks, multifactor_scores, lgbm_scores,
+            # news_sentiment_scores, earnings_dates,
+            # sentiment_credibility_scores, sector_quality_ranks).
+            **{name: getattr(shared_ctx, name) for name in precomputed_context_fields()},
             "xsec_percentile_ranks": shared_ctx.xsec_percentile_ranks,
             "multifactor_scores": shared_ctx.multifactor_scores,
             # Raw 12-1m cross-sectional return per symbol (already computed above
@@ -822,6 +1061,14 @@ def build_context_extras(
             "bars": bars_dict,
             "fundamentals": fund_dtos,
         }
+
+        # SPY bars for the advisory path's relative strength (reason E).
+        # Absent when unavailable: relative strength is then NaN, never 0.0.
+        _bench = benchmark_bars
+        if _bench is None or getattr(_bench, "empty", True):
+            _bench = fetch_benchmark_bars(market, bars_dict)
+        if _bench is not None and not _bench.empty:
+            extras["benchmark_bars"] = _bench
 
         # news_catalyst.pre_compute() (run inside run_pre_compute above) wrote
         # per-symbol FinBERT scores onto shared_ctx.news_sentiment_scores. Empty /
@@ -915,6 +1162,9 @@ def build_context_extras(
                 _res = _ee.calculate_edge_ratio(
                     _d, _entry_price, _latest["entry_ts"], _exit_ts,
                     symbol=_s, intraday_provider=_intraday_provider,
+                    # trades.side is 'long'/'short': a short's favourable
+                    # excursion is the drop below entry, not the rise above.
+                    side=_latest.get("side"),
                 )
                 _arrival_price = float(_d["Close"].iloc[-1])
                 _slippage = (

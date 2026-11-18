@@ -166,6 +166,41 @@ class TestRunScan:
     def test_unknown_scan_id_errors_cleanly(self):
         assert "not found" in run_scan("does-not-exist")
 
+    def test_min_score_none_means_no_floor_not_typeerror(self, tmp_path, monkeypatch):
+        """``min_score: None`` is "no floor" (as in _db_advisory_scores), never a TypeError."""
+        _write_snapshot(
+            tmp_path, monkeypatch,
+            [{"symbol": "NVDA", "score": 0.82, "action": "BUY"},
+             {"symbol": "XOM", "score": -0.4, "action": "SELL"},
+             {"symbol": "NOSCORE", "action": "HOLD"}],
+        )
+        create_scan("none", {"min_score": None})
+        msg = run_scan("none")
+        assert not msg.startswith("Error")
+        payload = json.loads((tmp_path / "advisory_scan_results.json").read_text())
+        # No floor: negative and missing scores kept; a missing score stays None.
+        assert {c["symbol"]: c["score"] for c in payload["candidates"]} == {
+            "NVDA": 0.82, "XOM": -0.4, "NOSCORE": None}
+
+    def test_absent_min_score_keeps_zero_default(self, tmp_path, monkeypatch):
+        _write_snapshot(
+            tmp_path, monkeypatch,
+            [{"symbol": "NVDA", "score": 0.82, "action": "BUY"},
+             {"symbol": "XOM", "score": -0.4, "action": "SELL"}],
+        )
+        create_scan("absent", {})
+        run_scan("absent")
+        payload = json.loads((tmp_path / "advisory_scan_results.json").read_text())
+        assert [c["symbol"] for c in payload["candidates"]] == ["NVDA"]
+
+    @pytest.mark.parametrize("bad", ["abc", float("nan"), [1]])
+    def test_invalid_min_score_is_reported_not_raised(self, tmp_path, monkeypatch, bad):
+        _write_snapshot(tmp_path, monkeypatch, [{"symbol": "NVDA", "score": 0.82, "action": "BUY"}])
+        create_scan("bad", {"min_score": bad})
+        msg = run_scan("bad")
+        assert msg.startswith("Error") and "min_score" in msg
+        assert not (tmp_path / "advisory_scan_results.json").exists()
+
 
 class TestUpdateScanFilters:
     def test_update_then_run_reflects_new_criteria(self, tmp_path, monkeypatch):

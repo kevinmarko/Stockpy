@@ -24,6 +24,31 @@ To audit the regime model, use the following CLI command:
 python -m scripts.audit_regime_model
 ```
 
+The text report's per-state table is the walk-forward one (`validation/regime_diagnostics.py`,
+causal). The `model_diagnostics` block in `--json` output comes from
+`HMMRegimeDetector.compute_diagnostics()` and is **in-sample and smoothed**: the model is fit on
+the full window and each day's state is the argmax of hmmlearn's forward-backward posteriors over
+that whole window, so it uses data after the day. Read it as a fit audit (AIC/BIC, durations,
+how the states separate returns), not as tradeable per-regime performance. A state's
+`sharpe_ratio` there is `null` when its volatility is below `1e-12` (unmeasurable, never `0.0`).
+`log_likelihood`/`aic`/`bic` are `null` when the fit's log-likelihood is not finite, and a
+state's expected duration is `null` when it is absorbing (self-transition within `1e-12` of 1) —
+never `Infinity` or `0.0`.
+
+**Unmeasured values (never a fabricated `0.0`).** In the walk-forward per-state table
+(`evaluate_state_performance`), a metric that cannot be measured is `null` and its key is listed
+in that state's `unavailable_reasons`: `annualized_volatility`/`sharpe_ratio` for a state with
+fewer than 2 days (`fewer_than_2_days`), `sharpe_ratio` when the volatility is below `1e-12`
+(`degenerate_volatility`, the repo's `validation/metrics.py::_DEGENERATE_STD` guard),
+`sortino_ratio` when the state had no down days (`no_down_days`) or a downside deviation below
+`1e-12`. The volatility-monotonicity gate is `UNVERIFIED` (`null`) unless all three of
+bull/sideways/bear volatilities were measured. Model ranking (`compare_model_configurations`,
+`select_optimal_model`) sorts a configuration with a `null` AIC/BIC last and never selects it;
+`select_optimal_model` raises when no configuration has a finite criterion. The text report
+prints `n/a` for any `null`; `--json`/`--output` write strict JSON (`null`, dumped with
+`allow_nan=False`). These are offline audit diagnostics only — nothing in the live pipeline
+reads them.
+
 ## Testing
 `tests/test_audit_regime_model.py` covers the audit CLI itself (distinct from
 `tests/test_regime_diagnostics.py`, which covers the underlying
@@ -34,5 +59,7 @@ PR #791 and broke `main`'s CI — see `docs/architecture/testing.md`'s entry for
 why `from __future__ import annotations` doesn't shield this class of bug from
 ruff's `F821` check); `load_historical_data()`'s SQLite read path against a
 real temporary DB (happy path, `BAMLH0A0HYM2` absent → `credit_series is None`,
-missing DB file, empty `price_bars`/`macro_history`); and an argparse-only
-smoke test for the `--compare`/`--json`/`--states`/`--cov`/`--output` flags.
+missing DB file, empty `price_bars`/`macro_history`); an argparse-only
+smoke test for the `--compare`/`--json`/`--states`/`--cov`/`--output` flags;
+and the `n/a` text rendering and strict-JSON (`null`, never `Infinity`/`NaN`)
+dump of unmeasured values.

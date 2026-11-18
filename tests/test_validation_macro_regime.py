@@ -33,7 +33,10 @@ from settings import settings
 from scripts.refresh_validations import (
     _asof_align,
     _build_macro_regime_adapter,
+    _build_replay_macro_dtos,
     _reconstruct_macro_regime_series,
+    _sahm_from_unrate,
+    _unrate_release_dates,
 )
 
 
@@ -100,6 +103,195 @@ class TestAsofAlign:
 
 
 # ---------------------------------------------------------------------------
+# TestSahmPointInTime -- formula, publication lag and gap handling, pinned
+# against real FRED data (UNRATE and SAHMCURRENT, copied as literals)
+# ---------------------------------------------------------------------------
+
+# FRED UNRATE, 2023-01 .. 2024-09 (reference month -> rate, %).
+_UNRATE_2023_2024 = [
+    3.5, 3.6, 3.5, 3.4, 3.6, 3.6, 3.5, 3.7, 3.7, 3.9, 3.7, 3.8,  # 2023
+    3.7, 3.9, 3.9, 3.9, 3.9, 4.1, 4.2, 4.2, 4.1,                 # 2024-01..09
+]
+# FRED SAHMCURRENT for 2024-03 .. 2024-09 (the first months with a full
+# 15-month window inside the slice above). 2024-07 = 0.50 is the real trigger
+# the old unshifted formula missed (it gave 0.47).
+_FRED_SAHM_2024_03_09 = [0.33, 0.40, 0.40, 0.43, 0.50, 0.57, 0.53]
+
+# FRED UNRATE, 2024-06 .. 2025-12. October 2025 was never published (2025
+# federal shutdown); HistoricalStore.get_macro omits a missing month rather
+# than storing NaN, so the row is simply absent here.
+_UNRATE_2024_2025_GAP = {
+    "2024-06-01": 4.1, "2024-07-01": 4.2, "2024-08-01": 4.2, "2024-09-01": 4.1,
+    "2024-10-01": 4.1, "2024-11-01": 4.2, "2024-12-01": 4.1, "2025-01-01": 4.0,
+    "2025-02-01": 4.2, "2025-03-01": 4.2, "2025-04-01": 4.2, "2025-05-01": 4.3,
+    "2025-06-01": 4.1, "2025-07-01": 4.3, "2025-08-01": 4.3, "2025-09-01": 4.4,
+    "2025-11-01": 4.5, "2025-12-01": 4.4,
+}
+
+
+def _unrate_2023_2024() -> pd.Series:
+    idx = pd.date_range("2023-01-01", periods=len(_UNRATE_2023_2024), freq="MS")
+    return pd.Series(_UNRATE_2023_2024, index=idx)
+
+
+def _unrate_gap() -> pd.Series:
+    s = pd.Series(_UNRATE_2024_2025_GAP)
+    s.index = pd.DatetimeIndex(s.index)
+    return s
+
+
+class TestSahmPointInTime:
+    def test_known_answer_matches_fred_sahmcurrent(self) -> None:
+        """Values (re-keyed back to reference month) equal FRED SAHMCURRENT."""
+        pit = _sahm_from_unrate(_unrate_2023_2024())
+        ref_months = pd.date_range("2024-03-01", "2024-09-01", freq="MS")
+        got = pit.reindex(_unrate_release_dates(ref_months))
+        assert got.tolist() == pytest.approx(_FRED_SAHM_2024_03_09, abs=1e-9)
+        # Nothing before the first full 15-month window is a real reading.
+        early = pit.loc[: _unrate_release_dates(pd.DatetimeIndex(["2024-02-01"]))[0]]
+        assert early.isna().all()
+
+    def test_release_lag_month_end_of_following_month(self) -> None:
+        """July 2024 (0.50) became public on 2024-08-02; the conservative rule
+        makes it visible from 2024-08-31, never earlier. On 2024-08-30 the
+        latest visible reading is still June 2024 (0.43)."""
+        days = pd.date_range("2024-08-01", "2024-09-02", freq="D")
+        daily = _asof_align(_sahm_from_unrate(_unrate_2023_2024()), days)
+        assert daily.loc["2024-08-30"] == pytest.approx(0.43)
+        assert daily.loc["2024-08-31"] == pytest.approx(0.50)
+        assert daily.loc["2024-08-01"] == pytest.approx(0.43)
+
+    def test_release_dates_rule_and_late_release_override(self) -> None:
+        months = pd.DatetimeIndex(["2024-01-01", "2024-07-01", "2024-12-01", "2025-09-01"])
+        assert list(_unrate_release_dates(months)) == [
+            pd.Timestamp("2024-02-29"),
+            pd.Timestamp("2024-08-31"),
+            pd.Timestamp("2025-01-31"),
+            pd.Timestamp("2025-11-20"),  # shutdown-delayed September 2025 report
+        ]
+
+    def test_perturbing_later_unrate_never_changes_earlier_values(self) -> None:
+        """No lookahead: changing UNRATE for months after M leaves every daily
+        Sahm value before M+1's release date bit-identical."""
+        unrate = _unrate_2023_2024()
+        days = pd.date_range("2024-01-01", "2024-12-31", freq="D")
+        base = _asof_align(_sahm_from_unrate(unrate), days)
+
+        cutoff_month = pd.Timestamp("2024-05-01")
+        perturbed = unrate.copy()
+        perturbed.loc[perturbed.index > cutoff_month] += 3.0
+        pert = _asof_align(_sahm_from_unrate(perturbed), days)
+
+        next_release = _unrate_release_dates(pd.DatetimeIndex(["2024-06-01"]))[0]
+        before = days < next_release
+        pd.testing.assert_series_equal(base[before], pert[before])
+        # ...and the perturbation is visible once June is published.
+        assert not base[~before].equals(pert[~before])
+
+    def test_october_2025_gap_is_nan_not_stretched(self) -> None:
+        """The missing October 2025 month makes every window containing it
+        NaN; the as-of lookup must return NaN, not carry September forward
+        or run a positional window across the gap."""
+        days = pd.date_range("2025-09-01", "2026-02-28", freq="D")
+        daily = _asof_align(_sahm_from_unrate(_unrate_gap()), days)
+        assert daily.loc["2025-09-30"] == pytest.approx(0.13)   # August 2025
+        assert daily.loc["2025-11-19"] == pytest.approx(0.13)   # Sept not out yet
+        assert daily.loc["2025-11-20"] == pytest.approx(0.23)   # Sept 2025 = FRED 0.23
+        assert daily.loc["2025-11-29"] == pytest.approx(0.23)
+        assert daily.loc["2025-11-30":].isna().all()            # Oct.. windows
+
+    def test_empty_unrate_gives_empty(self) -> None:
+        assert _sahm_from_unrate(pd.Series(dtype=float)).empty
+        assert _sahm_from_unrate(None).empty
+
+    def test_regime_reconstruction_uses_lagged_sahm(self) -> None:
+        """A calm market whose only stress is the Sahm rule: the kill switch
+        fires the day July 2024 (0.50) becomes visible, not before."""
+        days = pd.bdate_range("2024-08-01", "2024-09-06")
+        flat = lambda v: pd.Series(v, index=days)  # noqa: E731
+        regime_df = _reconstruct_macro_regime_series(
+            days, flat(15.0), flat(1.0), flat(3.0), _unrate_2023_2024()
+        )
+        assert not regime_df.loc[:"2024-08-30", "kill_switch"].any()
+        assert regime_df.loc["2024-09-02":, "kill_switch"].all()
+
+    def test_regime_reconstruction_gap_degrades_to_none(self) -> None:
+        days = pd.bdate_range("2025-11-03", "2025-12-31")
+        flat = lambda v: pd.Series(v, index=days)  # noqa: E731
+        regime_df = _reconstruct_macro_regime_series(
+            days, flat(15.0), flat(1.0), flat(3.0), _unrate_gap()
+        )
+        assert regime_df.loc[:"2025-11-28", "market_regime"].notna().all()
+        assert regime_df.loc["2025-12-01":, "market_regime"].isna().all()
+        assert not regime_df.loc["2025-12-01":, "kill_switch"].any()
+
+
+class TestBuildReplayMacroDtos:
+    """_build_signal_replay_adapter's per-date macro DTOs."""
+
+    def test_same_sahm_as_regime_reconstruction(self) -> None:
+        days = pd.bdate_range("2024-08-01", "2024-09-06")
+        flat = lambda v: pd.Series(v, index=days)  # noqa: E731
+        unrate = _unrate_2023_2024()
+        dtos = _build_replay_macro_dtos(days, flat(15.0), flat(1.0), flat(3.0), unrate)
+        expected = _asof_align(_sahm_from_unrate(unrate), days)
+        for d in days:
+            assert dtos[d].sahm_rule_indicator == expected.loc[d]
+            assert dtos[d].data_unavailable is False
+        assert dtos[pd.Timestamp("2024-08-30")].killSwitch is False
+        assert dtos[pd.Timestamp("2024-09-03")].killSwitch is True
+
+    def test_missing_inputs_fail_closed_not_calm(self) -> None:
+        """A date with a missing input (here the 2025-10 UNRATE gap) gets
+        data_unavailable=True -> RECESSION + kill switch, and NaN for the
+        missing reading -- never the old calm sahm=0.0 / VIX=15 placeholder."""
+        days = pd.bdate_range("2025-11-03", "2025-12-31")
+        flat = lambda v: pd.Series(v, index=days)  # noqa: E731
+        dtos = _build_replay_macro_dtos(days, flat(15.0), flat(1.0), flat(3.0), _unrate_gap())
+
+        known = dtos[pd.Timestamp("2025-11-20")]
+        assert known.data_unavailable is False
+        assert known.sahm_rule_indicator == pytest.approx(0.23)
+        assert known.market_regime == "RISK ON"
+
+        gap = dtos[pd.Timestamp("2025-12-01")]
+        assert gap.data_unavailable is True
+        assert np.isnan(gap.sahm_rule_indicator)
+        assert gap.market_regime == "RECESSION"
+        assert gap.killSwitch is True
+
+    def test_baa_spread_fills_missing_hy_oas_like_the_pit_reconstruction(self) -> None:
+        """Before local HY-OAS coverage the replay uses the Baa spread, as
+        _reconstruct_macro_regime_series does, instead of failing every date
+        closed; HY OAS still wins where present, and with neither the date
+        fails closed."""
+        days = pd.bdate_range("2024-08-01", "2024-08-15")
+        flat = lambda v: pd.Series(v, index=days)  # noqa: E731
+        unrate = _unrate_2023_2024()
+        hy_from_aug8 = pd.Series(4.0, index=days[days >= "2024-08-08"])
+        dtos = _build_replay_macro_dtos(
+            days, flat(15.0), flat(1.0), hy_from_aug8, unrate, baa_spread=flat(2.0)
+        )
+        early, late = dtos[pd.Timestamp("2024-08-01")], dtos[pd.Timestamp("2024-08-12")]
+        assert early.data_unavailable is False and early.credit_spread == 2.0
+        assert late.data_unavailable is False and late.credit_spread == 4.0
+
+        no_credit = _build_replay_macro_dtos(
+            days, flat(15.0), flat(1.0), pd.Series(dtype=float), unrate, baa_spread=None
+        )
+        assert all(d.data_unavailable for d in no_credit.values())
+
+    def test_all_inputs_missing_fails_closed(self) -> None:
+        days = pd.bdate_range("2020-01-01", periods=5)
+        empty = pd.Series(dtype=float)
+        dtos = _build_replay_macro_dtos(days, empty, empty, empty, empty)
+        for d in days:
+            assert dtos[d].data_unavailable is True
+            assert np.isnan(dtos[d].vix) and np.isnan(dtos[d].sahm_rule_indicator)
+            assert dtos[d].killSwitch is True
+
+
+# ---------------------------------------------------------------------------
 # TestReconstructMacroRegimeSeries
 # ---------------------------------------------------------------------------
 
@@ -114,14 +306,28 @@ class TestReconstructMacroRegimeSeries:
         # Pick a date safely past the Sahm warm-up window.
         probe_date = idx[500]
         row = regime_df.loc[probe_date]
-        if row["market_regime"] is None:
-            pytest.skip("probe date fell in the warm-up window for this seed")
+        assert row["market_regime"] is not None
 
         aligned_yc = _asof_align(t10y2y, idx).loc[probe_date]
         aligned_oas = _asof_align(oas, idx).loc[probe_date]
-        ma3 = unrate.sort_index().rolling(3).mean()
-        sahm = ma3 - ma3.rolling(12).min()
+        # Explicit definition, written out here rather than calling the
+        # helper: ma3 minus the min of ma3 over the PREVIOUS 12 months,
+        # rounded to FRED's 2 decimals, and visible only from the end of the
+        # month after the reference month (the release-date lag). The exact
+        # values, lag and gap handling are pinned against real FRED data in
+        # TestSahmPointInTime above.
+        monthly = unrate.sort_index()
+        ma3 = monthly.rolling(3).mean()
+        sahm_by_month = (ma3 - ma3.shift(1).rolling(12).min()).round(2)
+        sahm = pd.Series(
+            sahm_by_month.to_numpy(),
+            index=(monthly.index.to_period("M") + 1).to_timestamp(how="end").normalize(),
+        )
         aligned_sahm = _asof_align(sahm, idx).loc[probe_date]
+        assert not pd.isna(aligned_sahm)
+        assert aligned_sahm == pytest.approx(
+            _asof_align(_sahm_from_unrate(unrate), idx).loc[probe_date], abs=1e-12
+        )
         aligned_vix = _asof_align(vix, idx).loc[probe_date]
 
         expected = MacroEconomicDTO(

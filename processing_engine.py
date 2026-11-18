@@ -27,6 +27,30 @@ from research_engine import AdvancedResearchEngine
 from config import COLUMN_SCHEMA, get_internal_keys
 from settings import settings
 
+
+def _finite_or_none(v) -> Optional[float]:
+    """``float(v)`` when ``v`` is a measured finite number, else None.
+
+    The one finiteness rule for this module (``FundamentalDataDTO.is_reported``:
+    None/NaN/inf/bool and unparseable values are "not measured"; a bool is a
+    flag, not a measurement). ``_finite_or_nan`` wraps it for the indicator
+    reads, so the two cannot drift apart.
+    """
+    return float(v) if FundamentalDataDTO.is_reported(v) else None
+
+
+def _finite_or_nan(value) -> float:
+    """``float(value)`` when it is a finite number, else NaN.
+
+    For the latest-bar indicator reads below: a value pandas_ta could not
+    compute (too little history -> NaN, or a whole column of ``None`` when
+    the series is shorter than the window) is "not measured", never a
+    plausible-looking 0.0 / 50.0 (CONSTRAINT #4). Never raises.
+    """
+    f = _finite_or_none(value)
+    return float("nan") if f is None else f
+
+
 class ProcessingEngine:
     
     def __init__(self, data_provider=None):
@@ -63,7 +87,11 @@ class ProcessingEngine:
             if dividend_yield is None or pd.isna(dividend_yield) or dividend_yield <= 0:
                 return float('nan')
             if div_growth_rate is None or pd.isna(div_growth_rate):
-                div_growth_rate = 0.0
+                # Growth not measured (too little dividend history): no fair
+                # value, rather than one priced on an assumed growth rate (a
+                # 0% assumption here, a fabricated 2% in dto_models before
+                # 2026-11-18). CONSTRAINT #4; display-only column.
+                return float('nan')
 
             # BUG-FIX: Cap the growth rate BEFORE using it anywhere.
             # Previously g was capped for the denominator but div_growth_rate
@@ -234,15 +262,21 @@ class ProcessingEngine:
                     sortino = (avg_return * 252) / (downside_std * np.sqrt(252))
 
                 # --- C. AROON INDICATOR & OSCILLATOR ---
+                # NaN (never a fabricated 50/0 "neutral") when pandas_ta cannot
+                # produce the 25-bar Aroon: Aroon Up is the aroon_trend
+                # signal's documented fallback when the 14-bar oscillator is
+                # missing, and a fabricated 50.0 there scores "+10 Bullish"
+                # (plan .claude/scoring_parity_and_input_defaults_implementation_plan.md
+                # Phase 2).
                 aroon = ta.aroon(df['High'], df['Low'], length=25)
                 if aroon is not None and not aroon.empty:
-                    df['Aroon_Up'] = aroon.get('AROONU_25', 50.0)
-                    df['Aroon_Down'] = aroon.get('AROOND_25', 50.0)
-                    df['Aroon_Oscillator'] = aroon.get('AROONOSC_25', 0.0)
+                    df['Aroon_Up'] = aroon.get('AROONU_25', np.nan)
+                    df['Aroon_Down'] = aroon.get('AROOND_25', np.nan)
+                    df['Aroon_Oscillator'] = aroon.get('AROONOSC_25', np.nan)
                 else:
-                    df['Aroon_Up'] = 50.0
-                    df['Aroon_Down'] = 50.0
-                    df['Aroon_Oscillator'] = 0.0
+                    df['Aroon_Up'] = np.nan
+                    df['Aroon_Down'] = np.nan
+                    df['Aroon_Oscillator'] = np.nan
 
                 # --- NEW: COPPOCK CURVE ---
                 coppock = ta.coppock(df['Close'])
@@ -307,10 +341,19 @@ class ProcessingEngine:
                     'ATR': last_row.get('ATR', 0),
                     'SMA_5': float(last_row.get('SMA_5', 0.0)) if pd.notna(last_row.get('SMA_5')) else last_row['Close'],
                     'SMA_50': last_row.get('SMA_50', 0),
-                    'SMA_200': last_row.get('SMA_200', 0),
-                    'ROC_12M': float(last_row.get('ROC_12M', 0.0)) if pd.notna(last_row.get('ROC_12M')) else 0.0,
-                    'ROC_6M': float(last_row.get('ROC_6M', 0.0)) if pd.notna(last_row.get('ROC_6M')) else 0.0,
-                    'Momentum_Vol_Scaled': float(last_row.get('Momentum_Vol_Scaled', 0.0)) if pd.notna(last_row.get('Momentum_Vol_Scaled')) else 0.0,
+                    # Short history (< 200 / 253 / 127 bars): NaN, never 0.0.
+                    # SMA_200 = 0 made `Close > SMA_200` always True, a
+                    # fabricated uptrend that let the RSI(2) long fire on new
+                    # listings; ROC 0.0 read as a measured flat year and
+                    # entered the LightGBM ranker's cross-sectional ranks as a
+                    # real value. calculate_momentum_metrics already returns
+                    # NaN for these (see its docstring); this keeps it. Plan
+                    # .claude/scoring_parity_and_input_defaults_implementation_plan.md
+                    # Phase 2.
+                    'SMA_200': _finite_or_nan(last_row.get('SMA_200')),
+                    'ROC_12M': _finite_or_nan(last_row.get('ROC_12M')),
+                    'ROC_6M': _finite_or_nan(last_row.get('ROC_6M')),
+                    'Momentum_Vol_Scaled': _finite_or_nan(last_row.get('Momentum_Vol_Scaled')),
                     # NaN (not 0.0) when <60 valid daily returns are available -- this
                     # feeds signals/multifactor.py's low-volatility factor input and
                     # must never be fabricated as a fake "low vol" reading.
@@ -322,9 +365,9 @@ class ProcessingEngine:
                     'Sortino Ratio': sortino,
 
                     # Aroon & Relative Strength Keys mapped to Schema
-                    'Aroon Up': float(last_row.get('Aroon_Up', 50.0)) if pd.notna(last_row.get('Aroon_Up')) else 50.0,
-                    'Aroon Down': float(last_row.get('Aroon_Down', 50.0)) if pd.notna(last_row.get('Aroon_Down')) else 50.0,
-                    'Aroon Oscillator': float(last_row.get('Aroon_Oscillator', 0.0)) if pd.notna(last_row.get('Aroon_Oscillator')) else 0.0,
+                    'Aroon Up': _finite_or_nan(last_row.get('Aroon_Up')),
+                    'Aroon Down': _finite_or_nan(last_row.get('Aroon_Down')),
+                    'Aroon Oscillator': _finite_or_nan(last_row.get('Aroon_Oscillator')),
                     'Coppock Curve': float(last_row.get('Coppock_Curve', 0.0)) if pd.notna(last_row.get('Coppock_Curve')) else 0.0,
                     'Chandelier Exit': float(last_row.get('Chandelier_Exit', last_row['Close'])) if pd.notna(last_row.get('Chandelier_Exit')) else last_row['Close'],
                     'RS vs SPY': rs_vs_spy,
@@ -484,11 +527,21 @@ class ProcessingEngine:
                                 "ProcessingEngine[%s]: HistoricalStore fundamentals "
                                 "overlay failed: %s (continuing with DTO).", ticker, _exc,
                             )
-                price = float(
-                    info.get('regularMarketPrice')
-                    or info.get('previousClose')
-                    or dto.price
-                    or 0.0
+                # First candidate that is MEASURED (finite) and positive.
+                # `a or b or c` treats NaN as truthy (FMP sets missing price
+                # fields to NaN) and a trailing `or 0.0` fabricated a $0 price;
+                # none usable -> NaN (CONSTRAINT #4), which every downstream
+                # use below degrades to NaN/False rather than raising.
+                price = next(
+                    (
+                        f for f in (
+                            _finite_or_none(info.get('regularMarketPrice')),
+                            _finite_or_none(info.get('previousClose')),
+                            _finite_or_none(dto.price),
+                        )
+                        if f is not None and f > 0
+                    ),
+                    float('nan'),
                 )
 
                 # F-01 FIX: Dead inline Gordon block removed.
@@ -499,14 +552,26 @@ class ProcessingEngine:
                     price, dto.dividend_yield, dto.dividend_growth_rate
                 )
 
-                debt_to_equity_raw = info.get('debtToEquity')
-                debt_to_equity = (float(debt_to_equity_raw) / 100.0
-                                  if debt_to_equity_raw else None)
+                # Finite check, not truthiness: NaN is truthy (NaN/100 = NaN
+                # leaked on) and a MEASURED 0 (debt-free) is falsy (was read as
+                # "missing" -> None). Not reported -> None.
+                debt_to_equity_raw = _finite_or_none(info.get('debtToEquity'))
+                debt_to_equity = (debt_to_equity_raw / 100.0
+                                  if debt_to_equity_raw is not None else None)
 
                 inst_own = info.get('heldPercentInstitutions')
-                inst_change = (
-                    info.get('netPercentInsiderShares')
-                    or info.get('netPercentInstitutionsSharesOut')
+                # First MEASURED candidate. `a or b` skipped a real 0.0
+                # reading (falsy) and kept a NaN (truthy) over a measured
+                # fallback; a non-finite value is "not reported" -> None.
+                inst_change = next(
+                    (
+                        f for f in (
+                            _finite_or_none(info.get('netPercentInsiderShares')),
+                            _finite_or_none(info.get('netPercentInstitutionsSharesOut')),
+                        )
+                        if f is not None
+                    ),
+                    None,
                 )
                 if inst_change is None:
                     # EXPLANATION: Fallback to monthly change in short interest as a proxy
@@ -515,14 +580,31 @@ class ProcessingEngine:
                     # A genuine 0.0 reading (field present, no net change) must be
                     # preserved as-is -- only a truly absent field (None) triggers
                     # the proxy fallback (CONSTRAINT #4: don't overwrite real data).
-                    short_prior = float(info.get('sharesShortPriorMonth', 0.0) or 0.0)
-                    short_curr  = float(info.get('sharesShort', 0.0) or 0.0)
-                    shares_out  = float(info.get('sharesOutstanding', 1.0) or 1.0)
-                    inst_change = (short_prior - short_curr) / shares_out if shares_out > 0 else 0.0
+                    # All three fields must be measured: a missing short
+                    # interest used to read as 0 shares (a fabricated "no
+                    # change" or a full-position swing) and a missing share
+                    # count as ONE share, scaling the proxy by ~1e9. Not
+                    # measurable -> None, which calculate_institutional_velocity
+                    # reports as NaN (CONSTRAINT #4; display-only column).
+                    short_prior = _finite_or_none(info.get('sharesShortPriorMonth'))
+                    short_curr  = _finite_or_none(info.get('sharesShort'))
+                    shares_out  = _finite_or_none(info.get('sharesOutstanding'))
+                    inst_change = (
+                        (short_prior - short_curr) / shares_out
+                        if short_prior is not None and short_curr is not None
+                        and shares_out is not None and shares_out > 0
+                        else None
+                    )
 
                 # 1. Calculate Sector-Adjusted Graham
+                # pe/pb: a non-finite or missing multiple is passed through as
+                # NaN ("not reported"); the research engine treats it as
+                # unavailable (no reverse-engineering from it, never a 0
+                # multiple that reads as a free valuation). `x or 0` turned
+                # None into a fabricated 0.0 and let NaN through (truthy).
                 adj_graham = self.research_engine.calculate_sector_adjusted_valuation(
-                    sector=dto.sector, pe=dto.pe_ratio or 0, pb=dto.pb_ratio or 0,
+                    sector=dto.sector,
+                    pe=_finite_or_nan(dto.pe_ratio), pb=_finite_or_nan(dto.pb_ratio),
                     book_value=dto.book_value, eps=dto.eps_trailing, price=price
                 )
 
@@ -532,8 +614,14 @@ class ProcessingEngine:
                 # 3-6. Calculate the remaining fundamental metrics
                 dps         = self.research_engine.calculate_dividend_premium_spread(dto.dividend_yield)
                 inst_vel    = self.research_engine.calculate_institutional_velocity(inst_own, inst_change)
+                # DPH takes the annual dividend in DOLLARS; dividend_yield is a
+                # FRACTION (0.03 = 3%). Passing the fraction as dollars (before
+                # 2026-11-18) made every payer's horizon the 40-year cap
+                # (3 cents a year never recovers a $100 share). NaN yield or
+                # price -> NaN dollars -> DPH NaN ("not computable").
+                annual_div_dollars = price * dto.dividend_yield
                 dph         = self.research_engine.calculate_dividend_payback_horizon(
-                                  price, dto.dividend_yield, dto.dividend_growth_rate
+                                  price, annual_div_dollars, dto.dividend_growth_rate
                               )
                 lev_distress = self.research_engine.calculate_leverage_distress_factor(
                                   dto.sector, debt_to_equity
@@ -555,12 +643,10 @@ class ProcessingEngine:
                 # {returnOnEquity, operatingMargins, grossMargins}. NaN (never
                 # fabricated) when the underlying yfinance field is unavailable.
                 # ==========================================================
-                book_to_market = (
-                    1.0 / dto.pb_ratio if dto.pb_ratio and dto.pb_ratio > 0 else float('nan')
-                )
-                earnings_yield = (
-                    1.0 / dto.pe_ratio if dto.pe_ratio and dto.pe_ratio > 0 else float('nan')
-                )
+                _pb = _finite_or_none(dto.pb_ratio)
+                _pe = _finite_or_none(dto.pe_ratio)
+                book_to_market = 1.0 / _pb if _pb is not None and _pb > 0 else float('nan')
+                earnings_yield = 1.0 / _pe if _pe is not None and _pe > 0 else float('nan')
 
                 # Quality = MEAN of the available profitability metrics among
                 # {returnOnEquity, operatingMargins, grossMargins} (all FRACTIONS,
@@ -574,8 +660,9 @@ class ProcessingEngine:
                 for _q in (info.get('returnOnEquity'),
                            info.get('operatingMargins'),
                            info.get('grossMargins')):
-                    if _q is not None and not math.isnan(float(_q)):
-                        _quality_inputs.append(float(_q))
+                    _qf = _finite_or_none(_q)
+                    if _qf is not None:
+                        _quality_inputs.append(_qf)
                 if _quality_inputs:
                     quality_factor_score = sum(_quality_inputs) / len(_quality_inputs)
                 else:
@@ -590,9 +677,8 @@ class ProcessingEngine:
                     -float(vol_60d) if vol_60d is not None and not math.isnan(vol_60d) else float('nan')
                 )
 
-                log_market_cap = (
-                    math.log(dto.market_cap) if dto.market_cap and dto.market_cap > 0 else float('nan')
-                )
+                _mc = _finite_or_none(dto.market_cap)
+                log_market_cap = math.log(_mc) if _mc is not None and _mc > 0 else float('nan')
 
                 results[ticker] = {
                     'Symbol':                   ticker,
@@ -604,7 +690,8 @@ class ProcessingEngine:
                     'Gordon Fair Value':         gordon_val,   # single authoritative source
                     'Quality Score':            score,
                     'Div Yield':                dto.dividend_yield,
-                    'P/E':                      dto.pe_ratio if dto.pe_ratio is not None else 0.0,
+                    # Not reported -> NaN (null in the DB), never a measured-looking 0.0.
+                    'P/E':                      _finite_or_nan(dto.pe_ratio),
                     'Book Value':               dto.book_value,
                     'Beta':                     dto.beta,
                     'book_to_market':           book_to_market,

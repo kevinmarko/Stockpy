@@ -16,9 +16,14 @@ metric                 EDGAR companyfacts (``filed <= as_of``)              FMP
                        FY − Q1..Q3. Concept: the candidate with the         4 latest quarterly ``income-statement``
                        latest period (companies switch revenue tags)        rows when they are consecutive
 ``net_income_ttm``     same, ``NetIncomeLoss``                              same, ``netIncome``
+                       (a 52/53-week filer's 16/17-week quarter counts;     (a TTM row with no date, or a date not
+                       the 4 quarters must span one fiscal year)            matching EDGAR's period end, also falls
+                                                                            back to the quarterly sum)
 ``shares_outstanding`` ``dei:EntityCommonStockSharesOutstanding``           ``shares-float`` ``outstandingShares``
-                       (cover page, instant; several classes in one         (``date``)
-                       filing are summed and noted)
+                       (cover page, instant; every record of one filing    (``date``)
+                       is summed as a class -- no class dimension, so
+                       equal counts are never deduped, only noted as
+                       ambiguous; same-day amendments count one filing)
 ``debt_to_equity``     ``LongTermDebt`` (else noncurrent + current) /       ``ratios-ttm`` ``debtToEquityRatioTTM``
                        ``StockholdersEquity``, same balance-sheet date      (a fraction; NO date — see below)
 =====================  ===================================================  ==========================================
@@ -53,7 +58,13 @@ throttle + breaker) and ``data/fmp_client.py`` (FMP throttle, retry, breaker,
 per-endpoint plan latch). Each symbol is dead-lettered on its own (CONSTRAINT
 #6): one failing symbol never aborts the others.
 
-Exit codes: 0 = no disagreement, 1 = at least one ``disagree``, 2 = bad arguments.
+Exit codes: 0 = at least one metric compared and none disagree, 1 = at least
+one ``disagree``, 2 = bad arguments, 3 = nothing could be compared (every
+symbol errored/unmapped, or every metric was ``unavailable`` or
+``not_comparable``) -- a vacuous "no disagreement" is never reported as 0.
+
+``today`` (for the point-in-time check) is the America/New_York date, the
+operator's calendar for ``--as-of``.
 """
 from __future__ import annotations
 
@@ -62,6 +73,7 @@ import json
 import logging
 import math
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -71,7 +83,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_TOLERANCE = 0.02          # relative difference above which two values disagree
 PERIOD_END_TOLERANCE_DAYS = 3     # duration metrics: period ends this close are "the same period"
 INSTANT_WINDOW_DAYS = 45          # instant metrics: as-of dates this close are comparable
-_QUARTER_DAYS = (80, 100)         # a discrete fiscal quarter (13/14-week quarters included)
+# A discrete fiscal quarter: 12/13/14-week quarters and the 16/17-week quarter
+# of 52/53-week filers (Kroger's 16-week Q1 is ~111 days, Costco's 16/17-week
+# Q4 ~111-118). The 4-quarter chain is also held to a fiscal-year total span
+# (_ANNUAL_DAYS), so the wider bound can never let a 5-quarter gap through.
+_QUARTER_DAYS = (80, 126)
 _ANNUAL_DAYS = (350, 380)         # a fiscal year (52/53-week years included)
 _CHAIN_GAP_DAYS = 7               # next quarter starts within this many days of the previous end
 _DEGENERATE = 1e-12               # CLAUDE.md degenerate-denominator guard
@@ -244,6 +260,9 @@ def edgar_ttm(facts: Mapping[str, Any], concept: str, as_of: date) -> Tuple[Opti
         if prev is None:
             return None, "edgar_ttm_incomplete"
         chain.append(prev)
+    # Four quarters must add up to one fiscal year (52/53 weeks).
+    if not _ANNUAL_DAYS[0] <= (latest["end"] - chain[-1]["start"]).days <= _ANNUAL_DAYS[1]:
+        return None, "edgar_ttm_incomplete"
     derived = any(q["derived"] for q in chain)
     return SourceValue(
         value=sum(q["val"] for q in chain), source="sec_edgar", endpoint=f"us-gaap:{concept}",
@@ -298,11 +317,34 @@ def edgar_shares(facts: Mapping[str, Any], as_of: date) -> Tuple[Optional[Source
     latest = [p for p in pts if p["_filed"] == last_filed]
     end = max(p["_end"] for p in latest)
     group = [p for p in latest if p["_end"] == end]
-    vals = sorted({p["_val"] for p in group})
+    # companyfacts carries no class/member dimension, so a class is one fact
+    # record. Within ONE accession every record is summed as its own class:
+    # two classes with the same count (Class A = Class B = 50M) are
+    # indistinguishable from a repeated record, and SEC gives a ``frame`` to
+    # at most one fact per period (often none), so no key can tell them
+    # apart. Dropping "duplicates" silently halved such issuers; repeated
+    # values are summed and the ambiguity is noted instead.
+    by_accn: Dict[Any, List[Dict[str, Any]]] = {}
+    for p in group:
+        by_accn.setdefault(p.get("accn"), []).append(p)
+    # Two filings on the same day both carrying the cover page (e.g. a 10-K
+    # and its 10-K/A) state the same classes twice: count one filing only --
+    # the one with the most class records (ties: the highest accession).
+    accn, records = max(by_accn.items(), key=lambda kv: (len(kv[1]), str(kv[0])))
+    vals = [p["_val"] for p in records]
+    n_repeated = sum(c for c in Counter(vals).values() if c > 1)
+    notes = []
+    if len(vals) > 1:
+        notes.append(f"{len(vals)} share classes on the cover page summed")
+    if n_repeated:
+        notes.append(f"{n_repeated} records with identical values in one filing; summed as separate "
+                     "classes (companyfacts carries no class dimension)")
+    if len(by_accn) > 1:
+        notes.append(f"{len(by_accn)} filings on {last_filed.isoformat()}; counted accession {accn}")
     return SourceValue(
         value=float(sum(vals)), source="sec_edgar", endpoint=f"dei:{SHARES_CONCEPT}",
         period_end=end.isoformat(), filed=last_filed.isoformat(),
-        note=f"{len(vals)} share classes on the cover page summed" if len(vals) > 1 else None,
+        note="; ".join(notes) or None,
     ), None
 
 
@@ -389,22 +431,39 @@ class _Fmp:
         return payload, None
 
 
-def fmp_ttm(fmp: _Fmp, field_name: str) -> Tuple[Optional[SourceValue], Optional[str]]:
-    """``income-statement-ttm`` (dated) else the sum of 4 consecutive quarterly statements."""
+def fmp_ttm(fmp: _Fmp, field_name: str,
+            edgar_period_end: Optional[str] = None) -> Tuple[Optional[SourceValue], Optional[str]]:
+    """``income-statement-ttm`` (dated) else the sum of 4 consecutive quarterly statements.
+
+    The TTM row is used directly only when it carries a date that matches
+    ``edgar_period_end`` (within :data:`PERIOD_END_TOLERANCE_DAYS`; any date
+    when EDGAR has no period). A TTM row with no date, or one lagging/leading
+    the EDGAR period, falls through to the dated quarterly sum; if that
+    cannot be built either, the TTM row is returned as-is so ``compare``
+    reports the honest ``fmp_period_end_not_reported`` / ``period_mismatch``.
+    """
     payload, why_ttm = fmp.get("income-statement-ttm", "income_statement_ttm")
     row = _first(payload)
+    ttm_value: Optional[SourceValue] = None
     if row is not None:
         val = _num(row.get(field_name))
         end = _day(row.get("date"))
         if val is not None:
-            return SourceValue(value=val, source="fmp", endpoint=f"income-statement-ttm:{field_name}",
-                               period_end=end.isoformat() if end else None,
-                               filed=str(row.get("filingDate"))[:10] if row.get("filingDate") else None), None
-        why_ttm = "fmp_no_data"
+            ttm_value = SourceValue(value=val, source="fmp", endpoint=f"income-statement-ttm:{field_name}",
+                                    period_end=end.isoformat() if end else None,
+                                    filed=str(row.get("filingDate"))[:10] if row.get("filingDate") else None)
+            e_end = _day(edgar_period_end)
+            if end is not None and (e_end is None or abs((end - e_end).days) <= PERIOD_END_TOLERANCE_DAYS):
+                return ttm_value, None
+            why_ttm = ("income-statement-ttm reports no date" if end is None
+                       else f"income-statement-ttm dated {end.isoformat()}, EDGAR period ends {e_end.isoformat()}")
+        else:
+            why_ttm = "fmp_no_data"
     # A payload with no usable row (e.g. a list of non-objects) has no reason from
     # the client: name it, so no reason string ever reads "None".
     why_ttm = why_ttm or "fmp_no_data"
-    payload, why_q = fmp.get("income-statement", "income_statement", "quarter", 4)
+    # The plan latch is per path + ``period`` (data/fmp_client.py::_latch_key).
+    payload, why_q = fmp.get("income-statement?period=quarter", "income_statement", "quarter", 4)
     rows = [r for r in (payload or []) if isinstance(r, Mapping)] if isinstance(payload, list) else []
     if why_q is None:
         dated = sorted(((d, r) for d, r in ((_day(r.get("date")), r) for r in rows) if d is not None),
@@ -412,12 +471,23 @@ def fmp_ttm(fmp: _Fmp, field_name: str) -> Tuple[Optional[SourceValue], Optional
         vals = [_num(r.get(field_name)) for _, r in dated]
         gaps_ok = len(dated) == 4 and all(
             _QUARTER_DAYS[0] <= (dated[i][0] - dated[i + 1][0]).days <= _QUARTER_DAYS[1] for i in range(3))
+        # Only period ENDS are dated, so the 3 gaps cover 3 quarters; the
+        # oldest quarter's own length must still fit a valid quarter inside a
+        # fiscal year: span3 + q in _ANNUAL_DAYS for some q in _QUARTER_DAYS.
+        if gaps_ok:
+            span3 = (dated[0][0] - dated[3][0]).days
+            gaps_ok = _ANNUAL_DAYS[0] - _QUARTER_DAYS[1] <= span3 <= _ANNUAL_DAYS[1] - _QUARTER_DAYS[0]
         if gaps_ok and all(v is not None for v in vals):
             return SourceValue(value=float(sum(vals)), source="fmp",  # type: ignore[arg-type]
                                endpoint=f"income-statement?period=quarter (4 summed):{field_name}",
                                period_end=dated[0][0].isoformat(),
-                               note=f"income-statement-ttm unavailable ({why_ttm})"), None
+                               note=f"income-statement-ttm unusable ({why_ttm})"), None
         why_q = "fmp_ttm_incomplete"
+    if ttm_value is not None:
+        # The quarterly sum could not be built: keep the undated/lagging TTM
+        # value so the comparison names the real period problem.
+        ttm_value.note = f"quarterly fallback unavailable ({why_q})"
+        return ttm_value, None
     return None, _join_reasons(why_ttm, why_q)
 
 
@@ -491,12 +561,26 @@ def _side(pair: Tuple[Optional[SourceValue], Optional[str]], source: str) -> Sou
     return SourceValue(source=source, unavailable_reason=why or default)
 
 
+def _today_us_eastern() -> date:
+    """Today's date in America/New_York -- the operator's calendar for ``--as-of``.
+
+    A UTC date turns over at 7-8 pm ET, after which an ``--as-of`` of the
+    operator's local today would read as "in the past" and every metric
+    would become ``fmp_not_point_in_time``.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York")).date()
+    except Exception:  # noqa: BLE001 -- no tz database: UTC (the old behavior)
+        return datetime.now(timezone.utc).date()
+
+
 def crosscheck_symbol(symbol: str, *, tolerance: float = DEFAULT_TOLERANCE, as_of: Optional[date] = None,
                       edgar_fetch: Optional[Callable[[str], Tuple[Optional[str], Optional[Mapping[str, Any]], Optional[str]]]] = None,
                       fmp_api: Any = None, today: Optional[date] = None) -> SymbolCheck:
     """Cross-check one symbol. Never raises (a failure is ``error`` + unavailable metrics)."""
     symbol = str(symbol).strip().upper()
-    today = today or datetime.now(timezone.utc).date()
+    today = today or _today_us_eastern()
     as_of = as_of or today
     out = SymbolCheck(symbol=symbol, as_of=as_of.isoformat(), tolerance=tolerance)
     try:
@@ -514,9 +598,13 @@ def crosscheck_symbol(symbol: str, *, tolerance: float = DEFAULT_TOLERANCE, as_o
                 "shares_outstanding": edgar_shares(facts, as_of),
                 "debt_to_equity": edgar_debt_to_equity(facts, as_of),
             }
+        def _e_end(m: str) -> Optional[str]:
+            v = e_pairs[m][0]
+            return v.period_end if v is not None else None
+
         f_pairs = {
-            "revenue_ttm": fmp_ttm(fmp, "revenue"),
-            "net_income_ttm": fmp_ttm(fmp, "netIncome"),
+            "revenue_ttm": fmp_ttm(fmp, "revenue", _e_end("revenue_ttm")),
+            "net_income_ttm": fmp_ttm(fmp, "netIncome", _e_end("net_income_ttm")),
             "shares_outstanding": fmp_shares(fmp),
             "debt_to_equity": fmp_debt_to_equity(fmp),
         }
@@ -580,7 +668,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps([r.to_dict() for r in results], indent=2, sort_keys=True))
     else:
         print(render_text(results))
-    return 1 if any(c.status == "disagree" for r in results for c in r.metrics.values()) else 0
+    statuses = [c.status for r in results for c in r.metrics.values()]
+    if "disagree" in statuses:
+        return 1
+    if "agree" not in statuses:
+        # Nothing was actually compared (every symbol errored/unmapped, or
+        # every metric unavailable / not comparable): not a clean "0".
+        print("fundamentals_crosscheck: no metric could be compared for any symbol", file=sys.stderr)
+        return 3
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

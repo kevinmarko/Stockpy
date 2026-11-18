@@ -259,6 +259,81 @@ def test_symbol_signals_breakdown_shape(monkeypatch):
     assert set(m0.keys()) == {"name", "score", "weight", "contribution"}
 
 
+_CYCLE_CONTEXT_MODULES = {
+    "cross_sectional_momentum",
+    "multifactor",
+    "news_catalyst",
+    "sector_quality_rank",
+}
+
+
+def test_breakdown_row_carries_symbol_for_cross_sectional_modules(monkeypatch):
+    """The breakdown row must carry ``Symbol`` -- the cross-sectional modules
+    key their lookups on row["Symbol"] (the row previously had only
+    ``ticker``, so they could never find the symbol)."""
+    bars = _synthetic_bars()
+    monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: bars)
+    seen_rows = []
+    real_aggregate = metrics_api.SignalAggregator.aggregate
+
+    def _spy(self, row, context):
+        seen_rows.append(row)
+        return real_aggregate(self, row, context)
+
+    monkeypatch.setattr(metrics_api.SignalAggregator, "aggregate", _spy)
+    metrics_api._module_breakdown("AAPL", _FakeProvider(quote=_quote()))
+    assert seen_rows and seen_rows[0]["Symbol"] == "AAPL"
+    assert seen_rows[0]["ticker"] == "AAPL"
+
+
+def test_needs_cycle_context_modules_are_null_not_zero(monkeypatch):
+    """Modules whose compute reads once-per-cycle pre_compute state cannot be
+    scored in this single-symbol view: score/contribution are None
+    ("unavailable: needs cycle context"), never a fabricated 0.0."""
+    bars = _synthetic_bars()
+    monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: bars)
+    out = metrics_api._module_breakdown("AAPL", _FakeProvider(quote=_quote()))
+    by_name = {m["name"]: m for m in out["modules"]}
+    present = _CYCLE_CONTEXT_MODULES & set(by_name)
+    assert present, f"expected cross-sectional modules in {sorted(by_name)}"
+    for name in present:
+        assert by_name[name]["score"] is None, name
+        assert by_name[name]["contribution"] is None, name
+        # weight stays the real configured weight (display context).
+        assert by_name[name]["weight"] == float(settings.SIGNAL_WEIGHTS.get(name, 0.0))
+    # Per-ticker modules (no pre_compute override) still report real scores.
+    per_ticker = [
+        m for n, m in by_name.items()
+        if not metrics_api._needs_cycle_context(metrics_api.global_registry.get_all()[n])
+    ]
+    assert any(m["score"] is not None for m in per_ticker)
+
+
+def test_needs_cycle_context_detects_pre_compute_override():
+    from signals.base import SignalModule
+
+    registered = metrics_api.global_registry.get_all()
+    flagged = {n for n, m in registered.items() if metrics_api._needs_cycle_context(m)}
+    assert _CYCLE_CONTEXT_MODULES <= flagged
+    for n in flagged:
+        assert type(registered[n]).pre_compute is not SignalModule.pre_compute
+    for n in set(registered) - flagged:
+        assert type(registered[n]).pre_compute is SignalModule.pre_compute
+
+
+def test_signal_importance_cycle_context_modules_are_honest_empty_rows(monkeypatch):
+    """Through the importance aggregation, a cycle-context module scores 0
+    symbols -> mean_abs_contribution null (never counted as a 0)."""
+    bars = _synthetic_bars()
+    monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: bars)
+    monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider(quote=_quote()))
+    out = metrics_api._signal_importance(["AAPL", "MSFT"])
+    rows = {r["name"]: r for r in out["rows"]}
+    for name in _CYCLE_CONTEXT_MODULES & set(rows):
+        assert rows[name]["mean_abs_contribution"] is None
+        assert rows[name]["n_symbols_scored"] == 0
+
+
 def test_symbol_signals_no_bars_empty_modules(monkeypatch):
     monkeypatch.setattr(metrics_api, "_fetch_bars", lambda sym, lb: None)
     monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider())

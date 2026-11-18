@@ -7,6 +7,10 @@ import { SentimentMiniChart } from "./components/SentimentMiniChart";
 import { PortfolioHeatWidget } from "./components/PortfolioHeatWidget";
 import { SignalBreakdownMiniWidget } from "./components/SignalBreakdownMiniWidget";
 import { MacroRegimeBanner } from "./components/MacroRegimeBanner";
+import { SystemHealthWidget } from "./components/cockpit/SystemHealthWidget";
+import { NeedsAttentionWidget } from "./components/cockpit/NeedsAttentionWidget";
+import { TodayDecisionsWidget } from "./components/cockpit/TodayDecisionsWidget";
+import { FreezeProgressWidget } from "./components/cockpit/FreezeProgressWidget";
 
 /**
  * widgetRegistry.tsx -- the single source of truth for "which real widget
@@ -42,9 +46,13 @@ export const WIDGET_LABELS: Record<keyof CustomViewWidgets, string> = {
   portfolioHeat: "Portfolio heat gauge",
   signalBreakdown: "Signal breakdown mini-chart",
   macroRegime: "Macro regime banner",
+  systemHealth: "System health (daemon, kill switch, queue)",
+  needsAttention: "Needs attention",
+  todayDecisions: "Today's decisions (UTC)",
+  freezeProgress: "Feature-freeze progress",
 };
 
-/** "All 8 widget keys, in stable order" -- derived from `WIDGET_LABELS`
+/** "Every widget key, in stable order" -- derived from `WIDGET_LABELS`
  * (kept exhaustive at compile time by the `Record<keyof CustomViewWidgets,
  * string>` annotation above), same convention `CreateDataApp.tsx` used
  * before this module existed. */
@@ -66,4 +74,17 @@ export const WIDGET_COMPONENTS: Record<NonChatWidgetKey, { Component: ComponentT
   portfolioHeat: { Component: PortfolioHeatWidget, heading: "Portfolio heat" },
   signalBreakdown: { Component: SignalBreakdownMiniWidget, heading: "Signal breakdown" },
   macroRegime: { Component: MacroRegimeBanner, heading: "Macro regime" },
+  systemHealth: { Component: SystemHealthWidget, heading: "System health" },
+  needsAttention: { Component: NeedsAttentionWidget, heading: "Needs attention" },
+  todayDecisions: { Component: TodayDecisionsWidget, heading: "Today's decisions" },
+  freezeProgress: { Component: FreezeProgressWidget, heading: "Feature-freeze progress" },
 };
+
+/** The Today-cockpit widgets. They share one fetch: a screen rendering any of
+ * them wraps them in `CockpitDataProvider` (hooks/useCockpitData.ts). */
+export const COCKPIT_WIDGET_KEYS: (keyof CustomViewWidgets)[] = [
+  "systemHealth",
+  "needsAttention",
+  "todayDecisions",
+  "freezeProgress",
+];

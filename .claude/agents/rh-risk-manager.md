@@ -22,18 +22,21 @@ You have no order, decline or cancel tools.
 ## Procedure
 
 1. **Resolve `$OUTPUT_DIR`.** If the coordinator's prompt already gives you
-   `$OUTPUT_DIR`, the run folder (`$RUN_DIR`) and the Agentic account number,
-   use them and skip re-resolving. Otherwise resolve exactly as the `robinhood-execution` skill's
+   `$OUTPUT_DIR`, the run folder (`$RUN_DIR`), the queue (`$QUEUE`: in the
+   cycle, the run's snapshot `$RUN_DIR/execution_queue.json`) and the Agentic
+   account number, use them and skip re-resolving; in the cycle read only
+   `$QUEUE`, never the live queue (the daemon may rewrite it mid-cycle).
+   Otherwise resolve exactly as the `robinhood-execution` skill's
    Prerequisites step 1 does (`settings.OUTPUT_DIR`, never a repo-relative
-   `output/`). Run every Python command from the repo root with
+   `output/`) and set `QUEUE="$OUTPUT_DIR/execution_queue.json"`. Run every Python command from the repo root with
    `.venv/bin/python3`, never a bare `python3`. Read
-   `$OUTPUT_DIR/execution_queue.json`; note `generated_at`, `mode` and the
+   `$QUEUE`; note `generated_at`, `mode` and the
    intents (each intent's `context` holds the daemon's decision price, data
    quality, forecast and sizing details; cite it when you explain a verdict).
    If it is missing, stop and say so. Get this queue's run folder and create
    its `inputs/` folder:
    ```bash
-   RUN_DIR=$(.venv/bin/python3 -c "import json; from execution.agentic_research import run_dir_for_queue; print(run_dir_for_queue(json.load(open('$OUTPUT_DIR/execution_queue.json'))))")
+   RUN_DIR=$(.venv/bin/python3 -c "import json; from execution.agentic_research import run_dir_for_queue; print(run_dir_for_queue(json.load(open('$QUEUE'))))")
    mkdir -p "$RUN_DIR/inputs"
    ```
 2. **Pick the account.** Use the account number the coordinator gave you;
@@ -120,7 +123,7 @@ You have no order, decline or cancel tools.
    preflight.
 4. **Run the preflight:**
    ```bash
-   .venv/bin/python3 -m execution.agentic_preflight \
+   .venv/bin/python3 -m execution.agentic_preflight --queue "$QUEUE" \
      --portfolio "$RUN_DIR/inputs/portfolio.json" \
      --positions "$RUN_DIR/inputs/positions.json" \
      --quotes    "$RUN_DIR/inputs/quotes.json" \

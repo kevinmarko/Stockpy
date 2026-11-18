@@ -98,6 +98,15 @@ def _zscore_winsorize(series: pd.Series, limit: float = WINSOR_LIMIT) -> pd.Seri
     valid = series.dropna()
     if len(valid) < 2:
         return pd.Series(float("nan"), index=series.index)
+    # Floating-point sums depend on summation order, so the mean/std are taken
+    # over a symbol-sorted copy: the z-scores are then identical however the
+    # universe frame's rows happen to be ordered (the pipeline's and the
+    # advisory path's universe frames differ in row order, which made their
+    # composites differ in the last bit under some PYTHONHASHSEEDs).
+    try:
+        valid = valid.sort_index(kind="mergesort")
+    except TypeError:  # an unorderable mixed-type index: keep the given order
+        pass
 
     mean = valid.mean()
     std = valid.std(ddof=1)

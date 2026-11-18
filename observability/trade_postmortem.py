@@ -15,7 +15,14 @@ What it reports, and where each piece comes from (nothing is inferred; a piece
 that was never persisted is ``{"status": "unavailable", "reason": ...}``):
 
 * Entry/exit time and price, qty, P&L, hold time, close reason:
-  ``paper_closed_trades`` (``PaperAccountStore(readonly=True)``).
+  ``paper_closed_trades`` (``PaperAccountStore(readonly=True)``). P&L basis:
+  ``realized_pnl`` is the stored value, net of the EXIT commission only (the
+  entry commission is not recorded on the closed trade); ``pnl_pct_net_exit_cost``
+  is that same P&L over the entry notional (entry price x qty), so it shares a
+  basis with the dollar P&L and the win rate. ``price_return_pct`` is the stored
+  ``realized_pnl_pct``: price move only, before any cost. Aggregates take win
+  rate and mean % from the net-of-exit-cost basis and report the price return
+  separately.
 * Decision-time entry record: ``paper_entry_snapshots`` via the trade's
   ``entry_snapshot_id`` (``execution/trade_context.py::build_entry_context``:
   score, action, Kelly before/after the regime multiplier, HMM risk-on
@@ -29,12 +36,23 @@ that was never persisted is ``{"status": "unavailable", "reason": ...}``):
   ``MAX_SNAPSHOT_AGE_HOURS`` counts as unavailable.
 * MFE/MAE: no table stores them per paper trade. The daemon logs
   ``{"metric": "post_trade_evaluation", ...}`` (``EvaluationEngine.
-  calculate_edge_ratio``, daily bars over the inclusive hold window) for each
-  closed ``TransactionsStore`` trade every cycle; the record has no symbol, so
-  it is joined on (entry price, entry date, exit date). No match or two
-  different payloads for the same key -> unavailable.
-* Entry-day clump: how many pipeline entries (closed and still open) share the
-  trade's entry date in US/Eastern — the batching diagnosed in
+  calculate_edge_ratio``: daily High/Low over the calendar days from the entry
+  day to the exit day inclusive, so the extremes can come from before the entry
+  fill or after the exit fill on those two days) for each closed
+  ``TransactionsStore`` trade every cycle; it is joined on symbol, entry price,
+  entry date and exit date, and must have been measured in the trade's
+  direction (a short needs a ``"side": "short"`` record; records without a
+  side were long-only). Records carrying ``"bars"`` (the calendar-day window)
+  supersede older ones for the same key. The daemon re-logs the same trade
+  every cycle; values within ``_EXCURSION_REL_TOL``/``_EXCURSION_ABS_TOL`` of
+  each other are the same measurement. When the retained records genuinely
+  differ (re-adjusted bars, a partial exit-day bar), the newest measured one is
+  used and the report says the logged values varied, with their range. Only
+  the retained logs can be compared: drift that rotated out is not visible.
+  No match -> unavailable.
+* Entry-day clump: how many entries (every closed trade in scope, excluded ones
+  included, plus still-open positions) share the trade's entry date in
+  US/Eastern (the trade itself always counts) — the batching diagnosed in
   ``docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md``.
 
 Exclusions follow ``scripts/feature_freeze_status.py::EXCLUDED_TRADES``: an
@@ -48,6 +66,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import re
 import sys
 from collections import defaultdict
@@ -64,6 +83,7 @@ from scripts.feature_freeze_status import (
     _hold_days,
     _parse_ts,
 )
+from shared.trade_side import normalize_trade_side
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +91,14 @@ MAX_SNAPSHOT_AGE_HOURS = 72.0  # covers a weekend; older snapshots are "unavaila
 _SNAPSHOT_RE = re.compile(r"^state_snapshot_(\d{8}T\d{6}Z)\.json$")
 _MFE_MARKER = '"metric": "post_trade_evaluation"'
 _PRICE_REL_TOL = 1e-6
+# MFE/MAE are fractions of the entry price, shown to 0.1 percentage point
+# (0.001). Two logged values closer than abs 1e-6 (1/1000 of the displayed
+# precision) or rel 1e-4 are float noise / re-serialization of one
+# measurement; any real drift (a dividend re-adjustment moves the bars by a
+# yield-sized factor, >= ~1e-3 relative; a partial exit-day bar moves the
+# extreme by a price tick or more) is far larger and is reported as variation.
+_EXCURSION_ABS_TOL = 1e-6
+_EXCURSION_REL_TOL = 1e-4
 _LOG_NAMES = ("investyo.log", "investyo.log.1", "investyo.log.2", "investyo.log.3",
               "investyo.log.4", "investyo.log.5")
 
@@ -192,12 +220,19 @@ def parse_post_trade_evaluations(lines: Iterable[str]) -> List[Dict[str, Any]]:
 
 
 def read_post_trade_evaluations(log_dir: Optional[Path]) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Payloads from the daemon log and its rotations, plus the files read."""
+    """Payloads from the daemon log and its rotations, OLDEST FIRST, plus the files read.
+
+    ``RotatingFileHandler`` keeps the newest backup in ``investyo.log.1`` and
+    the oldest in the highest suffix, so the rotations are read from the
+    highest suffix down and ``investyo.log`` last: the payload list is then in
+    logging order and its last element is the newest record. The files-read
+    list keeps ``_LOG_NAMES`` order.
+    """
     if log_dir is None:
         return [], []
     payloads: List[Dict[str, Any]] = []
     read: List[str] = []
-    for name in _LOG_NAMES:
+    for name in reversed(_LOG_NAMES):
         p = log_dir / name
         try:
             with p.open("r", encoding="utf-8", errors="replace") as fh:
@@ -205,6 +240,7 @@ def read_post_trade_evaluations(log_dir: Optional[Path]) -> Tuple[List[Dict[str,
             read.append(name)
         except OSError:
             continue
+    read.reverse()
     return payloads, read
 
 
@@ -220,6 +256,28 @@ def _ledger_date(value: Any) -> Optional[str]:
     return ts.date().isoformat() if ts else None
 
 
+def _trade_side(value: Any) -> Optional[str]:
+    """``long``/``short`` from a paper (BUY/SELL) or ledger (long/short/sell_short) side.
+
+    None when unknown or not supplied; thin wrapper over the shared vocabulary in
+    ``shared/trade_side.py`` (also used by ``EvaluationEngine``) so the two cannot drift.
+    """
+    return normalize_trade_side(value)
+
+
+def _same_excursion_value(a: Any, b: Any) -> bool:
+    """Equal within the excursion tolerance; two missing values are equal, one is not."""
+    fa, fb = _finite(a), _finite(b)
+    if fa is None or fb is None:
+        return fa is None and fb is None
+    return math.isclose(fa, fb, rel_tol=_EXCURSION_REL_TOL, abs_tol=_EXCURSION_ABS_TOL)
+
+
+def _value_range(records: Sequence[Dict[str, Any]], key: str) -> Optional[List[float]]:
+    vals = [v for v in (_finite(r.get(key)) for r in records) if v is not None]
+    return [min(vals), max(vals)] if vals else None
+
+
 def match_excursion(trade: Dict[str, Any], payloads: Sequence[Dict[str, Any]],
                     log_files: Sequence[str]) -> Dict[str, Any]:
     """MFE/MAE for one trade from logged payloads, or an honest unavailable.
@@ -228,6 +286,11 @@ def match_excursion(trade: Dict[str, Any], payloads: Sequence[Dict[str, Any]],
     bridged into, so the trade must be ``bridge_status == "bridged"``. A record
     matches only on symbol AND entry price AND UTC entry/exit dates; records
     logged before the symbol was added to the payload never match.
+
+    ``payloads`` must be in logging order (``read_post_trade_evaluations``):
+    when the matching records disagree beyond the excursion tolerance, the
+    LAST (newest) measured one is reported, with ``logged_values_varied`` and
+    the MFE/MAE ranges across the matching records, never a silent pick.
     """
     if not log_files:
         return _unavailable("daemon log not found; MFE/MAE are not stored in any table")
@@ -260,24 +323,72 @@ def match_excursion(trade: Dict[str, Any], payloads: Sequence[Dict[str, Any]],
             "no symbol-labelled post_trade_evaluation record in the retained daemon logs for "
             "this symbol/entry price/entry date/exit date (MFE/MAE are not stored in any "
             "table)" + extra)
-    distinct = {(p.get("mfe"), p.get("mae")) for p in hits}
-    if len(distinct) > 1:
+    trade_side = _trade_side(trade.get("side"))
+    if trade_side is None:
+        return _unavailable(f"trade side {trade.get('side')!r} not recognized; MFE/MAE direction "
+                            "unknown")
+    # A record without "side" predates side-aware excursions and was long-only.
+    sided = [p for p in hits if (_trade_side(p.get("side")) or "long") == trade_side]
+    if not sided:
         return _unavailable(
-            f"{len(distinct)} different post_trade_evaluation records match this trade's "
-            "symbol, entry price and dates; not choosing one")
-    mfe, mae = _finite(hits[-1].get("mfe")), _finite(hits[-1].get("mae"))
-    if mfe is None and mae is None:
+            f"matching post_trade_evaluation record(s) measured a "
+            f"{'long' if trade_side == 'short' else 'short'} excursion; this trade is "
+            f"{trade_side} (MFE/MAE would be swapped)")
+    hits = sided
+    # Records carrying "bars" use the calendar-day window (entry day .. exit day
+    # inclusive); older ones dropped the entry-day bar. The newer method wins.
+    windowed = [p for p in hits if "bars" in p]
+    legacy_window = not windowed
+    if windowed:
+        hits = windowed
+    # The newest record that measured anything (a null record is a cycle whose
+    # bar fetch failed, not a newer measurement).
+    measured = [p for p in hits
+                if _finite(p.get("mfe")) is not None or _finite(p.get("mae")) is not None]
+    if not measured:
         return _unavailable("matched post_trade_evaluation record has null MFE and MAE")
+    chosen = measured[-1]
+    mfe, mae = _finite(chosen.get("mfe")), _finite(chosen.get("mae"))
+    varied = any(not (_same_excursion_value(p.get("mfe"), chosen.get("mfe"))
+                      and _same_excursion_value(p.get("mae"), chosen.get("mae")))
+                 for p in measured)
+    if legacy_window:
+        window = ("older record: daily High/Low from the first bar after the entry timestamp "
+                  "through the exit day, i.e. the entry-day bar was left out")
+    elif chosen.get("bars") == "intraday":
+        window = "intraday High/Low between the entry and exit timestamps"
+    else:
+        window = ("daily High/Low over the calendar days from the entry day to the exit day "
+                  "inclusive; extremes on those two days can fall before the entry fill or "
+                  "after the exit fill")
+    variation = ""
+    out_extra: Dict[str, Any] = {"logged_values_varied": varied}
+    if varied:
+        mfe_range, mae_range = _value_range(measured, "mfe"), _value_range(measured, "mae")
+        out_extra["mfe_range_pct"] = mfe_range
+        out_extra["mae_range_pct"] = mae_range
+        variation = (f"; the {len(measured)} measured records of this trade varied (MFE "
+                     f"{_range_text(mfe_range)}, MAE {_range_text(mae_range)}), so the newest "
+                     "is shown")
     return {
         "status": "ok",
         "source": ("daemon log post_trade_evaluation for the TransactionsStore trade this paper "
                    "trade was bridged into (EvaluationEngine.calculate_edge_ratio via "
-                   "pipeline/advisory_inputs.py, daily High/Low over the inclusive hold window, "
-                   "relative to entry price; joined on symbol, entry price and UTC dates)"),
+                   f"pipeline/advisory_inputs.py, {window}; {trade_side} excursion relative to "
+                   f"entry price; joined on symbol, entry price and UTC dates{variation})"),
+        "side": trade_side,
+        "window": "legacy" if legacy_window else (chosen.get("bars") or "daily"),
         "mfe_pct": mfe,
         "mae_pct": mae,
         "n_log_records": len(hits),
+        **out_extra,
     }
+
+
+def _range_text(r: Optional[List[float]]) -> str:
+    if r is None:
+        return "n/a"
+    return f"{r[0]:.4%} to {r[1]:.4%}"
 
 
 # --------------------------------------------------------------------------
@@ -342,15 +453,36 @@ def entry_day_et(trade: Dict[str, Any]) -> Optional[str]:
     return ts.astimezone(_ET).date().isoformat() if ts else None
 
 
-def entry_day_counts(own_closed: Sequence[Dict[str, Any]],
+def entry_day_counts(scoped_closed: Sequence[Dict[str, Any]],
                      open_rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
-    """Pipeline entries per ET date, closed (non-excluded) plus still-open positions."""
+    """Entries per ET date: every closed trade in scope plus still-open positions.
+
+    Excluded trades are counted too: the clump describes how many entries were
+    made that day, and an excluded trade's own row must count itself (counting
+    only non-excluded rows reported an excluded trade's clump without it).
+    Exclusion only keeps a trade out of the P&L aggregates.
+    """
     counts: Dict[str, int] = defaultdict(int)
-    for r in list(own_closed) + list(open_rows):
+    for r in list(scoped_closed) + list(open_rows):
         d = entry_day_et(r)
         if d:
             counts[d] += 1
     return dict(counts)
+
+
+def pnl_pct_net_exit_cost(trade: Dict[str, Any]) -> Optional[float]:
+    """``realized_pnl / (entry_price * qty)``: the stored P&L (net of the EXIT
+    commission only) as a fraction of entry notional, so it shares a basis with
+    the dollar P&L and the win rate. None when any input is missing or the
+    notional is below 1e-12 (never a fabricated 0.0)."""
+    pnl, px, qty = (_finite(trade.get("realized_pnl")), _finite(trade.get("entry_price")),
+                    _finite(trade.get("qty")))
+    if pnl is None or px is None or qty is None:
+        return None
+    notional = abs(px * qty)
+    if notional < 1e-12:
+        return None
+    return pnl / notional
 
 
 def build_trade(trade: Dict[str, Any], *, entry_snapshot: Optional[Dict[str, Any]],
@@ -373,8 +505,13 @@ def build_trade(trade: Dict[str, Any], *, entry_snapshot: Optional[Dict[str, Any
         "exit_ts": exit_ts.isoformat() if exit_ts else None,
         "exit_price": _finite(trade.get("exit_price")),
         "commission": _finite(trade.get("commission")),
+        # Stored P&L: net of the EXIT commission only (entry commission is not
+        # recorded on paper_closed_trades).
         "realized_pnl": _finite(trade.get("realized_pnl")),
-        "realized_pnl_pct": _finite(trade.get("realized_pnl_pct")),
+        # Same basis as realized_pnl, over entry notional.
+        "pnl_pct_net_exit_cost": pnl_pct_net_exit_cost(trade),
+        # Stored realized_pnl_pct: price move only, before any cost.
+        "price_return_pct": _finite(trade.get("realized_pnl_pct")),
         "hold_days": _hold_days(trade),
         "close_reason": (str(trade.get("close_reason") or "").strip() or _UNAVAILABLE),
         "excluded": reason is not None,
@@ -402,15 +539,22 @@ def build_trade(trade: Dict[str, Any], *, entry_snapshot: Optional[Dict[str, Any
 
 
 def _group_stats(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """P&L, win rate and ``mean_pnl_pct_net_exit_cost`` share one basis (the
+    stored P&L, net of the exit commission only); ``mean_price_return_pct`` is
+    the cost-free price move, reported separately."""
     pnls = [r["realized_pnl"] for r in rows if r.get("realized_pnl") is not None]
-    pcts = [r["realized_pnl_pct"] for r in rows if r.get("realized_pnl_pct") is not None]
+    net_pcts = [r["pnl_pct_net_exit_cost"] for r in rows
+                if r.get("pnl_pct_net_exit_cost") is not None]
+    px_pcts = [r["price_return_pct"] for r in rows if r.get("price_return_pct") is not None]
     return {
         "n": len(rows),
         "n_with_pnl": len(pnls),
         "total_pnl": sum(pnls) if pnls else None,
         "mean_pnl": (sum(pnls) / len(pnls)) if pnls else None,
         "win_rate": (sum(1 for p in pnls if p > 0) / len(pnls)) if pnls else None,
-        "mean_pnl_pct": (sum(pcts) / len(pcts)) if pcts else None,
+        "n_with_pnl_pct": len(net_pcts),
+        "mean_pnl_pct_net_exit_cost": (sum(net_pcts) / len(net_pcts)) if net_pcts else None,
+        "mean_price_return_pct": (sum(px_pcts) / len(px_pcts)) if px_pcts else None,
     }
 
 
@@ -449,6 +593,10 @@ def aggregate(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             for t in trades if t["excluded"]],
         "notes": [
             "Excluded trades (scripts/feature_freeze_status.py::EXCLUDED_TRADES) are not aggregated.",
+            ("P&L basis: total/mean P&L, win rate and mean % net are the stored realized_pnl, "
+             "net of the EXIT commission only (the entry commission is not recorded on the "
+             "closed trade); mean % net = P&L / (entry price x qty). Price return is "
+             "(exit - entry) / entry before any cost."),
             "'unavailable' buckets hold trades whose source record was never persisted.",
             ("Small, clustered samples: see docs/known_issues/"
              "paper_pipeline_losses_regime_flip_entries_2026_11.md before reading these as rates."),
@@ -507,12 +655,11 @@ def collect(*, strategy: str = PIPELINE_STRATEGY_ID, trade_id: Optional[int] = N
         store = PaperAccountStore(db_url, readonly=True)
     closed = store.get_full_closed_trades(limit=1_000_000)
     scoped = [t for t in closed if strategy == "all" or t.get("strategy_id") == strategy]
-    own_counted = [t for t in scoped if _exclusion_reason(t) is None]
     notes: Dict[str, Any] = {}
     open_rows, open_note = _read_open_rows(store, strategy)
     if open_note:
         notes["open_rows_unavailable"] = open_note
-    day_counts = entry_day_counts(own_counted, open_rows)
+    day_counts = entry_day_counts(scoped, open_rows)
     regimes = SnapshotRegimeReader(list_history_snapshots(Path(output_dir) / "history"))
     payloads, log_files = read_post_trade_evaluations(log_dir)
     snapshot_errors: Dict[str, str] = {}
@@ -583,8 +730,9 @@ def _status_or(d: Dict[str, Any]) -> Optional[str]:
 def format_trade_line(t: Dict[str, Any]) -> str:
     ex = " EXCLUDED" if t["excluded"] else ""
     return (f"#{t['trade_id']:<4} {t['symbol']:<6} {(t['entry_ts'] or 'n/a')[:10]} -> "
-            f"{(t['exit_ts'] or 'n/a')[:10]}  P&L {_usd(t['realized_pnl'])} "
-            f"({_f(t['realized_pnl_pct'], '+.1%')})  hold {_f(t['hold_days'], '.1f')}d  "
+            f"{(t['exit_ts'] or 'n/a')[:10]}  P&L net of exit cost {_usd(t['realized_pnl'])} "
+            f"({_f(t['pnl_pct_net_exit_cost'], '+.2%')} of entry notional; price return "
+            f"{_f(t['price_return_pct'], '+.2%')})  hold {_f(t['hold_days'], '.1f')}d  "
             f"{t['close_reason']}  clump {t['entries_same_day'] or 'n/a'}{ex}")
 
 
@@ -637,12 +785,13 @@ def format_aggregate(a: Dict[str, Any]) -> List[str]:
         out = ["", title]
         for k, g in groups.items():
             out.append(f"  {k:<28} n={g['n']:<3} P&L {_usd(g['total_pnl']):>12}  mean "
-                       f"{_usd(g['mean_pnl']):>10}  win {_f(g['win_rate'], '.0%'):>4}  mean % "
-                       f"{_f(g['mean_pnl_pct'], '+.1%')}")
+                       f"{_usd(g['mean_pnl']):>10}  win {_f(g['win_rate'], '.0%'):>4}  mean % net "
+                       f"{_f(g['mean_pnl_pct_net_exit_cost'], '+.2%')}  price ret "
+                       f"{_f(g['mean_price_return_pct'], '+.2%')}")
         return out
     o = a["overall"]
-    lines = ["", (f"Aggregate (excluded trades left out): n={o['n']}, P&L {_usd(o['total_pnl'])}, "
-                  f"win rate {_f(o['win_rate'], '.0%')}")]
+    lines = ["", (f"Aggregate (excluded trades left out): n={o['n']}, P&L net of exit cost "
+                  f"{_usd(o['total_pnl'])}, win rate {_f(o['win_rate'], '.0%')} (same basis)")]
     lines += table("By close reason", a["by_close_reason"])
     lines += table("By entry day (ET clump)", a["by_entry_day_et"])
     lines += table("By regime at entry (decision macro_status)",

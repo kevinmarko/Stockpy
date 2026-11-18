@@ -45,9 +45,31 @@ without `.venv`, the main checkout's `.venv/bin/python3`).
   (`$RUN_DIR`), `inputs_dir` and `inputs_mode`. Use these paths, and only
   these, below.
 
+From here until step 6 this dry run holds `$SANDBOX/active.json`: while it is
+live the real cycle's gate skips (`dryrun_active`), because the project-wide
+MCP capture hook would otherwise file this dry run's Robinhood reads into a
+real cycle's inputs. The marker goes stale 30 minutes after the last
+heartbeat (and 90 minutes after `create` at the latest), so a dry run that
+dies only blocks real cycles that long. **Whatever happens after this point —
+a refusal, an error, an agent failure, or the normal end — always finish with
+step 6.**
+
+The re-check, which also refreshes the marker's heartbeat:
+
+```bash
+.venv/bin/python3 -m execution.agentic_dryrun guard <dryrun_id>
+```
+
+Exit 0 = go on. Exit 3 = refused (a real cycle is running or that can't be
+told, or this dry run is past its 90-minute lifetime): stop, say why, go to
+step 6.
+
 ## 2. Risk Manager — only when `inputs_mode` is `live`
 
 Skip this step for `fixture` and `copied` inputs.
+
+Run `guard` (above) right **before** starting the agent and again right
+**after** it returns; stop on a non-zero exit either time.
 
 Start `rh-risk-manager` and tell it: this is an **agentic dry run**, read-only;
 the rules above, verbatim; save `portfolio.json`, `positions.json`,
@@ -68,12 +90,15 @@ run `agentic_holdings save`. Final report: five lines or fewer.
 Add `--assume-market-open` only when the operator asked for it (outside
 regular hours the real preflight blocks the run with `market_closed`; the flag
 is recorded in `dryrun.json` and the sandbox `preflight.json`). Exit 3 =
-refused because a real cycle is running (or that can't be told): stop. Report
+refused because a real cycle is running (or that can't be told): stop (step 6). Report
 the verdict: passed or vetoed, with the reason codes in plain words, plus the
 `unexercised_vetoes` caveat (step 5). A veto is a result, not a failure of the
 dry run.
 
 ## 4. Scout and Analyst — in parallel, on the sandbox run folder
+
+Run `guard` (above) right **before** launching them and again right **after**
+both return; stop on a non-zero exit either time (their read calls are live).
 
 Launch `rh-research-scout` and `rh-strategy-analyst` **in one message** (two
 Agent calls). Tell each: this is an **agentic dry run**; the rules above,
@@ -95,7 +120,7 @@ report five lines or fewer.
 ```
 
 Exit 0 = both artifacts valid; 1 = validator errors (show them — that is the
-point of the dry run); 2 = unusable; 3 = refused (a real cycle started — stop).
+point of the dry run); 2 = unusable; 3 = refused (a real cycle started — stop, step 6).
 Then report in a few lines: the dry-run id and folder, the preflight verdict
 ("passed" or "vetoed", with reasons) **together with its caveat**:
 `ledger_checks_exercised` is false, so name the `unexercised_vetoes` the
@@ -106,6 +131,15 @@ fixture-clean checks never ran either; with `--assume-market-open`, the
 market-hours check). Never present a dry-run "passed" as "this trade would
 pass". Then whether `research.json` and `theses.json` validated (and why not),
 and that nothing was placed or sent.
-End there. Never hand anything from the sandbox to `/rh-execute`,
+Never hand anything from the sandbox to `/rh-execute`,
 `/rh-agentic-cycle` or the Trader: every placing path refuses it anyway
 (`execution/dryrun_markers.py`).
+
+## 6. Release the marker (always)
+
+```bash
+.venv/bin/python3 -m execution.agentic_dryrun end <dryrun_id>
+```
+
+Run it on every path out of the dry run after a successful `create`,
+including a stop at any step above, so real cycles can start again. Then end.

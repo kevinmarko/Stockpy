@@ -33,6 +33,16 @@ if TYPE_CHECKING:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("EvaluationEngine")
 
+# Degenerate-denominator guard (CLAUDE.md convention: `< 1e-12`, never an exact
+# `== 0`/`> 0` check) for MAE as the Edge Ratio denominator and for the entry
+# price as the MFE/MAE denominator.
+_DEGENERATE_EXCURSION = 1e-12
+
+# Exchange timezone: daily bars carry the exchange-local session date.
+_EXCHANGE_TZ = "America/New_York"
+# Median bar spacing at/above which a history is treated as daily bars.
+_DAILY_MIN_SPACING = pd.Timedelta(hours=20)
+
 # Try importing QuantFAA library for Brinson-Fachler attribution
 try:
     import quantfaa  # type: ignore
@@ -99,6 +109,219 @@ class EvaluationEngine:
             }))
             return None
 
+    # ------------------------------------------------------------------
+    # Shared excursion helpers (used by calculate_edge_ratio AND
+    # evaluate_portfolio so the two paths can never drift apart).
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _edge_ratio_from(mfe: Any, mae: Any) -> float:
+        """Edge Ratio = MFE / MAE, or NaN when it is not measurable.
+
+        NaN (CONSTRAINT #4 -- never a fabricated proxy) when either input is
+        missing/non-finite, or when MAE is below ``_DEGENERATE_EXCURSION``
+        (1e-12): a trade that never moved against its entry has no finite
+        favorable/adverse ratio. The old ``mfe / 1e-6`` stand-in turned a
+        0-MAE trade with a 5% MFE into 50,000 (and float-noise MAE into ~1e14),
+        and a flat trade into a fabricated 0.0.
+        """
+        try:
+            mfe_f = float(mfe)
+            mae_f = float(mae)
+        except (TypeError, ValueError):
+            return float("nan")
+        if not (math.isfinite(mfe_f) and math.isfinite(mae_f)):
+            return float("nan")
+        if mae_f < _DEGENERATE_EXCURSION:
+            return float("nan")
+        return mfe_f / mae_f
+
+    @staticmethod
+    def _normalize_trade_side(side: Any) -> Optional[str]:
+        """``'long'`` / ``'short'`` from a ledger side, None when unrecognized.
+
+        ``None`` means "not supplied" and keeps the historical long default.
+        TransactionsStore rows use ``long``/``short``; paper/broker rows use
+        ``BUY``/``SELL`` (the paper bridge maps a SELL entry to ``short``).
+        Delegates to the shared ``shared.trade_side.normalize_trade_side``;
+        the inline mapping below is the identical fallback for when that
+        module cannot be imported.
+        """
+        try:
+            from shared.trade_side import normalize_trade_side
+        except ImportError:
+            normalize_trade_side = None
+        if normalize_trade_side is not None:
+            # none_means_long only for a literal None: the shared helper also
+            # maps blank strings to "no side", which must stay unrecognized
+            # (None) here, as before.
+            return normalize_trade_side(side, none_means_long=side is None)
+        if side is None:
+            return "long"
+        s = str(side).strip().lower()
+        if s in ("long", "buy"):
+            return "long"
+        if s in ("short", "sell", "sell_short"):
+            return "short"
+        return None
+
+    @staticmethod
+    def _excursions(entry_price: Any, high_price: Any, low_price: Any, side: Optional[str]) -> tuple:
+        """UNROUNDED ``(mae, mfe)`` as positive fractions of the entry price.
+
+        Long: MAE = (entry - low)/entry, MFE = (high - entry)/entry. Short: the
+        two swap. Both are clamped at 0. ``(nan, nan)`` (CONSTRAINT #4) when
+        the side is not ``'long'``/``'short'``, the entry price is missing,
+        non-finite or below ``_DEGENERATE_EXCURSION``, or either extreme is
+        missing/non-finite. Single source of excursion math for
+        ``calculate_edge_ratio``, ``evaluate_portfolio`` and the (rounded,
+        public) ``calculate_excursion_metrics``.
+        """
+        nan = float("nan")
+        if side not in ("long", "short"):
+            return nan, nan
+        try:
+            entry_px = float(entry_price)
+            hi = float(high_price)
+            lo = float(low_price)
+        except (TypeError, ValueError):
+            return nan, nan
+        if not (math.isfinite(entry_px) and math.isfinite(hi) and math.isfinite(lo)):
+            return nan, nan
+        if entry_px < _DEGENERATE_EXCURSION:
+            return nan, nan
+        up = (hi - entry_px) / entry_px
+        down = (entry_px - lo) / entry_px
+        if side == "long":
+            return max(0.0, down), max(0.0, up)
+        return max(0.0, up), max(0.0, down)
+
+    # -- hold-window alignment ------------------------------------------------
+    #
+    # ONE rule, shared by calculate_edge_ratio and evaluate_portfolio:
+    #   * Trade timestamps: an aware value is converted to UTC; a naive value
+    #     IS UTC (this repo's ledger convention). Both become naive UTC.
+    #   * Intraday bars: the index is put in naive UTC too (aware -> UTC; naive
+    #     is assumed UTC) and the hold is sliced on the exact timestamps.
+    #   * Daily bars: each bar is keyed by its exchange calendar date and each
+    #     trade timestamp is mapped to its America/New_York calendar date, then
+    #     the bars from the entry date through the exit date (inclusive) are
+    #     used. A 20:30 ET fill is 00:30 UTC the NEXT day; keying by the UTC
+    #     date would drop the real entry-day bar.
+
+    @staticmethod
+    def _to_naive_utc(ts: Any) -> pd.Timestamp:
+        """Aware -> converted to UTC; naive -> taken as UTC. Returns naive."""
+        t = pd.Timestamp(ts)
+        if t.tzinfo is not None:
+            t = t.tz_convert("UTC").tz_localize(None)
+        return t
+
+    @staticmethod
+    def _exchange_date(ts_naive_utc: pd.Timestamp) -> pd.Timestamp:
+        """America/New_York calendar date (midnight, naive) of a naive-UTC stamp.
+
+        A value at exactly 00:00:00 is a DATE-ONLY value (a ``date``, a
+        ``"YYYY-MM-DD"`` string, or a ledger row stored at midnight), not a
+        UTC instant, and keeps its own date -- otherwise every date-only input
+        would shift back to the previous New York day. (A real fill at exactly
+        00:00:00.000000 UTC is 19:00/20:00 ET, at or past the end of extended
+        hours.)
+        """
+        t = pd.Timestamp(ts_naive_utc)
+        if t == t.normalize():
+            return t
+        return t.tz_localize("UTC").tz_convert(_EXCHANGE_TZ).tz_localize(None).normalize()
+
+    @staticmethod
+    def _is_daily_index(index: pd.DatetimeIndex) -> bool:
+        """True when ``index`` holds daily (one-per-session) bars.
+
+        Two or more distinct stamps: daily when the median spacing between
+        consecutive bars is >= ``_DAILY_MIN_SPACING`` (20h), whatever the
+        time of day the vendor stamps them at (00:00, 05:00 UTC = New York
+        midnight, 16:00 close...). Weekends/holidays only widen the spacing.
+        A single bar has no spacing: daily only when stamped at midnight in
+        its own timezone (or, for an aware index, at New York midnight).
+        """
+        try:
+            if len(index) == 0:
+                return False
+            uniq = index.unique().sort_values()
+            if len(uniq) >= 2:
+                spacing = pd.Series(uniq[1:] - uniq[:-1]).median()
+                return bool(spacing >= _DAILY_MIN_SPACING)
+            if bool((uniq == uniq.normalize()).all()):
+                return True
+            if uniq.tz is not None:
+                ny = uniq.tz_convert(_EXCHANGE_TZ)
+                return bool((ny == ny.normalize()).all())
+            return False
+        except Exception:  # noqa: BLE001 - unknown index shape: treat as intraday (exact slice)
+            return False
+
+    @staticmethod
+    def _daily_bar_dates(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+        """Exchange calendar date (naive midnight) of each daily bar.
+
+        Naive index: the stamp's own date. Aware index stamped at midnight in
+        its own timezone (e.g. UTC-midnight date labels): that date. Any other
+        aware index (e.g. 05:00 UTC = New York midnight, 21:00 UTC = the
+        16:00 ET close): converted to America/New_York first.
+        """
+        if index.tz is None:
+            return index.normalize()
+        if bool((index == index.normalize()).all()):
+            return index.tz_localize(None).normalize()
+        return index.tz_convert(_EXCHANGE_TZ).tz_localize(None).normalize()
+
+    @classmethod
+    def _hold_period_bars(
+        cls, history_df: pd.DataFrame, entry_date: Any, exit_date: Any
+    ) -> tuple:
+        """Bars covering a hold, plus how they were chosen.
+
+        Returns ``(hold_period, bars, entry_utc, exit_utc)``: ``bars`` is
+        ``"daily"`` or ``"intraday"``; ``entry_utc``/``exit_utc`` are the trade
+        timestamps as naive UTC. The single place where the history index's
+        timezone, the trade timestamps and the slice are aligned (see the rule
+        above) -- ``calculate_edge_ratio`` and ``evaluate_portfolio`` both call
+        it so they cannot drift.
+
+        Daily bars: entry date .. exit date inclusive. Honest limitation: a
+        daily bar's High/Low covers the whole session, so the entry-day and
+        exit-day bars can include prices from before the entry fill / after
+        the exit fill -- the excursion is "over the sessions the trade was
+        held", not the exact hold. No bar after the exit date is ever used.
+        """
+        if not isinstance(history_df.index, pd.DatetimeIndex):
+            history_df = history_df.copy()
+            history_df.index = pd.to_datetime(history_df.index)
+        if not history_df.index.is_monotonic_increasing:
+            history_df = history_df.sort_index()
+
+        entry_utc = cls._to_naive_utc(entry_date)
+        exit_utc = cls._to_naive_utc(exit_date)
+
+        if cls._is_daily_index(history_df.index):
+            bar_dates = cls._daily_bar_dates(history_df.index)
+            entry_day = cls._exchange_date(entry_utc)
+            exit_day = cls._exchange_date(exit_utc)
+            mask = (bar_dates >= entry_day) & (bar_dates <= exit_day)
+            return history_df[np.asarray(mask)], "daily", entry_utc, exit_utc
+
+        if history_df.index.tz is not None:
+            history_df = history_df.copy()
+            history_df.index = history_df.index.tz_convert(None)  # naive UTC
+        return history_df.loc[entry_utc:exit_utc], "intraday", entry_utc, exit_utc
+
+    @classmethod
+    def _slice_hold_period(
+        cls, history_df: pd.DataFrame, entry_ts: Any, exit_ts: Any
+    ) -> pd.DataFrame:
+        """Bars covering a hold (see ``_hold_period_bars``)."""
+        return cls._hold_period_bars(history_df, entry_ts, exit_ts)[0]
+
     def calculate_edge_ratio(
         self,
         history_df: pd.DataFrame,
@@ -107,12 +330,27 @@ class EvaluationEngine:
         exit_date: Any,
         symbol: Optional[str] = None,
         intraday_provider: Optional[Any] = None,
+        side: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Calculates Maximum Favorable Excursion (MFE) and Maximum Adverse Excursion (MAE),
         normalizing MFE against MAE to output the Edge Ratio.
         Logs standard deviation of returns alongside the Edge Ratio as structured JSON.
         MAE is always reported as a POSITIVE number representing the magnitude of adverse move.
+
+        Side-aware: ``side`` (``long``/``short``, or ``BUY``/``SELL``; None =
+        long, the historical default) picks the direction. Long: MFE =
+        (max High - entry)/entry, MAE = (entry - min Low)/entry. Short: MFE =
+        (entry - min Low)/entry, MAE = (max High - entry)/entry. An
+        unrecognized side gives NaN MFE/MAE (direction unknown).
+
+        Edge Ratio is NaN (never a proxy) when MFE or MAE is NaN or MAE <
+        1e-12; ``Return Std Dev`` is NaN with fewer than two returns.
+
+        Hold window: daily bars are taken by calendar day, entry day through
+        exit day inclusive (see ``_slice_hold_period`` for the disclosed
+        limitation: those days' High/Low can include prices outside the exact
+        hold).
 
         Opt-in intraday-hourly excursion (Phase-1 audit item B2,
         ``settings.EXCURSION_INTRADAY_ENABLED``): when the setting is True AND
@@ -130,21 +368,15 @@ class EvaluationEngine:
             return {"MFE": np.nan, "MAE": np.nan, "Edge Ratio": np.nan, "Return Std Dev": np.nan}
 
         try:
-            # Ensure index is datetime-like
-            if not isinstance(history_df.index, pd.DatetimeIndex):
-                history_df = history_df.copy()
-                history_df.index = pd.to_datetime(history_df.index)
+            norm_side = self._normalize_trade_side(side)
 
-            # Strip timezones for naive date comparison
-            if history_df.index.tz is not None:
-                history_df = history_df.copy()
-                history_df.index = history_df.index.tz_convert(None)  # F-06: tz_localize raises TypeError on tz-aware index
-
-            entry_ts = pd.to_datetime(entry_date).tz_localize(None)
-            exit_ts = pd.to_datetime(exit_date).tz_localize(None)
-
-            # Slice history during the hold period (inclusive)
-            hold_period = history_df.loc[entry_ts:exit_ts]
+            # One shared alignment rule (see _hold_period_bars): trade
+            # timestamps become naive UTC (naive input IS UTC); daily bars are
+            # taken by America/New_York session date, entry date .. exit date
+            # inclusive; intraday bars are sliced on exact naive-UTC stamps.
+            hold_period, bars_used, entry_ts, exit_ts = self._hold_period_bars(
+                history_df, entry_date, exit_date
+            )
 
             intraday_hold_period = self._maybe_fetch_intraday_hold_period(
                 symbol=symbol,
@@ -154,6 +386,7 @@ class EvaluationEngine:
             )
             if intraday_hold_period is not None:
                 hold_period = intraday_hold_period
+                bars_used = "intraday"
 
             if hold_period.empty:
                 telemetry.warning(f"No pricing data found between {entry_ts} and {exit_ts}.")
@@ -163,24 +396,18 @@ class EvaluationEngine:
             max_high = float(hold_period["High"].max())
             min_low = float(hold_period["Low"].min())
 
-            # MFE and MAE relative to the trade entry price
-            if trade_entry_price > 0:
-                mfe = max(0.0, (max_high - trade_entry_price) / trade_entry_price)
-                mae = max(0.0, (trade_entry_price - min_low) / trade_entry_price)
-            else:
-                mfe = np.nan
-                mae = np.nan
+            # MFE and MAE relative to the trade entry price, by side
+            # (unrounded; NaN when the side/entry/extremes are unusable).
+            if norm_side is None:
+                telemetry.warning(f"Unrecognized trade side {side!r}: MFE/MAE left NaN.")
+            mae, mfe = self._excursions(trade_entry_price, max_high, min_low, norm_side)
 
-            # Normalize MFE by MAE to calculate Edge Ratio
-            if mae > 0:
-                edge_ratio = mfe / mae
-            else:
-                # Avoid division by zero: if MFE is positive but MAE is 0, return high default proxy
-                edge_ratio = mfe / 1e-6 if mfe > 0 else 0.0
+            # Normalize MFE by MAE to calculate Edge Ratio (NaN when undefined).
+            edge_ratio = self._edge_ratio_from(mfe, mae)
 
-            # Calculate returns standard deviation during the hold period
+            # Return std dev over the hold; NaN (not 0.0) with < 2 returns.
             pct_returns = hold_period["Close"].pct_change().dropna()
-            std_dev = float(pct_returns.std()) if len(pct_returns) > 1 else 0.0
+            std_dev = float(pct_returns.std()) if len(pct_returns) > 1 else float("nan")
 
             # Log metrics as structured JSON telemetry
             # "symbol" (logging only; None when the caller did not pass one)
@@ -195,7 +422,13 @@ class EvaluationEngine:
                 "mfe": float(mfe) if not pd.isna(mfe) else None,
                 "mae": float(mae) if not pd.isna(mae) else None,
                 "edge_ratio": float(edge_ratio) if not pd.isna(edge_ratio) else None,
-                "std_dev_returns": float(std_dev)
+                # None, never a bare NaN token (invalid JSON).
+                "std_dev_returns": float(std_dev) if not pd.isna(std_dev) else None,
+                # Direction the excursion was measured in, and the bar
+                # resolution ("daily" = whole calendar days entry..exit
+                # inclusive, so extremes can fall outside the exact hold).
+                "side": norm_side,
+                "bars": bars_used,
             }
             telemetry.info(json.dumps(log_payload))
 
@@ -203,7 +436,7 @@ class EvaluationEngine:
                 "MFE": float(mfe) if not pd.isna(mfe) else np.nan,
                 "MAE": float(mae) if not pd.isna(mae) else np.nan,
                 "Edge Ratio": float(edge_ratio) if not pd.isna(edge_ratio) else np.nan,
-                "Return Std Dev": float(std_dev)
+                "Return Std Dev": float(std_dev) if not pd.isna(std_dev) else np.nan,
             }
 
         except Exception as e:
@@ -229,22 +462,14 @@ class EvaluationEngine:
         try:
             if pd.isna(entry_price) or entry_price <= 0:
                 return float('nan'), float('nan')
-
-            if position_type == 'long':
-                # MAE: how far price fell below entry — positive loss magnitude
-                mae = (entry_price - low_price)  / entry_price   # always >= 0
-                # MFE: how far price rose above entry — positive gain magnitude
-                mfe = (high_price  - entry_price) / entry_price  # always >= 0
-            else:  # short position
-                # Adverse move is price rising above entry
-                mae = (high_price  - entry_price) / entry_price
-                # Favorable move is price falling below entry
-                mfe = (entry_price - low_price)  / entry_price
-
-            # Clamp to zero — excursion magnitudes cannot be negative
-            mae = max(0.0, mae)
-            mfe = max(0.0, mfe)
-
+            side = 'long' if position_type == 'long' else 'short'
+            mae, mfe = self._excursions(entry_price, high_price, low_price, side)
+            if math.isnan(mae) or math.isnan(mfe):
+                return float('nan'), float('nan')
+            # Public surface keeps its historical 4-dp rounding (display /
+            # back-compat). Internal callers that need an Edge Ratio use the
+            # unrounded _excursions() -- rounding first turned an MAE below
+            # 0.00005 into 0 (Edge Ratio NaN) and skewed small-MAE ratios.
             return round(mae, 4), round(mfe, 4)
         except Exception as e:
             logger.error(f"Error calculating excursion metrics: {e}")
@@ -464,12 +689,37 @@ class EvaluationEngine:
         """
         Calculates total open risk ("Portfolio Heat") across all positions.
         Used to trigger the dynamic execution halt.
+
+        ``heat = Σ(|position_size| × stop_loss_pct) / Σ|position_size|`` over
+        the rows that hold a position (``position_size != 0``) -- the
+        value-weighted per-position stop/VaR of the book actually held.
+
+        * a missing ``position_size``/``stop_loss_pct`` column -> NaN;
+        * any NaN ``position_size`` -> NaN: the holdings (or a held position's
+          price) are unknown, so the book cannot be measured. The caller sizes
+          rows from real holdings and writes NaN when it cannot read them
+          (``pipeline/production_steps.py::_apply_real_position_sizes``);
+        * no held position (every ``position_size`` is 0) -> 0.0, a measured
+          "no open risk";
+        * a held position with no stop measure (NaN ``stop_loss_pct``) -> NaN
+          (its risk cannot be counted; dropping it from the sum while keeping
+          it in the denominator used to understate heat).
+
+        A row that holds nothing contributes nothing, whatever its stop. Before
+        2026-11 every universe row was given a fabricated $10,000 position, so
+        "heat" was the universe-average VaR, not the portfolio's (plan
+        ``.claude/scoring_parity_and_input_defaults_implementation_plan.md``
+        Phase 2 item 5).
         """
         try:
             if 'position_size' not in positions_df.columns or 'stop_loss_pct' not in positions_df.columns:
                 return float('nan')
 
-            total_capital = positions_df['position_size'].sum()
+            sizes = pd.to_numeric(positions_df['position_size'], errors='coerce').astype(float)
+            if sizes.isna().any():
+                return float('nan')
+            held = sizes.abs() > 0
+            total_capital = float(sizes[held].abs().sum())
             if total_capital == 0:
                 # Genuinely zero capital deployed (a watchlist-only/no-holdings
                 # cycle) is a measured "no open risk", not missing data --
@@ -480,9 +730,15 @@ class EvaluationEngine:
                 # really can't compute anything and stay NaN.
                 return 0.0
 
-            # Open Risk per position = Position Size * Stop Loss Penalty
-            positions_df['open_risk'] = positions_df['position_size'] * positions_df['stop_loss_pct']
-            total_portfolio_risk = positions_df['open_risk'].sum()
+            stops = pd.to_numeric(positions_df['stop_loss_pct'], errors='coerce').astype(float)[held]
+            if stops.isna().any():
+                return float('nan')
+
+            # Open Risk per held position = |Position Size| * Stop Loss Penalty
+            open_risk = sizes[held].abs() * stops
+            positions_df['open_risk'] = 0.0
+            positions_df.loc[held, 'open_risk'] = open_risk
+            total_portfolio_risk = float(open_risk.sum())
 
             portfolio_heat = total_portfolio_risk / total_capital
             return round(portfolio_heat, 4)
@@ -678,31 +934,26 @@ class EvaluationEngine:
                             history_df = None
 
                         if history_df is not None and not history_df.empty:
-                            history_df = history_df.copy()
-                            if not isinstance(history_df.index, pd.DatetimeIndex):
-                                history_df.index = pd.to_datetime(history_df.index)
-                            
-                            # Naive datetimes comparison
-                            history_df.index = history_df.index.tz_localize(None)
-                            naive_entry = entry_ts.tz_localize(None) if entry_ts.tzinfo else entry_ts
-                            naive_exit = exit_ts.tz_localize(None) if exit_ts.tzinfo else exit_ts
-                            
-                            hold_period = history_df.loc[naive_entry:naive_exit]
+                            # Same alignment + slice as calculate_edge_ratio
+                            # (_hold_period_bars): naive-UTC trade stamps,
+                            # daily bars by New York session date entry..exit
+                            # inclusive, intraday bars on exact UTC stamps.
+                            hold_period = self._hold_period_bars(history_df, entry_ts, exit_ts)[0]
                             if not hold_period.empty:
                                 max_high = float(hold_period['High'].max())
                                 min_low = float(hold_period['Low'].min())
-                                position_type = str(latest_trade['side']).lower().strip()
-                                
-                                mae, mfe = self.calculate_excursion_metrics(
+                                position_type = self._normalize_trade_side(latest_trade['side'])
+
+                                # UNROUNDED excursions (identical to
+                                # calculate_edge_ratio); NaN for an unknown
+                                # direction -- never guessed.
+                                mae, mfe = self._excursions(
                                     entry_price, max_high, min_low, position_type
                                 )
-                                
-                                # Edge Ratio calculation
-                                if mae > 0:
-                                    edge_ratio = mfe / mae
-                                else:
-                                    edge_ratio = mfe / 1e-6 if mfe > 0 else 0.0
-                                
+
+                                # Edge Ratio: NaN when MAE < 1e-12 or either is NaN.
+                                edge_ratio = self._edge_ratio_from(mfe, mae)
+
                                 # Realized Slippage
                                 arrival_price = float(row.get('Price', entry_price))
                                 slippage = self.calculate_realized_slippage(entry_price, arrival_price)
@@ -732,21 +983,43 @@ class EvaluationEngine:
             df[col] = df.index.map(lambda idx: eval_results.get(idx, {}).get(col, np.nan))
 
         # 2. Evaluate Portfolio Heat against Max Thresholds
+        # No position_size column = the caller did not say what is held:
+        # unknown holdings -> NaN (heat NaN), never a fabricated $10,000 per
+        # row. No VaR column = no stop measure -> NaN, never an invented 5%.
         if 'position_size' not in df.columns:
-            df['position_size'] = 10000.0 
+            df['position_size'] = np.nan
         if 'stop_loss_pct' not in df.columns:
             if 'VaR 95' in df.columns:
                 df['stop_loss_pct'] = df['VaR 95'].abs()
             elif 'VaR_95' in df.columns:
                 df['stop_loss_pct'] = df['VaR_95'].abs()
             else:
-                df['stop_loss_pct'] = 0.05
+                df['stop_loss_pct'] = np.nan
 
         portfolio_heat = self.calculate_portfolio_heat(df)
+        # NaN (-> JSON null) when heat cannot be computed; never a fabricated 0.0.
         df['Portfolio_Heat'] = portfolio_heat
 
         # SYSTEMIC HALT LOGIC
-        if portfolio_heat > self.max_portfolio_heat:
+        # Explicit neutral for an unmeasured heat: NaN does NOT trigger the
+        # halt (what `nan > limit` always did). Kept deliberately after heat
+        # became holdings-based (plan Phase 2 item 5): heat is NaN when the
+        # paper ledger cannot be read or a held position cannot be priced or
+        # stopped, and failing closed there would rewrite EVERY BUY to
+        # "AVOID (HEAT LIMIT)" on a ledger read error -- a universe-wide halt
+        # on missing data. New paper entries stay gated by the order-time
+        # PreTradeRiskGate (execution/risk_gate.py: its portfolio-heat check
+        # runs on the paper broker's own positions and equity); the WARNING
+        # below makes the unmeasured cycle visible.
+        heat_measured = portfolio_heat is not None and not (
+            isinstance(portfolio_heat, float) and math.isnan(portfolio_heat)
+        )
+        if not heat_measured:
+            logger.warning(
+                "Portfolio heat unmeasured this cycle (NaN); the heat-limit halt "
+                "is not applied (unchanged behaviour)."
+            )
+        if heat_measured and portfolio_heat > self.max_portfolio_heat:
             logger.critical(f"🛑 PORTFOLIO HEAT BREACH: {portfolio_heat*100:.2f}% exceeds {self.max_portfolio_heat*100:.2f}% limit. Halting new trade allocations.")
             if 'Action Signal' in df.columns:
                 df['Action Signal'] = df['Action Signal'].apply(
@@ -780,14 +1053,23 @@ class EvaluationEngine:
                     port_sector_weights, bench_weights, port_sector_returns, bench_returns
                 )
 
-                df['BF_Allocation'] = df['sector'].map(bf_df['BF_Allocation']).fillna(0.0).round(4)
-                df['BF_Selection'] = df['sector'].map(bf_df['BF_Selection']).fillna(0.0).round(4)
-                df['BF_Interaction'] = df['sector'].map(bf_df['BF_Interaction']).fillna(0.0).round(4)
+                # A row whose sector has no attribution (NaN sector) stays
+                # NaN, not a fabricated 0.0 effect.
+                df['BF_Allocation'] = df['sector'].map(bf_df['BF_Allocation']).round(4)
+                df['BF_Selection'] = df['sector'].map(bf_df['BF_Selection']).round(4)
+                df['BF_Interaction'] = df['sector'].map(bf_df['BF_Interaction']).round(4)
         else:
-            logger.warning("Missing sector or benchmark data. Defaulting Brinson-Fachler to 0.")
-            df['BF_Allocation'] = 0.0
-            df['BF_Selection'] = 0.0
-            df['BF_Interaction'] = 0.0
+            # No sector column or no benchmark: attribution is unavailable,
+            # not zero. NaN (-> JSON null), never an invented 0.0 effect.
+            # (The zero-capital branch above is different: a measured "no
+            # capital deployed" keeps its 0.0.)
+            logger.info(
+                "Brinson-Fachler attribution unavailable (no sector column or no "
+                "sector benchmark supplied); BF_* left NaN."
+            )
+            df['BF_Allocation'] = np.nan
+            df['BF_Selection'] = np.nan
+            df['BF_Interaction'] = np.nan
 
         # 5. Evaluate Tail Dependency Risk (CoVaR Proxy)
         var_key = 'VaR 95' if 'VaR 95' in df.columns else 'VaR_95' if 'VaR_95' in df.columns else None

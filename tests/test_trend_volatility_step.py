@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import data_engine
 from data_engine import MockDataEngine
 from macro_engine import MacroEngine
 from main_orchestrator import EngineContext
@@ -29,12 +30,51 @@ from pipeline.context import RunContext
 from pipeline.production_steps import TrendVolatilityStep
 
 
+#: Pinned "now" for the FRED staleness bound (data_engine.
+#: FRED_MAX_OBSERVATION_AGE_DAYS): the dated fakes below are relative to it,
+#: so the result does not depend on the day the suite runs. A real fredapi
+#: Series is always dated; an undated one is rejected (fail closed).
+PINNED_NOW = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+#: The newest monthly observation date a just-published release carries.
+LATEST_MONTH = "2026-10-01"
+
+
+@pytest.fixture(autouse=True)
+def _pin_now(monkeypatch):
+    monkeypatch.setattr(data_engine, "_utc_now", lambda: PINNED_NOW)
+
+
+def _monthly(values, end=LATEST_MONTH):
+    """A FRED monthly series (dated the 1st) whose newest row is ``end``."""
+    return pd.Series(list(values), index=pd.date_range(end=end, periods=len(values), freq="MS"))
+
+
+def _fred_order(series, limit=None, sort_order="asc"):
+    """Like FRED's series/observations: ``sort_order`` (default ``asc``)
+    then ``limit`` rows of that order, returned in API order."""
+    rows = series.sort_index()
+    if sort_order == "desc":
+        rows = rows.iloc[::-1]
+    if limit is not None:
+        rows = rows.iloc[: int(limit)]
+    return rows
+
+
 class _FakeFred:
     def __init__(self, series_map=None):
         self._series_map = series_map or {}
+        self._raise_on = set()
 
-    def get_series(self, series_id, limit=None):
-        return self._series_map.get(series_id, pd.Series(dtype=float))
+    def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
+        """fredapi's real signature; FRED series/observations semantics
+        (ascending by date unless ``sort_order='desc'``; ``limit`` applied
+        after that ordering) via ``_fred_order``."""
+        if series_id in self._raise_on:
+            raise RuntimeError(f"FRED unavailable for {series_id}")
+        return _fred_order(
+            self._series_map.get(series_id, pd.Series(dtype=float)),
+            kwargs.get("limit"), kwargs.get("sort_order", "asc"),
+        )
 
 
 class _FakeEngineWithFred:
@@ -59,7 +99,7 @@ def _short_ohlcv(n: int, seed: int = 1) -> pd.DataFrame:
 
 
 def _make_ctx(symbols, tech_raw) -> RunContext:
-    fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.15])})
+    fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
     me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
     macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
     return RunContext(
@@ -100,9 +140,14 @@ class TestTrendVolOneSurvivesInsufficientGarchHistory:
         # The options-only outputs are no longer produced at all.
         for gone in ("VRP", "True_IVR", "Realized_Vol_Rank", "Option_Strategy_Matrix"):
             assert gone not in result
-        # Indicators independent of GARCH must still be real, finite floats
+        # Indicators independent of GARCH are still present as real floats
         # -- proving the rest of the per-ticker computation actually ran.
-        for key in ("Aroon_Oscillator", "Coppock_Curve", "Chandelier_Long", "Chandelier_Short"):
+        # Under 22 bars trend_indicators reports Aroon Oscillator as NaN
+        # ("not measured"; scoring-parity Phase 2, reason A2 -- a 0.0 scored
+        # as "choppy -15") and keeps its documented 0.0 "unavailable"
+        # sentinel for Coppock and the Chandelier stops.
+        assert math.isnan(result["Aroon_Oscillator"])
+        for key in ("Coppock_Curve", "Chandelier_Long", "Chandelier_Short"):
             assert math.isfinite(result[key]), f"{key} should still be computed"
 
     def test_garch_term_structures_extras_has_no_entry_for_the_short_ticker(self):

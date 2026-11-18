@@ -145,19 +145,23 @@ class TestGrahamNumber:
 # ============================================================================
 
 class TestGordonFairValueEdgeCases:
-    def test_nan_growth_rate_treated_as_zero(self):
+    # 2026-11-18: an unmeasured growth rate gives NO fair value, rather than
+    # one priced on an assumed 0% growth (CONSTRAINT #4; display-only column).
+    def test_nan_growth_rate_is_not_computable(self):
         pe = ProcessingEngine()
         pe.required_return_rate = 0.10
-        result = pe.calculate_gordon_fair_value(100.0, 0.05, float("nan"))
-        expected = round((100.0 * 0.05 * 1.0) / 0.10, 2)
-        assert math.isclose(result, expected, rel_tol=1e-5)
+        assert math.isnan(pe.calculate_gordon_fair_value(100.0, 0.05, float("nan")))
 
-    def test_none_growth_rate_treated_as_zero(self):
+    def test_none_growth_rate_is_not_computable(self):
         pe = ProcessingEngine()
         pe.required_return_rate = 0.10
-        result = pe.calculate_gordon_fair_value(100.0, 0.05, None)
-        expected = round((100.0 * 0.05 * 1.0) / 0.10, 2)
-        assert math.isclose(result, expected, rel_tol=1e-5)
+        assert math.isnan(pe.calculate_gordon_fair_value(100.0, 0.05, None))
+
+    def test_measured_zero_growth_is_still_computed(self):
+        pe = ProcessingEngine()
+        pe.required_return_rate = 0.10
+        result = pe.calculate_gordon_fair_value(100.0, 0.05, 0.0)
+        assert math.isclose(result, round((100.0 * 0.05) / 0.10, 2), rel_tol=1e-5)
 
     def test_growth_exactly_at_cap_boundary(self):
         """g_raw exactly equal to r - 0.01 should NOT be further reduced."""
@@ -396,6 +400,119 @@ class TestCalculateFundamentalMetrics:
         row = result["AAPL"]
         assert row["Symbol"] == "AAPL"
         assert row["sector"] == "Technology"
+
+    # -- NaN is truthy / 0 is falsy: no `x or 0` on numeric fundamentals ------
+
+    @pytest.mark.parametrize("missing", [None, float("nan"), float("inf")])
+    def test_unreported_pe_pb_never_become_a_zero_multiple(self, engine, missing):
+        """None/NaN/inf P/E and P/B: the P/E column is NaN (never 0.0), the
+        value/earnings-yield factor inputs are NaN, and the ticker is kept."""
+        dto = _fund_dto(pe_ratio=missing, pb_ratio=missing)
+        row = engine.calculate_fundamental_metrics({"AAPL": dto})["AAPL"]
+        assert math.isnan(row["P/E"])
+        assert math.isnan(row["book_to_market"])
+        assert math.isnan(row["earnings_yield"])
+
+    @pytest.mark.parametrize("missing", [None, float("nan")])
+    def test_unreported_pe_does_not_score_graham_as_cheap(self, engine, missing):
+        """A missing multiple must not lift the Graham value above price (the
+        'undervalued' +10 in the quality score): with a measured EPS/BV the
+        Graham value is identical whether PE/PB are missing or not reported
+        as 0."""
+        base = engine.calculate_fundamental_metrics({"A": _fund_dto(pe_ratio=0.0, pb_ratio=0.0)})["A"]
+        row = engine.calculate_fundamental_metrics({"A": _fund_dto(pe_ratio=missing, pb_ratio=missing)})["A"]
+        assert row["Graham Num"] == pytest.approx(base["Graham Num"])
+        assert row["Quality Score"] == base["Quality Score"]
+
+    def test_nan_eps_with_pe_reverse_engineers_instead_of_skipping(self, engine):
+        """EPS is NaN when unreported. NaN fails every `<= 0` guard, so the
+        P/E reverse-engineering used to be skipped; now it is applied."""
+        dto = _fund_dto(pe_ratio=20.0, pb_ratio=8.0, eps_trailing=None, book_value=None, price=100.0)
+        row = engine.calculate_fundamental_metrics({"A": dto})["A"]
+        assert math.isfinite(row["Graham Num"])
+
+    def test_reit_with_nan_eps_does_not_get_a_floor_eps(self, engine):
+        """max(0.01, nan) == 0.01 used to fabricate a tiny EPS in REIT/BDC
+        branches (all-missing gave ~$0.047). With nothing to derive from the
+        valuation is NaN (CONSTRAINT #4), for NaN and 0 "missing" alike."""
+        from research_engine import AdvancedResearchEngine
+        r = AdvancedResearchEngine().calculate_sector_adjusted_valuation(
+            sector="REIT", pe=float("nan"), pb=float("nan"),
+            book_value=float("nan"), eps=float("nan"), price=float("nan"),
+        )
+        assert math.isnan(r)
+        assert math.isnan(AdvancedResearchEngine().calculate_sector_adjusted_valuation(
+            sector="REIT", pe=0.0, pb=0.0, book_value=0.0, eps=0.0, price=0.0,
+        ))
+
+    def test_loss_making_reit_without_pe_graham_num_is_nan_and_not_cheap(self, engine):
+        """Reported-loss REIT, no usable P/E: Graham Num is NaN (not a floored
+        dollar figure) and the +10 'undervalued' quality bump does not fire."""
+        dto = _fund_dto(sector="Real Estate", pe_ratio=None, pb_ratio=None,
+                        eps_trailing=-2.0, book_value=10.0, price=5.0)
+        row = engine.calculate_fundamental_metrics({"R": dto})["R"]
+        assert math.isnan(row["Graham Num"])
+        assert row["Quality Score"] == 50  # yield 2%, beta 1.1: no bonus applies
+
+    def test_debt_to_equity_nan_is_unreported_and_zero_is_measured(self, engine):
+        """`x/100 if x`: NaN (truthy) leaked NaN/100 and a measured 0 (falsy)
+        was read as missing. The quality-factor fallback (-D/E, used only when
+        no profitability metric is present) exposes the difference."""
+        no_prof = {"returnOnEquity": None, "operatingMargins": None, "grossMargins": None}
+        nan_row = engine.calculate_fundamental_metrics(
+            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": float("nan")})})["A"]
+        none_row = engine.calculate_fundamental_metrics(
+            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": None})})["A"]
+        zero_row = engine.calculate_fundamental_metrics(
+            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": 0.0})})["A"]
+        pos_row = engine.calculate_fundamental_metrics(
+            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": 150.0})})["A"]
+        assert math.isnan(nan_row["quality_factor_score"])
+        assert math.isnan(none_row["quality_factor_score"])
+        assert zero_row["quality_factor_score"] == 0.0   # debt-free is measured, not missing
+        assert pos_row["quality_factor_score"] == pytest.approx(-1.5)
+
+    def test_zero_institutional_change_is_kept_and_nan_falls_through(self, engine):
+        """First MEASURED candidate wins: a real 0.0 net-insider reading is
+        kept (was skipped by `or`), a NaN one defers to the next candidate."""
+        base = {"heldPercentInstitutions": 0.5}
+        zero = engine.calculate_fundamental_metrics({"A": _fund_dto(extra_info={
+            **base, "netPercentInsiderShares": 0.0, "netPercentInstitutionsSharesOut": 0.2})})["A"]
+        nan = engine.calculate_fundamental_metrics({"A": _fund_dto(extra_info={
+            **base, "netPercentInsiderShares": float("nan"), "netPercentInstitutionsSharesOut": 0.2})})["A"]
+        ref = engine.research_engine.calculate_institutional_velocity
+        assert zero["Institutional Velocity"] == pytest.approx(ref(0.5, 0.0))
+        assert nan["Institutional Velocity"] == pytest.approx(ref(0.5, 0.2))
+        assert zero["Institutional Velocity"] != pytest.approx(nan["Institutional Velocity"])
+
+    def test_nan_regular_market_price_falls_back_to_previous_close(self, engine):
+        # NaN is truthy: `a or b` used to pick the NaN and block the measured
+        # previousClose.
+        dto = _fund_dto(price=150.0)
+        dto.raw_info["regularMarketPrice"] = float("nan")
+        dto.raw_info["previousClose"] = 148.0
+        result = engine.calculate_fundamental_metrics({"AAPL": dto})
+        assert result["AAPL"]["Price_Fund"] == 148.0
+
+    def test_nan_candidates_fall_through_to_dto_price(self, engine):
+        dto = _fund_dto(price=150.0)
+        dto.raw_info["regularMarketPrice"] = float("nan")
+        dto.raw_info["previousClose"] = 0.0
+        result = engine.calculate_fundamental_metrics({"AAPL": dto})
+        assert result["AAPL"]["Price_Fund"] == 150.0
+
+    def test_all_prices_missing_is_nan_not_zero_and_ticker_kept(self, engine):
+        dto = _fund_dto(price=None)
+        dto.raw_info["regularMarketPrice"] = float("nan")
+        dto.raw_info["previousClose"] = None
+        result = engine.calculate_fundamental_metrics({"AAPL": dto})
+        assert "AAPL" in result  # per-ticker try/except must not drop it
+        assert math.isnan(result["AAPL"]["Price_Fund"])
+        # compile_dashboard falls back to the technical price for NaN.
+        df = engine.compile_dashboard(
+            {"AAPL": {"Price_Tech": 99.0}}, result, {"Regime": "RISK ON"}
+        )
+        assert df[df["Symbol"] == "AAPL"].iloc[0]["Price"] == 99.0
 
     def test_none_dto_is_skipped(self, engine):
         dtos = {"AAPL": _fund_dto(), "MISSING": None}

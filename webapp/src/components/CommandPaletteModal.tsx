@@ -39,7 +39,7 @@ interface CommandPaletteModalProps {
 /** Real, in-app routes only — never invented paths. Kept in sync with
  *  App.tsx's <Routes> by hand (small, stable list). */
 const NAV_TARGETS: { label: string; path: string }[] = [
-  { label: "Dashboard", path: "/" },
+  { label: "Today", path: "/" },
   { label: "Portfolio", path: "/portfolio" },
   { label: "Activity Feed", path: "/activity" },
   { label: "Agentic Trading", path: "/agentic" },

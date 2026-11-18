@@ -575,13 +575,12 @@ class TestMultiTradeExcursionStressAndCollisionIsolation:
 
         # Trade 4 (Long, Jan 7-8, Entry 112):
         # Window: Jan 7-8. Max High = 120.0, Min Low = 111.0.
-        # calculate_excursion_metrics rounds mae and mfe to 4 decimals:
-        # mfe = round((120 - 112) / 112, 4) = round(0.07142857..., 4) = 0.0714
-        # mae = round((112 - 111) / 112, 4) = round(0.00892857..., 4) = 0.0089
-        # edge = mfe / mae = 0.0714 / 0.0089 = 8.0224719...
-        exp_t4_mfe = round(8.0 / 112.0, 4)
-        exp_t4_mae = round(1.0 / 112.0, 4)
-        exp_t4_edge = exp_t4_mfe / exp_t4_mae
+        # evaluate_portfolio uses UNROUNDED excursions (EvaluationEngine._excursions),
+        # matching calculate_edge_ratio; the old 4-dp rounding gave 8.0224719...
+        # mfe = (120 - 112) / 112, mae = (112 - 111) / 112, edge = 8 / 1 = 8.0
+        exp_t4_mfe = 8.0 / 112.0
+        exp_t4_mae = 1.0 / 112.0
+        exp_t4_edge = 8.0
 
         # Trade 5 (Long, Jan 1-31, Entry 100):
         # Window: Jan 1-31. Max High = 160.0, Min Low = 80.0.
@@ -987,7 +986,10 @@ class TestDegenerateExcursionBoundaryConditions:
         assert rec["excursion"]["mfe"] == 0.0
         assert "None" not in rec["narrative"]
 
-        # Case B: intraday time where no bars match the hold period slice
+        # Case B: intraday same-day trade on a day that HAS a daily bar. Daily
+        # bars are sliced by calendar day (entry day .. exit day inclusive), so
+        # the midnight-stamped 02-01 bar covers a 12:00 round trip -- it used to
+        # slice empty and report "unavailable" (evaluation_engine fix 2026-11-17).
         intraday_ts = datetime(2026, 2, 1, 12, 0, 0, tzinfo=timezone.utc)
         with session_scope(paper_store.Session) as session:
             session.add(PaperClosedTrade(
@@ -1005,8 +1007,30 @@ class TestDegenerateExcursionBoundaryConditions:
             ))
         rec_intra = composer.compose_trade_retrospective(99921, data_provider={"INSTANT_INTRADAY": history})
         assert rec_intra is not None
-        assert rec_intra["excursion"]["evaluation_status"] == "evaluation data unavailable"
-        assert "Hold-period pricing data missing or insufficient" in rec_intra["excursion"]["reason"]
+        assert rec_intra["excursion"]["evaluation_status"] == "available"
+        assert rec_intra["excursion"]["mae"] == 0.0 and rec_intra["excursion"]["mfe"] == 0.0
+        assert rec_intra["excursion"]["edge_ratio"] is None  # MAE 0: no finite ratio
+
+        # Case C: intraday trade on a day with NO bar -> honestly unavailable.
+        no_bar_ts = datetime(2026, 2, 2, 12, 0, 0, tzinfo=timezone.utc)
+        with session_scope(paper_store.Session) as session:
+            session.add(PaperClosedTrade(
+                trade_id=99922,
+                symbol="INSTANT_NOBAR",
+                side="BUY",
+                qty=10.0,
+                entry_ts=no_bar_ts,
+                entry_price=100.0,
+                exit_ts=no_bar_ts,
+                exit_price=100.0,
+                close_reason="scratch",
+                realized_pnl=0.0,
+                bridge_status="bridged",
+            ))
+        rec_nobar = composer.compose_trade_retrospective(99922, data_provider={"INSTANT_NOBAR": history})
+        assert rec_nobar is not None
+        assert rec_nobar["excursion"]["evaluation_status"] == "evaluation data unavailable"
+        assert "Hold-period pricing data missing or insufficient" in rec_nobar["excursion"]["reason"]
 
     def test_missing_ticker_in_historical_data_provider(
         self, composer: RetrospectiveComposer, paper_store: PaperAccountStore

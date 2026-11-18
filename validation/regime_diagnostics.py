@@ -16,7 +16,27 @@ import pandas as pd
 
 from regime.hmm_regime import HMMRegimeDetector
 
+from validation.metrics import _DEGENERATE_STD
+
 logger = logging.getLogger(__name__)
+
+
+def _finite_or_none(value: Any) -> Optional[float]:
+    """``float(value)`` when it is a finite number, else ``None``."""
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _criterion_sort_key(result: Dict[str, Any], criterion: str) -> Tuple[int, float]:
+    """Sort key ranking measured (finite) AIC/BIC ascending and every
+    unmeasured (None/non-finite) one last -- never compares None to a float."""
+    v = _finite_or_none(result.get(criterion))
+    return (1, 0.0) if v is None else (0, v)
 
 
 def run_walk_forward_evaluation(
@@ -93,7 +113,9 @@ def run_walk_forward_evaluation(
             row_dict[col] = float(window[col].iloc[-1])
 
         for s_idx in range(n_states):
-            row_dict[f"p_state_{s_idx}"] = proba_res.get(f"p_state_{s_idx}", 0.0)
+            # predict_proba returns every p_state_i; a missing one stays None
+            # (NaN in the frame), never a fabricated 0.0 probability.
+            row_dict[f"p_state_{s_idx}"] = proba_res.get(f"p_state_{s_idx}")
 
         records.append(row_dict)
 
@@ -121,6 +143,10 @@ def evaluate_state_performance(
     -------
     Dict[str, Any]
         Dictionary with per-state performance metrics and monotonicity checks.
+        A per-state metric that cannot be measured (fewer than 2 days for the
+        volatility, a volatility/downside deviation below 1e-12, no down days
+        for the Sortino) is ``None`` and its key is listed in that state's
+        ``unavailable_reasons`` -- never a fabricated 0.0.
     """
     if walk_forward_df is None or walk_forward_df.empty:
         raise ValueError("walk_forward_df cannot be empty.")
@@ -131,7 +157,7 @@ def evaluate_state_performance(
     state_metrics: Dict[str, Dict[str, Any]] = {}
     total_days = len(walk_forward_df)
 
-    vols_for_mono: Dict[str, float] = {}
+    vols_for_mono: Dict[str, Optional[float]] = {}
 
     for state_label in states:
         sub = walk_forward_df[walk_forward_df["dominant_label"] == state_label]
@@ -141,31 +167,56 @@ def evaluate_state_performance(
         if count == 0:
             continue
 
+        # Every ratio below is None (JSON null) with a reason when it cannot be
+        # measured -- never a fabricated 0.0 (CONSTRAINT #4). Offline audit
+        # diagnostics only (scripts/audit_regime_model.py); nothing in the live
+        # pipeline reads them.
+        reasons: Dict[str, str] = {}
+
         freq = float(count / max(1, total_days))
         mean_ret = float(np.mean(rets)) * 252
-        vol = float(np.std(rets)) * math.sqrt(252)
+        vol: Optional[float] = None
+        if count >= 2:
+            vol = float(np.std(rets)) * math.sqrt(252)
+        else:
+            reasons["annualized_volatility"] = "fewer_than_2_days"
         vols_for_mono[state_label] = vol
 
-        sharpe = float(mean_ret / vol) if vol > 1e-12 else 0.0
-        sharpe = sharpe if math.isfinite(sharpe) else 0.0
+        sharpe: Optional[float] = None
+        if vol is None:
+            reasons["sharpe_ratio"] = "fewer_than_2_days"
+        elif vol < _DEGENERATE_STD:
+            reasons["sharpe_ratio"] = "degenerate_volatility"
+        else:
+            sharpe = _finite_or_none(mean_ret / vol)
+            if sharpe is None:
+                reasons["sharpe_ratio"] = "non_finite"
 
         # Downside deviation for Sortino
+        sortino: Optional[float] = None
         downside = rets[rets < 0.0]
-        if len(downside) > 0:
-            downside_std = float(np.sqrt(np.mean(downside ** 2))) * math.sqrt(252)
-            sortino = float(mean_ret / downside_std) if downside_std > 1e-12 else 0.0
+        if len(downside) == 0:
+            reasons["sortino_ratio"] = "no_down_days"
         else:
-            sortino = 0.0
-        sortino = sortino if math.isfinite(sortino) else 0.0
+            downside_std = float(np.sqrt(np.mean(downside ** 2))) * math.sqrt(252)
+            if downside_std < _DEGENERATE_STD:
+                reasons["sortino_ratio"] = "degenerate_downside_deviation"
+            else:
+                sortino = _finite_or_none(mean_ret / downside_std)
+                if sortino is None:
+                    reasons["sortino_ratio"] = "non_finite"
 
-        win_rate = float(np.sum(rets > 0.0) / count) if count > 0 else 0.0
+        # count >= 1 here (the empty state was skipped above).
+        win_rate = float(np.sum(rets > 0.0) / count)
 
         # Cumulative max drawdown within state slices
         cum_ret = np.cumprod(1.0 + rets)
         running_max = np.maximum.accumulate(cum_ret)
         running_max_safe = np.maximum(running_max, 1e-12)
         drawdowns = (cum_ret - running_max_safe) / running_max_safe
-        max_dd = float(np.min(drawdowns)) if len(drawdowns) > 0 else 0.0
+        max_dd = _finite_or_none(float(np.min(drawdowns)))
+        if max_dd is None:
+            reasons["max_drawdown"] = "non_finite"
 
         state_metrics[state_label] = {
             "days_count": count,
@@ -176,11 +227,13 @@ def evaluate_state_performance(
             "sortino_ratio": sortino,
             "win_rate": win_rate,
             "max_drawdown": max_dd,
+            "unavailable_reasons": reasons,
         }
 
     # Check volatility monotonicity if standard 3 states exist
+    # Unverifiable (None) unless all three vols were actually measured.
     monotonic_vol = None
-    if "bull" in vols_for_mono and "sideways" in vols_for_mono and "bear" in vols_for_mono:
+    if all(vols_for_mono.get(k) is not None for k in ("bull", "sideways", "bear")):
         monotonic_vol = bool(
             vols_for_mono["bull"] <= vols_for_mono["sideways"] <= vols_for_mono["bear"]
         )
@@ -214,7 +267,8 @@ def compare_model_configurations(
     Returns
     -------
     List[Dict[str, Any]]
-        List of model evaluation results sorted by AIC ascending.
+        List of model evaluation results sorted by AIC ascending; a
+        configuration whose AIC is None (non-finite fit) sorts last.
     """
     if state_counts is None:
         state_counts = [2, 3, 4]
@@ -248,7 +302,7 @@ def compare_model_configurations(
                     f"Model comparison failed for states={n_s}, cov={cov}: {e}"
                 )
 
-    results.sort(key=lambda x: x.get("aic", float("inf")))
+    results.sort(key=lambda x: _criterion_sort_key(x, "aic"))
     return results
 
 
@@ -290,5 +344,12 @@ def select_optimal_model(
     if crit not in ["aic", "bic"]:
         raise ValueError("Criterion must be 'aic' or 'bic'")
         
-    results.sort(key=lambda x: x.get(crit, float("inf")))
-    return results[0]
+    # A configuration whose criterion is None (non-finite fit) is unmeasured:
+    # it can never be selected as "best".
+    measured = [r for r in results if _finite_or_none(r.get(crit)) is not None]
+    if not measured:
+        raise ValueError(
+            f"Model comparison returned no configuration with a finite {crit.upper()}."
+        )
+    measured.sort(key=lambda x: _criterion_sort_key(x, crit))
+    return measured[0]

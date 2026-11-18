@@ -295,7 +295,9 @@ class TestDaemonHeldInFallbackRule:
             tmp_path=tmp_path, monkeypatch=monkeypatch,
         )
         assert ctx.symbols == ["DFLT"]
-        assert ctx.context_extras["robinhood_positions"] == {}
+        # None (not {}): no account snapshot means holdings are unknown, so
+        # StrategyEvalStep writes the Robinhood columns as NaN, not 0.0.
+        assert ctx.context_extras["robinhood_positions"] is None
         assert ctx.context_extras["universe_funnel"]["default_tickers_is_fallback"] is True
 
     def test_held_symbols_still_reach_robinhood_positions(self, tmp_path, monkeypatch):

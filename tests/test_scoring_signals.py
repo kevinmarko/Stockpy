@@ -130,6 +130,36 @@ class TestEdgeGarch:
         assert self._score(edge_ratio=float("nan"), garch_vol=float("nan")).score == 0.0
 
 
+class TestEdgeGarchAbsentColumns:
+    """compute_vectorized's absent-column default changed from
+    ``pd.Series(0.0)`` to NaN (CONSTRAINT #4: "not measured", not a fabricated
+    0.0). Decision-identical: an all-0.0 column and an all-NaN column must
+    give the same scores and explanations as an absent column."""
+
+    def _vec(self, df: pd.DataFrame) -> pd.DataFrame:
+        return EdgeGarchSignal().compute_vectorized(df, _make_context())
+
+    @pytest.mark.parametrize("present", [
+        {},
+        {"garch_vol": [0.10, 0.55, float("nan")]},
+        {"edge_ratio": [1.5, 0.5, float("nan")]},
+    ])
+    def test_absent_column_equals_old_zero_default_and_nan(self, present):
+        n = 3
+        absent = self._vec(pd.DataFrame(present or {"x": range(n)}))
+        filled = {}
+        for col in ("edge_ratio", "garch_vol"):
+            if col not in present:
+                filled[col] = [0.0] * n  # the old default
+        old = self._vec(pd.DataFrame({**present, **filled}))
+        nan_filled = {c: [float("nan")] * n for c in filled}
+        nan = self._vec(pd.DataFrame({**present, **nan_filled}))
+        pd.testing.assert_series_equal(absent["score"], old["score"])
+        pd.testing.assert_series_equal(absent["explanation"], old["explanation"])
+        pd.testing.assert_series_equal(absent["score"], nan["score"])
+        pd.testing.assert_series_equal(absent["explanation"], nan["explanation"])
+
+
 # =============================================================================
 # DividendQualitySignal  (weight 25.0)
 # =============================================================================

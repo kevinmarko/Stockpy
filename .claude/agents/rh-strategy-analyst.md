@@ -27,8 +27,12 @@ with your own numbers.
    them and skip this step. Otherwise resolve `$OUTPUT_DIR` (as the `robinhood-execution` skill's Prerequisites
    step 1) and the run folder. Run every Python command from the repo root
    with `.venv/bin/python3`, never a bare `python3`:
-   `.venv/bin/python3 -c "import json; from execution.agentic_research import run_dir_for_queue; print(run_dir_for_queue(json.load(open('$OUTPUT_DIR/execution_queue.json'))))"`.
-2. Read the queue. **Each intent's `context` is your primary source**: it is
+   `.venv/bin/python3 -c "import json; from execution.agentic_research import run_dir_for_queue; print(run_dir_for_queue(json.load(open('$QUEUE'))))"`,
+   where `$QUEUE` is the queue the coordinator gave you (in the cycle, the
+   run's snapshot `$RUN_DIR/execution_queue.json`: read only that, never the
+   live queue the daemon may rewrite mid-cycle); attended, it is
+   `$OUTPUT_DIR/execution_queue.json`.
+2. Read the queue (`$QUEUE`). **Each intent's `context` is your primary source**: it is
    what the daemon actually saw when it queued the order — `decision_price`,
    `data_quality`, `synthetic_inputs`, `forecast_30d_pct`,
    `forecast_is_fallback`, `forecast_effects`, `score_components`,

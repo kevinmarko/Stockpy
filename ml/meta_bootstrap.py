@@ -105,8 +105,9 @@ def _is_deployable(model_key: str, registry_data: Dict[str, Any]) -> tuple[bool,
     return (deployable is True, row.get("cpcv_dsr"), row.get("pbo"))
 
 
-# Hand-copied from strategy_engine.py::evaluate_security()'s real per-ticker
-# `row = pd.Series({...})` construction (the exact feature set a MetaLabeler
+# Hand-copied from strategy_engine.py::StrategyEngine.build_signal_row()'s
+# `return pd.Series({...})` (the row evaluate_security() scores; before
+# 2026-11-17 it was built inline as `row = pd.Series({...})`), i.e. the exact feature set a MetaLabeler
 # is queried with at live inference, via SignalAggregator -> MetaLabelerRegistry
 # .get_proba()) plus the aggregator's own appended "primary_score" key. There
 # is no dynamic introspection path without executing the strategy engine
@@ -136,6 +137,9 @@ LIVE_ROW_FEATURE_WHITELIST: frozenset[str] = frozenset([
     "current_price",
     "Close",
     "ticker",
+    # The row's Symbol key (scoring-parity Phase 1, 2026-11-17): the
+    # cross-sectional modules look the ticker up by it.
+    "Symbol",
     "sector",
     "roc_12m",
     "ROC_12M",

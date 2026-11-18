@@ -33,17 +33,18 @@ With `DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT=true`:
   - technical bars only when they cover at least `DATA_FETCH_PARTIAL_MIN_COVERAGE` (default
     0.8, benchmarks included) of the requested symbols. Below that floor the batch is
     discarded and the synthetic fallback stands as before;
-  - fundamentals whenever any finished, because today a fundamentals timeout means no
-    fundamentals for any symbol.
+  - fundamentals under the same `DATA_FETCH_PARTIAL_MIN_COVERAGE` floor (since 2026-11-17;
+    the first version kept any finished symbol, see the follow-ups below).
 - Any other exception never salvages: the batch itself broke, so its partial output is not
   trusted.
 - Both outcomes log a WARNING giving the kept or required counts. The existing universe-funnel
   `tech_raw_count` and the drop warning record the shrink in `state_snapshot.json`.
 
 The flag is off by default because of the default-value policy: it changes what a cycle
-trades on (a partial universe instead of no write at all). Abandoned worker threads still run
-to completion in the background, as before; late writes go to the sink after the snapshot
-was taken and are ignored.
+trades on (a partial universe instead of no write at all). Python threads cannot be
+cancelled, but on a failed batch the caller closes the sink: late writes are ignored and the
+fetchers start no new symbol once it is closed (a request already in flight still runs to
+its own timeout).
 
 ## Review follow-ups (same PR)
 
@@ -57,7 +58,8 @@ An independent honesty review of the first version found two disclosure gaps. Bo
 
   If one did not finish, the batch is discarded even when the coverage floor is met. A held
   position missing its bars would otherwise drop out of the cycle silently, and a missing
-  benchmark would remove every relative-strength input.
+  benchmark would remove every relative-strength input. (Refined 2026-11-17: a held symbol
+  that *finished with no data* no longer vetoes; see below.)
 - **Partial cycles are marked.** A salvaged cycle sets `context_extras["data_fetch_partial"]`
   and `universe_funnel["partial_fetch"]`, which is persisted in `state_snapshot.json`. It
   also never stamps the data-freshness marker, so the next interval run re-pulls the full
@@ -68,4 +70,35 @@ the symbols that happened to finish. That set is decided by fetch timing, not by
 rule, so the ranks are not comparable with a full cycle's. With the flag off,
 `AsyncDataFetchStep` keeps its exact two-argument `fetch_all_data_async` call.
 
-Tests: `tests/test_partial_fetch_on_timeout.py`.
+## Follow-up fixes (2026-11-17)
+
+A review of the merged version (#1173) found four problems, all on the flag-on path:
+
+- **A held symbol that always returns empty vetoed every salvage.** The sinks only recorded
+  symbols *with* data, so a held ticker that finished empty (delisted, bad symbol) or failed
+  looked the same as one still running, and the whole salvaged batch was discarded: the exact
+  synthetic cycle the flag exists to prevent. The fetchers now also call
+  `PartialResults.mark_no_data()` for a symbol that finished empty or raised, and the salvage
+  distinguishes "did not finish" (still discards) from "finished with no data" (dropped from
+  the cycle exactly as a complete fetch drops it; logged and listed in the report entry's
+  `required_no_data`). **Benchmarks stay strict:** a benchmark (SPY) that finished with no data
+  still discards the batch, because the vendor failed on the one series every
+  relative-strength, beta and HMM input reads, and a partial batch built without it is not
+  trusted (fail closed).
+- **Fundamentals had no coverage floor** (`min_coverage=0.0`), so 2 of 37 finished symbols
+  were kept and `signals/multifactor.py`'s cross-sectional z-scores ran over n=2 (every
+  factor ±0.707). Fundamentals now use `DATA_FETCH_PARTIAL_MIN_COVERAGE` like the bars.
+- **Fetch order was random.** `list(set(...))` ordered the bar batch by per-process string
+  hash, and the batch fetchers work through their list in order, so whether a held symbol
+  finished before the deadline was luck. With the flag on the bar batch is fetched
+  benchmarks first, then required symbols, then the rest alphabetically
+  (`main_orchestrator._fetch_order`); fundamentals put required symbols first and keep the
+  caller's order otherwise. Flag off keeps today's exact arguments.
+- **The abandoned batch kept fetching.** The salvage now `close()`s the sink; a closed sink
+  ignores writes and `HistoricalStore.get_bars_bulk` / `DataEngine.fetch_technical_raw` /
+  `fetch_fundamentals_raw` skip every symbol they have not started yet.
+
+The coverage figure still counts only symbols *with* data (a finished-empty symbol does not
+raise it).
+
+Tests: `tests/test_partial_fetch_on_timeout.py`, `tests/test_partial_fetch_salvage_fixes.py`.

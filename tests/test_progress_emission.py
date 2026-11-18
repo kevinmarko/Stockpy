@@ -181,7 +181,7 @@ class TestAdvisoryOverlayStepProgressWiring:
         monkeypatch.setattr("pipeline.advisory_inputs.fetch_bars_for_universe",
                             lambda symbols, market: {})
         monkeypatch.setattr("pipeline.advisory_inputs.build_context_extras",
-                            lambda symbols, bars, macro, market: {})
+                            lambda symbols, bars, macro, market, **_kw: {})
         monkeypatch.setattr("data.market_data.get_provider", lambda: object())
 
     def _make_ctx(self, progress: Optional[ProgressReporter] = None) -> Any:

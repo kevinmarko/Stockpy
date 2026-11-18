@@ -536,6 +536,24 @@ class HMMRegimeDetector:
         """Computes comprehensive regime model diagnostics including Log-Likelihood,
         AIC, BIC, transition matrix, expected durations, and empirical regime metrics.
 
+        These are IN-SAMPLE, SMOOTHED diagnostics, not a live (causal) signal:
+        the per-state ``state_metrics`` assign each day to the argmax of
+        ``self.model.predict_proba`` over the WHOLE ``features_df`` (hmmlearn's
+        forward-backward posteriors, so a day's state uses data after it), and
+        the model is usually fit on that same window. Use them to audit a fit,
+        never as evidence of tradeable per-regime returns; the walk-forward
+        numbers in ``validation/regime_diagnostics.py`` are the causal ones,
+        and the live path is :meth:`predict_proba` (forward-filtered, last row).
+
+        A state's ``sharpe_ratio`` is ``None`` (never a fabricated 0.0) when its
+        annualized volatility is below 1e-12 or the ratio is not finite; the
+        ``ann_return``/``ann_volatility``/``sharpe_ratio`` keys are absent when
+        the state has fewer than 2 days or ``spy_return`` is not a feature.
+        ``log_likelihood``/``aic``/``bic`` are ``None`` when not finite, and a
+        state's expected duration is ``None`` when it is absorbing (self-
+        transition probability within 1e-12 of 1) -- never ``inf`` (which
+        ``json.dumps`` writes as the invalid token ``Infinity``) or ``0.0``.
+
         Parameters
         ----------
         features_df : pd.DataFrame
@@ -580,25 +598,34 @@ class HMMRegimeDetector:
             + cov_params
         )
 
-        if not math.isfinite(log_likelihood):
-            log_likelihood = float("-inf")
-            aic = float("inf")
-            bic = float("inf")
-        else:
-            aic = float(2 * num_params - 2 * log_likelihood)
-            bic = float(num_params * np.log(max(1, n_samples)) - 2 * log_likelihood)
+        # A non-finite log-likelihood makes the fit unmeasurable: log_likelihood,
+        # aic and bic are all None (JSON null), never +/-inf (json.dumps would
+        # write the invalid token ``Infinity``) and never a placeholder number.
+        # Model-selection code must skip None (validation/regime_diagnostics.py).
+        ll_value: Optional[float] = log_likelihood if math.isfinite(log_likelihood) else None
+        aic: Optional[float] = None
+        bic: Optional[float] = None
+        if ll_value is not None:
+            aic_raw = float(2 * num_params - 2 * ll_value)
+            bic_raw = float(num_params * np.log(max(1, n_samples)) - 2 * ll_value)
+            aic = aic_raw if math.isfinite(aic_raw) else None
+            bic = bic_raw if math.isfinite(bic_raw) else None
 
         trans_mat = np.asarray(self.model.transmat_, dtype=float)
         diag_trans = np.diag(trans_mat)
-        expected_durations = {}
+        expected_durations: Dict[str, Optional[float]] = {}
         for s_idx, p_self in enumerate(diag_trans):
             lbl = self.state_labels.get(s_idx, f"state_{s_idx}")
-            # Guard against p_self >= 1.0
-            dur = 1.0 / (1.0 - p_self) if (1.0 - p_self) > 1e-12 else float("inf")
-            expected_durations[lbl] = float(dur)
+            # An absorbing state (p_self >= 1 - 1e-12) or a non-finite p_self
+            # has no finite expected duration: None, never inf or 0.0.
+            gap = 1.0 - float(p_self)
+            dur = 1.0 / gap if math.isfinite(gap) and gap >= 1e-12 else None
+            expected_durations[lbl] = (
+                float(dur) if dur is not None and math.isfinite(dur) else None
+            )
 
         # Compute empirical return and vol by state if spy_return is in features
-        state_metrics: Dict[str, Dict[str, float]] = {}
+        state_metrics: Dict[str, Dict[str, Any]] = {}
         posteriors = self.model.predict_proba(X_scaled)
         dominant_seq = np.argmax(posteriors, axis=1)
 
@@ -611,21 +638,27 @@ class HMMRegimeDetector:
             count = int(np.sum(mask))
             freq = float(count / max(1, n_samples))
 
-            m_dict: Dict[str, float] = {
+            m_dict: Dict[str, Any] = {
                 "state_index": s_idx,
                 "count": count,
                 "frequency": freq,
-                "expected_duration_days": expected_durations.get(lbl, 0.0),
+                "expected_duration_days": expected_durations.get(lbl),
             }
 
             if has_return and spy_ret is not None and count > 1:
                 ret_subset = spy_ret[mask]
                 mean_ret = float(np.mean(ret_subset) * 252)
                 vol_ret = float(np.std(ret_subset) * math.sqrt(252))
-                sharpe = float(mean_ret / vol_ret) if vol_ret > 1e-12 else 0.0
+                # Degenerate (constant-return) state: the ratio is unmeasurable,
+                # so None (JSON null), never 0.0 (CONSTRAINT #4).
+                sharpe: Optional[float] = (
+                    float(mean_ret / vol_ret) if vol_ret >= 1e-12 else None
+                )
                 m_dict["ann_return"] = mean_ret
                 m_dict["ann_volatility"] = vol_ret
-                m_dict["sharpe_ratio"] = sharpe if math.isfinite(sharpe) else 0.0
+                m_dict["sharpe_ratio"] = (
+                    sharpe if sharpe is not None and math.isfinite(sharpe) else None
+                )
 
             state_metrics[lbl] = m_dict
 
@@ -635,7 +668,7 @@ class HMMRegimeDetector:
             "n_features": n_features,
             "n_samples": n_samples,
             "n_parameters": num_params,
-            "log_likelihood": log_likelihood,
+            "log_likelihood": ll_value,
             "aic": aic,
             "bic": bic,
             "transition_matrix": trans_mat.tolist(),

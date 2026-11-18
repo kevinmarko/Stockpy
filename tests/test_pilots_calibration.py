@@ -333,6 +333,141 @@ class TestEdgeByStrategyView:
         assert row["mean_mfe"] == pytest.approx(0.10)
         assert out["reason"] is None
 
+    @staticmethod
+    def _run_real_engine(closed, highs, lows):
+        """edge_by_strategy_view against the REAL EvaluationEngine and fixture bars."""
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                idx = pd.date_range("2026-01-05", periods=len(highs), freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": highs, "Low": lows,
+                                     "Close": 100.0, "Volume": 1000}, index=idx)
+
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                return cal.edge_by_strategy_view()
+
+    def test_short_trade_excursion_uses_the_trade_side(self):
+        closed = pd.DataFrame({
+            "symbol": ["AAPL"], "entry_price": [100.0], "side": ["short"],
+            "entry_ts": [pd.Timestamp("2026-01-05 14:30")],
+            "exit_ts": [pd.Timestamp("2026-01-07 15:00")], "strategy": ["s"],
+        })
+        out = self._run_real_engine(closed, [100.0, 110.0, 104.0], [100.0, 95.0, 99.0])
+        (row,) = out["rows"]
+        # Short at 100: favorable = drop to 95 (5%), adverse = rise to 110 (10%).
+        assert row["mean_mfe"] == pytest.approx(0.05)
+        assert row["mean_mae"] == pytest.approx(0.10)
+        assert row["mean_edge_ratio"] == pytest.approx(0.5)
+
+    def test_zero_mae_trade_is_excluded_not_counted_as_zero_or_huge(self):
+        closed = pd.DataFrame({
+            "symbol": ["AAPL", "MSFT"], "entry_price": [100.0, 100.0], "side": ["long", "long"],
+            "entry_ts": [pd.Timestamp("2026-01-05 14:30")] * 2,
+            "exit_ts": [pd.Timestamp("2026-01-07 15:00")] * 2, "strategy": ["s", "s"],
+        })
+
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        bars = {
+            # AAPL never trades below entry -> MAE 0 -> Edge Ratio NaN (no finite ratio).
+            "AAPL": ([101.0, 110.0, 104.0], [100.0, 101.0, 102.0]),
+            "MSFT": ([100.0, 110.0, 104.0], [100.0, 95.0, 99.0]),
+        }
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                h, l = bars[sym]
+                idx = pd.date_range("2026-01-05", periods=3, freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": h, "Low": l, "Close": 100.0,
+                                     "Volume": 1000}, index=idx)
+
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                out = cal.edge_by_strategy_view()
+        (row,) = out["rows"]
+        assert row["n_trades"] == 1  # only MSFT has a measurable ratio
+        assert row["mean_edge_ratio"] == pytest.approx(2.0)
+
+    def test_ranks_by_median_not_outlier_driven_mean(self):
+        """One trade with a one-tick adverse move (MFE 0.05 / MAE 0.0001 = 500)
+        inflates 'lucky's MEAN past 'steady', but the ranking follows the median."""
+        closed = pd.DataFrame({
+            "symbol": ["A1", "A2", "A3", "B1", "B2", "B3"],
+            "entry_price": [100.0] * 6,
+            "entry_ts": [pd.Timestamp("2026-01-05")] * 6,
+            "exit_ts": [pd.Timestamp("2026-01-07")] * 6,
+            "strategy": ["lucky"] * 3 + ["steady"] * 3,
+        })
+        edges = {
+            # lucky: median 0.5, mean (0.5 + 0.5 + 500) / 3 ~ 167 (outlier-driven)
+            "A1": (0.01, 0.02), "A2": (0.01, 0.02), "A3": (0.05, 0.0001),
+            # steady: median 2.0, mean 2.0
+            "B1": (0.04, 0.02), "B2": (0.04, 0.02), "B3": (0.04, 0.02),
+        }
+
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                idx = pd.date_range("2026-01-05", periods=3, freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0,
+                                     "Close": 100.0, "Volume": 1000}, index=idx)
+
+        def _edge(bars, entry_price, entry_ts, exit_ts, symbol=None, side=None):
+            mfe, mae = edges[symbol]
+            return {"MFE": mfe, "MAE": mae, "Edge Ratio": mfe / mae}
+
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                with mock.patch("evaluation_engine.EvaluationEngine") as MockEE:
+                    MockEE.return_value.calculate_edge_ratio.side_effect = _edge
+                    out = cal.edge_by_strategy_view()
+
+        rows = out["rows"]
+        assert [r["strategy"] for r in rows] == ["steady", "lucky"]
+        lucky = rows[1]
+        # The mean is still reported (unchanged shape) and is the outlier-driven one.
+        assert lucky["mean_edge_ratio"] > rows[0]["mean_edge_ratio"]
+        assert lucky["median_edge_ratio"] == pytest.approx(0.5)
+        assert rows[0]["median_edge_ratio"] == pytest.approx(2.0)
+        assert set(rows[0]) == {"strategy", "n_trades", "mean_edge_ratio",
+                                "median_edge_ratio", "mean_mfe", "mean_mae"}
+
+    def test_median_ties_break_by_n_trades_then_name(self):
+        closed = pd.DataFrame({
+            "symbol": ["X"] * 4,
+            "entry_price": [100.0] * 4,
+            "entry_ts": [pd.Timestamp("2026-01-05")] * 4,
+            "exit_ts": [pd.Timestamp("2026-01-07")] * 4,
+            "strategy": ["zeta", "beta", "alpha", "alpha"],
+        })
+
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                idx = pd.date_range("2026-01-05", periods=3, freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0,
+                                     "Close": 100.0, "Volume": 1000}, index=idx)
+
+        edge_ret = {"MFE": 0.02, "MAE": 0.01, "Edge Ratio": 2.0}
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                with mock.patch("evaluation_engine.EvaluationEngine") as MockEE:
+                    MockEE.return_value.calculate_edge_ratio.return_value = edge_ret
+                    out = cal.edge_by_strategy_view()
+        assert [r["strategy"] for r in out["rows"]] == ["alpha", "beta", "zeta"]
+
     def test_never_raises_on_store_failure(self):
         with mock.patch(
             "transactions_store.TransactionsStore", side_effect=RuntimeError("db down")

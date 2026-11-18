@@ -54,9 +54,11 @@ RS = stock_return_12M - spy_return_12M
 | Failure | Behaviour |
 |---------|-----------|
 | SPY data unavailable | RS cannot be computed → score = 0.0. SPY is always fetched by `macro_engine.py` for HMM inputs, so this failure is rare. |
+| SPY missing on the paper pipeline (`StrategyEvalStep`) | Fixed 2026-11-17 (scoring-parity Phase 2, reason A): the vectorized input builder filled the NaN `RS vs SPY` with 0.0, which scored "-10 Underperforming S&P 500 (RS: 0.0)" for EVERY symbol in a cycle whose SPY fetch failed (a universe-wide −10 that pushed HOLDs toward RISK REDUCE exits). It now stays NaN on both scoring paths → 0.0, as the row above says. |
 | Stock listed < 12 months ago | RS = NaN → score = 0.0. `calculate_momentum_metrics()` returns NaN explicitly (not 0) when fewer than 253 bars are available. |
 | RS exactly 0.0 | Score = 0.0 — tied with market, no directional signal. |
 | Bull market with market-correlated stock (high beta) | RS may be positive purely from beta exposure. The `multifactor` module's Low-Vol factor provides a counterweight: high-beta stocks score poorly on the low-vol dimension. |
+| Live Robinhood queue (`engine/advisory.py`) | Fixed 2026-11-17 (scoring-parity Phase 1, reason E): the advisory path computed technicals for one symbol without SPY, so `RS vs SPY` was NaN and the module neutral on every live-queue symbol. `pipeline/advisory_inputs.py::build_context_extras` now exports the cycle's SPY bars (`benchmark_bars`) and the advisory technicals are measured against them over the pipeline's bars window. Without SPY bars RS stays NaN (score 0), never 0.0. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
 
 ---
 

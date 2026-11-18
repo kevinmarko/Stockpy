@@ -180,7 +180,7 @@ class TestAdvisoryOverlayPipeline:
         monkeypatch.setattr("pipeline.advisory_inputs.fetch_bars_for_universe",
                             lambda symbols, market: {})
         monkeypatch.setattr("pipeline.advisory_inputs.build_context_extras",
-                            lambda symbols, bars, macro, market: {})
+                            lambda symbols, bars, macro, market, **_kw: {})
 
     def _neutral_macro(self) -> MagicMock:
         m = MagicMock()

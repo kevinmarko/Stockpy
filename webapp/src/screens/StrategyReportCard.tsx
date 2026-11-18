@@ -6,6 +6,7 @@ import { useApi } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
 import { fmtNum, fmtPct, fmtUsd } from "../format";
 import { theme } from "../theme";
+import { TabGuide } from "../components/TabGuide";
 
 /**
  * Strategy Report Card — every catalog Pilot's honest, PBO/DSR-gated backtest
@@ -52,6 +53,8 @@ export function StrategyReportCard() {
         Predicted (validated backtest) vs. Actual (live paper-trading track record) --
         two independent measurements, shown side by side, never blended into one number.
       </p>
+
+      <TabGuide tabKey="strategy-report-card" />
 
       {loading && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}

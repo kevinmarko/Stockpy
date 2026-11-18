@@ -2872,19 +2872,22 @@ def trigger_macro_engine() -> str:
     try:
         from data_engine import DataEngine
         from dto_models import MacroEconomicDTO
-        from macro_engine import MacroEngine, macro_killswitch_data_unavailable
+        from macro_engine import (
+            MacroEngine,
+            is_finite_macro_value,
+            macro_killswitch_data_unavailable,
+        )
         from settings import settings
 
         de = DataEngine(fred_api_key=settings.FRED_API_KEY)
         engine = MacroEngine(de)
-        macro_raw = de.fetch_macro_raw()
-        # Populated-but-fabricated blind spot: de.fetch_macro_raw()'s hardcoded
-        # emergency fallback populates EVERY key with a benign literal, so a
-        # plain key-presence check alone would report "available" even during
-        # a total FRED outage. See data_engine.py::fetch_macro_raw_detailed().
-        macro_raw_fabricated_keys = getattr(
-            de, "last_macro_raw_fabricated_keys", frozenset()
-        )
+        # Populated-but-fabricated blind spot: the hardcoded emergency fallback
+        # populates EVERY key with a benign literal, so a plain key-presence
+        # check alone would report "available" even during a total FRED outage.
+        # One snapshot call returns the values and their fabricated keys.
+        snapshot = de.fetch_macro_raw_snapshot()
+        macro_raw = snapshot.values
+        macro_raw_fabricated_keys = frozenset(str(k) for k in (snapshot.fabricated_keys or ()))
         sahm_val, sahm_used_fallback = engine._calculate_sahm_rule_detailed()
         data_unavailable = (
             macro_killswitch_data_unavailable(
@@ -2909,17 +2912,31 @@ def trigger_macro_engine() -> str:
             vix_value=float(macro_raw.get("VIXCLS", 15.0)),
             sahm_rule_indicator=sahm_val,
             data_unavailable=data_unavailable,
+            sahm_used_fallback=bool(sahm_used_fallback),
         )
-        vix_val = macro_raw.get("VIXCLS")
-        oas_val = macro_raw.get("BAMLH0A0HYM2")
-        curve_val = macro_raw.get("T10Y2Y")
+        # CONSTRAINT #4: a fabricated placeholder or a fallback Sahm is never a
+        # reading, so it is reported as null / "unavailable", not as a number.
+        def _reading(key: str) -> Any:
+            raw = macro_raw.get(key)
+            if key in macro_raw_fabricated_keys or not is_finite_macro_value(raw):
+                return None
+            return float(raw)
+
+        vix_val = _reading("VIXCLS")
+        oas_val = _reading("BAMLH0A0HYM2")
+        curve_val = _reading("T10Y2Y")
+        sahm_reading = (
+            None
+            if sahm_used_fallback or sahm_val is None or not is_finite_macro_value(sahm_val)
+            else float(sahm_val)
+        )
 
         payload = {
             "market_regime": macro_dto.market_regime,
-            "vix": float(vix_val) if vix_val is not None else None,
-            "sahm_rule": float(sahm_val) if sahm_val is not None else None,
-            "high_yield_oas": float(oas_val) if oas_val is not None else None,
-            "yield_curve": float(curve_val) if curve_val is not None else None,
+            "vix": vix_val,
+            "sahm_rule": sahm_reading,
+            "high_yield_oas": oas_val,
+            "yield_curve": curve_val,
             "hmm_risk_on_probability": None,
             # Was hardcoded False regardless of real state -- now the DTO's
             # own fail-closed killSwitch property (CONSTRAINT #4/#6).
@@ -2929,7 +2946,9 @@ def trigger_macro_engine() -> str:
 
         lines = [
             "Macro engine run successful:\n",
-            f"VIX={vix_val}, Sahm={sahm_val}, regime={macro_dto.market_regime}",
+            f"VIX={'unavailable' if vix_val is None else vix_val}, "
+            f"Sahm={'unavailable' if sahm_reading is None else sahm_reading}, "
+            f"regime={macro_dto.market_regime}",
             "\n```json",
             json.dumps(payload, indent=2),
             "```",
@@ -2987,6 +3006,61 @@ def trigger_edgar_backfill(tickers: str = "all", since: str = "2015-01-01") -> s
         return "EDGAR backfill timed out after 10 minutes. Consider running with fewer tickers."
     except Exception as e:
         return f"EDGAR backfill failed: {e!s}"
+
+
+def _full_pipeline_macro_step(de: Any, engine: Any) -> str:
+    """Step 3 of ``trigger_full_pipeline``: one macro read -> kill-switch frame
+    -> an honest status line.
+
+    Mirrors ``trigger_macro_engine``: ``MacroEngine._calculate_sahm_rule_detailed()``
+    reports whether Sahm is a FRED-down placeholder. A placeholder is never
+    printed as a reading (``Sahm=unavailable``) and folds into
+    ``data_unavailable`` so the kill switch fails closed (CONSTRAINT #4/#6).
+    Values and fabricated-key metadata come from one
+    ``fetch_macro_raw_snapshot()`` call.
+    """
+    from macro_engine import is_finite_macro_value, macro_killswitch_data_unavailable
+
+    snapshot = de.fetch_macro_raw_snapshot()
+    macro_raw = snapshot.values
+    # fetch_macro_raw()'s hardcoded fallback populates every key, so plain
+    # presence checking can't see a fabricated-but-populated snapshot.
+    fabricated = snapshot.fabricated_keys
+    fabricated_keys = (
+        frozenset(str(k) for k in fabricated)
+        if isinstance(fabricated, (set, frozenset, list, tuple))
+        else frozenset()
+    )
+    sahm_val, sahm_used_fallback = engine._calculate_sahm_rule_detailed()
+    macro_df = engine.run_macro_killswitch(
+        macro_raw, sahm_val, fabricated_keys=fabricated_keys,
+        sahm_used_fallback=sahm_used_fallback,
+    )
+    regime = macro_df["market_regime"].iloc[0] if not macro_df.empty else "UNKNOWN"
+    # run_macro_killswitch only checks T10Y2Y/OAS (+ the Sahm fallback); VIXCLS
+    # fabricated also counts here. Whatever makes the data unavailable, the
+    # regime reported is the conservative one MacroEconomicDTO.market_regime
+    # returns, so a DEGRADED line never shows RISK ON.
+    data_unavailable = bool(
+        macro_killswitch_data_unavailable(macro_raw, fabricated_keys=fabricated_keys)
+        or sahm_used_fallback
+    )
+    if data_unavailable:
+        regime = "RECESSION"
+    sahm_txt = "unavailable" if sahm_used_fallback else f"{sahm_val}"
+    vix_raw = macro_raw.get("VIXCLS")
+    vix_txt = (
+        "unavailable"
+        if "VIXCLS" in fabricated_keys or not is_finite_macro_value(vix_raw)
+        else f"{vix_raw}"
+    )
+    detail = f"VIX={vix_txt}, Sahm={sahm_txt}, regime={regime}"
+    if data_unavailable:
+        return (
+            f"⚠️ macro_engine: DEGRADED, inputs unavailable or fabricated; "
+            f"kill switch fails closed ({detail})"
+        )
+    return f"✅ macro_engine: OK ({detail})"
 
 
 @mcp.tool()
@@ -3078,25 +3152,7 @@ def trigger_full_pipeline(tickers: str = "") -> str:
         from macro_engine import MacroEngine
 
         de = DataEngine(fred_api_key=settings.FRED_API_KEY)
-        engine = MacroEngine(de)
-        macro_raw = de.fetch_macro_raw()
-        # See trigger_macro_engine's identical comment above: fetch_macro_raw()'s
-        # hardcoded fallback populates every key, so plain presence checking
-        # can't see a fabricated-but-populated snapshot on its own.
-        macro_raw_fabricated_keys = getattr(
-            de, "last_macro_raw_fabricated_keys", frozenset()
-        )
-        sahm_val = engine.calculate_sahm_rule()
-        macro_df = engine.run_macro_killswitch(
-            macro_raw,
-            sahm_val,
-            fabricated_keys=macro_raw_fabricated_keys,
-        )
-        regime = macro_df["market_regime"].iloc[0] if not macro_df.empty else "UNKNOWN"
-        steps.append(
-            f"✅ macro_engine: OK (VIX={macro_raw.get('VIXCLS')}, "
-            f"Sahm={sahm_val}, regime={regime})"
-        )
+        steps.append(_full_pipeline_macro_step(de, MacroEngine(de)))
     except Exception as e:
         steps.append(f"❌ macro_engine: {e!s}")
 

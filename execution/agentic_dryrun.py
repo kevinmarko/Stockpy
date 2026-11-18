@@ -21,6 +21,36 @@ private OUTPUT_DIR:
   validators derive from the queue timestamp: ``inputs/``, ``preflight.json``,
   ``research.json``, ``theses.json``.
 * ``dryrun.json`` — the manifest (what was run, with which inputs).
+* ``active.json`` — the "dry run in progress" marker (below).
+
+Running-cycle exclusion (both directions)
+-----------------------------------------
+The project-wide MCP capture hook (``execution/agentic_inputs.py``) files every
+Robinhood/investyo call made while a REAL cycle is running into that cycle's
+``inputs/raw/``, and the cycle's ``assemble`` merges them. So a dry run and a
+real cycle must never overlap:
+
+* the dry run refuses to start, and every step re-checks, while a real cycle
+  runs (:func:`ensure_no_running_cycle`; ``guard`` is the re-check the
+  ``/rh-agentic-dryrun`` coordinator runs before and after each step whose
+  agents make live read calls);
+* the dry run holds ``<sandbox>/active.json`` from ``create`` until ``end``,
+  and the real cycle's gate (``execution.agentic_cycle``) skips with
+  ``dryrun_active`` while a live marker exists (:func:`active_dry_run`).
+
+Both sides set their own flag first and then check the other's (``create``
+writes the marker, then looks for a running cycle; the cycle's ``begin``
+writes ``cycle.json``, then looks for a marker and backs out), so a start at
+the same moment cannot slip both past each other.
+
+Staleness: each step is a separate short-lived CLI process, so a pid says
+nothing about whether the dry run is still going (the pid is recorded for
+the audit trail only). A marker is live while its ``heartbeat_at`` (refreshed
+by ``create``, ``guard``, ``preflight`` and ``validate``) is within
+:data:`ACTIVE_STALE_AFTER_MINUTES` and its ``started_at`` within
+:data:`ACTIVE_MAX_LIFETIME_MINUTES`; a crashed dry run blocks real cycles for
+at most that long. An unreadable marker counts from its file mtime (live while
+fresh: fail closed toward skipping the real cycle, never forever).
 
 Nothing here writes the real queue, the real placed/receipts/approvals
 ledgers, a ``cycle.json``, ``agentic_holdings.json`` or a push. The burn-in
@@ -46,6 +76,8 @@ CLI (exit codes: 0 ok, 1 the wrapped check failed, 2 unusable input, 3 refused):
     python -m execution.agentic_dryrun create --symbol AAPL --inputs fixture --price 190.5
     python -m execution.agentic_dryrun preflight <dryrun_id> [--assume-market-open]
     python -m execution.agentic_dryrun validate <dryrun_id>
+    python -m execution.agentic_dryrun guard <dryrun_id>     # re-check + heartbeat
+    python -m execution.agentic_dryrun end <dryrun_id>       # release the marker
     python -m execution.agentic_dryrun paths <dryrun_id>
 
 This module calls no Robinhood tool and defines no order symbol
@@ -72,6 +104,13 @@ from execution.dryrun_markers import (
 logger = logging.getLogger(__name__)
 
 MANIFEST_FILENAME = "dryrun.json"
+ACTIVE_FILENAME = "active.json"
+#: A dry-run marker whose last heartbeat is older than this is stale (a crashed
+#: dry run). Generous against one step (the live Risk Manager, or the Scout and
+#: Analyst together, take minutes); the coordinator heartbeats around each.
+ACTIVE_STALE_AFTER_MINUTES = 30.0
+#: Hard ceiling on one dry run holding the marker, however often it heartbeats.
+ACTIVE_MAX_LIFETIME_MINUTES = 90.0
 QUEUE_FILENAME = "execution_queue.json"
 INPUTS_DIRNAME = "inputs"
 #: Input files the preflight reads (``--<name>`` → ``inputs/<name>.json``).
@@ -143,6 +182,151 @@ def unexercised_vetoes(inputs_mode: str, *, market_open_assumed: bool = False) -
     if market_open_assumed:
         out.append({"code": "market_closed", "why": "--assume-market-open read the market as open"})
     return out
+
+
+def _parse_ts(ts: Any) -> Optional[datetime]:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _id_time(dryrun_id: str) -> Optional[datetime]:
+    try:
+        return datetime.strptime(dryrun_id[len(DRY_RUN_RUN_ID_PREFIX):], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _marker_live(marker: Optional[Mapping[str, Any]], mtime: Optional[datetime], now: datetime) -> bool:
+    """Live = heartbeat (else file mtime) within the stale bound, start within the lifetime."""
+    m = marker if isinstance(marker, Mapping) else {}
+    beat = _parse_ts(m.get("heartbeat_at")) or mtime
+    start = _parse_ts(m.get("started_at")) or beat
+    if beat is None or start is None:
+        return False
+    return ((now - beat).total_seconds() <= ACTIVE_STALE_AFTER_MINUTES * 60
+            and (now - start).total_seconds() <= ACTIVE_MAX_LIFETIME_MINUTES * 60)
+
+
+def active_dry_run(output_dir: Optional[Any] = None, *, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    """The live dry-run marker (newest first), or None.
+
+    Only sandboxes whose id time is within :data:`ACTIVE_MAX_LIFETIME_MINUTES`
+    (plus the stale bound) are read, so old sandboxes cost nothing. A marker
+    that exists but can't be parsed counts from its mtime and is returned as
+    ``{"dryrun_id", "unreadable": True}`` while fresh. Raises when the dry-run
+    folder exists but can't be listed (the caller fails closed).
+    """
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    root = dryrun_root(output_dir)
+    if not root.exists():
+        return None
+    horizon = (ACTIVE_MAX_LIFETIME_MINUTES + ACTIVE_STALE_AFTER_MINUTES) * 60
+    for entry in sorted((p for p in root.iterdir() if _ID_RE.match(p.name)), key=lambda p: p.name, reverse=True):
+        created = _id_time(entry.name)
+        if created is None or (now - created).total_seconds() > horizon:
+            continue
+        path = entry / ACTIVE_FILENAME
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        mtime = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+        marker = _read_json(path)
+        if not isinstance(marker, dict):
+            if _marker_live(None, mtime, now):
+                return {"dryrun_id": entry.name, "unreadable": True, "path": str(path)}
+            continue
+        if _marker_live(marker, mtime, now):
+            return {**marker, "dryrun_id": marker.get("dryrun_id") or entry.name, "path": str(path)}
+    return None
+
+
+def heartbeat(dryrun_id: str, output_dir: Optional[Any] = None, *, now: Optional[datetime] = None,
+              create: bool = False) -> Dict[str, Any]:
+    """Write/refresh this dry run's ``active.json``. Returns the marker.
+
+    Raises ``RuntimeError`` (refused) when the dry run has ended (``end``
+    ran). A missing marker is re-created for a dry run that never ended. The
+    original ``started_at`` is kept, so heartbeats never extend the
+    :data:`ACTIVE_MAX_LIFETIME_MINUTES` ceiling.
+    """
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    sandbox = sandbox_dir(dryrun_id, output_dir)
+    path = sandbox / ACTIVE_FILENAME
+    old = _read_json(path) if path.exists() else None
+    if not create:
+        manifest = _read_json(sandbox / MANIFEST_FILENAME)
+        if isinstance(manifest, dict) and manifest.get("ended_at"):
+            raise RuntimeError(f"dry run {dryrun_id} already ended at {manifest['ended_at']}; start a new one")
+    started = _parse_ts((old or {}).get("started_at")) if isinstance(old, dict) else None
+    if started is None and not create:
+        started = _id_time(dryrun_id)
+    started = started or now
+    marker = {
+        **_markers(),
+        "dryrun_id": dryrun_id,
+        "pid": os.getpid(),       # audit only: every step is its own short-lived process
+        "ppid": os.getppid(),
+        "started_at": started.isoformat(),
+        "heartbeat_at": now.isoformat(),
+        "stale_after_minutes": ACTIVE_STALE_AFTER_MINUTES,
+        "max_lifetime_minutes": ACTIVE_MAX_LIFETIME_MINUTES,
+    }
+    _write_json_atomic(path, marker)
+    return marker
+
+
+def end(dryrun_id: str, output_dir: Optional[Any] = None, *, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Release the marker and record ``ended_at``. Idempotent."""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    sandbox = sandbox_dir(dryrun_id, output_dir)
+    try:
+        (sandbox / ACTIVE_FILENAME).unlink()
+        released = True
+    except FileNotFoundError:
+        released = False
+    path = sandbox / MANIFEST_FILENAME
+    manifest = _read_json(path)
+    if isinstance(manifest, dict):
+        manifest.setdefault("ended_at", now.isoformat())
+        _write_json_atomic(path, manifest)
+    return {"dryrun_id": dryrun_id, "released": released}
+
+
+def guard(dryrun_id: str, output_dir: Optional[Any] = None, *, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Heartbeat, then re-check that no real cycle runs (set-then-check).
+
+    The coordinator runs it before and after every step whose agents make live
+    Robinhood/investyo read calls. Raises ``RuntimeError`` (refused) when a
+    real cycle is running or that can't be told, when the dry run has ended,
+    or when it has held the marker past :data:`ACTIVE_MAX_LIFETIME_MINUTES`
+    (its marker no longer holds real cycles off, so a live step could mix
+    captures with one).
+    """
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    _load(dryrun_id, output_dir)
+    marker = heartbeat(dryrun_id, output_dir, now=now)
+    started = _parse_ts(marker.get("started_at")) or now
+    if (now - started).total_seconds() > ACTIVE_MAX_LIFETIME_MINUTES * 60:
+        raise RuntimeError(f"dry run {dryrun_id} has run longer than {ACTIVE_MAX_LIFETIME_MINUTES:g} minutes, so "
+                           "its marker no longer holds real cycles off; end it and start a new one")
+    ensure_no_running_cycle(output_dir)
+    return {"dryrun_id": dryrun_id, "ok": True, "heartbeat_at": marker["heartbeat_at"]}
+
+
+def _touch(dryrun_id: str, output_dir: Optional[Any]) -> None:
+    """Best-effort heartbeat for the local-only steps (preflight, validate make no
+    MCP calls, so a missed heartbeat there can't mix captures). Never re-creates
+    the marker of an ended dry run; never raises."""
+    try:
+        heartbeat(dryrun_id, output_dir)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("agentic_dryrun: no heartbeat for %s (%s)", dryrun_id, exc)
 
 
 def ensure_no_running_cycle(output_dir: Optional[Any] = None) -> None:
@@ -356,6 +540,15 @@ def create(symbol: str, *, side: str = "buy", notional: float = DEFAULT_NOTIONAL
         raise ValueError(f"--inputs must be one of {INPUT_MODES}")
     if inputs_from is None and inputs == "fixture" and not (price and price > 0):
         raise ValueError("--inputs fixture needs --price > 0 (the synthetic quote is your number, never a guess)")
+    # Every input is validated BEFORE anything is written: a bad --inputs-from
+    # used to raise only after the sandbox folder and the marked queue existed,
+    # leaving an orphan folder that a same-second retry then hit as "already
+    # exists" (exit 3, which /rh-agentic-dryrun reads as a real cycle running).
+    src: Optional[Path] = None
+    if inputs_from is not None:
+        src = Path(inputs_from)
+        if not src.is_dir():
+            raise ValueError(f"--inputs-from {src} is not a folder")
 
     ensure_no_running_cycle(output_dir)
 
@@ -371,13 +564,33 @@ def create(symbol: str, *, side: str = "buy", notional: float = DEFAULT_NOTIONAL
     run_dir = sandbox / "agentic" / queue_run_id
     inputs_dir = run_dir / INPUTS_DIRNAME
     inputs_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        # Marker first, THEN the running-cycle check (set-then-check): a real
+        # cycle starting this instant either sees the marker or is seen here.
+        heartbeat(dryrun_id, output_dir, now=now, create=True)
+        ensure_no_running_cycle(output_dir)
+        return _populate_sandbox(
+            sandbox, inputs_dir, queue, queue_run_id, dryrun_id=dryrun_id, symbol=symbol, side=side,
+            notional=notional, qty=qty, inputs=inputs, inputs_from=inputs_from, src=src, price=price,
+            fixture_cash=fixture_cash, sector=sector, output_dir=output_dir, now=now)
+    except BaseException:
+        # Never leave a half-written sandbox behind (it would block a retry in
+        # the same second and look like a dry run that exists). This folder
+        # did not exist before this call (checked above), so it is ours.
+        shutil.rmtree(sandbox, ignore_errors=True)
+        raise
+
+
+def _populate_sandbox(sandbox: Path, inputs_dir: Path, queue: Dict[str, Any], queue_run_id: str, *,
+                      dryrun_id: str, symbol: str, side: str, notional: float, qty: Optional[float],
+                      inputs: str, inputs_from: Optional[str], src: Optional[Path],
+                      price: Optional[float], fixture_cash: float, sector: Optional[str],
+                      output_dir: Optional[Any], now: datetime) -> Dict[str, Any]:
+    """Write the queue, inputs and manifest into a freshly created sandbox."""
     _write_json_atomic(sandbox / QUEUE_FILENAME, queue)
 
     copied: List[str] = []
-    if inputs_from is not None:
-        src = Path(inputs_from)
-        if not src.is_dir():
-            raise ValueError(f"--inputs-from {src} is not a folder")
+    if src is not None:
         for name in INPUT_FILES:
             f = src / f"{name}.json"
             if f.is_file():
@@ -464,6 +677,7 @@ def run_preflight(dryrun_id: str, *, assume_market_open: bool = False,
     (empty) ones. Returns ``{"exit_code", "report" | "error", ...}``.
     """
     loaded = _load(dryrun_id, output_dir)
+    _touch(dryrun_id, output_dir)
     ensure_no_running_cycle(output_dir)
     p = loaded["paths"]
     inputs_mode = str(loaded["manifest"].get("inputs_mode") or "")
@@ -512,6 +726,7 @@ def run_preflight(dryrun_id: str, *, assume_market_open: bool = False,
 def run_validate(dryrun_id: str, *, output_dir: Optional[Any] = None) -> Dict[str, Any]:
     """Run the REAL ``execution.agentic_research validate`` against the sandbox."""
     loaded = _load(dryrun_id, output_dir)
+    _touch(dryrun_id, output_dir)
     ensure_no_running_cycle(output_dir)
     p = loaded["paths"]
     from execution import agentic_research as ar
@@ -552,6 +767,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="read the market-hours check as open (recorded in the manifest and preflight.json)")
     v = sub.add_parser("validate", help="run the real research/thesis validator against the sandbox")
     v.add_argument("dryrun_id")
+    gd = sub.add_parser("guard", help="refresh the active marker and re-check no real cycle runs "
+                                      "(exit 0 ok, 3 refused); run before and after each live-input step")
+    gd.add_argument("dryrun_id")
+    en = sub.add_parser("end", help="release the active marker (real cycles may start again)")
+    en.add_argument("dryrun_id")
     pa = sub.add_parser("paths", help="print the sandbox paths")
     pa.add_argument("dryrun_id")
     args = ap.parse_args(argv)
@@ -572,6 +792,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out = run_validate(args.dryrun_id, output_dir=args.output_dir)
             print(json.dumps(out, indent=2, sort_keys=True, default=str))
             return EXIT_OK if out["exit_code"] == 0 else (EXIT_CHECK_FAILED if out["exit_code"] == 1 else EXIT_UNUSABLE)
+        if args.cmd == "guard":
+            print(json.dumps(guard(args.dryrun_id, output_dir=args.output_dir), sort_keys=True))
+            return EXIT_OK
+        if args.cmd == "end":
+            print(json.dumps(end(args.dryrun_id, output_dir=args.output_dir), sort_keys=True))
+            return EXIT_OK
         print(json.dumps(paths_for(args.dryrun_id, args.output_dir), indent=2, sort_keys=True))
         return EXIT_OK
     except RuntimeError as exc:

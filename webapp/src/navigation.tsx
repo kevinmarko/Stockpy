@@ -81,7 +81,7 @@ export const NAV_ITEMS: NavItem[] = [
   },
 
   // Primary
-  { to: "/", label: "Dashboard", ico: Zap, match: (p) => p === "/", section: "primary" },
+  { to: "/", label: "Today", ico: Zap, match: (p) => p === "/" || p === "/today", section: "primary" },
   { to: "/portfolio", label: "Portfolio", ico: BarChart2, match: (p) => p.startsWith("/portfolio"), section: "primary" },
   { to: "/activity", label: "Activity", ico: Bell, match: (p) => p.startsWith("/activity"), section: "primary" },
   { to: "/agentic", label: "Agent", ico: Bot, match: (p) => p.startsWith("/agentic"), section: "primary" },

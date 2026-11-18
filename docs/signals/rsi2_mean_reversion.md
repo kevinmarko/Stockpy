@@ -83,6 +83,7 @@ This is more reliable than relying on `compute()` to self-zero because:
 |---------|-----------|
 | `RSI_2` not computed (< 5 bars of price history) | Score = 0.0 (insufficient history). No fabrication. |
 | `SMA_200` not computed (< 200 bars) | Trend filter defaults to `False` → score = 0.0 (conservative: no signal when trend is uncertain). |
+| `SMA_200` filled with 0.0 upstream (paper pipeline, before 2026-11-17) | Fixed (scoring-parity Phase 2): `processing_engine.calculate_technical_metrics` and the StrategyEvalStep input builder turned a missing SMA(200) into 0.0, so `Close > 0` read as an uptrend and the oversold long could fire on new listings / IPO scan candidates with < 200 bars. Both keep NaN now, so the row above holds on both scoring paths. |
 | `SMA_5` not computed (< 5 bars) | Reversal guard defaults to `True` (conservative: treats unknown as already-reverted, no entry). |
 | VIX = 29.9 (just below threshold) | Module is active. The −5 pts from `macro_regime.killSwitch` (if Sahm ≥ 0.5) may still suppress the overall score below BUY threshold. |
 | RSI(2) stuck below 10 for 5+ consecutive bars | Score stays near 1.0 each bar. The advisory system does not send repeated BUY signals for a held position — the holding-aware overlay (Case B/C) applies at the `engine/advisory.py` level. |

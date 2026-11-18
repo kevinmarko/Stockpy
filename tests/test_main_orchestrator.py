@@ -861,7 +861,9 @@ class TestRobinhoodAccountCacheIntegration:
         # Must not raise.
         asyncio.run(mo._main_body_impl(effective_dry_run=True, strict=False))
 
-        assert captured["robinhood_positions"] == {}
+        # None (not {}): holdings unknown -> StrategyEvalStep writes the
+        # Robinhood columns as NaN; every reader treats None like {}.
+        assert captured["robinhood_positions"] is None
         assert captured["tickers"] == ["AAPL"]
 
     def test_no_robinhood_client_import_remains(self) -> None:

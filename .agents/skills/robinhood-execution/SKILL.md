@@ -220,8 +220,15 @@ When the `/rh-agentic-cycle` coordinator runs you as its Trader stage, nobody
 may be at the keyboard. Everything in this skill still applies, with these
 overrides (the coordinator passes them verbatim):
 
-- Do not trigger a daemon run; use the queue as it is. If its `generated_at`
-  is not the cycle's `queue_generated_at`, place nothing and report a failure.
+- Do not trigger a daemon run. The cycle's queue is its **snapshot** `$QUEUE`
+  (`$OUTPUT_DIR/agentic/<run_id>/execution_queue.json`, the exact queue the
+  gate passed and the preflight checked): wherever this skill reads
+  `$OUTPUT_DIR/execution_queue.json` (the dry-run guard, step 1,
+  `read_preflight_for_queue`, `load_run_artifacts`), read `$QUEUE` instead.
+  Before the first preview run
+  `.venv/bin/python3 -m execution.agentic_cycle verify-queue <run_id>`; any
+  non-zero exit → place nothing and report a failure with its `reason`. A newer
+  live queue on its own is not a failure: it waits for the next cycle.
 - **Queue staleness is the preflight's call, not the ~30-minute hard stop.**
   The daemon rewrites the queue once an hour, so the cycle's budget is
   `execution.agentic_preflight.DEFAULT_STALE_AFTER_MINUTES` (75 min), checked

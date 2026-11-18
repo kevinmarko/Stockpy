@@ -923,6 +923,8 @@ python scripts/feature_freeze_status.py --json     # machine output, adds a "qua
 python scripts/feature_freeze_status.py --live-quotes   # opt in: mark open positions from live quotes (network)
 ```
 
+The same numbers are on the webapp's **Today** screen (`/`, Freeze progress tile), served by the read-only `GET /readiness`, which calls this script's `collect_status()`. The CLI stays canonical; the tile shows "unavailable — <reason>" rather than a count when the paper DB cannot be read.
+
 **The gate is unchanged:** exit 0 once `closed_pipeline_trades >= --min` (default 30), exit 2 while
 frozen. Only `paper_closed_trades` rows with `strategy_id == "main_pipeline"` count.
 
@@ -958,6 +960,23 @@ python -m observability.trade_postmortem --last 5 --json
 Anything that was never persisted (no entry snapshot before 2026-10-09, no `post_trade_evaluation`
 log record for MFE/MAE, no history snapshot near the event) prints as `unavailable (<reason>)`.
 
+**Cutover 2026-11-17 — scoring parity and honest inputs (Phases 1–2 of
+`.claude/scoring_parity_and_input_defaults_implementation_plan.md`).** From the first daemon cycle
+after this change is merged and the daemon restarted, both the `main_pipeline` paper decisions and
+the live Robinhood queue are scored differently: the live queue scores with the same inputs and
+pre-computed context as the paper pipeline (it lost up to 50 points of signal weight before), a
+missing technical input scores 0 instead of a bearish reading, a symbol with fewer than 2 of its 4
+core technical inputs measured is held at "HOLD (insufficient data)" (score 50: no entry, no
+data-driven exit), missing fundamentals are "unknown" instead of Graham −5, and portfolio heat is
+measured on the real paper book. **The freeze count is unchanged** (same `main_pipeline` rows, same
+`EXCLUDED_TRADES`), but trades opened before and after 2026-11-17 come from different scoring
+models: when judging outcomes, split the closed trades by entry date at the cutover (e.g.
+`python -m observability.trade_postmortem --json` and compare `entry_ts` before/after
+2026-11-17). Before/after decision tables: `docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`.
+To review the paths on the live universe before restarting:
+`python scripts/scoring_parity_diff.py` (read-only; `--fixture realistic` for the offline check).
+Rollback: revert the Phases 1–2 PR and restart the daemon.
+
 ### 3.17 Execution mode change says "Quarantine NOT engaged" / store conflict
 
 **Symptom:** after Settings > Execution Mode > "Advisory Only" (or another mode) and the typed
@@ -981,6 +1000,32 @@ force**. The warning lists each key with its reason.
 3. Retry the mode change once the cause is fixed; it must end with "Execution mode changed to ...".
 4. Never hand-edit the store while the daemon is running; use
    `runtime_flags_writer.write_override`/`delete_override` with an `actor` naming you.
+
+### 3.18 Macro kill switch or regime changed right after the 2026-11-18 data-pipeline fixes
+
+**Symptom:** after deploying PR #1185 and restarting the daemon, BUYs start being blocked, or
+`market_regime` changes, although nothing else changed.
+
+**Why:** before #1185 the macro snapshot read each FRED series' oldest observation (T10Y2Y 1976,
+UNRATE 1948, VIX Jan-1990; Sahm likewise), so the kill switch never saw a live value. It now reads
+the latest one. A kill switch that fires now is the gate working for the first time, not a
+regression (`docs/known_issues/fred_macro_snapshot_oldest_observation_2026_11.md`).
+
+**Check:**
+1. Look at the regime explainer or `state_snapshot.json`. The macro as-of dates should be recent
+   (days, or about a month for UNRATE), not decades old.
+2. Compare the readings with FRED's own pages for VIXCLS, T10Y2Y, BAMLH0A0HYM2 and SAHMREALTIME.
+3. `data_unavailable=True` means a series was missing, NaN, stale or fabricated, and the gate failed
+   closed. Find which in the `Error fetching economic data from FRED` / `FRED ... no finite
+   observation` / `FRED ... older than the N-day maximum age` log lines. Stale means older than
+   `data_engine.FRED_MAX_OBSERVATION_AGE_DAYS` (10 days for the daily series, 100 for UNRATE and
+   SAHMREALTIME; PR #1186): a series FRED has stopped updating fails closed rather than feeding an
+   old value to the gate.
+
+**Do not** roll back to silence the gate. If you disagree with a threshold, change it deliberately:
+the HMM-agreement levels are settings (`KILLSWITCH_VIX_THRESHOLD_AGREED`,
+`KILLSWITCH_SAHM_THRESHOLD_AGREED`), and the base VIX > 30 / Sahm ≥ 0.5 levels are in
+`dto_models.MacroEconomicDTO.killSwitch`.
 
 ---
 
@@ -1316,7 +1361,7 @@ When a data source (FMP, yfinance, FRED, Robinhood) is reporting errors:
 - **Cooldown Behavior**: Consecutive errors trigger a circuit breaker for `FMP_COOLDOWN_SECONDS` once `FMP_COOLDOWN_THRESHOLD` is hit, skipping FMP calls to avoid timeouts.
 - **Fallback Behavior**: When FMP is unavailable, `CompositeProvider` transparently falls back to yfinance for quotes and Yahoo for fundamentals (if `FMP_FALLBACK_ENABLED=true`).
 - **What to Check**: If data is stale or missing, check `$LOCAL_DATA_ROOT/logs/investyo.log` for warnings naming FMP fallbacks. Confirm `FMP_API_KEY` is set and valid.
-- **One-shot summary**: `python -m observability.data_health` (add `--json` for agents) reads the latest daemon cycle's log lines, `fmp_plan_skips.json`, `dead_letter.json`, `daemon.json` and the output-file ages, and lists every FMP plan skip, cooldown, 404 and stale-quote rejection, FRED fallbacks, EDGAR/GDELT cooldowns, yfinance fallbacks, dead-lettered symbols and whether the cycle was synthetic. It says `unknown` for anything it cannot read and never reports "healthy".
+- **One-shot summary**: `python -m observability.data_health` (add `--json` for agents) reads the latest daemon cycle's log lines, `fmp_plan_skips.json`, `dead_letter.json`, `daemon.json` and the output-file ages, and lists every FMP plan skip, cooldown, 404 and stale-quote rejection (or yfinance-priced fill), FRED fallbacks, failed or partially kept macro/fundamentals/technical sub-fetches, EDGAR/GDELT cooldowns, yfinance fallbacks, dead-lettered symbols, whether the cycle was synthetic and whether it finished (`aborted` is degraded; still running or no end line is `unknown`). It says `unknown` for anything it cannot read or attribute and never reports "healthy". `execution_queue.json`'s age only counts in `DAEMON_AGENTIC_QUEUE_MODE=primary`, and off-hours file ages are judged on extended-hours window time.
 
 The desktop app's Safety tab → Dependency Map view was deleted in 2026-09 and the web app
 has no equivalent screen. The underlying map (`shared/dependency_map.py`) still exists:
@@ -1498,6 +1543,8 @@ to the phone, and it never feeds the burn-in review (`execution/agentic_review.p
 .venv/bin/python3 -m execution.agentic_dryrun preflight <dryrun_id> [--assume-market-open]
 #   (run the rh-research-scout / rh-strategy-analyst agents on the printed run_dir)
 .venv/bin/python3 -m execution.agentic_dryrun validate <dryrun_id>
+.venv/bin/python3 -m execution.agentic_dryrun guard <dryrun_id>   # before/after any step with live read calls
+.venv/bin/python3 -m execution.agentic_dryrun end <dryrun_id>     # ALWAYS last: lets real cycles start again
 .venv/bin/python3 -m execution.agentic_dryrun paths <dryrun_id>
 ```
 
@@ -1510,8 +1557,16 @@ to the phone, and it never feeds the burn-in review (`execution/agentic_review.p
   as stale.
 - Outside regular hours the real preflight blocks with `market_closed`; `--assume-market-open`
   overrides only that check, and says so in the manifest and the sandbox `preflight.json`.
-- `create`, `preflight` and `validate` refuse (exit 3) while a real `/rh-agentic-cycle` is running,
-  or when the cycle state can't be read.
+- `create`, `preflight`, `validate` and `guard` refuse (exit 3) while a real `/rh-agentic-cycle` is
+  running, or when the cycle state can't be read. The other direction: from `create` until `end`
+  the dry run holds `<sandbox>/active.json`, and the real cycle's gate skips with `dryrun_active`
+  (a normal skip, no push) while it is live, because the project-wide MCP capture hook would file
+  the dry run's Robinhood reads into the real cycle's inputs. A dry run that dies without `end`
+  stops blocking on its own: the marker is stale 30 min after its last heartbeat (`create`,
+  `guard`, `preflight` and `validate` refresh it) and 90 min after `create` at the latest
+  (`ACTIVE_STALE_AFTER_MINUTES` / `ACTIVE_MAX_LIFETIME_MINUTES`; no pid check, because every step
+  is its own short-lived process). To release it at once: `python -m execution.agentic_dryrun end
+  <dryrun_id>`.
 - A dry-run "passed" is not "this trade would pass": the sandbox ledgers are empty, so same-day
   dedup, the ledger half of the decline cooldown and the pending-approval dollar fallback never
   run (`ledger_checks_exercised: false`, `unexercised_vetoes` in the output; fixture inputs and
@@ -1715,6 +1770,20 @@ loaded again: `./scripts/install_agentic_timers.command` (it unloads the old
 copy and loads the new one; `--check` first if you want to see what it will
 report). Nothing in the repo reloads launchd for you.
 
+**Queue snapshot.** `begin` copies the queue it gated into the run folder,
+`$OUTPUT_DIR/agentic/<run_id>/execution_queue.json` (sha256 and `generated_at`
+in `cycle.json`'s `queue_snapshot`), before `cycle.json` exists. Every stage
+reads that copy: the preflight (`--queue`), the Scout and Analyst, the
+research validator, the Trader (`python -m execution.agentic_cycle
+verify-queue <run_id>` before its first preview) and the summary push. So when
+the daemon rewrites the live queue mid-cycle, the cycle carries on with the
+queue it was started for and places only what that queue's preflight passed;
+the new queue gets its own cycle on a later tick. `verify-queue` refuses (the
+Trader places nothing and the cycle fails) when the snapshot is missing,
+modified or a dry-run queue, or when a newer live queue says the kill switch is
+on or the mode is `off`. If the snapshot can't be written, `begin` exits 2,
+records the cycle as failed at stage `begin` and pushes one alert; nothing runs.
+
 **Queue age.** The daemon rewrites `execution_queue.json` about once an hour
 (`run_id`s ~:33 past the hour). The cycle starts only while the queue is at most
 65 minutes old (`DEFAULT_STALE_AFTER_MINUTES` 75 minus
@@ -1740,7 +1809,12 @@ orders but every one failed the daemon's risk gate; the JSON line's
 HMM regime model is risk-off), `no_placeable_intents` (live queue: orders passed the gate but none is `allow_place`; `not_placeable_reasons` counts why, e.g. `{"notional_cap_unset": 2}` when no per-order cap is set), `no_actionable_intents` (the queue has no orders at all),
 `already_handled` (one cycle per queue; a failed one is not retried, the next
 daemon queue gets a new run), `all_intents_handled` (every order was already
-sent today or awaits your tap), `cycle_in_progress`, `state_unavailable`.
+sent today or awaits your tap), `dryrun_active` (an `/rh-agentic-dryrun` is in
+progress; the JSON line names its `dryrun_id`; see "Agentic dry run" above),
+`cycle_in_progress`, `state_unavailable`. `gate_blocked_checks` counts only
+risk-gate checks: `notional_cap_unset`, which the queue builder adds to every
+live intent when no per-order cap is set, appears only in
+`not_placeable_reasons`.
 
 **When a cycle fails** you get one high-priority push ("Agentic cycle
 stopped"). Details: `$OUTPUT_DIR/agentic/<run_id>/cycle.json` (each stage's

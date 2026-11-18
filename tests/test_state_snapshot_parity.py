@@ -773,7 +773,7 @@ class TestStateSnapshotStepThreadsLiveDto:
     """StateSnapshotStep hands the writer the DTO's values and the data
     engine's fabricated-key set (writer patched, kwargs captured)."""
 
-    def _run(self, monkeypatch, tmp_path, macro_dto, market, macro_raw=None):
+    def _run(self, monkeypatch, tmp_path, macro_dto, market, macro_raw=None, extras=None):
         import main_orchestrator
         from pipeline.production_steps import StateSnapshotStep
 
@@ -788,6 +788,7 @@ class TestStateSnapshotStepThreadsLiveDto:
         ctx.symbols = []
         ctx.macro_raw = dict(self.MACRO_RAW) if macro_raw is None else macro_raw
         ctx.macro_dto = macro_dto
+        ctx.context_extras.update(extras or {})
         ctx.dashboard_df = pd.DataFrame()
         StateSnapshotStep().run(ctx)
         return seen
@@ -805,8 +806,9 @@ class TestStateSnapshotStepThreadsLiveDto:
 
     def test_dto_values_and_fabricated_keys_are_passed(self, monkeypatch, tmp_path):
         dto = self._dto(sahm_used_fallback=False)
-        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset({"VIXCLS"}))
-        seen = self._run(monkeypatch, tmp_path, dto, market)
+        market = SimpleNamespace()
+        seen = self._run(monkeypatch, tmp_path, dto, market,
+                         extras={"macro_raw_fabricated_keys": frozenset({"VIXCLS"})})
         assert seen["hmm_risk_on_probability"] == 0.0
         assert seen["market_regime"] == dto.market_regime
         assert seen["hmm_regime_state"] == "Bear"
@@ -848,8 +850,9 @@ class TestStateSnapshotStepThreadsLiveDto:
         assert seen["_report_args"][1] == dto.market_regime  # empty frame -> DTO regime
 
     def test_report_gets_none_for_fabricated_missing_or_fallback(self, monkeypatch, tmp_path):
-        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset(self.MACRO_RAW))
-        seen = self._run(monkeypatch, tmp_path, self._dto(sahm_used_fallback=True), market)
+        market = SimpleNamespace()
+        seen = self._run(monkeypatch, tmp_path, self._dto(sahm_used_fallback=True), market,
+                         extras={"macro_raw_fabricated_keys": frozenset(self.MACRO_RAW)})
         rep = seen["_report"]
         assert (rep["yield_curve"], rep["credit_spread"], rep["sahm_rule"], rep["real_yield"]) == (
             None, None, None, None)
@@ -907,3 +910,52 @@ class TestMacroStepDisclosesSahmFallback:
         MacroStep().run(ctx)
         assert ctx.macro_dto.sahm_used_fallback is used_fallback
         assert ctx.macro_dto.hmm_risk_on_probability == 0.0
+
+
+# ── Top-level orchestrator-only field: input_coverage ───────────────────────
+
+# Top-level snapshot keys written only by the (one) orchestrator writer. The
+# archived advisory writer never had StrategyEvalStep's per-cycle scoring
+# telemetry, so this is orchestrator-only by construction.
+ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS: set[str] = {
+    # StrategyEvalStep per-column missing-input counts (before any fill) +
+    # scoring_path ("vectorized" | "per_ticker_fallback"), scoring_path_error,
+    # per_ticker_scored -- pipeline/production_steps.py::_compute_input_coverage.
+    "input_coverage",
+}
+
+
+class TestInputCoverageTopLevelField:
+    def _write(self, tmp_path, monkeypatch, **kw):
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path / 'r.db'}")
+        df = pd.DataFrame([{"Symbol": "AAPL", "Action Signal": "BUY", "Price": 1.0}])
+        mo._write_state_snapshot({}, df, ["AAPL"], **kw)
+        text = (tmp_path / "state_snapshot.json").read_text(encoding="utf-8")
+        return json.loads(text), text
+
+    def test_round_trips_when_present(self, tmp_path, monkeypatch):
+        cov = {
+            "rows": 3,
+            "missing": {"Aroon Oscillator": 2, "GARCH_Vol": 0},
+            "absent_columns": [],
+            "scoring_path": "per_ticker_fallback",
+            "scoring_path_error": "KeyError",
+            "per_ticker_scored": 3,
+        }
+        snap, _ = self._write(tmp_path, monkeypatch, input_coverage=cov)
+        assert snap["input_coverage"] == cov
+
+    def test_null_when_absent_never_a_fabricated_all_present(self, tmp_path, monkeypatch):
+        snap, _ = self._write(tmp_path, monkeypatch)
+        assert "input_coverage" in snap and snap["input_coverage"] is None
+
+    def test_non_finite_values_are_null_and_file_is_strict_json(self, tmp_path, monkeypatch):
+        cov = {"rows": 1, "missing": {"x": float("nan")}, "scoring_path": "vectorized"}
+        snap, text = self._write(tmp_path, monkeypatch, input_coverage=cov)
+        assert snap["input_coverage"]["missing"]["x"] is None
+        assert "NaN" not in text
+
+    def test_documented_as_orchestrator_only(self, tmp_path, monkeypatch):
+        snap, _ = self._write(tmp_path, monkeypatch, input_coverage={"rows": 0})
+        assert ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS <= set(snap)

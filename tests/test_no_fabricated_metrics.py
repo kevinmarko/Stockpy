@@ -110,54 +110,40 @@ def research_engine():
 
 class TestSectorAdjustedValuation:
     """calculate_sector_adjusted_valuation reverse-engineers missing EPS/BV
-    from PE/PB; the documented contract is 'only return 0 if reverse-
-    engineering completely failed' -- but REIT/BDC branches never hit that
-    guard at all (they floor inputs at 0.01 instead)."""
+    from PE/PB; when that fails (EPS or BV still non-positive) EVERY branch
+    returns NaN -- never a floored sqrt figure nor a measured-looking 0.0."""
 
-    def test_standard_sector_all_zero_inputs_returns_documented_zero_sentinel(self, research_engine):
+    @pytest.mark.parametrize("sector", ["Technology", "REIT", "Real Estate", "Financial", "BDC"])
+    def test_all_zero_inputs_return_nan_in_every_branch(self, research_engine, sector):
         result = research_engine.calculate_sector_adjusted_valuation(
-            sector="Technology", pe=0.0, pb=0.0, book_value=0.0, eps=0.0, price=0.0,
+            sector=sector, pe=0.0, pb=0.0, book_value=0.0, eps=0.0, price=0.0,
         )
-        assert result == 0.0
+        assert math.isnan(result)
 
-    def test_reit_sector_all_zero_inputs_never_returns_zero(self, research_engine):
-        """REIT/BDC branches floor eps/book_value at 0.01 via max(0.01, ...)
-        before the sqrt -- they structurally cannot hit the standard-sector
-        0.0 guard, even on completely garbage input."""
-        result = research_engine.calculate_sector_adjusted_valuation(
-            sector="REIT", pe=0.0, pb=0.0, book_value=0.0, eps=0.0, price=0.0,
-        )
-        assert result > 0.0
-
+    @pytest.mark.parametrize("sector", ["Industrials", "REIT", "BDC"])
     @pytest.mark.parametrize("eps,book_value", [(-5.0, 10.0), (5.0, -10.0), (-5.0, -10.0)])
-    def test_standard_sector_negative_inputs_return_zero(self, research_engine, eps, book_value):
+    def test_negative_inputs_return_nan(self, research_engine, sector, eps, book_value):
         """price=0.0 disables the reverse-engineering guard (it requires
-        price>0), so negative eps/book_value cannot be rescued from PE/PB and
-        must fall through to the documented 0.0 'completely failed' sentinel.
-        (With price>0, a negative eps/book_value WOULD be reverse-engineered
-        away via price/pe or price/pb -- that is covered by a separate test.)"""
+        price>0), so negative eps/book_value cannot be rescued from PE/PB."""
         result = research_engine.calculate_sector_adjusted_valuation(
-            sector="Industrials", pe=15.0, pb=2.0, book_value=book_value, eps=eps, price=0.0,
+            sector=sector, pe=15.0, pb=2.0, book_value=book_value, eps=eps, price=0.0,
         )
-        assert result == 0.0
+        assert math.isnan(result)
 
     def test_negative_inputs_with_price_are_reverse_engineered_away(self, research_engine):
-        """Contrast case: when price>0, calculate_sector_adjusted_valuation's
-        eps<=0 guard also catches negative eps (not just zero) and rescues it
-        via price/pe -- so a negative eps does NOT guarantee a 0.0 result."""
+        """Contrast case: when price>0, a negative eps is rescued via price/pe."""
         result = research_engine.calculate_sector_adjusted_valuation(
             sector="Industrials", pe=15.0, pb=2.0, book_value=10.0, eps=-5.0, price=100.0,
         )
         assert result > 0.0
 
     def test_price_omitted_silently_disables_reverse_engineering(self, research_engine):
-        """price defaults to 0.0; the reverse-engineering guard requires
-        price>0, so omitting it leaves eps/book_value at their raw (possibly
-        non-positive) input -- a silent no-op worth pinning explicitly."""
+        """price defaults to 0.0; reverse-engineering requires price>0, so
+        omitting it leaves non-positive inputs unrecoverable -> NaN."""
         result = research_engine.calculate_sector_adjusted_valuation(
             sector="Technology", pe=15.0, pb=2.0, book_value=0.0, eps=0.0,
         )
-        assert result == 0.0
+        assert math.isnan(result)
 
 
 class TestRealYieldDrag:
@@ -175,6 +161,10 @@ class TestRealYieldDrag:
         engine = AdvancedResearchEngine(real_yield=0.03)
         result = engine.calculate_real_yield_drag(0.0)
         assert result == 0.0
+
+    @pytest.mark.parametrize("ry", [0.03, 0.01])
+    def test_nan_fair_value_passes_through_as_nan(self, ry):
+        assert math.isnan(AdvancedResearchEngine(real_yield=ry).calculate_real_yield_drag(float("nan")))
 
 
 class TestDividendPremiumSpread:
@@ -227,9 +217,11 @@ class TestDividendPaybackHorizon:
         result_at_clamp = research_engine.calculate_dividend_payback_horizon(100.0, 5.0, 0.20)
         assert math.isclose(result_extreme, result_at_clamp, rel_tol=1e-9)
 
-    def test_deep_negative_growth_hits_forty_year_cap(self, research_engine):
+    def test_deep_negative_growth_is_no_payback_within_cap(self, research_engine):
+        # Not recovered within the 40-year cap -> the 99.0 "does not pay back"
+        # sentinel (40.0 is reserved for "pays back exactly in year 40").
         result = research_engine.calculate_dividend_payback_horizon(10_000.0, 1.0, -5.0)
-        assert result == 40.0
+        assert result == research_engine.DPH_NO_PAYBACK == 99.0
 
 
 class TestLeverageDistressFactor:
@@ -339,12 +331,20 @@ class TestBaseDtoToInt:
 
 
 class TestFundamentalDataDtoDefaults:
-    """The three-way default asymmetry is the load-bearing contract here:
+    """The default asymmetry is the load-bearing contract here:
     pe_ratio/pb_ratio stay None on missing/unparseable input (Optional[float]
-    in the signature); every OTHER numeric field silently defaults to 0.0;
-    beta defaults to 1.0. This is intentional, documented behavior -- the
-    test exists so a future 'consistency cleanup' can't silently change it
-    without this test failing loudly."""
+    in the signature); the per-share and dividend fields (book_value,
+    eps_trailing, dividend_yield, dividend_growth_rate, payout_ratio) are NaN
+    ("not reported", FundamentalDataDTO.NOT_REPORTED); market_cap/price
+    default to 0.0; beta defaults to 1.0. The test exists so a future
+    'consistency cleanup' can't silently change it without failing loudly.
+
+    Updated 2026-11 (plan .claude/scoring_parity_and_input_defaults_
+    implementation_plan.md, Phase 2 item 3): the per-share/dividend fields
+    used to default to 0.0, which scored a missing Graham number -5 like a
+    real negative-EPS name and a missing payout ratio as "Sustainable +10".
+    NaN rather than None because strategy_engine/processing_engine read them
+    as plain floats (`> 0`, f"{:.2f}") where None would raise."""
 
     def test_pe_pb_stay_none_other_fields_default_per_documented_contract(self):
         dto = FundamentalDataDTO(
@@ -356,14 +356,18 @@ class TestFundamentalDataDtoDefaults:
         )
         assert dto.pe_ratio is None
         assert dto.pb_ratio is None
-        assert dto.book_value == 0.0
-        assert dto.eps_trailing == 0.0
-        assert dto.dividend_yield == 0.0
-        assert dto.dividend_growth_rate == 0.0
-        assert dto.payout_ratio == 0.0
-        assert dto.market_cap == 0.0
-        assert dto.price == 0.0
-        assert dto.beta == 1.0  # distinct third default value
+        # Was `== 0.0` for these five before 2026-11 (see class docstring).
+        assert math.isnan(dto.book_value)
+        assert math.isnan(dto.eps_trailing)
+        assert math.isnan(dto.dividend_yield)
+        assert math.isnan(dto.dividend_growth_rate)
+        assert math.isnan(dto.payout_ratio)
+        assert math.isnan(dto.graham_number)
+        assert dto.is_dividend_sustainable is None
+        # Were $0 / $0 / 1.0 before 2026-11-18: not reported is NaN too.
+        assert math.isnan(dto.market_cap)
+        assert math.isnan(dto.price)
+        assert math.isnan(dto.beta)
 
     def test_unparseable_pe_ratio_string_also_stays_none(self):
         """_to_float(value, None) returns the caller-supplied default (None)
@@ -551,40 +555,46 @@ class TestEvaluatePortfolioDefaultInjection:
         result = ee.evaluate_portfolio(df)
         assert (result["CoVaR Proxy"] == 0.0).all()
 
-    def test_missing_sector_column_entirely_defaults_bf_to_zero(self):
+    def test_missing_sector_column_entirely_leaves_bf_nan(self):
         """Distinct from the zero-position-size case already covered
         elsewhere: here position_size IS nonzero, but 'sector' is absent
-        entirely, hitting the else-branch fallback."""
+        entirely, hitting the else-branch fallback. Attribution is
+        unavailable, so BF_* is NaN (-> JSON null), never a fabricated 0.0
+        effect (2026-11 display-honesty fix)."""
         ee = _patched_ee()
         df = self._minimal_df().drop(columns=["sector"])
         bench = pd.DataFrame({"sector": ["Technology"], "weight": [1.0], "return": [0.02]})
         result = ee.evaluate_portfolio(df, bench)
-        assert (result["BF_Allocation"] == 0.0).all()
-        assert (result["BF_Selection"] == 0.0).all()
+        for col in ("BF_Allocation", "BF_Selection", "BF_Interaction"):
+            assert result[col].isna().all(), col
 
-    def test_none_benchmark_df_defaults_bf_to_zero(self):
+    def test_none_benchmark_df_leaves_bf_nan(self):
         """benchmark_df=None triggers the function's own default-arg
         substitution to an empty DataFrame, which is .empty -- same
-        else-branch fallback as a missing sector column."""
+        else-branch fallback as a missing sector column: NaN, not 0.0."""
         ee = _patched_ee()
         df = self._minimal_df()
         result = ee.evaluate_portfolio(df, benchmark_df=None)
-        assert (result["BF_Allocation"] == 0.0).all()
-        assert (result["BF_Selection"] == 0.0).all()
+        for col in ("BF_Allocation", "BF_Selection", "BF_Interaction"):
+            assert result[col].isna().all(), col
 
     def test_missing_position_size_and_stop_loss_and_var_injects_documented_defaults(self):
-        """Missing position_size/stop_loss_pct/VaR 95 simultaneously triggers
-        silent numeric defaults (10000.0 / 0.05) for portfolio-heat sizing
-        purposes. This IS an intentional, pre-existing sizing fallback (not a
-        bug this sweep should flag) -- the test pins current behavior so a
-        future refactor can't silently change the sizing assumption."""
+        """Missing position_size/stop_loss_pct/VaR 95: unknown holdings and no
+        stop measure, so both are NaN and Portfolio_Heat is NaN.
+
+        Updated 2026-11-17 (scoring-parity plan Phase 2 item 5): this used to
+        pin silent 10000.0 / 0.05 defaults, which made "portfolio heat" the
+        universe-average stop of a fabricated $10k-per-symbol book instead of
+        the real book's heat (the halt was blind to real positions). The heat
+        halt treats NaN as "not measured" (no halt) -- see
+        EvaluationEngine.evaluate_portfolio."""
         ee = _patched_ee()
         df = pd.DataFrame({"Symbol": ["AAPL"], "sector": ["Technology"], "Relative_Strength": [0.05]})
         result = ee.evaluate_portfolio(df)
-        assert (result["position_size"] == 10000.0).all()
-        assert (result["stop_loss_pct"] == 0.05).all()
+        assert result["position_size"].isna().all()
+        assert result["stop_loss_pct"].isna().all()
         assert "Portfolio_Heat" in result.columns
-        assert not result["Portfolio_Heat"].isna().any()
+        assert result["Portfolio_Heat"].isna().all()
 
     def test_realized_slippage_is_nan_not_zero_with_no_trade_history(self):
         """Distinct from research_engine.calculate_realized_slippage's OWN

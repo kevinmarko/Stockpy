@@ -255,7 +255,9 @@ class YFinanceProvider(MarketDataProvider):
             logger.error("YFinanceProvider.get_latest_quote(%s) failed: %s", symbol, exc)
             raise MarketDataError(f"yfinance quote fetch failed for {symbol}: {exc}") from exc
 
-    def get_latest_trade(self, symbol: str) -> Optional[Tuple[float, datetime]]:
+    def get_latest_trade(
+        self, symbol: str, *, now: Optional[datetime] = None
+    ) -> Optional[Tuple[float, datetime]]:
         """Last traded price with its REAL timestamp, from today's 1-minute bars.
 
         Unlike ``get_latest_quote`` (whose ``timestamp`` is the fetch time,
@@ -267,6 +269,12 @@ class YFinanceProvider(MarketDataProvider):
 
         Returns ``None`` (never raises) when there are no bars today (market
         closed, unknown symbol, outage) or the close is not a positive number.
+        "Today" is the US/Eastern calendar date of ``now`` (default: the
+        current time): Yahoo's ``period="1d"`` returns the most recent
+        SESSION's bars, so before the open (or on a weekend/holiday) it hands
+        back the previous session's last bar. That bar's US/Eastern date is
+        not today, so it returns None rather than a stale ``(price, ts)``.
+        A tz-naive bar index is read as UTC.
         """
         try:
             import yfinance as yf  # type: ignore
@@ -282,6 +290,17 @@ class YFinanceProvider(MarketDataProvider):
                 return None
             ts = pd.Timestamp(close.index[-1])
             ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            now_ts = pd.Timestamp(now if now is not None else datetime.now(timezone.utc))
+            now_ts = now_ts.tz_localize("UTC") if now_ts.tzinfo is None else now_ts
+            bar_day_et = ts.tz_convert("America/New_York").date()
+            today_et = now_ts.tz_convert("America/New_York").date()
+            if bar_day_et != today_et:
+                logger.info(
+                    "YFinanceProvider.get_latest_trade(%s): newest 1-minute bar is from %s "
+                    "(US/Eastern), not today %s -- no trade today",
+                    symbol, bar_day_et, today_et,
+                )
+                return None
             return price, ts.to_pydatetime()
         except Exception as exc:  # noqa: BLE001 - honest None, never a crash
             logger.warning("YFinanceProvider.get_latest_trade(%s) failed: %s", symbol, exc)
@@ -1812,6 +1831,7 @@ class CompositeProvider(MarketDataProvider):
             bars = provider.get_intraday_bars(
                 symbol=sym, lookback_days=lookback_days, interval=interval
             )
+            _stamp_bars_source(bars, provider)
         self._bars_cache.put(sym, lookback_days, bars, interval)
         return bars
 
@@ -1883,11 +1903,13 @@ class CompositeProvider(MarketDataProvider):
         ``FMP_FALLBACK_ENABLED`` gate, used ONLY when ``self._quote_provider``
         is an ``FMPProvider``.
 
-        Bars have no per-row source field (a documented limitation — see the
-        plan's "Bars have no per-row source field" note), so observability
-        relies entirely on ``_PROVIDER_SERVE_COUNTS[("bars", source)]`` plus
-        the WARNING logged on every fallback step; there is no analogue to
-        ``Quote.source`` or the fundamentals dict's ``"_source"`` key here.
+        Bars have no per-row source field, so the winning provider's
+        ``SOURCE`` is stamped on the returned frame as ``bars.attrs["source"]``
+        (the analogue of ``Quote.source`` / the fundamentals dict's
+        ``"_source"`` key; ``data/historical_store.py`` stores it as
+        ``price_bars.source``), alongside
+        ``_PROVIDER_SERVE_COUNTS[("bars", source)]`` and the WARNING logged on
+        every fallback step. ``_BarsCache`` copies keep ``attrs``.
         """
         chain: List[MarketDataProvider] = [self._quote_provider]
         chain.extend(self._build_fmp_fallback_tail())
@@ -1908,6 +1930,7 @@ class CompositeProvider(MarketDataProvider):
                 )
                 continue
             _bump_provider_serve_count("bars", source)
+            _stamp_bars_source(bars, provider)
             return bars
 
         raise MarketDataError(
@@ -2138,6 +2161,25 @@ def _bump_provider_serve_count(kind: str, source: str) -> None:
     with _provider_serve_counts_lock:
         key = (kind, source)
         _PROVIDER_SERVE_COUNTS[key] = _PROVIDER_SERVE_COUNTS.get(key, 0) + 1
+
+
+def _stamp_bars_source(bars: Any, provider: Any) -> None:
+    """Record which bars backend served *bars*: ``bars.attrs["source"] =
+    provider.SOURCE`` (e.g. ``"fmp"``, ``"yfinance"``).
+
+    ``CompositeProvider.source_name`` names the FUNDAMENTALS provider, so a
+    bars consumer (``data/historical_store.py`` -> ``price_bars.source``)
+    needs this to know whether FMP or the yfinance fallback served the rows.
+    No-op for a non-DataFrame result; never raises.
+    """
+    if not isinstance(bars, pd.DataFrame):
+        return
+    try:
+        bars.attrs["source"] = str(
+            getattr(provider, "SOURCE", type(provider).__name__.lower())
+        )
+    except Exception as exc:  # noqa: BLE001 - provenance is best-effort
+        logger.debug("_stamp_bars_source: could not stamp attrs (%s).", exc)
 
 
 def get_provider_serve_counts() -> Dict[Tuple[str, str], int]:

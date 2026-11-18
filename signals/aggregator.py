@@ -42,11 +42,39 @@ docstring below. ``resolve_regime_weights()`` now also logs a WARNING (not a
 silent fallback) whenever ``market_regime`` doesn't resolve to a real
 override key and ``regime_weights`` is non-empty with no matching entry AND
 no ``"_default"`` catch-all.
+
+Non-finite guard (2026-11-17, plan
+``.claude/scoring_parity_and_input_defaults_implementation_plan.md`` Phase 0
+item 1): a module whose weighted contribution (``score × weight``) is not a
+finite number — a NaN/None/±inf score, or a non-finite weight — is EXCLUDED
+from the sum: it contributes exactly 0, the same as a module that scores
+"unavailable", and the ticker's ``warnings`` list gets a
+``"<module>: score unavailable (...)"`` line. ``last_unavailable_scores``
+holds the excluded module names per ticker for the most recent call (its
+length is the count). The weighted sum is NOT renormalized over the
+survivors — this aggregator is ``50 + Σ(score × weight)`` and a module that
+excludes itself always meant "+0", so renormalizing would change every
+decision. Before the guard, the per-ticker path's ``max(0, min(100, nan))``
+returned 100 (STRONG BUY) and the batch path's NaN reached
+``int(round(nan))`` in ``StrategyEngine`` and dead-lettered the ticker. A
+non-finite ``meta_label_proba`` is treated like a meta-labeler failure
+(1.0, no meta-label information) on both paths, with a warning line. Every
+finite input is summed exactly as before, so real scores are bit-identical
+(``tests/test_aggregator_nan_guard.py``).
+
+Core-input coverage floor (2026-11-17, same plan, Phase 2 item 2): when too
+few of the core technical trend/momentum inputs are MEASURED for a ticker,
+the ticker's final score is held at the neutral base ``50.0`` (strategy_engine
+maps it to HOLD) and a ``"<INSUFFICIENT_DATA_TEXT> ..."`` line leads its
+warnings and score_log. See ``CORE_COVERAGE_GROUPS`` /
+``MIN_CORE_COVERAGE_FRACTION`` for the set, the threshold and why. It runs
+identically on ``aggregate()`` and ``aggregate_vectorized()`` (one shared
+helper, ``core_input_coverage``), so both scoring paths agree.
 """
 
 import logging
 import math
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
@@ -89,6 +117,187 @@ CANONICAL_REGIMES: frozenset = frozenset({"RISK ON", "NEUTRAL", "RECESSION", "CR
 
 #: Reserved catch-all key recognized by ``resolve_regime_weights()``.
 _REGIME_DEFAULT_KEY: str = "_default"
+
+#: Text the non-finite guard puts in a ticker's warnings for an excluded
+#: module ("<module>: score unavailable (...)"). Tests and tools match on it.
+SCORE_UNAVAILABLE_TEXT: str = "score unavailable"
+
+#: Core-input coverage floor (plan
+#: ``.claude/scoring_parity_and_input_defaults_implementation_plan.md``
+#: Phase 2 item 2). The core set is the four technical trend/momentum
+#: modules -- the per-ticker price evidence every other score is read
+#: against. Each group is ``(module name, alternatives)``; a group is
+#: MEASURED when every input of at least one alternative is a finite number
+#: (an absent key, None, NaN or ±inf is "not measured"):
+#:
+#: * ``aroon_trend``: the 14-bar Aroon Oscillator, or (its documented
+#:   fallback) the 25-bar Aroon Up as ``trend_strength``;
+#: * ``macd_momentum``: MACD line and signal;
+#: * ``relative_strength``: return vs SPY;
+#: * ``timeseries_momentum``: 12-month ROC and GARCH vol (it needs both).
+#:
+#: Why these four: they are the inputs that go missing together when a data
+#: step fails (technicals, TrendVolatilityStep, the SPY benchmark, short
+#: history), and the rest of the score -- macro regime (45), value and
+#: dividend fundamentals, cross-sectional ranks -- says nothing about this
+#: ticker's own price action. With all four missing, keeping NaN honest made
+#: a ticker score BUY 55 on macro and value alone (and before that, the 0.0
+#: fills scored it RISK REDUCE 15 and closed paper positions). A missing-data
+#: BUY is as wrong as a missing-data exit.
+#:
+#: Only groups whose module is registered, not in
+#: ``settings.DISABLED_SIGNAL_MODULES`` and active in the cycle's regime are
+#: counted (an operator who disables a core module must not HOLD the whole
+#: universe); with none applicable the floor does not apply.
+CORE_COVERAGE_GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, ...], ...]], ...] = (
+    ("aroon_trend", (("aroon_osc",), ("trend_strength",))),
+    ("macd_momentum", (("macd_line", "macd_signal"),)),
+    ("relative_strength", (("relative_strength",),)),
+    ("timeseries_momentum", (("ROC_12M", "GARCH_Vol"),)),
+)
+
+#: At least this fraction (rounded UP) of the applicable core groups must be
+#: measured: 2 of 4 by default. Half, because one SPY outage (relative
+#: strength missing universe-wide) or short history (no 12-month ROC) must
+#: not HOLD a ticker whose trend and MACD are measured, while a ticker with
+#: only one measured core input has no corroborated price evidence. A module
+#: constant, not a settings flag (feature freeze; a fixed safety rule).
+MIN_CORE_COVERAGE_FRACTION: float = 0.5
+
+#: The neutral score a floored ticker is held at (strategy_engine: HOLD is
+#: ``35 <= score < 55``). HOLD keeps an existing position and opens none.
+INSUFFICIENT_DATA_SCORE: float = 50.0
+
+#: Text leading the floor's warning / score_log line; tools and tests match it.
+INSUFFICIENT_DATA_TEXT: str = "HOLD (insufficient data)"
+
+
+def _core_groups_applicable(registry: SignalRegistry, macro: Any) -> List[Tuple[str, Tuple[Tuple[str, ...], ...]]]:
+    """The core groups whose module is registered, enabled and regime-active."""
+    applicable = []
+    all_modules = registry.get_all()
+    for name, alternatives in CORE_COVERAGE_GROUPS:
+        if name not in all_modules or name in settings.DISABLED_SIGNAL_MODULES:
+            continue
+        try:
+            if not all_modules[name].is_active_in_regime(macro):
+                continue
+        except Exception:  # noqa: BLE001 -- a broken gate must not drop the floor
+            pass
+        applicable.append((name, alternatives))
+    return applicable
+
+
+def _finite_column(frame: pd.DataFrame, key: str) -> pd.Series:
+    """Boolean Series: the column holds a finite number (absent -> all False)."""
+    if key not in frame.columns:
+        return pd.Series(False, index=frame.index)
+    values = pd.to_numeric(frame[key], errors="coerce").astype(float)
+    return pd.Series(np.isfinite(values.to_numpy()), index=frame.index)
+
+
+def core_input_coverage(
+    frame: pd.DataFrame, registry: SignalRegistry, macro: Any
+) -> Dict[Any, List[str]]:
+    """Tickers (``frame`` index labels) that fail the core-input coverage
+    floor, each mapped to the names of its UNMEASURED core groups.
+
+    Column-wise over the whole frame (no per-row loop). ``aggregate()`` calls
+    it on a one-row frame and ``aggregate_vectorized()`` on the universe, so
+    both paths apply exactly the same rule. Empty when the floor does not
+    apply (no core module applicable) or every ticker passes.
+    """
+    groups = _core_groups_applicable(registry, macro)
+    if not groups or frame.empty:
+        return {}
+    required = math.ceil(MIN_CORE_COVERAGE_FRACTION * len(groups))
+    measured_cols: Dict[str, pd.Series] = {}
+    for name, alternatives in groups:
+        measured = pd.Series(False, index=frame.index)
+        for keys in alternatives:
+            alt = pd.Series(True, index=frame.index)
+            for key in keys:
+                alt = alt & _finite_column(frame, key)
+            measured = measured | alt
+        measured_cols[name] = measured
+    measured_df = pd.DataFrame(measured_cols, index=frame.index)
+    failing = measured_df.sum(axis=1) < required
+    if not bool(failing.any()):
+        return {}
+    names = list(measured_df.columns)
+    return {
+        label: [n for n, ok in zip(names, flags) if not ok]
+        for label, flags in zip(
+            measured_df.index[failing], measured_df[failing].to_numpy()
+        )
+    }
+
+
+def _insufficient_data_line(missing: List[str], n_groups: int, raw_score: float) -> str:
+    measured = n_groups - len(missing)
+    return (
+        f"{INSUFFICIENT_DATA_TEXT}: {measured} of {n_groups} core technical inputs measured "
+        f"(not measured: {', '.join(missing)}); score held at neutral "
+        f"{INSUFFICIENT_DATA_SCORE:.0f} instead of {raw_score:.1f}"
+    )
+
+
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    """``float(value)`` when it is a finite number, else ``None`` (NaN, ±inf,
+    ``None``, or anything ``float()`` rejects). Never raises."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _float_or_nan(value: Any) -> float:
+    """``float(value)``, or NaN when ``float()`` rejects it (e.g. ``None``).
+    Identical to ``float(value)`` for every numeric input. Never raises."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _weighted_contribution(score: Any, weight: Any) -> Optional[Any]:
+    """``score * weight`` when the product is finite, else ``None`` (the
+    module is excluded and contributes 0). The product object itself is
+    returned, unconverted, so a finite contribution is summed exactly as
+    before the guard existed."""
+    try:
+        contrib = score * weight
+    except TypeError:
+        return None
+    return contrib if _finite_float_or_none(contrib) is not None else None
+
+
+def _fmt_value(value: Any) -> str:
+    """Path-independent text for a value: None and NaN are both "missing"
+    (a None score is NaN once it sits in a batch DataFrame column), numpy
+    and Python floats print alike."""
+    if value is None:
+        return "missing"
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return repr(value)
+    return "missing" if math.isnan(f) else repr(f)
+
+
+def _score_unavailable_line(name: str, score: Any, weight: Any) -> str:
+    return (
+        f"{name}: {SCORE_UNAVAILABLE_TEXT} (module score={_fmt_value(score)}, "
+        f"weight={_fmt_value(weight)}); contributes 0 to the aggregate"
+    )
+
+
+def _meta_unavailable_line(name: str, value: Any) -> str:
+    return (
+        f"{name}: meta-label probability unavailable ({_fmt_value(value)}); "
+        "treated as 1.0 (no meta-label information)"
+    )
 
 # Memoization guard so ``validate_signal_weight_config()`` only logs once per
 # process by default (startup-time validation, not a per-cycle re-check).
@@ -303,6 +512,13 @@ class SignalAggregator:
     def __init__(self, registry: SignalRegistry, weights: Dict[str, float] = None):
         self.registry = registry
         self.weights = weights if weights is not None else settings.SIGNAL_WEIGHTS
+        # Non-finite guard bookkeeping for the most recent aggregate() /
+        # aggregate_vectorized() call: ticker -> names of the modules whose
+        # contribution was excluded as non-finite. Empty when none were.
+        self.last_unavailable_scores: Dict[str, List[str]] = {}
+        # Core-input coverage floor bookkeeping for the most recent call:
+        # ticker -> names of its unmeasured core groups (floored tickers only).
+        self.last_insufficient_data: Dict[str, List[str]] = {}
         # First-use validation (memoized inside validate_signal_weight_config
         # itself) — never raises; violations are logged as WARNINGs.
         try:
@@ -370,6 +586,7 @@ class SignalAggregator:
         meta_hard_gate: bool = False
 
         meta_registry = _get_meta_registry()
+        unavailable: List[str] = []
 
         for name, output in outputs.items():
             # Regime gate: a module that declares itself inactive this cycle
@@ -393,9 +610,17 @@ class SignalAggregator:
             # Tier 2.1: use regime-resolved weight (may differ from self.weights[name])
             weight = effective_weights.get(name, 0.0)
 
-            # Weighted contribution (clamped between -weight and +weight)
-            contrib = output.score * weight
-            score += contrib
+            # Weighted contribution (clamped between -weight and +weight).
+            # Non-finite guard: a NaN/None/inf score (or weight) is excluded
+            # and contributes 0 -- never renormalized over the other modules
+            # (see the module docstring). Without it max(0, min(100, nan))
+            # below returned 100, a STRONG BUY made of a missing value.
+            contrib = _weighted_contribution(output.score, weight)
+            if contrib is None:
+                unavailable.append(name)
+                warnings.append(_score_unavailable_line(name, output.score, weight))
+            else:
+                score += contrib
 
             # Meta-label probability: prefer MetaLabelerRegistry over the
             # SignalOutput default (1.0 placeholder). If a MetaLabeler is
@@ -414,6 +639,13 @@ class SignalAggregator:
                     )
                     mlp = 1.0
 
+                # A non-finite probability is treated like the failure
+                # above (1.0), matching aggregate_vectorized(); before the
+                # guard a NaN here became log(1e-9) on this path only.
+                if _finite_float_or_none(mlp) is None:
+                    warnings.append(_meta_unavailable_line(name, mlp))
+                    mlp = 1.0
+
                 # Hard gate: P < threshold → force composite to 0 (position zero)
                 if mlp < settings.META_LABEL_MIN_CONFIDENCE:
                     meta_hard_gate = True
@@ -429,7 +661,14 @@ class SignalAggregator:
                 # platform-wide sizing regression with no opt-in flag guarding
                 # it. The hard gate below still fires once a MetaLabeler IS
                 # registered for a signal and reports low confidence.
-                mlp = max(1e-9, min(1.0, float(output.meta_label_proba)))
+                # A non-finite placeholder (NaN already resolved to 1.0
+                # here via min(); None used to raise) is 1.0, reported.
+                _mlp_val = _finite_float_or_none(output.meta_label_proba)
+                if _mlp_val is None:
+                    warnings.append(_meta_unavailable_line(name, output.meta_label_proba))
+                    mlp = 1.0
+                else:
+                    mlp = max(1e-9, min(1.0, _mlp_val))
 
             # Accumulate in log-space only when the hard gate has not triggered.
             # After a hard gate, we still finish the loop to collect score/log
@@ -451,6 +690,35 @@ class SignalAggregator:
                         score_log.append(line)
 
         final_score = max(0.0, min(100.0, score))
+
+        row_key = str(row.get("Symbol") or row.get("ticker") or "")
+
+        # Core-input coverage floor (see CORE_COVERAGE_GROUPS). Same helper
+        # as aggregate_vectorized(), on a one-row frame, so both paths floor
+        # exactly the same tickers.
+        self.last_insufficient_data = {}
+        try:
+            _floor = core_input_coverage(
+                pd.DataFrame([dict(row.items())], index=[row_key]), self.registry, context.macro
+            )
+        except Exception as exc:  # noqa: BLE001 -- never crash scoring (CONSTRAINT #6)
+            logger.warning("SignalAggregator.aggregate[%s]: coverage floor check failed: %s", row_key, exc)
+            _floor = {}
+        if row_key in _floor:
+            _missing = _floor[row_key]
+            _n_groups = len(_core_groups_applicable(self.registry, context.macro))
+            _line = _insufficient_data_line(_missing, _n_groups, final_score)
+            warnings.insert(0, _line)
+            score_log.insert(0, _line)
+            final_score = INSUFFICIENT_DATA_SCORE
+            self.last_insufficient_data = {row_key: _missing}
+        self.last_unavailable_scores = {row_key: unavailable} if unavailable else {}
+        if unavailable:
+            logger.warning(
+                "SignalAggregator.aggregate[%s]: %d module score(s) unavailable "
+                "(non-finite), each contributes 0: %s",
+                row_key, len(unavailable), ", ".join(unavailable),
+            )
 
         # Geometric mean of active module meta_label_proba values.
         # Hard gate overrides to exactly 0.0 when any signal fell below threshold.
@@ -516,6 +784,7 @@ class SignalAggregator:
         # hard-gate/geometric-mean composite collapse to two matrix ops
         # instead of a per-ticker running accumulator.
         clamped_mlp_columns: Dict[str, pd.Series] = {}
+        unavailable_map: Dict[str, List[str]] = {}
 
         for name, df_out in outputs.items():
             # Finding 4 fix: gating (DISABLED_SIGNAL_MODULES / is_active_in_regime)
@@ -543,10 +812,27 @@ class SignalAggregator:
             # after its own gating `continue`).
             mlp_raw = df_out.get('meta_label_proba', pd.Series(1.0, index=universe_df.index)).astype(float)
 
+            # Tickers whose contribution from this module is excluded by the
+            # non-finite guard (same rule as aggregate(); see module docstring).
+            unavailable_tickers: set = set()
+            weight = None
+
             if not gated:
                 weight = effective_weights.get(name, 0.0)
 
-                contribs = df_out['score'] * weight
+                # Non-finite guard: a NaN/None/inf score (or a non-finite
+                # weight) contributes 0 instead of turning the ticker's final
+                # score into NaN (which int(round()) in StrategyEngine then
+                # raised on). Finite contributions are the same numbers as
+                # before, summed in the same order; no renormalization.
+                if _finite_float_or_none(weight) is None:
+                    contribs = pd.Series(np.nan, index=df_out.index)
+                else:
+                    contribs = pd.to_numeric(df_out['score'], errors='coerce') * weight
+                finite = np.isfinite(contribs.astype(float))
+                if not bool(finite.all()):
+                    unavailable_tickers = set(contribs.index[~finite])
+                    contribs = contribs.where(finite, 0.0)
                 final_scores += contribs
 
                 # Vectorize Meta Label Proba
@@ -564,7 +850,11 @@ class SignalAggregator:
                             "MetaLabelerRegistry vectorized predict failed: %s — defaulting to 1.0.", exc
                         )
 
-                clamped_mlp_columns[name] = mlp_raw.clip(lower=1e-9, upper=1.0)
+                # A non-finite probability is 1.0 (no meta-label information),
+                # as in aggregate(). A NaN already acted as 1.0 here (the
+                # log-sum below skips it); now it is explicit and reported.
+                mlp_finite = np.isfinite(mlp_raw)
+                clamped_mlp_columns[name] = mlp_raw.where(mlp_finite, 1.0).clip(lower=1e-9, upper=1.0)
 
             # Per-ticker SignalOutput construction happens for EVERY module,
             # regardless of gating -- matching aggregate()'s unconditional
@@ -580,8 +870,10 @@ class SignalAggregator:
                 mlp_raw,
             ):
                 out_obj = SignalOutput(
-                    score=float(score_val),
-                    confidence=float(conf_val),
+                    # _float_or_nan == float() for every number; a None used
+                    # to raise here and fail the whole universe's batch.
+                    score=_float_or_nan(score_val),
+                    confidence=_float_or_nan(conf_val),
                     explanation=str(expl_val),
                     meta_label_proba=float(mlp_val),
                 )
@@ -593,6 +885,14 @@ class SignalAggregator:
                 # `continue`.
                 if gated:
                     continue
+
+                # Same order as aggregate(): the guard's own lines first,
+                # then the module's explanation lines.
+                if ticker in unavailable_tickers:
+                    unavailable_map.setdefault(ticker, []).append(name)
+                    warnings_map[ticker].append(_score_unavailable_line(name, score_val, weight))
+                if not math.isfinite(out_obj.meta_label_proba):
+                    warnings_map[ticker].append(_meta_unavailable_line(name, mlp_val))
 
                 if out_obj.explanation:
                     lines = out_obj.explanation.strip().split("\n")
@@ -606,6 +906,42 @@ class SignalAggregator:
                             score_logs[ticker].append(line)
 
         final_scores = final_scores.clip(lower=0.0, upper=100.0)
+
+        # Core-input coverage floor (see CORE_COVERAGE_GROUPS) -- the same
+        # helper aggregate() uses, applied column-wise to the universe.
+        try:
+            insufficient = core_input_coverage(universe_df, self.registry, context.macro)
+        except Exception as exc:  # noqa: BLE001 -- never crash scoring (CONSTRAINT #6)
+            logger.warning("SignalAggregator.aggregate_vectorized: coverage floor check failed: %s", exc)
+            insufficient = {}
+        if insufficient:
+            n_groups = len(_core_groups_applicable(self.registry, context.macro))
+            for ticker, missing in insufficient.items():
+                line = _insufficient_data_line(missing, n_groups, float(final_scores.at[ticker]))
+                warnings_map[ticker].insert(0, line)
+                score_logs[ticker].insert(0, line)
+            floored_mask = universe_df.index.isin(list(insufficient.keys()))
+            final_scores = final_scores.where(~floored_mask, INSUFFICIENT_DATA_SCORE)
+            logger.warning(
+                "SignalAggregator.aggregate_vectorized: %d ticker(s) held at %s "
+                "(fewer than %.0f%% of core technical inputs measured): %s",
+                len(insufficient), INSUFFICIENT_DATA_TEXT,
+                MIN_CORE_COVERAGE_FRACTION * 100, ", ".join(map(str, insufficient)),
+            )
+        self.last_insufficient_data = insufficient
+
+        self.last_unavailable_scores = unavailable_map
+        if unavailable_map:
+            per_module: Dict[str, int] = {}
+            for names in unavailable_map.values():
+                for n in names:
+                    per_module[n] = per_module.get(n, 0) + 1
+            logger.warning(
+                "SignalAggregator.aggregate_vectorized: non-finite module scores "
+                "excluded (each contributes 0) for %d ticker(s); per module: %s",
+                len(unavailable_map),
+                ", ".join(f"{n}={c}" for n, c in sorted(per_module.items())),
+            )
 
         # Vectorized meta-label composite (replaces the old per-ticker
         # meta_log_sum/meta_active_count/meta_hard_gate running accumulator):

@@ -166,7 +166,7 @@ class TestCrosscheck:
         c = run(facts(), api).metrics["revenue_ttm"]
         assert c.status == "unavailable" and c.fmp.value is None
         assert c.fmp.unavailable_reason == ("fmp_plan_restricted:income-statement-ttm; "
-                                            "fmp_plan_restricted:income-statement")
+                                            "fmp_plan_restricted:income-statement?period=quarter")
 
     def test_non_consecutive_quarterlies_are_not_summed(self):
         q = [{"date": d, "revenue": 1.0} for d in ("2026-09-26", "2026-06-27", "2025-12-27", "2025-09-27")]
@@ -257,3 +257,175 @@ class TestNoNoneReasons:
         assert fc._side((None, None), "sec_edgar").unavailable_reason == "edgar_unavailable"
         assert fc._join_reasons(None, None) == "fmp_no_data"
         assert fc._join_reasons(None, "fmp_ttm_incomplete") == "fmp_ttm_incomplete"
+
+
+# ---------------------------------------------------------------------------
+# 52/53-week filers (16/17-week quarters), share classes, TTM fallback,
+# US/Eastern "today", exit code for "nothing compared" (2026-11-17)
+# ---------------------------------------------------------------------------
+
+# Kroger-style: Q1 = 16 weeks (~111 days), Q2-Q4 = 12 weeks; Q4 only in the FY total.
+KROGER_ROWS = [
+    dur("2024-02-04", "2024-05-25", 45.0, "2024-06-20"),           # Q1 FY24, 16 weeks
+    dur("2024-05-26", "2024-08-17", 34.0, "2024-09-12"),
+    dur("2024-08-18", "2024-11-09", 33.0, "2024-12-05"),
+    dur("2024-02-04", "2025-02-01", 147.0, "2025-04-01", "10-K"),  # FY → Q4 = 35
+    dur("2025-02-02", "2025-05-24", 45.5, "2025-06-20"),           # Q1 FY25, 16 weeks
+    dur("2025-05-25", "2025-08-16", 34.5, "2025-09-12"),
+    dur("2025-08-17", "2025-11-08", 33.5, "2025-12-05"),
+]
+
+# Costco-style: 12/12/12/16-week quarters, FY ends ~Aug 31; Q4 only in the FY total.
+COSTCO_ROWS = [
+    dur("2024-09-02", "2024-11-24", 62.0, "2024-12-18"),
+    dur("2024-11-25", "2025-02-16", 63.0, "2025-03-12"),
+    dur("2025-02-17", "2025-05-11", 62.0, "2025-06-04"),
+    dur("2024-09-02", "2025-08-31", 275.0, "2025-10-08", "10-K"),  # Q4 (16 weeks) = 88
+]
+COSTCO_FMP_QUARTERS = [{"date": d, "revenue": v} for d, v in
+                       (("2025-08-31", 88.0), ("2025-05-11", 62.0), ("2025-02-16", 63.0), ("2024-11-24", 62.0))]
+
+
+class TestFiftyTwoFiftyThreeWeekFilers:
+    def test_kroger_16_week_q1_forms_a_ttm_chain(self):
+        v, why = fc.edgar_ttm(facts(revenue=KROGER_ROWS), "Revenues", date(2025, 12, 10))
+        assert why is None
+        assert v.value == pytest.approx(45.5 + 34.5 + 33.5 + 35.0)
+        assert v.period_end == "2025-11-08" and "derived" in v.note
+
+    def test_costco_16_week_q4_derived_and_fmp_quarterly_sum(self):
+        f = facts(revenue=COSTCO_ROWS)
+        v, why = fc.edgar_ttm(f, "Revenues", date(2025, 11, 16))
+        assert why is None and v.value == pytest.approx(275.0) and v.period_end == "2025-08-31"
+        api = fake_fmp(quarterly=COSTCO_FMP_QUARTERS, out_of_plan={"income-statement-ttm"})
+        r = fc.crosscheck_symbol("COST", edgar_fetch=edgar(f), fmp_api=api, today=date(2025, 11, 16))
+        c = r.metrics["revenue_ttm"]
+        assert c.fmp.value == pytest.approx(275.0) and c.status == "agree"
+
+    def test_edgar_chain_longer_than_a_fiscal_year_is_incomplete(self):
+        # Four consecutive ~120-day "quarters" = ~484 days: not one fiscal year.
+        rows = [dur("2024-01-01", "2024-04-30", 1.0, "2024-05-30"),
+                dur("2024-05-01", "2024-08-28", 1.0, "2024-09-30"),
+                dur("2024-08-29", "2024-12-26", 1.0, "2025-01-30"),
+                dur("2024-12-27", "2025-04-25", 1.0, "2025-05-30")]
+        v, why = fc.edgar_ttm(facts(revenue=rows), "Revenues", date(2025, 6, 30))
+        assert v is None and why == "edgar_ttm_incomplete"
+
+    def test_fmp_quarters_spanning_more_than_a_year_are_not_summed(self):
+        # Each gap is a valid (<=126-day) quarter, but 3 x 120 days + a 4th
+        # quarter cannot be one fiscal year.
+        q = [{"date": d, "revenue": 1.0} for d in ("2026-09-26", "2026-05-29", "2026-01-29", "2025-10-01")]
+        api = fake_fmp(quarterly=q, out_of_plan={"income-statement-ttm"})
+        assert run(facts(), api).metrics["revenue_ttm"].fmp.unavailable_reason.endswith("fmp_ttm_incomplete")
+
+    def test_missing_quarter_still_rejected_with_wider_bound(self):
+        rows = [r for r in KROGER_ROWS if r["end"] != "2025-05-24"]
+        v, why = fc.edgar_ttm(facts(revenue=rows), "Revenues", date(2025, 12, 10))
+        assert v is None and why == "edgar_ttm_incomplete"
+
+
+class TestShareClasses:
+    def test_two_classes_with_equal_counts_are_both_summed(self):
+        f = facts(shares=[inst("2026-10-17", 50e6, "2026-10-31", "k"),
+                          {**inst("2026-10-17", 50e6, "2026-10-31", "k"), "frame": "CY2026Q3I"}])
+        v, _ = fc.edgar_shares(f, TODAY)
+        assert v.value == pytest.approx(100e6) and "2 share classes" in v.note
+
+    def test_equal_count_classes_without_any_frame_are_both_summed(self):
+        # SEC usually gives neither class a frame: Class A = Class B = 50M must be 100M, not 50M.
+        cls = {"form": "10-Q", "fy": 2026, "fp": "Q3"}
+        f = facts(shares=[{**inst("2026-10-17", 50e6, "2026-10-31", "k"), **cls},
+                          {**inst("2026-10-17", 50e6, "2026-10-31", "k"), **cls}])
+        v, _ = fc.edgar_shares(f, TODAY)
+        assert v.value == pytest.approx(100e6)
+        assert "2 share classes" in v.note and "2 records with identical values" in v.note
+
+    def test_identical_records_in_one_filing_summed_as_classes_and_noted(self):
+        # companyfacts has no class dimension: a byte-identical repeat is indistinguishable from
+        # a second class with the same count, so it is summed and the ambiguity disclosed.
+        row = {**inst("2026-10-17", 50e6, "2026-10-31", "k"), "form": "10-Q", "fy": 2026, "fp": "Q3"}
+        v, _ = fc.edgar_shares(facts(shares=[row, dict(row)]), TODAY)
+        assert v.value == pytest.approx(100e6)
+        assert "identical values in one filing" in v.note and "no class dimension" in v.note
+
+    def test_distinct_class_counts_carry_no_ambiguity_note(self):
+        f = facts(shares=[inst("2026-10-17", 60.0, "2026-10-31", "k"), inst("2026-10-17", 40.0, "2026-10-31", "k")])
+        v, _ = fc.edgar_shares(f, TODAY)
+        assert v.value == pytest.approx(100.0) and "identical values" not in v.note
+
+    def test_same_day_amendment_counts_one_filing(self):
+        f = facts(shares=[inst("2026-10-17", 60.0, "2026-10-31", "k1"), inst("2026-10-17", 40.0, "2026-10-31", "k1"),
+                          inst("2026-10-17", 60.0, "2026-10-31", "k2"), inst("2026-10-17", 40.0, "2026-10-31", "k2")])
+        v, _ = fc.edgar_shares(f, TODAY)
+        assert v.value == pytest.approx(100.0) and "2 filings" in v.note
+
+
+QUARTERS_427 = [{"date": d, "revenue": v} for d, v in
+                (("2026-09-26", 114.0), ("2026-06-27", 94.0), ("2026-03-28", 95.0), ("2025-12-27", 124.0))]
+
+
+class TestTTMFallback:
+    def test_undated_ttm_row_falls_back_to_quarterly_sum(self):
+        api = fake_fmp(ttm=[{"revenue": 999.0}], quarterly=QUARTERS_427)
+        c = run(facts(), api).metrics["revenue_ttm"]
+        assert c.status == "agree" and c.fmp.value == 427.0
+        assert "no date" in c.fmp.note
+
+    def test_lagging_ttm_row_falls_back_to_quarterly_sum(self):
+        api = fake_fmp(ttm=[{"date": "2026-06-27", "revenue": 999.0}], quarterly=QUARTERS_427)
+        c = run(facts(), api).metrics["revenue_ttm"]
+        assert c.status == "agree" and c.fmp.value == 427.0 and c.fmp.period_end == "2026-09-26"
+
+    def test_undated_ttm_without_quarterlies_stays_not_comparable(self):
+        api = fake_fmp(ttm=[{"revenue": 427.0}], out_of_plan={"income-statement"})
+        c = run(facts(), api).metrics["revenue_ttm"]
+        assert c.status == "not_comparable" and c.reason == "fmp_period_end_not_reported"
+        assert c.fmp.value == 427.0 and "quarterly fallback unavailable" in c.fmp.note
+
+    def test_matching_ttm_row_does_not_call_quarterlies(self):
+        calls = []
+        api = fake_fmp(ttm=[{"date": "2026-09-26", "revenue": 427.0, "netIncome": 1.0}])
+        api.income_statement = lambda *a: calls.append(a) or []
+        assert run(facts(), api).metrics["revenue_ttm"].status == "agree"
+        assert calls == []
+
+
+class TestEasternToday:
+    def _fake_now(self, monkeypatch, utc_instant):
+        from datetime import datetime as real_dt
+
+        class FakeDT(real_dt):
+            @classmethod
+            def now(cls, tz=None):
+                return utc_instant.astimezone(tz) if tz else utc_instant
+
+        monkeypatch.setattr(fc, "datetime", FakeDT)
+
+    def test_evening_et_is_still_the_operators_today(self, monkeypatch):
+        from datetime import datetime as real_dt, timezone as tz
+        # 2026-11-17 01:30 UTC = 2026-11-16 20:30 ET.
+        self._fake_now(monkeypatch, real_dt(2026, 11, 17, 1, 30, tzinfo=tz.utc))
+        assert fc._today_us_eastern() == date(2026, 11, 16)
+        api = fake_fmp(ttm=[{"date": "2026-09-26", "revenue": 427.0}])
+        r = fc.crosscheck_symbol("AAPL", edgar_fetch=edgar(facts()), fmp_api=api, as_of=date(2026, 11, 16))
+        assert r.metrics["revenue_ttm"].status == "agree"
+
+
+class TestNothingComparedExitCode:
+    def _patch(self, monkeypatch, edgar_fetch, api):
+        import data.fmp_client as real
+        monkeypatch.setattr(fc, "_default_edgar", edgar_fetch)
+        for name in ("income_statement_ttm", "income_statement", "shares_float", "ratios_ttm",
+                     "is_endpoint_out_of_plan"):
+            monkeypatch.setattr(real, name, getattr(api, name))
+        monkeypatch.setattr(real, "FMPUnavailable", FMPUnavailable)
+        monkeypatch.setattr(fc, "_today_us_eastern", lambda: TODAY)
+
+    def test_every_symbol_unmapped_exits_3(self, monkeypatch, capsys):
+        self._patch(monkeypatch, lambda s: (None, None, "ticker_not_mapped_to_cik"), fake_fmp())
+        assert fc.main(["--symbols", "ZZZZ,YYYY"]) == 3
+        assert "no metric could be compared" in capsys.readouterr().err
+
+    def test_agreement_exits_0(self, monkeypatch, capsys):
+        self._patch(monkeypatch, edgar(facts()), fake_fmp(ttm=[{"date": "2026-09-26", "revenue": 427.0}]))
+        assert fc.main(["--symbols", "AAPL"]) == 0

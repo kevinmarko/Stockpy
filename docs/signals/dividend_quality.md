@@ -37,18 +37,36 @@ rather than SELL to avoid disrupting a reliable income stream.
 
 | Condition | Points |
 |-----------|--------|
-| `dividend_yield > 0` AND `is_dividend_sustainable == True` | +10 pts |
-| `dividend_yield > 0` AND `is_dividend_sustainable == False` (payout > 100%) | −25 pts + WARNING |
-| `dividend_yield == 0` | 0 pts |
+| `dividend_yield > 0` AND `is_dividend_sustainable is True` | +10 pts |
+| `dividend_yield > 0` AND `is_dividend_sustainable is False` | −25 pts + WARNING ("Yield Trap Warning (payout ratio over the sustainable limit, or negative earnings)") |
+| `dividend_yield > 0` AND `is_dividend_sustainable is None` (payout ratio not reported) | 0 pts — "Dividend sustainability unknown", the module excludes itself |
+| `dividend_yield == 0.0` (measured non-payer) | 0 pts, no text |
+| `dividend_yield` NaN/missing (not reported) | 0 pts — "Dividend yield not reported" |
 
 **Normalization:** raw points / 25.0.
 
-`is_dividend_sustainable` is computed in `FundamentalDataDTO` from **Yahoo statement-derived
-fundamentals** (`data/yahoo_fundamentals.py` → `YahooFundamentalsProvider`, primary; raw
-yfinance `.info` is the fallback — Finnhub is no longer a fundamentals source):
-`payout_ratio < 1.0` (less than 100% of earnings paid out) combined with positive trailing
-EPS. When payout ratio data is unavailable, defaults to `False` (conservative: treats
-unknown sustainability as a potential trap).
+`is_dividend_sustainable` is computed in `FundamentalDataDTO` (`dto_models.py`) from the
+reported payout ratio (FMP `dividendPayoutRatioTTM`, primary; the Yahoo statement-derived
+engine `data/yahoo_fundamentals.py` emits NaN when TTM net income ≤ 0). It is tri-state:
+
+* `None` — payout ratio not reported. Unknown, so the module scores 0 (neither the +10
+  credit nor the −25 penalty).
+* `False` — a **negative** payout ratio (negative earnings: the dividend is not covered by
+  earnings at all), a zero payout ratio while a positive yield is reported (no earnings
+  cover on record), or a payout at/above the limit: **0.95** for REIT / Real Estate /
+  Financial sectors (90% statutory distribution), **0.75** otherwise.
+* `True` — `0 ≤ payout <` the limit.
+
+**Changed 2026-11 (scoring-parity plan Phase 2.3).** Before, (a) a negative payout read as
+"Sustainable +10" because `payout < 0.75` holds for any negative number — observed for the
+loss-making payers ARR, DX, MFA, RWT, ABR, PK, DEI and KRO (KRO's paper entry snapshot shows
+`dividend_quality = +10`); they now score −25. (b) An absent payout key defaulted to `0.0`
+and also scored +10, while a NaN payout scored −25 "yield trap" — two different verdicts for
+the same "not reported" fact; both now score 0. (c) An absent yield defaulted to `0.0` and
+the module was silent; it is now excluded with a disclosure (same score). Both the vectorized
+path (columns `dividend_yield`, `is_dividend_sustainable`; absent columns mean "not
+reported", not `0.0`/`False`) and the per-row path follow this. Pinned by
+`tests/test_signals_graham_dividend.py`.
 
 **Scale notes** (from the Yahoo engine's frozen contract): `dividendYield` is emitted as a
 **fraction** (e.g. `0.0257`, not `2.57`) and is consumed as-is (not re-normalised);
@@ -75,7 +93,9 @@ AND receive a HOLD floor from the overlay — two independent reinforcing mechan
 
 | Failure | Behaviour |
 |---------|-----------|
-| Payout ratio not available (yfinance returns NaN) | `is_dividend_sustainable = False` (conservative). Score is −25 pts if dividend_yield > 0. |
+| Payout ratio not available (vendor NaN or absent) | `is_dividend_sustainable = None` → 0 pts, "sustainability unknown" (was −25 for NaN / +10 for an absent key before 2026-11). |
+| Negative payout ratio (loss-making payer) | `is_dividend_sustainable = False` → −25 pts (was +10 before 2026-11). |
+| Dividend yield not reported | 0 pts, "Dividend yield not reported". |
 | Dividend announced but not yet reflected in yfinance | Signal may fire a false "no yield" (0 pts) one period before the ex-dividend date. |
 | Payout > 100% but dividend not yet cut | Signal correctly warns, but the equity may still appreciate if the market believes the cut is coming. |
 
@@ -127,6 +147,26 @@ See [PR #314](https://github.com/kevinmarko/Stockpy/pull/314) and
 [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md) for the
 full 12-strategy series this fix was part of.
 
+
+### 2026-11-17: missing-data scoring change and the validation replays
+
+`dividend_yield_edgar_pit` is a raw-yield tilt and does not call this module, so its gate is
+unaffected. `signal_replay_balanced_blend` replays this module's `compute()` on EDGAR-PIT DTOs
+that never carry a payout ratio: every replayed payer moves from −25 (NaN payout → "yield
+trap") to 0. That backtest was not re-run with this change; re-run
+`python -m scripts.refresh_validations --strategies signal_replay_balanced_blend` before citing
+its last result.
+**Status: PENDING re-run (needs network: FMP/EDGAR data).** No new result has been
+measured; the replay also now applies the aggregator's core-input coverage floor (its
+warm-up dates with fewer than 2 of 4 core technical inputs are held at 50). Tracked in
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-17 entry).
+
+The same pending re-run also covers a 2026-11-18 macro fix: the replay's Sahm reading now uses
+the live formula with a publication lag, and dates with a missing macro input fail closed to RECESSION plus
+kill switch instead of a calm RISK ON placeholder. Before 2023-08-08, where local HY OAS history
+starts, the replay uses the Baa spread (`BAA10Y`) like `macro_regime_pit`, so those dates are not
+all failed closed. See `docs/signals/macro_regime.md` and the 2026-11-18
+entry in `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 ### 2026-08-18 Full Validation Run (`dividend_yield_edgar_pit`, rebased onto `main`)
 

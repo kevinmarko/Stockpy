@@ -59,9 +59,11 @@ def _mock_macro_series(idx):
 def _mock_store(idx):
     vix, t10y2y, oas, unrate = _mock_macro_series(idx)
     store = MagicMock()
+    # Unknown series (e.g. BAA10Y) -> empty Series, as the real
+    # HistoricalStore.get_macro returns for a series it holds no rows for.
     store.get_macro.side_effect = lambda series_id, **kw: {
         "VIXCLS": vix, "T10Y2Y": t10y2y, "BAMLH0A0HYM2": oas, "UNRATE": unrate,
-    }[series_id]
+    }.get(series_id, pd.Series(dtype=float))
     store.get_fundamentals_history.return_value = pd.DataFrame()
     return store
 
@@ -165,7 +167,10 @@ class TestPitRowToFundamentalsDto:
     def test_empty_raw_degrades_honestly(self) -> None:
         dto = _pit_row_to_fundamentals_dto("AAPL", "Technology", {})
         assert np.isnan(dto.graham_number)
-        assert dto.is_dividend_sustainable is False
+        # Was `is False` before 2026-11: an unreported payout ratio is now
+        # "unknown" (None) and dividend_quality excludes itself (0) instead of
+        # scoring the -25 yield-trap penalty (scoring_parity plan Phase 2.3).
+        assert dto.is_dividend_sustainable is None
         assert np.isnan(dto.dividend_yield)
 
     def test_real_pit_shape_maps_correctly(self) -> None:
@@ -191,9 +196,11 @@ class TestPitRowToFundamentalsDto:
         0.0 default -- a 0.0 payout_ratio would flip is_dividend_sustainable
         to a fabricated 'always sustainable' verdict."""
         dto = _pit_row_to_fundamentals_dto("AAPL", "Technology", {"dividend_yield": 0.03})
-        # payout_ratio NaN -> is_dividend_sustainable is False (conservative),
-        # NOT True (which a fabricated 0.0 payout_ratio would incorrectly produce).
-        assert dto.is_dividend_sustainable is False
+        # payout_ratio NaN -> is_dividend_sustainable is None ("unknown"),
+        # NOT True (which a fabricated 0.0 payout_ratio would incorrectly
+        # produce). It was False ("conservative": -25 yield trap) before
+        # 2026-11; unknown now scores 0 in dividend_quality (plan Phase 2.3).
+        assert dto.is_dividend_sustainable is None
 
     def test_non_dict_raw_degrades_honestly_instead_of_crashing(self) -> None:
         """A malformed raw_json row (e.g. a stored row whose payload wasn't
@@ -206,7 +213,7 @@ class TestPitRowToFundamentalsDto:
             dto = _pit_row_to_fundamentals_dto("JNJ", "Healthcare", bad_raw)
             assert dto.pe_ratio is None
             assert np.isnan(dto.graham_number)
-            assert dto.is_dividend_sustainable is False
+            assert dto.is_dividend_sustainable is None  # was False before 2026-11
 
 
 # ---------------------------------------------------------------------------

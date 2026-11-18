@@ -8,6 +8,10 @@ Phase 1 — price_bars
     Every run currently re-fetches ~2 years of bars per symbol from yfinance even
     though a bar recorded yesterday will never change.  This phase intercepts that
     fetch, returns cached rows, and tops up only the delta (yesterday → today).
+    Two exceptions are handled in ``get_bars()``: an adjusted vendor DOES rescale
+    every earlier price on a split or ex-dividend (detected on the top-up's
+    overlap → full re-backfill), and today's bar changes until the close (an
+    in-progress bar is refreshed until it was stored after 16:30 ET).
 
 Phase 2 — account_snapshots / account_positions
     Persist Robinhood account snapshots so the GUI can display holdings even when
@@ -86,6 +90,7 @@ etf_holdings        — NO LONGER CREATED OR READ (2026-09, step 4f). It held
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
@@ -154,6 +159,18 @@ CREATE TABLE IF NOT EXISTS price_bars (
 _PRICE_BARS_INDEX_DDL = """
 CREATE INDEX IF NOT EXISTS idx_price_bars_symbol_date
     ON price_bars (symbol, date)
+"""
+
+# One row per symbol whose WHOLE stored price_bars history has been compared
+# with the vendor's current adjusted scale (the one-time deep scale check in
+# ``_get_bars_db_path``; see ``_SCALE_CHECK_VERSION``). Additive
+# ``CREATE TABLE IF NOT EXISTS``: no ``CURRENT_SCHEMA_VERSION`` bump needed.
+_PRICE_BARS_SCALE_CHECK_DDL = """
+CREATE TABLE IF NOT EXISTS price_bars_scale_check (
+    symbol     TEXT    PRIMARY KEY,
+    version    INTEGER NOT NULL,
+    checked_at TEXT    NOT NULL
+)
 """
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -680,6 +697,66 @@ _SELECT_COLS = "open, high, low, close, adj_close, volume"
 # The public DataFrame column names — must match DataEngine.fetch_technical_raw().
 _DF_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 
+# ``DataFrame.attrs`` key ``get_bars()`` sets when it had to serve DB rows that
+# are known to be behind: a top-up was due and at least one COMPLETED NYSE
+# session is still missing after it (the provider failed, returned nothing, or
+# returned no bar for that session), or an adjustment drift re-backfill failed. The value is the ISO date (``YYYY-MM-DD``) of the
+# last bar returned. Absent means the frame is as current as the store could
+# make it. The pipeline reads this exact key — do not rename it.
+STALE_BARS_ATTR = "stale_last_bar_date"
+
+# ``DataFrame.attrs`` key ``get_bars()`` sets when the DB-served frame's last
+# bar is a MID-SESSION snapshot served after its day closed: the bar was stored
+# before the final cutoff (``_bar_was_final`` is False for its stored
+# ``fetched_at``) and no post-cutoff refresh succeeded (the provider failed, or
+# the store is readonly). The price is real but not final (the close/volume can
+# still differ). The value is the ISO date of that last bar. Disclosure only:
+# it is NOT stale (no session is missing), so it never trips the all-bars-stale
+# synthetic gate. The pipeline reads this exact key -- do not rename it.
+PARTIAL_BAR_ATTR = "partial_last_bar_date"
+
+# ``DataFrame.attrs`` key a bars provider sets to name the backend that actually
+# served the frame (``data/market_data.py`` sets ``FMPProvider.SOURCE`` /
+# ``YFinanceProvider.SOURCE``). Stored as ``price_bars.source``.
+_BARS_SOURCE_ATTR = "source"
+
+# ET wall time from which a daily bar fetched on its own date counts as FINAL.
+# The regular session closes at 16:00 ET; vendors keep revising the day's
+# close/volume while the closing auction prints and consolidated volume
+# settles, so a 16:05 fetch can still carry an unsettled bar. 30 minutes of
+# margin. (On an early-close day this only costs one extra small refresh.)
+_BAR_FINAL_CUTOFF_ET = (16, 30)
+
+# Relative Close gap, on a date both the stored history and a fresh top-up
+# cover, above which the vendor is taken to have re-adjusted its history (a
+# split or an ex-dividend rescales every earlier price). Same-convention
+# vendors agree within 1e-4 (scripts/verify_fmp_bars.py's gate); a typical
+# quarterly dividend shifts earlier adjusted closes by 1e-3..1e-2 and a split
+# by 0.5+. Any gap above this triggers a full re-backfill.
+_ADJUSTMENT_DRIFT_TOLERANCE = 5e-4
+
+# Absolute Close gap a mismatch must ALSO exceed: half a cent, the most that
+# 2-decimal price rounding can move a close. Keeps rounding noise on sub-$10
+# names from forcing a re-backfill; above $10 the relative tolerance binds.
+_ADJUSTMENT_DRIFT_ABS_FLOOR = 0.005
+
+# Bars requested to refresh a last stored bar that was still in progress when
+# it was stored (same size as the minimum incremental top-up).
+_PARTIAL_BAR_REFRESH_BARS = 7
+
+# Version of the one-time deep scale check (``price_bars_scale_check``). A
+# symbol whose recorded version is below this gets one deep check on its next
+# write-mode top-up: the fetch covers its WHOLE stored history instead of the
+# last few days, so an old split/dividend splice that the short top-up window
+# cannot see (histories stored before the adjustment-drift check existed) is
+# found and repaired. Bump it to force every symbol to be re-checked after a
+# future adjustment-convention change (e.g. a new FMP_BARS_ADJUSTMENT value).
+_SCALE_CHECK_VERSION = 1
+
+# Extra bars requested on top of the stored history's session span for the
+# deep scale check (absorbs calendar disagreements between us and the vendor).
+_SCALE_CHECK_MARGIN_BARS = 5
+
 # Empty DataFrame returned on total failure — correct schema, zero rows.
 _EMPTY_HISTORY_DF = pd.DataFrame(
     columns=["fetched_at", "buying_power", "total_equity", "total_dividends"]
@@ -790,6 +867,7 @@ class HistoricalStore:
             try:
                 conn.execute(_PRICE_BARS_DDL)
                 conn.execute(_PRICE_BARS_INDEX_DDL)
+                conn.execute(_PRICE_BARS_SCALE_CHECK_DDL)
                 conn.execute(_ACCOUNT_SNAPSHOTS_DDL)
                 conn.execute(_ACCOUNT_SNAPSHOTS_INDEX_DDL)
                 conn.execute(_ACCOUNT_POSITIONS_DDL)
@@ -977,18 +1055,72 @@ class HistoricalStore:
         * Index  : tz-naive ``pd.DatetimeIndex``, sorted ascending.
         * Columns: ``["Open", "High", "Low", "Close", "Volume"]``
 
+        Units
+        -----
+        *lookback_days* is a CALENDAR-day window: the result holds the stored
+        bars dated on or after ``now - lookback_days`` days (504 calendar days
+        ≈ 347 trading days). Providers read their own ``lookback_days`` as a
+        BAR count, so the two live-fetch fallbacks below are trimmed to the
+        same calendar cutoff (``_trim_to_lookback``) and every path returns
+        the same window.
+
         Fetch logic
         -----------
         1. Read the most-recent stored date (``latest_bar_date``).
         2. If the DB is empty for this symbol, request a full
-           ``settings.BARS_BACKFILL_DAYS`` backfill from the provider.
-        3. Otherwise request only the delta ``(max_date, today]``.
-        4. Upsert every new row via ``INSERT OR REPLACE``.
-        5. Return the trailing *lookback_days* rows from the DB.
+           ``settings.BARS_BACKFILL_DAYS`` backfill (that many BARS) from the
+           provider.
+        3. Otherwise, when an NYSE session (``holidays.NYSE``) has elapsed
+           since that date, request only the delta ``(max_date, today]``.
+        4. When no session has elapsed but the last stored bar was still in
+           progress when it was stored (fetched on its own date before 16:30
+           ET), a write-mode store requests a small refresh so the day's bar
+           is not frozen at its intraday value. A readonly store serves the
+           DB instead (no network call for this).
+        5. Before upserting a top-up, compare its Close with the stored Close
+           on the dates both cover (stored rows that were final when stored
+           only). A gap above ``_ADJUSTMENT_DRIFT_TOLERANCE`` means the vendor
+           re-adjusted its history (split / ex-dividend): fetch a full
+           ``BARS_BACKFILL_DAYS`` backfill and replace the symbol's rows in
+           one transaction, so old- and new-scale prices are never spliced.
+           The first write-mode top-up of a symbol whose history has never
+           been deep-checked (``price_bars_scale_check`` below
+           ``_SCALE_CHECK_VERSION``) instead fetches its WHOLE stored span in
+           that one call and runs the same comparison over all of it, so a
+           splice stored before this check existed (deep in history, outside
+           the short top-up window) is found and the symbol's rows replaced
+           with the already-fetched frame. Recorded once it succeeds; a cold
+           start or a successful re-backfill records it too.
+        6. Otherwise upsert the new rows via ``INSERT OR REPLACE`` and return
+           the trailing *lookback_days* window from the DB.
+
+        Staleness
+        ---------
+        When the store has to serve rows that are behind — a completed
+        session is missing and the provider failed / returned nothing / was
+        unavailable / answered without a bar for that session (a lagging
+        feed), or a drift re-backfill failed — the frame carries
+        ``df.attrs[STALE_BARS_ATTR]`` (the ISO date of its last bar) and a
+        WARNING is logged. A readonly store whose live fetch fails serves its
+        stored rows under the same rule (never an empty frame while it holds
+        history). A failed refresh of an in-progress bar alone is not stale.
+
+        Partial last bar
+        ----------------
+        A DB-served frame whose last bar was stored mid-session (before that
+        day's final cutoff) and is now past the cutoff with no successful
+        refresh (the provider failed, or a readonly store never refreshes)
+        carries ``df.attrs[PARTIAL_BAR_ATTR]`` (the ISO date of that bar) and
+        a WARNING is logged. The price is real but not final. This is
+        disclosure only: it is NOT stale (no session is missing) and never
+        blocks a cycle. Not set intraday on the bar's own date, after a
+        successful post-cutoff refresh, or on a readonly live-fetch frame. A
+        frame can carry both markers.
 
         Fallback hierarchy
         ------------------
-        * DB error: log WARNING, fall back to a direct provider fetch.
+        * DB error: log WARNING, fall back to a direct provider fetch
+          (trimmed to the same calendar window).
         * Total failure (DB error + provider error): return empty DataFrame
           (CONSTRAINT #4 — no fabricated rows).
         """
@@ -1002,7 +1134,9 @@ class HistoricalStore:
                 "HistoricalStore.get_bars(%s) DB path failed (%s); falling back to live.",
                 symbol, exc,
             )
-            return self._live_fetch(symbol, lookback_days, _provider)
+            return _trim_to_lookback(
+                self._live_fetch(symbol, lookback_days, _provider), lookback_days
+            )
 
     def get_bars_bulk(
         self,
@@ -1022,8 +1156,10 @@ class HistoricalStore:
         succeeded, logging (not raising) on each individual failure.
 
         ``sink`` (optional ``data.partial_results.PartialResults``) gets each
-        non-empty frame as soon as its symbol finishes, so a caller whose
-        deadline expires mid-batch can keep the symbols that completed.
+        non-empty frame as soon as its symbol finishes (``mark_no_data`` for a
+        symbol that finished empty or failed), so a caller whose deadline
+        expires mid-batch can keep the symbols that completed. Once the
+        caller closes the sink no new symbol is started.
         """
         symbols = [s.upper() for s in symbols if isinstance(s, str) and s]
         results: Dict[str, pd.DataFrame] = {}
@@ -1031,13 +1167,22 @@ class HistoricalStore:
             return results
 
         def _fetch_one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
+            # The caller closed the sink: it gave up on this batch (timeout),
+            # so don't start another fetch whose result nobody reads.
+            if sink is not None and sink.closed:
+                return sym, None
             try:
                 df = self.get_bars(sym, lookback_days, provider=provider)
-                if sink is not None and df is not None and not df.empty:
-                    sink.put(sym, df)
+                if sink is not None:
+                    if df is not None and not df.empty:
+                        sink.put(sym, df)
+                    else:
+                        sink.mark_no_data(sym)
                 return sym, df
             except Exception as exc:  # noqa: BLE001 - per-ticker isolation, never abort the batch
                 logger.error(f"get_bars_bulk: failed to fetch {sym}: {exc}")
+                if sink is not None:
+                    sink.mark_no_data(sym)
                 return sym, None
 
         from settings import settings as _s  # avoid circular import
@@ -3660,8 +3805,17 @@ class HistoricalStore:
         lookback_days: int,
         provider,
     ) -> pd.DataFrame:
-        """Main code path: DB read → incremental top-up → DB read."""
+        """Main code path: DB read → incremental top-up → DB read.
+
+        See ``get_bars`` for the full contract (units, in-progress-bar
+        refresh, adjustment-drift re-backfill, stale marker).
+        """
         from settings import settings  # avoid circular import at module top
+
+        # One read of the setting serves both the cold start and an
+        # adjustment-drift re-backfill: each asks the provider for that many
+        # BARS.
+        backfill_bars = int(settings.BARS_BACKFILL_DAYS)
 
         max_date = self.latest_bar_date(symbol)
         # Market-timezone (America/New_York) date, NOT UTC. Daily OHLCV bars are
@@ -3677,41 +3831,56 @@ class HistoricalStore:
         # resolve_trading_day()/execution/risk_gate.py/shared/market_hours.py
         # for RTH detection -- tz-naive midnight-normalized to match the
         # tz-naive normalized bar dates returned by latest_bar_date().
-        today = pd.Timestamp(datetime.now(_SENTIMENT_ET).date())
+        # _now_et() is the module's clock seam (tests pin it).
+        now_et = _now_et()
+        today = pd.Timestamp(now_et.date())
 
+        # True when at least one NYSE session has elapsed since max_date: the
+        # only case in which a failed fetch can leave the served rows behind.
+        topup_due = False
         if max_date is None:
-            fetch_days = settings.BARS_BACKFILL_DAYS
+            fetch_days = backfill_bars
             logger.info(
-                "HistoricalStore: cold-start backfill %d days for %s.",
+                "HistoricalStore: cold-start backfill %d bars for %s.",
                 fetch_days, symbol,
             )
         else:
-            # Defense check: Use US Federal Holiday calendar to see if any valid trading
-            # days have elapsed since max_date.
-            try:
-                from pandas.tseries.holiday import USFederalHolidayCalendar
-                from pandas.tseries.offsets import CustomBusinessDay
-                us_bd = CustomBusinessDay(calendar=USFederalHolidayCalendar())
-                trading_days = pd.bdate_range(start=max_date, end=today, freq=us_bd)
-                # Exclude the start date (max_date) itself
-                elapsed_trading_days = len(trading_days) - 1 if max_date in trading_days else len(trading_days)
-            except Exception as e:
-                logger.warning("Failed to compute trading days using USFederalHolidayCalendar: %s. Falling back to calendar days.", e)
-                elapsed_trading_days = (today - max_date).days
+            # NYSE sessions (holidays.NYSE: open on Columbus/Veterans Day,
+            # closed on Good Friday) in (max_date, today].
+            elapsed_trading_days = _elapsed_nyse_sessions(max_date, today)
 
             if elapsed_trading_days <= 0:
-                logger.debug(
-                    "HistoricalStore: skipping incremental top-up for %s. No trading days elapsed since %s.",
-                    symbol, max_date.date()
+                # No session elapsed. The last stored bar can still be the
+                # in-progress bar an intraday cycle stored; without a refresh
+                # it would stay frozen at that intraday value for the rest of
+                # the day (max_date == today keeps elapsed at 0). A readonly
+                # store keeps serving the DB: no network call from an API
+                # handler just to refresh an intraday bar.
+                if self._readonly or not self._last_bar_needs_refresh(
+                    symbol, max_date, today
+                ):
+                    logger.debug(
+                        "HistoricalStore: skipping incremental top-up for %s. "
+                        "No trading days elapsed since %s.",
+                        symbol, max_date.date(),
+                    )
+                    return self._mark_if_partial(
+                        self._read_from_db(symbol, lookback_days), symbol, now_et
+                    )
+                fetch_days = _PARTIAL_BAR_REFRESH_BARS
+                logger.info(
+                    "HistoricalStore: refreshing in-progress bar %s for %s "
+                    "(stored before the %02d:%02d ET final cutoff).",
+                    max_date.date(), symbol, *_BAR_FINAL_CUTOFF_ET,
                 )
-                return self._read_from_db(symbol, lookback_days)
-
-            delta_cal = (today - max_date).days
-            fetch_days = max(delta_cal + 5, 7)
-            logger.info(
-                "HistoricalStore: incremental top-up %d days for %s (last bar: %s).",
-                fetch_days, symbol, max_date.date(),
-            )
+            else:
+                topup_due = True
+                delta_cal = (today - max_date).days
+                fetch_days = max(delta_cal + 5, 7)
+                logger.info(
+                    "HistoricalStore: incremental top-up %d days for %s (last bar: %s).",
+                    fetch_days, symbol, max_date.date(),
+                )
 
         # A readonly instance can never persist a top-up -- self._upsert_bars
         # below would always raise OperationalError ("attempt to write a
@@ -3730,7 +3899,8 @@ class HistoricalStore:
         # caching still needs a write-mode store (see
         # evaluation_engine.py's recommendation_tracking_report); see
         # tests/test_historical_store.py's "NOT-a-safe-hardening-target"
-        # comment.
+        # comment. The live frame is trimmed to the same calendar window
+        # _read_from_db serves (providers read lookback_days as a BAR count).
         if self._readonly:
             if provider is not None:
                 logger.debug(
@@ -3739,21 +3909,460 @@ class HistoricalStore:
                     "attempt, live-fetching directly.",
                     symbol,
                 )
-                return self._live_fetch(symbol, lookback_days, provider)
-            return self._read_from_db(symbol, lookback_days)
+                live = _trim_to_lookback(
+                    self._live_fetch(symbol, lookback_days, provider), lookback_days
+                )
+                if not live.empty:
+                    return self._mark_if_behind(
+                        live, symbol, now_et, behind=topup_due,
+                        reason="the bars provider returned no bar for the missing session(s)",
+                    )
+                # The live fetch failed: serve the stored rows (marked stale
+                # under the same rule as a write-mode store) rather than an
+                # empty frame while the store holds the symbol's history.
+                return self._serve_db_bars(
+                    symbol, lookback_days, now_et,
+                    behind=topup_due, reason="the bars provider failed or returned no bars",
+                )
+            return self._serve_db_bars(
+                symbol, lookback_days, now_et,
+                behind=topup_due, reason="no bars provider available",
+            )
 
-        if provider is not None:
-            raw_df = self._live_fetch(symbol, fetch_days, provider)
-            if not raw_df.empty:
-                self._upsert_bars(
-                    symbol, raw_df,
-                    source=getattr(provider, "source_name", "yfinance"),
+        if provider is None:
+            return self._serve_db_bars(
+                symbol, lookback_days, now_et,
+                behind=topup_due, reason="no bars provider available",
+            )
+
+        # One-time deep scale check (write mode only; the readonly path
+        # returned above). A fetch is happening anyway, so for a symbol whose
+        # stored history has never been compared as a whole with the vendor's
+        # current scale, make that ONE call cover the whole stored span: a
+        # splice stored before the drift check existed sits deep in history
+        # where the short top-up window never looks. Already-checked symbols
+        # keep the short window (no extra cost).
+        deep_check = max_date is not None and not self._scale_checked(symbol)
+        if deep_check:
+            fetch_days = self._scale_check_bars(symbol, today, backfill_bars)
+            logger.info(
+                "HistoricalStore: one-time deep scale check for %s: fetching %d "
+                "bars to compare its whole stored history with the provider's.",
+                symbol, fetch_days,
+            )
+
+        raw_df = self._live_fetch(symbol, fetch_days, provider)
+        if raw_df.empty:
+            return self._serve_db_bars(
+                symbol, lookback_days, now_et,
+                behind=topup_due, reason="the bars provider failed or returned no bars",
+            )
+
+        if max_date is not None:
+            drift = self._adjustment_drift(symbol, raw_df)
+            if drift is not None and deep_check:
+                gap, gap_date = drift
+                logger.warning(
+                    "HistoricalStore: one-time deep scale check found a pre-existing "
+                    "splice in %s: stored Close differs from the provider's by "
+                    "%.3f%% on %s (tolerance %.3f%%), i.e. rows stored at an older "
+                    "adjustment scale. Replacing the symbol's rows with the %d "
+                    "bars just fetched.",
+                    symbol, gap * 100.0, gap_date,
+                    _ADJUSTMENT_DRIFT_TOLERANCE * 100.0, len(raw_df),
+                )
+                try:
+                    # The whole stored span was just fetched: replace with
+                    # that frame (no second fetch).
+                    self._replace_all_bars(
+                        symbol, raw_df, source=_bars_source_label(raw_df, provider)
+                    )
+                except Exception as exc:  # noqa: BLE001 - dead-letter: keep the old rows
+                    logger.warning(
+                        "HistoricalStore: deep scale check repair write for %s failed "
+                        "(%s); the stored rows were left unchanged and the check "
+                        "will be retried.",
+                        symbol, exc,
+                    )
+                    return self._serve_db_bars(
+                        symbol, lookback_days, now_et,
+                        behind=True, always_stale=True,
+                        reason=(
+                            "a pre-existing adjustment splice was found and the "
+                            "repair write failed (stored rows kept)"
+                        ),
+                    )
+                self._record_scale_check(symbol)
+                return self._mark_if_behind(
+                    self._mark_if_partial(
+                        self._read_from_db(symbol, lookback_days), symbol, now_et
+                    ),
+                    symbol, now_et,
+                    behind=topup_due,
+                    reason="the bars provider returned no bar for the missing session(s)",
+                )
+            if drift is not None:
+                gap, gap_date = drift
+                # Size the re-backfill to the whole stored span (as the deep
+                # scale check does): it replaces ALL of the symbol's rows, so a
+                # plain BARS_BACKFILL_DAYS fetch would drop stored history older
+                # than that window, which long-lookback readers (750+ calendar
+                # days) still use.
+                rebackfill_bars = self._scale_check_bars(symbol, today, backfill_bars)
+                logger.warning(
+                    "HistoricalStore: %s stored Close differs from the provider's "
+                    "by %.3f%% on %s (tolerance %.3f%%): the vendor re-adjusted "
+                    "its history (split or ex-dividend). Re-backfilling %d bars "
+                    "instead of splicing the top-up onto old-scale rows.",
+                    symbol, gap * 100.0, gap_date,
+                    _ADJUSTMENT_DRIFT_TOLERANCE * 100.0, rebackfill_bars,
+                )
+                if self._rebackfill_bars(symbol, rebackfill_bars, provider):
+                    # Every stored row now shares the vendor's current scale.
+                    self._record_scale_check(symbol)
+                    return self._mark_if_behind(
+                        self._mark_if_partial(
+                            self._read_from_db(symbol, lookback_days), symbol, now_et
+                        ),
+                        symbol, now_et,
+                        behind=topup_due,
+                        reason="the re-backfill returned no bar for the missing session(s)",
+                    )
+                return self._serve_db_bars(
+                    symbol, lookback_days, now_et,
+                    behind=True, always_stale=True,
+                    reason=(
+                        "adjustment drift detected and the re-backfill failed "
+                        "(stored rows kept, mismatched top-up not applied)"
+                    ),
                 )
 
-        return self._read_from_db(symbol, lookback_days)
+        self._upsert_bars(symbol, raw_df, source=_bars_source_label(raw_df, provider))
+        if max_date is None or deep_check:
+            # A cold start stored one fetch (one scale); a deep check found
+            # the whole stored span on the vendor's current scale.
+            self._record_scale_check(symbol)
+        # A vendor can answer the top-up with bars yet none for the missing
+        # session(s) (a lagging EOD feed): the store is then exactly as far
+        # behind as after a failed fetch, so the same stale rule applies.
+        return self._mark_if_behind(
+            self._mark_if_partial(
+                self._read_from_db(symbol, lookback_days), symbol, now_et
+            ),
+            symbol, now_et,
+            behind=topup_due,
+            reason="the bars provider returned no bar for the missing session(s)",
+        )
+
+    def _mark_if_partial(
+        self, df: pd.DataFrame, symbol: str, now_et: datetime
+    ) -> pd.DataFrame:
+        """Mark a DB-served *df* whose last bar is a mid-session snapshot that
+        is now past its day's final cutoff (``df.attrs[PARTIAL_BAR_ATTR]``).
+
+        Marked only when the last bar's STORED ``fetched_at`` shows it was not
+        final when stored (``_bar_was_final``) AND *now_et* is past that bar
+        date's cutoff (a later ET date, or the same date at/after
+        ``_BAR_FINAL_CUTOFF_ET``). Intraday on the bar's own date the
+        in-progress bar is expected, and a successful post-cutoff refresh
+        stores a final ``fetched_at``, so neither is marked. Disclosure only
+        (never stale). Never raises (CONSTRAINT #6): any error leaves *df*
+        unmarked.
+        """
+        try:
+            if df is None or df.empty:
+                return df
+            last_bar = pd.Timestamp(df.index[-1]).normalize()
+            bar_day = last_bar.date()
+            now_day = now_et.date()
+            if now_day < bar_day or (
+                now_day == bar_day and not _past_bar_final_cutoff(now_et)
+            ):
+                return df
+            with self._lock:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT fetched_at FROM price_bars WHERE symbol = ? AND date = ?",
+                    (symbol, last_bar.strftime("%Y-%m-%d")),
+                ).fetchone()
+            if row is None or _bar_was_final(last_bar, row[0]):
+                return df
+            last_iso = last_bar.strftime("%Y-%m-%d")
+            df.attrs[PARTIAL_BAR_ATTR] = last_iso
+            logger.warning(
+                "HistoricalStore: serving a PARTIAL last bar for %s (%s) -- it "
+                "was stored mid-session and no post-close refresh succeeded; "
+                "the price is real but not final.",
+                symbol, last_iso,
+            )
+        except Exception as exc:  # noqa: BLE001 - disclosure must never break a read
+            logger.debug("_mark_if_partial(%s) failed: %s", symbol, exc)
+        return df
+
+    def _mark_if_behind(
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        now_et: datetime,
+        *,
+        behind: bool,
+        reason: str,
+    ) -> pd.DataFrame:
+        """Mark *df* stale when a top-up was due (``behind``) and its last bar
+        still leaves a COMPLETED NYSE session missing. Silent (no log) when
+        nothing is missing, so a successful top-up logs nothing extra."""
+        if df.empty or not behind:
+            return df
+        last_bar = pd.Timestamp(df.index[-1]).normalize()
+        if _completed_sessions_after(last_bar, now_et) <= 0:
+            return df
+        last_iso = last_bar.strftime("%Y-%m-%d")
+        df.attrs[STALE_BARS_ATTR] = last_iso
+        logger.warning(
+            "HistoricalStore: serving STALE bars for %s -- %s; last bar %s.",
+            symbol, reason, last_iso,
+        )
+        return df
+
+    def _serve_db_bars(
+        self,
+        symbol: str,
+        lookback_days: int,
+        now_et: datetime,
+        *,
+        behind: bool,
+        reason: str,
+        always_stale: bool = False,
+    ) -> pd.DataFrame:
+        """Serve the stored window when the store could not bring it current.
+
+        ``behind`` -- an NYSE session elapsed since the last stored bar (a
+        top-up was due). The frame is marked ``df.attrs[STALE_BARS_ATTR]`` and
+        a WARNING logged when a COMPLETED session is missing (an elapsed
+        session whose bar should be final by now), or unconditionally with
+        ``always_stale`` (an adjustment-drift re-backfill failed, so the stored
+        rows are known to disagree with the vendor). A missing in-progress bar
+        alone (a pre-open or intraday cycle whose only gap is today) is not
+        stale, and neither is a failed refresh of an in-progress bar
+        (``behind=False``).
+        """
+        df = self._mark_if_partial(
+            self._read_from_db(symbol, lookback_days), symbol, now_et
+        )
+        if df.empty or not (behind or always_stale):
+            return df
+        last_bar = pd.Timestamp(df.index[-1]).normalize()
+        if always_stale:
+            last_iso = last_bar.strftime("%Y-%m-%d")
+            df.attrs[STALE_BARS_ATTR] = last_iso
+            logger.warning(
+                "HistoricalStore: serving STALE bars for %s -- %s; last bar %s.",
+                symbol, reason, last_iso,
+            )
+            return df
+        if _completed_sessions_after(last_bar, now_et) <= 0:
+            logger.info(
+                "HistoricalStore: %s for %s; serving stored bars through %s "
+                "(only today's in-progress session is missing, not stale).",
+                reason, symbol, last_bar.date(),
+            )
+            return df
+        return self._mark_if_behind(df, symbol, now_et, behind=True, reason=reason)
+
+    def _last_bar_needs_refresh(
+        self, symbol: str, max_date: pd.Timestamp, today: pd.Timestamp
+    ) -> bool:
+        """True when the last stored bar (dated *max_date*, an NYSE session no
+        later than *today*) was still in progress when it was stored: fetched
+        on its own ET date before the final cutoff (``_bar_was_final``).
+        Never raises -- a failed lookup means no refresh (serve the DB)."""
+        if max_date > today or not _is_nyse_session(max_date):
+            return False
+        try:
+            with self._lock:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT fetched_at FROM price_bars WHERE symbol = ? AND date = ?",
+                    (symbol, max_date.strftime("%Y-%m-%d")),
+                ).fetchone()
+        except Exception as exc:
+            logger.debug("_last_bar_needs_refresh(%s) failed: %s", symbol, exc)
+            return False
+        if row is None:
+            return False
+        return not _bar_was_final(max_date, row[0])
+
+    def _scale_checked(self, symbol: str) -> bool:
+        """True when *symbol*'s whole stored history has been deep-checked at
+        ``_SCALE_CHECK_VERSION`` or later (``price_bars_scale_check``).
+
+        A lookup error returns True: this call then skips the deep check and
+        behaves exactly as before the check existed (short top-up window, no
+        extra network). Returning False instead would turn a broken table into
+        a full-history fetch on EVERY call for every symbol. The check is
+        simply retried on a later call once the lookup works.
+        """
+        try:
+            with self._lock:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT version FROM price_bars_scale_check WHERE symbol = ?",
+                    (symbol,),
+                ).fetchone()
+        except Exception as exc:
+            logger.debug("_scale_checked(%s) failed (%s); skipping the deep check.", symbol, exc)
+            return True
+        if row is None or row[0] is None:
+            return False
+        try:
+            return int(row[0]) >= _SCALE_CHECK_VERSION
+        except (TypeError, ValueError):
+            return False
+
+    def _record_scale_check(self, symbol: str) -> None:
+        """Record that *symbol*'s whole stored history is on the vendor's
+        current scale (version ``_SCALE_CHECK_VERSION``). Never raises: a
+        failed write only means the deep check runs again next time."""
+        try:
+            from db_config import session_scope, get_dbapi_connection
+            with self._lock:
+                with session_scope(self.Session) as session:
+                    conn = get_dbapi_connection(session.connection().connection)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO price_bars_scale_check "
+                        "(symbol, version, checked_at) VALUES (?, ?, ?)",
+                        (symbol, _SCALE_CHECK_VERSION, _bars_fetched_at_iso()),
+                    )
+        except Exception as exc:
+            logger.warning(
+                "HistoricalStore: could not record the scale check for %s (%s); "
+                "it will run again on the next top-up.",
+                symbol, exc,
+            )
+
+    def _scale_check_bars(self, symbol: str, today: pd.Timestamp, backfill_bars: int) -> int:
+        """Bars to request for the deep scale check: the NYSE sessions from
+        *symbol*'s FIRST stored bar through *today* plus a small margin, and
+        never fewer than *backfill_bars*. Covering the whole stored span lets
+        the check see a splice at any depth, and lets a repair replace the
+        symbol's rows without dropping stored history that long-lookback
+        readers use (several callers read 750+ calendar days, more than one
+        ``BARS_BACKFILL_DAYS`` fetch covers). Falls back to *backfill_bars*
+        on a lookup error. Never raises."""
+        try:
+            with self._lock:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT MIN(date) FROM price_bars WHERE symbol = ?", (symbol,)
+                ).fetchone()
+            if not row or not row[0]:
+                return backfill_bars
+            first = pd.Timestamp(row[0]).normalize()
+            # _elapsed_nyse_sessions counts (start, today]; start the day
+            # before the first bar so its own session is included.
+            span = _elapsed_nyse_sessions(first - pd.Timedelta(days=1), today)
+            return max(backfill_bars, int(span) + _SCALE_CHECK_MARGIN_BARS)
+        except Exception as exc:  # noqa: BLE001 - fall back to the standard backfill size
+            logger.debug("_scale_check_bars(%s) failed: %s", symbol, exc)
+            return backfill_bars
+
+    def _adjustment_drift(
+        self, symbol: str, fetched: pd.DataFrame
+    ) -> Optional[Tuple[float, str]]:
+        """Compare a fresh top-up's Close with the stored Close on the dates
+        both cover.
+
+        Only stored rows that were FINAL when stored take part (a row fetched
+        on its own date before the final cutoff may have been an in-progress
+        bar, whose differing close is expected). A date counts as a mismatch
+        when its relative gap exceeds ``_ADJUSTMENT_DRIFT_TOLERANCE`` AND its
+        absolute gap exceeds ``_ADJUSTMENT_DRIFT_ABS_FLOOR``. Returns
+        ``(worst relative gap, its date)`` or ``None`` when nothing breaches.
+        A DB error propagates (get_bars then serves a live, unpersisted
+        fetch) rather than letting an unchecked top-up be spliced in.
+        """
+        if fetched is None or fetched.empty or "Close" not in fetched.columns:
+            return None
+        try:
+            f_dates = pd.to_datetime(fetched.index).strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            return None
+        f_close = pd.Series(
+            pd.to_numeric(fetched["Close"], errors="coerce").to_numpy(dtype=float),
+            index=f_dates,
+        )
+        f_close = f_close[~f_close.index.duplicated(keep="last")]
+        if f_close.empty:
+            return None
+
+        with self._lock:
+            conn = self._get_conn()
+            rows = conn.execute(
+                "SELECT date, close, fetched_at FROM price_bars "
+                "WHERE symbol = ? AND date >= ? AND date <= ?",
+                (symbol, f_close.index.min(), f_close.index.max()),
+            ).fetchall()
+        final = [(d, c) for d, c, fa in rows if c is not None and _bar_was_final(d, fa)]
+        if not final:
+            return None
+        s_close = pd.Series(
+            [c for _, c in final], index=[d for d, _ in final], dtype=float
+        )
+        common = s_close.index.intersection(f_close.index)
+        if common.empty:
+            return None
+        stored = s_close.loc[common]
+        fresh = f_close.loc[common]
+        valid = stored.notna() & fresh.notna() & (stored.abs() >= 1e-12)
+        stored, fresh = stored[valid], fresh[valid]
+        if stored.empty:
+            return None
+        abs_gap = (fresh - stored).abs()
+        rel_gap = abs_gap / stored.abs()
+        breach = (rel_gap > _ADJUSTMENT_DRIFT_TOLERANCE) & (abs_gap > _ADJUSTMENT_DRIFT_ABS_FLOOR)
+        if not breach.any():
+            return None
+        worst = rel_gap[breach].idxmax()
+        return float(rel_gap[worst]), str(worst)
+
+    def _rebackfill_bars(self, symbol: str, n_bars: int, provider) -> bool:
+        """Fetch a full *n_bars* history and replace ALL of *symbol*'s stored
+        rows with it in one transaction. Returns False -- leaving the stored
+        rows untouched -- when the fetch fails/returns nothing or the write
+        fails. Never raises."""
+        fresh = self._live_fetch(symbol, n_bars, provider)
+        if fresh.empty:
+            logger.warning(
+                "HistoricalStore: adjustment re-backfill for %s returned no bars; "
+                "keeping the stored rows and NOT applying the mismatched top-up.",
+                symbol,
+            )
+            return False
+        try:
+            self._replace_all_bars(symbol, fresh, source=_bars_source_label(fresh, provider))
+        except Exception as exc:  # noqa: BLE001 - dead-letter: keep the old rows
+            logger.warning(
+                "HistoricalStore: adjustment re-backfill write for %s failed (%s); "
+                "the stored rows were left unchanged.",
+                symbol, exc,
+            )
+            return False
+        logger.warning(
+            "HistoricalStore: re-backfilled %s with %d bars (%s .. %s) after an "
+            "adjustment drift; every stored row now shares the vendor's current scale.",
+            symbol, len(fresh),
+            pd.Timestamp(fresh.index[0]).date(), pd.Timestamp(fresh.index[-1]).date(),
+        )
+        return True
 
     def _live_fetch(self, symbol: str, lookback_days: int, provider) -> pd.DataFrame:
-        """Fetch bars from the provider; return empty DataFrame on any failure."""
+        """Fetch bars from the provider; return empty DataFrame on any failure.
+
+        *lookback_days* is passed through as the providers read it: a BAR
+        count. The serving backend's label (``df.attrs["source"]``, set by
+        ``data/market_data.py``) is read before reshaping and kept on the
+        returned frame's ``attrs``.
+        """
         if provider is None:
             logger.warning(
                 "HistoricalStore: no provider available for live fetch of %s.", symbol
@@ -3763,7 +4372,11 @@ class HistoricalStore:
             df = provider.get_intraday_bars(symbol, lookback_days=lookback_days)
             if df is None or df.empty:
                 return pd.DataFrame(columns=_DF_COLUMNS)
-            return self._normalize_shape(df)
+            source = _attrs_source(df)
+            out = self._normalize_shape(df)
+            if source:
+                out.attrs[_BARS_SOURCE_ATTR] = source
+            return out
         except Exception as exc:
             logger.warning(
                 "HistoricalStore: live fetch failed for %s: %s", symbol, exc
@@ -3772,7 +4385,20 @@ class HistoricalStore:
 
     def _upsert_bars(self, symbol: str, df: pd.DataFrame, source: str) -> None:
         """INSERT OR REPLACE rows from *df* into price_bars."""
-        now_ts = self._now_utc_iso()
+        self._write_bars(symbol, df, source, replace_all=False)
+
+    def _replace_all_bars(self, symbol: str, df: pd.DataFrame, source: str) -> None:
+        """Delete every stored row for *symbol* and insert *df*'s rows, in ONE
+        transaction (a failure part-way rolls the delete back)."""
+        self._write_bars(symbol, df, source, replace_all=True)
+
+    def _write_bars(
+        self, symbol: str, df: pd.DataFrame, source: str, *, replace_all: bool
+    ) -> None:
+        # fetched_at comes from the module clock seam (same instant as
+        # datetime.now(timezone.utc) in production) so a test pinning
+        # _now_et() also pins the stored fetch time the finality check reads.
+        now_ts = _bars_fetched_at_iso()
         n = len(df)
         # Column-wise build instead of df.iterrows() (avoids constructing a
         # Series per row). itertuples() isn't a fit here: "Adj Close" isn't a
@@ -3808,6 +4434,8 @@ class HistoricalStore:
             with session_scope(self.Session) as session:
                 raw_conn = session.connection().connection
                 conn = get_dbapi_connection(raw_conn)
+                if replace_all:
+                    conn.execute("DELETE FROM price_bars WHERE symbol = ?", (symbol,))
                 conn.executemany(
                     """
                     INSERT OR REPLACE INTO price_bars
@@ -3816,13 +4444,15 @@ class HistoricalStore:
                     """,
                     rows,
                 )
-        logger.debug("HistoricalStore: upserted %d bars for %s.", len(rows), symbol)
+        logger.debug(
+            "HistoricalStore: %s %d bars for %s.",
+            "replaced all rows with" if replace_all else "upserted", len(rows), symbol,
+        )
 
     def _read_from_db(self, symbol: str, lookback_days: int) -> pd.DataFrame:
-        """Read the trailing *lookback_days* rows from price_bars for *symbol*."""
-        cutoff = (
-            pd.Timestamp.now(tz=None) - pd.Timedelta(days=lookback_days)
-        ).strftime("%Y-%m-%d")
+        """Read the stored rows for *symbol* dated within the trailing
+        *lookback_days* CALENDAR days (``_bars_lookback_cutoff``)."""
+        cutoff = _bars_lookback_cutoff(lookback_days)
         with self._lock:
             conn = self._get_conn()
             rows = conn.execute(
@@ -3887,6 +4517,187 @@ def _int_or_none(v) -> Optional[int]:
         return int(f)
     except (TypeError, ValueError):
         return None
+
+
+# ── Bars: clock seam, calendar window, NYSE calendar, bar finality ──────────
+
+def _now_et() -> datetime:
+    """Current tz-aware wall time in America/New_York.
+
+    The bars store's single clock seam: ``_get_bars_db_path`` derives
+    "today", the final-bar cutoff and the stale check from it, and
+    ``_bars_fetched_at_iso`` the stored ``fetched_at``. Tests monkeypatch
+    ``data.historical_store._now_et`` (returning an ET-aware datetime) to pin
+    the clock instead of depending on wall time.
+    """
+    return datetime.now(_SENTIMENT_ET)
+
+
+def _bars_fetched_at_iso() -> str:
+    """``price_bars.fetched_at`` value: the seam's instant as a UTC ISO string
+    (same format as ``datetime.now(timezone.utc).isoformat()``)."""
+    return _now_et().astimezone(timezone.utc).isoformat()
+
+
+def _bars_lookback_cutoff(lookback_days: int) -> str:
+    """First date (``YYYY-MM-DD``) of the trailing *lookback_days* CALENDAR-day
+    window every ``get_bars`` path serves. ``_read_from_db`` filters on it and
+    the live-fetch fallbacks trim to it (``_trim_to_lookback``), because
+    providers read ``lookback_days`` as a BAR count and would otherwise return
+    ~1.45x the window. Computation unchanged from the original
+    ``_read_from_db`` cutoff."""
+    return (
+        pd.Timestamp.now(tz=None) - pd.Timedelta(days=lookback_days)
+    ).strftime("%Y-%m-%d")
+
+
+def _trim_to_lookback(df: pd.DataFrame, lookback_days: int) -> pd.DataFrame:
+    """Drop rows dated before ``_bars_lookback_cutoff(lookback_days)``.
+
+    Keeps ``df.attrs``. A frame whose index can't be read as dates is returned
+    unchanged (never raises)."""
+    if df is None:
+        return pd.DataFrame(columns=_DF_COLUMNS)
+    if df.empty:
+        return df
+    try:
+        idx = pd.to_datetime(df.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        cutoff = pd.Timestamp(_bars_lookback_cutoff(lookback_days))
+        return df.loc[idx >= cutoff]
+    except (TypeError, ValueError) as exc:
+        logger.debug("_trim_to_lookback: index not date-like (%s); returning untrimmed.", exc)
+        return df
+
+
+def _attrs_source(df) -> Optional[str]:
+    """The bars backend label a provider stamped on ``df.attrs["source"]``."""
+    attrs = getattr(df, "attrs", None) or {}
+    value = attrs.get(_BARS_SOURCE_ATTR) if isinstance(attrs, dict) else None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _bars_source_label(df, provider) -> str:
+    """``price_bars.source`` for rows from *df*: the backend that actually
+    served them (``df.attrs["source"]``), else the old label -- the
+    provider's ``source_name`` (for ``CompositeProvider`` that names the
+    FUNDAMENTALS provider, which is why the attr exists)."""
+    return _attrs_source(df) or getattr(provider, "source_name", "yfinance")
+
+
+_NYSE_CALENDAR_FALLBACK_WARNED = False
+
+
+@functools.lru_cache(maxsize=16)
+def _market_holidays(first_year: int, last_year: int) -> pd.DatetimeIndex:
+    """Full-day NYSE closures in ``[first_year, last_year]``.
+
+    ``holidays.NYSE()`` -- the calendar ``shared/market_hours.py`` uses (open
+    on Columbus Day and Veterans Day, closed on Good Friday). Only when that
+    package can't be imported does this fall back to pandas'
+    ``USFederalHolidayCalendar`` (wrong on exactly those three days), logging
+    a WARNING once per process.
+    """
+    global _NYSE_CALENDAR_FALLBACK_WARNED
+    try:
+        import holidays as _holidays_pkg
+
+        closures = _holidays_pkg.NYSE(years=range(first_year, last_year + 1))
+        return pd.DatetimeIndex(pd.to_datetime(list(closures.keys())))
+    except Exception as exc:  # noqa: BLE001 - any import/construct failure -> fallback
+        if not _NYSE_CALENDAR_FALLBACK_WARNED:
+            _NYSE_CALENDAR_FALLBACK_WARNED = True
+            logger.warning(
+                "HistoricalStore: NYSE holiday calendar (holidays.NYSE) unavailable "
+                "(%s); falling back to pandas' USFederalHolidayCalendar, which "
+                "treats Columbus Day/Veterans Day as closed and misses Good Friday.",
+                exc,
+            )
+        from pandas.tseries.holiday import USFederalHolidayCalendar
+
+        return USFederalHolidayCalendar().holidays(
+            start=f"{first_year}-01-01", end=f"{last_year}-12-31"
+        )
+
+
+def _nyse_sessions(start, end) -> pd.DatetimeIndex:
+    """NYSE session dates (tz-naive midnight) in ``[start, end]``."""
+    days = pd.bdate_range(
+        start=pd.Timestamp(start).normalize(), end=pd.Timestamp(end).normalize()
+    )
+    if len(days) == 0:
+        return days
+    closed = _market_holidays(int(days[0].year), int(days[-1].year))
+    return days[~days.isin(closed)]
+
+
+def _is_nyse_session(day) -> bool:
+    try:
+        return len(_nyse_sessions(day, day)) == 1
+    except Exception as exc:  # noqa: BLE001 - degrade to "any weekday"
+        logger.debug("_is_nyse_session(%s) failed: %s", day, exc)
+        return pd.Timestamp(day).dayofweek < 5
+
+
+def _elapsed_nyse_sessions(max_date: pd.Timestamp, today: pd.Timestamp) -> int:
+    """NYSE sessions in ``(max_date, today]``."""
+    try:
+        sessions = _nyse_sessions(max_date, today)
+        return int((sessions > pd.Timestamp(max_date).normalize()).sum())
+    except Exception as exc:  # noqa: BLE001 - never block a top-up on a calendar error
+        logger.warning(
+            "Failed to compute NYSE trading days (%s). Falling back to calendar days.", exc
+        )
+        return (today - max_date).days
+
+
+def _past_bar_final_cutoff(moment_et: datetime) -> bool:
+    """True when the ET wall time *moment_et* is at/after ``_BAR_FINAL_CUTOFF_ET``."""
+    return (moment_et.hour, moment_et.minute) >= _BAR_FINAL_CUTOFF_ET
+
+
+def _completed_sessions_after(last_bar: pd.Timestamp, now_et: datetime) -> int:
+    """NYSE sessions after *last_bar* whose bar should be FINAL by *now_et*:
+    every session before today, plus today once past the final cutoff."""
+    today = pd.Timestamp(now_et.date())
+    last = pd.Timestamp(last_bar).normalize()
+    if last >= today:
+        return 0
+    try:
+        sessions = _nyse_sessions(last, today)
+    except Exception as exc:  # noqa: BLE001 - degrade to weekdays
+        logger.debug("_completed_sessions_after: calendar failed (%s); using weekdays.", exc)
+        sessions = pd.bdate_range(start=last, end=today)
+    sessions = sessions[sessions > last]
+    if not _past_bar_final_cutoff(now_et):
+        sessions = sessions[sessions < today]
+    return int(len(sessions))
+
+
+def _bar_was_final(bar_date, fetched_at) -> bool:
+    """Was a stored daily bar FINAL when it was stored?
+
+    True when it was fetched on a later ET date than its own, or on its own
+    date at/after the final cutoff. False when it was fetched on its own date
+    before the cutoff (it may have been the in-progress intraday bar), before
+    its own date, or when ``fetched_at`` is unreadable (treated as possibly
+    partial). ``fetched_at`` is the stored UTC ISO string; a naive value is
+    read as UTC.
+    """
+    try:
+        fetched = datetime.fromisoformat(str(fetched_at))
+        bar_day = pd.Timestamp(bar_date).date()
+    except (TypeError, ValueError):
+        return False
+    if fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=timezone.utc)
+    fetched_et = fetched.astimezone(_SENTIMENT_ET)
+    if fetched_et.date() != bar_day:
+        return fetched_et.date() > bar_day
+    return _past_bar_final_cutoff(fetched_et)
 
 
 def _raw_to_typed_fundamentals(raw: Dict[str, Any]) -> Dict[str, float]:

@@ -2861,3 +2861,133 @@ Separately, `check_validation_reports` now judges only registered strategies
 (`registered_only=True`): `reports/` still held 33 summaries from archived options strategies that can never be
 refreshed, which kept the gate red regardless of the live set. The three flips above are real FAILs and still
 show in the check.
+
+## 2026-11-17 — `signal_replay_balanced_blend`: PENDING re-run after the scoring-parity Phase 2 change
+
+No validation was run for this entry and no gate, threshold or parameter changed. Phase 2 of
+`.claude/scoring_parity_and_input_defaults_implementation_plan.md` changed what three things
+`signal_replay_balanced_blend` replays through the real `SignalAggregator.aggregate()`:
+
+- **graham_value** — the replay's EDGAR-PIT DTOs never carry a book value, so `graham_number` is
+  NaN ("not reported") instead of 0.0: every replayed ticker/date moves from −5 to 0.
+- **dividend_quality** — those DTOs never carry a payout ratio either: every replayed payer moves
+  from −25 (NaN payout read as a "yield trap") to 0 ("unknown").
+- **core-input coverage floor** (`signals/aggregator.py`) — a ticker/date with fewer than 2 of its
+  4 core technical inputs measured (the warm-up before ROC_12M / MACD exist) is held at 50.
+
+`deep_value_edgar_pit` (a `1/pb_ratio` tilt) and `dividend_yield_edgar_pit` (a raw-yield tilt) do not
+call these modules, so their gates are unaffected.
+
+**Status: PENDING.** The re-run needs network access (FMP/EDGAR):
+`python -m scripts.refresh_validations --strategies signal_replay_balanced_blend`. Until it is re-run
+and recorded here and in `docs/signals/graham_value.md` / `docs/signals/dividend_quality.md`, its last
+recorded result predates this change and must not be cited as current.
+
+## 2026-11-18 (PR #1186, merged after #1187) — Sahm rule in the validation replays: rounding, release-date lag, gaps, fail-closed DTOs
+
+PR #1186 fixed the same Sahm-window bug as the #1187 entry below, independently. The merged code keeps #1187's helper name (`_sahm_from_unrate`) and test file with #1186's stricter behaviour: rounded to FRED's 2 decimals, a contiguous month grid, and a release-date lag that is never earlier than #1187's one-month shift. #1187's input-impact table was measured with its own version, so exact day counts will differ slightly; the direction is the same. One re-run covers both entries.
+
+No validation was run for this entry and no gate, threshold or parameter changed. It fixes how
+`scripts/refresh_validations.py` rebuilds the Sahm rule reading for `macro_regime_pit`
+(`_reconstruct_macro_regime_series`) and `signal_replay_balanced_blend`
+(`_build_signal_replay_adapter`, now via `_build_replay_macro_dtos`). An independent review checked
+both against FRED's `SAHMCURRENT` (429 months, 1990 to 2025-09).
+
+**What was wrong**
+
+1. **Formula.** Both sites used `ma3 - ma3.rolling(12).min()`, a window that includes the current
+   month. FRED (and the live `macro_engine`) take the minimum over the *previous* 12 months. The
+   old formula disagreed with FRED in 232 of 429 months, by up to 2.4 points (2021-03), and missed
+   real triggers (2002-10/11, 2024-07/09: it gave 0.47 for 2024-07, FRED gives 0.50).
+2. **Publication lag.** `signal_replay_balanced_blend` had no lag: month M's reading was used from
+   the first of month M, about five weeks before BLS publishes it (lookahead). `macro_regime_pit`
+   lagged one row, which made M visible from the first of M+1, still about a week early.
+3. **Gaps.** Both ran positional windows on `HistoricalStore.get_macro("UNRATE")`, which omits
+   unpublished months, so the windows stretched across the October 2025 gap (shutdown, never
+   published).
+4. **Calm placeholder.** `signal_replay_balanced_blend` gave every date with a missing input a calm
+   DTO (`sahm=0.0`, `VIX=15`, yield curve and HY OAS `0.0`, `data_unavailable=False`), which reads
+   as RISK ON with no kill switch.
+
+**What changed**
+
+- Both sites now call one helper (now named `_sahm_from_unrate`), which uses the live
+  `macro_engine.sahm_series_from_unrate` (previous-12-month minimum, contiguous monthly grid, NaN
+  for any window containing a missing month, rounded to 2 decimals). On the real UNRATE series it
+  matches `SAHMCURRENT` exactly for 1990 to 2025-09.
+- **Lag rule:** month M's reading is visible from the **last calendar day of M+1**
+  (`_unrate_release_dates`). BLS normally publishes in the first week of M+1, so this is up to about
+  three weeks later than reality, never earlier. The one known release after that date, the
+  shutdown-delayed September 2025 report (published 2025-11-20), is listed in
+  `_UNRATE_LATE_RELEASES`. The 1996 and 2013 shutdown releases still landed inside M+1.
+- An as-of lookup that lands on a gap returns NaN; it never carries the last reading forward across
+  the gap. With October 2025 missing, the Sahm reading is NaN from 2025-11-30 until the 15-month
+  windows clear the gap. `macro_regime_pit` treats those dates as an unknown regime (cash, as
+  before).
+- `signal_replay_balanced_blend`'s missing-input dates now get NaN readings and
+  `data_unavailable=True`, the live pipeline's fail-closed shape: RECESSION plus kill switch.
+
+**Expected direction (not measured).** The corrected Sahm is at least as high as the old one
+whenever unemployment is rising, so the kill switch and the RECESSION branch (Sahm ≥ 0.5 / 0.6)
+fire on more days, and the longer lag fires them later. `macro_regime_pit` should spend more days in
+cash. For `signal_replay_balanced_blend`, item 4 matters too: `BAMLH0A0HYM2` only reaches back to
+2023-08-08 in `HistoricalStore`, so before this change every earlier replay date used the old calm
+RISK ON placeholder. The replay now takes the same `BAA10Y` fallback `macro_regime_pit` already
+uses (HY OAS when present, else the Baa spread), so pre-2023 dates get a real credit reading; only a
+date with neither credit series, or another missing input (e.g. the 2025-10 UNRATE gap), fails
+closed to RECESSION plus kill switch. On those dates `macro_regime` scores −20 plus its RECESSION
+sector rotation, `rsi2_mean_reversion` is switched off, and the aggregator uses the RECESSION
+weights.
+
+**Status: PENDING re-run.** Stored results for both strategies were computed with the old formula.
+The operator must re-run
+`python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend`
+(needs network: FMP/FRED/EDGAR) and review any verdict flips before citing either result. Tests:
+`tests/test_validation_macro_regime.py::TestSahmPointInTime` / `::TestBuildReplayMacroDtos`
+(known-answer against real FRED values, release-lag boundary, no-lookahead perturbation, 2025-10
+gap, fail-closed DTOs).
+
+## 2026-11-18 — `macro_regime_pit` and `signal_replay_balanced_blend`: Sahm window (previous 12 months) and UNRATE publication lag
+
+No validation was run for this entry and no gate, threshold or strategy parameter changed.
+
+**Code change** (`scripts/refresh_validations.py`): one helper, `_sahm_from_unrate()`, now builds the Sahm
+indicator at both sites. It shifts UNRATE by one month (BLS publishes month M in early M+1; the series
+is dated `YYYY-MM-01`), takes the 3-month moving average, and subtracts the minimum of that average over
+the **previous** 12 months (`ma3.shift(1).rolling(12).min()`), the FRED `SAHMREALTIME` definition the live
+engine adopted earlier today. Two defects are fixed:
+
+- *Window (both strategies):* the old `ma3.rolling(12).min()` included the current month, so Sahm was
+  understated whenever unemployment was rising and could never be negative.
+- *Lag (`signal_replay_balanced_blend` only):* its adapter did not shift UNRATE, so the print for month M
+  was visible from `YYYY-MM-01`, about one month of lookahead. `macro_regime_pit` already had the lag.
+
+New warm-up: 1 lag + 3 + 12 = 16 monthly rows before the first value; earlier dates are NaN and degrade
+to `market_regime=None` (never fabricated). Tests: `tests/test_refresh_validations_sahm_window_2026_11.py`
+(hand-computed definition, equality with the live-engine expression, perturbation/lookahead test,
+both call sites); `tests/test_validation_macro_regime.py` mirrors the corrected formula.
+
+**Input-level impact**, measured from the FRED public CSV on 2026-11-18 (UNRATE, VIXCLS, T10Y2Y, BAA10Y,
+BAMLH0A0HYM2; business days 2005-01-01 → 2026-11-17 = 5,707; BAMLH0A0HYM2 public history starts 2023-11,
+BAA10Y is the in-function fallback before that). This is how the reconstructed regime inputs change, not a
+backtest result:
+
+| Reconstruction | Business days changed | Spans |
+|---|---|---|
+| `macro_regime_pit` `market_regime` (all RISK ON → RECESSION) | 44 | 2010-06-01..06-30, 2021-04-01..04-30 |
+| `macro_regime_pit` `kill_switch` (off → on; on-days 1,072 → 1,138) | 66 | 2021-04-01..04-30, 2024-08-01..08-02, 2024-08-06..08-30, 2024-10-01..10-31 |
+| signal-replay Sahm vs 0.5 (old unlagged → new) | 154 | 2008-02, 2010-06, 2020-04, 2021-03..04, 2024-09..10 |
+| signal-replay Sahm vs 0.6 | 132 | 2008-05, 2010-05..06, 2020-04, 2021-03..04 |
+
+Max |Sahm difference|: 2.4 on the `macro_regime_pit` series (2021-04-01), 3.73 on the signal-replay series
+(2020-04-01). Of the signal-replay threshold changes, the lag alone accounts for 131 (0.5) / 88 (0.6) days
+and the window alone for 67 / 44. Only one UNRATE month is NaN (2025-10, unpublished) and it is the same
+under both formulas.
+
+**Status: PENDING.** The harness re-run needs FMP/FRED access that this container lacks (Yahoo is
+rate-limited). Run on the operator's machine:
+`python -m scripts.refresh_validations --strategies macro_regime_pit signal_replay_balanced_blend --workers 4`
+and record the results here, in `docs/signals/macro_regime.md`, and in the signal-replay entries above.
+The previously recorded numbers for both strategies were produced with the old Sahm (and, for
+`signal_replay_balanced_blend`, with ~1 month of UNRATE lookahead); they are left unchanged above as
+history and should not be treated as current until the re-run is recorded.

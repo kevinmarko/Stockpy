@@ -209,8 +209,8 @@ class Settings(BaseSettings):
             "docs/known_issues/data_pipeline_fred_unbounded_timeout_stall.md). "
             "Mirrors FMP_TIMEOUT_SECONDS' per-request scope, NOT "
             "FMP_MAX_SECONDS_PER_CYCLE's whole-cycle budget -- "
-            "fetch_macro_history() issues 8 series calls, so its worst case is "
-            "8x this value."
+            "fetch_macro_history() issues 9 series calls (8 required + the "
+            "optional SAHMREALTIME), so its worst case is 9x this value."
         ),
     )
     PAPER_TRADING: bool = Field(
@@ -306,7 +306,10 @@ class Settings(BaseSettings):
             "When FMPPaperBroker's FMP quote is older than PAPER_FILL_MAX_QUOTE_AGE_SECONDS "
             "(or has no timestamp), try yfinance's latest 1-minute bar and fill at its close "
             "only if that bar's own timestamp is within the same age limit; otherwise reject "
-            "as before. Default False = always reject a stale FMP quote. Paper ledger only."
+            "as before. Applies only to position-reducing orders (closing a held long or "
+            "covering a held short for the same strategy); entries and adds, which were "
+            "sized on the stale price, keep the rejection. Default False = always reject a "
+            "stale FMP quote. Paper ledger only."
         ),
     )
     PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES: list[str] = Field(
@@ -1566,8 +1569,10 @@ class Settings(BaseSettings):
             "re-reads the live HMM risk-on probability and macro regime "
             "(pipeline.advisory_inputs.build_macro_dto) and vetoes every BUY when HMM "
             "risk-off (1 - risk-on) is above HMM_RISK_OFF_BLOCK_THRESHOLD, when the regime "
-            "worsened since the intent was queued (context.regime), or when either "
-            "reading is unavailable (fail closed). SELLs are never vetoed by it. "
+            "worsened since the intent was queued (context.regime), when either "
+            "reading is unavailable, or when the SPY bars behind the HMM reading are "
+            "more than agentic_preflight.REGIME_DATA_MAX_AGE_DAYS old or undated "
+            "(fail closed). SELLs are never vetoed by it. "
             "Read by each preflight run; no restart needed."
         ),
     )
@@ -2460,10 +2465,11 @@ class Settings(BaseSettings):
         description=(
             "When a fundamentals or technical batch fetch in fetch_all_data_async() "
             "hits DATA_FETCH_TASK_TIMEOUT_SECONDS, keep the symbols that finished "
-            "before the deadline instead of discarding the whole batch. Technical "
-            "bars are kept only when they cover at least DATA_FETCH_PARTIAL_MIN_COVERAGE "
-            "of the requested symbols (otherwise today's empty result, and so the "
-            "synthetic-data fallback, stands). Default False = today's behavior."
+            "before the deadline instead of discarding the whole batch. Each batch "
+            "(technical bars and fundamentals) is kept only when it covers at least "
+            "DATA_FETCH_PARTIAL_MIN_COVERAGE of the requested symbols (otherwise today's "
+            "empty result, and so the synthetic-data fallback, stands). Default False = "
+            "today's behavior."
         ),
     )
     DATA_FETCH_PARTIAL_MIN_COVERAGE: float = Field(
@@ -2472,8 +2478,9 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Minimum fraction of requested symbols (benchmarks included) a timed-out "
-            "technical-bars batch must have finished for DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT "
-            "to keep it. Below this the batch is discarded as before."
+            "technical-bars or fundamentals batch must have finished for "
+            "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT to keep it. Below this the batch is "
+            "discarded as before."
         ),
     )
     # Structural backstop for pipeline/runner.py::AsyncPipelineRunner.run()'s
@@ -2845,8 +2852,8 @@ class Settings(BaseSettings):
     BARS_BACKFILL_DAYS: int = Field(
         default=504,
         description=(
-            "Number of calendar days to backfill on first-ever fetch for a symbol "
-            "(≈ 2 years of trading days). Subsequent fetches are incremental."
+            "CALENDAR days of daily bars the pipeline reads (504 ≈ 1.4 years ≈ 347 trading days); the first-ever "
+            "fetch for a symbol asks the provider for this many BARS (≈ 2 years). Subsequent fetches are incremental."
         ),
     )
     FUNDAMENTALS_REFRESH_DAYS: int = Field(

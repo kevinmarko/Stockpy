@@ -103,11 +103,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote as _urlquote
+from urllib.parse import quote_plus as _urlquote_plus
 from zoneinfo import ZoneInfo
 
 import requests
@@ -135,9 +138,29 @@ _fmp_cooldown_logged: bool = False
 # on every symbol of every cycle, drowning the log in a message whose remedy is
 # a single one-time action.
 _fmp_auth_error_logged: bool = False
-# Endpoint paths that returned 403 / an entitlement body. A plan entitlement
-# does not change mid-run, so re-asking costs a guaranteed-failing request.
+# Endpoint latch keys that returned 403 / an entitlement body. A plan
+# entitlement does not change mid-run, so re-asking costs a guaranteed-failing
+# request. The key is the path, plus ``?period=<value>`` when the request
+# carried a ``period`` parameter (see `_latch_key`): FMP restricts some
+# endpoints per parameter (e.g. ``income-statement`` with ``period=quarter``
+# while serving the annual statements), and one refused variant must not
+# latch the others. A bare-path key still covers every variant.
 _fmp_dead_endpoints: set[str] = set()
+
+# Request parameters FMP is known to restrict per plan independently of the
+# path. Only these become part of the latch key; symbol/limit/date never do
+# (a per-symbol key would re-ask a dead endpoint once per symbol).
+_PLAN_RESTRICTED_PARAMS: tuple[str, ...] = ("period",)
+
+
+def _latch_key(path: str, params: Optional[Dict[str, Any]] = None) -> str:
+    """``path`` or ``path?period=quarter`` -- the plan-latch key of one request."""
+    extra = [
+        f"{name}={params[name]}"
+        for name in _PLAN_RESTRICTED_PARAMS
+        if params and params.get(name) not in (None, "")
+    ]
+    return f"{path}?{'&'.join(extra)}" if extra else path
 
 # Per-endpoint operator telemetry. `calls` counts requests actually ISSUED to
 # the network; `skipped` counts zero-network short-circuits (no key, dead
@@ -189,6 +212,54 @@ class FMPUnavailable(Exception):
     CONSTRAINT #6: callers convert this to ``{}`` / ``[]`` / ``NaN``. It never
     escapes into the pipeline.
     """
+
+
+# ---------------------------------------------------------------------------
+# Credential redaction.
+#
+# FMP takes its key as a QUERY PARAMETER (``?apikey=...``), so any exception
+# text that quotes the request URL carries the secret. ``requests`` does
+# exactly that: a ConnectionError stringifies as
+# ``HTTPSConnectionPool(host=..., port=443): Max retries exceeded with url:
+# /stable/quote?symbol=AAPL&apikey=<KEY> (Caused by NewConnectionError(...))``.
+# Callers log the FMPUnavailable text (and the CompositeProvider chain logs it
+# again), and ``LOCAL_DATA_ROOT/logs/investyo.log`` is served to LLM clients by
+# the ``read_platform_logs`` MCP tool, so an unredacted message is a credential
+# leak. Every message this module builds from an exception goes through
+# ``_redact_secrets``.
+# ---------------------------------------------------------------------------
+_REDACTED = "***"
+# ``apikey=`` / ``api_key=`` / ``api-key=`` in any case, value up to the next
+# ``&``, whitespace or quote. No leading ``\b`` on purpose: ``x_apikey=`` must
+# be masked too. Over-redacting is the safe direction.
+_SECRET_QUERY_RE = re.compile(r"(?i)(api[-_]?key=)[^&\s'\"]+")
+# A configured key shorter than this is not masked as a bare substring (it would
+# garble unrelated text); the ``apikey=`` pattern above still covers the URL form.
+_MIN_LITERAL_SECRET_LEN = 4
+
+
+def _redact_secrets(text: Any, api_key: Optional[str] = None) -> str:
+    """Return ``text`` with every FMP credential masked. Never raises.
+
+    Masks (1) the value of any ``apikey=`` / ``api_key=`` query parameter,
+    case-insensitively, and (2) when the caller passes the configured ``api_key``,
+    that literal key (plain and URL-encoded) wherever it appears -- e.g. echoed
+    in a response body or a non-query URL form. Pure: it reads no settings (the
+    caller already holds the key), so it adds no settings read site.
+    """
+    try:
+        out = str(text)
+        # The literal key first: the query pattern stops at '&', whitespace or a
+        # quote, so masking the pattern first could leave the tail of a key that
+        # contains one of those characters.
+        if isinstance(api_key, str) and len(api_key) >= _MIN_LITERAL_SECRET_LEN:
+            for variant in {api_key, _urlquote(api_key, safe=""), _urlquote_plus(api_key)}:
+                if len(variant) >= _MIN_LITERAL_SECRET_LEN:
+                    out = out.replace(variant, _REDACTED)
+        out = _SECRET_QUERY_RE.sub(lambda m: m.group(1) + _REDACTED, out)
+        return out
+    except Exception:  # noqa: BLE001 -- a redactor must never be the thing that raises
+        return "<message withheld: could not be redacted>"
 
 
 def reset_fmp_rate_limiter() -> None:
@@ -499,9 +570,16 @@ def _mark_endpoint_dead(path: str, reason: str) -> None:
 
 
 def is_endpoint_out_of_plan(path: str) -> bool:
-    """True once ``path`` has been latched as not on this account's plan."""
+    """True once ``path`` has been latched as not on this account's plan.
+
+    ``path`` may be a bare path (``"income-statement"``: True only when the
+    whole endpoint is latched) or a latch key with its restricting parameter
+    (``"income-statement?period=quarter"``: True when that variant OR the
+    whole endpoint is latched).
+    """
+    base = str(path).split("?", 1)[0]
     with _fmp_state_lock:
-        return path in _fmp_dead_endpoints
+        return path in _fmp_dead_endpoints or base in _fmp_dead_endpoints
 
 
 def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
@@ -525,11 +603,12 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             "FMP_API_KEY is not set (settings.FMP_API_KEY); request skipped."
         )
 
+    latch = _latch_key(path, params)
     with _fmp_state_lock:
-        endpoint_is_dead = path in _fmp_dead_endpoints
-    if endpoint_is_dead:
+        dead_key = next((k for k in (latch, path) if k in _fmp_dead_endpoints), None)
+    if dead_key is not None:
         _bump(path, "skipped")
-        raise FMPUnavailable(f"FMP endpoint '{path}' is out of plan; request skipped.")
+        raise FMPUnavailable(f"FMP endpoint '{dead_key}' is out of plan; request skipped.")
 
     if _fmp_in_cooldown():
         _bump(path, "skipped")
@@ -553,6 +632,7 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
     for attempt in range(max(0, max_retries) + 1):
         _fmp_throttle(min_interval)
         _bump(path, "calls")
+        transport_error: Optional[str] = None
         try:
             resp = requests.get(url, params=query, timeout=timeout)
         except Exception as exc:
@@ -563,7 +643,18 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # have identical cost and identical remedy.
             _fmp_note_failure(threshold, cooldown)
             _bump(path, "failures")
-            raise FMPUnavailable(f"FMP transport error on '{path}': {exc}") from exc
+            # The raw exception text quotes the request URL, which carries
+            # ``apikey=<KEY>``: keep only the TYPE and the redacted text.
+            transport_error = (
+                f"FMP transport error on '{path}': {type(exc).__name__}: "
+                f"{_redact_secrets(exc, api_key)}"
+            )
+        if transport_error is not None:
+            # Raised OUTSIDE the handler and ``from None`` so the unredacted
+            # exception is reachable neither as ``__cause__`` nor as
+            # ``__context__`` (an ``exc_info=True`` log or a chain walk would
+            # otherwise print the key).
+            raise FMPUnavailable(transport_error) from None
 
         try:
             status = int(getattr(resp, "status_code", 200))
@@ -619,8 +710,8 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # plan entitlements, not host health: latch the endpoint, skip JSON.
             # (A 402 reaching here passed _is_plan_restriction_402 above.)
             _bump(path, "failures")
-            _mark_endpoint_dead(path, f"HTTP {status}")
-            raise FMPUnavailable(f"FMP endpoint '{path}' returned HTTP {status}.")
+            _mark_endpoint_dead(latch, f"HTTP {status}")
+            raise FMPUnavailable(f"FMP endpoint '{latch}' returned HTTP {status}.")
 
         if status == 404:
             # A bad symbol / bad query, not an unhealthy host. No retry, no
@@ -635,17 +726,18 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # availability problem, so it does not advance the breaker.
             _bump(path, "failures")
             raise FMPUnavailable(
-                f"FMP returned an unparseable body for '{path}': {exc}"
-            ) from exc
+                f"FMP returned an unparseable body for '{path}': "
+                f"{type(exc).__name__}: {_redact_secrets(exc, api_key)}"
+            ) from None
 
         if _is_access_denied(payload):
             # FMP answers an out-of-plan endpoint with 200 + an error body at
             # least as often as with a 403. Same treatment as the 403 above,
             # for the same reason.
             _bump(path, "failures")
-            _mark_endpoint_dead(path, "HTTP 200 with an entitlement error body")
+            _mark_endpoint_dead(latch, "HTTP 200 with an entitlement error body")
             raise FMPUnavailable(
-                f"FMP endpoint '{path}' returned an entitlement error body."
+                f"FMP endpoint '{latch}' returned an entitlement error body."
             )
 
         # An empty [] / {} is returned as-is, NOT raised: "this symbol has no
@@ -833,7 +925,7 @@ def historical_eod_full_range(
                 "(%s) after %d request(s); returning %d partial rows "
                 "spanning %s..%s (requested from %s): %s",
                 symbol, variant, requests_made, len(collected), earliest,
-                to_date, from_date, exc,
+                to_date, from_date, _redact_secrets(exc),
             )
             break
         requests_made += 1
@@ -925,17 +1017,22 @@ def company_profile(symbol: str) -> Optional[Dict[str, Any]]:
         logger.info("FMP company_profile skipped: FMP_PROFILE_ENABLED is False")
         return None
 
-    if not getattr(_settings, "FMP_API_KEY", None):
+    fmp_key = getattr(_settings, "FMP_API_KEY", None)
+    if not fmp_key:
         logger.info("FMP company_profile skipped: FMP_API_KEY is not configured")
         return None
 
     try:
         raw = profile(symbol)
     except FMPUnavailable as exc:
-        logger.warning("FMP company_profile unavailable for %s: %s", symbol, exc)
+        logger.warning(
+            "FMP company_profile unavailable for %s: %s", symbol, _redact_secrets(exc, fmp_key)
+        )
         return None
     except Exception as exc:
-        logger.warning("FMP company_profile failed for %s: %s", symbol, exc)
+        logger.warning(
+            "FMP company_profile failed for %s: %s", symbol, _redact_secrets(exc, fmp_key)
+        )
         return None
 
     if isinstance(raw, list):
@@ -975,8 +1072,9 @@ def income_statement(symbol: str, period: str = "quarter", limit: int = 4) -> An
     ``fiscalYear`` — unlike ``key-metrics-ttm`` / ``ratios-ttm``, which carry
     no date at all. Shape probed 2026-11-16 (FMP MCP connector, AAPL,
     ``period=quarter``); whether THIS account's plan serves it was not
-    verified — an out-of-plan 402/403 latches the path like any other.
-    Consumer: ``data/fundamentals_crosscheck.py``.
+    verified — an out-of-plan 402/403 latches only this ``period`` variant
+    (latch key ``income-statement?period=<period>``), never the annual
+    statements as well. Consumer: ``data/fundamentals_crosscheck.py``.
     """
     return _fmp_get("income-statement", {"symbol": _sym(symbol), "period": period, "limit": int(limit)})
 

@@ -224,6 +224,19 @@ def _next_seq(raw_dir: Path) -> int:
     return max(seqs, default=0) + 1
 
 
+def _live_dry_run(output_dir: Optional[Any], now: Optional[datetime]) -> Optional[str]:
+    """The id of a live dry run, ``"unknown"`` when that can't be determined, else None."""
+    try:
+        from execution.agentic_dryrun import active_dry_run
+
+        marker = active_dry_run(output_dir, now=now)
+    except Exception:  # noqa: BLE001 - fail closed
+        return "unknown"
+    if marker is None:
+        return None
+    return str(marker.get("dryrun_id") or "unknown")
+
+
 def capture_event(event: Mapping[str, Any], output_dir: Optional[Any] = None, *,
                   now: Optional[datetime] = None) -> Optional[Path]:
     """Save one hook event under the running cycle. None when nothing was saved.
@@ -235,6 +248,17 @@ def capture_event(event: Mapping[str, Any], output_dir: Optional[Any] = None, *,
         return None
     run_dir = running_run_dir(output_dir, now=now)
     if run_dir is None:
+        return None
+    # Defense in depth (the cycle gate and the dry run already exclude each
+    # other): while a dry run is live its MCP calls are sandbox inputs and
+    # must never land in a real cycle's captures, and nothing tells the two
+    # apart, so nothing is captured. Unknown (the dry-run folder can't be
+    # listed) counts as live -- fail closed: a skipped capture only makes
+    # ``assemble`` exit 2, and the agent writes the input file itself.
+    dry = _live_dry_run(output_dir, now)
+    if dry is not None:
+        _log_error(output_dir, f"capture skipped: dry run {dry} is active while cycle "
+                               f"{run_dir.name} is running ({tool_name})")
         return None
     raw_dir = run_dir / INPUTS_DIRNAME / RAW_DIRNAME
     record = {
