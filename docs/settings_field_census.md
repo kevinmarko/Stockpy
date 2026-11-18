@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `8ee2baadde9758d6918e0a95988da3c21d0f5957`
+- Measured at commit: `45c102a9257c646b5a3ddc7dd4642107ce236dbd`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -222,7 +222,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **384** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **386** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -235,7 +235,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 751 | 256 |
+| (a) `settings.KEY` | 752 | 256 |
 | (b) `getattr(settings, "KEY", default)` | 308 | 174 |
 | (c) `getattr(settings, <var>)` (dynamic) | 18 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
@@ -411,7 +411,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `api/pilots_api.py:4455` | `getattr(settings, key, None)` |
 | `api/pilots_api.py:5265` | `getattr(settings, key, None)` |
 | `data/brokerage_credentials.py:125` | `getattr(_settings, k, None)` |
-| `data/robinhood_portfolio.py:84` | `getattr(_settings, name, None)` |
+| `data/robinhood_portfolio.py:85` | `getattr(_settings, name, None)` |
 | `execution/agentic_preflight.py:1065` | `getattr(settings, name)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:580` | `getattr(settings, name)` |

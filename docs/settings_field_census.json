@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "8ee2baadde9758d6918e0a95988da3c21d0f5957",
+    "git_commit": "45c102a9257c646b5a3ddc7dd4642107ce236dbd",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2918,7 +2918,7 @@
           "route": "/api/chat",
           "method": "POST",
           "function": "chat_endpoint",
-          "line": 2209,
+          "line": 2242,
           "writes_env": false,
           "env_write_calls_direct": [],
           "env_write_calls_via_helper": [],
@@ -2947,7 +2947,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 384,
+    "files_scanned": 386,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2975,10 +2975,10 @@
     ],
     "distinct_settings_alias_count": 21,
     "form_a_attribute": {
-      "total_reads": 751,
+      "total_reads": 752,
       "distinct_fields": 256,
       "counts": {
-        "OUTPUT_DIR": 113,
+        "OUTPUT_DIR": 114,
         "LOCAL_DATA_ROOT": 28,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
@@ -3466,7 +3466,7 @@
         },
         {
           "file": "data/robinhood_portfolio.py",
-          "line": 84,
+          "line": 85,
           "expr": "getattr(_settings, name, None)"
         },
         {
