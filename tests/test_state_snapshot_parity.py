@@ -773,7 +773,7 @@ class TestStateSnapshotStepThreadsLiveDto:
     """StateSnapshotStep hands the writer the DTO's values and the data
     engine's fabricated-key set (writer patched, kwargs captured)."""
 
-    def _run(self, monkeypatch, tmp_path, macro_dto, market, macro_raw=None):
+    def _run(self, monkeypatch, tmp_path, macro_dto, market, macro_raw=None, extras=None):
         import main_orchestrator
         from pipeline.production_steps import StateSnapshotStep
 
@@ -788,6 +788,7 @@ class TestStateSnapshotStepThreadsLiveDto:
         ctx.symbols = []
         ctx.macro_raw = dict(self.MACRO_RAW) if macro_raw is None else macro_raw
         ctx.macro_dto = macro_dto
+        ctx.context_extras.update(extras or {})
         ctx.dashboard_df = pd.DataFrame()
         StateSnapshotStep().run(ctx)
         return seen
@@ -805,8 +806,9 @@ class TestStateSnapshotStepThreadsLiveDto:
 
     def test_dto_values_and_fabricated_keys_are_passed(self, monkeypatch, tmp_path):
         dto = self._dto(sahm_used_fallback=False)
-        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset({"VIXCLS"}))
-        seen = self._run(monkeypatch, tmp_path, dto, market)
+        market = SimpleNamespace()
+        seen = self._run(monkeypatch, tmp_path, dto, market,
+                         extras={"macro_raw_fabricated_keys": frozenset({"VIXCLS"})})
         assert seen["hmm_risk_on_probability"] == 0.0
         assert seen["market_regime"] == dto.market_regime
         assert seen["hmm_regime_state"] == "Bear"
@@ -848,8 +850,9 @@ class TestStateSnapshotStepThreadsLiveDto:
         assert seen["_report_args"][1] == dto.market_regime  # empty frame -> DTO regime
 
     def test_report_gets_none_for_fabricated_missing_or_fallback(self, monkeypatch, tmp_path):
-        market = SimpleNamespace(last_macro_raw_fabricated_keys=frozenset(self.MACRO_RAW))
-        seen = self._run(monkeypatch, tmp_path, self._dto(sahm_used_fallback=True), market)
+        market = SimpleNamespace()
+        seen = self._run(monkeypatch, tmp_path, self._dto(sahm_used_fallback=True), market,
+                         extras={"macro_raw_fabricated_keys": frozenset(self.MACRO_RAW)})
         rep = seen["_report"]
         assert (rep["yield_curve"], rep["credit_spread"], rep["sahm_rule"], rep["real_yield"]) == (
             None, None, None, None)

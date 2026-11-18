@@ -1009,9 +1009,12 @@ regression (`docs/known_issues/fred_macro_snapshot_oldest_observation_2026_11.md
 1. Look at the regime explainer or `state_snapshot.json`. The macro as-of dates should be recent
    (days, or about a month for UNRATE), not decades old.
 2. Compare the readings with FRED's own pages for VIXCLS, T10Y2Y, BAMLH0A0HYM2 and SAHMREALTIME.
-3. `data_unavailable=True` means a series was missing, NaN or fabricated, and the gate failed closed.
-   Find which in the `Error fetching economic data from FRED` / `FRED ... no finite observation` log
-   lines.
+3. `data_unavailable=True` means a series was missing, NaN, stale or fabricated, and the gate failed
+   closed. Find which in the `Error fetching economic data from FRED` / `FRED ... no finite
+   observation` / `FRED ... older than the N-day maximum age` log lines. Stale means older than
+   `data_engine.FRED_MAX_OBSERVATION_AGE_DAYS` (10 days for the daily series, 100 for UNRATE and
+   SAHMREALTIME; PR #1186): a series FRED has stopped updating fails closed rather than feeding an
+   old value to the gate.
 
 **Do not** roll back to silence the gate. If you disagree with a threshold, change it deliberately:
 the HMM-agreement levels are settings (`KILLSWITCH_VIX_THRESHOLD_AGREED`,

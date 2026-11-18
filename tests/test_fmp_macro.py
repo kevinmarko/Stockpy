@@ -220,7 +220,9 @@ class _OrderFaithfulFred:
     """Stand-in for fredapi.Fred honouring FRED's series/observations
     semantics: ascending by date unless ``sort_order='desc'``, ``limit``
     applied after ordering. Each series' oldest row differs from its latest,
-    so a read of the wrong end shows up as a wrong value."""
+    so a read of the wrong end shows up as a wrong value. The newest row is
+    dated yesterday (UTC), so it is always inside DataEngine's staleness
+    bound (``FRED_MAX_OBSERVATION_AGE_DAYS``) whatever day the suite runs."""
 
     def __init__(self, latest, raise_on=frozenset()):
         # latest: series_id -> the value of its newest observation.
@@ -230,7 +232,8 @@ class _OrderFaithfulFred:
     def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
         if series_id in self._raise_on:
             raise ConnectionError(f"{series_id} endpoint down")
-        idx = pd.DatetimeIndex([pd.Timestamp("1990-01-02"), pd.Timestamp("2026-11-13")])
+        yesterday = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
+        idx = pd.DatetimeIndex([pd.Timestamp("1990-01-02"), yesterday])
         series = pd.Series([-99.0, self._latest[series_id]], index=idx)
         if kwargs.get("sort_order", "asc") == "desc":
             series = series.iloc[::-1]
@@ -383,9 +386,9 @@ class TestFetchMacroRawFabricatedKeys:
 
     def test_vix_only_silent_sub_fallback_is_reported_fabricated(self, monkeypatch, api_key):
         """T10Y2Y/BAMLH0A0HYM2/UNRATE succeed, but the VIXCLS-specific
-        latest-observation read raises -- fred_result is still built
-        and returned as a "successful" fetch (the outer try/except never
-        fires), so only fabricated={'VIXCLS'} distinguishes this from a
+        latest-observation read raises -- per-key degrade keeps the other
+        three real readings and puts the placeholder in VIXCLS only, so only
+        fabricated={'VIXCLS'} distinguishes this from a
         fully-healthy read. This is the narrow gap the investigation found:
         VIX -- the single most load-bearing field for killSwitch (vix > 30.0
         fires it directly) -- could be silently fabricated even when every
@@ -405,6 +408,30 @@ class TestFetchMacroRawFabricatedKeys:
         assert result["VIXCLS"] == 15.0  # the silent placeholder
         assert fabricated == frozenset({"VIXCLS"})
         assert engine.last_macro_raw_fabricated_keys == frozenset({"VIXCLS"})
+
+    def test_flag_on_partial_fred_failure_keeps_real_oas_and_vix(
+        self, monkeypatch, api_key, caplog,
+    ):
+        """Per-key degrade (review 2 of #1184): FRED serves OAS and VIX but
+        not T10Y2Y/UNRATE, and FMP fails too. Only T10Y2Y/UNRATE are
+        placeholders; the real OAS/VIX readings are kept, and the
+        both-sources-failed WARNING is still logged."""
+        monkeypatch.setattr(settings, "FMP_MACRO_ENABLED", True)
+        engine = self._engine()
+        engine.fred = _OrderFaithfulFred(
+            {"BAMLH0A0HYM2": 4.5, "VIXCLS": 31.0}, raise_on=frozenset({"T10Y2Y", "UNRATE"})
+        )
+
+        with patch("data.fmp_client.requests.get", side_effect=ConnectionError("down")):
+            with caplog.at_level(logging.WARNING, logger="Data_Engine"):
+                result, fabricated = engine.fetch_macro_raw_detailed()
+
+        assert fabricated == frozenset({"T10Y2Y", "UNRATE"})
+        assert result["VIXCLS"] == pytest.approx(31.0)
+        assert result["BAMLH0A0HYM2"] == pytest.approx(4.5)
+        assert result["T10Y2Y"] == _HARDCODED_FALLBACK["T10Y2Y"]
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("Both FRED and the FMP macro fallback failed" in m for m in warnings), warnings
 
     def test_mock_data_engine_always_reports_nothing_fabricated(self):
         from data_engine import MockDataEngine

@@ -15,6 +15,7 @@ import os
 import json
 import logging
 import math
+import numbers
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
@@ -28,6 +29,12 @@ class AdvancedResearchEngine:
     State-of-the-art analytical engine. Vectorizes and calculates metrics 21-30 
     to protect and optimize a credit-sensitive portfolio.
     """
+
+    # Dividend Payback Horizon: years tested (1..cap inclusive) and the
+    # sentinel for "does not pay back" (non-positive dividend, or not
+    # recovered within the cap).
+    DPH_HORIZON_CAP_YEARS = 40
+    DPH_NO_PAYBACK = 99.0
     
     def __init__(self, risk_free_rate: float = 0.0425, real_yield: float = 0.0215):
         self.risk_free_rate = risk_free_rate
@@ -41,9 +48,21 @@ class AdvancedResearchEngine:
     def calculate_sector_adjusted_valuation(self, sector: str, pe: float, pb: float, book_value: float, eps: float, price: float = 0.0) -> float:
         """
         [Topic 21] FFO/NII Sector-Adjusted Valuation Guard.
+        Returns NaN when EPS or book value is non-positive after reverse-engineering.
         REITs and BDCs have high non-cash depreciation which penalizes standard GAAP EPS.
         If Real Estate or Financials, we apply a cash-flow proxy adjustment to fair value.
         """
+        # A missing / NaN / inf input is "not reported" and is handled exactly
+        # like the documented 0 "missing" case below. NaN fails every ``<= 0``
+        # guard, so an unreported EPS (the DTO stores NaN) used to skip the
+        # reverse-engineering and, in the REIT/BDC branches, reach
+        # ``max(0.01, nan)`` (== 0.01: a fabricated tiny EPS).
+        pe, pb, book_value, eps, price = (
+            # numbers.Real (not (int, float)) so numpy scalars such as
+            # np.float32 / np.int64 count as measured values, not missing.
+            float(v) if (isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v)) else 0.0
+            for v in (pe, pb, book_value, eps, price)
+        )
         # --- FIX: Reverse Engineer Missing Data ---
         # If EPS or Book Value is missing (0), we can reverse-engineer them from P/E and P/B
         if eps <= 0 and pe > 0 and price > 0:
@@ -51,23 +70,26 @@ class AdvancedResearchEngine:
         if book_value <= 0 and pb > 0 and price > 0:
             book_value = price / pb
 
-        if pe <= 0:
-            pe = 12.0 # Baseline industry average multiplier fallback
-            
+        # CONSTRAINT #4: after reverse-engineering, a non-positive EPS or book
+        # value means the valuation is unmeasurable (a reported-loss REIT, an
+        # all-missing row). Return NaN in EVERY branch -- never a floored
+        # sqrt(k * 0.01 * 0.01) dollar figure and never a 0.0 that reads as a
+        # measured "$0.00". Consumers treat NaN as "not computable".
+        if eps <= 0 or book_value <= 0:
+            return float('nan')
+
         if "Real Estate" in str(sector) or "REIT" in str(sector):
             # Cash Flow Proxy: Adjust EPS upward by 35% to emulate Funds From Operations (FFO)
             adjusted_eps = eps * 1.35
             adjusted_bv = book_value * 1.05
-            return math.sqrt(22.5 * max(0.01, adjusted_eps) * max(0.01, adjusted_bv))
+            return math.sqrt(22.5 * adjusted_eps * adjusted_bv)
         
         elif "Financial" in str(sector) or "BDC" in str(sector):
             # BDC Adjustment: Value predominantly focused on Net Asset Value (Book Value)
             adjusted_eps = eps * 1.15
-            return math.sqrt(15.0 * max(0.01, adjusted_eps) * max(0.01, book_value))
+            return math.sqrt(15.0 * adjusted_eps * book_value)
             
         # Standard Benjamin Graham Number for industrial/tech assets
-        if eps <= 0 or book_value <= 0:
-            return 0.0 # Only return 0 if reverse-engineering completely failed
         return math.sqrt(22.5 * eps * book_value)
 
     # EXPLANATION: Calculate the real yield valuation drag on assets when real yields exceed 2%.
@@ -78,6 +100,10 @@ class AdvancedResearchEngine:
         When Real Yields are restrictive (> 2.0%), high-yielders experience valuation pressure.
         Formula: $V_{adjusted} = V_{fair} \cdot (1 - \text{RealYield})$
         """
+        # NaN (an unmeasurable fair value) passes through unchanged:
+        # max(0.0, nan) is 0.0 in Python, which would fabricate a "$0.00".
+        if isinstance(fair_value, numbers.Real) and math.isnan(fair_value):
+            return float('nan')
         ry = self.real_yield / 100.0 if self.real_yield > 0.2 else self.real_yield
         if ry > 0.02:
             drag_factor = 1.0 - (ry - 0.02)
@@ -124,7 +150,7 @@ class AdvancedResearchEngine:
         except Exception:
             return float('nan')
 
-    # EXPLANATION: Estimate the payback period based on compounded dividend growth, handling scale mismatches.
+    # EXPLANATION: Estimate the payback period based on compounded dividend growth (annual_div in dollars per share).
     def calculate_dividend_payback_horizon(self, price: float, annual_div: float, dgr_5y: float) -> float:
         r"""
         [Topic 25] Dividend Payback Horizon (DPH).
@@ -138,6 +164,18 @@ class AdvancedResearchEngine:
         storing 0.0 for "not reported") fell through the loop and reported a
         fabricated 40-year horizon (CONSTRAINT #4). A MEASURED non-positive
         dividend or price keeps the 99.0 "never pays back" sentinel.
+
+        ``annual_div`` MUST be dollars per share (not a yield fraction or
+        percent) in the same currency as ``price``. The legacy "scaling
+        mismatch auto-correction" (``annual_div > price*0.5`` -> rescale as a
+        percent) was removed: callers pass dollars, so it corrupted every
+        high-yield input (a $6 dividend on a $10 stock became $0.60).
+
+        Horizon: years 1..``DPH_HORIZON_CAP_YEARS`` (40) inclusive are tested,
+        so 40.0 means "pays back exactly in year 40". A payer that has not
+        recovered the price by then returns ``DPH_NO_PAYBACK`` (99.0), the
+        same "does not pay back (within the horizon)" sentinel used for a
+        non-positive dividend. The column is display-only.
         """
         def _measured(x) -> bool:
             try:
@@ -148,25 +186,22 @@ class AdvancedResearchEngine:
         if not (_measured(price) and _measured(annual_div) and _measured(dgr_5y)):
             return float("nan")
         if annual_div <= 0 or price <= 0:
-            return 99.0 # Infinite horizon fallback
+            return self.DPH_NO_PAYBACK  # Infinite horizon fallback
             
-        # --- FIX: Scaling mismatch auto-correction ---
-        # If annual_div was mistakenly passed as the Yield Percentage (e.g., 5.0 for 5%), 
-        # it would instantly trigger a 1-year payback. Convert it back to a dollar amount.
-        if annual_div > price * 0.5: 
-            annual_div = (annual_div / 100.0) * price
-
         g = max(-0.2, min(0.15, dgr_5y)) # Clamp growth rate between -20% and +15%
         cumulative_payout = 0.0
         current_div = annual_div
         
-        for year in range(1, 40): # Cap testing horizon at 40 years
+        for year in range(1, self.DPH_HORIZON_CAP_YEARS + 1):  # years 1..cap inclusive
             current_div = current_div * (1.0 + g)
             cumulative_payout += current_div
             if cumulative_payout >= price:
                 return float(year)
-                
-        return 40.0
+
+        # Measured payer whose cumulative dividends do not recover the price
+        # within the cap: same "does not pay back" sentinel as a non-positive
+        # dividend, so a returned 40.0 always means "pays back in year 40".
+        return self.DPH_NO_PAYBACK
 
     # =============================================================================
     # METRICS 26-30: RISK PROPAGATION AND MICROSTRUCTURES
@@ -507,9 +542,9 @@ if __name__ == "__main__":
     dragged_val = engine.calculate_real_yield_drag(adjusted_val)
     print(f"✅ Real Yield Dragged Valuation: ${dragged_val:.2f} (Macro inflation pressure accounted for)")
     
-    # Verify Dividend Payback Horizon with Auto-Scaling (Passing 5.0% instead of $0.52 cash)
-    payback = engine.calculate_dividend_payback_horizon(price=10.50, annual_div=5.0, dgr_5y=0.04)
-    print(f"✅ Compounded Capital Recovery Horizon: {payback:.1f} Years (Auto-scaled % input)")
+    # Verify Dividend Payback Horizon (annual_div is dollars per share)
+    payback = engine.calculate_dividend_payback_horizon(price=10.50, annual_div=0.52, dgr_5y=0.04)
+    print(f"✅ Compounded Capital Recovery Horizon: {payback:.1f} Years (dollar dividend input)")
     
     # Verify Leverage Missing Data Override
     leverage = engine.calculate_leverage_distress_factor(sector="Financial", debt_to_equity=0.0)
