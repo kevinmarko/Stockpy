@@ -467,6 +467,16 @@ def read_only_mode(transactions_store: Any = None) -> Iterator[None]:
 # The two paths
 # ---------------------------------------------------------------------------
 
+def _coverage_floored(tup: Any) -> bool:
+    """True when the aggregator held this ticker at "HOLD (insufficient data)"
+    (the core-input coverage floor): its score_log leads with that line."""
+    from signals.aggregator import INSUFFICIENT_DATA_TEXT
+
+    if tup is None:
+        return False
+    return any(str(line).startswith(INSUFFICIENT_DATA_TEXT) for line in (tup[1] or []))
+
+
 def _module_view(outputs: Dict[str, Any], components: Dict[str, float]) -> Dict[str, Dict[str, Any]]:
     """module -> {contribution, score, explanation}. ``contribution`` is the
     Score_Components value (None when the module was gated/disabled or its
@@ -543,13 +553,20 @@ def run_pipeline_path(inputs: ScoringInputs, *, transactions_store: Any) -> Dict
             "signal": str(out["Action Signal"]),
             "dashboard_signal": str(dash.loc[sym, "Action Signal"]) if sym in dash.index else None,
             "scoring_path": path,
+            "insufficient_data": _coverage_floored(tup),
             "price": float(kwargs["bar"].close),
             "modules": _module_view(outputs, components),
             "inputs": {k: v for k, v in kwargs.items()
                        if k not in ("bar", "fundamentals", "macro", "precomputed_signal_tuple",
                                     "robinhood_position", "context_extras")},
         }
-    results["__frame__"] = {"dashboard": ctx.dashboard_df}
+    results["__frame__"] = {
+        "dashboard": ctx.dashboard_df,
+        # What AdvisoryOverlayStep hands build_context_extras (one source of
+        # truth for the cycle's pre-computed context and SPY bars).
+        "shared_context": ctx.context_extras.get("shared_context"),
+        "benchmark_bars": ps._cycle_benchmark_bars(ctx),
+    }
     return results
 
 
@@ -559,9 +576,14 @@ def run_advisory_path(
     market: Any,
     transactions_store: Any,
     dashboard_df: Any = None,
+    shared_context: Any = None,
+    benchmark_bars: Any = None,
 ) -> Dict[str, Dict[str, Any]]:
     """engine.advisory.evaluate() per symbol, the way AdvisoryOverlayStep calls
-    it (same context_extras builders, same GARCH-reuse rule)."""
+    it (same context_extras builders, same GARCH-reuse rule). ``shared_context``
+    / ``benchmark_bars``: the pipeline run's pre-computed context and SPY bars,
+    which AdvisoryOverlayStep passes to ``build_context_extras``; None makes
+    it recompute / fetch them itself (its fallback)."""
     import pipeline.production_steps as ps
     from engine.advisory import evaluate
     from pipeline.advisory_inputs import build_context_extras, fetch_bars_for_universe
@@ -570,7 +592,10 @@ def run_advisory_path(
 
     symbols = list(inputs.symbols)
     bars_dict = fetch_bars_for_universe(symbols, market)
-    context_extras = build_context_extras(symbols, bars_dict, inputs.macro_dto, market)
+    context_extras = build_context_extras(
+        symbols, bars_dict, inputs.macro_dto, market,
+        benchmark_bars=benchmark_bars, shared_context=shared_context,
+    )
     rows_by_symbol: Dict[str, dict] = {}
     if dashboard_df is not None:
         for row in dashboard_df.to_dict("records"):
@@ -612,6 +637,7 @@ def run_advisory_path(
                 "signal": str(out["Action Signal"]),
                 "action": rec.action,
                 "data_quality": rec.data_quality,
+                "insufficient_data": _coverage_floored(tup),
                 "price": float(kwargs["bar"].close),
                 "modules": _module_view(tup[4] if tup is not None else {}, components),
                 "inputs": {k: v for k, v in kwargs.items()
@@ -663,6 +689,8 @@ def compute_paths(
         advisory = run_advisory_path(
             inputs, market=market, transactions_store=transactions_store,
             dashboard_df=frame["dashboard"],
+            shared_context=frame["shared_context"],
+            benchmark_bars=frame["benchmark_bars"],
         )
 
     per_symbol: Dict[str, Any] = {}
@@ -743,6 +771,8 @@ def _fmt_side(r: Dict[str, Any], *, live: bool) -> str:
     if not r.get("scored"):
         return f"unscored ({r.get('reason', '')})"
     s = f"{r['score']:>3} {r['signal']}"
+    if r.get("insufficient_data"):
+        s += "*"
     if live:
         s += f" -> {r.get('action')}"
     return s
@@ -767,6 +797,10 @@ def format_text(report: Dict[str, Any]) -> str:
                 f"{sym:<8}{_fmt_side(p, live=False):<24}{_fmt_side(a, live=True):<34}"
                 f"{'' if d is None else f'{d:+d}':>7}  {deltas or '-'}"
             )
+        if any(e[side].get("insufficient_data") for e in res["symbols"].values()
+               for side in ("pipeline", "advisory")):
+            lines.append("   * held at HOLD (insufficient data): the core-input coverage floor "
+                         "(signals/aggregator.py) set the score to 50")
         lines.append("")
     return "\n".join(lines)
 

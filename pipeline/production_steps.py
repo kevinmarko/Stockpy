@@ -66,12 +66,26 @@ MISSING_EDGE_RATIO = float('nan')
 # every consumer treats NaN exactly as the old 0.0 fill: GARCH vol, Sortino,
 # max drawdown, the 30-day forecast, ATR, the chandelier stops and ROC_12M in
 # the vectorized frame, plus the per-row chandelier / ROC_12M arguments.
-# Proof per consumer is in StrategyEvalStep.run; the decision-identity test is
+# Proof per consumer is in _build_scoring_inputs; the decision-identity test is
 # tests/test_production_steps_input_coverage.py (it re-runs the step with
-# this set to 0.0 and asserts identical decision columns). RSI/RSI_2/Aroon Up
-# keep their 50.0 fill: a registered MetaLabeler fills NaN with 0.0, not 50.0,
-# so NaN there is not provably decision-neutral.
+# this set to 0.0 and asserts identical decision columns). RSI/RSI_2 keep
+# their 50.0 fill: a registered MetaLabeler fills NaN with 0.0, not 50.0, so
+# NaN there is not provably decision-neutral (scores are identical: 50 is
+# "no signal" for rsi_extremes and rsi2 alike).
 MISSING_NEUTRAL_INPUT = float('nan')
+
+# Phase 2 (plan .claude/scoring_parity_and_input_defaults_implementation_plan.md,
+# reason A): the inputs whose old 0.0/50.0 fill CHANGED scores and that are now
+# kept as NaN on both scoring paths -- the modules score NaN as "not measured"
+# (0), the 0.0 fill scored a fabricated bearish reading: Aroon Oscillator 0.0
+# -> "choppy -15" (and it switched MACD scoring on), MACD 0.0/0.0 -> "bearish
+# crossover -15", RS 0.0 -> "underperforming -10", SMA_200 0.0 -> a fabricated
+# uptrend for the RSI(2) long. Aroon Up (trend_strength) is NaN too: with the
+# oscillator missing, aroon_trend falls back to it (its documented spec), and
+# a 50.0 fill there would score "+10 Bullish". The core-input coverage floor
+# in signals/aggregator.py turns a ticker with too few of these measured into
+# "HOLD (insufficient data)".
+MISSING_SCORING_INPUT = float('nan')
 
 # Per-cycle missing-input telemetry (StrategyEvalStep._compute_input_coverage).
 # Key -> candidate dashboard columns, resolved first-present exactly as the
@@ -186,6 +200,362 @@ def _format_input_coverage(coverage: Dict[str, Any]) -> str:
     if absent:
         parts.append("absent columns: " + ", ".join(absent))
     return "; ".join(parts)
+
+
+def _num_series(df: pd.DataFrame, candidates: tuple, fill: float = float('nan')) -> pd.Series:
+    """First present column of ``candidates`` as floats (non-numeric -> NaN),
+    with NaN replaced by ``fill`` (NaN by default, i.e. kept). Absent -> all
+    ``fill``."""
+    col = next((c for c in candidates if c in df.columns), None)
+    if col is None:
+        return pd.Series(fill, index=df.index, dtype=float)
+    values = pd.to_numeric(df[col], errors='coerce').astype(float)
+    return values if (isinstance(fill, float) and math.isnan(fill)) else values.fillna(fill)
+
+
+def _scoring_price(dashboard_df: pd.DataFrame) -> pd.Series:
+    """The one price both scoring paths score with: the dashboard ``Price``
+    when it is a finite number > 0, else NaN (the row is not scored).
+
+    ``Price`` is the fundamentals quote with the last bar close as fallback
+    (``processing_engine.compile_dashboard``). It is chosen over the last bar
+    close because it is the price the decision acts at: the paper BUY is
+    sized as ``Kelly weight × equity / Price`` and the pre-trade risk gate
+    reads ``Price`` (``main_orchestrator._execute_broker_orders``). Before
+    2026-11 the vectorized path scored with ``Price`` and the per-ticker path
+    with the last bar close, which could flip graham_value, the
+    forecast_alignment band and the RSI(2) ``Close > SMA_5`` guard (plan
+    reason B)."""
+    price = _num_series(dashboard_df, ('Price',))
+    return price.where(np.isfinite(price) & (price > 0))
+
+
+def _unavailable_fundamentals(ticker: str):
+    """The fundamentals DTO for a symbol with no fetched fundamentals
+    (``FundamentalDataDTO.unavailable``): every per-share/dividend field "not
+    reported" (NaN), never the old all-0.0 object, which scored a missing
+    Graham number like a measured negative-EPS name."""
+    from dto_models import FundamentalDataDTO
+    return FundamentalDataDTO.unavailable(ticker)
+
+
+def _build_scoring_inputs(
+    dashboard_df: pd.DataFrame,
+    fund_dtos: dict,
+    trend_vol_indicators: dict,
+) -> tuple:
+    """ONE input builder for both StrategyEvalStep scoring paths.
+
+    Returns ``(inputs, fundamentals)``: ``inputs`` is the frame
+    ``aggregate_vectorized`` scores (indexed by Symbol, one column per
+    module input, same names as ``StrategyEngine.evaluate_security``'s
+    row), and the per-ticker fallback passes the SAME row values to
+    ``evaluate_security`` (``_evaluate_security_kwargs``); ``fundamentals``
+    maps each symbol to the DTO both paths score with (the fetched one, or
+    ``_unavailable_fundamentals``). Before 2026-11 there were two builders
+    that disagreed (plan
+    ``.claude/scoring_parity_and_input_defaults_implementation_plan.md``
+    reasons A and B).
+
+    Missing values, per input (``MISSING_*`` constants above):
+
+    * kept NaN, decision-neutral: forecast_price, atr, sortino_ratio,
+      max_drawdown, garch_vol, chandelier_*, roc_12m, edge_ratio and the
+      meta-label features (ROC_6M, ROC_5, ROC_20, Vol_*). Every reader
+      treats NaN as "not measured" (forecast_alignment needs > 0,
+      sortino_drawdown/edge_garch/timeseries_momentum need notna(); the
+      range builders use a stop only when > 0; a registered MetaLabeler
+      fills NaN with 0.0).
+    * kept NaN, decision-CHANGING (Phase 2): aroon_osc, trend_strength,
+      macd_line, macd_signal, relative_strength, SMA_200 (see
+      ``MISSING_SCORING_INPUT``).
+    * filled: rsi / RSI_2 with 50.0 (see ``MISSING_NEUTRAL_INPUT``), SMA_5
+      with the price (rsi2's "already reverted" guard then fails closed).
+    * price: ``_scoring_price``.
+    """
+    idx = dashboard_df.index
+    symbols = dashboard_df['Symbol']
+    fund_dtos = fund_dtos or {}
+    trend_vol_indicators = trend_vol_indicators or {}
+
+    fundamentals: Dict[str, Any] = {}
+    for sym in symbols:
+        dto = fund_dtos.get(sym)
+        fundamentals[sym] = dto if dto is not None else _unavailable_fundamentals(str(sym))
+
+    price = _scoring_price(dashboard_df)
+    rsi = _num_series(dashboard_df, ('RSI',), 50.0)
+    macd_line = _num_series(dashboard_df, ('MACD_Line',), MISSING_SCORING_INPUT)
+    macd_signal = _num_series(dashboard_df, ('MACD_Signal',), MISSING_SCORING_INPUT)
+    garch = _num_series(dashboard_df, ('GARCH_Vol',), MISSING_NEUTRAL_INPUT)
+    roc_12m = _num_series(dashboard_df, ('ROC_12M',), MISSING_NEUTRAL_INPUT)
+    roc_6m = _num_series(dashboard_df, ('ROC_6M',))
+
+    def _flag(v: Any) -> bool:
+        return v is True or (isinstance(v, (bool, np.bool_)) and bool(v))
+
+    inputs = pd.DataFrame(index=symbols.values)
+    inputs['forecast_price'] = _num_series(dashboard_df, ('Forecast_30',), MISSING_NEUTRAL_INPUT).values
+    # Forecasting rebuild F2: only a real bool True marks the engine's
+    # every-model-failed fallback forecast; NaN (row skipped forecasting)
+    # is "unknown" (False).
+    inputs['forecast_is_fallback'] = (
+        dashboard_df['Forecast_30_Is_Fallback'].map(_flag).values
+        if 'Forecast_30_Is_Fallback' in dashboard_df.columns
+        else np.zeros(len(idx), dtype=bool)
+    )
+    inputs['trend_strength'] = _num_series(dashboard_df, ('Aroon Up',), MISSING_SCORING_INPUT).values
+    inputs['atr'] = _num_series(dashboard_df, ('ATR',), MISSING_NEUTRAL_INPUT).values
+    inputs['macd_line'] = macd_line.values
+    inputs['macd_signal'] = macd_signal.values
+    inputs['aroon_osc'] = _num_series(dashboard_df, ('Aroon Oscillator',), MISSING_SCORING_INPUT).values
+    inputs['rsi'] = rsi.values
+    inputs['sortino_ratio'] = _num_series(dashboard_df, ('Sortino Ratio', 'Sortino_Ratio'), MISSING_NEUTRAL_INPUT).values
+    inputs['max_drawdown'] = _num_series(dashboard_df, ('Max Drawdown', 'Max_Drawdown'), MISSING_NEUTRAL_INPUT).values
+    inputs['relative_strength'] = _num_series(
+        dashboard_df, ('Relative_Strength', 'RS vs SPY', 'Relative Strength'), MISSING_SCORING_INPUT
+    ).values
+    inputs['garch_vol'] = garch.values
+    inputs['GARCH_Vol'] = garch.values
+    # Unmeasured Edge Ratio (no real trade yet): NaN. edge_garch scores only
+    # edge > 0, so NaN and the old 0.0 placeholder score alike.
+    inputs['edge_ratio'] = _num_series(dashboard_df, ('Edge Ratio', 'Edge_Ratio')).values
+    inputs['chandelier_long'] = symbols.map(
+        lambda x: trend_vol_indicators.get(x, {}).get('Chandelier_Long', MISSING_NEUTRAL_INPUT)
+    ).astype(float).values
+    inputs['chandelier_short'] = symbols.map(
+        lambda x: trend_vol_indicators.get(x, {}).get('Chandelier_Short', MISSING_NEUTRAL_INPUT)
+    ).astype(float).values
+    inputs['current_price'] = price.values
+    inputs['Close'] = price.values
+    inputs['ticker'] = symbols.values
+    # Cross-sectional modules look the symbol up as row["Symbol"] (Finding 2).
+    inputs['Symbol'] = symbols.values
+    inputs['sector'] = [fundamentals[s].sector for s in symbols]
+    inputs['roc_12m'] = roc_12m.values
+    inputs['ROC_12M'] = roc_12m.values
+    inputs['SMA_200'] = _num_series(dashboard_df, ('SMA_200',), MISSING_SCORING_INPUT).values
+    inputs['RSI_2'] = _num_series(dashboard_df, ('RSI_2',), 50.0).values
+    inputs['SMA_5'] = _num_series(dashboard_df, ('SMA_5',)).fillna(price).values
+    # Meta-label features evaluate_security's row carries (reason D): the
+    # same values on both paths, NaN when unmeasured.
+    inputs['roc_6m'] = roc_6m.values
+    inputs['ROC_6M'] = roc_6m.values
+    inputs['Vol_20'] = _num_series(dashboard_df, ('Vol_20',)).values
+    inputs['Vol_50'] = _num_series(dashboard_df, ('Vol_50',)).values
+    inputs['Vol_Ratio'] = _num_series(dashboard_df, ('Vol_Ratio',)).values
+    inputs['RSI_14'] = rsi.values
+    inputs['MACD'] = macd_line.values
+    inputs['MACD_Signal'] = macd_signal.values
+    inputs['ROC_5'] = _num_series(dashboard_df, ('ROC_5',)).values
+    inputs['ROC_20'] = _num_series(dashboard_df, ('ROC_20',)).values
+    # Fundamentals, straight from the DTO both paths score with: graham_value
+    # / dividend_quality read NaN as "not reported" and None sustainability
+    # as "unknown".
+    inputs['dividend_yield'] = [fundamentals[s].dividend_yield for s in symbols]
+    inputs['is_dividend_sustainable'] = [fundamentals[s].is_dividend_sustainable for s in symbols]
+    inputs['graham_number'] = [fundamentals[s].graham_number for s in symbols]
+    return inputs, fundamentals
+
+
+def _evaluate_security_kwargs(row: pd.Series) -> Dict[str, Any]:
+    """``evaluate_security`` keyword arguments from one ``_build_scoring_inputs``
+    row, so the per-ticker path scores exactly the values the vectorized
+    path scores (``evaluate_security`` rebuilds its row from these)."""
+    def _f(key: str) -> float:
+        try:
+            return float(row.get(key))
+        except (TypeError, ValueError):
+            return float('nan')
+
+    def _opt(key: str) -> Optional[float]:
+        v = _f(key)
+        return None if math.isnan(v) else v
+
+    return dict(
+        forecast_price=_f('forecast_price'),
+        forecast_is_fallback=bool(row.get('forecast_is_fallback')),
+        trend_strength=_f('trend_strength'),
+        atr=_f('atr'),
+        macd_line=_f('macd_line'),
+        macd_signal=_f('macd_signal'),
+        aroon_osc=_f('aroon_osc'),
+        rsi=_f('rsi'),
+        sortino_ratio=_f('sortino_ratio'),
+        max_drawdown=_f('max_drawdown'),
+        relative_strength=_f('relative_strength'),
+        garch_vol=_f('garch_vol'),
+        edge_ratio=_f('edge_ratio'),
+        chandelier_long=_f('chandelier_long'),
+        chandelier_short=_f('chandelier_short'),
+        roc_12m=_f('roc_12m'),
+        sma_200=_f('SMA_200'),
+        rsi_2=_f('RSI_2'),
+        sma_5=_opt('SMA_5'),
+        roc_6m=_f('roc_6m'),
+        vol_20=_opt('Vol_20'),
+        vol_50=_opt('Vol_50'),
+        vol_ratio=_opt('Vol_Ratio'),
+        roc_5=_f('ROC_5'),
+        roc_20=_f('ROC_20'),
+    )
+
+
+def _scoring_context_extras(shared_context: Any) -> Dict[str, Any]:
+    """Every pre-computed (universe-wide ``run_pre_compute``) ``SignalContext``
+    field -- all fields except the per-symbol ``bar``/``fundamentals``/
+    ``macro`` -- as one dict both scoring paths use: the vectorized
+    ``SignalContext`` is built from it and the per-ticker fallback passes it
+    to ``evaluate_security(context_extras=...)``. Before 2026-11 the fallback
+    passed none (cross_sectional_momentum and multifactor scored 0 there:
+    plan reason C1) and the vectorized context copied only the xsec and
+    multifactor dicts, dropping ``lgbm_scores`` / ``sector_quality_ranks``
+    that the live queue's context carries. Taken from the dataclass fields so
+    a newly added pre-computed field cannot be silently dropped."""
+    import dataclasses
+    from signals.base import SignalContext
+
+    out: Dict[str, Any] = {}
+    for f in dataclasses.fields(SignalContext):
+        if f.name in ("bar", "fundamentals", "macro"):
+            continue
+        value = getattr(shared_context, f.name, None)
+        if value is not None:
+            out[f.name] = value
+    return out
+
+
+def _paper_pipeline_holdings() -> Optional[Dict[str, float]]:
+    """``{SYMBOL: qty}`` of the open ``main_pipeline`` positions on the FMP
+    paper ledger (database only: no network, no price marking); ``{}`` for a
+    measured "nothing held"; None when the ledger cannot be read (unknown).
+
+    The book the portfolio-heat halt gates: the halt rewrites the dashboard's
+    BUY signals, and those drive only ``main_pipeline`` paper orders
+    (``main_orchestrator._execute_broker_orders``). Robinhood holdings are
+    not part of it -- that account trades through the execution queue, which
+    has its own Risk Manager."""
+    try:
+        from data.paper_account_store import PaperAccountStore, PaperPosition
+        from db_config import session_scope
+        from sqlalchemy import inspect as _sa_inspect
+        from main_orchestrator import PIPELINE_STRATEGY_ID
+
+        store = PaperAccountStore(readonly=True)
+        if not _sa_inspect(store.engine).has_table("paper_positions"):
+            return {}
+        with session_scope(store.Session) as session:
+            rows = (
+                session.query(PaperPosition.symbol, PaperPosition.qty)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id == PIPELINE_STRATEGY_ID)
+                .all()
+            )
+        holdings: Dict[str, float] = {}
+        for sym, qty in rows:
+            if sym:
+                key = str(sym).upper()
+                holdings[key] = holdings.get(key, 0.0) + float(qty)
+        return holdings
+    except Exception as exc:  # noqa: BLE001 -- unknown holdings, never a crash
+        telemetry.warning("Paper ledger holdings unreadable for portfolio heat (%s); heat unmeasured.", exc)
+        return None
+
+
+def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Dict[str, float]]) -> None:
+    """Write ``position_size`` (|qty| × Price, the held market value) and
+    ``stop_loss_pct`` (|1-day VaR 95|) for ``EvaluationEngine``'s portfolio
+    heat, from REAL holdings.
+
+    * holdings unknown (None), a held position with no finite Price, or a
+      held symbol that is not in this cycle's dashboard (no VaR, no price)
+      -> ``position_size`` NaN for every row: the book cannot be measured
+      and heat is NaN (the halt treats NaN as "not measured" -- see
+      ``EvaluationEngine.evaluate_portfolio``);
+    * a row with no position -> 0.0;
+    * no VaR column -> ``stop_loss_pct`` NaN, never an invented 5%.
+
+    Before 2026-11 every row got a fabricated $10,000 position, so "heat"
+    was the universe-average VaR and the halt was blind to the real book
+    (plan Phase 2 item 5)."""
+    nan = float('nan')
+    symbols = dashboard_df['Symbol'].astype(str).str.upper()
+    if holdings is None:
+        dashboard_df['position_size'] = nan
+    else:
+        missing = sorted(set(holdings) - set(symbols))
+        qty = symbols.map(lambda s: holdings.get(s, 0.0)).astype(float)
+        price = _num_series(dashboard_df, ('Price',))
+        sizes = (qty.abs() * price).where(qty != 0, 0.0)
+        if missing:
+            telemetry.warning(
+                "Portfolio heat unmeasured: held main_pipeline position(s) %s are not "
+                "in this cycle's universe (no price/VaR).", ", ".join(missing),
+            )
+            sizes = pd.Series(nan, index=dashboard_df.index)
+        dashboard_df['position_size'] = sizes.values
+    if 'VaR 95' in dashboard_df.columns:
+        dashboard_df['stop_loss_pct'] = pd.to_numeric(dashboard_df['VaR 95'], errors='coerce').abs()
+    elif 'VaR_95' in dashboard_df.columns:
+        dashboard_df['stop_loss_pct'] = pd.to_numeric(dashboard_df['VaR_95'], errors='coerce').abs()
+    else:
+        dashboard_df['stop_loss_pct'] = nan
+
+
+def _withhold_probe_without_measured_vol(dashboard_df: pd.DataFrame) -> pd.DataFrame:
+    """Copy of the dashboard for the paper broker in which a zero-Kelly BUY
+    row whose GARCH vol is unmeasured (NaN or <= 0) has ``Kelly Target``
+    NaN, so the cold-start probe (``PAPER_PIPELINE_PROBE_WEIGHT``) cannot
+    size it: ``_execute_broker_orders`` probes only ``kelly <= 0`` and buys
+    only ``kelly > 0``, both False for NaN.
+
+    Why: with vol unmeasured the zero Kelly Target is "sizing could not
+    run" (``cold_start_no_vol``), not "Kelly has not scaled in yet", which
+    is the only zero the probe stands in for. Fail closed for NEW entries
+    only: exits never read Kelly Target, and a BUY on a symbol already held
+    places nothing. The dashboard itself is not changed."""
+    if dashboard_df is None or dashboard_df.empty or 'Action Signal' not in dashboard_df.columns:
+        return dashboard_df
+    signal = dashboard_df['Action Signal'].astype(str).str.upper()
+    kelly = _num_series(dashboard_df, ('Kelly Target',))
+    vol = _num_series(dashboard_df, ('GARCH_Vol',))
+    vol_ok = np.isfinite(vol) & (vol > 0)
+    mask = signal.str.contains('BUY') & ~(kelly > 0) & ~vol_ok
+    if not bool(mask.any()):
+        return dashboard_df
+    out = dashboard_df.copy()
+    out.loc[mask, 'Kelly Target'] = float('nan')
+    telemetry.info(
+        "Paper probe withheld for %d BUY row(s) with unmeasured GARCH vol (vol_unmeasured): %s",
+        int(mask.sum()), ", ".join(map(str, out.loc[mask, 'Symbol'].tolist())) if 'Symbol' in out.columns else "",
+    )
+    return out
+
+
+def _apply_insufficient_data_labels(dashboard_df: pd.DataFrame, insufficient: Dict[str, List[str]]) -> None:
+    """Label the tickers the aggregator's core-input coverage floor held at
+    neutral: ``Advice`` / ``Actionable Advice Signal`` start with
+    ``"HOLD (insufficient data)"``. ``Action Signal`` stays the plain
+    ``"HOLD"`` the score maps to: every consumer keys on the 4-tier
+    vocabulary (the advisory overlay maps any unknown signal to SELL, the
+    symbol-rating column is 20 characters), and HOLD is exactly the
+    decision -- keep an open position, open no new one."""
+    if not insufficient:
+        return
+    from signals.aggregator import INSUFFICIENT_DATA_TEXT
+    mask = dashboard_df['Symbol'].isin(list(insufficient.keys())) & (
+        dashboard_df['Action Signal'].astype(str) == "HOLD"
+    )
+    if not bool(mask.any()):
+        return
+    missing_text = dashboard_df.loc[mask, 'Symbol'].map(
+        lambda s: ", ".join(insufficient.get(s, []))
+    )
+    advice = (
+        INSUFFICIENT_DATA_TEXT + ": too few core technical inputs measured (not measured: "
+        + missing_text + "). Hold existing exposure; no new allocation."
+    )
+    dashboard_df.loc[mask, 'Advice'] = advice
+    dashboard_df.loc[mask, 'Actionable Advice Signal'] = advice
 
 
 def _warn_on_universe_funnel_drop(before: int, after: int, stage_label: str) -> None:
@@ -2447,94 +2817,29 @@ class StrategyEvalStep(PipelineStep):
         input_coverage = _compute_input_coverage(ctx.dashboard_df, fund_dtos)
 
         # -- Vectorized Signal Aggregation --
-        # MISSING_NEUTRAL_INPUT (NaN) replaces the old 0.0 fill for the inputs
-        # whose every consumer treats NaN exactly as 0.0 (see the constant's
-        # comment). Per input:
-        #   forecast_price  forecast_alignment needs forecast_price > 0 to score.
-        #   atr             no module reads it; MetaLabeler fills NaN -> 0.0.
-        #   sortino/max_dd  sortino_drawdown scores only notna() & (>2 / < -0.25).
-        #   garch_vol       edge_garch penalises only > 0.40; timeseries_momentum
-        #                   needs notna() & > 0.
-        #   chandelier_*    no module reads them; MetaLabeler fills NaN -> 0.0.
-        #   roc_12m         timeseries_momentum: 0.0 scored tanh(0) = 0 (with a
-        #                   misleading "Bearish (ROC_12M=0.0%)" note); NaN
-        #                   scores 0 with an honest "Missing ROC_12M" note.
-        # Aroon/MACD/RS keep their 0.0 and RSI/RSI_2/Aroon Up their 50.0 fills:
-        # those change scores or meta-label inputs (plan Phase 2).
-        _missing_series = pd.Series(MISSING_NEUTRAL_INPUT, index=ctx.dashboard_df.index)
-        vec_df = pd.DataFrame(index=ctx.dashboard_df['Symbol'].values)
-        vec_df['forecast_price'] = ctx.dashboard_df.get('Forecast_30', _missing_series).fillna(MISSING_NEUTRAL_INPUT).values
-        # Forecasting rebuild F2: forecast_alignment scores a fallback forecast
-        # as neutral, so it needs the engine's disclosure flag. Only a real
-        # bool counts; NaN (row skipped forecasting) stays "unknown" (False).
-        vec_df['forecast_is_fallback'] = ctx.dashboard_df.get(
-            'Forecast_30_Is_Fallback', pd.Series(False, index=ctx.dashboard_df.index)
-        ).map(lambda v: v is True or (isinstance(v, (bool, np.bool_)) and bool(v))).values
-        vec_df['trend_strength'] = ctx.dashboard_df.get('Aroon Up', pd.Series(50.0, index=ctx.dashboard_df.index)).fillna(50.0).values
-        vec_df['atr'] = ctx.dashboard_df.get('ATR', _missing_series).fillna(MISSING_NEUTRAL_INPUT).values
-        vec_df['macd_line'] = ctx.dashboard_df.get('MACD_Line', pd.Series(0.0, index=ctx.dashboard_df.index)).fillna(0.0).values
-        vec_df['macd_signal'] = ctx.dashboard_df.get('MACD_Signal', pd.Series(0.0, index=ctx.dashboard_df.index)).fillna(0.0).values
-        vec_df['aroon_osc'] = ctx.dashboard_df.get('Aroon Oscillator', pd.Series(0.0, index=ctx.dashboard_df.index)).fillna(0.0).values
-        vec_df['rsi'] = ctx.dashboard_df.get('RSI', pd.Series(50.0, index=ctx.dashboard_df.index)).fillna(50.0).values
-        
-        sortino = ctx.dashboard_df.get('Sortino Ratio', ctx.dashboard_df.get('Sortino_Ratio', _missing_series))
-        vec_df['sortino_ratio'] = sortino.fillna(MISSING_NEUTRAL_INPUT).values
-        
-        drawdown = ctx.dashboard_df.get('Max Drawdown', ctx.dashboard_df.get('Max_Drawdown', _missing_series))
-        vec_df['max_drawdown'] = drawdown.fillna(MISSING_NEUTRAL_INPUT).values
-        
-        rs = ctx.dashboard_df.get('Relative_Strength', ctx.dashboard_df.get('RS vs SPY', ctx.dashboard_df.get('Relative Strength', pd.Series(0.0, index=ctx.dashboard_df.index))))
-        vec_df['relative_strength'] = rs.fillna(0.0).values
-        
-        vec_df['garch_vol'] = ctx.dashboard_df.get('GARCH_Vol', _missing_series).fillna(MISSING_NEUTRAL_INPUT).values
-        vec_df['GARCH_Vol'] = vec_df['garch_vol']
-        
-        edge = ctx.dashboard_df.get('Edge Ratio', ctx.dashboard_df.get('Edge_Ratio', pd.Series(0.0, index=ctx.dashboard_df.index)))
-        # Decision-point neutral: an unmeasured Edge Ratio (NaN) scores exactly
-        # as the old 0.0 placeholder did (edge_garch ignores edge <= 0.0).
-        vec_df['edge_ratio'] = edge.fillna(0.0).values
-        
-        vec_df['chandelier_long'] = ctx.dashboard_df['Symbol'].map(lambda x: trend_vol_indicators.get(x, {}).get('Chandelier_Long', MISSING_NEUTRAL_INPUT)).values
-        vec_df['chandelier_short'] = ctx.dashboard_df['Symbol'].map(lambda x: trend_vol_indicators.get(x, {}).get('Chandelier_Short', MISSING_NEUTRAL_INPUT)).values
-        
-        vec_df['current_price'] = ctx.dashboard_df.get('Price', pd.Series(0.0, index=ctx.dashboard_df.index)).fillna(0.0).values
-        vec_df['Close'] = vec_df['current_price']
-        vec_df['ticker'] = ctx.dashboard_df['Symbol'].values
-        # Added alongside 'ticker' above (Finding 2) -- CrossSectionalMomentumSignal
-        # .compute()'s `row.get("Symbol", "")` lookup needs this exact column
-        # name; without it every ticker resolved to "" and the module was
-        # silently dead (contributing 0.0) in this vectorized path. 'ticker'
-        # is left untouched since other code may still depend on it.
-        vec_df['Symbol'] = ctx.dashboard_df['Symbol'].values
-        vec_df['sector'] = ctx.dashboard_df['Symbol'].map(lambda x: fund_dtos.get(x).sector if fund_dtos.get(x) else "Unknown").values
-        
-        vec_df['roc_12m'] = ctx.dashboard_df.get('ROC_12M', _missing_series).fillna(MISSING_NEUTRAL_INPUT).values
-        vec_df['ROC_12M'] = vec_df['roc_12m']
-        vec_df['SMA_200'] = ctx.dashboard_df.get('SMA_200', pd.Series(0.0, index=ctx.dashboard_df.index)).fillna(0.0).values
-        vec_df['RSI_2'] = ctx.dashboard_df.get('RSI_2', pd.Series(50.0, index=ctx.dashboard_df.index)).fillna(50.0).values
-        
-        sma_5_raw = ctx.dashboard_df.get('SMA_5', pd.Series(float('nan'), index=ctx.dashboard_df.index))
-        vec_df['SMA_5'] = sma_5_raw.fillna(ctx.dashboard_df['Price']).values
-        
-        vec_df['dividend_yield'] = ctx.dashboard_df['Symbol'].map(lambda x: fund_dtos.get(x).dividend_yield if fund_dtos.get(x) and fund_dtos.get(x).dividend_yield else 0.0).values
-        vec_df['is_dividend_sustainable'] = ctx.dashboard_df['Symbol'].map(lambda x: fund_dtos.get(x).is_dividend_sustainable if fund_dtos.get(x) else False).values
-        vec_df['graham_number'] = ctx.dashboard_df['Symbol'].map(lambda x: fund_dtos.get(x).graham_number if fund_dtos.get(x) and fund_dtos.get(x).graham_number else 0.0).values
-
+        # ONE input builder for both scoring paths (_build_scoring_inputs:
+        # the vectorized frame AND the per-ticker fallback's evaluate_security
+        # arguments), one price (_scoring_price), one fundamentals DTO per
+        # symbol and one pre-computed context (_scoring_context_extras). The
+        # fallback therefore scores exactly what the vectorized path scores
+        # (plan .claude/scoring_parity_and_input_defaults_implementation_plan.md
+        # Phase 2; reasons A, B, C1). Missing-value rules per input are in
+        # _build_scoring_inputs' docstring.
+        vec_df, scoring_fundamentals = _build_scoring_inputs(
+            ctx.dashboard_df, fund_dtos, trend_vol_indicators,
+        )
+        scoring_context_extras = _scoring_context_extras(shared_context)
 
         from signals.base import SignalContext
         from signals import global_registry, SignalAggregator
         from dto_models import MarketBarDTO, FundamentalDataDTO
         dummy_bar = MarketBarDTO(date=datetime.now(), ticker="DUMMY", open_price=0.0, high_price=0.0, low_price=0.0, close_price=0.0, volume=0)
         dummy_fund = FundamentalDataDTO(ticker="DUMMY", pe_ratio=None, pb_ratio=None, dividend_yield=0.0, book_value=0.0, eps_trailing=0.0, dividend_growth_rate=0.0, payout_ratio=0.0, sector="Unknown", company_name="Unknown")
+        # Finding 2: without the pre-computed ranks every ticker hit
+        # cross_sectional_momentum's "ticker not in ranks" branch (score 0).
         sig_ctx = SignalContext(
             bar=dummy_bar, fundamentals=dummy_fund, macro=ctx.macro_dto,
-            multifactor_scores=shared_context.multifactor_scores,
-            # Finding 2: without this, context.xsec_percentile_ranks was
-            # always the SignalContext default empty dict in this vectorized
-            # path, so cross_sectional_momentum.compute() always hit its
-            # "ticker not in ranks" branch and returned score=0.0 regardless
-            # of the Symbol-column fix above.
-            xsec_percentile_ranks=shared_context.xsec_percentile_ranks,
+            **scoring_context_extras,
         )
         aggregator = SignalAggregator(global_registry)
         try:
@@ -2542,13 +2847,12 @@ class StrategyEvalStep(PipelineStep):
         except Exception as vec_exc:
             # Dead-letter, don't crash: a bug in any one vectorized signal
             # module must not abort the whole cycle. Falling back to {} makes
-            # every ticker's precomputed_signal_tuple=None below, which is
-            # the pre-existing default that routes evaluate_security() back
-            # through the proven-safe per-ticker aggregator.aggregate() path.
-            # Grep-able: "scoring_path=per_ticker_fallback". The fallback
-            # scores with a different row builder (no pre-computed context
-            # extras), so the cycle's scores are not comparable to a
-            # vectorized cycle; input_coverage records it for the snapshot.
+            # every ticker's precomputed_signal_tuple=None below, which routes
+            # evaluate_security() through the per-ticker aggregator.aggregate()
+            # path -- with the SAME inputs and pre-computed context as the
+            # vectorized path (one builder), so its scores are comparable.
+            # Grep-able: "scoring_path=per_ticker_fallback"; input_coverage
+            # records it for the snapshot.
             input_coverage["scoring_path"] = SCORING_PATH_PER_TICKER_FALLBACK
             input_coverage["scoring_path_error"] = type(vec_exc).__name__
             telemetry.warning(
@@ -2560,6 +2864,16 @@ class StrategyEvalStep(PipelineStep):
         else:
             input_coverage["scoring_path"] = SCORING_PATH_VECTORIZED
             input_coverage["scoring_path_error"] = None
+        # Core-input coverage floor (signals/aggregator.py): the tickers held
+        # at "HOLD (insufficient data)". Computed once from the shared inputs
+        # with the aggregator's own rule, so it is the same set on either path.
+        try:
+            from signals.aggregator import core_input_coverage
+            insufficient_data = core_input_coverage(vec_df, global_registry, ctx.macro_dto)
+        except Exception as floor_exc:  # noqa: BLE001 -- labels/telemetry only
+            telemetry.warning("Coverage-floor labelling failed (non-fatal): %s", floor_exc)
+            insufficient_data = {}
+        input_coverage["insufficient_data"] = len(insufficient_data)
         # Tickers whose evaluate_security() call had no vectorized tuple and so
         # ran the per-ticker aggregate() (every scored ticker on a fallback
         # cycle; normally 0).
@@ -2568,111 +2882,44 @@ class StrategyEvalStep(PipelineStep):
 
         for row in ctx.dashboard_df.to_dict('records'):
             ticker = row['Symbol']
-            price = row['Price']
-            if not price or price == 0:
+            # The scoring price (_scoring_price): rows without a finite
+            # price > 0 are not scored (as before for 0/missing; a NaN Price
+            # used to slip through `not price`).
+            if ticker not in vec_df.index:
+                continue
+            inputs_row = vec_df.loc[ticker]
+            if isinstance(inputs_row, pd.DataFrame):  # duplicate Symbol: first row
+                inputs_row = inputs_row.iloc[0]
+            price = inputs_row['current_price']
+            if not (isinstance(price, (int, float, np.floating)) and math.isfinite(price) and price > 0):
                 continue
 
             stage = "dto_construction"
             try:
+                # A quote bar at the scoring price: evaluate_security reads
+                # only bar.close and bar.ticker, and the close must be the
+                # same price the vectorized path scored (MarketBarDTO clamps
+                # close into [low, high], so OHLC are all the price).
                 history_df = ctx.tech_raw.get(ticker)
-                if history_df is not None and not history_df.empty:
-                    latest_row = history_df.iloc[-1]
-                    bar_dto = MarketBarDTO(
-                        date=datetime.now(),
-                        ticker=ticker,
-                        open_price=latest_row.get('Open', price),
-                        high_price=latest_row.get('High', price),
-                        low_price=latest_row.get('Low', price),
-                        close_price=latest_row.get('Close', price),
-                        volume=int(latest_row.get('Volume', 0))
-                    )
-                else:
-                    bar_dto = MarketBarDTO(datetime.now(), ticker, price, price, price, price, 0)
+                volume = 0
+                if history_df is not None and not history_df.empty and 'Volume' in history_df.columns:
+                    _v = pd.to_numeric(pd.Series([history_df['Volume'].iloc[-1]]), errors='coerce').iloc[0]
+                    volume = int(_v) if pd.notna(_v) else 0
+                bar_dto = MarketBarDTO(datetime.now(), ticker, price, price, price, price, volume)
 
-                fund_dto = fund_dtos.get(ticker)
-                if fund_dto is None:
-                    fund_dto = FundamentalDataDTO(
-                        ticker=ticker, pe_ratio=None, pb_ratio=None, dividend_yield=0.0,
-                        book_value=0.0, eps_trailing=0.0, dividend_growth_rate=0.0,
-                        payout_ratio=0.0, sector="Unknown", company_name="Unknown"
-                    )
+                fund_dto = scoring_fundamentals.get(ticker) or _unavailable_fundamentals(str(ticker))
 
                 rh_position = robinhood_positions.get(ticker) if robinhood_positions else None
 
                 stage = "strategy"
-                # The column-absent defaults below that used to be 0.0 are
-                # MISSING_NEUTRAL_INPUT (NaN): the columns exist every cycle,
-                # so row.get() already returned NaN for a missing value, and
-                # every reader treats NaN as it treated 0.0 (safe_atr falls
-                # back when atr <= 0 or NaN; sizing returns cold_start_no_vol
-                # for NaN or <= 0 vol; sortino_drawdown/edge_garch score only
-                # notna() values).
-                atr_val = float(row.get('ATR', MISSING_NEUTRAL_INPUT))
-                aroon_val = float(row.get('Aroon Up', 50.0))
-                macd_line_val = float(row.get('MACD_Line', 0.0))
-                macd_signal_val = float(row.get('MACD_Signal', 0.0))
-                aroon_osc_val = float(row.get('Aroon Oscillator', 0.0))
-                rsi_val = float(row.get('RSI', 50.0))
-                sortino_val = float(row.get('Sortino Ratio', row.get('Sortino_Ratio', MISSING_NEUTRAL_INPUT)))
-                drawdown_val = float(row.get('Max Drawdown', row.get('Max_Drawdown', MISSING_NEUTRAL_INPUT)))
-                rs_val = float(row.get('Relative_Strength', row.get('RS vs SPY', row.get('Relative Strength', 0.0))))
-                garch_val = float(row.get('GARCH_Vol', MISSING_NEUTRAL_INPUT))
-                # NaN when unmeasured (see the 'Edge Ratio' column note above);
-                # edge_garch and the meta-labelers treat it exactly like 0.0.
-                edge_val = float(row.get('Edge Ratio', row.get('Edge_Ratio', MISSING_EDGE_RATIO)))
-                rsi_2_val = float(row.get('RSI_2', 50.0)) if pd.notna(row.get('RSI_2', 50.0)) else 50.0
-                sma_5_val = float(row.get('SMA_5')) if pd.notna(row.get('SMA_5')) else None
-                roc_6m_val = float(row.get('ROC_6M')) if pd.notna(row.get('ROC_6M')) else 0.0
-                vol_20_val = float(row.get('Vol_20')) if pd.notna(row.get('Vol_20')) else None
-                vol_50_val = float(row.get('Vol_50')) if pd.notna(row.get('Vol_50')) else None
-                vol_ratio_val = float(row.get('Vol_Ratio')) if pd.notna(row.get('Vol_Ratio')) else None
-                roc_5_val = float(row.get('ROC_5')) if pd.notna(row.get('ROC_5')) else 0.0
-                roc_20_val = float(row.get('ROC_20')) if pd.notna(row.get('ROC_20')) else 0.0
-
-                # Unavailable chandelier stops: NaN, not the old 0.0 sentinel.
-                # The range builders only use a stop when `> 0`, False for NaN.
-                chan_long = MISSING_NEUTRAL_INPUT
-                chan_short = MISSING_NEUTRAL_INPUT
-                if ticker in trend_vol_indicators:
-                    chan_long = trend_vol_indicators[ticker].get('Chandelier_Long', MISSING_NEUTRAL_INPUT)
-                    chan_short = trend_vol_indicators[ticker].get('Chandelier_Short', MISSING_NEUTRAL_INPUT)
-
                 strategy_output = se.evaluate_security(
                     bar=bar_dto,
                     fundamentals=fund_dto,
                     macro=ctx.macro_dto,
-                    forecast_price=row.get('Forecast_30', MISSING_NEUTRAL_INPUT),
-                    forecast_is_fallback=(
-                        bool(row.get('Forecast_30_Is_Fallback'))
-                        if isinstance(row.get('Forecast_30_Is_Fallback'), (bool, np.bool_)) else None
-                    ),
-                    trend_strength=aroon_val,
-                    atr=atr_val,
-                    macd_line=macd_line_val,
-                    macd_signal=macd_signal_val,
-                    aroon_osc=aroon_osc_val,
-                    rsi=rsi_val,
-                    sortino_ratio=sortino_val,
-                    max_drawdown=drawdown_val,
-                    relative_strength=rs_val,
-                    garch_vol=garch_val,
-                    edge_ratio=edge_val,
-                    chandelier_long=chan_long,
-                    chandelier_short=chan_short,
-                    # NaN when unmeasured: timeseries_momentum scores NaN and
-                    # 0.0 alike (0), MetaLabeler fills NaN with 0.0.
-                    roc_12m=float(row.get('ROC_12M') if pd.notna(row.get('ROC_12M')) else MISSING_NEUTRAL_INPUT),
-                    sma_200=float(row.get('SMA_200') if pd.notna(row.get('SMA_200')) else 0.0),
-                    rsi_2=rsi_2_val,
-                    sma_5=sma_5_val,
-                    roc_6m=roc_6m_val,
-                    vol_20=vol_20_val,
-                    vol_50=vol_50_val,
-                    vol_ratio=vol_ratio_val,
-                    roc_5=roc_5_val,
-                    roc_20=roc_20_val,
+                    **_evaluate_security_kwargs(inputs_row),
                     robinhood_position=rh_position,
-                    precomputed_signal_tuple=vectorized_results.get(ticker)
+                    precomputed_signal_tuple=vectorized_results.get(ticker),
+                    context_extras=scoring_context_extras,
                 )
                 if vectorized_results.get(ticker) is None:
                     per_ticker_scored += 1
@@ -2696,7 +2943,11 @@ class StrategyEvalStep(PipelineStep):
                     'Action Signal': strategy_output['Action Signal'],
                     'Advice': strategy_output['Advice'],
                     'Actionable Advice Signal': strategy_output['Actionable Advice Signal'],
-                    'is_dividend_sustainable': int(fund_dto.is_dividend_sustainable),
+                    # Tri-state: 1 / 0, NaN when unknown (payout not reported).
+                    'is_dividend_sustainable': (
+                        float('nan') if fund_dto.is_dividend_sustainable is None
+                        else int(fund_dto.is_dividend_sustainable)
+                    ),
                     'eps_trailing': fund_dto.eps_trailing,
                     'book_value': fund_dto.book_value,
                     'graham_number': fund_dto.graham_number,
@@ -2838,9 +3089,11 @@ class StrategyEvalStep(PipelineStep):
                 # portfolio gross cap excludes non-finite weights; the broker
                 # step's `float(nan or 0.0)` is NaN, and `nan > 0` / `nan <= 0`
                 # are both False, so it can neither size nor probe-size a buy.
-                if col == 'is_dividend_sustainable':
-                    default_val = 0
-                elif col.startswith('Robinhood'):
+                # is_dividend_sustainable included: an unscored ticker's
+                # sustainability is unknown (NaN, as for a scored ticker whose
+                # payout ratio is not reported), never a measured "0 = not
+                # sustainable". No consumer reads the column as an int.
+                if col.startswith('Robinhood'):
                     default_val = _rh_default
                 else:
                     default_val = float('nan')
@@ -2873,20 +3126,14 @@ class StrategyEvalStep(PipelineStep):
         if 'Avg Cost' in ctx.dashboard_df.columns:
             ctx.dashboard_df['Entry_Price'] = ctx.dashboard_df['Avg Cost']
 
-        if 'Shares' in ctx.dashboard_df.columns and 'Price' in ctx.dashboard_df.columns:
-            ctx.dashboard_df['position_size'] = ctx.dashboard_df['Shares'] * ctx.dashboard_df['Price']
-            zero_mask = ctx.dashboard_df['position_size'] <= 0.0
-            if zero_mask.any():
-                ctx.dashboard_df.loc[zero_mask, 'position_size'] = 10000.0
-        elif 'position_size' not in ctx.dashboard_df.columns:
-            ctx.dashboard_df['position_size'] = 10000.0
+        # "HOLD (insufficient data)" advice text for the tickers the
+        # aggregator's coverage floor held at neutral (Action Signal stays HOLD).
+        _apply_insufficient_data_labels(ctx.dashboard_df, insufficient_data)
 
-        if 'VaR 95' in ctx.dashboard_df.columns:
-            ctx.dashboard_df['stop_loss_pct'] = ctx.dashboard_df['VaR 95'].abs()
-        elif 'VaR_95' in ctx.dashboard_df.columns:
-            ctx.dashboard_df['stop_loss_pct'] = ctx.dashboard_df['VaR_95'].abs()
-        elif 'stop_loss_pct' not in ctx.dashboard_df.columns:
-            ctx.dashboard_df['stop_loss_pct'] = 0.05
+        # Portfolio heat from the REAL paper book (main_pipeline positions on
+        # the FMP paper ledger), never a fabricated $10,000 per row: see
+        # _apply_real_position_sizes / _paper_pipeline_holdings.
+        _apply_real_position_sizes(ctx.dashboard_df, _paper_pipeline_holdings())
 
         if 'Sector' in ctx.dashboard_df.columns and 'sector' not in ctx.dashboard_df.columns:
             ctx.dashboard_df['sector'] = ctx.dashboard_df['Sector']
@@ -2896,7 +3143,8 @@ class StrategyEvalStep(PipelineStep):
         elif 'Relative Strength' in ctx.dashboard_df.columns and 'Relative_Strength' not in ctx.dashboard_df.columns:
             ctx.dashboard_df['Relative_Strength'] = ctx.dashboard_df['Relative Strength']
         elif 'Relative_Strength' not in ctx.dashboard_df.columns:
-            ctx.dashboard_df['Relative_Strength'] = 0.0
+            # No RS column at all: NaN (unmeasured), never a fabricated 0.0.
+            ctx.dashboard_df['Relative_Strength'] = float('nan')
 
         # Brinson-Fachler needs a real sector benchmark (weights and returns).
         # None is wired: the old frame here invented one (every sector
@@ -3150,6 +3398,17 @@ def _empty_account_snapshot():
     )
 
 
+def _cycle_benchmark_bars(ctx: RunContext) -> Optional[pd.DataFrame]:
+    """The cycle's SPY bars from ``ctx.tech_raw`` (the frame the pipeline's
+    relative strength was measured against), or None when absent/empty."""
+    from pipeline.advisory_inputs import BENCHMARK_SYMBOL
+
+    bench = (getattr(ctx, "tech_raw", None) or {}).get(BENCHMARK_SYMBOL)
+    if isinstance(bench, pd.DataFrame) and not bench.empty:
+        return bench
+    return None
+
+
 class AdvisoryOverlayStep(PipelineStep):
     """Runs ``engine.advisory.evaluate()`` for every universe symbol, the same
     way main.py's run_once() (archived in step 5.5) did, and keeps the full ``Recommendation``
@@ -3167,7 +3426,11 @@ class AdvisoryOverlayStep(PipelineStep):
     * the context extras come from ``pipeline.advisory_inputs``'s
       ``fetch_bars_for_universe`` + ``build_context_extras`` -- the same
       functions main.py called. Before 5.2 this step passed only the pipeline's
-      xsec ranks and multifactor scores.
+      xsec ranks and multifactor scores. Since scoring-parity Phase 1
+      (2026-11-17) it hands ``build_context_extras`` the pipeline's own
+      pre-computed context (``ctx.context_extras["shared_context"]``) and SPY
+      bars (``ctx.tech_raw["SPY"]``), so the pass is not re-run and SPY is not
+      re-fetched.
 
     ``ctx.macro_dto`` is the daemon's own (built by ``RunPipelineStep``), so a
     difference from main.py's former macro inputs shows up here; see the plan's
@@ -3260,7 +3523,19 @@ class AdvisoryOverlayStep(PipelineStep):
 
         market = _get_market_provider()
         bars_dict = fetch_bars_for_universe(symbols, market)
-        context_extras = build_context_extras(symbols, bars_dict, ctx.macro_dto, market)
+        # One source of truth per cycle (scoring-parity plan Phase 1.2): the
+        # live queue scores with the SAME pre-computed context the paper
+        # pipeline scored with (StrategyEvalStep's run_pre_compute, lifted
+        # into ctx.context_extras["shared_context"] by RunPipelineStep) and
+        # measures relative strength against the SAME SPY bars
+        # (ctx.tech_raw["SPY"], fetched by AsyncDataFetchStep). Either one
+        # missing (pipeline step failed, SPY fetch failed) -> build_context_extras
+        # recomputes the pass / fetches SPY itself, as before.
+        context_extras = build_context_extras(
+            symbols, bars_dict, ctx.macro_dto, market,
+            benchmark_bars=_cycle_benchmark_bars(ctx),
+            shared_context=ctx.context_extras.get("shared_context"),
+        )
         ctx.bars_dict = bars_dict
         ctx.context_extras["advisory_context_extras"] = context_extras
 
@@ -3759,7 +4034,10 @@ class BrokerExecutionStep(PipelineStep):
         elif not ctx.dashboard_df.empty:
             # Going live (PAPER_TRADING=False) is handled inside:
             # resolve_broker_backend() returns None and no order is placed.
-            await main_orchestrator._execute_broker_orders(ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto)
+            # A zero-Kelly BUY with unmeasured GARCH vol gets no cold-start
+            # probe (fail closed for new entries; see the helper).
+            broker_df = _withhold_probe_without_measured_vol(ctx.dashboard_df)
+            await main_orchestrator._execute_broker_orders(broker_df, effective_dry_run, macro_dto=ctx.macro_dto)
 
 
 class StateSnapshotStep(PipelineStep):

@@ -33,6 +33,25 @@ from sizing.position_sizer import size_position
 logger = logging.getLogger(__name__)
 
 
+def precomputed_context_fields() -> Tuple[str, ...]:
+    """Names of the ``SignalContext`` fields a universe-wide
+    ``global_registry.run_pre_compute()`` pass fills (everything except the
+    per-symbol ``bar``/``fundamentals``/``macro``).
+
+    ``evaluate_security`` copies each of these from ``context_extras`` into
+    its per-symbol context, and ``pipeline.advisory_inputs.build_context_extras``
+    exports each of them, so the two stay in step with ``signals/base.py``.
+    """
+    import dataclasses
+
+    from signals.base import SignalContext
+
+    return tuple(
+        f.name for f in dataclasses.fields(SignalContext)
+        if f.name not in ("bar", "fundamentals", "macro")
+    )
+
+
 def apply_tactical_ranges(signal: str, params: ExecutionRangeParameters) -> str:
     """
     Uses the Chandelier Exit to define dynamic, trailing Actionable Advice ranges.
@@ -196,6 +215,97 @@ class StrategyEngine:
         self._transactions_store = transactions_store
         self._cap_audit_store = cap_audit_store
 
+    @staticmethod
+    def build_signal_row(
+        bar: MarketBarDTO,
+        fundamentals: FundamentalDataDTO,
+        *,
+        forecast_price: float,
+        trend_strength: float,
+        forecast_is_fallback: Optional[bool] = None,
+        atr: float = 0.0,
+        macd_line: float = 0.0,
+        macd_signal: float = 0.0,
+        aroon_osc: Optional[float] = None,
+        rsi: Optional[float] = None,
+        sortino_ratio: Optional[float] = None,
+        max_drawdown: Optional[float] = None,
+        relative_strength: Optional[float] = None,
+        garch_vol: Optional[float] = None,
+        edge_ratio: Optional[float] = None,
+        chandelier_long: float = 0.0,
+        chandelier_short: float = 0.0,
+        roc_12m: float = 0.0,
+        sma_200: float = 0.0,
+        rsi_2: float = 50.0,
+        sma_5: Optional[float] = None,
+        roc_6m: float = 0.0,
+        vol_20: Optional[float] = None,
+        vol_50: Optional[float] = None,
+        vol_ratio: Optional[float] = None,
+        roc_5: float = 0.0,
+        roc_20: float = 0.0,
+    ) -> pd.Series:
+        """The per-symbol row every signal module's ``compute()`` reads.
+
+        ``evaluate_security`` scores this row; ``api/metrics_api.py``'s
+        per-module breakdown builds its row with this same method so the two
+        cannot drift apart. Defaults equal ``evaluate_security``'s.
+        """
+        current_price = bar.close
+        ticker = bar.ticker
+        sector = fundamentals.sector
+        # RSI(2) mean reversion (signals/rsi2_mean_reversion.py) needs the
+        # already-reverted guard (Close > SMA(5)); default to current_price
+        # (i.e. "at" SMA5) when unavailable so the guard fails closed (score 0)
+        # rather than firing on missing data.
+        sma_5_resolved = sma_5 if sma_5 is not None else current_price
+
+        return pd.Series({
+            "forecast_price": forecast_price,
+            "forecast_is_fallback": forecast_is_fallback,
+            "trend_strength": trend_strength,
+            "atr": atr,
+            "macd_line": macd_line,
+            "macd_signal": macd_signal,
+            "aroon_osc": aroon_osc,
+            "rsi": rsi,
+            "sortino_ratio": sortino_ratio,
+            "max_drawdown": max_drawdown,
+            "relative_strength": relative_strength,
+            "garch_vol": garch_vol,
+            "GARCH_Vol": garch_vol,
+            "edge_ratio": edge_ratio,
+            "chandelier_long": chandelier_long,
+            "chandelier_short": chandelier_short,
+            "current_price": current_price,
+            "Close": current_price,
+            "ticker": ticker,
+            # The cross-sectional modules (cross_sectional_momentum,
+            # multifactor, news_catalyst, sector_quality_rank, lgbm_ranker)
+            # look the symbol up as row["Symbol"], the column name the
+            # pipeline's vectorized frame uses. Without it they found ""
+            # and scored 0 on the live queue every cycle (scoring-parity
+            # Phase 1, reason C).
+            "Symbol": ticker,
+            "sector": sector,
+            "roc_12m": roc_12m,
+            "ROC_12M": roc_12m,
+            "SMA_200": sma_200,
+            "RSI_2": rsi_2,
+            "SMA_5": sma_5_resolved,
+            "roc_6m": roc_6m,
+            "ROC_6M": roc_6m,
+            "Vol_20": vol_20,
+            "Vol_50": vol_50,
+            "Vol_Ratio": vol_ratio,
+            "RSI_14": rsi,
+            "MACD": macd_line,
+            "MACD_Signal": macd_signal,
+            "ROC_5": roc_5,
+            "ROC_20": roc_20,
+        })
+
     # =============================================================================
     # 1. CORE STRATEGY KERNEL
     # =============================================================================
@@ -264,64 +374,39 @@ class StrategyEngine:
         """
         current_price = bar.close
         ticker = bar.ticker
-        sector = fundamentals.sector
         graham_val = fundamentals.graham_number
-        # RSI(2) mean reversion (signals/rsi2_mean_reversion.py) needs the
-        # already-reverted guard (Close > SMA(5)); default to current_price
-        # (i.e. "at" SMA5) when unavailable so the guard fails closed (score 0)
-        # rather than firing on missing data.
-        sma_5_resolved = sma_5 if sma_5 is not None else current_price
 
-        # 1. Package inputs into pd.Series and SignalContext
-        row = pd.Series({
-            "forecast_price": forecast_price,
-            "forecast_is_fallback": forecast_is_fallback,
-            "trend_strength": trend_strength,
-            "atr": atr,
-            "macd_line": macd_line,
-            "macd_signal": macd_signal,
-            "aroon_osc": aroon_osc,
-            "rsi": rsi,
-            "sortino_ratio": sortino_ratio,
-            "max_drawdown": max_drawdown,
-            "relative_strength": relative_strength,
-            "garch_vol": garch_vol,
-            "GARCH_Vol": garch_vol,
-            "edge_ratio": edge_ratio,
-            "chandelier_long": chandelier_long,
-            "chandelier_short": chandelier_short,
-            "current_price": current_price,
-            "Close": current_price,
-            "ticker": ticker,
-            "sector": sector,
-            "roc_12m": roc_12m,
-            "ROC_12M": roc_12m,
-            "SMA_200": sma_200,
-            "RSI_2": rsi_2,
-            "SMA_5": sma_5_resolved,
-            "roc_6m": roc_6m,
-            "ROC_6M": roc_6m,
-            "Vol_20": vol_20,
-            "Vol_50": vol_50,
-            "Vol_Ratio": vol_ratio,
-            "RSI_14": rsi,
-            "MACD": macd_line,
-            "MACD_Signal": macd_signal,
-            "ROC_5": roc_5,
-            "ROC_20": roc_20,
-        })
+        # 1. Package inputs into pd.Series and SignalContext (one builder,
+        # shared with api/metrics_api.py's per-module breakdown).
+        row = self.build_signal_row(
+            bar, fundamentals,
+            forecast_price=forecast_price, forecast_is_fallback=forecast_is_fallback,
+            trend_strength=trend_strength, atr=atr, macd_line=macd_line,
+            macd_signal=macd_signal, aroon_osc=aroon_osc, rsi=rsi,
+            sortino_ratio=sortino_ratio, max_drawdown=max_drawdown,
+            relative_strength=relative_strength, garch_vol=garch_vol,
+            edge_ratio=edge_ratio, chandelier_long=chandelier_long,
+            chandelier_short=chandelier_short, roc_12m=roc_12m, sma_200=sma_200,
+            rsi_2=rsi_2, sma_5=sma_5, roc_6m=roc_6m, vol_20=vol_20, vol_50=vol_50,
+            vol_ratio=vol_ratio, roc_5=roc_5, roc_20=roc_20,
+        )
         
         from signals.base import SignalContext
         from signals import global_registry, SignalAggregator
 
         context = SignalContext(bar=bar, fundamentals=fundamentals, macro=macro)
-        # Inject pre-computed cross-sectional/multifactor ranks from the orchestrator's
-        # universe pre_compute pass.  Without this, the advisory path (which calls
-        # evaluate_security() per-symbol without a full universe loop) would always see
-        # empty dicts and score those modules at 0 (neutral).
+        # Inject EVERY field the universe-wide pre_compute pass writes onto a
+        # SignalContext (xsec ranks, multifactor scores, lgbm scores, SNEQR
+        # ranks, news/earnings/credibility maps). The advisory path calls
+        # evaluate_security() per symbol without a universe loop, so without
+        # this those modules would see empty dicts and score 0. Copying the
+        # full field list (not a hand-picked pair) keeps a newly added
+        # pre-computed field from being silently dropped here.
         if context_extras:
-            context.xsec_percentile_ranks = context_extras.get('xsec_percentile_ranks', {})
-            context.multifactor_scores = context_extras.get('multifactor_scores', {})
+            for _field_name in precomputed_context_fields():
+                _value = context_extras.get(_field_name)
+                if _value is not None:
+                    setattr(context, _field_name, _value)
 
         # 2. Run weighted aggregation
         if precomputed_signal_tuple is not None:
@@ -370,7 +455,13 @@ class StrategyEngine:
         if aroon_osc is not None and not pd.isna(aroon_osc):
             is_uptrend = aroon_osc >= 50
         else:
-            is_uptrend = trend_strength >= 50.0
+            # An unmeasured trend strength (None/NaN: too little history) is
+            # not an uptrend; never a fabricated neutral 50.
+            is_uptrend = (
+                trend_strength is not None
+                and not pd.isna(trend_strength)
+                and trend_strength >= 50.0
+            )
 
         # ---------------------------------------------------------------------
         # PHASE 5: ACTION ADVICE GENERATOR

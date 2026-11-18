@@ -65,6 +65,7 @@ intentional and validated by the strategy harness.
 |---------|-----------|
 | `aroon_osc` is NaN / not in row | MACD signal is suppressed (0 pts). Module does not fabricate a trend confirmation. |
 | `macd_line` or `macd_signal` is NaN | Score = 0.0 (insufficient history for EMA computation — typically < 26 bars). |
+| MACD or Aroon Oscillator missing on the paper pipeline (`StrategyEvalStep`) | Fixed 2026-11-17 (scoring-parity Phase 2, reason A): the vectorized input builder filled missing MACD line/signal AND the Aroon Oscillator with 0.0, so `0.0 > 0.0` is False scored "-15 MACD Bearish Crossover" (and the 0.0 oscillator gated MACD scoring on). Both now stay NaN on both scoring paths, so the two rows above apply as documented. |
 | Whipsaw in trending market | MACD may flip between bullish/bearish multiple times. Each flip is scored independently. Over a week of whipsaws, the aggregate contribution averages toward 0. |
 | High-VIX day during trending regime | Aroon Oscillator may still show trend direction even if VIX spikes. The `macro_regime` module handles the VIX penalty independently. |
 

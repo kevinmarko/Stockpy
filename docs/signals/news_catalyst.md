@@ -271,6 +271,7 @@ Notes:
 | `finbert_score_cache` read/write failure | Logged at DEBUG and swallowed; `score_headlines()` scores fresh instead (CONSTRAINT #6) — never blocks scoring. |
 | No headlines in lookback window | score = 0.0 (no news ≠ neutral news, but we treat it as neutral to avoid punishing quiet periods). |
 | Symbol with no coverage from either provider | empty news list → score = 0.0. |
+| Live Robinhood queue (`engine/advisory.py` → `StrategyEngine.evaluate_security`) | Fixed 2026-11-17 (scoring-parity Phase 1, reason C): `compute()` reads `row["Symbol"]` (or `Ticker`), which the per-symbol row lacked, so every live-queue symbol scored 0. The row now carries `Symbol`, and `news_sentiment_scores` / `earnings_dates` / `sentiment_credibility_scores` are copied into the context from `context_extras` with the other pre-computed fields. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
 
 `SignalOutput.confidence` (diagnostics/LLM-commentary-facing only — not consumed by
 `SignalAggregator`'s weighted-sum trading math) reports `0.75` when the symbol had a genuinely

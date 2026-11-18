@@ -28,6 +28,12 @@ import pandas as pd
 import numpy as np
 import pytest
 
+from pipeline.advisory_inputs import advisory_bars_lookback_days
+
+# The advisory path fetches the pipeline's bars window (scoring-parity Phase 1,
+# reason G: the old 252-day fetch left ROC_12M unmeasured).
+_ADVISORY_LOOKBACK = advisory_bars_lookback_days()
+
 # ── Stub types used before importing the module under test ──────────────────
 
 @dataclass(frozen=True)
@@ -1896,7 +1902,7 @@ class TestHistoricalStoreRouting:
 
         rec, market = self._run(historical_store=fake_hs)
 
-        fake_hs.get_bars.assert_called_once_with("TEST", lookback_days=252, provider=market)
+        fake_hs.get_bars.assert_called_once_with("TEST", lookback_days=_ADVISORY_LOOKBACK, provider=market)
         market.get_intraday_bars.assert_not_called()
 
     def test_fundamentals_routed_through_historical_store_when_available(self):
@@ -1919,7 +1925,7 @@ class TestHistoricalStoreRouting:
 
         rec, market = self._run(historical_store=fake_hs)
 
-        market.get_intraday_bars.assert_called_once_with("TEST", lookback_days=252)
+        market.get_intraday_bars.assert_called_once_with("TEST", lookback_days=_ADVISORY_LOOKBACK)
         assert rec.data_quality != "PARTIAL" or "bars_unavailable" not in (rec.rationale or "")
 
     def test_falls_back_to_direct_provider_on_historical_store_fundamentals_failure(self):
@@ -1943,7 +1949,7 @@ class TestHistoricalStoreRouting:
 
         fake_hs.get_bars.assert_not_called()
         fake_hs.get_fundamentals_raw.assert_not_called()
-        market.get_intraday_bars.assert_called_once_with("TEST", lookback_days=252)
+        market.get_intraday_bars.assert_called_once_with("TEST", lookback_days=_ADVISORY_LOOKBACK)
         market.get_fundamentals.assert_called_once_with("TEST")
 
     def test_explicit_historical_store_kwarg_overrides_singleton(self):

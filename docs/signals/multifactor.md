@@ -109,6 +109,7 @@ Microcap tickers:
 | `realized_vol_60d` not available (< 60 bars) | `low_vol_score = NaN`. Composite built from remaining 3 factors. |
 | Earnings not yet reported (stale) | `earnings_yield` may lag by up to 1 quarter. `FUNDAMENTALS_REFRESH_DAYS=1` ensures daily fundamentals updates, but the underlying data source (yfinance trailing-12M EPS) lags earnings releases by 1–2 days. |
 | One extreme outlier distorts z-scores | Winsorisation at ±3 standard deviations prevents any single outlier from collapsing the cross-sectional distribution. |
+| Live Robinhood queue (`engine/advisory.py` → `StrategyEngine.evaluate_security`) | Fixed 2026-11-17 (scoring-parity Phase 1, reason C): the per-symbol row had no `Symbol` key, so the composite lookup missed and the module scored 0 on every live-queue symbol. The row now carries `Symbol`; `context_extras["multifactor_scores"]` reaches the context as before. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
 
 ---
 

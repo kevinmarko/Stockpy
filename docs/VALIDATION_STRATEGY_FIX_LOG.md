@@ -2861,3 +2861,24 @@ Separately, `check_validation_reports` now judges only registered strategies
 (`registered_only=True`): `reports/` still held 33 summaries from archived options strategies that can never be
 refreshed, which kept the gate red regardless of the live set. The three flips above are real FAILs and still
 show in the check.
+
+## 2026-11-17 — `signal_replay_balanced_blend`: PENDING re-run after the scoring-parity Phase 2 change
+
+No validation was run for this entry and no gate, threshold or parameter changed. Phase 2 of
+`.claude/scoring_parity_and_input_defaults_implementation_plan.md` changed what three things
+`signal_replay_balanced_blend` replays through the real `SignalAggregator.aggregate()`:
+
+- **graham_value** — the replay's EDGAR-PIT DTOs never carry a book value, so `graham_number` is
+  NaN ("not reported") instead of 0.0: every replayed ticker/date moves from −5 to 0.
+- **dividend_quality** — those DTOs never carry a payout ratio either: every replayed payer moves
+  from −25 (NaN payout read as a "yield trap") to 0 ("unknown").
+- **core-input coverage floor** (`signals/aggregator.py`) — a ticker/date with fewer than 2 of its
+  4 core technical inputs measured (the warm-up before ROC_12M / MACD exist) is held at 50.
+
+`deep_value_edgar_pit` (a `1/pb_ratio` tilt) and `dividend_yield_edgar_pit` (a raw-yield tilt) do not
+call these modules, so their gates are unaffected.
+
+**Status: PENDING.** The re-run needs network access (FMP/EDGAR):
+`python -m scripts.refresh_validations --strategies signal_replay_balanced_blend`. Until it is re-run
+and recorded here and in `docs/signals/graham_value.md` / `docs/signals/dividend_quality.md`, its last
+recorded result predates this change and must not be cited as current.

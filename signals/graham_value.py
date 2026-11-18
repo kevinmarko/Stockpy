@@ -2,11 +2,43 @@
 InvestYo Quant Platform - Graham Value Signal Module
 ===================================================
 Phase 3: Graham Intrinsic Value relative valuation scoring.
+
+Missing data is not negative evidence (CONSTRAINT #4). The Graham number
+(``FundamentalDataDTO.graham_number``) has three distinct states and this
+module scores each differently:
+
+* positive -> +15 undervalued (Graham > price) or -10 overvalued;
+* ``0.0`` -> a MEASURED non-positive EPS or book value: -5 "No Intrinsic
+  Graham Value possible" (a real loss-maker earns no valuation credit);
+* NaN / missing -> EPS or book value was not reported (fetch failure, ETF,
+  fund): 0 "unavailable" -- the module excludes itself (the aggregator does
+  not renormalize, so 0 is exactly "no contribution").
+
+Before 2026-11 a missing Graham number was coerced to 0.0 upstream and scored
+-5 like a real negative-EPS name (13 of 23 paper entry snapshots, 7 of them
+names with positive EPS and book value on record: MS, AMAT, AM, MPC, AMD,
+SITM, PACH). See docs/signals/graham_value.md.
 """
 
+import math
+
+import numpy as np
 import pandas as pd
 from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
+
+UNAVAILABLE_EXPLANATION = "0pts: Graham value unavailable (EPS or book value not reported)"
+
+
+def _graham_or_nan(value) -> float:
+    """``float(value)`` when finite, else NaN (None/NaN/inf/unparseable)."""
+    if value is None or isinstance(value, bool):
+        return float("nan")
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+    return f if math.isfinite(f) else float("nan")
 
 
 class GrahamValueSignal(SignalModule):
@@ -15,12 +47,18 @@ class GrahamValueSignal(SignalModule):
 
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
         current_price = df["current_price"]
-        graham_val = df.get("graham_number", pd.Series(0.0, index=df.index))
+        # Column absent -> every row "unavailable" (NaN), never 0.0 (which
+        # would score -5 "no Graham value" for the whole universe).
+        graham_val = pd.to_numeric(
+            df.get("graham_number", pd.Series(np.nan, index=df.index)), errors="coerce"
+        ).astype(float)
+        graham_val = graham_val.where(np.isfinite(graham_val))
         
         score = pd.Series(0.0, index=df.index)
         exps = pd.Series("", index=df.index)
         
-        valid_graham = graham_val > 0
+        measured = graham_val.notna()
+        valid_graham = measured & (graham_val > 0)
         
         # Undervalued
         undervalued = valid_graham & (graham_val > current_price)
@@ -32,10 +70,13 @@ class GrahamValueSignal(SignalModule):
         score[overvalued] = -10.0 / 15.0
         exps[overvalued] = "-10pts: Overvalued vs Graham ($" + graham_val[overvalued].round(2).astype(str) + ")"
         
-        # No Graham
-        no_graham = ~valid_graham
+        # No Graham: a MEASURED non-positive EPS/book value (graham 0.0).
+        no_graham = measured & ~valid_graham
         score[no_graham] = -5.0 / 15.0
         exps[no_graham] = "-5pts: No Intrinsic Graham Value possible"
+
+        # Not reported: excluded (score 0), disclosed.
+        exps[~measured] = UNAVAILABLE_EXPLANATION
         
         return pd.DataFrame({
             "score": score,
@@ -46,10 +87,15 @@ class GrahamValueSignal(SignalModule):
 
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         current_price = row["current_price"]
-        graham_val = context.fundamentals.graham_number
+        fundamentals = context.fundamentals
+        graham_val = _graham_or_nan(
+            fundamentals.graham_number if fundamentals is not None else None
+        )
         points = 0.0
         exps = []
-        if graham_val > 0:
+        if math.isnan(graham_val):
+            exps.append(UNAVAILABLE_EXPLANATION)
+        elif graham_val > 0:
             if pd.isna(current_price):
                 pass
             elif graham_val > current_price:

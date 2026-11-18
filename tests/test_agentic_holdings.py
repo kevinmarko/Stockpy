@@ -441,7 +441,7 @@ class TestAdvisoryOverlay:
         monkeypatch.setattr(settings, "ADVISORY_MAX_CONCURRENCY", 1, raising=False)
         monkeypatch.setattr("pipeline.advisory_inputs.fetch_bars_for_universe", lambda symbols, market: {})
         monkeypatch.setattr("pipeline.advisory_inputs.build_context_extras",
-                            lambda symbols, bars, macro, market: {})
+                            lambda symbols, bars, macro, market, **_kw: {})
         self.tmp = tmp_path
 
     def test_position_passed_is_main_then_agentic(self, monkeypatch):

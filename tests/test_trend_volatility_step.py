@@ -100,9 +100,14 @@ class TestTrendVolOneSurvivesInsufficientGarchHistory:
         # The options-only outputs are no longer produced at all.
         for gone in ("VRP", "True_IVR", "Realized_Vol_Rank", "Option_Strategy_Matrix"):
             assert gone not in result
-        # Indicators independent of GARCH must still be real, finite floats
+        # Indicators independent of GARCH are still present as real floats
         # -- proving the rest of the per-ticker computation actually ran.
-        for key in ("Aroon_Oscillator", "Coppock_Curve", "Chandelier_Long", "Chandelier_Short"):
+        # Under 22 bars trend_indicators reports Aroon Oscillator as NaN
+        # ("not measured"; scoring-parity Phase 2, reason A2 -- a 0.0 scored
+        # as "choppy -15") and keeps its documented 0.0 "unavailable"
+        # sentinel for Coppock and the Chandelier stops.
+        assert math.isnan(result["Aroon_Oscillator"])
+        for key in ("Coppock_Curve", "Chandelier_Long", "Chandelier_Short"):
             assert math.isfinite(result[key]), f"{key} should still be computed"
 
     def test_garch_term_structures_extras_has_no_entry_for_the_short_ticker(self):

@@ -50,9 +50,21 @@ def test_text_output_lists_every_fixture_symbol_with_both_paths(capsys):
         line = next(l for l in out.splitlines() if l.startswith(sym + " "))
         # pipeline "score SIGNAL", live "score SIGNAL -> ACTION", the delta
         assert "->" in line
-    # A known divergence (reason C, cross-sectional context lost on the live
-    # queue) is named with its points.
-    assert "cross_sectional_momentum" in out
+    # Since scoring-parity Phases 1-2 (2026-11-17) the paths agree module by
+    # module on both fixtures: every symbol's module column reads "-".
+    assert all(l.rstrip().endswith("-") for l in out.splitlines()
+               if l.split(" ")[0] in spd.FIXTURE_SYMBOLS)
+    assert "insufficient data" not in out  # nothing floored with SPY + full history
+    assert spd.main(["--fixture", "spy_missing_short_history"]) == 0
+    out = capsys.readouterr().out
+    sym_lines = [l for l in out.splitlines() if l.split(" ")[0] in spd.FIXTURE_SYMBOLS]
+    assert len(sym_lines) == len(spd.FIXTURE_SYMBOLS)
+    assert all(l.rstrip().endswith("-") for l in sym_lines)
+    # The 20-bar symbol is held at "HOLD (insufficient data)" on both paths,
+    # marked "*" with a legend line.
+    mid = next(l for l in sym_lines if l.startswith("MID "))
+    assert mid.count("HOLD*") == 2
+    assert "held at HOLD (insufficient data)" in out
 
 
 def test_json_output_is_strict_json_with_per_module_deltas(capsys):
@@ -63,13 +75,18 @@ def test_json_output_is_strict_json_with_per_module_deltas(capsys):
     assert cur["source"] == "fixture:spy_missing_short_history"
     assert set(cur["symbols"]) == set(spd.FIXTURE_SYMBOLS)
     mid = cur["symbols"]["MID"]
-    assert mid["pipeline"]["signal"] == "RISK REDUCE" and mid["advisory"]["signal"] == "STRONG BUY"
-    assert mid["score_delta"] == mid["advisory"]["score"] - mid["pipeline"]["score"]
-    # macd_momentum: the pipeline's fabricated "bearish crossover" from a
-    # 0.0-filled MACD (reason A) vs neutral on the live queue.
-    macd = mid["module_deltas"]["macd_momentum"]
-    assert macd["pipeline"] == -15.0 and macd["delta"] == 15.0
-    assert "Bearish Crossover" in macd["pipeline_explanation"]
+    # Since scoring-parity Phases 1-2 (2026-11-17): the 20-bar symbol was
+    # RISK REDUCE on the pipeline (fabricated "bearish crossover" from a
+    # 0.0-filled MACD, reason A) and STRONG BUY on the live queue (fabricated
+    # "+10 Bullish" aroon fallback, reason H). Both paths now hold it at
+    # "HOLD (insufficient data)".
+    for side in ("pipeline", "advisory"):
+        assert mid[side]["signal"] == "HOLD" and mid[side]["score"] == 50
+        assert mid[side]["insufficient_data"] is True
+        macd = mid[side]["modules"]["macd_momentum"]
+        assert not macd["contribution"] and "Bearish Crossover" not in macd["explanation"]
+    assert mid["score_delta"] == 0
+    assert all(e["module_deltas"] == {} for e in cur["symbols"].values())
     for sym, e in cur["symbols"].items():
         for side in ("pipeline", "advisory"):
             assert e[side]["scored"] is True
@@ -126,8 +143,16 @@ def test_proposed_variant_runs_both_and_reports_each(monkeypatch, capsys):
     report = spd.compare(spd.build_fixture_inputs("realistic"), proposed="toy_no_rs")
     cur, prop = report["current"], report["proposed"]
     assert prop["variant"] == "toy_no_rs"
-    assert any("relative_strength" in e["module_deltas"] for e in cur["symbols"].values())
-    assert not any("relative_strength" in e["module_deltas"] for e in prop["symbols"].values())
+
+    def _rs(res, side):
+        return [e[side]["modules"].get("relative_strength", {}).get("contribution")
+                for e in res["symbols"].values()]
+
+    # Current: relative_strength is measured (SPY present) and scores on both
+    # paths; proposed: disabled on both paths for that run only.
+    for side in ("pipeline", "advisory"):
+        assert any(c for c in _rs(cur, side)), side
+        assert not any(c for c in _rs(prop, side)), side
     assert settings.DISABLED_SIGNAL_MODULES != ["relative_strength"]  # restored
 
     assert spd.main(["--fixture", "realistic", "--proposed", "toy_no_rs"]) == 0

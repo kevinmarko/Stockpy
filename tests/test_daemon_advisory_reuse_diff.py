@@ -25,7 +25,8 @@ Two variants:
 * ``real`` (``-m slow``, run with ``-s`` to see the table): both sides use the
   real ``ForecastingEngine``; the forecast then differs too, because the
   pipeline fits on the full history with the GARCH term structure while the
-  advisory refit uses 252 bars. Reproduce the walkthrough table with
+  advisory refit used 252 bars before scoring-parity Phase 1 (it now uses
+  the pipeline's window). Reproduce the walkthrough table with
   ``pytest -m slow tests/test_daemon_advisory_reuse_diff.py -s -p no:randomly``.
 """
 from __future__ import annotations
@@ -151,10 +152,13 @@ def test_reuse_on_moves_only_the_garch_source_with_identical_forecasts(tmp_path,
     on = _run(tmp_path / "on", monkeypatch, reuse=True, engine_kind="fake")
     rows = _diff(off, on)
     print("\n" + _render(rows, off, on))
-    # The pipeline GARCH (full history) differs from the advisory refit (252
-    # bars) for every symbol, and that is ALL reuse changes when the forecast
-    # is the same: no action, conviction, sizing, exit or rationale moves.
-    assert all(r["key_indicators"] and set(r["key_indicators"]) <= _GARCH_KEYS for r in rows), rows
+    # Since scoring-parity Phase 1 (2026-11-17) the advisory refit uses the
+    # pipeline's bars window (pipeline.advisory_inputs.advisory_bars_lookback_days)
+    # instead of the last 252 bars, so on this fixture its GJR-GARCH equals the
+    # pipeline's and reuse changes nothing: before, the GARCH keys were the only
+    # difference; any difference must still be confined to them.
+    assert all(set(r["key_indicators"]) <= _GARCH_KEYS for r in rows), rows
+    assert all(r["key_indicators"] == [] for r in rows), rows
     assert all(r["fields"] == [] for r in rows), rows
     assert _intents(off) == _intents(on) and _intents(off)
     # And the value reused really is the pipeline's.

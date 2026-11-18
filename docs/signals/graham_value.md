@@ -46,9 +46,23 @@ premium for growth, intangibles, or franchise value — a classic margin-of-safe
 |-----------|--------|
 | `graham_number > 0` AND `graham_number > current_price` | +15 pts — undervalued |
 | `graham_number > 0` AND `graham_number ≤ current_price` | −10 pts — overvalued vs Graham |
-| `graham_number ≤ 0` (imaginary root — negative EPS or BVPS) | −5 pts — no intrinsic value computable |
+| `graham_number == 0.0` (imaginary root — a **measured** non-positive EPS or BVPS) | −5 pts — no intrinsic value computable |
+| `graham_number` NaN/missing (EPS or BVPS **not reported**: fetch failure, ETF, fund) | 0 pts — "Graham value unavailable", the module excludes itself |
 
 **Normalization:** raw points / 15.0.
+
+**Missing is not negative (2026-11, scoring-parity plan Phase 2.3).** Before this change a
+missing EPS or book value was coerced to `0.0` (`FundamentalDataDTO.from_raw_dict`'s
+`info.get(k, 0.0)`, the pipeline's all-zero fallback DTO, and `vec_df`'s `else 0.0`), so it
+scored −5 exactly like a real loss-maker. Measured in the operator DB: 13 of 23 paper entry
+snapshots carried `graham_value = −5`, and 7 of those (MS, AMAT, AM, MPC, AMD, SITM, PACH) had
+positive EPS and book value in `fundamentals_history` — their fundamentals were simply missing
+that cycle. `FundamentalDataDTO.graham_number` is now NaN when not computable and `0.0` only
+for a measured non-positive input (a measured negative EPS decides `0.0` even when book value
+is missing, since no positive Graham value can exist). Both the vectorized
+(`compute_vectorized`, column `graham_number`; an absent column is all-unavailable) and per-row
+paths score NaN as 0. Decision impact: names with missing fundamentals move by +5 points of 15
+(−5 → 0). Pinned by `tests/test_signals_graham_dividend.py`.
 
 The −5 pts for an imaginary Graham Number is modest because a negative EPS or negative
 book value can be a sign of a high-growth company (e.g. Amazon pre-2002) rather than
@@ -80,7 +94,7 @@ Finnhub is no longer a fundamentals source. The DTO normalises any residual stri
 
 | Failure | Behaviour |
 |---------|-----------|
-| EPS or BVPS not available from yfinance | `graham_number = 0.0` → −5 pts (no-value penalty). |
+| EPS or BVPS not reported (vendor gap, fetch failure, ETF) | `graham_number = NaN` → 0 pts, "Graham value unavailable" (was `0.0` → −5 pts before 2026-11). |
 | Fundamentals stale (> 1 day, per `FUNDAMENTALS_REFRESH_DAYS`) | `HistoricalStore` returns cached values. Signal may lag 1 quarter on earnings releases. |
 | Highly negative EPS (severe loss) | −5 pts regardless of book value — consistent with Graham's requirement for positive earnings. |
 | Graham Number applies poorly to banks / financials | Book value is meaningful for banks but EPS can be distorted by loan-loss provisions. The `macro_regime` sector veto partially mitigates this during adverse credit conditions. |
@@ -161,6 +175,20 @@ full 12-strategy series this fix was part of.
 
 
 *Note: The 2026-08-17 run verifies stability following a systemic parser fix. The `Deployable: False` outcome and its underlying causal reasoning remain exactly as previously documented.*
+
+### 2026-11-17: missing-data scoring change and the validation replays
+
+`deep_value_edgar_pit` does not call this module (it is a `1/pb_ratio` tilt), so the
+missing-data change above does not move its gate. `signal_replay_balanced_blend`
+(`scripts/refresh_validations.py::_build_signal_replay_adapter`) does replay this module's
+`compute()`, and its EDGAR-PIT DTOs never carry a book value — so every replayed
+ticker/date moves from −5 to 0 here. That backtest was not re-run with this change; re-run
+`python -m scripts.refresh_validations --strategies signal_replay_balanced_blend` before
+citing its last result.
+**Status: PENDING re-run (needs network: FMP/EDGAR data).** No new result has been
+measured; the replay also now applies the aggregator's core-input coverage floor (its
+warm-up dates with fewer than 2 of 4 core technical inputs are held at 50). Tracked in
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-17 entry).
 
 ### 2026-11-15 re-run: `deep_value_edgar_pit` is now `deployable=False`
 

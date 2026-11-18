@@ -468,7 +468,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 836,
+    "attr": 838,
     "factory_param": 4,
     "getattr_const": 306,
     "os_environ": 2
@@ -548,7 +548,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/metrics_api.py:74",
+        "site": "api/metrics_api.py:75",
         "via": []
       },
       {
@@ -1850,7 +1850,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:38",
+        "site": "processing_engine.py:56",
         "via": []
       }
     ],
@@ -2343,9 +2343,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:238",
+        "site": "signals/aggregator.py:366",
         "via": [
-          394
+          525
         ]
       },
       {
@@ -2354,7 +2354,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "signals/aggregator.py:394",
+        "site": "signals/aggregator.py:525",
         "via": []
       }
     ],
@@ -2365,7 +2365,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:39",
+        "site": "processing_engine.py:57",
         "via": []
       }
     ],
@@ -2376,7 +2376,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:37",
+        "site": "processing_engine.py:55",
         "via": []
       }
     ],
@@ -2455,9 +2455,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:236",
+        "site": "signals/aggregator.py:364",
         "via": [
-          394
+          525
         ]
       },
       {
@@ -2466,7 +2466,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "signals/aggregator.py:386",
+        "site": "signals/aggregator.py:514",
         "via": []
       }
     ],

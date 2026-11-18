@@ -165,6 +165,20 @@ class TestDividendPaybackHorizonKnownAnswer:
         assert grown < flat
 
 
+    @pytest.mark.parametrize("price,div,g", [
+        (100.0, float("nan"), 0.05),   # dividend yield not reported (DTO NaN)
+        (100.0, None, 0.05),
+        (100.0, 30.0, float("nan")),   # growth rate not measured
+        (float("nan"), 30.0, 0.05),    # no price
+    ])
+    def test_unmeasured_input_is_nan_not_a_fabricated_horizon(self, engine, price, div, g):
+        # Before 2026-11-17 a NaN yield fell through the loop and reported 40.0.
+        assert math.isnan(engine.calculate_dividend_payback_horizon(price, div, g))
+
+    def test_measured_non_payer_keeps_the_never_pays_back_sentinel(self, engine):
+        assert engine.calculate_dividend_payback_horizon(100.0, 0.0, 0.05) == 99.0
+
+
 # =============================================================================
 # Topic 26 — calculate_leverage_distress_factor
 # =============================================================================

@@ -689,12 +689,37 @@ class EvaluationEngine:
         """
         Calculates total open risk ("Portfolio Heat") across all positions.
         Used to trigger the dynamic execution halt.
+
+        ``heat = Σ(|position_size| × stop_loss_pct) / Σ|position_size|`` over
+        the rows that hold a position (``position_size != 0``) -- the
+        value-weighted per-position stop/VaR of the book actually held.
+
+        * a missing ``position_size``/``stop_loss_pct`` column -> NaN;
+        * any NaN ``position_size`` -> NaN: the holdings (or a held position's
+          price) are unknown, so the book cannot be measured. The caller sizes
+          rows from real holdings and writes NaN when it cannot read them
+          (``pipeline/production_steps.py::_apply_real_position_sizes``);
+        * no held position (every ``position_size`` is 0) -> 0.0, a measured
+          "no open risk";
+        * a held position with no stop measure (NaN ``stop_loss_pct``) -> NaN
+          (its risk cannot be counted; dropping it from the sum while keeping
+          it in the denominator used to understate heat).
+
+        A row that holds nothing contributes nothing, whatever its stop. Before
+        2026-11 every universe row was given a fabricated $10,000 position, so
+        "heat" was the universe-average VaR, not the portfolio's (plan
+        ``.claude/scoring_parity_and_input_defaults_implementation_plan.md``
+        Phase 2 item 5).
         """
         try:
             if 'position_size' not in positions_df.columns or 'stop_loss_pct' not in positions_df.columns:
                 return float('nan')
 
-            total_capital = positions_df['position_size'].sum()
+            sizes = pd.to_numeric(positions_df['position_size'], errors='coerce').astype(float)
+            if sizes.isna().any():
+                return float('nan')
+            held = sizes.abs() > 0
+            total_capital = float(sizes[held].abs().sum())
             if total_capital == 0:
                 # Genuinely zero capital deployed (a watchlist-only/no-holdings
                 # cycle) is a measured "no open risk", not missing data --
@@ -705,9 +730,15 @@ class EvaluationEngine:
                 # really can't compute anything and stay NaN.
                 return 0.0
 
-            # Open Risk per position = Position Size * Stop Loss Penalty
-            positions_df['open_risk'] = positions_df['position_size'] * positions_df['stop_loss_pct']
-            total_portfolio_risk = positions_df['open_risk'].sum()
+            stops = pd.to_numeric(positions_df['stop_loss_pct'], errors='coerce').astype(float)[held]
+            if stops.isna().any():
+                return float('nan')
+
+            # Open Risk per held position = |Position Size| * Stop Loss Penalty
+            open_risk = sizes[held].abs() * stops
+            positions_df['open_risk'] = 0.0
+            positions_df.loc[held, 'open_risk'] = open_risk
+            total_portfolio_risk = float(open_risk.sum())
 
             portfolio_heat = total_portfolio_risk / total_capital
             return round(portfolio_heat, 4)
@@ -952,15 +983,18 @@ class EvaluationEngine:
             df[col] = df.index.map(lambda idx: eval_results.get(idx, {}).get(col, np.nan))
 
         # 2. Evaluate Portfolio Heat against Max Thresholds
+        # No position_size column = the caller did not say what is held:
+        # unknown holdings -> NaN (heat NaN), never a fabricated $10,000 per
+        # row. No VaR column = no stop measure -> NaN, never an invented 5%.
         if 'position_size' not in df.columns:
-            df['position_size'] = 10000.0 
+            df['position_size'] = np.nan
         if 'stop_loss_pct' not in df.columns:
             if 'VaR 95' in df.columns:
                 df['stop_loss_pct'] = df['VaR 95'].abs()
             elif 'VaR_95' in df.columns:
                 df['stop_loss_pct'] = df['VaR_95'].abs()
             else:
-                df['stop_loss_pct'] = 0.05
+                df['stop_loss_pct'] = np.nan
 
         portfolio_heat = self.calculate_portfolio_heat(df)
         # NaN (-> JSON null) when heat cannot be computed; never a fabricated 0.0.
@@ -968,10 +1002,15 @@ class EvaluationEngine:
 
         # SYSTEMIC HALT LOGIC
         # Explicit neutral for an unmeasured heat: NaN does NOT trigger the
-        # halt. That is exactly what `nan > limit` (False) always did here,
-        # and what the 0.0 the pipeline used to fill afterwards would have
-        # done, so decisions are unchanged. Real holdings-based heat (and a
-        # fail-closed policy for an unmeasured one) is plan Phase 2.
+        # halt (what `nan > limit` always did). Kept deliberately after heat
+        # became holdings-based (plan Phase 2 item 5): heat is NaN when the
+        # paper ledger cannot be read or a held position cannot be priced or
+        # stopped, and failing closed there would rewrite EVERY BUY to
+        # "AVOID (HEAT LIMIT)" on a ledger read error -- a universe-wide halt
+        # on missing data. New paper entries stay gated by the order-time
+        # PreTradeRiskGate (execution/risk_gate.py: its portfolio-heat check
+        # runs on the paper broker's own positions and equity); the WARNING
+        # below makes the unmeasured cycle visible.
         heat_measured = portfolio_heat is not None and not (
             isinstance(portfolio_heat, float) and math.isnan(portfolio_heat)
         )

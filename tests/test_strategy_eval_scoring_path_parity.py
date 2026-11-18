@@ -22,47 +22,51 @@ StrategyEvalStep, and ``advisory.evaluate()`` with the real
 ``fetch_bars_for_universe``/``build_context_extras``) on production-shaped
 offline data, with and without SPY and with one 20-bar symbol.
 
-Phase 0 asserts only what holds today, and pins every known divergence in
-``EXPECTED_*_DIVERGENCES`` with the reason it exists. The pinning is exact in
-both directions: a NEW divergence fails the test, and so does a FIXED one (the
-entry no longer matches). When a Phase 1/2 fix lands, delete its entries --
-the goal is empty tables, i.e. strict per-module parity. Never skip or xfail
-an entry instead.
+Phase 0 pinned every known divergence in ``EXPECTED_*_DIVERGENCES`` with the
+reason it existed. Phases 1-2 (2026-11-17) fixed all of them, so both tables
+are EMPTY: the two paths agree module by module (within ``spd.DELTA_TOL``) on
+both fixtures. The exact-match machinery stays: a NEW divergence fails the
+test with a per-module per-symbol diff. If one must be tolerated temporarily,
+add an entry with a documented reason code (and delete it when the fix lands)
+-- never skip or xfail instead.
 
 Reason codes (A-D as in the scoring_path_mismatch_report; E-H found by this
-harness or named in the report's later sections):
+harness or named in the report's later sections), each with the fix that
+removed it (write-up: ``docs/known_issues/scoring_path_divergence_live_queue_2026_11.md``):
 
-* **A** -- the vectorized builder fills a missing input with 0.0
+* **A** -- the vectorized builder filled a missing input with 0.0
   (``pipeline/production_steps.py`` ``vec_df`` ``.fillna(0.0)`` for MACD,
-  Aroon Oscillator, RS vs SPY) and the module scores the 0.0 as a bearish
+  Aroon Oscillator, RS vs SPY) and the module scored the 0.0 as a bearish
   reading (RS "underperforming -10", MACD "bearish crossover -15").
-  Plan Phase 2.2.
+  FIXED in Phase 2.2: ``vec_df`` keeps NaN (the modules score an unmeasured
+  input as 0) and the aggregator's core-input coverage floor holds a ticker
+  with too few measured inputs at "HOLD (insufficient data)" (score 50).
 * **A2** -- an upstream 0.0 for an unmeasurable indicator
   (``trend_indicators.py`` Aroon Oscillator = 0.0 under 22 bars -> "choppy
-  -15") reaches the pipeline; the advisory path, with too little history to
-  compute technicals at all, does not see it. Report section 2A "Related".
+  -15") reached the pipeline. FIXED in Phase 2: ``trend_indicators.py``
+  returns NaN under 22 bars.
 * **B** -- the paths use different prices (dashboard Price vs last bar close).
   Not present in this fixture: :func:`test_price_source_agrees_on_production_shaped_data`
   pins that it is absent, so a regression of B shows up there.
-* **C** -- the per-ticker row has no ``Symbol`` key (and the StrategyEvalStep
-  fallback passes no context), so cross_sectional_momentum and multifactor
-  score 0 ("rank unavailable for ."). Plan Phase 1.1/1.2.
+* **C** -- the per-ticker row had no ``Symbol`` key (and the StrategyEvalStep
+  fallback passed no context), so cross_sectional_momentum and multifactor
+  scored 0 ("rank unavailable for ."). FIXED in Phase 1.1/1.2:
+  ``evaluate_security`` sets ``Symbol``; advisory and the fallback pass the
+  shared pre-computed context.
 * **D** -- meta-label differences (latent: no deployable meta-labeler).
-* **E** -- the advisory path computes technicals for one symbol without SPY,
-  so relative_strength is always neutral on the live queue. Plan Phase 1.3.
-* **F** -- (latent, not observable yet) advisory feeds the RS-MACD slope into
-  ``edge_garch`` as the Edge Ratio (plan Phase 1.4). RS-MACD is NaN without
-  SPY (E), so the mis-wire scores nothing today; it turns on the moment E is
-  fixed, so Phases 1.3 and 1.4 must land together.
-* **G** -- the advisory path trims bars to the last 252 rows
-  (``advisory.py`` Step 1); ROC_12M needs 253, so
-  ``processing_engine.calculate_technical_metrics`` fills it with 0.0 and
-  timeseries_momentum scores 0 ("Bullish (ROC_12M=0.0%)") on the live queue
-  for EVERY symbol. Not in the plan yet -- found by this harness.
+* **E** -- the advisory path computed technicals for one symbol without SPY,
+  so relative_strength was always neutral on the live queue. FIXED in Phase
+  1.3: advisory technicals are computed against the cycle's SPY bars.
+* **F** -- (latent) advisory fed the RS-MACD slope into ``edge_garch`` as the
+  Edge Ratio. FIXED in Phase 1.4, together with E.
+* **G** -- the advisory path trimmed bars to the last 252 rows; ROC_12M
+  needs 253, so timeseries_momentum scored 0 on the live queue for every
+  symbol. FIXED in Phase 1 (4a): advisory keeps the pipeline's bars window
+  (``pipeline.advisory_inputs.advisory_bars_lookback_days``).
 * **H** -- with fewer bars than ``advisory.CONFIG["min_history_bars"]`` the
-  advisory path has no technicals and passes ``trend_strength=50.0``
-  (``advisory.py`` Step 8 ``or 50.0``); aroon_trend's Aroon-Up fallback then
-  scores a fabricated "+10 Bullish (Aroon >= 50)". Found by this harness.
+  advisory path passed ``trend_strength=50.0``, so aroon_trend's Aroon-Up
+  fallback scored a fabricated "+10 Bullish". FIXED in Phase 1 (4b): NaN is
+  passed and the module excludes itself.
 """
 from __future__ import annotations
 
@@ -90,28 +94,13 @@ REASON_CODES = {
 #: (scenario, module) -> (reason codes, symbols whose contribution differs)
 #: advisory (live queue) vs StrategyEvalStep vectorized (paper pipeline).
 EXPECTED_ADVISORY_DIVERGENCES: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
-    ("realistic", "cross_sectional_momentum"): ("C", ALL),
-    ("realistic", "multifactor"): ("C", ALL),
-    ("realistic", "relative_strength"): ("E", ALL),
-    ("realistic", "timeseries_momentum"): ("G", ALL),
-    # FLT's xsec rank is the median (score 0 on both paths); MID has no rank.
-    ("spy_missing_short_history", "cross_sectional_momentum"): ("C", frozenset({"UPT", "DNT", "UP2"})),
-    ("spy_missing_short_history", "multifactor"): ("C", frozenset({"UPT", "DNT", "FLT", "UP2"})),
-    ("spy_missing_short_history", "relative_strength"): ("A+E", ALL),
-    ("spy_missing_short_history", "timeseries_momentum"): ("G", frozenset({"UPT", "DNT", "FLT", "UP2"})),
-    ("spy_missing_short_history", "aroon_trend"): ("A2+H", frozenset({"MID"})),
-    ("spy_missing_short_history", "macd_momentum"): ("A", frozenset({"MID"})),
+    # Empty since scoring-parity Phases 1-2 (2026-11-17): strict parity.
 }
 
 #: StrategyEvalStep per-ticker fallback vs its own vectorized path (same
 #: dashboard, so only the row builders and the context differ).
 EXPECTED_FALLBACK_DIVERGENCES: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
-    ("realistic", "cross_sectional_momentum"): ("C", ALL),
-    ("realistic", "multifactor"): ("C", ALL),
-    ("spy_missing_short_history", "cross_sectional_momentum"): ("C", frozenset({"UPT", "DNT", "UP2"})),
-    ("spy_missing_short_history", "multifactor"): ("C", frozenset({"UPT", "DNT", "FLT", "UP2"})),
-    ("spy_missing_short_history", "relative_strength"): ("A", ALL),
-    ("spy_missing_short_history", "macd_momentum"): ("A", frozenset({"MID"})),
+    # Empty since scoring-parity Phases 1-2 (2026-11-17): strict parity.
 }
 
 _CACHE: Dict[str, dict] = {}
@@ -210,15 +199,40 @@ def test_pipeline_scores_through_the_vectorized_path(scenario):
 @pytest.mark.parametrize("scenario", spd.FIXTURE_SCENARIOS)
 def test_score_equals_neutral_base_plus_components_on_both_paths(scenario):
     """Aggregator arithmetic: Score == round(clamp(50 + sum(Score_Components)))
-    on both paths (no hidden contribution, no renormalization)."""
+    on both paths (no hidden contribution, no renormalization) -- except a
+    ticker the core-input coverage floor held at "HOLD (insufficient data)",
+    whose score is exactly the neutral 50 whatever its components add up to."""
+    from signals.aggregator import INSUFFICIENT_DATA_SCORE
+
     for sym, e in _report(scenario)["symbols"].items():
         for side in ("pipeline", "advisory"):
             r = e[side]
+            if r["insufficient_data"]:
+                assert r["score"] == int(INSUFFICIENT_DATA_SCORE) == 50, (scenario, sym, side)
+                assert r["signal"] == "HOLD", (scenario, sym, side)
+                continue
             raw = 50.0
             for m in r["modules"].values():
                 if m["contribution"] is not None:
                     raw += m["contribution"]
             assert r["score"] == int(round(max(0.0, min(100.0, raw)))), (scenario, sym, side, raw)
+
+
+def test_coverage_floor_holds_the_short_history_symbol_on_both_paths():
+    """MID has 20 bars with SPY missing: fewer than half its core technical
+    inputs are measured, so BOTH paths hold it at "HOLD (insufficient data)"
+    (score 50) instead of scoring fabricated or one-sided evidence. With SPY
+    and full history (realistic) nothing is floored."""
+    short = _report("spy_missing_short_history")["symbols"]
+    floored = {(s, side) for s, e in short.items() for side in ("pipeline", "advisory")
+               if e[side]["insufficient_data"]}
+    assert floored == {("MID", "pipeline"), ("MID", "advisory")}
+    for side in ("pipeline", "advisory"):
+        assert short["MID"][side]["score"] == 50 and short["MID"][side]["signal"] == "HOLD"
+    assert short["MID"]["advisory"]["action"] == "HOLD"
+    realistic = _report("realistic")["symbols"]
+    assert not any(e[side]["insufficient_data"] for e in realistic.values()
+                   for side in ("pipeline", "advisory"))
 
 
 @pytest.mark.parametrize("scenario", spd.FIXTURE_SCENARIOS)
@@ -241,7 +255,7 @@ def test_meta_label_composite_inputs_are_neutral_on_both_paths(scenario):
 
 
 # ---------------------------------------------------------------------------
-# Known divergences, pinned exactly
+# Divergence tables (empty since Phases 1-2: strict parity), matched exactly
 # ---------------------------------------------------------------------------
 
 def test_expected_divergence_tables_only_use_documented_reason_codes():
@@ -284,4 +298,8 @@ def test_modules_outside_the_tables_agree_exactly(scenario):
     for sym, e in report["symbols"].items():
         p, a = e["pipeline"], e["advisory"]
         for module in (set(p["modules"]) | set(a["modules"])) - listed:
-            assert _contrib(p, module) == _contrib(a, module), (scenario, sym, module)
+            # Same tolerance as the tables (DELTA_TOL): the vectorized and
+            # per-row module maths can differ in the last ulp (np.tanh vs
+            # math.tanh), which is not a divergence.
+            assert abs(_contrib(p, module) - _contrib(a, module)) <= spd.DELTA_TOL, (
+                scenario, sym, module, _contrib(p, module), _contrib(a, module))

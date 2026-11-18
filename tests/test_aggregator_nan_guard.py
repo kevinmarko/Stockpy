@@ -306,14 +306,34 @@ def _assert_identical_to_legacy(agg: SignalAggregator, df: pd.DataFrame, ctx: Si
     new_vec = agg.aggregate_vectorized(df, ctx)
     old_vec = _legacy_aggregate_vectorized(agg, df, ctx)
     assert agg.last_unavailable_scores == {}  # real modules: nothing excluded
+    # Phase 2 (2026-11-17) added the core-input coverage floor AFTER the
+    # guarded sum: a floored ticker (e.g. the fixture's 20-bar MID once its
+    # missing technicals stay NaN) is held at 50 with one leading
+    # "HOLD (insufficient data)" line in score_log and warnings. Everything
+    # else -- and the floored ticker's remaining lines -- must still be
+    # bit-identical to the pre-guard arithmetic.
+    floored = dict(agg.last_insufficient_data)
+
+    def _strip(out, is_floored):
+        if not is_floored:
+            return out
+        assert out[0] == agg_mod.INSUFFICIENT_DATA_SCORE
+        assert out[1][0].startswith(agg_mod.INSUFFICIENT_DATA_TEXT)
+        assert out[2][0] == out[1][0]
+        return (None, out[1][1:], out[2][1:], *out[3:])
+
     for t in df.index:
-        n, o = new_vec[t], old_vec[t]
-        assert n[0] == o[0], (t, n[0], o[0])  # bit-identical final score
+        n, o = _strip(new_vec[t], t in floored), old_vec[t]
+        if t not in floored:
+            assert n[0] == o[0], (t, n[0], o[0])  # bit-identical final score
         assert (n[1], n[2], n[3]) == (o[1], o[2], o[3])
         assert n[5] == o[4]
         new_row = agg.aggregate(df.loc[t], ctx)
+        assert (t in agg.last_insufficient_data) == (t in floored), t
+        new_row = _strip(new_row, t in floored)
         old_row = _legacy_aggregate(agg, df.loc[t], ctx)
-        assert new_row[0] == old_row[0], (t, new_row[0], old_row[0])
+        if t not in floored:
+            assert new_row[0] == old_row[0], (t, new_row[0], old_row[0])
         assert new_row[1:4] == old_row[1:4]
         assert new_row[5] == old_row[5]
         assert set(new_row[4]) == set(old_row[4])

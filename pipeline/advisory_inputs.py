@@ -625,43 +625,102 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
 # Context pre-compute (cross-sectional ranks + multifactor composites)
 # ---------------------------------------------------------------------------
 
+#: The benchmark the pipeline's relative strength is measured against
+#: (``processing_engine.calculate_technical_metrics`` reads ``raw['SPY']``).
+BENCHMARK_SYMBOL = "SPY"
+
+#: Floor on the advisory bars window: the 12-1m cross-sectional momentum in
+#: ``build_context_extras`` needs ``252 + 22 + 1 = 275`` *trading* days, and
+#: 450 calendar days (~310 trading days) clears that with headroom (it also
+#: maps yfinance to its "2y" period, avoiding a "1y" pull that tops out near
+#: 252 rows).
+_MIN_BARS_LOOKBACK_DAYS = 450
+
+
+def advisory_bars_lookback_days() -> int:
+    """Calendar-day bars window for the advisory (live-queue) path.
+
+    The pipeline computes its technicals on ``DataEngine.fetch_technical_raw_cached``
+    bars, ``settings.BARS_BACKFILL_DAYS`` calendar days. The advisory path uses
+    the same window so the indicators that depend on the window length are the
+    same numbers on both paths: ROC_12M needs 254 rows (a 252-row window left it
+    unmeasured, so timeseries_momentum scored 0 on every live-queue symbol --
+    scoring-parity reason G), and "RS vs SPY", Sortino and max drawdown are
+    measured over the whole window. Never below ``_MIN_BARS_LOOKBACK_DAYS``.
+    """
+    try:
+        configured = int(settings.BARS_BACKFILL_DAYS)
+    except (TypeError, ValueError, AttributeError):
+        configured = 0
+    return max(_MIN_BARS_LOOKBACK_DAYS, configured)
+
+
+def _fetch_bars_one(sym: str, market: MarketDataProvider, store: Any, lookback_days: int) -> Optional[pd.DataFrame]:
+    """One symbol's bars: HistoricalStore when given, else the provider."""
+    if store is not None:
+        return store.get_bars(sym, lookback_days=lookback_days, provider=market)
+    return market.get_intraday_bars(sym, lookback_days=lookback_days)
+
+
+def _bars_store() -> Any:
+    if not settings.HISTORICAL_STORE_ENABLED:
+        return None
+    try:
+        from data.historical_store import HistoricalStore
+        return HistoricalStore()
+    except Exception as exc:
+        logger.warning("HistoricalStore unavailable; using direct provider. %s", exc)
+        return None
+
+
 def fetch_bars_for_universe(
     symbols: List[str],
     market: MarketDataProvider,
 ) -> Dict[str, pd.DataFrame]:
-    """Fetch ~450-day OHLCV history for all symbols via the market provider.
-
-    The 12-1m cross-sectional momentum in ``build_context_extras`` needs
-    ``252 + 22 + 1 = 275`` *trading* days; fetching only 252 leaves every
-    symbol below that floor, so the xsec rank pass silently yields nothing.
-    Request 450 calendar days (~310 trading days) to clear the floor with
-    headroom (this also maps yfinance to its "2y" period, avoiding a short
-    "1y" pull that tops out near 252 rows).
+    """Fetch OHLCV history for all symbols via the market provider, over
+    :func:`advisory_bars_lookback_days` calendar days (the pipeline's window).
 
     Returns a dict symbol → DataFrame.  Failures are dead-lettered per symbol
     so one bad ticker never aborts the pre-compute pass.
     """
-    _store = None
-    if settings.HISTORICAL_STORE_ENABLED:
-        try:
-            from data.historical_store import HistoricalStore
-            _store = HistoricalStore()
-        except Exception as exc:
-            logger.warning("HistoricalStore unavailable; using direct provider. %s", exc)
+    _store = _bars_store()
+    lookback_days = advisory_bars_lookback_days()
 
     bars: Dict[str, pd.DataFrame] = {}
     for sym in symbols:
         try:
-            if _store is not None:
-                df = _store.get_bars(sym, lookback_days=450, provider=market)
-            else:
-                df = market.get_intraday_bars(sym, lookback_days=450)
+            df = _fetch_bars_one(sym, market, _store, lookback_days)
             if df is not None and not df.empty:
                 bars[sym] = df
         except Exception as exc:
             logger.debug("Bars pre-fetch skipped for %s: %s", sym, exc)
     logger.info("Pre-fetched bars for %d / %d symbols.", len(bars), len(symbols))
     return bars
+
+
+def fetch_benchmark_bars(
+    market: MarketDataProvider,
+    bars_dict: Optional[Dict[str, pd.DataFrame]] = None,
+) -> Optional[pd.DataFrame]:
+    """The benchmark's (SPY) bars over the advisory window, for relative
+    strength on the advisory path. Reuses ``bars_dict['SPY']`` when the
+    universe already holds SPY. ``None`` when unavailable (relative strength
+    is then unmeasured -- NaN, never a fabricated 0.0). Never raises."""
+    if bars_dict:
+        held = bars_dict.get(BENCHMARK_SYMBOL)
+        if held is not None and not held.empty:
+            return held
+    try:
+        df = _fetch_bars_one(BENCHMARK_SYMBOL, market, _bars_store(), advisory_bars_lookback_days())
+    except Exception as exc:
+        logger.warning("Benchmark %s bars unavailable for the advisory path (%s); "
+                       "relative strength is unmeasured this cycle.", BENCHMARK_SYMBOL, exc)
+        return None
+    if df is None or df.empty:
+        logger.warning("Benchmark %s bars empty for the advisory path; relative strength "
+                       "is unmeasured this cycle.", BENCHMARK_SYMBOL)
+        return None
+    return df
 
 
 def fetch_fundamentals_for_universe(
@@ -737,6 +796,9 @@ def build_context_extras(
     bars_dict: Dict[str, pd.DataFrame],
     macro_dto: MacroEconomicDTO,
     market: MarketDataProvider,
+    *,
+    benchmark_bars: Optional[pd.DataFrame] = None,
+    shared_context: Optional[SignalContext] = None,
 ) -> Dict[str, Any]:
     """Build universe-wide pre-computed signal context for injection into advisory.
 
@@ -745,6 +807,22 @@ def build_context_extras(
     universe DataFrame.  The result is passed as context_extras to each
     advisory.evaluate() call so cross-sectional and multifactor signals score
     with real data instead of their neutral-0 fallback.
+
+    Every pre-computed ``SignalContext`` field
+    (``strategy_engine.precomputed_context_fields()``) is exported under its
+    own name, so ``StrategyEngine.evaluate_security`` hands the advisory path
+    the same context the pipeline scores with.
+
+    ``shared_context``: the pipeline's own context after its
+    ``run_pre_compute`` this cycle (``ctx.context_extras["shared_context"]``).
+    When given, its pre-computed fields are used as-is and the pass is not run
+    a second time (one source of truth for the cycle's ranks). When ``None``
+    the pass runs here over ``symbols`` -- the cycle universe.
+
+    ``benchmark_bars``: the cycle's SPY bars (``ctx.tech_raw["SPY"]``). When
+    ``None`` they are fetched over the advisory window; exported as
+    ``"benchmark_bars"`` (absent when unavailable) so the advisory path's
+    technicals measure relative strength against SPY like the pipeline's.
 
     Returns an empty dict (and logs a warning) if pre_compute raises.
     """
@@ -847,15 +925,30 @@ def build_context_extras(
             sector="Unknown",
             company_name="Universe stub",
         )
-        shared_ctx = SignalContext(bar=stub_bar, fundamentals=stub_fund, macro=macro_dto)
-        global_registry.run_pre_compute(universe_df, shared_ctx)
+        if shared_context is not None:
+            # The pipeline already ran the pass over the same universe this
+            # cycle: reuse its context rather than recompute it.
+            shared_ctx = shared_context
+            _ctx_source = "pipeline shared_context"
+        else:
+            shared_ctx = SignalContext(bar=stub_bar, fundamentals=stub_fund, macro=macro_dto)
+            global_registry.run_pre_compute(universe_df, shared_ctx)
+            _ctx_source = "advisory pre_compute"
 
         logger.info(
-            "Context pre-compute: %d xsec ranks, %d multifactor scores.",
+            "Context pre-compute (%s): %d xsec ranks, %d multifactor scores.",
+            _ctx_source,
             len(shared_ctx.xsec_percentile_ranks),
             len(shared_ctx.multifactor_scores),
         )
+        from strategy_engine import precomputed_context_fields
+
         extras: Dict[str, Any] = {
+            # Every pre-computed SignalContext field under its own name
+            # (xsec_percentile_ranks, multifactor_scores, lgbm_scores,
+            # news_sentiment_scores, earnings_dates,
+            # sentiment_credibility_scores, sector_quality_ranks).
+            **{name: getattr(shared_ctx, name) for name in precomputed_context_fields()},
             "xsec_percentile_ranks": shared_ctx.xsec_percentile_ranks,
             "multifactor_scores": shared_ctx.multifactor_scores,
             # Raw 12-1m cross-sectional return per symbol (already computed above
@@ -867,6 +960,14 @@ def build_context_extras(
             "bars": bars_dict,
             "fundamentals": fund_dtos,
         }
+
+        # SPY bars for the advisory path's relative strength (reason E).
+        # Absent when unavailable: relative strength is then NaN, never 0.0.
+        _bench = benchmark_bars
+        if _bench is None or getattr(_bench, "empty", True):
+            _bench = fetch_benchmark_bars(market, bars_dict)
+        if _bench is not None and not _bench.empty:
+            extras["benchmark_bars"] = _bench
 
         # news_catalyst.pre_compute() (run inside run_pre_compute above) wrote
         # per-symbol FinBERT scores onto shared_ctx.news_sentiment_scores. Empty /

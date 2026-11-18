@@ -4,6 +4,7 @@ InvestYo Quant Platform - Edge GARCH Signal Module
 Phase 4D: Scores mathematical edge ratio and GARCH tail-risk volatility.
 """
 
+import numpy as np
 import pandas as pd
 from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
@@ -14,8 +15,15 @@ class EdgeGarchSignal(SignalModule):
     required_features = []
 
     def compute_vectorized(self, df: pd.DataFrame, context: SignalContext) -> pd.DataFrame:
-        edge_ratio = df.get("edge_ratio", pd.Series(0.0, index=df.index))
-        garch_vol = df.get("garch_vol", pd.Series(0.0, index=df.index))
+        # An absent column is "not measured" (NaN), never a fabricated 0.0
+        # (CONSTRAINT #4). Decision-identical to the old 0.0 default: edge
+        # scores only notna() & > 0.0 (0.0 fails "> 0.0", NaN fails notna()),
+        # and garch scores only notna() & > 0.40 (0.0 fails "> 0.40", NaN
+        # fails notna()) -- both defaults land in the "no points, no text"
+        # branch. Pinned by tests/test_scoring_signals.py
+        # (TestEdgeGarchAbsentColumns).
+        edge_ratio = df.get("edge_ratio", pd.Series(np.nan, index=df.index, dtype=float))
+        garch_vol = df.get("garch_vol", pd.Series(np.nan, index=df.index, dtype=float))
         
         score = pd.Series(0.0, index=df.index)
         exps = pd.Series("", index=df.index)
