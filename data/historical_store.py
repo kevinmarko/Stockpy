@@ -693,6 +693,16 @@ _DF_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 # make it. The pipeline reads this exact key — do not rename it.
 STALE_BARS_ATTR = "stale_last_bar_date"
 
+# ``DataFrame.attrs`` key ``get_bars()`` sets when the DB-served frame's last
+# bar is a MID-SESSION snapshot served after its day closed: the bar was stored
+# before the final cutoff (``_bar_was_final`` is False for its stored
+# ``fetched_at``) and no post-cutoff refresh succeeded (the provider failed, or
+# the store is readonly). The price is real but not final (the close/volume can
+# still differ). The value is the ISO date of that last bar. Disclosure only:
+# it is NOT stale (no session is missing), so it never trips the all-bars-stale
+# synthetic gate. The pipeline reads this exact key -- do not rename it.
+PARTIAL_BAR_ATTR = "partial_last_bar_date"
+
 # ``DataFrame.attrs`` key a bars provider sets to name the backend that actually
 # served the frame (``data/market_data.py`` sets ``FMPProvider.SOURCE`` /
 # ``YFinanceProvider.SOURCE``). Stored as ``price_bars.source``.
@@ -1060,6 +1070,18 @@ class HistoricalStore:
         WARNING is logged. A readonly store whose live fetch fails serves its
         stored rows under the same rule (never an empty frame while it holds
         history). A failed refresh of an in-progress bar alone is not stale.
+
+        Partial last bar
+        ----------------
+        A DB-served frame whose last bar was stored mid-session (before that
+        day's final cutoff) and is now past the cutoff with no successful
+        refresh (the provider failed, or a readonly store never refreshes)
+        carries ``df.attrs[PARTIAL_BAR_ATTR]`` (the ISO date of that bar) and
+        a WARNING is logged. The price is real but not final. This is
+        disclosure only: it is NOT stale (no session is missing) and never
+        blocks a cycle. Not set intraday on the bar's own date, after a
+        successful post-cutoff refresh, or on a readonly live-fetch frame. A
+        frame can carry both markers.
 
         Fallback hierarchy
         ------------------
@@ -3808,7 +3830,9 @@ class HistoricalStore:
                         "No trading days elapsed since %s.",
                         symbol, max_date.date(),
                     )
-                    return self._read_from_db(symbol, lookback_days)
+                    return self._mark_if_partial(
+                        self._read_from_db(symbol, lookback_days), symbol, now_et
+                    )
                 fetch_days = _PARTIAL_BAR_REFRESH_BARS
                 logger.info(
                     "HistoricalStore: refreshing in-progress bar %s for %s "
@@ -3898,7 +3922,10 @@ class HistoricalStore:
                 )
                 if self._rebackfill_bars(symbol, backfill_bars, provider):
                     return self._mark_if_behind(
-                        self._read_from_db(symbol, lookback_days), symbol, now_et,
+                        self._mark_if_partial(
+                            self._read_from_db(symbol, lookback_days), symbol, now_et
+                        ),
+                        symbol, now_et,
                         behind=topup_due,
                         reason="the re-backfill returned no bar for the missing session(s)",
                     )
@@ -3916,10 +3943,58 @@ class HistoricalStore:
         # session(s) (a lagging EOD feed): the store is then exactly as far
         # behind as after a failed fetch, so the same stale rule applies.
         return self._mark_if_behind(
-            self._read_from_db(symbol, lookback_days), symbol, now_et,
+            self._mark_if_partial(
+                self._read_from_db(symbol, lookback_days), symbol, now_et
+            ),
+            symbol, now_et,
             behind=topup_due,
             reason="the bars provider returned no bar for the missing session(s)",
         )
+
+    def _mark_if_partial(
+        self, df: pd.DataFrame, symbol: str, now_et: datetime
+    ) -> pd.DataFrame:
+        """Mark a DB-served *df* whose last bar is a mid-session snapshot that
+        is now past its day's final cutoff (``df.attrs[PARTIAL_BAR_ATTR]``).
+
+        Marked only when the last bar's STORED ``fetched_at`` shows it was not
+        final when stored (``_bar_was_final``) AND *now_et* is past that bar
+        date's cutoff (a later ET date, or the same date at/after
+        ``_BAR_FINAL_CUTOFF_ET``). Intraday on the bar's own date the
+        in-progress bar is expected, and a successful post-cutoff refresh
+        stores a final ``fetched_at``, so neither is marked. Disclosure only
+        (never stale). Never raises (CONSTRAINT #6): any error leaves *df*
+        unmarked.
+        """
+        try:
+            if df is None or df.empty:
+                return df
+            last_bar = pd.Timestamp(df.index[-1]).normalize()
+            bar_day = last_bar.date()
+            now_day = now_et.date()
+            if now_day < bar_day or (
+                now_day == bar_day and not _past_bar_final_cutoff(now_et)
+            ):
+                return df
+            with self._lock:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT fetched_at FROM price_bars WHERE symbol = ? AND date = ?",
+                    (symbol, last_bar.strftime("%Y-%m-%d")),
+                ).fetchone()
+            if row is None or _bar_was_final(last_bar, row[0]):
+                return df
+            last_iso = last_bar.strftime("%Y-%m-%d")
+            df.attrs[PARTIAL_BAR_ATTR] = last_iso
+            logger.warning(
+                "HistoricalStore: serving a PARTIAL last bar for %s (%s) -- it "
+                "was stored mid-session and no post-close refresh succeeded; "
+                "the price is real but not final.",
+                symbol, last_iso,
+            )
+        except Exception as exc:  # noqa: BLE001 - disclosure must never break a read
+            logger.debug("_mark_if_partial(%s) failed: %s", symbol, exc)
+        return df
 
     def _mark_if_behind(
         self,
@@ -3968,7 +4043,9 @@ class HistoricalStore:
         stale, and neither is a failed refresh of an in-progress bar
         (``behind=False``).
         """
-        df = self._read_from_db(symbol, lookback_days)
+        df = self._mark_if_partial(
+            self._read_from_db(symbol, lookback_days), symbol, now_et
+        )
         if df.empty or not (behind or always_stale):
             return df
         last_bar = pd.Timestamp(df.index[-1]).normalize()

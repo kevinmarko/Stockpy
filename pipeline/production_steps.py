@@ -623,6 +623,13 @@ def _drop_benchmark_only_rows(dashboard_df: pd.DataFrame, universe, benchmarks) 
 _STALE_BAR_ATTR = "stale_last_bar_date"
 #: Most symbols named in ``universe_funnel["stale_bars"]``.
 _STALE_BARS_SYMBOL_CAP = 50
+#: ``DataFrame.attrs`` key ``HistoricalStore.get_bars`` sets (to the ISO date of
+#: the frame's last bar) when that bar is a mid-session snapshot served after
+#: its day closed (the post-close refresh failed or the store is readonly).
+#: Disclosure only: NOT stale. Must equal ``data.historical_store.PARTIAL_BAR_ATTR``
+#: (local for the same lazy-import reason; pinned by
+#: tests/test_bar_store_partial_bar_disclosure.py).
+_PARTIAL_BAR_ATTR = "partial_last_bar_date"
 
 
 def _accepts_kwarg(fn: Any, name: str) -> bool:
@@ -657,6 +664,26 @@ def _collect_stale_bars(tech_raw: Any) -> Dict[str, str]:
         logger.warning("Stale-bar scan failed (treated as none stale): %s", exc)
         return {}
     return stale
+
+
+def _collect_partial_bars(tech_raw: Any) -> Dict[str, str]:
+    """``{symbol: last_bar_date}`` for the frames in ``tech_raw`` whose last bar
+    is a mid-session snapshot served after the close (``_PARTIAL_BAR_ATTR``).
+
+    Same shape and never-raise contract as ``_collect_stale_bars``.
+    """
+    partial: Dict[str, str] = {}
+    try:
+        for sym, df in tech_raw.items():
+            if not isinstance(df, pd.DataFrame):
+                continue
+            marker = df.attrs.get(_PARTIAL_BAR_ATTR)
+            if marker:
+                partial[str(sym)] = str(marker)
+    except Exception as exc:  # noqa: BLE001 - diagnostic helper must never raise
+        logger.warning("Partial-bar scan failed (treated as none partial): %s", exc)
+        return {}
+    return partial
 
 
 def _macro_fabricated_keys_for_snapshot(ctx: Any) -> Any:
@@ -878,6 +905,25 @@ class AsyncDataFetchStep(PipelineStep):
             )
             if len(stale_bars) == len(ctx.tech_raw) and not is_cycle_synthetic(ctx):
                 mark_cycle_synthetic(ctx, REASON_ALL_BARS_STALE)
+
+        # Partial last bars (a mid-session snapshot served after the close
+        # because the refresh failed): real but not final. Disclosure only --
+        # never synthetic, never touches the freshness stamp, and not counted
+        # as stale.
+        partial_bars = _collect_partial_bars(ctx.tech_raw)
+        if partial_bars:
+            partial_summary = {
+                "count": len(partial_bars),
+                "symbols": sorted(partial_bars)[:_STALE_BARS_SYMBOL_CAP],
+                "oldest_last_bar": min(partial_bars.values()),
+            }
+            ctx.context_extras["data_fetch_partial_bars"] = partial_summary
+            universe_funnel["partial_last_bars"] = partial_summary
+            telemetry.warning(
+                f"Partial last bars: {len(partial_bars)} of {len(ctx.tech_raw)} symbols "
+                f"carry a mid-session snapshot as their last bar (oldest {partial_summary['oldest_last_bar']}); "
+                "the post-close refresh failed, so the price is real but not final."
+            )
 
         # A salvaged partial batch (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT) is real
         # data but not the whole universe: record it in the funnel (persisted in
