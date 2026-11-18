@@ -83,13 +83,58 @@ provider <source> raised for <SYM>`, or run `python -m observability.data_health
 - **A $0 fundamentals price.** Any positive Graham value beat $0, adding a
   made-up +10 "undervalued" to the Quality Score. A non-positive price is NaN.
 
-## Area 1 — sizing, risk and execution
+## Area 1 — sizing, risk and execution (touches orders)
 
-_Pending: the area 1 agent's report._
+| Bug | Worked example | Fix |
+|---|---|---|
+| Kelly: `min(cap, NaN)` returns the cap | One closed trade with `entry_price = 0.0` divides to ±inf, makes the payoff ratio inf, and the 0.0 Kelly became the **0.20 cap**. | Rows with a non-finite or non-positive entry price are dropped *before* the 30-trade count; a non-finite `b` or Kelly fraction is NaN. `TransactionsStore` and the MCP paper-trade tool refuse such a price. |
+| Portfolio heat in the wrong unit | Heat was Σ(value × VaR) / Σ value, the average VaR of the names held. One $2k position at 7% VaR in a $100k account read **7%** and halted every BUY against the 6% limit; the real heat is $140 / $100,000 = **0.14%**. | Divided by paper-ledger account equity (the unit `MAX_PORTFOLIO_HEAT` and the order-time gate use); unknown equity → NaN. |
+| Missing HMM / MetaLabeler read as "yes" | No HMM opinion gave a regime multiplier of 1.0 (full size); a registered MetaLabeler that crashed gave 1.0 and bypassed the hard gate. | **Operator decision:** new BUYs size at 0 (`SizingDecision.unmeasured_inputs` names the gap). Exits, holds and RISK REDUCE never read this weight. The cold-start probe already refuses a NaN. |
+| Daily loss limit never ran | The paper pipeline built its `RiskContext` without a start-of-day equity, so the check always passed. | **Operator decision:** `execution/start_of_day_equity.py` saves the first finite equity of each ET session (atomic, never on a synthetic cycle); a BUY fails closed without it. SELLs pass. |
+| Estimated marks | A position with no live quote is valued at cost, so its P&L reads 0: an invented "no loss". | Position-size and heat checks block BUYs while any position's mark is estimated. |
+| Unknown cost basis | `max(0.01, cost)` priced a $0-basis holding at $100 as **+999,900%**, flipping a BUY to HOLD. | Unknown gain (None); the gain/loss rules don't fire. |
+| Paper P&L ignored entry costs | Buy 100 @ $100 ($5.50 costs), sell 100 @ $100 ($5.79): recorded −$5.79 / 0.0% instead of **−$11.29 / −0.1129%**. | Entry fees carried on the position and prorated into the close; the Kelly bridge row gets the net exit price. NaN qty/price/fees refused. |
 
-## Area 4 — validation
+Review notes (merged by hand): every new risk-gate block sits after the SELL
+early-return; the Robinhood queue and flatten proposal skip account-level
+checks, so the start-of-day rule doesn't touch them; the advisory (live-queue)
+path does pass the HMM probability (`pipeline/advisory_inputs.py`), so only
+single-symbol views without a macro DTO show a zero size; a refused Kelly-bridge
+row rolls back only its SAVEPOINT, never the paper close itself.
 
-_Pending: the area 4 agent's report._
+## Area 4 — validation (changes validation numbers, not the gate rules)
+
+| Bug | Worked example | Fix |
+|---|---|---|
+| Overlapping returns annualized as daily | `lgbm_ranker`'s observations are 21-day returns sampled every 5 days. Annualizing with 252 inflates Sharpe by √21 ≈ 4.6× (with the sampling interval, ~2.1×), and 105 overlapping observations count as 105 independent ones in DSR. | An adapter declares `return_horizon_days` / `sampling_step_days`: annualize with 252/h, charge h days of cost per observation, DSR T = T·step/h (105 → 25), MaxDD on overlapping cohorts. Undeclared strategies are byte-identical. |
+| Invented leg returns | `lgbm_ranker`'s long/short legs were rank × 0.02. | Real forward returns. |
+| DSR's T counted rows | A (date, ticker) panel of 60 dates × 4 names counted T = 240. | T = unique dates (also for a panel flattened to repeated dates). |
+| Backfill bridge sign | The target already means "direction was right", so multiplying by the signal's sign again scored every **correct short as −1**. | Outcome = 2y − 1, one value per date. |
+| Family-wise DSR on placeholder moments | Strategies were deflated with generic skew/kurtosis, and a single-trial `return 1.0` DSR entered Benjamini–Hochberg as p = 0 (always "significant"). | Each strategy's real `dsr_inputs`; shortcut DSRs are "not tested" (None). |
+| Stand-ins | dsr 0.0 / pbo 1.0 / hit rate 0.0 / AUC 0.5 on empty results. | NaN / null; the gate still fails closed on NaN. |
+
+### Follow-ups found while merging
+
+- **Registry path** (`train_lgbm.compute_cpcv_metrics`, feeds `ml/registry.yaml`'s
+  `deployable`) had the same √21 annualization; it now passes the panel's
+  horizon, step and `freq = 252/h`. Takes effect on the next re-train.
+- **Purge windows leaked.** Backfill labels are `prices.shift(-h)`: h
+  *trading* days. Both CPCV callers ended each event h *calendar* days later,
+  about 30% too early (30 trading days ≈ 42 calendar days), so training rows
+  whose labels overlapped the test window survived the purge.
+  `trading_day_event_ends` uses the real price calendar.
+- **One Sortino formula.** Seven implementations used `std()` of the losses
+  (constant −1% losses read as zero risk), an average over down days only, or
+  `inf` when nothing lost. All now call `validation.metrics.sortino_ratio`.
+  Two strategies trade on it (`sortino_drawdown`, `signal_replay_balanced_blend`),
+  so their replays validated a different Sortino from the live one: PENDING re-run.
+- **SNEQR mixed periods** (`sector_quality_rank`'s EDGAR inputs): a Q3 10-Q
+  gave a 3-month net income minus a 9-month cash flow. Worked example: true FY
+  accrual ratio −0.0167, old read **+0.0333 (opposite sign)**. Now one shared
+  twelve-month period. PENDING re-run.
+- WFE returned 0.0 / a capped 1.0 when undefined (now NaN / inf); the CPCV
+  report annualized with a hard-coded 252; DSR used normal moments when it
+  couldn't measure them (now NaN → gate fails closed).
 
 ## Verification
 
@@ -97,9 +142,20 @@ _Pending: `make local-ci` on the combined branch._
 
 ## Operator follow-ups
 
-- Restart the daemon after merge so the running process picks up the fixes.
-- Re-run the affected validations (needs network): at least `lgbm_ranker`
-  and the dividend strategies; the validation area lists the full set.
-- Optionally re-run `scripts/backfill_edgar_fundamentals.py` so old EDGAR rows
-  get TTM values (the migration only fixes the D/E scale), and regenerate the
-  frozen EDGAR test fixture.
+1. **Restart the daemon** after merge so the running process picks up the fixes.
+2. **Watch the first cycles for zero-sized BUYs.** With the fail-closed rules,
+   a cycle where the HMM didn't produce a probability, a MetaLabeler crashed,
+   the start-of-day equity file is missing, or any paper position has no live
+   quote sizes/blocks every new BUY (exits still run). The log says which:
+   `size_position: ... unmeasured`, `start-of-day equity unavailable`, `have
+   no live mark`. That is the intended behaviour, but if it happens every
+   cycle the freeze's trade count will stall.
+3. **Re-run the affected validations** (needs network):
+   ```
+   python -m scripts.refresh_validations --strategies lgbm_ranker sortino_drawdown signal_replay_balanced_blend sector_quality_rank
+   python -m scripts.refresh_validations --workers 4   # rewrites dsr_inputs and the BH "not tested" flags for every strategy
+   python scripts/train_lgbm.py                        # re-computes the registry row with the horizon fix
+   ```
+4. Optionally re-run `scripts/backfill_edgar_fundamentals.py` so old EDGAR rows
+   get TTM values (the migration only fixed the D/E scale), and regenerate the
+   frozen EDGAR test fixture.
