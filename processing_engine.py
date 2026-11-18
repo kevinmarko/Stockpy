@@ -31,8 +31,10 @@ from settings import settings
 def _finite_or_none(v) -> Optional[float]:
     """``float(v)`` when ``v`` is a measured finite number, else None.
 
-    Single module-level helper (reuses ``FundamentalDataDTO.is_reported``) for
-    the fundamentals price selection and the short-interest proxy.
+    The one finiteness rule for this module (``FundamentalDataDTO.is_reported``:
+    None/NaN/inf/bool and unparseable values are "not measured"; a bool is a
+    flag, not a measurement). ``_finite_or_nan`` wraps it for the indicator
+    reads, so the two cannot drift apart.
     """
     return float(v) if FundamentalDataDTO.is_reported(v) else None
 
@@ -45,13 +47,8 @@ def _finite_or_nan(value) -> float:
     the series is shorter than the window) is "not measured", never a
     plausible-looking 0.0 / 50.0 (CONSTRAINT #4). Never raises.
     """
-    if value is None or isinstance(value, bool):
-        return float("nan")
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return float("nan")
-    return f if math.isfinite(f) else float("nan")
+    f = _finite_or_none(value)
+    return float("nan") if f is None else f
 
 
 class ProcessingEngine:

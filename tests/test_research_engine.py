@@ -183,6 +183,14 @@ class TestDividendPaybackHorizonKnownAnswer:
     def test_measured_non_payer_keeps_the_never_pays_back_sentinel(self, engine):
         assert engine.calculate_dividend_payback_horizon(100.0, 0.0, 0.05) == 99.0
 
+    def test_payback_exactly_in_year_40_is_40(self, engine):
+        # g=0, price=40, div=1: cumulative = year -> first >= 40 at year 40.
+        assert engine.calculate_dividend_payback_horizon(40.0, 1.0, 0.0) == 40.0
+
+    def test_payback_beyond_cap_is_no_payback_sentinel_not_40(self, engine):
+        # price=41 needs 41 years: distinct from "exactly year 40".
+        assert engine.calculate_dividend_payback_horizon(41.0, 1.0, 0.0) == engine.DPH_NO_PAYBACK == 99.0
+
 
 # =============================================================================
 # Topic 26 — calculate_leverage_distress_factor

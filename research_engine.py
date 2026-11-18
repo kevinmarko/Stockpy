@@ -28,6 +28,12 @@ class AdvancedResearchEngine:
     State-of-the-art analytical engine. Vectorizes and calculates metrics 21-30 
     to protect and optimize a credit-sensitive portfolio.
     """
+
+    # Dividend Payback Horizon: years tested (1..cap inclusive) and the
+    # sentinel for "does not pay back" (non-positive dividend, or not
+    # recovered within the cap).
+    DPH_HORIZON_CAP_YEARS = 40
+    DPH_NO_PAYBACK = 99.0
     
     def __init__(self, risk_free_rate: float = 0.0425, real_yield: float = 0.0215):
         self.risk_free_rate = risk_free_rate
@@ -144,6 +150,12 @@ class AdvancedResearchEngine:
         mismatch auto-correction" (``annual_div > price*0.5`` -> rescale as a
         percent) was removed: callers pass dollars, so it corrupted every
         high-yield input (a $6 dividend on a $10 stock became $0.60).
+
+        Horizon: years 1..``DPH_HORIZON_CAP_YEARS`` (40) inclusive are tested,
+        so 40.0 means "pays back exactly in year 40". A payer that has not
+        recovered the price by then returns ``DPH_NO_PAYBACK`` (99.0), the
+        same "does not pay back (within the horizon)" sentinel used for a
+        non-positive dividend. The column is display-only.
         """
         def _measured(x) -> bool:
             try:
@@ -154,19 +166,22 @@ class AdvancedResearchEngine:
         if not (_measured(price) and _measured(annual_div) and _measured(dgr_5y)):
             return float("nan")
         if annual_div <= 0 or price <= 0:
-            return 99.0 # Infinite horizon fallback
+            return self.DPH_NO_PAYBACK  # Infinite horizon fallback
             
         g = max(-0.2, min(0.15, dgr_5y)) # Clamp growth rate between -20% and +15%
         cumulative_payout = 0.0
         current_div = annual_div
         
-        for year in range(1, 40): # Cap testing horizon at 40 years
+        for year in range(1, self.DPH_HORIZON_CAP_YEARS + 1):  # years 1..cap inclusive
             current_div = current_div * (1.0 + g)
             cumulative_payout += current_div
             if cumulative_payout >= price:
                 return float(year)
-                
-        return 40.0
+
+        # Measured payer whose cumulative dividends do not recover the price
+        # within the cap: same "does not pay back" sentinel as a non-positive
+        # dividend, so a returned 40.0 always means "pays back in year 40".
+        return self.DPH_NO_PAYBACK
 
     # =============================================================================
     # METRICS 26-30: RISK PROPAGATION AND MICROSTRUCTURES

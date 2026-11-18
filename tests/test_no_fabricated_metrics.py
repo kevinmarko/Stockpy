@@ -227,9 +227,11 @@ class TestDividendPaybackHorizon:
         result_at_clamp = research_engine.calculate_dividend_payback_horizon(100.0, 5.0, 0.20)
         assert math.isclose(result_extreme, result_at_clamp, rel_tol=1e-9)
 
-    def test_deep_negative_growth_hits_forty_year_cap(self, research_engine):
+    def test_deep_negative_growth_is_no_payback_within_cap(self, research_engine):
+        # Not recovered within the 40-year cap -> the 99.0 "does not pay back"
+        # sentinel (40.0 is reserved for "pays back exactly in year 40").
         result = research_engine.calculate_dividend_payback_horizon(10_000.0, 1.0, -5.0)
-        assert result == 40.0
+        assert result == research_engine.DPH_NO_PAYBACK == 99.0
 
 
 class TestLeverageDistressFactor:
