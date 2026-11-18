@@ -126,6 +126,9 @@ def base_kwargs(**overrides):
         market_returns=None,
         sector="Technology",
         company_name="Test Co",
+        # Pin the trailing-dividend window's anchor so the 2025 fixture
+        # dividends stay inside it regardless of the wall clock.
+        now=pd.Timestamp("2025-11-01"),
     )
     kwargs.update(overrides)
     return kwargs
@@ -351,6 +354,73 @@ class TestNaNDiscipline:
         res = compute_fundamentals(**base_kwargs(dividends=None))
         assert math.isnan(res["dividendYield"])
         assert res["dividendYield"] != 0.0
+
+    def test_dividend_yield_nan_when_dividend_series_is_empty(self):
+        res = compute_fundamentals(**base_kwargs(dividends=pd.Series(dtype=float)))
+        assert math.isnan(res["dividendYield"])
+
+
+# --------------------------------------------------------------------------- #
+# 5b. Trailing dividend window is anchored at NOW, not at the last payment.
+# --------------------------------------------------------------------------- #
+class TestDividendWindowAnchoredAtNow:
+    # Quarterly 0.50 paid through March 2024, then suspended: 2.00 in the
+    # year ending at the LAST payment. The bug anchored the 365-day window
+    # there, so at a $20 price in Nov 2026 it reported 2.00 / 20 = 10%.
+    _SUSPENDED = pd.Series(
+        [0.5, 0.5, 0.5, 0.5],
+        index=pd.to_datetime(["2023-06-15", "2023-09-15", "2023-12-15", "2024-03-15"]),
+    )
+
+    def test_suspended_dividend_is_measured_zero_not_stale_ten_percent(self):
+        res = compute_fundamentals(**base_kwargs(
+            price=20.0, dividends=self._SUSPENDED, now=pd.Timestamp("2026-11-18"),
+        ))
+        assert res["dividendYield"] == 0.0
+        assert not math.isnan(res["dividendYield"])
+
+    def test_same_history_inside_window_still_yields(self):
+        # Anchored at 2024-04-01 all four payments are inside the window:
+        # 2.00 / 20 = 0.10 (a fraction).
+        res = compute_fundamentals(**base_kwargs(
+            price=20.0, dividends=self._SUSPENDED, now=pd.Timestamp("2024-04-01"),
+        ))
+        assert res["dividendYield"] == pytest.approx(0.10)
+
+    def test_partial_window_counts_only_recent_payments(self):
+        # Anchored at 2024-10-01 the window is (2023-10-02, 2024-10-01]:
+        # Dec-2023 + Mar-2024 = 1.00 -> 1.00 / 20 = 0.05.
+        res = compute_fundamentals(**base_kwargs(
+            price=20.0, dividends=self._SUSPENDED, now=pd.Timestamp("2024-10-01"),
+        ))
+        assert res["dividendYield"] == pytest.approx(0.05)
+
+    def test_future_dated_rows_are_excluded(self):
+        # A row dated after `now` must not count (window is (now-365d, now]).
+        div = pd.Series([1.0, 9.0], index=pd.to_datetime(["2025-06-01", "2026-01-01"]))
+        res = compute_fundamentals(**base_kwargs(
+            price=100.0, dividends=div, now=pd.Timestamp("2025-11-01"),
+        ))
+        assert res["dividendYield"] == pytest.approx(0.01)
+
+    def test_tz_aware_index_like_yfinance(self):
+        # yfinance dividend indexes are tz-aware (America/New_York).
+        div = self._SUSPENDED.copy()
+        div.index = div.index.tz_localize("America/New_York")
+        res = compute_fundamentals(**base_kwargs(
+            price=20.0, dividends=div, now=pd.Timestamp("2026-11-18", tz="UTC"),
+        ))
+        assert res["dividendYield"] == 0.0
+        res = compute_fundamentals(**base_kwargs(
+            price=20.0, dividends=div, now=pd.Timestamp("2024-04-01"),
+        ))
+        assert res["dividendYield"] == pytest.approx(0.10)
+
+    def test_default_now_is_wall_clock(self):
+        # No `now` passed: a series whose last payment is >1y ago reads 0.0.
+        kwargs = base_kwargs(price=20.0, dividends=self._SUSPENDED)
+        kwargs.pop("now")
+        assert compute_fundamentals(**kwargs)["dividendYield"] == 0.0
 
 
 # --------------------------------------------------------------------------- #
