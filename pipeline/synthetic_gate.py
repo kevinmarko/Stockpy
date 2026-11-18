@@ -10,8 +10,9 @@ How it works
 ------------
 * ``AsyncDataFetchStep`` (``pipeline/production_steps.py``) resolves the
   cycle's engine and calls ``data_engine.is_synthetic_provider(engine)``. When
-  it is synthetic, or when the price fetch came back empty and the step fell
-  back to ``MockDataEngine``, it calls :func:`mark_cycle_synthetic`, which sets
+  it is synthetic, when the price fetch came back empty and the step fell
+  back to ``MockDataEngine``, or when every fetched bar frame is stale (the
+  vendor top-up failed for all of them), it calls :func:`mark_cycle_synthetic`, which sets
   ``ctx.context_extras["data_is_synthetic"] = True`` plus a reason, logs one
   CRITICAL line and sends one deduplicated CRITICAL alert.
 * Every step that writes durable or outward output reads the flag through
@@ -67,6 +68,11 @@ REASON_MOCK_ENGINE = "mock_engine"
 #: The real engine returned no price data and the step fell back to
 #: ``MockDataEngine`` (a market-data outage).
 REASON_EMPTY_PRICE_FETCH = "empty_price_fetch"
+#: Every bar frame the cycle fetched is stale: the due top-up failed for every
+#: symbol (a vendor outage), so each frame ends on its last cached bar
+#: (``df.attrs["stale_last_bar_date"]``). The data is real but out of date, and
+#: nothing in it is current, so the cycle is gated like a synthetic one.
+REASON_ALL_BARS_STALE = "all_bars_stale"
 
 #: ``send_alert`` dedup key, stable for the condition (not the cycle), so a
 #: deployment stuck on synthetic data alerts once per dedup window.
@@ -85,11 +91,16 @@ _REASON_TEXT = {
         "the price fetch came back empty (market-data outage) and the cycle "
         "fell back to MockDataEngine"
     ),
+    REASON_ALL_BARS_STALE: (
+        "every symbol's price bars are stale (the vendor top-up failed for "
+        "all of them), so no current price data reached the cycle"
+    ),
 }
 
 _REMEDY_TEXT = {
     REASON_MOCK_ENGINE: "Set FRED_API_KEY and restart the daemon (the engine is built once at start).",
     REASON_EMPTY_PRICE_FETCH: "Check market-data connectivity (FMP / yfinance) and the daemon log.",
+    REASON_ALL_BARS_STALE: "Check market-data connectivity (FMP / yfinance) and the daemon log.",
 }
 
 #: What a synthetic cycle does not write. Kept in one place so the log line,
@@ -135,8 +146,15 @@ def synthetic_progress_message(reason: Optional[str]) -> str:
 
 
 def _alert_message(reason: Optional[str]) -> str:
+    # An all-stale cycle ran on real (but old) bars; it is only *treated* as
+    # synthetic so nothing durable is written.
+    lead = (
+        "Pipeline cycle treated as synthetic (no current price data)"
+        if reason == REASON_ALL_BARS_STALE
+        else "Pipeline cycle ran on SYNTHETIC data"
+    )
     return (
-        f"Pipeline cycle ran on SYNTHETIC data: {describe_reason(reason)}. "
+        f"{lead}: {describe_reason(reason)}. "
         f"Nothing was written this cycle (no {SKIPPED_OUTPUTS}); the previous "
         f"files stay in place. {_REMEDY_TEXT.get(str(reason), '')}".rstrip()
     )

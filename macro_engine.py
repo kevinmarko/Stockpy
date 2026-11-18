@@ -10,6 +10,7 @@
 import copy
 import logging
 import datetime
+import math
 from typing import Dict, Any, FrozenSet, Optional, List, Tuple
 import numpy as np
 import pandas as pd
@@ -18,7 +19,7 @@ import pandera.pandas as pa
 from pandera.typing import Series, DateTime
 
 # Core project imports
-from data_engine import DataEngine
+from data_engine import DataEngine, fred_latest_observation, fred_series
 from dto_models import MacroEconomicDTO
 from regime.hmm_regime import HMMRegimeDetector, build_feature_matrix
 
@@ -45,7 +46,15 @@ class MacroDataSchema(pa.DataFrameModel):
     date: Series[DateTime] = pa.Field(nullable=False)
     yield_curve_10y_2y: Series[float] = pa.Field(nullable=False)
     high_yield_oas: Series[float] = pa.Field(ge=0.0, nullable=False)
-    sahm_rule_indicator: Series[float] = pa.Field(ge=0.0, nullable=False)
+    # No lower bound (2026-11-18): FRED's SAHMREALTIME compares the current
+    # 3-month average against the minimum of the PREVIOUS 12 months, so it is
+    # legitimately negative while unemployment is falling (265 of its 802
+    # monthly readings 1959-12..2026-10, incl. 2026-07 -0.03, 2026-08 -0.07).
+    # The old ge=0.0 was harmless only because the Sahm read used to return
+    # the series' 1960-04 row (0.03); reading the latest value made it a
+    # cycle-crashing SchemaError on a real reading. NaN is still rejected
+    # (nullable=False).
+    sahm_rule_indicator: Series[float] = pa.Field(nullable=False)
     market_regime: Series[str] = pa.Field(isin=["RISK ON", "NEUTRAL", "RECESSION", "CREDIT EVENT"])
     # True when one or more of the FRED series this classification depends on
     # (T10Y2Y / BAMLH0A0HYM2) was absent from the input macro_raw dict for this
@@ -107,10 +116,29 @@ def macro_killswitch_data_unavailable(
     ``getattr(de, "last_macro_raw_fabricated_keys", frozenset())`` after a
     plain ``fetch_macro_raw()`` call). Default ``frozenset()`` reproduces
     every pre-existing call site's behavior exactly.
+
+    A present value that is not a finite number also counts as unavailable
+    (2026-11-18): fredapi turns FRED's unpublished ``'.'`` observation (a
+    market holiday, a skipped release) into NaN, and every comparison
+    against NaN is False, so a NaN VIX/OAS/curve used to fall through
+    ``killSwitch`` / ``_rules_based_regime`` to "RISK ON" as if it were a
+    real calm reading.
     """
     if any(k in fabricated_keys for k in keys):
         return True
-    return any(k not in macro_raw or macro_raw.get(k) is None for k in keys)
+    return any(_finite_float_or_none(macro_raw.get(k)) is None for k in keys)
+
+
+def _finite_float_or_none(value: Any) -> Optional[float]:
+    """``float(value)`` when it is a finite number, else None (missing,
+    None, NaN/inf, or not convertible to a number). Never raises."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 # ==============================================================================
@@ -317,33 +345,54 @@ class MacroEngine:
             logger.warning("FRED API is not active. Using default Sahm Rule fallback.")
             return fallback_val, True
 
+        fred = self.data_engine.fred
         try:
-            # Dual-path verification: First try to fetch the pre-computed FRED Sahm indicator
+            # Dual-path verification: First try to fetch the pre-computed FRED
+            # Sahm indicator -- its NEWEST finite observation (2026-11-18 fix:
+            # the old get_series('SAHMREALTIME', limit=5) read the series'
+            # first five rows, 1959-60, because FRED sorts ascending by
+            # default, and since that always succeeded the UNRATE path below
+            # was never reached). Bounded by FRED_REQUEST_TIMEOUT_SECONDS
+            # inside the helper; raises when the 12-month window holds no
+            # finite value, which falls through to the UNRATE computation.
             try:
-                sahm_series = self.data_engine.fred.get_series('SAHMREALTIME', limit=5)
-                if sahm_series is not None and not sahm_series.empty:
-                    return float(sahm_series.iloc[-1]), False
+                value, _ = fred_latest_observation(fred, 'SAHMREALTIME', n=12)
+                return value, False
             except Exception as e:
                 logger.debug(f"Direct SAHMREALTIME fetch omitted: {e}. Computing manually.")
 
-            # Fallback to computing from UNRATE series history
-            unrate_series = self.data_engine.fred.get_series('UNRATE')
+            # Fallback to computing from UNRATE series history (full series,
+            # ascending, bounded by FRED_REQUEST_TIMEOUT_SECONDS).
+            unrate_series = fred_series(fred, 'UNRATE')
             if unrate_series is None or unrate_series.empty:
                 return fallback_val, True
 
-            # Sort index just in case of order issues
-            unrate_series = unrate_series.sort_index()
-
             # Calculate 3-month moving average
             ma3 = unrate_series.rolling(window=3).mean()
-            # Find the minimum ma3 over the previous 12 months
-            min_ma3 = ma3.rolling(window=12).min()
+            # Minimum ma3 over the PREVIOUS 12 months (t-12..t-1), as FRED's
+            # SAHMREALTIME defines it -- shift(1) keeps the current month out
+            # of its own window (2026-11-18 review fix: the unshifted window
+            # t-11..t could never go negative and missed a low exactly 12
+            # months back, understating a rise). Needs 15 monthly rows; fewer
+            # leave the result NaN, which fails closed below.
+            min_ma3 = ma3.shift(1).rolling(window=12).min()
 
             if ma3.empty or min_ma3.empty:
                 return fallback_val, True
 
-            sahm_indicator = ma3.iloc[-1] - min_ma3.iloc[-1]
-            return float(sahm_indicator), False
+            sahm_indicator = float(ma3.iloc[-1] - min_ma3.iloc[-1])
+            if not math.isfinite(sahm_indicator):
+                # An unpublished UNRATE month (NaN, e.g. FRED's '.' for
+                # 2025-10) anywhere in the last 15 months makes the
+                # windowed indicator NaN. A NaN is not a reading: report the
+                # fallback so the caller fails closed (data_unavailable).
+                logger.warning(
+                    "Sahm Rule from UNRATE is not computable (non-finite "
+                    "result: a missing UNRATE observation in the rolling "
+                    "window). Using fallback: %s", fallback_val,
+                )
+                return fallback_val, True
+            return sahm_indicator, False
 
         except Exception as e:
             logger.error(f"Failed to calculate Sahm Rule from FRED: {e}. Using fallback: {fallback_val}")
@@ -382,8 +431,15 @@ class MacroEngine:
             macro_raw, keys=REGIME_CRITICAL_MACRO_KEYS, fabricated_keys=fabricated_keys,
         )
 
-        yield_curve = float(macro_raw.get('T10Y2Y', 0.5))
-        credit_spread = float(macro_raw.get('BAMLH0A0HYM2', 3.5))
+        # A non-finite or non-numeric reading is handled exactly like a
+        # missing key (2026-11-18): data_unavailable above is already True for
+        # it, and the frame's numeric columns are non-nullable, so it carries
+        # the same flagged placeholder a missing key always has instead of a
+        # NaN that would raise a SchemaError and crash the cycle.
+        _yield_curve = _finite_float_or_none(macro_raw.get('T10Y2Y'))
+        _credit_spread = _finite_float_or_none(macro_raw.get('BAMLH0A0HYM2'))
+        yield_curve = 0.5 if _yield_curve is None else _yield_curve
+        credit_spread = 3.5 if _credit_spread is None else _credit_spread
 
         # Determine Market Regime with relaxed thresholds and compound logic
         if (yield_curve < -0.25 and credit_spread > 6.0) or sahm_rule_val >= 0.6:

@@ -26,12 +26,26 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
+import data.historical_store as hs
 from data.historical_store import HistoricalStore, _DF_COLUMNS
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Helpers — bars (Phase 1)
 # ─────────────────────────────────────────────────────────────────────────────
+
+# get_bars' lookback is a CALENDAR-day window measured from the wall clock;
+# tests that pin the store's clock seam to a fixed date read with a window
+# wide enough to include that date for decades.
+_WIDE_LOOKBACK_DAYS = 20_000
+
+
+def _et(day, hour: int, minute: int = 0) -> datetime:
+    """A tz-aware America/New_York datetime on *day* -- the shape
+    ``data.historical_store._now_et`` returns (monkeypatch it with this)."""
+    d = pd.Timestamp(day)
+    return datetime(d.year, d.month, d.day, hour, minute, tzinfo=hs._SENTIMENT_ET)
+
 
 def _make_ohlcv(n: int, *, end: pd.Timestamp | None = None) -> pd.DataFrame:
     """Return a synthetic OHLCV DataFrame with *n* business-day rows ending at *end*.
@@ -285,15 +299,19 @@ class TestGetBars:
         db = str(tmp_path / "test.db")
         store = HistoricalStore(db_path=db)
 
-        # Seed the DB with rows ending 5 business days ago so max_date is recent.
-        five_days_ago = pd.Timestamp.now().normalize() - pd.offsets.BDay(5)
-        df_seed = _make_ohlcv(200, end=five_days_ago)
+        # One consistent vendor series ending today. Seed the DB with all but
+        # its last 5 business days so max_date is recent; the delta is the
+        # same series' tail, so the overlapping dates agree and the
+        # adjustment-drift check (see test_historical_store_integrity_fixes)
+        # has no reason to re-backfill.
+        full = _make_ohlcv(205)
+        df_seed = full.iloc[:-5]
         store._upsert_bars("AAPL", df_seed, source="yfinance")
 
         assert store.latest_bar_date("AAPL") is not None
 
         # Delta: only a tiny frame for the missing days.
-        df_delta = _make_ohlcv(7)  # ends today
+        df_delta = full.tail(7)  # ends today
         provider = _make_provider(df_delta)
 
         result = store.get_bars("AAPL", lookback_days=250, provider=provider)
@@ -352,31 +370,33 @@ class TestGetBars:
             ).fetchone()[0]
         assert count == len(df)  # no duplicates
 
-    def test_up_to_date_skips_provider(self, tmp_path):
-        """If max_date == today, the network round-trip is skipped entirely."""
+    def test_up_to_date_skips_provider(self, tmp_path, monkeypatch):
+        """If max_date == today AND today's bar was stored after the close
+        (so it is final), the network round-trip is skipped entirely.
+
+        A bar stored before the 16:30 ET final cutoff is an in-progress bar
+        that a write-mode store refreshes instead -- pinned in
+        tests/test_historical_store_integrity_fixes.py. The clock is pinned
+        via the module seam (``_now_et``) so this does not depend on the wall
+        clock: a Wednesday session, bar stored at 16:45 ET, read at 17:30 ET.
+        """
         db = str(tmp_path / "test.db")
         store = HistoricalStore(db_path=db)
 
-        # Seed with rows ending exactly on today's *calendar* date. Note:
-        # _make_ohlcv() uses pd.bdate_range, which rolls back to the prior
-        # business day when today is a weekend/holiday — that would seed a
-        # max_date short of "today" and defeat the up-to-date check this
-        # test exists to exercise. Build the frame directly so the last row
-        # always lands on today regardless of what day of the week it is.
-        today = pd.Timestamp.now().normalize()
-        df_today = _make_ohlcv(9)
-        df_today = pd.concat([
-            df_today,
-            _make_ohlcv(1, end=today).set_axis([today]),
-        ])
-        store._upsert_bars("AAPL", df_today, source="yfinance")
+        today = pd.Timestamp("2026-11-18")  # Wednesday, an NYSE session
+        monkeypatch.setattr(hs, "_now_et", lambda: _et(today, 16, 45))
+        store._upsert_bars("AAPL", _make_ohlcv(10, end=today), source="yfinance")
         assert store.latest_bar_date("AAPL").normalize() == today
 
-        provider = _make_provider(_make_ohlcv(10))
-        store.get_bars("AAPL", lookback_days=30, provider=provider)
+        monkeypatch.setattr(hs, "_now_et", lambda: _et(today, 17, 30))
+        provider = _make_provider(_make_ohlcv(10, end=today))
+        # Calendar-day window wide enough that the pinned date stays inside
+        # it whenever the suite runs (_read_from_db's cutoff is wall-clock).
+        result = store.get_bars("AAPL", lookback_days=_WIDE_LOOKBACK_DAYS, provider=provider)
 
         # Provider must NOT be called — we're already up to date.
         assert provider.get_intraday_bars.call_count == 0
+        assert result.index[-1] == today
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1626,22 +1646,28 @@ class TestReadonlyMode:
 # genuinely caching; see tests below for what's actually pinned now.
 
 class TestReadonlyGetBarsFallsBackToLive:
-    def test_readonly_store_with_a_fully_fresh_cache_needs_no_write(self, tmp_path):
-        """When the cache already ends today, get_bars() skips the provider
-        entirely (see TestGetBars.test_up_to_date_skips_provider) -- no top-up
-        write is needed, so THIS case works perfectly fine readonly."""
+    def test_readonly_store_with_a_fully_fresh_cache_needs_no_write(self, tmp_path, monkeypatch):
+        """When the cache already ends with today's FINAL bar (stored after
+        the 16:30 ET cutoff), get_bars() skips the provider entirely (see
+        TestGetBars.test_up_to_date_skips_provider) -- no top-up write is
+        needed, so THIS case works perfectly fine readonly. (A readonly store
+        also never refreshes an in-progress bar -- pinned in
+        tests/test_historical_store_integrity_fixes.py.) Clock pinned via the
+        module seam so the result does not depend on wall time."""
         db = str(tmp_path / "t.db")
+        today = pd.Timestamp("2026-11-18")  # Wednesday, an NYSE session
+        monkeypatch.setattr(hs, "_now_et", lambda: _et(today, 16, 45))
         writer = HistoricalStore(db_path=db)
-        today = pd.Timestamp.now().normalize()
-        df_today = pd.concat([_make_ohlcv(9), _make_ohlcv(1, end=today).set_axis([today])])
-        writer._upsert_bars("AAPL", df_today, source="yfinance")
+        writer._upsert_bars("AAPL", _make_ohlcv(10, end=today), source="yfinance")
 
+        monkeypatch.setattr(hs, "_now_et", lambda: _et(today, 18, 0))
         reader = HistoricalStore(db_path=db, readonly=True)
-        live_provider = _make_provider(_make_ohlcv(5))
-        result = reader.get_bars("AAPL", lookback_days=30, provider=live_provider)
+        live_provider = _make_provider(_make_ohlcv(5, end=today))
+        result = reader.get_bars("AAPL", lookback_days=_WIDE_LOOKBACK_DAYS, provider=live_provider)
 
         assert live_provider.get_intraday_bars.call_count == 0  # served from cache
         assert not result.empty
+        assert result.index[-1] == today
 
     def test_readonly_store_with_a_stale_cache_falls_back_to_live(self, tmp_path):
         """When the cache is STALE (ends days ago), a top-up write is genuinely

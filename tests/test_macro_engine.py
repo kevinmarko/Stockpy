@@ -39,16 +39,29 @@ from macro_engine import (
 # ============================================================================
 
 class _FakeFred:
-    """Minimal stand-in for fredapi.Fred with a controllable get_series."""
+    """Stand-in for fredapi.Fred whose get_series honours FRED's
+    series/observations semantics: rows ascending by date unless
+    ``sort_order='desc'``, and ``limit`` applied AFTER that ordering (so
+    ``limit=1`` with the default order is the OLDEST row, as on real FRED)."""
 
     def __init__(self, series_map=None, raise_on=None):
         self._series_map = series_map or {}
         self._raise_on = raise_on or set()
 
-    def get_series(self, series_id, limit=None):
+    def get_series(self, series_id, observation_start=None, observation_end=None, **kwargs):
         if series_id in self._raise_on:
             raise RuntimeError(f"FRED unavailable for {series_id}")
-        return self._series_map.get(series_id, pd.Series(dtype=float))
+        series = self._series_map.get(series_id, pd.Series(dtype=float)).sort_index()
+        if kwargs.get("sort_order", "asc") == "desc":
+            series = series.iloc[::-1]
+        if kwargs.get("limit") is not None:
+            series = series.iloc[: int(kwargs["limit"])]
+        return series
+
+
+def _monthly(values, end="2026-10-01"):
+    """A month-start-dated series ending at *end* (oldest row first)."""
+    return pd.Series(values, index=pd.date_range(end=end, periods=len(values), freq="MS"))
 
 
 class _FakeEngineWithFred:
@@ -77,7 +90,7 @@ class TestCalculateSahmRule:
         assert me.calculate_sahm_rule(fallback_val=0.0) == 0.0
 
     def test_direct_sahmrealtime_series_is_used_when_available(self):
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.35])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.35])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         assert me.calculate_sahm_rule() == 0.35
 
@@ -129,7 +142,7 @@ class TestCalculateSahmRuleDetailed:
         assert used_fallback is True
 
     def test_direct_sahmrealtime_series_reports_fallback_not_used(self):
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.35])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.35])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         value, used_fallback = me._calculate_sahm_rule_detailed()
         assert value == 0.35
@@ -168,7 +181,7 @@ class TestCalculateSahmRuleDetailed:
         """calculate_sahm_rule() must return exactly the float half of
         _calculate_sahm_rule_detailed()'s tuple across every path above --
         the refactor must not change any existing caller's observed value."""
-        fred = _FakeFred(series_map={"SAHMREALTIME": pd.Series([0.1, 0.2, 0.44])})
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.44])})
         me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
         detailed_value, _ = me._calculate_sahm_rule_detailed()
         assert me.calculate_sahm_rule() == detailed_value == 0.44
@@ -314,11 +327,23 @@ class TestRunMacroKillswitch:
         validated = MacroDataSchema.validate(df)
         assert len(validated) == 1
 
-    def test_negative_sahm_rejected_by_schema(self, engine):
-        """sahm_rule_indicator is declared ge=0.0 in MacroDataSchema -- a
-        negative value must fail schema validation, not silently pass."""
+    def test_negative_sahm_is_a_real_reading_and_passes_schema(self, engine):
+        """FRED's SAHMREALTIME compares the current 3-month average against
+        the minimum of the PREVIOUS 12 months, so it is legitimately negative
+        while unemployment falls (2026-07 -0.03, 2026-08 -0.07). Now that the
+        snapshot reads the latest observation instead of the 1959-60 rows, a
+        ge=0.0 bound would turn that real reading into a SchemaError that
+        crashes MacroStep and the whole cycle."""
+        df = engine.run_macro_killswitch({"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0}, sahm_rule_val=-0.07)
+        assert df["sahm_rule_indicator"].iloc[0] == pytest.approx(-0.07)
+        assert df["market_regime"].iloc[0] == "RISK ON"
+        assert df["data_unavailable"].iloc[0] == False  # noqa: E712
+
+    def test_nan_sahm_rejected_by_schema(self, engine):
+        """sahm_rule_indicator stays non-nullable in MacroDataSchema -- a NaN
+        (not a reading) must fail schema validation, not silently pass."""
         with pytest.raises(Exception):
-            engine.run_macro_killswitch({"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0}, sahm_rule_val=-0.1)
+            engine.run_macro_killswitch({"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0}, sahm_rule_val=float("nan"))
 
     def test_fabricated_keys_forces_recession_despite_fully_populated_input(self, engine):
         """The populated-but-fabricated blind spot, at the run_macro_killswitch
