@@ -223,6 +223,40 @@ Agents: C-nav (Opus, cross-cutting routing/state) and C-tests (Sonnet).
     - `/regime/detail` folds into an existing regime payload if one exists.
     - Check each D2 wrapper's import weight against `tests/test_pilots_api.py:1981`.
 
+## Phase D feasibility findings (2026-11-18 research pass) — override Phase 3 above
+- **Fixed now (bug, in PR 1):** `GET /data/account` called `fetch_account_snapshot(force=False)`
+  without `allow_live_fetch=False`. With `ROBINHOOD_AUTO_REFRESH_ENABLED` and a stale snapshot,
+  a page read could start a device-approval login. It now uses the cache only, and a regression
+  test pins this.
+- **D1 changes:**
+  - DROP `/metrics/models/comparison`: it is a stub returning
+    `{"data": [], "is_synthetic": true}`.
+  - DROP `PUT /interval`: it needs `ORCHESTRATOR_DAEMON_TOKEN` on the Control API origin, and the
+    webapp already uses `PUT /automation/schedule/interval`.
+  - `/system/cron-status` is already wired via `client.ts:656`. Only render it if it isn't
+    rendered yet.
+  - KEEP `/data/account` (now login-safe), `/pilots/{id}/trades` and `/metrics/signals/registry`.
+    The registry is on the metrics origin (8604); it degrades honestly when that API isn't
+    running.
+- **D2 decisions:**
+  - `/risk/var-es`: SHIP-WITH-CACHE using `HistoricalStore(readonly=True)`, never the fetching
+    path, with a short TTL.
+  - Model drift: FOLD. It is already in `/observability/summary`.`forecast_skill_by_symbol`
+    (`decay_pct`, `decay_reason`), so only render it (Models tab).
+  - Regime detail: FOLD. It is already in `/observability/summary`.`regime`
+    (`hmm_risk_on_probability`, etc.), so render what's missing on the regime card.
+  - PIT coverage: SHIP `GET /validation/pit-coverage` (readonly `GROUP BY`).
+  - PIT audit: SHIP `GET /validation/pit-audit?symbol=&date=` (an offline single-row read).
+  - Lookahead check: DEFER. It inserts and deletes a fake row in the live DB, so it cannot be a
+    GET.
+  - Agentic holdings: SHIP `GET /agentic/holdings`, reading the JSON with `fetched_at`,
+    `age_hours` and `stale` (96 h).
+  - Structured preflight: DEFER. No run persists `--json`; the job log is text and truncated per
+    run. Revisit only if the daemon persists a JSON result.
+- The import guard (`tests/test_pilots_api.py:1938`) forbids only engine modules
+  (`processing_engine`, `strategy_engine`, …), even when imported lazily. pandas, scipy and
+  `validation.*` are allowed.
+
 ## Risks
 - Parallel agents editing `types.ts`, `client.ts` and `mock.ts`. Mitigation: B-backend owns those
   files in Phase 1. B-frontend codes against the contract in this plan and rebases on it. A-cleanup
