@@ -152,10 +152,55 @@ def is_finite_macro_value(value: Any) -> bool:
 #: t-14.
 SAHM_MIN_UNRATE_ROWS = 15
 
+#: Decimal places FRED publishes SAHMREALTIME / SAHMCURRENT with. The
+#: computed indicator is rounded to this (2026-11-18 review, F1): UNRATE has
+#: one decimal, so a true Sahm of exactly 0.50 comes out of the float
+#: arithmetic as 0.49999999999999956 (2001-06, 2003-07, 2024-07) and every
+#: ``>= 0.5`` / ``>= 0.6`` threshold read it as below the line -- failing the
+#: kill switch open on the very readings it exists for. The true value is
+#: always k/30 for an integer k, which is never within float error of a
+#: rounding midpoint (x.xx5), so the rounding is unambiguous; on the full
+#: 1985-2026 UNRATE history it reproduces FRED's SAHMCURRENT exactly.
+SAHM_DECIMALS = 2
 
-def sahm_from_unrate(unrate: pd.Series) -> float:
-    """The Sahm Rule recession indicator for the LAST row of a monthly
-    unemployment-rate series (FRED ``UNRATE``).
+
+def _unrate_on_monthly_grid(unrate: pd.Series) -> pd.Series:
+    """``unrate`` as floats, one row per calendar month.
+
+    With a ``DatetimeIndex`` the rows are placed on a contiguous month-start
+    grid from the first to the last observed month, so a month with no
+    observation (FRED's '.', or a row a cache read dropped) is a NaN row in
+    the positional Sahm windows instead of silently stretching them (F8). A
+    month observed more than once is ambiguous for a one-row-per-month
+    window and becomes NaN too (only that month: the decision is local, so
+    it cannot leak into earlier months). Undated rows (NaT) are dropped.
+
+    Any other index (a plain positional series) is taken as already one row
+    per month in ascending order, exactly as before the grid existed.
+    """
+    values = pd.to_numeric(unrate, errors="coerce").astype(float)
+    if not isinstance(values.index, pd.DatetimeIndex):
+        return values
+    index = values.index
+    if index.tz is not None:
+        index = index.tz_convert(None)
+    values = pd.Series(values.to_numpy(), index=index)
+    values = values[values.index.notna()]
+    if values.empty:
+        return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+    periods = values.index.to_period("M")
+    single = ~periods.duplicated(keep=False)
+    monthly = pd.Series(values.to_numpy()[single], index=periods[single])
+    grid = pd.period_range(periods.min(), periods.max(), freq="M")
+    monthly = monthly.reindex(grid)
+    monthly.index = grid.to_timestamp()
+    return monthly
+
+
+def sahm_series_from_unrate(unrate: pd.Series) -> pd.Series:
+    """The Sahm Rule recession indicator for EVERY row of a monthly
+    unemployment-rate series (FRED ``UNRATE``), rounded to FRED's published
+    precision (``SAHM_DECIMALS``).
 
     3-month moving average of UNRATE minus the minimum of that 3-month
     average over the PREVIOUS 12 months (t-12..t-1), as FRED's SAHMREALTIME
@@ -164,32 +209,46 @@ def sahm_from_unrate(unrate: pd.Series) -> float:
     t-11..t could never go negative and missed a low exactly 12 months back,
     understating a rise).
 
-    ``unrate`` must be one row per month in ascending date order; rows are
-    positional, so a missing month must be a NaN row, not an absent one (a
-    dropped row would silently stretch the window). Pure: no I/O, reads
-    only rows at or before the last one, so it is lookahead-free.
+    Input: a ``DatetimeIndex`` series is first put on a contiguous monthly
+    grid (``_unrate_on_monthly_grid``), and the result is indexed by month
+    start. Any other index is used positionally (one row per month,
+    ascending) and the result keeps that index.
 
-    Returns NaN -- never 0.0 or another placeholder -- when the series is
-    empty, has fewer than ``SAHM_MIN_UNRATE_ROWS`` rows, or has a non-finite
-    value (an unpublished month, FRED's '.') anywhere in the 15-row window.
-    The caller decides how NaN fails closed.
+    Each row is NaN -- never 0.0 or another placeholder -- when fewer than
+    ``SAHM_MIN_UNRATE_ROWS`` rows end there, or any month in its 15-row
+    window is missing or non-finite (an unpublished month, FRED's '.').
+
+    Pure and lookahead-free: row t reads only rows t-14..t, so changing or
+    appending later observations never changes an earlier row
+    (``tests/test_macro_engine.py`` perturbation test).
+    """
+    if unrate is None or len(unrate) == 0:
+        return pd.Series(dtype=float)
+    monthly = _unrate_on_monthly_grid(unrate)
+    ma3 = monthly.rolling(window=3).mean()
+    # Minimum ma3 over the PREVIOUS 12 months (t-12..t-1).
+    min_ma3 = ma3.shift(1).rolling(window=12).min()
+    sahm = (ma3 - min_ma3).round(SAHM_DECIMALS)
+    return sahm.where(np.isfinite(sahm.to_numpy()))
+
+
+def sahm_from_unrate(unrate: pd.Series) -> float:
+    """The Sahm Rule indicator for the LAST row of ``unrate``: the last value
+    of ``sahm_series_from_unrate`` (same grid, rounding and gap rules).
+
+    NaN when the series is empty or that last value is missing; the caller
+    decides how NaN fails closed.
 
     Shared by ``MacroEngine._calculate_sahm_rule_detailed`` (the live UNRATE
     fallback) and ``execution/macro_snapshot.py`` (the HistoricalStore cache
-    read), so both compute Sahm the same way.
+    read, when no fresh published SAHMREALTIME is cached), so both compute
+    Sahm the same way.
     """
-    if unrate is None or len(unrate) == 0:
+    series = sahm_series_from_unrate(unrate)
+    if series.empty:
         return float("nan")
-    # Calculate 3-month moving average
-    ma3 = unrate.rolling(window=3).mean()
-    # Minimum ma3 over the PREVIOUS 12 months (t-12..t-1).
-    min_ma3 = ma3.shift(1).rolling(window=12).min()
-    if ma3.empty or min_ma3.empty:
-        return float("nan")
-    sahm_indicator = ma3.iloc[-1] - min_ma3.iloc[-1]
-    if not is_finite_macro_value(sahm_indicator):
-        return float("nan")
-    return float(sahm_indicator)
+    last = series.iloc[-1]
+    return float(last) if is_finite_macro_value(last) else float("nan")
 
 
 def _finite_or_placeholder(value: Any, placeholder: float) -> float:
@@ -386,6 +445,16 @@ class MacroEngine:
 
         Thin, byte-identical delegate over _calculate_sahm_rule_detailed --
         kept for every existing caller/test that only wants the float value.
+
+        .. deprecated:: 2026-11-18
+           No production caller is left, and the plain float cannot say
+           whether ``fallback_val`` was substituted for a missing reading, so
+           a caller using it cannot fail closed. Use
+           ``_calculate_sahm_rule_detailed()`` and pass its second value to
+           ``run_macro_killswitch(..., sahm_used_fallback=...)`` /
+           ``MacroEconomicDTO(data_unavailable=...)``. Kept only for the
+           tests that still pin it (``tests/test_macro_engine.py``,
+           ``tests/test_bug_fixes.py``).
         """
         return self._calculate_sahm_rule_detailed(fallback_val)[0]
 
@@ -471,8 +540,9 @@ class MacroEngine:
         self,
         macro_raw: Dict[str, Any],
         sahm_rule_val: float,
+        fabricated_keys: Optional[FrozenSet[str]] = None,
         *,
-        fabricated_keys: FrozenSet[str] = frozenset(),
+        sahm_used_fallback: bool = False,
     ) -> pd.DataFrame:
         """
         Executes the systemic "MACRO FREEZE" / "killSwitch" logic.
@@ -492,13 +562,31 @@ class MacroEngine:
 
         ``fabricated_keys``: the set of keys in *macro_raw* known to hold a
         fabricated placeholder rather than a real reading (e.g. from
-        ``DataEngine.fetch_macro_raw_detailed()``). Default ``frozenset()``
-        reproduces every pre-existing caller's behavior exactly.
+        ``DataEngine.fetch_macro_raw_detailed()``). Default (None, read as
+        the empty set) reproduces every pre-existing caller's behavior
+        exactly.
+
+        ``sahm_used_fallback`` (2026-11-18, D3): True when *sahm_rule_val* is
+        not a reading but ``_calculate_sahm_rule_detailed``'s substituted
+        fallback (its second return value). It is folded into
+        ``data_unavailable`` like a fabricated input, and the regime is
+        forced to "RECESSION" outright: the Sahm >= 0.6 branch cannot be
+        evaluated, so no milder classification is known to be right (the
+        same answer ``MacroEconomicDTO`` gives when ``data_unavailable``). A
+        non-finite fallback value is written as the 0.0 placeholder beside
+        ``data_unavailable=True`` so the frame still validates. Default
+        False keeps every existing caller byte-identical (a NaN Sahm with
+        the flag off still fails schema validation, as before).
         """
+        if fabricated_keys is None:
+            fabricated_keys = frozenset()
         # Only T10Y2Y/BAMLH0A0HYM2 -- this function never receives VIXCLS.
         data_unavailable = macro_killswitch_data_unavailable(
             macro_raw, keys=REGIME_CRITICAL_MACRO_KEYS, fabricated_keys=fabricated_keys,
         )
+        if sahm_used_fallback:
+            data_unavailable = True
+            sahm_rule_val = _finite_or_placeholder(sahm_rule_val, 0.0)
 
         # A missing, non-finite or non-numeric value takes the placeholder
         # (2026-11-18): data_unavailable above (computed with the same
@@ -508,7 +596,11 @@ class MacroEngine:
         credit_spread = _finite_or_placeholder(macro_raw.get('BAMLH0A0HYM2'), 3.5)
 
         # Determine Market Regime with relaxed thresholds and compound logic
-        if (yield_curve < -0.25 and credit_spread > 6.0) or sahm_rule_val >= 0.6:
+        if sahm_used_fallback:
+            # The Sahm input is a placeholder: fail closed to the most
+            # conservative regime (see the docstring).
+            regime = "RECESSION"
+        elif (yield_curve < -0.25 and credit_spread > 6.0) or sahm_rule_val >= 0.6:
             regime = "RECESSION"
         elif credit_spread > 6.0:
             regime = "CREDIT EVENT"

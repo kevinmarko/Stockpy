@@ -704,3 +704,212 @@ class TestSahmFromUnrate:
         value, used_fallback = me._calculate_sahm_rule_detailed()
         assert used_fallback is False
         assert value == sahm_from_unrate(unrate)
+
+
+# ============================================================================
+# Real FRED data (public CSVs, fetched 2026-11-18): UNRATE as published, with
+# the October 2025 release FRED never published (blank in the CSV, NaN here).
+# ============================================================================
+
+#: FRED UNRATE 2023-01-01 .. 2026-10-01 (46 months; 2025-10 unpublished).
+REAL_UNRATE_2023_01_TO_2026_10 = [
+    3.5, 3.6, 3.5, 3.4, 3.6, 3.6, 3.5, 3.7, 3.7, 3.9, 3.7, 3.8,          # 2023
+    3.7, 3.9, 3.9, 3.9, 3.9, 4.1, 4.2, 4.2, 4.1, 4.1, 4.2, 4.1,          # 2024
+    4.0, 4.2, 4.2, 4.2, 4.3, 4.1, 4.3, 4.3, 4.4, float("nan"), 4.5, 4.4,  # 2025
+    4.3, 4.4, 4.3, 4.3, 4.3, 4.2, 4.1, 4.1, 4.2, 4.1,                    # 2026-01..10
+]
+#: FRED SAHMCURRENT (Sahm on current-vintage UNRATE) 2024-03 .. 2025-09.
+REAL_SAHMCURRENT_2024_03_TO_2025_09 = [
+    0.33, 0.4, 0.4, 0.43, 0.5, 0.57, 0.53, 0.4, 0.4, 0.4, 0.37, 0.3,
+    0.3, 0.3, 0.33, 0.23, 0.17, 0.13, 0.23,
+]
+#: FRED UNRATE 2000-03-01 .. 2001-06-01: FRED's published Sahm for 2001-06 is 0.50.
+REAL_UNRATE_2000_03_TO_2001_06 = [
+    4.0, 3.8, 4.0, 4.0, 4.0, 4.1, 3.9, 3.9, 3.9, 3.9, 4.2, 4.2, 4.3, 4.4, 4.3, 4.5,
+]
+#: FRED UNRATE 2002-05-01 .. 2003-07-01: FRED's published Sahm for 2003-07 is 0.50.
+REAL_UNRATE_2002_05_TO_2003_07 = [
+    5.8, 5.8, 5.8, 5.7, 5.7, 5.7, 5.9, 6.0, 5.8, 5.9, 5.9, 6.0, 6.1, 6.3, 6.2,
+]
+
+
+def _unrounded_sahm(unrate: pd.Series) -> float:
+    """The pre-F1 arithmetic (no rounding), for documenting the float error."""
+    ma3 = unrate.rolling(3).mean()
+    return float((ma3 - ma3.shift(1).rolling(12).min()).iloc[-1])
+
+
+def _real_unrate() -> pd.Series:
+    return _monthly(REAL_UNRATE_2023_01_TO_2026_10, end="2026-10-01")
+
+
+class TestSahmRoundingF1:
+    """F1: a true Sahm of exactly 0.50 must be 0.5, not 0.49999999999999956,
+    or every ``>= 0.5`` threshold fails open on it."""
+
+    @pytest.mark.parametrize("values,end", [
+        (REAL_UNRATE_2000_03_TO_2001_06, "2001-06-01"),
+        (REAL_UNRATE_2002_05_TO_2003_07, "2003-07-01"),
+    ])
+    def test_true_050_reading_is_exactly_half_and_trips_the_threshold(self, values, end):
+        from macro_engine import sahm_from_unrate
+
+        unrate = _monthly(values, end=end)
+        # The unrounded arithmetic lands just under the line (the F1 bug).
+        assert _unrounded_sahm(unrate) < 0.5
+        value = sahm_from_unrate(unrate)
+        assert value == 0.5
+        assert value >= 0.5
+
+    def test_2024_07_reading_is_exactly_half(self):
+        from macro_engine import sahm_from_unrate
+
+        # FRED SAHMCURRENT 2024-07 = 0.50.
+        assert sahm_from_unrate(_real_unrate().loc[:"2024-07-01"]) == 0.5
+
+    def test_dto_kill_switch_fires_on_a_true_050_reading(self):
+        from dto_models import MacroEconomicDTO
+        from macro_engine import sahm_from_unrate
+
+        sahm = sahm_from_unrate(_monthly(REAL_UNRATE_2000_03_TO_2001_06, end="2001-06-01"))
+        dto = MacroEconomicDTO(yield_curve_10y_2y=0.2, high_yield_oas=3.0, inflation_rate=3.0,
+                               vix_value=15.0, sahm_rule_indicator=sahm)
+        assert dto.killSwitch is True
+
+    def test_matches_fred_published_sahmcurrent_on_real_data(self):
+        from macro_engine import sahm_series_from_unrate
+
+        series = sahm_series_from_unrate(_real_unrate())
+        published = pd.Series(
+            REAL_SAHMCURRENT_2024_03_TO_2025_09,
+            index=pd.date_range("2024-03-01", "2025-09-01", freq="MS"),
+        )
+        pd.testing.assert_series_equal(
+            series.loc["2024-03-01":"2025-09-01"], published, check_names=False, check_freq=False,
+        )
+        # Every month before 2024-03 has fewer than 15 months behind it.
+        assert series.loc[:"2024-02-01"].isna().all()
+        # Every 15-month window that holds the unpublished 2025-10 is NaN
+        # (FRED's own SAHMREALTIME has a blank 2025-10 too).
+        assert series.loc["2025-10-01":].isna().all()
+
+
+class TestSahmSeriesFromUnrate:
+    def test_last_value_is_sahm_from_unrate(self):
+        from macro_engine import sahm_from_unrate, sahm_series_from_unrate
+
+        rng = np.random.RandomState(3)
+        unrate = _monthly(4.0 + rng.normal(0, 0.2, 40).cumsum() * 0.1)
+        series = sahm_series_from_unrate(unrate)
+        assert len(series) == 40
+        assert series.iloc[-1] == sahm_from_unrate(unrate)
+        for t in range(14, 40):
+            assert series.iloc[t] == sahm_from_unrate(unrate.iloc[: t + 1])
+
+    def test_absent_month_is_a_gap_not_a_stretched_window(self):
+        """F8: a DatetimeIndex series with a month simply missing (a cache
+        read drops NULL rows) gives exactly what the explicit NaN row gives."""
+        from macro_engine import sahm_series_from_unrate
+
+        unrate = _real_unrate()
+        dropped = unrate.dropna()  # 2025-10 row removed entirely
+        assert len(dropped) == len(unrate) - 1
+        pd.testing.assert_series_equal(
+            sahm_series_from_unrate(dropped), sahm_series_from_unrate(unrate),
+            check_names=False, check_freq=False,
+        )
+        # Without the grid, positional rows would bridge the gap and give a
+        # finite 2026-10 value; with it, the honest answer is NaN.
+        assert math.isnan(sahm_series_from_unrate(dropped).iloc[-1])
+
+    def test_grid_index_is_month_start_for_mid_month_dates(self):
+        from macro_engine import sahm_series_from_unrate
+
+        idx = pd.date_range("2025-01-15", periods=16, freq="MS") + pd.Timedelta(days=14)
+        series = sahm_series_from_unrate(pd.Series([4.0] * 16, index=idx))
+        assert list(series.index) == list(pd.date_range("2025-02-01", periods=16, freq="MS"))
+        assert series.iloc[-1] == 0.0
+
+    def test_duplicate_month_is_nan_only_for_its_own_windows(self):
+        from macro_engine import sahm_series_from_unrate
+
+        unrate = _monthly([4.0] * 30, end="2026-10-01")
+        clean = sahm_series_from_unrate(unrate)
+        doubled = pd.concat([unrate, pd.Series([4.4], index=[pd.Timestamp("2026-10-01")])])
+        series = sahm_series_from_unrate(doubled)
+        assert math.isnan(series.iloc[-1])  # the ambiguous month itself
+        pd.testing.assert_series_equal(series.iloc[:-1], clean.iloc[:-1], check_freq=False)
+
+    def test_positional_input_keeps_its_index(self):
+        from macro_engine import sahm_series_from_unrate
+
+        series = sahm_series_from_unrate(pd.Series([4.0] * 12 + [4.3, 4.6, 4.9]))
+        assert list(series.index) == list(range(15))
+        assert series.iloc[-1] == 0.6
+
+    def test_empty_and_none(self):
+        from macro_engine import sahm_series_from_unrate
+
+        assert sahm_series_from_unrate(pd.Series(dtype=float)).empty
+        assert sahm_series_from_unrate(None).empty
+
+    def test_lookahead_free_perturbation_of_the_series(self):
+        """Mutate every observation after month t and append more months:
+        every row up to t is bit-identical."""
+        from macro_engine import sahm_series_from_unrate
+
+        rng = np.random.RandomState(19)
+        original = _monthly(np.round(4.0 + rng.normal(0, 0.2, 60).cumsum() * 0.1, 1),
+                            end="2026-10-01")
+        cut = 40
+        perturbed = original.copy()
+        perturbed.iloc[cut:] = perturbed.iloc[cut:] * 2.0 + 1.0
+        perturbed.iloc[cut + 3] = float("nan")
+        extra = pd.Series([9.9, 9.8], index=pd.date_range("2026-11-01", periods=2, freq="MS"))
+        perturbed = pd.concat([perturbed, extra])
+
+        a = sahm_series_from_unrate(original)
+        b = sahm_series_from_unrate(perturbed)
+        pd.testing.assert_series_equal(a.iloc[:cut], b.iloc[:cut], check_freq=False)
+        assert np.isfinite(a.iloc[:cut].to_numpy()[14:]).all()  # the check is not vacuous
+        assert not a.iloc[cut:].equals(b.iloc[cut:len(a)])
+
+
+class TestRunMacroKillswitchSahmFallback:
+    """D3: run_macro_killswitch(..., sahm_used_fallback=True)."""
+
+    def test_fallback_forces_recession_and_data_unavailable(self, engine):
+        df = engine.run_macro_killswitch({"T10Y2Y": 1.0, "BAMLH0A0HYM2": 2.0}, 0.0,
+                                         sahm_used_fallback=True)
+        assert df["market_regime"].iloc[0] == "RECESSION"
+        assert df["data_unavailable"].iloc[0] == True  # noqa: E712
+
+    def test_fallback_overrides_a_milder_measured_classification(self, engine):
+        """Credit spread 5.0 alone classifies NEUTRAL; with the Sahm branch
+        unevaluable the conservative answer is RECESSION."""
+        df = engine.run_macro_killswitch({"T10Y2Y": 1.0, "BAMLH0A0HYM2": 5.0}, 0.0,
+                                         sahm_used_fallback=True)
+        assert df["market_regime"].iloc[0] == "RECESSION"
+
+    def test_nan_fallback_value_takes_the_placeholder_and_validates(self, engine):
+        df = engine.run_macro_killswitch({"T10Y2Y": 1.0, "BAMLH0A0HYM2": 2.0}, float("nan"),
+                                         sahm_used_fallback=True)
+        assert df["sahm_rule_indicator"].iloc[0] == 0.0
+        assert df["data_unavailable"].iloc[0] == True  # noqa: E712
+
+    def test_positional_fabricated_keys_and_none(self, engine):
+        raw = {"T10Y2Y": 1.0, "BAMLH0A0HYM2": 2.0}
+        assert engine.run_macro_killswitch(raw, 0.0, None)["market_regime"].iloc[0] == "RISK ON"
+        assert engine.run_macro_killswitch(
+            raw, 0.0, frozenset({"T10Y2Y"}))["market_regime"].iloc[0] == "RECESSION"
+
+    @pytest.mark.parametrize("raw,sahm", [
+        ({"T10Y2Y": 1.0, "BAMLH0A0HYM2": 2.0}, 0.0),
+        ({"T10Y2Y": 1.0, "BAMLH0A0HYM2": 5.0}, 0.1),
+        ({"T10Y2Y": -0.5, "BAMLH0A0HYM2": 7.0}, 0.65),
+        ({"BAMLH0A0HYM2": 2.0}, 0.0),
+    ])
+    def test_default_false_is_byte_identical(self, engine, raw, sahm):
+        explicit = engine.run_macro_killswitch(raw, sahm, sahm_used_fallback=False)
+        default = engine.run_macro_killswitch(raw, sahm)
+        pd.testing.assert_frame_equal(explicit.drop(columns=["date"]), default.drop(columns=["date"]))

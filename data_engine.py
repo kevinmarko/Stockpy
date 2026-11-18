@@ -104,14 +104,30 @@ FRED_MAX_OBSERVATION_AGE_DAYS: Dict[str, int] = {
 #: order. They are also exactly what the ``HistoricalStore`` macro cache holds:
 #: its one writer (``HistoricalStore._upsert_macro``, called from
 #: ``get_macro``'s top-up) stores the columns of that method's frame. A reader
-#: of the cache (``execution/macro_snapshot.py``) may only require series in
-#: this tuple; ``tests/test_macro_snapshot.py`` pins that. SAHMREALTIME is
-#: deliberately absent (this history feeds the HMM's features); a cache reader
-#: derives Sahm from UNRATE with ``macro_engine.sahm_from_unrate``.
+#: of the cache (``execution/macro_snapshot.py``) may only read series in this
+#: tuple; ``tests/test_macro_snapshot.py`` pins that.
+#:
+#: SAHMREALTIME (2026-11-18, PR #1186 review F2) is cached so the cache read
+#: can use FRED's PUBLISHED Sahm value: FRED publishes it across the
+#: unpublished October 2025 UNRATE month, while a Sahm derived from cached
+#: UNRATE is NaN for every 15-month window holding that gap (through
+#: 2026-12). It is an optional column (``FRED_MACRO_HISTORY_OPTIONAL_SERIES``)
+#: and every consumer selects columns by name, so it changes nothing else
+#: (``tests/test_data_engine_macro_history.py``).
 FRED_MACRO_HISTORY_SERIES: Tuple[str, ...] = (
     'VIXCLS', 'T10Y2Y', 'BAMLH0A0HYM2', 'BAA10Y', 'UNRATE', 'T10YIE',
-    'BAMLC0A0CM', 'FEDFUNDS',
+    'BAMLC0A0CM', 'FEDFUNDS', 'SAHMREALTIME',
 )
+
+#: Series in ``FRED_MACRO_HISTORY_SERIES`` whose fetch failure must not cost
+#: the frame its other columns. ``fetch_macro_history`` is otherwise
+#: all-or-nothing (one failed series -> the empty frame), and the HMM's
+#: features and the validation adapters predate SAHMREALTIME: a FRED hiccup on
+#: the one series only the cache's Sahm read uses must not blank them. A
+#: failed optional series is left OUT of the frame (no NaN column), so the
+#: rows already cached for it are kept rather than overwritten with NULL, and
+#: they age out through ``FRED_MAX_OBSERVATION_AGE_DAYS`` like any stale read.
+FRED_MACRO_HISTORY_OPTIONAL_SERIES: FrozenSet[str] = frozenset({'SAHMREALTIME'})
 
 
 def _utc_now() -> datetime:
@@ -326,10 +342,12 @@ class IDataProvider(ABC):
 
     @abstractmethod
     def fetch_macro_history(self) -> pd.DataFrame:
-        """Fetches historical daily macro series (VIXCLS, T10Y2Y) for regime models
+        """Fetches historical macro series (at least VIXCLS, T10Y2Y; the real
+        engine fetches ``FRED_MACRO_HISTORY_SERIES``) for regime models
         (e.g. regime/hmm_regime.py) that need an expanding-window time series rather
-        than a single current snapshot. Returns an empty DataFrame (never fabricated
-        defaults) when the underlying source is unavailable."""
+        than a single current snapshot. Consumers select columns by name.
+        Returns an empty DataFrame (never fabricated defaults) when the
+        underlying source is unavailable."""
         pass
 
     @abstractmethod
@@ -629,8 +647,12 @@ class DataEngine(IDataProvider):
         observation the 1st of the month it summarizes but does not publish
         it until early the following month, so downstream consumers must
         lag it accordingly rather than treating it as same-day-available)
-        from FRED. Used by regime/hmm_regime.py to fit/refit on an
-        expanding window (VIXCLS/T10Y2Y only, plus T10YIE when
+        from FRED, plus SAHMREALTIME (FRED's published real-time Sahm Rule
+        indicator, MONTHLY; an optional column, see
+        ``FRED_MACRO_HISTORY_OPTIONAL_SERIES``: its fetch failing leaves it
+        out of the frame instead of emptying the frame; cached for
+        ``execution/macro_snapshot.py``'s Sahm read). Used by
+        regime/hmm_regime.py to fit/refit on an expanding window (VIXCLS/T10Y2Y only, plus T10YIE when
         settings.HMM_INFLATION_FEATURE_ENABLED is set) AND by
         scripts/refresh_validations.py's macro_regime_pit adapter, which
         needs the first six series to reconstruct
@@ -668,14 +690,28 @@ class DataEngine(IDataProvider):
 
         try:
             # Bounded (2026-08), per-call: fredapi has no timeout of its own --
-            # see _bounded_fred_timeout's docstring. 8 series calls here, so
-            # worst case is 8x settings.FRED_REQUEST_TIMEOUT_SECONDS, not a
-            # whole-function budget.
+            # see _bounded_fred_timeout's docstring. One call per series in
+            # FRED_MACRO_HISTORY_SERIES (9), so the worst case is 9x
+            # settings.FRED_REQUEST_TIMEOUT_SECONDS, not a whole-function budget.
             with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
                 series_list = [
                     self.fred.get_series(series_id).rename(series_id)
                     for series_id in FRED_MACRO_HISTORY_SERIES
+                    if series_id not in FRED_MACRO_HISTORY_OPTIONAL_SERIES
                 ]
+            # Optional series: each on its own, a failure leaves its column
+            # out (see FRED_MACRO_HISTORY_OPTIONAL_SERIES), never the frame.
+            for series_id in FRED_MACRO_HISTORY_SERIES:
+                if series_id not in FRED_MACRO_HISTORY_OPTIONAL_SERIES:
+                    continue
+                try:
+                    with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
+                        series_list.append(self.fred.get_series(series_id).rename(series_id))
+                except Exception as opt_exc:
+                    logger.warning(
+                        "fetch_macro_history: optional series %s unavailable (%s); "
+                        "leaving it out of the frame (cached rows kept)", series_id, opt_exc,
+                    )
             history_df = pd.concat(series_list, axis=1)
             history_df.index = pd.to_datetime(history_df.index)
             return history_df.sort_index()

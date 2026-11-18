@@ -27,7 +27,12 @@ import pandas as pd
 import pytest
 
 import data_engine
-from data_engine import DataEngine, _bounded_fred_timeout
+from data_engine import (
+    FRED_MACRO_HISTORY_OPTIONAL_SERIES,
+    FRED_MACRO_HISTORY_SERIES,
+    DataEngine,
+    _bounded_fred_timeout,
+)
 from settings import settings
 
 
@@ -113,7 +118,7 @@ class TestFetchMacroHistoryIncludesT10YIE:
         assert history_df.empty
         assert list(history_df.columns) == [
             "VIXCLS", "T10Y2Y", "BAMLH0A0HYM2", "BAA10Y", "UNRATE", "T10YIE",
-            "BAMLC0A0CM", "FEDFUNDS",
+            "BAMLC0A0CM", "FEDFUNDS", "SAHMREALTIME",
         ]
 
     def test_fetch_exception_failure_path_column_list_includes_t10yie(self, monkeypatch):
@@ -136,7 +141,7 @@ class TestFetchMacroHistoryIncludesT10YIE:
         assert history_df.empty
         assert list(history_df.columns) == [
             "VIXCLS", "T10Y2Y", "BAMLH0A0HYM2", "BAA10Y", "UNRATE", "T10YIE",
-            "BAMLC0A0CM", "FEDFUNDS",
+            "BAMLC0A0CM", "FEDFUNDS", "SAHMREALTIME",
         ]
 
 
@@ -447,3 +452,115 @@ class TestFetchMacroCallsBoundedByRequestTimeout:
             assert "T10Y2Y" in history_df.columns
         finally:
             server.close()
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-18 (PR #1186 review F2): SAHMREALTIME joins the history frame so the
+# HistoricalStore cache holds FRED's published Sahm value. Proves the extra
+# column is harmless: an optional column (its failure never empties the
+# frame), no new dates, and every consumer selects columns by name.
+# ---------------------------------------------------------------------------
+
+def _monthly_series(values, end="2026-10-01") -> pd.Series:
+    return pd.Series(list(values), index=pd.date_range(end=end, periods=len(values), freq="MS"))
+
+
+def _full_series_map(*, with_sahm: bool) -> dict:
+    series_map = {
+        "VIXCLS": _daily_series(15.0, n=400),
+        "T10Y2Y": _daily_series(0.5, n=400),
+        "BAMLH0A0HYM2": _daily_series(2.5, n=400),
+        "BAA10Y": _daily_series(2.0, n=400),
+        "UNRATE": _monthly_series([4.0 + 0.1 * (i % 3) for i in range(24)], end="2026-07-01"),
+        "T10YIE": _daily_series(2.3, n=400),
+        "BAMLC0A0CM": _daily_series(3.5, n=400),
+        "FEDFUNDS": _monthly_series([4.0] * 24, end="2026-07-01"),
+    }
+    if with_sahm:
+        # Same month-start dates as UNRATE, as on FRED.
+        series_map["SAHMREALTIME"] = _monthly_series(
+            [0.1] * 23 + [0.53], end="2026-07-01")
+    return series_map
+
+
+class TestSahmRealtimeInMacroHistory:
+    def test_declared_as_the_one_optional_series(self):
+        assert "SAHMREALTIME" in FRED_MACRO_HISTORY_SERIES
+        assert FRED_MACRO_HISTORY_OPTIONAL_SERIES == frozenset({"SAHMREALTIME"})
+        assert FRED_MACRO_HISTORY_SERIES[-1] == "SAHMREALTIME"
+
+    def test_success_path_includes_the_published_values(self, monkeypatch):
+        series_map = _full_series_map(with_sahm=True)
+        history_df = _make_engine(monkeypatch, series_map).fetch_macro_history()
+        assert list(history_df.columns) == list(FRED_MACRO_HISTORY_SERIES)
+        pd.testing.assert_series_equal(
+            history_df["SAHMREALTIME"].dropna(), series_map["SAHMREALTIME"].astype(float),
+            check_names=False, check_freq=False,
+        )
+
+    def test_failed_sahmrealtime_fetch_leaves_the_other_columns_intact(self, monkeypatch):
+        with_sahm = _make_engine(
+            monkeypatch, _full_series_map(with_sahm=True), raise_on=frozenset({"SAHMREALTIME"}),
+        ).fetch_macro_history()
+        assert not with_sahm.empty
+        assert "SAHMREALTIME" not in with_sahm.columns  # left out, not a NaN column
+        assert list(with_sahm.columns) == [
+            s for s in FRED_MACRO_HISTORY_SERIES if s not in FRED_MACRO_HISTORY_OPTIONAL_SERIES
+        ]
+
+    def test_other_columns_and_index_are_bit_identical_with_or_without_it(self, monkeypatch):
+        """The extra column adds no rows (its dates are UNRATE's) and no
+        other column changes, so the HMM features and the validation
+        adapters, which select by name, see exactly what they saw before."""
+        with_sahm = _make_engine(monkeypatch, _full_series_map(with_sahm=True)).fetch_macro_history()
+        without = _make_engine(monkeypatch, _full_series_map(with_sahm=False)).fetch_macro_history()
+        assert "SAHMREALTIME" not in without.columns
+        pd.testing.assert_frame_equal(with_sahm.drop(columns=["SAHMREALTIME"]), without)
+
+    def test_hmm_feature_matrix_is_unchanged(self, monkeypatch):
+        """regime/hmm_regime.build_feature_matrix, as macro_engine's direct
+        DataEngine fallback calls it (columns by name)."""
+        import numpy as np
+
+        from regime.hmm_regime import build_feature_matrix
+
+        with_sahm = _make_engine(monkeypatch, _full_series_map(with_sahm=True)).fetch_macro_history()
+        without = _make_engine(monkeypatch, _full_series_map(with_sahm=False)).fetch_macro_history()
+        dates = pd.bdate_range(end="2026-08-01", periods=400)
+        rng = np.random.RandomState(5)
+        spy = pd.DataFrame({"Close": 400.0 * np.exp(rng.normal(0, 0.01, 400).cumsum())}, index=dates)
+
+        def _features(frame):
+            return build_feature_matrix(
+                spy, frame["VIXCLS"], frame["T10Y2Y"],
+                credit_spread_series=frame.get("BAMLH0A0HYM2"),
+                inflation_expectation_series=frame.get("T10YIE"),
+            )
+
+        a, b = _features(with_sahm), _features(without)
+        assert len(a) > 100
+        pd.testing.assert_frame_equal(a, b)
+
+    def test_historical_store_serves_the_other_series_unchanged(self, tmp_path, monkeypatch):
+        """The cache's writer stores SAHMREALTIME as one more series_id;
+        get_macro() for every other series returns the same rows."""
+        from unittest.mock import MagicMock
+
+        from data.historical_store import HistoricalStore
+
+        def _cached(frame, name):
+            de = MagicMock()
+            de.fetch_macro_history.return_value = frame
+            store = HistoricalStore(db_path=str(tmp_path / f"{name}.db"))
+            return {sid: store.get_macro(sid, data_engine=de) for sid in FRED_MACRO_HISTORY_SERIES}
+
+        with_sahm = _cached(
+            _make_engine(monkeypatch, _full_series_map(with_sahm=True)).fetch_macro_history(), "a")
+        without = _cached(
+            _make_engine(monkeypatch, _full_series_map(with_sahm=False)).fetch_macro_history(), "b")
+        for sid in FRED_MACRO_HISTORY_SERIES:
+            if sid == "SAHMREALTIME":
+                assert without[sid].empty
+                assert with_sahm[sid].iloc[-1] == 0.53
+                continue
+            pd.testing.assert_series_equal(with_sahm[sid], without[sid])

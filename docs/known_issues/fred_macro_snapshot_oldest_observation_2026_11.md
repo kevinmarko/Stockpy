@@ -146,13 +146,80 @@ columns, which never include SAHMREALTIME. So in production it always logged a w
   macro kill switch is on and BUYs and premium selling are blocked. An unexpected error after the
   cache was read gives an all-NaN `data_unavailable` DTO, not `None`.
 - **Contract.** `data_engine.FRED_MACRO_HISTORY_SERIES` drives `fetch_macro_history()`, and
-  `execution.macro_snapshot.REQUIRED_CACHE_SERIES` (VIXCLS, T10Y2Y, BAMLH0A0HYM2, UNRATE) must be a
+  the series the reader reads (`execution.macro_snapshot.CACHE_SERIES`, alias
+  `REQUIRED_CACHE_SERIES`; SAHMREALTIME joined both in the second review below) must be a
   subset of it. `tests/test_macro_snapshot.py` pins that and now seeds the cache only through the
-  real `fetch_macro_history()` and `get_macro()` writer, with no SAHMREALTIME rows.
-- **Expect** the cached path to report `data_unavailable` while an unpublished UNRATE month (the
-  October 2025 shutdown gap) is inside the 15-month Sahm window, as the live manual UNRATE path
-  already does: through the December 2026 reading, so until the January 2027 jobs report (early
-  February 2027). The live daemon cycle reads SAHMREALTIME from FRED first and is not affected.
+  real `fetch_macro_history()` and `get_macro()` writer.
+- **Superseded the same day (second review, below):** the UNRATE-only derivation made the cached
+  path report `data_unavailable` for every read while the October 2025 gap sat in the 15-month
+  window (through the December 2026 reading).
+
+## Follow-up: second review of the cached snapshot (PR #1186, 2026-11-18)
+
+An independent review of the fix above, checked against FRED's public UNRATE, SAHMREALTIME and
+SAHMCURRENT CSVs, found the following. All are fixed.
+
+- **F1 (high): float error failed the Sahm thresholds open.** UNRATE has one decimal, so a true Sahm
+  of 0.50 computed as 0.49999999999999956 (2001-06, 2003-07, 2024-07, all published 0.50) and
+  `>= 0.5` (kill switch) / `>= 0.6` (RECESSION) read it as below the line. The computed Sahm is now
+  rounded to FRED's two decimals (`macro_engine.SAHM_DECIMALS`). The true value is always k/30, never
+  within float error of a rounding midpoint, so the rounding is unambiguous; on 1985-2026 the
+  rounded series equals FRED's SAHMCURRENT wherever it is computable. This also applies to the live
+  UNRATE fallback in `_calculate_sahm_rule_detailed`.
+- **F8: the monthly grid lives in the helper.** New `macro_engine.sahm_series_from_unrate(unrate)`
+  returns the full rolling indicator, rounded and lookahead-free (perturbation test). A
+  `DatetimeIndex` input is reindexed onto a contiguous month-start grid first, so an absent month is
+  a NaN row instead of stretching the window (the grid used to live only in the cache reader);
+  a month observed twice is NaN for that month only. `sahm_from_unrate` is its last value. A NaN
+  month inside the 15-row window still gives NaN.
+- **F2: the publisher's Sahm first.** `data_engine.FRED_MACRO_HISTORY_SERIES` now includes
+  SAHMREALTIME, so the cache stores FRED's published value, which FRED publishes around the 2025-10
+  gap. `load_cached_macro_dto` uses the newest cached SAHMREALTIME when it passes the 100-day bound,
+  else derives Sahm from cached UNRATE; with neither usable the DTO is `data_unavailable`. UNRATE is
+  only needed in that fallback: the DTO carries no UNRATE value, so requiring it beside a fresh
+  published Sahm would add nothing. The source used is the dated key in `macro_data_as_of` (the other
+  maps to None) and is logged at INFO; `sahm_used_fallback` keeps its meaning (False for a real
+  reading from either source).
+  - **Harmless to other consumers.** SAHMREALTIME is an optional column
+    (`FRED_MACRO_HISTORY_OPTIONAL_SERIES`): its fetch failing leaves it out of the frame (no NaN
+    column, so cached rows are not overwritten with NULL) instead of emptying the whole frame as a
+    core series failure does. Every consumer selects columns by name (the HMM features in
+    `macro_engine.compute_hmm_risk_on_probability`, `HistoricalStore.get_macro`,
+    `scripts/refresh_validations.py`, `scripts/export_notebooklm.py`, `api/data_api.py`), and its
+    dates are UNRATE's, so no rows are added.
+    `tests/test_data_engine_macro_history.py::TestSahmRealtimeInMacroHistory` shows the other
+    columns, the HMM feature matrix and the cached series are bit-identical with or without it.
+  - The cache's SAHMREALTIME rows appear after the next `get_macro` top-up
+    (`MACRO_REFRESH_HOURS`); until then the cached path behaves as before (UNRATE-derived, so
+    `data_unavailable` while the gap is in the window).
+  - `fetch_macro_history()` now makes 9 FRED calls, so its worst case is 9x
+    `FRED_REQUEST_TIMEOUT_SECONDS`. The `settings.py` field description still says 8; it is left
+    for whoever next regenerates the settings census.
+- **F5: a read error is not an empty cache.** Only a genuinely absent cache is `None`: the SQLite DB
+  file does not exist yet (checked against the same `resolve_database_url()` the store uses, before
+  opening it), there is no `macro_history` table, or it has no row for any cached series. A store
+  that cannot be opened although its file exists (or a non-SQLite backend that fails), a failed
+  table check, or any series read that raises or returns unparseable rows now gives the all-NaN
+  `data_unavailable` DTO (fail closed). Before, a read error on every series returned `None`, and
+  the gate skipped its macro checks.
+- **D3: `run_macro_killswitch(macro_raw, sahm_rule_val, fabricated_keys=None, *,
+  sahm_used_fallback=False)`.** True folds into the frame's `data_unavailable` and forces
+  RECESSION, the conservative answer `MacroEconomicDTO` gives (the Sahm >= 0.6 branch cannot be
+  evaluated); a non-finite fallback value is written as the 0.0 placeholder so the schema validates.
+  Default False is byte-identical. The second parameter keeps its name `sahm_rule_val` because
+  existing callers and tests pass it by keyword. `calculate_sahm_rule()` is marked deprecated (no
+  production caller; tests still pin it).
+- **D5: the masking test.** `tests/test_flatten_proposal.py`'s self-sourcing test hand-seeded a
+  SAHMREALTIME-only frame with an unpinned `pd.Timestamp.now()`, so it passed on a "macro data
+  unavailable" block as easily as on a measured one. It is now three pinned-clock tests seeded
+  through the real writer: a measured kill (VIX 35, with gapless UNRATE or with the real gapped
+  UNRATE plus published SAHMREALTIME) whose reason says `vix=35.0` and "inputs measured", a
+  measured calm with no `macro_kill_switch` reason (and a spy proving a real DTO was loaded), and a
+  partial cache with the "macro data unavailable" wording.
+- **Tests:** `tests/test_macro_snapshot.py` (real FRED shape at `now=2026-11-18`: measured, Sahm
+  equal to the published value; no SAHMREALTIME plus gapped UNRATE: `data_unavailable`; stale
+  SAHMREALTIME falls back to UNRATE; F5 cases), `tests/test_macro_engine.py` (F1 with real UNRATE
+  slices, grid, perturbation, D3), `tests/test_data_engine_macro_history.py`.
 
 ## Open
 - `pipeline/production_steps.py`, `main_orchestrator.py` and `investyo_mcp_server.py` still call

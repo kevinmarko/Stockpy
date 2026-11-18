@@ -94,7 +94,9 @@ class TestSahmFromUnrateMatchesTheDefinition:
         value, used_fallback = _engine_for(values)._calculate_sahm_rule_detailed()
 
         assert used_fallback is False
-        assert value == pytest.approx(expected)
+        # Rounded to FRED's published two decimals (macro_engine.SAHM_DECIMALS,
+        # PR #1186 review F1).
+        assert value == round(expected, 2) == 0.73
 
     def test_a_definition_reading_above_the_threshold_classifies_recession(self):
         values = [3.0] * 3 + [4.1] * 13
