@@ -89,6 +89,43 @@ class TestCapture:
         assert rec["tool_response"] == POSITIONS and rec["captured_at"] == NOW.isoformat()
         assert p2.name.startswith("0002_")
 
+    def test_live_dry_run_blocks_capture_and_logs_why(self, tmp_path):
+        # Defense in depth: a dry run's sandbox MCP calls must never land in a
+        # real cycle's captures (2026-11-18).
+        from execution import agentic_dryrun as dr
+
+        d = make_cycle(tmp_path)
+        dry_id = dr.DRY_RUN_RUN_ID_PREFIX + "20261114T150100Z"
+        dr.sandbox_dir(dry_id, tmp_path).mkdir(parents=True)
+        dr.heartbeat(dry_id, tmp_path, now=NOW, create=True)
+        assert ai.capture_event(event(), tmp_path, now=NOW) is None
+        assert raw_files(d) == []
+        log = (tmp_path / "agentic" / ai.ERROR_LOG_FILENAME).read_text()
+        assert "capture skipped" in log and dry_id in log
+
+    def test_ended_dry_run_does_not_block_capture(self, tmp_path):
+        from execution import agentic_dryrun as dr
+
+        d = make_cycle(tmp_path)
+        dry_id = dr.DRY_RUN_RUN_ID_PREFIX + "20261114T150100Z"
+        dr.sandbox_dir(dry_id, tmp_path).mkdir(parents=True)
+        dr.heartbeat(dry_id, tmp_path, now=NOW, create=True)
+        dr.end(dry_id, tmp_path, now=NOW)
+        assert ai.capture_event(event(), tmp_path, now=NOW) is not None
+        assert raw_files(d) == ["0001_get_equity_positions.json"]
+
+    def test_unknown_dry_run_state_fails_closed(self, tmp_path, monkeypatch):
+        from execution import agentic_dryrun as dr
+
+        d = make_cycle(tmp_path)
+
+        def _boom(*a, **k):
+            raise OSError("cannot list the dry-run folder")
+
+        monkeypatch.setattr(dr, "active_dry_run", _boom)
+        assert ai.capture_event(event(), tmp_path, now=NOW) is None
+        assert raw_files(d) == []
+
     def test_no_running_cycle_is_a_no_op(self, tmp_path):
         d = make_cycle(tmp_path, status="completed")
         assert ai.capture_event(event(), tmp_path, now=NOW) is None

@@ -145,7 +145,8 @@ class FundamentalDataDTO(BaseDTO):
                  dividend_yield: Optional[float], book_value: Optional[float],
                  eps_trailing: Optional[float], dividend_growth_rate: Optional[float],
                  payout_ratio: Optional[float], sector: str, company_name: str,
-                 market_cap: float = 0.0, price: float = 0.0, beta: float = 1.0):
+                 market_cap: Optional[float] = None, price: Optional[float] = None,
+                 beta: Optional[float] = None):
         self.ticker: str = ticker.upper().strip()
         self.company_name: str = company_name.strip() if company_name else "Unknown Asset"
         self.sector: str = sector.strip() if sector else "N/A"
@@ -168,15 +169,24 @@ class FundamentalDataDTO(BaseDTO):
         self.dividend_growth_rate: float = self._to_float(dividend_growth_rate, self.NOT_REPORTED)
         self.payout_ratio: float = self._to_float(payout_ratio, self.NOT_REPORTED)
 
-        # Identity & Price info
-        self.market_cap: float = self._to_float(market_cap)
-        self.price: float = self._to_float(price)
-        self.beta: float = self._to_float(beta, 1.0)
-        
-        # New default attributes for research engine & FMP health overlays
-        self.held_percent_institutions: float = 0.0
-        self.institutional_change: float = 0.0
-        self.debt_to_equity: float = 0.0
+        # Identity & Price info. Not reported -> NaN (CONSTRAINT #4): a missing
+        # market cap used to read as a measured $0, a missing price as $0 (the
+        # dividend payback horizon then reported its "never pays back" 99-year
+        # sentinel) and a missing beta as a plausible 1.0. Every reader is
+        # NaN-safe: processing_engine guards ``market_cap > 0`` / compares
+        # ``beta < 1.0`` (False on NaN), multifactor's microcap filter fills
+        # NaN market cap with 0.0 exactly as before, compile_dashboard falls
+        # back to the technical price when Price_Fund is not > 0. An explicit
+        # 0.0 passed by a caller is kept as a measured 0.0.
+        self.market_cap: float = self._to_float(market_cap, self.NOT_REPORTED)
+        self.price: float = self._to_float(price, self.NOT_REPORTED)
+        self.beta: float = self._to_float(beta, self.NOT_REPORTED)
+
+        # Research-engine / FMP health overlay attributes (no reader in the
+        # pipeline today): NaN when not reported, never 0.0.
+        self.held_percent_institutions: float = self.NOT_REPORTED
+        self.institutional_change: float = self.NOT_REPORTED
+        self.debt_to_equity: float = self.NOT_REPORTED
         # Missing solvency & health data must be None / NaN (CONSTRAINT #4), never a fabricated 0.0.
         self.current_ratio: float = float("nan")
         self.altman_z_score: Optional[float] = None
@@ -189,7 +199,11 @@ class FundamentalDataDTO(BaseDTO):
     @staticmethod
     def _calculate_dividend_growth_rate(info: Dict[str, Any], dividends: Optional[Any] = None) -> float:
         # EXPLANATION: We calculate the actual historical compounded annual dividend growth rate
-        # (CAGR) from the dividends Series. If history is unavailable, we fallback to a standard 2%.
+        # (CAGR) from the dividends Series. When there is not enough history (fewer than two
+        # complete calendar years of payments) the growth rate is NOT MEASURED and is NaN --
+        # until 2026-11-18 it fell back to a fabricated 2%, which the Gordon fair value and the
+        # dividend payback horizon (display-only columns) then reported as a measured growth
+        # rate (CONSTRAINT #4).
         if dividends is not None and hasattr(dividends, "empty") and not dividends.empty:
             try:
                 yearly_divs = dividends.groupby(dividends.index.year).sum()
@@ -213,7 +227,7 @@ class FundamentalDataDTO(BaseDTO):
                                 return max(-0.2, min(0.15, cagr))
             except Exception as e:
                 logger.warning(f"Failed to calculate historical dividend growth: {e}")
-        return 0.02
+        return float("nan")
 
     @classmethod
     def from_raw_dict(cls, ticker: str, info: Dict[str, Any], dividends: Optional[Any] = None) -> "FundamentalDataDTO":
@@ -221,7 +235,8 @@ class FundamentalDataDTO(BaseDTO):
         Factory method to parse a raw yfinance/Fidelity dict safely.
         Translates unpredictable API responses into a structured DTO.
         """
-        price = info.get("currentPrice") or info.get("previousClose") or 0.0
+        # Absent price -> None -> NaN "not reported" (never a $0 price).
+        price = info.get("currentPrice") or info.get("previousClose")
         calculated_dgr = cls._calculate_dividend_growth_rate(info, dividends)
         dto = cls(
             ticker=ticker,
@@ -235,13 +250,14 @@ class FundamentalDataDTO(BaseDTO):
             dividend_yield=info.get("dividendYield"),
             dividend_growth_rate=calculated_dgr,
             payout_ratio=info.get("payoutRatio"),
-            market_cap=info.get("marketCap", 0.0),
+            market_cap=info.get("marketCap"),
             price=price,
-            beta=info.get("beta", 1.0)
+            beta=info.get("beta"),
         )
-        dto.held_percent_institutions = info.get("heldPercentInstitutions", 0.0)
-        dto.institutional_change = info.get("netPercentInstitutionsSharesOut", 0.0)
-        dto.debt_to_equity = info.get("debtToEquity", 0.0)
+        _nr = cls.NOT_REPORTED
+        dto.held_percent_institutions = cls._to_float(info.get("heldPercentInstitutions"), _nr)
+        dto.institutional_change = cls._to_float(info.get("netPercentInstitutionsSharesOut"), _nr)
+        dto.debt_to_equity = cls._to_float(info.get("debtToEquity"), _nr)
         # NaN default (NOT 0.0) — missing solvency data must be NaN (CONSTRAINT #4).
         dto.current_ratio = info.get("currentRatio", float("nan"))
         # EXPLANATION: Store the raw info dictionary for down-stream access to unstructured metrics.
@@ -392,7 +408,8 @@ class MacroEconomicDTO(BaseDTO):
                  hmm_regime_state: Optional[str] = None,
                  data_unavailable: bool = False,
                  sahm_used_fallback: Optional[bool] = None,
-                 hmm_data_as_of: Optional[str] = None):
+                 hmm_data_as_of: Optional[str] = None,
+                 macro_data_as_of: Optional[Dict[str, Optional[str]]] = None):
         self.date = date if date is not None else datetime.now()
         self.sahm_rule_indicator = sahm_rule_indicator
         self.yield_curve: float = self._to_float(yield_curve_10y_2y) # Yield spread (Negative = Inverted)
@@ -441,6 +458,14 @@ class MacroEconomicDTO(BaseDTO):
         # killSwitch/market_regime.
         self.hmm_data_as_of: Optional[str] = (
             str(hmm_data_as_of) if hmm_data_as_of else None
+        )
+        # Reporting-only: FRED snapshot key (T10Y2Y / BAMLH0A0HYM2 / UNRATE /
+        # VIXCLS) -> ISO date of the observation behind it, None for a
+        # fabricated placeholder (DataEngine.last_macro_raw_as_of). None when
+        # the caller did not say. Not read by killSwitch/market_regime.
+        self.macro_data_as_of: Optional[Dict[str, Optional[str]]] = (
+            {str(k): (str(v) if v else None) for k, v in macro_data_as_of.items()}
+            if isinstance(macro_data_as_of, dict) else None
         )
 
     @property

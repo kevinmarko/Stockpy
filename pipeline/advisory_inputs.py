@@ -523,6 +523,10 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
         # would report "available" even during a total FRED outage. See
         # data_engine.py::fetch_macro_raw_detailed()'s docstring.
         macro_raw_fabricated_keys = getattr(de, "last_macro_raw_fabricated_keys", frozenset())
+        # Reporting-only: the observation date behind each FRED value.
+        macro_data_as_of = getattr(de, "last_macro_raw_as_of", None)
+        if not isinstance(macro_data_as_of, dict):
+            macro_data_as_of = None
 
         # SPY history for the HMM regime detector now routes through
         # HistoricalStore.get_bars() (mirroring fetch_bars_for_universe's
@@ -596,6 +600,7 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
             hmm_regime_state=hmm_state,
             data_unavailable=data_unavailable,
             hmm_data_as_of=hmm_data_as_of,
+            macro_data_as_of=macro_data_as_of,
         )
         logger.info(
             "Macro DTO built — regime=%s  VIX=%.1f  HMM=%.2f  data_unavailable=%s  "
@@ -913,18 +918,9 @@ def build_context_extras(
             close_price=100.0,
             volume=0,
         )
-        stub_fund = FundamentalDataDTO(
-            ticker="__UNIVERSE__",
-            pe_ratio=None,
-            pb_ratio=None,
-            dividend_yield=0.0,
-            book_value=0.0,
-            eps_trailing=0.0,
-            dividend_growth_rate=0.0,
-            payout_ratio=0.0,
-            sector="Unknown",
-            company_name="Universe stub",
-        )
+        # Universe stub for pre_compute (which reads the universe frame, never
+        # this): every fundamentals field "not reported", not fabricated zeros.
+        stub_fund = FundamentalDataDTO.unavailable("__UNIVERSE__", company_name="Universe stub")
         if shared_context is not None:
             # The pipeline already ran the pass over the same universe this
             # cycle: reuse its context rather than recompute it.

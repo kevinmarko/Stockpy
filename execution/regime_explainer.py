@@ -367,7 +367,18 @@ def _kill_switch_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
                         "as unavailable and the kill switch fails closed (active)."),
         "gate_verdict": _gate_verdict("macro_kill_switch_check", dto, "SPY"),
         "global_kill_switch_active": global_active,
+        # The observation date behind each FRED input (None = a substituted
+        # placeholder, or not reported by this build): FRED publishes with a
+        # lag (UNRATE is monthly), so "computed_at" is not the data's date.
+        "inputs_as_of": _macro_inputs_as_of(dto),
     }
+
+
+def _macro_inputs_as_of(dto: Any) -> Optional[Dict[str, Optional[str]]]:
+    raw = getattr(dto, "macro_data_as_of", None) if dto is not None else None
+    if not isinstance(raw, Mapping):
+        return None
+    return {str(k): (str(v) if isinstance(v, str) and v else None) for k, v in raw.items()}
 
 
 def _preflight_section(regime_now: Any) -> Dict[str, Any]:
@@ -592,6 +603,12 @@ def render_text(report: Mapping[str, Any]) -> str:
     lines.append(f"  VIX {_fmt(inputs.get('vix'), 2)}  Sahm {_fmt(inputs.get('sahm_rule'), 2)}  "
                  f"10y-2y {_fmt(inputs.get('yield_curve_10y_2y'), 2)}  "
                  f"HY OAS {_fmt(inputs.get('high_yield_oas'), 2)}")
+    ks_as_of = ks.get("inputs_as_of")
+    if isinstance(ks_as_of, Mapping) and ks_as_of:
+        lines.append("  FRED data as of: " + ", ".join(
+            f"{k} {v or UNAVAILABLE}" for k, v in sorted(ks_as_of.items())))
+    else:
+        lines.append(f"  FRED data as of: {UNAVAILABLE}")
     gv = ks.get("gate_verdict")
     if isinstance(gv, Mapping):
         lines.append(f"  gate: {'pass' if gv.get('passed') else 'BLOCK'} — {gv.get('reason')}")

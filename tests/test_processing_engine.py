@@ -145,19 +145,23 @@ class TestGrahamNumber:
 # ============================================================================
 
 class TestGordonFairValueEdgeCases:
-    def test_nan_growth_rate_treated_as_zero(self):
+    # 2026-11-18: an unmeasured growth rate gives NO fair value, rather than
+    # one priced on an assumed 0% growth (CONSTRAINT #4; display-only column).
+    def test_nan_growth_rate_is_not_computable(self):
         pe = ProcessingEngine()
         pe.required_return_rate = 0.10
-        result = pe.calculate_gordon_fair_value(100.0, 0.05, float("nan"))
-        expected = round((100.0 * 0.05 * 1.0) / 0.10, 2)
-        assert math.isclose(result, expected, rel_tol=1e-5)
+        assert math.isnan(pe.calculate_gordon_fair_value(100.0, 0.05, float("nan")))
 
-    def test_none_growth_rate_treated_as_zero(self):
+    def test_none_growth_rate_is_not_computable(self):
         pe = ProcessingEngine()
         pe.required_return_rate = 0.10
-        result = pe.calculate_gordon_fair_value(100.0, 0.05, None)
-        expected = round((100.0 * 0.05 * 1.0) / 0.10, 2)
-        assert math.isclose(result, expected, rel_tol=1e-5)
+        assert math.isnan(pe.calculate_gordon_fair_value(100.0, 0.05, None))
+
+    def test_measured_zero_growth_is_still_computed(self):
+        pe = ProcessingEngine()
+        pe.required_return_rate = 0.10
+        result = pe.calculate_gordon_fair_value(100.0, 0.05, 0.0)
+        assert math.isclose(result, round((100.0 * 0.05) / 0.10, 2), rel_tol=1e-5)
 
     def test_growth_exactly_at_cap_boundary(self):
         """g_raw exactly equal to r - 0.01 should NOT be further reduced."""
