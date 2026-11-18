@@ -251,8 +251,20 @@ class TestEngineAttributeHelpers:
 # ── 1b. MacroStep prefers the context value ───────────────────────────────────
 
 class _FakeFred:
-    def get_series(self, series_id, limit=None):
-        return pd.Series([0.1, 0.2, 0.15]) if series_id == "SAHMREALTIME" else pd.Series(dtype=float)
+    """Models FRED's ordering: ascending by default, newest first with
+    ``sort_order='desc'``, ``limit`` applied after ordering (the Sahm read now
+    asks for the latest observations through ``data_engine.fred_latest_observation``)."""
+
+    def get_series(self, series_id, limit=None, sort_order="asc", **_kwargs):
+        if series_id != "SAHMREALTIME":
+            return pd.Series(dtype=float)
+        s = pd.Series(
+            [0.1, 0.2, 0.15],
+            index=pd.to_datetime(["2026-07-01", "2026-08-01", "2026-09-01"]),
+        )
+        if sort_order == "desc":
+            s = s.iloc[::-1]
+        return s.iloc[:limit] if limit else s
 
 
 class _FredEngine:
