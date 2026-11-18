@@ -26,6 +26,19 @@ Unlike Sharpe, which penalises both upside and downside volatility, Sortino only
 penalises **downside** deviation (returns below target). This better captures the
 asymmetric risk preferences of a long-only investor.
 
+The live input (`Sortino Ratio`, `processing_engine.calculate_technical_metrics`) uses
+target 0 and the textbook downside deviation over ALL periods:
+```
+DD = sqrt(mean(min(r_t, 0)^2))          # every daily return counts; positive ones as 0
+Sortino = (mean(r) * 252) / (DD * sqrt(252))
+```
+(`processing_engine.downside_deviation`). Until 2026-11-18 it used
+`std(r[r < 0])`, the spread of the negative returns around their own mean, which made
+Sortino about 17% too high on roughly normal returns (41% too high on the hand-worked
+series in `tests/test_processing_engine.py::test_sortino_uses_downside_deviation_over_all_periods`).
+The `> 2.0` threshold is unchanged; it now applies to a correct number, so fewer names
+clear it.
+
 **Max Drawdown** (MDD) is the peak-to-trough decline from a rolling high. A stock with
 a current drawdown exceeding −25% is capital-impaired: either the fundamentals
 deteriorated, or it was caught in a systematic selloff. Either way, recovery to break-even
@@ -57,7 +70,7 @@ deep current drawdown tells you about present capital damage.
 
 | Failure | Behaviour |
 |---------|-----------|
-| Sortino Ratio NaN (insufficient return history) | 0 pts. Module does not penalise lack of history. |
+| Sortino Ratio NaN (insufficient return history, or no negative return in the window so DD = 0) | 0 pts. Module does not penalise lack of history. |
 | Max Drawdown NaN | 0 pts. Conservative: no drawdown penalty when drawdown is unknown. |
 | Sortino > 2.0 during a regime where the stock happened to avoid a market crash | This can produce a spuriously high Sortino in look-back windows that don't include stress periods. The strategy harness (`validation/stress_scenarios.py`) stress-tests this explicitly for options strategies. |
 | Drawdown threshold at −25%: is it too generous? | For blue-chip large-caps, −25% in a non-recession environment is significant. For growth stocks (30–40% normal drawdown range), the threshold may fire too frequently. Consider adjusting via `REGIME_SIGNAL_WEIGHTS` to reduce this module's weight for growth stocks if the universe includes high-beta names. |
@@ -119,3 +132,21 @@ frame from a real 5,000-row SPY fetch. See `docs/VALIDATION_STRATEGY_FIX_LOG.md`
 DSR=0.985, MaxDD=25.3%, `deployable=True` (unchanged conclusion; the ~10 additional months of
 2005-2006 data moved the point estimate slightly but not the gate outcome). See
 `docs/VALIDATION_STRATEGY_FIX_LOG.md`'s "FMP `historical_eod` 5,000-row cap fixed" entry.
+
+### 2026-11-18: the validation replay now uses the live Sortino formula — PENDING re-run
+
+The live input moved to the true downside deviation, `sqrt(mean(min(r, 0)^2))`
+over all periods, on 2026-11-18 (see the note near the top of this page). The
+replay adapter that validates this signal
+(`scripts/refresh_validations.py::_build_sortino_drawdown_adapter`) still used
+the old `std()` of the negative returns, so every recorded number on this page
+validated a different Sortino from the one the signal trades on. It now uses
+`validation.metrics.rolling_downside_deviation`, the same formula as the live
+`processing_engine` (pinned by
+`tests/test_sortino_downside_deviation.py::test_sortino_replay_adapter_matches_the_live_formula`).
+The two formulas give different values (the old one is not a scaled version of
+the new one), so which dates clear the Sortino > 2.0 reward changes and the
+verdict has to be re-measured (needs network):
+`python -m scripts.refresh_validations --strategies sortino_drawdown`.
+Status: **PENDING** until that run is recorded here.
+

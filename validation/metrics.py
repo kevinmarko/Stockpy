@@ -68,6 +68,13 @@ def infer_annualization_freq(returns: pd.Series, default: int = 252) -> float:
     this strategy, reproduced independently at ~26.3 by applying the same
     sqrt(252) bug to the run's own equity curve.
 
+    Sampling cadence alone is still not the return HORIZON: lgbm_ranker's
+    observations are 21-trading-day returns sampled every 5 days, so this
+    function's ~52/yr remained a ~2.08x Sharpe overstatement. Since
+    2026-11-18 that adapter declares its horizon and the harness annualizes
+    with ``horizon_annualization_freq`` (252/h) instead -- see the helpers
+    below. Undeclared strategies keep using this function unchanged.
+
     Method: computes the MEDIAN (not mean -- robust to one or two irregular
     gaps, e.g. a CPCV path/purge boundary) gap between consecutive
     observation dates, in calendar days.
@@ -131,6 +138,96 @@ def infer_annualization_freq(returns: pd.Series, default: int = 252) -> float:
         return float(default)
 
 
+# ---------------------------------------------------------------------------
+# Declared per-observation return horizon (overlapping multi-day returns)
+# ---------------------------------------------------------------------------
+# infer_annualization_freq() above measures the SAMPLING interval of a return
+# series (how far apart consecutive observations are). That is the right
+# annualization only when each observation is a return over exactly that
+# interval. It is wrong when each observation is a return over a LONGER,
+# overlapping horizon: lgbm_ranker's observations are 21-trading-day forward
+# long-short spreads sampled every 5 trading days
+# (scripts/refresh_validations.py::_build_lgbm_ranker_adapter). Sampling-based
+# inference annualizes those with sqrt(365.25/7) ~= sqrt(52.18) where the
+# return horizon calls for sqrt(252/21) = sqrt(12) -- a ~2.08x Sharpe
+# overstatement. An adapter that knows its horizon declares it (in trading
+# days); the three helpers below turn that declaration into the annualization
+# factor, the effective (independent) sample count for DSR, and the
+# overlapping-cohort scale used for compounded drawdowns. When nothing is
+# declared every helper returns the "no change" value, so every other
+# strategy's numbers stay byte-identical.
+
+
+def _valid_positive(value: Optional[float]) -> Optional[float]:
+    """``float(value)`` when it is a real finite number > 0, else ``None``.
+    Only int/float (numpy included) count -- a bool, a string or a test
+    double must never be mistaken for a declared horizon."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    v = float(value)
+    if not np.isfinite(v) or v <= 0:
+        return None
+    return v
+
+
+def horizon_annualization_freq(return_horizon_days: Optional[float]) -> Optional[float]:
+    """Observations per year for a return series whose every observation is a
+    return over ``return_horizon_days`` TRADING days: ``252 / h``.
+
+    Returns ``None`` when no valid horizon is declared (callers then keep their
+    existing annualization unchanged). Never raises.
+    """
+    h = _valid_positive(return_horizon_days)
+    if h is None:
+        return None
+    return float(TRADING_DAYS_PER_YEAR / h)
+
+
+def overlap_path_scale(
+    return_horizon_days: Optional[float],
+    sampling_step_days: Optional[float],
+) -> float:
+    """Capital fraction each observation carries in the overlapping-cohort
+    (Jegadeesh-Titman) book an h-day-horizon, s-day-step series describes:
+    ``s / h`` when ``h > s``, else ``1.0``.
+
+    Compounding the raw h-day returns once per s-day step (what
+    ``compute_max_drawdown`` does to any series) books every h-day return in
+    full every s days -- an implied ``h / s`` gross leverage (4.2x for
+    h=21, s=5). In the overlapping-cohort construction a new cohort starts
+    every s days holding ``s / h`` of capital for h days, so ``h / s`` cohorts
+    are live at once and each observation contributes ``r * s / h`` to the
+    book. Compounding ``r * s / h`` at the s-day spacing approximates that
+    book's equity path (each cohort's P&L is booked at its start date rather
+    than spread across its h-day life -- a timing approximation, not a
+    leverage one). Its annualized mean, ``mean(r) * s / h * 252 / s``, equals
+    ``mean(r) * 252 / h`` -- the same annualization the declared horizon gives
+    the Sharpe, so Calmar stays internally consistent.
+
+    Returns ``1.0`` (no change) when either value is missing/invalid or the
+    observations don't overlap (``h <= s``). Never raises.
+    """
+    h = _valid_positive(return_horizon_days)
+    s = _valid_positive(sampling_step_days)
+    if h is None or s is None or h <= s:
+        return 1.0
+    return float(s / h)
+
+
+def effective_n_observations(
+    n_observations: float,
+    return_horizon_days: Optional[float],
+    sampling_step_days: Optional[float],
+) -> float:
+    """Approximate number of INDEPENDENT observations behind a series of
+    ``n_observations`` overlapping h-day returns sampled every s days:
+    ``n * s / h`` (each non-overlapping h-day window is covered by h / s
+    observations). Returns ``n_observations`` unchanged when the horizon or
+    step isn't declared or the observations don't overlap. Never raises.
+    """
+    return float(n_observations) * overlap_path_scale(return_horizon_days, sampling_step_days)
+
+
 # Degenerate-std guard threshold shared by sharpe_ratio and
 # describe_signal_sparsity below -- both must agree on exactly what "the
 # std is functionally zero" means, or the diagnostic could describe a
@@ -139,6 +236,50 @@ def infer_annualization_freq(returns: pd.Series, default: int = 252) -> float:
 # see legacy/risk/etf_transmission.py) 1e-12 floor used across every other
 # degenerate-value guard in this codebase.
 _DEGENERATE_STD = 1e-12
+
+
+def downside_deviation(returns: Any) -> float:
+    """Downside deviation with target 0 over ALL periods (Sortino & Price
+    1994): ``sqrt(mean(min(r, 0)^2))``. NaN when there are no finite returns.
+
+    The ONE implementation every Sortino in this codebase uses (live
+    ``processing_engine``, the validation harness, CPCV paths, walk-forward,
+    the numba backtest, regime diagnostics and the ``refresh_validations``
+    signal-replay adapters). The formula used to be ``std()`` of the
+    NEGATIVE returns alone, which measures how much the losses vary around
+    their own mean, not how big they are: a strategy losing exactly 1% on
+    every down day had a "zero" downside deviation. Averaging over the down
+    days only (another variant) overstates it by 1/sqrt(share of down days).
+    """
+    r = pd.Series(returns, dtype=float)
+    r = r[np.isfinite(r.to_numpy())]
+    if len(r) == 0:
+        return float("nan")
+    return float(np.sqrt(np.mean(np.minimum(r.to_numpy(), 0.0) ** 2)))
+
+
+def rolling_downside_deviation(returns: pd.Series, window: int, min_periods: int) -> pd.Series:
+    """Rolling :func:`downside_deviation`: at each row, ``sqrt(mean(min(r,
+    0)^2))`` over the trailing ``window`` returns (at least ``min_periods``
+    of them, else NaN). Causal: row t reads only rows <= t."""
+    r = pd.Series(returns, dtype=float)
+    sq = np.minimum(r, 0.0) ** 2
+    return np.sqrt(sq.rolling(window, min_periods=min_periods).mean())
+
+
+def sortino_ratio(returns: Any, freq: float = 252) -> float:
+    """Annualized Sortino ratio: ``mean(r) / downside_deviation(r) *
+    sqrt(freq)``. NaN (never 0.0 or inf) when there are no returns or the
+    downside deviation is degenerate (< ``_DEGENERATE_STD``, e.g. no losing
+    period at all) -- an unmeasured ratio, not an infinitely good one."""
+    r = pd.Series(returns, dtype=float)
+    r = r[np.isfinite(r.to_numpy())]
+    if len(r) == 0:
+        return float("nan")
+    dd = downside_deviation(r)
+    if not np.isfinite(dd) or dd < _DEGENERATE_STD:
+        return float("nan")
+    return float(r.mean() / dd * np.sqrt(freq))
 
 
 def sharpe_ratio(returns: pd.Series, freq: int = 252) -> float:
@@ -232,6 +373,18 @@ def describe_signal_sparsity(returns: Optional[pd.Series]) -> Optional[str]:
         return f"error computing signal density ({exc})"
 
 
+def _single_trial_correction_enabled() -> bool:
+    """``settings.VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED`` (default
+    False). Never raises -- a settings read must not block validation."""
+    try:
+        from settings import settings as _dsr_settings
+        return bool(
+            getattr(_dsr_settings, "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED", False)
+        )
+    except Exception:  # noqa: BLE001 - never let a settings read block validation
+        return False
+
+
 def deflated_sharpe_ratio(
     sr_observed: float,
     n_trials: int,
@@ -265,14 +418,7 @@ def deflated_sharpe_ratio(
         # on today by several STRATEGY_REGISTRY strategies currently
         # recorded deployable=True. Reproduce it byte-for-byte unless the
         # flag is explicitly on.
-        try:
-            from settings import settings as _dsr_settings
-            correction_enabled = bool(
-                getattr(_dsr_settings, "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED", False)
-            )
-        except Exception:  # noqa: BLE001 - never let a settings read block validation
-            correction_enabled = False
-        if not correction_enabled:
+        if not _single_trial_correction_enabled():
             return 1.0  # No selection bias if only one trial (legacy shortcut)
 
     # 1. Convert annualized SR and variance to non-annualized daily/monthly equivalent
@@ -389,6 +535,8 @@ def run_cpcv_evaluation(
     n_test_splits: int = 2,
     freq: int = 252,
     cost_model_fn: Optional[Callable[[pd.Series, float], pd.Series]] = None,
+    return_horizon_days: Optional[float] = None,
+    sampling_step_days: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Runs CPCV evaluation across all combination paths and calculates validation metrics.
@@ -409,6 +557,23 @@ def run_cpcv_evaluation(
             harness's other metrics instead of raw, cost-free returns. ``None``
             (the default) reproduces the pre-existing gross-return behavior
             exactly (see ``settings.VALIDATION_HARNESS_OOS_GATE_ENABLED``).
+        return_horizon_days, sampling_step_days: Optional declaration that
+            every return observation spans ``return_horizon_days`` TRADING
+            days and observations are ``sampling_step_days`` trading days
+            apart (overlapping when the horizon is longer). When declared and
+            overlapping, the DSR sample count is the effective independent
+            count ``T * step / h`` (see ``effective_n_observations``) and the
+            per-path compounded drawdown is taken on the overlapping-cohort
+            series ``r * step / h`` (see ``overlap_path_scale``). The caller
+            passes the matching ``freq`` (``252 / h``, see
+            ``horizon_annualization_freq``). ``None`` (the default) keeps
+            every number exactly as before.
+
+    DSR sample count (T): the number of unique DATES in ``X`` when ``X`` has a
+    ``(Date, Ticker)`` MultiIndex (one return observation per date, not one
+    per ticker row), else the number of unique index labels (``len(X)`` for
+    a unique index; a panel flattened to repeated dates counts each date
+    once); then the overlap correction above.
 
     Returns a dict with ``paths``/``dsr``/``pbo``/``mean_oos_sharpe``/``distribution``
     (pre-existing keys, unchanged in meaning) plus four new genuinely
@@ -506,11 +671,17 @@ def run_cpcv_evaluation(
             "params": best_trial["params"]
         })
 
+    # No measurable CPCV path at all: every headline metric is honestly NaN
+    # (CONSTRAINT #4), never the old dsr=0.0 / pbo=1.0 / mean_oos_sharpe=0.0
+    # stand-ins. ValidationReport.deployable still FAILS CLOSED on NaN: both
+    # `pbo < PBO_MAX` and `dsr > DSR_MIN` evaluate False for NaN.
     _empty_result = {
-        "paths": [], "dsr": 0.0, "pbo": 1.0, "mean_oos_sharpe": 0.0, "distribution": np.array([]),
+        "paths": [], "dsr": float("nan"), "pbo": float("nan"),
+        "mean_oos_sharpe": float("nan"), "distribution": np.array([]),
         "mean_oos_max_dd": float("nan"), "mean_oos_sortino": float("nan"),
         "mean_oos_hit_rate": float("nan"), "mean_oos_avg_trade_pct": float("nan"),
         "mean_oos_turnover": float("nan"), "mean_oos_return": float("nan"),
+        "dsr_inputs": None,
     }
     if not is_sharpe_matrix:
         return _empty_result
@@ -552,11 +723,14 @@ def run_cpcv_evaluation(
             continue
         selected_oos_returns.extend(selected_test_returns.tolist())
     all_oos_returns = pd.Series(selected_oos_returns)
-    skew = all_oos_returns.skew() if len(all_oos_returns) > 2 else 0.0
-    kurt = all_oos_returns.kurtosis() + 3.0 if len(all_oos_returns) > 2 else 3.0 # convert to non-excess
-
-    if np.isnan(skew): skew = 0.0
-    if np.isnan(kurt): kurt = 3.0
+    # Higher moments need >= 3 (skew) / >= 4 (kurtosis) observations. When
+    # they are unmeasurable they stay NaN -- DSR is then NaN and the gate
+    # fails closed -- instead of the old normal-distribution stand-ins
+    # (skew 0, kurtosis 3), which assumed away exactly the fat tails DSR
+    # exists to penalize (2026-11-18). pandas returns NaN below those counts
+    # and for a constant series. Non-excess kurtosis = pandas' excess + 3.
+    skew = float(all_oos_returns.skew()) if len(all_oos_returns) > 2 else float("nan")
+    kurt = float(all_oos_returns.kurtosis()) + 3.0 if len(all_oos_returns) > 3 else float("nan")
 
     # Observed Sharpe ratio is the mean OOS Sharpe of the selected strategy.
     # NaN-aware: a path where the selected trial's OOS Sharpe itself came out
@@ -581,30 +755,61 @@ def run_cpcv_evaluation(
     if sr_variance < 1e-12:
         sr_variance = 1e-6
 
-    # n_observations=len(X) uses the FULL backtest sample length as the DSR
-    # test statistic's effective-sample-size stand-in (T), not the length of
-    # any single CPCV path's own OOS slice. Reviewed and deliberately left
-    # as-is: DSR's sqrt(T - 1) term calibrates how much sampling noise to
-    # expect around sr_observed, and per-path OOS length varies mechanically
-    # with n_splits/n_test_splits (an implementation choice unrelated to how
-    # much real data backs the estimate), while CPCV's combinatorial paths
-    # are constructed so that, taken together (purging/embargo aside), they
-    # draw on very close to the entire dataset -- so len(X) is a more stable,
-    # not an obviously wrong, proxy for the estimate's true information
-    # content. Using total observations T as the DSR sample-size term is not
-    # unusual in DSR implementations that evaluate a strategy across
-    # resampled/combinatorial folds rather than a single held-out slice. Not
-    # changed by this pass; flag if a live-data re-verification surfaces
-    # evidence this materially overstates confidence for a specific strategy.
+    # DSR sample count T uses the FULL backtest sample length, not one CPCV
+    # path's own OOS slice: DSR's sqrt(T - 1) term calibrates how much
+    # sampling noise to expect around sr_observed, per-path OOS length varies
+    # mechanically with n_splits/n_test_splits, and CPCV's combinatorial test
+    # blocks together cover the whole sample.
+    #
+    # T counts TIME, not rows (2026-11-18): for a (Date, Ticker) MultiIndex
+    # panel (sector_quality_rank) there is one CPCV row per ticker per date,
+    # but the strategy produces ONE return per date -- len(X) overstated T by
+    # the cross-section width (~100x) and inflated DSR. Unique dates are the
+    # honest count there; a flat index already has one row per observation,
+    # so len(X) is unchanged for every flat-indexed adapter.
+    #
+    # A FLAT index with repeated labels is the same panel flattened to a
+    # date-only index (scripts/train_lgbm.py's default CPCV path relabels its
+    # (date, ticker) rows by date), so it also counts unique labels; a flat
+    # index with unique labels (every other caller) still counts len(X).
+    if isinstance(X.index, pd.MultiIndex):
+        n_obs_raw = int(pd.Index(X.index.get_level_values(0)).nunique())
+    else:
+        n_obs_raw = int(X.index.nunique())
+    # Overlapping multi-day observations carry fewer independent samples than
+    # their count: T * step / h (no-op unless a horizon is declared -- see
+    # effective_n_observations).
+    n_observations = effective_n_observations(
+        n_obs_raw, return_horizon_days, sampling_step_days
+    )
     dsr = deflated_sharpe_ratio(
         sr_observed=sr_observed,
         n_trials=n_trials,
         sr_variance=sr_variance,
         skew=skew,
         kurtosis=kurt,
-        n_observations=len(X),
+        n_observations=n_observations,
         freq=freq
     )
+    # Persisted (ValidationReport.dsr_inputs -> *_validation_summary.json) so
+    # the family-wise DSR (harness.compute_family_multiple_testing_report ->
+    # multiple_testing.deflated_sharpe_family) reuses each strategy's REAL
+    # moments and sample count instead of invented defaults.
+    # `single_trial_shortcut` marks a DSR that is deflated_sharpe_ratio's
+    # legacy n_trials<=1 `return 1.0` -- no test was run, so its p-value is
+    # unmeasured (NaN), never 0.
+    dsr_inputs = {
+        "sr_observed": float(sr_observed),
+        "n_trials": int(n_trials),
+        "sr_variance": float(sr_variance),
+        "skew": float(skew),
+        "kurtosis": float(kurt),
+        "n_observations": float(n_observations),
+        "freq": float(freq),
+        "single_trial_shortcut": bool(
+            n_trials <= 1 and not _single_trial_correction_enabled()
+        ),
+    }
 
     distribution = oos_sharpe_matrix[:, best_overall_idx]
     # NaN-aware: a per-path degenerate OOS Sharpe stays honestly NaN inside
@@ -622,6 +827,11 @@ def run_cpcv_evaluation(
     per_path_avg_trade: List[float] = []
     per_path_turnover: List[float] = []
     per_path_mean_return: List[float] = []
+    # Overlapping-cohort scale for the COMPOUNDED drawdown only (1.0, i.e. no
+    # change, unless an overlapping horizon is declared -- see
+    # overlap_path_scale). Sharpe/Sortino/hit rate are per-observation ratios
+    # and are unaffected.
+    dd_scale = overlap_path_scale(return_horizon_days, sampling_step_days)
     for trials in all_trials_by_path:
         if best_overall_idx >= len(trials):
             continue
@@ -629,17 +839,12 @@ def run_cpcv_evaluation(
         oos_returns = selected_trial["test_returns"]
         if oos_returns is None or len(oos_returns) == 0:
             continue
-        per_path_max_dd.append(compute_max_drawdown(oos_returns))
-        downside = oos_returns[oos_returns < 0]
-        downside_std = downside.std()
-        # Same degenerate-std guard as sharpe_ratio() above -- a near-zero
-        # (but not exactly zero) downside std is floating-point noise from a
-        # constant/near-constant downside series, not real signal.
-        sortino = (
-            (oos_returns.mean() / downside_std * np.sqrt(freq))
-            if downside_std >= 1e-12 else np.nan
+        per_path_max_dd.append(
+            compute_max_drawdown(oos_returns * dd_scale if dd_scale != 1.0 else oos_returns)
         )
-        per_path_sortino.append(sortino)
+        # True downside deviation over all periods (sortino_ratio); NaN on a
+        # degenerate one, as before.
+        per_path_sortino.append(sortino_ratio(oos_returns, freq=freq))
         trade_days = oos_returns != 0
         per_path_hit_rate.append(float((oos_returns[trade_days] > 0).mean()) if trade_days.any() else np.nan)
         per_path_avg_trade.append(float(oos_returns[trade_days].mean()) if trade_days.any() else np.nan)
@@ -654,9 +859,11 @@ def run_cpcv_evaluation(
     # _nanmean_or is defined once, above the main CPCV loop -- reused here.
     mean_oos_max_dd = _nanmean_or(per_path_max_dd, float("nan"))
     mean_oos_sortino = _nanmean_or(per_path_sortino, float("nan"))
-    mean_oos_hit_rate = _nanmean_or(per_path_hit_rate, 0.0)
-    mean_oos_avg_trade_pct = _nanmean_or(per_path_avg_trade, 0.0)
-    mean_oos_turnover = _nanmean_or(per_path_turnover, 0.05)
+    # No measurable path -> NaN, never a 0.0 hit rate / 0.0 avg trade / 0.05
+    # turnover stand-in (CONSTRAINT #4).
+    mean_oos_hit_rate = _nanmean_or(per_path_hit_rate, float("nan"))
+    mean_oos_avg_trade_pct = _nanmean_or(per_path_avg_trade, float("nan"))
+    mean_oos_turnover = _nanmean_or(per_path_turnover, float("nan"))
     mean_oos_return = _nanmean_or(per_path_mean_return, float("nan"))
 
     return {
@@ -677,6 +884,7 @@ def run_cpcv_evaluation(
         # trade-conditional mean (mean_oos_avg_trade_pct) into a
         # full-period-annualized ratio.
         "mean_oos_return": mean_oos_return,
+        "dsr_inputs": dsr_inputs,
     }
 
 
@@ -773,16 +981,25 @@ def walk_forward_efficiency_ratio(is_returns: pd.Series, oos_returns: pd.Series)
     Target:
         WFE > 0.50 confirms that the strategy edge remains stable and does not
         substantially decay out-of-sample.
+
+    Unmeasurable cases are NaN, never a stand-in (2026-11-18; they used to
+    return 0.0 -- "the edge fully decayed" -- or a capped 1.0):
+
+    * either profit factor NaN (no returns): NaN;
+    * IS profit factor ~0 (no in-sample gains -- no edge to retain): NaN;
+    * IS profit factor inf (no in-sample losses -- no finite baseline): NaN;
+    * OOS profit factor inf with a finite IS one (no out-of-sample losses):
+      inf, the same convention ``profit_factor`` itself uses.
     """
     pf_is = profit_factor(is_returns)
     pf_oos = profit_factor(oos_returns)
 
-    if np.isnan(pf_is) or np.isnan(pf_oos) or pf_is <= 1e-6:
-        return 0.0
-    if np.isinf(pf_is):
-        return 1.0 if not np.isinf(pf_oos) and pf_oos > 1.0 else 0.0
+    if np.isnan(pf_is) or np.isnan(pf_oos):
+        return float("nan")
+    if np.isinf(pf_is) or pf_is <= 1e-6:
+        return float("nan")
     if np.isinf(pf_oos):
-        return 1.0
+        return float("inf")
 
     return float(pf_oos / pf_is)
 

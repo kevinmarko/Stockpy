@@ -2661,22 +2661,14 @@ export interface SignalBreakdown {
  */
 export interface SignalImportanceRow {
   name: string;
-  // mean(|score * weight|) across symbols where this module scored — `null`
-  // when n_symbols_scored is 0 (never a fabricated 0, which would read as
-  // "definitely unimportant" rather than "no data this batch").
+  // mean(|score * weight|) across symbols where this module scored, in
+  // SCORE POINTS (score in [-1, 1] x a settings.SIGNAL_WEIGHTS entry of
+  // ~10-45) -- not a fraction or a percent. `null` when n_symbols_scored is
+  // 0 (never a fabricated 0, which would read as "definitely unimportant"
+  // rather than "no data this batch"). The live endpoint sends only these
+  // three fields per row (no normalized share, no config weight).
   mean_abs_contribution: number | null;
   n_symbols_scored: number;
-  // `mean_abs_contribution` normalized so every non-null row in a batch
-  // sums to ~1.0 -- a relative "share of total contribution" figure the
-  // absolute mean_abs_contribution alone doesn't give. Optional/undefined
-  // on a backend that hasn't been updated to serve it yet; `null` under the
-  // same condition mean_abs_contribution is null (nothing to normalize).
-  normalized_contribution?: number | null;
-  // The static settings.SIGNAL_WEIGHTS entry for this module -- a DIFFERENT
-  // number from mean_abs_contribution (a measured, symbol-averaged
-  // score*weight): this is the configured absolute weight itself. Optional/
-  // undefined on a backend that hasn't been updated to serve it yet.
-  config_weight?: number | null;
 }
 
 /**
@@ -3935,8 +3927,14 @@ export interface DeadLetterRetryResult {
 
 export interface MacroIndicatorItem {
   subject: string;
-  value: number;
+  // 0-100 health score. The live endpoint OMITS an indicator whose snapshot
+  // value is missing, fabricated or a fallback (never scores it as 0 =
+  // maximum calm); null is tolerated defensively and renders "—".
+  value: number | null;
+  // "flat" whenever the previous value is unavailable.
   trend: "up" | "down" | "flat";
+  // Optional per-row note; the live endpoint does not send it today.
+  reason?: string | null;
 }
 
 export interface MacroSentimentResponse {
@@ -3966,19 +3964,25 @@ export interface OrderBookLevel {
 
 export interface OrderBookLadderResponse {
   symbol: string;
-  // Real quote when available (CompositeProvider), a fixed fallback otherwise.
-  current_price: number;
+  // Real quote when available (CompositeProvider); null when no quote could
+  // be fetched -- never a fixed placeholder price (CONSTRAINT #4). With a
+  // null price, bids/asks are empty and `reason` says why.
+  current_price: number | null;
   // Depth (bid/ask SIZES) is always synthetic -- no L2/consolidated order
   // book feed is wired in this codebase. is_synthetic covers the ladder as
   // a whole, not just current_price.
   bids: OrderBookLevel[];
   asks: OrderBookLevel[];
   is_synthetic: boolean;
+  // Non-null when the levels are empty because there was no quote.
+  reason: string | null;
 }
 
 export interface ForecastBackfillModelMetrics {
-  accuracy: number;
-  auc: number;
+  // null when no CPCV fold could measure it (e.g. a single-class test fold
+  // has no AUC) -- never a 0.5 / 0.0 stand-in. The screen shows "—".
+  accuracy: number | null;
+  auc: number | null;
   n_train: number;
   n_test: number;
   split_date: string;
@@ -4117,7 +4121,8 @@ export interface PaperBrokerOrder {
   symbol: string;
   side: "BUY" | "SELL";
   qty: number;
-  price: number;
+  // The fill price; null for an unfilled/rejected order (never 0.0).
+  price: number | null;
   status: "filled" | "pending" | "cancelled" | "rejected";
   filled_qty: number;
   filled_avg_price: number | null;
@@ -4244,6 +4249,11 @@ export interface StrategyReportCardPredicted {
 
 export interface StrategyReportCardActual {
   trade_count: number;
+  /** Closed trades with no measurable realized_pnl (missing/NaN). Counted in
+   *  trade_count but excluded from win_rate's denominator and the P&L sums
+   *  (never coerced to a $0 non-win). */
+  unmeasured_trade_count: number;
+  // Wins / MEASURED trades.
   win_rate: number | null;
   avg_realized_pnl_pct: number | null;
   /**

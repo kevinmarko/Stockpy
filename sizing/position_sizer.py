@@ -66,6 +66,22 @@ MAX_POSITION_WEIGHT_CONSTRAINT = "max_position_weight"
 PORTFOLIO_GROSS = "portfolio_gross"
 ESCALATION = "escalation"
 
+# Names of the risk-opinion inputs that can be unmeasured (``SizingDecision.
+# unmeasured_inputs``). Not hard ceilings: an unmeasured input zeroes the
+# weight but never sets ``was_capped`` (see ``size_position``).
+REGIME_MULTIPLIER_INPUT = "regime_multiplier"
+META_LABEL_INPUT = "meta_label_composite"
+
+
+def _is_measured(value: object) -> bool:
+    """True for a finite number (a None/NaN/inf/non-number is unmeasured)."""
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
 
 @dataclass(frozen=True)
 class CapEventSummary:
@@ -109,6 +125,9 @@ class SizingDecision:
     was_capped: bool
     constraints_applied: Tuple[str, ...] = field(default_factory=tuple)
     escalation_applied: bool = False
+    # Risk-opinion inputs (REGIME_MULTIPLIER_INPUT / META_LABEL_INPUT) that
+    # were unmeasured this cycle; non-empty means final_weight is 0.0.
+    unmeasured_inputs: Tuple[str, ...] = field(default_factory=tuple)
 
 
 def detect_raw_cap_binding(
@@ -171,13 +190,10 @@ def clamp_with_binding(
     is False), but ``max(0.0, nan)`` then returns ``0.0`` (since ``nan > 0.0``
     is also False) -- collapsing an honest "unknown" into a plausible-looking
     "sized to zero, nothing bound" telemetry claim that a reader would
-    mistake for a real sizing decision. No current caller is known to pass
-    NaN here (every upstream weight computation in ``sizing/kelly.py`` /
-    ``sizing/vol_target.py`` / ``signals/aggregator.py`` /
-    ``signals/regime_multiplier.py`` already degrades to an explicit,
-    honestly-tagged 0.0 rather than NaN before reaching this function) --
-    this guard is defense-in-depth for this shared, reusable helper, not a
-    fix for an observed live failure.
+    mistake for a real sizing decision. ``size_position`` never passes NaN
+    here: an unmeasured regime multiplier or meta-label composite (both NaN
+    since 2026-11) is resolved to a 0.0 new-entry weight before this clamp
+    -- this guard is defense-in-depth for this shared, reusable helper.
     """
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return float("nan"), None
@@ -189,8 +205,8 @@ def clamp_with_binding(
 def size_position(
     pre_regime_weight: float,
     *,
-    regime_multiplier: float = 1.0,
-    meta_label_composite: float = 1.0,
+    regime_multiplier: Optional[float] = 1.0,
+    meta_label_composite: Optional[float] = 1.0,
     max_position_weight: float,
     path_tag: str = "",
     raw_weight: Optional[float] = None,
@@ -232,11 +248,14 @@ def size_position(
         The already-``MAX_POSITION_WEIGHT``-clamped output of
         ``StrategyEngine._calculate_kelly_sizing`` (today's
         ``Kelly_Target_Pre_Regime``).
-    regime_multiplier : float
+    regime_multiplier : float or None
         HMM risk-on-probability second opinion (``signals/regime_multiplier.py``);
-        1.0 = neutral/no-op.
-    meta_label_composite : float
-        Stage 4 meta-label geometric mean; 1.0 = neutral placeholder today.
+        1.0 = neutral/no-op. None/NaN = unmeasured (the HMM did not run):
+        the weight is 0.0 (see "Unmeasured risk inputs" below).
+    meta_label_composite : float or None
+        Stage 4 meta-label geometric mean; 1.0 = neutral (no MetaLabeler
+        registered), 0.0 = hard gate, None/NaN = a registered MetaLabeler's
+        inference failed (unmeasured): the weight is 0.0.
     max_position_weight : float
         ``settings.MAX_POSITION_WEIGHT``.
     path_tag : str
@@ -259,12 +278,29 @@ def size_position(
     escalation_factor : float or None
         ``settings.SIZING_CAP_ESCALATION_FACTOR`` (e.g. 0.5 = half-weight).
 
+    Unmeasured risk inputs (operator decision, 2026-11)
+    ---------------------------------------------------
+    The weight this returns sizes NEW entries only (exits close the held
+    quantity and never read it). When ``regime_multiplier`` or
+    ``meta_label_composite`` is unmeasured (None/NaN/inf), ``final_weight``
+    is 0.0 and ``unmeasured_inputs`` names the missing input(s) -- a missing
+    risk opinion is not a "yes". It used to be read as 1.0, i.e. full size.
+    This is not a hard ceiling, so ``was_capped`` / ``binding_constraint``
+    stay as the ceilings left them (no false cap events for the audit log,
+    the cap alert or cap-aware escalation).
+
     Returns
     -------
     SizingDecision
     """
     constraints: list = []
     binding: Optional[str] = None
+    unmeasured = tuple(
+        name for name, value in (
+            (REGIME_MULTIPLIER_INPUT, regime_multiplier),
+            (META_LABEL_INPUT, meta_label_composite),
+        ) if not _is_measured(value)
+    )
 
     # Step 1: informational -- did the raw per-symbol formula's own cap bind?
     if raw_weight is not None and kelly_cap is not None and max_leverage is not None:
@@ -286,14 +322,22 @@ def size_position(
     # Step 3: compose regime x meta-label, re-clamp. (An ETF-transmission
     # derate multiplied in here too until 2026-09; it was always 1.0 in live
     # use and was removed with the archived ETF feature in step 4f.)
-    composed = pre_regime_weight * regime_multiplier * meta_label_composite
-    final_weight, composed_bound = clamp_with_binding(
-        composed, max_position_weight, MAX_POSITION_WEIGHT_CONSTRAINT, epsilon
-    )
-    if composed_bound:
-        if composed_bound not in constraints:
-            constraints.append(composed_bound)
-        binding = composed_bound
+    if unmeasured:
+        # Fail closed for new entries: an unmeasured risk opinion sizes at 0.
+        final_weight = 0.0
+        logger.info(
+            "size_position: %s unmeasured -> new-entry weight 0.0 (pre-regime weight %.6f).",
+            " and ".join(unmeasured), pre_regime_weight,
+        )
+    else:
+        composed = pre_regime_weight * float(regime_multiplier) * float(meta_label_composite)
+        final_weight, composed_bound = clamp_with_binding(
+            composed, max_position_weight, MAX_POSITION_WEIGHT_CONSTRAINT, epsilon
+        )
+        if composed_bound:
+            if composed_bound not in constraints:
+                constraints.append(composed_bound)
+            binding = composed_bound
 
     was_capped = binding is not None
 
@@ -330,6 +374,7 @@ def size_position(
         was_capped=was_capped,
         constraints_applied=tuple(constraints),
         escalation_applied=escalation_applied,
+        unmeasured_inputs=unmeasured,
     )
 
 

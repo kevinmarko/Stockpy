@@ -515,7 +515,7 @@ class AgenticForecastBackfiller:
         ---------------------
         ``ranks_wide`` (a Date x Ticker wide frame of cross-sectional
         percentile ranks) is computed ONCE here via a single vectorized
-        ``.rank(axis=1, pct=True, ascending=True)`` call over the entire
+        ``signals.rank_utils.unit_rank_rows`` call over the entire
         historical panel -- the exact same per-date rank formula
         ``pre_compute()`` computes today (see ``CrossSectionalMomentumSignal
         .pre_compute``), just batched across every date at once instead of
@@ -530,7 +530,11 @@ class AgenticForecastBackfiller:
         that loop remains the correctness fallback for any other
         cross-sectional module.
         """
-        ranks_wide = xsec_return_wide.rank(axis=1, pct=True, ascending=True)
+        # (rank - 1) / (N - 1) per date, NaN for a date with < 2 valid
+        # returns -- the same rank CrossSectionalMomentumSignal.pre_compute
+        # stores (signals/rank_utils.py::unit_rank).
+        from signals.rank_utils import unit_rank_rows
+        ranks_wide = unit_rank_rows(xsec_return_wide)
         batch_scores = module.compute_batch_xsec(ranks_wide)
         if batch_scores is not None:
             # future_stack=True keeps NaN entries (old dropna=False
@@ -930,8 +934,11 @@ class AgenticForecastBackfiller:
                 embargo_pct = min(0.10, h / unique_dates) if unique_dates > h else 0.01
                 cv = CombinatorialPurgedCV(n_splits=10, n_test_splits=2, embargo_pct=embargo_pct)
                 
-                # 2. Dynamic purge windows (t1): event ends h days in the future
-                t1 = pd.Series(dates_only + pd.Timedelta(days=h), index=dates_only)
+                # 2. Purge windows (t1): each label is prices.shift(-h), so the
+                # event ends h TRADING days later, not h calendar days (which
+                # under-purged by ~30% and leaked overlapping labels).
+                from ml.forecast_backfill_registry_bridge import trading_day_event_ends
+                t1 = trading_day_event_ends(dates_only, h, self.prices.index)
 
                 accuracies = []
                 aucs = []
@@ -947,20 +954,31 @@ class AgenticForecastBackfiller:
                         )
                         clf.fit(X_train, y_train)
                         try:
+                            # A single-class training fold has no column 1.
                             probas = clf.predict_proba(X_test)[:, 1]
+                        except Exception:  # noqa: BLE001 - degrade to hard predictions
+                            probas = None
+                        if probas is not None:
                             # Use theta_c threshold to determine predict success (1) vs block (0)
                             y_pred_custom = (probas >= self.theta_c).astype(int)
                             accuracies.append(float(np.mean(y_pred_custom == y_test)))
-                            aucs.append(float(roc_auc_score(y_test, probas)))
-                        except:
+                            # AUC is undefined for a single-class test fold
+                            # (roc_auc_score raises): that fold contributes no
+                            # AUC at all -- never a 0.50 stand-in averaged in
+                            # as if it were a measured coin-flip (CONSTRAINT #4).
+                            try:
+                                aucs.append(float(roc_auc_score(y_test, probas)))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        else:
                             y_pred = clf.predict(X_test)
                             accuracies.append(float(np.mean(y_pred == y_test)))
-                            aucs.append(0.50)
                 except Exception as e:
                     logger.warning(f"CPCV failed for {model_type}_{h}d, skipping CV evaluation. {e}")
-                
-                accuracy = np.mean(accuracies) if accuracies else 0.50
-                auc = np.mean(aucs) if aucs else 0.50
+
+                # No measured fold -> NaN (unmeasured), never 0.50.
+                accuracy = float(np.mean(accuracies)) if accuracies else float("nan")
+                auc = float(np.mean(aucs)) if aucs else float("nan")
 
                 # Train final model on ALL data
                 clf_final = RandomForestClassifier(
@@ -972,8 +990,11 @@ class AgenticForecastBackfiller:
                 model_key = f"{model_type}_{h}d"
                 self.models[model_key] = clf_final
                 self.metrics[model_key] = {
-                    "accuracy": round(accuracy, 4),
-                    "auc": round(auc, 4),
+                    # None (JSON null) when unmeasured -- the summary JSON is
+                    # served verbatim by GET /pilots/forecast_backfill, and a
+                    # bare NaN token is not valid JSON for the webapp.
+                    "accuracy": round(accuracy, 4) if np.isfinite(accuracy) else None,
+                    "auc": round(auc, 4) if np.isfinite(auc) else None,
                     "n_train": len(X),
                     "n_test": 0,
                     "split_date": "CPCV",
@@ -1163,7 +1184,8 @@ class AgenticForecastBackfiller:
                 theta_c=self.theta_c,
                 n_estimators=self.n_estimators,
                 max_depth=self.max_depth,
-                random_state=self.random_state
+                random_state=self.random_state,
+                trading_index=self.prices.index,
             )
 
             hyperparams = {

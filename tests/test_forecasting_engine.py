@@ -104,12 +104,25 @@ class TestRunMonteCarlo:
         result = engine.run_monte_carlo(100.0, 0.0003, 0.015, 30, simulations=simulations)
         assert result == (100.0, 100.0, 100.0)
 
-    def test_exception_path_returns_start_price_triple_never_raises(self, engine):
-        """Dead-letter contract: any internal failure must degrade to the
-        start price, never propagate (CONSTRAINT #6)."""
+    def test_exception_path_returns_nan_triple_never_raises(self, engine):
+        """Dead-letter contract: any internal failure degrades to a NaN
+        triplet, never propagates (CONSTRAINT #6). It used to return the
+        start price x3 -- a flat 0% "forecast" that read as genuine model
+        output (CONSTRAINT #4)."""
         with mock.patch("numpy.random.default_rng", side_effect=RuntimeError("rng failure")):
             result = engine.run_monte_carlo(150.0, 0.0003, 0.015, 30)
-        assert result == (150.0, 150.0, 150.0)
+        assert len(result) == 3
+        assert all(math.isnan(v) for v in result)
+
+    @pytest.mark.parametrize("mu, sigma", [
+        (float("nan"), 0.015), (0.0003, float("nan")), (float("nan"), float("nan")),
+        (None, 0.015), (0.0003, -0.01),
+    ])
+    def test_unmeasured_mu_or_sigma_returns_nan_triple(self, engine, mu, sigma):
+        """No measured drift/vol -> no Monte Carlo forecast (NaN), never a
+        simulation on invented inputs."""
+        result = engine.run_monte_carlo(100.0, mu, sigma, 30)
+        assert all(math.isnan(v) for v in result)
 
     def test_monte_carlo_drift_and_expectation(self, engine):
         """Simulate a known iid log-return process.
@@ -1134,3 +1147,59 @@ class TestFrozenSectorConfigs:
         from forecasting_engine import SECTOR_FORECAST_CONFIGS_FROZEN
         monkeypatch.chdir(tmp_path)
         assert ForecastingEngine().sector_configs == SECTOR_FORECAST_CONFIGS_FROZEN
+
+
+# ============================================================================
+# No price history: no invented drift/vol
+# ============================================================================
+
+class TestNoHistoryForecastIsFallbackNotInvented:
+    """generate_forecast with no history used to run Monte Carlo on an
+    invented mu=0.0002 / sigma=0.015, publishing Forecast_30 = 100.77 for a
+    $100 stock with Forecast_30_Is_Fallback=False -- a made-up +0.77%
+    "model" forecast. Now mu/sigma are NaN, Monte Carlo returns NaN and is
+    excluded, so the horizon is the disclosed fallback (current price)."""
+
+    def test_no_history_publishes_disclosed_fallback(self, engine):
+        r = engine.generate_forecast({"Symbol": "ZZZ"}, 100.0, None, history_df=None)
+        for h in (10, 30, 60, 90):
+            assert r[f"Forecast_{h}"] == 100.0  # current price, not 100.77
+            assert r[f"Forecast_{h}_Is_Fallback"] is True
+            assert f"Forecast_{h}_Lower" not in r
+            assert f"Forecast_{h}_Upper" not in r
+        assert math.isnan(r["MC_Target"])
+        assert math.isnan(r["MC_Lower"])
+        assert math.isnan(r["MC_Upper"])
+
+    def test_no_history_writes_no_monte_carlo_ledger_row(self, engine):
+        tracker = mock.MagicMock()
+        tracker.get_skill_weights.return_value = {}
+        tracker.naive_gate_stats.return_value = {"by_horizon": {}, "reason": "no_data"}
+        engine._tracker = tracker
+        engine.generate_forecast({"Symbol": "ZZZ"}, 100.0, None, history_df=None)
+        assert tracker.record_forecasts.call_count == 4
+        for call in tracker.record_forecasts.call_args_list:
+            recorded = call.args[2]
+            assert "monte_carlo" not in recorded
+            assert "blend" not in recorded  # no real blend to score
+            # Only the naive baseline (and the F3 gate's shadow row, which
+            # here IS the naive price with gate_fallback=1) -- no model row.
+            assert set(recorded) <= {"naive", "gated_blend"}
+            assert recorded["naive"] == 100.0
+            assert call.kwargs.get("model_bounds") is None
+
+    def test_no_history_forecast_is_not_scored(self, engine):
+        """forecast_alignment reads Forecast_30 + its fallback flag: the
+        no-history forecast scores 0 (neutral), not a +5 'moderate' read."""
+        from signals.forecast_alignment import ForecastAlignmentSignal
+
+        r = engine.generate_forecast({"Symbol": "ZZZ"}, 100.0, None, history_df=None)
+        out = ForecastAlignmentSignal().compute(
+            pd.Series({
+                "current_price": 100.0,
+                "forecast_price": r["Forecast_30"],
+                "forecast_is_fallback": r["Forecast_30_Is_Fallback"],
+            }),
+            None,
+        )
+        assert out.score == 0.0

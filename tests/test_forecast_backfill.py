@@ -467,7 +467,7 @@ def test_train_test_split_embargoes_overlapping_forward_window(monkeypatch):
     step_5 no longer does a naive chronological 80/20 split (that mechanism
     is gone -- see the module's own docstring); it delegates purging/
     embargoing entirely to CombinatorialPurgedCV via a dynamically computed
-    `embargo_pct` and a `t1` event-end series (`date + h days`). This test
+    `embargo_pct` and a `t1` event-end series (h TRADING days after each date). This test
     therefore verifies step_5 wires those two things correctly, rather than
     re-deriving the old split-and-embargo-by-hand logic that no longer
     exists in the implementation it would be asserting against.
@@ -520,15 +520,23 @@ def test_train_test_split_embargoes_overlapping_forward_window(monkeypatch):
     # never the unconditional-leakage default of 0.0.
     assert call["embargo_pct"] > 0.0
 
-    # 2. t1 (event end time) for every row must be exactly `horizon` days
-    # after that row's own date -- this is what tells CombinatorialPurgedCV
-    # to purge a training row whose forward-return window overlaps a test
-    # block, regardless of which of the two touches a chronological
-    # "80/20 split" boundary (CPCV has no single such boundary at all).
+    # 2. t1 (event end time) for every row must be the trading date exactly
+    # `horizon` ROWS after that row's own date -- step_4's label is
+    # prices.shift(-h), h TRADING days ahead. This is what tells
+    # CombinatorialPurgedCV to purge a training row whose forward-return
+    # window overlaps a test block (CPCV has no single 80/20 boundary).
+    # Until 2026-11-18 t1 was `date + h` CALENDAR days (30 -> ~42 calendar
+    # days short by ~12), which under-purged and leaked overlapping labels.
     t1 = call["t1"]
     assert t1 is not None
-    implied_horizon_days = (t1.values - t1.index.values).astype("timedelta64[D]").astype(int)
-    assert set(implied_horizon_days) == {horizon}
+    cal = pd.DatetimeIndex(engine.prices.index).sort_values().unique()
+    pos = cal.searchsorted(pd.DatetimeIndex(t1.index))
+    in_range = pos + horizon < len(cal)
+    expected_end = cal[pos[in_range] + horizon]
+    assert (pd.DatetimeIndex(t1.values[in_range]) == expected_end).all()
+    # And it is never the old, shorter calendar-day window.
+    implied_days = (t1.values - t1.index.values).astype("timedelta64[D]").astype(int)
+    assert implied_days.min() > horizon
 
 
 def _synthetic_engine(tickers, n_days=400, seed=42):

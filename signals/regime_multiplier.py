@@ -23,15 +23,19 @@ codebase is wired through SignalContext.macro rather than bespoke parameters.
 CONTRACT
 ---------
 compute() returns SignalOutput(score=0.0, confidence=multiplier, ...) where
-multiplier = hmm_risk_on_probability if available, else 1.0 (neutral -- never
-penalizes sizing just because the HMM didn't run this cycle). StrategyEngine
-reads outputs['regime_multiplier'].confidence and multiplies the final Kelly
-Target by it -- see strategy_engine.py's _calculate_kelly_sizing wiring.
+multiplier = hmm_risk_on_probability when it is a finite number, else NaN
+(unmeasured). StrategyEngine reads outputs['regime_multiplier'].confidence and
+passes it to sizing.position_sizer.size_position, which multiplies the Kelly
+Target by it and sizes a NEW entry at 0 when it is NaN (operator decision,
+2026-11: a missing HMM opinion is not a "yes"). Until 2026-11 a missing HMM
+read as 1.0, i.e. full size. Exits, holds and RISK REDUCE do not use this
+weight, so they are unaffected.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 
 import pandas as pd
 
@@ -50,15 +54,21 @@ class RegimeMultiplierSignal(SignalModule):
 
     def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
         hmm_p = getattr(context.macro, "hmm_risk_on_probability", None)
+        try:
+            multiplier = float(hmm_p) if hmm_p is not None else float("nan")
+        except (TypeError, ValueError):
+            multiplier = float("nan")
 
-        if hmm_p is None:
+        if not math.isfinite(multiplier):
             return SignalOutput(
                 score=0.0,
-                confidence=1.0,
-                explanation="DETAIL: regime_multiplier: HMM unavailable this cycle; sizing multiplier=1.0 (neutral).",
+                confidence=float("nan"),
+                explanation=(
+                    "DETAIL: regime_multiplier: HMM unavailable this cycle; sizing multiplier "
+                    "unmeasured (new entries sized at 0)."
+                ),
             )
 
-        multiplier = float(hmm_p)
         return SignalOutput(
             score=0.0,
             confidence=multiplier,

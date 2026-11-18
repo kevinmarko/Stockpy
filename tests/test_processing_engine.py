@@ -231,7 +231,8 @@ class TestProcessMacroRegime:
 
         result = engine.process_macro_regime(_Garbage())
         assert result["Regime"] == "Neutral"
-        assert result["Real_Yield"] == 0.0
+        # Unmeasured on the failure path: NaN, never a fabricated 0.0.
+        assert math.isnan(result["Real_Yield"])
         assert result["HMM_Risk_On_Probability"] is None
 
 
@@ -254,11 +255,121 @@ class TestCalculateTechnicalMetrics:
 
     def test_missing_spy_does_not_crash(self, engine):
         """SPY absent from raw_tech_data must not raise; relative strength
-        falls back to spy_return=0.0 rather than propagating an exception."""
+        is NaN (unmeasured), never a fabricated number, and nothing raises."""
         raw = {"AAPL": _ohlcv(60, seed=1)}
         result = engine.calculate_technical_metrics(raw)
         assert "AAPL" in result
         assert isinstance(result["AAPL"]["RS vs SPY"], float)
+        assert math.isnan(result["AAPL"]["RS vs SPY"])
+
+    @staticmethod
+    def _series_ohlcv(close: pd.Series) -> pd.DataFrame:
+        return pd.DataFrame(
+            {"Open": close, "High": close * 1.001, "Low": close * 0.999,
+             "Close": close, "Volume": 500_000.0},
+            index=close.index,
+        )
+
+    def test_rs_vs_spy_uses_the_stocks_own_window(self, engine):
+        """Hand-worked regression. SPY: 504 bars, +35% overall but only +3%
+        over the last 63 bars. Stock: those last 63 bars, up 5%.
+        Correct RS = 0.05 - 0.03 = +0.02 (outperforming, +10 pts). The old
+        code subtracted SPY's whole-frame return: 0.05 - 0.35 = -0.30."""
+        dates = pd.date_range("2022-01-03", periods=504, freq="B")
+        # SPY: 100 -> 135/1.03 over the first 442 bars, then +3% over the
+        # last 63 bars (bar 441 .. 503), ending at 135.0.
+        spy_mid = 135.0 / 1.03
+        first_leg = np.linspace(100.0, spy_mid, 442)
+        second_leg = np.linspace(spy_mid, 135.0, 63)[1:]
+        spy = pd.Series(np.concatenate([first_leg, second_leg]), index=dates)
+        assert len(spy) == 504
+        stock_dates = dates[-63:]
+        stock = pd.Series(np.linspace(40.0, 42.0, 63), index=stock_dates)
+        assert math.isclose(spy.loc[stock_dates[-1]] / spy.loc[stock_dates[0]] - 1.0, 0.03, rel_tol=1e-9)
+        assert math.isclose(spy.iloc[-1] / spy.iloc[0] - 1.0, 0.35, rel_tol=1e-9)
+
+        result = engine.calculate_technical_metrics(
+            {"NEW": self._series_ohlcv(stock), "SPY": self._series_ohlcv(spy)}
+        )
+        assert math.isclose(result["NEW"]["RS vs SPY"], 0.02, abs_tol=1e-9)
+
+        from signals.relative_strength import RelativeStrengthSignal
+        out = RelativeStrengthSignal().compute(
+            pd.Series({"relative_strength": result["NEW"]["RS vs SPY"]}), None
+        )
+        assert out.score == 1.0  # +10 pts, not the old -10
+
+    def test_rs_vs_spy_aligns_to_spy_close_on_or_before_the_stock_dates(self, engine):
+        """The stock's first date is a day SPY has no bar for: the start is
+        SPY's close on or before it (asof), not the next one."""
+        spy_dates = pd.date_range("2023-01-02", periods=80, freq="B")
+        spy_full = pd.Series(np.linspace(100.0, 120.0, 80), index=spy_dates)
+        spy = spy_full.drop(spy_dates[40])  # SPY missing the stock's first date
+        stock_dates = spy_dates[40:]
+        stock = pd.Series(np.linspace(50.0, 55.0, 40), index=stock_dates)
+        result = engine.calculate_technical_metrics(
+            {"X": self._series_ohlcv(stock), "SPY": self._series_ohlcv(spy)}
+        )
+        expected_spy = spy_full.iloc[-1] / spy_full.iloc[39] - 1.0  # asof -> bar 39
+        assert math.isclose(result["X"]["RS vs SPY"], 0.10 - expected_spy, rel_tol=1e-9)
+
+    def test_rs_vs_spy_matches_bars_by_calendar_date(self, engine):
+        """Daily bars stamped with different times of day (MockDataEngine
+        stamps fetch time) or a tz-aware index still match by trading day."""
+        from processing_engine import benchmark_return_over_window
+
+        days = pd.date_range("2023-03-01", periods=60, freq="B")
+        spy = pd.Series(np.linspace(100.0, 106.0, 60),
+                        index=days + pd.Timedelta(hours=15, microseconds=963))
+        stock = pd.Series(np.linspace(20.0, 23.0, 60), index=days + pd.Timedelta(hours=15))
+        result = engine.calculate_technical_metrics(
+            {"X": self._series_ohlcv(stock), "SPY": self._series_ohlcv(spy)}
+        )
+        assert math.isclose(result["X"]["RS vs SPY"], 0.15 - 0.06, rel_tol=1e-9)
+        # tz-aware benchmark vs tz-naive stock, at the helper level.
+        spy_tz = pd.Series(spy.to_numpy(), index=spy.index.tz_localize("America/New_York"))
+        assert math.isclose(benchmark_return_over_window(stock.index, spy_tz), 0.06, rel_tol=1e-9)
+
+    def test_rs_vs_spy_nan_when_windows_do_not_overlap(self, engine):
+        """SPY history ends before the stock's history starts: no shared
+        dates -> NaN, never SPY's stale flat 0% return."""
+        spy = pd.Series(np.linspace(100.0, 110.0, 60),
+                        index=pd.date_range("2020-01-01", periods=60, freq="B"))
+        stock = pd.Series(np.linspace(10.0, 12.0, 60),
+                          index=pd.date_range("2021-01-01", periods=60, freq="B"))
+        result = engine.calculate_technical_metrics(
+            {"X": self._series_ohlcv(stock), "SPY": self._series_ohlcv(spy)}
+        )
+        assert math.isnan(result["X"]["RS vs SPY"])
+
+    def test_rs_vs_spy_nan_when_spy_starts_after_the_stock(self, engine):
+        """SPY has no close on or before the stock's first date -> the
+        window's start is unmeasured -> NaN."""
+        dates = pd.date_range("2021-01-01", periods=100, freq="B")
+        spy = pd.Series(np.linspace(100.0, 110.0, 50), index=dates[50:])
+        stock = pd.Series(np.linspace(10.0, 12.0, 100), index=dates)
+        result = engine.calculate_technical_metrics(
+            {"X": self._series_ohlcv(stock), "SPY": self._series_ohlcv(spy)}
+        )
+        assert math.isnan(result["X"]["RS vs SPY"])
+
+    def test_rs_vs_spy_past_is_unchanged_by_future_spy_bars(self, engine):
+        """Perturbation (no lookahead): SPY bars AFTER the stock's last date
+        are mutated; the stock's RS must be bit-identical."""
+        dates = pd.date_range("2022-01-03", periods=300, freq="B")
+        rng = np.random.RandomState(11)
+        spy = pd.Series(100.0 * np.cumprod(1 + rng.normal(0, 0.01, 300)), index=dates)
+        stock = pd.Series(50.0 * np.cumprod(1 + rng.normal(0, 0.01, 200)), index=dates[:200])
+        base = engine.calculate_technical_metrics(
+            {"X": self._series_ohlcv(stock), "SPY": self._series_ohlcv(spy)}
+        )["X"]["RS vs SPY"]
+        spy_mut = spy.copy()
+        spy_mut.iloc[200:] = spy_mut.iloc[200:] * 3.0
+        mutated = engine.calculate_technical_metrics(
+            {"X": self._series_ohlcv(stock), "SPY": self._series_ohlcv(spy_mut)}
+        )["X"]["RS vs SPY"]
+        assert math.isfinite(base)
+        assert base == mutated
 
     def test_sufficient_history_produces_real_indicators(self, engine):
         raw = {"AAPL": _ohlcv(300, seed=2), "SPY": _ohlcv(300, seed=3, start=400.0)}
@@ -285,35 +396,60 @@ class TestCalculateTechnicalMetrics:
         result = engine.calculate_technical_metrics(raw)
         assert "GOOD" in result
 
-    def test_sortino_near_zero_noise_downside_std_is_nan_not_absurd(self, engine):
-        """Regression for the same degenerate-std bug fixed in
-        validation/metrics.py::sharpe_ratio (PR #501): a smooth exponential
-        price decay produces a daily-return series that's mathematically
-        constant, but pandas' two-pass std() accumulates floating-point
-        rounding noise over many rows, landing near (not bit-identical to)
-        0.0. The old `if downside_std > 0:` check let this slip through and
-        computed an absurd, unbounded Sortino instead of the honest NaN
-        (CONSTRAINT #4)."""
-        n = 300
-        r = 0.0001
-        dates = pd.date_range("2020-01-01", periods=n, freq="B")
-        close = pd.Series([100.0 * (1.0 - r) ** i for i in range(n)], index=dates)
-        df = pd.DataFrame(
+    @staticmethod
+    def _flat_ohlcv_from_close(close: pd.Series) -> pd.DataFrame:
+        return pd.DataFrame(
             {
                 "Open": close, "High": close + 0.01, "Low": close - 0.01,
                 "Close": close, "Volume": 500_000.0,
             },
-            index=dates,
+            index=close.index,
         )
-        # Confirm the premise: downside std is nonzero (floating noise), not exactly 0.0.
-        downside = df["Close"].pct_change().dropna()
-        downside = downside[downside < 0]
-        assert downside.std() != 0.0
-        assert downside.std() < 1e-12
 
-        result = engine.calculate_technical_metrics({"TICKER": df})
-        sortino = result["TICKER"]["Sortino Ratio"]
-        assert math.isnan(sortino), f"expected NaN, got an absurd value: {sortino}"
+    def test_sortino_nan_when_no_downside_at_all(self, engine):
+        """No negative return in the window -> downside deviation is 0 ->
+        Sortino is NaN (abstain), never an absurd/unbounded value."""
+        n = 300
+        dates = pd.date_range("2020-01-01", periods=n, freq="B")
+        close = pd.Series([100.0 * (1.0001) ** i for i in range(n)], index=dates)
+        result = engine.calculate_technical_metrics({"TICKER": self._flat_ohlcv_from_close(close)})
+        assert math.isnan(result["TICKER"]["Sortino Ratio"])
+
+    def test_sortino_constant_decay_is_finite_minus_sqrt_252(self, engine):
+        """Constant -0.01% daily return: every period is downside, so
+        DD = sqrt(mean(r^2)) = |r| and Sortino = (r*252)/(|r|*sqrt(252))
+        = -sqrt(252) = -15.875. The old std-of-negatives formula saw a
+        floating-noise std (~1e-17) here and had to abstain; the textbook
+        downside deviation is a real, finite number."""
+        n = 300
+        r = 0.0001
+        dates = pd.date_range("2020-01-01", periods=n, freq="B")
+        close = pd.Series([100.0 * (1.0 - r) ** i for i in range(n)], index=dates)
+        result = engine.calculate_technical_metrics({"TICKER": self._flat_ohlcv_from_close(close)})
+        assert math.isclose(result["TICKER"]["Sortino Ratio"], -math.sqrt(252), rel_tol=1e-6)
+
+    def test_sortino_uses_downside_deviation_over_all_periods(self, engine):
+        """Hand-worked: daily returns repeat [+2%, -1%, +1%, -2%].
+        mean = 0; to make it positive add a +1% day -> cycle
+        [+2%, -1%, +1%, -2%, +1%]: mean = 0.002.
+        Downside deviation (target 0, ALL periods) =
+        sqrt((0.01^2 + 0.02^2) / 5) = sqrt(0.0001) = 0.01.
+        Sortino = (0.002*252) / (0.01*sqrt(252)) = 0.2*sqrt(252) = 3.1749.
+        The old formula used std([-0.01, -0.02]) (ddof=1) = 0.0070711,
+        giving 4.49 -- 41% too high on this series."""
+        cycle = [0.02, -0.01, 0.01, -0.02, 0.01]
+        n_ret = 300
+        rets = [cycle[i % 5] for i in range(n_ret)]
+        prices = [100.0]
+        for x in rets:
+            prices.append(prices[-1] * (1.0 + x))
+        dates = pd.date_range("2020-01-01", periods=len(prices), freq="B")
+        close = pd.Series(prices, index=dates)
+        result = engine.calculate_technical_metrics({"TICKER": self._flat_ohlcv_from_close(close)})
+        # Exact expected value from the realized pct_change series (equal to
+        # the cycle up to floating error) and the hand-worked figure.
+        assert math.isclose(result["TICKER"]["Sortino Ratio"], 0.2 * math.sqrt(252), rel_tol=1e-6)
+        assert math.isclose(0.2 * math.sqrt(252), 3.174902, rel_tol=1e-6)
 
 
 # ============================================================================
@@ -454,23 +590,27 @@ class TestCalculateFundamentalMetrics:
         assert math.isnan(row["Graham Num"])
         assert row["Quality Score"] == 50  # yield 2%, beta 1.1: no bonus applies
 
-    def test_debt_to_equity_nan_is_unreported_and_zero_is_measured(self, engine):
+    def test_debt_to_equity_nan_is_unreported_and_zero_is_measured(self, engine, monkeypatch):
         """`x/100 if x`: NaN (truthy) leaked NaN/100 and a measured 0 (falsy)
-        was read as missing. The quality-factor fallback (-D/E, used only when
-        no profitability metric is present) exposes the difference."""
-        no_prof = {"returnOnEquity": None, "operatingMargins": None, "grossMargins": None}
-        nan_row = engine.calculate_fundamental_metrics(
-            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": float("nan")})})["A"]
-        none_row = engine.calculate_fundamental_metrics(
-            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": None})})["A"]
-        zero_row = engine.calculate_fundamental_metrics(
-            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": 0.0})})["A"]
-        pos_row = engine.calculate_fundamental_metrics(
-            {"A": _fund_dto(extra_info={**no_prof, "debtToEquity": 150.0})})["A"]
-        assert math.isnan(nan_row["quality_factor_score"])
-        assert math.isnan(none_row["quality_factor_score"])
-        assert zero_row["quality_factor_score"] == 0.0   # debt-free is measured, not missing
-        assert pos_row["quality_factor_score"] == pytest.approx(-1.5)
+        was read as missing. The parsed value reaches exactly one consumer,
+        the leverage distress factor, so record what it is handed. (The
+        quality-factor -D/E fallback this test first observed through was
+        removed: see test_quality_factor_score_has_no_debt_to_equity_fallback.)"""
+        seen = []
+        real = engine.research_engine.calculate_leverage_distress_factor
+
+        def _spy(sector, debt_to_equity):
+            seen.append(debt_to_equity)
+            return real(sector, debt_to_equity)
+
+        monkeypatch.setattr(engine.research_engine, "calculate_leverage_distress_factor", _spy)
+        for raw in (float("nan"), None, 0.0, 150.0):
+            engine.calculate_fundamental_metrics(
+                {"A": _fund_dto(extra_info={"debtToEquity": raw})})
+        assert seen[0] is None                    # NaN is unreported, not NaN/100
+        assert seen[1] is None
+        assert seen[2] == 0.0                     # debt-free is measured, not missing
+        assert seen[3] == pytest.approx(1.5)      # percent -> ratio
 
     def test_zero_institutional_change_is_kept_and_nan_falls_through(self, engine):
         """First MEASURED candidate wins: a real 0.0 net-insider reading is
@@ -565,11 +705,14 @@ class TestCalculateFundamentalMetrics:
         result = engine.calculate_fundamental_metrics({"AAPL": dto})
         assert math.isclose(result["AAPL"]["quality_factor_score"], 0.42, rel_tol=1e-6)
 
-    def test_quality_factor_score_falls_back_to_negative_debt_to_equity(self, engine):
-        """When ROE/margin are absent, quality proxy = -debt_to_equity."""
+    def test_quality_factor_score_has_no_debt_to_equity_fallback(self, engine):
+        """When ROE/operating/gross margin are all absent the quality factor
+        is NaN, even with debtToEquity present. The old -debt_to_equity proxy
+        (here -0.5) was a leverage ratio z-scored together with other
+        tickers' margin fractions (0.15-0.35) -- mixed units."""
         dto = _fund_dto(extra_info={"debtToEquity": 50.0})  # -> 0.5 after /100
         result = engine.calculate_fundamental_metrics({"AAPL": dto})
-        assert math.isclose(result["AAPL"]["quality_factor_score"], -0.5, rel_tol=1e-6)
+        assert math.isnan(result["AAPL"]["quality_factor_score"])
 
     def test_quality_factor_score_nan_when_no_data_at_all(self, engine):
         dto = _fund_dto()  # no roe/margin/debt info
@@ -880,3 +1023,65 @@ class TestCalculateRollingBeta:
         tail = beta.iloc[20:]
         # Never a fabricated huge/finite value masquerading as a real beta.
         assert tail.apply(lambda v: pd.isna(v)).all()
+
+
+class TestUnmeasuredTrendFieldsAreNaN:
+    """Stand-in sweep 2 (2026-11-18): Coppock, the Chandelier exit and the RS
+    momentum slope are NaN when they cannot be computed -- never 0.0, and
+    never the current close (a stop AT the price is a zero-distance stop that
+    looks like a real level; strategy_engine treats NaN as absent and uses its
+    ATR-based stop instead)."""
+
+    def test_chandelier_exit_is_nan_not_the_close_when_atr_is_unavailable(self):
+        # ATR uncomputable = an all-NaN series (pandas_ta's shape for it).
+        # Latent today: real bars missing High/Low fail an earlier indicator
+        # and dead-letter the whole ticker, so this pins the branch itself.
+        engine = ProcessingEngine()
+        df = _ohlcv(80)
+        all_nan_atr = pd.Series(np.nan, index=df.index)
+        with mock.patch("processing_engine.ta.atr", return_value=all_nan_atr):
+            result = engine.calculate_technical_metrics({"AAPL": df})
+        value = result["AAPL"]["Chandelier Exit"]
+        assert math.isnan(value)
+        assert value != df["Close"].iloc[-1]
+
+    def test_coppock_is_nan_not_zero_when_uncomputable(self):
+        engine = ProcessingEngine()
+        with mock.patch("processing_engine.ta.coppock", return_value=None):
+            result = engine.calculate_technical_metrics({"AAPL": _ohlcv(80)})
+        assert math.isnan(result["AAPL"]["Coppock Curve"])
+
+    def test_rs_macd_is_nan_not_zero_without_spy(self):
+        engine = ProcessingEngine()
+        result = engine.calculate_technical_metrics({"AAPL": _ohlcv(80)})
+        assert math.isnan(result["AAPL"]["RS-MACD"])
+
+    def test_rs_macd_is_measured_with_spy_on_the_same_dates(self):
+        engine = ProcessingEngine()
+        result = engine.calculate_technical_metrics(
+            {"AAPL": _ohlcv(80, seed=1), "SPY": _ohlcv(80, seed=2, start=400.0)}
+        )
+        assert math.isfinite(result["AAPL"]["RS-MACD"])
+
+    def test_measured_chandelier_exit_is_unchanged(self):
+        # The normal path still reports rolling-22 high minus 3 x ATR(14).
+        engine = ProcessingEngine()
+        df = _ohlcv(80)
+        result = engine.calculate_technical_metrics({"AAPL": df.copy()})
+        import pandas_ta as ta
+        atr = ta.atr(df["High"], df["Low"], df["Close"], length=14)
+        expected = df["High"].rolling(22).max().iloc[-1] - 3.0 * atr.iloc[-1]
+        assert result["AAPL"]["Chandelier Exit"] == pytest.approx(expected, rel=1e-9)
+
+    def test_zero_price_is_nan_not_a_free_undervalued_bump(self):
+        # A vendor-reported $0 price used to survive as 0.0: any positive
+        # Graham value then beat it (`yield_dragged_val > price`), adding a
+        # fabricated +10 "undervalued" to the Quality Score.
+        engine = ProcessingEngine()
+        zero = engine.calculate_fundamental_metrics({"AAPL": _fund_dto(price=0.0)})["AAPL"]
+        assert math.isnan(zero["Price_Fund"])
+        # Same inputs with no price at all score identically: the $0 adds nothing.
+        missing = engine.calculate_fundamental_metrics({"AAPL": _fund_dto(price=None)})["AAPL"]
+        assert zero["Quality Score"] == missing["Quality Score"]
+        real = engine.calculate_fundamental_metrics({"AAPL": _fund_dto(price=150.0)})["AAPL"]
+        assert real["Price_Fund"] == pytest.approx(150.0)

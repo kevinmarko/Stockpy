@@ -36,9 +36,14 @@ class AdvancedResearchEngine:
     DPH_HORIZON_CAP_YEARS = 40
     DPH_NO_PAYBACK = 99.0
     
-    def __init__(self, risk_free_rate: float = 0.0425, real_yield: float = 0.0215):
+    def __init__(self, risk_free_rate: float = 0.0425, real_yield: float = float('nan')):
         self.risk_free_rate = risk_free_rate
-        self.real_yield = real_yield # Nominal 10Y Treasury - CPI Inflation
+        # Nominal 10Y Treasury - CPI inflation. NaN (no drag) until a caller
+        # sets a MEASURED value (ProcessingEngine.process_macro_regime copies
+        # MacroEconomicDTO.real_yield). It defaulted to an invented 0.0215,
+        # which dragged every Graham value 0.15% on any path that computed
+        # fundamentals before (or without) the macro step (CONSTRAINT #4).
+        self.real_yield = real_yield
 
     # =============================================================================
     # METRICS 21-25: VALUATIONS AND INCOME DYNAMICS
@@ -104,7 +109,16 @@ class AdvancedResearchEngine:
         # max(0.0, nan) is 0.0 in Python, which would fabricate a "$0.00".
         if isinstance(fair_value, numbers.Real) and math.isnan(fair_value):
             return float('nan')
-        ry = self.real_yield / 100.0 if self.real_yield > 0.2 else self.real_yield
+        # An unmeasured real yield (None/NaN -- e.g. DGS10/CPI not fetched)
+        # applies NO drag: the fair value passes through unchanged rather than
+        # being dragged by an invented rate (CONSTRAINT #4).
+        try:
+            ry_raw = float(self.real_yield)
+        except (TypeError, ValueError):
+            return fair_value
+        if not math.isfinite(ry_raw):
+            return fair_value
+        ry = ry_raw / 100.0 if ry_raw > 0.2 else ry_raw
         if ry > 0.02:
             drag_factor = 1.0 - (ry - 0.02)
             return max(0.0, fair_value * drag_factor)
@@ -233,23 +247,70 @@ class AdvancedResearchEngine:
     def calculate_relative_strength_momentum_slope(self, asset_closes: pd.Series, spy_closes: pd.Series) -> float:
         """
         [Topic 27] RS Momentum Slope (RS-MACD).
-        Tracks whether the asset outperformance relative to SPY is accelerating or decaying.
-        Calculated as the linear slope of the Relative Strength ratio over 20 days.
+        Tracks whether the asset's outperformance relative to SPY is
+        accelerating or decaying: the OLS slope of the relative-strength line
+        (asset / SPY) over the last 20 bars the two series SHARE.
+
+        Units: basis points per bar of the window's starting relative
+        strength. ``+10`` means the asset gains about 0.10% a day on SPY. The
+        RS line is divided by its first value in the window before the fit,
+        so the number is comparable across symbols whatever their price
+        level (the raw ``asset/SPY`` ratio is ~0.02 for a $10 stock and ~5
+        for a $3,000 one, so its slope was 300x apart for the same trend).
+
+        Alignment: two dated series are matched by calendar date (tz and time
+        of day dropped, the way ``processing_engine.benchmark_return_over_window``
+        does), never by position or by raw index label -- ``a.tail(20) /
+        b.tail(20)`` divides by matching labels, so one missing day or a tz
+        mismatch put NaN rows into the fit and the metric silently vanished.
+        Two undated (positional) series are taken as ending on the same bar.
+        One dated and one undated series have no common timeline: NaN.
+
+        NaN (never 0.0) when unmeasurable: fewer than 30 bars in either
+        series, fewer than 20 shared bars, a non-positive or non-finite close
+        in the window, or a numerical failure.
         """
+        nan = float('nan')
         if asset_closes is None or spy_closes is None or len(asset_closes) < 30 or len(spy_closes) < 30:
-            return float('nan')
-            
+            return nan
+
+        window = 20
         try:
-            # Standardize timelines and calculate ratio
-            rs_ratio = asset_closes.tail(20) / spy_closes.tail(20)
-            x = np.arange(len(rs_ratio))
-            y = rs_ratio.to_numpy()
-            
-            # Calculate OLS Regression Slope
-            slope, _ = np.polyfit(x, y, 1)
-            return round(float(slope * 1000), 4) # Scaling for readable spreadsheet formats
+            asset = pd.Series(asset_closes, dtype=float)
+            spy = pd.Series(spy_closes, dtype=float)
+            asset_dated = isinstance(asset.index, pd.DatetimeIndex)
+            spy_dated = isinstance(spy.index, pd.DatetimeIndex)
+            if asset_dated != spy_dated:
+                return nan
+            if asset_dated:
+                def _by_date(s: pd.Series) -> pd.Series:
+                    idx = s.index.tz_localize(None) if s.index.tz is not None else s.index
+                    out = s.copy()
+                    out.index = idx.normalize()
+                    return out[~out.index.duplicated(keep='last')]
+
+                joined = pd.concat([_by_date(asset), _by_date(spy)], axis=1, join='inner').sort_index()
+                pair = joined.dropna().tail(window)
+                a_vals, s_vals = pair.iloc[:, 0].to_numpy(), pair.iloc[:, 1].to_numpy()
+            else:
+                a_vals = asset.to_numpy()[-window:]
+                s_vals = spy.to_numpy()[-window:]
+
+            if len(a_vals) < window or len(s_vals) < window:
+                return nan
+            if not (np.all(np.isfinite(a_vals)) and np.all(np.isfinite(s_vals))):
+                return nan
+            if not (np.all(a_vals > 0) and np.all(s_vals > 0)):
+                return nan
+
+            rs = a_vals / s_vals
+            rs = rs / rs[0]
+            slope, _ = np.polyfit(np.arange(window, dtype=float), rs, 1)
+            if not np.isfinite(slope):
+                return nan
+            return round(float(slope * 10_000), 4)
         except Exception:
-            return float('nan')
+            return nan
 
     # EXPLANATION: Calculate average execution slippage in basis points, returning a float directly instead of a dictionary.
     # Cleans formatting like dollar signs and commas, and matches Trans Code case-insensitively.
@@ -467,11 +528,19 @@ def fetch_returns_for_clustering(
     symbols: List[str],
     lookback_days: int = 60,
 ) -> pd.DataFrame:
-    """Download daily close prices and return a returns DataFrame.
+    """Fetch daily closes and return a daily-returns DataFrame.
 
-    Uses yfinance (already a project dependency) and gracefully handles
-    missing symbols — columns with all-NaN closes are dropped before
-    return computation.
+    Bars come from ``data.market_data.get_provider().get_intraday_bars()``
+    (the shared ``CompositeProvider``: FMP first, yfinance only as its logged
+    fallback). Until 2026-11 this called ``yf.download`` directly. The
+    trading-day window matches the yfinance period strings it used to request
+    (``3mo``/``6mo``/``1y`` -> 63/126/252 trading days). Each symbol is
+    fetched independently; a symbol that fails or returns no closes is left
+    out (never zero-filled), and columns with all-NaN closes are dropped
+    before return computation.
+
+    Not on the Pilots attribution path any more: ``api/pilots_api.py``'s
+    ``_attribution_returns_df`` reads ``HistoricalStore`` bars instead.
 
     Parameters
     ----------
@@ -488,34 +557,39 @@ def fetch_returns_for_clustering(
     """
     if not symbols:
         return pd.DataFrame()
+    log = logging.getLogger("ResearchEngine.cluster")
     try:
-        import yfinance as yf  # type: ignore
-        period = "3mo" if lookback_days <= 90 else ("6mo" if lookback_days <= 180 else "1y")
-        raw = yf.download(
-            list(symbols),
-            period=period,
-            auto_adjust=True,
-            progress=False,
-            threads=True,
-        )
-        if raw.empty:
-            return pd.DataFrame()
-        # Handle single-symbol (no MultiIndex) and multi-symbol (MultiIndex)
-        if isinstance(raw.columns, pd.MultiIndex):
-            closes = raw["Close"] if "Close" in raw.columns.get_level_values(0) else raw.iloc[:, :len(symbols)]
-        else:
-            closes = raw[["Close"]] if "Close" in raw.columns else raw.iloc[:, :1]
-            closes.columns = symbols[:closes.shape[1]]
+        from data.market_data import get_provider
 
+        provider = get_provider()
+        if lookback_days <= 90:
+            bars_days = 63
+        elif lookback_days <= 180:
+            bars_days = 126
+        else:
+            bars_days = 252
+        closes_by_symbol: Dict[str, pd.Series] = {}
+        for sym in symbols:
+            key = str(sym)
+            try:
+                bars = provider.get_intraday_bars(key, lookback_days=bars_days)
+            except Exception as exc:  # noqa: BLE001 - dead-letter per symbol
+                log.debug("fetch_returns_for_clustering: %s unavailable: %s", key, exc)
+                continue
+            if bars is None or bars.empty or "Close" not in bars.columns:
+                continue
+            closes_by_symbol[key] = bars["Close"]
+        if not closes_by_symbol:
+            return pd.DataFrame()
+
+        closes = pd.DataFrame(closes_by_symbol).sort_index()
         closes = closes.dropna(axis=1, how="all")
         if closes.empty:
             return pd.DataFrame()
         returns = closes.pct_change().dropna(how="all")
         return returns
     except Exception as exc:
-        logging.getLogger("ResearchEngine.cluster").warning(
-            "fetch_returns_for_clustering: %s", exc
-        )
+        log.warning("fetch_returns_for_clustering: %s", exc)
         return pd.DataFrame()
 
 

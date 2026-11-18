@@ -115,7 +115,7 @@
           "sortino_drawdown": 10.0,
           "edge_garch": 0.0,
           "timeseries_momentum": 7.324232,
-          "cross_sectional_momentum": 10.714286,
+          "cross_sectional_momentum": 10.0,
           "rsi2_mean_reversion": 0.0,
           "multifactor": 0.763443,
           "regime_multiplier": 0.0,

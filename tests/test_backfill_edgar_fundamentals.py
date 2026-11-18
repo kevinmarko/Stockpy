@@ -41,8 +41,13 @@ def _facts_with_one_filing(price_date="2020-01-15"):
     return {
         "facts": {
             "us-gaap": {
-                "EarningsPerShareBasic": {"units": {"USD/shares": [{"val": 5.0, "filed": price_date}]}},
-                "StockholdersEquity": {"units": {"USD": [{"val": 100000.0, "filed": price_date}]}},
+                # A 10-K's fiscal-year EPS (compute_pit_ratios reads flow facts
+                # as TTM, so the point carries its real annual start/end) and
+                # the year-end equity instant.
+                "EarningsPerShareBasic": {"units": {"USD/shares": [
+                    {"val": 5.0, "start": "2019-01-01", "end": "2019-12-31", "filed": price_date}]}},
+                "StockholdersEquity": {"units": {"USD": [
+                    {"val": 100000.0, "end": "2019-12-31", "filed": price_date}]}},
             }
         }
     }

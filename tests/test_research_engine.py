@@ -261,25 +261,99 @@ class TestLeverageDistressFactorKnownAnswer:
 # Topic 27 — calculate_relative_strength_momentum_slope
 # =============================================================================
 class TestRelativeStrengthMomentumSlopeKnownAnswer:
+    """Units: basis points per bar of the window's STARTING relative strength
+    (the RS line is divided by its first value before the OLS fit), so the
+    number is comparable across symbols whatever their price level."""
+
     def test_positive_linear_outperformance_slope(self, engine):
-        # SPY flat at 1.0; asset's last 20 closes rise by +1.0/step → RS ratio slope = 1.0,
-        # scaled ×1000 → 1000.0. Length ≥ 30 satisfies the guard.
+        # SPY flat at 1.0; the asset's last 20 closes are 115..134 (+1/step).
+        # RS normalized to the window start = 115/115 .. 134/115, so the slope
+        # is 1/115 per bar = 0.8696% = 86.9565 bp/bar (worked by hand).
         spy = pd.Series([1.0] * 35)
         asset = pd.Series(np.arange(100.0, 135.0))  # 35 points, step +1
         result = engine.calculate_relative_strength_momentum_slope(asset, spy)
-        assert result == pytest.approx(1000.0, abs=1e-6)
+        assert result == pytest.approx(10_000 / 115, abs=1e-4)
 
     def test_decaying_outperformance_is_negative_slope(self, engine):
+        # Last 20 closes are 120..101: slope -1/120 per bar = -83.3333 bp/bar.
         spy = pd.Series([1.0] * 35)
         asset = pd.Series(np.arange(135.0, 100.0, -1.0))  # step -1
         result = engine.calculate_relative_strength_momentum_slope(asset, spy)
-        assert result == pytest.approx(-1000.0, abs=1e-6)
+        assert result == pytest.approx(-10_000 / 120, abs=1e-4)
 
     def test_parallel_series_have_zero_slope(self, engine):
         # Asset and SPY move identically → RS ratio flat → slope 0.
         base = pd.Series(np.arange(100.0, 135.0))
         result = engine.calculate_relative_strength_momentum_slope(base, base.copy())
         assert result == pytest.approx(0.0, abs=1e-6)
+
+    def test_price_level_does_not_change_the_slope(self, engine):
+        # The same relative trend on a $10 stock and a $3,000 stock gives the
+        # same number. The old raw-ratio slope differed by the price ratio (300x).
+        dates = pd.bdate_range("2026-01-02", periods=40)
+        spy = pd.Series(np.linspace(600.0, 630.0, 40), index=dates)
+        trend = np.linspace(1.0, 1.1, 40)
+        cheap = engine.calculate_relative_strength_momentum_slope(pd.Series(10.0 * trend, index=dates), spy)
+        dear = engine.calculate_relative_strength_momentum_slope(pd.Series(3000.0 * trend, index=dates), spy)
+        assert np.isfinite(cheap)
+        assert cheap == pytest.approx(dear, rel=1e-9)
+
+
+class TestRelativeStrengthMomentumSlopeDateAlignment:
+    """Dated series are matched by calendar date, never by position or by raw
+    index label (the old ``a.tail(20) / b.tail(20)`` divided by matching
+    labels, so one missing day or a tz mismatch silently returned NaN)."""
+
+    @staticmethod
+    def _pair(n=40):
+        dates = pd.bdate_range("2026-01-02", periods=n)
+        rng = np.random.default_rng(7)
+        spy = pd.Series(500.0 * np.cumprod(1 + rng.normal(0, 0.01, n)), index=dates)
+        asset = pd.Series(80.0 * np.cumprod(1 + rng.normal(0.002, 0.015, n)), index=dates)
+        return asset, spy
+
+    def test_asset_missing_one_day_still_measures_on_shared_dates(self, engine):
+        asset, spy = self._pair()
+        gappy = asset.drop(asset.index[-5])  # a halt / missing bar
+        result = engine.calculate_relative_strength_momentum_slope(gappy, spy)
+        # Expected: the last 20 dates the two series share, fitted directly.
+        shared = spy.index.intersection(gappy.index)[-20:]
+        rs = (gappy.loc[shared] / spy.loc[shared]).to_numpy()
+        expected = np.polyfit(np.arange(20.0), rs / rs[0], 1)[0] * 10_000
+        assert result == pytest.approx(expected, abs=1e-3)
+
+    def test_tz_aware_vs_naive_and_time_of_day_still_align(self, engine):
+        asset, spy = self._pair()
+        baseline = engine.calculate_relative_strength_momentum_slope(asset, spy)
+        aware = asset.copy()
+        aware.index = (aware.index + pd.Timedelta(hours=16)).tz_localize("America/New_York")
+        assert engine.calculate_relative_strength_momentum_slope(aware, spy) == pytest.approx(baseline, abs=1e-9)
+
+    def test_stale_benchmark_uses_only_overlapping_dates(self, engine):
+        # SPY ends 3 bars earlier than the stock: the fit uses the last 20
+        # SHARED dates, not the stock's newest 20 bars against older SPY bars.
+        asset, spy = self._pair(45)
+        result = engine.calculate_relative_strength_momentum_slope(asset, spy.iloc[:-3])
+        shared = spy.index[:-3][-20:]
+        rs = (asset.loc[shared] / spy.loc[shared]).to_numpy()
+        expected = np.polyfit(np.arange(20.0), rs / rs[0], 1)[0] * 10_000
+        assert result == pytest.approx(expected, abs=1e-3)
+
+    def test_fewer_than_twenty_shared_dates_is_nan(self, engine):
+        asset, spy = self._pair(40)
+        later = spy.copy()
+        later.index = later.index + pd.Timedelta(days=30)  # only 11 dates overlap
+        assert math.isnan(engine.calculate_relative_strength_momentum_slope(asset, later))
+
+    def test_dated_vs_undated_series_is_nan(self, engine):
+        asset, spy = self._pair()
+        assert math.isnan(engine.calculate_relative_strength_momentum_slope(asset, spy.reset_index(drop=True)))
+
+    def test_non_positive_close_in_window_is_nan(self, engine):
+        asset, spy = self._pair()
+        bad = asset.copy()
+        bad.iloc[-3] = 0.0
+        assert math.isnan(engine.calculate_relative_strength_momentum_slope(bad, spy))
 
 
 # =============================================================================

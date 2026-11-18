@@ -409,6 +409,40 @@ def is_synthetic_provider(engine: Any) -> bool:
 # =============================================================================
 # 2. OPERATIONAL YAHOO FINANCE & FRED ENGINE
 # =============================================================================
+# 2 years of daily bars (2 x 252 trading days): the window
+# DataEngine.fetch_technical_raw() has always fetched (``period="2y"`` before
+# it moved onto the provider layer), and settings.BARS_BACKFILL_DAYS's default.
+_TECHNICAL_LOOKBACK_TRADING_DAYS = 504
+
+
+def _dividends_for(provider: Any, symbol: str, info: Dict[str, Any]) -> pd.Series:
+    """Dividend-per-share history for ``symbol`` with no direct vendor call.
+
+    1. ``info["_dividends_series"]`` when the fundamentals dict carries one
+       (FMP served it; an empty Series means FMP reported no dividends) --
+       no request at all.
+    2. Otherwise ``provider.get_dividends(symbol)`` (``CompositeProvider``:
+       FMP first, yfinance only as its logged fallback), through the per-symbol
+       TTL cache (:func:`_fetch_dividends_cached`).
+    3. An empty float Series when neither yields a Series. The consumer reads
+       an empty series as "growth not measured" (NaN), never as 0% growth.
+
+    Never raises: a dividend-history failure must not dead-letter the
+    symbol's fundamentals.
+    """
+    series = info.get("_dividends_series") if isinstance(info, dict) else None
+    if isinstance(series, pd.Series):
+        return series
+    try:
+        series = _fetch_dividends_cached(symbol, provider)
+    except Exception as e:  # noqa: BLE001 - dividends are optional
+        logger.debug(f"No dividend history for {symbol}: {e}")
+        series = None
+    if isinstance(series, pd.Series):
+        return series
+    return pd.Series(dtype='float64')
+
+
 class DataEngine(IDataProvider):
     """
     Production-grade data ingestion engine powered by Yahoo Finance and FRED.
@@ -721,13 +755,31 @@ class DataEngine(IDataProvider):
 
     def fetch_technical_raw(self, tickers: List[str], sink: Optional[Any] = None) -> Dict[str, pd.DataFrame]:
         """
-        Fetches daily historical pricing (OHLCV) spanning the last 2 years, in
-        parallel across tickers (network I/O bound -- yfinance's blocking HTTP
-        call releases the GIL, so a thread pool collapses wall-clock time to
-        roughly N/workers instead of N sequential round-trips). Each ticker's
-        fetch is isolated in try/except so one bad symbol never aborts the
-        batch (dead-letter resilience). Set settings.DATA_FETCH_MAX_CONCURRENCY=1
-        to force the original sequential path.
+        Fetches daily historical pricing (OHLCV) spanning the last 2 years
+        (``_TECHNICAL_LOOKBACK_TRADING_DAYS`` = 504 trading days), in parallel
+        across tickers (network I/O bound, so a thread pool collapses
+        wall-clock time to roughly N/workers instead of N sequential
+        round-trips). Each ticker's fetch is isolated in try/except so one bad
+        symbol never aborts the batch (dead-letter resilience). Set
+        settings.DATA_FETCH_MAX_CONCURRENCY=1 to force the sequential path.
+
+        Every fetch goes through ``data.market_data.get_provider()
+        .get_intraday_bars()`` -- the shared ``CompositeProvider``: FMP's
+        dividend-adjusted EOD bars when ``MARKET_DATA_PROVIDER=fmp`` and
+        ``FMP_BARS_ENABLED`` (the defaults), yfinance only as that chain's
+        logged fallback (``FMP_FALLBACK_ENABLED``). Until 2026-11 this called
+        ``yf.Ticker(symbol).history(period="2y")`` directly, bypassing FMP
+        entirely. FMP's per-account rate limiter lives in
+        ``data/fmp_client.py``, so this pool shares it with every other FMP
+        consumer. Output contract: columns ``Open, High, Low, Close, Volume``
+        and a tz-naive, ascending ``DatetimeIndex`` -- the same shape
+        ``HistoricalStore.get_bars()`` returns on the cached path (the old
+        direct yfinance frame carried a tz-aware index and extra
+        ``Dividends``/``Stock Splits`` columns that nothing read).
+
+        If the provider singleton itself cannot be constructed (e.g. an
+        unknown ``MARKET_DATA_PROVIDER`` value), it degrades to a bare
+        ``YFinanceProvider`` with an ERROR log rather than fetching nothing.
 
         ``sink`` (optional, ``data.partial_results.PartialResults``) receives
         each symbol the moment it completes (``mark_no_data`` for one that
@@ -737,6 +789,17 @@ class DataEngine(IDataProvider):
         closes the sink no new symbol is started. Never changes the return
         value of a batch whose sink stays open.
         """
+        from data.market_data import MarketDataError, YFinanceProvider, get_provider
+
+        try:
+            provider = get_provider()
+        except Exception as e:  # noqa: BLE001 - degrade, never crash the cycle
+            logger.error(
+                f"Market-data provider unavailable ({e}); fetching technical series "
+                f"through a bare YFinanceProvider instead."
+            )
+            provider = YFinanceProvider()
+
         def _fetch_one(symbol: str) -> tuple[str, Optional[pd.DataFrame]]:
             # The caller closed the sink: it gave up on this batch (timeout),
             # so don't start another request whose result nobody reads.
@@ -744,14 +807,17 @@ class DataEngine(IDataProvider):
                 return symbol, None
             try:
                 # Require historical lookback window to calculate 200-day rolling states & indicators
-                ticker = yf.Ticker(symbol)
-                df = ticker.history(period="2y")
-                if not df.empty:
+                df = provider.get_intraday_bars(
+                    symbol, lookback_days=_TECHNICAL_LOOKBACK_TRADING_DAYS,
+                )
+                if df is not None and not df.empty:
                     logger.info(f"Retrieved technical time series for {symbol}")
                     if sink is not None:
                         sink.put(symbol, df)
                     return symbol, df
                 logger.warning(f"No technical series found for {symbol}")
+            except MarketDataError as e:
+                logger.warning(f"No technical series found for {symbol}: {e}")
             except Exception as e:
                 logger.error(f"Failed to fetch technical series for {symbol}: {e}")
             if sink is not None:
@@ -857,6 +923,18 @@ class DataEngine(IDataProvider):
         correctly scaled (a fraction) by whichever backend is active
         internally — do NOT re-normalize it here.
 
+        Dividend history (the ``dividends`` key, read by
+        ``FundamentalDataDTO._calculate_dividend_growth_rate``) comes from the
+        FMP fundamentals payload itself (``info["_dividends_series"]``, built
+        by ``data.fmp_fundamentals.map_fundamentals`` from the ``/dividends``
+        call ``FMPProvider.get_fundamentals`` already makes), so a symbol FMP
+        served costs no extra request. Only when the fundamentals came from a
+        fallback (no ``_dividends_series``) is ``CompositeProvider
+        .get_dividends`` asked (FMP first, yfinance as its logged fallback).
+        Until 2026-11 this called ``yf.Ticker(symbol).dividends`` directly
+        for every ticker every cycle -- the main reason Yahoo rate-limited the
+        platform. See ``_dividends_for``.
+
         ``sink`` (optional, ``data.partial_results.PartialResults``) receives
         each symbol the moment it completes (``mark_no_data`` for one that
         finished empty or failed), so a caller that times out waiting for the
@@ -869,9 +947,10 @@ class DataEngine(IDataProvider):
         failed) is reported to the sink via ``mark_no_data`` -- never ``put``
         -- but is still included in the returned dict, as before.
 
-        Dividend history comes from ``_fetch_dividends_cached()`` (a
-        per-symbol TTL cache): ``yf.Ticker(symbol).dividends`` downloads the
-        symbol's whole daily price history, so it must not run per cycle.
+        Dividend history the fundamentals did not carry comes from
+        ``_fetch_dividends_cached()`` (a per-symbol TTL cache around the
+        provider's ``get_dividends``): a fallback dividend fetch can download
+        the symbol's whole daily price history, so it must not run per cycle.
         """
         from data.market_data import get_provider
 
@@ -885,7 +964,7 @@ class DataEngine(IDataProvider):
                 return symbol, None
             try:
                 info = provider.get_fundamentals(symbol) or {}
-                dividends = _fetch_dividends_cached(symbol)
+                dividends = _dividends_for(provider, symbol, info)
                 ticker_data = {'info': info, 'dividends': dividends}
                 if not info:
                     # CompositeProvider.get_fundamentals() never raises: it
@@ -943,9 +1022,9 @@ class DataEngine(IDataProvider):
 # -----------------------------------------------------------------------------
 from threading import Lock as _ThreadLock  # noqa: E402  (helper region; keeps the top import block untouched)
 
-# ``yf.Ticker(symbol).dividends`` -> ``get_dividends(period="max")`` downloads the
-# symbol's ENTIRE daily price history each time (a fresh Ticker has no history
-# cache), outside the 6 h fundamentals cache. The only consumer is
+# A dividend-history fetch the fundamentals did not already carry (the provider's
+# ``get_dividends``: FMP first; its yfinance fallback downloads the symbol's
+# ENTIRE daily price history each time) runs outside the 6 h fundamentals cache. The only consumer is
 # FundamentalDataDTO.from_raw_dict (display-only dividend-growth columns), so the
 # Series is cached per symbol with the fundamentals TTLs. Same data, same period.
 _DIVIDENDS_CACHE: Dict[str, Tuple[float, pd.Series]] = {}  # key -> (expires_at, Series)
@@ -966,7 +1045,19 @@ def reset_dividends_cache() -> None:
         _DIVIDENDS_CACHE.clear()
 
 
-def _fetch_dividends_cached(symbol: str) -> pd.Series:
+def _raw_dividends(symbol: str, provider: Any = None) -> Any:
+    """One uncached dividend-history fetch through the market-data provider
+    (``CompositeProvider``: FMP first, yfinance only as its logged fallback;
+    ``get_provider()`` when no provider is passed). The fetch seam
+    :func:`_fetch_dividends_cached` wraps -- feature code never calls
+    ``yfinance`` directly (``tests/test_no_direct_yfinance_in_feature_code.py``)."""
+    if provider is None:
+        from data.market_data import get_provider
+        provider = get_provider()
+    return provider.get_dividends(symbol)
+
+
+def _fetch_dividends_cached(symbol: str, provider: Any = None) -> pd.Series:
     """The symbol's dividend history, cached per upper-cased symbol.
 
     TTL is ``settings.FUNDAMENTALS_CACHE_TTL_SECONDS`` for a non-empty Series and
@@ -988,7 +1079,7 @@ def _fetch_dividends_cached(symbol: str) -> pd.Series:
             del _DIVIDENDS_CACHE[key]
 
     try:
-        dividends = yf.Ticker(symbol).dividends
+        dividends = _raw_dividends(symbol, provider)
     except Exception as e:
         logger.debug(f"No dividend history for {symbol}: {e}")
         dividends = pd.Series(dtype='float64')

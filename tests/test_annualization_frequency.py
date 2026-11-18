@@ -92,9 +92,11 @@ def _sortino(returns: pd.Series, freq: float) -> float:
     """Hand-mirrors validation/harness.py::run()'s own Sortino computation
     (same degenerate-std 1e-12 guard, same np.sqrt(freq) annualization) so
     tests can independently recompute the expected value rather than
-    trusting the harness's own arithmetic."""
-    downside = returns[returns < 0]
-    downside_std = downside.std()
+    trusting the harness's own arithmetic. Downside deviation over ALL
+    periods, sqrt(mean(min(r, 0)^2)) (validation.metrics.sortino_ratio since
+    2026-11-18; it used to be std() of the negative returns alone)."""
+    r = returns.to_numpy(dtype=float)
+    downside_std = float(np.sqrt(np.mean(np.minimum(r, 0.0) ** 2))) if len(r) else float("nan")
     if not (downside_std >= 1e-12):
         return float("nan")
     return float(returns.mean() / downside_std * np.sqrt(freq))

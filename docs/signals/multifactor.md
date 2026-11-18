@@ -69,9 +69,11 @@ earnings_yield = 1 / pe_ratio        # NaN if pe_ratio unavailable
 
 # Quality = mean of whichever of {roe, operating_margin, gross_margin} are
 # available this cycle (skip missing, never treat a missing one as 0.0);
-# falls back to -debt_to_equity only when none of the three are present.
+# NaN when none of the three is present.
 quality_factor_score = mean(available_among(roe, operating_margin, gross_margin))
-# or -debt_to_equity if none of the three are available
+# Until 2026-11-18 a ticker with none of the three fell back to -debt_to_equity
+# (e.g. -1.5): a leverage ratio z-scored together with other tickers' margin
+# fractions (0.15-0.35), i.e. mixed units. Removed; the factor is now NaN.
 
 # Low-Vol (negative realised vol → lower vol = positive score)
 low_vol_score = −realized_vol_60d
@@ -81,8 +83,10 @@ log_market_cap = log(market_cap)
 Size_Z = −zscore(log_market_cap)
 ```
 
-All missing fields → `NaN`, never `0.0` (CONSTRAINT #4). A ticker with all-NaN
-factor inputs receives `Multifactor_Composite = 0.0` (neutral score).
+All missing fields → `NaN`, never `0.0` (CONSTRAINT #4). A NaN factor input gives a
+NaN factor Z for that ticker and the composite is the mean of the factor Z's it does have
+(graduated degrade: `mean(skipna=True)`, no 0-fill). A ticker with all-NaN factor inputs
+has a NaN composite and scores 0.0 (neutral).
 
 ---
 
@@ -110,6 +114,7 @@ Microcap tickers:
 | Earnings not yet reported (stale) | `earnings_yield` may lag by up to 1 quarter. `FUNDAMENTALS_REFRESH_DAYS=1` ensures daily fundamentals updates, but the underlying data source (yfinance trailing-12M EPS) lags earnings releases by 1–2 days. |
 | One extreme outlier distorts z-scores | Winsorisation at ±3 standard deviations prevents any single outlier from collapsing the cross-sectional distribution. |
 | Live Robinhood queue (`engine/advisory.py` → `StrategyEngine.evaluate_security`) | Fixed 2026-11-17 (scoring-parity Phase 1, reason C): the per-symbol row had no `Symbol` key, so the composite lookup missed and the module scored 0 on every live-queue symbol. The row now carries `Symbol`; `context_extras["multifactor_scores"]` reaches the context as before. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
+| Universe rows arrive in a different order (pipeline vs live-queue context) | Fixed 2026-11-18: `_zscore_winsorize` takes the mean/std over a symbol-sorted copy (and returns the caller's order). The cross-sectional mean/std used to follow the input row order, and float sums are not associative, so the two paths' scores differed in the last bit on some `PYTHONHASHSEED` values (the scoring-parity test failed on seeds 3 and 7). Pinned by `tests/test_multifactor.py::test_zscore_winsorize_is_bit_identical_under_any_row_order` and `::test_pre_compute_is_bit_identical_whatever_the_row_order`. |
 
 ---
 

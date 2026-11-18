@@ -1,0 +1,127 @@
+"""Start-of-day account equity for the pre-trade daily loss limit.
+
+``execution/risk_gate.py::daily_loss_limit_check`` compares current equity to
+the equity at the start of the ET trading session. The paper pipeline used to
+build its ``RiskContext`` without a start-of-day value, so the check always
+passed ("start-of-day equity unavailable -- skipping"). This module saves that
+value once per ET session (operator decision, 2026-11) and the gate now fails
+closed for BUYs when it is missing.
+
+* ``record_if_new_session(equity, now)`` stores the FIRST finite equity > 0
+  seen in an ET session and returns the stored value for that session (the
+  earlier one if a value was already saved). A non-finite or non-positive
+  equity is never stored.
+* ``get(now)`` returns the saved value for ``now``'s ET session, or None
+  (no value yet, a value from another session, or an unreadable file).
+
+The file is ``settings.OUTPUT_DIR / start_of_day_equity.json``, written
+atomically (temp file + ``os.replace``). It holds only the current session's
+value: a new session overwrites the previous one. Neither function raises.
+
+Synthetic-data gate: a synthetic cycle must not write it. The orchestrator's
+paper path (``main_orchestrator._execute_broker_orders``) is only reached on a
+real-data cycle (``BrokerExecutionStep`` returns first on a synthetic one);
+a caller that does know its cycle is synthetic passes ``synthetic=True`` and
+nothing is written.
+
+"Start of day" is the first equity observed by a writer during the session
+(the paper pipeline records it on its first in-hours cycle), not a snapshot
+taken at the 09:30 open. Two processes racing on the first write of a
+session can each store their own reading; the later ``os.replace`` wins and
+both readings are first-of-session observations of the same ledger.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+FILENAME = "start_of_day_equity.json"
+
+
+def _path(output_dir: Optional[Any] = None) -> Path:
+    if output_dir is None:
+        from settings import settings
+
+        output_dir = settings.OUTPUT_DIR
+    return Path(output_dir) / FILENAME
+
+
+def _now(now: Optional[datetime]) -> datetime:
+    return now if now is not None else datetime.now(timezone.utc)
+
+
+def _session_key(now: datetime) -> str:
+    from shared.market_hours import et_session_date
+
+    return et_session_date(now).isoformat()
+
+
+def _positive_finite(value: Any) -> Optional[float]:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def get(now: Optional[datetime] = None, *, output_dir: Optional[Any] = None) -> Optional[float]:
+    """The saved start-of-day equity for ``now``'s ET session, else None. Never raises."""
+    try:
+        path = _path(output_dir)
+        if not path.exists():
+            return None
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or doc.get("session_date") != _session_key(_now(now)):
+            return None
+        return _positive_finite(doc.get("equity"))
+    except Exception as exc:  # noqa: BLE001 -- unreadable = unknown, never a crash
+        logger.warning("start_of_day_equity: could not read the saved value (%s); treated as missing.", exc)
+        return None
+
+
+def record_if_new_session(
+    equity: Any,
+    now: Optional[datetime] = None,
+    *,
+    synthetic: bool = False,
+    output_dir: Optional[Any] = None,
+) -> Optional[float]:
+    """Save ``equity`` as this ET session's start-of-day equity if none is saved yet.
+
+    Returns the session's start-of-day equity after the call: the value
+    already saved, the one just saved, or None when there is none (equity
+    not finite/positive, a synthetic cycle, or a failed write). Never raises.
+    """
+    now = _now(now)
+    existing = get(now, output_dir=output_dir)
+    if existing is not None:
+        return existing
+    if synthetic:
+        logger.info("start_of_day_equity: synthetic cycle; not recording a start-of-day equity.")
+        return None
+    value = _positive_finite(equity)
+    if value is None:
+        logger.warning(
+            "start_of_day_equity: equity %r is not a finite number > 0; not recorded.", equity,
+        )
+        return None
+    try:
+        from reporting.atomic_write import atomic_write_json
+
+        atomic_write_json(_path(output_dir), {
+            "session_date": _session_key(now),
+            "equity": value,
+            "recorded_at": now.astimezone(timezone.utc).isoformat() if now.tzinfo else now.isoformat(),
+        })
+    except Exception as exc:  # noqa: BLE001 -- a failed write leaves the value missing (gate fails closed)
+        logger.warning("start_of_day_equity: could not save the start-of-day equity (%s).", exc)
+        return None
+    logger.info("start_of_day_equity: recorded %.2f for ET session %s.", value, _session_key(now))
+    return value

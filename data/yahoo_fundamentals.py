@@ -302,6 +302,7 @@ def compute_fundamentals(
     market_returns: Optional[pd.Series],
     sector: str = "N/A",
     company_name: str = "",
+    now: Optional[object] = None,
 ) -> Dict[str, float]:
     """
     Compute 14 fundamental metrics + 3 straight-through fields.
@@ -312,6 +313,9 @@ def compute_fundamentals(
 
     See module docstring for the two scale-critical rules (dividendYield is a
     fraction; debtToEquity is ×100).
+
+    ``now`` (anything ``pd.Timestamp`` accepts; default: the current UTC time)
+    anchors the trailing-365-day dividend window. Injectable for tests only.
     """
     out: Dict[str, float] = {}
 
@@ -385,11 +389,24 @@ def compute_fundamentals(
                 div = div[idx.notna()]
                 idx = idx[idx.notna()]
                 if len(idx) > 0:
-                    last_date = idx.max()
-                    window_start = last_date - pd.Timedelta(days=365)
-                    mask = (idx > window_start) & (idx <= last_date)
+                    # The window is anchored at NOW, not at the last dividend
+                    # date: anchoring at the last payment made a dividend
+                    # suspended years ago read as a live trailing yield (e.g.
+                    # 2.00 paid up to Mar 2024 at a $20 price -> "10%" in Nov
+                    # 2026). A non-empty history with nothing paid in the
+                    # window is a MEASURED 0.0; an empty/missing series stays
+                    # NaN (CONSTRAINT #4).
+                    now_ts = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz="UTC")
+                    if idx.tz is not None:
+                        if now_ts.tzinfo is None:
+                            now_ts = now_ts.tz_localize("UTC")
+                        now_ts = now_ts.tz_convert(idx.tz)
+                    elif now_ts.tzinfo is not None:
+                        now_ts = now_ts.tz_convert("UTC").tz_localize(None)
+                    window_start = now_ts - pd.Timedelta(days=365)
+                    mask = (idx > window_start) & (idx <= now_ts)
                     ttm_div = float(np.nansum(div.values[np.asarray(mask)]))
-                    if ttm_div > 0:
+                    if ttm_div >= 0:
                         dy = ttm_div / price_f  # fraction — do NOT ×100
         out["dividendYield"] = dy
     except Exception:
@@ -575,6 +592,7 @@ if __name__ == "__main__":  # pragma: no cover - manual smoke trace
         market_returns=None,
         sector="Technology",
         company_name="Test Co",
+        now="2025-12-01",
     )
     for _k in FUNDAMENTAL_KEYS:
         print(f"{_k:28s} = {_res.get(_k)}")

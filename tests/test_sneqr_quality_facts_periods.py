@@ -1,0 +1,138 @@
+"""SNEQR raw inputs read every flow fact over ONE twelve-month period.
+
+``data/sneqr_quality_facts.py::fetch_sneqr_quality_facts`` used to take the
+latest FILED point of each fact (``extract_latest_fact``), ignoring its
+period. A 10-Q tags net income per quarter but operating cash flow only
+year-to-date, so the Q3 accrual ratio was a 3-month net income minus a
+9-month cash flow -- here it even flipped the sign (a fake "high quality"
+reading). The fix reads trailing-twelve-month values over a shared period,
+falls back to the 10-K annual totals, and is NaN when no common period
+exists. Every number below is worked by hand from the fixture.
+"""
+
+import math
+from unittest import mock
+
+import pytest
+
+from data import sneqr_quality_facts as sq
+
+Q3_FILED = "2023-10-25"
+
+
+def _pt(start, end, val, filed, form="10-Q"):
+    p = {"end": end, "val": val, "filed": filed, "form": form}
+    if start is not None:
+        p["start"] = start
+    return p
+
+
+def _facts(**concepts):
+    return {"facts": {"us-gaap": {k: {"units": {"USD": v}} for k, v in concepts.items()}}}
+
+
+# Net income: discrete quarters every year, plus the 10-K total.
+# 2022: Q1 20, Q2 25, Q3 25, FY 100 -> Q4 derived 30. 2023: Q1-Q3 30 each.
+# TTM to 2023-09-30 = 30 + 30 + 30 + 30 = 120.
+NET_INCOME = [
+    _pt("2022-01-01", "2022-03-31", 20, "2022-04-25"),
+    _pt("2022-04-01", "2022-06-30", 25, "2022-07-25"),
+    _pt("2022-07-01", "2022-09-30", 25, "2022-10-25"),
+    _pt("2022-01-01", "2022-12-31", 100, "2023-02-15", "10-K"),
+    _pt("2023-01-01", "2023-03-31", 30, "2023-04-25"),
+    _pt("2023-04-01", "2023-06-30", 30, "2023-07-25"),
+    _pt("2023-07-01", "2023-09-30", 30, Q3_FILED),
+]
+
+# Operating cash flow: 10-Qs report YEAR-TO-DATE only (Q1 is also a quarter,
+# H1 and 9M are not), plus the 10-K total. No four discrete quarters chain, so
+# its twelve-month value is the FY2022 total, 80, ending 2022-12-31.
+CASH_FLOW = [
+    _pt("2022-01-01", "2022-03-31", 15, "2022-04-25"),
+    _pt("2022-01-01", "2022-06-30", 35, "2022-07-25"),
+    _pt("2022-01-01", "2022-09-30", 55, "2022-10-25"),
+    _pt("2022-01-01", "2022-12-31", 80, "2023-02-15", "10-K"),
+    _pt("2023-01-01", "2023-03-31", 20, "2023-04-25"),
+    _pt("2023-01-01", "2023-06-30", 45, "2023-07-25"),
+    _pt("2023-01-01", "2023-09-30", 70, Q3_FILED),
+]
+
+ASSETS = [
+    _pt(None, "2022-12-31", 1000, "2023-02-15", "10-K"),
+    _pt(None, "2023-09-30", 1200, Q3_FILED),
+]
+
+# Gross profit, discrete quarters: 2022 Q1-Q3 90/100/100, FY 400 -> Q4 110;
+# 2023 Q1-Q3 110/120/120. TTM to 2023-09-30 = 110 + 110 + 120 + 120 = 460.
+GROSS_PROFIT = [
+    _pt("2022-01-01", "2022-03-31", 90, "2022-04-25"),
+    _pt("2022-04-01", "2022-06-30", 100, "2022-07-25"),
+    _pt("2022-07-01", "2022-09-30", 100, "2022-10-25"),
+    _pt("2022-01-01", "2022-12-31", 400, "2023-02-15", "10-K"),
+    _pt("2023-01-01", "2023-03-31", 110, "2023-04-25"),
+    _pt("2023-04-01", "2023-06-30", 120, "2023-07-25"),
+    _pt("2023-07-01", "2023-09-30", 120, Q3_FILED),
+]
+
+
+def _run(facts):
+    with mock.patch("data.edgar_fundamentals.get_cik", return_value="0000000001"), \
+            mock.patch("data.edgar_fundamentals.fetch_companyfacts", return_value=facts):
+        return sq.fetch_sneqr_quality_facts("TEST", since="2022-01-01")
+
+
+def test_accrual_ratio_uses_one_period_not_quarter_minus_ytd():
+    out = _run(_facts(NetIncomeLoss=NET_INCOME,
+                      NetCashProvidedByUsedInOperatingActivities=CASH_FLOW,
+                      Assets=ASSETS))
+    row = out.loc["2023-10-25"]
+    # Net income's TTM ends 2023-09-30, cash flow's twelve months end
+    # 2022-12-31 -> both fall back to FY2022: -((100 - 80) / 1200).
+    assert row["accrual_ratio"] == pytest.approx(-(100 - 80) / 1200)
+    # The old latest-filed read: -((30 - 70) / 1200) = +0.0333, the wrong sign.
+    assert row["accrual_ratio"] < 0
+
+
+def test_gross_profitability_uses_trailing_twelve_months():
+    out = _run(_facts(GrossProfit=GROSS_PROFIT, Assets=ASSETS))
+    # 460 / 1200; the old read took the lone Q3 quarter, 120 / 1200.
+    assert out.loc["2023-10-25", "gross_profitability"] == pytest.approx(460 / 1200)
+
+
+def test_revenue_minus_cost_falls_back_to_matching_annual_totals():
+    revenue = [
+        _pt("2022-01-01", "2022-03-31", 240, "2022-04-25"),
+        _pt("2022-04-01", "2022-06-30", 250, "2022-07-25"),
+        _pt("2022-07-01", "2022-09-30", 250, "2022-10-25"),
+        _pt("2022-01-01", "2022-12-31", 1000, "2023-02-15", "10-K"),
+        _pt("2023-01-01", "2023-03-31", 260, "2023-04-25"),
+        _pt("2023-04-01", "2023-06-30", 260, "2023-07-25"),
+        _pt("2023-07-01", "2023-09-30", 260, Q3_FILED),
+    ]
+    cost = [_pt("2022-01-01", "2022-12-31", 600, "2023-02-15", "10-K")]
+    out = _run(_facts(Revenues=revenue, CostOfRevenue=cost, Assets=ASSETS))
+    # Revenue's TTM ends 2023-09-30 but cost has only FY2022 -> both annual:
+    # (1000 - 600) / 1200, never a 2023 TTM revenue minus a 2022 cost.
+    assert out.loc["2023-10-25", "gross_profitability"] == pytest.approx(400 / 1200)
+
+
+def test_no_common_period_is_nan():
+    ni = [_pt("2022-01-01", "2022-12-31", 100, "2023-02-15", "10-K")]
+    cfo = [_pt("2021-01-01", "2021-12-31", 80, "2022-02-15", "10-K")]
+    out = _run(_facts(NetIncomeLoss=ni,
+                      NetCashProvidedByUsedInOperatingActivities=cfo,
+                      Assets=ASSETS))
+    assert math.isnan(out.loc["2023-10-25", "accrual_ratio"])
+
+
+def test_no_lookahead_into_later_filings():
+    facts = _facts(NetIncomeLoss=NET_INCOME,
+                   NetCashProvidedByUsedInOperatingActivities=CASH_FLOW,
+                   Assets=ASSETS)
+    before = _run(facts).loc["2023-07-25"]
+    later = [_pt("2023-01-01", "2023-12-31", 999, "2024-02-15", "10-K")]
+    facts2 = _facts(NetIncomeLoss=NET_INCOME + later,
+                    NetCashProvidedByUsedInOperatingActivities=CASH_FLOW + later,
+                    Assets=ASSETS)
+    after = _run(facts2).loc["2023-07-25"]
+    assert before.equals(after)

@@ -517,13 +517,21 @@ def test_multi_leg_option_fill_lifecycle_and_bridge(isolated_db, monkeypatch):
     assert row_l["side"] == "long"
     assert row_l["conviction"] == pytest.approx(0.78)
     assert row_l["entry_price"] == pytest.approx(10.0)
-    assert row_l["exit_price"] == pytest.approx(15.0)
+    # Since 2026-11 the bridged exit price is NET of costs (the trades ledger
+    # stores prices only, and Kelly reads returns from them). Each leg's
+    # prorated close commission is 1.30 / 2 legs = 0.65 on 2 contracts:
+    # long  exit = 15.0 - 0.65 / 2 = 14.675  (fill 15.0)
+    # short exit =  6.0 + 0.65 / 2 =  6.325  (fill 6.0)
+    assert row_l["exit_price"] == pytest.approx(14.675)
 
     row_s = df[df["symbol"] == call_short].iloc[0]
     assert row_s["side"] == "short"
     assert row_s["conviction"] == pytest.approx(0.78)
     assert row_s["entry_price"] == pytest.approx(4.0)
-    assert row_s["exit_price"] == pytest.approx(6.0)
+    assert row_s["exit_price"] == pytest.approx(6.325)
+    # The real fills stay on the paper ledger's closed-trade rows.
+    assert t_long["exit_price"] == pytest.approx(15.0)
+    assert t_short["exit_price"] == pytest.approx(6.0)
 
 
 def test_roll_fill_closes_old_and_opens_new_with_distinct_snapshots(isolated_db, monkeypatch):

@@ -69,3 +69,25 @@ def test_walk_forward_efficiency_ratio():
     wfe = walk_forward_efficiency_ratio(is_returns, oos_returns)
     assert wfe == pytest.approx(1.75 / 2.5, abs=1e-4)
     assert wfe > 0.50  # Stable edge passing WFE threshold
+
+
+@pytest.mark.parametrize(
+    "is_returns, oos_returns, expected",
+    [
+        ([], [0.01, -0.01], "nan"),                    # no IS returns
+        ([-0.01, -0.02], [0.01, -0.01], "nan"),        # IS PF 0: no edge to retain
+        ([0.01, 0.02], [0.01, -0.01], "nan"),          # IS PF inf: no finite baseline
+        ([0.02, -0.01], [0.01, 0.02], "inf"),          # OOS had no losses
+        ([0.02, -0.01], [-0.01, -0.02], 0.0),          # measured: OOS gained nothing
+    ],
+)
+def test_walk_forward_efficiency_ratio_unmeasurable_is_not_a_stand_in(is_returns, oos_returns, expected):
+    """WFE used to return 0.0 ("edge fully decayed") or a capped 1.0 when the
+    ratio was undefined (2026-11-18)."""
+    wfe = walk_forward_efficiency_ratio(pd.Series(is_returns, dtype=float), pd.Series(oos_returns, dtype=float))
+    if expected == "nan":
+        assert np.isnan(wfe)
+    elif expected == "inf":
+        assert np.isinf(wfe) and wfe > 0
+    else:
+        assert wfe == pytest.approx(expected)

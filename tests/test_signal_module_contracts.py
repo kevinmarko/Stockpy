@@ -501,7 +501,12 @@ class TestUniversalSignalModuleContract:
         lo, hi = (0.0, 1.0) if name == _RSI2_NAME else (-1.0, 1.0)
         assert lo <= out.score <= hi, f"{name} score {out.score} outside [{lo}, {hi}]"
         assert isinstance(out.confidence, (int, float))
-        assert 0.0 <= out.confidence <= 1.0
+        if name == "regime_multiplier" and getattr(ctx.macro, "hmm_risk_on_probability", None) is None:
+            # No HMM probability in this context: since 2026-11 the sizing
+            # multiplier is honestly unmeasured (NaN), not a neutral 1.0.
+            assert math.isnan(out.confidence)
+        else:
+            assert 0.0 <= out.confidence <= 1.0
         assert isinstance(out.explanation, str)
         assert isinstance(out.meta_label_proba, (int, float))
         assert 0.0 <= out.meta_label_proba <= 1.0

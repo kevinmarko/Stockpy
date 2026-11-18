@@ -159,13 +159,55 @@ class TestGetOrderBookLadder:
         assert body["current_price"] == 123.45
         assert body["is_synthetic"] is True  # depth ladder itself stays synthetic
 
-    def test_falls_back_to_fixed_price_on_quote_failure(self, monkeypatch):
+    @pytest.mark.parametrize("symbol", ["SPY", "AAPL"])
+    def test_quote_failure_returns_null_price_and_no_levels(self, monkeypatch, symbol):
+        """CONSTRAINT #4 regression: the endpoint used to substitute a fixed
+        450 (SPY) / 150 (everything else) and build bid/ask levels around it,
+        which beat the UI's real snapshot price and staged LIMIT orders at
+        ~$150.05."""
         class _FailingProvider:
             def get_latest_quote(self, symbol):
                 raise RuntimeError("no network")
 
         monkeypatch.setattr(data_api, "get_provider", lambda: _FailingProvider())
-        resp = client.get("/data/ladder/SPY")
+        resp = client.get(f"/data/ladder/{symbol}")
+        assert resp.status_code == 200
         body = resp.json()
-        assert body["current_price"] == 450.00
+        assert body["current_price"] is None
+        assert body["bids"] == []
+        assert body["asks"] == []
+        assert body["reason"]
         assert body["is_synthetic"] is True
+
+    @pytest.mark.parametrize("price", [None, float("nan"), 0.0])
+    def test_unusable_quote_price_returns_null(self, monkeypatch, price):
+        class _Quote:
+            source = "yfinance"
+            is_stale = False
+
+        _Quote.price = price
+
+        class _Provider:
+            def get_latest_quote(self, symbol):
+                return _Quote()
+
+        monkeypatch.setattr(data_api, "get_provider", lambda: _Provider())
+        body = client.get("/data/ladder/MSFT").json()
+        assert body["current_price"] is None
+        assert body["bids"] == [] and body["asks"] == []
+
+    def test_real_quote_builds_levels_around_it(self, monkeypatch):
+        class _Quote:
+            price = 200.0
+            source = "fmp"
+            is_stale = False
+
+        class _Provider:
+            def get_latest_quote(self, symbol):
+                return _Quote()
+
+        monkeypatch.setattr(data_api, "get_provider", lambda: _Provider())
+        body = client.get("/data/ladder/MSFT").json()
+        assert body["reason"] is None
+        assert body["bids"][0]["price"] == 199.95
+        assert body["asks"][0]["price"] == 200.05

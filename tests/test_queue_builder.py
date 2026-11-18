@@ -889,3 +889,25 @@ def test_unknown_sector_rule_shared_with_agentic_preflight():
     from execution import agentic_preflight
 
     assert set(qb._UNKNOWN_SECTORS) == set(agentic_preflight.UNKNOWN_SECTOR_NAMES)
+
+
+def test_risk_context_treats_unpriced_robinhood_position_as_unpriced():
+    """An unpriced Robinhood holding (current_price / market_value /
+    unrealized_pl None since the CONSTRAINT #4 fix) must not crash the risk
+    context and must not register a price or a fabricated -100 % loss."""
+    from data.robinhood_portfolio import AccountSnapshot, PortfolioPosition
+
+    unpriced = PortfolioPosition(
+        symbol="UNPX", quantity=4.0, average_cost=50.0, current_price=None,
+        market_value=None, unrealized_pl=None, unrealized_pl_pct=None,
+        dividends_received=None, name="Unpriced Co",
+    )
+    snap = AccountSnapshot(
+        positions={"UNPX": unpriced}, buying_power=100.0, total_equity=1000.0,
+        total_dividends=0.0, fetched_at=datetime.now(timezone.utc),
+    )
+    ctx = qb._build_risk_context(snap, datetime.now(timezone.utc))
+    assert "UNPX" not in ctx.current_prices
+    (pos,) = ctx.open_positions
+    assert pos.symbol == "UNPX"
+    assert pos.unrealized_pl == 0.0  # no loss registered, never -cost_basis

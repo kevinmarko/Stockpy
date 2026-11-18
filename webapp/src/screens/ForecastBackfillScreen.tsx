@@ -329,7 +329,8 @@ export function ForecastBackfillScreen() {
                   <tbody>
                     {modelKeys.map((key) => {
                       const m = metrics[key];
-                      const isHighAcc = m.accuracy >= 0.50;
+                      // Unmeasured (null) accuracy is neither high nor low.
+                      const isHighAcc = m.accuracy != null && m.accuracy >= 0.50;
                       const hasRegistryCols = modelKeys.some(k => metrics[k].registry_key);
                       return (
                         <tr key={key} style={{ borderBottom: `1px solid ${theme.border}` }}>

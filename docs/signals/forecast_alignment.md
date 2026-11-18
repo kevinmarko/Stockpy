@@ -109,6 +109,7 @@ this module are more likely to be correct.
 |---------|-----------|
 | CNN-LSTM diverges (NaN loss) | ARIMA, Monte Carlo, Holt-Winters blended instead. `ForecastingEngine` catches per-model exceptions. |
 | `forecast_price = 0` / NaN (no forecast) | 0 pts (neutral) since F2 (2026-09). Before F2 this was −10: a failed forecast was treated as bearish. |
+| No price history | Since 2026-11-18 the engine's Monte Carlo drift/vol are NaN (they were an invented μ=0.0002, σ=0.015, which published Forecast_30 = 100.77 for a $100 stock as a genuine forecast, scoring +5). Monte Carlo then returns NaN, is excluded, and the horizon is the disclosed fallback (`Forecast_30_Is_Fallback=True`) → 0 pts. The same holds when Monte Carlo raises internally (it used to return the start price ×3). |
 | Engine fallback (`Forecast_30_Is_Fallback=True`: every model failed or was dropped by the F2 guards, so the "forecast" is today's price) | 0 pts (neutral) since F2. Before F2, `forecast_price == current_price` scored −10. |
 | One model blows up (e.g. ARIMA on a sub-$1 symbol) | Since F2 the engine drops any model whose implied log-return exceeds 4·σ_GARCH·√h, or whose starting price is > 5% off the last close, before the blend; the others renormalize. See `docs/architecture/signal-engines.md` (forecasting_engine entry). |
 | `forecast_price` slightly above current price (0–1.5% upside) | +5 pts, not +10. The 1.5% threshold filters out noise in the ensemble blend. |

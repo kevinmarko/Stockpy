@@ -462,6 +462,28 @@ def _paper_pipeline_holdings() -> Optional[Dict[str, float]]:
         return None
 
 
+def _paper_account_equity() -> Optional[float]:
+    """Total equity of the FMP paper ledger (cash + marked positions), the
+    portfolio-heat denominator; None when unknown (unreadable ledger, or a
+    non-finite / non-positive value).
+
+    ``MAX_PORTFOLIO_HEAT`` is a fraction of ACCOUNT equity, so heat must be
+    divided by it (the order-time ``PreTradeRiskGate.portfolio_heat_check``
+    uses the same paper ``get_account().equity``). Marking goes through the
+    paper store's shared quote seam (cached, FMP -> yfinance); a position
+    with no live quote is valued at cost, as the risk gate's equity is."""
+    try:
+        from data.paper_account_store import PaperAccountStore
+
+        equity = float(PaperAccountStore(readonly=True).get_account().equity)
+    except Exception as exc:  # noqa: BLE001 -- unknown equity, never a crash
+        telemetry.warning("Paper account equity unreadable for portfolio heat (%s); heat unmeasured.", exc)
+        return None
+    if not (math.isfinite(equity) and equity > 0):
+        return None
+    return equity
+
+
 def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Dict[str, float]]) -> None:
     """Write ``position_size`` (|qty| × Price, the held market value) and
     ``stop_loss_pct`` (|1-day VaR 95|) for ``EvaluationEngine``'s portfolio
@@ -1108,8 +1130,13 @@ class MacroStep(PipelineStep):
         ctx.macro_dto = MacroEconomicDTO(
             yield_curve_10y_2y=float(ctx.macro_raw.get('T10Y2Y', 0.5)),
             high_yield_oas=float(ctx.macro_raw.get('BAMLH0A0HYM2', 3.5)),
-            inflation_rate=float(ctx.macro_raw.get('CPIAUCSL_YoY', 2.0)),
-            nominal_10y=float(ctx.macro_raw.get('DGS10', 4.0)),
+            # CPIAUCSL_YoY / DGS10 are never fetched into macro_raw, so these
+            # resolve to NaN (unmeasured) -- never the old 2.0 / 4.0 literals,
+            # which fabricated a constant 2.0 real yield every cycle
+            # (CONSTRAINT #4). real_yield is then NaN and the real-yield drag
+            # in research_engine is a no-op.
+            inflation_rate=float(ctx.macro_raw.get('CPIAUCSL_YoY', float('nan'))),
+            nominal_10y=float(ctx.macro_raw.get('DGS10', float('nan'))),
             vix_value=float(ctx.macro_raw.get('VIXCLS', 15.0)),
             sahm_rule_indicator=sahm_val,
             hmm_risk_on_probability=hmm_risk_on_probability,
@@ -3364,7 +3391,13 @@ class StrategyEvalStep(PipelineStep):
         # exists. Attribution is display-only: nothing decides on BF_*.
         benchmark_df = pd.DataFrame()
 
-        ctx.dashboard_df = ee.evaluate_portfolio(ctx.dashboard_df, benchmark_df, data_provider=ctx.tech_raw)
+        # Heat is a fraction of the paper account's EQUITY (the unit of
+        # MAX_PORTFOLIO_HEAT), not of the held notional; None -> heat NaN
+        # when anything is held (see EvaluationEngine.calculate_portfolio_heat).
+        ctx.dashboard_df = ee.evaluate_portfolio(
+            ctx.dashboard_df, benchmark_df, data_provider=ctx.tech_raw,
+            account_equity=_paper_account_equity(),
+        )
 
         # NaN (-> JSON null) when uncomputable, never a fabricated 0.0. The
         # heat halt (BUY/STRONG BUY -> "AVOID (HEAT LIMIT)") already ran inside

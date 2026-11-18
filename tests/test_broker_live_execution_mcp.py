@@ -468,6 +468,35 @@ def test_get_live_positions_multi_position_real_snapshot():
     assert by_symbol["MSFT"]["quantity"] == 4.0
 
 
+def test_get_live_positions_unpriced_holding_is_null_not_a_crash():
+    """An unpriced Robinhood holding carries market_value / unrealized_pl =
+    None (robinhood_portfolio.position_values). float(None) used to raise and
+    fail the whole read; the priced holding must still come through and the
+    unpriced one reports null, never a fabricated 0.0."""
+    snapshot = _real_multi_position_snapshot()
+    snapshot.positions["ZZZ"] = PortfolioPosition(
+        symbol="ZZZ",
+        quantity=5.0,
+        average_cost=20.0,
+        current_price=None,
+        market_value=None,
+        unrealized_pl=None,
+        unrealized_pl_pct=None,
+        dividends_received=0.0,
+        name="Unpriced Co.",
+    )
+    with patch("data.historical_store.HistoricalStore") as mock_store:
+        mock_store.return_value.latest_account_snapshot.return_value = snapshot
+        data = json.loads(get_live_positions())
+
+    assert data["status"] == "success"
+    by_symbol = {p["symbol"]: p for p in data["positions"]}
+    assert by_symbol["ZZZ"]["quantity"] == 5.0
+    assert by_symbol["ZZZ"]["market_value"] is None
+    assert by_symbol["ZZZ"]["unrealized_pl"] is None
+    assert by_symbol["AAPL"]["market_value"] == 1500.0
+
+
 def test_get_live_positions_empty_snapshot():
     snapshot = RHAccountSnapshot(
         positions={},

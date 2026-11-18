@@ -65,7 +65,9 @@ describe("StrategyReportCard", () => {
     expect(within(npb).getAllByText("non-pilot bucket").length).toBeGreaterThanOrEqual(1);
     expect(within(npb).getByText("0.88")).toBeInTheDocument();
     expect(within(npb).getByText("$22,000.00")).toBeInTheDocument();
-    expect(within(npb).getByText("315")).toBeInTheDocument();
+    // The mock's honesty fixture: 3 closed trades with no realized P&L are
+    // reported as unmeasured, not folded into the win rate as $0 non-wins.
+    expect(within(npb).getByText("315 (3 unmeasured)")).toBeInTheDocument();
 
     // 6. actual side below the honesty floor (n=7)
     const ns = screen.getByTestId("report-card-row-new-strategy");

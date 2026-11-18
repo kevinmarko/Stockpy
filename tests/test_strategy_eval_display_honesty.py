@@ -155,10 +155,11 @@ class TestAttributionAndHeat:
         df = pd.DataFrame({"Symbol": ["A", "B"], "sector": ["Tech", "Energy"],
                            "position_size": [100.0, 200.0], "stop_loss_pct": [0.02, 0.03],
                            "Relative_Strength": [0.1, -0.1]})
-        out = EvaluationEngine().evaluate_portfolio(df, pd.DataFrame())
+        out = EvaluationEngine().evaluate_portfolio(df, pd.DataFrame(), account_equity=1_000.0)
         for col in ("BF_Allocation", "BF_Selection", "BF_Interaction"):
             assert out[col].isna().all(), col
-        assert out["Portfolio_Heat"].iloc[0] == pytest.approx((2.0 + 6.0) / 300.0, abs=1e-4)
+        # Heat is open risk over ACCOUNT equity (2026-11): (2 + 6) / 1000.
+        assert out["Portfolio_Heat"].iloc[0] == pytest.approx((2.0 + 6.0) / 1_000.0, abs=1e-4)
 
     @staticmethod
     def _heat_df():
@@ -167,16 +168,24 @@ class TestAttributionAndHeat:
 
     def test_heat_halt_still_fires_above_limit(self):
         from evaluation_engine import EvaluationEngine
-        out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(self._heat_df())
+        # 20 / 200 equity = 0.10 > 0.06.
+        out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(
+            self._heat_df(), account_equity=200.0)
         assert (out["Action Signal"] == "AVOID (HEAT LIMIT)").all()
+
+    def test_unknown_equity_with_holdings_is_unmeasured_and_does_not_halt(self):
+        from evaluation_engine import EvaluationEngine
+        out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(self._heat_df())
+        assert out["Portfolio_Heat"].isna().all()
+        assert out["Action Signal"].tolist() == ["BUY", "STRONG BUY"]
 
     def test_unmeasured_heat_is_nan_and_does_not_halt(self, monkeypatch):
         from evaluation_engine import EvaluationEngine
         ee = EvaluationEngine(max_portfolio_heat=0.06)
-        monkeypatch.setattr(ee, "calculate_portfolio_heat", lambda _df: float("nan"))
+        monkeypatch.setattr(ee, "calculate_portfolio_heat", lambda _df, **_kw: float("nan"))
         out = ee.evaluate_portfolio(self._heat_df())
         assert out["Portfolio_Heat"].isna().all()
         # Same as before (nan > 0.06 was False; the later 0.0 fill also < 0.06).
         assert out["Action Signal"].tolist() == ["BUY", "STRONG BUY"]
-        monkeypatch.setattr(ee, "calculate_portfolio_heat", lambda _df: np.float64("nan"))
+        monkeypatch.setattr(ee, "calculate_portfolio_heat", lambda _df, **_kw: np.float64("nan"))
         assert ee.evaluate_portfolio(self._heat_df())["Action Signal"].tolist() == ["BUY", "STRONG BUY"]

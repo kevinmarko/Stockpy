@@ -10,6 +10,7 @@ import { SymbolInput } from "../components/SymbolInput";
 import { theme } from "../theme";
 import { EquityOrderTicket } from "../components/EquityOrderTicket";
 import type { Quote } from "../api/types";
+import { fmtUsd } from "../format";
 
 // Loading/error placeholder for the screen's core (always-on) data sections.
 function CoreSectionLoading({ label }: { label: string }) {
@@ -366,7 +367,8 @@ export function PaperBroker() {
                     <td style={{ padding: "12px 16px", color: theme.textSecondary, fontSize: 13 }}>{o.strategy_id ?? "—"}</td>
                     <td style={{ padding: "12px 16px", color: o.side === "BUY" ? theme.growth : theme.decline }}>{o.side}</td>
                     <td style={{ padding: "12px 16px", textAlign: "right" }}>{o.qty}</td>
-                    <td style={{ padding: "12px 16px", textAlign: "right" }}>${o.price.toFixed(2)}</td>
+                    {/* price is null for an unfilled/rejected order -- "—", never "$0.00" */}
+                    <td style={{ padding: "12px 16px", textAlign: "right" }} data-testid={`paper-order-price-${o.order_id}`}>{fmtUsd(o.price)}</td>
                     <td style={{ padding: "12px 16px" }}>{o.status}</td>
                     <td style={{ padding: "12px 16px", textAlign: "right" }}>
                       {o.filled_qty} {o.filled_avg_price != null ? ` @ $${o.filled_avg_price.toFixed(2)}` : ""}

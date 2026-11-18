@@ -509,3 +509,74 @@ HTTP call — is ever reached; zero network calls. Proven by
 (asserts the underlying `profile()` mock is never called) and
 `tests/test_verify_fmp_profile.py` (the manual verification CLI's own
 gate-check coverage).
+
+---
+
+## 11. Every feature-code path is FMP-first (2026-11)
+
+With the defaults (`MARKET_DATA_PROVIDER=fmp`, `FUNDAMENTALS_SOURCE=fmp`,
+`FMP_BARS_ENABLED` / `FMP_QUOTES_ENABLED` / `FMP_FUNDAMENTALS_ENABLED=True`,
+`FMP_FALLBACK_ENABLED=True`) every quote, bar, fundamentals and dividend read
+in feature code now goes through `data.market_data.get_provider()`
+(`CompositeProvider`): FMP first, yfinance only as that provider's fallback,
+with a WARNING per fallback step. Until this change five call sites called
+yfinance directly, so the platform hit Yahoo every cycle even with FMP
+primary, and Yahoo rate-limited it:
+
+| Former direct call | Now |
+|---|---|
+| `DataEngine.fetch_fundamentals_raw`: `yf.Ticker(s).dividends` per ticker per cycle (the main one) | `info["_dividends_series"]` from the FMP fundamentals payload (no extra request); `CompositeProvider.get_dividends` (FMP `/dividends`, then yfinance) only when the fundamentals came from a fallback. Helper: `data_engine.py::_dividends_for` |
+| `DataEngine.fetch_technical_raw`: `yf.Ticker(s).history(period="2y")` (fallback of `fetch_technical_raw_cached`, and the SPY bars for the HMM when the store has none) | `get_provider().get_intraday_bars(s, lookback_days=504)`; output is OHLCV with a tz-naive index, the same shape as `HistoricalStore.get_bars()` |
+| `allocators/dual_momentum.py`: `yf.Ticker(t).history(start, end)` when no `price_data` is passed | `CompositeProvider.get_daily_bars_between` |
+| `research_engine.fetch_returns_for_clustering`: `yf.download` | `get_provider().get_intraday_bars` per symbol (63/126/252 trading days) |
+| `validation/harness.py`: `yf.download("SPY", ...)` in the SPY fallback tier and in `run()` when no `X`/`y` is given | `CompositeProvider.get_daily_bars_between` |
+
+`CompositeProvider.get_daily_bars_between(symbol, start, end)` is the
+date-ranged bars route: `FMPProvider.get_daily_bars_between`
+(`fmp_client.historical_eod_full_range`, paginated past FMP's 5,000-row cap)
+then `YFinanceProvider.get_daily_bars_between` (a date-bounded
+`Ticker.history`). `CompositeProvider.get_dividends` caches for
+`FUNDAMENTALS_CACHE_TTL_SECONDS` (`FUNDAMENTALS_NEG_CACHE_TTL_SECONDS` after
+a total failure).
+
+**Dividend values are split-adjusted.** `data/fmp_fundamentals.py::_dividends_to_series`
+now reads FMP's `adjDividend` (falling back to `dividend`). The plain
+`dividend` field is the declared amount: NVDA's 2024-03 row reads
+`dividend=0.04, adjDividend=0.004` across the 10:1 split (checked live
+2026-11-18), and the dividend-growth CAGR in
+`FundamentalDataDTO._calculate_dividend_growth_rate` would read every split as
+a dividend cut. `adjDividend` matches yfinance's split-adjusted
+`Ticker.dividends`, the series it replaces.
+
+**What still uses Yahoo, and why:**
+
+- The provider fallbacks themselves (`YFinanceProvider`,
+  `YahooFundamentalsProvider` in `data/market_data.py`) when FMP fails or
+  `FMP_FALLBACK_ENABLED` is on and FMP returns nothing. Set
+  `FMP_FALLBACK_ENABLED=false` to never call Yahoo (a failed FMP read is then
+  an honest gap).
+- Option chains: `DataEngine.fetch_options_chain` and
+  `YFinanceOptionsProvider`. FMP has no options-chain endpoint.
+- The paper broker's opt-in stale-quote fill fallback
+  (`FMPPaperBroker`, via `YFinanceProvider.get_latest_trade`).
+- One-off operator scripts under `scripts/` (e.g.
+  `scripts/build_ticker_sector_map.py`, `scripts/verify_fmp_bars.py`, which
+  compares the two sources on purpose). `scripts/train_meta_labelers.py` reads
+  through `CompositeProvider` and is FMP-first like the rest.
+- A configuration that is not FMP (`FUNDAMENTALS_SOURCE=yahoo`, or
+  `MARKET_DATA_PROVIDER=fmp` without `FMP_API_KEY`, which falls back to
+  yfinance for the whole process with a WARNING at startup).
+
+**Seeing how often Yahoo is still used.** Each fallback step logs a WARNING
+`CompositeProvider: <quote|bars|fundamentals|dividends> provider <source> raised for <SYMBOL>`
+(or `returned nothing for`), and the non-FMP fundamentals path logs
+`falling back to raw yfinance .info`. `python -m observability.data_health`
+counts these per cycle under the `yfinance_fallback` feed. In-process,
+`data.market_data.get_provider_serve_counts()` counts which source served
+each `(kind, source)` (it is not exposed over an API).
+
+**Guard:** `tests/test_no_direct_yfinance_in_feature_code.py` fails if
+`yf.Ticker`/`yf.download` (any alias) appears in non-test, non-`legacy/`,
+non-`scripts/` code outside an allowlist with a reason per entry
+(`data/market_data.py`, `DataEngine.fetch_options_chain`). Behavior tests:
+`tests/test_fmp_first_feature_paths.py`.

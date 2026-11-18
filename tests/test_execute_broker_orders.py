@@ -1021,3 +1021,83 @@ def test_decision_context_content_for_entry_probe_and_exit(monkeypatch):
     assert exit_ctx["exit_signal"] == "RISK REDUCE"
     assert exit_ctx["dual_momentum_signal"] == "BIL"
     assert exit_ctx["held_qty"] == pytest.approx(1.3)
+
+
+# ---------------------------------------------------------------------------
+# Start-of-day equity reaches the paper path's RiskContext (daily loss limit)
+# ---------------------------------------------------------------------------
+
+class _RecordingGate:
+    """Pass-through gate that records each RiskContext it is handed."""
+
+    def __init__(self):
+        self.contexts = []
+
+    def run_all(self, intent, context, **_kw):
+        self.contexts.append(context)
+        return True, []
+
+
+def _install_recording_gate(monkeypatch, gate):
+    import execution.risk_gate as risk_mod
+    monkeypatch.setattr(risk_mod, "PreTradeRiskGate", lambda *a, **k: gate)
+
+
+def test_paper_path_records_first_session_equity_and_passes_it(monkeypatch, tmp_path):
+    # Without a start-of-day equity the daily loss limit used to pass
+    # silently ("unavailable -- skipping"); the paper path now saves the
+    # first equity of the ET session and hands it to the gate.
+    from execution import start_of_day_equity as sod
+
+    monkeypatch.setattr(main_orchestrator.settings, "OUTPUT_DIR", tmp_path, raising=False)
+    gate = _RecordingGate()
+    buy = _df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.01, "Price": 100.0}])
+
+    broker = MockBroker(equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _install_recording_gate(monkeypatch, gate)
+    asyncio.run(main_orchestrator._execute_broker_orders(buy, dry_run=False))
+    assert gate.contexts[-1].start_of_day_equity == pytest.approx(100_000.0)
+    assert (tmp_path / sod.FILENAME).exists()
+
+    # Later in the same session equity fell to $97,000: the saved $100,000
+    # start-of-day value is kept (only the first reading of a session counts).
+    broker2 = MockBroker(equity=97_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker2, ts_store=_make_ts_store(), market_open=True)
+    _install_recording_gate(monkeypatch, gate)
+    asyncio.run(main_orchestrator._execute_broker_orders(buy, dry_run=False))
+    assert gate.contexts[-1].start_of_day_equity == pytest.approx(100_000.0)
+
+
+def test_paper_path_does_not_record_equity_from_an_estimated_mark(monkeypatch, tmp_path):
+    from execution import start_of_day_equity as sod
+
+    monkeypatch.setattr(main_orchestrator.settings, "OUTPUT_DIR", tmp_path, raising=False)
+    gate = _RecordingGate()
+    unpriced = PositionSnapshot(
+        symbol="MSFT", qty=5.0, avg_entry_price=100.0, market_value=500.0, unrealized_pl=0.0,
+        strategy_id=main_orchestrator.PIPELINE_STRATEGY_ID, mark_is_estimated=True,
+    )
+    broker = MockBroker(positions=[unpriced], equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _install_recording_gate(monkeypatch, gate)
+    df = _df([{"Symbol": "AAPL", "Action Signal": "BUY", "Kelly Target": 0.01, "Price": 100.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert gate.contexts[-1].start_of_day_equity is None
+    assert not (tmp_path / sod.FILENAME).exists()
+
+
+def test_real_gate_blocks_paper_buy_without_start_of_day_equity_but_not_the_sell(monkeypatch):
+    # The real PreTradeRiskGate.daily_loss_limit_check on the context the
+    # paper path builds: missing start-of-day equity -> BUY blocked, SELL ok.
+    from execution.risk_gate import PreTradeRiskGate, RiskContext
+    from execution.broker_base import OrderIntent, OrderSide, OrderType
+
+    gate = PreTradeRiskGate()
+    ctx = RiskContext(account=AccountSnapshot(equity=100_000.0, cash=0.0, buying_power=0.0))
+    buy = OrderIntent(strategy_id="main_pipeline", symbol="AAPL", side=OrderSide.BUY,
+                      qty=1.0, order_type=OrderType.MARKET)
+    sell = OrderIntent(strategy_id="main_pipeline", symbol="AAPL", side=OrderSide.SELL,
+                       qty=1.0, order_type=OrderType.MARKET)
+    assert not gate.daily_loss_limit_check(buy, ctx).passed
+    assert gate.daily_loss_limit_check(sell, ctx).passed

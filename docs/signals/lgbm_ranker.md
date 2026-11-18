@@ -43,8 +43,11 @@ Two-phase cross-sectional pattern:
 1. **`pre_compute(universe_df, context)`** — runs once per cycle. Loads the latest
    persisted model via `LGBMCrossSectionalRanker.load_latest()`, builds the point-in-time
    feature matrix (`ml/feature_engineering.build_pit_feature_matrix`), scores the whole
-   cross-section, and stores per-ticker rank percentiles in `context.lgbm_scores`
-   (`{ticker -> rank ∈ [0, 1]}`).
+   cross-section, and stores per-ticker ranks in `context.lgbm_scores`
+   (`{ticker -> rank ∈ [0, 1]}`). `ml/lgbm_ranker.py::predict_score` normalises the raw
+   model scores as `(rank - 1) / (N - 1)` (NaN for fewer than 2 tickers, which `compute()`
+   maps to neutral). Until 2026-11-18 it used `rank(pct=True)`, in [1/N, 1], which biased
+   the mean score by +1/N and scored a one-ticker cross-section +1.0.
 2. **`compute(row, context)`** — maps the stored rank to a score:
    ```
    score = clip(2 * (rank - 0.5), -1, +1)
@@ -354,3 +357,66 @@ PENDING number from the entry above. **Still PENDING as of this entry** — conf
 the real, corrected Sharpe/PBO/DSR/MaxDD numbers. No Sharpe/DSR/PBO/MaxDD/`deployable` value for
 this specific re-run is stated here — per CONSTRAINT #4, nothing is fabricated, rounded, or
 estimated ahead of the run's own completed JSON summary.
+
+### 2026-11-18: horizon annualization, real forward returns, effective-T DSR — PENDING re-run
+
+Four measurement bugs in how this strategy was validated were fixed; no gate, threshold, model or
+feature changed, and **no re-run was possible in this environment** (no network/FMP), so no new
+Sharpe/PBO/DSR/MaxDD is stated here.
+
+1. **Annualization.** Each observation is a 21-trading-day forward long-short return sampled every
+   5 trading days. Sampling-interval inference annualized with `365.25/7 ≈ 52.18`/yr; the 21-day
+   horizon calls for `252/21 = 12`/yr. Sharpe was overstated `sqrt(52.18/12) ≈ 2.085`x — the
+   2026-08 in-sample Sharpe of 2.702 above corresponds to ≈1.30 at the correct annualization
+   (before items 2-4). The adapter now declares `strategy_fn.return_horizon_days = 21` and
+   `sampling_step_days = 5` (`LGBM_RANKER_HORIZON_DAYS` / `LGBM_RANKER_STEP_DAYS` in
+   `scripts/refresh_validations.py`), and the harness annualizes with `252/21`.
+2. **Real returns, not rank × 0.02.** The long/short legs were the [0, 1] forward-return rank times an
+   invented 0.02, so the compounded MaxDD (~2.9%) could never approach the 30% gate. The legs are now
+   the mean REAL 21-day forward returns of the ranker's top and bottom halves
+   (`ml/feature_engineering.py::build_forward_returns` on the panel's own `price_history`), so MaxDD is
+   a real-return drawdown and can fail. MaxDD and the equity curve compound the overlapping-cohort
+   series `r × 5/21` (each 5-day cohort carries 5/21 of capital for 21 days); compounding raw 21-day
+   returns every 5 days would imply 4.2x gross leverage.
+3. **Cost.** The `0.03`/day turnover cost is now charged for all 21 trading days each observation
+   covers (`0.03 × 11 bps × 21 = 6.93 bps` per observation), not once (0.33 bps).
+4. **DSR sample size.** DSR now uses the effective independent count `T × 5/21` instead of counting
+   every overlapping observation, which lowers DSR for the same Sharpe.
+
+Items 1, 3 and 4 can only lower Sharpe/DSR. Item 2 changes the return series itself (real return
+spreads instead of rank spreads), which can move Sharpe in either direction and makes MaxDD a real,
+failable number — so the verdict must be re-measured; the last recorded result (`deployable=False`,
+2026-11-15) predates these fixes and must not be cited as current. The ML-registry training path
+(`scripts/train_lgbm.py::compute_cpcv_metrics`) has no forward returns in its panel; its DSR/PBO are
+scale-invariant and unchanged, and its `cpcv_mean_oos_max_dd` is now `null` rather than a drawdown on
+the invented scale. That path still annualizes `mean_oos_sharpe` with the default 252 and counts
+overlapping observations as independent — a known, separate follow-up (it feeds `ml/registry.yaml`'s
+live `deployable` flag, so it was left out of this validation-only change).
+
+| Metric | Value | Gate |
+|---|---|---|
+| Sharpe | PENDING | needs > 0.50 |
+| PBO | PENDING | < 0.50 |
+| DSR | PENDING | needs > 0.95 |
+| MaxDD | PENDING | < 30% |
+| `deployable` | **False (last recorded, 2026-11-15)** | |
+
+**Re-run:** `python -m scripts.refresh_validations --strategies lgbm_ranker`, then record the result
+here and in [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md) (2026-11-18 entry).
+
+### 2026-11-18 follow-up: the ML-registry CPCV path gets the same horizon treatment — PENDING re-train
+
+`scripts/train_lgbm.py::compute_cpcv_metrics` (the path that writes
+`ml/registry.yaml`'s `dsr`/`pbo`/`mean_oos_sharpe` and so its `deployable` flag)
+still annualized each 21-day long-short return as if it were one day (Sharpe
+overstated by √(252 / (252/21)) = √21 ≈ 4.6×) and counted overlapping
+observations as independent. `TrainingPanel` now records its label geometry
+(`horizon_days`, and the `step_days` actually used — 5, or 1 after the
+full-density fallback), and the CPCV call passes `return_horizon_days`,
+`sampling_step_days` and the matching `freq = 252/h`. Its default flattened
+panel (one row per (date, ticker), indexed by repeated dates) also counted
+every ticker row in DSR's T; `run_cpcv_evaluation` now counts unique index
+labels for a flat index (unchanged for every unique-indexed caller). Both
+corrections can only lower the registry Sharpe and DSR. The registry row
+changes on the next `python scripts/train_lgbm.py` run; until then the stored
+`deployable` value was computed the old way.

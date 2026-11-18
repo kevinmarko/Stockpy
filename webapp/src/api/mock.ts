@@ -211,6 +211,7 @@ import type { StrategyReportCardSnapshot,
   EquityOrderRequest,
   EquityOrderResult,
   DigestPayload,
+  OrderBookLadderResponse,
 } from "./types";
 
 const SECTORS = [
@@ -6572,8 +6573,10 @@ function mockSizingCapEvents(): SizingCapEvent[] {
       cycle_id: "cycle-116",
       symbol: "SPY",
       strategy_id: "multifactor_lowvol_size",
-      raw_weight: 4.1,
-      final_weight: 3.0,
+      // Kelly FRACTIONS like the live audit rows (Observability renders them
+      // with fromFraction) -- 4.1/3.0 here used to render as 410%/300%.
+      raw_weight: 0.041,
+      final_weight: 0.03,
       binding_constraint: "portfolio_gross",
       was_capped: true,
     },
@@ -8845,6 +8848,7 @@ export const mockApi = {
           realized_sharpe_proxy: 0.95,
           max_cumulative_drawdown_usd: 12500,
           trade_count: 42,
+          unmeasured_trade_count: 0,
           win_rate: 0.55,
           avg_realized_pnl_pct: 0.02,
           total_realized_pnl_usd: 15000,
@@ -8879,6 +8883,7 @@ export const mockApi = {
           realized_sharpe_proxy: 1.35,
           max_cumulative_drawdown_usd: 8400,
           trade_count: 56,
+          unmeasured_trade_count: 0,
           win_rate: 0.75,
           avg_realized_pnl_pct: 0.05,
           total_realized_pnl_usd: 25000,
@@ -8913,6 +8918,7 @@ export const mockApi = {
           realized_sharpe_proxy: null,
           max_cumulative_drawdown_usd: null,
           trade_count: 0,
+          unmeasured_trade_count: 0,
           win_rate: null,
           avg_realized_pnl_pct: null,
           total_realized_pnl_usd: null,
@@ -8946,6 +8952,9 @@ export const mockApi = {
           realized_sharpe_proxy: 0.88,
           max_cumulative_drawdown_usd: 22000,
           trade_count: 315,
+          // Honesty fixture: closed trades with no measurable realized_pnl --
+          // counted here, excluded from win_rate and the P&L sums.
+          unmeasured_trade_count: 3,
           win_rate: 0.65,
           avg_realized_pnl_pct: 0.03,
           total_realized_pnl_usd: 45000,
@@ -8978,6 +8987,7 @@ export const mockApi = {
           realized_sharpe_proxy: null,
           max_cumulative_drawdown_usd: null,
           trade_count: 7,
+          unmeasured_trade_count: 0,
           win_rate: null,
           avg_realized_pnl_pct: null,
           total_realized_pnl_usd: null,
@@ -11219,50 +11229,31 @@ export const mockApi = {
       // never a fabricated 0, and never silently absent from the list.
       "news_catalyst",
     ];
-    // Believable static settings.SIGNAL_WEIGHTS stand-ins -- not fetched
-    // from the real config (the mock has no live Python process to import
-    // from), but a plausible per-module weight so the tooltip's "Absolute
-    // Config Weight" line has something real-looking to show.
-    const CONFIG_WEIGHTS: Record<string, number> = {
-      timeseries_momentum: 0.12,
-      cross_sectional_momentum: 0.1,
-      multifactor: 0.15,
-      macd_momentum: 0.08,
-      rsi2_mean_reversion: 0.06,
-      news_catalyst: 0.05,
+    // mean_abs_contribution is in SCORE POINTS, like the live endpoint
+    // (api/metrics_api.py::_signal_importance): mean(|score| * weight) with
+    // score in [-1, 1] and the settings.SIGNAL_WEIGHTS defaults (10-45
+    // points per module), so a value is at most that module's weight. The
+    // live rows carry only name / mean_abs_contribution / n_symbols_scored,
+    // so this fixture carries nothing else either (no normalized share or
+    // config weight the real backend never sends).
+    const DEFAULT_WEIGHTS: Record<string, number> = {
+      timeseries_momentum: 15,
+      cross_sectional_momentum: 15,
+      multifactor: 15,
+      macd_momentum: 15,
+      rsi2_mean_reversion: 10,
     };
     const rows: SignalImportanceRow[] = names.map((name) => {
       if (name === "news_catalyst") {
-        return {
-          name,
-          mean_abs_contribution: null,
-          n_symbols_scored: 0,
-          normalized_contribution: null,
-          config_weight: CONFIG_WEIGHTS[name] ?? null,
-        };
+        return { name, mean_abs_contribution: null, n_symbols_scored: 0 };
       }
+      const weight = DEFAULT_WEIGHTS[name] ?? 10;
       return {
         name,
-        mean_abs_contribution: +(rng() * 8).toFixed(2),
+        mean_abs_contribution: +(weight * (0.15 + 0.7 * rng())).toFixed(2),
         n_symbols_scored: Math.max(1, requested.length - Math.floor(rng() * 2)),
-        config_weight: CONFIG_WEIGHTS[name] ?? null,
       };
     });
-    // normalized_contribution = each row's mean_abs_contribution divided by
-    // the sum of all non-null mean_abs_contribution values, so the non-null
-    // rows sum to ~1.0 -- computed AFTER the raw values above are fixed, not
-    // interleaved with them, so the denominator is stable regardless of
-    // rounding order.
-    const totalContribution = rows.reduce(
-      (sum, r) => sum + (r.mean_abs_contribution ?? 0),
-      0,
-    );
-    for (const r of rows) {
-      r.normalized_contribution =
-        r.mean_abs_contribution == null || totalContribution <= 0
-          ? null
-          : +(r.mean_abs_contribution / totalContribution).toFixed(4);
-    }
     rows.sort(
       (a, b) =>
         (b.mean_abs_contribution ?? -1) - (a.mean_abs_contribution ?? -1),
@@ -12088,18 +12079,12 @@ export const mockApi = {
   // computed.
   async getMacroSentiment() {
     return delay({
+      // Honesty fixture: the snapshot wrote null for High-Yield OAS (FRED
+      // fallback), so the live endpoint OMITS that indicator rather than
+      // scoring it -- four rows, not five, and no fabricated OAS score.
       macro_data: [
         { subject: "VIX (Volatility)", value: 78, trend: "up" as const },
-        {
-          subject: "Sahm Rule (Recession Signal)",
-          value: 92,
-          trend: "flat" as const,
-        },
-        {
-          subject: "High-Yield OAS (Credit Stress)",
-          value: 84,
-          trend: "down" as const,
-        },
+        { subject: "Sahm Rule (Recession Signal)", value: 92, trend: "flat" as const },
         { subject: "Yield Curve (10Y-2Y)", value: 61, trend: "flat" as const },
         { subject: "Market Regime", value: 100, trend: "flat" as const },
       ],
@@ -12107,23 +12092,46 @@ export const mockApi = {
       reason: null,
     });
   },
-  async getOrderBookLadder(symbol: string) {
+  // Mirrors api/data_api.py::get_order_book_ladder: a known symbol gets a
+  // quote-anchored (synthetic-depth) ladder; an unknown one gets the live
+  // endpoint's no-quote shape (current_price null, no levels, a reason) --
+  // never a fixed placeholder price.
+  async getOrderBookLadder(symbol: string): Promise<OrderBookLadderResponse> {
     const sym = symbol.toUpperCase();
-    const current_price = sym === "SPY" ? 450.0 : 150.0;
+    const knownQuotes: Record<string, number> = {
+      SPY: 588.42,
+      QQQ: 505.6,
+      AAPL: 227.5,
+      MSFT: 415.2,
+      NVDA: 118.1,
+    };
+    const quote = knownQuotes[sym];
+    if (quote === undefined) {
+      return delay({
+        symbol: sym,
+        current_price: null,
+        bids: [],
+        asks: [],
+        is_synthetic: true,
+        reason: "No live quote available for this symbol; depth levels are not built around an unknown price.",
+      });
+    }
+    const lvl = (offset: number) => Math.round((quote + offset) * 100) / 100;
     return delay({
       symbol: sym,
-      current_price,
+      current_price: quote,
       bids: [
-        { price: current_price - 0.05, size: 1200, type: "bid" as const },
-        { price: current_price - 0.1, size: 850, type: "bid" as const },
-        { price: current_price - 0.15, size: 2100, type: "bid" as const },
+        { price: lvl(-0.05), size: 1200, type: "bid" as const },
+        { price: lvl(-0.1), size: 850, type: "bid" as const },
+        { price: lvl(-0.15), size: 2100, type: "bid" as const },
       ],
       asks: [
-        { price: current_price + 0.05, size: 900, type: "ask" as const },
-        { price: current_price + 0.1, size: 1500, type: "ask" as const },
-        { price: current_price + 0.15, size: 600, type: "ask" as const },
+        { price: lvl(0.05), size: 900, type: "ask" as const },
+        { price: lvl(0.1), size: 1500, type: "ask" as const },
+        { price: lvl(0.15), size: 600, type: "ask" as const },
       ],
       is_synthetic: true,
+      reason: null,
     });
   },
   async getForecastBackfill() {
@@ -12940,7 +12948,9 @@ export function mockForecastBackfill(): ForecastBackfillSummary {
       },
       rsi2_mean_reversion_10d: {
         accuracy: 0.518,
-        auc: 0.531,
+        // Honest degraded fixture: no CPCV fold could measure AUC (the live
+        // backend writes null, never a 0.5 stand-in).
+        auc: null,
         n_train: 6820,
         n_test: 0,
         split_date: "CPCV",
@@ -13076,7 +13086,25 @@ function ensureMockPaperAccountSeeded(): void {
   }
 }
 let paperPositions: PaperBrokerPosition[] = [];
-let paperOrders: PaperBrokerOrder[] = [];
+// Honesty fixture: a REJECTED order (insufficient buying power) has no fill,
+// so data/paper_account_store.py::get_full_orders returns price null and
+// filled_avg_price null -- the Orders table must render "—", never "$0.00".
+let paperOrders: PaperBrokerOrder[] = [
+  {
+    order_id: "mock_rejected_tsla_1",
+    symbol: "TSLA",
+    side: "BUY",
+    qty: 10000,
+    price: null,
+    status: "rejected",
+    filled_qty: 0,
+    filled_avg_price: null,
+    created_at: "2026-11-17T15:02:00Z",
+    strategy_id: "main_pipeline",
+    pilot_id: null,
+    experiment_arm: null,
+  },
+];
 let paperClosedTrades: PaperBrokerClosedTrade[] = MOCK_RETROSPECTIVE_TRADES.map(t => ({
   trade_id: t.trade_id,
   strategy_id: t.strategy_id,

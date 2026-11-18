@@ -297,19 +297,63 @@ class TestSizePositionEscalation:
 # failure mode is silent, so it is hardened defensively).
 # ===========================================================================
 class TestSizePositionNaNSafety:
-    def test_nan_regime_multiplier_yields_nan_not_a_fabricated_zero(self):
+    # Operator decision (2026-11): an UNMEASURED regime multiplier or
+    # meta-label composite sizes a new entry at exactly 0.0 (it used to flow
+    # through as NaN here, and upstream a missing HMM/meta value read as 1.0,
+    # i.e. full size). The missing input is named in unmeasured_inputs, and it
+    # is not reported as a hard-ceiling cap event.
+    def test_nan_regime_multiplier_sizes_new_entry_at_zero(self):
         out = size_position(
             0.50, regime_multiplier=float("nan"), meta_label_composite=1.0,
             max_position_weight=1.0,
         )
-        assert math.isnan(out.final_weight)
+        assert out.final_weight == 0.0
+        assert out.unmeasured_inputs == ("regime_multiplier",)
+        assert out.was_capped is False and out.binding_constraint is None
 
-    def test_nan_meta_label_composite_yields_nan_not_a_fabricated_zero(self):
+    def test_none_regime_multiplier_sizes_new_entry_at_zero(self):
+        out = size_position(
+            0.50, regime_multiplier=None, meta_label_composite=1.0,
+            max_position_weight=1.0,
+        )
+        assert out.final_weight == 0.0
+        assert out.unmeasured_inputs == ("regime_multiplier",)
+
+    def test_nan_meta_label_composite_sizes_new_entry_at_zero(self):
         out = size_position(
             0.50, regime_multiplier=1.0, meta_label_composite=float("nan"),
             max_position_weight=1.0,
         )
-        assert math.isnan(out.final_weight)
+        assert out.final_weight == 0.0
+        assert out.unmeasured_inputs == ("meta_label_composite",)
+        assert out.was_capped is False
+
+    def test_both_unmeasured_are_both_named(self):
+        out = size_position(
+            0.50, regime_multiplier=float("inf"), meta_label_composite=None,
+            max_position_weight=1.0,
+        )
+        assert out.final_weight == 0.0
+        assert out.unmeasured_inputs == ("regime_multiplier", "meta_label_composite")
+
+    def test_measured_inputs_compose_unchanged(self):
+        # 0.10 x 0.5 x 0.8 = 0.04, hand-worked; nothing unmeasured.
+        out = size_position(
+            0.10, regime_multiplier=0.5, meta_label_composite=0.8,
+            max_position_weight=1.0,
+        )
+        assert out.final_weight == pytest.approx(0.04, abs=1e-12)
+        assert out.unmeasured_inputs == ()
+
+    def test_unmeasured_input_never_triggers_escalation(self):
+        out = size_position(
+            0.50, regime_multiplier=float("nan"), meta_label_composite=1.0,
+            max_position_weight=1.0,
+            recent_cap_events=CapEventSummary(consecutive_capped_cycles=9),
+            escalation_threshold=3, escalation_factor=0.5,
+        )
+        assert out.final_weight == 0.0
+        assert out.escalation_applied is False
 
     def test_nan_pre_regime_weight_yields_nan_not_a_fabricated_zero(self):
         out = size_position(

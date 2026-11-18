@@ -228,10 +228,27 @@ async def confirm_live_trade(confirmation_token: str) -> str:
         except Exception:
             pass  # no live price available -- position-size check skips conservatively
 
+        # Start-of-day equity of the same paper ledger the pipeline trades
+        # (execution/start_of_day_equity.py). The daily loss limit fails
+        # closed for a BUY without it, so record this session's first
+        # reading here too (never from a book with a cost-basis mark).
+        start_of_day_equity = None
+        try:
+            from execution import start_of_day_equity as _sod_store
+            if account is not None and not any(
+                getattr(p, "mark_is_estimated", False) for p in open_positions
+            ):
+                start_of_day_equity = _sod_store.record_if_new_session(account.equity)
+            else:
+                start_of_day_equity = _sod_store.get()
+        except Exception:
+            start_of_day_equity = None  # missing -> the gate blocks a BUY
+
         risk_context = RiskContext(
             open_positions=open_positions,
             account=account,
             current_prices=current_prices,
+            start_of_day_equity=start_of_day_equity,
             is_premium_sell_strategy=False,
         )
 
@@ -302,12 +319,18 @@ def get_live_positions() -> str:
         pos_list = []
         # AccountSnapshot.positions is dict[symbol -> PortfolioPosition] --
         # iterate .values(), not the dict itself (which yields string keys).
+        # market_value / unrealized_pl are None for an unpriced holding
+        # (data/robinhood_portfolio.py::position_values) -- pass that through
+        # as null rather than crashing the whole read on float(None).
+        def _opt(v):
+            return None if v is None else float(v)
+
         for p in positions.values():
             pos_list.append({
                 "symbol": p.symbol,
                 "quantity": float(p.quantity),
-                "market_value": float(p.market_value),
-                "unrealized_pl": float(p.unrealized_pl)
+                "market_value": _opt(p.market_value),
+                "unrealized_pl": _opt(p.unrealized_pl)
             })
 
         return json.dumps({

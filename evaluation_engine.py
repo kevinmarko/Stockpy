@@ -685,15 +685,26 @@ class EvaluationEngine:
                 "Sector Details": {}
             }
 
-    def calculate_portfolio_heat(self, positions_df: pd.DataFrame) -> float:
+    def calculate_portfolio_heat(
+        self, positions_df: pd.DataFrame, account_equity: Optional[float] = None,
+    ) -> float:
         """
         Calculates total open risk ("Portfolio Heat") across all positions.
         Used to trigger the dynamic execution halt.
 
-        ``heat = Σ(|position_size| × stop_loss_pct) / Σ|position_size|`` over
-        the rows that hold a position (``position_size != 0``) -- the
-        value-weighted per-position stop/VaR of the book actually held.
+        ``heat = Σ(|position_size| × stop_loss_pct) / account_equity`` over
+        the rows that hold a position (``position_size != 0``) -- the open
+        risk of the book actually held as a fraction of ACCOUNT EQUITY, the
+        unit ``MAX_PORTFOLIO_HEAT`` is defined in (the order-time
+        ``execution/risk_gate.py::portfolio_heat_check`` divides by
+        ``account.equity`` too). Until 2026-11 the denominator was
+        ``Σ|position_size|``, which made heat the value-weighted average VaR
+        of the held names: one $2k position at 7% VaR in a $100k account read
+        as 7% (halting every BUY against a 6% limit) instead of
+        $140 / $100,000 = 0.14%.
 
+        * ``account_equity`` unknown (None), non-finite or <= 0 with any
+          position held -> NaN (the denominator is unmeasured);
         * a missing ``position_size``/``stop_loss_pct`` column -> NaN;
         * any NaN ``position_size`` -> NaN: the holdings (or a held position's
           price) are unknown, so the book cannot be measured. The caller sizes
@@ -720,7 +731,7 @@ class EvaluationEngine:
                 return float('nan')
             held = sizes.abs() > 0
             total_capital = float(sizes[held].abs().sum())
-            if total_capital == 0:
+            if not bool(held.any()) or total_capital == 0:
                 # Genuinely zero capital deployed (a watchlist-only/no-holdings
                 # cycle) is a measured "no open risk", not missing data --
                 # matches this same zero-positions scenario's sibling
@@ -734,13 +745,22 @@ class EvaluationEngine:
             if stops.isna().any():
                 return float('nan')
 
+            try:
+                equity = float(account_equity) if account_equity is not None else float('nan')
+            except (TypeError, ValueError):
+                equity = float('nan')
+            if not (math.isfinite(equity) and equity > 0):
+                # Positions are held but the account's equity is unknown:
+                # heat (a fraction of equity) cannot be measured.
+                return float('nan')
+
             # Open Risk per held position = |Position Size| * Stop Loss Penalty
             open_risk = sizes[held].abs() * stops
             positions_df['open_risk'] = 0.0
             positions_df.loc[held, 'open_risk'] = open_risk
             total_portfolio_risk = float(open_risk.sum())
 
-            portfolio_heat = total_portfolio_risk / total_capital
+            portfolio_heat = total_portfolio_risk / equity
             return round(portfolio_heat, 4)
         except Exception as e:
             logger.error(f"Error calculating portfolio heat: {e}")
@@ -756,10 +776,16 @@ class EvaluationEngine:
         benchmark_df: Optional[pd.DataFrame] = None,
         data_provider=None,
         transactions_store: Optional["TransactionsStore"] = None,
+        account_equity: Optional[float] = None,
     ) -> pd.DataFrame:
         """
         Main execution method mapping MAE, MFE, Portfolio Heat, and Brinson-Fachler
         metrics identically to internal DTO keys requested by config.py.
+
+        ``account_equity``: the equity of the account whose holdings
+        ``position_size`` describes -- the Portfolio Heat denominator (see
+        ``calculate_portfolio_heat``). None = unknown: heat is NaN whenever a
+        position is held (0.0 when nothing is held).
         Uses transactions_store to pull actual entry prices/timestamps and fetches
         actual historical OHLC of the hold period from data_provider.
 
@@ -996,7 +1022,7 @@ class EvaluationEngine:
             else:
                 df['stop_loss_pct'] = np.nan
 
-        portfolio_heat = self.calculate_portfolio_heat(df)
+        portfolio_heat = self.calculate_portfolio_heat(df, account_equity=account_equity)
         # NaN (-> JSON null) when heat cannot be computed; never a fabricated 0.0.
         df['Portfolio_Heat'] = portfolio_heat
 

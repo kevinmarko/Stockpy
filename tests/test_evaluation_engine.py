@@ -694,7 +694,12 @@ class TestBrinsonFachler:
 # ===========================================================================
 
 class TestPortfolioHeat:
-    """calculate_portfolio_heat = Σ(position_size * stop_loss_pct) / Σ position_size."""
+    """calculate_portfolio_heat = Σ(position_size * stop_loss_pct) / account_equity.
+
+    The denominator was Σ position_size until 2026-11, which made heat the
+    value-weighted average VaR of the held names; MAX_PORTFOLIO_HEAT is a
+    fraction of ACCOUNT equity (execution/risk_gate.py's order-time heat
+    check divides by account equity too)."""
 
     def test_known_heat(self):
         eng = _engine()
@@ -702,8 +707,28 @@ class TestPortfolioHeat:
             "position_size": [10000.0, 10000.0],
             "stop_loss_pct": [0.05, 0.03],
         })
-        # (10000*0.05 + 10000*0.03) / 20000 = 800/20000 = 0.04
-        assert eng.calculate_portfolio_heat(df) == pytest.approx(0.04, abs=1e-9)
+        # (10000*0.05 + 10000*0.03) / 100000 equity = 800/100000 = 0.008
+        # (the old Σ|position_size| denominator gave 800/20000 = 0.04).
+        assert eng.calculate_portfolio_heat(df, account_equity=100_000.0) == pytest.approx(0.008, abs=1e-9)
+
+    def test_small_position_in_large_account_is_tiny_heat(self):
+        # The reported bug: $100k account, one $2k position at 7% VaR.
+        # Correct heat = 2000*0.07/100000 = 140/100000 = 0.0014 (0.14%), not
+        # 0.07 (which halted every BUY against the 6% limit).
+        eng = _engine()
+        df = pd.DataFrame({"position_size": [2000.0, 0.0], "stop_loss_pct": [0.07, 0.30]})
+        assert eng.calculate_portfolio_heat(df, account_equity=100_000.0) == pytest.approx(0.0014, abs=1e-12)
+
+    @pytest.mark.parametrize("equity", [None, 0.0, -1.0, float("nan"), float("inf")])
+    def test_unknown_or_non_positive_equity_with_holdings_is_nan(self, equity):
+        eng = _engine()
+        df = pd.DataFrame({"position_size": [2000.0], "stop_loss_pct": [0.07]})
+        assert math.isnan(eng.calculate_portfolio_heat(df, account_equity=equity))
+
+    def test_no_holdings_is_zero_even_without_equity(self):
+        eng = _engine()
+        df = pd.DataFrame({"position_size": [0.0, 0.0], "stop_loss_pct": [0.05, 0.03]})
+        assert eng.calculate_portfolio_heat(df) == 0.0
 
     def test_missing_position_size_column_returns_nan(self):
         eng = _engine()
@@ -728,7 +753,7 @@ class TestPortfolioHeat:
     def test_rounded_to_four_places(self):
         eng = _engine()
         df = pd.DataFrame({"position_size": [3333.0], "stop_loss_pct": [0.0777]})
-        result = eng.calculate_portfolio_heat(df)
+        result = eng.calculate_portfolio_heat(df, account_equity=10_000.0)
         assert result == round(result, 4)
 
 
@@ -740,8 +765,12 @@ class TestPortfolioHeatBreach:
     """When Portfolio_Heat exceeds max_portfolio_heat, evaluate_portfolio must
     rewrite BUY / STRONG BUY Action Signals to 'AVOID (HEAT LIMIT)'."""
 
+    # Account equity $30,000 = the three $10k positions, so heat =
+    # Σ(10000 x stop) / 30000 = the stop itself: 0.20 → breach, 0.02 → none.
+    EQUITY = 30_000.0
+
     def _df(self):
-        # stop_loss_pct 0.20 → heat = 0.20 (> default 0.06 threshold) → breach.
+        # stop_loss_pct 0.20 → heat = 6000/30000 = 0.20 (> 0.06) → breach.
         return pd.DataFrame({
             "Symbol": ["AAPL", "MSFT", "XOM"],
             "sector": ["Technology", "Technology", "Energy"],
@@ -753,29 +782,37 @@ class TestPortfolioHeatBreach:
 
     def test_breach_rewrites_buy_signals(self):
         ee = _patched_ee()
-        result = ee.evaluate_portfolio(self._df())
+        result = ee.evaluate_portfolio(self._df(), account_equity=self.EQUITY)
         signals = dict(zip(result["Symbol"], result["Action Signal"]))
         assert signals["AAPL"] == "AVOID (HEAT LIMIT)"
         assert signals["MSFT"] == "AVOID (HEAT LIMIT)"
 
+    def test_same_book_in_a_large_account_does_not_breach(self):
+        # 6000 / 1,000,000 = 0.006 < 0.06: the held VaR is small relative to
+        # the account, so no halt (the old formula halted on 0.20 here).
+        ee = _patched_ee()
+        result = ee.evaluate_portfolio(self._df(), account_equity=1_000_000.0)
+        assert result["Portfolio_Heat"].iloc[0] == pytest.approx(0.006, abs=1e-12)
+        assert result["Action Signal"].tolist() == ["BUY", "STRONG BUY", "HOLD"]
+
     def test_breach_leaves_non_buy_signals_untouched(self):
         ee = _patched_ee()
-        result = ee.evaluate_portfolio(self._df())
+        result = ee.evaluate_portfolio(self._df(), account_equity=self.EQUITY)
         signals = dict(zip(result["Symbol"], result["Action Signal"]))
         assert signals["XOM"] == "HOLD"
 
     def test_no_breach_preserves_buy_signals(self):
         ee = _patched_ee()
         df = self._df()
-        df["stop_loss_pct"] = [0.02, 0.02, 0.02]  # heat = 0.02 < 0.06 → no breach
-        result = ee.evaluate_portfolio(df)
+        df["stop_loss_pct"] = [0.02, 0.02, 0.02]  # heat = 600/30000 = 0.02 < 0.06 → no breach
+        result = ee.evaluate_portfolio(df, account_equity=self.EQUITY)
         signals = dict(zip(result["Symbol"], result["Action Signal"]))
         assert signals["AAPL"] == "BUY"
         assert signals["MSFT"] == "STRONG BUY"
 
     def test_portfolio_heat_column_reflects_breach_value(self):
         ee = _patched_ee()
-        result = ee.evaluate_portfolio(self._df())
+        result = ee.evaluate_portfolio(self._df(), account_equity=self.EQUITY)
         assert (result["Portfolio_Heat"] > 0.06).all()
 
 

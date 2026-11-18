@@ -203,6 +203,55 @@ def build_pit_feature_matrix(
     return feat_df
 
 
+def _forward_return_rows(
+    price_history: pd.DataFrame,
+    as_of_dates: pd.DatetimeIndex,
+    horizon_days: int,
+) -> dict:
+    """``{as_of_date: per-ticker simple forward return}`` over ``horizon_days``
+    ROWS (trading days) of ``price_history``. The single implementation shared
+    by :func:`build_forward_returns` and :func:`build_forward_return_ranks`,
+    so the rank label and the realized return can never drift apart."""
+    result_rows = {}
+    for dt in as_of_dates:
+        try:
+            loc = price_history.index.get_loc(dt)
+        except KeyError:
+            continue
+        future_loc = loc + horizon_days
+        if future_loc >= len(price_history):
+            continue
+        p0 = price_history.iloc[loc]
+        p1 = price_history.iloc[future_loc]
+        result_rows[dt] = (p1 - p0) / p0.replace(0, np.nan)
+    return result_rows
+
+
+def build_forward_returns(
+    price_history: pd.DataFrame,
+    as_of_dates: pd.DatetimeIndex,
+    horizon_days: int = 21,
+) -> pd.DataFrame:
+    """Realized simple forward returns ``close[t + h] / close[t] - 1`` over
+    ``horizon_days`` trading rows -- the raw returns whose cross-sectional
+    ranks :func:`build_forward_return_ranks` turns into the training label.
+
+    Used to measure a ranker's long/short legs in REAL return units (e.g.
+    ``scripts/train_lgbm.py::_long_short_returns``) instead of rescaling the
+    [0, 1] rank label by an invented constant.
+
+    Returns
+    -------
+    pd.DataFrame indexed by as_of_date, columns = tickers. NaN where no
+    forward return exists (end of history, zero/NaN start price) -- never
+    fabricated.
+    """
+    result_rows = _forward_return_rows(price_history, as_of_dates, horizon_days)
+    if not result_rows:
+        return pd.DataFrame(columns=price_history.columns)
+    return pd.DataFrame(result_rows).T
+
+
 def build_forward_return_ranks(
     price_history: pd.DataFrame,
     as_of_dates: pd.DatetimeIndex,
@@ -217,7 +266,8 @@ def build_forward_return_ranks(
     as_of_dates:
         The training dates for which we want forward-return ranks.
     horizon_days:
-        Number of calendar days ahead to measure the forward return.
+        Number of trading days (rows of ``price_history``) ahead to measure
+        the forward return.
 
     Returns
     -------
@@ -225,19 +275,10 @@ def build_forward_return_ranks(
     NaN for a ticker on a date where we cannot compute a forward return
     (e.g. near the end of history).
     """
-    result_rows = {}
-    for dt in as_of_dates:
-        try:
-            loc = price_history.index.get_loc(dt)
-        except KeyError:
-            continue
-        future_loc = loc + horizon_days
-        if future_loc >= len(price_history):
-            continue
-        p0 = price_history.iloc[loc]
-        p1 = price_history.iloc[future_loc]
-        fwd_ret = (p1 - p0) / p0.replace(0, np.nan)
-        result_rows[dt] = fwd_ret.rank(pct=True)
+    result_rows = {
+        dt: fwd_ret.rank(pct=True)
+        for dt, fwd_ret in _forward_return_rows(price_history, as_of_dates, horizon_days).items()
+    }
 
     if not result_rows:
         return pd.DataFrame(columns=price_history.columns)

@@ -25,10 +25,18 @@ in the validation harness), not duplicated here.
 """
 
 import logging
-from typing import Dict
+import math
+from datetime import date
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-import numpy as np
 import pandas as pd
+
+from data.fundamentals_crosscheck import (
+    SourceValue,
+    edgar_flow_ttm,
+    edgar_latest_annual,
+    edgar_latest_instant,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +50,57 @@ logger = logging.getLogger(__name__)
 # universe-loading side effects, e.g. its real network-touching
 # ``universe_engine.get_sp500_constituents()`` call at import time).
 SNEQR_BACKTEST_START = "2010-01-01"
+
+
+# Concept groups, preferred tag first. Flow facts (income statement / cash
+# flow) are read over a TWELVE-MONTH period, never a lone quarter or a
+# year-to-date figure (see _same_period_flows).
+_NET_INCOME = ("NetIncomeLoss",)
+_OPERATING_CASH_FLOW = (
+    "NetCashProvidedByUsedInOperatingActivities",
+    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+)
+_GROSS_PROFIT = ("GrossProfit",)
+_REVENUE = ("Revenues", "SalesRevenueNet")
+_COST_OF_REVENUE = ("CostOfRevenue", "CostOfGoodsAndServicesSold")
+
+
+def _best_flow(facts: Mapping[str, Any], concepts: Sequence[str], as_of: date,
+               annual_only: bool) -> Optional[SourceValue]:
+    """The group's twelve-month value whose period ends latest (ties: list
+    order): the TTM-or-annual value (``edgar_flow_ttm``), or with
+    ``annual_only`` the latest 10-K fiscal-year total."""
+    best: Optional[SourceValue] = None
+    for concept in concepts:
+        if annual_only:
+            v = edgar_latest_annual(facts, concept, as_of)
+        else:
+            v, _why = edgar_flow_ttm(facts, concept, as_of)
+        if v is None or v.value is None or not math.isfinite(v.value):
+            continue
+        if best is None or (v.period_end or "") > (best.period_end or ""):
+            best = v
+    return best
+
+
+def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]],
+                       as_of: date) -> Optional[List[float]]:
+    """One value per concept group, all over the SAME twelve-month period, or
+    None.
+
+    A 10-Q tags net income and gross profit per quarter but operating cash
+    flow only year-to-date, so the latest filed point of each (what
+    ``extract_latest_fact`` returned before 2026-11-18) could be a 3-month
+    net income minus a 9-month cash flow: a large fake accrual. The trailing
+    twelve months are tried first; when their period ends differ (cash flow
+    usually has no discrete quarters, so its TTM is the last 10-K), every
+    group falls back to its latest 10-K annual total, and the result is
+    used only if those end on the same date too."""
+    for annual_only in (False, True):
+        vals = [_best_flow(facts, g, as_of, annual_only) for g in groups]
+        if all(v is not None for v in vals) and len({v.period_end for v in vals}) == 1:
+            return [float(v.value) for v in vals]
+    return None
 
 
 def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) -> pd.DataFrame:
@@ -65,10 +124,12 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
     Each ratio is computed independently per SEC ``filed`` date (the SEC's
     own point-in-time availability timestamp -- the same PIT convention
     ``scripts/backfill_edgar_fundamentals.py`` already uses, there called
-    ``report_date``) using ``extract_latest_fact(..., max_date=filed)``, so a
-    date where only ONE of the two ratios' underlying facts happened to be
-    refiled still gets a real, non-lookahead value for the other from
-    whatever was filed most recently as of that date.
+    ``report_date``), reading only points filed on or before that date.
+    Flow facts (net income, operating cash flow, gross profit, revenue, cost
+    of revenue) are TWELVE-MONTH values over one shared period
+    (:func:`_same_period_flows`: trailing twelve months, else the 10-K
+    annual totals, else NaN) -- never a quarter mixed with a year-to-date
+    figure. ``Assets`` is the balance-sheet instant with the latest ``end``.
 
     Returns a DataFrame indexed by ``filed`` date (as ``pd.Timestamp``) with
     columns ``accrual_ratio``/``gross_profitability`` (NaN where the
@@ -112,39 +173,29 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
 
     rows: Dict[str, Dict[str, float]] = {}
     for filed in sorted(filed_dates):
-        net_income = ef.extract_latest_fact(us_gaap, "NetIncomeLoss", filed)
-        cfo = ef.extract_latest_fact(
-            us_gaap, "NetCashProvidedByUsedInOperatingActivities", filed
-        )
-        if cfo is None:
-            cfo = ef.extract_latest_fact(
-                us_gaap,
-                "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
-                filed,
-            )
-        assets = ef.extract_latest_fact(us_gaap, "Assets", filed)
+        as_of = date.fromisoformat(str(filed)[:10])
+        assets_v = edgar_latest_instant(facts, "Assets", as_of)
+        assets = assets_v.value if assets_v is not None else None
+        has_assets = assets is not None and math.isfinite(assets) and assets != 0.0
 
         accrual_ratio = float("nan")
-        if net_income is not None and cfo is not None and assets and float(assets) != 0.0:
-            accruals = (float(net_income) - float(cfo)) / float(assets)
-            accrual_ratio = -accruals
+        flows = _same_period_flows(facts, [_NET_INCOME, _OPERATING_CASH_FLOW], as_of)
+        if flows is not None and has_assets:
+            net_income, cfo = flows
+            accrual_ratio = -((net_income - cfo) / assets)
 
-        gross_profit = ef.extract_latest_fact(us_gaap, "GrossProfit", filed)
-        if gross_profit is None:
-            revenue = ef.extract_latest_fact(us_gaap, "Revenues", filed)
-            if revenue is None:
-                revenue = ef.extract_latest_fact(us_gaap, "SalesRevenueNet", filed)
-            cost_of_revenue = ef.extract_latest_fact(us_gaap, "CostOfRevenue", filed)
-            if cost_of_revenue is None:
-                cost_of_revenue = ef.extract_latest_fact(
-                    us_gaap, "CostOfGoodsAndServicesSold", filed
-                )
-            if revenue is not None and cost_of_revenue is not None:
-                gross_profit = float(revenue) - float(cost_of_revenue)
+        gross_profit = None
+        gp = _same_period_flows(facts, [_GROSS_PROFIT], as_of)
+        if gp is not None:
+            gross_profit = gp[0]
+        else:
+            rev_cost = _same_period_flows(facts, [_REVENUE, _COST_OF_REVENUE], as_of)
+            if rev_cost is not None:
+                gross_profit = rev_cost[0] - rev_cost[1]
 
         gross_profitability = float("nan")
-        if gross_profit is not None and assets and float(assets) != 0.0:
-            gross_profitability = float(gross_profit) / float(assets)
+        if gross_profit is not None and has_assets:
+            gross_profitability = gross_profit / assets
 
         rows[filed] = {
             "accrual_ratio": accrual_ratio,

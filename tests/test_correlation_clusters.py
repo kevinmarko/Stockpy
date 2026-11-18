@@ -260,13 +260,26 @@ class TestFetchReturnsHelper:
         df = fetch_returns_for_clustering([])
         assert df.empty
 
-    def test_yfinance_error_returns_empty(self):
-        with patch("yfinance.download", side_effect=RuntimeError("network error")):
+    # fetch_returns_for_clustering reads bars through
+    # data.market_data.get_provider() (FMP first, yfinance only as that
+    # provider's fallback) -- the provider is mocked; nothing hits the network.
+
+    def test_provider_error_returns_empty(self):
+        provider = MagicMock()
+        provider.get_intraday_bars.side_effect = RuntimeError("network error")
+        with patch("data.market_data.get_provider", return_value=provider):
             df = fetch_returns_for_clustering(["AAPL"], lookback_days=60)
         assert df.empty
 
-    def test_yfinance_empty_result_returns_empty(self):
-        with patch("yfinance.download", return_value=pd.DataFrame()):
+    def test_provider_empty_result_returns_empty(self):
+        provider = MagicMock()
+        provider.get_intraday_bars.return_value = pd.DataFrame()
+        with patch("data.market_data.get_provider", return_value=provider):
+            df = fetch_returns_for_clustering(["AAPL"], lookback_days=60)
+        assert df.empty
+
+    def test_provider_singleton_failure_returns_empty(self):
+        with patch("data.market_data.get_provider", side_effect=RuntimeError("init failed")):
             df = fetch_returns_for_clustering(["AAPL"], lookback_days=60)
         assert df.empty
 

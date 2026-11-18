@@ -212,15 +212,87 @@ class _FakeMetaRegistry:
         return float("nan")
 
 
-def test_registered_meta_labeler_returning_nan_is_one_on_both_paths(monkeypatch):
+def test_registered_meta_labeler_returning_nan_is_unmeasured_on_both_paths(monkeypatch):
+    # Operator decision (2026-11): a REGISTERED meta-labeler that gives no
+    # usable probability leaves the composite unmeasured (NaN) so the new
+    # entry is sized at 0. It was 1.0 (which bypassed the hard gate), and
+    # before that exp(log(1e-9)) on the row path.
     monkeypatch.setattr(agg_mod, "_get_meta_registry", lambda: _FakeMetaRegistry())
     agg = _aggregator(_Const("good", 0.5), weights={"good": 10.0})
     uni = _universe("T")
     row = agg.aggregate(uni.loc["T"], _ctx())
     vec = agg.aggregate_vectorized(uni, _ctx())["T"]
-    assert row[5] == 1.0 and vec[5] == 1.0  # was exp(log(1e-9)) on the row path
-    assert any("meta-label probability unavailable" in w for w in row[2])
+    assert math.isnan(row[5]) and math.isnan(vec[5])
+    assert any("registered meta-labeler gave no usable probability" in w for w in row[2])
     assert row[2] == vec[2]
+
+
+class _RaisingLabeler:
+    def predict_proba(self, df):
+        raise RuntimeError("model file corrupt")
+
+
+class _RaisingMetaRegistry:
+    def __init__(self):
+        self._labelers = {"good": _RaisingLabeler()}
+
+    def has(self, name):
+        return name in self._labelers
+
+    def get_proba(self, name, feat_row):
+        raise RuntimeError("model file corrupt")
+
+
+def test_registered_meta_labeler_raising_is_unmeasured_on_both_paths(monkeypatch):
+    monkeypatch.setattr(agg_mod, "_get_meta_registry", lambda: _RaisingMetaRegistry())
+    agg = _aggregator(_Const("good", 0.5), weights={"good": 10.0})
+    uni = _universe("T")
+    row = agg.aggregate(uni.loc["T"], _ctx())
+    vec = agg.aggregate_vectorized(uni, _ctx())["T"]
+    assert math.isnan(row[5]) and math.isnan(vec[5])
+    assert row[2] == vec[2]
+
+
+class _LowConfidenceLabeler:
+    def predict_proba(self, df):
+        return pd.Series(0.1, index=df.index)
+
+
+class _GateAndFailRegistry:
+    """One module's labeler fails, another's hard-gates: the gate (0.0) wins."""
+
+    def __init__(self):
+        self._labelers = {"good": _NaNLabeler(), "bad": _LowConfidenceLabeler()}
+
+    def has(self, name):
+        return name in self._labelers
+
+    def get_proba(self, name, feat_row):
+        return float("nan") if name == "good" else 0.1
+
+
+def test_hard_gate_wins_over_unmeasured(monkeypatch):
+    monkeypatch.setattr(agg_mod, "_get_meta_registry", lambda: _GateAndFailRegistry())
+    agg = _aggregator(_Const("good", 0.5), _Const("bad", 0.5), weights={"good": 1.0, "bad": 1.0})
+    uni = _universe("T")
+    assert agg.aggregate(uni.loc["T"], _ctx())[5] == 0.0
+    assert agg.aggregate_vectorized(uni, _ctx())["T"][5] == 0.0
+
+
+def test_unregistered_module_keeps_placeholder_one(monkeypatch):
+    # No MetaLabeler registered for the module: today's documented behaviour
+    # (no meta gate, composite 1.0) is unchanged.
+    class _Empty:
+        _labelers: dict = {}
+
+        def has(self, name):
+            return False
+
+    monkeypatch.setattr(agg_mod, "_get_meta_registry", lambda: _Empty())
+    agg = _aggregator(_Const("good", 0.5), weights={"good": 10.0})
+    uni = _universe("T")
+    assert agg.aggregate(uni.loc["T"], _ctx())[5] == 1.0
+    assert agg.aggregate_vectorized(uni, _ctx())["T"][5] == 1.0
 
 
 # ---------------------------------------------------------------------------

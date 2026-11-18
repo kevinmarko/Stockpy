@@ -52,10 +52,16 @@ def test_train_produces_valid_scores_after_purged_cv():
     ranker = LGBMCrossSectionalRanker(purged_kfold_splits=4)
     ranker.train(X, y)
 
-    X_today = X.iloc[[-1]]  # last row as today's cross-section
-    scores = ranker.predict_score(X_today)
+    # A one-row "cross-section" has nothing to rank against: NaN (the
+    # signal maps it to neutral), not the old rank(pct=True) 1.0.
+    single = ranker.predict_score(X.iloc[[-1]])
+    assert len(single) == 1
+    assert single.isna().all()
 
-    assert len(scores) == 1
+    X_today = X.iloc[-5:]  # several rows as a cross-section
+    scores = ranker.predict_score(X_today)
+    assert len(scores) == 5
+    assert scores.notna().all()
     assert scores.between(0, 1).all()
 
 

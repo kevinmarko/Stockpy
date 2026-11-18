@@ -126,7 +126,11 @@ def _ctx() -> RunContext:
     ctx.symbols = list(base.symbols)
     ctx.tech_raw = {k: v.copy() for k, v in base.tech_raw.items()}
     ctx.fund_raw = copy.deepcopy(base.fund_raw)
-    ctx.macro_dto = base.macro_dto
+    # A measured, neutral HMM opinion: since 2026-11 a missing one sizes every
+    # new entry at 0 (operator decision), which would make the "sizing is not
+    # trivially zero" check below meaningless.
+    ctx.macro_dto = copy.copy(base.macro_dto)
+    ctx.macro_dto.hmm_risk_on_probability = 1.0
     ctx.dashboard_df = base.dashboard_df.copy()
     ctx.context_extras = copy.deepcopy(base.context_extras)
     from strategy_engine import StrategyEngine
