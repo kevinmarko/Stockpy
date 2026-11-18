@@ -592,8 +592,10 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
         dto = MacroEconomicDTO(
             yield_curve_10y_2y=float(macro_raw.get("T10Y2Y", 0.5)),
             high_yield_oas=float(macro_raw.get("BAMLH0A0HYM2", 3.5)),
-            inflation_rate=float(macro_raw.get("CPIAUCSL_YoY", 2.0)),
-            nominal_10y=float(macro_raw.get("DGS10", 4.0)),
+            # Never fetched into macro_raw -> NaN (unmeasured), not the old
+            # 2.0 / 4.0 literals that fabricated a 2.0 real yield (CONSTRAINT #4).
+            inflation_rate=float(macro_raw.get("CPIAUCSL_YoY", float("nan"))),
+            nominal_10y=float(macro_raw.get("DGS10", float("nan"))),
             vix_value=float(macro_raw.get("VIXCLS", 18.0)),
             sahm_rule_indicator=sahm_val,
             hmm_risk_on_probability=hmm_prob,

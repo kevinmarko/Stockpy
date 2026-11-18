@@ -899,8 +899,13 @@ class MacroStep(PipelineStep):
         ctx.macro_dto = MacroEconomicDTO(
             yield_curve_10y_2y=float(ctx.macro_raw.get('T10Y2Y', 0.5)),
             high_yield_oas=float(ctx.macro_raw.get('BAMLH0A0HYM2', 3.5)),
-            inflation_rate=float(ctx.macro_raw.get('CPIAUCSL_YoY', 2.0)),
-            nominal_10y=float(ctx.macro_raw.get('DGS10', 4.0)),
+            # CPIAUCSL_YoY / DGS10 are never fetched into macro_raw, so these
+            # resolve to NaN (unmeasured) -- never the old 2.0 / 4.0 literals,
+            # which fabricated a constant 2.0 real yield every cycle
+            # (CONSTRAINT #4). real_yield is then NaN and the real-yield drag
+            # in research_engine is a no-op.
+            inflation_rate=float(ctx.macro_raw.get('CPIAUCSL_YoY', float('nan'))),
+            nominal_10y=float(ctx.macro_raw.get('DGS10', float('nan'))),
             vix_value=float(ctx.macro_raw.get('VIXCLS', 15.0)),
             sahm_rule_indicator=sahm_val,
             hmm_risk_on_probability=hmm_risk_on_probability,

@@ -231,7 +231,8 @@ class TestProcessMacroRegime:
 
         result = engine.process_macro_regime(_Garbage())
         assert result["Regime"] == "Neutral"
-        assert result["Real_Yield"] == 0.0
+        # Unmeasured on the failure path: NaN, never a fabricated 0.0.
+        assert math.isnan(result["Real_Yield"])
         assert result["HMM_Risk_On_Probability"] is None
 
 

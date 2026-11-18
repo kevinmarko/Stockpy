@@ -125,7 +125,10 @@ class ProcessingEngine:
                 macro_dto = MacroEconomicDTO(
                     yield_curve_10y_2y=macro_dto.get('T10Y2Y', 0.5),
                     high_yield_oas=macro_dto.get('BAMLH0A0HYM2', 3.5),
-                    inflation_rate=macro_dto.get('CPIAUCSL_YoY', 2.0),
+                    # CPIAUCSL_YoY / DGS10 are never fetched; NaN (unmeasured)
+                    # rather than a fabricated 2.0 / 4.0 -> real_yield NaN.
+                    inflation_rate=macro_dto.get('CPIAUCSL_YoY', float('nan')),
+                    nominal_10y=macro_dto.get('DGS10', float('nan')),
                     vix_value=macro_dto.get('VIXCLS', 15.0),
                     sahm_rule_indicator=macro_dto.get('SAHMREALTIME', 0.0),
                     data_unavailable=macro_killswitch_data_unavailable(macro_dto),
@@ -141,7 +144,8 @@ class ProcessingEngine:
             }
         except Exception as e:
             logging.error(f"Macro Processing Error: {e}")
-            return {"Regime": "Neutral", "Real_Yield": 0.0, "HMM_Risk_On_Probability": None}
+            # Real yield is unmeasured on this failure path: NaN, never 0.0.
+            return {"Regime": "Neutral", "Real_Yield": float("nan"), "HMM_Risk_On_Probability": None}
 
 
     # ==========================================================================

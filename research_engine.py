@@ -78,7 +78,16 @@ class AdvancedResearchEngine:
         When Real Yields are restrictive (> 2.0%), high-yielders experience valuation pressure.
         Formula: $V_{adjusted} = V_{fair} \cdot (1 - \text{RealYield})$
         """
-        ry = self.real_yield / 100.0 if self.real_yield > 0.2 else self.real_yield
+        # An unmeasured real yield (None/NaN -- e.g. DGS10/CPI not fetched)
+        # applies NO drag: the fair value passes through unchanged rather than
+        # being dragged by an invented rate (CONSTRAINT #4).
+        try:
+            ry_raw = float(self.real_yield)
+        except (TypeError, ValueError):
+            return fair_value
+        if not math.isfinite(ry_raw):
+            return fair_value
+        ry = ry_raw / 100.0 if ry_raw > 0.2 else ry_raw
         if ry > 0.02:
             drag_factor = 1.0 - (ry - 0.02)
             return max(0.0, fair_value * drag_factor)
