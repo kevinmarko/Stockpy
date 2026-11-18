@@ -3589,10 +3589,8 @@ export interface DataAccountPosition {
  * best CACHED snapshot (DB first, then the JSON cache; `allow_live_fetch=False`,
  * so a read never starts a Robinhood login). No staleness field is sent: the
  * age is computed from `fetched_at`. Errors: 404 "No account snapshot
- * available", 503 "Account snapshot read failed (<ExceptionType>)". In
- * practice a never-stored snapshot also surfaces as 503 (the cached-only read
- * raises instead of returning None), so a 503 does not prove the store is
- * broken.
+ * available" = every cache tier was read and none holds a snapshot; 503
+ * "Account snapshot read failed (<ExceptionType>)" = a tier could not be read.
  */
 export interface DataAccountSnapshot {
   /** symbol -> position. */

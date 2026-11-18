@@ -21,13 +21,14 @@ export function snapshotAgeHours(fetchedAt: string, now: number = Date.now()): n
   return (now - t) / 3_600_000;
 }
 
-/** Plain-words reason for a failed GET /data/account. 404 and 503 mean
- * different things, and the backend currently answers a never-stored
- * snapshot with 503 too, so a 503 is not reported as a broken store. */
+/** Plain-words reason for a failed GET /data/account. 404 = every cache tier
+ * was read and none holds a snapshot (cold state); 503 = a tier could not be
+ * read (`NoCachedAccountSnapshot` vs a plain read error in
+ * data/robinhood_portfolio.py), so the two are reported differently. */
 export function accountErrorText(state: Pick<AsyncState<unknown>, "error" | "status">): string {
   if (state.status === 404) return "No account snapshot has been stored yet.";
   if (state.status === 503)
-    return `Couldn't read the account snapshot (${state.error ?? "no detail"}). The Data API also answers this way when no snapshot has ever been stored.`;
+    return `Couldn't read the account snapshot (${state.error ?? "no detail"}).`;
   if (state.status === 0) return `The Data API is not reachable, so the snapshot's age is unknown. ${state.error ?? ""}`.trim();
   return state.error ?? "The account snapshot could not be read.";
 }
