@@ -46,12 +46,15 @@ def _finite_or_nan(value) -> float:
 
 
 def _naive_datetime_index(index) -> Optional[pd.DatetimeIndex]:
-    """``index`` as a tz-naive DatetimeIndex (wall-clock dates kept), or None
-    when it is not a DatetimeIndex. Lets a tz-aware frame be compared with a
-    tz-naive one by calendar date."""
+    """``index`` as tz-naive calendar DATES (wall-clock date kept, time of
+    day dropped), or None when it is not a DatetimeIndex. These are daily
+    bars: a tz-aware frame, or one stamped with a fetch time of day
+    (MockDataEngine), must still match another frame's bar for the same
+    trading day."""
     if not isinstance(index, pd.DatetimeIndex):
         return None
-    return index.tz_localize(None) if index.tz is not None else index
+    naive = index.tz_localize(None) if index.tz is not None else index
+    return naive.normalize()
 
 
 def benchmark_return_over_window(stock_index, benchmark_close: Optional[pd.Series]) -> float:

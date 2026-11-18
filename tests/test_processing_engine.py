@@ -313,6 +313,23 @@ class TestCalculateTechnicalMetrics:
         expected_spy = spy_full.iloc[-1] / spy_full.iloc[39] - 1.0  # asof -> bar 39
         assert math.isclose(result["X"]["RS vs SPY"], 0.10 - expected_spy, rel_tol=1e-9)
 
+    def test_rs_vs_spy_matches_bars_by_calendar_date(self, engine):
+        """Daily bars stamped with different times of day (MockDataEngine
+        stamps fetch time) or a tz-aware index still match by trading day."""
+        from processing_engine import benchmark_return_over_window
+
+        days = pd.date_range("2023-03-01", periods=60, freq="B")
+        spy = pd.Series(np.linspace(100.0, 106.0, 60),
+                        index=days + pd.Timedelta(hours=15, microseconds=963))
+        stock = pd.Series(np.linspace(20.0, 23.0, 60), index=days + pd.Timedelta(hours=15))
+        result = engine.calculate_technical_metrics(
+            {"X": self._series_ohlcv(stock), "SPY": self._series_ohlcv(spy)}
+        )
+        assert math.isclose(result["X"]["RS vs SPY"], 0.15 - 0.06, rel_tol=1e-9)
+        # tz-aware benchmark vs tz-naive stock, at the helper level.
+        spy_tz = pd.Series(spy.to_numpy(), index=spy.index.tz_localize("America/New_York"))
+        assert math.isclose(benchmark_return_over_window(stock.index, spy_tz), 0.06, rel_tol=1e-9)
+
     def test_rs_vs_spy_nan_when_windows_do_not_overlap(self, engine):
         """SPY history ends before the stock's history starts: no shared
         dates -> NaN, never SPY's stale flat 0% return."""
