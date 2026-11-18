@@ -606,7 +606,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:760",
+        "site": "data/historical_store.py:795",
         "via": []
       },
       {
@@ -770,7 +770,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:771",
+        "site": "data/historical_store.py:806",
         "via": []
       },
       {
@@ -779,7 +779,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:774",
+        "site": "data/historical_store.py:809",
         "via": []
       },
       {
@@ -1033,7 +1033,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:771",
+        "site": "data/historical_store.py:806",
         "via": []
       },
       {
@@ -1042,7 +1042,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:774",
+        "site": "data/historical_store.py:809",
         "via": []
       },
       {
@@ -1923,7 +1923,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:771",
+        "site": "data/historical_store.py:806",
         "via": []
       },
       {
