@@ -1704,7 +1704,11 @@ vetoes is placed, not even if you say "place" in chat. Common reasons:
   older than 75 minutes, `DEFAULT_STALE_AFTER_MINUTES`; the daemon rewrites it
   hourly, so this means the daemon missed a cycle),
   `pending_approval_unidentified` (an approval the code can't read: check the
-  app, decline it there if it's stale, then refresh).
+  app, decline it there if it's stale, then refresh), `ledger_unreadable` (the
+  placed or approvals ledger in `OUTPUT_DIR` exists but can't be read: fix its
+  permissions before anything can be sent; the duplicate check needs it).
+- `soft_halt_active` (BUYs only): `python -m execution.kill_switch
+  --activate-soft-halt` is on; SELLs still pass.
 
 No usable preflight means every order asks you in chat (the stricter path).
 
@@ -1805,7 +1809,9 @@ HMM regime model is risk-off), `no_placeable_intents` (live queue: orders passed
 daemon queue gets a new run), `all_intents_handled` (every order was already
 sent today or awaits your tap), `dryrun_active` (an `/rh-agentic-dryrun` is in
 progress; the JSON line names its `dryrun_id`; see "Agentic dry run" above),
-`cycle_in_progress`, `state_unavailable`. `gate_blocked_checks` counts only
+`cycle_in_progress` (another run's `cycle.json` is `running`; one older than the
+30-minute launch timeout + 15 min is ignored as a zombie and logged),
+`state_unavailable`. `gate_blocked_checks` counts only
 risk-gate checks: `notional_cap_unset`, which the queue builder adds to every
 live intent when no per-order cap is set, appears only in
 `not_placeable_reasons`.
@@ -1819,6 +1825,22 @@ timeout stops a stuck run and records it as failed.
 **Stuck lock?** The lock (`$OUTPUT_DIR/agentic/cycle.lock`) is an OS file lock
 released when its process exits, so it can't outlive a crash. If
 `cycle_in_progress` persists, find the process (`pgrep -fl agentic_cycle`).
+
+**Order guard denials.** During a cycle, `.claude/hooks/guard_agentic_orders.sh`
+checks every Robinhood `place_*` / `decline_*` / `cancel_*` / `exercise_*` call
+(`execution/agentic_order_guard.py`). A denial shows in the Trader's report as
+`order_guard_denied: <reason>` and in `OUTPUT_DIR/agentic/order_guard.jsonl`;
+the Trader stops sending and the cycle fails. Common reasons:
+`ref_id_not_a_passed_verdict`, `qty_above_verdict`,
+`limit_price_above_verdict`, `settings_mode_not_live`, `kill_switch_active`,
+`soft_halt_blocks_buy`, `queue_verify_failed: <verify-queue reason>`,
+`already_placed_today`, `market_closed`, `decline_forbidden_in_cycle`,
+`guard_error: …`. While a cycle runs it also holds an attended `/rh-execute`
+in another session to that cycle's verdicts; wait for the cycle to finish.
+`verify-queue` refusals added 2026-11-18: `kill_switch_active`,
+`kill_switch_unreadable`, `settings_mode_downgraded` (you switched
+`ROBINHOOD_EXECUTION_MODE` after the cycle started), `settings_unreadable`,
+`cycle_mode_unknown`.
 
 **Pending approvals in the webapp:** the Agentic Trading screen's "Pending
 approvals" card (`GET /agentic/approvals`) lists what's waiting on your phone,

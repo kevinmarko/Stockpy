@@ -23,10 +23,16 @@ deterministic code lives here, so no "should we run?", "did it finish?" or
   already sent today or was sent today and is still awaiting the operator's
   tap (``all_intents_handled``: a refreshed queue that only repeats orders
   already sent would end in preflight vetoes, after four agents' worth of
-  MCP calls). A ``pending`` approval recorded on an earlier UTC day does not
-  count: only a running cycle refreshes approval states, so a pending row
-  Robinhood has since expired would otherwise block that symbol + side
-  forever.
+  MCP calls). A ``pending`` approval counts only while it is recent (same UTC
+  day AND at most :data:`PENDING_HANDLED_MAX_AGE_MINUTES` old): only a
+  running cycle refreshes approval states, so a pending row Robinhood has
+  since expired would otherwise block that symbol + side for the rest of the
+  day (the preflight's live ``APPROVAL_ALREADY_PENDING`` veto still stops a
+  duplicate inside the cycle). Another cycle still ``running`` (a manual
+  ``/rh-agentic-cycle`` while the timer fires) is a skip
+  (``cycle_in_progress``) unless it is a zombie: running for longer than
+  :data:`LAUNCH_TIMEOUT_SECONDS` + :data:`RUNNING_CYCLE_ZOMBIE_MARGIN_SECONDS`
+  (ignored with a warning, never rewritten).
   Anything unreadable is a skip (CONSTRAINT #6: fail closed), except the
   ledger read behind ``all_intents_handled``: an unreadable ledger never
   skips, because the preflight dedups again. A live agentic dry run
@@ -45,14 +51,17 @@ deterministic code lives here, so no "should we run?", "did it finish?" or
   waits for the next cycle. If the snapshot cannot be written the cycle never
   starts (``begin`` records a ``begin`` failure and alerts).
   :func:`verify_queue` (``verify-queue``) is the Trader's pre-placement
-  identity check.
+  identity check; it also re-reads the global kill switch and
+  ``settings.ROBINHOOD_EXECUTION_MODE`` (refusing when either stopped
+  trading since ``begin``) and reports the soft halt.
 * ``cycle.json`` per run (``OUTPUT_DIR/agentic/<run_id>/``) — each stage's
   start, end, status and reason. It is the audit trail and how :func:`gate`
   knows a queue was already handled. Every read-modify-write holds a per-run
   file lock and replaces the file atomically, so the Scout and Analyst can
   record their stages at the same moment. ``OUTPUT_DIR/agentic/cycles.jsonl`` gets
   one line per finished or failed cycle.
-* :func:`fail_cycle` — marks the cycle failed and sends ONE push.
+* :func:`fail_cycle` — marks a running (or never-started) cycle failed and
+  sends ONE push; a cycle already ``completed`` or ``failed`` is left as it is.
 * :func:`build_summary` — the push text, built only from files
   (``preflight.json``, the placed ledger, validated theses), never from LLM
   prose. A number in the push is a number in those files.
@@ -78,7 +87,7 @@ import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -136,6 +145,18 @@ COORDINATOR_MODEL = "opus"
 # feature freeze forbids new flags): four agents with a handful of MCP calls
 # each finish in minutes; 30 min means something is stuck.
 LAUNCH_TIMEOUT_SECONDS = 1800
+# A ``cycle.json`` still ``running`` this long after its ``started_at`` is a
+# zombie (a manual session that died; ``launch`` fails its own timed-out
+# cycles): the gate ignores it, with a warning, instead of skipping forever.
+# Same 15-minute margin as ``shared/agentic_approvals.STALLED_CYCLE_MARGIN``.
+RUNNING_CYCLE_ZOMBIE_MARGIN_SECONDS = 15 * 60
+# How many of the newest run folders the gate scans for a running cycle.
+RUNNING_CYCLE_SCAN_MAX = 50
+# A ``pending`` approval event counts as "handled" for the gate only while it
+# is at most this old (and on today's UTC date). After that a cycle runs again,
+# the Trader refreshes approval states, and the preflight's live
+# ``APPROVAL_ALREADY_PENDING`` veto still stops a duplicate.
+PENDING_HANDLED_MAX_AGE_MINUTES = 60
 # Gate headroom (code constants, not settings: the feature freeze forbids new
 # flags). A cycle takes minutes; starting one with less than this left before
 # the preflight's own QUEUE_STALE veto, or this close to the bell, would only
@@ -175,8 +196,17 @@ SKIP_ALREADY_HANDLED = "already_handled"
 # Every actionable intent's (symbol, side) is already in today's placed ledger
 # or awaiting the operator's tap (latest approval event ``pending``).
 SKIP_ALL_INTENTS_HANDLED = "all_intents_handled"
+# Another process holds ``cycle.lock``, or another run's ``cycle.json`` is
+# still ``running`` (and not a zombie; ``GateResult.running_run_id`` names it).
 SKIP_IN_PROGRESS = "cycle_in_progress"
 SKIP_STATE_UNAVAILABLE = "state_unavailable"
+
+# verify-queue refusal reasons added on top of the snapshot ones (stable codes).
+VERIFY_KILL_SWITCH_ACTIVE = "kill_switch_active"
+VERIFY_KILL_SWITCH_UNREADABLE = "kill_switch_unreadable"
+VERIFY_SETTINGS_UNREADABLE = "settings_unreadable"
+VERIFY_SETTINGS_MODE_DOWNGRADED = "settings_mode_downgraded"
+VERIFY_CYCLE_MODE_UNKNOWN = "cycle_mode_unknown"
 # An agentic dry run (``/rh-agentic-dryrun``) holds a live ``active.json``
 # marker: its Robinhood read calls would be captured into this cycle's inputs.
 SKIP_DRYRUN_ACTIVE = "dryrun_active"
@@ -326,6 +356,8 @@ class GateResult:
     not_placeable_reasons: Optional[Dict[str, int]] = None
     # The live dry run that blocked the start (``dryrun_active`` only).
     dryrun_id: Optional[str] = None
+    # The other run still running (``cycle_in_progress`` from the gate only).
+    running_run_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -362,6 +394,7 @@ def gate(
     queue_error: Optional[str] = None,
     handled: Optional[Set[Tuple[str, str]]] = None,
     dryrun_active: Optional[Mapping[str, Any]] = None,
+    running_run_id: Optional[str] = None,
     stale_after_minutes: float = DEFAULT_STALE_AFTER_MINUTES,
     stale_headroom_minutes: float = QUEUE_STALE_HEADROOM_MINUTES,
     close_buffer_minutes: float = CLOSE_BUFFER_MINUTES,
@@ -393,6 +426,13 @@ def gate(
     today (see :func:`handled_intent_keys`). When every actionable intent is
     in it the cycle is skipped (``all_intents_handled``): the preflight would
     only veto them as duplicates. ``None`` (unknown) never skips.
+
+    ``running_run_id`` is another run whose ``cycle.json`` says ``running``
+    and is not a zombie (see :func:`running_cycle_id`). A run other than this
+    queue's skips with ``cycle_in_progress`` (``running_run_id`` set on the
+    result): two cycles must never run at once (one placed-ledger dedup, one
+    capture folder, one Trader). This queue's own running cycle is
+    ``already_handled``, reported first.
 
     ``dryrun_active`` is the live agentic dry-run marker, if any (see
     ``execution.agentic_dryrun.active_dry_run``). It is checked last, so it is
@@ -452,6 +492,9 @@ def gate(
                           not_placeable_reasons=count_not_placeable_reasons(intents) or None)
     if existing_cycle is not None:
         return GateResult(False, SKIP_ALREADY_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act)
+    if running_run_id is not None and running_run_id != run_id:
+        return GateResult(False, SKIP_IN_PROGRESS, run_id=run_id, mode=mode, n_actionable=n_act,
+                          running_run_id=running_run_id)
     if handled and all(_intent_key(i) in handled for i in actionable):
         return GateResult(False, SKIP_ALL_INTENTS_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act)
     if dryrun_active is not None:
@@ -472,41 +515,152 @@ def handled_intent_keys(output_dir: Optional[Any] = None, *,
     today's UTC key for that symbol + side, the preflight's own duplicate
     rule) or the latest approval event for some approval of that symbol +
     side is ``pending`` AND that event's ``ts`` falls on today's UTC date
-    (the same day rule as the dedup key). A pending event from an earlier
-    day, or one whose ``ts`` cannot be parsed, is NOT handled: only the
+    (the same day rule as the dedup key) AND is at most
+    :data:`PENDING_HANDLED_MAX_AGE_MINUTES` from ``now``. An older pending
+    event, or one whose ``ts`` cannot be parsed, is NOT handled: only the
     Trader inside a running cycle refreshes approval states, so a stale
-    "pending" (Robinhood may have expired it) must not block re-sending
-    forever. Never skip on an unknown.
+    "pending" (Robinhood may have expired it) must not block re-sending for
+    the rest of the day; inside the cycle the preflight's live
+    ``APPROVAL_ALREADY_PENDING`` veto still stops a duplicate. Never skip on
+    an unknown.
 
-    Returns ``None`` when the ledger or approval log cannot be read, so the
-    gate never skips on an unknown: the preflight dedups again inside the
-    cycle (fail toward running here, closed there).
+    Returns ``None`` when the ledger or approval log exists but cannot be
+    read (``receipts_store.read_*_checked`` report an error), so the gate
+    never skips on an unknown: the preflight dedups again inside the cycle
+    (fail toward running here, closed there).
     """
     now = now or _now()
+    now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     try:
-        from execution.receipts_store import latest_approval_states, make_dedup_key, read_placed_ledger
+        from execution import receipts_store as rstore
 
         out = _output_dir(output_dir)
+        placed, err = _read_checked(rstore, "read_placed_ledger_checked", "read_placed_ledger", out)
+        if err is not None:
+            logger.warning("agentic_cycle: placed ledger unreadable for the gate (%s); "
+                           "not skipping on that basis", err)
+            return None
+        events, err = _read_checked(rstore, "read_approval_events_checked", "read_approval_events", out)
+        if err is not None:
+            logger.warning("agentic_cycle: approval log unreadable for the gate (%s); "
+                           "not skipping on that basis", err)
+            return None
         today = now.astimezone(timezone.utc).date()
+        max_age_s = PENDING_HANDLED_MAX_AGE_MINUTES * 60.0
         keys: Set[Tuple[str, str]] = set()
-        for rec in read_placed_ledger(out):
+        for rec in placed:
             sym = str(rec.get("symbol") or "").strip().upper()
             side = str(rec.get("side") or "").strip().lower()
-            if sym and side and rec.get("dedup_key") == make_dedup_key(sym, side, now):
+            if sym and side and rec.get("dedup_key") == rstore.make_dedup_key(sym, side, now):
                 keys.add((sym, side))
-        for rec in latest_approval_states(out).values():
+        # Latest event per approval id (last line wins), as latest_approval_states.
+        latest: Dict[str, Mapping[str, Any]] = {}
+        for rec in events:
+            aid = rec.get("approval_id") if isinstance(rec, Mapping) else None
+            aid = str(aid).strip() if aid is not None else ""
+            if aid:
+                latest[aid] = rec
+        for rec in latest.values():
             sym = str(rec.get("symbol") or "").strip().upper()
             side = str(rec.get("side") or "").strip().lower()
             if rec.get("state") != "pending" or not sym or not side:
                 continue
             ts = _parse_dt(rec.get("ts"))
-            if ts is not None and ts.astimezone(timezone.utc).date() == today:
+            if ts is None or ts.astimezone(timezone.utc).date() != today:
+                continue
+            if abs((now - ts).total_seconds()) <= max_age_s:
                 keys.add((sym, side))
         return keys
     except Exception as exc:
         logger.warning("agentic_cycle: placed ledger / approvals unreadable for the gate (%s); "
                        "not skipping on that basis", exc)
         return None
+
+
+def _read_checked(module: Any, checked_name: str, plain_name: str,
+                  out: Path) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """``(records, error)`` from ``receipts_store``'s ``*_checked`` reader
+    (``error`` is None when the file is fine or absent, a string when it exists
+    but cannot be read). Falls back to the tolerant plain reader (no error
+    signal) when the checked API is not there."""
+    checked = getattr(module, checked_name, None)
+    if callable(checked):
+        records, error = checked(out)
+        return list(records or []), (str(error) if error else None)
+    return list(getattr(module, plain_name)(out)), None
+
+
+def _run_id_time(run_id: str) -> Optional[datetime]:
+    try:
+        return datetime.strptime(run_id, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+class RunningCycleUnknown(RuntimeError):
+    """Whether another cycle is running cannot be told (the gate fails closed)."""
+
+
+def running_cycle_id(output_dir: Optional[Any] = None, *, now: Optional[datetime] = None,
+                     exclude_run_id: Optional[str] = None) -> Optional[str]:
+    """The newest OTHER run whose ``cycle.json`` says ``running``, or None.
+
+    Scans the newest :data:`RUNNING_CYCLE_SCAN_MAX` run folders (names that
+    match ``_RUN_ID_RE``), skipping ``exclude_run_id`` (the queue being gated:
+    its own cycle is ``already_handled``) and folders with no ``cycle.json``.
+
+    A ``running`` cycle started more than :data:`LAUNCH_TIMEOUT_SECONDS` +
+    :data:`RUNNING_CYCLE_ZOMBIE_MARGIN_SECONDS` ago is a zombie (``launch``
+    fails its own timed-out cycles, so only a dead manual session leaves one):
+    it is ignored with a warning and never rewritten, so it cannot block every
+    later cycle. A ``cycle.json`` that exists but can't be read, or a running
+    one with no parseable ``started_at``, is aged by its run id (the queue's
+    ``generated_at``, which precedes ``started_at`` by at most the queue's
+    staleness budget): past that horizon it is ignored with a warning,
+    otherwise :class:`RunningCycleUnknown` is raised (the gate's
+    ``state_unavailable``). A missing/unlistable ``agentic/`` folder: none
+    running when it does not exist; raises when it exists but can't be listed.
+    """
+    now = now or _now()
+    now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    root = _agentic_dir(output_dir)
+    if not root.exists():
+        return None
+    try:
+        names = sorted((p.name for p in root.iterdir() if _RUN_ID_RE.match(p.name) and p.is_dir()),
+                       reverse=True)
+    except Exception as exc:
+        raise RunningCycleUnknown(f"cannot list {root} ({exc})") from exc
+    zombie_after = timedelta(seconds=LAUNCH_TIMEOUT_SECONDS + RUNNING_CYCLE_ZOMBIE_MARGIN_SECONDS)
+    # Latest moment a cycle for a queue generated at the run id's time can still be live.
+    run_id_horizon = zombie_after + timedelta(minutes=DEFAULT_STALE_AFTER_MINUTES)
+    for name in names[:RUNNING_CYCLE_SCAN_MAX]:
+        if name == exclude_run_id:
+            continue
+        path = root / name / CYCLE_FILENAME
+        if not path.exists():
+            continue
+        state = _read_json(path)
+        started = _parse_dt(state.get("started_at")) if isinstance(state, dict) else None
+        if isinstance(state, dict) and state.get("status") != "running":
+            continue
+        if started is None:
+            # Unreadable cycle.json, or running with no usable started_at.
+            gen = _run_id_time(name)
+            if gen is not None and now - gen > run_id_horizon:
+                logger.warning("agentic_cycle: run %s has an unreadable or undated cycle.json older "
+                               "than any live cycle; ignoring it for the gate", name)
+                continue
+            raise RunningCycleUnknown(f"cycle.json for run {name} is unreadable or has no started_at")
+        if now - started > zombie_after:
+            logger.warning("agentic_cycle: run %s still says running %.0f min after it started "
+                           "(past the %d s launch timeout + %d s margin); treating it as a zombie "
+                           "and not blocking on it (cycle.json left as it is)", name,
+                           (now - started).total_seconds() / 60.0, LAUNCH_TIMEOUT_SECONDS,
+                           RUNNING_CYCLE_ZOMBIE_MARGIN_SECONDS)
+            continue
+        return name
+    return None
 
 
 @dataclass
@@ -571,11 +725,12 @@ def evaluate_gate(output_dir: Optional[Any] = None, *, now: Optional[datetime] =
         qr = queue_read if queue_read is not None else read_live_queue(output_dir)
         queue, q_err = qr.queue, qr.error
         existing = None
-        if queue is not None:
-            rid = run_id_for_queue(queue)
-            if rid is not None:
-                existing = read_cycle(rid, output_dir)
+        rid = run_id_for_queue(queue) if queue is not None else None
+        if rid is not None:
+            existing = read_cycle(rid, output_dir)
         handled = handled_intent_keys(output_dir, now=now) if queue is not None else None
+        # Raises RunningCycleUnknown when it can't be told → state_unavailable below.
+        running = running_cycle_id(output_dir, now=now, exclude_run_id=rid)
         return gate(
             queue,
             now=now,
@@ -586,6 +741,7 @@ def evaluate_gate(output_dir: Optional[Any] = None, *, now: Optional[datetime] =
             queue_error=q_err,
             handled=handled,
             dryrun_active=_active_dry_run(output_dir, now),
+            running_run_id=running,
         )
     except Exception as exc:
         logger.warning("agentic_cycle: gate state unavailable (%s); skipping", exc)
@@ -787,20 +943,51 @@ def load_queue_snapshot(run_id: str, output_dir: Optional[Any] = None,
     return queue, None
 
 
-def verify_queue(run_id: str, output_dir: Optional[Any] = None) -> Dict[str, Any]:
-    """The Trader's pre-placement queue identity check. Pure read; never raises.
+def _kill_switch_for(output_dir: Optional[Any]) -> Any:
+    """The global kill switch whose sentinel lives in ``output_dir`` (the
+    canonical ``OUTPUT_DIR/KILL_SWITCH`` when ``output_dir`` is None)."""
+    from execution.kill_switch import GlobalKillSwitch
+    if output_dir is None:
+        return GlobalKillSwitch()
+    return GlobalKillSwitch(sentinel_file=_output_dir(output_dir) / "KILL_SWITCH")
 
-    ``ok`` only when the run's snapshot verifies (:func:`load_queue_snapshot`)
-    and is not a dry-run queue. The live queue is read for information: the
-    daemon rewriting it mid-cycle is expected and NOT a failure (the snapshot
-    is what the preflight checked and what is placed; the newer queue waits
-    for the next cycle), except that a newer live queue saying the platform is
-    paused (``kill_switch_active``) or the mode is ``off`` refuses (fail
-    closed: the operator stopped trading after the snapshot was taken).
+
+def verify_queue(run_id: str, output_dir: Optional[Any] = None) -> Dict[str, Any]:
+    """The Trader's last check before placing. Pure read; never raises.
+
+    ``ok`` only when, in this order: the run's snapshot verifies
+    (:func:`load_queue_snapshot`) and is not a dry-run queue; the global HARD
+    kill switch is off (``kill_switch_active``; unreadable →
+    ``kill_switch_unreadable``); ``settings.ROBINHOOD_EXECUTION_MODE`` still
+    allows the cycle's mode (a ``live`` cycle needs ``live``, a ``review``
+    cycle ``live`` or ``review``; otherwise ``settings_mode_downgraded``;
+    unreadable → ``settings_unreadable``; a cycle with no known mode →
+    ``cycle_mode_unknown``). The operator may stop trading after ``begin``,
+    so these are re-read here, never taken from the gate.
+
+    The live queue is read for information: the daemon rewriting it mid-cycle
+    is expected and NOT a failure (the snapshot is what the preflight checked
+    and what is placed; the newer queue waits for the next cycle), except that
+    a newer live queue saying the platform is paused (``kill_switch_active``)
+    or the mode is ``off`` refuses (fail closed).
+
+    ``soft_halt_active`` is reported, never a refusal: SELLs stay allowed
+    under a soft halt (BUY placement under it is denied by the Trader's
+    PreToolUse guard). It is ``True`` when it can't be read.
+    Output keys: ``ok``, ``run_id``, ``queue``, ``generated_at``, ``sha256``,
+    ``reason``, ``live_queue``, ``cycle_mode``, ``settings_mode``,
+    ``kill_switch_active``, ``soft_halt_active``.
     """
     out: Dict[str, Any] = {"ok": False, "run_id": run_id,
                            "queue": str(queue_snapshot_path(run_id, output_dir)),
-                           "generated_at": None, "sha256": None, "reason": None, "live_queue": None}
+                           "generated_at": None, "sha256": None, "reason": None, "live_queue": None,
+                           "cycle_mode": None, "settings_mode": None, "kill_switch_active": None,
+                           "soft_halt_active": True}
+    try:
+        out["soft_halt_active"] = bool(_kill_switch_for(output_dir).is_soft_halt_active())
+    except Exception as exc:  # noqa: BLE001 -- can't tell → report it as on
+        logger.warning("agentic_cycle: soft halt unreadable for verify-queue (%s); reporting it active", exc)
+        out["soft_halt_active"] = True
     state = read_cycle(run_id, output_dir)
     queue, why = load_queue_snapshot(run_id, output_dir, state=state)
     if queue is None:
@@ -815,6 +1002,33 @@ def verify_queue(run_id: str, output_dir: Optional[Any] = None) -> Dict[str, Any
         refusal = f"dry_run_guard_error: {exc}"
     if refusal:
         out["reason"] = f"dry_run_queue: {refusal}"
+        return out
+    try:
+        kill = bool(_kill_switch_for(output_dir).is_active())
+    except Exception as exc:  # noqa: BLE001 -- can't tell → refuse
+        logger.warning("agentic_cycle: kill switch unreadable for verify-queue (%s); refusing", exc)
+        out["reason"] = VERIFY_KILL_SWITCH_UNREADABLE
+        return out
+    out["kill_switch_active"] = kill
+    if kill:
+        out["reason"] = VERIFY_KILL_SWITCH_ACTIVE
+        return out
+    c_mode = str((state or {}).get("mode") or "").strip().lower()
+    out["cycle_mode"] = c_mode or None
+    if c_mode not in ("live", "review"):
+        out["reason"] = VERIFY_CYCLE_MODE_UNKNOWN
+        return out
+    try:
+        from settings import settings
+        s_mode = str(settings.ROBINHOOD_EXECUTION_MODE or "").strip().lower()
+    except Exception as exc:  # noqa: BLE001 -- can't tell → refuse
+        logger.warning("agentic_cycle: settings unreadable for verify-queue (%s); refusing", exc)
+        out["reason"] = VERIFY_SETTINGS_UNREADABLE
+        return out
+    out["settings_mode"] = s_mode
+    allowed = ("live",) if c_mode == "live" else ("live", "review")
+    if s_mode not in allowed:
+        out["reason"] = VERIFY_SETTINGS_MODE_DOWNGRADED
         return out
     live = read_live_queue(output_dir)
     info: Dict[str, Any] = {"path": str(live_queue_path(output_dir)), "readable": live.queue is not None,
@@ -988,15 +1202,26 @@ def fail_cycle(run_id: Optional[str], stage: Optional[str], reason: str, *,
                notifier: Optional[Callable[..., bool]] = None) -> Dict[str, Any]:
     """Mark the cycle failed (creating ``cycle.json`` if needed), log it, push once.
 
+    Only a ``running`` cycle, or a run with no readable ``cycle.json`` yet
+    (``begin``/``launch`` failures), is transitioned. A cycle already
+    ``completed`` or ``failed`` is left exactly as it is: no rewrite, no
+    ``cycles.jsonl`` line, no push (a warning is logged and the existing state
+    returned), so a late error (e.g. a second ``finish``) can never demote a
+    finished cycle or send a false "stopped" alert.
+
     Never raises: a failure path that crashed would hide the failure.
     """
     now = now or _now()
     state: Dict[str, Any] = {}
+    final = False  # the cycle already ended: leave it alone
 
     def _record() -> None:
-        nonlocal state, stage
+        nonlocal state, stage, final
         if run_id:
             state = read_cycle(run_id, output_dir) or {}
+        if state.get("status") in ("completed", "failed"):
+            final = True
+            return
         stage = stage or (_current_stage(state) if state else "launch")
         if stage in STAGES and isinstance(state.get("stages"), dict):
             _stage_entry(state, stage).update(status="failed", finished_at=_iso(now), reason=reason)
@@ -1017,10 +1242,15 @@ def fail_cycle(run_id: Optional[str], stage: Optional[str], reason: str, *,
             # Recording the failure matters more than the lock: write anyway.
             logger.warning("agentic_cycle: %s; recording the failure without the lock", exc)
             _record()
-        _append_log(output_dir, {"run_id": run_id, "status": "failed", "failed_stage": stage,
-                                 "reason": reason, "finished_at": state["finished_at"]})
+        if not final:
+            _append_log(output_dir, {"run_id": run_id, "status": "failed", "failed_stage": stage,
+                                     "reason": reason, "finished_at": state["finished_at"]})
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("agentic_cycle: could not record failure (%s)", exc)
+    if final:
+        logger.warning("agentic_cycle: not failing run %s (%s): the cycle is already %s; "
+                       "left unchanged, no alert sent", run_id, reason, state.get("status"))
+        return state
     if notify:
         try:
             send = notifier or _default_notifier()
@@ -1497,9 +1727,22 @@ def _abandon_start(run_id: str, output_dir: Optional[Any]) -> None:
 
 
 def _cmd_begin(args: argparse.Namespace) -> int:
-    if not args.launched and not lock_is_free(args.output_dir):
-        print(json.dumps({"run": False, "reason": SKIP_IN_PROGRESS}))
-        return EXIT_SKIP
+    # A manual begin HOLDS cycle.lock (non-blocking) around gate + start, so two
+    # manual begins, or a manual begin and a timer `launch`, serialise; once it
+    # returns, the running cycle.json is what every later gate sees
+    # (cycle_in_progress). `begin --launched` runs as a CHILD of `launch`, which
+    # already holds the flock on the same file for the whole cycle: flock is per
+    # open file description, so the child's own attempt would fail. It must not
+    # take the lock.
+    lock = contextlib.nullcontext(True) if args.launched else cycle_lock(args.output_dir)
+    with lock as held:
+        if not held:
+            print(json.dumps({"run": False, "reason": SKIP_IN_PROGRESS}))
+            return EXIT_SKIP
+        return _begin_locked(args)
+
+
+def _begin_locked(args: argparse.Namespace) -> int:
     # ONE read of the live queue: the gate decides on these bytes and the
     # snapshot is these bytes, so a daemon rewrite in between cannot split them.
     qr = read_live_queue(args.output_dir)
@@ -1561,6 +1804,12 @@ def _cmd_finish(args: argparse.Namespace) -> int:
     try:
         finish_cycle(args.run_id, output_dir=args.output_dir, nothing_passed=args.nothing_passed)
     except (ValueError, OSError) as exc:
+        state = read_cycle(args.run_id, args.output_dir) or {}
+        status = state.get("status")
+        if status in ("completed", "failed"):
+            # e.g. a second `finish`: report it, never demote the ended cycle.
+            print(json.dumps({"error": str(exc), "status": status}))
+            return EXIT_ERROR
         fail_cycle(args.run_id, None, str(exc), output_dir=args.output_dir)
         print(json.dumps({"error": str(exc)}))
         return EXIT_ERROR

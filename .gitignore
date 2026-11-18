@@ -200,6 +200,11 @@ mcp_widgets/tests/node_modules/
 # Claude Code transient agent worktrees (scratch, never commit)
 .claude/worktrees/
 
+# The agentic MCP-capture hook's fast-path cache (.claude/hooks/capture_agentic_mcp.sh,
+# execution/agentic_inputs.py::write_capture_cache) and its atomic-write temp
+# files: machine-local, rewritten by the hook.
+.claude/*agentic_capture_cache*
+
 # Antigravity (Gemini) transient agent worktrees (scratch, never commit)
 .gemini/worktrees/
 

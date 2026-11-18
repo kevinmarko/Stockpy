@@ -55,6 +55,17 @@ once and save it in the run's `inputs/` as `regime_trader.json` (in the cycle:
 `.venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool get_regime_status --out regime_trader.json`)
 as context for your report; it never changes, adds or skips an order.
 
+While a cycle runs, a `PreToolUse` code guard
+(`.claude/hooks/guard_agentic_orders.sh` → `execution/agentic_order_guard.py`)
+checks each of your order tool calls: it denies `decline_trade_approval`, and
+allows `place_equity_order` only when the order matches a preflight-passed
+verdict exactly (its `ref_id`, symbol, side, at most its `qty`, its
+`limit_price` or better) in a `live` cycle whose `verify-queue` passes, with the
+market open, no kill switch (no soft halt for a BUY) and no same-day ledger
+entry. **A guard denial is a failure to report, never something to retry
+around**: don't alter the order or try another way; record a `skipped` receipt
+with the note `order_guard_denied: <reason>`, send nothing more and report it.
+
 ## Honest limits (tell the operator if they ask)
 
 - The tool list above is least privilege against accidents, not a security

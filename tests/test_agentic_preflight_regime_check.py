@@ -103,8 +103,13 @@ class TestDisabled:
 
     def test_flag_off_output_equals_pre_change_golden(self):
         """With the check off, preflight.json is exactly what the module produced
-        before the regime re-check was added."""
-        assert golden_scenario(ap) == json.loads(GOLDEN.read_text())
+        before the regime re-check was added — apart from the two always-present
+        limits added by the 2026-11-18 review fixes (soft halt, ledger readability),
+        pinned here at their defaults so the golden file keeps its provenance."""
+        got = golden_scenario(ap)
+        assert got["limits"].pop("soft_halt_active") is False
+        assert got["limits"].pop("ledger_readable") is True
+        assert got == json.loads(GOLDEN.read_text())
 
     def test_flag_on_adds_only_the_regime_keys(self):
         on = run(queue(intent("AAPL", ctx=ctx("RISK ON"))), regime_now=RISK_ON,

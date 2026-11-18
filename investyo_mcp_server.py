@@ -4261,7 +4261,8 @@ def get_recommendation(symbol: str) -> str:
     This is a NEW evaluation on current data, as if the symbol were not held:
     it can differ from the decision behind a queued order (other prices, other
     forecast, no position). For what a queued order was actually decided on,
-    read that intent's `context` in execution_queue.json.
+    read that intent's `context` in execution_queue.json. The JSON block's
+    `evaluated_at` (UTC ISO) is when this evaluation ran.
 
     READ-ONLY: no Robinhood login, no order code, and no forecast-ledger rows
     are written (persist_forecast=False).
@@ -4269,11 +4270,16 @@ def get_recommendation(symbol: str) -> str:
     import json
     import math
 
+    from datetime import datetime, timezone
+
     try:
         from data.market_data import get_provider
         from engine.advisory import evaluate
 
         sym = symbol.upper().strip()
+        # As-of for the payload: when this evaluation started (UTC), so an
+        # agent can tell this fresh read from the queue's decision time.
+        evaluated_at = datetime.now(timezone.utc).isoformat()
         # position=None, snapshot=None -> clean read-only non-held recommendation.
         # persist_forecast=False: a read-only tool must never append rows to the
         # forecast ledger (finding #6 of the 2026-11-14 agentic review).
@@ -4296,6 +4302,7 @@ def get_recommendation(symbol: str) -> str:
         pct = _num(getattr(rec, "suggested_position_pct", None))
 
         lines = [f"# Advisory Recommendation — {rec.symbol}\n"]
+        lines.append(f"_Evaluated at: {evaluated_at}_\n")
         lines.append(f"- **Action**: {rec.action}")
         lines.append(f"- **Strategy**: {rec.strategy}")
         lines.append(
@@ -4338,6 +4345,7 @@ def get_recommendation(symbol: str) -> str:
             "forecast_30d": forecast,
             "data_quality": rec.data_quality,
             "key_indicators": ki_clean,
+            "evaluated_at": evaluated_at,
         }
         lines.append("\n```json")
         lines.append(json.dumps(payload, indent=2))
@@ -4448,6 +4456,34 @@ def scan_0dte_signals(ticker: str, contracts: int = 1) -> dict:
     }
 
 
+# get_regime_status: a state_snapshot.json older than this is flagged stale.
+# The daemon rewrites the snapshot every cycle, about hourly in market hours
+# (and on demand), so 180 min = roughly two missed cycles plus slack. Outside
+# trading hours (nights, weekends) the snapshot is legitimately older and is
+# flagged too: the flag says how old the data is, not that something broke.
+REGIME_SNAPSHOT_STALE_MINUTES = 180.0
+
+
+def _snapshot_age_minutes(ts: Any) -> Optional[float]:
+    """Minutes from an ISO-8601 snapshot timestamp to now (UTC), or None.
+
+    None for a missing/unparseable value and for a naive timestamp (no
+    offset): its zone is unknown, so any age would be a guess.
+    """
+    from datetime import datetime, timezone
+
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    age = (datetime.now(timezone.utc) - parsed).total_seconds() / 60.0
+    return round(age, 1) if math.isfinite(age) else None
+
+
 @mcp.tool(meta=_MACRO_RADAR_UI)
 def get_regime_status() -> str:
     """
@@ -4456,6 +4492,11 @@ def get_regime_status() -> str:
     kill-switch state — WITHOUT a live FRED call, by reading the persisted
     output/state_snapshot.json. Missing values render as "unavailable" and are
     never fabricated. READ-ONLY.
+
+    The JSON block carries the snapshot's as-of: `snapshot_timestamp` (raw),
+    `snapshot_age_minutes` and `snapshot_stale` (older than
+    REGIME_SNAPSHOT_STALE_MINUTES); both are null when the timestamp is
+    missing or unparseable. Check them before citing a value as current.
     """
     import json
     import math
@@ -4535,6 +4576,12 @@ def get_regime_status() -> str:
 
         lines = ["# Macro Regime & Risk Status\n"]
 
+        if snap is not None and not isinstance(snap, dict):
+            snap = None  # a non-object snapshot is unreadable, not data
+        snap_ts = snap.get("timestamp") if snap else None
+        snap_age = _snapshot_age_minutes(snap_ts)
+        snap_stale = (snap_age > REGIME_SNAPSHOT_STALE_MINUTES) if snap_age is not None else None
+
         if snap is None:
             lines.append(
                 "_State snapshot unavailable. Trigger a cycle with POST /run or the "
@@ -4552,8 +4599,15 @@ def get_regime_status() -> str:
             ycurve = _num(snap.get("yield_curve"))
             hmm = _num(snap.get("hmm_risk_on_probability"))
             gate = snap.get("macro_regime_gate_enabled")
-            ts = snap.get("timestamp", "unknown")
-            lines.append(f"_Snapshot timestamp: {ts}_\n")
+            ts = snap_ts if snap_ts is not None else "unknown"
+            if snap_age is None:
+                age_note = "age unknown (timestamp missing or unparseable)"
+            elif snap_stale:
+                age_note = (f"⚠️ STALE: {snap_age:.0f} min old "
+                            f"(threshold {REGIME_SNAPSHOT_STALE_MINUTES:.0f} min)")
+            else:
+                age_note = f"{snap_age:.0f} min old"
+            lines.append(f"_Snapshot timestamp: {ts} — {age_note}_\n")
             lines.append(f"- **Market Regime**: {regime or 'unavailable'}")
             lines.append(f"- **VIX**: {_badge_vix(vix)}")
             lines.append(f"- **Sahm Rule**: {_badge_sahm(sahm)}")
@@ -4595,6 +4649,10 @@ def get_regime_status() -> str:
             if snap
             else None,
             "kill_switch_active": kill_active,
+            "snapshot_timestamp": snap_ts,
+            "snapshot_age_minutes": snap_age,
+            "snapshot_stale": snap_stale,
+            "snapshot_stale_threshold_minutes": REGIME_SNAPSHOT_STALE_MINUTES,
         }
         lines.append("\n```json")
         lines.append(json.dumps(payload, indent=2))

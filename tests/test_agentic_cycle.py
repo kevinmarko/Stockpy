@@ -390,15 +390,19 @@ class TestEvaluateGate:
         """Fail toward running: the preflight dedups again inside the cycle."""
         (tmp_path / "execution_queue.json").write_text(json.dumps(queue()))
         rs.append_placed({"symbol": "T", "side": "buy", "ts": "2026-11-10T14:00:00+00:00"}, tmp_path)
-        with mock.patch("execution.receipts_store.read_placed_ledger", side_effect=OSError("denied")):
+        # The gate reads through the checked API (an existing-but-unreadable
+        # ledger reports an error instead of looking empty).
+        with mock.patch("execution.receipts_store.read_placed_ledger_checked", create=True,
+                        return_value=([], "OSError: denied")):
             assert ac.handled_intent_keys(tmp_path, now=NOW) is None
             assert self._run(tmp_path).run
 
     def test_handled_intent_keys(self, tmp_path):
         rs.append_placed({"symbol": "t", "side": "BUY", "ts": "2026-11-10T14:00:00+00:00"}, tmp_path)
         rs.append_placed({"symbol": "F", "side": "buy", "ts": "2026-11-09T14:00:00+00:00"}, tmp_path)
+        # Pending counts only while recent (PENDING_HANDLED_MAX_AGE_MINUTES = 60): 14:30 vs NOW 15:10.
         rs.append_approval_event({"approval_id": "a1", "state": "pending", "symbol": "msft", "side": "sell",
-                                  "ts": "2026-11-10T13:00:00+00:00"}, tmp_path)
+                                  "ts": "2026-11-10T14:30:00+00:00"}, tmp_path)
         rs.append_approval_event({"approval_id": "a2", "state": "approved", "symbol": "AAPL", "side": "buy",
                                   "ts": "2026-11-10T13:00:00+00:00"}, tmp_path)
         rs.append_approval_event({"approval_id": "a3", "state": "pending", "symbol": "NVDA", "side": "buy",
@@ -795,7 +799,15 @@ class TestSummaryForRun:
         run = tmp_path / "agentic" / RUN_ID
         (run / "inputs").mkdir(parents=True)
         (run / "preflight.json").write_text(json.dumps(PREFLIGHT))
-        (run / "inputs" / "rec_T.json").write_text(json.dumps({"score": 0.42}))
+        ac.start_cycle(ac.GateResult(True, None, run_id=RUN_ID, mode="live"), queue(), output_dir=tmp_path)
+        # Inside a cycle a thesis may cite only a file `assemble` built from a
+        # captured MCP response (a hand-written file is rejected), so the cite
+        # source goes through the real capture -> assemble path.
+        from execution import agentic_inputs as ai
+        assert ai.capture_event({"tool_name": "mcp__investyo__get_recommendation",
+                                 "tool_input": {"symbol": "T"},
+                                 "tool_response": {"score": 0.42}}, tmp_path) is not None
+        assert "written" in ai.assemble(RUN_ID, "get_recommendation", "rec_T.json", output_dir=tmp_path)
         (run / "theses.json").write_text(json.dumps({"queue_generated_at": GEN, "theses": {
             "c-T": {"symbol": "T", "side": "buy", "thesis": "Score 0.42 leads the queue.",
                     "invalidation": "Score turns negative.", "horizon": "30d",
@@ -804,7 +816,6 @@ class TestSummaryForRun:
             "c-F": {"symbol": "F", "side": "buy", "thesis": "Target 99 is huge.",
                     "invalidation": "x", "horizon": "30d", "drivers": [], "flags": [], "data_gaps": []},
         }}))
-        ac.start_cycle(ac.GateResult(True, None, run_id=RUN_ID, mode="live"), queue(), output_dir=tmp_path)
         rs.append_placed({"symbol": "T", "side": "buy", "qty": 7, "client_order_id": "c-T",
                           "ts": NOW.isoformat()}, output_dir=tmp_path)
         rs.append_placed({"symbol": "MSFT", "side": "buy", "qty": 1, "client_order_id": "other-run",

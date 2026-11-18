@@ -69,6 +69,8 @@ def cli_env(tmp_path, monkeypatch):
     import execution.kill_switch as ks
     monkeypatch.setattr(settings, "ROBINHOOD_MAX_NOTIONAL_PER_ORDER", 500.0, raising=False)
     monkeypatch.setattr(ks, "KILL_SWITCH_FILE", tmp_path / "KILL_SWITCH", raising=False)
+    # main() now reads the SOFT_HALT sentinel too (2026-11-18): isolate it as well.
+    monkeypatch.setattr(ks, "SOFT_HALT_FILE", tmp_path / "SOFT_HALT", raising=False)
     monkeypatch.setattr(ap, "_market_open_now", lambda now: True)
     return tmp_path
 

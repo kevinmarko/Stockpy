@@ -57,6 +57,15 @@ def live_state(mode="live", kill=False, market=True):
         yield
 
 
+@pytest.fixture
+def settings_live():
+    """verify-queue re-reads ``settings.ROBINHOOD_EXECUTION_MODE`` (a live cycle
+    needs ``live``); the test default is ``off``."""
+    from settings import settings
+    with mock.patch.object(settings, "ROBINHOOD_EXECUTION_MODE", "live"):
+        yield
+
+
 def begin(out: Path, now=NOW, capsys=None):
     """`begin --launched` at a fixed clock."""
     real = ac.evaluate_gate
@@ -163,6 +172,7 @@ def _run_preflight(argv):
     return code, json.loads(buf.getvalue())
 
 
+@pytest.mark.usefixtures("settings_live")
 class TestDaemonRewriteMidCycle:
     def _setup(self, tmp_path, capsys):
         # A fresh queue (real clock: the preflight measures ages against now).
@@ -231,6 +241,7 @@ class TestDaemonRewriteMidCycle:
 # verify-queue: the Trader's refusal rules
 # ---------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("settings_live")
 class TestVerifyQueue:
     def _start(self, tmp_path, q=None):
         q = q or queue()
