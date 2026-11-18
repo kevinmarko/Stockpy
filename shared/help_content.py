@@ -1018,7 +1018,7 @@ TAB_HELP: Dict[str, TabHelp] = {
         "(`/portfolio`): holdings, realized performance and held-vs-signal "
         "reconciliation.  **Portfolio attribution** (`/attribution`): "
         "Brinson-Fachler attribution, factor exposure and correlation clusters.  "
-        "**Calibration** (`/calibration`): the conviction reliability diagram, "
+        "**Calibration** (`/strategies/calibration`): the conviction reliability diagram, "
         "recommendation tracking, MFE/MAE/Edge Ratio and the Decision Journal "
         "(log what you did with each signal).  **Mission Control** shows portfolio "
         "heat.  Apart from the Decision Journal write, these are analysis views.",
@@ -1110,7 +1110,7 @@ TAB_HELP: Dict[str, TabHelp] = {
     "gravity": _t(
         "gravity",
         "🛡️ Safety & Gravity Audit (now Strategy Health + Mission Control)",
-        "Legacy tab id.  **Strategy Health** (`/strategy-health`) shows each "
+        "Legacy tab id.  **Strategy Health** (`/strategies/health`) shows each "
         "strategy's PBO / DSR / Sharpe / Max Drawdown gate verdicts and a "
         "Claude-vs-Gemini AI disagreement section.  **Mission Control**'s Circuit "
         "breakers and Risk gate block log show active kill-switch trips and "
