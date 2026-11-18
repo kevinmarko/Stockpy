@@ -24,7 +24,7 @@ fredapi==0.5.2
 # and gspread-dataframe were gspread-only and are removed with it.
 google-auth==2.55.0
 hmmlearn==0.3.3
-lightgbm>=4.0.0
+lightgbm>=4.6.0  # floor raised past PYSEC-2024-231 (pip-audit/Dependabot, 2026-11-18)
 idna==3.18
 ImageIO==2.37.3
 iniconfig==2.3.0
@@ -124,7 +124,7 @@ anthropic>=0.25.0
 google-genai>=0.3.0  # Tier 9 — Gemini provider for ntfy alert commentary (lazy-imported)
 pydantic-settings==2.14.2
 python-dotenv==1.2.2
-pyarrow>=15.0.0
+pyarrow>=23.0.1  # floor raised past PYSEC-2024-161 / PYSEC-2026-113 (pip-audit/Dependabot, 2026-11-18)
 lxml==6.1.0
 # legacy/data/etf_holdings.py parses SEC N-PORT XML fetched over the network via
 # defusedxml (not stdlib xml.etree.ElementTree directly) to forbid DTD/
@@ -137,10 +137,10 @@ robin_stocks>=3.1.0
 # Optional: install transformers for FinBERT neural headline sentiment in
 # signals/news_catalyst.py.  Requires either PyTorch or TensorFlow backend.
 # Without it, a built-in keyword lexicon is used automatically (no crash).
-transformers>=4.35.0
+transformers>=5.10.0  # floor raised past the PYSEC-2023..2026 transformers advisories (pip-audit/Dependabot, 2026-11-18)
 # PyTorch backend: powers FinBERT neural headline sentiment in signals/news_catalyst.py
 # (via transformers). CPU wheel is resolved automatically by pip across macOS and Linux x86_64/arm64.
-torch>=2.0
+torch>=2.13.0  # floor raised past the PYSEC-2024..2026 torch advisories (pip-audit/Dependabot, 2026-11-18)
 
 
 # Read-only web-API scaffold (api/state_api.py) — future web/mobile frontend foundation
