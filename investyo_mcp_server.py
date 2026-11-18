@@ -2988,6 +2988,59 @@ def trigger_edgar_backfill(tickers: str = "all", since: str = "2015-01-01") -> s
         return f"EDGAR backfill failed: {e!s}"
 
 
+def _full_pipeline_macro_step(de: Any, engine: Any) -> str:
+    """Step 3 of ``trigger_full_pipeline``: one macro read -> kill-switch frame
+    -> an honest status line.
+
+    Mirrors ``trigger_macro_engine``: ``MacroEngine._calculate_sahm_rule_detailed()``
+    reports whether Sahm is a FRED-down placeholder. A placeholder is never
+    printed as a reading (``Sahm=unavailable``) and folds into
+    ``data_unavailable`` so the kill switch fails closed (CONSTRAINT #4/#6).
+    Values and fabricated-key metadata come from one
+    ``fetch_macro_raw_snapshot()`` call.
+    """
+    from macro_engine import is_finite_macro_value, macro_killswitch_data_unavailable
+
+    snapshot = de.fetch_macro_raw_snapshot()
+    macro_raw = snapshot.values
+    # fetch_macro_raw()'s hardcoded fallback populates every key, so plain
+    # presence checking can't see a fabricated-but-populated snapshot.
+    fabricated = snapshot.fabricated_keys
+    fabricated_keys = (
+        frozenset(str(k) for k in fabricated)
+        if isinstance(fabricated, (set, frozenset, list, tuple))
+        else frozenset()
+    )
+    sahm_val, sahm_used_fallback = engine._calculate_sahm_rule_detailed()
+    macro_df = engine.run_macro_killswitch(
+        macro_raw, sahm_val, fabricated_keys=fabricated_keys,
+    )
+    regime = macro_df["market_regime"].iloc[0] if not macro_df.empty else "UNKNOWN"
+    data_unavailable = bool(
+        macro_killswitch_data_unavailable(macro_raw, fabricated_keys=fabricated_keys)
+        or sahm_used_fallback
+    )
+    if sahm_used_fallback:
+        # run_macro_killswitch has no Sahm-fallback input, so it classified
+        # off the placeholder. Fail closed to the same conservative regime
+        # MacroEconomicDTO.market_regime returns when data_unavailable.
+        regime = "RECESSION"
+    sahm_txt = "unavailable" if sahm_used_fallback else f"{sahm_val}"
+    vix_raw = macro_raw.get("VIXCLS")
+    vix_txt = (
+        "unavailable"
+        if "VIXCLS" in fabricated_keys or not is_finite_macro_value(vix_raw)
+        else f"{vix_raw}"
+    )
+    detail = f"VIX={vix_txt}, Sahm={sahm_txt}, regime={regime}"
+    if data_unavailable:
+        return (
+            f"⚠️ macro_engine: DEGRADED, inputs unavailable or fabricated; "
+            f"kill switch fails closed ({detail})"
+        )
+    return f"✅ macro_engine: OK ({detail})"
+
+
 @mcp.tool()
 def trigger_full_pipeline(tickers: str = "") -> str:
     """
@@ -3075,26 +3128,9 @@ def trigger_full_pipeline(tickers: str = "") -> str:
     try:
         from data_engine import DataEngine
         from macro_engine import MacroEngine
-        from pipeline.advisory_inputs import macro_fabricated_keys_from_engine
 
         de = DataEngine(fred_api_key=settings.FRED_API_KEY)
-        engine = MacroEngine(de)
-        macro_raw = de.fetch_macro_raw()
-        # See trigger_macro_engine's identical comment above: fetch_macro_raw()'s
-        # hardcoded fallback populates every key, so plain presence checking
-        # can't see a fabricated-but-populated snapshot on its own.
-        macro_raw_fabricated_keys = macro_fabricated_keys_from_engine(de)
-        sahm_val = engine.calculate_sahm_rule()
-        macro_df = engine.run_macro_killswitch(
-            macro_raw,
-            sahm_val,
-            fabricated_keys=macro_raw_fabricated_keys,
-        )
-        regime = macro_df["market_regime"].iloc[0] if not macro_df.empty else "UNKNOWN"
-        steps.append(
-            f"✅ macro_engine: OK (VIX={macro_raw.get('VIXCLS')}, "
-            f"Sahm={sahm_val}, regime={regime})"
-        )
+        steps.append(_full_pipeline_macro_step(de, MacroEngine(de)))
     except Exception as e:
         steps.append(f"❌ macro_engine: {e!s}")
 

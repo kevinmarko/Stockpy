@@ -2980,6 +2980,13 @@ class _StubDataEngineForMacroTrigger:
     def fetch_macro_raw(self):
         return self._macro_raw
 
+    def fetch_macro_raw_snapshot(self):
+        return SimpleNamespace(
+            values=self._macro_raw,
+            fabricated_keys=self.last_macro_raw_fabricated_keys,
+            as_of={},
+        )
+
 
 class _StubMacroEngineForMacroTrigger:
     def __init__(self, sahm_val=0.1, sahm_used_fallback=False):
@@ -3070,8 +3077,14 @@ class TestTriggerFullPipelineInProcess:
         fake_store.get_bars.return_value = bars
         monkeypatch.setattr(hs_mod, "HistoricalStore", lambda *a, **k: fake_store)
 
-        monkeypatch.setattr(me_mod, "MacroEngine", lambda *a, **k: _fake_macro_engine())
-        monkeypatch.setattr(de_mod, "DataEngine", lambda *a, **k: MagicMock(), raising=False)
+        monkeypatch.setattr(me_mod, "MacroEngine", lambda *a, **k: _StubMacroEngineForMacroTrigger())
+        monkeypatch.setattr(
+            de_mod, "DataEngine",
+            lambda *a, **k: _StubDataEngineForMacroTrigger(
+                {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "UNRATE": 3.8, "VIXCLS": 16.0}
+            ),
+            raising=False,
+        )
 
         calls = []
 
