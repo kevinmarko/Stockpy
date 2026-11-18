@@ -10,7 +10,6 @@ closes and, if the basis moved, deletes the symbol's bars and re-backfills.
 
 import logging
 import sqlite3
-from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
