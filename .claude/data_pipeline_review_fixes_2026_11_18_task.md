@@ -25,5 +25,6 @@ Walkthrough: `.claude/data_pipeline_review_fixes_2026_11_18_walkthrough.md`.
   fundamentals; pipeline wiring + FMP/API + multifactor). Each reproduced a bug with a failing
   test before fixing it. Fixes in 9535406, 31f1993 and a61b999, each re-checked against the
   pre-fix code; docs updated. See the walkthrough's "Review round" section.
-- [ ] `python scripts/local_ci.py --profile pr` green on the merged head
-- [ ] Push, draft PR, subscribe; mark ready and squash-merge; fast-forward local main
+- [x] `python scripts/local_ci.py --profile pr` green on the merged head (3771e8d: offline 14053 passed / 28 skipped, slow 53 passed, coverage 79%, webapp, bandit, pip-audit)
+- [x] Push, draft PR, subscribe; mark ready and squash-merge (#1185 → fe48e90); fast-forward local main
+- Follow-up: the three open items are closed in `.claude/data_pipeline_open_items_2026_11_18_task.md`
