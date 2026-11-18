@@ -907,9 +907,11 @@ class AsyncDataFetchStep(PipelineStep):
                 mark_cycle_synthetic(ctx, REASON_ALL_BARS_STALE)
 
         # Partial last bars (a mid-session snapshot served after the close
-        # because the refresh failed): real but not final. Disclosure only --
-        # never synthetic, never touches the freshness stamp, and not counted
-        # as stale.
+        # because the refresh failed): real but not final. Never synthetic and
+        # not counted as stale, so the cycle still runs and writes. The
+        # freshness marker is NOT stamped (below), exactly like stale bars: the
+        # next interval cycle must re-pull so the store can replace the snapshot
+        # with the final bar, instead of the interval gate skipping that pull.
         partial_bars = _collect_partial_bars(ctx.tech_raw)
         if partial_bars:
             partial_summary = {
@@ -922,7 +924,8 @@ class AsyncDataFetchStep(PipelineStep):
             telemetry.warning(
                 f"Partial last bars: {len(partial_bars)} of {len(ctx.tech_raw)} symbols "
                 f"carry a mid-session snapshot as their last bar (oldest {partial_summary['oldest_last_bar']}); "
-                "the post-close refresh failed, so the price is real but not final."
+                "the post-close refresh failed, so the price is real but not final; "
+                "not stamping the data-freshness marker so the next cycle re-pulls."
             )
 
         # A salvaged partial batch (DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT) is real
@@ -942,8 +945,9 @@ class AsyncDataFetchStep(PipelineStep):
                 f"{', '.join(sorted(partial_salvaged))}); not stamping the data-freshness "
                 "marker so the next cycle re-pulls the full universe."
             )
-        elif not is_cycle_synthetic(ctx) and stale_bars:
-            # Warned above; the freshness marker stays unstamped.
+        elif not is_cycle_synthetic(ctx) and (stale_bars or partial_bars):
+            # Warned above; the freshness marker stays unstamped so the next
+            # cycle re-pulls (stale: the missing session; partial: the final bar).
             pass
         elif not is_cycle_synthetic(ctx):
             # Real (non-mock) data landed — stamp the cross-cycle freshness

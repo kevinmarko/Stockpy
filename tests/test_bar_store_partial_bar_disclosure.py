@@ -196,10 +196,13 @@ class TestPipelineDisclosure:
         ctx = h.run()
         assert ctx.context_extras["data_fetch_partial_bars"]["count"] == 2
         assert synthetic_gate.is_cycle_synthetic(ctx) is False
-        assert h.refreshed == [True]  # the freshness stamp is untouched by a partial bar
+        # Not synthetic (the cycle runs and writes), but the freshness marker is
+        # not stamped, so the next interval cycle re-pulls the final bars.
+        assert h.refreshed == []
 
     def test_no_partial_bars_no_entry(self, monkeypatch):
         h = _Harness(monkeypatch, _fetch_returning({"AAA": _bars(), "BBB": _bars()}))
         ctx = h.run()
         assert "data_fetch_partial_bars" not in ctx.context_extras
         assert "partial_last_bars" not in ctx.context_extras["universe_funnel"]
+        assert h.refreshed == [True]  # control: a clean real cycle still stamps
