@@ -88,6 +88,50 @@ class TestSectorAdjustedValuationKnownAnswer:
         )
         assert reit > standard
 
+    def test_numpy_scalar_inputs_are_measured_not_missing(self, engine):
+        # np.float32 / np.int64 are not Python float/int subclasses: the
+        # non-finite -> "missing" coercion must still treat them as measured.
+        import numpy as np
+        plain = engine.calculate_sector_adjusted_valuation(
+            sector="Technology", pe=15.0, pb=2.0, book_value=8.0, eps=2.0, price=30.0
+        )
+        numpy_in = engine.calculate_sector_adjusted_valuation(
+            sector="Technology", pe=np.float32(15.0), pb=np.float32(2.0),
+            book_value=np.int64(8), eps=np.float32(2.0), price=np.int64(30),
+        )
+        assert numpy_in == pytest.approx(plain)
+
+    def test_nan_eps_is_reverse_engineered_like_a_missing_zero(self, engine):
+        # NaN (the DTO's "not reported") follows the documented 0 = missing path:
+        # EPS is reverse-engineered from price / P/E instead of skipping it.
+        nan_eps = engine.calculate_sector_adjusted_valuation(
+            sector="Technology", pe=15.0, pb=2.0, book_value=8.0, eps=float("nan"), price=30.0
+        )
+        assert nan_eps == pytest.approx(math.sqrt(22.5 * (30.0 / 15.0) * 8.0))
+
+
+class TestSectorAdjustedValuationNaNOnMissing:
+    @pytest.mark.parametrize("sector", ["Technology", "Real Estate (mREIT)", "Financial (BDC)"])
+    def test_missing_inputs_give_nan(self, engine, sector):
+        nan = float("nan")
+        assert math.isnan(engine.calculate_sector_adjusted_valuation(
+            sector=sector, pe=nan, pb=nan, book_value=nan, eps=nan, price=nan))
+
+    @pytest.mark.parametrize("sector", ["REIT", "BDC", "Industrials"])
+    def test_negative_eps_without_pe_gives_nan(self, engine, sector):
+        assert math.isnan(engine.calculate_sector_adjusted_valuation(
+            sector=sector, pe=0.0, pb=1.0, book_value=10.0, eps=-3.0, price=10.0))
+
+    def test_valid_inputs_keep_exact_answers(self, engine):
+        assert engine.calculate_sector_adjusted_valuation(
+            "REIT", 10.0, 0.85, 12.5, 1.2, 10.5) == pytest.approx(math.sqrt(22.5 * 1.2 * 1.35 * 12.5 * 1.05))
+        assert engine.calculate_sector_adjusted_valuation(
+            "BDC", 8.0, 0.9, 20.0, 1.0, 18.0) == pytest.approx(math.sqrt(15.0 * 1.15 * 20.0))
+
+    def test_real_yield_drag_nan_is_nan(self, engine):
+        assert math.isnan(engine.calculate_real_yield_drag(float("nan")))
+        assert math.isnan(AdvancedResearchEngine(real_yield=0.01).calculate_real_yield_drag(float("nan")))
+
 
 # =============================================================================
 # Topic 22 — calculate_real_yield_drag
@@ -151,7 +195,7 @@ class TestInstitutionalVelocityKnownAnswer:
 # =============================================================================
 class TestDividendPaybackHorizonKnownAnswer:
     def test_flat_growth_counts_years_to_recover_cost(self, engine):
-        # g=0, price=100, div=30 (< price*0.5 so no auto-scale): cumulative 30,60,90,120
+        # g=0, price=100, div=30: cumulative 30,60,90,120
         # → first ≥100 at year 4.
         assert engine.calculate_dividend_payback_horizon(100.0, 30.0, 0.0) == 4.0
 
@@ -175,8 +219,21 @@ class TestDividendPaybackHorizonKnownAnswer:
         # Before 2026-11-17 a NaN yield fell through the loop and reported 40.0.
         assert math.isnan(engine.calculate_dividend_payback_horizon(price, div, g))
 
+    def test_high_yield_dollar_input_is_not_rescaled(self, engine):
+        # annual_div is DOLLARS: $6 on a $10 stock, g=0 -> 6, 12 >= 10 at
+        # year 2. The removed legacy heuristic turned this into $0.60 (~13y).
+        assert engine.calculate_dividend_payback_horizon(10.0, 6.0, 0.0) == 2.0
+
     def test_measured_non_payer_keeps_the_never_pays_back_sentinel(self, engine):
         assert engine.calculate_dividend_payback_horizon(100.0, 0.0, 0.05) == 99.0
+
+    def test_payback_exactly_in_year_40_is_40(self, engine):
+        # g=0, price=40, div=1: cumulative = year -> first >= 40 at year 40.
+        assert engine.calculate_dividend_payback_horizon(40.0, 1.0, 0.0) == 40.0
+
+    def test_payback_beyond_cap_is_no_payback_sentinel_not_40(self, engine):
+        # price=41 needs 41 years: distinct from "exactly year 40".
+        assert engine.calculate_dividend_payback_horizon(41.0, 1.0, 0.0) == engine.DPH_NO_PAYBACK == 99.0
 
 
 # =============================================================================

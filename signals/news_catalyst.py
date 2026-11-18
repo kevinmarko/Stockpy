@@ -17,7 +17,7 @@ Data sources
 Sentiment scorer
 ----------------
 If ``transformers`` is installed (with a PyTorch or TensorFlow backend --
-see ``requirements.txt`` for ``torch>=2.0``), uses
+see ``requirements.txt`` for ``torch>=2.13.0``), uses
 `ProsusAI/finbert <https://huggingface.co/ProsusAI/finbert>`_ — a BERT
 model fine-tuned on 10 000 financial news sentences.  Loaded once per
 process and cached as a module-level singleton.

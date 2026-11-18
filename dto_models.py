@@ -196,38 +196,215 @@ class FundamentalDataDTO(BaseDTO):
         self.days_to_earnings: Optional[int] = None
 
 
+    # Dividend-growth (DGR) measurement constants -- see
+    # ``_calculate_dividend_growth_rate`` for the rule they parameterize.
+    _DGR_DAYS_PER_YEAR: float = 365.25
+    _DGR_MAX_YEARS: int = 5               # longest CAGR span tried
+    _DGR_FREQ_LOOKBACK_YEARS: float = 3.0  # payments used to infer the frequency
+    _DGR_STALE_INTERVALS: float = 1.5     # stale after 1.5 payment intervals ...
+    _DGR_STALE_MARGIN_DAYS: float = 30.0  # ... plus this margin, with no payment
+    _DGR_CLAMP: tuple = (-0.20, 0.15)
+    # Special-dividend screen: a payment is a special only when it is BOTH off
+    # the regular schedule (more than this fraction of an interval away from
+    # the nearest scheduled date after the previous regular payment) ...
+    _DGR_SPECIAL_PHASE_TOL: float = 0.25
+    # ... AND more than this multiple of the median regular payment of the
+    # preceding year.
+    _DGR_SPECIAL_SIZE_MULT: float = 2.0
+    # Regular payments (inside the frequency lookback) needed before any
+    # payment is judged: two gaps give a schedule to be off.
+    _DGR_SPECIAL_MIN_PRIOR: int = 3
+
     @staticmethod
-    def _calculate_dividend_growth_rate(info: Dict[str, Any], dividends: Optional[Any] = None) -> float:
-        # EXPLANATION: We calculate the actual historical compounded annual dividend growth rate
-        # (CAGR) from the dividends Series. When there is not enough history (fewer than two
-        # complete calendar years of payments) the growth rate is NOT MEASURED and is NaN --
-        # until 2026-11-18 it fell back to a fabricated 2%, which the Gordon fair value and the
-        # dividend payback horizon (display-only columns) then reported as a measured growth
-        # rate (CONSTRAINT #4).
-        if dividends is not None and hasattr(dividends, "empty") and not dividends.empty:
-            try:
-                yearly_divs = dividends.groupby(dividends.index.year).sum()
-                current_year = datetime.now().year
-                yearly_divs = yearly_divs[yearly_divs.index < current_year]
-                if len(yearly_divs) >= 2:
-                    latest_year = yearly_divs.index.max()
-                    # Filter index to years within the last 5 years (excluding current/latest year itself for the start point)
-                    possible_starts = [y for y in yearly_divs.index if latest_year - 5 <= y < latest_year]
-                    if not possible_starts:
-                        possible_starts = [y for y in yearly_divs.index if y < latest_year]
-                    
-                    if possible_starts:
-                        start_year = min(possible_starts)
-                        n_years = latest_year - start_year
-                        if n_years > 0:
-                            div_latest = yearly_divs.loc[latest_year]
-                            div_start = yearly_divs.loc[start_year]
-                            if div_start > 0 and div_latest > 0:
-                                cagr = (div_latest / div_start) ** (1.0 / n_years) - 1.0
-                                return max(-0.2, min(0.15, cagr))
-            except Exception as e:
-                logger.warning(f"Failed to calculate historical dividend growth: {e}")
-        return float("nan")
+    def _calculate_dividend_growth_rate(info: Dict[str, Any], dividends: Optional[Any] = None,
+                                        as_of: Optional[datetime] = None) -> float:
+        """Measured compound annual dividend growth rate (CAGR), or NaN.
+
+        This is the only DGR source behind the Gordon fair value and the
+        dividend payback horizon, so it returns NaN whenever growth cannot be
+        honestly measured (CONSTRAINT #4). Until 2026-11-18 an unmeasurable
+        DGR fell back to a fabricated 2%.
+
+        The rule compares trailing-12-month (TTM) dividend sums of the REGULAR
+        payments, anchored at the last regular payment, with the TTM sum
+        N years earlier:
+
+        1. Clean the series: drop NaN and non-positive amounts and anything
+           dated after ``as_of``, so the result never uses a future-dated
+           (declared, not yet paid) entry. Payments on the same date are
+           merged (summed).
+
+           Clock convention -- everything is compared in naive UTC, so the
+           result never depends on the host's time zone:
+
+           * a tz-aware dividend index (yfinance's is America/New_York) is
+             converted to UTC and made naive; a naive index is taken as is;
+           * the default ``as_of`` is the current UTC time
+             (``pd.Timestamp.now(tz="UTC")``), never local ``datetime.now()``;
+           * a tz-aware ``as_of`` is converted to UTC; a naive ``as_of`` is
+             read as UTC. A caller holding local wall-clock time must pass it
+             tz-aware.
+        2. Drop special dividends, before anything below sees the series.
+           Payments are judged in date order, each using ONLY the regular
+           payments before it (never a later payment), so a payment's label
+           never changes as ``as_of`` advances and the screen is
+           lookahead-free. With ``I`` the median gap between the earlier
+           regular payments in the ``_DGR_FREQ_LOOKBACK_YEARS`` before it (at
+           least ``_DGR_SPECIAL_MIN_PRIOR`` of them; with fewer, the payment
+           is kept), ``r`` its distance from the previous regular payment in
+           units of ``I`` and ``m = max(1, round(r))``, a payment is a special
+           when BOTH
+
+           * it is off the regular schedule, ``|r - m| > 0.25`` -- an extra
+             payment between scheduled dates (which also covers "arrives
+             under half an interval after the last one"), and
+           * it is more than 2x the median regular payment of the preceding
+             365.25 days (the last regular payment if none).
+
+           Specials (yfinance's ``.dividends`` mixes them in) are not dividend
+           growth, and one in a window used to make it hold ``k + 1``
+           payments: the DGR was NaN for a year, or the comparison span
+           shrank, and a special paid after the last regular payment became
+           the anchor of an inflated "complete" window. Both conditions are
+           required on purpose: an on-schedule raise, even a doubling, is
+           kept (date drift of real ex-dates is well inside 0.25 of an
+           interval); a frequency change (quarterly -> monthly payments are
+           smaller, monthly -> quarterly ones land on the grid) is not
+           cleaned away and still fails the window test below; and an
+           off-schedule payment of ordinary size is kept, so an unexplained
+           extra payment still yields an honest NaN. Not caught: a special
+           paid on the same date as a regular payment (the vendor reports
+           the sum, indistinguishable from a raise on that date).
+        3. Infer the payment frequency from the median gap between regular
+           payments in the ``_DGR_FREQ_LOOKBACK_YEARS`` before the last one:
+           ``k = round(365.25 / median_gap)`` payments a year (1 annual,
+           2 semiannual, 4 quarterly, 12 monthly). Fewer than two payments in
+           that lookback, or ``k == 0`` (gaps over ~1.5 years), is NaN.
+        4. Stale: when the last regular payment is more than
+           ``1.5 x (365.25 / k) + 30`` days before ``as_of`` -- the payer has
+           missed at least one scheduled payment, e.g. suspended -- the DGR is
+           NaN. For any sub-annual payer this also means there is no payment
+           in the last complete calendar year; an annual payer may be up to
+           about half a year late.
+        5. TTM windows: ``TTM(c)`` sums the regular payments in
+           ``(c - 365.25 + h, c + h]`` with ``h`` half a payment interval,
+           so every boundary sits half an interval away from a scheduled
+           date and normal date drift cannot move a payment in or out. A
+           window is COMPLETE only when it holds exactly ``k`` payments; one
+           with fewer (a first, partial year, or a gap) or more (an extra
+           payment not screened out, or a frequency change) is not a
+           comparable year.
+        6. The latest window (``c`` = last regular payment) must be complete,
+           or NaN. The earlier window is at ``c - N years`` for the largest
+           ``N <= 5`` whose window is complete. CAGR =
+           ``(TTM_latest / TTM_earlier) ** (1 / N) - 1``, clamped to
+           [-20%, +15%]. No complete earlier window (under ~2 years of
+           regular history) is NaN.
+
+        This replaces calendar-year sums, which used a partial first year as
+        the base (a quarterly dividend started in Q4 gave one payment against
+        four, ~41% CAGR clamped to 15%) and still reported growth for a payer
+        that had stopped paying. On a clean, regular history the TTM ratio
+        equals the old calendar-year ratio (a quarterly payer raising 5% a
+        year still measures 5%).
+        """
+        nan = float("nan")
+        if dividends is None or not hasattr(dividends, "empty") or dividends.empty:
+            return nan
+        try:
+            from bisect import bisect_left, bisect_right
+
+            import numpy as np  # lazy: dto_models stays import-light
+            import pandas as pd
+
+            cls = FundamentalDataDTO
+            day = pd.Timedelta(days=1)
+            year_days = cls._DGR_DAYS_PER_YEAR
+            lookback_days = cls._DGR_FREQ_LOOKBACK_YEARS * year_days
+
+            # 1. clean; every timestamp in naive UTC
+            ser = pd.to_numeric(pd.Series(dividends), errors="coerce")
+            idx = pd.to_datetime(ser.index, errors="coerce")
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_convert("UTC").tz_localize(None)
+            ser = pd.Series(ser.to_numpy(dtype="float64"), index=idx)
+            ser = ser[ser.index.notna() & ser.notna() & (ser > 0)]
+
+            now = (pd.Timestamp(as_of) if as_of is not None
+                   else pd.Timestamp.now(tz="UTC"))
+            if now.tzinfo is not None:
+                now = now.tz_convert("UTC").tz_localize(None)
+            ser = ser[ser.index <= now]
+            if ser.empty:
+                return nan
+            ser = ser.groupby(level=0).sum().sort_index()
+
+            # 2. causal special-dividend screen (see docstring)
+            t_days = np.asarray((ser.index - ser.index[0]) / day, dtype="float64")
+            amounts = ser.to_numpy(dtype="float64")
+            regular = np.ones(len(ser), dtype=bool)
+            reg_t: list = []
+            reg_a: list = []
+            for i in range(len(ser)):
+                t, a = float(t_days[i]), float(amounts[i])
+                prior_t = reg_t[bisect_left(reg_t, t - lookback_days):]
+                if len(prior_t) >= cls._DGR_SPECIAL_MIN_PRIOR:
+                    ref_gap = float(np.median(np.diff(prior_t)))
+                    if ref_gap > 0:
+                        r = (t - prior_t[-1]) / ref_gap
+                        off_schedule = abs(r - max(1, round(r))) > cls._DGR_SPECIAL_PHASE_TOL
+                        if off_schedule:
+                            level_a = reg_a[bisect_right(reg_t, t - year_days):] or reg_a[-1:]
+                            if a > cls._DGR_SPECIAL_SIZE_MULT * float(np.median(level_a)):
+                                regular[i] = False
+                                continue
+                reg_t.append(t)
+                reg_a.append(a)
+            ser = ser[regular]
+
+            dates = ser.index
+            last = dates[-1]
+
+            # 3. payment frequency from recent gaps
+            recent = dates[dates >= last - lookback_days * day]
+            if len(recent) < 2:
+                return nan
+            gaps = (recent[1:] - recent[:-1]) / day
+            median_gap = float(pd.Series(gaps).median())
+            if not math.isfinite(median_gap) or median_gap <= 0:
+                return nan
+            k = int(round(year_days / median_gap))
+            if k < 1:
+                return nan
+            interval = year_days / k
+
+            # 4. staleness
+            stale_days = cls._DGR_STALE_INTERVALS * interval + cls._DGR_STALE_MARGIN_DAYS
+            if (now - last) / day > stale_days:
+                return nan
+
+            # 5. TTM window over (c - year + h, c + h]
+            h = interval / 2.0
+
+            def _window(center):
+                lo = center - (year_days - h) * day
+                hi = center + h * day
+                w = ser[(ser.index > lo) & (ser.index <= hi)]
+                return len(w), float(w.sum())
+
+            # 6. latest complete, earlier complete for the largest N <= 5
+            n_latest, ttm_latest = _window(last)
+            if n_latest != k or ttm_latest <= 0:
+                return nan
+            for n_years in range(cls._DGR_MAX_YEARS, 0, -1):
+                n_start, ttm_start = _window(last - n_years * year_days * day)
+                if n_start == k and ttm_start > 0:
+                    cagr = (ttm_latest / ttm_start) ** (1.0 / n_years) - 1.0
+                    lo_clamp, hi_clamp = cls._DGR_CLAMP
+                    return max(lo_clamp, min(hi_clamp, cagr))
+        except Exception as e:
+            logger.warning(f"Failed to calculate historical dividend growth: {e}")
+        return nan
 
     @classmethod
     def from_raw_dict(cls, ticker: str, info: Dict[str, Any], dividends: Optional[Any] = None) -> "FundamentalDataDTO":
@@ -235,8 +412,20 @@ class FundamentalDataDTO(BaseDTO):
         Factory method to parse a raw yfinance/Fidelity dict safely.
         Translates unpredictable API responses into a structured DTO.
         """
-        # Absent price -> None -> NaN "not reported" (never a $0 price).
-        price = info.get("currentPrice") or info.get("previousClose")
+        # The first candidate that is a finite, positive price; none -> None
+        # -> NaN "not reported" (never a $0 price). Not an ``or`` chain: NaN is
+        # truthy, and the FMP fundamentals path sets ``currentPrice`` to NaN
+        # when the quote is missing, which used to hide a measured
+        # ``previousClose``.
+        price = None
+        for key in ("currentPrice", "previousClose"):
+            raw = info.get(key)
+            if isinstance(raw, bool):
+                continue
+            candidate = cls._to_float(raw, None)
+            if cls.is_reported(candidate) and candidate > 0:
+                price = candidate
+                break
         calculated_dgr = cls._calculate_dividend_growth_rate(info, dividends)
         dto = cls(
             ticker=ticker,
@@ -259,7 +448,9 @@ class FundamentalDataDTO(BaseDTO):
         dto.institutional_change = cls._to_float(info.get("netPercentInstitutionsSharesOut"), _nr)
         dto.debt_to_equity = cls._to_float(info.get("debtToEquity"), _nr)
         # NaN default (NOT 0.0) — missing solvency data must be NaN (CONSTRAINT #4).
-        dto.current_ratio = info.get("currentRatio", float("nan"))
+        # ``.get(key, default)`` only covers an ABSENT key: a present key holding
+        # None leaked None. _to_float(None, NaN) -> NaN; NaN stays NaN.
+        dto.current_ratio = cls._to_float(info.get("currentRatio"), cls.NOT_REPORTED)
         # EXPLANATION: Store the raw info dictionary for down-stream access to unstructured metrics.
         dto.raw_info = info
         return dto

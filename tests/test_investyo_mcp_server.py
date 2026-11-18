@@ -3014,6 +3014,13 @@ class _StubDataEngineForMacroTrigger:
     def fetch_macro_raw(self):
         return self._macro_raw
 
+    def fetch_macro_raw_snapshot(self):
+        return SimpleNamespace(
+            values=self._macro_raw,
+            fabricated_keys=self.last_macro_raw_fabricated_keys,
+            as_of={},
+        )
+
 
 class _StubMacroEngineForMacroTrigger:
     def __init__(self, sahm_val=0.1, sahm_used_fallback=False):
@@ -3079,6 +3086,20 @@ class TestTriggerMacroEngineKillSwitchActive:
         assert payload["kill_switch_active"] is True
         assert payload["data_unavailable"] is True
 
+    def test_fallback_sahm_and_fabricated_values_are_null_not_placeholders(self, monkeypatch):
+        payload = self._run(
+            monkeypatch,
+            macro_raw={"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0},
+            fabricated_keys=frozenset({"VIXCLS", "BAMLH0A0HYM2"}),
+            sahm_val=0.0,
+            sahm_used_fallback=True,
+        )
+        assert payload["data_unavailable"] is True
+        assert payload["sahm_rule"] is None
+        assert payload["vix"] is None
+        assert payload["high_yield_oas"] is None
+        assert payload["yield_curve"] == pytest.approx(0.5)
+
     def test_missing_macro_key_reports_kill_switch_active(self, monkeypatch):
         payload = self._run(monkeypatch, macro_raw={})
         assert payload["kill_switch_active"] is True
@@ -3104,8 +3125,14 @@ class TestTriggerFullPipelineInProcess:
         fake_store.get_bars.return_value = bars
         monkeypatch.setattr(hs_mod, "HistoricalStore", lambda *a, **k: fake_store)
 
-        monkeypatch.setattr(me_mod, "MacroEngine", lambda *a, **k: _fake_macro_engine())
-        monkeypatch.setattr(de_mod, "DataEngine", lambda *a, **k: MagicMock(), raising=False)
+        monkeypatch.setattr(me_mod, "MacroEngine", lambda *a, **k: _StubMacroEngineForMacroTrigger())
+        monkeypatch.setattr(
+            de_mod, "DataEngine",
+            lambda *a, **k: _StubDataEngineForMacroTrigger(
+                {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "UNRATE": 3.8, "VIXCLS": 16.0}
+            ),
+            raising=False,
+        )
 
         calls = []
 

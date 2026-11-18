@@ -324,6 +324,27 @@ class TestMacroEngineReuse:
             assert dto_1.data_unavailable is True
             assert dto_2.data_unavailable is True
 
+    def test_build_macro_dto_carries_sahm_fallback_flag(
+        self, monkeypatch: pytest.MonkeyPatch, disable_historical_store
+    ) -> None:
+        monkeypatch.setattr(ai.settings, "FRED_API_KEY", "dummy_key_for_test")
+        for used_fallback in (True, False):
+            ai.reset_macro_engine_cache()
+            with patch("data_engine.DataEngine") as MockDE, patch("macro_engine.MacroEngine") as MockME:
+                fake_de = MagicMock()
+                fake_de.fetch_macro_raw.return_value = {}
+                fake_de.fetch_technical_raw.return_value = {}
+                MockDE.return_value = fake_de
+                fake_me = MagicMock()
+                fake_me.data_engine = fake_de
+                fake_me.compute_hmm_risk_on_probability.return_value = None
+                fake_me._calculate_sahm_rule_detailed.return_value = (0.0, used_fallback)
+                MockME.return_value = fake_me
+                dto = ai.build_macro_dto()
+            assert dto.sahm_used_fallback is used_fallback
+            if used_fallback:
+                assert dto.data_unavailable is True
+
 
 class TestBuildMacroDtoHistoricalStoreRouting:
     """build_macro_dto()'s SPY-history fetch for the HMM detector must route

@@ -468,7 +468,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 846,
+    "attr": 847,
     "factory_param": 4,
     "getattr_const": 309,
     "os_environ": 2
@@ -1646,7 +1646,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:176",
+        "site": "macro_engine.py:297",
         "via": []
       }
     ],
@@ -1657,7 +1657,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:179",
+        "site": "macro_engine.py:300",
         "via": []
       }
     ],
@@ -1668,7 +1668,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:177",
+        "site": "macro_engine.py:298",
         "via": []
       }
     ],
@@ -1679,7 +1679,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:174",
+        "site": "macro_engine.py:295",
         "via": []
       }
     ],
@@ -1690,7 +1690,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:175",
+        "site": "macro_engine.py:296",
         "via": []
       }
     ],
@@ -1712,7 +1712,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:178",
+        "site": "macro_engine.py:299",
         "via": []
       }
     ],
@@ -1886,7 +1886,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:120",
+        "site": "processing_engine.py:126",
         "via": []
       }
     ],
@@ -2069,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6530",
+        "site": "investyo_mcp_server.py:6588",
         "via": []
       }
     ],
@@ -2089,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6475",
+        "site": "investyo_mcp_server.py:6533",
         "via": []
       }
     ],
@@ -2129,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6483",
+        "site": "investyo_mcp_server.py:6541",
         "via": []
       }
     ],
@@ -2401,7 +2401,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:121",
+        "site": "processing_engine.py:127",
         "via": []
       }
     ],
@@ -2412,7 +2412,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:119",
+        "site": "processing_engine.py:125",
         "via": []
       }
     ],

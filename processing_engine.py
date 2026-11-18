@@ -28,6 +28,17 @@ from config import COLUMN_SCHEMA, get_internal_keys
 from settings import settings
 
 
+def _finite_or_none(v) -> Optional[float]:
+    """``float(v)`` when ``v`` is a measured finite number, else None.
+
+    The one finiteness rule for this module (``FundamentalDataDTO.is_reported``:
+    None/NaN/inf/bool and unparseable values are "not measured"; a bool is a
+    flag, not a measurement). ``_finite_or_nan`` wraps it for the indicator
+    reads, so the two cannot drift apart.
+    """
+    return float(v) if FundamentalDataDTO.is_reported(v) else None
+
+
 def _finite_or_nan(value) -> float:
     """``float(value)`` when it is a finite number, else NaN.
 
@@ -36,13 +47,8 @@ def _finite_or_nan(value) -> float:
     the series is shorter than the window) is "not measured", never a
     plausible-looking 0.0 / 50.0 (CONSTRAINT #4). Never raises.
     """
-    if value is None or isinstance(value, bool):
-        return float("nan")
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return float("nan")
-    return f if math.isfinite(f) else float("nan")
+    f = _finite_or_none(value)
+    return float("nan") if f is None else f
 
 
 def _naive_datetime_index(index) -> Optional[pd.DatetimeIndex]:
@@ -596,11 +602,21 @@ class ProcessingEngine:
                                 "ProcessingEngine[%s]: HistoricalStore fundamentals "
                                 "overlay failed: %s (continuing with DTO).", ticker, _exc,
                             )
-                price = float(
-                    info.get('regularMarketPrice')
-                    or info.get('previousClose')
-                    or dto.price
-                    or float('nan')
+                # First candidate that is MEASURED (finite) and positive.
+                # `a or b or c` treats NaN as truthy (FMP sets missing price
+                # fields to NaN) and a trailing `or 0.0` fabricated a $0 price;
+                # none usable -> NaN (CONSTRAINT #4), which every downstream
+                # use below degrades to NaN/False rather than raising.
+                price = next(
+                    (
+                        f for f in (
+                            _finite_or_none(info.get('regularMarketPrice')),
+                            _finite_or_none(info.get('previousClose')),
+                            _finite_or_none(dto.price),
+                        )
+                        if f is not None and f > 0
+                    ),
+                    float('nan'),
                 )
                 # A non-positive price is not a price (CONSTRAINT #4): $0 made
                 # `yield_dragged_val > price` award a fabricated +10
@@ -617,14 +633,26 @@ class ProcessingEngine:
                     price, dto.dividend_yield, dto.dividend_growth_rate
                 )
 
-                debt_to_equity_raw = info.get('debtToEquity')
-                debt_to_equity = (float(debt_to_equity_raw) / 100.0
-                                  if debt_to_equity_raw else None)
+                # Finite check, not truthiness: NaN is truthy (NaN/100 = NaN
+                # leaked on) and a MEASURED 0 (debt-free) is falsy (was read as
+                # "missing" -> None). Not reported -> None.
+                debt_to_equity_raw = _finite_or_none(info.get('debtToEquity'))
+                debt_to_equity = (debt_to_equity_raw / 100.0
+                                  if debt_to_equity_raw is not None else None)
 
                 inst_own = info.get('heldPercentInstitutions')
-                inst_change = (
-                    info.get('netPercentInsiderShares')
-                    or info.get('netPercentInstitutionsSharesOut')
+                # First MEASURED candidate. `a or b` skipped a real 0.0
+                # reading (falsy) and kept a NaN (truthy) over a measured
+                # fallback; a non-finite value is "not reported" -> None.
+                inst_change = next(
+                    (
+                        f for f in (
+                            _finite_or_none(info.get('netPercentInsiderShares')),
+                            _finite_or_none(info.get('netPercentInstitutionsSharesOut')),
+                        )
+                        if f is not None
+                    ),
+                    None,
                 )
                 if inst_change is None:
                     # EXPLANATION: Fallback to monthly change in short interest as a proxy
@@ -639,15 +667,9 @@ class ProcessingEngine:
                     # count as ONE share, scaling the proxy by ~1e9. Not
                     # measurable -> None, which calculate_institutional_velocity
                     # reports as NaN (CONSTRAINT #4; display-only column).
-                    def _finite(v):
-                        try:
-                            f = float(v)
-                        except (TypeError, ValueError):
-                            return None
-                        return f if math.isfinite(f) else None
-                    short_prior = _finite(info.get('sharesShortPriorMonth'))
-                    short_curr  = _finite(info.get('sharesShort'))
-                    shares_out  = _finite(info.get('sharesOutstanding'))
+                    short_prior = _finite_or_none(info.get('sharesShortPriorMonth'))
+                    short_curr  = _finite_or_none(info.get('sharesShort'))
+                    shares_out  = _finite_or_none(info.get('sharesOutstanding'))
                     inst_change = (
                         (short_prior - short_curr) / shares_out
                         if short_prior is not None and short_curr is not None
@@ -656,8 +678,14 @@ class ProcessingEngine:
                     )
 
                 # 1. Calculate Sector-Adjusted Graham
+                # pe/pb: a non-finite or missing multiple is passed through as
+                # NaN ("not reported"); the research engine treats it as
+                # unavailable (no reverse-engineering from it, never a 0
+                # multiple that reads as a free valuation). `x or 0` turned
+                # None into a fabricated 0.0 and let NaN through (truthy).
                 adj_graham = self.research_engine.calculate_sector_adjusted_valuation(
-                    sector=dto.sector, pe=dto.pe_ratio or 0, pb=dto.pb_ratio or 0,
+                    sector=dto.sector,
+                    pe=_finite_or_nan(dto.pe_ratio), pb=_finite_or_nan(dto.pb_ratio),
                     book_value=dto.book_value, eps=dto.eps_trailing, price=price
                 )
 
@@ -696,12 +724,10 @@ class ProcessingEngine:
                 # {returnOnEquity, operatingMargins, grossMargins}. NaN (never
                 # fabricated) when the underlying yfinance field is unavailable.
                 # ==========================================================
-                book_to_market = (
-                    1.0 / dto.pb_ratio if dto.pb_ratio and dto.pb_ratio > 0 else float('nan')
-                )
-                earnings_yield = (
-                    1.0 / dto.pe_ratio if dto.pe_ratio and dto.pe_ratio > 0 else float('nan')
-                )
+                _pb = _finite_or_none(dto.pb_ratio)
+                _pe = _finite_or_none(dto.pe_ratio)
+                book_to_market = 1.0 / _pb if _pb is not None and _pb > 0 else float('nan')
+                earnings_yield = 1.0 / _pe if _pe is not None and _pe > 0 else float('nan')
 
                 # Quality = MEAN of the available profitability metrics among
                 # {returnOnEquity, operatingMargins, grossMargins} (all FRACTIONS,
@@ -715,8 +741,9 @@ class ProcessingEngine:
                 for _q in (info.get('returnOnEquity'),
                            info.get('operatingMargins'),
                            info.get('grossMargins')):
-                    if _q is not None and not math.isnan(float(_q)):
-                        _quality_inputs.append(float(_q))
+                    _qf = _finite_or_none(_q)
+                    if _qf is not None:
+                        _quality_inputs.append(_qf)
                 # NaN when none of the three is available. There is no
                 # -debt_to_equity fallback: a leverage ratio (e.g. -1.5) is in
                 # different units from margin fractions (0.15-0.35), and
@@ -734,9 +761,8 @@ class ProcessingEngine:
                     -float(vol_60d) if vol_60d is not None and not math.isnan(vol_60d) else float('nan')
                 )
 
-                log_market_cap = (
-                    math.log(dto.market_cap) if dto.market_cap and dto.market_cap > 0 else float('nan')
-                )
+                _mc = _finite_or_none(dto.market_cap)
+                log_market_cap = math.log(_mc) if _mc is not None and _mc > 0 else float('nan')
 
                 results[ticker] = {
                     'Symbol':                   ticker,
@@ -749,7 +775,7 @@ class ProcessingEngine:
                     'Quality Score':            score,
                     'Div Yield':                dto.dividend_yield,
                     # Not reported -> NaN (null in the DB), never a measured-looking 0.0.
-                    'P/E':                      dto.pe_ratio if dto.pe_ratio is not None else float('nan'),
+                    'P/E':                      _finite_or_nan(dto.pe_ratio),
                     'Book Value':               dto.book_value,
                     'Beta':                     dto.beta,
                     'book_to_market':           book_to_market,

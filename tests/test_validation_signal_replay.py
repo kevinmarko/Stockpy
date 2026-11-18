@@ -59,9 +59,11 @@ def _mock_macro_series(idx):
 def _mock_store(idx):
     vix, t10y2y, oas, unrate = _mock_macro_series(idx)
     store = MagicMock()
+    # Unknown series (e.g. BAA10Y) -> empty Series, as the real
+    # HistoricalStore.get_macro returns for a series it holds no rows for.
     store.get_macro.side_effect = lambda series_id, **kw: {
         "VIXCLS": vix, "T10Y2Y": t10y2y, "BAMLH0A0HYM2": oas, "UNRATE": unrate,
-    }[series_id]
+    }.get(series_id, pd.Series(dtype=float))
     store.get_fundamentals_history.return_value = pd.DataFrame()
     return store
 

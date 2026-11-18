@@ -190,6 +190,13 @@ measured; the replay also now applies the aggregator's core-input coverage floor
 warm-up dates with fewer than 2 of 4 core technical inputs are held at 50). Tracked in
 `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-17 entry).
 
+The same pending re-run also covers a 2026-11-18 macro fix: the replay's Sahm reading now uses
+the live formula with a publication lag, and dates with a missing macro input fail closed to RECESSION plus
+kill switch instead of a calm RISK ON placeholder. Before 2023-08-08, where local HY OAS history
+starts, the replay uses the Baa spread (`BAA10Y`) like `macro_regime_pit`, so those dates are not
+all failed closed. See `docs/signals/macro_regime.md` and the 2026-11-18
+entry in `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+
 ### 2026-11-15 re-run: `deep_value_edgar_pit` is now `deployable=False`
 
 Monthly refresh was overdue (last reports 2026-09-26), so `python -m scripts.refresh_validations --workers 4` was re-run against real FMP data for all 20 registered strategies (universe coverage 100% for every one, so this is not the concurrent-throttling artefact documented in `docs/VALIDATION_STRATEGY_FIX_LOG.md`). No threshold, filter or parameter was changed; this is a measured outcome of extending the sample to 2026-11-13.

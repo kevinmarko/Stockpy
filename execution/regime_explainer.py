@@ -381,10 +381,15 @@ def _kill_switch_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
 
 
 def _macro_inputs_as_of(dto: Any) -> Optional[Dict[str, Optional[str]]]:
+    """The DTO's FRED observation dates, passed through unchanged.
+
+    ``MacroEconomicDTO.__init__`` is the single normaliser of
+    ``macro_data_as_of`` (``Dict[str, Optional[str]]`` or None); this only
+    copies it. The Mapping check stays because ``dto`` can be None, a test
+    fake or an older object without the attribute -> None ("unavailable").
+    """
     raw = getattr(dto, "macro_data_as_of", None) if dto is not None else None
-    if not isinstance(raw, Mapping):
-        return None
-    return {str(k): (str(v) if isinstance(v, str) and v else None) for k, v in raw.items()}
+    return dict(raw) if isinstance(raw, Mapping) else None
 
 
 def _preflight_section(regime_now: Any) -> Dict[str, Any]:

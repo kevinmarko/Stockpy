@@ -100,6 +100,19 @@ _LATEST_AS_OF = {
 }
 
 
+#: Pinned "now" for the staleness bound folded into fred_latest_observation
+#: by the merge with #1186 (data_engine.FRED_MAX_OBSERVATION_AGE_DAYS: 10
+#: days daily, 100 monthly). The fixtures are dated 2026-11-13..16 / 10-01,
+#: so without a pin they would turn stale (and raise) within days of being
+#: written. Pinning keeps the production bound intact.
+PINNED_NOW = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _pin_now(monkeypatch):
+    monkeypatch.setattr(data_engine, "_utc_now", lambda: PINNED_NOW)
+
+
 @pytest.fixture
 def bounded(monkeypatch):
     monkeypatch.setattr(settings, "FRED_REQUEST_TIMEOUT_SECONDS", _TIMEOUT)
@@ -189,7 +202,12 @@ class TestSnapshotReadsLatestObservation:
         assert all(np.isfinite(v) for v in raw.values())
         assert raw["T10Y2Y"] == 0.42  # the other keys stay real
 
-    def test_all_nan_t10y2y_window_fails_the_snapshot_to_the_fallback(self, monkeypatch, bounded):
+    def test_all_nan_t10y2y_window_degrades_only_its_own_key(self, monkeypatch, bounded):
+        """Merge with #1186: per-key degrade. #1185 failed the WHOLE snapshot
+        over to the hardcoded fallback here; now only T10Y2Y takes its
+        flagged placeholder (as-of None) and the other keys keep their real,
+        dated readings. The kill switch still fails closed, because T10Y2Y is
+        reported fabricated."""
         series = _snapshot_series()
         nan_days = pd.bdate_range(end="2026-11-16", periods=12)
         series["T10Y2Y"] = pd.concat([
@@ -199,10 +217,11 @@ class TestSnapshotReadsLatestObservation:
 
         raw, fabricated = de.fetch_macro_raw_detailed()
 
-        assert fabricated == frozenset(raw)  # whole snapshot is the flagged fallback
-        assert raw == DataEngine._MACRO_HARDCODED_FALLBACK
+        assert fabricated == frozenset({"T10Y2Y"})
+        assert raw == {**_LATEST, "T10Y2Y": DataEngine._MACRO_HARDCODED_FALLBACK["T10Y2Y"]}
         assert all(np.isfinite(v) for v in raw.values())
-        assert de.last_macro_raw_as_of == {k: None for k in raw}
+        assert de.last_macro_raw_as_of == {**_LATEST_AS_OF, "T10Y2Y": None}
+        assert macro_killswitch_data_unavailable(raw, fabricated_keys=fabricated) is True
 
 
 # ---------------------------------------------------------------------------

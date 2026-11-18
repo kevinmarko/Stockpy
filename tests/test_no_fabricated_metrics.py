@@ -110,54 +110,40 @@ def research_engine():
 
 class TestSectorAdjustedValuation:
     """calculate_sector_adjusted_valuation reverse-engineers missing EPS/BV
-    from PE/PB; the documented contract is 'only return 0 if reverse-
-    engineering completely failed' -- but REIT/BDC branches never hit that
-    guard at all (they floor inputs at 0.01 instead)."""
+    from PE/PB; when that fails (EPS or BV still non-positive) EVERY branch
+    returns NaN -- never a floored sqrt figure nor a measured-looking 0.0."""
 
-    def test_standard_sector_all_zero_inputs_returns_documented_zero_sentinel(self, research_engine):
+    @pytest.mark.parametrize("sector", ["Technology", "REIT", "Real Estate", "Financial", "BDC"])
+    def test_all_zero_inputs_return_nan_in_every_branch(self, research_engine, sector):
         result = research_engine.calculate_sector_adjusted_valuation(
-            sector="Technology", pe=0.0, pb=0.0, book_value=0.0, eps=0.0, price=0.0,
+            sector=sector, pe=0.0, pb=0.0, book_value=0.0, eps=0.0, price=0.0,
         )
-        assert result == 0.0
+        assert math.isnan(result)
 
-    def test_reit_sector_all_zero_inputs_never_returns_zero(self, research_engine):
-        """REIT/BDC branches floor eps/book_value at 0.01 via max(0.01, ...)
-        before the sqrt -- they structurally cannot hit the standard-sector
-        0.0 guard, even on completely garbage input."""
-        result = research_engine.calculate_sector_adjusted_valuation(
-            sector="REIT", pe=0.0, pb=0.0, book_value=0.0, eps=0.0, price=0.0,
-        )
-        assert result > 0.0
-
+    @pytest.mark.parametrize("sector", ["Industrials", "REIT", "BDC"])
     @pytest.mark.parametrize("eps,book_value", [(-5.0, 10.0), (5.0, -10.0), (-5.0, -10.0)])
-    def test_standard_sector_negative_inputs_return_zero(self, research_engine, eps, book_value):
+    def test_negative_inputs_return_nan(self, research_engine, sector, eps, book_value):
         """price=0.0 disables the reverse-engineering guard (it requires
-        price>0), so negative eps/book_value cannot be rescued from PE/PB and
-        must fall through to the documented 0.0 'completely failed' sentinel.
-        (With price>0, a negative eps/book_value WOULD be reverse-engineered
-        away via price/pe or price/pb -- that is covered by a separate test.)"""
+        price>0), so negative eps/book_value cannot be rescued from PE/PB."""
         result = research_engine.calculate_sector_adjusted_valuation(
-            sector="Industrials", pe=15.0, pb=2.0, book_value=book_value, eps=eps, price=0.0,
+            sector=sector, pe=15.0, pb=2.0, book_value=book_value, eps=eps, price=0.0,
         )
-        assert result == 0.0
+        assert math.isnan(result)
 
     def test_negative_inputs_with_price_are_reverse_engineered_away(self, research_engine):
-        """Contrast case: when price>0, calculate_sector_adjusted_valuation's
-        eps<=0 guard also catches negative eps (not just zero) and rescues it
-        via price/pe -- so a negative eps does NOT guarantee a 0.0 result."""
+        """Contrast case: when price>0, a negative eps is rescued via price/pe."""
         result = research_engine.calculate_sector_adjusted_valuation(
             sector="Industrials", pe=15.0, pb=2.0, book_value=10.0, eps=-5.0, price=100.0,
         )
         assert result > 0.0
 
     def test_price_omitted_silently_disables_reverse_engineering(self, research_engine):
-        """price defaults to 0.0; the reverse-engineering guard requires
-        price>0, so omitting it leaves eps/book_value at their raw (possibly
-        non-positive) input -- a silent no-op worth pinning explicitly."""
+        """price defaults to 0.0; reverse-engineering requires price>0, so
+        omitting it leaves non-positive inputs unrecoverable -> NaN."""
         result = research_engine.calculate_sector_adjusted_valuation(
             sector="Technology", pe=15.0, pb=2.0, book_value=0.0, eps=0.0,
         )
-        assert result == 0.0
+        assert math.isnan(result)
 
 
 class TestRealYieldDrag:
@@ -175,6 +161,10 @@ class TestRealYieldDrag:
         engine = AdvancedResearchEngine(real_yield=0.03)
         result = engine.calculate_real_yield_drag(0.0)
         assert result == 0.0
+
+    @pytest.mark.parametrize("ry", [0.03, 0.01])
+    def test_nan_fair_value_passes_through_as_nan(self, ry):
+        assert math.isnan(AdvancedResearchEngine(real_yield=ry).calculate_real_yield_drag(float("nan")))
 
 
 class TestDividendPremiumSpread:
@@ -227,9 +217,11 @@ class TestDividendPaybackHorizon:
         result_at_clamp = research_engine.calculate_dividend_payback_horizon(100.0, 5.0, 0.20)
         assert math.isclose(result_extreme, result_at_clamp, rel_tol=1e-9)
 
-    def test_deep_negative_growth_hits_forty_year_cap(self, research_engine):
+    def test_deep_negative_growth_is_no_payback_within_cap(self, research_engine):
+        # Not recovered within the 40-year cap -> the 99.0 "does not pay back"
+        # sentinel (40.0 is reserved for "pays back exactly in year 40").
         result = research_engine.calculate_dividend_payback_horizon(10_000.0, 1.0, -5.0)
-        assert result == 40.0
+        assert result == research_engine.DPH_NO_PAYBACK == 99.0
 
 
 class TestLeverageDistressFactor:
