@@ -9,4 +9,5 @@
 - [x] E — order guard hook, `--queue "$QUEUE"`, command/agent/skill text
 - [x] Integration: TestSummaryForRun via capture→assemble, execution-zone guard list, settings census, `.agents` skill port
 - [x] Docs: execution.md, RUNBOOK, safety framework, testing.md, CLAUDE.md/AGENTS.md
-- [ ] `make local-ci` green → PR with the table
+- [x] `make local-ci` green (offline 14976 passed after regenerating settings_liveness.json) → draft PR kevinmarko/Stockpy#1198
+- [ ] Operator sign-off and merge (live-execution behavior change)
