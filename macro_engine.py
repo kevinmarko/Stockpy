@@ -147,6 +147,51 @@ def is_finite_macro_value(value: Any) -> bool:
         return False
 
 
+#: Monthly UNRATE rows ``sahm_from_unrate`` needs: 3 for the newest 3-month
+#: average, plus 12 earlier 3-month averages (each 3 rows) reaching back to
+#: t-14.
+SAHM_MIN_UNRATE_ROWS = 15
+
+
+def sahm_from_unrate(unrate: pd.Series) -> float:
+    """The Sahm Rule recession indicator for the LAST row of a monthly
+    unemployment-rate series (FRED ``UNRATE``).
+
+    3-month moving average of UNRATE minus the minimum of that 3-month
+    average over the PREVIOUS 12 months (t-12..t-1), as FRED's SAHMREALTIME
+    defines it: ``ma3.shift(1).rolling(window=12).min()`` keeps the current
+    month out of its own window (2026-11-18 review fix: the unshifted window
+    t-11..t could never go negative and missed a low exactly 12 months back,
+    understating a rise).
+
+    ``unrate`` must be one row per month in ascending date order; rows are
+    positional, so a missing month must be a NaN row, not an absent one (a
+    dropped row would silently stretch the window). Pure: no I/O, reads
+    only rows at or before the last one, so it is lookahead-free.
+
+    Returns NaN -- never 0.0 or another placeholder -- when the series is
+    empty, has fewer than ``SAHM_MIN_UNRATE_ROWS`` rows, or has a non-finite
+    value (an unpublished month, FRED's '.') anywhere in the 15-row window.
+    The caller decides how NaN fails closed.
+
+    Shared by ``MacroEngine._calculate_sahm_rule_detailed`` (the live UNRATE
+    fallback) and ``execution/macro_snapshot.py`` (the HistoricalStore cache
+    read), so both compute Sahm the same way.
+    """
+    if unrate is None or len(unrate) == 0:
+        return float("nan")
+    # Calculate 3-month moving average
+    ma3 = unrate.rolling(window=3).mean()
+    # Minimum ma3 over the PREVIOUS 12 months (t-12..t-1).
+    min_ma3 = ma3.shift(1).rolling(window=12).min()
+    if ma3.empty or min_ma3.empty:
+        return float("nan")
+    sahm_indicator = ma3.iloc[-1] - min_ma3.iloc[-1]
+    if not is_finite_macro_value(sahm_indicator):
+        return float("nan")
+    return float(sahm_indicator)
+
+
 def _finite_or_placeholder(value: Any, placeholder: float) -> float:
     """``float(value)`` when it is a finite number, else ``placeholder``.
 
@@ -400,20 +445,11 @@ class MacroEngine:
                 )
                 return fallback_val, True
 
-            # Calculate 3-month moving average
-            ma3 = unrate_series.rolling(window=3).mean()
-            # Minimum ma3 over the PREVIOUS 12 months (t-12..t-1), as FRED's
-            # SAHMREALTIME defines it -- shift(1) keeps the current month out
-            # of its own window (2026-11-18 review fix: the unshifted window
-            # t-11..t could never go negative and missed a low exactly 12
-            # months back, understating a rise). Needs 15 monthly rows; fewer
-            # leave the result NaN, which fails closed below.
-            min_ma3 = ma3.shift(1).rolling(window=12).min()
-
-            if ma3.empty or min_ma3.empty:
-                return fallback_val, True
-
-            sahm_indicator = ma3.iloc[-1] - min_ma3.iloc[-1]
+            # The Sahm math lives in one pure function (sahm_from_unrate),
+            # shared with execution/macro_snapshot.py's cache read. Fewer
+            # than 15 monthly rows, or a missing month in the window, give
+            # NaN, which fails closed below.
+            sahm_indicator = sahm_from_unrate(unrate_series)
             if not is_finite_macro_value(sahm_indicator):
                 # An unpublished UNRATE month (NaN, e.g. FRED's '.' for
                 # 2025-10) anywhere in the last 15 months makes the

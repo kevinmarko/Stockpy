@@ -121,10 +121,40 @@ write-up (`fred_limit_one_oldest_observation_2026_11.md`) was folded in here and
   expect a raise rather than `(None, None)`, and #1185's whole-snapshot test now expects the
   per-key result.
 
+## Follow-up: the cached macro snapshot was always empty (PR #1186 review, 2026-11-18)
+
+**Confirmed and fixed.** `execution/macro_snapshot.py::load_cached_macro_dto` (the zero-network
+macro DTO used by the kill-switch flatten proposal and by `compose_and_emit` when no live DTO is
+passed) required SAHMREALTIME from the `HistoricalStore` macro cache. The cache's only writer,
+`HistoricalStore._upsert_macro` (via `get_macro`), stores `DataEngine.fetch_macro_history()`'s
+columns, which never include SAHMREALTIME. So in production it always logged a warning and returned
+`None`, and `risk_gate.py` skipped its macro kill-switch and stress checks, passing silently.
+`tests/test_macro_snapshot.py` hid this by seeding SAHMREALTIME rows by hand.
+
+- **Sahm from cached UNRATE.** The Sahm math is now one pure function,
+  `macro_engine.sahm_from_unrate` (3-month average minus the minimum 3-month average over the
+  previous 12 months; NaN with fewer than 15 monthly rows or a non-finite month in the window).
+  `MacroEngine._calculate_sahm_rule_detailed`'s UNRATE fallback and the cache reader both call it.
+  The reader puts cached UNRATE on a one-row-per-month grid first, so a month FRED never published
+  (stored as NULL, dropped by `_read_macro_series`) stays a gap, as on the live path.
+- **Staleness.** Each series' newest cached observation must pass `fred_observation_is_stale`
+  against `now` (default `data_engine._utc_now()`): 10 days daily, 100 days UNRATE. Rows dated after
+  `now` are ignored.
+- **Fail closed.** No cached rows for any required series (a fresh install) still returns `None`
+  with a warning. A cache that exists but has a required series missing, stale or non-finite, or no
+  computable Sahm, returns a DTO with `data_unavailable=True` and NaN for each unusable value, so the
+  macro kill switch is on and BUYs and premium selling are blocked. An unexpected error after the
+  cache was read gives an all-NaN `data_unavailable` DTO, not `None`.
+- **Contract.** `data_engine.FRED_MACRO_HISTORY_SERIES` drives `fetch_macro_history()`, and
+  `execution.macro_snapshot.REQUIRED_CACHE_SERIES` (VIXCLS, T10Y2Y, BAMLH0A0HYM2, UNRATE) must be a
+  subset of it. `tests/test_macro_snapshot.py` pins that and now seeds the cache only through the
+  real `fetch_macro_history()` and `get_macro()` writer, with no SAHMREALTIME rows.
+- **Expect** the cached path to report `data_unavailable` while an unpublished UNRATE month (the
+  October 2025 shutdown gap) is inside the 15-month Sahm window, as the live manual UNRATE path
+  already does: through the December 2026 reading, so until the January 2027 jobs report (early
+  February 2027). The live daemon cycle reads SAHMREALTIME from FRED first and is not affected.
+
 ## Open
-- `execution/macro_snapshot.py` reads SAHMREALTIME from the `HistoricalStore` macro cache, but
-  `fetch_macro_history` never fetches that series, so that read may always be empty. This was
-  flagged during the fix and not verified.
 - `pipeline/production_steps.py`, `main_orchestrator.py` and `investyo_mcp_server.py` still call
   `fetch_macro_raw()` and then read the `last_macro_raw_*` attributes (through
   `macro_fabricated_keys_from_engine` / `macro_as_of_from_engine`, on the fetching thread). They

@@ -100,6 +100,20 @@ FRED_MAX_OBSERVATION_AGE_DAYS: Dict[str, int] = {
 }
 
 
+#: The FRED series ``DataEngine.fetch_macro_history()`` fetches, in column
+#: order. They are also exactly what the ``HistoricalStore`` macro cache holds:
+#: its one writer (``HistoricalStore._upsert_macro``, called from
+#: ``get_macro``'s top-up) stores the columns of that method's frame. A reader
+#: of the cache (``execution/macro_snapshot.py``) may only require series in
+#: this tuple; ``tests/test_macro_snapshot.py`` pins that. SAHMREALTIME is
+#: deliberately absent (this history feeds the HMM's features); a cache reader
+#: derives Sahm from UNRATE with ``macro_engine.sahm_from_unrate``.
+FRED_MACRO_HISTORY_SERIES: Tuple[str, ...] = (
+    'VIXCLS', 'T10Y2Y', 'BAMLH0A0HYM2', 'BAA10Y', 'UNRATE', 'T10YIE',
+    'BAMLC0A0CM', 'FEDFUNDS',
+)
+
+
 def _utc_now() -> datetime:
     """The current time, timezone-aware UTC (one place tests can pin)."""
     return datetime.now(timezone.utc)
@@ -646,7 +660,7 @@ class DataEngine(IDataProvider):
         two-series (T10Y2Y/UNRATE) snapshot-only supplement that IS wired, in
         fetch_macro_raw() above.
         """
-        _EMPTY_COLUMNS = ['VIXCLS', 'T10Y2Y', 'BAMLH0A0HYM2', 'BAA10Y', 'UNRATE', 'T10YIE', 'BAMLC0A0CM', 'FEDFUNDS']
+        _EMPTY_COLUMNS = list(FRED_MACRO_HISTORY_SERIES)
 
         if not self.fred:
             logger.warning("FRED API not initialized. Cannot fetch macro history.")
@@ -658,27 +672,11 @@ class DataEngine(IDataProvider):
             # worst case is 8x settings.FRED_REQUEST_TIMEOUT_SECONDS, not a
             # whole-function budget.
             with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
-                vix_series = self.fred.get_series('VIXCLS').rename('VIXCLS')
-                yield_curve_series = self.fred.get_series('T10Y2Y').rename('T10Y2Y')
-                credit_spread_series = self.fred.get_series('BAMLH0A0HYM2').rename('BAMLH0A0HYM2')
-                baa_spread_series = self.fred.get_series('BAA10Y').rename('BAA10Y')
-                unrate_series = self.fred.get_series('UNRATE').rename('UNRATE')
-                t10yie_series = self.fred.get_series('T10YIE').rename('T10YIE')
-                bamlc0a0cm_series = self.fred.get_series('BAMLC0A0CM').rename('BAMLC0A0CM')
-                fedfunds_series = self.fred.get_series('FEDFUNDS').rename('FEDFUNDS')
-            history_df = pd.concat(
-                [
-                    vix_series,
-                    yield_curve_series,
-                    credit_spread_series,
-                    baa_spread_series,
-                    unrate_series,
-                    t10yie_series,
-                    bamlc0a0cm_series,
-                    fedfunds_series,
-                ],
-                axis=1,
-            )
+                series_list = [
+                    self.fred.get_series(series_id).rename(series_id)
+                    for series_id in FRED_MACRO_HISTORY_SERIES
+                ]
+            history_df = pd.concat(series_list, axis=1)
             history_df.index = pd.to_datetime(history_df.index)
             return history_df.sort_index()
         except Exception as e:

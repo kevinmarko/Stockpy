@@ -632,3 +632,75 @@ class TestComputeHmmRiskOnProbabilityGaps:
         ):
             result = engine.compute_hmm_risk_on_probability(spy_df)
         assert result is None
+
+
+# ============================================================================
+# sahm_from_unrate -- the one pure Sahm function (live UNRATE fallback and
+# execution/macro_snapshot.py's cache read both call it)
+# ============================================================================
+
+class TestSahmFromUnrate:
+    def test_known_numeric_example(self):
+        from macro_engine import sahm_from_unrate
+
+        # ma3(t) = mean(4.3, 4.6, 4.9) = 4.6; min ma3 over t-12..t-1 = 4.0.
+        unrate = _monthly([4.0] * 12 + [4.3, 4.6, 4.9])
+        assert sahm_from_unrate(unrate) == pytest.approx(0.6, abs=1e-12)
+
+    def test_falling_unemployment_is_negative(self):
+        from macro_engine import sahm_from_unrate
+
+        # ma3(t) = 4.6; the lowest earlier ma3 is ma3(t-1) = mean(5.0, 4.8, 4.6) = 4.8.
+        unrate = _monthly([5.0] * 12 + [4.8, 4.6, 4.4])
+        assert sahm_from_unrate(unrate) == pytest.approx(4.6 - 4.8, abs=1e-12)
+
+    def test_insufficient_history_is_nan_not_zero(self):
+        from macro_engine import SAHM_MIN_UNRATE_ROWS, sahm_from_unrate
+
+        assert SAHM_MIN_UNRATE_ROWS == 15
+        assert math.isnan(sahm_from_unrate(_monthly([4.0] * 14)))
+        assert math.isfinite(sahm_from_unrate(_monthly([4.0] * 15)))
+        assert math.isnan(sahm_from_unrate(pd.Series(dtype=float)))
+        assert math.isnan(sahm_from_unrate(None))
+
+    def test_non_finite_in_window_is_nan_outside_window_is_ignored(self):
+        from macro_engine import sahm_from_unrate
+
+        values = [4.0] * 20 + [4.3, 4.6, 4.9]
+        in_window = list(values)
+        in_window[-10] = float("nan")
+        assert math.isnan(sahm_from_unrate(_monthly(in_window)))
+        outside = list(values)
+        outside[2] = float("nan")  # 20 rows back: outside the 15-row window
+        assert sahm_from_unrate(_monthly(outside)) == sahm_from_unrate(_monthly(values))
+
+    def test_lookahead_free_perturbation(self):
+        """Mutating rows after month t leaves the value at t bit-identical:
+        the indicator at each t, computed on the series up to t, matches
+        between the original and a series whose future was rewritten."""
+        from macro_engine import sahm_from_unrate
+
+        rng = np.random.RandomState(7)
+        original = _monthly(4.0 + rng.normal(0, 0.2, 48).cumsum() * 0.1)
+        cut = 30
+        perturbed = original.copy()
+        perturbed.iloc[cut:] = perturbed.iloc[cut:] * 3.0 + 1.5
+
+        for t in range(cut):
+            a = sahm_from_unrate(original.iloc[: t + 1])
+            b = sahm_from_unrate(perturbed.iloc[: t + 1])
+            assert (math.isnan(a) and math.isnan(b)) or a == b
+        # The full-series value does see the change: the function reads the
+        # last row, it is not frozen.
+        assert sahm_from_unrate(original) != sahm_from_unrate(perturbed)
+
+    def test_live_unrate_fallback_returns_exactly_the_shared_function(self):
+        from macro_engine import sahm_from_unrate
+
+        rng = np.random.RandomState(11)
+        unrate = _monthly(4.0 + rng.normal(0, 0.15, 30).cumsum() * 0.1)
+        fred = _FakeFred(series_map={"UNRATE": unrate}, raise_on={"SAHMREALTIME"})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        value, used_fallback = me._calculate_sahm_rule_detailed()
+        assert used_fallback is False
+        assert value == sahm_from_unrate(unrate)
