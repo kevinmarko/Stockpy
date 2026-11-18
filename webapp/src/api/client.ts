@@ -18,6 +18,10 @@ import type { StrategyReportCardSnapshot,
   AgenticDiscovery,
   AgenticApprovals,
   ReadinessResponse,
+  VarEsResponse,
+  PitCoverageResponse,
+  PitAuditResponse,
+  AgenticHoldingsResponse,
   AgenticStatus,
   AiChartResponse,
   AiCommentaryResponse,
@@ -854,6 +858,19 @@ const liveApi = {
   /** GET /readiness — feature-freeze progress + the 90-day track-record gate
    * (read tier). Each block may be `{available:false, reason}`. */
   getReadiness: () => http<ReadinessResponse>("/readiness"),
+  /** GET /risk/var-es — one-day historical VaR/ES per held position and for
+   * the portfolio (read tier, stored data only, 300 s server cache). */
+  getRiskVarEs: (confidence = 0.95, lookback = 252) =>
+    http<VarEsResponse>(`/risk/var-es?confidence=${confidence}&lookback=${lookback}`),
+  /** GET /validation/pit-coverage — point-in-time fundamentals coverage. */
+  getPitCoverage: () => http<PitCoverageResponse>("/validation/pit-coverage"),
+  /** GET /validation/pit-audit — offline PASS / FAIL / UNVERIFIABLE audit. */
+  getPitAudit: (symbol: string, date: string) =>
+    http<PitAuditResponse>(
+      `/validation/pit-audit?symbol=${encodeURIComponent(symbol)}&date=${encodeURIComponent(date)}`
+    ),
+  /** GET /agentic/holdings — the Agentic account's saved holdings file. */
+  getAgenticHoldings: () => http<AgenticHoldingsResponse>("/agentic/holdings"),
   getAgenticDiscovery: () => http<AgenticDiscovery>("/agentic/discovery"),
   putScanConfig: (req: ScanConfigRequest) =>
     http<ScanConfigResult>("/agentic/scan-config", {

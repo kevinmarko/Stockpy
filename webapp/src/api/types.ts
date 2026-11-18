@@ -3425,6 +3425,145 @@ export interface ReadinessResponse {
   track_record: TrackRecordStatus;
 }
 
+// ---- Phase D2: read-only risk / validation / agentic-holdings routes ----
+
+/** One measured position in GET /risk/var-es. Returns are positive loss
+ *  fractions (0.021 = a 2.1 % one-day loss at the given confidence). */
+export interface VarEsPosition {
+  symbol: string;
+  market_value: number;
+  /** market_value / covered market value (over measured positions only). */
+  weight: number | null;
+  var_return: number;
+  es_return: number;
+  var_dollars: number;
+  es_dollars: number;
+  sample_size: number;
+  tail_count: number;
+  window_start: string | null;
+  window_end: string | null;
+  /** Set when the newest stored bar is older than expected (stale history). */
+  stale_last_bar_date: string | null;
+  /** Set when the newest stored bar is a partial (intraday) bar. */
+  partial_last_bar_date: string | null;
+}
+
+/** A held position VaR/ES could not measure — left out, never zero-filled. */
+export interface VarEsUnavailablePosition {
+  symbol: string;
+  market_value: number | null;
+  reason: string;
+}
+
+export interface VarEsPortfolio {
+  var_return: number;
+  es_return: number;
+  var_dollars: number;
+  es_dollars: number;
+  sample_size: number;
+  tail_count: number;
+  window_start: string | null;
+  window_end: string | null;
+  /** Market value of the measured positions (what the dollars scale by). */
+  covered_market_value: number;
+  total_market_value: number;
+  /** covered / total; null when total is not positive. */
+  coverage_fraction: number | null;
+  n_positions: number;
+  n_included: number;
+}
+
+/** GET /risk/var-es?confidence=&lookback= — read only, 300 s server cache.
+ *  `available:false` keeps `reason`, and may still list measured positions
+ *  when only the portfolio aggregate failed (CONSTRAINT #4). */
+export interface VarEsResponse {
+  available: boolean;
+  reason: string | null;
+  method: string;
+  confidence: number;
+  lookback: number;
+  positions_source: string;
+  /** fetched_at of the stored account snapshot the positions came from. */
+  as_of: string | null;
+  snapshot_age_hours: number | null;
+  computed_at: string;
+  cached: boolean;
+  portfolio: VarEsPortfolio | null;
+  positions: VarEsPosition[];
+  unavailable: VarEsUnavailablePosition[];
+}
+
+export interface PitCoverageRow {
+  symbol: string | null;
+  pit_rows: number | null;
+  earliest_report_date: string | null;
+  latest_report_date: string | null;
+}
+
+/** GET /validation/pit-coverage. `available:false` only when the
+ *  fundamentals_history table cannot be read; an empty table is
+ *  `available:true, rows:[]` with a `reason`. Counts are null when unknown. */
+export interface PitCoverageResponse {
+  available: boolean;
+  reason: string | null;
+  generated_at: string;
+  source: string;
+  n_symbols: number | null;
+  rows_with_report_date: number | null;
+  rows_without_report_date: number | null;
+  rows: PitCoverageRow[];
+}
+
+export type PitAuditVerdict = "PASS" | "FAIL" | "UNVERIFIABLE";
+
+/** GET /validation/pit-audit?symbol=&date= — offline audit of the newest
+ *  cached fundamentals row. A failure to run is UNVERIFIABLE with `error`,
+ *  never a PASS. 422 on a malformed symbol or date. */
+export interface PitAuditResponse {
+  symbol: string;
+  decision_date: string;
+  /** Normally a PitAuditVerdict; typed as string so a new backend value
+   *  renders as-is instead of being coerced. */
+  verdict: PitAuditVerdict | string;
+  passed: boolean;
+  report_date: string | null;
+  report_date_source_key: string | null;
+  fields_checked: string[];
+  reason: string;
+  error: string | null;
+  generated_at: string;
+  source: string;
+}
+
+export interface AgenticHoldingPosition {
+  symbol: string;
+  quantity: number | null;
+  sellable: number | null;
+  average_cost: number | null;
+  current_price: number | null;
+  market_value: number | null;
+  /** False when the daemon's reader would skip this row (see skip_reason). */
+  evaluable: boolean;
+  skip_reason: string | null;
+}
+
+/** GET /agentic/holdings — OUTPUT_DIR/agentic/agentic_holdings.json in full.
+ *  A stale file (>= max_age_hours) is still shown with `stale: true`;
+ *  `used_by_daemon` says whether the daemon still reads it. */
+export interface AgenticHoldingsResponse {
+  available: boolean;
+  reason: string | null;
+  source: string | null;
+  fetched_at: string | null;
+  age_hours: number | null;
+  stale: boolean | null;
+  max_age_hours: number | null;
+  used_by_daemon: boolean;
+  n_positions: number | null;
+  n_evaluable: number | null;
+  positions: AgenticHoldingPosition[];
+}
+
 /**
  * One scan-discovered candidate (output/scan_candidates.json, written by the
  * `.claude/skills/agentic-discovery/` Claude Code skill — this API never

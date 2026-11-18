@@ -15,6 +15,10 @@ import type { StrategyReportCardSnapshot,
   AgenticDiscovery,
   AgenticApprovals,
   ReadinessResponse,
+  VarEsResponse,
+  PitCoverageResponse,
+  PitAuditResponse,
+  AgenticHoldingsResponse,
   AgenticStatus,
   AgentLoopStatus,
   AiChartResponse,
@@ -7552,6 +7556,193 @@ export const MOCK_READINESS: ReadinessResponse = {
 
 /** Both blocks unmeasurable (fresh install: no paper DB table, no start
  * date). Exported for tests of the degraded cockpit rendering. */
+// ---- Phase D2 fixtures: read-only risk / PIT / agentic holdings ----
+// Honest shapes: one position without enough stored history (left out of the
+// portfolio, weights renormalize over the measured two), a partial last bar
+// disclosed, the PIT table with undated rows, a stale-but-used holdings file
+// with one row the daemon would skip.
+
+export const MOCK_VAR_ES: VarEsResponse = {
+  available: true,
+  reason: null,
+  method: "historical",
+  confidence: 0.95,
+  lookback: 252,
+  positions_source: "robinhood_account_snapshot",
+  as_of: "2026-11-18T13:05:00+00:00",
+  snapshot_age_hours: 5.2,
+  computed_at: "2026-11-18T18:17:00+00:00",
+  cached: false,
+  // weights: 6000/10000 and 4000/10000; dollars = return * market value.
+  portfolio: {
+    var_return: 0.0214,
+    es_return: 0.0318,
+    var_dollars: 214.0,
+    es_dollars: 318.0,
+    sample_size: 252,
+    tail_count: 13,
+    window_start: "2025-11-17",
+    window_end: "2026-11-17",
+    covered_market_value: 10000,
+    total_market_value: 11500,
+    coverage_fraction: 10000 / 11500,
+    n_positions: 3,
+    n_included: 2,
+  },
+  positions: [
+    {
+      symbol: "AAPL",
+      market_value: 6000,
+      weight: 0.6,
+      var_return: 0.0231,
+      es_return: 0.0342,
+      var_dollars: 138.6,
+      es_dollars: 205.2,
+      sample_size: 252,
+      tail_count: 13,
+      window_start: "2025-11-17",
+      window_end: "2026-11-17",
+      stale_last_bar_date: null,
+      partial_last_bar_date: null,
+    },
+    {
+      symbol: "MSFT",
+      market_value: 4000,
+      weight: 0.4,
+      var_return: 0.0249,
+      es_return: 0.0361,
+      var_dollars: 99.6,
+      es_dollars: 144.4,
+      sample_size: 252,
+      tail_count: 13,
+      window_start: "2025-11-17",
+      window_end: "2026-11-17",
+      stale_last_bar_date: null,
+      partial_last_bar_date: "2026-11-17",
+    },
+  ],
+  unavailable: [
+    {
+      symbol: "RDDT",
+      market_value: 1500,
+      reason: "insufficient history: 141 stored daily returns, need 252",
+    },
+  ],
+};
+
+export const MOCK_VAR_ES_UNAVAILABLE: VarEsResponse = {
+  ...MOCK_VAR_ES,
+  available: false,
+  reason:
+    "no stored Robinhood account snapshot (positions unknown); the daemon stores one when it reads the account",
+  as_of: null,
+  snapshot_age_hours: null,
+  portfolio: null,
+  positions: [],
+  unavailable: [],
+};
+
+export const MOCK_PIT_COVERAGE: PitCoverageResponse = {
+  available: true,
+  reason: null,
+  generated_at: "2026-11-18T18:17:00+00:00",
+  source: "fundamentals_history (rows with a report_date)",
+  n_symbols: 3,
+  // 18 + 12 + 4 = 34 dated rows.
+  rows_with_report_date: 34,
+  rows_without_report_date: 9,
+  rows: [
+    { symbol: "AAPL", pit_rows: 18, earliest_report_date: "2022-07-28", latest_report_date: "2026-10-30" },
+    { symbol: "MSFT", pit_rows: 12, earliest_report_date: "2023-10-24", latest_report_date: "2026-10-28" },
+    { symbol: "NVDA", pit_rows: 4, earliest_report_date: "2025-11-19", latest_report_date: "2026-08-27" },
+  ],
+};
+
+export const MOCK_PIT_COVERAGE_UNAVAILABLE: PitCoverageResponse = {
+  available: false,
+  reason: "fundamentals_history unreadable (OperationalError)",
+  generated_at: "2026-11-18T18:17:00+00:00",
+  source: "fundamentals_history (rows with a report_date)",
+  n_symbols: null,
+  rows_with_report_date: null,
+  rows_without_report_date: null,
+  rows: [],
+};
+
+/** The mock audits only symbols in MOCK_PIT_COVERAGE; anything else is
+ *  UNVERIFIABLE with a reason, as the backend does with no cached row. */
+export function mockPitAudit(symbol: string, date: string): PitAuditResponse {
+  const sym = symbol.trim().toUpperCase();
+  const row = MOCK_PIT_COVERAGE.rows.find((r) => r.symbol === sym);
+  const base: PitAuditResponse = {
+    symbol: sym,
+    decision_date: date,
+    verdict: "UNVERIFIABLE",
+    passed: false,
+    report_date: null,
+    report_date_source_key: null,
+    fields_checked: [],
+    reason: `no cached fundamentals row for ${sym}`,
+    error: null,
+    generated_at: new Date().toISOString(),
+    source: "newest cached fundamentals_history row (offline)",
+  };
+  if (!row || !row.latest_report_date) return base;
+  const fields = ["revenue", "eps", "free_cash_flow"];
+  if (row.latest_report_date <= date) {
+    return {
+      ...base,
+      verdict: "PASS",
+      passed: true,
+      report_date: row.latest_report_date,
+      report_date_source_key: "acceptedDate",
+      fields_checked: fields,
+      reason: `report_date ${row.latest_report_date} is on or before ${date}`,
+    };
+  }
+  return {
+    ...base,
+    verdict: "FAIL",
+    report_date: row.latest_report_date,
+    report_date_source_key: "acceptedDate",
+    fields_checked: fields,
+    reason: `report_date ${row.latest_report_date} is after decision date ${date} (lookahead)`,
+  };
+}
+
+export const MOCK_AGENTIC_HOLDINGS: AgenticHoldingsResponse = {
+  available: true,
+  reason: "holdings are 96.0 h old: at the 96 h limit",
+  source: "rh-risk-manager",
+  fetched_at: "2026-11-14T18:17:00+00:00",
+  age_hours: 96.0,
+  stale: true,
+  max_age_hours: 96,
+  used_by_daemon: true,
+  n_positions: 3,
+  n_evaluable: 2,
+  positions: [
+    { symbol: "AMD", quantity: 4, sellable: 4, average_cost: 141.2, current_price: 152.4, market_value: 609.6, evaluable: true, skip_reason: null },
+    { symbol: "PLTR", quantity: 10, sellable: 10, average_cost: 61.05, current_price: 58.3, market_value: 583.0, evaluable: true, skip_reason: null },
+    { symbol: "SOFI", quantity: 25, sellable: 25, average_cost: null, current_price: 14.1, market_value: 352.5, evaluable: false, skip_reason: "no average_cost" },
+  ],
+};
+
+export const MOCK_AGENTIC_HOLDINGS_UNAVAILABLE: AgenticHoldingsResponse = {
+  available: false,
+  reason: "no Agentic holdings file yet (the rh-* agents write it each cycle and the Reviewer daily)",
+  source: null,
+  fetched_at: null,
+  age_hours: null,
+  stale: null,
+  max_age_hours: 96,
+  used_by_daemon: false,
+  n_positions: null,
+  n_evaluable: null,
+  positions: [],
+};
+
+
 export const MOCK_READINESS_UNAVAILABLE: ReadinessResponse = {
   generated_at: "2026-11-18T16:30:00+00:00",
   freeze: {
@@ -11403,6 +11594,22 @@ export const mockApi = {
 
   async getReadiness(): Promise<ReadinessResponse> {
     return delay({ ...MOCK_READINESS, generated_at: new Date().toISOString() });
+  },
+
+  async getRiskVarEs(confidence = 0.95, lookback = 252): Promise<VarEsResponse> {
+    return delay({ ...MOCK_VAR_ES, confidence, lookback, computed_at: new Date().toISOString() });
+  },
+
+  async getPitCoverage(): Promise<PitCoverageResponse> {
+    return delay({ ...MOCK_PIT_COVERAGE, generated_at: new Date().toISOString() });
+  },
+
+  async getPitAudit(symbol: string, date: string): Promise<PitAuditResponse> {
+    return delay(mockPitAudit(symbol, date));
+  },
+
+  async getAgenticHoldings(): Promise<AgenticHoldingsResponse> {
+    return delay(MOCK_AGENTIC_HOLDINGS);
   },
 
   async getAgenticDiscovery(): Promise<AgenticDiscovery> {
