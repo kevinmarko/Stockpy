@@ -18,22 +18,22 @@ describe("VarEsCard", () => {
     vi.spyOn(api, "getRiskVarEs").mockResolvedValue(MOCK_VAR_ES);
     render(<VarEsCard />);
 
-    expect(await screen.findByTestId("var-es-portfolio-var")).toHaveTextContent("2.14% · $214.00");
-    expect(screen.getByTestId("var-es-portfolio-es")).toHaveTextContent("3.18% · $318.00");
+    expect(await screen.findByTestId("var-es-portfolio-var")).toHaveTextContent("1.98% · $653.50");
+    expect(screen.getByTestId("var-es-portfolio-es")).toHaveTextContent("2.91% · $960.45");
     expect(screen.getByTestId("var-es-coverage")).toHaveTextContent(
-      "Measured $10,000.00 of $11,500.00 held (87%) — 2 of 3 positions."
+      "Measured $33,005.20 of $38,021.20 held (87%) — 5 of 6 positions."
     );
     const table = screen.getByTestId("var-es-positions");
     expect(within(table).getByText("AAPL")).toBeInTheDocument();
     expect(within(table).getByText("MSFT")).toBeInTheDocument();
     // Short-history position: listed with its reason, never as $0 VaR.
     const notMeasured = screen.getByTestId("var-es-not-measured");
-    expect(within(notMeasured).getByText("RDDT")).toBeInTheDocument();
+    expect(within(notMeasured).getByText("DUK")).toBeInTheDocument();
     expect(within(notMeasured).getByText(/insufficient history: 141 stored daily returns/)).toBeInTheDocument();
-    expect(within(table).queryByText("RDDT")).toBeNull();
-    // Partial last bar disclosed for MSFT.
-    expect(screen.getByTestId("var-es-bar-disclosure")).toHaveTextContent(/MSFT.*2026-11-17.*partial/);
-    expect(screen.getByTestId("var-es-provenance")).toHaveTextContent(/5\.2 h old/);
+    expect(within(table).queryByText("DUK")).toBeNull();
+    // Partial last bar disclosed for NVDA.
+    expect(screen.getByTestId("var-es-bar-disclosure")).toHaveTextContent(/NVDA.*2026-11-17.*partial/);
+    expect(screen.getByTestId("var-es-provenance")).toHaveTextContent(/1\.0 h old/);
     // Plain-words explanation is on the card itself, not only in a tooltip.
     expect(screen.getByText(/VaR is the loss a bad day should stay under/)).toBeInTheDocument();
   });
@@ -48,7 +48,7 @@ describe("VarEsCard", () => {
     await waitFor(() => expect(spy).toHaveBeenLastCalledWith(0.99, 252));
     expect(await screen.findByText("1-day VaR (99%)")).toBeInTheDocument();
     // The mock's 99 % book is deeper than its 95 % one (not the same figures relabelled).
-    expect(await screen.findByTestId("var-es-portfolio-var")).toHaveTextContent("3.47% · $347.00");
+    expect(await screen.findByTestId("var-es-portfolio-var")).toHaveTextContent("3.22% · $1,062.77");
   });
 
   it("available:false shows the reason and no number at all", async () => {

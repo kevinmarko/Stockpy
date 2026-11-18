@@ -7625,93 +7625,102 @@ export const MOCK_READINESS: ReadinessResponse = {
 // disclosed, the PIT table with undated rows, a stale-but-used holdings file
 // with one row the daemon would skip.
 
-export const MOCK_VAR_ES: VarEsResponse = {
-  available: true,
-  reason: null,
-  method: "historical",
-  confidence: 0.95,
-  lookback: 252,
-  positions_source: "robinhood_account_snapshot",
-  as_of: "2026-11-18T13:05:00+00:00",
-  snapshot_age_hours: 5.2,
-  computed_at: "2026-11-18T18:17:00+00:00",
-  cached: false,
-  // weights: 6000/10000 and 4000/10000; dollars = return * market value.
-  portfolio: {
-    var_return: 0.0214,
-    es_return: 0.0318,
-    var_dollars: 214.0,
-    es_dollars: 318.0,
-    sample_size: 252,
-    tail_count: 13,
-    window_start: "2025-11-17",
-    window_end: "2026-11-17",
-    covered_market_value: 10000,
-    total_market_value: 11500,
-    coverage_fraction: 10000 / 11500,
-    n_positions: 3,
-    n_included: 2,
-  },
-  positions: [
-    {
-      symbol: "AAPL",
-      market_value: 6000,
-      weight: 0.6,
-      var_return: 0.0231,
-      es_return: 0.0342,
-      var_dollars: 138.6,
-      es_dollars: 205.2,
-      sample_size: 252,
-      tail_count: 13,
-      window_start: "2025-11-17",
-      window_end: "2026-11-17",
-      stale_last_bar_date: null,
-      partial_last_bar_date: null,
-    },
-    {
-      symbol: "MSFT",
-      market_value: 4000,
-      weight: 0.4,
-      var_return: 0.0249,
-      es_return: 0.0361,
-      var_dollars: 99.6,
-      es_dollars: 144.4,
-      sample_size: 252,
-      tail_count: 13,
-      window_start: "2025-11-17",
-      window_end: "2026-11-17",
-      stale_last_bar_date: null,
-      partial_last_bar_date: "2026-11-17",
-    },
-  ],
-  unavailable: [
-    {
-      symbol: "RDDT",
-      market_value: 1500,
-      reason: "insufficient history: 141 stored daily returns, need 252",
-    },
-  ],
+/**
+ * GET /risk/var-es in mock mode, built from the SAME book as PORTFOLIO (and
+ * mockDataAccount), so the risk card and the positions table agree. DUK has
+ * too little stored history and is left out (graduated degrade: weights
+ * renormalize over the measured five; coverage < 100 %). NVDA's newest bar is
+ * a mid-session partial. Per-symbol one-day loss fractions are fixed
+ * illustrative values; every dollar figure is return x market value, as in
+ * pilots/var_es.py. 99 % uses deeper losses and a thinner tail so switching
+ * the selector shows a different number, not the 95 % figures relabelled.
+ */
+const MOCK_VAR_ES_RETURNS: Record<string, { 0.95: [number, number]; 0.99: [number, number] }> = {
+  // symbol: { conf: [var_return, es_return] }
+  AAPL: { 0.95: [0.0231, 0.0342], 0.99: [0.0372, 0.0488] },
+  MSFT: { 0.95: [0.0219, 0.0321], 0.99: [0.0351, 0.0463] },
+  NVDA: { 0.95: [0.0412, 0.0598], 0.99: [0.0655, 0.0841] },
+  V: { 0.95: [0.0168, 0.0247], 0.99: [0.0274, 0.0362] },
+  COST: { 0.95: [0.0177, 0.0262], 0.99: [0.0289, 0.0388] },
 };
+// Portfolio-level losses sit below the weighted average of the members
+// (diversification), as a real historical portfolio VaR does.
+const MOCK_VAR_ES_PORTFOLIO_RETURNS = { 0.95: [0.0198, 0.0291], 0.99: [0.0322, 0.0427] } as const;
+const MOCK_VAR_ES_SHORT_HISTORY: Record<string, number> = { DUK: 141 };
 
-/** The same book at 99 % confidence: deeper losses, a thinner tail (about 1 %
- *  of 252 returns), so switching the confidence selector in mock mode shows a
- *  different, larger number rather than the 95 % figures relabelled. */
-export const MOCK_VAR_ES_99: VarEsResponse = {
-  ...MOCK_VAR_ES,
-  confidence: 0.99,
-  portfolio: {
-    ...MOCK_VAR_ES.portfolio!,
-    var_return: 0.0347,
-    es_return: 0.0452,
-    var_dollars: 347.0,
-    es_dollars: 452.0,
-    tail_count: 3,
-  },
-  positions: [
-    { ...MOCK_VAR_ES.positions[0], var_return: 0.0372, es_return: 0.0488, var_dollars: 223.2, es_dollars: 292.8, tail_count: 3 },
-    { ...MOCK_VAR_ES.positions[1], var_return: 0.0391, es_return: 0.0506, var_dollars: 156.4, es_dollars: 202.4, tail_count: 3 },
-  ],
-};
+function buildMockVarEs(confidence: 0.95 | 0.99): VarEsResponse {
+  const lookback = 252;
+  // Observations at or below the quantile in 252 returns.
+  const tail = confidence === 0.99 ? 3 : 13;
+  // Positions with a positive market value (the backend lists the rest as
+  // unavailable; the mock book has none).
+  const book = PORTFOLIO.positions.flatMap((p) =>
+    p.market_value != null && p.market_value > 0
+      ? [{ symbol: p.symbol, market_value: p.market_value }]
+      : []
+  );
+  const measured = book.filter((p) => MOCK_VAR_ES_RETURNS[p.symbol]);
+  const covered = measured.reduce((s, p) => s + p.market_value, 0);
+  const total = book.reduce((s, p) => s + p.market_value, 0);
+  const positions = measured.map((p) => {
+    const [v, e] = MOCK_VAR_ES_RETURNS[p.symbol][confidence];
+    return {
+      symbol: p.symbol,
+      market_value: p.market_value,
+      weight: p.market_value / covered,
+      var_return: v,
+      es_return: e,
+      var_dollars: v * p.market_value,
+      es_dollars: e * p.market_value,
+      sample_size: lookback,
+      tail_count: tail,
+      window_start: "2025-11-17",
+      window_end: "2026-11-17",
+      stale_last_bar_date: null,
+      partial_last_bar_date: p.symbol === "NVDA" ? "2026-11-17" : null,
+    };
+  });
+  const unavailable = book
+    .filter((p) => !MOCK_VAR_ES_RETURNS[p.symbol])
+    .map((p) => ({
+      symbol: p.symbol,
+      market_value: p.market_value,
+      reason: `insufficient history: ${MOCK_VAR_ES_SHORT_HISTORY[p.symbol] ?? 0} stored daily returns, need ${lookback}`,
+    }));
+  const [pv, pe] = MOCK_VAR_ES_PORTFOLIO_RETURNS[confidence];
+  return {
+    available: true,
+    reason: null,
+    method: "historical",
+    confidence,
+    lookback,
+    positions_source: "robinhood_account_snapshot",
+    as_of: PORTFOLIO.fetched_at,
+    snapshot_age_hours: PORTFOLIO.age_hours ?? null,
+    computed_at: new Date().toISOString(),
+    cached: false,
+    portfolio: {
+      var_return: pv,
+      es_return: pe,
+      var_dollars: pv * covered,
+      es_dollars: pe * covered,
+      sample_size: lookback,
+      tail_count: tail,
+      window_start: "2025-11-17",
+      window_end: "2026-11-17",
+      covered_market_value: covered,
+      total_market_value: total,
+      coverage_fraction: covered / total,
+      n_positions: positions.length + unavailable.length,
+      n_included: positions.length,
+    },
+    positions,
+    unavailable,
+  };
+}
+
+export const MOCK_VAR_ES: VarEsResponse = buildMockVarEs(0.95);
+export const MOCK_VAR_ES_99: VarEsResponse = buildMockVarEs(0.99);
 
 export const MOCK_VAR_ES_UNAVAILABLE: VarEsResponse = {
   ...MOCK_VAR_ES,
