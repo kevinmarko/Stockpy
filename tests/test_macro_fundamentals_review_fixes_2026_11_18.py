@@ -18,11 +18,25 @@ the code under test. The FRED fake models FRED's ordering (ascending unless
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pandas as pd
 import pytest
 
+import data_engine
 from macro_engine import MacroEngine
 from settings import settings
+
+#: Pinned "now" for the FRED staleness bound (data_engine.
+#: FRED_MAX_OBSERVATION_AGE_DAYS, folded in by the merge with #1186): the
+#: UNRATE fixtures end 2026-10-01, which the 100-day monthly bound would
+#: reject from 2027-01-10 on. Pinning keeps the production bound intact.
+PINNED_NOW = datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _pin_now(monkeypatch):
+    monkeypatch.setattr(data_engine, "_utc_now", lambda: PINNED_NOW)
 
 
 class _OrderFaithfulFred:
@@ -80,7 +94,9 @@ class TestSahmFromUnrateMatchesTheDefinition:
         value, used_fallback = _engine_for(values)._calculate_sahm_rule_detailed()
 
         assert used_fallback is False
-        assert value == pytest.approx(expected)
+        # Rounded to FRED's published two decimals (macro_engine.SAHM_DECIMALS,
+        # PR #1186 review F1).
+        assert value == round(expected, 2) == 0.73
 
     def test_a_definition_reading_above_the_threshold_classifies_recession(self):
         values = [3.0] * 3 + [4.1] * 13

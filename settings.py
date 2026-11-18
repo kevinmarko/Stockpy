@@ -209,8 +209,8 @@ class Settings(BaseSettings):
             "docs/known_issues/data_pipeline_fred_unbounded_timeout_stall.md). "
             "Mirrors FMP_TIMEOUT_SECONDS' per-request scope, NOT "
             "FMP_MAX_SECONDS_PER_CYCLE's whole-cycle budget -- "
-            "fetch_macro_history() issues 8 series calls, so its worst case is "
-            "8x this value."
+            "fetch_macro_history() issues 9 series calls (8 required + the "
+            "optional SAHMREALTIME), so its worst case is 9x this value."
         ),
     )
     PAPER_TRADING: bool = Field(

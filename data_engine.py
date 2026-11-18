@@ -11,6 +11,7 @@ It provides both the live DataEngine and the deterministic MockDataEngine.
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import socket
 import pandas as pd
 import numpy as np
@@ -41,11 +42,153 @@ def _iso_date_or_none(value: Any) -> Optional[str]:
 
 
 def _observation_date(series: Any) -> Optional[str]:
-    """The index date of a FRED series' last observation, or None."""
+    """The index date of a FRED series' last observation, or None.
+
+    None unless the index is a real ``DatetimeIndex``: a positional index is
+    not a date, and ``pd.Timestamp(2)`` would read as 1970-01-01 (never guess).
+    """
     try:
+        if not isinstance(series.index, pd.DatetimeIndex):
+            return None
         return _iso_date_or_none(series.index[-1])
     except Exception:
         return None
+
+
+#: How many of a FRED series' most recent observations the current-snapshot
+#: read asks for. FRED marks a missing observation with "." (fredapi turns it
+#: into NaN): a market holiday for the daily series, or a skipped release
+#: such as UNRATE's October 2025 gap. Ten is enough to step past those to the
+#: newest real reading.
+FRED_SNAPSHOT_WINDOW = 10
+
+#: Oldest a current-snapshot FRED reading may be, in calendar days (UTC date
+#: of the read minus the observation's date), before it counts as NO reading.
+#: A paused or discontinued series keeps serving its last value forever, and
+#: ``fred_latest_observation`` would otherwise hand that value to the
+#: kill switch as if it were current. A stale reading is handled exactly like
+#: "no finite observation": a snapshot key degrades to its placeholder and is
+#: reported fabricated, SAHMREALTIME falls to the UNRATE computation.
+#:
+#: The ages are deliberately generous so normal publication lags never trip:
+#:
+#: * Daily series (T10Y2Y, BAMLH0A0HYM2, VIXCLS) -- 10 days. FRED posts them
+#:   one to two business days behind. The longest normal gap is a holiday
+#:   weekend (Friday or Monday holiday: 3 missing days) read before the next
+#:   post arrives, about 5-6 days; Christmas and New Year fall a week apart
+#:   so they never stack into one longer gap. 10 days leaves several days of
+#:   margin and still catches a series that has stopped within two weeks.
+#: * Monthly series (UNRATE, SAHMREALTIME) -- 100 days. The observation is
+#:   dated the 1st of its reference month and published with the jobs report
+#:   about 5 weeks later, so just before the next release the newest value is
+#:   normally 65-67 days old (worst case ~68). A 75-day bound would leave
+#:   only ~8 days of margin: one delayed BLS release (the October 2025
+#:   shutdown skip) would force SAHMREALTIME and the manual UNRATE path to
+#:   their fallback and the kill switch on for weeks over data merely a few
+#:   weeks late. 100 days (~68 + a one-month release slip) tolerates that and
+#:   still rejects a series that has really stopped.
+#:
+#: Gaps beyond these (a discontinued series, a release missing for months)
+#: are exactly what this bound is for: the reading is not current, so it is
+#: not used. A fail-closed safety bound, not a tunable setting.
+FRED_MAX_OBSERVATION_AGE_DAYS: Dict[str, int] = {
+    'T10Y2Y': 10,
+    'BAMLH0A0HYM2': 10,
+    'VIXCLS': 10,
+    'UNRATE': 100,
+    'SAHMREALTIME': 100,
+}
+
+
+#: The FRED series ``DataEngine.fetch_macro_history()`` fetches, in column
+#: order. They are also exactly what the ``HistoricalStore`` macro cache holds:
+#: its one writer (``HistoricalStore._upsert_macro``, called from
+#: ``get_macro``'s top-up) stores the columns of that method's frame. A reader
+#: of the cache (``execution/macro_snapshot.py``) may only read series in this
+#: tuple; ``tests/test_macro_snapshot.py`` pins that.
+#:
+#: SAHMREALTIME (2026-11-18, PR #1186 review F2) is cached so the cache read
+#: can use FRED's PUBLISHED Sahm value: FRED publishes it across the
+#: unpublished October 2025 UNRATE month, while a Sahm derived from cached
+#: UNRATE is NaN for every 15-month window holding that gap (through
+#: 2026-12). It is an optional column (``FRED_MACRO_HISTORY_OPTIONAL_SERIES``)
+#: and every consumer selects columns by name, so it changes nothing else
+#: (``tests/test_data_engine_macro_history.py``).
+FRED_MACRO_HISTORY_SERIES: Tuple[str, ...] = (
+    'VIXCLS', 'T10Y2Y', 'BAMLH0A0HYM2', 'BAA10Y', 'UNRATE', 'T10YIE',
+    'BAMLC0A0CM', 'FEDFUNDS', 'SAHMREALTIME',
+)
+
+#: Series in ``FRED_MACRO_HISTORY_SERIES`` whose fetch failure must not cost
+#: the frame its other columns. ``fetch_macro_history`` is otherwise
+#: all-or-nothing (one failed series -> the empty frame), and the HMM's
+#: features and the validation adapters predate SAHMREALTIME: a FRED hiccup on
+#: the one series only the cache's Sahm read uses must not blank them. A
+#: failed optional series is left OUT of the frame (no NaN column), so the
+#: rows already cached for it are kept rather than overwritten with NULL, and
+#: they age out through ``FRED_MAX_OBSERVATION_AGE_DAYS`` like any stale read.
+FRED_MACRO_HISTORY_OPTIONAL_SERIES: FrozenSet[str] = frozenset({'SAHMREALTIME'})
+
+
+def _utc_now() -> datetime:
+    """The current time, timezone-aware UTC (one place tests can pin)."""
+    return datetime.now(timezone.utc)
+
+
+def _utc_date(now: Optional[Any] = None):
+    """The UTC calendar date of ``now`` (default: the current time).
+
+    A naive datetime is taken to be UTC already; a plain ``date`` is used
+    as-is.
+    """
+    if now is None:
+        now = _utc_now()
+    if isinstance(now, datetime):
+        if now.tzinfo is not None:
+            now = now.astimezone(timezone.utc)
+        return now.date()
+    return pd.Timestamp(now).date()
+
+
+def fred_observation_is_stale(
+    series_id: str, as_of: Optional[str], *, now: Optional[Any] = None,
+    max_age_days: Optional[int] = None,
+) -> bool:
+    """True when a FRED observation dated ``as_of`` is too old to be current.
+
+    ``max_age_days`` defaults to ``FRED_MAX_OBSERVATION_AGE_DAYS[series_id]``;
+    a series with no bound there is never stale. With a bound, an undatable
+    observation (``as_of`` None or unparseable) counts as stale: it cannot be
+    shown to be current (fail closed). Real fredapi responses are always
+    dated, so this only rejects malformed input.
+    """
+    if max_age_days is None:
+        max_age_days = FRED_MAX_OBSERVATION_AGE_DAYS.get(series_id)
+    if max_age_days is None:
+        return False
+    observed = _iso_date_or_none(as_of)
+    if observed is None:
+        return True
+    age_days = (_utc_date(now) - pd.Timestamp(observed).date()).days
+    return age_days > int(max_age_days)
+
+
+@dataclass(frozen=True)
+class MacroRawSnapshot:
+    """One current-snapshot macro read, with its own bookkeeping.
+
+    ``values`` is the dict ``fetch_macro_raw()`` returns; ``fabricated_keys``
+    are the keys of ``values`` holding a placeholder rather than a real
+    reading; ``as_of`` maps each key to the ISO date of the observation its
+    value came from (None for a placeholder). All three come from the same
+    fetch, so a caller reading them never pairs one fetch's values with
+    another fetch's flags or dates, which the ``last_macro_raw_*`` instance
+    attributes on a shared engine cannot promise.
+    """
+
+    values: Dict[str, Any]
+    fabricated_keys: FrozenSet[str] = frozenset()
+    as_of: Dict[str, Optional[str]] = field(default_factory=dict)
 
 
 @contextmanager
@@ -97,16 +240,28 @@ def fred_series(fred: Any, series_id: str, **kwargs: Any) -> pd.Series:
     return series.sort_index()
 
 
-def fred_latest_observation(fred: Any, series_id: str, n: int = 10) -> Tuple[float, Optional[str]]:
-    """The newest finite observation of a FRED series and its ISO date.
+class FredNoCurrentObservation(ValueError):
+    """``fred_latest_observation`` found no usable reading: no finite value
+    in the window, or the newest finite one is older than the series'
+    ``FRED_MAX_OBSERVATION_AGE_DAYS`` bound (or undated). A ``ValueError``
+    subclass, so every caller that catches ``ValueError``/``Exception`` fails
+    closed the same way for both cases."""
 
-    2026-11-18 fix (data-pipeline review): FRED's ``series/observations``
-    endpoint defaults to ``sort_order=asc`` with ``limit`` capping the
-    response from the OLDEST end, and fredapi 0.5.2's ``get_series`` forwards
-    extra kwargs straight into that request and builds its ``pd.Series`` in
-    response order. So ``get_series(id, limit=1)`` -- what the macro snapshot
-    used to call -- returns the series' first-ever observation (T10Y2Y 1976,
-    UNRATE 1948, SAHMREALTIME 1959), not the latest one.
+
+def fred_latest_observation(
+    fred: Any, series_id: str, n: int = FRED_SNAPSHOT_WINDOW, *,
+    now: Optional[Any] = None, max_age_days: Optional[int] = None,
+) -> Tuple[float, Optional[str]]:
+    """The newest finite, current observation of a FRED series and its ISO date.
+
+    2026-11-18 fix (data-pipeline review, #1185): FRED's
+    ``series/observations`` endpoint defaults to ``sort_order=asc`` with
+    ``limit`` capping the response from the OLDEST end, and fredapi 0.5.2's
+    ``get_series`` forwards extra kwargs straight into that request and
+    builds its ``pd.Series`` in response order. So ``get_series(id, limit=1)``
+    -- what the macro snapshot used to call -- returns the series'
+    first-ever observation (T10Y2Y 1976, UNRATE 1948, SAHMREALTIME 1959),
+    not the latest one.
 
     This asks for the newest ``n`` rows (``sort_order='desc', limit=n``),
     which arrive newest-FIRST, then drops non-finite values (an unpublished
@@ -116,10 +271,20 @@ def fred_latest_observation(fred: Any, series_id: str, n: int = 10) -> Tuple[flo
     release fall back to the previous real observation; the returned date is
     that observation's own date, never the request date.
 
-    Raises ``ValueError`` when no finite value is in the window (never a
-    NaN reading or a placeholder), and whatever ``fred.get_series`` raises.
-    Bounded by ``settings.FRED_REQUEST_TIMEOUT_SECONDS`` via ``fred_series``
-    (fredapi has no timeout of its own; see ``_bounded_fred_timeout``).
+    Staleness bound (#1186 follow-up): a paused or discontinued series keeps
+    serving its last value forever, so the newest finite observation must
+    also be no older than ``max_age_days`` calendar days (default
+    ``FRED_MAX_OBSERVATION_AGE_DAYS[series_id]``; a series with no bound
+    there is never stale), compared as UTC dates against ``now`` (default
+    the current time, via ``_utc_now``). With a bound, an undatable
+    observation counts as stale (fail closed).
+
+    Raises ``FredNoCurrentObservation`` (a ``ValueError``) when no finite
+    value is in the window or the newest one is stale -- never a NaN
+    reading, a stale reading or a placeholder -- and whatever
+    ``fred.get_series`` raises. Bounded by
+    ``settings.FRED_REQUEST_TIMEOUT_SECONDS`` via ``fred_series`` (fredapi
+    has no timeout of its own; see ``_bounded_fred_timeout``).
     """
     # The desc window arrives newest-first; fred_series sorts it ascending
     # (and the sort below keeps that true whatever fred_series does).
@@ -127,10 +292,19 @@ def fred_latest_observation(fred: Any, series_id: str, n: int = 10) -> Tuple[flo
     values = pd.to_numeric(pd.Series(raw), errors='coerce')
     window = values[np.isfinite(values.to_numpy(dtype=float))].sort_index()
     if window.empty:
-        raise ValueError(
+        raise FredNoCurrentObservation(
             f"FRED {series_id}: no finite observation among the latest {n} rows"
         )
-    return float(window.iloc[-1]), _observation_date(window)
+    as_of = _observation_date(window)
+    if fred_observation_is_stale(series_id, as_of, now=now, max_age_days=max_age_days):
+        bound = (max_age_days if max_age_days is not None
+                 else FRED_MAX_OBSERVATION_AGE_DAYS.get(series_id))
+        raise FredNoCurrentObservation(
+            f"FRED {series_id}: newest finite observation ({as_of or 'undated'}) "
+            f"is older than the {bound}-day maximum age as of "
+            f"{_utc_date(now).isoformat()} UTC -- treated as no reading"
+        )
+    return float(window.iloc[-1]), as_of
 
 
 # =============================================================================
@@ -147,12 +321,33 @@ class IDataProvider(ABC):
         """Fetches raw macroeconomic indicators (e.g., FRED indicators)."""
         pass
 
+    def fetch_macro_raw_snapshot(self) -> "MacroRawSnapshot":
+        """``fetch_macro_raw()`` plus the fabricated keys and observation
+        dates of that same read, as one ``MacroRawSnapshot``.
+
+        Default for providers that only implement ``fetch_macro_raw()``: it
+        reads the optional ``last_macro_raw_fabricated_keys`` /
+        ``last_macro_raw_as_of`` attributes right after the call (empty when
+        a provider has neither). ``DataEngine`` and ``MockDataEngine``
+        override it so the snapshot never depends on those attributes.
+        """
+        values = self.fetch_macro_raw()
+        fabricated = getattr(self, "last_macro_raw_fabricated_keys", frozenset())
+        as_of = getattr(self, "last_macro_raw_as_of", None)
+        return MacroRawSnapshot(
+            values=values,
+            fabricated_keys=frozenset(fabricated or ()),
+            as_of=dict(as_of) if isinstance(as_of, dict) else {},
+        )
+
     @abstractmethod
     def fetch_macro_history(self) -> pd.DataFrame:
-        """Fetches historical daily macro series (VIXCLS, T10Y2Y) for regime models
+        """Fetches historical macro series (at least VIXCLS, T10Y2Y; the real
+        engine fetches ``FRED_MACRO_HISTORY_SERIES``) for regime models
         (e.g. regime/hmm_regime.py) that need an expanding-window time series rather
-        than a single current snapshot. Returns an empty DataFrame (never fabricated
-        defaults) when the underlying source is unavailable."""
+        than a single current snapshot. Consumers select columns by name.
+        Returns an empty DataFrame (never fabricated defaults) when the
+        underlying source is unavailable."""
         pass
 
     @abstractmethod
@@ -265,13 +460,13 @@ class DataEngine(IDataProvider):
         Pulls macroeconomic indices from FRED (unchanged, still the primary,
         higher-quality unrevised-vintage source where it works).
 
-        Thin, byte-identical delegate over fetch_macro_raw_detailed() -- kept
+        Thin, byte-identical delegate over fetch_macro_raw_snapshot() -- kept
         for every existing caller/test that only wants the plain dict. See
         fetch_macro_raw_detailed()'s docstring for the fabrication-tracking
         this method's callers may want (self.last_macro_raw_fabricated_keys
         is set as a side effect of this call too).
         """
-        return self.fetch_macro_raw_detailed()[0]
+        return self.fetch_macro_raw_snapshot().values
 
     def fetch_macro_raw_detailed(self) -> Tuple[Dict[str, Any], FrozenSet[str]]:
         """Same computation as fetch_macro_raw, but also reports which of the
@@ -291,119 +486,151 @@ class DataEngine(IDataProvider):
         the result) can still recover this signal afterward via
         getattr(de, "last_macro_raw_fabricated_keys", frozenset()).
 
-        When settings.FMP_MACRO_ENABLED is True (default False -- a complete
-        no-op) AND the FRED snapshot above could not be produced at all, this
-        falls back to data/fmp_macro.py's fetch_treasury_curve /
-        fetch_unemployment_rate for T10Y2Y and UNRATE ONLY -- never for
-        VIXCLS or BAMLH0A0HYM2, which have no FMP Starter-plan equivalent and
-        stay FRED-only-or-fabricated-constant exactly as before. Only when
-        BOTH FRED and (if enabled) FMP fail to improve on the hardcoded
-        snapshot does that fabricated dict apply, and that case is logged at
-        WARNING (CONSTRAINT #4 known exception, last resort).
+        Thin delegate over fetch_macro_raw_snapshot(), which also carries
+        the observation dates and is the race-free way to read all three.
         """
-        fred_result: Optional[Dict[str, Any]] = None
-        fred_as_of: Dict[str, Optional[str]] = {}
-        vix_fabricated = False
+        snapshot = self.fetch_macro_raw_snapshot()
+        return snapshot.values, snapshot.fabricated_keys
+
+    def fetch_macro_raw_snapshot(self) -> MacroRawSnapshot:
+        """The current FRED macro snapshot with its fabricated keys and
+        observation dates, all from this one read (see ``MacroRawSnapshot``).
+
+        Each FRED series is read with ``fred_latest_observation``: the
+        newest finite observation among the most recent
+        ``FRED_SNAPSHOT_WINDOW``, dated by that observation, and no older
+        than ``FRED_MAX_OBSERVATION_AGE_DAYS``. A series that errors, returns
+        no finite observation, or only a stale one counts as a failed fetch
+        of THAT series only (per-key degrade), never as a NaN or stale
+        reading: the other series keep their real readings.
+
+        When settings.FMP_MACRO_ENABLED is True (default False -- a complete
+        no-op), a T10Y2Y or UNRATE that FRED could not serve falls back to
+        data/fmp_macro.py's fetch_treasury_curve / fetch_unemployment_rate
+        -- never VIXCLS or BAMLH0A0HYM2, which have no FMP Starter-plan
+        equivalent and stay FRED-only-or-fabricated-constant exactly as
+        before. A key neither source serves gets its
+        ``_MACRO_HARDCODED_FALLBACK`` placeholder, is reported fabricated
+        with as-of None, and is logged at WARNING (CONSTRAINT #4 known
+        exception, last resort). A total FRED outage produces the same
+        result it always has.
+
+        Also sets ``self.last_macro_raw_fabricated_keys`` /
+        ``self.last_macro_raw_as_of`` for callers that still read them.
+        """
+        snapshot = self._compute_macro_raw_snapshot()
+        self.last_macro_raw_fabricated_keys = snapshot.fabricated_keys
+        self.last_macro_raw_as_of = dict(snapshot.as_of)
+        return snapshot
+
+    def _compute_macro_raw_snapshot(self) -> MacroRawSnapshot:
+        """The computation behind fetch_macro_raw_snapshot(); touches no
+        instance state.
+
+        Per-key degrade: each series is read on its own, so one series that
+        errors, has no finite observation, or is stale costs only its own
+        key. That key gets the FMP attempt (T10Y2Y / UNRATE, flag on only),
+        else its ``_MACRO_HARDCODED_FALLBACK`` placeholder, reported
+        fabricated with as-of None; every other key keeps its real reading.
+        A total FRED outage therefore still produces exactly the old result:
+        the full hardcoded dict (flag off) or FMP's T10Y2Y / UNRATE over it
+        (flag on), with the same keys fabricated.
+        """
+        order = tuple(self._MACRO_HARDCODED_FALLBACK)  # T10Y2Y, OAS, UNRATE, VIX
+        values: Dict[str, float] = {}
+        as_of: Dict[str, Optional[str]] = {}
         if not self.fred:
             logger.warning("FRED API not initialized. Returning baseline defaults.")
         else:
-            try:
-                # Yield Curve, OAS Corporate Spread, Unemployment, VIX -- the
-                # NEWEST finite observation of each (2026-11-18 fix: the old
-                # get_series(id, limit=1) read each series' first-ever row,
-                # since FRED sorts ascending by default). Each call is bounded
-                # by settings.FRED_REQUEST_TIMEOUT_SECONDS inside the helper
-                # (fredapi has no per-call timeout; see _bounded_fred_timeout).
-                # A raise here (incl. no finite value in the window) fails the
-                # whole snapshot over to the fallback path below.
-                t10y2y, fred_as_of['T10Y2Y'] = fred_latest_observation(self.fred, 'T10Y2Y')
-                oas, fred_as_of['BAMLH0A0HYM2'] = fred_latest_observation(self.fred, 'BAMLH0A0HYM2')
-                unrate, fred_as_of['UNRATE'] = fred_latest_observation(self.fred, 'UNRATE')
+            errors: List[str] = []
+            for series_id in order:
                 try:
-                    vix, fred_as_of['VIXCLS'] = fred_latest_observation(self.fred, 'VIXCLS')
-                except Exception:
-                    # A narrower, silent VIX-only sub-fallback INSIDE an
-                    # otherwise-successful FRED read: T10Y2Y/OAS/UNRATE are
-                    # real, but VIX -- the single most load-bearing field for
-                    # MacroEconomicDTO.killSwitch (vix > 30.0 fires it
-                    # directly, no HMM agreement needed) -- is fabricated.
-                    # Tracked below via vix_fabricated so this doesn't read
-                    # as a fully-healthy fetch.
-                    vix = 15.0
-                    vix_fabricated = True
-                    fred_as_of['VIXCLS'] = None
-                fred_result = {
-                    'T10Y2Y': float(t10y2y),
-                    'BAMLH0A0HYM2': float(oas),
-                    'UNRATE': float(unrate),
-                    'VIXCLS': float(vix),
-                }
-            except Exception as e:
-                logger.error(f"Error fetching economic data from FRED: {e}")
+                    # The NEWEST finite, current observation (2026-11-18: the
+                    # old get_series(id, limit=1) read each series' first-ever
+                    # row, since FRED sorts ascending by default). Bounded by
+                    # settings.FRED_REQUEST_TIMEOUT_SECONDS inside the helper
+                    # (fredapi has no per-call timeout; see _bounded_fred_timeout).
+                    value, observed = fred_latest_observation(self.fred, series_id)
+                except FredNoCurrentObservation as e:
+                    # No finite, current observation: a failed fetch of this
+                    # series only, never a NaN or stale value that reads as
+                    # available.
+                    logger.warning("%s.", e)
+                    continue
+                except Exception as e:
+                    errors.append(f"{series_id}: {e}")
+                    continue
+                values[series_id], as_of[series_id] = float(value), observed
+            if errors:
+                logger.error("Error fetching economic data from FRED: " + "; ".join(errors))
 
-        if fred_result is not None:
-            fabricated: FrozenSet[str] = frozenset({'VIXCLS'}) if vix_fabricated else frozenset()
-            self.last_macro_raw_fabricated_keys = fabricated
-            self.last_macro_raw_as_of = {k: fred_as_of.get(k) for k in fred_result}
-            return fred_result, fabricated
-
-        # FRED could not serve a full snapshot. Flag-off (the default) is a
-        # byte-identical no-op: return the EXACT hardcoded dict FRED-failure
-        # has always produced here, with ZERO data/fmp_macro.py import and
-        # ZERO FMP network activity.
-        if not getattr(settings, "FMP_MACRO_ENABLED", False):
-            fallback = dict(self._MACRO_HARDCODED_FALLBACK)
-            fabricated = frozenset(self._MACRO_HARDCODED_FALLBACK.keys())
-            self.last_macro_raw_fabricated_keys = fabricated
-            self.last_macro_raw_as_of = {k: None for k in fallback}
-            return fallback, fabricated
-
-        result = dict(self._MACRO_HARDCODED_FALLBACK)
-        fabricated_keys = set(self._MACRO_HARDCODED_FALLBACK.keys())
-        fmp_as_of: Dict[str, Optional[str]] = {k: None for k in result}
+        # FMP fallback for the keys FRED could not serve, T10Y2Y and UNRATE
+        # only (VIXCLS / BAMLH0A0HYM2 have no FMP Starter-plan equivalent).
+        # Flag off (the default): ZERO data/fmp_macro.py import and ZERO FMP
+        # network activity, exactly as before.
+        fred_missing = [k for k in order if k not in values]
+        fmp_keys = [k for k in ('T10Y2Y', 'UNRATE') if k in fred_missing]
+        fmp_attempted = bool(fmp_keys) and bool(getattr(settings, "FMP_MACRO_ENABLED", False))
         fmp_error: Optional[Exception] = None
-        try:
-            from data.fmp_macro import fetch_treasury_curve, fetch_unemployment_rate
+        if fmp_attempted:
+            try:
+                from data.fmp_macro import fetch_treasury_curve, fetch_unemployment_rate
 
-            to_date = datetime.now(timezone.utc).date()
-            # A generous window: treasury rates are business-day-only and
-            # UNRATE is a monthly release published with a real lag, so a
-            # short window can legitimately return zero rows even when FMP
-            # itself is healthy.
-            from_date = to_date - timedelta(days=45)
-            from_str, to_str = from_date.isoformat(), to_date.isoformat()
+                to_date = datetime.now(timezone.utc).date()
+                # A generous window: treasury rates are business-day-only and
+                # UNRATE is a monthly release published with a real lag, so a
+                # short window can legitimately return zero rows even when FMP
+                # itself is healthy.
+                from_date = to_date - timedelta(days=45)
+                from_str, to_str = from_date.isoformat(), to_date.isoformat()
+                fetchers = {'T10Y2Y': fetch_treasury_curve, 'UNRATE': fetch_unemployment_rate}
+                for key in fmp_keys:
+                    rows = fetchers[key](from_str, to_str)
+                    if not rows:
+                        continue
+                    value = float(rows[-1]['value'])
+                    if not np.isfinite(value):
+                        continue
+                    values[key] = value
+                    as_of[key] = _iso_date_or_none(rows[-1].get('date'))
+            except Exception as e:
+                # fetch_treasury_curve / fetch_unemployment_rate never raise
+                # (CONSTRAINT #6) -- this guards the import itself and any other
+                # genuinely unexpected failure, so it never propagates.
+                fmp_error = e
 
-            curve_rows = fetch_treasury_curve(from_str, to_str)
-            if curve_rows:
-                result['T10Y2Y'] = float(curve_rows[-1]['value'])
-                fabricated_keys.discard('T10Y2Y')
-                fmp_as_of['T10Y2Y'] = _iso_date_or_none(curve_rows[-1].get('date'))
-
-            unrate_rows = fetch_unemployment_rate(from_str, to_str)
-            if unrate_rows:
-                result['UNRATE'] = float(unrate_rows[-1]['value'])
-                fabricated_keys.discard('UNRATE')
-                fmp_as_of['UNRATE'] = _iso_date_or_none(unrate_rows[-1].get('date'))
-        except Exception as e:
-            # fetch_treasury_curve / fetch_unemployment_rate never raise
-            # (CONSTRAINT #6) -- this guards the import itself and any other
-            # genuinely unexpected failure, so it never propagates.
-            fmp_error = e
-
-        if result == self._MACRO_HARDCODED_FALLBACK:
-            # Neither FRED nor FMP could serve T10Y2Y/UNRATE -- the returned
-            # snapshot is entirely fabricated placeholder data.
-            suffix = f" FMP fallback error: {fmp_error}." if fmp_error else ""
+        fabricated = [k for k in order if k not in values]
+        if fabricated:
+            # The hardcoded emergency placeholder: a known CONSTRAINT #4
+            # exception, kept only so a macro outage never crashes the cycle.
+            # Every placeholder key is reported fabricated, so
+            # macro_killswitch_data_unavailable fails closed on T10Y2Y /
+            # BAMLH0A0HYM2 / VIXCLS.
+            fmp_note = ""
+            if fmp_attempted:
+                unserved = [k for k in fmp_keys if k not in values]
+                if unserved:
+                    fmp_note = (
+                        " Both FRED and the FMP macro fallback failed to serve "
+                        + "/".join(unserved) + "."
+                    )
+                    if fmp_error:
+                        fmp_note += f" FMP fallback error: {fmp_error}."
             logger.warning(
-                "Both FRED and the FMP macro fallback failed to serve "
-                "T10Y2Y/UNRATE -- fetch_macro_raw is returning fabricated "
-                "placeholder macro values (known CONSTRAINT #4 exception, "
-                "last resort)." + suffix
+                "FRED could not serve a current reading of %s -- fetch_macro_raw "
+                "is returning fabricated placeholder macro values for %s (known "
+                "CONSTRAINT #4 exception, last resort).%s",
+                "/".join(fred_missing), "/".join(fabricated), fmp_note,
             )
-        fabricated = frozenset(fabricated_keys)
-        self.last_macro_raw_fabricated_keys = fabricated
-        self.last_macro_raw_as_of = fmp_as_of
-        return result, fabricated
+        result = {
+            k: values[k] if k in values else self._MACRO_HARDCODED_FALLBACK[k]
+            for k in order
+        }
+        return MacroRawSnapshot(
+            values=result,
+            fabricated_keys=frozenset(fabricated),
+            as_of={k: (as_of.get(k) if k in values else None) for k in order},
+        )
 
     def fetch_macro_history(self) -> pd.DataFrame:
         """
@@ -420,8 +647,12 @@ class DataEngine(IDataProvider):
         observation the 1st of the month it summarizes but does not publish
         it until early the following month, so downstream consumers must
         lag it accordingly rather than treating it as same-day-available)
-        from FRED. Used by regime/hmm_regime.py to fit/refit on an
-        expanding window (VIXCLS/T10Y2Y only, plus T10YIE when
+        from FRED, plus SAHMREALTIME (FRED's published real-time Sahm Rule
+        indicator, MONTHLY; an optional column, see
+        ``FRED_MACRO_HISTORY_OPTIONAL_SERIES``: its fetch failing leaves it
+        out of the frame instead of emptying the frame; cached for
+        ``execution/macro_snapshot.py``'s Sahm read). Used by
+        regime/hmm_regime.py to fit/refit on an expanding window (VIXCLS/T10Y2Y only, plus T10YIE when
         settings.HMM_INFLATION_FEATURE_ENABLED is set) AND by
         scripts/refresh_validations.py's macro_regime_pit adapter, which
         needs the first six series to reconstruct
@@ -451,7 +682,7 @@ class DataEngine(IDataProvider):
         two-series (T10Y2Y/UNRATE) snapshot-only supplement that IS wired, in
         fetch_macro_raw() above.
         """
-        _EMPTY_COLUMNS = ['VIXCLS', 'T10Y2Y', 'BAMLH0A0HYM2', 'BAA10Y', 'UNRATE', 'T10YIE', 'BAMLC0A0CM', 'FEDFUNDS']
+        _EMPTY_COLUMNS = list(FRED_MACRO_HISTORY_SERIES)
 
         if not self.fred:
             logger.warning("FRED API not initialized. Cannot fetch macro history.")
@@ -459,31 +690,29 @@ class DataEngine(IDataProvider):
 
         try:
             # Bounded (2026-08), per-call: fredapi has no timeout of its own --
-            # see _bounded_fred_timeout's docstring. 8 series calls here, so
-            # worst case is 8x settings.FRED_REQUEST_TIMEOUT_SECONDS, not a
-            # whole-function budget.
+            # see _bounded_fred_timeout's docstring. One call per series in
+            # FRED_MACRO_HISTORY_SERIES (9), so the worst case is 9x
+            # settings.FRED_REQUEST_TIMEOUT_SECONDS, not a whole-function budget.
             with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
-                vix_series = self.fred.get_series('VIXCLS').rename('VIXCLS')
-                yield_curve_series = self.fred.get_series('T10Y2Y').rename('T10Y2Y')
-                credit_spread_series = self.fred.get_series('BAMLH0A0HYM2').rename('BAMLH0A0HYM2')
-                baa_spread_series = self.fred.get_series('BAA10Y').rename('BAA10Y')
-                unrate_series = self.fred.get_series('UNRATE').rename('UNRATE')
-                t10yie_series = self.fred.get_series('T10YIE').rename('T10YIE')
-                bamlc0a0cm_series = self.fred.get_series('BAMLC0A0CM').rename('BAMLC0A0CM')
-                fedfunds_series = self.fred.get_series('FEDFUNDS').rename('FEDFUNDS')
-            history_df = pd.concat(
-                [
-                    vix_series,
-                    yield_curve_series,
-                    credit_spread_series,
-                    baa_spread_series,
-                    unrate_series,
-                    t10yie_series,
-                    bamlc0a0cm_series,
-                    fedfunds_series,
-                ],
-                axis=1,
-            )
+                series_list = [
+                    self.fred.get_series(series_id).rename(series_id)
+                    for series_id in FRED_MACRO_HISTORY_SERIES
+                    if series_id not in FRED_MACRO_HISTORY_OPTIONAL_SERIES
+                ]
+            # Optional series: each on its own, a failure leaves its column
+            # out (see FRED_MACRO_HISTORY_OPTIONAL_SERIES), never the frame.
+            for series_id in FRED_MACRO_HISTORY_SERIES:
+                if series_id not in FRED_MACRO_HISTORY_OPTIONAL_SERIES:
+                    continue
+                try:
+                    with _bounded_fred_timeout(settings.FRED_REQUEST_TIMEOUT_SECONDS):
+                        series_list.append(self.fred.get_series(series_id).rename(series_id))
+                except Exception as opt_exc:
+                    logger.warning(
+                        "fetch_macro_history: optional series %s unavailable (%s); "
+                        "leaving it out of the frame (cached rows kept)", series_id, opt_exc,
+                    )
+            history_df = pd.concat(series_list, axis=1)
             history_df.index = pd.to_datetime(history_df.index)
             return history_df.sort_index()
         except Exception as e:
@@ -889,6 +1118,13 @@ class MockDataEngine(IDataProvider):
 
     def fetch_macro_raw(self) -> Dict[str, Any]:
         return self.preset_macro
+
+    def fetch_macro_raw_snapshot(self) -> MacroRawSnapshot:
+        """``fetch_macro_raw()``'s fixture dict, with nothing fabricated and no
+        observation dates (see the attributes set in ``__init__``). Goes
+        through ``self.fetch_macro_raw()`` so a test that patches that method
+        on an instance still controls the snapshot."""
+        return MacroRawSnapshot(values=self.fetch_macro_raw(), fabricated_keys=frozenset(), as_of={})
 
     def fetch_macro_history(self) -> pd.DataFrame:
         """Deterministic synthetic VIXCLS/T10Y2Y history for tests -- long enough
