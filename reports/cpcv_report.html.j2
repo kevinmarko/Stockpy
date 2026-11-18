@@ -237,7 +237,7 @@
                 <div>
                     <div class="card-header">Deflated Sharpe Ratio (DSR)</div>
                     <div class="card-value {% if dsr > 0.95 %}success{% else %}danger{% endif %}">
-                        {{ "%.2f"|format(dsr * 100) }}%
+                        {{ ("%.2f"|format(dsr * 100) ~ "%") if dsr is not none and dsr == dsr else "N/A" }}
                     </div>
                 </div>
                 <div class="card-footer">
@@ -249,7 +249,7 @@
                 <div>
                     <div class="card-header">Probability of Overfitting (PBO)</div>
                     <div class="card-value {% if pbo < 0.5 %}success{% else %}danger{% endif %}">
-                        {{ "%.2f"|format(pbo * 100) }}%
+                        {{ ("%.2f"|format(pbo * 100) ~ "%") if pbo is not none and pbo == pbo else "N/A" }}
                     </div>
                 </div>
                 <div class="card-footer">
@@ -261,7 +261,7 @@
                 <div>
                     <div class="card-header">Mean OOS Sharpe Ratio</div>
                     <div class="card-value highlight-blue">
-                        {{ "%.2f"|format(mean_oos_sharpe) }}
+                        {{ ("%.2f"|format(mean_oos_sharpe) ~ "") if mean_oos_sharpe is not none and mean_oos_sharpe == mean_oos_sharpe else "N/A" }}
                     </div>
                 </div>
                 <div class="card-footer">

@@ -170,10 +170,10 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
     fold trains a fresh ranker on the train slice, then measures long-short
     return of the top-vs-bottom ranked names on BOTH the train and test slices.
     DSR / PBO are then derived from the IS/OOS Sharpe matrix by the runner.
-    ``mean_oos_max_dd`` is pulled straight from ``run_cpcv_evaluation``'s own
-    return dict (its already-computed mean per-path out-of-sample max
-    drawdown for the DSR-selected strategy) -- never recomputed or derived
-    independently here.
+    ``mean_oos_max_dd`` is always ``None``: the long-short series here is a
+    forward-return RANK spread (no real forward returns are threaded through
+    this panel), and a drawdown compounded from a rank spread is not a
+    measurement (see ``_long_short_returns``).
 
     Returns metrics as ``None`` (honest) when the panel is too small to yield
     any CPCV path.
@@ -297,7 +297,15 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
         "dsr": float(result["dsr"]),
         "pbo": float(result["pbo"]),
         "mean_oos_sharpe": float(result["mean_oos_sharpe"]),
-        "mean_oos_max_dd": float(result["mean_oos_max_dd"]),
+        # Honest null (CONSTRAINT #4): this path's long-short series is the
+        # forward-return RANK spread (``_long_short_returns`` without
+        # ``fwd_returns``) -- a dimensionless score, not a return -- so a
+        # drawdown compounded from it measures nothing. It used to be
+        # reported off a rank spread x 0.02 (an invented scale). Sharpe/DSR/
+        # PBO above are scale-invariant and unaffected. The real-return
+        # drawdown lives in the validation harness run
+        # (scripts/refresh_validations.py::_build_lgbm_ranker_adapter).
+        "mean_oos_max_dd": None,
     }
 
 
@@ -317,12 +325,29 @@ def _long_short_returns(
     X_slice: pd.DataFrame,
     y_slice: pd.Series,
     feat_cols: list[str],
+    fwd_returns=None,
 ) -> pd.Series:
-    """Per-date long-short return: mean(top-half target) - mean(bottom-half target).
+    """Per-date long-short spread: the ranker's top half minus its bottom half.
 
-    ``y`` is the forward-return RANK, so the realized long-short spread of a
-    ranker that agrees with the true ranking is positive.  Grouped by date to
-    yield a return time series for Sharpe computation.
+    The names are SORTED by the ranker's prediction; each leg's value is then
+    measured on:
+
+    * ``fwd_returns`` (array-like aligned 1:1 with ``X_slice``'s rows -- the
+      REAL simple forward return of each (date, ticker) row over the label
+      horizon, see ``ml.feature_engineering.build_forward_returns``) when
+      supplied: the result is the realized long-short forward return, in
+      return units, so a compounded drawdown on it means something. Rows
+      whose forward return is NaN are left out of their leg's mean.
+    * otherwise ``y_slice`` -- the forward-return RANK in [0, 1]. That spread
+      is a dimensionless score, NOT a return: Sharpe/PBO/DSR are
+      scale-invariant so they are still meaningful on it, but a MaxDD/Calmar
+      compounded from it is not, and callers must not report one (see
+      ``compute_cpcv_metrics``). Until 2026-11-18 this branch multiplied the
+      rank spread by an invented 0.02 "to look like a daily return", which
+      made lgbm_ranker's compounded MaxDD read ~3% against a 30% gate it
+      could therefore never fail.
+
+    Grouped by date to yield one observation per date.
 
     ``X_slice`` is normally a flat, repeated-date index (one row per
     (date, ticker), values aligned 1:1 to a features frame) -- the shape both
@@ -341,6 +366,13 @@ def _long_short_returns(
     else:
         df["_date"] = X_slice.index
     df["_y"] = np.asarray(y_slice.values, dtype=float)
+    if fwd_returns is not None:
+        df["_leg_value"] = np.asarray(
+            fwd_returns.values if hasattr(fwd_returns, "values") else fwd_returns,
+            dtype=float,
+        )
+    else:
+        df["_leg_value"] = df["_y"]
     rets = []
     idx = []
     for dt, grp in df.groupby("_date", sort=True):
@@ -350,10 +382,14 @@ def _long_short_returns(
         grp = grp.assign(_pred=preds)
         grp = grp.sort_values("_pred")
         half = max(1, len(grp) // 2)
-        short_leg = grp["_y"].iloc[:half].mean()
-        long_leg = grp["_y"].iloc[-half:].mean()
-        # Map rank spread (in [0,1]) into a small daily-return-like signal.
-        rets.append(float(long_leg - short_leg) * 0.02)
+        short_leg = grp["_leg_value"].iloc[:half].mean()
+        long_leg = grp["_leg_value"].iloc[-half:].mean()
+        spread = float(long_leg - short_leg)
+        if not np.isfinite(spread):
+            # A leg with no measurable forward return: skip the date rather
+            # than fabricate its spread (CONSTRAINT #4).
+            continue
+        rets.append(spread)
         idx.append(dt)
     if not rets:
         return pd.Series(dtype=float)

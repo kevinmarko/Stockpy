@@ -294,17 +294,17 @@ def run_walk_forward_analysis(
     # Defensive guard for empty / insufficient data
     if prices_or_returns is None or len(prices_or_returns) < 10:
         return {
-            "wfe": 0.0,
-            "is_sharpe": 0.0,
-            "oos_sharpe": 0.0,
-            "is_profit_factor": 0.0,
-            "oos_profit_factor": 0.0,
-            "oos_ulcer_index": 0.0,
-            "oos_martin_ratio": 0.0,
-            "oos_upi": 0.0,
-            "oos_max_drawdown": 0.0,
-            "oos_sortino": 0.0,
-            "oos_annualized_return": 0.0,
+            "wfe": float("nan"),
+            "is_sharpe": float("nan"),
+            "oos_sharpe": float("nan"),
+            "is_profit_factor": float("nan"),
+            "oos_profit_factor": float("nan"),
+            "oos_ulcer_index": float("nan"),
+            "oos_martin_ratio": float("nan"),
+            "oos_upi": float("nan"),
+            "oos_max_drawdown": float("nan"),
+            "oos_sortino": float("nan"),
+            "oos_annualized_return": float("nan"),
             "is_returns": pd.Series(dtype=float),
             "oos_returns": pd.Series(dtype=float),
             "windows": [],
@@ -314,17 +314,17 @@ def run_walk_forward_analysis(
     splits = _split_walk_forward_windows(prices_or_returns, n_windows=n_windows, is_ratio=is_ratio)
     if not splits:
         return {
-            "wfe": 0.0,
-            "is_sharpe": 0.0,
-            "oos_sharpe": 0.0,
-            "is_profit_factor": 0.0,
-            "oos_profit_factor": 0.0,
-            "oos_ulcer_index": 0.0,
-            "oos_martin_ratio": 0.0,
-            "oos_upi": 0.0,
-            "oos_max_drawdown": 0.0,
-            "oos_sortino": 0.0,
-            "oos_annualized_return": 0.0,
+            "wfe": float("nan"),
+            "is_sharpe": float("nan"),
+            "oos_sharpe": float("nan"),
+            "is_profit_factor": float("nan"),
+            "oos_profit_factor": float("nan"),
+            "oos_ulcer_index": float("nan"),
+            "oos_martin_ratio": float("nan"),
+            "oos_upi": float("nan"),
+            "oos_max_drawdown": float("nan"),
+            "oos_sortino": float("nan"),
+            "oos_annualized_return": float("nan"),
             "is_returns": pd.Series(dtype=float),
             "oos_returns": pd.Series(dtype=float),
             "windows": [],
@@ -383,14 +383,14 @@ def run_walk_forward_analysis(
             oos_end=oos_end,
             is_returns=is_ret,
             oos_returns=oos_ret,
-            is_sharpe=float(is_sr) if not np.isnan(is_sr) else 0.0,
-            oos_sharpe=float(oos_sr) if not np.isnan(oos_sr) else 0.0,
-            is_profit_factor=float(is_pf) if not np.isnan(is_pf) else 0.0,
-            oos_profit_factor=float(oos_pf) if not np.isnan(oos_pf) else 0.0,
-            wfe=float(win_wfe) if not np.isnan(win_wfe) else 0.0,
-            oos_ulcer_index=float(win_ui) if not np.isnan(win_ui) else 0.0,
-            oos_martin_ratio=float(win_upi) if not np.isnan(win_upi) else 0.0,
-            oos_max_drawdown=float(win_dd) if not np.isnan(win_dd) else 0.0,
+            is_sharpe=float(is_sr),
+            oos_sharpe=float(oos_sr),
+            is_profit_factor=float(is_pf),
+            oos_profit_factor=float(oos_pf),
+            wfe=float(win_wfe),
+            oos_ulcer_index=float(win_ui),
+            oos_martin_ratio=float(win_upi),
+            oos_max_drawdown=float(win_dd),
         )
         window_results.append(wf_win)
         all_is_returns.append(is_ret)
@@ -415,22 +415,27 @@ def run_walk_forward_analysis(
     agg_sortino = (
         float(agg_oos_returns.mean() / downside_std * np.sqrt(252))
         if downside_std >= 1e-12
-        else (np.inf if agg_oos_returns.mean() > 0 else 0.0)
+        else (np.inf if agg_oos_returns.mean() > 0 else float("nan"))
     )
 
-    agg_ann_return = float(agg_oos_returns.mean() * 252) if len(agg_oos_returns) > 0 else 0.0
+    agg_ann_return = float(agg_oos_returns.mean() * 252) if len(agg_oos_returns) > 0 else float("nan")
 
+    # An unmeasurable metric (degenerate/flat returns, no losses for a profit
+    # factor, too little data) stays NaN here and in every per-window row --
+    # never coerced to 0.0, which reads as a real "zero Sharpe / zero
+    # drawdown" measurement (CONSTRAINT #4, 2026-11-18). The same applies to
+    # the two empty-input early returns above.
     return {
-        "wfe": float(overall_wfe) if not np.isnan(overall_wfe) else 0.0,
-        "is_sharpe": float(agg_is_sharpe) if not np.isnan(agg_is_sharpe) else 0.0,
-        "oos_sharpe": float(agg_oos_sharpe) if not np.isnan(agg_oos_sharpe) else 0.0,
-        "is_profit_factor": float(agg_is_pf) if not np.isnan(agg_is_pf) else 0.0,
-        "oos_profit_factor": float(agg_oos_pf) if not np.isnan(agg_oos_pf) else 0.0,
-        "oos_ulcer_index": float(agg_oos_ui) if not np.isnan(agg_oos_ui) else 0.0,
-        "oos_martin_ratio": float(agg_oos_upi) if not np.isnan(agg_oos_upi) else 0.0,
-        "oos_upi": float(agg_oos_upi) if not np.isnan(agg_oos_upi) else 0.0,
-        "oos_max_drawdown": float(agg_oos_dd) if not np.isnan(agg_oos_dd) else 0.0,
-        "oos_sortino": float(agg_sortino) if not np.isnan(agg_sortino) else 0.0,
+        "wfe": float(overall_wfe),
+        "is_sharpe": float(agg_is_sharpe),
+        "oos_sharpe": float(agg_oos_sharpe),
+        "is_profit_factor": float(agg_is_pf),
+        "oos_profit_factor": float(agg_oos_pf),
+        "oos_ulcer_index": float(agg_oos_ui),
+        "oos_martin_ratio": float(agg_oos_upi),
+        "oos_upi": float(agg_oos_upi),
+        "oos_max_drawdown": float(agg_oos_dd),
+        "oos_sortino": float(agg_sortino),
         "oos_annualized_return": agg_ann_return,
         "is_returns": agg_is_returns,
         "oos_returns": agg_oos_returns,

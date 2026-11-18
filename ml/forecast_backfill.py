@@ -951,20 +951,31 @@ class AgenticForecastBackfiller:
                         )
                         clf.fit(X_train, y_train)
                         try:
+                            # A single-class training fold has no column 1.
                             probas = clf.predict_proba(X_test)[:, 1]
+                        except Exception:  # noqa: BLE001 - degrade to hard predictions
+                            probas = None
+                        if probas is not None:
                             # Use theta_c threshold to determine predict success (1) vs block (0)
                             y_pred_custom = (probas >= self.theta_c).astype(int)
                             accuracies.append(float(np.mean(y_pred_custom == y_test)))
-                            aucs.append(float(roc_auc_score(y_test, probas)))
-                        except:
+                            # AUC is undefined for a single-class test fold
+                            # (roc_auc_score raises): that fold contributes no
+                            # AUC at all -- never a 0.50 stand-in averaged in
+                            # as if it were a measured coin-flip (CONSTRAINT #4).
+                            try:
+                                aucs.append(float(roc_auc_score(y_test, probas)))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        else:
                             y_pred = clf.predict(X_test)
                             accuracies.append(float(np.mean(y_pred == y_test)))
-                            aucs.append(0.50)
                 except Exception as e:
                     logger.warning(f"CPCV failed for {model_type}_{h}d, skipping CV evaluation. {e}")
-                
-                accuracy = np.mean(accuracies) if accuracies else 0.50
-                auc = np.mean(aucs) if aucs else 0.50
+
+                # No measured fold -> NaN (unmeasured), never 0.50.
+                accuracy = float(np.mean(accuracies)) if accuracies else float("nan")
+                auc = float(np.mean(aucs)) if aucs else float("nan")
 
                 # Train final model on ALL data
                 clf_final = RandomForestClassifier(
@@ -976,8 +987,11 @@ class AgenticForecastBackfiller:
                 model_key = f"{model_type}_{h}d"
                 self.models[model_key] = clf_final
                 self.metrics[model_key] = {
-                    "accuracy": round(accuracy, 4),
-                    "auc": round(auc, 4),
+                    # None (JSON null) when unmeasured -- the summary JSON is
+                    # served verbatim by GET /pilots/forecast_backfill, and a
+                    # bare NaN token is not valid JSON for the webapp.
+                    "accuracy": round(accuracy, 4) if np.isfinite(accuracy) else None,
+                    "auc": round(auc, 4) if np.isfinite(auc) else None,
                     "n_train": len(X),
                     "n_test": 0,
                     "split_date": "CPCV",

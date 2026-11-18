@@ -82,13 +82,24 @@ def compute_backfill_cpcv_metrics(
     ``scripts/train_lgbm.py`` call. Never reimplements DSR/PBO math.
 
     ``target`` is the binary "was the primary signal's direction correct at
-    this horizon" label (1/0); ``signal_sign`` is the primary signal's own
-    direction (+1/-1) for the same rows. Each fold's candidate classifiers
-    predict P(correct); a position is taken when that probability clears
-    ``theta_c``, and the realized return is ``position * signal_sign *
-    (2*target - 1)`` -- a discrete +-1-per-event outcome, the same
-    construction ``scripts/train_meta_labelers.py::compute_cpcv_metrics``
-    uses for its own meta-gated returns proxy.
+    this horizon" label (1/0; ``ml/forecast_backfill.py::
+    step_4_create_meta_targets``: ``sign(fwd_return) == sign(signal)``);
+    ``signal_sign`` is the primary signal's own direction (+1/-1) for the same
+    rows (accepted for interface stability; the outcome no longer needs it).
+    Each fold's candidate classifiers predict P(correct); a position is taken
+    when that probability clears ``theta_c``, and the realized per-event
+    outcome is ``position * (2*target - 1)`` -- +1 when the taken trade's
+    direction was right, -1 when wrong, 0 when not taken.
+
+    ``target`` ALREADY encodes the direction: until 2026-11-18 the outcome
+    was ``position * signal_sign * (2*target - 1)``, which re-applied the
+    sign and scored every CORRECT short as -1 and every WRONG short as +1.
+
+    The events are aggregated to ONE observation per date (the mean outcome
+    across that date's events) before CPCV, so the CPCV rows, the DSR sample
+    count and ``freq=252`` describe one observation per trading date rather
+    than many same-day events counted as separate days. The classifiers are
+    still trained on the per-event rows of each fold's dates.
 
     Returns ``{"cpcv_dsr", "pbo", "mean_oos_sharpe"}``, each honestly
     ``None`` (never fabricated -- CONSTRAINT #4) when there are fewer than
@@ -113,33 +124,49 @@ def compute_backfill_cpcv_metrics(
     from validation.metrics import run_cpcv_evaluation
 
     try:
-        # Re-index onto a plain date index (not a MultiIndex) for
-        # CombinatorialPurgedCV -- mirrors ml/forecast_backfill.py's own
-        # step_5_backtrain_meta_labelers' EXACT working CPCV usage
-        # (X_dates/t1 both indexed by date, not by X's original MultiIndex).
+        # Per-EVENT panel (one row per (date, ticker) event), keyed by a plain
+        # repeated-date index. Kept for training: each fold's classifiers fit
+        # on the events whose dates fall in that fold.
         date_index = pd.DatetimeIndex(pd.Series(dates).values)
         feat_cols = list(X.columns)
-        X_dates = pd.DataFrame(X.values, index=date_index, columns=feat_cols)
-        # Stash signal_sign as a hidden column so strategy_fn can recover it
-        # from each fold's row slice -- the CPCV splitter only carries X/y
-        # through positionally, matching scripts/train_meta_labelers.py's
-        # own "_yp"/"_yb" hidden-column convention.
-        X_dates = X_dates.assign(_signal_sign=pd.Series(signal_sign).values)
-        y_dates = pd.Series(pd.Series(target).values.astype(int), index=date_index)
-        t1 = pd.Series(date_index + pd.Timedelta(days=horizon_days), index=date_index)
+        X_events = pd.DataFrame(X.values, index=date_index, columns=feat_cols)
+        y_events = pd.Series(pd.Series(target).values.astype(int), index=date_index)
+
+        # Per-DATE outer frame handed to CombinatorialPurgedCV: one row per
+        # unique date, so CPCV's blocks, the DSR sample count and freq=252
+        # all count trading dates, not same-day events. y_outer (the date's
+        # mean raw directional outcome) is only a row placeholder for the
+        # splitter -- strategy_fn reads just the fold's dates from it.
+        unique_dates = pd.DatetimeIndex(date_index.unique()).sort_values()
+        events_per_date = pd.Series(1, index=date_index).groupby(level=0).sum()
+        X_outer = pd.DataFrame(
+            {"n_events": events_per_date.reindex(unique_dates).to_numpy()},
+            index=unique_dates,
+        )
+        y_outer = (2 * y_events - 1).groupby(level=0).mean().reindex(unique_dates)
+        t1 = pd.Series(unique_dates + pd.Timedelta(days=horizon_days), index=unique_dates)
+
+        def _per_date_mean(values, idx) -> pd.Series:
+            # One observation per date: the mean gated outcome across that
+            # date's events (untaken events contribute 0).
+            return pd.Series(values, index=idx).groupby(level=0).mean().sort_index()
 
         def strategy_fn(X_tr, y_tr, X_te, y_te):
-            """Fit candidate RandomForestClassifiers on the fold; return
-            genuinely independent IS/OOS gated-return trials."""
+            """Fit candidate RandomForestClassifiers on the fold's events;
+            return genuinely independent IS/OOS per-date gated-outcome trials."""
             try:
-                if len(X_tr) < 30 or len(X_te) < 8:
+                mask_tr = date_index.isin(pd.DatetimeIndex(X_tr.index))
+                mask_te = date_index.isin(pd.DatetimeIndex(X_te.index))
+                if int(mask_tr.sum()) < 30 or int(mask_te.sum()) < 8:
                     return []
-                sign_tr = X_tr["_signal_sign"].to_numpy()
-                sign_te = X_te["_signal_sign"].to_numpy()
-                Xf_tr = X_tr[feat_cols]
-                Xf_te = X_te[feat_cols]
-                outcome_tr = sign_tr * (2 * y_tr.to_numpy(dtype=int) - 1)
-                outcome_te = sign_te * (2 * y_te.to_numpy(dtype=int) - 1)
+                Xf_tr = X_events.loc[mask_tr, feat_cols]
+                Xf_te = X_events.loc[mask_te, feat_cols]
+                yv_tr = y_events.to_numpy()[mask_tr]
+                yv_te = y_events.to_numpy()[mask_te]
+                # target already means "the signal's direction was correct",
+                # so a correct call (long OR short) is +1, a wrong one -1.
+                outcome_tr = 2 * yv_tr - 1
+                outcome_te = 2 * yv_te - 1
 
                 trials: List[Dict[str, Any]] = []
                 for params in _CANDIDATE_PARAMS:
@@ -150,15 +177,15 @@ def compute_backfill_cpcv_metrics(
                         n_jobs=-1,
                         **params,
                     )
-                    clf.fit(Xf_tr, y_tr)
+                    clf.fit(Xf_tr, yv_tr)
                     if len(clf.classes_) != 2:
                         continue
                     proba_tr = clf.predict_proba(Xf_tr)[:, 1]
                     proba_te = clf.predict_proba(Xf_te)[:, 1]
                     position_tr = (proba_tr >= theta_c).astype(int)
                     position_te = (proba_te >= theta_c).astype(int)
-                    train_ret = pd.Series(position_tr * outcome_tr, index=X_tr.index)
-                    test_ret = pd.Series(position_te * outcome_te, index=X_te.index)
+                    train_ret = _per_date_mean(position_tr * outcome_tr, date_index[mask_tr])
+                    test_ret = _per_date_mean(position_te * outcome_te, date_index[mask_te])
                     trials.append({
                         "params": str(params),
                         "train_returns": train_ret,
@@ -171,11 +198,13 @@ def compute_backfill_cpcv_metrics(
 
         result = run_cpcv_evaluation(
             strategy_fn=strategy_fn,
-            X=X_dates,
-            y=y_dates,
+            X=X_outer,
+            y=y_outer,
             t1=t1,
             n_splits=n_splits,
             n_test_splits=n_test_splits,
+            # One observation per trading date (see the aggregation above).
+            freq=252,
         )
         if not result.get("paths"):
             logger.warning("compute_backfill_cpcv_metrics: CPCV produced no paths -- metrics stay null (honest).")

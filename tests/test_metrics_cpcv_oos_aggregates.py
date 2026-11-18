@@ -171,7 +171,10 @@ class TestOosAggregates:
             return []
 
         result = run_cpcv_evaluation(empty_strategy_fn, X, y, n_splits=5, n_test_splits=2)
-        assert result["dsr"] == 0.0 and result["pbo"] == 1.0
+        # Unmeasured -> NaN, never the old dsr=0.0 / pbo=1.0 stand-ins
+        # (2026-11-18); ValidationReport.deployable still fails closed on NaN.
+        assert np.isnan(result["dsr"]) and np.isnan(result["pbo"])
+        assert np.isnan(result["mean_oos_sharpe"])
         assert np.isnan(result["mean_oos_max_dd"])
         assert np.isnan(result["mean_oos_sortino"])
         assert np.isnan(result["mean_oos_hit_rate"])

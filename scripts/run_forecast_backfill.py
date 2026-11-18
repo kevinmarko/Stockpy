@@ -145,8 +145,12 @@ def main() -> int:
         print("\n" + "=" * 60)
         print("FORECAST BACKFILL & META-LABELING RESULTS SUMMARY")
         print("=" * 60)
+        def _fmt4(v):
+            # accuracy/auc are None when no CPCV fold measured them.
+            return f"{v:.4f}" if isinstance(v, (int, float)) else "  n/a "
+
         for model_key, m in metrics.items():
-            print(f"  Model: {model_key:<15} Accuracy: {m['accuracy']:.4f} | AUC: {m['auc']:.4f} | Train Samples: {m['n_train']}")
+            print(f"  Model: {model_key:<15} Accuracy: {_fmt4(m.get('accuracy'))} | AUC: {_fmt4(m.get('auc'))} | Train Samples: {m['n_train']}")
         print("=" * 60)
         print(f"Backfill complete! Exported {len(output_df)} rows to '{summary['csv_path']}'.")
         return 0

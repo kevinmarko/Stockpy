@@ -21,7 +21,7 @@ from execution.cost_model import TieredCostModel
 from validation.metrics import (
     run_cpcv_evaluation, sharpe_ratio, deflated_sharpe_ratio,
     probability_of_backtest_overfitting, infer_annualization_freq,
-    describe_signal_sparsity,
+    describe_signal_sparsity, horizon_annualization_freq, overlap_path_scale,
 )
 from validation.stress_scenarios import (
     StressResult,
@@ -257,6 +257,19 @@ def _build_macro_benchmark_curve(
         return []
 
 
+def _json_float(value: Any) -> Optional[float]:
+    """``float(value)``, or ``None`` when it is missing, non-numeric or
+    non-finite -- so a NaN/inf metric serializes as JSON ``null`` (the
+    honest "unmeasured"), never as a bare ``NaN`` token."""
+    try:
+        if value is None:
+            return None
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
+
+
 class ValidationReport:
     """Standardized validation report output by the harness."""
     def __init__(
@@ -289,6 +302,7 @@ class ValidationReport:
         macro_benchmark_curve: Optional[List[Dict[str, Any]]] = None,
         universe_coverage: Optional[Dict[str, Any]] = None,
         signal_sparsity_note: Optional[str] = None,
+        dsr_inputs: Optional[Dict[str, Any]] = None,
     ):
         self.name = name
         self.start_date = start_date
@@ -363,6 +377,14 @@ class ValidationReport:
         # underlying return series carried genuine signal for its own
         # Sharpe/PBO/DSR/MaxDD to be a real measurement, even a poor one.
         self.signal_sparsity_note = signal_sparsity_note
+        # The exact inputs behind self.dsr (validation/metrics.py::
+        # run_cpcv_evaluation's "dsr_inputs": sr_observed, n_trials,
+        # sr_variance, skew, kurtosis, n_observations, freq,
+        # single_trial_shortcut), persisted in the JSON summary so the
+        # family-wise DSR / Benjamini-Hochberg sweep uses each strategy's REAL
+        # moments and sample size rather than invented defaults. None when
+        # CPCV produced no measurable path (or for a report built without it).
+        self.dsr_inputs = dsr_inputs
 
     @property
     def universe_coverage_ok(self) -> bool:
@@ -449,6 +471,10 @@ class ValidationReport:
             return None
         if i >= len(rejected):
             return None
+        # None = excluded from BH as "not tested" (e.g. a single-trial DSR
+        # shortcut has no real p-value) -- unknown, never read as a verdict.
+        if rejected[i] is None:
+            return None
         return bool(rejected[i])
 
     @property
@@ -489,7 +515,10 @@ class ValidationReport:
             family_dsr = family_mt.get("family_dsr")
             if family_dsr is not None:
                 family_mt["family_dsr"] = [
-                    dataclasses.asdict(r) if dataclasses.is_dataclass(r) else r
+                    {
+                        k: (_json_float(v) if isinstance(v, float) else v)
+                        for k, v in dataclasses.asdict(r).items()
+                    } if dataclasses.is_dataclass(r) else r
                     for r in family_dsr
                 ]
 
@@ -501,8 +530,19 @@ class ValidationReport:
             # None until the family multiple-testing sweep has run.
             "family_deployable": self.family_deployable,
             "family_bh_significant": self.family_bh_significant,
-            "pbo": float(self.pbo),
-            "dsr": float(self.dsr),
+            # NaN (unmeasured -- e.g. CPCV produced no measurable path) is
+            # written as JSON null, never as the non-standard `NaN` token a
+            # browser's JSON.parse rejects. `deployable` above already failed
+            # closed on it.
+            "pbo": _json_float(self.pbo),
+            "dsr": _json_float(self.dsr),
+            # Exact inputs behind `dsr` (see ValidationReport.dsr_inputs),
+            # NaN-free, for the family-wise multiple-testing sweep.
+            "dsr_inputs": (
+                {k: (_json_float(v) if isinstance(v, float) else v)
+                 for k, v in self.dsr_inputs.items()}
+                if isinstance(self.dsr_inputs, dict) else None
+            ),
             "sharpe": float(self.sharpe) if not np.isnan(self.sharpe) else None,
             "max_drawdown": float(self.max_dd) if not np.isnan(self.max_dd) else None,
             "is_options_selling": self.is_options_selling,
@@ -597,14 +637,23 @@ def compute_family_multiple_testing_report(
         ``1 - dsr`` — a strategy's DSR already IS the (one minus) p-value of
         the null "true Sharpe <= 0" hypothesis under Bailey & Lopez de
         Prado's framework, so this reuses it rather than inventing a new
-        statistic. When a strategy's DSR is missing/NaN, its p-value is
-        NaN and it will never be BH-rejected (see
-        ``multiple_testing.benjamini_hochberg``'s NaN handling).
+        statistic. A strategy whose DSR is missing/NaN, or is
+        ``deflated_sharpe_ratio``'s single-trial ``return 1.0`` shortcut (no
+        test ran), has no p-value: it is excluded from the BH family (it
+        does not count toward m) and its ``bh_rejected`` entry is ``None``
+        ("not tested") -- never p = 0, which would always read significant.
+
+    The family-wise DSR uses each strategy's own persisted ``dsr_inputs``
+    (observed Sharpe, SR variance across trials, skew, kurtosis, effective
+    sample size, annualization) -- the exact inputs its own DSR used. A
+    summary without them (written before 2026-11-18) gets NaN family DSR
+    rather than a DSR on generic placeholder moments. Reporting/DB columns
+    only: none of this feeds the hard ``deployable`` gate.
 
     Returns
     -------
     Dict[str, Any]
-        ``{"strategy_ids": [...], "bh_rejected": [...], "family_dsr":
+        ``{"strategy_ids": [...], "bh_rejected": [True/False/None, ...], "family_dsr":
         [FamilyDSRResult, ...], "n_strategies": int, "summary_text": str}``.
         ``{"strategy_ids": [], "bh_rejected": [], "family_dsr": [],
         "n_strategies": 0, "summary_text": "..."}`` if no summaries are
@@ -642,39 +691,91 @@ def compute_family_multiple_testing_report(
     sharpes: List[float] = []
     n_trials_list: List[int] = []
     dsr_list: List[float] = []
+    shortcut_list: List[bool] = []
+    sr_var_list: List[float] = []
+    skew_list: List[float] = []
+    kurt_list: List[float] = []
+    n_obs_list: List[float] = []
+    freq_list: List[float] = []
+
+    def _f(v: Any) -> float:
+        # None / non-numeric -> NaN (unmeasured), never a stand-in value.
+        try:
+            return float(v) if v is not None else float("nan")
+        except (TypeError, ValueError):
+            return float("nan")
 
     for f in summary_files:
         try:
             payload = json.loads(f.read_text(encoding="utf-8"))
-            strategy_ids.append(str(payload.get("strategy_id", f.stem)))
-            sharpes.append(float(payload.get("sharpe")) if payload.get("sharpe") is not None else float("nan"))
-            n_trials_list.append(int(payload.get("n_trials", 1)))
-            dsr_list.append(float(payload.get("dsr", float("nan"))))
+            sid = str(payload.get("strategy_id", f.stem))
+            n_trials = int(payload.get("n_trials", 1))
+            dsr = _f(payload.get("dsr"))
+            inputs = payload.get("dsr_inputs")
+            inputs = inputs if isinstance(inputs, dict) else {}
+            if "single_trial_shortcut" in inputs:
+                shortcut = bool(inputs["single_trial_shortcut"])
+            else:
+                # Summary written before dsr_inputs existed: n_trials<=1 with
+                # DSR exactly 1.0 is deflated_sharpe_ratio's legacy no-test
+                # shortcut -- not a measured p-value of 0.
+                shortcut = n_trials <= 1 and dsr == 1.0
+            # The family DSR must use the SAME observed Sharpe its moments
+            # describe (CPCV's mean OOS Sharpe, sr_observed); a summary
+            # without dsr_inputs falls back to its headline Sharpe, and its
+            # unmeasured moments below make its family DSR NaN anyway.
+            sr = _f(inputs.get("sr_observed")) if "sr_observed" in inputs else _f(payload.get("sharpe"))
         except Exception as exc:  # noqa: BLE001 - one bad file must not abort the sweep
             logger.warning(
                 "compute_family_multiple_testing_report: skipping unreadable "
                 "summary %s: %s", f, exc,
             )
             continue
+        strategy_ids.append(sid)
+        sharpes.append(sr)
+        n_trials_list.append(n_trials)
+        dsr_list.append(dsr)
+        shortcut_list.append(shortcut)
+        sr_var_list.append(_f(inputs.get("sr_variance")))
+        skew_list.append(_f(inputs.get("skew")))
+        kurt_list.append(_f(inputs.get("kurtosis")))
+        n_obs_list.append(_f(inputs.get("n_observations")))
+        freq_list.append(_f(inputs.get("freq")))
 
     if not strategy_ids:
         return empty_result
 
+    # Benjamini-Hochberg over the strategies that were actually TESTED. A
+    # strategy whose DSR is missing/NaN, or is the single-trial `return 1.0`
+    # shortcut (no test ran -- treating it as p = 1 - 1.0 = 0 would count it
+    # as maximally significant), is excluded from the family entirely: its
+    # bh_rejected entry is None ("not tested"), and it does not inflate m.
     try:
-        pvalues = [
-            (1.0 - dsr) if not np.isnan(dsr) else float("nan")
-            for dsr in dsr_list
-        ] if p_from_dsr else [float("nan")] * len(strategy_ids)
-        bh_rejected = benjamini_hochberg(pvalues, alpha=alpha)
+        bh_rejected: List[Optional[bool]] = [None] * len(strategy_ids)
+        if p_from_dsr:
+            tested_idx = [
+                i for i, (dsr, sc) in enumerate(zip(dsr_list, shortcut_list))
+                if np.isfinite(dsr) and not sc
+            ]
+            if tested_idx:
+                tested_rejected = benjamini_hochberg(
+                    [1.0 - dsr_list[i] for i in tested_idx], alpha=alpha,
+                )
+                for i, rej in zip(tested_idx, tested_rejected):
+                    bh_rejected[i] = bool(rej)
     except Exception as exc:
         logger.warning(
             "compute_family_multiple_testing_report: benjamini_hochberg failed: %s", exc,
         )
-        bh_rejected = [False] * len(strategy_ids)
+        bh_rejected = [None] * len(strategy_ids)
 
     try:
+        # Each strategy's REAL moments and sample size (persisted dsr_inputs);
+        # a summary without them gets NaN family DSR, never invented moments.
         family_dsr = deflated_sharpe_family(
             sharpes, n_trials_list, strategy_ids=strategy_ids,
+            sr_variance=sr_var_list, skew=skew_list, kurtosis=kurt_list,
+            n_observations=n_obs_list, freq=freq_list,
         )
     except Exception as exc:
         logger.warning(
@@ -750,6 +851,20 @@ def read_validation_history(
     return rows
 
 
+def _declared_trading_days(value: Any) -> Optional[float]:
+    """A declared horizon/step in trading days, as a float, when ``value`` is
+    a real finite number > 0; ``None`` otherwise (not declared). Only plain
+    ``int``/``float`` count -- a ``bool``, a string or a test double's
+    auto-attribute (e.g. ``MagicMock().return_horizon_days``) must never be
+    mistaken for a declaration and silently change a strategy's numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    v = float(value)
+    if not np.isfinite(v) or v <= 0:
+        return None
+    return v
+
+
 class StrategyValidationHarness:
     """
     Validation harness that runs Walk-Forward and CPCV tests on strategies.
@@ -766,6 +881,8 @@ class StrategyValidationHarness:
         stress_returns_fn: Optional[Callable[[str, str], pd.Series]] = None,
         reports_dir: str = "reports",
         record_to_history_db: bool = True,
+        return_horizon_days: Optional[float] = None,
+        sampling_step_days: Optional[float] = None,
     ):
         """
         Args:
@@ -795,7 +912,34 @@ class StrategyValidationHarness:
                 Trending_Audit) MUST pass False or their fake strategies land
                 in the operator's real validation history and read back as
                 real deployability results.
+            return_horizon_days: Optional per-observation return horizon in
+                TRADING days, for an adapter whose every return observation
+                spans more than one trading day (``lgbm_ranker``: 21-day
+                forward spreads). When ``None`` (the default), it is read
+                from ``strategy_fn.return_horizon_days`` if the adapter
+                declared it there; when still ``None``, every number is
+                computed exactly as before (sampling-interval annualization,
+                once-per-observation cost, ``len(X)``-based DSR T). When
+                declared: Sharpe/Sortino/Calmar annualize with ``252 / h``,
+                the per-day turnover cost is charged for the ``h`` trading
+                days each observation covers, and (with
+                ``sampling_step_days``) the DSR sample count is the effective
+                ``T * step / h`` and the compounded MaxDD / equity curve use
+                the overlapping-cohort series ``r * step / h``. See
+                ``validation.metrics.horizon_annualization_freq`` /
+                ``overlap_path_scale`` / ``effective_n_observations``.
+            sampling_step_days: Trading days between consecutive observations
+                (``lgbm_ranker``: 5). Defaults to
+                ``strategy_fn.sampling_step_days`` when the adapter declared
+                it, else to ``return_horizon_days`` (non-overlapping).
         """
+        if return_horizon_days is None:
+            return_horizon_days = getattr(strategy_fn, "return_horizon_days", None)
+        if sampling_step_days is None:
+            sampling_step_days = getattr(strategy_fn, "sampling_step_days", None)
+        self.return_horizon_days = _declared_trading_days(return_horizon_days)
+        step = _declared_trading_days(sampling_step_days)
+        self.sampling_step_days = step if step is not None else self.return_horizon_days
         self.strategy_fn = strategy_fn
         self.universe_fn = universe_fn
         self.cost_model = cost_model
@@ -908,6 +1052,20 @@ class StrategyValidationHarness:
         # returns are sliced onto (see the STRATEGY_REGISTRY cadence survey in the
         # PR that introduced this fix).
         inferred_freq = infer_annualization_freq(y)
+        # A declared per-observation return HORIZON overrides the sampling
+        # cadence above: an h-trading-day return annualizes with 252/h no
+        # matter how often it is sampled (lgbm_ranker: 21-day spreads sampled
+        # every 5 days -> 12/yr, not the ~52/yr the 7-calendar-day gap
+        # implies). Undeclared (every other adapter): unchanged.
+        return_horizon_days = getattr(self, "return_horizon_days", None)
+        sampling_step_days = getattr(self, "sampling_step_days", None)
+        horizon_freq = horizon_annualization_freq(return_horizon_days)
+        if horizon_freq is not None:
+            inferred_freq = horizon_freq
+        # Overlapping-cohort scale for COMPOUNDED quantities (MaxDD, Calmar's
+        # denominator, the equity curve) -- 1.0 unless an overlapping horizon
+        # is declared. See validation.metrics.overlap_path_scale.
+        path_scale = overlap_path_scale(return_horizon_days, sampling_step_days)
 
         # 3. Walk-Forward Stability Checks (60/40, 70/30, 80/20)
         wf_sharpes = {}
@@ -957,6 +1115,8 @@ class StrategyValidationHarness:
             n_test_splits=self.n_test_splits,
             freq=inferred_freq,
             cost_model_fn=self._apply_cost_model if oos_gate_enabled else None,
+            return_horizon_days=return_horizon_days,
+            sampling_step_days=sampling_step_days,
         )
 
         # 5. Performance Metrics (over the full sample)
@@ -1010,7 +1170,12 @@ class StrategyValidationHarness:
         
         # Max Drawdown — reuse the shared computation (returns NaN, not a
         # fabricated 0.0, on empty input; the Calmar guard below tolerates NaN).
-        max_dd = compute_max_drawdown(full_returns)
+        # For a declared OVERLAPPING horizon the compounded path is the
+        # overlapping-cohort series r * step / h (compounding raw 21-day
+        # returns every 5 days would book 4.2x gross leverage); path_scale is
+        # 1.0 -- full_returns itself -- for every undeclared adapter.
+        path_returns = full_returns * path_scale if path_scale != 1.0 else full_returns
+        max_dd = compute_max_drawdown(path_returns)
         
         # Calmar
         # Same degenerate-value guard as the Sortino calc above -- a near-zero
@@ -1034,9 +1199,11 @@ class StrategyValidationHarness:
         calmar = (full_returns.mean() * inferred_freq / max_dd) if max_dd >= 1e-12 else np.nan
         
         # Turnover & Trade metrics
+        # No trade days -> hit rate and average trade are unmeasured (NaN),
+        # never a 0.0 stand-in (CONSTRAINT #4). Neither feeds the gate.
         trade_days = full_returns != 0
-        hit_rate = float((full_returns[trade_days] > 0).mean()) if trade_days.any() else 0.0
-        avg_trade_pct = float(full_returns[trade_days].mean()) if trade_days.any() else 0.0
+        hit_rate = float((full_returns[trade_days] > 0).mean()) if trade_days.any() else float("nan")
+        avg_trade_pct = float(full_returns[trade_days].mean()) if trade_days.any() else float("nan")
 
         # settings.VALIDATION_HARNESS_OOS_GATE_ENABLED (see the settings-read
         # above and settings.py's description for the full honesty writeup):
@@ -1080,7 +1247,9 @@ class StrategyValidationHarness:
 
         # Downsampled base-100 OOS equity curve for the Pilots PWA (same
         # net-of-cost series that fed sharpe/max_dd above — no extra backtest).
-        equity_curve = _build_equity_curve(full_returns)
+        # Same overlapping-cohort path as max_dd (== full_returns unless an
+        # overlapping horizon is declared).
+        equity_curve = _build_equity_curve(path_returns)
 
         # Honest benchmark: buy-&-hold of the SAME underlying the strategy trades.
         # `y` IS that underlying's per-period return series (SPY for single-name
@@ -1161,6 +1330,7 @@ class StrategyValidationHarness:
             macro_benchmark_curve=macro_benchmark_curve,
             universe_coverage=universe_coverage,
             signal_sparsity_note=signal_sparsity_note,
+            dsr_inputs=cpcv_results.get("dsr_inputs"),
         )
 
         # Print the stress summary at the TOP of every options-selling report so
@@ -1330,11 +1500,24 @@ class StrategyValidationHarness:
             )
 
     def _apply_cost_model(self, returns: pd.Series, turnover: float = 0.05) -> pd.Series:
-        """Applies execution costs based on turnover to daily returns."""
+        """Applies execution costs based on turnover to the return series.
+
+        ``turnover`` is a PER-TRADING-DAY rate (``STRATEGY_REGISTRY``'s
+        average daily ``sum(|Δweight|)``), so each observation is charged for
+        the trading days it covers: one day by default (every undeclared
+        adapter -- unchanged), or ``return_horizon_days`` when the adapter
+        declared that each observation is an h-day return (``lgbm_ranker``:
+        21). Charging one day's cost against a 21-day return understated its
+        cost 21x.
+        """
         # Cost rate for large cap: ~11 bps round-trip
         # Daily cost = turnover * cost_rate
         cost_rate = 11.0 / 10000.0
         daily_cost = turnover * cost_rate
+        # getattr: some tests build the harness via __new__ without __init__.
+        days_per_obs = getattr(self, "return_horizon_days", None)
+        if days_per_obs is not None:
+            daily_cost = daily_cost * float(days_per_obs)
         net_returns = returns - daily_cost
         return net_returns
 
