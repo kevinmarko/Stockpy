@@ -41,8 +41,47 @@ function ladderFixture(symbol: string, currentPrice: number): OrderBookLadderRes
     bids: [{ price: currentPrice - 0.05, size: 1200, type: "bid" }],
     asks: [{ price: currentPrice + 0.05, size: 900, type: "ask" }],
     is_synthetic: true,
+    reason: null,
   };
 }
+
+// The live endpoint's no-quote shape (api/data_api.py::get_order_book_ladder).
+function noQuoteFixture(symbol: string): OrderBookLadderResponse {
+  return {
+    symbol,
+    current_price: null,
+    bids: [],
+    asks: [],
+    is_synthetic: true,
+    reason: "No live quote available for this symbol.",
+  };
+}
+
+describe("ActiveTraderLadder — no backend quote (CONSTRAINT #4)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("with no backend quote and no caller price, shows 'Ladder unavailable' and no clickable levels", async () => {
+    vi.spyOn(api, "getOrderBookLadder").mockResolvedValue(noQuoteFixture("ZZZZ"));
+    render(<ActiveTraderLadder symbol="ZZZZ" />);
+    const unavailable = await screen.findByTestId("ladder-unavailable");
+    expect(unavailable).toHaveTextContent("Ladder unavailable for ZZZZ.");
+    expect(unavailable).toHaveTextContent("No live quote available");
+    expect(screen.queryByTestId("ladder-ask-price-0")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("ladder-bid-price-0")).not.toBeInTheDocument();
+    expect(screen.queryByText("$150.00")).not.toBeInTheDocument();
+  });
+
+  it("with no backend quote, falls back to the caller's real price and builds no levels around it", async () => {
+    vi.spyOn(api, "getOrderBookLadder").mockResolvedValue(noQuoteFixture("AAPL"));
+    render(<ActiveTraderLadder symbol="AAPL" currentPrice={227.5} />);
+    expect(await screen.findByText("$227.50")).toBeInTheDocument();
+    expect(screen.getByTestId("ladder-no-depth")).toHaveTextContent("Depth levels unavailable");
+    expect(screen.queryByTestId("ladder-ask-price-0")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("ladder-unavailable")).not.toBeInTheDocument();
+  });
+});
 
 async function renderLadder(symbol = "SPY", currentPrice = 450) {
   vi.spyOn(api, "getOrderBookLadder").mockResolvedValue(ladderFixture(symbol, currentPrice));

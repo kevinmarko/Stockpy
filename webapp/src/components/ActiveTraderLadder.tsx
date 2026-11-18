@@ -78,10 +78,16 @@ export default function ActiveTraderLadder({
 
   // Prefer the live tick price (updates in real time); fall back to the
   // ladder response's own quote, then the caller-supplied snapshot price.
+  // The ladder's current_price is null (with empty levels) when the backend
+  // had no quote -- it used to be a fixed $150 placeholder that beat the
+  // caller's real price. With no price anywhere, the panel says "Ladder
+  // unavailable"; with a price but no levels, it shows the price only and
+  // never builds clickable levels around a price it does not have depth for.
   const bestAsk = ladder?.asks?.[0]?.price ?? null;
   const bestBid = ladder?.bids?.[0]?.price ?? null;
   const spread = bestAsk !== null && bestBid !== null ? bestAsk - bestBid : null;
   const effectivePrice = tick.price ?? ladder?.current_price ?? currentPrice ?? null;
+  const hasLevels = (ladder?.bids?.length ?? 0) > 0 || (ladder?.asks?.length ?? 0) > 0;
 
   const [quantity, setQuantity] = useState('100');
   const [orderType, setOrderType] = useState<'MARKET' | 'LIMIT'>('MARKET');
@@ -166,8 +172,16 @@ export default function ActiveTraderLadder({
             <Loader2 className="icon-spin" style={{ width: 24, height: 24, color: "var(--text-muted)" }} />
           </div>
         ) : error || !ladder || effectivePrice === null ? (
-          <div style={{ textAlign: "center", color: "var(--text-secondary)", padding: "var(--s-8)", fontSize: "var(--t-body)" }}>
+          <div
+            data-testid="ladder-unavailable"
+            style={{ textAlign: "center", color: "var(--text-secondary)", padding: "var(--s-8)", fontSize: "var(--t-body)" }}
+          >
             Ladder unavailable for {symbol}.
+            {ladder?.reason && (
+              <div style={{ marginTop: "var(--s-2)", fontSize: "var(--t-caption)", color: "var(--text-muted)" }}>
+                {ladder.reason}
+              </div>
+            )}
           </div>
         ) : (
           <>
@@ -338,6 +352,14 @@ export default function ActiveTraderLadder({
                   </div>
                 );
               })}
+              {!hasLevels && (
+                <div
+                  data-testid="ladder-no-depth"
+                  style={{ textAlign: "center", color: "var(--text-muted)", fontSize: "var(--t-caption)", padding: "var(--s-2) 0" }}
+                >
+                  Depth levels unavailable{ladder.reason ? ` — ${ladder.reason}` : "."}
+                </div>
+              )}
             </div>
           </>
         )}

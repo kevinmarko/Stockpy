@@ -4,11 +4,16 @@ import { useApi } from '../hooks/useApi';
 import { api } from '../api/client';
 import type { MacroSentimentResponse } from '../api/types';
 import DemoDataBadge from './DemoDataBadge';
+import { fmtNum } from '../format';
 
 export default function MacroSentimentDashboard() {
   const { data, loading, error } = useApi<MacroSentimentResponse>(() => api.getMacroSentiment(), []);
 
   const macroData = data?.macro_data || [];
+  // A row whose underlying snapshot value is missing/fallback arrives with
+  // value: null. It is left out of the radar (a 0 point would read as
+  // "worst", any other point as a measurement) and its bar renders "—".
+  const radarData = macroData.filter((item) => item.value !== null);
 
   const renderTrendIcon = (trend: string) => {
     switch (trend) {
@@ -50,7 +55,7 @@ export default function MacroSentimentDashboard() {
           <>
             <div style={{ width: "100%", height: 300 }}>
           <ResponsiveContainer width="100%" height="100%">
-            <RadarChart cx="50%" cy="50%" outerRadius="80%" data={macroData}>
+            <RadarChart cx="50%" cy="50%" outerRadius="80%" data={radarData}>
               <PolarGrid stroke="#334155" opacity={0.3} />
               <PolarAngleAxis dataKey="subject" tick={{ fill: '#64748b', fontSize: 11 }} />
               <PolarRadiusAxis angle={30} domain={[0, 100]} tick={false} axisLine={false} />
@@ -63,15 +68,25 @@ export default function MacroSentimentDashboard() {
           <h4 style={{ fontSize: "var(--t-body)", fontWeight: 600, color: "var(--text-primary)", marginBottom: "var(--s-4)" }}>Key Drivers</h4>
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-3)" }}>
             {macroData.map((item, idx) => (
-              <div key={idx} className="macro-driver-row">
+              <div key={idx} className="macro-driver-row" data-testid={`macro-driver-${idx}`}>
                 <span style={{ fontSize: "var(--t-body)", color: "var(--text-secondary)", fontWeight: 500 }}>{item.subject}</span>
                 <div style={{ display: "flex", alignItems: "center", gap: "var(--s-3)" }}>
-                  <div className="macro-driver-track">
-                    <div
-                      className="macro-driver-fill"
-                      style={{ width: `${item.value}%` }}
-                    />
-                  </div>
+                  {item.value === null ? (
+                    <span
+                      title={item.reason ?? "Unavailable"}
+                      style={{ fontSize: "var(--t-body)", color: "var(--text-muted)" }}
+                      data-testid={`macro-driver-value-${idx}`}
+                    >
+                      {fmtNum(item.value, 0)}
+                    </span>
+                  ) : (
+                    <div className="macro-driver-track" title={`${fmtNum(item.value, 0)} / 100`}>
+                      <div
+                        className="macro-driver-fill"
+                        style={{ width: `${item.value}%` }}
+                      />
+                    </div>
+                  )}
                   {renderTrendIcon(item.trend)}
                 </div>
               </div>

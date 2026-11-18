@@ -210,6 +210,7 @@ import type { StrategyReportCardSnapshot,
   EquityOrderRequest,
   EquityOrderResult,
   DigestPayload,
+  OrderBookLadderResponse,
 } from "./types";
 
 const SECTORS = [
@@ -11983,42 +11984,70 @@ export const mockApi = {
   // computed.
   async getMacroSentiment() {
     return delay({
+      // The OAS row is an honesty fixture: the snapshot wrote null (FRED
+      // fallback), so the live endpoint returns value null + a reason and a
+      // "flat" trend -- the dashboard must render "—", not a full bar.
       macro_data: [
-        { subject: "VIX (Volatility)", value: 78, trend: "up" as const },
+        { subject: "VIX (Volatility)", value: 78, trend: "up" as const, reason: null },
         {
           subject: "Sahm Rule (Recession Signal)",
           value: 92,
           trend: "flat" as const,
+          reason: null,
         },
         {
           subject: "High-Yield OAS (Credit Stress)",
-          value: 84,
-          trend: "down" as const,
+          value: null,
+          trend: "flat" as const,
+          reason: "Unavailable in the latest snapshot (missing or fallback data).",
         },
-        { subject: "Yield Curve (10Y-2Y)", value: 61, trend: "flat" as const },
-        { subject: "Market Regime", value: 100, trend: "flat" as const },
+        { subject: "Yield Curve (10Y-2Y)", value: 61, trend: "flat" as const, reason: null },
+        { subject: "Market Regime", value: 100, trend: "flat" as const, reason: null },
       ],
       is_synthetic: false,
       reason: null,
     });
   },
-  async getOrderBookLadder(symbol: string) {
+  // Mirrors api/data_api.py::get_order_book_ladder: a known symbol gets a
+  // quote-anchored (synthetic-depth) ladder; an unknown one gets the live
+  // endpoint's no-quote shape (current_price null, no levels, a reason) --
+  // never a fixed placeholder price.
+  async getOrderBookLadder(symbol: string): Promise<OrderBookLadderResponse> {
     const sym = symbol.toUpperCase();
-    const current_price = sym === "SPY" ? 450.0 : 150.0;
+    const knownQuotes: Record<string, number> = {
+      SPY: 588.42,
+      QQQ: 505.6,
+      AAPL: 227.5,
+      MSFT: 415.2,
+      NVDA: 118.1,
+    };
+    const quote = knownQuotes[sym];
+    if (quote === undefined) {
+      return delay({
+        symbol: sym,
+        current_price: null,
+        bids: [],
+        asks: [],
+        is_synthetic: true,
+        reason: "No live quote available for this symbol; depth levels are not built around an unknown price.",
+      });
+    }
+    const lvl = (offset: number) => Math.round((quote + offset) * 100) / 100;
     return delay({
       symbol: sym,
-      current_price,
+      current_price: quote,
       bids: [
-        { price: current_price - 0.05, size: 1200, type: "bid" as const },
-        { price: current_price - 0.1, size: 850, type: "bid" as const },
-        { price: current_price - 0.15, size: 2100, type: "bid" as const },
+        { price: lvl(-0.05), size: 1200, type: "bid" as const },
+        { price: lvl(-0.1), size: 850, type: "bid" as const },
+        { price: lvl(-0.15), size: 2100, type: "bid" as const },
       ],
       asks: [
-        { price: current_price + 0.05, size: 900, type: "ask" as const },
-        { price: current_price + 0.1, size: 1500, type: "ask" as const },
-        { price: current_price + 0.15, size: 600, type: "ask" as const },
+        { price: lvl(0.05), size: 900, type: "ask" as const },
+        { price: lvl(0.1), size: 1500, type: "ask" as const },
+        { price: lvl(0.15), size: 600, type: "ask" as const },
       ],
       is_synthetic: true,
+      reason: null,
     });
   },
   async getForecastBackfill() {

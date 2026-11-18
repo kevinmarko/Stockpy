@@ -3813,8 +3813,13 @@ export interface DeadLetterRetryResult {
 
 export interface MacroIndicatorItem {
   subject: string;
-  value: number;
+  // 0-100 health score; null when the snapshot's underlying value is
+  // missing, fabricated or a fallback (never scored as 0 = maximum calm).
+  value: number | null;
+  // "flat" whenever either side of the comparison is unavailable.
   trend: "up" | "down" | "flat";
+  // Why `value` is null; null for a measured row.
+  reason: string | null;
 }
 
 export interface MacroSentimentResponse {
@@ -3842,14 +3847,18 @@ export interface OrderBookLevel {
 
 export interface OrderBookLadderResponse {
   symbol: string;
-  // Real quote when available (CompositeProvider), a fixed fallback otherwise.
-  current_price: number;
+  // Real quote when available (CompositeProvider); null when no quote could
+  // be fetched -- never a fixed placeholder price (CONSTRAINT #4). With a
+  // null price, bids/asks are empty and `reason` says why.
+  current_price: number | null;
   // Depth (bid/ask SIZES) is always synthetic -- no L2/consolidated order
   // book feed is wired in this codebase. is_synthetic covers the ladder as
   // a whole, not just current_price.
   bids: OrderBookLevel[];
   asks: OrderBookLevel[];
   is_synthetic: boolean;
+  // Non-null when the levels are empty because there was no quote.
+  reason: string | null;
 }
 
 export interface ForecastBackfillModelMetrics {

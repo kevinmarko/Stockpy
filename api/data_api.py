@@ -1781,6 +1781,35 @@ def _trend_from_delta(delta: float, higher_is_better: bool, epsilon: float) -> s
     return "up" if improved else "down"
 
 
+def _finite_or_none(value: Any) -> Optional[float]:
+    """A finite float, or None for a missing/null/NaN/non-numeric value."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _macro_row(subject: str, current: Optional[float], previous: Optional[float], scorer,
+               *, higher_is_better: bool, epsilon: float, has_previous: bool) -> Dict[str, Any]:
+    """One macro health row. A missing current value is ``value: None`` plus
+    a ``reason`` (never a 0-derived score); trend is "flat" unless both the
+    current and the prior value are real numbers."""
+    if current is None:
+        return {
+            "subject": subject,
+            "value": None,
+            "trend": "flat",
+            "reason": "Unavailable in the latest snapshot (missing or fallback data).",
+        }
+    trend = "flat"
+    if has_previous and previous is not None:
+        trend = _trend_from_delta(current - previous, higher_is_better=higher_is_better, epsilon=epsilon)
+    return {"subject": subject, "value": round(scorer(current), 1), "trend": trend, "reason": None}
+
+
 def _read_json_or_none(path) -> Optional[Dict[str, Any]]:
     try:
         if not path.exists():
@@ -1816,39 +1845,29 @@ def get_macro_sentiment() -> Dict[str, Any]:
     except Exception as exc:
         logger.warning("get_macro_sentiment: history read failed: %s", exc)
 
-    vix = float(current.get("vix", 0.0) or 0.0)
-    sahm = float(current.get("sahm_rule", 0.0) or 0.0)
-    spread = float(current.get("high_yield_oas", 0.0) or 0.0)
-    curve = float(current.get("yield_curve", 0.0) or 0.0)
+    # CONSTRAINT #4: the snapshot writes null for a macro value that is
+    # missing, fabricated or a fallback (MacroEconomicDTO.data_unavailable).
+    # A None must stay None -- coercing it to 0.0 scores VIX/Sahm/OAS as
+    # maximum calm and the curve as a real 0 bp spread.
+    vix = _finite_or_none(current.get("vix"))
+    sahm = _finite_or_none(current.get("sahm_rule"))
+    spread = _finite_or_none(current.get("high_yield_oas"))
+    curve = _finite_or_none(current.get("yield_curve"))
     regime = str(current.get("market_regime", "UNKNOWN") or "UNKNOWN")
 
-    prev_vix = float(previous.get("vix", vix) or vix) if previous else vix
-    prev_sahm = float(previous.get("sahm_rule", sahm) or sahm) if previous else sahm
-    prev_spread = float(previous.get("high_yield_oas", spread) or spread) if previous else spread
-    prev_curve = float(previous.get("yield_curve", curve) or curve) if previous else curve
-    prev_regime = str(previous.get("market_regime", regime) or regime) if previous else regime
+    prev = previous or {}
+    has_prev = previous is not None
+    prev_regime = str(prev.get("market_regime", regime) or regime) if has_prev else regime
 
     macro_data = [
-        {
-            "subject": "VIX (Volatility)",
-            "value": round(_vix_score(vix), 1),
-            "trend": _trend_from_delta(vix - prev_vix, higher_is_better=False, epsilon=0.5) if previous else "flat",
-        },
-        {
-            "subject": "Sahm Rule (Recession Signal)",
-            "value": round(_sahm_score(sahm), 1),
-            "trend": _trend_from_delta(sahm - prev_sahm, higher_is_better=False, epsilon=0.02) if previous else "flat",
-        },
-        {
-            "subject": "High-Yield OAS (Credit Stress)",
-            "value": round(_credit_spread_score(spread), 1),
-            "trend": _trend_from_delta(spread - prev_spread, higher_is_better=False, epsilon=0.05) if previous else "flat",
-        },
-        {
-            "subject": "Yield Curve (10Y-2Y)",
-            "value": round(_yield_curve_score(curve), 1),
-            "trend": _trend_from_delta(curve - prev_curve, higher_is_better=True, epsilon=0.02) if previous else "flat",
-        },
+        _macro_row("VIX (Volatility)", vix, _finite_or_none(prev.get("vix")),
+                   _vix_score, higher_is_better=False, epsilon=0.5, has_previous=has_prev),
+        _macro_row("Sahm Rule (Recession Signal)", sahm, _finite_or_none(prev.get("sahm_rule")),
+                   _sahm_score, higher_is_better=False, epsilon=0.02, has_previous=has_prev),
+        _macro_row("High-Yield OAS (Credit Stress)", spread, _finite_or_none(prev.get("high_yield_oas")),
+                   _credit_spread_score, higher_is_better=False, epsilon=0.05, has_previous=has_prev),
+        _macro_row("Yield Curve (10Y-2Y)", curve, _finite_or_none(prev.get("yield_curve")),
+                   _yield_curve_score, higher_is_better=True, epsilon=0.02, has_previous=has_prev),
     ]
     if regime in _REGIME_SCORE:
         regime_trend = "flat"
@@ -1859,6 +1878,7 @@ def get_macro_sentiment() -> Dict[str, Any]:
             "subject": "Market Regime",
             "value": _REGIME_SCORE[regime],
             "trend": regime_trend,
+            "reason": None,
         })
 
     return {"macro_data": macro_data, "is_synthetic": False, "reason": None}
@@ -1869,7 +1889,9 @@ def get_order_book_ladder(symbol: str) -> Dict[str, Any]:
     """Active Trader order book depth ladder for a symbol.
 
     ``current_price`` is a REAL quote (via CompositeProvider, same source
-    api/ws_api.py's REST fallback uses) when available. The depth ladder
+    api/ws_api.py's REST fallback uses) when available; with no quote it is
+    ``None``, ``bids``/``asks`` are empty and ``reason`` says why (never a
+    fixed placeholder price -- CONSTRAINT #4). The depth ladder
     itself (bid/ask sizes at each price level) is SYNTHETIC
     (``is_synthetic: True``) -- this platform has no Level 2 / consolidated
     order book feed to compute real depth from (FMP and yfinance quotes are
@@ -1890,8 +1912,18 @@ def get_order_book_ladder(symbol: str) -> Dict[str, Any]:
     except Exception as exc:
         logger.warning("get_order_book_ladder: quote fetch failed for %s: %s", sym, exc)
 
-    if current_price is None:
-        current_price = 450.00 if sym == "SPY" else 150.00
+    if current_price is None or current_price <= 0:
+        # CONSTRAINT #4: no fixed fallback price. A fabricated $150 used to
+        # beat the caller's real snapshot price in ActiveTraderLadder and
+        # stage LIMIT orders around it; with no quote there are no levels.
+        return {
+            "symbol": sym,
+            "current_price": None,
+            "bids": [],
+            "asks": [],
+            "is_synthetic": True,
+            "reason": "No live quote available for this symbol; depth levels are not built around an unknown price.",
+        }
 
     bids = [
         {"price": round(current_price - 0.05 * i - 0.05, 2), "size": 1000 - i * 100, "type": "bid"}
@@ -1907,6 +1939,7 @@ def get_order_book_ladder(symbol: str) -> Dict[str, Any]:
         "bids": bids,
         "asks": asks,
         "is_synthetic": True,
+        "reason": None,
     }
 
 
