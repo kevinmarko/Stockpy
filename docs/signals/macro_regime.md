@@ -242,3 +242,27 @@ somewhat later, so `macro_regime_pit` should hold more cash. Its gate may flip. 
 re-run** `python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend`
 (needs network) and review any flips before citing either result. Details:
 [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md), 2026-11-18 entry.
+
+### 2026-11-18 re-run after PR #1186: `deployable=True` (no verdict flip)
+
+Re-run on the operator's machine at `9bc70c3b8` (contains #1186 `6ad2190`, #1193 `5bcadcf`, #1195
+`eaa8692`) with real FMP + FRED data:
+`python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend --workers 2 --json`
+(default window, prices from 2005-01-01 to 2026-11-18; universe coverage 504/504). This closes the two
+PENDING notes above: the results now use the live Sahm formula, the release-date lag and the
+fail-closed handling of missing inputs.
+
+| Metric | 2026-08-21 (doc table above) | 2026-11-15 refresh (saved HTML report) | **2026-11-18 (post-#1186)** | Gate |
+|---|---|---|---|---|
+| Sharpe (net) | 0.806 | 0.81 | **0.740** | > 0.50 ✅ |
+| PBO | 0.000 | 0.00 | **0.000** | < 0.50 ✅ |
+| DSR | 1.000 | 0.9999 | **0.9997** | > 0.95 ✅ |
+| MaxDD | 19.0% | 13.19% | **13.7%** | < 30% ✅ |
+| `deployable` | True | True | **True** | |
+
+The 2026-11-15 values come from `reports/validation_macro_regime_pit_20261115_171616.html`, which
+shows two decimals. The corrected Sahm costs about 0.07 of Sharpe against that run (0.81 → 0.740)
+and leaves MaxDD about the same. That fits the expected direction: more days in cash, triggered a
+little later. Every gate still passes with a wide margin, so the verdict does not change. The
+`signal_replay_balanced_blend` re-run from the same command is recorded in
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 re-run entry): also `deployable=True`.

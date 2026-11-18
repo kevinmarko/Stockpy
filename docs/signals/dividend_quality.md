@@ -168,6 +168,8 @@ starts, the replay uses the Baa spread (`BAA10Y`) like `macro_regime_pit`, so th
 all failed closed. See `docs/signals/macro_regime.md` and the 2026-11-18
 entry in `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
+**Re-run 2026-11-18 (resolves the PENDING notes above):** `signal_replay_balanced_blend` is still `deployable=True`, now Sharpe 0.871, PBO 0.000, DSR 0.9999, MaxDD 15.9%, universe coverage 101/101. That run covers this missing-data change, the coverage floor and the 2026-11-18 Sahm fix. See `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 re-run entry).
+
 ### 2026-08-18 Full Validation Run (`dividend_yield_edgar_pit`, rebased onto `main`)
 
 | Metric | Result |
