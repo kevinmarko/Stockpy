@@ -138,7 +138,27 @@ row rolls back only its SAVEPOINT, never the paper close itself.
 
 ## Verification
 
-_Pending: `make local-ci` on the combined branch._
+`make local-ci` on `45eff414` (all 11 steps PASS): lint; offline 14,147 passed /
+28 skipped; coverage floor; slow 53 passed; webapp typecheck, 1,859 Vitest tests
+and build; bandit; pip-audit; ML auditor; ML lookahead 73 passed.
+
+The first run (on `03708bea`) failed six tests, all resolved:
+
+- `test_forecast_backfill::test_train_test_split_embargoes_overlapping_forward_window`
+  pinned the calendar-day purge window this branch fixed; it now asserts h
+  trading rows on the price calendar.
+- `docs/settings_liveness.json` was stale (new modules); regenerated.
+- Three advisory golden tests: the goldens changed for this branch's intended
+  reasons (unbiased ranks, true Sortino). They were updated with only those
+  fields; GARCH-derived fields keep their committed values. **Correction:** the
+  golden commit message blames the unpinned `arch` version for GARCH drift. The
+  real cause is narrower: the GARCH fit differs only when `OMP_NUM_THREADS=1` is
+  set (which my targeted runs had set). Under the default environment and
+  local-ci's `OMP_THREAD_LIMIT=1` the committed GARCH values reproduce exactly,
+  and the goldens pass.
+- `test_live_queue_scoring_parity_phase1` was flaky on `main` too (fails on
+  `PYTHONHASHSEED` 3 and 7): multifactor z-scores followed the universe row
+  order. Fixed by sorting by symbol (bit-identical regardless of order).
 
 ## Operator follow-ups
 
