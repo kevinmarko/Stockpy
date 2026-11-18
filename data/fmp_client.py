@@ -249,11 +249,14 @@ def _redact_secrets(text: Any, api_key: Optional[str] = None) -> str:
     """
     try:
         out = str(text)
-        out = _SECRET_QUERY_RE.sub(lambda m: m.group(1) + _REDACTED, out)
+        # The literal key first: the query pattern stops at '&', whitespace or a
+        # quote, so masking the pattern first could leave the tail of a key that
+        # contains one of those characters.
         if isinstance(api_key, str) and len(api_key) >= _MIN_LITERAL_SECRET_LEN:
             for variant in {api_key, _urlquote(api_key, safe=""), _urlquote_plus(api_key)}:
                 if len(variant) >= _MIN_LITERAL_SECRET_LEN:
                     out = out.replace(variant, _REDACTED)
+        out = _SECRET_QUERY_RE.sub(lambda m: m.group(1) + _REDACTED, out)
         return out
     except Exception:  # noqa: BLE001 -- a redactor must never be the thing that raises
         return "<message withheld: could not be redacted>"

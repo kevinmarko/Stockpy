@@ -592,3 +592,14 @@ def test_stale_marker_key_matches_the_bar_store_constant():
     from pipeline import production_steps
 
     assert production_steps._STALE_BAR_ATTR == STALE_BARS_ATTR
+
+
+def test_all_stale_alert_says_treated_as_synthetic_not_synthetic_data():
+    from pipeline import synthetic_gate as sg
+
+    stale = sg._alert_message(sg.REASON_ALL_BARS_STALE)
+    assert stale.startswith("Pipeline cycle treated as synthetic (no current price data):")
+    assert "ran on SYNTHETIC data" not in stale
+    other = next(r for r in sg._REASON_TEXT if r != sg.REASON_ALL_BARS_STALE) if hasattr(sg, "_REASON_TEXT") else None
+    if other is not None:
+        assert sg._alert_message(other).startswith("Pipeline cycle ran on SYNTHETIC data:")

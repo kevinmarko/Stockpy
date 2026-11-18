@@ -360,3 +360,13 @@ class TestProviderLogsDoNotLeakTheKey:
             assert SECRET not in rec.getMessage()
             assert SECRET not in str(rec.args)
             assert SECRET not in (rec.exc_text or "")
+
+
+def test_a_key_containing_an_ampersand_is_fully_masked():
+    """The literal key is masked before the ``apikey=`` pattern, so a key with
+    a character the pattern stops at ('&') leaves no tail behind."""
+    from data.fmp_client import _redact_secrets
+
+    key = "abcd&efgh1234"
+    out = _redact_secrets(f"GET /quote?symbol=X&apikey={key} failed", api_key=key)
+    assert "efgh1234" not in out and "abcd" not in out

@@ -146,8 +146,15 @@ def synthetic_progress_message(reason: Optional[str]) -> str:
 
 
 def _alert_message(reason: Optional[str]) -> str:
+    # An all-stale cycle ran on real (but old) bars; it is only *treated* as
+    # synthetic so nothing durable is written.
+    lead = (
+        "Pipeline cycle treated as synthetic (no current price data)"
+        if reason == REASON_ALL_BARS_STALE
+        else "Pipeline cycle ran on SYNTHETIC data"
+    )
     return (
-        f"Pipeline cycle ran on SYNTHETIC data: {describe_reason(reason)}. "
+        f"{lead}: {describe_reason(reason)}. "
         f"Nothing was written this cycle (no {SKIPPED_OUTPUTS}); the previous "
         f"files stay in place. {_REMEDY_TEXT.get(str(reason), '')}".rstrip()
     )

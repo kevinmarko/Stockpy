@@ -1816,40 +1816,35 @@ def get_macro_sentiment() -> Dict[str, Any]:
     except Exception as exc:
         logger.warning("get_macro_sentiment: history read failed: %s", exc)
 
-    vix = float(current.get("vix", 0.0) or 0.0)
-    sahm = float(current.get("sahm_rule", 0.0) or 0.0)
-    spread = float(current.get("high_yield_oas", 0.0) or 0.0)
-    curve = float(current.get("yield_curve", 0.0) or 0.0)
     regime = str(current.get("market_regime", "UNKNOWN") or "UNKNOWN")
-
-    prev_vix = float(previous.get("vix", vix) or vix) if previous else vix
-    prev_sahm = float(previous.get("sahm_rule", sahm) or sahm) if previous else sahm
-    prev_spread = float(previous.get("high_yield_oas", spread) or spread) if previous else spread
-    prev_curve = float(previous.get("yield_curve", curve) or curve) if previous else curve
     prev_regime = str(previous.get("market_regime", regime) or regime) if previous else regime
 
-    macro_data = [
-        {
-            "subject": "VIX (Volatility)",
-            "value": round(_vix_score(vix), 1),
-            "trend": _trend_from_delta(vix - prev_vix, higher_is_better=False, epsilon=0.5) if previous else "flat",
-        },
-        {
-            "subject": "Sahm Rule (Recession Signal)",
-            "value": round(_sahm_score(sahm), 1),
-            "trend": _trend_from_delta(sahm - prev_sahm, higher_is_better=False, epsilon=0.02) if previous else "flat",
-        },
-        {
-            "subject": "High-Yield OAS (Credit Stress)",
-            "value": round(_credit_spread_score(spread), 1),
-            "trend": _trend_from_delta(spread - prev_spread, higher_is_better=False, epsilon=0.05) if previous else "flat",
-        },
-        {
-            "subject": "Yield Curve (10Y-2Y)",
-            "value": round(_yield_curve_score(curve), 1),
-            "trend": _trend_from_delta(curve - prev_curve, higher_is_better=True, epsilon=0.02) if previous else "flat",
-        },
-    ]
+    # A null/missing/non-numeric snapshot value (state_snapshot.json writes
+    # null for a fabricated or unavailable FRED input) means the indicator is
+    # unavailable: omit it, as an unrecognised regime is omitted below. It was
+    # read as ``float(x or 0.0)``, which scored a FRED outage as VIX 0.0 -- the
+    # calmest possible reading (CONSTRAINT #4). A real 0.0 is kept.
+    indicators = (
+        ("VIX (Volatility)", "vix", _vix_score, False, 0.5),
+        ("Sahm Rule (Recession Signal)", "sahm_rule", _sahm_score, False, 0.02),
+        ("High-Yield OAS (Credit Stress)", "high_yield_oas", _credit_spread_score, False, 0.05),
+        ("Yield Curve (10Y-2Y)", "yield_curve", _yield_curve_score, True, 0.02),
+    )
+    macro_data = []
+    for subject, key, score_fn, higher_is_better, epsilon in indicators:
+        value = _snapshot_macro_float(current, key)
+        if value is None:
+            continue
+        prev_value = _snapshot_macro_float(previous, key) if previous else None
+        macro_data.append({
+            "subject": subject,
+            "value": round(score_fn(value), 1),
+            "trend": (
+                _trend_from_delta(value - prev_value, higher_is_better=higher_is_better, epsilon=epsilon)
+                if prev_value is not None else "flat"
+            ),
+        })
+
     if regime in _REGIME_SCORE:
         regime_trend = "flat"
         if previous and prev_regime in _REGIME_ORDER and regime in _REGIME_ORDER:
@@ -1861,6 +1856,11 @@ def get_macro_sentiment() -> Dict[str, Any]:
             "trend": regime_trend,
         })
 
+    if not macro_data:
+        return {
+            "macro_data": [], "is_synthetic": False,
+            "reason": "Macro inputs unavailable in the latest snapshot (FRED data missing).",
+        }
     return {"macro_data": macro_data, "is_synthetic": False, "reason": None}
 
 
@@ -2474,3 +2474,18 @@ def _macro_snapshot_nulling_fabricated(engine: Any) -> Dict[str, Any]:
         if key in snapshot:
             snapshot[key] = None
     return _clean_nan(snapshot)
+
+
+def _snapshot_macro_float(snapshot: Optional[Dict[str, Any]], key: str) -> Optional[float]:
+    """A finite float for ``snapshot[key]``, or None when it is missing, null,
+    non-numeric or non-finite (an unavailable macro input -- never 0.0)."""
+    if not snapshot:
+        return None
+    raw = snapshot.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
