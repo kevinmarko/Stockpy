@@ -2986,7 +2986,7 @@ under both formulas.
 
 **Status: PENDING.** The harness re-run needs FMP/FRED access that this container lacks (Yahoo is
 rate-limited). Run on the operator's machine:
-`python -m scripts.refresh_validations --strategies macro_regime_pit signal_replay_balanced_blend --workers 4`
+`python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend --workers 4`
 and record the results here, in `docs/signals/macro_regime.md`, and in the signal-replay entries above.
 The previously recorded numbers for both strategies were produced with the old Sahm (and, for
 `signal_replay_balanced_blend`, with ~1 month of UNRATE lookahead); they are left unchanged above as

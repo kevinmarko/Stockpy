@@ -619,9 +619,9 @@ class TestLookbackWindowUnits:
         with patch("sqlite3.connect", side_effect=sqlite3.OperationalError("disk error")):
             result = store.get_bars("DBFL", lookback_days=self.LOOKBACK, provider=vendor)
 
-        # (latest_bar_date dead-letters the DB error to None, so the DB path
-        # first tries a cold-start fetch whose write then fails; the outer
-        # fallback is the last call.)
+        # (The DB path's strict latest-date lookup raises on the DB error, so
+        # the outer fallback's live fetch is the only call; no cold-start
+        # fetch is attempted.)
         assert vendor.calls[-1] == self.LOOKBACK
         assert len(result) < self.LOOKBACK
         pd.testing.assert_index_equal(result.index, self._expected_window(tmp_path, vendor),
