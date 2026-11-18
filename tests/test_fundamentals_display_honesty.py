@@ -17,6 +17,7 @@ exactly as the old value), so scores and decisions are unchanged.
 from __future__ import annotations
 
 import math
+from datetime import datetime
 
 import pandas as pd
 import pytest
@@ -69,7 +70,10 @@ class TestDividendGrowthRate:
     def test_real_history_still_measured(self):
         idx = pd.to_datetime(["2019-06-01", "2020-06-01", "2021-06-01", "2022-06-01", "2023-06-01"])
         divs = pd.Series([1.0, 1.05, 1.10, 1.16, 1.22], index=idx)
-        g = FundamentalDataDTO._calculate_dividend_growth_rate({}, divs)
+        # Pinned as_of: measured from today this annual history (last paid
+        # 2023-06) is stale and correctly NaN (tests/test_dividend_growth_rate_cagr.py).
+        g = FundamentalDataDTO._calculate_dividend_growth_rate(
+            {}, divs, as_of=datetime(2024, 1, 15))
         assert g == pytest.approx((1.22 / 1.0) ** (1 / 4) - 1, rel=1e-9)
 
     def test_gordon_is_nan_when_growth_unmeasured(self):
