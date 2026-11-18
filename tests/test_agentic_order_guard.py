@@ -62,6 +62,18 @@ def _verdicts(mode="live"):
     ]
 
 
+ACCOUNT = "AGENTIC1"
+
+
+def assemble_account_input(out: Path, account: str, *, tool="get_portfolio", name="portfolio.json") -> None:
+    from execution import agentic_inputs as ai
+    assert ai.capture_event({"tool_name": f"mcp__Robinhood__{tool}", "tool_input": {"account_number": account},
+                             "tool_response": {"data": {"account_number": account, "total_value": "1000"}}},
+                            out, now=NOW) is not None
+    res = ai.assemble(RUN_ID, tool, name, where=[f"account_number={account}"], output_dir=out)
+    assert "written" in res, res
+
+
 def make_cycle(out: Path, *, mode="live", verdicts=None, run_blockers=(), preflight=True) -> Path:
     q = _queue(mode)
     raw = json.dumps(q, indent=1).encode("utf-8")
@@ -70,6 +82,9 @@ def make_cycle(out: Path, *, mode="live", verdicts=None, run_blockers=(), prefli
     g = ac.GateResult(True, None, run_id=RUN_ID, mode=mode, n_actionable=2)
     ac.start_cycle(g, q, now=NOW, output_dir=out, raw=raw)
     run_dir = out / "agentic" / RUN_ID
+    # The Risk Manager's account-scoped input, captured and assembled for the
+    # Agentic account (the guard binds orders to this account).
+    assemble_account_input(out, ACCOUNT)
     if preflight:
         pf = {"queue_generated_at": GEN, "run_blockers": list(run_blockers),
               "verdicts": verdicts if verdicts is not None else _verdicts(mode)}
@@ -107,6 +122,8 @@ def env(mode="live", market=True):
 
 
 def decide(tool, tool_input, out, **kw):
+    # Default to the identity Claude Code sends for the Trader subagent.
+    kw.setdefault("agent_type", guard.TRADER_AGENT)
     return guard.decide(tool, tool_input, output_dir=out, now=NOW, **kw)
 
 
@@ -300,11 +317,46 @@ def test_market_closed_denied(tmp_path):
     assert not allow and code(reason) == guard.DENY_MARKET_CLOSED
 
 
-def test_market_hours_error_denied(tmp_path):
+def test_market_hours_error_falls_back_to_the_offline_calendar(tmp_path):
+    """The FMP-backed check failing is not a deny by itself: the network-free
+    NYSE calendar decides (NOW is a regular Tuesday 10:10 ET → open)."""
     make_cycle(tmp_path)
     with env(market=RuntimeError("fmp down")):
+        assert decide(PLACE, buy_input(), tmp_path) == (True, guard.ALLOW_CHECKS_PASSED)
+    with env(market=RuntimeError("fmp down")), \
+            mock.patch("shared.market_hours.offline_us_market_open", return_value=False):
+        allow, reason = decide(PLACE, buy_input(), tmp_path)
+    assert not allow and reason == f"{guard.DENY_MARKET_CLOSED}: offline_calendar"
+
+
+def test_market_hours_both_checks_failing_denied(tmp_path):
+    make_cycle(tmp_path)
+    with env(market=RuntimeError("fmp down")), \
+            mock.patch("shared.market_hours.offline_us_market_open", side_effect=RuntimeError("no tz")):
         allow, reason = decide(PLACE, buy_input(), tmp_path)
     assert not allow and code(reason) == guard.DENY_MARKET_UNKNOWN
+
+
+def test_slow_market_hours_read_is_bounded(tmp_path):
+    """A stalled FMP read can't hold the hook past its 10 s kill: after
+    MARKET_CHECK_BUDGET_S the offline calendar answers."""
+    import time
+    make_cycle(tmp_path)
+
+    def _stall(_now):
+        time.sleep(5)
+        return True
+
+    from settings import settings
+    with mock.patch.object(settings, "ROBINHOOD_EXECUTION_MODE", "live"), \
+            mock.patch.object(guard, "MARKET_CHECK_BUDGET_S", 0.2), \
+            mock.patch("shared.market_hours.is_us_market_open_now", side_effect=_stall), \
+            mock.patch("shared.market_hours.offline_us_market_open", return_value=False):
+        t0 = time.monotonic()
+        allow, reason = decide(PLACE, buy_input(), tmp_path)
+        elapsed = time.monotonic() - t0
+    assert not allow and reason == f"{guard.DENY_MARKET_CLOSED}: offline_calendar"
+    assert elapsed < 2.0
 
 
 def test_kill_switch_file_denied(tmp_path):
@@ -394,6 +446,7 @@ def test_guard_exception_fails_closed(tmp_path):
 
 
 def test_guard_exception_in_cycle_lookup_fails_closed(tmp_path):
+    (tmp_path / "agentic").mkdir()   # an existing folder, so the scan reaches running_run_dir
     with mock.patch("execution.agentic_inputs.running_run_dir", side_effect=RuntimeError("scan")):
         allow, reason = decide(DECLINE, {}, tmp_path)
         assert decide("mcp__Robinhood__get_portfolio", {}, tmp_path) == (True, guard.ALLOW_OUT_OF_SCOPE)

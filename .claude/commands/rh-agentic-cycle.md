@@ -231,7 +231,9 @@ unattended cycle:
 - **A code guard checks every order tool call while this cycle runs**
   (`.claude/hooks/guard_agentic_orders.sh` → `execution/agentic_order_guard.py`,
   a `PreToolUse` hook). It denies `decline_trade_approval` and every other
-  place/cancel/exercise tool, and allows `place_equity_order` only for a
+  place/cancel/exercise tool, and allows `place_equity_order` only from the
+  `rh-trader` subagent (never from you, the coordinator), to the account this
+  run's assembled inputs were read from, for a
   `live` cycle whose `verify-queue` passes, with the market open, no kill
   switch (no soft halt for a BUY), and an order that matches a preflight
   verdict with `passed: true` exactly: the verdict's `ref_id`, symbol and side,

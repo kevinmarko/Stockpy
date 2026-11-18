@@ -100,7 +100,11 @@ You have no order, decline or cancel tools.
    ```
    If it exits 2 (nothing usable captured, or accounts mixed), fall back to
    writing the file yourself from the response, as described here. An attended
-   run (no running cycle) always saves by hand.
+   run (no running cycle) always saves by hand. Inside a cycle, say so in your
+   report when you hand-wrote `portfolio.json`, `positions.json`,
+   `open_orders.json` or `approvals.json`: the order guard binds every order to
+   the account those files were assembled for, so with none assembled it
+   denies every placement this run (`agentic_account_unknown`).
    - `earnings.json` ← build `{"SYM": "YYYY-MM-DD" or null}` from
      `get_earnings_calendar` for the queue's BUY symbols. **Always** in the
      unattended `/rh-agentic-cycle`; in an attended `/rh-execute` session only

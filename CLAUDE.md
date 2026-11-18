@@ -447,7 +447,8 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   `customer_approval_required`. Only `.claude/agents/rh-trader.md` may list order-power tools;
   while a cycle runs, the `PreToolUse` hook `.claude/hooks/guard_agentic_orders.sh`
   (`execution/agentic_order_guard.py`) enforces it in code, allowing only a `place_equity_order`
-  that matches a passed preflight verdict of that run.
+  from the `rh-trader` subagent, to the run's Agentic account, that matches a passed preflight
+  verdict of that run.
   `/rh-agentic-cycle` runs the four `rh-*` agents unattended (`execution/agentic_cycle.py` gates it;
   optional launchd timer `scripts/com.investyo.rh-agentic-cycle.plist`, never auto-installed;
   `scripts/install_agentic_timers.command [--burnin]` installs both agentic timers): it

@@ -1835,8 +1835,18 @@ the Trader stops sending and the cycle fails. Common reasons:
 `limit_price_above_verdict`, `settings_mode_not_live`, `kill_switch_active`,
 `soft_halt_blocks_buy`, `queue_verify_failed: <verify-queue reason>`,
 `already_placed_today`, `market_closed`, `decline_forbidden_in_cycle`,
-`guard_error: …`. While a cycle runs it also holds an attended `/rh-execute`
-in another session to that cycle's verdicts; wait for the cycle to finish.
+`not_trader_agent` (only the `rh-trader` subagent may place during a cycle;
+the top-level session, where the coordinator runs, sends no `agent_type`),
+`account_not_agentic` (the order names another account than the one this
+run's preflight inputs were read from), `agentic_account_unknown` (no
+verified assembled account-scoped input: the Risk Manager had to hand-write
+`portfolio.json` etc. because `assemble` exited 2, so the account can't be
+proven; check `capture_errors.log`), `cycle_state_unknown` (the `agentic/`
+folder or a recent `cycle.json` can't be read; fix permissions), `guard_error: …`.
+The market-hours check is time-boxed: past 4 s of a slow FMP read the NYSE
+calendar decides (`market_closed: offline_calendar`). While a cycle runs an
+attended `/rh-execute` in another session can't place at all; wait for the
+cycle to finish.
 `verify-queue` refusals added 2026-11-18: `kill_switch_active`,
 `kill_switch_unreadable`, `settings_mode_downgraded` (you switched
 `ROBINHOOD_EXECUTION_MODE` after the cycle started), `settings_unreadable`,
