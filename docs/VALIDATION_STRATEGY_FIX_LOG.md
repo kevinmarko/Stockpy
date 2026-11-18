@@ -2882,3 +2882,88 @@ call these modules, so their gates are unaffected.
 `python -m scripts.refresh_validations --strategies signal_replay_balanced_blend`. Until it is re-run
 and recorded here and in `docs/signals/graham_value.md` / `docs/signals/dividend_quality.md`, its last
 recorded result predates this change and must not be cited as current.
+
+## 2026-11-18 — Validation honesty fixes: horizon annualization, real `lgbm_ranker` returns, DSR sample count, family-wise DSR, stand-in values
+
+No threshold, filter or strategy parameter changed, and **no validation was re-run for this entry**: this
+environment has no FMP/network access. Every number below that is not marked "measured" is a derivation,
+and the strategies this changes are listed as PENDING with their re-run commands.
+
+### What was wrong, and the fix
+
+1. **Annualization used the sampling interval, not the return horizon.** `lgbm_ranker`'s observations
+   are 21-trading-day forward long-short spreads sampled every 5 trading days
+   (`build_training_panel(horizon_days=21, step_days=5)`). `infer_annualization_freq` saw the ~7-calendar-day
+   gap and annualized with `365.25/7 = 52.18`/yr; a 21-day return annualizes with `252/21 = 12`/yr. Sharpe
+   was overstated by `sqrt(52.18/12) = 2.085`x (the logged 2.702 corresponds to ≈1.30 at the correct
+   annualization, before the other changes below). The same mismatch charged turnover cost once per
+   observation (one day's cost against a 21-day return, 21x too little) and counted every overlapping
+   observation as independent in DSR.
+   **Fix:** an adapter can declare `strategy_fn.return_horizon_days` / `sampling_step_days`
+   (`lgbm_ranker`: 21 / 5). When declared the harness annualizes with `252/h`, charges cost for `h` trading
+   days per observation, uses `T*s/h` effective observations in DSR, and compounds MaxDD/equity on the
+   overlapping-cohort series `r*s/h` (each 5-day cohort holds 5/21 of capital for 21 days; compounding raw
+   21-day returns every 5 days would book 4.2x gross leverage). Undeclared strategies are byte-identical
+   (`tests/test_validation_horizon_annualization.py` proves both).
+2. **`lgbm_ranker` "returns" were rank spreads × 0.02.** `y` is a forward-return rank in [0, 1]; 0.02 was
+   an invented scale. Sharpe is scale-free, but compounded MaxDD is not: it read ~2.9% against a 30% gate it
+   could never fail. **Fix:** the adapter now measures the long/short legs on the panel's REAL forward
+   returns (`ml/feature_engineering.py::build_forward_returns` over the `price_history` that
+   `build_training_panel` already returns — no new data plumbing). MaxDD is now a real-return drawdown and
+   can fail. The ML-registry path (`scripts/train_lgbm.py::compute_cpcv_metrics`) has no forward returns, so
+   its `mean_oos_max_dd` is now `None` instead of a number off the invented scale (its DSR/PBO are
+   scale-invariant and unchanged).
+3. **DSR counted rows, not time.** `run_cpcv_evaluation` used `len(X)`; for a `(Date, Ticker)` panel that
+   counts ~100 rows per date. **Fix:** unique dates for a MultiIndex `X`, `len(X)` otherwise.
+   `sector_quality_rank` (the only MultiIndex adapter) is single-trial, so its DSR is the legacy `1.0`
+   shortcut and does not move.
+4. **Backfill meta-labeler bridge** (`ml/forecast_backfill_registry_bridge.py`, behind
+   `META_LABELING_BACKFILL_BRIDGE_ENABLED`, default off): the outcome was `sign * (2y - 1)`, but `y` already
+   means "direction was correct", so every correct short scored −1. **Fix:** `outcome = 2y − 1`. Events are
+   now also averaged to one observation per date before CPCV (CPCV rows, DSR T and `freq=252` count trading
+   dates, not same-day events).
+5. **Family-wise DSR used invented moments, and single-trial DSRs counted as p = 0.** The family sweep
+   called `deflated_sharpe_family` with variance 1.0 / skew 0 / kurtosis 3 / T=252 for every strategy, and
+   `p = 1 − dsr` turned the single-trial `DSR = 1.0` shortcut into p = 0 (always "significant").
+   **Fix:** each run persists `dsr_inputs` (its real `sr_observed`, `sr_variance`, `skew`, `kurtosis`,
+   effective T, `freq`, `single_trial_shortcut`) in `*_validation_summary.json`; the family DSR uses them
+   (NaN for a summary without them). A shortcut DSR has p = NaN and is excluded from Benjamini-Hochberg as
+   "not tested" (`bh_rejected` entry `None`, `family_bh_significant`/`family_deployable` `None`). Reporting
+   and DB columns only — the hard `deployable` gate is untouched.
+6. **Stand-in values.** CPCV's no-path result now reports `dsr`/`pbo`/`mean_oos_sharpe` NaN (was 0.0 / 1.0 /
+   0.0) and `mean_oos_hit_rate`/`mean_oos_avg_trade_pct`/`mean_oos_turnover` NaN (was 0.0 / 0.0 / 0.05); the
+   harness's no-trade `hit_rate`/`avg_trade_pct` are NaN (was 0.0); `validation/walk_forward.py` keeps NaN
+   instead of 0.0; `ml/forecast_backfill.py` reports AUC/accuracy as `null` when no CPCV fold measured them
+   and no longer averages a 0.50 stand-in into AUC for a single-class fold (it also no longer appends one
+   fold's accuracy twice when AUC fails); `universe_engine.print_survivorship_bias_warning` labels its
+   `years × 1%` estimate "cumulative", not "annualized". The gate still fails closed: `NaN < 0.50` and
+   `NaN > 0.95` are False, and NaN MaxDD fails explicitly. NaN `pbo`/`dsr` serialize as JSON `null`; both
+   HTML templates print `N/A`.
+
+### Strategies whose recorded numbers this changes
+
+| Strategy | Recorded (before) | What changes | Status |
+|---|---|---|---|
+| `lgbm_ranker` | `deployable=False` (2026-11-15 refresh) | Sharpe annualization (÷≈2.085), cost ×21, real-return MaxDD and Calmar, DSR effective T = T·5/21 (lower DSR) | **PENDING re-run** |
+| `sector_quality_rank` | `deployable=True`, DSR 1.000 | DSR T now counts dates; DSR stays the single-trial `1.0` shortcut, so no numeric change expected | no re-run needed for the gate; BH now lists it "not tested" |
+| every single-trial strategy | `family_bh_significant` True/False | BH excludes the `DSR = 1.0` shortcut as "not tested" (`None`) | next refresh rewrites the advisory field |
+
+`lgbm_ranker` was last recorded as an honest `deployable=False`. The annualization, cost and effective-T
+fixes can only lower its Sharpe/DSR, but the switch from rank spreads to real return spreads changes the
+return series itself and can move Sharpe either way (and makes MaxDD a real, failable number), so the
+verdict must be re-measured. Its corrected Sharpe, PBO, DSR and MaxDD are not stated here
+(CONSTRAINT #4) until the re-run below completes; the 2026-11-15 result predates these fixes.
+
+`sector_quality_rank`'s "no numeric change" holds only while
+`VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED` is off (the default). With it on, its DSR is a real
+computation and drops because T falls from ~100 rows per date to one per date.
+
+**Operator re-run commands** (network/FMP required):
+
+```bash
+python -m scripts.refresh_validations --strategies lgbm_ranker
+# refresh the advisory family-wise fields (dsr_inputs + BH "not tested") across the registry:
+python -m scripts.refresh_validations --workers 4
+```
+
+Per-strategy write-up: `docs/signals/lgbm_ranker.md` (Backtest Validation, 2026-11-18 entry).
