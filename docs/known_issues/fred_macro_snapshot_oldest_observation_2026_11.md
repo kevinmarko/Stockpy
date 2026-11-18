@@ -46,10 +46,16 @@ fredapi source and the FRED API documentation.
     included the current month, so the fallback could never go negative and missed a low exactly
     12 months back: a reading that should be 0.733 came out 0.367, below the 0.6 RECESSION line.
     Tests: `tests/test_macro_fundamentals_review_fixes_2026_11_18.py` (values computed by hand from
-    the definition). **Not changed:** `scripts/refresh_validations.py` (two sites) and
-    `tests/test_validation_macro_regime.py` still use the unshifted window in the
-    `macro_regime_pit` backtest. Changing them changes a registered strategy's validation numbers,
-    so it needs a harness re-run and the two-place validation write-up; it is a follow-up.
+    the definition). Follow-up (PR #1187): the backtests now use the same window through one helper,
+    `scripts/refresh_validations.py::_sahm_from_unrate`, at both sites (`macro_regime_pit` and
+    `signal_replay_balanced_blend`). The signal-replay site also lacked the 1-month UNRATE publication
+    lag (about a month of lookahead); it has it now. PR #1186 (merged after) kept that helper name with
+    a stricter body: `macro_engine.sahm_series_from_unrate` (rounded to FRED's 2 decimals, contiguous
+    month grid) indexed by release date (month M visible from the last day of M+1), plus a BAA10Y
+    fallback and fail-closed DTOs in the signal replay. Both strategies' recorded validation numbers came
+    from the old formula and are **pending a harness re-run on the operator's machine**; the measured
+    input impact and the command are in `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 entry).
+    Tests: `tests/test_refresh_validations_sahm_window_2026_11.py`.
 - `macro_killswitch_data_unavailable` treats a NaN or non-numeric value as unavailable, so the regime
   fails closed. Before, NaN compared False everywhere and fell through to "RISK ON".
   `run_macro_killswitch` treats such a value like a missing key rather than raising a schema error.

@@ -35,7 +35,7 @@ from scripts.refresh_validations import (
     _build_macro_regime_adapter,
     _build_replay_macro_dtos,
     _reconstruct_macro_regime_series,
-    _sahm_point_in_time,
+    _sahm_from_unrate,
     _unrate_release_dates,
 )
 
@@ -143,7 +143,7 @@ def _unrate_gap() -> pd.Series:
 class TestSahmPointInTime:
     def test_known_answer_matches_fred_sahmcurrent(self) -> None:
         """Values (re-keyed back to reference month) equal FRED SAHMCURRENT."""
-        pit = _sahm_point_in_time(_unrate_2023_2024())
+        pit = _sahm_from_unrate(_unrate_2023_2024())
         ref_months = pd.date_range("2024-03-01", "2024-09-01", freq="MS")
         got = pit.reindex(_unrate_release_dates(ref_months))
         assert got.tolist() == pytest.approx(_FRED_SAHM_2024_03_09, abs=1e-9)
@@ -156,7 +156,7 @@ class TestSahmPointInTime:
         makes it visible from 2024-08-31, never earlier. On 2024-08-30 the
         latest visible reading is still June 2024 (0.43)."""
         days = pd.date_range("2024-08-01", "2024-09-02", freq="D")
-        daily = _asof_align(_sahm_point_in_time(_unrate_2023_2024()), days)
+        daily = _asof_align(_sahm_from_unrate(_unrate_2023_2024()), days)
         assert daily.loc["2024-08-30"] == pytest.approx(0.43)
         assert daily.loc["2024-08-31"] == pytest.approx(0.50)
         assert daily.loc["2024-08-01"] == pytest.approx(0.43)
@@ -175,12 +175,12 @@ class TestSahmPointInTime:
         Sahm value before M+1's release date bit-identical."""
         unrate = _unrate_2023_2024()
         days = pd.date_range("2024-01-01", "2024-12-31", freq="D")
-        base = _asof_align(_sahm_point_in_time(unrate), days)
+        base = _asof_align(_sahm_from_unrate(unrate), days)
 
         cutoff_month = pd.Timestamp("2024-05-01")
         perturbed = unrate.copy()
         perturbed.loc[perturbed.index > cutoff_month] += 3.0
-        pert = _asof_align(_sahm_point_in_time(perturbed), days)
+        pert = _asof_align(_sahm_from_unrate(perturbed), days)
 
         next_release = _unrate_release_dates(pd.DatetimeIndex(["2024-06-01"]))[0]
         before = days < next_release
@@ -193,7 +193,7 @@ class TestSahmPointInTime:
         NaN; the as-of lookup must return NaN, not carry September forward
         or run a positional window across the gap."""
         days = pd.date_range("2025-09-01", "2026-02-28", freq="D")
-        daily = _asof_align(_sahm_point_in_time(_unrate_gap()), days)
+        daily = _asof_align(_sahm_from_unrate(_unrate_gap()), days)
         assert daily.loc["2025-09-30"] == pytest.approx(0.13)   # August 2025
         assert daily.loc["2025-11-19"] == pytest.approx(0.13)   # Sept not out yet
         assert daily.loc["2025-11-20"] == pytest.approx(0.23)   # Sept 2025 = FRED 0.23
@@ -201,8 +201,8 @@ class TestSahmPointInTime:
         assert daily.loc["2025-11-30":].isna().all()            # Oct.. windows
 
     def test_empty_unrate_gives_empty(self) -> None:
-        assert _sahm_point_in_time(pd.Series(dtype=float)).empty
-        assert _sahm_point_in_time(None).empty
+        assert _sahm_from_unrate(pd.Series(dtype=float)).empty
+        assert _sahm_from_unrate(None).empty
 
     def test_regime_reconstruction_uses_lagged_sahm(self) -> None:
         """A calm market whose only stress is the Sahm rule: the kill switch
@@ -234,7 +234,7 @@ class TestBuildReplayMacroDtos:
         flat = lambda v: pd.Series(v, index=days)  # noqa: E731
         unrate = _unrate_2023_2024()
         dtos = _build_replay_macro_dtos(days, flat(15.0), flat(1.0), flat(3.0), unrate)
-        expected = _asof_align(_sahm_point_in_time(unrate), days)
+        expected = _asof_align(_sahm_from_unrate(unrate), days)
         for d in days:
             assert dtos[d].sahm_rule_indicator == expected.loc[d]
             assert dtos[d].data_unavailable is False
@@ -310,10 +310,24 @@ class TestReconstructMacroRegimeSeries:
 
         aligned_yc = _asof_align(t10y2y, idx).loc[probe_date]
         aligned_oas = _asof_align(oas, idx).loc[probe_date]
-        # The Sahm value itself (formula, publication lag, gaps) is pinned
-        # against real FRED data in TestSahmPointInTime below.
-        aligned_sahm = _asof_align(_sahm_point_in_time(unrate), idx).loc[probe_date]
+        # Explicit definition, written out here rather than calling the
+        # helper: ma3 minus the min of ma3 over the PREVIOUS 12 months,
+        # rounded to FRED's 2 decimals, and visible only from the end of the
+        # month after the reference month (the release-date lag). The exact
+        # values, lag and gap handling are pinned against real FRED data in
+        # TestSahmPointInTime above.
+        monthly = unrate.sort_index()
+        ma3 = monthly.rolling(3).mean()
+        sahm_by_month = (ma3 - ma3.shift(1).rolling(12).min()).round(2)
+        sahm = pd.Series(
+            sahm_by_month.to_numpy(),
+            index=(monthly.index.to_period("M") + 1).to_timestamp(how="end").normalize(),
+        )
+        aligned_sahm = _asof_align(sahm, idx).loc[probe_date]
         assert not pd.isna(aligned_sahm)
+        assert aligned_sahm == pytest.approx(
+            _asof_align(_sahm_from_unrate(unrate), idx).loc[probe_date], abs=1e-12
+        )
         aligned_vix = _asof_align(vix, idx).loc[probe_date]
 
         expected = MacroEconomicDTO(

@@ -3,6 +3,13 @@
 correct 'dividend-adjusted' convention for a period of time, or any future provider/config
 change that similarly splices two adjustment conventions into one (symbol, date) series).
 
+Automatic repair: `HistoricalStore` now finds and repairs an old splice by itself. Each symbol's
+first write-mode top-up after that check shipped is a one-time deep scale check (once per
+`data.historical_store._SCALE_CHECK_VERSION`, recorded in `price_bars_scale_check`): the fetch
+covers the symbol's whole stored history, and a Close mismatch anywhere in it replaces the
+symbol's rows with that fetch. This script remains for forcing a repair immediately (before the
+next cycle) or for a ticker set you choose.
+
 Where to add symbols for this process: the --tickers argument below. This is the durable,
 discoverable home for that — not a hardcoded list in this script, and not a one-off inline
 command. See --help for the three ways to specify a ticker set.

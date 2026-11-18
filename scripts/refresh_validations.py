@@ -70,7 +70,7 @@ latter two added to ``DataEngine.fetch_macro_history()`` specifically for this
 adapter), reusing the REAL live DTO class rather than re-deriving its branch
 logic. The Sahm reading is the live ``macro_engine.sahm_series_from_unrate``
 formula, visible only from the end of the month after its reference month
-(``_sahm_point_in_time``, shared with ``signal_replay_balanced_blend``).
+(``_sahm_from_unrate``, shared with ``signal_replay_balanced_blend``).
 Two documented v1 caveats (see ``_build_macro_regime_adapter``'s own
 docstring): the HMM regime-downgrade overlay is not replayed, and sector is a
 CURRENT snapshot (``_load_ticker_sectors``, ``forecasting/data/ticker_sectors.csv``)
@@ -1500,11 +1500,14 @@ def _unrate_release_dates(reference_months: pd.DatetimeIndex) -> pd.DatetimeInde
     ])
 
 
-def _sahm_point_in_time(unrate: Optional[pd.Series]) -> pd.Series:
+def _sahm_from_unrate(unrate: Optional[pd.Series]) -> pd.Series:
     """The live Sahm rule series, re-indexed to the date each value became
-    public. Used by every validation replay that needs the Sahm reading (the
-    macro-regime and signal-replay adapters), so both use the same formula and
-    the same publication lag.
+    public. The ONE place in this module that computes Sahm: every validation
+    replay that needs the reading (``_reconstruct_macro_regime_series`` for
+    ``macro_regime_pit`` and ``_build_replay_macro_dtos`` for
+    ``signal_replay_balanced_blend``) calls it, so both use the same formula
+    and the same publication lag. ``tests/test_refresh_validations_sahm_window_2026_11.py``
+    pins both call sites and AST-guards against a second inline Sahm formula.
 
     * Formula: ``macro_engine.sahm_series_from_unrate`` -- the single live
       definition (3-month mean of UNRATE minus the minimum of that mean over
@@ -1574,8 +1577,8 @@ def _reconstruct_macro_regime_series(
     """
     from dto_models import MacroEconomicDTO
 
-    # Live Sahm formula, indexed by publication date (see _sahm_point_in_time).
-    sahm = _sahm_point_in_time(unrate)
+    # Live Sahm formula, indexed by publication date (see _sahm_from_unrate).
+    sahm = _sahm_from_unrate(unrate)
 
     vix_daily = _asof_align(vix, common_index)
     yc_daily = _asof_align(t10y2y, common_index)
@@ -2179,7 +2182,7 @@ def _build_replay_macro_dtos(
     """One point-in-time ``MacroEconomicDTO`` per date in *common_index* for
     ``_build_signal_replay_adapter``'s ``SignalContext.macro``.
 
-    The Sahm reading comes from ``_sahm_point_in_time`` -- the live formula
+    The Sahm reading comes from ``_sahm_from_unrate`` -- the live formula
     with the UNRATE publication lag -- so this replay and
     ``_reconstruct_macro_regime_series`` see the same Sahm value on every
     date.
@@ -2210,7 +2213,7 @@ def _build_replay_macro_dtos(
         # Same substitution as _reconstruct_macro_regime_series: HY OAS when
         # present, else the Baa spread, else NaN (fails closed below).
         oas_daily = oas_daily.where(oas_daily.notna(), _asof_align(baa_spread, common_index))
-    sahm_daily = _asof_align(_sahm_point_in_time(unrate), common_index)
+    sahm_daily = _asof_align(_sahm_from_unrate(unrate), common_index)
 
     macro_dtos: Dict[pd.Timestamp, Any] = {}
     for dt, yc, oas, sahm_val, vix_val in zip(
@@ -2305,6 +2308,8 @@ def _build_signal_replay_adapter(
     credit_spread = store.get_macro("BAMLH0A0HYM2")
     baa_spread = store.get_macro("BAA10Y")
     unrate = store.get_macro("UNRATE")
+    # Same release-dated live Sahm (_sahm_from_unrate) and credit fallback as
+    # macro_regime_pit; fail-closed DTOs on missing inputs.
     macro_dtos = _build_replay_macro_dtos(
         common_index, vix, t10y2y, credit_spread, unrate, baa_spread=baa_spread
     )
