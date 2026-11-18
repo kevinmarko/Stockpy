@@ -8,6 +8,9 @@
  * by section (System / Settings / Today / Trade / Strategies / Research), each
  * heading linking to its hub; the desktop Sidebar's section headings link to
  * the same hubs; and every old path still resolves (LEGACY_REDIRECTS).
+ * Phase C2: Strategies lands on its tabbed screen (not a card hub), the five
+ * folded paths redirect onto their tabs keeping the query string and hash,
+ * and a tab switch keeps the tab strip mounted (route-family ErrorBoundary).
  */
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -197,7 +200,6 @@ describe("App — Settings gear + nav", () => {
 
   it.each([
     ["Trade", "Trade"],
-    ["Strategies", "Strategies"],
     ["Research", "Research"],
   ])("the %s tab opens its hub and is marked active there", async (tab, heading) => {
     const user = userEvent.setup();
@@ -208,11 +210,43 @@ describe("App — Settings gear + nav", () => {
     expect(within(bottomNav).getByText(tab).closest("button")).toHaveClass("active");
   });
 
-  it("a screen inside a section lights up that section's tab (Strategy Matrix -> Strategies)", () => {
-    const { container } = renderApp("/settings/strategy");
+  it("the Strategies tab opens the tabbed Strategies screen on Health and is marked active there", async () => {
+    const user = userEvent.setup();
+    const { container } = renderApp("/");
+    const bottomNav = container.querySelector(".bottom-nav") as HTMLElement;
+    await user.click(within(bottomNav).getByText("Strategies"));
+    const tabs = await screen.findByRole("tablist", { name: "Strategies views" });
+    expect(within(tabs).getByRole("tab", { selected: true })).toHaveTextContent("Health");
+    expect(await screen.findByRole("heading", { name: "Strategy health", level: 1 })).toBeInTheDocument();
+    expect(within(bottomNav).getByText("Strategies").closest("button")).toHaveClass("active");
+  });
+
+  it("a screen inside a section lights up that section's tab (Strategy Matrix tab -> Strategies)", () => {
+    const { container } = renderApp("/strategies/matrix");
     const bottomNav = container.querySelector(".bottom-nav") as HTMLElement;
     expect(within(bottomNav).getByText("Strategies").closest("button")).toHaveClass("active");
     expect(within(bottomNav).getByText("More").closest("button")).not.toHaveClass("active");
+  });
+
+  it("the Strategy Matrix inside the Settings shell (/settings/strategy) is a Settings page: More is active", () => {
+    const { container } = renderApp("/settings/strategy");
+    const bottomNav = container.querySelector(".bottom-nav") as HTMLElement;
+    expect(within(bottomNav).getByText("More").closest("button")).toHaveClass("active");
+    expect(within(bottomNav).getByText("Strategies").closest("button")).not.toHaveClass("active");
+  });
+
+  it("switching tabs keeps the tab strip mounted, so keyboard focus survives an arrow-key switch", async () => {
+    const user = userEvent.setup();
+    renderApp("/strategies");
+    const tabs = await screen.findByRole("tablist", { name: "Strategies views" });
+    const health = within(tabs).getByRole("tab", { name: "Health" });
+    health.focus();
+    await user.keyboard("{ArrowRight}");
+    const card = await screen.findByRole("heading", { name: "Strategy Report Card", level: 1 });
+    expect(card).toBeInTheDocument();
+    // Same tablist node (not remounted) and focus on the new tab.
+    expect(screen.getByRole("tablist", { name: "Strategies views" })).toBe(tabs);
+    expect(within(tabs).getByRole("tab", { name: "Report Card" })).toHaveFocus();
   });
 
   it("the More sheet groups every screen by section, System and Settings first", async () => {
@@ -266,7 +300,6 @@ describe("App — Settings gear + nav", () => {
 
   it.each([
     ["trade", "Trade"],
-    ["strategies", "Strategies"],
     ["research", "Research"],
     ["system", "System"],
   ])(
@@ -288,6 +321,16 @@ describe("App — Settings gear + nav", () => {
     }
   );
 
+  it("the More sheet's Strategies heading opens the tabbed Strategies screen", async () => {
+    const user = userEvent.setup();
+    renderApp("/");
+    await user.click(screen.getByTestId("more-nav-button"));
+    await screen.findByRole("dialog", { name: "More sections" });
+    await user.click(screen.getByTestId("more-section-strategies"));
+    expect(await screen.findByRole("tablist", { name: "Strategies views" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "More sections" })).not.toBeInTheDocument();
+  });
+
   it("the More sheet's Settings heading opens the Settings shell", async () => {
     const user = userEvent.setup();
     renderApp("/");
@@ -299,9 +342,16 @@ describe("App — Settings gear + nav", () => {
     expect(await screen.findByText("⚙️ General & Execution")).toBeInTheDocument();
   });
 
+  it("desktop Sidebar's Strategies section heading opens the tabbed Strategies screen", async () => {
+    const user = userEvent.setup();
+    const { container } = renderApp("/");
+    const sidebar = container.querySelector(".sidebar") as HTMLElement;
+    await user.click(within(sidebar).getByRole("button", { name: "Strategies" }));
+    expect(await screen.findByRole("tablist", { name: "Strategies views" })).toBeInTheDocument();
+  });
+
   it.each([
     ["Trade", "Trade"],
-    ["Strategies", "Strategies"],
     ["Research", "Research"],
     ["System", "System"],
   ])(
@@ -412,6 +462,29 @@ async function settledPath(path: string): Promise<string> {
   return observed as unknown as string;
 }
 
+/** Like settledPath, but resolves with pathname + search + hash. */
+async function settledLocation(path: string): Promise<string> {
+  let observed: string | null = null;
+  function FullProbe() {
+    const loc = useLocation();
+    useEffect(() => {
+      observed = `${loc.pathname}${loc.search}${loc.hash}`;
+    }, [loc]);
+    return null;
+  }
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <ChatProvider>
+        <App />
+        <FullProbe />
+      </ChatProvider>
+    </MemoryRouter>
+  );
+  await waitFor(() => expect(observed).not.toBeNull());
+  await new Promise((r) => setTimeout(r, 0));
+  return observed as unknown as string;
+}
+
 /**
  * Every path App.tsx routed BEFORE the Phase C1 nav rework (2026-11-18),
  * copied by hand from the old route table. Each must still resolve: to itself,
@@ -463,5 +536,29 @@ describe("App — legacy paths and hubs (Phase C1 redirect table)", () => {
 
   it("an unknown path still falls through the catch-all to /", async () => {
     expect(await settledPath("/no-such-screen")).toBe("/");
+  });
+
+  // Phase C2: every folded path keeps its query string and hash through the
+  // redirect, so a deep link with params lands on the tab with the same params.
+  it.each(Object.entries(LEGACY_REDIRECTS))(
+    "%s?… redirects to %s keeping the query string and hash",
+    async (from, to) => {
+      expect(await settledLocation(`${from}?pilot=momentum&strategy=trend#gates`)).toBe(
+        `${to}?pilot=momentum&strategy=trend#gates`
+      );
+    }
+  );
+
+  it.each([
+    ["/strategies", "/strategies"],
+    ["/strategies/calibration", "/strategies/calibration"],
+    ["/marketplace/manage", "/marketplace/manage"],
+    ["/forecast?symbol=AAPL", "/forecast?symbol=AAPL"],
+    ["/forecast/backfill", "/forecast/backfill"],
+    ["/strategies/bogus", "/strategies"],
+    ["/marketplace/bogus", "/marketplace"],
+    ["/forecast/bogus", "/forecast"],
+  ])("tab URL %s settles on %s", async (path, expected) => {
+    expect(await settledLocation(path)).toBe(expected);
   });
 });

@@ -6,13 +6,14 @@ import {
   SECTION_HELP_KEY,
   SECTION_ICON,
   SECTION_LABEL,
-  type HubSection,
+  type CardHubSection,
 } from "../navigation";
 import { theme } from "../theme";
 
 /**
  * SectionHub — the one landing page for every nav section with a hub
- * (`/trade`, `/strategies`, `/research`, `/system`).
+ * (`/trade`, `/research`, `/system`). Strategies lands on its tabbed screen
+ * instead (screens/TabbedScreens.tsx, Phase C2).
  *
  * Its cards are NAV_ITEMS (plus injected custom views, via useNavItems())
  * filtered by section, in nav order, each with the item's own icon, label and
@@ -21,7 +22,7 @@ import { theme } from "../theme";
  * missed screens the nav carried (Research listed 10 of 15, Trading 4 of 6).
  * SectionHub.test.tsx pins that every item of a section is on its hub.
  */
-export function SectionHub({ section }: { section: HubSection }) {
+export function SectionHub({ section }: { section: CardHubSection }) {
   const nav = useNavigate();
   const items = useNavItems().filter((it) => it.section === section);
   const SectionIcon = SECTION_ICON[section];

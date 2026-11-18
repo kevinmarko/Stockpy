@@ -517,7 +517,11 @@ function exportCsv(symbol: string, row: ForecastRow) {
   document.body.removeChild(link);
 }
 
-export function ForecastViewer() {
+/**
+ * `embedded`: rendered as a tab of a tabbed screen (screens/TabbedScreens.tsx),
+ * where the tab strip replaces this screen's own back link.
+ */
+export function ForecastViewer({ embedded = false }: { embedded?: boolean } = {}) {
   const nav = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const view = useApi<ForecastsView>(() => api.getForecasts(), []);
@@ -534,12 +538,14 @@ export function ForecastViewer() {
 
   return (
     <div className="screen">
-      <button
-        onClick={back}
-        style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: theme.textSecondary, fontSize: "var(--t-callout)", marginBottom: "var(--s-2)" }}
-      >
-        ← Back
-      </button>
+      {!embedded && (
+        <button
+          onClick={back}
+          style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: theme.textSecondary, fontSize: "var(--t-callout)", marginBottom: "var(--s-2)" }}
+        >
+          ← Back
+        </button>
+      )}
       <h1 className="screen-title" style={{ marginTop: "var(--s-2)" }}>
         Forecasts
       </h1>

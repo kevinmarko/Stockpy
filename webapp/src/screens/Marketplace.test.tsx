@@ -5,11 +5,12 @@
  * app actually runs offline). Verifies the rails render from real catalog
  * data and that loading/error/retry states surface correctly.
  */
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Routes, Route, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Marketplace } from "./Marketplace";
+import { EXPLORE_TILES, Marketplace } from "./Marketplace";
+import { NAV_ITEMS } from "../navigation";
 import { api } from "../api/client";
 import { ApiError } from "../api/types";
 import { mockDegradedDigestFixture } from "../api/mock";
@@ -308,5 +309,22 @@ describe("This Week's Digest panel (real mock API)", () => {
       await screen.findByText(mockDegradedDigestFixture.reason as string)
     ).toBeInTheDocument();
     expect(screen.getAllByText("NVDA").length).toBeGreaterThan(0);
+  });
+});
+
+describe("Explore tiles (derived from the nav, Phase C2)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("every tile route is a live NAV_ITEMS destination (no stale pre-fold paths)", () => {
+    const navPaths = new Set(NAV_ITEMS.map((it) => it.to));
+    for (const t of EXPLORE_TILES) expect(navPaths.has(t.to), t.to).toBe(true);
+  });
+
+  it("renders one link per tile, labelled from its nav item and pointing at its route", async () => {
+    renderMarketplace();
+    const grid = within(await screen.findByTestId("explore-tiles"));
+    expect(grid.getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(EXPLORE_TILES.map((t) => t.to));
+    expect(grid.getByRole("link", { name: /Strategy Report Card/ })).toHaveAttribute("href", "/strategies/report-card");
+    expect(grid.getByRole("link", { name: /Calibration/ })).toHaveAttribute("href", "/strategies/calibration");
   });
 });
