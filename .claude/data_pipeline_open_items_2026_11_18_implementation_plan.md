@@ -144,7 +144,7 @@ Shared rules for every agent:
 
 ## Commands that need your machine (in the PR and the walkthrough)
 ```
-python -m scripts.refresh_validations --strategies macro_regime_pit signal_replay_balanced_blend --workers 4
+python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend --workers 4
 ```
 Optional, to force the repair now instead of waiting for the next top-up:
 `python scripts/repair_price_bars_adjustment.py --source fmpprovider`.

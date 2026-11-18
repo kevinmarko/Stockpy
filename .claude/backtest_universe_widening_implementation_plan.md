@@ -92,9 +92,9 @@ and every touched `docs/signals/*.md` addendum).
    it.
 
 4. **Real validation run** — `python -m scripts.refresh_validations
-   --strategies cross_sectional_momentum relative_strength_xsec
-   multifactor_lowvol_size macro_regime_pit signal_replay_balanced_blend
-   lgbm_ranker sector_quality_rank --start 2005-01-01 --n-cpcv-splits 15
+   --strategies cross_sectional_momentum,relative_strength_xsec,
+   multifactor_lowvol_size,macro_regime_pit,signal_replay_balanced_blend,
+   lgbm_ranker,sector_quality_rank --start 2005-01-01 --n-cpcv-splits 15
    --n-test-splits 4 --workers 1 --json`, run to completion, to capture real
    before/after PBO/DSR/Sharpe/MaxDD numbers rather than fabricating them.
 

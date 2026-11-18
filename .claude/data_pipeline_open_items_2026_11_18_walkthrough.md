@@ -74,7 +74,7 @@ harness was not run. `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 entry) an
 `docs/signals/macro_regime.md` say the recorded numbers predate the fix and give the command:
 
 ```
-python -m scripts.refresh_validations --strategies macro_regime_pit signal_replay_balanced_blend --workers 4
+python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend --workers 4
 ```
 
 ## Docs
