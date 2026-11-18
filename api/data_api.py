@@ -520,7 +520,7 @@ def get_macro_raw() -> Dict[str, Any]:
     """Raw current-snapshot macro dict (VIX, yield curve, Sahm, etc.)."""
     engine = DataEngine(settings.FRED_API_KEY or "")
     try:
-        return _clean_nan(engine.fetch_macro_raw())
+        return _macro_snapshot_nulling_fabricated(engine)  # helper: end of file
     except Exception as exc:
         logger.warning("data_api: macro fetch failed: %s", exc)
         raise HTTPException(status_code=503, detail="Macro data unavailable")
@@ -2444,3 +2444,33 @@ async def chat_endpoint(req: ChatMessageRequest):
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(stream_generator(), media_type="text/event-stream")
+
+
+# ---------------------------------------------------------------------------
+# Helper for GET /data/macro. Deliberately defined here, after every route,
+# rather than beside the endpoint: docs/settings_field_census.{json,md} (a
+# committed artifact, freshness-tested) records route and read-site LINE
+# NUMBERS in this file, so growing the file above them would stale it.
+# ---------------------------------------------------------------------------
+def _macro_snapshot_nulling_fabricated(engine: Any) -> Dict[str, Any]:
+    """Current macro snapshot with every fabricated placeholder returned as null.
+
+    Honesty rule (CONSTRAINT #4): on a FRED outage ``fetch_macro_raw()``
+    substitutes hardcoded benign values (T10Y2Y 0.5, VIXCLS 15.0, ...) that are
+    indistinguishable from real readings once they sit in the dict.
+    ``fetch_macro_raw_detailed()`` reports which keys are such placeholders, so
+    each of them is emitted as ``None`` (JSON ``null``) -- the Data Explorer then
+    shows an honest gap instead of a plausible number. The response stays a flat
+    ``{series: value | null}`` dict. Engines without the detailed method (e.g.
+    ``MockDataEngine``) fall back to ``fetch_macro_raw()``. Any exception
+    propagates to the caller, which maps it to a 503 (fail closed).
+    """
+    detailed = getattr(engine, "fetch_macro_raw_detailed", None)
+    if not callable(detailed):
+        return _clean_nan(engine.fetch_macro_raw())
+    raw, fabricated_keys = detailed()
+    snapshot = dict(raw)
+    for key in fabricated_keys:
+        if key in snapshot:
+            snapshot[key] = None
+    return _clean_nan(snapshot)
