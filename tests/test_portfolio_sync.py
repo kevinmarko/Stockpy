@@ -420,6 +420,27 @@ def test_held_uncovered_classified_equity_only(monkeypatch):
     assert sym.diagnostic, "diagnostic must record which leg failed"
 
 
+def test_held_unpriced_robinhood_position_with_none_market_value(monkeypatch):
+    """An unpriced Robinhood holding now carries market_value None (not 0.0);
+    the sync report must treat it as unknown, not crash on float(None)."""
+    import data.market_data as md
+    from data import portfolio_sync as ps
+    from data import robinhood_client as rc
+
+    held = {"UNPX": _FakePosition("UNPX", 100, 5.0, None, None, None)}
+    snap = _FakeSnapshot(positions=held)
+    client = _FakeRobinhoodClient(holdings=held, watchlists={})
+    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
+    monkeypatch.setattr(md, "get_provider", lambda: _FakeProvider(covered=set()))
+
+    report = ps.build_sync_report(snap, client=client)
+
+    sym = report.symbols["UNPX"]
+    assert sym.held is True
+    assert sym.market_value != sym.market_value  # NaN: unknown, never 0.0
+    assert report.held_total_equity() == pytest.approx(100 * 5.0)
+
+
 # ---------------------------------------------------------------------------
 # Dedup + sort
 # ---------------------------------------------------------------------------

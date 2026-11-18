@@ -2517,9 +2517,16 @@ def get_robinhood_account_snapshot() -> str:
                 "Symbol": sym,
                 "Qty": pos.quantity,
                 "Avg Cost": f"${pos.average_cost:.2f}",
-                "Current Price": f"${pos.current_price:.2f}",
-                "Market Value": f"${pos.market_value:,.2f}",
-                "Unrealized P&L": f"${pos.unrealized_pl:+,.2f} ({pos.unrealized_pl_pct:+.1f}%)",
+                # An unpriced holding carries None (never 0.0) -- show "unavailable".
+                "Current Price": ("unavailable" if pos.current_price is None
+                                  else f"${pos.current_price:.2f}"),
+                "Market Value": ("unavailable" if pos.market_value is None
+                                 else f"${pos.market_value:,.2f}"),
+                "Unrealized P&L": (
+                    "unavailable" if pos.unrealized_pl is None
+                    else f"${pos.unrealized_pl:+,.2f}"
+                    + ("" if pos.unrealized_pl_pct is None else f" ({pos.unrealized_pl_pct:+.1f}%)")
+                ),
                 "Dividends": ("unknown" if pos.dividends_received is None
                               else f"${pos.dividends_received:,.2f}"),
             }
@@ -5300,7 +5307,19 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
             return "No positions in the cached portfolio snapshot to stress test."
 
         # AccountSnapshot.positions is a dict of symbol -> PortfolioPosition.
-        positions = list(snapshot.positions.values())
+        # An unpriced holding (current_price None) has no weight to give it,
+        # so it is left out of the weighting (graduated degrade), not zeroed.
+        positions = [
+            p for p in snapshot.positions.values()
+            if p.current_price is not None and p.current_price > 0
+        ]
+        unpriced_note = "".join(
+            f"\nExcluded (no price in snapshot): {sym}"
+            for sym, p in sorted(snapshot.positions.items())
+            if p.current_price is None or p.current_price <= 0
+        )
+        if not positions:
+            return "No priced positions in the cached portfolio snapshot to stress test."
 
         def returns_fn(start: str, end: str) -> pd.Series:
             store = HistoricalStore()
@@ -5344,6 +5363,7 @@ def run_stress_scenario_simulation(portfolio_id: str, scenario: str) -> str:
             f"Final Return: {result.final_return:.4%}\n"
             f"Survived: {result.survived}\n"
             f"Expected DD for short vol: {result.expected_max_dd_for_short_vol:.4%}"
+            f"{unpriced_note}"
         )
     except Exception as e:
         return f"failed to run stress scenario: {e!s}"

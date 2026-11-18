@@ -1655,6 +1655,24 @@ class TestGetRobinhoodAccountSnapshot:
         assert "$1,500.00" in result  # market value
         assert "+$500.00" in result or "500.00" in result  # unrealized P&L
 
+    def test_unpriced_position_renders_unavailable_not_crash(self, monkeypatch):
+        """CONSTRAINT #4: an unpriced holding carries None value fields; the
+        table says "unavailable" rather than raising on a None format."""
+        import data.robinhood_portfolio as rhp
+
+        unpriced = self._position(
+            symbol="UNPX", current_price=None, market_value=None,
+            unrealized_pl=None, unrealized_pl_pct=None, dividends_received=None,
+        )
+        snap = self._snapshot(positions={"UNPX": unpriced})
+        monkeypatch.setattr(rhp, "fetch_account_snapshot", lambda *a, **k: snap)
+
+        result = srv.get_robinhood_account_snapshot()
+
+        assert "UNPX" in result
+        assert "unavailable" in result
+        assert "-100" not in result
+
     def test_stale_snapshot_is_flagged(self, monkeypatch):
         import data.robinhood_portfolio as rhp
 

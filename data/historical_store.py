@@ -1274,20 +1274,27 @@ class HistoricalStore:
                 qty = qty or 0.0
                 avg_cost = avg_cost or 0.0
                 cost_basis = qty * avg_cost
-                unrealized_pl_pct = (
-                    (unrealized_pl / cost_basis) * 100.0
-                    if cost_basis and cost_basis > 0
-                    else 0.0
-                )
+                # CONSTRAINT #4: an unpriced position stays unpriced. NULL
+                # (and a legacy 0.0 price written before the fix, which was
+                # always the `price or 0.0` stand-in) -> all four value
+                # fields None, never 0.0 / a -100 % P&L. No real cost basis
+                # -> no P&L either.
+                if current_price is None or current_price <= 0:
+                    current_price = market_value = unrealized_pl = None
+                if unrealized_pl is None or not cost_basis or cost_basis <= 0:
+                    unrealized_pl = None
+                    unrealized_pl_pct = None
+                else:
+                    unrealized_pl_pct = (unrealized_pl / cost_basis) * 100.0
                 positions[sym] = PortfolioPosition(
                     symbol=sym,
                     quantity=qty,
                     average_cost=avg_cost,
-                    current_price=current_price or 0.0,
-                    market_value=market_value or 0.0,
-                    unrealized_pl=unrealized_pl or 0.0,
+                    current_price=current_price,
+                    market_value=market_value,
+                    unrealized_pl=unrealized_pl,
                     unrealized_pl_pct=unrealized_pl_pct,
-                    dividends_received=divs or 0.0,
+                    dividends_received=divs,
                     name=name or sym,
                 )
 
