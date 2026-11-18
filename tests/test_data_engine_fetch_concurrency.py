@@ -221,7 +221,12 @@ class TestFetchTechnicalRawCached:
 
     def _ticker_factory(self, symbol):
         m = MagicMock()
-        m.history.return_value = _make_history_df()
+        # Recent dates on purpose: the HistoricalStore-failure fallback now trims
+        # to the same BARS_BACKFILL_DAYS calendar window as the store path
+        # (data-pipeline review 2026-11-18), so a fixed 2025 frame ages out of it.
+        m.history.return_value = _make_history_df().set_axis(
+            pd.date_range(end=pd.Timestamp.now().normalize(), periods=3)
+        )
         return m
 
     def test_flag_disabled_falls_back_to_direct_fetch(self, monkeypatch):
