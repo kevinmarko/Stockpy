@@ -61,9 +61,7 @@ See the `data/historical_store.py` 2026-11-18 note in `docs/architecture/data-la
 Three independent reviewers re-read the diff. Fixed here: a lagging feed is now marked stale, and a
 readonly outage serves stored rows (both above; `tests/test_historical_store_review_fixes_2026_11_18.py`,
 7 of its 13 tests fail without the fix). Two items it left open were closed in the follow-up PR #1187
-(below); one stays open:
-- Unconfirmed: a transient DB read error in `latest_bar_date()` looks like a cold start, whose
-  backfill is an upsert without the drift check.
+(below); the third was confirmed and fixed in PR #1189 (see "Follow-up (PR #1189)" at the end).
 
 ## Follow-up (2026-11-18, PR #1187)
 - **An after-close mid-session bar is disclosed, not hidden.** When the last bar a frame serves from the
@@ -95,4 +93,25 @@ next top-up (one call per symbol, as before). Histories stored before the #1185 
 dividend re-adjustments, so many dividend payers log the one-time "deep scale check found a pre-existing
 splice" WARNING and are re-written on the vendor's current scale; their indicators and scores move to the
 correct values.
+
+## Follow-up (2026-11-18, PR #1189): a failed latest-date lookup read as a cold start
+**Confirmed.** `HistoricalStore.latest_bar_date` swallows any DB error and returns `None`, the same `None`
+as "no stored rows", and `_get_bars_db_path` used it to choose the cold-start branch. A single transient
+error (`sqlite3.OperationalError: database is locked`, injected on the `SELECT MAX(date)` only) therefore:
+upserted `BARS_BACKFILL_DAYS` bars over the symbol's existing history with no drift check, so after a
+vendor re-adjustment (a 4:1 split in the reproduction) the stored history carried a -75% one-day "return";
+and recorded the one-time deep scale check (PR #1187) as done, so that splice would never be repaired.
+
+**Fix.** `_latest_bar_date_strict` runs the same query but raises on a DB error; `None` means only "no
+rows". `_get_bars_db_path` uses it, and a failed lookup raises into `get_bars`' existing DB-error fallback:
+a WARNING and a live fetch trimmed to the read window, never written. Nothing is upserted and no
+scale-check row is recorded; the next call after the error clears runs normally (the deep check repairs
+anything pending). `latest_bar_date` keeps its never-raises contract (its only production caller was this
+one). A genuine cold start is unchanged.
+
+**Behavior change:** if the lookup fails AND the provider fails, the caller gets the documented
+total-failure result (an empty frame) instead of stored rows that carried no stale marker although
+sessions could be missing (the latest date could not be read, so staleness could not be judged).
+
+Tests: `tests/test_bar_store_latest_bar_date_lookup_error.py` (10; 5 fail without the fix).
 
