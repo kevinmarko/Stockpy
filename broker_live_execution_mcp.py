@@ -302,12 +302,18 @@ def get_live_positions() -> str:
         pos_list = []
         # AccountSnapshot.positions is dict[symbol -> PortfolioPosition] --
         # iterate .values(), not the dict itself (which yields string keys).
+        # market_value / unrealized_pl are None for an unpriced holding
+        # (data/robinhood_portfolio.py::position_values) -- pass that through
+        # as null rather than crashing the whole read on float(None).
+        def _opt(v):
+            return None if v is None else float(v)
+
         for p in positions.values():
             pos_list.append({
                 "symbol": p.symbol,
                 "quantity": float(p.quantity),
-                "market_value": float(p.market_value),
-                "unrealized_pl": float(p.unrealized_pl)
+                "market_value": _opt(p.market_value),
+                "unrealized_pl": _opt(p.unrealized_pl)
             })
 
         return json.dumps({
