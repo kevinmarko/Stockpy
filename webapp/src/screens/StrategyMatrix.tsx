@@ -24,6 +24,7 @@ import { Toggle } from "../components/Toggle";
 import { chartAxisLine, chartAxisTick, chartGridProps, chartTooltipStyle } from "../components/charts";
 import { fmtNum, timeAgo } from "../format";
 import { theme } from "../theme";
+import { TabGuide } from "../components/TabGuide";
 
 /**
  * Strategy Matrix — read + (behind STRATEGY_WRITES_ENABLED) edit signal-module
@@ -97,6 +98,8 @@ export function StrategyMatrix() {
           </p>
         </div>
       </div>
+
+      <TabGuide tabKey="settings-strategy" />
 
       <div style={{ flex: 1, minHeight: 0, marginTop: "var(--s-4)" }}>
         {loading && !data && <Loading lines={4} />}

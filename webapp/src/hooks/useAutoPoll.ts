@@ -33,7 +33,7 @@ export function useAutoPoll(
     dashboardRefreshEnabled,
     signalsRefreshEnabled,
     observabilityRefreshEnabled,
-    optionsRefreshEnabled,
+    marketRefreshEnabled,
     robinhoodRefreshEnabled,
     resolveIntervalMs,
   } = useAutoRefresh();
@@ -78,7 +78,7 @@ export function useAutoPoll(
   else if (category === "dashboard") categoryEnabled = dashboardRefreshEnabled;
   else if (category === "signals") categoryEnabled = signalsRefreshEnabled;
   else if (category === "observability") categoryEnabled = observabilityRefreshEnabled;
-  else if (category === "options") categoryEnabled = optionsRefreshEnabled;
+  else if (category === "market") categoryEnabled = marketRefreshEnabled;
   else if (category === "robinhood") categoryEnabled = robinhoodRefreshEnabled;
 
   const baseEnabled = options?.enabled ?? true;

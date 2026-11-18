@@ -4,7 +4,7 @@
  * an unavailable account snapshot renders the honest error state rather than
  * a fabricated $0 portfolio.
  */
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -197,5 +197,38 @@ describe("Portfolio screen (real mock API)", () => {
     renderPortfolio();
     const checkbox = await screen.findByTestId("buying-power-overlay-checkbox");
     expect(checkbox).toBeDisabled();
+  });
+});
+
+// Moved here from Dashboard.test.tsx with the buttons themselves (operator
+// cockpit plan, item A4): behavior unchanged -- an advisory-only explanation,
+// never a live order action.
+describe("Portfolio screen — Liquidate/Rebalance advisory modal", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("opens a safe advisory-only modal on Liquidate — never a live order action", async () => {
+    const user = userEvent.setup();
+    renderPortfolio();
+    const liquidateBtn = await screen.findByRole("button", { name: "Liquidate" });
+
+    await user.click(liquidateBtn);
+
+    const dialog = await screen.findByRole("dialog", { name: "Liquidate Portfolio" });
+    expect(within(dialog).getByText(/advisory-only platform/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/manually open your Robinhood app/i)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Understood" }));
+    expect(screen.queryByRole("dialog", { name: "Liquidate Portfolio" })).not.toBeInTheDocument();
+  });
+
+  it("opens the same advisory modal, correctly labeled, on Rebalance", async () => {
+    const user = userEvent.setup();
+    renderPortfolio();
+    const rebalanceBtn = await screen.findByRole("button", { name: "Rebalance" });
+
+    await user.click(rebalanceBtn);
+
+    const dialog = await screen.findByRole("dialog", { name: "Rebalance Portfolio" });
+    expect(within(dialog).getByText(/advisory-only platform/i)).toBeInTheDocument();
   });
 });

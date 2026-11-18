@@ -265,10 +265,10 @@ export const TAB_HELP: Record<string, TabHelp> = {
     ],
   },
   dashboard: {
-    title: "Dashboard",
+    title: "Today",
     description:
-      "Your at-a-glance advisory home: today's action signals, holdings, and conviction per name. Everything here is advisory-only — the platform recommends and you decide; no orders are ever placed for you.",
-    keyConcepts: ["advisory only", "action signal", "conviction", "kelly target"],
+      "Your operator cockpit. Four cards on top answer \"does anything need me?\": Needs attention lists each open item (phone approvals waiting, a stale queue, the daemon offline, the kill switch on, Mission Control alerts, burn-in safety failures) with a link to the screen that resolves it; System health shows the daemon, last run, kill switch, heartbeat, queue mode and queue age, and says \"Systems healthy\" only when every input was read live and is healthy (that is about the machinery; open work items are in Needs attention) — anything it could not read shows as unknown, never green; Today's decisions groups today's journal entries (UTC day) by what you did — acted, modified, passed — next to the current queue's intent counts; Feature-freeze progress shows closed pipeline paper trades against the freeze minimum and target from the readiness payload, excluded trades with their reasons, a low-sample-labelled win rate and P&L, the agentic burn-in days and the track-record gate (the feature_freeze_status.py CLI stays the canonical count). Below them: your portfolio summary, account performance and activity feed. A saved Data App can replace this screen via its \"Set as home\" button; Today stays reachable at /today. Everything here is advisory-only — no orders are ever placed from this screen.",
+    keyConcepts: ["advisory only", "kill switch", "win rate", "realized p&l"],
   },
   pilots: {
     title: "Pilots",
@@ -533,6 +533,36 @@ export const TAB_HELP: Record<string, TabHelp> = {
     description:
       "A complete read-only catalog of every platform configuration setting across 13 functional domains. Surfaces default values, live process values (secrets masked), liveness behavior (immediately, restart required, no-op, or env-pinned), and direct links to active settings editor screens.",
     keyConcepts: ["advisory only", "liveness", "settings reference"],
+  },
+  "pilots-manager": {
+    title: "Pilots Manager",
+    description:
+      "The operator's working view of the Pilots' discovery and execution side: the Robinhood scanner profiles you can switch on or off, a glance at realized performance from closed trades, and the gated execution queue the pipeline writes. Nothing here places an order by itself; queued trades still need per-trade human confirmation, and a section with no data says so instead of showing a placeholder.",
+    keyConcepts: ["advisory only", "execution mode", "kill switch"],
+  },
+  "strategy-report-card": {
+    title: "Strategy Report Card",
+    description:
+      "Each Pilot's validated backtest (Predicted) shown beside its live paper-trading track record (Actual). They are two independent measurements with different methodology, so they are never blended into one verdict. A value that cannot be measured shows '—', and a strategy seen only in closed paper trades has no Predicted side.",
+    keyConcepts: ["deployable", "pbo", "dsr", "sharpe ratio", "max drawdown"],
+  },
+  "forecast-backfill": {
+    title: "Forecast Backfill & Meta-Labeling",
+    description:
+      "Run a multi-horizon forecast backfill job and its meta-labeling step over the tracked universe, with live job status. A run that times out or fails reports what was and was not saved rather than implying success; combinations checkpointed before a timeout are listed separately.",
+    keyConcepts: ["forecast", "meta-label composite"],
+  },
+  "settings-strategy": {
+    title: "Signal Modules (Strategy Matrix)",
+    description:
+      "Per-module weights and enabled state for the signal aggregator that scores every symbol, plus the meta-label distribution. Advisory only: tuning changes what the platform recommends, never places an order. Saving writes to the host's configuration and does not reach the running process until it restarts, so the screen keeps showing the server's current values until then.",
+    keyConcepts: ["signal weight", "meta-label composite", "advisory only"],
+  },
+  "settings-ai": {
+    title: "AI Control Center",
+    description:
+      "Which LLM-backed capabilities are switched on, which provider serves each one, and what happened on its last real call. Several capabilities share one switch, so flipping it affects all of them. Writes are refused unless AI writes are enabled on the server, and a missing or invalid provider key is reported as such rather than hidden.",
+    keyConcepts: ["analyst note", "chart-pattern read", "research brief"],
   },
   "symbol-detail": {
     title: "Symbol Detail",

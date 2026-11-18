@@ -18,6 +18,7 @@ import { Toggle } from "../components/Toggle";
 import { fmtNum, fmtPct, fmtSignedUsd, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
 import { ExplainTickerButton } from "../components/ExplainTickerButton";
+import { Modal } from "../components/Modal";
 
 /**
  * ReconciliationSection — "held vs. signal" reconciliation, the webapp port
@@ -117,6 +118,9 @@ function ReconciliationSection({
 export function Portfolio() {
   const [range, setRange] = useState<PerfRange>("3M");
   const [showBuyingPower, setShowBuyingPower] = useState(false);
+  // Liquidate/Rebalance moved here from the home screen (operator cockpit
+  // plan, item A4), unchanged: an advisory-only explanation, never an order.
+  const [manualActionModal, setManualActionModal] = useState<"Liquidate" | "Rebalance" | null>(null);
 
   const port = useApi<PortfolioT>(() => api.getPortfolio(), []);
   const equity = useApi<EquityCurveResponse>(() => api.getEquityCurve(range), [range]);
@@ -198,8 +202,12 @@ export function Portfolio() {
 
           {/* Summary */}
           <div data-grid-area="summary" className="card card-pad" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-            <div style={{ marginBottom: 'var(--s-2)', paddingBottom: 'var(--s-1)', borderBottom: `1px solid ${theme.border}` }}>
+            <div style={{ marginBottom: 'var(--s-2)', paddingBottom: 'var(--s-1)', borderBottom: `1px solid ${theme.border}`, display: "flex", justifyContent: "space-between", alignItems: "center", gap: "var(--s-2)" }}>
               <h2 style={{ fontSize: "var(--t-input)", margin: 0 }}>Summary</h2>
+              <div style={{ display: "flex", gap: "var(--s-1)" }}>
+                <button className="btn" onClick={() => setManualActionModal("Liquidate")} style={{ fontSize: 10, padding: "var(--s-0-5) var(--s-1-5)" }}>Liquidate</button>
+                <button className="btn" onClick={() => setManualActionModal("Rebalance")} style={{ fontSize: 10, padding: "var(--s-0-5) var(--s-1-5)" }}>Rebalance</button>
+              </div>
             </div>
             <div style={{ display: "flex", gap: "var(--s-4)", alignItems: "center", marginBottom: "var(--s-3)" }}>
               <div>
@@ -426,6 +434,20 @@ export function Portfolio() {
             </div>
           </section>
       </div>
+
+      {manualActionModal && (
+        <Modal ariaLabel={`${manualActionModal} Portfolio`} onClose={() => setManualActionModal(null)}>
+          <div style={{ padding: "var(--s-4)" }}>
+            <h2 style={{ marginBottom: "var(--s-4)" }}>{manualActionModal} Portfolio</h2>
+            <p style={{ marginBottom: "var(--s-4)" }}>
+              Stockpy is an advisory-only platform. To <strong>{manualActionModal.toLowerCase()}</strong> your portfolio, you must manually open your Robinhood app and execute the trades.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button className="btn btn-primary" onClick={() => setManualActionModal(null)}>Understood</button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
