@@ -6,10 +6,10 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DataIntegrityCard, verdictPresentation } from "./DataIntegrityCard";
+import { DataIntegrityCard, PitAuditResult, verdictPresentation } from "./DataIntegrityCard";
 import { api } from "../api/client";
 import { MOCK_PIT_COVERAGE, MOCK_PIT_COVERAGE_UNAVAILABLE } from "../api/mock";
-import type { PitCoverageResponse } from "../api/types";
+import type { PitAuditResponse, PitCoverageResponse } from "../api/types";
 
 async function audit(symbol: string, date: string) {
   await userEvent.type(screen.getByLabelText("Symbol"), symbol);
@@ -90,5 +90,43 @@ describe("DataIntegrityCard", () => {
 
   it("verdictPresentation renders an unknown verdict as-is", () => {
     expect(verdictPresentation("NEW_STATE")).toEqual({ label: "NEW_STATE", cls: "badge-neutral" });
+  });
+
+  describe("audit honesty", () => {
+    const base: PitAuditResponse = {
+      symbol: "AAPL",
+      decision_date: "2026-01-02",
+      verdict: "FAIL",
+      passed: false,
+      report_date: null,
+      report_date_source_key: null,
+      fields_checked: [],
+      reason: "audit could not run",
+      error: "OperationalError: database is locked",
+      generated_at: "2026-11-18T00:00:00Z",
+      source: "fundamentals_history",
+    };
+
+    it("FAIL with an error is a crashed audit: 'Can't verify' (amber) with the error, never 'FAIL — lookahead'", () => {
+      render(<PitAuditResult r={base} />);
+      const v = screen.getByTestId("pit-audit-verdict");
+      expect(v).toHaveTextContent("Can't verify");
+      expect(v).not.toHaveTextContent("lookahead");
+      expect(v.className).toContain("badge-warn");
+      expect(screen.getByTestId("pit-audit-result")).toHaveTextContent("database is locked");
+    });
+
+    it("FAIL without an error is still a detected lookahead", () => {
+      render(<PitAuditResult r={{ ...base, error: null, report_date: "2026-02-01" }} />);
+      expect(screen.getByTestId("pit-audit-verdict")).toHaveTextContent("FAIL — lookahead");
+    });
+
+    it("the card copy says the audit checks only the newest cached row", async () => {
+      vi.spyOn(api, "getPitCoverage").mockResolvedValue(MOCK_PIT_COVERAGE);
+      render(<DataIntegrityCard />);
+      expect(screen.getByTestId("data-integrity-card")).toHaveTextContent(
+        /checks only the newest cached\s+fundamentals row/
+      );
+    });
   });
 });

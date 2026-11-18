@@ -27,7 +27,16 @@ const FULL_TRAIL_LIMIT = 500;
  * Both lists come from the backend most-recent-LAST; they render newest first.
  * An empty list is "no change recorded", never a fabricated row.
  */
-export function PilotTradeTrail({ pilotId, recent }: { pilotId: string; recent: PilotTrade[] }) {
+export function PilotTradeTrail({
+  pilotId,
+  recent,
+  reason,
+}: {
+  pilotId: string;
+  recent: PilotTrade[];
+  /** `GET /pilots/{id}`'s `reason` (no snapshot) — shown instead of "No trades yet". */
+  reason?: string | null;
+}) {
   const [full, setFull] = useState<PilotTrade[] | null>(null);
   const load = useMutation((id: string) => api.getPilotTrades(id, FULL_TRAIL_LIMIT));
 
@@ -59,8 +68,14 @@ export function PilotTradeTrail({ pilotId, recent }: { pilotId: string; recent: 
       )}
       {shown.length === 0 ? (
         <div className="empty" style={{ padding: "var(--s-5)" }} data-testid="pilot-trade-trail-empty">
-          No trades yet. The trail compares consecutive daily snapshots from the last 30 days, so it stays empty until
-          there are two snapshots, or while this Pilot's holdings don't change.
+          {reason ? (
+            reason
+          ) : (
+            <>
+              No changes found — either holdings haven't changed, fewer than two snapshots exist, or the history could
+              not be read. The trail compares consecutive daily snapshots from the last 30 days.
+            </>
+          )}
         </div>
       ) : (
         <>
@@ -80,10 +95,16 @@ export function PilotTradeTrail({ pilotId, recent }: { pilotId: string; recent: 
                   <span className="row-sub">{fmtDateTime(t.date)}</span>
                 </div>
                 <div className="row-end">
-                  <div className="num" style={{ color: t.weight_delta >= 0 ? theme.growth : theme.decline }}>
-                    {t.weight_delta >= 0 ? "+" : ""}
-                    {(t.weight_delta * 100).toFixed(1)}% weight
-                  </div>
+                  {t.weight_delta == null || !Number.isFinite(t.weight_delta) ? (
+                    <div className="num" style={{ color: theme.textMuted }}>
+                      —
+                    </div>
+                  ) : (
+                    <div className="num" style={{ color: t.weight_delta >= 0 ? theme.growth : theme.decline }}>
+                      {t.weight_delta >= 0 ? "+" : ""}
+                      {(t.weight_delta * 100).toFixed(1)}% weight
+                    </div>
+                  )}
                 </div>
               </div>
             ))}
@@ -91,7 +112,9 @@ export function PilotTradeTrail({ pilotId, recent }: { pilotId: string; recent: 
           <Caption testId="pilot-trade-trail-count">
             {full == null
               ? `Newest ${shown.length} change${shown.length === 1 ? "" : "s"}.`
-              : `All ${shown.length} change${shown.length === 1 ? "" : "s"} in the 30-day window.`}
+              : shown.length >= FULL_TRAIL_LIMIT
+                ? `Newest ${shown.length} changes — the trail is capped at ${FULL_TRAIL_LIMIT}, so older changes may be missing.`
+                : `All ${shown.length} change${shown.length === 1 ? "" : "s"} in the 30-day window.`}
           </Caption>
         </>
       )}

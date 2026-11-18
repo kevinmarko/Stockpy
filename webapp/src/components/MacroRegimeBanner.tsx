@@ -40,6 +40,9 @@ export function MacroRegimeBanner() {
     );
   }
 
+  // Unknown gate state must be disclosed: missing macro data forces the kill
+  // switch on (CLAUDE.md), so silence here would read as an all-clear.
+  const gateUnknown = regime.macro_kill_switch == null || regime.macro_regime_gate_enabled == null;
   const macroPaused = regime.macro_kill_switch === true && regime.macro_regime_gate_enabled === true;
 
   return (
@@ -71,6 +74,15 @@ export function MacroRegimeBanner() {
           </div>
         </div>
       </div>
+
+      {gateUnknown && (
+        <Notice variant="warn" style={{ marginTop: "var(--s-3)" }} data-testid="macroRegime-gate-unknown">
+          <span>
+            Macro gate status unknown — the snapshot doesn't say whether the macro kill switch is on or the gate is
+            enforced. Missing macro data forces the kill switch on, so treat new BUY orders as possibly paused.
+          </span>
+        </Notice>
+      )}
 
       {macroPaused && (
         <Notice variant="warn" style={{ marginTop: "var(--s-3)" }} data-testid="macroRegime-kill-switch-notice">

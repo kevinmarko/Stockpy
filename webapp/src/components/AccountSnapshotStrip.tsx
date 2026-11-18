@@ -44,7 +44,10 @@ export function AccountSnapshotStrip() {
   useAutoPoll(acct.reload, "portfolio", { hasError: acct.error != null });
 
   const age = acct.data ? snapshotAgeHours(acct.data.fetched_at) : null;
-  const stale = age != null && age > ACCOUNT_SNAPSHOT_FRESH_HOURS;
+  // A fetched_at in the future (clock skew) gives a negative age: show the
+  // time as-is with a note, never an age.
+  const skewed = age != null && age < 0;
+  const stale = age != null && !skewed && age > ACCOUNT_SNAPSHOT_FRESH_HOURS;
   const nPositions = acct.data ? Object.keys(acct.data.positions).length : null;
 
   return (
@@ -63,8 +66,13 @@ export function AccountSnapshotStrip() {
               as of {fmtDateTime(acct.data.fetched_at)}
             </span>
             <span className={`badge ${stale ? "badge-warn" : "badge-neutral"}`} data-testid="account-snapshot-age">
-              {age == null ? "age unknown" : `${fmtNum(age, 1)} h old`}
+              {age == null ? "age unknown" : skewed ? "clock skew" : `${fmtNum(age, 1)} h old`}
             </span>
+            {skewed && (
+              <span style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }} data-testid="account-snapshot-skew">
+                clock skew: snapshot time is in the future
+              </span>
+            )}
             {nPositions != null && (
               <span style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>
                 {nPositions} position{nPositions === 1 ? "" : "s"}

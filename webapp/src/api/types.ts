@@ -195,6 +195,8 @@ export interface PilotDetail extends PilotSummary {
   recent_trades: PilotTrade[];
   as_of: string | null; // ISO timestamp of the snapshot the holdings came from
   news_coverage: NewsCoverage | null;
+  /** Present when the Pilot has no snapshot yet (honest cold-start reason). */
+  reason?: string | null;
 }
 
 /** POST /pilots/{id}/simulate request body — hypothetical allocation size. */

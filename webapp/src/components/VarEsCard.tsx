@@ -69,7 +69,7 @@ export function VarEsCard() {
         </div>
       </div>
       <p style={{ color: theme.textMuted, fontSize: "var(--t-footnote)", margin: "0 0 var(--s-3)", lineHeight: 1.5 }}>
-        How much the positions you hold now could lose in one day, judged from their own past daily moves.
+        How much the positions in the latest account snapshot could lose in one day, judged from their own past daily moves.
         VaR is the loss a bad day should stay under; ES is the average loss on the days that go past it.
       </p>
 
@@ -94,8 +94,17 @@ function VarEsExplainer() {
   );
 }
 
+/** Age past which the stored account snapshot counts as stale: 20 h is the
+ * `max_age_hours=20.0` default of `AccountSnapshot.is_stale()`
+ * (data/robinhood_portfolio.py). */
+const SNAPSHOT_STALE_HOURS = 20;
+
 export function VarEsBody({ d }: { d: VarEsResponse }) {
   const port = d.portfolio;
+  const snapshotStale = d.snapshot_age_hours != null && d.snapshot_age_hours > SNAPSHOT_STALE_HOURS;
+  // Positions with old bars set the portfolio window (the common-date range),
+  // so the headline tiles inherit their staleness.
+  const staleSymbols = d.positions.filter((p) => p.stale_last_bar_date).map((p) => p.symbol);
   const showAggregate = d.available && port != null;
   const flagged = d.positions.filter((p) => p.partial_last_bar_date || p.stale_last_bar_date);
 
@@ -109,8 +118,27 @@ export function VarEsBody({ d }: { d: VarEsResponse }) {
         </Notice>
       )}
 
+      {snapshotStale && d.snapshot_age_hours != null && (
+        <Notice variant="warn" data-testid="var-es-snapshot-stale">
+          <span>
+            <strong>Stale snapshot.</strong> These positions are as of {fmtDateTime(d.as_of)} (
+            {fmtNum(d.snapshot_age_hours, 1)} h old, past the {SNAPSHOT_STALE_HOURS} h the platform treats as fresh), not
+            what you hold now.
+          </span>
+        </Notice>
+      )}
+
       {showAggregate && port && (
         <>
+          {staleSymbols.length > 0 && (
+            <Notice variant="warn" data-testid="var-es-stale-window">
+              <span>
+                <strong>Window set by stale bars.</strong> {staleSymbols.join(", ")} {staleSymbols.length === 1 ? "has" : "have"}{" "}
+                old price history, so the portfolio window ends {port.window_end ?? "on an unknown date"} and the VaR/ES
+                below may not reflect recent days.
+              </span>
+            </Notice>
+          )}
           <div className="tiles">
             <Tile
               label={`1-day VaR (${confLabel(d.confidence)})`}
@@ -135,7 +163,11 @@ export function VarEsBody({ d }: { d: VarEsResponse }) {
             Measured {fmtUsd(port.covered_market_value)} of {fmtUsd(port.total_market_value)} held
             {port.coverage_fraction != null ? ` (${fmtPct(port.coverage_fraction, 0, { fromFraction: true })})` : ""}
             {" "}— {port.n_included} of {port.n_positions} positions.
-            {port.n_included < port.n_positions && " The dollar figures describe the measured part only."}
+            {/* A zero/unknown-value position is left out of the total (and may
+                not be in n_positions), so the percentage can read 100% while a
+                position is dropped: key the caveat on the counts AND the list. */}
+            {(port.n_included < port.n_positions || d.unavailable.length > 0) &&
+              " The dollar figures describe the measured part only."}
           </div>
           <Caption>
             {port.sample_size} daily returns{port.window_start && port.window_end ? `, ${port.window_start} → ${port.window_end}` : ""}
@@ -152,9 +184,11 @@ export function VarEsBody({ d }: { d: VarEsResponse }) {
             {flagged.map((p) => (
               <span key={p.symbol} style={{ display: "block" }}>
                 <strong>{p.symbol}</strong>:{" "}
-                {p.partial_last_bar_date
-                  ? `the newest stored bar (${p.partial_last_bar_date}) is a partial, still-forming day, so its last return is incomplete.`
-                  : `the newest stored bar is from ${p.stale_last_bar_date}; its price history is not current.`}
+                {p.partial_last_bar_date &&
+                  `the newest stored bar (${p.partial_last_bar_date}) is a partial, still-forming day, so its last return is incomplete.`}
+                {p.partial_last_bar_date && p.stale_last_bar_date && " "}
+                {p.stale_last_bar_date &&
+                  `the newest stored bar is from ${p.stale_last_bar_date}; its price history is not current.`}
               </span>
             ))}
           </span>
@@ -209,7 +243,9 @@ function PositionsTable({ positions }: { positions: VarEsPosition[] }) {
                 {p.symbol}
                 {(p.partial_last_bar_date || p.stale_last_bar_date) && (
                   <span className="badge badge-warn" style={{ marginLeft: 6, padding: "1px 6px" }}>
-                    {p.partial_last_bar_date ? "partial bar" : "old bars"}
+                    {[p.partial_last_bar_date ? "partial bar" : null, p.stale_last_bar_date ? "old bars" : null]
+                      .filter(Boolean)
+                      .join(" + ")}
                   </span>
                 )}
               </td>

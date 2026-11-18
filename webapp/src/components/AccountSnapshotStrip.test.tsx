@@ -65,4 +65,17 @@ describe("AccountSnapshotStrip", () => {
     expect(snapshotAgeHours("not a date")).toBeNull();
     expect(snapshotAgeHours("2026-11-18T10:00:00+00:00", Date.parse("2026-11-18T13:00:00Z"))).toBe(3);
   });
+
+  it("a fetched_at in the future shows clock skew and no negative age", async () => {
+    vi.spyOn(api, "getDataAccount").mockResolvedValue(
+      mockDataAccount(new Date(Date.now() + 0.3 * 3600_000).toISOString())
+    );
+    render(<AccountSnapshotStrip />);
+    expect(await screen.findByTestId("account-snapshot-skew")).toHaveTextContent(
+      "clock skew: snapshot time is in the future"
+    );
+    expect(screen.getByTestId("account-snapshot-asof")).toHaveTextContent(/^as of /);
+    expect(screen.getByTestId("account-snapshot-age").textContent).not.toMatch(/h old|-\d/);
+    expect(screen.queryByTestId("account-snapshot-stale")).toBeNull();
+  });
 });

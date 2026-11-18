@@ -85,4 +85,69 @@ describe("VarEsCard", () => {
     resolve({ ...MOCK_VAR_ES, cached: true });
     expect(await screen.findByTestId("var-es-provenance")).toHaveTextContent(/cached/);
   });
+
+  describe("honesty disclosures", () => {
+    const pos = MOCK_VAR_ES.positions[0]!;
+    const withPositions = (positions: VarEsResponse["positions"], over: Partial<VarEsResponse> = {}): VarEsResponse => ({
+      ...MOCK_VAR_ES,
+      positions,
+      ...over,
+    });
+
+    it("warns on the headline tiles, naming the symbol and the portfolio window_end, when a position has stale bars", async () => {
+      const d = withPositions([{ ...pos, symbol: "OLDX", stale_last_bar_date: "2026-11-02", partial_last_bar_date: null }]);
+      vi.spyOn(api, "getRiskVarEs").mockResolvedValue(d);
+      render(<VarEsCard />);
+      const warn = await screen.findByTestId("var-es-stale-window");
+      expect(warn).toHaveTextContent("OLDX");
+      expect(warn).toHaveTextContent(d.portfolio!.window_end!);
+    });
+
+    it("shows the 'measured part only' caveat when n_included < n_positions even at 100% coverage", async () => {
+      const d = withPositions(MOCK_VAR_ES.positions, {
+        portfolio: { ...MOCK_VAR_ES.portfolio!, coverage_fraction: 1, n_positions: 6, n_included: 5 },
+      });
+      vi.spyOn(api, "getRiskVarEs").mockResolvedValue(d);
+      render(<VarEsCard />);
+      const cov = await screen.findByTestId("var-es-coverage");
+      expect(cov).toHaveTextContent("(100%)");
+      expect(cov).toHaveTextContent("The dollar figures describe the measured part only.");
+    });
+
+    it("shows the caveat when a zero-value position is listed as unavailable even though counts match", async () => {
+      const d = withPositions(MOCK_VAR_ES.positions, {
+        portfolio: { ...MOCK_VAR_ES.portfolio!, coverage_fraction: 1, n_positions: 5, n_included: 5 },
+        unavailable: [{ symbol: "ZERO", market_value: 0, reason: "zero market value" }],
+      });
+      vi.spyOn(api, "getRiskVarEs").mockResolvedValue(d);
+      render(<VarEsCard />);
+      expect(await screen.findByTestId("var-es-coverage")).toHaveTextContent("measured part only");
+    });
+
+    it("discloses BOTH a partial and a stale bar for one position", async () => {
+      const d = withPositions([{ ...pos, symbol: "BOTH", partial_last_bar_date: "2026-11-17", stale_last_bar_date: "2026-11-03" }]);
+      vi.spyOn(api, "getRiskVarEs").mockResolvedValue(d);
+      render(<VarEsCard />);
+      const note = await screen.findByTestId("var-es-bar-disclosure");
+      expect(note).toHaveTextContent(/partial, still-forming/);
+      expect(note).toHaveTextContent(/2026-11-03.*not current/);
+      const table = screen.getByTestId("var-es-positions");
+      expect(table).toHaveTextContent("partial bar + old bars");
+    });
+
+    it("warns that the positions are as of as_of, not now, when the snapshot is older than 20 h", async () => {
+      vi.spyOn(api, "getRiskVarEs").mockResolvedValue({ ...MOCK_VAR_ES, snapshot_age_hours: 26.5 });
+      render(<VarEsCard />);
+      const warn = await screen.findByTestId("var-es-snapshot-stale");
+      expect(warn).toHaveTextContent(/26\.5 h old/);
+      expect(warn).toHaveTextContent(/not\s+what you hold now/);
+    });
+
+    it("shows no stale-snapshot warning for a fresh snapshot", async () => {
+      vi.spyOn(api, "getRiskVarEs").mockResolvedValue({ ...MOCK_VAR_ES, snapshot_age_hours: 1 });
+      render(<VarEsCard />);
+      await screen.findByTestId("var-es-portfolio-var");
+      expect(screen.queryByTestId("var-es-snapshot-stale")).toBeNull();
+    });
+  });
 });

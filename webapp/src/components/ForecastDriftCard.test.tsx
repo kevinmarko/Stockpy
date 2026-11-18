@@ -70,4 +70,12 @@ describe("ForecastDriftCard", () => {
     renderCard({ bySymbol: null, error: "500 Internal Server Error", status: 500 });
     expect(screen.getByText("500 Internal Server Error")).toBeInTheDocument();
   });
+
+  it("observability read OK but forecast_skill_by_symbol absent: 'not reported by this backend', not 'No response'", () => {
+    renderCard({ bySymbol: null, observabilityLoaded: true });
+    expect(screen.getByTestId("forecast-drift-not-reported")).toHaveTextContent(
+      "Forecast skill not reported by this backend"
+    );
+    expect(screen.queryByText("No response")).toBeNull();
+  });
 });

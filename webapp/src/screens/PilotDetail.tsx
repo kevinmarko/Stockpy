@@ -258,7 +258,7 @@ export function PilotDetail() {
       </section>
 
       {/* Trade trail (GET /pilots/{id}/trades, loaded on demand) */}
-      <PilotTradeTrail pilotId={pilot.id} recent={pilot.recent_trades} />
+      <PilotTradeTrail pilotId={pilot.id} recent={pilot.recent_trades} reason={pilot.reason} />
     </div>
   );
 }

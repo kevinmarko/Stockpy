@@ -12,11 +12,13 @@ import { Caption } from "./cockpit/shared";
 
 /** How a verdict is shown. UNVERIFIABLE is "can't verify" — never a pass. An
  * unknown future verdict renders as-is with a neutral badge. */
-export function verdictPresentation(verdict: string): { label: string; cls: string } {
+export function verdictPresentation(verdict: string, error?: string | null): { label: string; cls: string } {
   switch (verdict) {
     case "PASS":
       return { label: "PASS", cls: "badge-good" };
     case "FAIL":
+      // FAIL with `error` set is an audit that crashed, not a detected look-ahead.
+      if (error) return { label: "Can't verify", cls: "badge-warn" };
       return { label: "FAIL — lookahead", cls: "badge-bad" };
     case "UNVERIFIABLE":
       return { label: "Can't verify", cls: "badge-warn" };
@@ -48,7 +50,9 @@ export function DataIntegrityCard() {
       </h2>
       <p style={{ color: theme.textMuted, fontSize: "var(--t-footnote)", margin: "0 0 var(--s-3)", lineHeight: 1.5 }}>
         A backtest is only honest if it used fundamentals the market could already see on each day. Rows that carry a
-        report date can be checked; rows without one cannot.
+        report date can be checked; rows without one cannot. The audit below checks only the newest cached
+        fundamentals row's report date against the decision date, so a past decision date can FAIL even when older
+        rows were fine.
       </p>
 
       {cov.stale && <StaleDataNotice cachedAt={cov.cachedAt} onRetry={cov.reload} />}
@@ -159,7 +163,7 @@ function PitAuditForm() {
 }
 
 export function PitAuditResult({ r }: { r: PitAuditResponse }) {
-  const v = verdictPresentation(r.verdict);
+  const v = verdictPresentation(r.verdict, r.error);
   return (
     <div className="card card-pad" style={{ marginTop: "var(--s-3)", background: theme.surface2 }} data-testid="pit-audit-result">
       <div style={{ display: "flex", alignItems: "center", gap: "var(--s-2)", flexWrap: "wrap" }}>

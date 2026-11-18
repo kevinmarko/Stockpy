@@ -489,6 +489,7 @@ export function Models() {
         )}
         <ForecastDriftCard
           bySymbol={obsData?.forecast_skill_by_symbol ?? null}
+          observabilityLoaded={obsData != null && !obs.error}
           loading={obs.loading}
           error={obs.error}
           status={obs.status}

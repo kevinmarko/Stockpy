@@ -31,12 +31,16 @@ export function ForecastDriftCard({
   error,
   status,
   onRetry,
+  observabilityLoaded = false,
 }: {
   bySymbol: ForecastSkillBySymbol | null;
   loading: boolean;
   error: string | null;
   status: number | null;
   onRetry?: () => void;
+  /** True when the observability read succeeded (so an absent `bySymbol` means
+   * the backend doesn't report it, not that the request failed). */
+  observabilityLoaded?: boolean;
 }) {
   return (
     <section className="card card-pad" data-testid="forecast-drift-card" style={{ marginTop: "var(--s-4)", flexShrink: 0 }}>
@@ -52,8 +56,14 @@ export function ForecastDriftCard({
       </p>
       {loading && !bySymbol ? (
         <Loading lines={1} />
-      ) : error || !bySymbol ? (
-        <ErrorState message={error ?? "No response"} status={status} onRetry={onRetry} />
+      ) : error ? (
+        <ErrorState message={error} status={status} onRetry={onRetry} />
+      ) : !bySymbol ? (
+        <div className="empty" style={{ padding: "var(--s-4)" }} data-testid="forecast-drift-not-reported">
+          {observabilityLoaded
+            ? "Forecast skill not reported by this backend."
+            : "No response."}
+        </div>
       ) : (
         <DriftBody b={bySymbol} />
       )}

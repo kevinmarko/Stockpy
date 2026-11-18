@@ -161,4 +161,27 @@ describe("MacroRegimeBanner", () => {
     await screen.findByTestId("macroRegime-widget");
     expect(screen.queryByTestId("macroRegime-kill-switch-notice")).not.toBeInTheDocument();
   });
+
+  it("discloses 'macro gate status unknown' when macro_kill_switch is null", async () => {
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue(
+      buildSummary({ ...BASE_REGIME, macro_kill_switch: null })
+    );
+    render(<MacroRegimeBanner />);
+    expect(await screen.findByTestId("macroRegime-gate-unknown")).toHaveTextContent(/Macro gate status unknown/);
+  });
+
+  it("discloses 'macro gate status unknown' when macro_regime_gate_enabled is null", async () => {
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue(
+      buildSummary({ ...BASE_REGIME, macro_regime_gate_enabled: null })
+    );
+    render(<MacroRegimeBanner />);
+    expect(await screen.findByTestId("macroRegime-gate-unknown")).toBeInTheDocument();
+  });
+
+  it("shows no unknown-gate notice when both flags are known", async () => {
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue(buildSummary(BASE_REGIME));
+    render(<MacroRegimeBanner />);
+    await screen.findByTestId("macroRegime-widget");
+    expect(screen.queryByTestId("macroRegime-gate-unknown")).toBeNull();
+  });
 });
