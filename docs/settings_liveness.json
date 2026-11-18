@@ -84,7 +84,7 @@
     {
       "expr": "getattr(_settings, name, None)",
       "file": "data/robinhood_portfolio.py",
-      "line": 84,
+      "line": 85,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 384,
+  "files_scanned": 386,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -468,9 +468,9 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 838,
+    "attr": 844,
     "factory_param": 4,
-    "getattr_const": 306,
+    "getattr_const": 308,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
@@ -577,7 +577,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:188",
+        "site": "execution/risk_gate.py:196",
         "via": []
       }
     ],
@@ -606,7 +606,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:718",
+        "site": "data/historical_store.py:747",
         "via": []
       },
       {
@@ -615,7 +615,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:385",
+        "site": "data/paper_account_store.py:396",
         "via": []
       },
       {
@@ -714,7 +714,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "transactions_store.py:57",
+        "site": "transactions_store.py:75",
         "via": []
       },
       {
@@ -770,7 +770,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:729",
+        "site": "data/historical_store.py:758",
         "via": []
       },
       {
@@ -779,7 +779,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:732",
+        "site": "data/historical_store.py:761",
         "via": []
       },
       {
@@ -788,7 +788,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:396",
+        "site": "data/paper_account_store.py:407",
         "via": []
       },
       {
@@ -797,7 +797,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:398",
+        "site": "data/paper_account_store.py:409",
         "via": []
       },
       {
@@ -959,7 +959,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "transactions_store.py:61",
+        "site": "transactions_store.py:79",
         "via": []
       },
       {
@@ -968,7 +968,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "transactions_store.py:63",
+        "site": "transactions_store.py:81",
         "via": []
       },
       {
@@ -1033,7 +1033,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:729",
+        "site": "data/historical_store.py:758",
         "via": []
       },
       {
@@ -1042,7 +1042,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:732",
+        "site": "data/historical_store.py:761",
         "via": []
       },
       {
@@ -1051,7 +1051,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:396",
+        "site": "data/paper_account_store.py:407",
         "via": []
       },
       {
@@ -1060,7 +1060,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:398",
+        "site": "data/paper_account_store.py:409",
         "via": []
       },
       {
@@ -1222,7 +1222,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "transactions_store.py:61",
+        "site": "transactions_store.py:79",
         "via": []
       },
       {
@@ -1231,7 +1231,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "transactions_store.py:63",
+        "site": "transactions_store.py:81",
         "via": []
       },
       {
@@ -1293,7 +1293,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1456",
+        "site": "data/market_data.py:1602",
         "via": []
       },
       {
@@ -1302,9 +1302,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1492",
+        "site": "data/market_data.py:1638",
         "via": [
-          1431
+          1577
         ]
       }
     ],
@@ -1315,9 +1315,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1503",
+        "site": "data/market_data.py:1649",
         "via": [
-          1431
+          1577
         ]
       }
     ],
@@ -1339,9 +1339,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/paper_account_store.py:521",
+        "site": "data/paper_account_store.py:532",
         "via": [
-          420
+          431
         ]
       }
     ],
@@ -1352,7 +1352,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:854",
+        "site": "data/market_data.py:924",
         "via": []
       }
     ],
@@ -1539,7 +1539,16 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1428",
+        "site": "data/market_data.py:1568",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "init_self_assign"
+        ],
+        "site": "data/market_data.py:1574",
         "via": []
       },
       {
@@ -1548,7 +1557,16 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2003",
+        "site": "data/market_data.py:2149",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "method_self_assign"
+        ],
+        "site": "data/market_data.py:2294",
         "via": []
       }
     ],
@@ -1559,7 +1577,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1261",
+        "site": "data/market_data.py:1401",
         "via": []
       },
       {
@@ -1568,7 +1586,16 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1429",
+        "site": "data/market_data.py:1569",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "init_self_assign"
+        ],
+        "site": "data/market_data.py:1575",
         "via": []
       },
       {
@@ -1577,7 +1604,16 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2004",
+        "site": "data/market_data.py:2150",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "method_self_assign"
+        ],
+        "site": "data/market_data.py:2295",
         "via": []
       }
     ],
@@ -1588,7 +1624,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1454",
+        "site": "data/market_data.py:1600",
         "via": []
       }
     ],
@@ -1665,7 +1701,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:198",
+        "site": "execution/risk_gate.py:206",
         "via": []
       }
     ],
@@ -1714,7 +1750,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "data/robinhood_portfolio.py:60",
+        "site": "data/robinhood_portfolio.py:61",
         "via": []
       },
       {
@@ -1806,7 +1842,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1423",
+        "site": "data/market_data.py:1563",
         "via": []
       },
       {
@@ -1815,7 +1851,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:1807",
+        "site": "data/market_data.py:1953",
         "via": []
       }
     ],
@@ -1826,9 +1862,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1484",
+        "site": "data/market_data.py:1630",
         "via": [
-          1431
+          1577
         ]
       }
     ],
@@ -1839,7 +1875,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1418",
+        "site": "data/market_data.py:1558",
         "via": []
       }
     ],
@@ -1850,7 +1886,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:56",
+        "site": "processing_engine.py:120",
         "via": []
       }
     ],
@@ -1861,7 +1897,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:183",
+        "site": "execution/risk_gate.py:191",
         "via": []
       }
     ],
@@ -1872,7 +1908,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:193",
+        "site": "execution/risk_gate.py:201",
         "via": []
       }
     ],
@@ -1883,7 +1919,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:180",
+        "site": "execution/risk_gate.py:188",
         "via": []
       }
     ],
@@ -1894,7 +1930,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:177",
+        "site": "execution/risk_gate.py:185",
         "via": []
       }
     ],
@@ -1923,7 +1959,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:729",
+        "site": "data/historical_store.py:758",
         "via": []
       },
       {
@@ -1932,7 +1968,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/paper_account_store.py:396",
+        "site": "data/paper_account_store.py:407",
         "via": []
       },
       {
@@ -2013,7 +2049,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "transactions_store.py:61",
+        "site": "transactions_store.py:79",
         "via": []
       },
       {
@@ -2033,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6472",
+        "site": "investyo_mcp_server.py:6532",
         "via": []
       }
     ],
@@ -2044,7 +2080,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:32",
+        "site": "investyo_mcp_server.py:33",
         "via": []
       },
       {
@@ -2053,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6417",
+        "site": "investyo_mcp_server.py:6477",
         "via": []
       }
     ],
@@ -2064,16 +2100,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:41",
-        "via": []
-      },
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "module_level"
-        ],
-        "site": "investyo_mcp_server.py:53",
+        "site": "investyo_mcp_server.py:42",
         "via": []
       },
       {
@@ -2084,6 +2111,15 @@
         ],
         "site": "investyo_mcp_server.py:54",
         "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "module_level"
+        ],
+        "site": "investyo_mcp_server.py:55",
+        "via": []
       }
     ],
     "MCP_OAUTH_PASSWORD": [
@@ -2093,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6425",
+        "site": "investyo_mcp_server.py:6485",
         "via": []
       }
     ],
@@ -2321,7 +2357,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/paper_account_store.py:421",
+        "site": "data/paper_account_store.py:432",
         "via": []
       }
     ],
@@ -2343,9 +2379,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:366",
+        "site": "signals/aggregator.py:382",
         "via": [
-          525
+          541
         ]
       },
       {
@@ -2354,7 +2390,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "signals/aggregator.py:525",
+        "site": "signals/aggregator.py:541",
         "via": []
       }
     ],
@@ -2365,7 +2401,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:57",
+        "site": "processing_engine.py:121",
         "via": []
       }
     ],
@@ -2376,7 +2412,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:55",
+        "site": "processing_engine.py:119",
         "via": []
       }
     ],
@@ -2387,7 +2423,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:203",
+        "site": "execution/risk_gate.py:211",
         "via": []
       }
     ],
@@ -2455,9 +2491,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:364",
+        "site": "signals/aggregator.py:380",
         "via": [
-          525
+          541
         ]
       },
       {
@@ -2466,7 +2502,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "signals/aggregator.py:514",
+        "site": "signals/aggregator.py:530",
         "via": []
       }
     ],
@@ -2545,8 +2581,8 @@
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,
-    "init_self_assign": 41,
-    "method_self_assign": 5,
+    "init_self_assign": 43,
+    "method_self_assign": 7,
     "module_level": 47,
     "os_environ": 2
   },
