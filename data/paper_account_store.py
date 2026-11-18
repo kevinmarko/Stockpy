@@ -7,6 +7,7 @@ across process restarts for the FMP-based paper trading engine.
 
 import json
 import logging
+import math
 import re
 import shutil
 import sqlite3
@@ -16,7 +17,7 @@ from typing import Optional, List, Dict, Any
 
 
 from sqlalchemy import Column, Integer, String, Float, DateTime, inspect, text, Text, func
-from sqlalchemy.orm import declarative_base, defer, sessionmaker
+from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker
 
 from db_config import resolve_database_url, create_db_engine, session_scope
 from settings import settings
@@ -259,6 +260,16 @@ class PaperPosition(Base):
     entry_ts = Column(DateTime, nullable=True)
     # Retrospective Learning Loop (M1): Forward-only pointer to entry decision context
     entry_snapshot_id = Column(String(64), nullable=True)
+    # Cumulative entry commission + fees still attributable to the OPEN qty
+    # (charged to cash at the fill). Prorated into realized_pnl when the
+    # position closes, so a closed trade's P&L is net of BOTH legs' costs.
+    # Rows that predate this column default to 0.0: their entry fees are
+    # genuinely unknown (never recorded), so those closes stay net of the
+    # exit cost only, as before. ``deferred`` keeps it out of the default
+    # SELECT, so a read-only store on a not-yet-migrated database (the
+    # ALTER runs only in write mode) can still load positions; only the
+    # write paths, which always run the migration first, touch it.
+    entry_fees = deferred(Column(Float, nullable=True, default=0.0))
 
 
 
@@ -605,6 +616,11 @@ class PaperAccountStore:
             if "entry_snapshot_id" not in existing_cols:
                 with self.engine.begin() as conn:
                     conn.execute(text("ALTER TABLE paper_positions ADD COLUMN entry_snapshot_id VARCHAR(64)"))
+            if "entry_fees" not in existing_cols:
+                # Legacy rows get 0.0: their entry fees were never recorded
+                # (genuinely unknown), so they keep today's exit-cost-only P&L.
+                with self.engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE paper_positions ADD COLUMN entry_fees REAL DEFAULT 0.0"))
             return
 
         # Legacy (pre-strategy_id) schema detected -- destructive rebuild
@@ -669,6 +685,7 @@ class PaperAccountStore:
             "avg_entry_price REAL NOT NULL, "
             "entry_ts DATETIME, "
             "entry_snapshot_id VARCHAR(64), "
+            "entry_fees REAL DEFAULT 0.0, "
             "PRIMARY KEY (symbol, strategy_id)"
             ")"
         )
@@ -1220,12 +1237,31 @@ class PaperAccountStore:
         
         try:
             fill_price_val = float(fill_price)
-            if fill_price_val <= 0.0:
-                raise ValueError("Price must be positive")
+            # `not (x > 0)` is True for NaN; the old `x <= 0` was False for
+            # NaN and let a NaN fill price through to cash and the position.
+            if not (math.isfinite(fill_price_val) and fill_price_val > 0.0):
+                raise ValueError("Price must be a finite positive number")
+            qty_val = float(qty)
+            if not (math.isfinite(qty_val) and qty_val > 0.0):
+                raise ValueError("Quantity must be a finite positive number")
+            fees_val = float(commission_and_fees or 0.0)
+            if not (math.isfinite(fees_val) and fees_val >= 0.0):
+                raise ValueError("Commission and fees must be finite and non-negative")
         except (ValueError, TypeError):
-            logger.warning(f"Rejecting single-leg order {client_order_id}: invalid fill_price {fill_price}")
-            with session_scope(self.Session) as session:
-                self._insert_order(session, client_order_id, symbol, side, qty, 0.0, None, OrderStatus.REJECTED, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
+            logger.warning(
+                f"Rejecting single-leg order {client_order_id}: invalid fill_price "
+                f"{fill_price}, qty {qty} or commission_and_fees {commission_and_fees}"
+            )
+            try:
+                _qty_storable = math.isfinite(float(qty))
+            except (TypeError, ValueError):
+                _qty_storable = False
+            # paper_orders.qty is NOT NULL and a NaN binds as NULL, so an
+            # order whose qty is not even a finite number is refused without
+            # an order row (the warning above is its record).
+            if _qty_storable:
+                with session_scope(self.Session) as session:
+                    self._insert_order(session, client_order_id, symbol, side, qty, 0.0, None, OrderStatus.REJECTED, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
             return False
 
         with session_scope(self.Session) as session:
@@ -1249,7 +1285,7 @@ class PaperAccountStore:
                 if pos and pos.qty < -_QTY_EPSILON:
                     # Buying to close an existing short position
                     cost_to_close = cost_basis_impact + commission_and_fees
-                    if acc.cash_balance < cost_to_close:
+                    if not (acc.cash_balance >= cost_to_close):  # NaN-safe
                         logger.warning(f"Insufficient funds to close short paper position of {qty} {symbol}")
                         self._insert_order(session, client_order_id, symbol, side, qty, 0.0, None, OrderStatus.REJECTED, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
                         return False
@@ -1258,6 +1294,8 @@ class PaperAccountStore:
                     closed_qty = min(abs(pos.qty), qty)
                     prorated_comm = commission_and_fees * (closed_qty / qty) if qty > 0 else 0.0
                     self._record_closed_trade(session, pos, closed_qty, fill_price, close_reason_val, prorated_comm, exit_context_json=exit_context_json)
+                    # The rest of this fill's fees open the flipped long (if any).
+                    flip_entry_fees = max(0.0, commission_and_fees - prorated_comm)
 
                     new_qty = pos.qty + qty
                     if abs(new_qty) < _QTY_EPSILON:
@@ -1280,12 +1318,13 @@ class PaperAccountStore:
                         pos.avg_entry_price = fill_price
                         pos.entry_ts = now_ts
                         pos.entry_snapshot_id = snap_id
+                        pos.entry_fees = flip_entry_fees
                     else:
                         pos.qty = new_qty
                 else:
                     # Buying to open long
                     total_cost = cost_basis_impact + commission_and_fees
-                    if acc.cash_balance < total_cost:
+                    if not (acc.cash_balance >= total_cost):  # NaN-safe
                         logger.warning(f"Insufficient funds for paper buy of {qty} {symbol}: cash={acc.cash_balance}, cost={total_cost}")
                         self._insert_order(session, client_order_id, symbol, side, qty, 0.0, None, OrderStatus.REJECTED, target_qty, strategy_id, pilot_id, experiment_arm, leg_group_id, order_kind)
                         return False
@@ -1299,6 +1338,7 @@ class PaperAccountStore:
                         new_qty = pos.qty + qty
                         pos.avg_entry_price = ((pos.qty * pos.avg_entry_price) + cost_basis_impact) / new_qty
                         pos.qty = new_qty
+                        pos.entry_fees = float(pos.entry_fees or 0.0) + commission_and_fees
                     else:
                         snap_id = self._create_entry_snapshot(
                             session=session, symbol=symbol, strategy_id=strategy_id, pilot_id=pilot_id,
@@ -1312,7 +1352,8 @@ class PaperAccountStore:
                         pos = PaperPosition(
                             symbol=symbol.upper(), strategy_id=strategy_id, pilot_id=pilot_id,
                             experiment_arm=experiment_arm, qty=qty, avg_entry_price=fill_price,
-                            entry_ts=now_ts, entry_snapshot_id=snap_id
+                            entry_ts=now_ts, entry_snapshot_id=snap_id,
+                            entry_fees=commission_and_fees,
                         )
                         session.add(pos)
 
@@ -1339,6 +1380,8 @@ class PaperAccountStore:
                     closed_qty = min(pos.qty, qty)
                     prorated_comm = commission_and_fees * (closed_qty / qty) if qty > 0 else 0.0
                     self._record_closed_trade(session, pos, closed_qty, fill_price, close_reason_val, prorated_comm, exit_context_json=exit_context_json)
+                    # The rest of this fill's fees open the flipped short (if any).
+                    flip_entry_fees = max(0.0, commission_and_fees - prorated_comm)
 
                     pos.qty -= qty
                     if abs(pos.qty) < _QTY_EPSILON:
@@ -1359,6 +1402,7 @@ class PaperAccountStore:
                         pos.avg_entry_price = fill_price
                         pos.entry_ts = now_ts
                         pos.entry_snapshot_id = snap_id
+                        pos.entry_fees = flip_entry_fees
                 else:
                     # Selling to open short (options or short stock)
                     if not is_option_contract:
@@ -1380,6 +1424,7 @@ class PaperAccountStore:
                         new_qty = pos.qty - qty
                         pos.avg_entry_price = ((abs(pos.qty) * pos.avg_entry_price) + cost_basis_impact) / abs(new_qty)
                         pos.qty = new_qty
+                        pos.entry_fees = float(pos.entry_fees or 0.0) + commission_and_fees
                     else:
                         snap_id = self._create_entry_snapshot(
                             session=session, symbol=symbol, strategy_id=strategy_id, pilot_id=pilot_id,
@@ -1393,7 +1438,8 @@ class PaperAccountStore:
                         pos = PaperPosition(
                             symbol=symbol.upper(), strategy_id=strategy_id, pilot_id=pilot_id,
                             experiment_arm=experiment_arm, qty=-qty, avg_entry_price=fill_price,
-                            entry_ts=now_ts, entry_snapshot_id=snap_id
+                            entry_ts=now_ts, entry_snapshot_id=snap_id,
+                            entry_fees=commission_and_fees,
                         )
                         session.add(pos)
 
@@ -2093,17 +2139,35 @@ class PaperAccountStore:
         # realized_pnl 100x for every closed option trade.
         realized_pnl -= commission
 
+        # Entry costs: the share of the position's cumulative entry fees that
+        # belongs to the closed qty (charged to cash at entry, but never on
+        # the P&L before). The remainder stays on the still-open qty. Every
+        # caller runs this BEFORE it reduces pos.qty, so pos.qty is the
+        # pre-close open quantity here.
+        open_qty_abs = abs(float(pos.qty or 0.0))
+        entry_fees_total = float(pos.entry_fees or 0.0)
+        if not math.isfinite(entry_fees_total) or entry_fees_total < 0.0:
+            entry_fees_total = 0.0
+        if open_qty_abs >= _QTY_EPSILON:
+            entry_fee_share = min(1.0, closed_qty_abs / open_qty_abs)
+        else:
+            entry_fee_share = 1.0
+        prorated_entry_fees = entry_fees_total * entry_fee_share
+        realized_pnl -= prorated_entry_fees
+        pos.entry_fees = max(0.0, entry_fees_total - prorated_entry_fees)
+
         # CONSTRAINT #4 / "Degenerate-std guard convention" (CLAUDE.md): guard
         # with `>= 1e-12`, never an exact `> 0`/`== 0` check, and the
         # undefined case must be None, never a fabricated 0.0. Real production
         # rows can have avg_entry_price <= 0 (see
         # scripts/purge_corrupt_paper_options.py) -- those must not close as a
         # fabricated "flat trade".
-        if abs(pos.avg_entry_price) >= 1e-12:
-            if is_long:
-                realized_pnl_pct = (exit_price - pos.avg_entry_price) / pos.avg_entry_price
-            else:
-                realized_pnl_pct = (pos.avg_entry_price - exit_price) / pos.avg_entry_price
+        # The percentage is NET of entry and exit costs: realized P&L over the
+        # closed qty's entry notional (avg_entry_price x qty). It used to be
+        # the price-only return, which ignored every cost.
+        entry_notional = abs(pos.avg_entry_price) * closed_qty_abs
+        if abs(pos.avg_entry_price) >= 1e-12 and entry_notional >= 1e-12:
+            realized_pnl_pct = realized_pnl / entry_notional
         else:
             realized_pnl_pct = None
 
@@ -2192,6 +2256,26 @@ class PaperAccountStore:
                     # and leaves the outer transaction fully usable.
                     with session.begin_nested():
                         bridge_side = "long" if is_long else "short"
+                        # The trades ledger stores prices only, and production
+                        # Kelly derives each trade's return from them. Bridge a
+                        # NET-of-cost effective exit price -- the price at which
+                        # (exit - entry) x qty (sign-flipped for a short)
+                        # reproduces realized_pnl above, entry and exit costs
+                        # included -- so Kelly's p and b are net of costs. The
+                        # real fill stays on paper_closed_trades.exit_price and
+                        # in this row's notes. A cost larger than the entry
+                        # notional gives a non-positive price, which
+                        # record_trade/close_trade refuse: the bridge then
+                        # fails open (recorded as failed below) and never
+                        # writes a bad row.
+                        if closed_qty_abs >= _QTY_EPSILON:
+                            bridge_exit_price = (
+                                pos.avg_entry_price + realized_pnl / closed_qty_abs
+                                if is_long
+                                else pos.avg_entry_price - realized_pnl / closed_qty_abs
+                            )
+                        else:
+                            bridge_exit_price = exit_price
                         trade_id = self._transactions_store.record_trade(
                             symbol=pos.symbol,
                             side=bridge_side,
@@ -2199,11 +2283,14 @@ class PaperAccountStore:
                             entry_price=pos.avg_entry_price,
                             shares=closed_qty_abs,
                             strategy=pos.strategy_id,
-                            notes=f"Paper bridge, reason: {close_reason}",
+                            notes=(
+                                f"Paper bridge, reason: {close_reason}; exit_price is net "
+                                f"of costs (fill {float(exit_price):.6g})"
+                            )[:255],
                             conviction=conviction_val,
                             session=session,
                         )
-                        self._transactions_store.close_trade(trade_id, now, exit_price, session=session)
+                        self._transactions_store.close_trade(trade_id, now, bridge_exit_price, session=session)
                         pct.bridge_status = "bridged"
                         pct.bridged_trade_id = trade_id
                         pct.bridged_at = now

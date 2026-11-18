@@ -1207,3 +1207,129 @@ def test_paper_account_store_and_transactions_store_share_the_same_isolated_db(t
     pas_store = PaperAccountStore()
     ts_store = transactions_store.TransactionsStore()
     assert str(pas_store.engine.url) == str(ts_store.engine.url)
+
+
+# ---------------------------------------------------------------------------
+# Entry costs on the realized P&L (2026-11) and NaN-safe fill guards
+# ---------------------------------------------------------------------------
+
+def _closed_rows(store):
+    with session_scope(store.Session) as s:
+        return [
+            (r.realized_pnl, r.realized_pnl_pct, r.commission, r.exit_price)
+            for r in s.query(PaperClosedTrade).order_by(PaperClosedTrade.trade_id).all()
+        ]
+
+
+def test_round_trip_pnl_includes_entry_and_exit_costs(store):
+    # Buy 100 @ $100 with $5.50 entry costs, sell 100 @ $100 with $5.79 exit
+    # costs. True P&L = -5.50 - 5.79 = -11.29 on a $10,000 notional
+    # = -0.1129%. It used to record -5.79 and a 0.0% return.
+    assert store.apply_fill("rt-b", "AAA", "buy", 100.0, 100.0, commission_and_fees=5.50)
+    assert store.apply_fill("rt-s", "AAA", "sell", 100.0, 100.0, commission_and_fees=5.79)
+    [(pnl, pct, comm, exit_px)] = _closed_rows(store)
+    assert pnl == pytest.approx(-11.29, abs=1e-9)
+    assert pct == pytest.approx(-11.29 / 10_000.0, abs=1e-12)
+    assert comm == pytest.approx(5.79)  # this close's exit cost
+    assert exit_px == pytest.approx(100.0)  # the real fill stays on the row
+    # Cash agrees: 100,000 - 10,005.50 + 9,994.21 = 99,988.71.
+    assert store.get_account().cash == pytest.approx(99_988.71, abs=1e-9)
+
+
+def test_partial_closes_prorate_entry_costs(store):
+    # Buy 100 with $10 entry costs, then two sells of 40 and 60 at the entry
+    # price with no exit cost: entry costs are prorated 40/100 then 60/60.
+    assert store.apply_fill("pc-b", "BBB", "buy", 100.0, 50.0, commission_and_fees=10.0)
+    assert store.apply_fill("pc-s1", "BBB", "sell", 40.0, 50.0, commission_and_fees=0.0)
+    assert store.apply_fill("pc-s2", "BBB", "sell", 60.0, 50.0, commission_and_fees=0.0)
+    (pnl1, pct1, _, _), (pnl2, pct2, _, _) = _closed_rows(store)
+    assert pnl1 == pytest.approx(-4.0)
+    assert pnl2 == pytest.approx(-6.0)
+    assert pct1 == pytest.approx(-4.0 / 2_000.0)
+    assert pct2 == pytest.approx(-6.0 / 3_000.0)
+
+
+def test_averaging_in_accumulates_entry_costs(store):
+    assert store.apply_fill("av-b1", "CCC", "buy", 10.0, 10.0, commission_and_fees=1.0)
+    assert store.apply_fill("av-b2", "CCC", "buy", 10.0, 10.0, commission_and_fees=2.0)
+    assert store.apply_fill("av-s", "CCC", "sell", 20.0, 11.0, commission_and_fees=0.5)
+    [(pnl, pct, _, _)] = _closed_rows(store)
+    # (11 - 10) x 20 = 20 gross, minus 3.0 entry and 0.5 exit = 16.5 on $200.
+    assert pnl == pytest.approx(16.5)
+    assert pct == pytest.approx(16.5 / 200.0)
+
+
+@pytest.mark.parametrize("qty,price,fees", [
+    (float("nan"), 100.0, 0.0),
+    (float("inf"), 100.0, 0.0),
+    (1.0, float("nan"), 0.0),
+    (1.0, float("inf"), 0.0),
+    (1.0, 100.0, float("nan")),
+    (1.0, 100.0, -1.0),
+    (0.0, 100.0, 0.0),
+])
+def test_apply_fill_refuses_non_finite_inputs(store, qty, price, fees):
+    # NaN is False for `x <= 0` and for `cash < cost`, so these used to fill
+    # and leave a NaN cash balance / position.
+    cash_before = store.get_account().cash
+    assert store.apply_fill("nan-1", "DDD", "buy", qty, price, commission_and_fees=fees) is False
+    assert store.get_account().cash == pytest.approx(cash_before)
+    assert store.get_open_positions() == []
+
+
+def test_entry_fees_column_added_to_existing_db_with_zero_default(tmp_path):
+    # A DB created before the column existed: the ALTER adds it, and the
+    # existing row's entry fees -- genuinely unknown -- default to 0.0.
+    db_file = tmp_path / "pre_entry_fees.db"
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute(
+            "CREATE TABLE paper_positions (symbol VARCHAR(64) NOT NULL, "
+            "strategy_id VARCHAR(100) DEFAULT 'untagged' NOT NULL, pilot_id VARCHAR(100), "
+            "experiment_arm VARCHAR(100), qty REAL NOT NULL, avg_entry_price REAL NOT NULL, "
+            "entry_ts DATETIME, entry_snapshot_id VARCHAR(64), PRIMARY KEY (symbol, strategy_id))"
+        )
+        conn.execute("CREATE TABLE paper_account (id INTEGER PRIMARY KEY, cash_balance REAL NOT NULL)")
+        conn.execute("INSERT INTO paper_account (id, cash_balance) VALUES (1, 100000.0)")
+        conn.execute(
+            "INSERT INTO paper_positions (symbol, strategy_id, qty, avg_entry_price) "
+            "VALUES ('OLD', 'main_pipeline', 10.0, 20.0)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # A read-only store on the NOT-yet-migrated DB can still load positions
+    # (the column is deferred out of the default SELECT).
+    ro = PaperAccountStore(db_url=f"sqlite:///{db_file}", readonly=True)
+    assert [p.symbol for p in ro.get_open_positions()] == ["OLD"]
+
+    s = PaperAccountStore(db_url=f"sqlite:///{db_file}")
+    with session_scope(s.Session) as sess:
+        assert sess.query(PaperPosition).filter_by(symbol="OLD").one().entry_fees == 0.0
+    # Closing the legacy position charges only the exit cost, as before.
+    assert s.apply_fill("old-s", "OLD", "sell", 10.0, 20.0, commission_and_fees=1.0,
+                        strategy_id="main_pipeline")
+    [(pnl, _, _, _)] = _closed_rows(s)
+    assert pnl == pytest.approx(-1.0)
+
+
+def test_bridge_records_net_of_cost_exit_price(monkeypatch):
+    # The Kelly ledger (trades) stores prices only. The bridged row carries a
+    # net-of-cost effective exit price so its return equals the paper P&L:
+    # entry 100, P&L -11.29 on 100 shares -> exit 100 - 0.1129 = 99.8871.
+    import transactions_store
+
+    monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", True, raising=False)
+    s = PaperAccountStore()  # per-test isolated DB (root conftest)
+    assert s.apply_fill("br-b", "EEE", "buy", 100.0, 100.0, commission_and_fees=5.50,
+                        strategy_id="main_pipeline")
+    assert s.apply_fill("br-s", "EEE", "sell", 100.0, 100.0, commission_and_fees=5.79,
+                        strategy_id="main_pipeline")
+    closed = transactions_store.TransactionsStore().closed_trades_df()
+    assert len(closed) == 1
+    row = closed.iloc[0]
+    assert row["entry_price"] == pytest.approx(100.0)
+    assert row["exit_price"] == pytest.approx(99.8871, abs=1e-9)
+    assert (row["exit_price"] - row["entry_price"]) * row["shares"] == pytest.approx(-11.29, abs=1e-9)
+    assert "fill 100" in row["notes"]
