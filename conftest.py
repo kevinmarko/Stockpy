@@ -296,6 +296,28 @@ def _no_edgar_cooldown_leak_in_tests() -> Any:
 
 
 @pytest.fixture(autouse=True)
+def _reset_dividends_cache_in_tests() -> Any:
+    """Clear ``data_engine``'s per-symbol dividends TTL cache around every test.
+
+    ``DataEngine.fetch_fundamentals_raw`` caches ``yf.Ticker(symbol).dividends``
+    in a module-level dict for the fundamentals TTL (it otherwise re-downloads
+    the symbol's whole price history each cycle). Without this reset a Series
+    cached by one test (tests reuse AAPL/MSFT with differently patched
+    ``yf.Ticker``) would answer the next test's fetch and make its patched
+    ``yf.Ticker`` assertions pass or fail for the wrong reason. Only touches
+    the module when a test already imported it.
+    """
+    def _reset() -> None:
+        mod = sys.modules.get("data_engine")
+        if mod is not None and hasattr(mod, "reset_dividends_cache"):
+            mod.reset_dividends_cache()
+
+    _reset()
+    yield
+    _reset()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_validation_runs_db_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
     """Point the default ``validation_runs`` DB resolver at an in-memory db
     for every test, unless the test passes its own explicit ``db_url``.

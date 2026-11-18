@@ -492,12 +492,25 @@ class DataEngine(IDataProvider):
         ``HistoricalStore`` entirely, unlike ``pipeline/advisory_inputs.py``'s
         ``fetch_bars_for_universe()`` (ex-``main.py``) which already routes through it.
 
-        Falls back to the EXACT ``fetch_technical_raw()`` behavior (same
-        ``{symbol: DataFrame}`` shape with Open/High/Low/Close/Volume columns
-        and a tz-naive ``DatetimeIndex``) on any ``HistoricalStore``/provider
-        construction or import failure, or entirely when
-        ``settings.HISTORICAL_STORE_ENABLED`` is False -- byte-identical
-        output either way. Never modifies ``fetch_technical_raw()`` itself.
+        Two paths return DIFFERENT shapes, on purpose:
+
+        * ``settings.HISTORICAL_STORE_ENABLED`` False -- exactly
+          ``fetch_technical_raw()``: ``yf.Ticker(symbol).history(period="2y")``
+          (~502 rows, a tz-aware index, plus yfinance's extra Dividends /
+          Stock Splits columns). This intentionally reproduces the pre-store
+          behavior and is not normalized.
+        * Store path (the default) -- ``HistoricalStore.get_bars_bulk()``: the
+          trailing ``settings.BARS_BACKFILL_DAYS`` CALENDAR days (~361 rows for
+          504) as Open/High/Low/Close/Volume with a tz-naive ``DatetimeIndex``.
+
+        A catastrophic ``HistoricalStore``/provider construction or import
+        failure falls back to ``fetch_technical_raw()`` but then normalizes
+        each frame to the store path's contract -- tz-naive index, rows at or
+        after the same calendar cutoff ``HistoricalStore._read_from_db`` uses
+        -- so a scoring-parity-sensitive caller sees the same window whichever
+        path served it (the frames kept in ``sink`` are the normalized ones).
+        The fallback's frames still carry yfinance's extra columns. Never
+        modifies ``fetch_technical_raw()`` itself.
 
         Delegates the actual per-symbol concurrency to
         ``HistoricalStore.get_bars_bulk()``, which already isolates each
@@ -531,7 +544,7 @@ class DataEngine(IDataProvider):
             return {sym: df for sym, df in bulk_map.items() if df is not None and not df.empty}
         except Exception as e:
             logger.error(f"Failed to fetch bulk cached technical series: {e}")
-            return self.fetch_technical_raw(tickers, sink=sink)
+            return _fetch_technical_raw_in_store_window(self, tickers, sink)
 
     def fetch_fundamentals_raw(self, tickers: List[str], sink: Optional[Any] = None) -> Dict[str, Dict[str, Any]]:
         """
@@ -565,6 +578,14 @@ class DataEngine(IDataProvider):
         (``settings.DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT``). Once the caller
         closes the sink no new symbol is started. Never changes the return
         value of a batch whose sink stays open.
+
+        A symbol whose provider returned an empty ``info`` (every source
+        failed) is reported to the sink via ``mark_no_data`` -- never ``put``
+        -- but is still included in the returned dict, as before.
+
+        Dividend history comes from ``_fetch_dividends_cached()`` (a
+        per-symbol TTL cache): ``yf.Ticker(symbol).dividends`` downloads the
+        symbol's whole daily price history, so it must not run per cycle.
         """
         from data.market_data import get_provider
 
@@ -578,12 +599,23 @@ class DataEngine(IDataProvider):
                 return symbol, None
             try:
                 info = provider.get_fundamentals(symbol) or {}
-                try:
-                    dividends = yf.Ticker(symbol).dividends
-                except Exception as e:
-                    logger.debug(f"No dividend history for {symbol}: {e}")
-                    dividends = pd.Series(dtype='float64')
+                dividends = _fetch_dividends_cached(symbol)
                 ticker_data = {'info': info, 'dividends': dividends}
+                if not info:
+                    # CompositeProvider.get_fundamentals() never raises: it
+                    # returns {} when every source failed. That is "no data",
+                    # not a completed fetch -- recording it with put() let a
+                    # timed-out batch's salvage count an outage's empty
+                    # entries toward DATA_FETCH_PARTIAL_MIN_COVERAGE. The entry
+                    # is still returned so a complete batch's downstream
+                    # decisions are unchanged.
+                    logger.warning(
+                        f"No fundamentals from any source for {symbol} "
+                        f"({idx}/{total}); recording as no-data"
+                    )
+                    if sink is not None:
+                        sink.mark_no_data(symbol)
+                    return symbol, ticker_data
                 logger.info(f"Fund data fetched: {idx}/{total} - {symbol}")
                 if sink is not None:
                     sink.put(symbol, ticker_data)
@@ -618,6 +650,146 @@ class DataEngine(IDataProvider):
             if expiration is None:
                 return []
             return None
+
+
+# -----------------------------------------------------------------------------
+# DataEngine helpers: dividends TTL cache + store-window fallback normalizer
+# -----------------------------------------------------------------------------
+from threading import Lock as _ThreadLock  # noqa: E402  (helper region; keeps the top import block untouched)
+
+# ``yf.Ticker(symbol).dividends`` -> ``get_dividends(period="max")`` downloads the
+# symbol's ENTIRE daily price history each time (a fresh Ticker has no history
+# cache), outside the 6 h fundamentals cache. The only consumer is
+# FundamentalDataDTO.from_raw_dict (display-only dividend-growth columns), so the
+# Series is cached per symbol with the fundamentals TTLs. Same data, same period.
+_DIVIDENDS_CACHE: Dict[str, Tuple[float, pd.Series]] = {}  # key -> (expires_at, Series)
+_DIVIDENDS_CACHE_LOCK = _ThreadLock()
+_DIVIDENDS_CACHE_PURGE_THRESHOLD = 1024
+
+
+def _dividends_clock() -> float:
+    """Monotonic seconds for the dividends cache (a seam tests replace)."""
+    import time
+
+    return time.monotonic()
+
+
+def reset_dividends_cache() -> None:
+    """Drop every cached dividends Series (tests; also safe to call at runtime)."""
+    with _DIVIDENDS_CACHE_LOCK:
+        _DIVIDENDS_CACHE.clear()
+
+
+def _fetch_dividends_cached(symbol: str) -> pd.Series:
+    """The symbol's dividend history, cached per upper-cased symbol.
+
+    TTL is ``settings.FUNDAMENTALS_CACHE_TTL_SECONDS`` for a non-empty Series and
+    ``settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS`` for an empty one or a failed
+    fetch (a failure is an empty Series, exactly as before the cache existed, so
+    a briefly-down source is retried sooner than a real payer's history).
+    A cache hit returns a copy, and the stored Series is its own copy, so a
+    consumer mutating what it was handed can never poison the cache. The lock
+    guards only the dict -- the network call runs outside it. A value that is not
+    a ``pd.Series`` is passed through untouched and never cached.
+    """
+    key = str(symbol).upper()
+    now = _dividends_clock()
+    with _DIVIDENDS_CACHE_LOCK:
+        hit = _DIVIDENDS_CACHE.get(key)
+        if hit is not None:
+            if hit[0] > now:
+                return hit[1].copy()
+            del _DIVIDENDS_CACHE[key]
+
+    try:
+        dividends = yf.Ticker(symbol).dividends
+    except Exception as e:
+        logger.debug(f"No dividend history for {symbol}: {e}")
+        dividends = pd.Series(dtype='float64')
+
+    if isinstance(dividends, pd.Series):
+        ttl = float(
+            (settings.FUNDAMENTALS_NEG_CACHE_TTL_SECONDS if dividends.empty
+             else settings.FUNDAMENTALS_CACHE_TTL_SECONDS) or 0
+        )
+        if ttl > 0:
+            with _DIVIDENDS_CACHE_LOCK:
+                if len(_DIVIDENDS_CACHE) >= _DIVIDENDS_CACHE_PURGE_THRESHOLD:
+                    for stale in [k for k, (exp, _) in _DIVIDENDS_CACHE.items() if exp <= now]:
+                        del _DIVIDENDS_CACHE[stale]
+                _DIVIDENDS_CACHE[key] = (now + ttl, dividends.copy())
+    return dividends
+
+
+def _store_window_cutoff(lookback_days: int) -> pd.Timestamp:
+    """The calendar cutoff ``HistoricalStore._read_from_db`` applies (``date >= cutoff``)."""
+    return pd.Timestamp(
+        (pd.Timestamp.now(tz=None) - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    )
+
+
+def _to_store_window(df: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    """A tz-naive copy of ``df`` holding only rows dated on/after ``cutoff``."""
+    if getattr(df.index, "tz", None) is not None:
+        df = df.tz_localize(None)
+    return df.loc[df.index >= cutoff]
+
+
+class _StoreWindowSink:
+    """Sink adapter for ``fetch_technical_raw`` that normalizes each frame to the
+    store window before it is recorded, so the frames kept in the caller's sink
+    and the frames returned to the caller are the very same objects.
+
+    ``fetch_technical_raw`` only touches ``closed``, ``put`` and ``mark_no_data``.
+    ``inner`` may be None (no caller sink). A frame that is empty after trimming,
+    or that cannot be normalized, is recorded as no-data rather than kept.
+    """
+
+    def __init__(self, inner: Optional[Any], cutoff: pd.Timestamp) -> None:
+        self._inner = inner
+        self._cutoff = cutoff
+        self._lock = _ThreadLock()
+        self.frames: Dict[str, pd.DataFrame] = {}
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner is not None and self._inner.closed)
+
+    def put(self, symbol: str, df: Optional[pd.DataFrame]) -> None:
+        if df is None:
+            return
+        try:
+            windowed = _to_store_window(df, self._cutoff)
+        except Exception as e:
+            logger.warning(f"Could not normalize fallback bars for {symbol}: {e}")
+            windowed = None
+        if windowed is None or windowed.empty:
+            self.mark_no_data(symbol)
+            return
+        with self._lock:
+            self.frames[symbol] = windowed
+        if self._inner is not None:
+            self._inner.put(symbol, windowed)
+
+    def mark_no_data(self, symbol: str) -> None:
+        if self._inner is not None:
+            self._inner.mark_no_data(symbol)
+
+
+def _fetch_technical_raw_in_store_window(
+    engine: "DataEngine", tickers: List[str], sink: Optional[Any]
+) -> Dict[str, pd.DataFrame]:
+    """``engine.fetch_technical_raw`` whose frames honour the store path's contract.
+
+    Used only by ``fetch_technical_raw_cached``'s catastrophic-failure fallback:
+    tz-naive index and the trailing ``BARS_BACKFILL_DAYS`` CALENDAR days, the
+    same cutoff ``HistoricalStore._read_from_db`` applies. Result order follows
+    ``tickers``.
+    """
+    lookback_days = int(getattr(settings, "BARS_BACKFILL_DAYS", 504))
+    adapter = _StoreWindowSink(sink, _store_window_cutoff(lookback_days))
+    raw = engine.fetch_technical_raw(tickers, sink=adapter)
+    return {sym: adapter.frames[sym] for sym in raw if sym in adapter.frames}
 
 
 # =============================================================================
