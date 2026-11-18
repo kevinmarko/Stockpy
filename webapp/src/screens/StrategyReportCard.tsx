@@ -211,7 +211,16 @@ function ReportCardRow({ row }: { row: StrategyReportCardRow }) {
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-1)" }}>
             <StatRow
               label="Trades:"
-              value={String(actual.trade_count)}
+              value={
+                actual.unmeasured_trade_count > 0
+                  ? `${actual.trade_count} (${actual.unmeasured_trade_count} unmeasured)`
+                  : String(actual.trade_count)
+              }
+              tip={
+                actual.unmeasured_trade_count > 0
+                  ? "Unmeasured trades have no realized P&L on record; they are left out of the win rate and P&L totals, not counted as $0."
+                  : undefined
+              }
             />
             <StatRow
               label="Realized Sharpe"

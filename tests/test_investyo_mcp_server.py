@@ -4053,6 +4053,46 @@ class TestArtifactDirectoryRegression:
         expected_dir = tmp_path / "output" / "artifacts"
         assert str(expected_dir) in result
         assert any(expected_dir.glob("portfolio_equity_vs_spy.png"))
+        assert "SPY Benchmark Return" in result
+        assert '"label": "SPY Benchmark"' in result
+
+    def test_plot_portfolio_equity_omits_benchmark_when_spy_fetch_fails(self, monkeypatch, tmp_path):
+        """CONSTRAINT #4 regression: a failed SPY fetch used to draw a flat
+        $100k "SP500 (SPY)" line (fillna(0.0) over an empty frame) and report
+        a +0.00% benchmark return. The benchmark must be omitted and the text
+        must say so."""
+        monkeypatch.chdir(tmp_path)
+        from settings import settings
+        import data.market_data as md_mod
+        from data.market_data import MarketDataError
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path / "output")
+        idx = pd.bdate_range("2024-01-01", periods=120)
+        hist = pd.DataFrame(
+            {
+                "Open": 100.0, "High": 101.0, "Low": 99.0,
+                "Close": 100.0 + 0.01 * np.arange(len(idx)), "Volume": 1000,
+            },
+            index=idx,
+        )
+
+        def _bars(symbol, lookback_days):
+            if symbol == "SPY":
+                raise MarketDataError("SPY unavailable")
+            return hist.copy()
+
+        fake_provider = MagicMock()
+        fake_provider.get_intraday_bars.side_effect = _bars
+        monkeypatch.setattr(md_mod, "get_provider", lambda *a, **k: fake_provider, raising=False)
+
+        result = srv.plot_portfolio_equity("6mo")
+
+        assert "Unified Strategy Return" in result
+        assert "SPY Benchmark**: unavailable" in result
+        assert "omitted" in result
+        assert "SPY Benchmark Return" not in result
+        assert '"label": "SPY Benchmark"' not in result
+        assert '"benchmark_return_pct": null' in result
 
     def test_plot_portfolio_equity_no_tickers_simulated_returns_error(self, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)

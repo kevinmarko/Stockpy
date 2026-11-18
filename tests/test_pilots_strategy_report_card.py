@@ -225,3 +225,40 @@ def test_strategy_report_card_rows(mock_paper, mock_validation):
     assert zdte["name"] == "0DTE Momentum Breakout"
     assert zdte["actual"]["trade_count"] == 10
     assert zdte["actual"]["total_realized_pnl_usd"] == 150.0
+    assert zdte["actual"]["unmeasured_trade_count"] == 0
+
+
+class TestUnmeasuredTradesExcludedFromWinRate:
+    """CONSTRAINT #4 regression: a closed trade with a missing/None/NaN
+    realized_pnl used to be coerced to 0.0 and counted as a non-win, which
+    deflated win_rate. It is now excluded from the win-rate denominator and
+    the P&L sums, and reported as unmeasured_trade_count."""
+
+    def _trade(self, pnl, ts="2026-01-01"):
+        t = {"strategy_id": "x", "realized_pnl_pct": 0.01, "exit_ts": ts}
+        if pnl != "absent":
+            t["realized_pnl"] = pnl
+        return t
+
+    def test_unmeasured_trades_do_not_deflate_win_rate(self):
+        from pilots.strategy_report_card import _actual_side
+
+        trades = [self._trade(10.0) for _ in range(10)]
+        trades += [self._trade(None), self._trade("absent"), self._trade(float("nan"))]
+        act = _actual_side(trades)
+        assert act["trade_count"] == 13
+        assert act["unmeasured_trade_count"] == 3
+        assert act["win_rate"] == 1.0  # 10/10, not 10/13
+        assert act["total_realized_pnl_usd"] == pytest.approx(100.0)
+        assert act["reason"] is None
+
+    def test_sample_floor_applies_to_measured_trades(self):
+        from pilots.strategy_report_card import _actual_side
+
+        trades = [self._trade(10.0) for _ in range(MIN_TRADES_FOR_VERDICT - 1)]
+        trades += [self._trade(None) for _ in range(5)]
+        act = _actual_side(trades)
+        assert act["trade_count"] == MIN_TRADES_FOR_VERDICT + 4
+        assert act["unmeasured_trade_count"] == 5
+        assert act["win_rate"] is None
+        assert "unmeasured" in act["reason"]

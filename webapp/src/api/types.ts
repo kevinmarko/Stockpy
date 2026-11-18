@@ -4122,6 +4122,11 @@ export interface StrategyReportCardPredicted {
 
 export interface StrategyReportCardActual {
   trade_count: number;
+  /** Closed trades with no measurable realized_pnl (missing/NaN). Counted in
+   *  trade_count but excluded from win_rate's denominator and the P&L sums
+   *  (never coerced to a $0 non-win). */
+  unmeasured_trade_count: number;
+  // Wins / MEASURED trades.
   win_rate: number | null;
   avg_realized_pnl_pct: number | null;
   /**

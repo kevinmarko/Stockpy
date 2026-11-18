@@ -469,6 +469,9 @@ describe("Observability (Mission Control) screen (real mock API)", () => {
     // TSLA event carries no strategy_id -- renders "—", never a fabricated label.
     expect(within(rows[1]).getByText("—")).toBeInTheDocument();
     expect(within(rows[1]).getByText("not capped")).toBeInTheDocument();
+    // final_weight is a Kelly FRACTION (0.03 -> "3.0%"), never 3.0 -> "300.0%".
+    expect(within(rows[2]).getByText("3.0%")).toBeInTheDocument();
+    expect(within(rows[2]).queryByText("300.0%")).not.toBeInTheDocument();
     expect(await screen.findByText(/ON \(5c/)).toBeInTheDocument();
   });
 

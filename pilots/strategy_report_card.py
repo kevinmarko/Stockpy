@@ -1,6 +1,6 @@
 import logging
 import math
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from pilots.catalog import list_pilots, Pilot
 from data.paper_account_store import PaperAccountStore
@@ -96,13 +96,40 @@ def _predicted_side(pilot: Pilot, db_latest: Dict[str, Dict[str, Any]]) -> Dict[
     }
 
 
+def _realized_pnl_or_none(trade: Dict[str, Any]) -> Optional[float]:
+    """The trade's finite ``realized_pnl``, or None when missing/unmeasurable."""
+    raw = trade.get("realized_pnl")
+    if raw is None:
+        return None
+    try:
+        pnl = float(raw)
+    except (ValueError, TypeError):
+        return None
+    return pnl if math.isfinite(pnl) else None
+
+
 def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Return the paper-trading metrics (actual side) given a list of trades."""
+    """Return the paper-trading metrics (actual side) given a list of trades.
+
+    A trade whose ``realized_pnl`` is missing/None/NaN is UNMEASURED: it still
+    counts in ``trade_count`` (it is a closed trade) and is reported in
+    ``unmeasured_trade_count``, but it is excluded from the win-rate
+    denominator and from the P&L/drawdown sums (CONSTRAINT #4 -- it used to
+    be coerced to 0.0, a non-win that deflated win_rate). The sample-size
+    floor applies to measured trades.
+    """
     trade_count = len(trades)
-    
-    if trade_count < MIN_TRADES_FOR_VERDICT:
+    measured = [(t, pnl) for t in trades if (pnl := _realized_pnl_or_none(t)) is not None]
+    n_measured = len(measured)
+    n_unmeasured = trade_count - n_measured
+
+    if n_measured < MIN_TRADES_FOR_VERDICT:
+        reason = f"insufficient sample (n={n_measured})"
+        if n_unmeasured:
+            reason = f"insufficient sample (n={n_measured} measured, {n_unmeasured} unmeasured)"
         return {
             "trade_count": trade_count,
+            "unmeasured_trade_count": n_unmeasured,
             "win_rate": None,
             "avg_realized_pnl_pct": None,
             "realized_sharpe_proxy": None,
@@ -110,7 +137,7 @@ def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
             "total_realized_pnl_usd": None,
             "first_exit_ts": None,
             "last_exit_ts": None,
-            "reason": f"insufficient sample (n={trade_count})",
+            "reason": reason,
         }
     
     wins = 0
@@ -121,17 +148,10 @@ def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     
     # Sort trades by exit_ts ascending to compute drawdown correctly
     # If exit_ts is None for some reason, use a fallback string to avoid crash
-    sorted_trades = sorted(trades, key=lambda t: str(t.get("exit_ts", "")))
-    
-    for t in sorted_trades:
-        try:
-            pnl = float(t.get("realized_pnl", 0.0))
-        except (ValueError, TypeError):
-            pnl = 0.0
-            
-        if not math.isfinite(pnl):
-            pnl = 0.0
-            
+    measured.sort(key=lambda tp: str(tp[0].get("exit_ts", "")))
+    sorted_trades = [t for t, _ in measured]
+
+    for _, pnl in measured:
         total_pnl_usd += pnl
         if pnl > 0:
             wins += 1
@@ -144,7 +164,7 @@ def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
         if dd > max_dd_usd:
             max_dd_usd = dd
             
-    win_rate = wins / trade_count
+    win_rate = wins / n_measured
     
     valid_pcts = []
     for t in sorted_trades:
@@ -176,6 +196,7 @@ def _actual_side(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
         
     return {
         "trade_count": trade_count,
+        "unmeasured_trade_count": n_unmeasured,
         "win_rate": win_rate,
         "avg_realized_pnl_pct": avg_pct,
         "realized_sharpe_proxy": sharpe_proxy,
