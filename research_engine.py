@@ -207,23 +207,70 @@ class AdvancedResearchEngine:
     def calculate_relative_strength_momentum_slope(self, asset_closes: pd.Series, spy_closes: pd.Series) -> float:
         """
         [Topic 27] RS Momentum Slope (RS-MACD).
-        Tracks whether the asset outperformance relative to SPY is accelerating or decaying.
-        Calculated as the linear slope of the Relative Strength ratio over 20 days.
+        Tracks whether the asset's outperformance relative to SPY is
+        accelerating or decaying: the OLS slope of the relative-strength line
+        (asset / SPY) over the last 20 bars the two series SHARE.
+
+        Units: basis points per bar of the window's starting relative
+        strength. ``+10`` means the asset gains about 0.10% a day on SPY. The
+        RS line is divided by its first value in the window before the fit,
+        so the number is comparable across symbols whatever their price
+        level (the raw ``asset/SPY`` ratio is ~0.02 for a $10 stock and ~5
+        for a $3,000 one, so its slope was 300x apart for the same trend).
+
+        Alignment: two dated series are matched by calendar date (tz and time
+        of day dropped, the way ``processing_engine.benchmark_return_over_window``
+        does), never by position or by raw index label -- ``a.tail(20) /
+        b.tail(20)`` divides by matching labels, so one missing day or a tz
+        mismatch put NaN rows into the fit and the metric silently vanished.
+        Two undated (positional) series are taken as ending on the same bar.
+        One dated and one undated series have no common timeline: NaN.
+
+        NaN (never 0.0) when unmeasurable: fewer than 30 bars in either
+        series, fewer than 20 shared bars, a non-positive or non-finite close
+        in the window, or a numerical failure.
         """
+        nan = float('nan')
         if asset_closes is None or spy_closes is None or len(asset_closes) < 30 or len(spy_closes) < 30:
-            return float('nan')
-            
+            return nan
+
+        window = 20
         try:
-            # Standardize timelines and calculate ratio
-            rs_ratio = asset_closes.tail(20) / spy_closes.tail(20)
-            x = np.arange(len(rs_ratio))
-            y = rs_ratio.to_numpy()
-            
-            # Calculate OLS Regression Slope
-            slope, _ = np.polyfit(x, y, 1)
-            return round(float(slope * 1000), 4) # Scaling for readable spreadsheet formats
+            asset = pd.Series(asset_closes, dtype=float)
+            spy = pd.Series(spy_closes, dtype=float)
+            asset_dated = isinstance(asset.index, pd.DatetimeIndex)
+            spy_dated = isinstance(spy.index, pd.DatetimeIndex)
+            if asset_dated != spy_dated:
+                return nan
+            if asset_dated:
+                def _by_date(s: pd.Series) -> pd.Series:
+                    idx = s.index.tz_localize(None) if s.index.tz is not None else s.index
+                    out = s.copy()
+                    out.index = idx.normalize()
+                    return out[~out.index.duplicated(keep='last')]
+
+                joined = pd.concat([_by_date(asset), _by_date(spy)], axis=1, join='inner').sort_index()
+                pair = joined.dropna().tail(window)
+                a_vals, s_vals = pair.iloc[:, 0].to_numpy(), pair.iloc[:, 1].to_numpy()
+            else:
+                a_vals = asset.to_numpy()[-window:]
+                s_vals = spy.to_numpy()[-window:]
+
+            if len(a_vals) < window or len(s_vals) < window:
+                return nan
+            if not (np.all(np.isfinite(a_vals)) and np.all(np.isfinite(s_vals))):
+                return nan
+            if not (np.all(a_vals > 0) and np.all(s_vals > 0)):
+                return nan
+
+            rs = a_vals / s_vals
+            rs = rs / rs[0]
+            slope, _ = np.polyfit(np.arange(window, dtype=float), rs, 1)
+            if not np.isfinite(slope):
+                return nan
+            return round(float(slope * 10_000), 4)
         except Exception:
-            return float('nan')
+            return nan
 
     # EXPLANATION: Calculate average execution slippage in basis points, returning a float directly instead of a dictionary.
     # Cleans formatting like dollar signs and commas, and matches Trans Code case-insensitively.

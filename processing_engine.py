@@ -341,17 +341,23 @@ class ProcessingEngine:
 
                 # --- NEW: COPPOCK CURVE ---
                 coppock = ta.coppock(df['Close'])
+                # NaN, never 0.0, when unmeasurable (CONSTRAINT #4): a 0.0
+                # Coppock reads as a real "momentum turning" crossover.
                 if coppock is not None and not coppock.dropna().empty:
                     df['Coppock_Curve'] = coppock
                 else:
-                    df['Coppock_Curve'] = 0.0
+                    df['Coppock_Curve'] = np.nan
 
                 # --- NEW: CHANDELIER EXIT ---
                 if 'ATR' in df.columns and not df['ATR'].isna().all():
                     rolling_max_high = df['High'].rolling(window=22).max()
                     df['Chandelier_Exit'] = rolling_max_high - 3.0 * df['ATR']
                 else:
-                    df['Chandelier_Exit'] = df['Close']
+                    # NaN, not the close: a stop AT the current price is a
+                    # zero-distance stop that looks like a real level.
+                    # strategy_engine treats a non-positive/NaN chandelier as
+                    # absent and falls back to its ATR-based stop.
+                    df['Chandelier_Exit'] = np.nan
 
                 # --- D. RELATIVE STRENGTH vs SPY (NEW) ---
                 # Stock return minus SPY's return over the SAME dates (the
@@ -367,7 +373,7 @@ class ProcessingEngine:
                 if spy_df is not None and not spy_df.empty:
                     rs_slope = self.research_engine.calculate_relative_strength_momentum_slope(df['Close'], spy_df['Close'])
                 else:
-                    rs_slope = 0.0
+                    rs_slope = float('nan')  # no SPY: unmeasured, never a flat 0.0
 
                 # Compute time-series momentum metrics
                 df = self.calculate_momentum_metrics(df)
@@ -431,8 +437,8 @@ class ProcessingEngine:
                     'Aroon Up': _finite_or_nan(last_row.get('Aroon_Up')),
                     'Aroon Down': _finite_or_nan(last_row.get('Aroon_Down')),
                     'Aroon Oscillator': _finite_or_nan(last_row.get('Aroon_Oscillator')),
-                    'Coppock Curve': float(last_row.get('Coppock_Curve', 0.0)) if pd.notna(last_row.get('Coppock_Curve')) else 0.0,
-                    'Chandelier Exit': float(last_row.get('Chandelier_Exit', last_row['Close'])) if pd.notna(last_row.get('Chandelier_Exit')) else last_row['Close'],
+                    'Coppock Curve': float(last_row['Coppock_Curve']) if pd.notna(last_row.get('Coppock_Curve')) else float('nan'),
+                    'Chandelier Exit': float(last_row['Chandelier_Exit']) if pd.notna(last_row.get('Chandelier_Exit')) else float('nan'),
                     'RS vs SPY': rs_vs_spy,
 
                     # Advanced Research Keys mapped to Schema

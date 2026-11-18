@@ -906,3 +906,52 @@ class TestCalculateRollingBeta:
         tail = beta.iloc[20:]
         # Never a fabricated huge/finite value masquerading as a real beta.
         assert tail.apply(lambda v: pd.isna(v)).all()
+
+
+class TestUnmeasuredTrendFieldsAreNaN:
+    """Stand-in sweep 2 (2026-11-18): Coppock, the Chandelier exit and the RS
+    momentum slope are NaN when they cannot be computed -- never 0.0, and
+    never the current close (a stop AT the price is a zero-distance stop that
+    looks like a real level; strategy_engine treats NaN as absent and uses its
+    ATR-based stop instead)."""
+
+    def test_chandelier_exit_is_nan_not_the_close_when_atr_is_unavailable(self):
+        # ATR uncomputable = an all-NaN series (pandas_ta's shape for it).
+        # Latent today: real bars missing High/Low fail an earlier indicator
+        # and dead-letter the whole ticker, so this pins the branch itself.
+        engine = ProcessingEngine()
+        df = _ohlcv(80)
+        all_nan_atr = pd.Series(np.nan, index=df.index)
+        with mock.patch("processing_engine.ta.atr", return_value=all_nan_atr):
+            result = engine.calculate_technical_metrics({"AAPL": df})
+        value = result["AAPL"]["Chandelier Exit"]
+        assert math.isnan(value)
+        assert value != df["Close"].iloc[-1]
+
+    def test_coppock_is_nan_not_zero_when_uncomputable(self):
+        engine = ProcessingEngine()
+        with mock.patch("processing_engine.ta.coppock", return_value=None):
+            result = engine.calculate_technical_metrics({"AAPL": _ohlcv(80)})
+        assert math.isnan(result["AAPL"]["Coppock Curve"])
+
+    def test_rs_macd_is_nan_not_zero_without_spy(self):
+        engine = ProcessingEngine()
+        result = engine.calculate_technical_metrics({"AAPL": _ohlcv(80)})
+        assert math.isnan(result["AAPL"]["RS-MACD"])
+
+    def test_rs_macd_is_measured_with_spy_on_the_same_dates(self):
+        engine = ProcessingEngine()
+        result = engine.calculate_technical_metrics(
+            {"AAPL": _ohlcv(80, seed=1), "SPY": _ohlcv(80, seed=2, start=400.0)}
+        )
+        assert math.isfinite(result["AAPL"]["RS-MACD"])
+
+    def test_measured_chandelier_exit_is_unchanged(self):
+        # The normal path still reports rolling-22 high minus 3 x ATR(14).
+        engine = ProcessingEngine()
+        df = _ohlcv(80)
+        result = engine.calculate_technical_metrics({"AAPL": df.copy()})
+        import pandas_ta as ta
+        atr = ta.atr(df["High"], df["Low"], df["Close"], length=14)
+        expected = df["High"].rolling(22).max().iloc[-1] - 3.0 * atr.iloc[-1]
+        assert result["AAPL"]["Chandelier Exit"] == pytest.approx(expected, rel=1e-9)
