@@ -7,6 +7,7 @@ import {
   useNavigate,
 } from "react-router";
 import { Dashboard } from "./screens/Dashboard";
+import { Home } from "./screens/Home";
 import { Comparison } from "./screens/Comparison";
 import { Marketplace } from "./screens/Marketplace";
 import { PilotDetail } from "./screens/PilotDetail";
@@ -244,7 +245,8 @@ export default function App() {
               <TopStatusBar />
               <ErrorBoundary key={location.pathname}>
                 <Routes>
-                  <Route path="/" element={<Dashboard />} />
+                  <Route path="/" element={<Home />} />
+                  <Route path="/today" element={<Dashboard />} />
                   <Route path="/marketplace" element={<Marketplace />} />
                   <Route path="/compare" element={<Comparison />} />
                   <Route path="/pilots/:id" element={<PilotDetail />} />

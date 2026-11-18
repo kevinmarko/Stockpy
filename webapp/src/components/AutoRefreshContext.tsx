@@ -6,7 +6,7 @@ export type AutoRefreshCategory =
   | "dashboard"
   | "signals"
   | "observability"
-  | "options"
+  | "market"
   // Robinhood-backed reads can trigger a real broker login (see
   // ROBINHOOD_AUTO_REFRESH_ENABLED in CLAUDE.md) -- a structurally different
   // cost from every other category (a local DB read), which is why this one
@@ -21,7 +21,7 @@ export interface AutoRefreshContextValue {
   dashboardRefreshEnabled: boolean;
   signalsRefreshEnabled: boolean;
   observabilityRefreshEnabled: boolean;
-  optionsRefreshEnabled: boolean;
+  marketRefreshEnabled: boolean;
   robinhoodRefreshEnabled: boolean;
   /** Independent of the master toggle -- governs ONLY the kill-switch/
    *  automation poll (TopStatusBar). Defaults ON, opposite convention from
@@ -58,7 +58,9 @@ const STORAGE_KEYS = {
   DASHBOARD: "stockpy.auto_refresh.dashboard_enabled",
   SIGNALS: "stockpy.auto_refresh.signals_enabled",
   OBSERVABILITY: "stockpy.auto_refresh.observability_enabled",
-  OPTIONS: "stockpy.auto_refresh.options_enabled",
+  MARKET: "stockpy.auto_refresh.market_enabled",
+  // Pre-rename key (category was "options"); read once as a fallback.
+  LEGACY_OPTIONS: "stockpy.auto_refresh.options_enabled",
   ROBINHOOD: "stockpy.auto_refresh.robinhood_enabled",
   SAFETY_TELEMETRY: "stockpy.auto_refresh.safety_telemetry_enabled",
 };
@@ -206,8 +208,8 @@ export const AutoRefreshProvider: React.FC<{ children: React.ReactNode }> = ({ c
     readFlag(STORAGE_KEYS.OBSERVABILITY, true)
   );
 
-  const [optionsRefreshEnabled, setOptionsRefreshEnabledState] = useState<boolean>(() =>
-    readFlag(STORAGE_KEYS.OPTIONS, true)
+  const [marketRefreshEnabled, setMarketRefreshEnabledState] = useState<boolean>(() =>
+    readFlag(STORAGE_KEYS.MARKET, readFlag(STORAGE_KEYS.LEGACY_OPTIONS, true))
   );
 
   // Deliberately defaults OFF, unlike every other category above -- every
@@ -295,9 +297,9 @@ export const AutoRefreshProvider: React.FC<{ children: React.ReactNode }> = ({ c
       } else if (category === "observability") {
         setObservabilityRefreshEnabledState(enabled);
         writeFlag(STORAGE_KEYS.OBSERVABILITY, enabled);
-      } else if (category === "options") {
-        setOptionsRefreshEnabledState(enabled);
-        writeFlag(STORAGE_KEYS.OPTIONS, enabled);
+      } else if (category === "market") {
+        setMarketRefreshEnabledState(enabled);
+        writeFlag(STORAGE_KEYS.MARKET, enabled);
       } else if (category === "robinhood") {
         setRobinhoodRefreshEnabledState(enabled);
         writeFlag(STORAGE_KEYS.ROBINHOOD, enabled);
@@ -339,7 +341,7 @@ export const AutoRefreshProvider: React.FC<{ children: React.ReactNode }> = ({ c
         dashboardRefreshEnabled,
         signalsRefreshEnabled,
         observabilityRefreshEnabled,
-        optionsRefreshEnabled,
+        marketRefreshEnabled,
         robinhoodRefreshEnabled,
         safetyTelemetryEnabled,
         isTabVisible,
@@ -384,7 +386,7 @@ export const useAutoRefresh = (): AutoRefreshContextValue => {
       dashboardRefreshEnabled: true,
       signalsRefreshEnabled: true,
       observabilityRefreshEnabled: true,
-      optionsRefreshEnabled: true,
+      marketRefreshEnabled: true,
       robinhoodRefreshEnabled: false,
       safetyTelemetryEnabled: true,
       isTabVisible: true,

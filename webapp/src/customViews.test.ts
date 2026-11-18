@@ -17,6 +17,8 @@ import {
   removeView,
   importViews,
   useCustomViews,
+  setHomeSlug,
+  useHomeSlug,
   __resetCustomViewsForTests,
   type CustomViewWidgets,
 } from "./customViews";
@@ -32,6 +34,10 @@ const ALL_WIDGETS_OFF: CustomViewWidgets = {
   portfolioHeat: false,
   signalBreakdown: false,
   macroRegime: false,
+  systemHealth: false,
+  needsAttention: false,
+  todayDecisions: false,
+  freezeProgress: false,
 };
 const ALL_WIDGETS: CustomViewWidgets = Object.fromEntries(
   Object.keys(ALL_WIDGETS_OFF).map((k) => [k, true])
@@ -433,5 +439,95 @@ describe("customViews store", () => {
       const { result } = renderHook(() => useCustomViews());
       expect(result.current.views).toHaveLength(0);
     });
+  });
+});
+
+describe("home slug (\"Set as home\")", () => {
+  const HOME_KEY = "stockpy.custom-views.home:v1";
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.clear();
+    __resetCustomViewsForTests();
+  });
+
+  it("set persists under its own key; unset removes it; subscribers see both", () => {
+    const { result } = renderHook(() => useHomeSlug());
+    expect(result.current).toBeNull();
+
+    let r!: { persisted: boolean };
+    act(() => {
+      r = setHomeSlug("risk-view");
+    });
+    expect(r.persisted).toBe(true);
+    expect(result.current).toBe("risk-view");
+    expect(localStorage.getItem(HOME_KEY)).toBe("risk-view");
+    // Its own key -- the views list is untouched.
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+
+    act(() => {
+      setHomeSlug(null);
+    });
+    expect(result.current).toBeNull();
+    expect(localStorage.getItem(HOME_KEY)).toBeNull();
+  });
+
+  it("a storage write that throws keeps the choice for this session and reports persisted: false — never crashes", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    const { result } = renderHook(() => useHomeSlug());
+    let r!: { persisted: boolean };
+    act(() => {
+      r = setHomeSlug("risk-view");
+    });
+    expect(r.persisted).toBe(false);
+    expect(result.current).toBe("risk-view");
+  });
+
+  it("a storage read that throws degrades to 'no home set'", () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("SecurityError");
+    });
+    __resetCustomViewsForTests();
+    const { result } = renderHook(() => useHomeSlug());
+    expect(result.current).toBeNull();
+  });
+
+  it("a cross-tab `storage` event for the home key re-syncs subscribers; other keys are ignored", () => {
+    const { result } = renderHook(() => useHomeSlug());
+    localStorage.setItem(HOME_KEY, "from-other-tab");
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "some-other-key" }));
+    });
+    expect(result.current).toBeNull();
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: HOME_KEY }));
+    });
+    expect(result.current).toBe("from-other-tab");
+  });
+
+  it("a view saved before the cockpit widgets existed loads with them off (no migration needed)", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: "legacy",
+          name: "Legacy",
+          slug: "legacy",
+          widgets: { edgeByStrategy: true, macroRegime: true },
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ])
+    );
+    __resetCustomViewsForTests();
+    const { result } = renderHook(() => useCustomViews());
+    const w = result.current.views[0].widgets;
+    expect(w.systemHealth).toBe(false);
+    expect(w.needsAttention).toBe(false);
+    expect(w.todayDecisions).toBe(false);
+    expect(w.freezeProgress).toBe(false);
+    expect(Object.keys(w)).toHaveLength(12);
   });
 });
