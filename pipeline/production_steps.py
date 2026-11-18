@@ -617,7 +617,9 @@ def _drop_benchmark_only_rows(dashboard_df: pd.DataFrame, universe, benchmarks) 
 
 #: ``DataFrame.attrs`` key ``HistoricalStore.get_bars`` sets (to the ISO date of
 #: the frame's last bar) on a frame whose due top-up failed, i.e. a vendor
-#: outage left it ending on its last cached bar.
+#: outage left it ending on its last cached bar. Must equal
+#: ``data.historical_store.STALE_BARS_ATTR`` (kept local because that module is
+#: imported lazily here; pinned by tests/test_pipeline_stale_bars_and_macro_report.py).
 _STALE_BAR_ATTR = "stale_last_bar_date"
 #: Most symbols named in ``universe_funnel["stale_bars"]``.
 _STALE_BARS_SYMBOL_CAP = 50

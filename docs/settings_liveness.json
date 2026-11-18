@@ -468,9 +468,9 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 838,
+    "attr": 840,
     "factory_param": 4,
-    "getattr_const": 306,
+    "getattr_const": 307,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
@@ -1610,7 +1610,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:148",
+        "site": "macro_engine.py:176",
         "via": []
       }
     ],
@@ -1621,7 +1621,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:151",
+        "site": "macro_engine.py:179",
         "via": []
       }
     ],
@@ -1632,7 +1632,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:149",
+        "site": "macro_engine.py:177",
         "via": []
       }
     ],
@@ -1643,7 +1643,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:146",
+        "site": "macro_engine.py:174",
         "via": []
       }
     ],
@@ -1654,7 +1654,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:147",
+        "site": "macro_engine.py:175",
         "via": []
       }
     ],
@@ -1676,7 +1676,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:150",
+        "site": "macro_engine.py:178",
         "via": []
       }
     ],
@@ -2033,7 +2033,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6472",
+        "site": "investyo_mcp_server.py:6470",
         "via": []
       }
     ],
@@ -2053,7 +2053,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6417",
+        "site": "investyo_mcp_server.py:6415",
         "via": []
       }
     ],
@@ -2093,7 +2093,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6425",
+        "site": "investyo_mcp_server.py:6423",
         "via": []
       }
     ],

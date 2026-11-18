@@ -583,3 +583,12 @@ class TestFundRawCount:
         assert funnel["fund_raw_count"] == 1
         assert funnel["fund_raw_empty_info_count"] == 1
         assert funnel["tech_raw_count"] == 2
+
+
+def test_stale_marker_key_matches_the_bar_store_constant():
+    """The pipeline keeps a local copy of the attr key (production_steps imports
+    the bar store lazily); it must stay equal to the producer's constant."""
+    from data.historical_store import STALE_BARS_ATTR
+    from pipeline import production_steps
+
+    assert production_steps._STALE_BAR_ATTR == STALE_BARS_ATTR
