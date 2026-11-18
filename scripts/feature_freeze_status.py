@@ -446,17 +446,22 @@ def format_quality(q: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
-    parser.add_argument("--min", type=int, default=FREEZE_MIN_TRADES)
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--live-quotes", action="store_true",
-                        help="mark open positions from live quotes (network) instead of stored closes")
-    args = parser.parse_args(argv)
+def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = False,
+                   store: Any = None) -> Dict[str, Any]:
+    """The full freeze status dict: ``summarize(...)`` plus a ``quality`` block.
 
-    from data.paper_account_store import PaperAccountStore
+    The one shared entry point for the CLI (``main``) and the Pilots API's
+    ``GET /readiness`` (``pilots/readiness.py``). ``store`` defaults to a
+    read-only ``PaperAccountStore``; opening it or reading closed trades may
+    raise (callers decide how to degrade). The quality block is informational
+    only: its own failure becomes ``{"error": ...}`` and never changes the
+    gate fields. It reads the database only (no network) unless
+    ``live_quotes`` is set.
+    """
+    if store is None:
+        from data.paper_account_store import PaperAccountStore
 
-    store = PaperAccountStore(readonly=True)
+        store = PaperAccountStore(readonly=True)
     closed = store.get_full_closed_trades(limit=1_000_000)
     # Database only: get_open_positions() would mark every position over the
     # network, and this read-only status check must never depend on quotes.
@@ -467,14 +472,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         ]
     except Exception:
         open_positions = []
-    s = summarize(closed, open_positions, min_trades=args.min)
+    s = summarize(closed, open_positions, min_trades=min_trades)
     # Quality report: informational only. A failure here must never change the
     # gate result or the exit code, both of which are fixed by ``s`` above.
     try:
         own_closed, _excluded = pipeline_owned(closed)
-        s["quality"] = collect_quality(store, own_closed, live_quotes=args.live_quotes)
+        s["quality"] = collect_quality(store, own_closed, live_quotes=live_quotes)
     except Exception as exc:  # noqa: BLE001
         s["quality"] = {"error": f"{type(exc).__name__}: {exc}"}
+    return s
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    parser.add_argument("--min", type=int, default=FREEZE_MIN_TRADES)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--live-quotes", action="store_true",
+                        help="mark open positions from live quotes (network) instead of stored closes")
+    args = parser.parse_args(argv)
+
+    s = collect_status(args.min, live_quotes=args.live_quotes)
 
     if args.json:
         print(json.dumps(s, indent=2))

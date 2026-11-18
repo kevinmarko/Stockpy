@@ -622,6 +622,15 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         allowed = allowed | {"datetime", "os", "re"}
     if module_name == "scoring":
         allowed = allowed | {"datetime", "pilots", "scripts"}
+    if module_name == "readiness":
+        # GET /readiness: every project import is lazy, inside a function --
+        # data.paper_account_store (read-only store), sqlalchemy.inspect (the
+        # paper_closed_trades table check), and scripts.feature_freeze_status /
+        # scripts.track_record_status (stdlib at module scope; neither calls
+        # scripts._bootstrap.bootstrap() outside __main__). Deliberately NOT
+        # track_record_status.build_status (evaluation_engine + a writable
+        # TransactionsStore).
+        allowed = allowed | {"data", "datetime", "scripts", "sqlalchemy"}
     if module_name == "settings_meta":
         allowed = allowed | {"importlib", "runtime_flags", "settings_keysets", "threading"}
     if module_name == "symbols":
