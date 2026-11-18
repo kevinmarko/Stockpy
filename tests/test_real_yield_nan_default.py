@@ -106,3 +106,19 @@ class TestScoresIdenticalToOldBehavior:
         assert new["BORDER"]["Quality Score"] == 60
         # NaN must not accidentally award the +10 when Graham < price.
         assert new["BELOW"]["Quality Score"] == 50
+
+
+class TestResearchEngineRealYieldDefault:
+    """``AdvancedResearchEngine`` itself defaulted to an invented 0.0215 real
+    yield. Any path that computed fundamentals before (or without) the macro
+    step -- the advisory per-symbol path -- dragged every Graham value by
+    (0.0215 - 0.02) = 0.15%. The default is NaN: no drag until measured."""
+
+    def test_default_engine_applies_no_drag(self):
+        from research_engine import AdvancedResearchEngine
+        assert AdvancedResearchEngine().calculate_real_yield_drag(100.0) == 100.0
+
+    def test_measured_real_yield_still_drags(self):
+        from research_engine import AdvancedResearchEngine
+        # 3% real yield -> drag factor 1 - (0.03 - 0.02) = 0.99.
+        assert AdvancedResearchEngine(real_yield=0.03).calculate_real_yield_drag(100.0) == pytest.approx(99.0)

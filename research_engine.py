@@ -29,9 +29,14 @@ class AdvancedResearchEngine:
     to protect and optimize a credit-sensitive portfolio.
     """
     
-    def __init__(self, risk_free_rate: float = 0.0425, real_yield: float = 0.0215):
+    def __init__(self, risk_free_rate: float = 0.0425, real_yield: float = float('nan')):
         self.risk_free_rate = risk_free_rate
-        self.real_yield = real_yield # Nominal 10Y Treasury - CPI Inflation
+        # Nominal 10Y Treasury - CPI inflation. NaN (no drag) until a caller
+        # sets a MEASURED value (ProcessingEngine.process_macro_regime copies
+        # MacroEconomicDTO.real_yield). It defaulted to an invented 0.0215,
+        # which dragged every Graham value 0.15% on any path that computed
+        # fundamentals before (or without) the macro step (CONSTRAINT #4).
+        self.real_yield = real_yield
 
     # =============================================================================
     # METRICS 21-25: VALUATIONS AND INCOME DYNAMICS
