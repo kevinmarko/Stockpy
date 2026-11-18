@@ -80,3 +80,57 @@ def test_sahm_unavailable_degrades_to_none_not_zero(tmp_path, monkeypatch, caplo
 def test_empty_db_is_none(tmp_path, monkeypatch):
     _point_db(monkeypatch, str(tmp_path / "e.db"))
     assert load_cached_macro_dto() is None
+
+
+# --- as-of staleness guard -------------------------------------------------
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+_NOW = datetime(2026, 11, 18, tzinfo=timezone.utc)
+
+
+def _seed(db, daily_end, sahm_date):
+    """Seed via the store's write path with explicit observation dates."""
+    d_idx = pd.bdate_range(end=pd.Timestamp(daily_end), periods=3)
+    df = pd.DataFrame(
+        {"VIXCLS": 20.0, "T10Y2Y": 0.4, "BAMLH0A0HYM2": 3.5}, index=d_idx
+    )
+    df.loc[pd.Timestamp(sahm_date), "SAHMREALTIME"] = 0.3
+    df = df.sort_index()
+    de = type("DE", (), {"fetch_macro_history": lambda self: df})()
+    HistoricalStore(db_path=db).get_macro("VIXCLS", data_engine=de)
+
+
+def test_fresh_returns_dto(tmp_path, monkeypatch):
+    db = str(tmp_path / "f.db")
+    _point_db(monkeypatch, db)
+    _seed(db, "2026-11-17", "2026-11-01")
+    assert load_cached_macro_dto(now=_NOW) is not None
+
+
+def test_stale_daily_series_returns_none_with_warning(tmp_path, monkeypatch, caplog):
+    db = str(tmp_path / "d.db")
+    _point_db(monkeypatch, db)
+    _seed(db, "2026-11-05", "2026-11-01")  # daily series 13 days old
+    with caplog.at_level(logging.WARNING, logger="execution.macro_snapshot"):
+        assert load_cached_macro_dto(now=_NOW) is None
+    msg = " ".join(r.message for r in caplog.records)
+    assert "stale" in msg and "VIXCLS" in msg and "2026-11-05" in msg
+
+
+def test_sahm_age_boundary(tmp_path, monkeypatch):
+    db = str(tmp_path / "s.db")
+    _point_db(monkeypatch, db)
+    _seed(db, "2026-11-17", (_NOW - timedelta(days=69)).strftime("%Y-%m-%d"))
+    assert load_cached_macro_dto(now=_NOW) is not None
+    db2 = str(tmp_path / "s2.db")
+    _point_db(monkeypatch, db2)
+    _seed(db2, "2026-11-17", (_NOW - timedelta(days=71)).strftime("%Y-%m-%d"))
+    assert load_cached_macro_dto(now=_NOW) is None
+
+
+def test_now_is_honored(tmp_path, monkeypatch):
+    db = str(tmp_path / "n.db")
+    _point_db(monkeypatch, db)
+    _seed(db, "2026-11-17", "2026-11-01")
+    assert load_cached_macro_dto(now=_NOW) is not None
+    assert load_cached_macro_dto(now=_NOW + timedelta(days=30)) is None

@@ -56,7 +56,7 @@ Honesty contract (CONSTRAINT #4)
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -74,6 +74,20 @@ _REQUIRED_SERIES = {
     "BAMLH0A0HYM2": "high_yield_oas",
 }
 
+# As-of staleness guard. The macro_history cache is topped up only by
+# HistoricalStore.get_macro() callers (data API chart, refresh_validations),
+# never by the daemon, so a cached value can be months old. A stale value must
+# not be presented as current (CONSTRAINT #4): any series whose latest REAL
+# observation is older than its limit makes the loader return None.
+# Daily series: weekend + a holiday + FRED's 1-day publication lag.
+# SAHMREALTIME: monthly, dated YYYY-MM-01, published early the next month.
+_MAX_OBS_AGE_DAYS = {
+    "VIXCLS": 7,
+    "T10Y2Y": 7,
+    "BAMLH0A0HYM2": 7,
+    "SAHMREALTIME": 70,
+}
+
 # Neutral placeholder seed for the two required-but-unread-by-the-gate
 # constructor args (see module docstring). Matches
 # api/metrics_api.py::_neutral_macro()'s own values.
@@ -86,20 +100,23 @@ def load_cached_macro_dto(now: Optional[datetime] = None) -> "Optional[MacroEcon
     cached in ``HistoricalStore``, with ZERO network calls.
 
     Returns ``None`` (and logs a WARNING) when any of the four required
-    series has no cached observation yet — callers should treat that exactly
-    like today's ``RiskContext(macro=None, ...)`` fail-open, now explicit
-    instead of silent. Never raises: any failure degrades to ``None``.
+    series has no cached observation yet, or when any series' latest real
+    observation is older than ``_MAX_OBS_AGE_DAYS`` relative to *now*
+    (default: current UTC time) — callers should treat that exactly like
+    today's ``RiskContext(macro=None, ...)`` fail-open, now explicit instead
+    of silent. Never raises: any failure degrades to ``None``.
     """
-    # `now` is reserved for a future as-of cutoff (currently unused) — kept in
-    # the signature so callers can pass their own clock without a future
-    # signature break.
     try:
+        if now is None:
+            now = datetime.now(timezone.utc)
+        now_naive = now.astimezone(timezone.utc).replace(tzinfo=None) if now.tzinfo else now
         from data.historical_store import HistoricalStore  # lazy — avoid cycles
         from dto_models import MacroEconomicDTO
 
         store = HistoricalStore(readonly=True)
         values: dict[str, float] = {}
         missing: list[str] = []
+        stale: list[str] = []
         for series_id, kwarg in _REQUIRED_SERIES.items():
             try:
                 # Private, cache-only read — deliberately NOT the public
@@ -112,6 +129,15 @@ def load_cached_macro_dto(now: Optional[datetime] = None) -> "Optional[MacroEcon
             if df is None or df.empty:
                 missing.append(series_id)
                 continue
+            try:
+                obs_date = datetime.fromisoformat(str(df.iloc[-1]["date"])[:10])
+                age = now_naive - obs_date
+            except Exception:
+                stale.append(f"{series_id} (unparseable date)")
+                continue
+            if age > timedelta(days=_MAX_OBS_AGE_DAYS[series_id]):
+                stale.append(f"{series_id} (last obs {obs_date.date()})")
+                continue
             values[kwarg] = float(df.iloc[-1]["value"])
 
         if missing:
@@ -120,6 +146,15 @@ def load_cached_macro_dto(now: Optional[datetime] = None) -> "Optional[MacroEcon
                 "RiskContext.macro will be None — macro_kill_switch/hmm_regime/"
                 "stress_scenario checks fail-open as documented",
                 missing,
+            )
+            return None
+
+        if stale:
+            logger.warning(
+                "macro_snapshot: cached macro data is stale: %s; "
+                "RiskContext.macro will be None — macro_kill_switch/hmm_regime/"
+                "stress_scenario checks fail-open as documented",
+                ", ".join(stale),
             )
             return None
 
