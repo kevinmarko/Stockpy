@@ -162,3 +162,49 @@ def test_pre_compute_empty_universe_is_noop():
     ctx.macro = None
     LGBMRankerSignal().pre_compute(pd.DataFrame(), ctx)
     assert ctx.lgbm_scores == {}
+
+
+
+# ---------------------------------------------------------------------------
+# predict_score normalisation: (rank - 1) / (N - 1), unbiased
+# ---------------------------------------------------------------------------
+class _FixedModel:
+    """Stands in for the fitted LGBMRanker: returns preset raw scores."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def predict(self, X):
+        return list(self._raw)
+
+
+def _ranker_with_raw(raw):
+    from ml.lgbm_ranker import LGBMCrossSectionalRanker
+
+    r = LGBMCrossSectionalRanker()
+    r._model = _FixedModel(raw)
+    r._feature_names = ["f"]
+    return r
+
+
+def test_predict_score_is_unbiased_hand_worked():
+    """Raw model scores [0.3, -1.2, 2.0, 0.9] -> ranks 2, 1, 4, 3 ->
+    (r-1)/3 = 1/3, 0, 1, 2/3 -> signal scores -1/3, -1, +1, +1/3 (mean 0).
+    rank(pct=True) gave 0.5/0.25/1.0/0.75 -> 0/-0.5/+1/+0.5 (mean +0.25)."""
+    X = pd.DataFrame({"f": [0.0] * 4}, index=["A", "B", "C", "D"])
+    ranks = _ranker_with_raw([0.3, -1.2, 2.0, 0.9]).predict_score(X)
+    assert ranks.to_dict() == pytest.approx({"A": 1 / 3, "B": 0.0, "C": 1.0, "D": 2 / 3}, abs=1e-12)
+    ctx = _ctx_with_scores(ranks.to_dict())
+    scores = [LGBMRankerSignal().compute(pd.Series({"Symbol": t}), ctx).score for t in "ABCD"]
+    assert scores == pytest.approx([-1 / 3, -1.0, 1.0, 1 / 3], abs=1e-12)
+    assert sum(scores) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_predict_score_single_ticker_is_neutral_not_plus_one():
+    """One ticker has no cross-section: NaN rank -> compute() neutral 0.0
+    (rank(pct=True) made it 1.0 -> +1.0)."""
+    X = pd.DataFrame({"f": [0.0]}, index=["ONLY"])
+    ranks = _ranker_with_raw([0.7]).predict_score(X)
+    assert ranks.isna().all()
+    out = LGBMRankerSignal().compute(pd.Series({"Symbol": "ONLY"}), _ctx_with_scores(ranks.to_dict()))
+    assert out.score == 0.0

@@ -20,7 +20,12 @@ This module uses the two-phase hook pattern:
   pre_compute(universe_df, context)  — ONCE per cycle
       Reads ``XSec_12_1M`` return from universe_df (pre-computed by the
       orchestrator via vectorized shift operations on the full price matrix).
-      Computes cross-sectional percentile ranks in one vectorized call.
+      Computes cross-sectional ranks in one vectorized call as
+      (rank - 1) / (N - 1) in [0, 1] (signals/rank_utils.py::unit_rank),
+      so the lowest name is 0, the highest 1 and the mean exactly 0.5.
+      Needs N >= 2 valid returns; below that no ranks are stored and every
+      ticker scores 0 (rank(pct=True) was in [1/N, 1], biasing the mean
+      score by +1/N and scoring a one-name universe +1.0).
       Stores {ticker: rank} in context.xsec_percentile_ranks.
 
   compute(row, context)              — once PER TICKER
@@ -49,6 +54,7 @@ import numpy as np
 import pandas as pd
 
 from signals.base import SignalModule, SignalContext, SignalOutput
+from signals.rank_utils import MIN_RANK_POPULATION, unit_rank, unit_rank_rows
 from signals.registry import global_registry
 from settings import settings
 
@@ -111,15 +117,19 @@ class CrossSectionalMomentumSignal(SignalModule):
         raw_returns: pd.Series = universe_df.set_index(SYMBOL_COL)[XSEC_RETURN_COL]
         valid_returns = raw_returns.dropna()
 
-        if len(valid_returns) < 1:
+        if len(valid_returns) < MIN_RANK_POPULATION:
+            # One name (or none) has no cross-section to rank against:
+            # no ranks, so compute() scores 0 (never a fabricated +1.0).
             logger.warning(
-                "CrossSectionalMomentumSignal.pre_compute: no valid "
-                "returns; cannot compute cross-sectional ranks."
+                "CrossSectionalMomentumSignal.pre_compute: %d valid return(s), "
+                "need >= %d; cannot compute cross-sectional ranks.",
+                len(valid_returns), MIN_RANK_POPULATION,
             )
+            context.xsec_percentile_ranks = {}
             return
 
-        # pct_rank in [0, 1]; ties broken by average (pandas default)
-        pct_ranks: pd.Series = valid_returns.rank(pct=True, ascending=True)
+        # (rank - 1) / (N - 1) in [0, 1], average ranks for ties.
+        pct_ranks: pd.Series = unit_rank(valid_returns)
 
         context.xsec_percentile_ranks = pct_ranks.to_dict()
         # DEBUG, not INFO: pre_compute runs once per date in a backtest/replay
@@ -196,10 +206,12 @@ class CrossSectionalMomentumSignal(SignalModule):
 
         Must stay numerically identical to the per-date pre_compute() +
         per-ticker compute() combination:
-            rank = valid_returns.rank(pct=True, ascending=True)   # pre_compute
+            rank = unit_rank(valid_returns)                        # pre_compute
             score = 2.0 * (rank - 0.5)                             # compute
-        This is the literal same formula, applied to an already-ranked wide
-        frame instead of per-ticker dict lookups (verified by
+        ``ranks_wide`` must therefore be :func:`xsec_unit_ranks_wide` of the
+        Date x Ticker return panel (ml/forecast_backfill.py builds it that
+        way), with a date of fewer than 2 valid returns all-NaN, exactly as
+        pre_compute stores no ranks for it (verified by
         tests/test_forecast_backfill.py's fast-path/slow-path parity test).
 
         confidence/explanation/meta_label_proba from the slow path are NOT
@@ -211,6 +223,13 @@ class CrossSectionalMomentumSignal(SignalModule):
         exactly.
         """
         return 2.0 * (ranks_wide - 0.5)
+
+
+def xsec_unit_ranks_wide(xsec_return_wide: pd.DataFrame) -> pd.DataFrame:
+    """Per-date (row-wise) version of pre_compute()'s rank, for the
+    vectorized backfill path: ``unit_rank`` on every row, all-NaN for a
+    date with fewer than 2 valid returns."""
+    return unit_rank_rows(xsec_return_wide)
 
 
 # ---------------------------------------------------------------------------

@@ -515,7 +515,7 @@ class AgenticForecastBackfiller:
         ---------------------
         ``ranks_wide`` (a Date x Ticker wide frame of cross-sectional
         percentile ranks) is computed ONCE here via a single vectorized
-        ``.rank(axis=1, pct=True, ascending=True)`` call over the entire
+        ``signals.rank_utils.unit_rank_rows`` call over the entire
         historical panel -- the exact same per-date rank formula
         ``pre_compute()`` computes today (see ``CrossSectionalMomentumSignal
         .pre_compute``), just batched across every date at once instead of
@@ -530,7 +530,11 @@ class AgenticForecastBackfiller:
         that loop remains the correctness fallback for any other
         cross-sectional module.
         """
-        ranks_wide = xsec_return_wide.rank(axis=1, pct=True, ascending=True)
+        # (rank - 1) / (N - 1) per date, NaN for a date with < 2 valid
+        # returns -- the same rank CrossSectionalMomentumSignal.pre_compute
+        # stores (signals/rank_utils.py::unit_rank).
+        from signals.rank_utils import unit_rank_rows
+        ranks_wide = unit_rank_rows(xsec_return_wide)
         batch_scores = module.compute_batch_xsec(ranks_wide)
         if batch_scores is not None:
             # future_stack=True keeps NaN entries (old dropna=False

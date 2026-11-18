@@ -8,7 +8,7 @@ Coverage:
  - test_score_formula_midpoint_is_zero     : Median stock scores exactly 0.0
  - test_weights_sum_neutral                : Neutral mid-quintile score stays in [-0.2, +0.2]
  - test_missing_ticker_returns_neutral     : Unknown ticker returns score=0, conf=0
- - test_single_stock_universe              : Single-stock universe scores 0.5 (sole stock is median)
+ - test_single_stock_universe              : Single-stock universe has no ranks -> score 0
  - test_pre_compute_without_xsec_col      : Graceful no-op when XSec_12_1M column missing
  - test_no_lookahead_12m_skips_recent_month: 12-1m return does NOT change when only t..t+21 prices change
  - test_compute_xsec_momentum_ranks_vectorized: orchestrator helper is fully vectorized, no loops leaking
@@ -177,18 +177,108 @@ def test_missing_ticker_returns_neutral():
 
 
 def test_single_stock_universe():
-    """Universe of 1 stock: pandas rank(pct=True) returns 1.0 (sole stock is top-ranked)."""
+    """Universe of 1 stock: no cross-section to rank against -> no ranks,
+    score 0 (neutral). rank(pct=True) used to give the sole stock 1.0 ->
+    score +1.0 (+15 pts) for merely existing."""
     universe_df = pd.DataFrame({
         SYMBOL_COL: ["ONLY"],
         XSEC_RETURN_COL: [0.25],
     })
     signal = CrossSectionalMomentumSignal()
     ctx = _make_context("ONLY")
+    ctx.xsec_percentile_ranks = {"ONLY": 1.0}  # stale value must be cleared
     signal.pre_compute(universe_df, ctx)
-    # With a single-element series, rank(pct=True) = 1.0 → score = 2*(1.0-0.5) = 1.0
+    assert ctx.xsec_percentile_ranks == {}
     row = pd.Series({SYMBOL_COL: "ONLY"})
     out = signal.compute(row, ctx)
-    assert abs(out.score - 1.0) < 1e-9, f"Expected +1.0, got {out.score}"
+    assert out.score == 0.0
+    assert out.confidence == 0.0
+
+
+def test_two_stock_universe_is_minus_one_and_plus_one():
+    """N = 2 (the minimum): loser 0 -> -1.0, winner 1 -> +1.0. With
+    rank(pct=True) they were 0.5/1.0 -> 0.0/+1.0 (mean +0.5)."""
+    universe_df = pd.DataFrame({SYMBOL_COL: ["LO", "HI"], XSEC_RETURN_COL: [-0.1, 0.2]})
+    signal = CrossSectionalMomentumSignal()
+    ctx = _make_context("LO")
+    signal.pre_compute(universe_df, ctx)
+    assert ctx.xsec_percentile_ranks == {"LO": 0.0, "HI": 1.0}
+    assert signal.compute(pd.Series({SYMBOL_COL: "LO"}), ctx).score == -1.0
+    assert signal.compute(pd.Series({SYMBOL_COL: "HI"}), ctx).score == 1.0
+
+
+def test_four_stock_ranks_are_unbiased_hand_worked():
+    """Hand-worked, N = 4 (the default universe size): ranks 1..4 ->
+    (r-1)/3 = 0, 1/3, 2/3, 1 -> scores -1, -1/3, +1/3, +1, mean exactly 0.
+    rank(pct=True) gave 0.25/0.5/0.75/1.0 -> -0.5/0/+0.5/+1.0, mean +0.25
+    (= +1/N), i.e. +3.75 pts at weight 15 on average for nothing."""
+    universe_df = pd.DataFrame({
+        SYMBOL_COL: ["A", "B", "C", "D"],
+        XSEC_RETURN_COL: [0.30, -0.20, 0.05, 0.10],
+    })
+    signal = CrossSectionalMomentumSignal()
+    ctx = _make_context("A")
+    signal.pre_compute(universe_df, ctx)
+    expected = {"B": -1.0, "C": -1.0 / 3.0, "D": 1.0 / 3.0, "A": 1.0}
+    scores = {t: signal.compute(pd.Series({SYMBOL_COL: t}), ctx).score for t in expected}
+    for t, v in expected.items():
+        assert scores[t] == pytest.approx(v, abs=1e-12)
+    assert sum(scores.values()) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_ties_use_average_rank_and_mean_stays_zero():
+    """[0.1, 0.1, 0.3]: average ranks 1.5, 1.5, 3 -> (r-1)/2 = 0.25, 0.25,
+    1.0 -> scores -0.5, -0.5, +1.0 (sum 0)."""
+    universe_df = pd.DataFrame({SYMBOL_COL: ["X", "Y", "Z"], XSEC_RETURN_COL: [0.1, 0.1, 0.3]})
+    signal = CrossSectionalMomentumSignal()
+    ctx = _make_context("X")
+    signal.pre_compute(universe_df, ctx)
+    assert ctx.xsec_percentile_ranks == pytest.approx({"X": 0.25, "Y": 0.25, "Z": 1.0})
+
+
+def test_nan_returns_are_not_counted_in_n():
+    """A NaN 12-1M return is excluded before ranking: 2 valid names rank
+    0 and 1; a third name with only NaN is absent (scores 0)."""
+    universe_df = pd.DataFrame({
+        SYMBOL_COL: ["A", "B", "C"],
+        XSEC_RETURN_COL: [0.1, float("nan"), 0.3],
+    })
+    signal = CrossSectionalMomentumSignal()
+    ctx = _make_context("A")
+    signal.pre_compute(universe_df, ctx)
+    assert ctx.xsec_percentile_ranks == {"A": 0.0, "C": 1.0}
+
+
+def test_unit_rank_rows_matches_per_date_pre_compute_and_is_causal():
+    """The backfill fast path (ml/forecast_backfill.py) ranks a Date x
+    Ticker panel with unit_rank_rows; each date must equal the per-date
+    pre_compute ranks, a date with < 2 valid returns is all-NaN, and
+    mutating a LATER date leaves an earlier date's ranks bit-identical."""
+    from signals.cross_sectional_momentum import xsec_unit_ranks_wide
+
+    rng = np.random.RandomState(3)
+    dates = pd.date_range("2024-01-01", periods=6, freq="B")
+    panel = pd.DataFrame(rng.normal(0, 0.2, (6, 5)), index=dates, columns=list("ABCDE"))
+    panel.iloc[2, 1:] = np.nan  # one valid name on that date -> all-NaN
+    panel.iloc[4, 0] = np.nan
+    wide = xsec_unit_ranks_wide(panel)
+
+    signal = CrossSectionalMomentumSignal()
+    for d in dates:
+        ctx = _make_context("A")
+        day = panel.loc[d]
+        signal.pre_compute(pd.DataFrame({SYMBOL_COL: day.index, XSEC_RETURN_COL: day.values}), ctx)
+        for t in panel.columns:
+            if t in ctx.xsec_percentile_ranks:
+                assert wide.loc[d, t] == ctx.xsec_percentile_ranks[t]
+            else:
+                assert math.isnan(wide.loc[d, t])
+    assert wide.iloc[2].isna().all()
+
+    mutated = panel.copy()
+    mutated.iloc[5] = mutated.iloc[5] * -7.0
+    wide_mut = xsec_unit_ranks_wide(mutated)
+    pd.testing.assert_frame_equal(wide.iloc[:5], wide_mut.iloc[:5], check_exact=True)
 
 
 def test_pre_compute_without_xsec_col():

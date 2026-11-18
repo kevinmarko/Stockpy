@@ -79,7 +79,12 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
      via `groupby(sector).transform(...)`, reusing `signals.multifactor._zscore_winsorize`
      (cross-sectional z-score, winsorized, NaN/degenerate-std-safe).
    - The two within-sector z-scores are averaged (`skipna=True`) into a composite, then
-     converted to a **within-sector percentile rank** (`groupby(sector).rank(pct=True)`)
+     converted to a **within-sector rank** in [0, 1]
+     (`groupby(sector).transform(signals.rank_utils.unit_rank)` =
+     `(rank - 1) / (N - 1)`, N = names in that sector with a composite; all-NaN for N < 2).
+     Until 2026-11-18 this was `rank(pct=True)`, in [1/N, 1]: for a 5-name sector the ranks
+     were 0.2/0.4/0.6/0.8/1.0, scores −0.6/−0.2/+0.2/+0.6/+1.0 with a mean of +0.2 instead
+     of 0. Now 0/0.25/0.5/0.75/1.0 → −1/−0.5/0/+0.5/+1 (mean 0)
      — this final within-sector grouping (not a global rank across the whole eligible
      universe) is the literal sector-neutral mechanism: the best name in a structurally
      weaker sector still scores as well as the best name in a structurally stronger one.
@@ -109,7 +114,7 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
 | No sector column (`sector` or `Sector`) present | Same — `WARNING`, empty ranks, no raise. |
 | `accrual_ratio` / `gross_profitability` columns missing from `universe_df` | Same — `WARNING`, empty ranks. **This is the current, verified state of the live pipeline** — see "Data Availability Gap" below. |
 | Thin sector (< `MIN_SECTOR_SIZE` = 5 names this cycle) | That sector's tickers are excluded from ranking entirely — never force-ranked against too small a peer group. Documented, tested failure mode (`tests/test_sector_quality_rank.py::test_thin_sector_excluded_from_ranking`). |
-| A ticker's both raw inputs are `NaN` (present column, missing value) | Its composite z-score is `NaN` (skipna mean over an all-NaN row is `NaN`, not a fabricated 0); excluded from the rank by `rank(pct=True)`'s own NaN handling. |
+| A ticker's both raw inputs are `NaN` (present column, missing value) | Its composite z-score is `NaN` (skipna mean over an all-NaN row is `NaN`, not a fabricated 0); excluded from the rank by `unit_rank`'s NaN handling (and not counted in the sector's N). |
 | Ticker not present in `context.sector_quality_ranks` at `compute()` time | Neutral score (0.0), zero confidence, `WARNING:`-prefixed explanation — never a `KeyError`. |
 | Fundamentals staleness | `accrual_ratio`/`gross_profitability` would, once wired, be as fresh as `settings.FUNDAMENTALS_REFRESH_DAYS` (default 1 day) allows via `HistoricalStore.get_fundamentals()`'s caching — this module does not itself refresh data, it only consumes whatever is already in `universe_df` for the cycle. |
 | Sector misclassification | The sector field is whatever `FundamentalDataDTO.sector` (sourced from the fundamentals provider, e.g. yfinance's `info["sector"]`) reports; a misclassified ticker is ranked against the wrong peer group. No independent sector-taxonomy validation is performed here — this is an inherited data-quality risk shared with every other sector-aware module in this codebase (e.g. `sector_heat_factor`, `sector_selection`). |

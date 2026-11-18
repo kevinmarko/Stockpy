@@ -43,8 +43,11 @@ Two-phase cross-sectional pattern:
 1. **`pre_compute(universe_df, context)`** — runs once per cycle. Loads the latest
    persisted model via `LGBMCrossSectionalRanker.load_latest()`, builds the point-in-time
    feature matrix (`ml/feature_engineering.build_pit_feature_matrix`), scores the whole
-   cross-section, and stores per-ticker rank percentiles in `context.lgbm_scores`
-   (`{ticker -> rank ∈ [0, 1]}`).
+   cross-section, and stores per-ticker ranks in `context.lgbm_scores`
+   (`{ticker -> rank ∈ [0, 1]}`). `ml/lgbm_ranker.py::predict_score` normalises the raw
+   model scores as `(rank - 1) / (N - 1)` (NaN for fewer than 2 tickers, which `compute()`
+   maps to neutral). Until 2026-11-18 it used `rank(pct=True)`, in [1/N, 1], which biased
+   the mean score by +1/N and scored a one-ticker cross-section +1.0.
 2. **`compute(row, context)`** — maps the stored rank to a score:
    ```
    score = clip(2 * (rank - 0.5), -1, +1)
