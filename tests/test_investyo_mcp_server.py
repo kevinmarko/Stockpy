@@ -1178,6 +1178,22 @@ class TestExecutePaperTrade:
 
         assert "Failed to record paper trade" in result
 
+    @pytest.mark.parametrize("side", ["buy", "short", "close"])
+    @pytest.mark.parametrize("price", [0.0, -1.0, float("nan"), float("inf")])
+    def test_non_positive_or_non_finite_price_is_refused(self, monkeypatch, side, price):
+        # The trades ledger feeds production Kelly: one 0/NaN/inf price
+        # poisons the payoff ratio, so the tool refuses it before any write.
+        import transactions_store
+
+        fake_store = MagicMock()
+        monkeypatch.setattr(transactions_store, "TransactionsStore", lambda: fake_store)
+
+        result = srv.execute_paper_trade("aapl", side, price, 10.0)
+
+        assert "Refused paper trade" in result
+        fake_store.record_trade.assert_not_called()
+        fake_store.close_trade.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # propose_paper_trade_for_review

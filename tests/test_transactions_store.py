@@ -244,3 +244,24 @@ def test_offline_store_batch_skips_non_string_symbols():
     result = store.get_trade_histories_batch(["AAPL", float("nan"), None, ""])
     assert set(result.keys()) == {"AAPL"}
     assert result["AAPL"].empty
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf"), None, "abc"])
+def test_record_trade_refuses_unusable_entry_price(bad):
+    # The trades ledger feeds production Kelly sizing: one entry_price of 0
+    # turned a return into +inf and sized every buy at the Kelly cap.
+    store = TransactionsStore(db_url="sqlite:///:memory:")
+    with pytest.raises(ValueError, match="entry_price"):
+        store.record_trade(symbol="AAPL", side="long", entry_ts=datetime(2026, 6, 20),
+                           entry_price=bad, shares=1.0)
+    assert store.open_trades_df().empty and store.closed_trades_df().empty
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf")])
+def test_close_trade_refuses_unusable_exit_price(bad):
+    store = TransactionsStore(db_url="sqlite:///:memory:")
+    tid = store.record_trade(symbol="AAPL", side="long", entry_ts=datetime(2026, 6, 20),
+                             entry_price=100.0, shares=1.0)
+    with pytest.raises(ValueError, match="exit_price"):
+        store.close_trade(tid, exit_ts=datetime(2026, 6, 21), exit_price=bad)
+    assert len(store.open_trades_df()) == 1  # still open, nothing written

@@ -1,6 +1,7 @@
 """SQLAlchemy-backed transactions database for tracking active and closed trades. The backend is resolved through db_config.py (SQLite by default, Postgres/Supabase when DATABASE_URL is set). On a DB-outage it substitutes a read-only offline stub so a connectivity failure can't dead-letter the advisory pipeline."""
 
 import logging
+import math
 import pandas as pd
 from datetime import datetime, timezone
 from typing import Optional, Union
@@ -37,6 +38,23 @@ def _normalize_symbol(symbol) -> str:
     if not isinstance(symbol, str):
         return ""
     return symbol.strip().upper()
+
+
+def _require_positive_finite_price(value, field_name: str) -> float:
+    """``float(value)`` when it is a finite number > 0, else ``ValueError``.
+
+    The ``trades`` ledger feeds production Kelly sizing (``sizing/kelly.py``):
+    one row with a 0.0/NaN/inf price turns a per-trade return into +/-inf
+    and poisons the payoff ratio. Refusing the write (raising, like every
+    other write failure in this store) keeps such a row out entirely.
+    """
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_name} must be a finite number > 0, got {value!r}") from None
+    if not (math.isfinite(f) and f > 0):
+        raise ValueError(f"{field_name} must be a finite number > 0, got {value!r}")
+    return f
 
 
 class TransactionsStore:
@@ -111,7 +129,12 @@ class TransactionsStore:
         ``TransactionsStore`` was constructed against (schema creation for
         ``trades`` must have already happened on that bind -- see
         ``PaperAccountStore``'s bridge-init comment).
+
+        Raises ``ValueError`` (writing nothing) when ``entry_price`` is not a
+        finite number > 0: such a row would poison Kelly sizing.
         """
+        # Refuse a price Kelly cannot use (raises ValueError, writes nothing).
+        entry_price = _require_positive_finite_price(entry_price, "entry_price")
         # Ensure naive datetime for SQL consistency
         naive_entry_ts = entry_ts.replace(tzinfo=None) if entry_ts else datetime.now(timezone.utc).replace(tzinfo=None)
         trade = Trade(
@@ -139,7 +162,13 @@ class TransactionsStore:
 
         ``session``: see ``record_trade``'s docstring -- same externally-
         managed-session contract (caller owns commit/rollback/close).
+
+        Raises ``ValueError`` (writing nothing) for an ``exit_price`` that is
+        not a finite number > 0, for the same Kelly-poisoning reason as
+        ``record_trade``'s entry-price check.
         """
+        exit_price = _require_positive_finite_price(exit_price, "exit_price")
+
         def _apply(s):
             trade = s.query(Trade).filter(Trade.trade_id == trade_id).first()
             if not trade:

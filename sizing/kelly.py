@@ -50,6 +50,45 @@ MIN_TRADES_REQUIRED = 30
 MIN_TRADES_FOR_CONFIDENCE = 50
 
 
+def _clean_trade_returns(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series]:
+    """Side-aware per-trade returns, with unusable rows dropped.
+
+    A row whose ``entry_price`` is not a finite number > 0 cannot yield a
+    return (a 0.0 entry price divides to +/-inf, and one inf average win
+    made ``b`` inf, which ``fractional_kelly`` then turned into the full
+    Kelly cap). Such rows are dropped, as is any row whose computed return
+    is not finite (e.g. a non-finite exit price). Returns the surviving
+    rows and their returns (same index), so callers count ``n`` from the
+    CLEAN sample and the MIN_TRADES gate never counts a poisoned row.
+    """
+    if df is None or df.empty:
+        return df, pd.Series(dtype=float)
+    entry = pd.to_numeric(df["entry_price"], errors="coerce").astype(float)
+    exit_ = pd.to_numeric(df["exit_price"], errors="coerce").astype(float)
+    valid_entry = np.isfinite(entry) & (entry > 0)
+    is_long = df["side"].astype(str).str.lower() == "long"
+    with np.errstate(divide="ignore", invalid="ignore"):
+        raw = np.where(is_long, (exit_ - entry) / entry, (entry - exit_) / entry)
+    ret = pd.Series(raw, index=df.index, dtype=float)
+    keep = valid_entry & np.isfinite(ret)
+    n_dropped = int((~keep).sum())
+    if n_dropped:
+        logger.warning(
+            "kelly: dropped %d closed trade(s) with a non-finite/non-positive entry "
+            "price or a non-finite return before estimating p and b.", n_dropped,
+        )
+    return df[keep], ret[keep]
+
+
+def _finite_or_nan(x: float) -> float:
+    """``x`` when finite, else NaN (an inf payoff ratio is undefined, not huge)."""
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return float("nan")
+    return f if math.isfinite(f) else float("nan")
+
+
 def estimate_win_rate_and_payoff(
     closed_trades_df: pd.DataFrame,
     lookback_trades: int = 100,
@@ -92,7 +131,11 @@ def estimate_win_rate_and_payoff(
         raise ValueError(f"closed_trades_df missing required columns: {sorted(missing_cols)}")
 
     df = closed_trades_df.dropna(subset=["entry_price", "exit_price", "side"]).copy()
+    # Drop unusable rows (bad entry price / non-finite return) BEFORE the
+    # lookback truncation and the MIN_TRADES gate, so n is the clean count.
+    df, ret = _clean_trade_returns(df)
     df = df.sort_values("exit_ts").tail(lookback_trades)
+    ret = ret.loc[df.index]
     n_trades = len(df)
 
     if n_trades < MIN_TRADES_REQUIRED:
@@ -108,14 +151,6 @@ def estimate_win_rate_and_payoff(
             "(< %d for a stable estimate). Proceeding with caution.",
             n_trades, MIN_TRADES_FOR_CONFIDENCE
         )
-
-    is_long = df["side"].str.lower() == "long"
-    ret = np.where(
-        is_long,
-        (df["exit_price"] - df["entry_price"]) / df["entry_price"],
-        (df["entry_price"] - df["exit_price"]) / df["entry_price"],
-    )
-    ret = pd.Series(ret, index=df.index)
 
     wins = ret[ret > 0]
     losses = ret[ret <= 0]
@@ -136,7 +171,7 @@ def estimate_win_rate_and_payoff(
         return p, float("nan"), n_trades
 
     avg_win = float(wins.mean()) if not wins.empty else 0.0
-    b = avg_win / avg_loss
+    b = _finite_or_nan(avg_win / avg_loss)
     return p, b, n_trades
 
 
@@ -161,13 +196,23 @@ def fractional_kelly(p: float, b: float, fraction: float = 0.5, cap: float = 0.2
     Returns
     -------
     float
-        NaN if ``p`` or ``b`` is None/NaN (undefined -- e.g. insufficient
-        trade history), so callers can detect this and fall back to
+        NaN if ``p`` or ``b`` is None/NaN/inf (undefined -- e.g. insufficient
+        trade history or a poisoned sample), or if the Kelly fraction itself
+        comes out non-finite, so callers can detect this and fall back to
         volatility-targeting-only sizing rather than sizing off a
         meaningless estimate. 0.0 if ``b`` is non-positive (a non-positive
         payoff ratio makes full Kelly undefined/negative-definite).
     """
-    if p is None or b is None or (isinstance(p, float) and math.isnan(p)) or (isinstance(b, float) and math.isnan(b)):
+    if p is None or b is None:
+        return float("nan")
+    try:
+        p = float(p)
+        b = float(b)
+    except (TypeError, ValueError):
+        return float("nan")
+    # A non-finite p or b (NaN, or an inf payoff ratio from a poisoned
+    # sample) is undefined, never a sizing input.
+    if not (math.isfinite(p) and math.isfinite(b)):
         return float("nan")
 
     # Degenerate-divisor guard (matches this codebase's std/drawdown-divisor
@@ -185,6 +230,11 @@ def fractional_kelly(p: float, b: float, fraction: float = 0.5, cap: float = 0.2
 
     full_kelly = (p * b - (1.0 - p)) / b
     sized = fraction * full_kelly
+    # NaN would survive max(0.0, min(cap, NaN)) as `cap` (Python's min/max
+    # treat every NaN comparison as False) -- an unknown size must never
+    # read as the full Kelly cap.
+    if not (math.isfinite(full_kelly) and math.isfinite(sized)):
+        return float("nan")
     return max(0.0, min(cap, sized))
 
 
@@ -208,6 +258,10 @@ def estimate_win_rate_and_payoff_per_strategy(
         return float("nan"), float("nan"), 0
 
     strategy_trades = closed_trades_df[closed_trades_df["strategy"] == strategy_id].copy()
+    strategy_trades = strategy_trades.dropna(subset=["entry_price", "exit_price", "side"])
+    # Clean BEFORE counting: a row with a bad entry price or a non-finite
+    # return is not a trade the MIN_TRADES gate may count.
+    strategy_trades, ret = _clean_trade_returns(strategy_trades)
     n_trades = len(strategy_trades)
 
     if n_trades < min_trades:
@@ -216,15 +270,6 @@ def estimate_win_rate_and_payoff_per_strategy(
             f"(< {min_trades} required)."
         )
         return float("nan"), float("nan"), n_trades
-
-    # Calculate returns for these trades
-    is_long = strategy_trades["side"].str.lower() == "long"
-    ret = np.where(
-        is_long,
-        (strategy_trades["exit_price"] - strategy_trades["entry_price"]) / strategy_trades["entry_price"],
-        (strategy_trades["entry_price"] - strategy_trades["exit_price"]) / strategy_trades["entry_price"],
-    )
-    ret = pd.Series(ret)
 
     wins = ret[ret > 0]
     losses = ret[ret <= 0]
@@ -238,7 +283,7 @@ def estimate_win_rate_and_payoff_per_strategy(
         return p, float("nan"), n_trades
 
     avg_win = float(wins.mean())
-    b = avg_win / avg_loss
+    b = _finite_or_nan(avg_win / avg_loss)
     return p, b, n_trades
 
 
@@ -252,17 +297,15 @@ def bootstrap_kelly_confidence(
     if isinstance(closed_trades, pd.DataFrame):
         if closed_trades.empty:
             return float("nan"), float("nan"), float("nan")
-        # Extract returns
-        is_long = closed_trades["side"].str.lower() == "long"
-        returns = np.where(
-            is_long,
-            (closed_trades["exit_price"] - closed_trades["entry_price"]) / closed_trades["entry_price"],
-            (closed_trades["entry_price"] - closed_trades["exit_price"]) / closed_trades["entry_price"],
-        )
+        # Extract returns (unusable rows dropped -- see _clean_trade_returns)
+        _, ret = _clean_trade_returns(closed_trades)
+        returns = ret.to_numpy(dtype=float)
     elif isinstance(closed_trades, pd.Series):
         returns = closed_trades.dropna().values
     else:
         returns = np.asarray(closed_trades)
+    returns = np.asarray(returns, dtype=float)
+    returns = returns[np.isfinite(returns)]
 
     n = len(returns)
     if n == 0:
@@ -346,15 +389,11 @@ def _get_per_strategy_returns(
     if df.empty:
         return None
 
-    is_long = df["side"].str.lower() == "long"
-    returns = np.where(
-        is_long,
-        (df["exit_price"] - df["entry_price"]) / df["entry_price"],
-        (df["entry_price"] - df["exit_price"]) / df["entry_price"],
-    )
+    _, ret = _clean_trade_returns(df)
+    returns = ret.to_numpy(dtype=float)
     if len(returns) == 0:
         return None
-    return returns.astype(float)
+    return returns
 
 
 # =============================================================================

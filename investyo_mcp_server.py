@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -1923,9 +1924,19 @@ def execute_paper_trade(
 
     from transactions_store import TransactionsStore
 
-    store = TransactionsStore()
     symbol_upper = symbol.upper().strip()
     side_lower = side.lower().strip()
+
+    # The trades ledger feeds production Kelly sizing: a 0/NaN/inf price
+    # would poison its payoff ratio, so refuse it before touching the store.
+    try:
+        _price_f = float(price)
+    except (TypeError, ValueError):
+        _price_f = float("nan")
+    if not (math.isfinite(_price_f) and _price_f > 0):
+        return f"Refused paper trade: price must be a finite number > 0, got {price!r}."
+
+    store = TransactionsStore()
 
     if side_lower in ["buy", "long", "sell", "short"]:
         db_side = "long" if side_lower in ["buy", "long"] else "short"
