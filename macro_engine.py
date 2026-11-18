@@ -369,8 +369,13 @@ class MacroEngine:
 
             # Calculate 3-month moving average
             ma3 = unrate_series.rolling(window=3).mean()
-            # Find the minimum ma3 over the previous 12 months
-            min_ma3 = ma3.rolling(window=12).min()
+            # Minimum ma3 over the PREVIOUS 12 months (t-12..t-1), as FRED's
+            # SAHMREALTIME defines it -- shift(1) keeps the current month out
+            # of its own window (2026-11-18 review fix: the unshifted window
+            # t-11..t could never go negative and missed a low exactly 12
+            # months back, understating a rise). Needs 15 monthly rows; fewer
+            # leave the result NaN, which fails closed below.
+            min_ma3 = ma3.shift(1).rolling(window=12).min()
 
             if ma3.empty or min_ma3.empty:
                 return fallback_val, True
@@ -378,7 +383,7 @@ class MacroEngine:
             sahm_indicator = float(ma3.iloc[-1] - min_ma3.iloc[-1])
             if not math.isfinite(sahm_indicator):
                 # An unpublished UNRATE month (NaN, e.g. FRED's '.' for
-                # 2025-10) anywhere in the last ~14 months makes the
+                # 2025-10) anywhere in the last 15 months makes the
                 # windowed indicator NaN. A NaN is not a reading: report the
                 # fallback so the caller fails closed (data_unavailable).
                 logger.warning(
