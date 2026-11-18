@@ -7,6 +7,7 @@ import time
 import urllib.request
 import urllib.error
 from pathlib import Path
+from datetime import date
 from typing import Dict, Any, Optional
 import math
 
@@ -241,7 +242,14 @@ def fetch_companyfacts(cik: str) -> Dict[str, Any]:
         return {}
 
 def extract_latest_fact(us_gaap: Dict[str, Any], fact_name: str, max_date: str) -> Optional[float]:
-    """Extract the latest fact value filed ON OR BEFORE max_date."""
+    """Extract the latest fact value filed ON OR BEFORE max_date.
+
+    Duration-agnostic: it ignores ``start``/``end``, so for a flow fact it can
+    return a 3-month, year-to-date or annual figure depending on the latest
+    filing. ``compute_pit_ratios`` uses :func:`extract_ttm_fact` /
+    :func:`extract_latest_instant` instead; this stays for its other caller
+    (``data/sneqr_quality_facts.py``).
+    """
     if fact_name not in us_gaap:
         return None
 
@@ -272,28 +280,103 @@ def extract_latest_fact(us_gaap: Dict[str, Any], fact_name: str, max_date: str) 
 
     return latest_val
 
+def _as_of_day(max_date: str) -> Optional[date]:
+    """``YYYY-MM-DD`` (or a longer ISO string) -> ``date``; ``None`` if unparseable."""
+    try:
+        return date.fromisoformat(str(max_date).strip()[:10])
+    except ValueError:
+        return None
+
+
+def extract_ttm_fact(facts: Dict[str, Any], fact_name: str, max_date: str, *,
+                     unit: str = "USD") -> Optional[float]:
+    """Trailing-twelve-month value of a FLOW fact (income statement / cash
+    flow: EPS, NetIncomeLoss, Revenues, OperatingIncomeLoss,
+    PaymentsOfDividends, ...) as of ``max_date``.
+
+    Delegates to ``data/fundamentals_crosscheck.py::edgar_flow_ttm`` (the one
+    TTM builder for EDGAR companyfacts): the latest fiscal-year total or the
+    sum of the four latest discrete quarters, whichever ends later, using only
+    points filed on or before ``max_date``. ``None`` -- never a lone quarter
+    or a year-to-date figure -- when neither is complete.
+    """
+    from data.fundamentals_crosscheck import edgar_flow_ttm
+    as_of = _as_of_day(max_date)
+    if as_of is None:
+        return None
+    v, _why = edgar_flow_ttm(facts, fact_name, as_of, unit=unit)
+    return None if v is None else v.value
+
+
+def extract_latest_instant(facts: Dict[str, Any], fact_name: str, max_date: str, *,
+                           unit: str = "USD", namespace: str = "us-gaap") -> Optional[float]:
+    """Latest INSTANT (balance-sheet / cover-page) value of ``fact_name``:
+    the point with the latest ``end`` among those filed on or before
+    ``max_date`` (``data/fundamentals_crosscheck.py::edgar_latest_instant``).
+    ``None`` when absent."""
+    from data.fundamentals_crosscheck import edgar_latest_instant
+    as_of = _as_of_day(max_date)
+    if as_of is None:
+        return None
+    v = edgar_latest_instant(facts, fact_name, as_of, unit=unit, namespace=namespace)
+    return None if v is None else v.value
+
+
 def extract_shares(facts: Dict[str, Any], report_date: str) -> float:
     """Resolve shares outstanding as-of report_date.
 
     Prefers ``dei:EntityCommonStockSharesOutstanding`` (the cover-page fact
     EDGAR filings report shares against); falls back to the us-gaap
-    ``CommonStockSharesOutstanding`` fact when dei is absent. Returns 0.0
-    (never fabricated -- callers already guard `shares > 0` before dividing)
-    when neither is available.
+    ``CommonStockSharesOutstanding`` fact when dei is absent. Both are
+    instants: the latest ``end`` filed on or before ``report_date`` wins.
+    Returns 0.0 (never fabricated -- callers already guard `shares > 0`
+    before dividing) when neither is available.
     """
-    dei = facts.get("facts", {}).get("dei", {})
-    val = extract_latest_fact(dei, "EntityCommonStockSharesOutstanding", report_date)
+    val = extract_latest_instant(facts, "EntityCommonStockSharesOutstanding", report_date,
+                                 unit="shares", namespace="dei")
     if val is not None:
         return float(val)
-    us_gaap = facts.get("facts", {}).get("us-gaap", {})
-    val = extract_latest_fact(us_gaap, "CommonStockSharesOutstanding", report_date)
+    val = extract_latest_instant(facts, "CommonStockSharesOutstanding", report_date,
+                                 unit="shares", namespace="us-gaap")
     if val is not None:
         return float(val)
     return 0.0
 
 
+def _first_ttm(facts: Dict[str, Any], concepts, report_date: str, *, unit: str = "USD"):
+    """``(value, SourceValue)`` for the first concept with a complete TTM."""
+    from data.fundamentals_crosscheck import edgar_flow_ttm
+    as_of = _as_of_day(report_date)
+    if as_of is None:
+        return None, None
+    for c in concepts:
+        v, _why = edgar_flow_ttm(facts, c, as_of, unit=unit)
+        if v is not None:
+            return v.value, v
+    return None, None
+
+
 def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, shares: float) -> Dict[str, float]:
     """Compute fundamental ratios as they would have appeared on report_date.
+
+    Point-in-time: only XBRL points with ``filed <= report_date`` are read, so
+    a later filing (a new quarter or a restatement) never changes the result.
+
+    Period basis (one basis per ratio, never a mix of durations):
+
+    * FLOW facts -- EPS, NetIncomeLoss, OperatingIncomeLoss, Revenues /
+      SalesRevenueNet, PaymentsOfDividends -- are trailing twelve months as of
+      ``report_date`` (latest fiscal-year total, or the sum of the four latest
+      discrete quarters, whichever ends later). Before 2026-11-18 the point
+      with the latest ``filed`` date was used whatever its duration, so a
+      10-Q's 3-month EPS gave a PE 4x too high and the dividend yield
+      sawtoothed Q1/Q2/Q3/10-K (1%/2%/3%/4%) on year-to-date cash flows.
+    * INSTANT facts -- StockholdersEquity, LongTermDebt, AssetsCurrent,
+      LiabilitiesCurrent -- are the latest balance-sheet value.
+    * ``operating_margin`` needs OperatingIncomeLoss and revenue TTMs ending on
+      the SAME date; otherwise NaN.
+    * ``debt_to_equity`` is a plain ratio (1.5, not 150), matching the live
+      ``fundamentals_history`` writer (``historical_store._raw_to_typed_fundamentals``).
 
     ``current_ratio`` (AssetsCurrent / LiabilitiesCurrent) is included here
     for completeness -- it is not one of HistoricalStore.get_fundamentals_asof's
@@ -318,29 +401,23 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
     if not us_gaap:
         return out
 
-    eps = extract_latest_fact(us_gaap, "EarningsPerShareDiluted", report_date)
-    if eps is None:
-        eps = extract_latest_fact(us_gaap, "EarningsPerShareBasic", report_date)
+    eps, _ = _first_ttm(facts, ("EarningsPerShareDiluted", "EarningsPerShareBasic"),
+                        report_date, unit="USD/shares")
+    net_income, _ = _first_ttm(facts, ("NetIncomeLoss",), report_date)
+    op_income, op_sv = _first_ttm(facts, ("OperatingIncomeLoss",), report_date)
+    revenue, rev_sv = _first_ttm(facts, ("Revenues", "SalesRevenueNet"), report_date)
+    dividends, _ = _first_ttm(facts, ("PaymentsOfDividends", "PaymentsOfDividendsCommonStock"),
+                              report_date)
 
-    equity = extract_latest_fact(us_gaap, "StockholdersEquity", report_date)
-    net_income = extract_latest_fact(us_gaap, "NetIncomeLoss", report_date)
-    op_income = extract_latest_fact(us_gaap, "OperatingIncomeLoss", report_date)
-    revenue = extract_latest_fact(us_gaap, "Revenues", report_date)
-    if revenue is None:
-        revenue = extract_latest_fact(us_gaap, "SalesRevenueNet", report_date)
-
-    dividends = extract_latest_fact(us_gaap, "PaymentsOfDividends", report_date)
-    if dividends is None:
-        dividends = extract_latest_fact(us_gaap, "PaymentsOfDividendsCommonStock", report_date)
-
+    equity = extract_latest_instant(facts, "StockholdersEquity", report_date)
     # debt stays None (never fabricated to 0.0) when the LongTermDebt fact is
     # simply absent -- "fact missing" must stay distinguishable from
     # "verified zero debt" (CONSTRAINT #4). debt_to_equity below already
     # guards `debt is not None` before computing.
-    debt = extract_latest_fact(us_gaap, "LongTermDebt", report_date)
+    debt = extract_latest_instant(facts, "LongTermDebt", report_date)
 
-    current_assets = extract_latest_fact(us_gaap, "AssetsCurrent", report_date)
-    current_liabilities = extract_latest_fact(us_gaap, "LiabilitiesCurrent", report_date)
+    current_assets = extract_latest_instant(facts, "AssetsCurrent", report_date)
+    current_liabilities = extract_latest_instant(facts, "LiabilitiesCurrent", report_date)
 
     if eps is not None:
         out["eps"] = float(eps)
@@ -358,16 +435,17 @@ def compute_pit_ratios(facts: Dict[str, Any], report_date: str, price: float, sh
     if np.isfinite(price) and price > 0 and shares > 0:
         out["market_cap"] = price * shares
 
-    if dividends is not None and out["market_cap"] is not _NAN and out["market_cap"] > 0:
-        # dividends paid is total dollar amount over the period (usually annual if 10-K).
-        # We assume it's annual total dividend paid if we take the latest.
+    if dividends is not None and np.isfinite(out["market_cap"]) and out["market_cap"] > 0:
+        # TTM dividends paid (aggregate dollars) / market cap == per-share
+        # TTM dividend / price, as a FRACTION.
         out["dividend_yield"] = float(dividends) / out["market_cap"]
 
-    if op_income is not None and revenue is not None and float(revenue) > 0:
+    if (op_income is not None and revenue is not None and float(revenue) > 0
+            and op_sv.period_end == rev_sv.period_end):
         out["operating_margin"] = float(op_income) / float(revenue)
 
     if debt is not None and equity is not None and float(equity) > 0:
-        out["debt_to_equity"] = (float(debt) / float(equity)) * 100.0
+        out["debt_to_equity"] = float(debt) / float(equity)
 
     if current_assets is not None and current_liabilities is not None and float(current_liabilities) > 0:
         out["current_ratio"] = float(current_assets) / float(current_liabilities)

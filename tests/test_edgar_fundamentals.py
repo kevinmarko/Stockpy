@@ -38,19 +38,29 @@ def test_extract_latest_fact():
     assert edgar_fundamentals.extract_latest_fact(us_gaap, "EarningsPerShareBasic", "2020-02-01") == 1.5
     assert edgar_fundamentals.extract_latest_fact(us_gaap, "EarningsPerShareBasic", "2020-05-01") == 2.0
 
+def _fy(val, filed="2020-01-15", start="2019-01-01", end="2019-12-31"):
+    """A fiscal-year (10-K) duration point."""
+    return {"val": val, "start": start, "end": end, "filed": filed, "form": "10-K", "fp": "FY"}
+
+
+def _inst(val, filed="2020-01-15", end="2019-12-31"):
+    """A balance-sheet instant point."""
+    return {"val": val, "end": end, "filed": filed}
+
+
 def test_compute_pit_ratios():
     facts = {
         "facts": {
             "us-gaap": {
-                "EarningsPerShareBasic": {"units": {"USD/shares": [{"val": 5.0, "filed": "2020-01-15"}]}},
-                "StockholdersEquity": {"units": {"USD": [{"val": 100000.0, "filed": "2020-01-15"}]}},
-                "NetIncomeLoss": {"units": {"USD": [{"val": 15000.0, "filed": "2020-01-15"}]}},
-                "Revenues": {"units": {"USD": [{"val": 50000.0, "filed": "2020-01-15"}]}},
-                "OperatingIncomeLoss": {"units": {"USD": [{"val": 10000.0, "filed": "2020-01-15"}]}},
-                "PaymentsOfDividends": {"units": {"USD": [{"val": 2000.0, "filed": "2020-01-15"}]}},
-                "LongTermDebt": {"units": {"USD": [{"val": 50000.0, "filed": "2020-01-15"}]}},
-                "AssetsCurrent": {"units": {"USD": [{"val": 30000.0, "filed": "2020-01-15"}]}},
-                "LiabilitiesCurrent": {"units": {"USD": [{"val": 20000.0, "filed": "2020-01-15"}]}},
+                "EarningsPerShareBasic": {"units": {"USD/shares": [_fy(5.0)]}},
+                "StockholdersEquity": {"units": {"USD": [_inst(100000.0)]}},
+                "NetIncomeLoss": {"units": {"USD": [_fy(15000.0)]}},
+                "Revenues": {"units": {"USD": [_fy(50000.0)]}},
+                "OperatingIncomeLoss": {"units": {"USD": [_fy(10000.0)]}},
+                "PaymentsOfDividends": {"units": {"USD": [_fy(2000.0)]}},
+                "LongTermDebt": {"units": {"USD": [_inst(50000.0)]}},
+                "AssetsCurrent": {"units": {"USD": [_inst(30000.0)]}},
+                "LiabilitiesCurrent": {"units": {"USD": [_inst(20000.0)]}},
             }
         }
     }
@@ -77,8 +87,9 @@ def test_compute_pit_ratios():
     # operating_margin = 10000 / 50000 = 0.2
     assert out["operating_margin"] == 0.2
     
-    # debt_to_equity = (50000 / 100000) * 100 = 50.0
-    assert out["debt_to_equity"] == 50.0
+    # debt_to_equity = 50000 / 100000 = 0.5 -- a plain ratio, NOT x100,
+    # matching historical_store._raw_to_typed_fundamentals (the live writer).
+    assert out["debt_to_equity"] == 0.5
 
     # current_ratio = 30000 / 20000 = 1.5
     assert out["current_ratio"] == 1.5
@@ -91,7 +102,7 @@ def test_compute_pit_ratios_missing_debt_fact_is_nan_not_zero():
     facts = {
         "facts": {
             "us-gaap": {
-                "StockholdersEquity": {"units": {"USD": [{"val": 100000.0, "filed": "2020-01-15"}]}},
+                "StockholdersEquity": {"units": {"USD": [_inst(100000.0)]}},
                 # No "LongTermDebt" key at all.
             }
         }
@@ -108,7 +119,7 @@ def test_compute_pit_ratios_missing_current_liabilities_is_nan_not_fabricated():
     facts = {
         "facts": {
             "us-gaap": {
-                "AssetsCurrent": {"units": {"USD": [{"val": 30000.0, "filed": "2020-01-15"}]}},
+                "AssetsCurrent": {"units": {"USD": [_inst(30000.0)]}},
             }
         }
     }
@@ -121,12 +132,12 @@ def test_extract_shares_prefers_dei_falls_back_to_us_gaap():
         "facts": {
             "dei": {
                 "EntityCommonStockSharesOutstanding": {
-                    "units": {"shares": [{"val": 5_000_000.0, "filed": "2020-01-15"}]}
+                    "units": {"shares": [{"val": 5_000_000.0, "end": "2020-01-10", "filed": "2020-01-15"}]}
                 }
             },
             "us-gaap": {
                 "CommonStockSharesOutstanding": {
-                    "units": {"shares": [{"val": 9_999.0, "filed": "2020-01-15"}]}
+                    "units": {"shares": [{"val": 9_999.0, "end": "2019-12-31", "filed": "2020-01-15"}]}
                 }
             },
         }
@@ -138,7 +149,7 @@ def test_extract_shares_prefers_dei_falls_back_to_us_gaap():
         "facts": {
             "us-gaap": {
                 "CommonStockSharesOutstanding": {
-                    "units": {"shares": [{"val": 9_999.0, "filed": "2020-01-15"}]}
+                    "units": {"shares": [{"val": 9_999.0, "end": "2019-12-31", "filed": "2020-01-15"}]}
                 }
             }
         }
@@ -151,60 +162,233 @@ def test_extract_shares_neither_present_returns_zero_not_fabricated():
 
 
 class TestScaleRuleParityWithYahooFundamentals:
-    """data/edgar_fundamentals.py independently reimplements (rather than
-    imports) data/yahoo_fundamentals.py's two scale-critical conventions --
-    dividendYield as a FRACTION, debtToEquity x100 -- because the two
-    modules' input shapes are fundamentally different (raw EDGAR XBRL facts
-    vs. yfinance-shaped statement DataFrames), so literal code sharing isn't
-    practical. This test pins that the two independent implementations stay
-    numerically consistent: if either file's formula ever drifts from the
-    other, this breaks loudly instead of silently diverging.
+    """data/edgar_fundamentals.py and data/yahoo_fundamentals.py compute the
+    same ratios from fundamentally different inputs (raw EDGAR XBRL facts vs.
+    yfinance-shaped statement DataFrames), so literal code sharing isn't
+    practical. These tests pin that both land on the SAME stored scale in
+    ``fundamentals_history``:
+
+    * dividend yield -- a FRACTION on both sides;
+    * debt_to_equity -- a plain ratio (1.5). Yahoo emits it x100 (150.0) and
+      the live writer ``historical_store._raw_to_typed_fundamentals`` divides
+      by 100 before storing; EDGAR writes the plain ratio directly. (Before
+      2026-11-18 EDGAR stored x100, and this test compared it against Yahoo's
+      RAW x100 key -- pinning the mismatch instead of catching it.)
 
     Uses tests/test_yahoo_fundamentals.py's own base_kwargs() fixture
     (equity=1000, total_debt=1500, price=150, shares=100) so both sides are
     fed genuinely equivalent underlying financials.
     """
 
-    def test_debt_to_equity_matches(self):
+    def test_debt_to_equity_matches_stored_scale(self):
+        from data.historical_store import _raw_to_typed_fundamentals
+
         yahoo_out = compute_fundamentals(**_yahoo_base_kwargs())
+        yahoo_stored = _raw_to_typed_fundamentals(yahoo_out)["debt_to_equity"]
 
         facts = {
             "facts": {
                 "us-gaap": {
-                    "StockholdersEquity": {"units": {"USD": [{"val": 1000.0, "filed": "2025-12-31"}]}},
-                    "LongTermDebt": {"units": {"USD": [{"val": 1500.0, "filed": "2025-12-31"}]}},
+                    "StockholdersEquity": {"units": {"USD": [_inst(1000.0, filed="2026-02-10", end="2025-12-31")]}},
+                    "LongTermDebt": {"units": {"USD": [_inst(1500.0, filed="2026-02-10", end="2025-12-31")]}},
                 }
             }
         }
-        edgar_out = edgar_fundamentals.compute_pit_ratios(facts, "2025-12-31", price=150.0, shares=100.0)
+        edgar_out = edgar_fundamentals.compute_pit_ratios(facts, "2026-02-10", price=150.0, shares=100.0)
 
-        assert yahoo_out["debtToEquity"] == pytest.approx(150.0, abs=1e-6)
-        assert edgar_out["debt_to_equity"] == pytest.approx(150.0, abs=1e-6)
-        assert edgar_out["debt_to_equity"] == pytest.approx(yahoo_out["debtToEquity"], abs=1e-6)
+        assert yahoo_out["debtToEquity"] == pytest.approx(150.0, abs=1e-6)   # raw yfinance-style x100
+        assert yahoo_stored == pytest.approx(1.5, abs=1e-9)                  # what the store keeps
+        assert edgar_out["debt_to_equity"] == pytest.approx(1.5, abs=1e-9)   # 1500 / 1000
+        assert edgar_out["debt_to_equity"] == pytest.approx(yahoo_stored, abs=1e-9)
 
     def test_dividend_yield_matches(self):
         """base_kwargs() pays $4.00/share/yr at price $150 -> yahoo fraction
-        4/150. EDGAR reports the AGGREGATE dollar amount (100 shares *
-        $4.00 = $400 total) against market_cap (150*100=15000) -- the same
-        ratio via a different but mathematically equivalent path
+        4/150. EDGAR reports the AGGREGATE fiscal-year dollar amount (100
+        shares * $4.00 = $400 total) against market_cap (150*100=15000) -- the
+        same ratio via a different but mathematically equivalent path
         (total_dividends/market_cap == per_share_dividends/price)."""
         yahoo_out = compute_fundamentals(**_yahoo_base_kwargs())
 
         facts = {
             "facts": {
                 "us-gaap": {
-                    "PaymentsOfDividends": {"units": {"USD": [{"val": 400.0, "filed": "2025-12-31"}]}},
+                    "PaymentsOfDividends": {"units": {"USD": [
+                        _fy(400.0, filed="2026-02-10", start="2025-01-01", end="2025-12-31")]}},
                 }
             }
         }
-        edgar_out = edgar_fundamentals.compute_pit_ratios(facts, "2025-12-31", price=150.0, shares=100.0)
+        edgar_out = edgar_fundamentals.compute_pit_ratios(facts, "2026-02-10", price=150.0, shares=100.0)
 
         assert yahoo_out["dividendYield"] == pytest.approx(4.0 / 150.0, abs=1e-6)
         assert edgar_out["dividend_yield"] == pytest.approx(4.0 / 150.0, abs=1e-6)
         assert edgar_out["dividend_yield"] == pytest.approx(yahoo_out["dividendYield"], abs=1e-6)
-        # Guard against the wrong (×100) scaling explicitly, matching
+        # Guard against the wrong (x100) scaling explicitly, matching
         # TestScaleRules.test_dividend_yield_is_a_fraction's own guard.
         assert edgar_out["dividend_yield"] < 1.0
+
+
+# --------------------------------------------------------------------------- #
+# Period basis: flow facts are TTM, instants are the latest balance sheet.
+# --------------------------------------------------------------------------- #
+
+def _q(val, start, end, filed, fp, form="10-Q"):
+    return {"val": val, "start": start, "end": end, "filed": filed, "fp": fp, "form": form}
+
+
+def _calendar_year_facts():
+    """A calendar-year filer through Q1 2025, as companyfacts lays it out:
+    each 10-Q tags its 3-month figure AND the year-to-date figure; each 10-K
+    the fiscal-year total. Quarterly diluted EPS 1.50 (TTM 6.00); quarterly
+    dividends paid $1,000 (cash flow is YTD-only: 1,000 / 2,000 / 3,000; FY 4,000)."""
+    eps = [
+        _q(1.5, "2024-01-01", "2024-03-31", "2024-05-01", "Q1"),
+        _q(1.5, "2024-04-01", "2024-06-30", "2024-08-01", "Q2"),
+        _q(3.0, "2024-01-01", "2024-06-30", "2024-08-01", "Q2"),     # YTD 6M
+        _q(1.5, "2024-07-01", "2024-09-30", "2024-11-01", "Q3"),
+        _q(4.5, "2024-01-01", "2024-09-30", "2024-11-01", "Q3"),     # YTD 9M
+        _q(6.0, "2024-01-01", "2024-12-31", "2025-02-15", "FY", form="10-K"),
+        _q(1.5, "2025-01-01", "2025-03-31", "2025-05-01", "Q1"),
+    ]
+    div = [
+        _q(1000.0, "2024-01-01", "2024-03-31", "2024-05-01", "Q1"),
+        _q(2000.0, "2024-01-01", "2024-06-30", "2024-08-01", "Q2"),
+        _q(3000.0, "2024-01-01", "2024-09-30", "2024-11-01", "Q3"),
+        _q(4000.0, "2024-01-01", "2024-12-31", "2025-02-15", "FY", form="10-K"),
+        _q(1000.0, "2025-01-01", "2025-03-31", "2025-05-01", "Q1"),
+    ]
+    return {"facts": {"us-gaap": {
+        "EarningsPerShareDiluted": {"units": {"USD/shares": eps}},
+        "PaymentsOfDividends": {"units": {"USD": div}},
+    }}}
+
+
+class TestFlowFactsAreTTM:
+    PRICE, SHARES = 100.0, 1000.0   # market cap 100,000
+
+    def _out(self, facts, as_of):
+        return edgar_fundamentals.compute_pit_ratios(facts, as_of, self.PRICE, self.SHARES)
+
+    def test_pe_uses_ttm_eps_not_the_latest_quarter(self):
+        # Filed 2024-11-01 (Q3 10-Q): no full year yet and only Q1..Q3 -> no
+        # complete TTM. The old code returned the latest-filed point (a 1.50
+        # quarter or the 4.50 YTD) -> PE 66.7 or 22.2. Honest answer: NaN.
+        out = self._out(_calendar_year_facts(), "2024-11-01")
+        assert math.isnan(out["eps"]) and math.isnan(out["pe_ratio"])
+        # After the 10-K: FY EPS 6.00 -> PE 100 / 6 = 16.67 (not 100 / 1.5 = 66.7).
+        out = self._out(_calendar_year_facts(), "2025-02-15")
+        assert out["eps"] == pytest.approx(6.0)
+        assert out["pe_ratio"] == pytest.approx(100.0 / 6.0)
+        # After Q1 2025: TTM = Q2 + Q3 2024 + derived Q4 (6.0 - 4.5 = 1.5) + Q1 2025 = 6.0.
+        out = self._out(_calendar_year_facts(), "2025-05-01")
+        assert out["eps"] == pytest.approx(6.0)
+        assert out["pe_ratio"] == pytest.approx(16.6667, abs=1e-3)
+
+    def test_ttm_quarters_win_when_they_end_after_the_fiscal_year(self):
+        # Change Q1 2025 EPS to 2.50: TTM = 1.5 + 1.5 + 1.5 + 2.5 = 7.0 (ends
+        # 2025-03-31, later than the FY ending 2024-12-31) -> PE 100 / 7.
+        facts = _calendar_year_facts()
+        facts["facts"]["us-gaap"]["EarningsPerShareDiluted"]["units"]["USD/shares"][-1]["val"] = 2.5
+        out = self._out(facts, "2025-05-01")
+        assert out["eps"] == pytest.approx(7.0)
+        assert out["pe_ratio"] == pytest.approx(100.0 / 7.0)
+
+    def test_dividend_yield_no_ytd_sawtooth(self):
+        # The old code read the latest-filed YTD figure: 1%, 2%, 3%, 4% across
+        # Q1/Q2/Q3/10-K. Year-to-date points are never a TTM, so before the
+        # first 10-K the yield is NaN; from the 10-K on it is 4,000 / 100,000 = 4%.
+        for as_of in ("2024-05-01", "2024-08-01", "2024-11-01"):
+            assert math.isnan(self._out(_calendar_year_facts(), as_of)["dividend_yield"]), as_of
+        assert self._out(_calendar_year_facts(), "2025-02-15")["dividend_yield"] == pytest.approx(0.04)
+        # Q1 2025 10-Q: discrete Q1 = 1,000 but Q2/Q3 2024 have no discrete
+        # quarter (cash-flow YTD only) -> no 4-quarter chain; the latest FY
+        # (4%) is still the newest complete TTM. The old code read Q1's 1%.
+        assert self._out(_calendar_year_facts(), "2025-05-01")["dividend_yield"] == pytest.approx(0.04)
+
+    def test_points_filed_after_max_date_never_change_the_result(self):
+        """Perturbation (lookahead) test: adding or restating points filed
+        AFTER max_date must leave every ratio bit-identical."""
+        as_of = "2025-02-15"
+        base = self._out(_calendar_year_facts(), as_of)
+        perturbed = _calendar_year_facts()
+        gaap = perturbed["facts"]["us-gaap"]
+        # A restatement of the FY 2024 figures and a brand-new quarter, both
+        # filed one day after max_date.
+        gaap["EarningsPerShareDiluted"]["units"]["USD/shares"] += [
+            _q(999.0, "2024-01-01", "2024-12-31", "2025-02-16", "FY", form="10-K/A"),
+            _q(-50.0, "2025-01-01", "2025-03-31", "2025-02-16", "Q1"),
+        ]
+        gaap["PaymentsOfDividends"]["units"]["USD"].append(
+            _q(1e9, "2024-01-01", "2024-12-31", "2025-02-16", "FY", form="10-K/A"))
+        gaap["StockholdersEquity"] = {"units": {"USD": [_inst(1.0, filed="2025-02-16", end="2024-12-31")]}}
+        after = self._out(perturbed, as_of)
+        for k, v in base.items():
+            assert (math.isnan(v) and math.isnan(after[k])) or v == after[k], k
+        # ...while the same perturbation IS visible once max_date reaches it:
+        # TTM now ends 2025-03-31 = Q2 1.5 + Q3 1.5 + derived Q4 (999 - 4.5)
+        # + Q1 (-50) = 947.5.
+        assert self._out(perturbed, "2025-02-16")["eps"] == pytest.approx(947.5)
+
+    def test_roe_and_operating_margin_use_ttm(self):
+        facts = {"facts": {"us-gaap": {
+            # FY 2024 10-K, then a Q1 2025 10-Q whose 3-month NI is 500.
+            "NetIncomeLoss": {"units": {"USD": [
+                _fy(8000.0, filed="2025-02-15", start="2024-01-01", end="2024-12-31"),
+                _q(500.0, "2025-01-01", "2025-03-31", "2025-05-01", "Q1"),
+            ]}},
+            "OperatingIncomeLoss": {"units": {"USD": [
+                _fy(10000.0, filed="2025-02-15", start="2024-01-01", end="2024-12-31"),
+                _q(900.0, "2025-01-01", "2025-03-31", "2025-05-01", "Q1"),
+            ]}},
+            "Revenues": {"units": {"USD": [
+                _fy(50000.0, filed="2025-02-15", start="2024-01-01", end="2024-12-31"),
+                _q(3000.0, "2025-01-01", "2025-03-31", "2025-05-01", "Q1"),
+            ]}},
+            "StockholdersEquity": {"units": {"USD": [
+                _inst(50000.0, filed="2025-05-01", end="2025-03-31"),   # current balance sheet
+                _inst(40000.0, filed="2025-05-01", end="2024-12-31"),   # 10-Q comparative
+            ]}},
+        }}}
+        out = self._out(facts, "2025-05-01")
+        # Old: NI 500 / equity 40,000 (last-listed same-day point) = 1.25%.
+        # New: FY NI 8,000 / latest equity 50,000 = 0.16.
+        assert out["roe"] == pytest.approx(8000.0 / 50000.0)
+        # Old: 900 / 3,000 = 30%. New: FY 10,000 / 50,000 = 20%.
+        assert out["operating_margin"] == pytest.approx(0.20)
+
+    def test_operating_margin_nan_when_periods_differ(self):
+        facts = {"facts": {"us-gaap": {
+            "OperatingIncomeLoss": {"units": {"USD": [
+                _fy(10000.0, filed="2025-02-15", start="2024-01-01", end="2024-12-31")]}},
+            "Revenues": {"units": {"USD": [
+                _fy(50000.0, filed="2024-02-15", start="2023-01-01", end="2023-12-31")]}},
+        }}}
+        assert math.isnan(self._out(facts, "2025-05-01")["operating_margin"])
+
+    def test_quarter_only_history_is_nan_not_a_lone_quarter(self):
+        facts = {"facts": {"us-gaap": {"EarningsPerShareDiluted": {"units": {"USD/shares": [
+            _q(1.5, "2025-01-01", "2025-03-31", "2025-05-01", "Q1")]}}}}}
+        out = self._out(facts, "2025-05-01")
+        assert math.isnan(out["eps"]) and math.isnan(out["pe_ratio"])
+
+
+class TestInstantFacts:
+    def test_latest_end_wins_over_same_day_comparative(self):
+        # A 10-Q carries the current balance sheet AND the prior year-end
+        # comparative, both with the same `filed` date; list order must not
+        # decide. Current (2025-03-31) 50,000 beats comparative 40,000.
+        current = _inst(50000.0, filed="2025-05-01", end="2025-03-31")
+        comparative = _inst(40000.0, filed="2025-05-01", end="2024-12-31")
+        for pts in ([current, comparative], [comparative, current]):
+            facts = {"facts": {"us-gaap": {"StockholdersEquity": {"units": {"USD": pts}}}}}
+            assert edgar_fundamentals.extract_latest_instant(
+                facts, "StockholdersEquity", "2025-05-01") == 50000.0
+
+    def test_restatement_of_same_date_replaces_original_only_once_filed(self):
+        pts = [_inst(50000.0, filed="2025-05-01", end="2025-03-31"),
+               _inst(52000.0, filed="2025-08-01", end="2025-03-31")]
+        facts = {"facts": {"us-gaap": {"StockholdersEquity": {"units": {"USD": pts}}}}}
+        assert edgar_fundamentals.extract_latest_instant(facts, "StockholdersEquity", "2025-06-01") == 50000.0
+        assert edgar_fundamentals.extract_latest_instant(facts, "StockholdersEquity", "2025-08-01") == 52000.0
 
 
 def test_fetch_companyfacts(monkeypatch):
