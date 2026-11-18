@@ -3994,21 +3994,30 @@ class HistoricalStore:
                     )
                 self._record_scale_check(symbol)
                 return self._mark_if_behind(
-                    self._read_from_db(symbol, lookback_days), symbol, now_et,
+                    self._mark_if_partial(
+                        self._read_from_db(symbol, lookback_days), symbol, now_et
+                    ),
+                    symbol, now_et,
                     behind=topup_due,
                     reason="the bars provider returned no bar for the missing session(s)",
                 )
             if drift is not None:
                 gap, gap_date = drift
+                # Size the re-backfill to the whole stored span (as the deep
+                # scale check does): it replaces ALL of the symbol's rows, so a
+                # plain BARS_BACKFILL_DAYS fetch would drop stored history older
+                # than that window, which long-lookback readers (750+ calendar
+                # days) still use.
+                rebackfill_bars = self._scale_check_bars(symbol, today, backfill_bars)
                 logger.warning(
                     "HistoricalStore: %s stored Close differs from the provider's "
                     "by %.3f%% on %s (tolerance %.3f%%): the vendor re-adjusted "
                     "its history (split or ex-dividend). Re-backfilling %d bars "
                     "instead of splicing the top-up onto old-scale rows.",
                     symbol, gap * 100.0, gap_date,
-                    _ADJUSTMENT_DRIFT_TOLERANCE * 100.0, backfill_bars,
+                    _ADJUSTMENT_DRIFT_TOLERANCE * 100.0, rebackfill_bars,
                 )
-                if self._rebackfill_bars(symbol, backfill_bars, provider):
+                if self._rebackfill_bars(symbol, rebackfill_bars, provider):
                     # Every stored row now shares the vendor's current scale.
                     self._record_scale_check(symbol)
                     return self._mark_if_behind(

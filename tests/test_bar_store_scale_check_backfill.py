@@ -341,7 +341,9 @@ class TestCheckVersionAndBookkeeping:
         _pin(monkeypatch, "2026-11-18", 17, 30)
         store.get_bars("RBCK", lookback_days=_WIDE, provider=vendor)
 
-        assert vendor.calls[1] < 30 and vendor.calls[2] == _backfill_bars()
+        # Short top-up, then a re-backfill sized to the whole stored span (never
+        # less than one BARS_BACKFILL_DAYS fetch).
+        assert vendor.calls[1] < 30 and vendor.calls[2] >= _backfill_bars()
         assert _check_rows(db)["RBCK"][1] != first_checked_at
 
     def test_lookup_error_skips_the_deep_check_without_crashing(self, tmp_path, monkeypatch):
@@ -372,3 +374,37 @@ class TestCheckVersionAndBookkeeping:
         with sqlite3.connect(db) as conn:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(price_bars_scale_check)")]
         assert cols == ["symbol", "version", "checked_at"]
+
+
+class TestDriftRebackfillKeepsLongHistory:
+    """A CHECKED symbol whose vendor re-adjusts (a new split) is re-backfilled
+    by the short-window drift path, which replaces ALL its rows. The
+    re-backfill is sized to the whole stored span (``_scale_check_bars``), not
+    one ``BARS_BACKFILL_DAYS`` fetch, so a history longer than that window is
+    not cut back to it."""
+
+    def test_new_split_on_a_long_checked_history_keeps_the_older_rows(self, tmp_path, monkeypatch):
+        db, store = _new_store(tmp_path)
+        n_hist = _backfill_bars() + 250
+        vendor = _SessionVendor(end="2026-11-13")
+        _pin(monkeypatch, "2026-11-13", 17, 30)
+        store._upsert_bars("SPLT", vendor.get_intraday_bars("SPLT", n_hist), source="yfinance")
+        store._record_scale_check("SPLT")
+        first_before = _db_rows(db, "SPLT")["date"].iloc[0]
+        vendor.calls.clear()
+
+        # A 2:1 split on 2026-11-16: the vendor halves every earlier price.
+        vendor.factor = lambda d: 0.5 if pd.Timestamp(d) < pd.Timestamp("2026-11-16") else 1.0
+        vendor.end = pd.Timestamp("2026-11-18")
+        _pin(monkeypatch, "2026-11-18", 17, 30)
+        store.get_bars("SPLT", lookback_days=_WIDE, provider=vendor)
+
+        # Short top-up first (checked symbol), then one re-backfill sized to the
+        # whole stored span.
+        assert len(vendor.calls) == 2
+        assert vendor.calls[0] < _backfill_bars()
+        assert vendor.calls[1] >= n_hist
+        stored = _db_rows(db, "SPLT")
+        assert stored["date"].iloc[0] <= first_before
+        for d, c in zip(stored["date"], stored["close"]):
+            assert c == pytest.approx(vendor.close_on(d)), d
