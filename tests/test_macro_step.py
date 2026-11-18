@@ -87,10 +87,13 @@ class _FakeEngineWithFred:
         self.fred = fred
 
 
-def _make_ctx(macro_raw, macro_engine, market=None) -> RunContext:
+def _make_ctx(macro_raw, macro_engine, market=None, fabricated_keys=frozenset()) -> RunContext:
     """Minimal RunContext exercising only MacroStep.run()'s macro
-    DTO construction -- symbols=[] keeps every downstream engine untouched."""
-    return RunContext(
+    DTO construction -- symbols=[] keeps every downstream engine untouched.
+
+    ``fabricated_keys`` is the captured provenance; ``frozenset()`` asserts
+    measured data. ``None`` captures nothing (MacroStep then fails closed)."""
+    ctx = RunContext(
         force_account=False,
         started_at=datetime.now(timezone.utc),
         watchlist_file="watchlist.txt",
@@ -107,9 +110,20 @@ def _make_ctx(macro_raw, macro_engine, market=None) -> RunContext:
         macro_raw=macro_raw,
         engine_context=EngineContext(macro_engine=macro_engine),
     )
+    if fabricated_keys is not None:
+        ctx.context_extras["macro_raw_fabricated_keys"] = fabricated_keys
+    return ctx
 
 
 class TestMacroStepMacroDataUnavailable:
+    def test_no_captured_fabricated_keys_fails_closed(self):
+        fred = _FakeFred(series_map={"SAHMREALTIME": _monthly([0.1, 0.2, 0.15])})
+        me = MacroEngine(data_engine=_FakeEngineWithFred(fred))
+        macro_raw = {"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.0, "VIXCLS": 16.0}
+        ctx = _make_ctx(macro_raw, me, fabricated_keys=None)
+        MacroStep().run(ctx)
+        assert ctx.macro_dto.data_unavailable is True
+
     def test_healthy_macro_raw_and_real_sahm_reading_is_available(self):
         """The byte-identical-when-healthy regression guard: a fully populated
         macro_raw plus a real (non-fallback) Sahm reading must NOT set

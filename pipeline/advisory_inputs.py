@@ -700,6 +700,7 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
             hmm_risk_on_probability=hmm_prob,
             hmm_regime_state=hmm_state,
             data_unavailable=data_unavailable,
+            sahm_used_fallback=bool(sahm_used_fallback),
             hmm_data_as_of=hmm_data_as_of,
             macro_data_as_of=macro_data_as_of,
         )

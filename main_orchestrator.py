@@ -655,9 +655,11 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
     ``macro_raw_fabricated_keys`` is the set of ``macro_raw`` keys holding a
     hardcoded placeholder, captured with the data by ``fetch_all_data_async``
     (``macro_report``). ``MacroStep`` runs on the inner ``RunContext`` and
-    prefers it over (never) reading ``last_macro_raw_fabricated_keys`` off the shared
+    uses it instead of reading ``last_macro_raw_fabricated_keys`` off the shared
     engine, which another fetch may have overwritten since. ``None`` (a direct
-    caller) keeps the engine-attribute read.
+    caller that captured nothing) leaves the provenance unknown, and
+    ``MacroStep`` fails closed on that: every macro key is treated as
+    fabricated. Pass ``frozenset()`` to assert the data is measured.
     """
     from pipeline.context import RunContext
     from pipeline.runner import PipelineRunner

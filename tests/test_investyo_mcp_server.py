@@ -3052,6 +3052,20 @@ class TestTriggerMacroEngineKillSwitchActive:
         assert payload["kill_switch_active"] is True
         assert payload["data_unavailable"] is True
 
+    def test_fallback_sahm_and_fabricated_values_are_null_not_placeholders(self, monkeypatch):
+        payload = self._run(
+            monkeypatch,
+            macro_raw={"T10Y2Y": 0.5, "BAMLH0A0HYM2": 3.5, "UNRATE": 3.8, "VIXCLS": 15.0},
+            fabricated_keys=frozenset({"VIXCLS", "BAMLH0A0HYM2"}),
+            sahm_val=0.0,
+            sahm_used_fallback=True,
+        )
+        assert payload["data_unavailable"] is True
+        assert payload["sahm_rule"] is None
+        assert payload["vix"] is None
+        assert payload["high_yield_oas"] is None
+        assert payload["yield_curve"] == pytest.approx(0.5)
+
     def test_missing_macro_key_reports_kill_switch_active(self, monkeypatch):
         payload = self._run(monkeypatch, macro_raw={})
         assert payload["kill_switch_active"] is True

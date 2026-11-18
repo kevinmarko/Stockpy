@@ -32,10 +32,13 @@ class _EngineStub:
     def _calculate_sahm_rule_detailed(self):
         return self._sahm
 
-    def run_macro_killswitch(self, macro_raw, sahm_val, *, fabricated_keys=frozenset()):
+    def run_macro_killswitch(
+        self, macro_raw, sahm_val, *, fabricated_keys=frozenset(), sahm_used_fallback=False
+    ):
         self.killswitch_calls.append((sahm_val, fabricated_keys))
         return MacroEngine.run_macro_killswitch(
-            self._real, macro_raw, sahm_val, fabricated_keys=fabricated_keys
+            self._real, macro_raw, sahm_val, fabricated_keys=fabricated_keys,
+            sahm_used_fallback=sahm_used_fallback,
         )
 
 
@@ -68,6 +71,17 @@ def test_fabricated_keys_reach_killswitch_and_degrade():
     assert "regime=RECESSION" in line
     assert "VIX=unavailable" in line
     assert "DEGRADED" in line
+
+
+def test_vix_only_fabricated_is_degraded_and_recession_never_risk_on():
+    eng = _EngineStub(0.1, False)
+    line = srv._full_pipeline_macro_step(
+        _DEStub(dict(_GOOD), frozenset({"VIXCLS"})), eng
+    )
+    assert "DEGRADED" in line
+    assert "regime=RECESSION" in line
+    assert "RISK ON" not in line
+    assert "VIX=unavailable" in line
 
 
 def test_full_pipeline_tool_surfaces_degraded_sahm(monkeypatch):

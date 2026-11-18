@@ -666,7 +666,9 @@ def _macro_fabricated_keys_for_snapshot(ctx: Any) -> Any:
     none. The engine attribute is never read here: a straggler fetch from a
     timed-out earlier cycle may have overwritten it. ``AsyncDataFetchStep``
     always records either the captured set or the fail-closed all-keys set, so
-    ``None`` only reaches a caller that never ran that step.
+    ``None`` only reaches a caller that never ran that step. ``None`` here means
+    "not captured" and is only for the snapshot's display; it is NOT "nothing
+    fabricated" (``MacroStep`` treats an absent set as every key fabricated).
     """
     captured = ctx.context_extras.get("macro_raw_fabricated_keys")
     if isinstance(captured, (set, frozenset)):
@@ -1020,16 +1022,20 @@ class MacroStep(PipelineStep):
         # Prefer the set captured WITH macro_raw (run_pipeline hands it to this
         # inner context): the daemon reuses one engine across cycles, so the
         # engine attribute holds whichever fetch_macro_raw call wrote last,
-        # e.g. a straggler thread from a timed-out earlier fetch. A caller that
-        # did not capture it (never ran AsyncDataFetchStep, which always records
-        # either the set or the fail-closed all-keys set) gets frozenset(); the
-        # racy engine attribute is never read here.
+        # e.g. a straggler thread from a timed-out earlier fetch, and is never
+        # read here. A caller that captured nothing leaves the provenance
+        # unknown, and unknown fails closed exactly as AsyncDataFetchStep does
+        # (CONSTRAINT #6): every macro key is treated as fabricated. A caller
+        # that really has measured data must say so with frozenset().
+        from pipeline.advisory_inputs import MACRO_SNAPSHOT_KEYS
+
         macro_raw_fabricated_keys = ctx.context_extras.get("macro_raw_fabricated_keys")
         if not isinstance(macro_raw_fabricated_keys, (set, frozenset)):
-            macro_raw_fabricated_keys = frozenset()
-        macro_data = me.run_macro_killswitch(
-            ctx.macro_raw, sahm_val, fabricated_keys=macro_raw_fabricated_keys,
-        )
+            macro_raw_fabricated_keys = MACRO_SNAPSHOT_KEYS
+        # (The kill-switch DataFrame run_macro_killswitch() builds is not used
+        # by this step -- the DTO below carries data_unavailable, which
+        # MacroEconomicDTO.market_regime/killSwitch already fail closed on --
+        # so it is not computed here.)
 
         # Synthetic-data cycle: same computation, but no macro_history upsert
         # and no change to the warm detector's fit (pipeline/synthetic_gate.py).

@@ -312,19 +312,21 @@ class TestMacroStepPrefersContextValue:
         MacroStep().run(ctx)
         assert ctx.macro_dto.data_unavailable is False
 
-    def test_never_reads_the_engine_attribute_without_a_context_value(self):
-        # The attribute is racy (a straggler fetch can rewrite it), so MacroStep
-        # no longer consults it: a caller that captured nothing gets frozenset().
-        market = types.SimpleNamespace(last_macro_raw_fabricated_keys=frozenset({"VIXCLS"}))
-        ctx = _macro_ctx(market)
-        MacroStep().run(ctx)
-        assert ctx.macro_dto.data_unavailable is False
+    def test_no_captured_keys_fails_closed_whatever_the_engine_attribute_says(self):
+        # Unknown provenance fails closed (same as AsyncDataFetchStep): the
+        # racy engine attribute is never consulted, even when it says measured.
+        for attr in (frozenset({"VIXCLS"}), frozenset()):
+            market = types.SimpleNamespace(last_macro_raw_fabricated_keys=attr)
+            ctx = _macro_ctx(market)
+            MacroStep().run(ctx)
+            assert ctx.macro_dto.data_unavailable is True
+            assert ctx.macro_dto.killSwitch is True
 
-    def test_a_mistyped_context_value_is_ignored_and_the_attribute_still_unread(self):
-        market = types.SimpleNamespace(last_macro_raw_fabricated_keys=frozenset({"VIXCLS"}))
+    def test_a_mistyped_context_value_is_ignored_and_fails_closed(self):
+        market = types.SimpleNamespace(last_macro_raw_fabricated_keys=frozenset())
         ctx = _macro_ctx(market, {"macro_raw_fabricated_keys": "VIXCLS"})
         MacroStep().run(ctx)
-        assert ctx.macro_dto.data_unavailable is False
+        assert ctx.macro_dto.data_unavailable is True
 
 
 class TestMacroSnapshotRaceAndFallbacks:
