@@ -69,9 +69,11 @@ earnings_yield = 1 / pe_ratio        # NaN if pe_ratio unavailable
 
 # Quality = mean of whichever of {roe, operating_margin, gross_margin} are
 # available this cycle (skip missing, never treat a missing one as 0.0);
-# falls back to -debt_to_equity only when none of the three are present.
+# NaN when none of the three is present.
 quality_factor_score = mean(available_among(roe, operating_margin, gross_margin))
-# or -debt_to_equity if none of the three are available
+# Until 2026-11-18 a ticker with none of the three fell back to -debt_to_equity
+# (e.g. -1.5): a leverage ratio z-scored together with other tickers' margin
+# fractions (0.15-0.35), i.e. mixed units. Removed; the factor is now NaN.
 
 # Low-Vol (negative realised vol → lower vol = positive score)
 low_vol_score = −realized_vol_60d
@@ -81,8 +83,10 @@ log_market_cap = log(market_cap)
 Size_Z = −zscore(log_market_cap)
 ```
 
-All missing fields → `NaN`, never `0.0` (CONSTRAINT #4). A ticker with all-NaN
-factor inputs receives `Multifactor_Composite = 0.0` (neutral score).
+All missing fields → `NaN`, never `0.0` (CONSTRAINT #4). A NaN factor input gives a
+NaN factor Z for that ticker and the composite is the mean of the factor Z's it does have
+(graduated degrade: `mean(skipna=True)`, no 0-fill). A ticker with all-NaN factor inputs
+has a NaN composite and scores 0.0 (neutral).
 
 ---
 

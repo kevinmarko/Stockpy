@@ -45,6 +45,67 @@ def _finite_or_nan(value) -> float:
     return f if math.isfinite(f) else float("nan")
 
 
+def _naive_datetime_index(index) -> Optional[pd.DatetimeIndex]:
+    """``index`` as a tz-naive DatetimeIndex (wall-clock dates kept), or None
+    when it is not a DatetimeIndex. Lets a tz-aware frame be compared with a
+    tz-naive one by calendar date."""
+    if not isinstance(index, pd.DatetimeIndex):
+        return None
+    return index.tz_localize(None) if index.tz is not None else index
+
+
+def benchmark_return_over_window(stock_index, benchmark_close: Optional[pd.Series]) -> float:
+    """The benchmark's simple return over the STOCK's own date window.
+
+    Start = the benchmark close on or before the stock's first date; end =
+    the benchmark close on or before the stock's last date. Relative strength
+    must compare the stock and the benchmark over the same dates: a 63-bar
+    stock measured against two years of SPY compares a quarter with two
+    years.
+
+    NaN (CONSTRAINT #4) when either index is not a DatetimeIndex, the
+    benchmark has no close on or before the stock's first date, the two
+    share no dates inside the stock's window, or the start close is not a
+    positive finite number. Never raises.
+    """
+    try:
+        if benchmark_close is None or len(benchmark_close) == 0 or len(stock_index) == 0:
+            return float("nan")
+        s_idx = _naive_datetime_index(pd.Index(stock_index))
+        b = benchmark_close.dropna()
+        b_idx = _naive_datetime_index(b.index)
+        if s_idx is None or b_idx is None or len(b) == 0:
+            return float("nan")
+        b = pd.Series(b.to_numpy(dtype=float), index=b_idx).sort_index()
+        b = b[~b.index.duplicated(keep="last")]
+        first, last = s_idx.min(), s_idx.max()
+        # Must share at least one date inside the stock's window.
+        if not s_idx.isin(b.index).any():
+            return float("nan")
+        start = b.asof(first)
+        end = b.asof(last)
+        if not (math.isfinite(start) and math.isfinite(end)) or start <= 0:
+            return float("nan")
+        return float((end - start) / start)
+    except Exception:
+        return float("nan")
+
+
+def downside_deviation(returns: pd.Series) -> float:
+    """Downside deviation with target 0 over ALL periods:
+    ``sqrt(mean(min(r, 0)^2))`` (Sortino & Price 1994).
+
+    The old ``returns[returns < 0].std()`` measured the spread of the
+    negative returns around their own mean, which is not the downside
+    deviation and inflated the Sortino ratio (by ~17% on roughly normal
+    returns). NaN when there are no valid returns.
+    """
+    r = pd.Series(returns, dtype=float).dropna()
+    if len(r) == 0:
+        return float("nan")
+    return float(np.sqrt(np.mean(np.minimum(r.to_numpy(), 0.0) ** 2)))
+
+
 class ProcessingEngine:
     
     def __init__(self, data_provider=None):
@@ -157,16 +218,15 @@ class ProcessingEngine:
         """
         results = {}
         
-        # Pre-calculate SPY return for relative strength comparison
+        # SPY closes for relative strength. The benchmark return is measured
+        # PER STOCK over that stock's own date window (see
+        # benchmark_return_over_window); measuring it over SPY's whole frame
+        # compared a short-history stock's quarter with two years of SPY.
+        # No SPY history -> RS is NaN (never a fabricated 0.0).
         spy_df = raw_tech_data.get('SPY')
-        if spy_df is not None and not spy_df.empty:
-            spy_df = spy_df.sort_index()
-            spy_return = (spy_df['Close'].iloc[-1] - spy_df['Close'].iloc[0]) / spy_df['Close'].iloc[0]
-        else:
-            # No SPY benchmark history available -> relative strength is undefined.
-            # NaN (never a fabricated 0.0) so rs_vs_spy below becomes NaN rather than
-            # misreporting the stock's raw return as relative outperformance.
-            spy_return = float('nan')
+        spy_close = None
+        if spy_df is not None and not spy_df.empty and 'Close' in spy_df.columns:
+            spy_close = spy_df.sort_index()['Close']
 
         # Calculate realized slippage (Topic 28)
         # EXPLANATION: The research engine returns a float directly for the slippage metric now.
@@ -242,19 +302,19 @@ class ProcessingEngine:
                 max_drawdown = drawdown.min()
                 
                 # 3. Sortino Ratio (Annualized)
-                # Mean Return / Downside Deviation
+                # Mean Return / Downside Deviation, where the downside
+                # deviation is sqrt(mean(min(r, 0)^2)) over ALL periods with
+                # target 0 (downside_deviation above) -- not the std of the
+                # negative returns alone, which overstated Sortino by ~17%.
                 avg_return = df['Pct_Change'].mean()
-                downside_returns = df.loc[df['Pct_Change'] < 0, 'Pct_Change']
-                downside_std = downside_returns.std()
-                
+                downside_std = downside_deviation(df['Pct_Change'])
+
                 # NaN (never a fabricated 0.0) when downside deviation is zero or
-                # undefined -- an honest "insufficient/zero downside" reading.
+                # undefined (no negative return at all) -- an honest
+                # "insufficient/zero downside" reading.
                 # signals/sortino_drawdown.py treats NaN as "abstain". 1e-12
-                # (not an exact `> 0`) guards against a near-zero-but-nonzero
-                # downside_std that's floating-point noise from a near-constant
-                # downside series, not real signal -- the same degenerate-std
-                # convention as legacy/risk/etf_transmission.py and
-                # validation/metrics.py::sharpe_ratio.
+                # (not an exact `> 0`) is the codebase's degenerate-std guard
+                # (validation/metrics.py::_DEGENERATE_STD).
                 sortino = float('nan')
                 if downside_std >= 1e-12:
                     sortino = (avg_return * 252) / (downside_std * np.sqrt(252))
@@ -291,11 +351,13 @@ class ProcessingEngine:
                     df['Chandelier_Exit'] = df['Close']
 
                 # --- D. RELATIVE STRENGTH vs SPY (NEW) ---
+                # Stock return minus SPY's return over the SAME dates (the
+                # stock's first..last bar). NaN when unmeasurable.
+                rs_vs_spy = float('nan')
                 if len(df) >= 2:
                     stock_return = (df['Close'].iloc[-1] - df['Close'].iloc[0]) / df['Close'].iloc[0]
-                    rs_vs_spy = stock_return - spy_return
-                else:
-                    rs_vs_spy = 0.0
+                    spy_return = benchmark_return_over_window(df.index, spy_close)
+                    rs_vs_spy = float(stock_return - spy_return)
 
                 # --- E. RS MOMENTUM SLOPE & OPTIONS IV EDGE (NEW) ---
                 spy_df = raw_tech_data.get('SPY')
@@ -640,14 +702,17 @@ class ProcessingEngine:
                            info.get('grossMargins')):
                     if _q is not None and not math.isnan(float(_q)):
                         _quality_inputs.append(float(_q))
-                if _quality_inputs:
-                    quality_factor_score = sum(_quality_inputs) / len(_quality_inputs)
-                else:
-                    # Fallback proxy: lower leverage = higher quality. debt_to_equity
-                    # is already parsed above (None when yfinance omits the field).
-                    quality_factor_score = (
-                        -float(debt_to_equity) if debt_to_equity is not None else float('nan')
-                    )
+                # NaN when none of the three is available. There is no
+                # -debt_to_equity fallback: a leverage ratio (e.g. -1.5) is in
+                # different units from margin fractions (0.15-0.35), and
+                # signals/multifactor.py z-scores this column across tickers,
+                # so mixing the two put a fallback ticker at an arbitrary
+                # extreme. multifactor drops a NaN Quality factor for that
+                # ticker and averages the factors it does have.
+                quality_factor_score = (
+                    sum(_quality_inputs) / len(_quality_inputs)
+                    if _quality_inputs else float('nan')
+                )
 
                 vol_60d = realized_vol_60d_map.get(ticker)
                 low_vol_score = (

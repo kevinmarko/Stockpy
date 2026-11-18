@@ -8,7 +8,8 @@ sample, so this module is deliberately restricted to the four factors with
 the strongest, most-replicated economic priors:
 
   Value     : book-to-market (1/P/B) and earnings yield (1/P/E)
-  Quality   : ROE + operating margin (debt/equity proxy if unavailable)
+  Quality   : mean of available {ROE, operating margin, gross margin}; NaN
+              (factor dropped for that ticker) when none is available
   Low Vol   : negative of trailing 60-day realized volatility
   Size      : negative of log market cap (smaller = positive), microcap-excluded
 

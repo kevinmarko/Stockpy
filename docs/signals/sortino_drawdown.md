@@ -26,6 +26,19 @@ Unlike Sharpe, which penalises both upside and downside volatility, Sortino only
 penalises **downside** deviation (returns below target). This better captures the
 asymmetric risk preferences of a long-only investor.
 
+The live input (`Sortino Ratio`, `processing_engine.calculate_technical_metrics`) uses
+target 0 and the textbook downside deviation over ALL periods:
+```
+DD = sqrt(mean(min(r_t, 0)^2))          # every daily return counts; positive ones as 0
+Sortino = (mean(r) * 252) / (DD * sqrt(252))
+```
+(`processing_engine.downside_deviation`). Until 2026-11-18 it used
+`std(r[r < 0])`, the spread of the negative returns around their own mean, which made
+Sortino about 17% too high on roughly normal returns (41% too high on the hand-worked
+series in `tests/test_processing_engine.py::test_sortino_uses_downside_deviation_over_all_periods`).
+The `> 2.0` threshold is unchanged; it now applies to a correct number, so fewer names
+clear it.
+
 **Max Drawdown** (MDD) is the peak-to-trough decline from a rolling high. A stock with
 a current drawdown exceeding −25% is capital-impaired: either the fundamentals
 deteriorated, or it was caught in a systematic selloff. Either way, recovery to break-even
@@ -57,7 +70,7 @@ deep current drawdown tells you about present capital damage.
 
 | Failure | Behaviour |
 |---------|-----------|
-| Sortino Ratio NaN (insufficient return history) | 0 pts. Module does not penalise lack of history. |
+| Sortino Ratio NaN (insufficient return history, or no negative return in the window so DD = 0) | 0 pts. Module does not penalise lack of history. |
 | Max Drawdown NaN | 0 pts. Conservative: no drawdown penalty when drawdown is unknown. |
 | Sortino > 2.0 during a regime where the stock happened to avoid a market crash | This can produce a spuriously high Sortino in look-back windows that don't include stress periods. The strategy harness (`validation/stress_scenarios.py`) stress-tests this explicitly for options strategies. |
 | Drawdown threshold at −25%: is it too generous? | For blue-chip large-caps, −25% in a non-recession environment is significant. For growth stocks (30–40% normal drawdown range), the threshold may fire too frequently. Consider adjusting via `REGIME_SIGNAL_WEIGHTS` to reduce this module's weight for growth stocks if the universe includes high-beta names. |
