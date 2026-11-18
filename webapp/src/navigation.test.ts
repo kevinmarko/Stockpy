@@ -1,20 +1,27 @@
 /**
  * navigation.test.ts — invariants of the one nav source of truth
  * (navigation.tsx): section taxonomy, unique lucide icons, one-line hub
- * descriptions, unambiguous active-matching, and the legacy redirect table.
+ * descriptions, unambiguous active-matching, the legacy redirect table, and
+ * (Phase C2) the tab definitions of the folded screens.
  */
 import * as lucide from "lucide-react";
 import { describe, expect, it } from "vitest";
 import {
+  ALL_SCREEN_TABS,
+  CARD_HUB_SECTIONS,
   CUSTOM_VIEW_ICON,
+  FORECAST_TABS,
   HUB_SECTIONS,
   LEGACY_REDIRECTS,
   NAV_ITEMS,
+  PILOTS_TABS,
   SECTION_HOME,
   SECTION_ICON,
   SECTION_LABEL,
   SECTION_ORDER,
   SECTION_ROUTE,
+  STRATEGIES_TABS,
+  routeFamilyKey,
 } from "./navigation";
 
 const LUCIDE_COMPONENTS = new Set<unknown>(Object.values(lucide));
@@ -31,6 +38,8 @@ describe("navigation taxonomy", () => {
       "Settings",
     ]);
     expect(HUB_SECTIONS).toEqual(["trade", "strategies", "research", "system"]);
+    // Strategies' landing page is its tabbed screen (C2), not a card hub.
+    expect(CARD_HUB_SECTIONS).toEqual(["trade", "research", "system"]);
   });
 
   it("every item belongs to a known section, and every section has at least one item", () => {
@@ -46,12 +55,11 @@ describe("navigation taxonomy", () => {
     [
       "research",
       [
+        // C2: Pilots Manager and Forecast Backfill are tabs of Pilots and Forecasts now.
         "Pilots",
-        "Pilots Manager",
         "Compare",
         "Models",
         "Forecasts",
-        "Forecast Backfill",
         "Signal Breakdown",
         "Sentiment Dynamics",
         "Sector Selection",
@@ -125,10 +133,23 @@ describe("active matching", () => {
     }
   );
 
-  it("Pilots stays active on a pilot detail page but not on Pilots Manager", () => {
-    const pilots = NAV_ITEMS.find((it) => it.label === "Pilots")!;
-    expect(pilots.match("/pilots/momentum")).toBe(true);
-    expect(pilots.match("/pilots-manager")).toBe(false);
+  it("Pilots stays active on a pilot detail page and on its Manage tab", () => {
+    const active = (p: string) => NAV_ITEMS.filter((it) => it.match(p)).map((it) => it.label);
+    expect(active("/pilots/momentum")).toEqual(["Pilots"]);
+    expect(active("/marketplace/manage")).toEqual(["Pilots"]);
+  });
+
+  it.each(ALL_SCREEN_TABS.map((t) => [t.to] as const))("tab path %s highlights exactly one nav item", (to) => {
+    expect(NAV_ITEMS.filter((it) => it.match(to))).toHaveLength(1);
+  });
+
+  it("the bare /strategies landing route highlights Strategy Health (its default tab)", () => {
+    expect(NAV_ITEMS.filter((it) => it.match("/strategies")).map((it) => it.label)).toEqual(["Strategy Health"]);
+  });
+
+  it("/settings/strategy (the Matrix inside the Settings shell) highlights Settings, /strategies/matrix the Matrix item", () => {
+    expect(NAV_ITEMS.filter((it) => it.match("/settings/strategy")).map((it) => it.label)).toEqual(["Settings"]);
+    expect(NAV_ITEMS.filter((it) => it.match("/strategies/matrix")).map((it) => it.label)).toEqual(["Strategy Matrix"]);
   });
 
   it("/today highlights Today", () => {
@@ -137,15 +158,64 @@ describe("active matching", () => {
 });
 
 describe("LEGACY_REDIRECTS", () => {
-  it("maps the retired hub paths onto the new hubs", () => {
-    expect(LEGACY_REDIRECTS).toEqual({ "/trading": "/trade", "/operations": "/system" });
+  it("maps the retired hub paths (C1) and the folded screens (C2) onto their new homes", () => {
+    expect(LEGACY_REDIRECTS).toEqual({
+      "/trading": "/trade",
+      "/operations": "/system",
+      "/strategy-health": "/strategies/health",
+      "/strategy-report-card": "/strategies/report-card",
+      "/strategy-insights": "/strategies/insights",
+      "/calibration": "/strategies/calibration",
+      "/pilots-manager": "/marketplace/manage",
+    });
   });
 
-  it("never redirects a path that is still a live nav destination, and every target is real", () => {
-    const live = new Set<string>([...NAV_ITEMS.map((it) => it.to), ...Object.values(SECTION_ROUTE)]);
+  it("never redirects a path that is still a live destination, and every target is real (a nav item, hub or tab)", () => {
+    const live = new Set<string>([
+      ...NAV_ITEMS.map((it) => it.to),
+      ...Object.values(SECTION_ROUTE),
+      ...ALL_SCREEN_TABS.map((t) => t.to),
+    ]);
     for (const [from, to] of Object.entries(LEGACY_REDIRECTS)) {
       expect(live.has(from), from).toBe(false);
       expect(live.has(to), to).toBe(true);
     }
+  });
+});
+
+describe("tabbed screens (Phase C2 folds)", () => {
+  it("Strategies tabs are the Strategies nav items, with short labels", () => {
+    expect(STRATEGIES_TABS).toEqual([
+      { id: "health", label: "Health", to: "/strategies/health" },
+      { id: "report-card", label: "Report Card", to: "/strategies/report-card" },
+      { id: "insights", label: "Insights", to: "/strategies/insights" },
+      { id: "matrix", label: "Matrix", to: "/strategies/matrix" },
+      { id: "calibration", label: "Calibration", to: "/strategies/calibration" },
+    ]);
+  });
+
+  it("Pilots and Forecasts keep their pre-C2 URLs as the default tab, and carry their tabs on the nav item", () => {
+    expect(PILOTS_TABS.map((t) => t.to)).toEqual(["/marketplace", "/marketplace/manage"]);
+    expect(FORECAST_TABS.map((t) => t.to)).toEqual(["/forecast", "/forecast/backfill"]);
+    expect(NAV_ITEMS.find((it) => it.label === "Pilots")!.tabs).toBe(PILOTS_TABS);
+    expect(NAV_ITEMS.find((it) => it.label === "Forecasts")!.tabs).toBe(FORECAST_TABS);
+    for (const it of NAV_ITEMS.filter((i) => i.tabs)) expect(it.tabs![0].to).toBe(it.to);
+  });
+
+  it("tab paths are unique and none of them is a redirect source", () => {
+    const paths = ALL_SCREEN_TABS.map((t) => t.to);
+    expect(new Set(paths).size).toBe(paths.length);
+    for (const p of paths) expect(Object.keys(LEGACY_REDIRECTS)).not.toContain(p);
+  });
+
+  it("routeFamilyKey groups each tabbed screen's tabs under one ErrorBoundary key", () => {
+    expect(routeFamilyKey("/strategies")).toBe("/strategies");
+    expect(routeFamilyKey("/strategies/calibration")).toBe("/strategies");
+    expect(routeFamilyKey("/marketplace/manage")).toBe("/marketplace");
+    expect(routeFamilyKey("/forecast/backfill")).toBe("/forecast");
+    // Everything else stays per-path (and look-alike prefixes don't match).
+    expect(routeFamilyKey("/pilots/momentum")).toBe("/pilots/momentum");
+    expect(routeFamilyKey("/forecasting")).toBe("/forecasting");
+    expect(routeFamilyKey("/settings/strategy")).toBe("/settings/strategy");
   });
 });

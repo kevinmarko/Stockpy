@@ -5,7 +5,9 @@
  * Research's 15 nav items and 4 of Trading's 6. Here every NAV_ITEMS entry of
  * a section must be a card on that section's hub, in nav order, with its
  * one-line description, and a click must land on its route. A saved Data App
- * (injected via useNavItems) shows up on the System hub too.
+ * (injected via useNavItems) shows up on the System hub too. Strategies has no
+ * card hub since Phase C2 (its landing page is a tabbed screen whose tabs are
+ * its nav items -- TabbedScreens.test.tsx pins that instead).
  */
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -13,13 +15,13 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeEach, describe, expect, it } from "vitest";
 import { SectionHub } from "./SectionHub";
 import {
-  HUB_SECTIONS,
+  CARD_HUB_SECTIONS,
   NAV_ITEMS,
   SECTION_BLURB,
   SECTION_HELP_KEY,
   SECTION_LABEL,
   SECTION_ROUTE,
-  type HubSection,
+  type CardHubSection,
 } from "../navigation";
 import { TAB_HELP } from "../help/helpContent";
 import { __resetCustomViewsForTests, addOrUpdateView, type CustomViewWidgets } from "../customViews";
@@ -29,7 +31,7 @@ function Landed() {
   return <div data-testid="landed">{loc.pathname}</div>;
 }
 
-function renderHub(section: HubSection) {
+function renderHub(section: CardHubSection) {
   return render(
     <MemoryRouter initialEntries={[SECTION_ROUTE[section]]}>
       <Routes>
@@ -61,7 +63,7 @@ beforeEach(() => {
   __resetCustomViewsForTests();
 });
 
-describe.each(HUB_SECTIONS.map((s) => [s] as const))("SectionHub(%s)", (section) => {
+describe.each(CARD_HUB_SECTIONS.map((s) => [s] as const))("SectionHub(%s)", (section) => {
   const sectionItems = NAV_ITEMS.filter((it) => it.section === section);
 
   it("has nav items to show (a hub with no cards would be a dead end)", () => {

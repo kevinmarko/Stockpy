@@ -473,7 +473,11 @@ function GravityAuditSection() {
   );
 }
 
-export function StrategyHealth() {
+/**
+ * `embedded`: rendered as a tab of a tabbed screen (screens/TabbedScreens.tsx),
+ * where the tab strip replaces this screen's own back link.
+ */
+export function StrategyHealth({ embedded = false }: { embedded?: boolean } = {}) {
   const nav = useNavigate();
   const { data, loading, error, status, reload } = useApi<StrategyHealthRow[]>(
     () => api.getStrategyHealth(),
@@ -506,20 +510,22 @@ export function StrategyHealth() {
 
   return (
     <div className="screen">
-      <button
-        onClick={back}
-        style={{
-          background: "none",
-          border: "none",
-          padding: 0,
-          cursor: "pointer",
-          color: theme.textSecondary,
-          fontSize: "var(--t-callout)",
-          marginBottom: "var(--s-2)",
-        }}
-      >
-        ← Pilots
-      </button>
+      {!embedded && (
+        <button
+          onClick={back}
+          style={{
+            background: "none",
+            border: "none",
+            padding: 0,
+            cursor: "pointer",
+            color: theme.textSecondary,
+            fontSize: "var(--t-callout)",
+            marginBottom: "var(--s-2)",
+          }}
+        >
+          ← Pilots
+        </button>
+      )}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: "var(--s-4)" }}>
         <div>
           <div style={{ display: "flex", gap: "var(--s-2)", alignItems: "center" }}>
@@ -537,7 +543,7 @@ export function StrategyHealth() {
         </div>
         <button
           className="btn btn-outline"
-          onClick={() => nav("/strategy-report-card")}
+          onClick={() => nav("/strategies/report-card")}
           style={{ whiteSpace: "nowrap" }}
         >
           Report Card →

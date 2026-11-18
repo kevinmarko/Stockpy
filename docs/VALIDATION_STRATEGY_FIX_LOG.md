@@ -2883,6 +2883,8 @@ call these modules, so their gates are unaffected.
 and recorded here and in `docs/signals/graham_value.md` / `docs/signals/dividend_quality.md`, its last
 recorded result predates this change and must not be cited as current.
 
+**Resolved 2026-11-18:** re-run recorded in the "2026-11-18 — Re-run after PR #1186" entry at the end of this file (no verdict flip).
+
 ## 2026-11-18 (PR #1186, merged after #1187) — Sahm rule in the validation replays: rounding, release-date lag, gaps, fail-closed DTOs
 
 PR #1186 fixed the same Sahm-window bug as the #1187 entry below, independently. The merged code keeps #1187's helper name (`_sahm_from_unrate`) and test file with #1186's stricter behaviour: rounded to FRED's 2 decimals, a contiguous month grid, and a release-date lag that is never earlier than #1187's one-month shift. #1187's input-impact table was measured with its own version, so exact day counts will differ slightly; the direction is the same. One re-run covers both entries.
@@ -2947,6 +2949,8 @@ The operator must re-run
 (known-answer against real FRED values, release-lag boundary, no-lookahead perturbation, 2025-10
 gap, fail-closed DTOs).
 
+**Resolved 2026-11-18:** re-run recorded in the "2026-11-18 — Re-run after PR #1186" entry at the end of this file (no verdict flip).
+
 ## 2026-11-18 — `macro_regime_pit` and `signal_replay_balanced_blend`: Sahm window (previous 12 months) and UNRATE publication lag
 
 No validation was run for this entry and no gate, threshold or strategy parameter changed.
@@ -2991,6 +2995,8 @@ and record the results here, in `docs/signals/macro_regime.md`, and in the signa
 The previously recorded numbers for both strategies were produced with the old Sahm (and, for
 `signal_replay_balanced_blend`, with ~1 month of UNRATE lookahead); they are left unchanged above as
 history and should not be treated as current until the re-run is recorded.
+
+**Resolved 2026-11-18:** re-run recorded in the "2026-11-18 — Re-run after PR #1186" entry at the end of this file (no verdict flip).
 
 ## 2026-11-18 — Validation honesty fixes: horizon annualization, real `lgbm_ranker` returns, DSR sample count, family-wise DSR, stand-in values
 
@@ -3131,3 +3137,82 @@ itself; but two adapters TRADE on it -- `sortino_drawdown` (Sortino > 2.0) and
 so their recorded numbers predate the fix. Re-run:
 `python -m scripts.refresh_validations --strategies sortino_drawdown,signal_replay_balanced_blend`.
 Tests: `tests/test_sortino_downside_deviation.py`.
+
+## 2026-11-18 — Re-run after PR #1186: `macro_regime_pit` and `signal_replay_balanced_blend` both still `deployable=True`
+
+This closes the PENDING status of three entries above: the PR #1186 Sahm entry, the #1187 Sahm-window
+entry, and the 2026-11-17 scoring-parity Phase 2 entry for `signal_replay_balanced_blend`. It also closes
+the `signal_replay_balanced_blend` half of the "One Sortino formula everywhere" entry. `sortino_drawdown`
+was not part of this run and is still PENDING. No gate, threshold or parameter changed.
+
+**Run:** on the operator's machine at `9bc70c3b8` (contains #1186 `6ad2190`, #1193 `5bcadcf`, #1195
+`eaa8692`), with real FMP + FRED data (both keys loaded):
+`python -m scripts.refresh_validations --strategies macro_regime_pit,signal_replay_balanced_blend --workers 2 --json`.
+It used the default window (prices requested from 2005-01-01, through 2026-11-18) and finished cleanly
+(exit 0, no errors), 15:19–15:39 local time.
+
+| Strategy | Run | Sharpe | PBO | DSR | MaxDD | Coverage | `deployable` |
+|---|---|---|---|---|---|---|---|
+| `macro_regime_pit` | 2026-08-21 (entry above) | 0.806 | 0.000 | 1.000 | 19.0% | 504 names | True |
+| `macro_regime_pit` | 2026-11-15 refresh † | 0.81 | 0.00 | 0.9999 | 13.19% | 504/504 | True |
+| `macro_regime_pit` | **2026-11-18 post-#1186** | **0.740** | **0.000** | **0.9997** | **13.7%** | **504/504** | **True** |
+| `signal_replay_balanced_blend` | 2026-08-21 (entry above) | 0.876 | 0.000 | 1.000 | 21.4% | 101 names | True |
+| `signal_replay_balanced_blend` | 2026-11-15 refresh † | 0.87 | 0.00 | 0.9999 | 15.95% | 101/101 | True |
+| `signal_replay_balanced_blend` | **2026-11-18 post-#1186** | **0.871** | **0.000** | **0.9999** | **15.9%** | **101/101** | **True** |
+
+Exact JSON from this run: `macro_regime_pit` sharpe 0.7404881, dsr 0.9996641, max_drawdown 0.1368258;
+`signal_replay_balanced_blend` sharpe 0.8713211, dsr 0.9999312, max_drawdown 0.1591491; PBO 0.0 for
+both; `universe_coverage_pct` 1.0 for both.
+
+† The 2026-11-15 entry above recorded only verdicts for these two strategies. The numbers in those rows
+were read from that run's saved reports (`reports/validation_macro_regime_pit_20261115_171616.html`,
+`reports/validation_signal_replay_balanced_blend_20261115_171435.html`), which show two decimals.
+
+**Reading:**
+- **No verdict flipped.** The 2026-11-18 entries above expected `macro_regime_pit` to spend more days
+  in cash and said its gate might flip. The direction held: Sharpe went from 0.81 to 0.740 against the
+  last refresh. The size of the move was small, and every gate still passes with a wide margin.
+- `signal_replay_balanced_blend` barely moved compared with 2026-11-15 (Sharpe 0.87 → 0.871, MaxDD
+  15.95% → 15.9%). The run includes the Sahm fix, the BAA10Y credit fallback, the fail-closed missing
+  inputs, Phase 2 scoring parity and the Sortino fix all at once, so this comparison cannot
+  separate their effects. It only shows that the combined change did not hurt the gate.
+- The generated `reports/*.json` / `*.html` files are untracked and were not committed.
+
+### Addendum (2026-11-18): Sahm-only A/B attribution for the re-run above
+
+The entry above says its comparison cannot separate the Sahm fix from the other changes that landed
+since 2026-11-15. A controlled A/B on the operator's machine does. Both arms ran at `9bc70c3b8` with the
+same FMP + FRED data and window (2005-01-01 → 2026-11-18; arm A `--workers 4`, arm B 2 workers, which
+only changes scheduling, not results). Arm B swapped only
+`scripts/refresh_validations.py::_sahm_from_unrate` back to the pre-#1187 formula at each call site:
+- `_reconstruct_macro_regime_series`: a one-row UNRATE shift, then `ma3 - ma3.rolling(12).min()`.
+- `_build_replay_macro_dtos`: no lag, the same window.
+
+Arm B wrote to a separate reports folder and skipped `validation_runs`, so the live record still holds
+the real run. Everything else (the BAA10Y fallback, fail-closed DTOs, Phase 2 scoring parity, the
+Sortino fix, #1194's validation-unit changes) was identical in both arms.
+
+| Strategy | Arm | Sharpe | PBO | DSR | MaxDD | `deployable` |
+|---|---|---|---|---|---|---|
+| `macro_regime_pit` | B: old Sahm | 0.8038 | 0.000 | 0.99989 | 13.19% | True |
+| `macro_regime_pit` | A: live Sahm | 0.7405 | 0.000 | 0.99966 | 13.68% | True |
+| `signal_replay_balanced_blend` | B: old Sahm (unlagged) | 0.8680 | 0.000 | 0.99993 | 16.06% | True |
+| `signal_replay_balanced_blend` | A: live Sahm | 0.8712 | 0.000 | 0.99993 | 15.91% | True |
+
+**Reading:**
+- **`macro_regime_pit`:** the Sahm fix alone costs **−0.063 Sharpe** and **+0.49 pp MaxDD**. The other
+  changes and the three extra trading days account for the remaining ≈ −0.01 against the 2026-11-15
+  refresh (0.81 → 0.804). The corrected indicator turns the regime to RECESSION, or the kill switch
+  on, on more days (2010-06, 2021-04, 2024-08/10 in the #1187 input-impact table), and on net those
+  extra defensive days cost return. In other words, the old formula's understatement flattered this
+  backtest. Which of those spans contributed most was not measured.
+- **`signal_replay_balanced_blend`:** the Sahm fix (window plus removing ~1 month of lookahead) is
+  **+0.003 Sharpe** and **−0.14 pp MaxDD**, which is negligible. Removing the lookahead did not hurt it:
+  `macro_regime` is one module of several in the blend, so one month of early UNRATE was not where its
+  return came from. The other changes together moved it by ≈ −0.004 (0.872 → 0.868).
+- **Reproducibility:** the same command ran twice at this commit within seconds, once from this
+  session's separate worktree and once from the operator's checkout (the entry above). `macro_regime_pit`
+  matched to every printed digit. `signal_replay_balanced_blend` differed in the fourth decimal (Sharpe
+  0.87118 vs 0.87132; MaxDD identical). Both runs happened during market hours with an end date of
+  today, so the most likely cause is a different mid-session bar for 2026-11-18 in each fetch. That is
+  not verified. Running validation after the close avoids it.

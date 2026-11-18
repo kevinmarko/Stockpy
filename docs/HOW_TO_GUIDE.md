@@ -258,15 +258,21 @@ already running (attach to it), a 423 means the kill switch is on.
 The web app is a graphical front-end over the same pipeline. Its screens are grouped into five
 sections: **Today** (`/`, plus the Activity feed), **Trade** (`/trade`: Agent, Live Trade Approvals,
 Paper Broker, Portfolio, Trade History, Retrospective Journal, Attribution, Commands), **Strategies**
-(`/strategies`: Strategy Health, Strategy Report Card, Strategy Insights, Strategy Matrix,
-Calibration), **Research** (`/research`: Pilots, Pilots Manager, Compare, Models, Forecasts, Forecast
-Backfill, Signal Breakdown, Sentiment Dynamics, Sector Selection, Search Attention, Data Explorer,
-Symbol Screener) and **System** (`/system`: Mission Control, Pipeline, Console, Universe Transparency,
+(`/strategies`, one screen with five tabs: Health, Report Card, Insights, Matrix, Calibration),
+**Research** (`/research`: Pilots, Compare, Models, Forecasts, Signal Breakdown, Sentiment Dynamics,
+Sector Selection, Search Attention, Data Explorer, Symbol Screener) and **System** (`/system`: Mission Control, Pipeline, Console, Universe Transparency,
 Report Library, Create Data App, your saved Data Apps, Help & Glossary), plus **Settings**. Each
 section heading in the desktop sidebar opens that section's hub, a page of cards for every screen in
-it. On a phone the bottom bar has Today, Trade, Strategies, Research and **More**; More lists every
-screen by section, System and Settings first. The old hub paths `/trading` and `/operations` redirect
-to `/trade` and `/system`. The AI chat toggle is at the foot of the desktop sidebar (a round button
+it (Strategies opens straight onto its Health tab instead). Three screens have tabs, each with its own
+address you can bookmark: Strategies (`/strategies/health`, `/strategies/report-card`,
+`/strategies/insights`, `/strategies/matrix`, `/strategies/calibration`), Pilots (**Browse** at
+`/marketplace`, **Manage** at `/marketplace/manage` for scanner profiles, realized performance and the
+execution queue) and Forecasts (**Forecasts** at `/forecast`, **Backfill** at `/forecast/backfill`).
+Use the arrow keys to move between tabs. On a phone the bottom bar has Today, Trade, Strategies,
+Research and **More**; More lists every screen by section, System and Settings first. Old addresses
+still work and redirect, keeping anything after `?`: `/trading` and `/operations` go to `/trade` and
+`/system`, `/strategy-health`, `/strategy-report-card`, `/strategy-insights` and `/calibration` go to
+their Strategies tabs, and `/pilots-manager` goes to `/marketplace/manage`. The AI chat toggle is at the foot of the desktop sidebar (a round button
 above the tab bar on a phone). A dot on the Settings entry (and on More, on a phone) means an app
 update is waiting or an AI capability needs attention. The Settings rail lists every settings page,
 grouped as General, Data, Trading and Models & AI. Its main screens:
@@ -290,7 +296,7 @@ grouped as General, Data, Trading and Models & AI. Its main screens:
 - **Portfolio** (`/portfolio`) — holdings, P&L, and held-vs-signal reconciliation.
 - **Signal Breakdown** (`/signals`),
   **Symbol Screener**, **Forecasts** (`/forecast`; see [The Forecasts screen](#the-forecasts-screen-web-app)), and other research screens.
-- **Calibration** (`/calibration`) and **Attribution** (`/attribution`) — decision journal,
+- **Calibration** (`/strategies/calibration`) and **Attribution** (`/attribution`) — decision journal,
   conviction calibration, and Brinson-Fachler attribution.
 - **Search Attention** (`/research/trends`) — Google Trends search interest per ticker, with the stitching work shown; see [Reading the Search Attention screen](#reading-the-search-attention-screen).
 - **Report Library** (`/operations/reports`) — generated reports.
@@ -454,7 +460,7 @@ forecast ledger. Nothing is refit when you open it, so it shows exactly what the
 
 ### Manual Execution Journal (Reports tab)
 
-The **Decision journal** section on the web app's **Calibration** screen (`/calibration`) lets you log what you did with each advisory signal — useful for post-hoc analysis and for teaching the calibration tracker which signals you actually endorsed.
+The **Decision journal** section on the web app's **Calibration** tab (`/strategies/calibration`) lets you log what you did with each advisory signal — useful for post-hoc analysis and for teaching the calibration tracker which signals you actually endorsed.
 
 **How it works:**
 
@@ -715,9 +721,10 @@ past the attention strip, portfolio risk, and equity chart are collapsed under a
 | Section | What it shows |
 |-------|--------------|
 | Attention strip (top) | Items that need action: circuit-breaker trips, portfolio heat over limit, risk-gate blocks, sizing-cap escalations, a heartbeat older than 120 s, the macro gate being off. Shows "All clear" when nothing qualifies. |
-| Control · Macro regime gate | Toggle for `MACRO_REGIME_GATE_ENABLED`, plus regime, VIX, Sahm Rule, HY OAS, 10Y-2Y, and HMM risk-on probability |
+| Control · Macro regime gate | Toggle for `MACRO_REGIME_GATE_ENABLED`, plus regime, VIX, Sahm Rule, HY OAS, 10Y-2Y, HMM risk-on probability, and the snapshot's macro kill verdict (tripped / clear / unknown) |
 | Portfolio risk | Portfolio heat and exposure over the account equity history |
 | Equity & drawdown | Equity curve and drawdown |
+| Data integrity | Point-in-time fundamentals coverage and a one-symbol audit (see below) |
 | Forecast skill / Forecast skill by symbol | Portfolio-wide and per-symbol forecast reliability and weights |
 | Circuit breakers | Kill switch + risk-gate block counts |
 | Risk gate block log | Recent blocked orders (`output/risk_gate_blocks.jsonl`) and which check blocked them |
@@ -739,6 +746,51 @@ basis, dividends, equity) and never contains credentials.
 file names — as of `settings.LOCAL_DATA_ROOT` (2026-08), they actually live under
 `$LOCAL_DATA_ROOT` (default `~/.stockpy_local/`), OUTSIDE the git checkout. See `docs/architecture/data-layer.md`'s `settings.LOCAL_DATA_ROOT`
 subsection for the exact per-subfolder layout.
+
+### Reading the risk card (VaR / ES) on Portfolio
+
+The **Risk (VaR / ES)** card on Portfolio says how much the positions you hold now could lose in one
+day. It is judged from each position's own stored daily returns (the last 252 trading days).
+
+- **VaR** at 95 % is the one-day loss that only the worst 5 % of past days went beyond: on about 19
+  days out of 20, a day's loss should be smaller. Switch to 99 % to see the rarer, deeper loss.
+- **ES** (Expected Shortfall) is the average loss on the days that went past VaR. VaR leaves out
+  how bad the bad days get; ES answers that. ES is always at least as large as VaR.
+- **Coverage** ("Measured $10,000 of $11,500 held") says how much of the account the dollar figures
+  describe. A position without enough stored history is listed under **Not measured** with its
+  reason, never counted as a zero loss.
+- A **partial bar** note means the newest stored bar is a day still in progress, so its last return
+  is incomplete. An **old bars** note means that symbol's price history is not current.
+- **Cached** means the figures are a recent server-side result (the server keeps one for a few
+  minutes). The footer also shows the age of the account snapshot the positions came from. The
+  **Account snapshot** strip at the top of Portfolio warns when that snapshot is older than 20 h.
+  Refresh it from Settings → Brokers.
+- When the card says "Portfolio VaR/ES not measured", it gives the reason (for example, no stored
+  account snapshot yet). It shows no number in that case.
+
+### Data integrity: the point-in-time audit (Mission Control)
+
+A backtest is honest only if it used fundamentals the market could already see on each day. The
+**Data integrity** card on Mission Control counts the cached fundamentals rows per symbol. Rows with
+a report date can be checked; undated rows cannot.
+
+To audit one symbol, enter it with a decision date (YYYY-MM-DD) and press **Check**:
+
+- **PASS**: the newest cached row's report date is on or before that day.
+- **FAIL — lookahead**: the report came out after that day, so using it then would be lookahead.
+- **Can't verify** (UNVERIFIABLE): there is no cached row or no report date to compare. This is
+  not a pass.
+
+The audit is offline: it reads only what is already cached and fetches nothing.
+
+### Agentic holdings (Agent tab)
+
+The **Agentic holdings** section on the Agent tab shows the Agentic account's positions as the
+`rh-*` agents last saved them (`OUTPUT_DIR/agentic/agentic_holdings.json`). It shows when they were
+saved and how old the file is. **Stale** means the file has reached the age limit shown. **Daemon
+uses this file** / **Daemon ignores this file** says whether the daemon still folds these
+positions into the tracked universe. A greyed-out row is one the daemon skips. The reason is in
+the last column, for example "no average_cost". To refresh the file, run an agentic cycle.
 
 ### Staleness warning
 
@@ -1901,8 +1953,8 @@ Each symbol's detail page (`/symbol/:ticker`) has on-demand AI sections:
 | Claude analyst note | Plain-English rationale for the current Action Signal | `LLM_COMMENTARY_ENABLED=true` + `ANTHROPIC_API_KEY` |
 | Gemini chart pattern read | Sends a price chart to Gemini Vision and returns a structured pattern/trend/support-resistance read | `LLM_COMMENTARY_ENABLED=true` + `GEMINI_API_KEY` |
 
-Nothing calls out to an AI provider until you click. The **Strategy Health** screen
-(`/strategy-health`) has an AI disagreement section comparing the latest Claude analyst
+Nothing calls out to an AI provider until you click. The **Strategy Health** tab
+(`/strategies/health`) has an AI disagreement section comparing the latest Claude analyst
 verdict and Gemini chart-pattern verdict per symbol (read from the durable commentary cache).
 
 ### AI Control Center (Settings → AI)

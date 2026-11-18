@@ -29,6 +29,7 @@ import { Toggle } from "../components/Toggle";
 import { fmtNum, fmtPct, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
 import MacroSentimentDashboard from "../components/MacroSentimentDashboard";
+import { DataIntegrityCard } from "../components/DataIntegrityCard";
 
 const HORIZONS: readonly number[] = [10, 30, 60, 90];
 
@@ -374,6 +375,22 @@ function RegimeBadgeRow({
             {b.label}: {b.value}
           </span>
         ))}
+        {/* The snapshot's own macro kill verdict (MacroEconomicDTO.killSwitch),
+            separate from the manual kill-switch file above. It pauses BUYs
+            only while the macro regime gate is ON (the toggle below). */}
+        <span
+          className={`badge ${
+            regime.macro_kill_switch === true
+              ? "badge-bad"
+              : regime.macro_kill_switch === false
+                ? "badge-good"
+                : "badge-neutral"
+          }`}
+          data-testid="regime-macro-kill-verdict"
+        >
+          Macro kill verdict:{" "}
+          {regime.macro_kill_switch === true ? "tripped" : regime.macro_kill_switch === false ? "clear" : "unknown"}
+        </span>
         {regime.kill_switch_active && (
           <span className="badge badge-bad">Kill switch ACTIVE</span>
         )}
@@ -1250,6 +1267,10 @@ export function Observability() {
               </div>
             </div>
           </div>
+
+          {/* Data integrity: point-in-time fundamentals coverage + a one-row
+              audit (GET /validation/pit-coverage, /validation/pit-audit). */}
+          <DataIntegrityCard />
 
           {/* Everything below is detail, not "does anything need a look" --
               AttentionStripSection above already answers that. Collapsed by

@@ -9,6 +9,38 @@ import { SymbolInput } from "../components/SymbolInput";
 import { ErrorState, Loading, StaleDataNotice, InfoTip } from "../components/ui";
 import { TabGuide } from "../components/TabGuide";
 import { theme } from "../theme";
+import { NAV_ITEMS, type NavItem } from "../navigation";
+
+/**
+ * The "Explore" tiles: research surfaces that aren't a single Pilot. Only the
+ * route and a short caption are kept here; the label and icon come from the
+ * NAV_ITEMS entry with that route, so a tile can't point at a path the nav
+ * dropped or renamed (Phase C2 moved four of them into the Strategies tabs).
+ * A route with no nav entry renders no tile, and Marketplace.test.tsx fails.
+ */
+export const EXPLORE_TILES: readonly { to: string; caption: string }[] = [
+  { to: "/strategies/report-card", caption: "Predicted vs Actual" },
+  { to: "/models", caption: "CPCV-gated ML registry" },
+  { to: "/attribution", caption: "Factor tilts & correlation clusters" },
+  { to: "/observability", caption: "Risk, equity curve, regime & forecast skill" },
+  { to: "/strategies/health", caption: "Deployability gates, pilot by pilot" },
+  { to: "/strategies/calibration", caption: "Did our actual calls work?" },
+  { to: "/data-explorer", caption: "Raw bars, fundamentals & macro" },
+  { to: "/symbol-screener", caption: "Search & filter beyond your watchlist" },
+  { to: "/trade-history", caption: "Your full real, closed-trade ledger" },
+  { to: "/retrospective", caption: "What happened, the real move, and why — per closed paper trade" },
+  { to: "/signals", caption: "Per-module contributions by symbol" },
+  { to: "/forecast", caption: "Published forecasts, skill vs naive & the naive gate" },
+  { to: "/commands", caption: "CLI autocomplete & validation" },
+  { to: "/sector-selection", caption: "Semantic related-sector ranking" },
+];
+
+function exploreTiles(): { item: NavItem; caption: string }[] {
+  return EXPLORE_TILES.flatMap((t) => {
+    const item = NAV_ITEMS.find((it) => it.to === t.to);
+    return item ? [{ item, caption: t.caption }] : [];
+  });
+}
 
 /**
  * "Search any stock" -- the primary, above-the-fold entry point on this
@@ -357,109 +389,26 @@ export function Marketplace() {
             </div>
           )}
 
-          {/* Explore: research surfaces that aren't a single Pilot */}
+          {/* Explore: research surfaces that aren't a single Pilot. Each tile's
+              label, icon and route come from the nav (EXPLORE_TILES below). */}
           <div className="rail-head" style={{ marginTop: "var(--s-6)" }}>
             <h2>Explore</h2>
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "var(--s-3)" }}>
-            <Link to="/strategy-report-card" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🛡️</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Report Card</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Predicted vs Actual
-              </div>
-            </Link>
-            <Link to="/models" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🧠</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>The models</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                CPCV-gated ML registry
-              </div>
-            </Link>
-            <Link to="/attribution" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🧮</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Attribution</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Factor tilts & correlation clusters
-              </div>
-            </Link>
-            <Link to="/observability" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🛰️</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Mission Control</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Risk, equity curve, regime &amp; forecast skill
-              </div>
-            </Link>
-            <Link to="/strategy-health" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🛡️</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Strategy health</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Deployability gates, pilot by pilot
-              </div>
-            </Link>
-            <Link to="/calibration" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🎚️</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Calibration</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Did our actual calls work?
-              </div>
-            </Link>
-            <Link to="/data-explorer" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🗂️</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Data explorer</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Raw bars, fundamentals &amp; macro
-              </div>
-            </Link>
-            <Link to="/symbol-screener" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🔎</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Symbol screener</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Search &amp; filter beyond your watchlist
-              </div>
-            </Link>
-            <Link to="/trade-history" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>💼</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Trade history</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Your full real, closed-trade ledger
-              </div>
-            </Link>
-            <Link to="/retrospective" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>📓</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Retrospective journal</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                What happened, the real move, and why — per closed paper trade
-              </div>
-            </Link>
-            <Link to="/signals" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🧬</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Signal breakdown</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Per-module contributions by symbol
-              </div>
-            </Link>
-            <Link to="/forecast" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>📈</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Forecasts</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Published forecasts, skill vs naive &amp; the naive gate
-              </div>
-            </Link>
-            <Link to="/commands" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>⌨️</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Commands</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                CLI autocomplete &amp; validation
-              </div>
-            </Link>
-            <Link to="/sector-selection" className="card card-pad" style={{ textDecoration: "none" }}>
-              <div style={{ fontSize: "var(--t-display)" }} aria-hidden>🧩</div>
-              <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>Sector selection</div>
-              <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
-                Semantic related-sector ranking
-              </div>
-            </Link>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "var(--s-3)" }} data-testid="explore-tiles">
+            {exploreTiles().map(({ item, caption }) => {
+              const Icon = item.ico;
+              return (
+                <Link key={item.to} to={item.to} className="card card-pad" style={{ textDecoration: "none" }}>
+                  <span aria-hidden style={{ display: "inline-flex", color: theme.textSecondary }}>
+                    <Icon size={22} strokeWidth={2.5} />
+                  </span>
+                  <div style={{ fontWeight: 700, marginTop: "var(--s-1-5)" }}>{item.label}</div>
+                  <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)", marginTop: "var(--s-0-5)" }}>
+                    {caption}
+                  </div>
+                </Link>
+              );
+            })}
           </div>
 
           <p

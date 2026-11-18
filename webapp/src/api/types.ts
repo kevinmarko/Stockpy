@@ -195,6 +195,8 @@ export interface PilotDetail extends PilotSummary {
   recent_trades: PilotTrade[];
   as_of: string | null; // ISO timestamp of the snapshot the holdings came from
   news_coverage: NewsCoverage | null;
+  /** Present when the Pilot has no snapshot yet (honest cold-start reason). */
+  reason?: string | null;
 }
 
 /** POST /pilots/{id}/simulate request body — hypothetical allocation size. */
@@ -3424,6 +3426,191 @@ export interface ReadinessResponse {
   freeze: FreezeStatus;
   track_record: TrackRecordStatus;
 }
+
+// ---- Phase D2: read-only risk / validation / agentic-holdings routes ----
+
+/** One measured position in GET /risk/var-es. Returns are SIGNED, as
+ *  validation/var_es.py computes them: VaR is the return at the (1 - confidence)
+ *  quantile and ES the mean of the returns at or below it, so a loss is
+ *  NEGATIVE (-0.021 = a 2.1 % one-day loss) and es_return <= var_return.
+ *  The dollar fields are return x market value, signed the same way. */
+export interface VarEsPosition {
+  symbol: string;
+  market_value: number;
+  /** market_value / covered market value (over measured positions only). */
+  weight: number | null;
+  var_return: number;
+  es_return: number;
+  var_dollars: number;
+  es_dollars: number;
+  sample_size: number;
+  tail_count: number;
+  window_start: string | null;
+  window_end: string | null;
+  /** Set when the newest stored bar is older than expected (stale history). */
+  stale_last_bar_date: string | null;
+  /** Set when the newest stored bar is a partial (intraday) bar. */
+  partial_last_bar_date: string | null;
+}
+
+/** A held position VaR/ES could not measure — left out, never zero-filled. */
+export interface VarEsUnavailablePosition {
+  symbol: string;
+  market_value: number | null;
+  reason: string;
+}
+
+export interface VarEsPortfolio {
+  var_return: number;
+  es_return: number;
+  var_dollars: number;
+  es_dollars: number;
+  sample_size: number;
+  tail_count: number;
+  window_start: string | null;
+  window_end: string | null;
+  /** Market value of the measured positions (what the dollars scale by). */
+  covered_market_value: number;
+  total_market_value: number;
+  /** covered / total; null when total is not positive. */
+  coverage_fraction: number | null;
+  n_positions: number;
+  n_included: number;
+}
+
+/** GET /risk/var-es?confidence=&lookback= — read only, 300 s server cache.
+ *  `available:false` keeps `reason`, and may still list measured positions
+ *  when only the portfolio aggregate failed (CONSTRAINT #4). */
+export interface VarEsResponse {
+  available: boolean;
+  reason: string | null;
+  method: string;
+  confidence: number;
+  lookback: number;
+  positions_source: string;
+  /** fetched_at of the stored account snapshot the positions came from. */
+  as_of: string | null;
+  snapshot_age_hours: number | null;
+  computed_at: string;
+  cached: boolean;
+  portfolio: VarEsPortfolio | null;
+  positions: VarEsPosition[];
+  unavailable: VarEsUnavailablePosition[];
+}
+
+export interface PitCoverageRow {
+  symbol: string | null;
+  pit_rows: number | null;
+  earliest_report_date: string | null;
+  latest_report_date: string | null;
+}
+
+/** GET /validation/pit-coverage. `available:false` only when the
+ *  fundamentals_history table cannot be read; an empty table is
+ *  `available:true, rows:[]` with a `reason`. Counts are null when unknown. */
+export interface PitCoverageResponse {
+  available: boolean;
+  reason: string | null;
+  generated_at: string;
+  source: string;
+  n_symbols: number | null;
+  rows_with_report_date: number | null;
+  rows_without_report_date: number | null;
+  rows: PitCoverageRow[];
+}
+
+export type PitAuditVerdict = "PASS" | "FAIL" | "UNVERIFIABLE";
+
+/** GET /validation/pit-audit?symbol=&date= — offline audit of the newest
+ *  cached fundamentals row. A failure to run is UNVERIFIABLE with `error`,
+ *  never a PASS. 422 on a malformed symbol or date. */
+export interface PitAuditResponse {
+  symbol: string;
+  decision_date: string;
+  /** Normally a PitAuditVerdict; typed as string so a new backend value
+   *  renders as-is instead of being coerced. */
+  verdict: PitAuditVerdict | string;
+  passed: boolean;
+  report_date: string | null;
+  report_date_source_key: string | null;
+  fields_checked: string[];
+  reason: string;
+  error: string | null;
+  generated_at: string;
+  source: string;
+}
+
+export interface AgenticHoldingPosition {
+  symbol: string;
+  quantity: number | null;
+  sellable: number | null;
+  average_cost: number | null;
+  current_price: number | null;
+  market_value: number | null;
+  /** False when the daemon's reader would skip this row (see skip_reason). */
+  evaluable: boolean;
+  skip_reason: string | null;
+}
+
+/** GET /agentic/holdings — OUTPUT_DIR/agentic/agentic_holdings.json in full.
+ *  A stale file (>= max_age_hours) is still shown with `stale: true`;
+ *  `used_by_daemon` says whether the daemon still reads it. */
+export interface AgenticHoldingsResponse {
+  available: boolean;
+  reason: string | null;
+  source: string | null;
+  fetched_at: string | null;
+  age_hours: number | null;
+  stale: boolean | null;
+  max_age_hours: number | null;
+  used_by_daemon: boolean;
+  n_positions: number | null;
+  n_evaluable: number | null;
+  positions: AgenticHoldingPosition[];
+}
+
+// ---- Phase D1: existing routes wired into the UI ----
+
+/** One position of GET /data/account —
+ *  `data/robinhood_portfolio.py::PortfolioPosition.to_dict()`. The Data API
+ *  runs the payload through `_clean_nan`, so a non-finite number arrives as
+ *  `null` (never a fabricated 0). */
+export interface DataAccountPosition {
+  symbol: string;
+  quantity: number | null;
+  average_cost: number | null;
+  current_price: number | null;
+  market_value: number | null;
+  unrealized_pl: number | null;
+  /** Percent units: 12.5 means +12.5 %. */
+  unrealized_pl_pct: number | null;
+  /** null = unknown (e.g. Agentic-account positions), never a fake $0. */
+  dividends_received: number | null;
+  name: string;
+}
+
+/**
+ * GET /data/account (Data API, :8603) — `AccountSnapshot.to_dict()` of the
+ * best CACHED snapshot (DB first, then the JSON cache; `allow_live_fetch=False`,
+ * so a read never starts a Robinhood login). No staleness field is sent: the
+ * age is computed from `fetched_at`. Errors: 404 "No account snapshot
+ * available" = every cache tier was read and none holds a snapshot; 503
+ * "Account snapshot read failed (<ExceptionType>)" = a tier could not be read.
+ */
+export interface DataAccountSnapshot {
+  /** symbol -> position. */
+  positions: Record<string, DataAccountPosition>;
+  buying_power: number | null;
+  total_equity: number | null;
+  total_dividends: number | null;
+  /** ISO 8601 with offset; always present on a 200. */
+  fetched_at: string;
+}
+
+// GET /metrics/signals/registry is deliberately not wired: it returns
+// `{registry: [{id, weight, disabled}], count}`, a strict subset of
+// `StrategyMatrix.modules` (GET /strategy-matrix), which the Strategy Matrix
+// screen already renders with effective regime weights too.
 
 /**
  * One scan-discovered candidate (output/scan_candidates.json, written by the

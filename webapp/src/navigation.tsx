@@ -19,11 +19,9 @@ import {
   Sliders,
   Microscope,
   Compass,
-  Joystick,
   Scale,
   BrainCircuit,
   TrendingUp,
-  CalendarClock,
   Dna,
   Activity,
   Puzzle,
@@ -60,8 +58,10 @@ import { useCustomViews } from "./customViews";
  *                rather than behind a hub.
  *   trade      — acting on money: agent, approvals, paper broker, holdings,
  *                trade records, commands.        Hub: /trade
- *   strategies — is a strategy sound and calibrated? Hub: /strategies
- *   research   — Pilots, models, forecasts, signals, symbol research.
+ *   strategies — is a strategy sound and calibrated? Landing page: the
+ *                tabbed /strategies screen (Phase C2), one tab per item.
+ *   research   — Pilots (Browse | Manage tabs), models, forecasts
+ *                (Forecasts | Backfill tabs), signals, symbol research.
  *                                                Hub: /research
  *   system     — the platform itself: Mission Control, pipeline, console,
  *                reports, Data Apps, help.       Hub: /system
@@ -70,9 +70,18 @@ import { useCustomViews } from "./customViews";
 
 export type NavSection = "today" | "trade" | "strategies" | "research" | "system" | "settings";
 
-/** Sections that have a generic, NAV_ITEMS-driven hub page. */
+/** Sections with a landing route of their own (the mobile bar and section headings open it). */
 export const HUB_SECTIONS = ["trade", "strategies", "research", "system"] as const;
 export type HubSection = (typeof HUB_SECTIONS)[number];
+
+/**
+ * Hub sections whose landing page is the card grid (screens/SectionHub.tsx).
+ * Strategies is the exception (Phase C2): its landing route is a tabbed
+ * screen whose tabs ARE the section's nav items (STRATEGIES_TABS), so the
+ * operator lands on content, not on a menu of five cards.
+ */
+export const CARD_HUB_SECTIONS = ["trade", "research", "system"] as const;
+export type CardHubSection = (typeof CARD_HUB_SECTIONS)[number];
 
 export const SECTION_LABEL: Record<NavSection, string> = {
   today: "Today",
@@ -112,21 +121,30 @@ export const SECTION_ICON: Record<HubSection, React.ElementType> = {
   system: Server,
 };
 
-/** One-line hub subtitles. */
-export const SECTION_BLURB: Record<HubSection, string> = {
+/** One-line hub subtitles (card hubs only). */
+export const SECTION_BLURB: Record<CardHubSection, string> = {
   trade: "Acting on your money: the agent, approvals, paper fills, holdings and the trade record.",
-  strategies: "Is each strategy sound, calibrated and earning its weight?",
   research: "Pilots, models, forecasts, signals and symbols worth a closer look before you act.",
   system: "The platform and pipeline itself, not a symbol or your money.",
 };
 
-/** TAB_HELP key rendered by each hub's TabGuide. */
-export const SECTION_HELP_KEY: Record<HubSection, string> = {
+/** TAB_HELP key rendered by each card hub's TabGuide (each Strategies tab renders its own screen's guide). */
+export const SECTION_HELP_KEY: Record<CardHubSection, string> = {
   trade: "hub-trade",
-  strategies: "hub-strategies",
   research: "hub-research",
   system: "hub-system",
 };
+
+/**
+ * One tab of a tabbed screen (Phase C2 folds). Each tab has its own URL, so
+ * a tab is deep-linkable and survives a reload; `to` is the path the tab
+ * button navigates to, `id` the stable key the screen renders it by.
+ */
+export interface ScreenTab {
+  id: string;
+  label: string;
+  to: string;
+}
 
 export interface NavItem {
   to: string;
@@ -136,7 +154,27 @@ export interface NavItem {
   section: NavSection;
   /** One-line card copy for the section hub (no tunable numbers). */
   description?: string;
+  /** Short label when the item is rendered as a tab (the Strategies items). */
+  tabLabel?: string;
+  /** The item's own screen is tabbed: its tabs (the first is the item's own `to`). */
+  tabs?: readonly ScreenTab[];
 }
+
+/** Pilots (`/marketplace`): the catalog, and the folded-in Pilots Manager. */
+export const PILOTS_TABS: readonly ScreenTab[] = [
+  { id: "browse", label: "Browse", to: "/marketplace" },
+  { id: "manage", label: "Manage", to: "/marketplace/manage" },
+];
+
+/** Forecasts (`/forecast`): the published forecasts, and the folded-in Forecast Backfill. */
+export const FORECAST_TABS: readonly ScreenTab[] = [
+  { id: "forecasts", label: "Forecasts", to: "/forecast" },
+  { id: "backfill", label: "Backfill", to: "/forecast/backfill" },
+];
+
+/** Base of the tabbed Strategies screen; one tab per Strategies nav item lives under it. */
+export const STRATEGIES_BASE = "/strategies";
+const strategiesTab = (id: string) => `${STRATEGIES_BASE}/${id}`;
 
 export const NAV_ITEMS: NavItem[] = [
   // Today
@@ -221,44 +259,53 @@ export const NAV_ITEMS: NavItem[] = [
     section: "trade",
     description: "Compose any platform CLI command with autocomplete, then copy or run it.",
   },
-  // Strategies
+  // Strategies -- each item is one tab of the tabbed /strategies screen
+  // (Phase C2); STRATEGIES_TABS is derived from these entries. Health is the
+  // default tab, so it is also the active item on the bare /strategies route.
   {
-    to: "/strategy-health",
+    to: strategiesTab("health"),
     label: "Strategy Health",
+    tabLabel: "Health",
     ico: HeartPulse,
-    match: (p) => p.startsWith("/strategy-health"),
+    match: (p) => p === STRATEGIES_BASE || p.startsWith(strategiesTab("health")),
     section: "strategies",
     description: "Each strategy's Deployable verdict against the validation gates.",
   },
   {
-    to: "/strategy-report-card",
+    to: strategiesTab("report-card"),
     label: "Strategy Report Card",
+    tabLabel: "Report Card",
     ico: ClipboardCheck,
-    match: (p) => p.startsWith("/strategy-report-card"),
+    match: (p) => p.startsWith(strategiesTab("report-card")),
     section: "strategies",
     description: "Each Pilot's validated backtest beside its live paper track record.",
   },
   {
-    to: "/strategy-insights",
+    to: strategiesTab("insights"),
     label: "Strategy Insights",
+    tabLabel: "Insights",
     ico: LineChart,
-    match: (p) => p.startsWith("/strategy-insights"),
+    match: (p) => p.startsWith(strategiesTab("insights")),
     section: "strategies",
     description: "Per-Pilot deep dive: holdings coverage, news coverage and an allocation simulator.",
   },
   {
-    to: "/settings/strategy",
+    // The same screen is also a Settings page at /settings/strategy (in the
+    // Settings rail); that path highlights Settings, this one Strategies.
+    to: strategiesTab("matrix"),
     label: "Strategy Matrix",
+    tabLabel: "Matrix",
     ico: Grid3X3,
-    match: (p) => p.startsWith("/settings/strategy"),
+    match: (p) => p.startsWith(strategiesTab("matrix")),
     section: "strategies",
     description: "Per-module signal weights and enabled state for the aggregator, plus the meta-label distribution.",
   },
   {
-    to: "/calibration",
+    to: strategiesTab("calibration"),
     label: "Calibration",
+    tabLabel: "Calibration",
     ico: Sliders,
-    match: (p) => p.startsWith("/calibration"),
+    match: (p) => p.startsWith(strategiesTab("calibration")),
     section: "strategies",
     description: "Did the calls work? Stated conviction against the realized win rate.",
   },
@@ -267,18 +314,12 @@ export const NAV_ITEMS: NavItem[] = [
     to: "/marketplace",
     label: "Pilots",
     ico: Compass,
-    // "/pilots/" with the slash: "/pilots-manager" is its own item.
+    // "/pilots/" with the slash: a Pilot's detail page. /marketplace/manage
+    // is the Manage tab (the folded-in Pilots Manager).
     match: (p) => p.startsWith("/marketplace") || p.startsWith("/pilots/"),
     section: "research",
-    description: "Browse the platform's quant strategy Pilots, Today's Radar and the Weekly Digest.",
-  },
-  {
-    to: "/pilots-manager",
-    label: "Pilots Manager",
-    ico: Joystick,
-    match: (p) => p.startsWith("/pilots-manager"),
-    section: "research",
-    description: "Scanner profiles, realized performance and the execution queue behind the Pilots.",
+    description: "Browse the quant strategy Pilots, Radar and Digest; the Manage tab holds scanners and the queue.",
+    tabs: PILOTS_TABS,
   },
   {
     to: "/compare",
@@ -300,17 +341,11 @@ export const NAV_ITEMS: NavItem[] = [
     to: "/forecast",
     label: "Forecasts",
     ico: TrendingUp,
-    match: (p) => p === "/forecast",
+    // /forecast/backfill is the Backfill tab (the folded-in Forecast Backfill).
+    match: (p) => p === "/forecast" || p.startsWith("/forecast/"),
     section: "research",
-    description: "The last run's multi-horizon forecasts per symbol, with Monte Carlo bands and fallback badges.",
-  },
-  {
-    to: "/forecast/backfill",
-    label: "Forecast Backfill",
-    ico: CalendarClock,
-    match: (p) => p.startsWith("/forecast/backfill"),
-    section: "research",
-    description: "Run a forecast backfill and its meta-labeling step, with live job status.",
+    description: "Multi-horizon forecasts per symbol with Monte Carlo bands; the Backfill tab runs a backfill job.",
+    tabs: FORECAST_TABS,
   },
   {
     to: "/signals",
@@ -422,8 +457,9 @@ export const NAV_ITEMS: NavItem[] = [
     to: "/settings",
     label: "Settings",
     ico: Settings,
-    // Strategy Matrix lives at /settings/strategy but is a Strategies item.
-    match: (p) => p.startsWith("/settings") && !p.startsWith("/settings/strategy"),
+    // Includes /settings/strategy: there the Strategy Matrix is a Settings
+    // page (its Strategies home is the /strategies/matrix tab).
+    match: (p) => p.startsWith("/settings"),
     section: "settings",
     description: "Execution mode, data, universe, brokers, flags, tunables and AI.",
   },
@@ -433,14 +469,47 @@ export const NAV_ITEMS: NavItem[] = [
 export const CUSTOM_VIEW_ICON: React.ElementType = AppWindow;
 
 /**
- * Old paths that moved, as `from -> to`. App.tsx renders one
- * `<Navigate replace>` route per entry, so bookmarks and deep links keep
- * working. Only hub paths moved in C1; every screen route is unchanged.
+ * The Strategies tabs, in nav order: the section's own NAV_ITEMS, so the tab
+ * strip and the sidebar can never list different screens.
+ */
+export const STRATEGIES_TABS: readonly ScreenTab[] = NAV_ITEMS.filter((it) => it.section === "strategies").map(
+  (it) => ({ id: it.to.slice(STRATEGIES_BASE.length + 1), label: it.tabLabel ?? it.label, to: it.to })
+);
+
+/** Every tab of every tabbed screen (palette targets, redirect-target checks). */
+export const ALL_SCREEN_TABS: readonly ScreenTab[] = [...STRATEGIES_TABS, ...PILOTS_TABS, ...FORECAST_TABS];
+
+/**
+ * Old paths that moved, as `from -> to`. App.tsx renders one redirect route
+ * per entry (`replace`, keeping the query string and hash), so bookmarks and
+ * deep links keep working. C1 moved two hubs; C2 folded five screens into
+ * tabs. `/forecast/backfill` did not move: it is the Backfill tab's own URL.
  */
 export const LEGACY_REDIRECTS: Readonly<Record<string, string>> = {
   "/trading": "/trade",
   "/operations": "/system",
+  "/strategy-health": strategiesTab("health"),
+  "/strategy-report-card": strategiesTab("report-card"),
+  "/strategy-insights": strategiesTab("insights"),
+  "/calibration": strategiesTab("calibration"),
+  "/pilots-manager": "/marketplace/manage",
 };
+
+/** Base paths of the tabbed screens (each renders its tabs under `<base>/:tab`). */
+export const TABBED_BASES = [STRATEGIES_BASE, "/marketplace", "/forecast"] as const;
+
+/**
+ * The ErrorBoundary key for a path. All tabs of one tabbed screen share a
+ * key, so switching tabs does not remount the tab strip (which would drop
+ * keyboard focus mid arrow-key navigation). Each tab panel has its own
+ * ErrorBoundary keyed by tab, so a crash in one tab still clears on a switch.
+ */
+export function routeFamilyKey(path: string): string {
+  for (const base of TABBED_BASES) {
+    if (path === base || path.startsWith(`${base}/`)) return base;
+  }
+  return path;
+}
 
 /**
  * NAV_ITEMS plus one entry per operator-saved custom view (see

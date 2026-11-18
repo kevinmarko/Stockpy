@@ -10,12 +10,7 @@ import { ErrorState, HonestyRow, InfoTip, Loading, StaleDataNotice } from "../co
 import { fmtNum, fmtUsd, timeAgo } from "../format";
 import { theme } from "../theme";
 import { ExplainTickerButton } from "../components/ExplainTickerButton";
-
-const SIDE_STYLE: Record<string, string> = {
-  ENTER: "badge-good",
-  EXIT: "badge-bad",
-  REWEIGHT: "badge-neutral",
-};
+import { PilotTradeTrail } from "../components/PilotTradeTrail";
 
 export function PilotDetail() {
   const { id = "" } = useParams();
@@ -262,44 +257,8 @@ export function PilotDetail() {
         </div>
       </section>
 
-      {/* Recent trades */}
-      <section className="card card-pad" style={{ marginBottom: "var(--s-4)" }}>
-        <h2 style={{ fontSize: "var(--t-input)", margin: "0 0 var(--s-1)" }}>Recent signal changes</h2>
-        {pilot.recent_trades.length === 0 ? (
-          <div className="empty" style={{ padding: "var(--s-5)" }}>
-            No signal changes in the recent window.
-          </div>
-        ) : (
-          <div className="list">
-            {pilot.recent_trades.map((t, i) => (
-              <div className="row" key={`${t.symbol}-${i}`}>
-                <div className="row-main">
-                  <span className="row-title">
-                    <span
-                      className={`badge ${SIDE_STYLE[t.side] ?? "badge-neutral"}`}
-                      style={{ marginRight: 6, padding: "2px 7px" }}
-                    >
-                      {t.side}
-                    </span>
-                    {t.symbol}
-                  </span>
-                  <span className="row-sub">{t.sector ?? ""}</span>
-                </div>
-                <div className="row-end">
-                  <div
-                    className="num"
-                    style={{ color: t.weight_delta >= 0 ? theme.growth : theme.decline }}
-                  >
-                    {t.weight_delta >= 0 ? "+" : ""}
-                    {(t.weight_delta * 100).toFixed(1)}%
-                  </div>
-                  <div className="row-sub">{t.date}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      {/* Trade trail (GET /pilots/{id}/trades, loaded on demand) */}
+      <PilotTradeTrail pilotId={pilot.id} recent={pilot.recent_trades} reason={pilot.reason} />
     </div>
   );
 }

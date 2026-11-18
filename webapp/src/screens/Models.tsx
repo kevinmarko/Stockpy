@@ -12,6 +12,7 @@ import { loadThresholds } from "../help/thresholds";
 import { fmtDate, fmtNum, fmtPct } from "../format";
 import { theme } from "../theme";
 import SignalDriverWeights from "../components/SignalDriverWeights";
+import { ForecastDriftCard } from "../components/ForecastDriftCard";
 
 type DeployFilter = "all" | "deployable" | "not_deployable" | "needs_retrain";
 
@@ -221,10 +222,12 @@ export function Models() {
   // from anything else. `kill_switch_active` (the operator's manual global
   // kill-switch FILE) is a DIFFERENT, unrelated mechanism and is
   // deliberately not used here.
-  const { data: obsData } = useApi<ObservabilitySummary>(
+  // The same read also feeds the Forecast drift card (forecast_skill_by_symbol).
+  const obs = useApi<ObservabilitySummary>(
     () => api.getObservabilitySummary("1M", 30),
     []
   );
+  const obsData = obs.data;
   const macroGatePaused =
     obsData?.regime?.macro_regime_gate_enabled === true &&
     obsData?.regime?.macro_kill_switch === true;
@@ -416,7 +419,11 @@ export function Models() {
               No model registry available yet.
             </div>
           ) : (
-            <div style={{ flex: 1, minHeight: 0 }}>
+            <div style={{ flex: "1 0 auto" }}>
+              {/* flex "1 0 auto", not minHeight 0: inside this overflow:auto
+                  column the registry must keep its content height, or it
+                  shrinks to the viewport and its cards draw over the drift
+                  card and footer below it. */}
               <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>
                 <div key="signal-weights" className="card card-pad" style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden", padding: 0 }}>
                   <div className="drag-handle" style={{ padding: "var(--s-3)", fontWeight: 600, borderBottom: "1px solid var(--border)" }}>Signal Drivers</div>
@@ -480,6 +487,14 @@ export function Models() {
             </div>
           )
         )}
+        <ForecastDriftCard
+          bySymbol={obsData?.forecast_skill_by_symbol ?? null}
+          observabilityLoaded={obsData != null && !obs.error}
+          loading={obs.loading}
+          error={obs.error}
+          status={obs.status}
+          onRetry={obs.reload}
+        />
         <p
           style={{
             color: "var(--text-muted)",

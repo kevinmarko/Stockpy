@@ -15,6 +15,11 @@ import type { StrategyReportCardSnapshot,
   AgenticDiscovery,
   AgenticApprovals,
   ReadinessResponse,
+  VarEsResponse,
+  PitCoverageResponse,
+  PitAuditResponse,
+  AgenticHoldingsResponse,
+  DataAccountSnapshot,
   AgenticStatus,
   AgentLoopStatus,
   AiChartResponse,
@@ -373,22 +378,44 @@ function sectorAlloc(hs: Holding[]): SectorSlice[] {
     .sort((a, b) => b.weight - a.weight);
 }
 
-function trades(hs: Holding[]): PilotTrade[] {
-  const sides = ["ENTER", "REWEIGHT", "EXIT"] as const;
+/** Pilots whose mock trade trail is empty: the honest "no holdings change in
+ *  the 30-day snapshot window" case (the backend returns `[]` for it, and
+ *  for fewer than two snapshots). */
+export const MOCK_PILOTS_WITHOUT_TRADES: ReadonlySet<string> = new Set(["deep-value"]);
+
+/**
+ * GET /pilots/{id}/trades — the model-portfolio change trail, built the way
+ * `pilots/scoring.py::pilot_trades` shapes it: events dated by the later of
+ * two consecutive daily snapshots inside a 30-day window, MOST RECENT LAST,
+ * `weight_delta` rounded to 6 dp, no `sector` field (the backend never sends
+ * one). GET /pilots/{id}'s `recent_trades` is the last 10 of this list.
+ */
+export function mockPilotTrades(id: string): PilotTrade[] {
+  const p = findPilot(id);
+  if (!p || MOCK_PILOTS_WITHOUT_TRADES.has(id) || p.holdings.length === 0) return [];
+  const sides = ["ENTER", "REWEIGHT", "EXIT", "REWEIGHT"] as const;
   const out: PilotTrade[] = [];
-  const now = Date.now();
-  for (let i = 0; i < Math.min(6, hs.length); i++) {
-    const holding = hs[i];
-    const side = sides[i % 3];
+  const day = 86_400_000;
+  // Snapshot timestamps (UTC, the pipeline's morning cycle) 2 days apart,
+  // oldest first, covering ~28 days of the 30-day window.
+  const today = new Date();
+  today.setUTCHours(13, 30, 0, 0);
+  const n = Math.min(14, p.holdings.length * 3);
+  for (let i = 0; i < n; i++) {
+    const holding = p.holdings[i % p.holdings.length];
+    const side = sides[i % sides.length];
+    const ts = new Date(today.getTime() - (n - 1 - i) * 2 * day);
+    const delta =
+      side === "EXIT"
+        ? -holding.weight
+        : side === "ENTER"
+          ? holding.weight
+          : holding.weight * (i % 3 === 0 ? 0.35 : -0.2);
     out.push({
-      date: new Date(now - i * 86400000 * 2).toISOString().slice(0, 10),
+      date: ts.toISOString().replace(/\.\d{3}Z$/, "Z"),
       symbol: holding.symbol,
       side,
-      weight_delta:
-        side === "EXIT"
-          ? -holding.weight
-          : +(holding.weight * (side === "ENTER" ? 1 : 0.4)).toFixed(4),
-      sector: holding.sector,
+      weight_delta: +delta.toFixed(6),
     });
   }
   return out;
@@ -932,6 +959,48 @@ function pos(symbol: string, qty: number, avg: number, price: number) {
     unrealized_pl_pct: +((price / avg - 1) * 100).toFixed(2),
   };
 }
+
+/**
+ * GET /data/account in mock mode: the SAME snapshot GET /portfolio serves,
+ * re-shaped as `AccountSnapshot.to_dict()` (positions keyed by symbol, the
+ * Robinhood field names, `unrealized_pl_pct` in percent units). Fresh by
+ * default, like PORTFOLIO; pass an older `fetchedAt` for the stale case.
+ */
+export function mockDataAccount(
+  fetchedAt: string = PORTFOLIO.fetched_at ?? new Date().toISOString(),
+): DataAccountSnapshot {
+  const positions: DataAccountSnapshot["positions"] = {};
+  for (const p of PORTFOLIO.positions) {
+    positions[p.symbol] = {
+      symbol: p.symbol,
+      quantity: p.qty,
+      average_cost: p.avg_cost,
+      current_price: p.current_price,
+      market_value: p.market_value,
+      unrealized_pl: p.unrealized_pl,
+      unrealized_pl_pct: p.unrealized_pl_pct,
+      dividends_received: null,
+      name: p.name ?? p.symbol,
+    };
+  }
+  return {
+    positions,
+    buying_power: PORTFOLIO.buying_power,
+    total_equity: PORTFOLIO.total_equity,
+    total_dividends: PORTFOLIO.total_dividends,
+    fetched_at: fetchedAt,
+  };
+}
+
+/** A 31-hour-old snapshot (past the 20 h freshness window the backend's
+ *  `AccountSnapshot.is_stale()` uses) whose NaN price was cleaned to null by
+ *  the Data API. Exported for the stale-strip tests. */
+export const MOCK_DATA_ACCOUNT_STALE: DataAccountSnapshot = (() => {
+  const snap = mockDataAccount(new Date(Date.now() - 31 * 3600_000).toISOString());
+  const duk = snap.positions["DUK"];
+  if (duk) snap.positions["DUK"] = { ...duk, current_price: null, market_value: null, unrealized_pl: null, unrealized_pl_pct: null };
+  return snap;
+})();
 
 // The set of tickers the mock symbol-detail endpoint recognizes: the union of
 // every Pilot's holdings and every open portfolio position. A ticker outside
@@ -7550,6 +7619,231 @@ export const MOCK_READINESS: ReadinessResponse = {
   },
 };
 
+// ---- Phase D2 fixtures: read-only risk / PIT / agentic holdings ----
+// Honest shapes: one position without enough stored history (left out of the
+// portfolio, weights renormalize over the measured positions), a partial last bar
+// disclosed, the PIT table with undated rows, a stale-but-used holdings file
+// with one row the daemon would skip.
+
+/**
+ * GET /risk/var-es in mock mode, built from the SAME book as PORTFOLIO (and
+ * mockDataAccount), so the risk card and the positions table agree. DUK has
+ * too little stored history and is left out (graduated degrade: weights
+ * renormalize over the measured five; coverage < 100 %). NVDA's newest bar is
+ * a mid-session partial; COST's stored bars are a session behind (stale).
+ * Per-symbol one-day returns are fixed illustrative
+ * values, signed (a loss is negative); every dollar figure is return x market value, as in
+ * pilots/var_es.py. 99 % uses deeper losses and a thinner tail so switching
+ * the selector shows a different number, not the 95 % figures relabelled.
+ */
+const MOCK_VAR_ES_RETURNS: Record<string, { 0.95: [number, number]; 0.99: [number, number] }> = {
+  // symbol: { conf: [var_return, es_return] }, SIGNED like the backend's
+  // validation/var_es.py: the return at the quantile, so a loss is NEGATIVE
+  // and ES (the tail mean) is at or below VaR.
+  AAPL: { 0.95: [-0.0231, -0.0342], 0.99: [-0.0372, -0.0488] },
+  MSFT: { 0.95: [-0.0219, -0.0321], 0.99: [-0.0351, -0.0463] },
+  NVDA: { 0.95: [-0.0412, -0.0598], 0.99: [-0.0655, -0.0841] },
+  V: { 0.95: [-0.0168, -0.0247], 0.99: [-0.0274, -0.0362] },
+  COST: { 0.95: [-0.0177, -0.0262], 0.99: [-0.0289, -0.0388] },
+};
+// Portfolio-level losses are smaller in magnitude than the weighted average
+// of the members (diversification), as a real historical portfolio VaR is.
+const MOCK_VAR_ES_PORTFOLIO_RETURNS = { 0.95: [-0.0198, -0.0291], 0.99: [-0.0322, -0.0427] } as const;
+const MOCK_VAR_ES_SHORT_HISTORY: Record<string, number> = { DUK: 141 };
+const MOCK_VAR_ES_STALE_END = "2026-11-14";
+
+function buildMockVarEs(confidence: 0.95 | 0.99): VarEsResponse {
+  const lookback = 252;
+  // Observations at or below the quantile in 252 returns.
+  const tail = confidence === 0.99 ? 3 : 13;
+  // Positions with a positive market value (the backend lists the rest as
+  // unavailable; the mock book has none).
+  const book = PORTFOLIO.positions.flatMap((p) =>
+    p.market_value != null && p.market_value > 0
+      ? [{ symbol: p.symbol, market_value: p.market_value }]
+      : []
+  );
+  const measured = book.filter((p) => MOCK_VAR_ES_RETURNS[p.symbol]);
+  const covered = measured.reduce((s, p) => s + p.market_value, 0);
+  const total = book.reduce((s, p) => s + p.market_value, 0);
+  const positions = measured.map((p) => {
+    const [v, e] = MOCK_VAR_ES_RETURNS[p.symbol][confidence];
+    return {
+      symbol: p.symbol,
+      market_value: p.market_value,
+      weight: p.market_value / covered,
+      var_return: v,
+      es_return: e,
+      var_dollars: v * p.market_value,
+      es_dollars: e * p.market_value,
+      sample_size: lookback,
+      tail_count: tail,
+      window_start: "2025-11-17",
+      // COST: the store is a session behind (offline read, no top-up), so its
+      // own window, like stale_last_bar_date, ends at its last stored bar.
+      window_end: p.symbol === "COST" ? MOCK_VAR_ES_STALE_END : "2026-11-17",
+      stale_last_bar_date: p.symbol === "COST" ? MOCK_VAR_ES_STALE_END : null,
+      partial_last_bar_date: p.symbol === "NVDA" ? "2026-11-17" : null,
+    };
+  });
+  const unavailable = book
+    .filter((p) => !MOCK_VAR_ES_RETURNS[p.symbol])
+    .map((p) => ({
+      symbol: p.symbol,
+      market_value: p.market_value,
+      reason: `insufficient history: ${MOCK_VAR_ES_SHORT_HISTORY[p.symbol] ?? 0} stored daily returns, need ${lookback}`,
+    }));
+  const [pv, pe] = MOCK_VAR_ES_PORTFOLIO_RETURNS[confidence];
+  return {
+    available: true,
+    reason: null,
+    method: "historical",
+    confidence,
+    lookback,
+    positions_source: "robinhood_account_snapshot",
+    as_of: PORTFOLIO.fetched_at,
+    snapshot_age_hours: PORTFOLIO.age_hours ?? null,
+    computed_at: new Date().toISOString(),
+    cached: false,
+    portfolio: {
+      var_return: pv,
+      es_return: pe,
+      var_dollars: pv * covered,
+      es_dollars: pe * covered,
+      sample_size: lookback,
+      tail_count: tail,
+      window_start: "2025-11-12",
+      // pilots/var_es.py inner-joins the measured series, so the stale COST
+      // history pulls the portfolio window back to its last bar.
+      window_end: MOCK_VAR_ES_STALE_END,
+      covered_market_value: covered,
+      total_market_value: total,
+      coverage_fraction: covered / total,
+      n_positions: positions.length + unavailable.length,
+      n_included: positions.length,
+    },
+    positions,
+    unavailable,
+  };
+}
+
+export const MOCK_VAR_ES: VarEsResponse = buildMockVarEs(0.95);
+export const MOCK_VAR_ES_99: VarEsResponse = buildMockVarEs(0.99);
+
+export const MOCK_VAR_ES_UNAVAILABLE: VarEsResponse = {
+  ...MOCK_VAR_ES,
+  available: false,
+  reason:
+    "no stored Robinhood account snapshot (positions unknown); the daemon stores one when it reads the account",
+  as_of: null,
+  snapshot_age_hours: null,
+  portfolio: null,
+  positions: [],
+  unavailable: [],
+};
+
+export const MOCK_PIT_COVERAGE: PitCoverageResponse = {
+  available: true,
+  reason: null,
+  generated_at: "2026-11-18T18:17:00+00:00",
+  source: "fundamentals_history (rows with a report_date)",
+  n_symbols: 3,
+  // 18 + 12 + 4 = 34 dated rows.
+  rows_with_report_date: 34,
+  rows_without_report_date: 9,
+  rows: [
+    { symbol: "AAPL", pit_rows: 18, earliest_report_date: "2022-07-28", latest_report_date: "2026-10-30" },
+    { symbol: "MSFT", pit_rows: 12, earliest_report_date: "2023-10-24", latest_report_date: "2026-10-28" },
+    { symbol: "NVDA", pit_rows: 4, earliest_report_date: "2025-11-19", latest_report_date: "2026-08-27" },
+  ],
+};
+
+export const MOCK_PIT_COVERAGE_UNAVAILABLE: PitCoverageResponse = {
+  available: false,
+  reason: "fundamentals_history unreadable (OperationalError)",
+  generated_at: "2026-11-18T18:17:00+00:00",
+  source: "fundamentals_history (rows with a report_date)",
+  n_symbols: null,
+  rows_with_report_date: null,
+  rows_without_report_date: null,
+  rows: [],
+};
+
+/** The mock audits only symbols in MOCK_PIT_COVERAGE; anything else is
+ *  UNVERIFIABLE with a reason, as the backend does with no cached row. */
+export function mockPitAudit(symbol: string, date: string): PitAuditResponse {
+  const sym = symbol.trim().toUpperCase();
+  const row = MOCK_PIT_COVERAGE.rows.find((r) => r.symbol === sym);
+  const base: PitAuditResponse = {
+    symbol: sym,
+    decision_date: date,
+    verdict: "UNVERIFIABLE",
+    passed: false,
+    report_date: null,
+    report_date_source_key: null,
+    fields_checked: [],
+    reason: `No cached fundamentals_history row found for ${sym}.`,
+    error: null,
+    generated_at: new Date().toISOString(),
+    source: "newest cached fundamentals_history row (offline)",
+  };
+  if (!row || !row.latest_report_date) return base;
+  // Live: audit_from_historical_store passes fields_checked=None (so []), and
+  // the stored report_date column is the source key.
+  if (row.latest_report_date <= date) {
+    return {
+      ...base,
+      verdict: "PASS",
+      passed: true,
+      report_date: row.latest_report_date,
+      report_date_source_key: "report_date",
+      fields_checked: [],
+      reason: `Report date ${row.latest_report_date} (from report_date) is on/before decision date ${date} — no look-ahead detected.`,
+    };
+  }
+  return {
+    ...base,
+    verdict: "FAIL",
+    report_date: row.latest_report_date,
+    report_date_source_key: "report_date",
+    fields_checked: [],
+    reason: `Report date ${row.latest_report_date} (from report_date) is AFTER decision date ${date} — fundamentals were NOT public knowledge at the decision date (look-ahead bias).`,
+  };
+}
+
+export const MOCK_AGENTIC_HOLDINGS: AgenticHoldingsResponse = {
+  available: true,
+  reason: "holdings are 96.0 h old: at the 96 h limit",
+  source: "rh-risk-manager",
+  // Exactly at the limit: stale (>= 96 h) but still read by the daemon (<= 96 h).
+  fetched_at: new Date(Date.now() - 96 * 3600_000).toISOString(),
+  age_hours: 96.0,
+  stale: true,
+  max_age_hours: 96,
+  used_by_daemon: true,
+  n_positions: 3,
+  n_evaluable: 2,
+  positions: [
+    { symbol: "AMD", quantity: 4, sellable: 4, average_cost: 141.2, current_price: 152.4, market_value: 609.6, evaluable: true, skip_reason: null },
+    { symbol: "PLTR", quantity: 10, sellable: 10, average_cost: 61.05, current_price: 58.3, market_value: 583.0, evaluable: true, skip_reason: null },
+    { symbol: "SOFI", quantity: 25, sellable: 25, average_cost: null, current_price: 14.1, market_value: 352.5, evaluable: false, skip_reason: "no average_cost" },
+  ],
+};
+
+export const MOCK_AGENTIC_HOLDINGS_UNAVAILABLE: AgenticHoldingsResponse = {
+  available: false,
+  reason: "no Agentic holdings file yet (the rh-* agents write it each cycle and the Reviewer daily)",
+  source: null,
+  fetched_at: null,
+  age_hours: null,
+  stale: null,
+  max_age_hours: 96,
+  used_by_daemon: false,
+  n_positions: null,
+  n_evaluable: null,
+  positions: [],
+};
+
 /** Both blocks unmeasurable (fresh install: no paper DB table, no start
  * date). Exported for tests of the degraded cockpit rendering. */
 export const MOCK_READINESS_UNAVAILABLE: ReadinessResponse = {
@@ -9013,7 +9307,9 @@ export const mockApi = {
       ...p.summary,
       holdings: p.holdings,
       sector_allocation: sectorAlloc(p.holdings),
-      recent_trades: trades(p.holdings),
+      // Mirrors api/pilots_api.py: the last 10 of the same trail
+      // GET /pilots/{id}/trades serves (most recent last).
+      recent_trades: mockPilotTrades(id).slice(-10),
       as_of: new Date(Date.now() - 5400_000).toISOString(),
       news_coverage: newsCoverageFor(id),
     };
@@ -11403,6 +11699,41 @@ export const mockApi = {
 
   async getReadiness(): Promise<ReadinessResponse> {
     return delay({ ...MOCK_READINESS, generated_at: new Date().toISOString() });
+  },
+
+  async getRiskVarEs(confidence = 0.95, lookback = 252): Promise<VarEsResponse> {
+    const base = confidence >= 0.99 ? MOCK_VAR_ES_99 : MOCK_VAR_ES;
+    return delay({ ...base, confidence, lookback, computed_at: new Date().toISOString() });
+  },
+
+  async getDataAccount(): Promise<DataAccountSnapshot> {
+    return delay(mockDataAccount());
+  },
+
+  async getPilotTrades(id: string, limit = 100): Promise<PilotTrade[]> {
+    if (!findPilot(id)) throw notFound(id);
+    return delay(mockPilotTrades(id).slice(-limit));
+  },
+
+  async getPitCoverage(): Promise<PitCoverageResponse> {
+    return delay({ ...MOCK_PIT_COVERAGE, generated_at: new Date().toISOString() });
+  },
+
+  async getPitAudit(symbol: string, date: string): Promise<PitAuditResponse> {
+    // Same 422s as api/pilots_api.py::get_validation_pit_audit (whose
+    // `{error, message}` detail client.ts surfaces by its message).
+    if (!/^[A-Z][A-Z0-9.-]{0,9}$/.test(symbol.trim().toUpperCase())) {
+      throw new ApiError("symbol must be a ticker like AAPL or BRK.B", 422);
+    }
+    const d = date.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`))) {
+      throw new ApiError("date must be YYYY-MM-DD", 422);
+    }
+    return delay(mockPitAudit(symbol, d));
+  },
+
+  async getAgenticHoldings(): Promise<AgenticHoldingsResponse> {
+    return delay(MOCK_AGENTIC_HOLDINGS);
   },
 
   async getAgenticDiscovery(): Promise<AgenticDiscovery> {

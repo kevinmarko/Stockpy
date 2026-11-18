@@ -38,15 +38,22 @@ interface CommandPaletteModalProps {
 }
 
 /** Real, in-app routes only — never invented paths. Derived from
- *  navigation.tsx (the section hubs plus every nav item and saved Data App),
- *  so the palette lists exactly what the Sidebar does. A query matches the
- *  label or the path (so "observability" still finds Mission Control). */
+ *  navigation.tsx (the section landing pages, every nav item and saved Data
+ *  App, plus each tabbed item's non-default tabs, e.g. "Pilots › Manage"),
+ *  so the palette lists exactly what the Sidebar and the tab strips do. A
+ *  query matches the label or the path (so "observability" still finds
+ *  Mission Control, and "pilots-manager"-era muscle memory finds "manage"). */
 function useNavTargets(): { label: string; path: string }[] {
   const items = useNavItems();
   return useMemo(
     () => [
       ...HUB_SECTIONS.map((section) => ({ label: `${SECTION_LABEL[section]} hub`, path: SECTION_ROUTE[section] })),
-      ...items.map((it) => ({ label: it.label, path: it.to })),
+      ...items.flatMap((it) => [
+        { label: it.label, path: it.to },
+        ...(it.tabs ?? [])
+          .filter((t) => t.to !== it.to)
+          .map((t) => ({ label: `${it.label} › ${t.label}`, path: t.to })),
+      ]),
     ],
     [items]
   );

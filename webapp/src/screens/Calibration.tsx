@@ -585,7 +585,11 @@ function SectionHead({ title, sub }: { title: string; sub?: string }) {
   );
 }
 
-export function Calibration() {
+/**
+ * `embedded`: rendered as a tab of a tabbed screen (screens/TabbedScreens.tsx),
+ * where the tab strip replaces this screen's own back link.
+ */
+export function Calibration({ embedded = false }: { embedded?: boolean } = {}) {
   const nav = useNavigate();
   const [horizon, setHorizon] = useState(30);
   const [showEdge, setShowEdge] = useState(false);
@@ -597,20 +601,22 @@ export function Calibration() {
 
   return (
     <div className="screen">
-      <button
-        onClick={back}
-        style={{
-          background: "none",
-          border: "none",
-          padding: 0,
-          cursor: "pointer",
-          color: theme.textSecondary,
-          fontSize: "var(--t-callout)",
-          marginBottom: "var(--s-2)",
-        }}
-      >
-        ← Back
-      </button>
+      {!embedded && (
+        <button
+          onClick={back}
+          style={{
+            background: "none",
+            border: "none",
+            padding: 0,
+            cursor: "pointer",
+            color: theme.textSecondary,
+            fontSize: "var(--t-callout)",
+            marginBottom: "var(--s-2)",
+          }}
+        >
+          ← Back
+        </button>
+      )}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
         <h1 className="screen-title">Calibration</h1>
         {apiMeta.useMock && (

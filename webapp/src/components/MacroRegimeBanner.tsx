@@ -2,7 +2,7 @@ import { api } from "../api/client";
 import type { ObservabilitySummary } from "../api/types";
 import { useApi } from "../hooks/useApi";
 import { EmptyState, ErrorState, Loading, Notice } from "./ui";
-import { fmtNum } from "../format";
+import { fmtNum, fmtPct } from "../format";
 import { theme } from "../theme";
 
 /**
@@ -11,7 +11,8 @@ import { theme } from "../theme";
  * into any screen, including the Create Data App `/app/:slug` renderer.
  *
  * Reads ONLY the `regime` (`RegimeOverlay`) key of `ObservabilitySummary`.
- * Renders a single-row summary (market regime + VIX) plus a warn-variant
+ * Renders a single-row summary (market regime, VIX and the HMM risk-on
+ * probability, "unavailable" when the snapshot has none) plus a warn-variant
  * `Notice` when a macro kill event is BOTH real AND enforced -- per
  * `RegimeOverlay.macro_kill_switch`'s own doc comment, new BUY orders are
  * actually paused for macro reasons only when `macro_kill_switch` AND
@@ -39,6 +40,9 @@ export function MacroRegimeBanner() {
     );
   }
 
+  // Unknown gate state must be disclosed: missing macro data forces the kill
+  // switch on (CLAUDE.md), so silence here would read as an all-clear.
+  const gateUnknown = regime.macro_kill_switch == null || regime.macro_regime_gate_enabled == null;
   const macroPaused = regime.macro_kill_switch === true && regime.macro_regime_gate_enabled === true;
 
   return (
@@ -61,7 +65,24 @@ export function MacroRegimeBanner() {
           <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>VIX</div>
           <div style={{ fontSize: "var(--t-subhead)", fontWeight: 700 }}>{fmtNum(regime.vix, 1)}</div>
         </div>
+        <div>
+          <div style={{ color: theme.textMuted, fontSize: "var(--t-caption)" }}>HMM risk-on</div>
+          <div style={{ fontSize: "var(--t-subhead)", fontWeight: 700 }} data-testid="macroRegime-hmm">
+            {regime.hmm_risk_on_probability == null
+              ? "unavailable"
+              : fmtPct(regime.hmm_risk_on_probability, 0, { fromFraction: true })}
+          </div>
+        </div>
       </div>
+
+      {gateUnknown && (
+        <Notice variant="warn" style={{ marginTop: "var(--s-3)" }} data-testid="macroRegime-gate-unknown">
+          <span>
+            Macro gate status unknown — the snapshot doesn't say whether the macro kill switch is on or the gate is
+            enforced. Missing macro data forces the kill switch on, so treat new BUY orders as possibly paused.
+          </span>
+        </Notice>
+      )}
 
       {macroPaused && (
         <Notice variant="warn" style={{ marginTop: "var(--s-3)" }} data-testid="macroRegime-kill-switch-notice">

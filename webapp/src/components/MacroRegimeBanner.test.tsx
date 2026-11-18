@@ -85,6 +85,21 @@ describe("MacroRegimeBanner", () => {
     expect(screen.queryByTestId("macroRegime-kill-switch-notice")).not.toBeInTheDocument();
   });
 
+  it("shows the HMM risk-on probability, and 'unavailable' (never 0%) when the snapshot has none", async () => {
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce(buildSummary(BASE_REGIME));
+    const { unmount } = render(<MacroRegimeBanner />);
+    expect(await screen.findByTestId("macroRegime-hmm")).toHaveTextContent("78%");
+    unmount();
+
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValueOnce(
+      buildSummary({ ...BASE_REGIME, hmm_risk_on_probability: null })
+    );
+    render(<MacroRegimeBanner />);
+    const hmm = await screen.findByTestId("macroRegime-hmm");
+    expect(hmm).toHaveTextContent("unavailable");
+    expect(hmm).not.toHaveTextContent("0%");
+  });
+
   it("shows a real loading state before the fetch resolves", () => {
     vi.spyOn(api, "getObservabilitySummary").mockImplementation(() => new Promise(() => {}));
     render(<MacroRegimeBanner />);
@@ -145,5 +160,28 @@ describe("MacroRegimeBanner", () => {
 
     await screen.findByTestId("macroRegime-widget");
     expect(screen.queryByTestId("macroRegime-kill-switch-notice")).not.toBeInTheDocument();
+  });
+
+  it("discloses 'macro gate status unknown' when macro_kill_switch is null", async () => {
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue(
+      buildSummary({ ...BASE_REGIME, macro_kill_switch: null })
+    );
+    render(<MacroRegimeBanner />);
+    expect(await screen.findByTestId("macroRegime-gate-unknown")).toHaveTextContent(/Macro gate status unknown/);
+  });
+
+  it("discloses 'macro gate status unknown' when macro_regime_gate_enabled is null", async () => {
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue(
+      buildSummary({ ...BASE_REGIME, macro_regime_gate_enabled: null })
+    );
+    render(<MacroRegimeBanner />);
+    expect(await screen.findByTestId("macroRegime-gate-unknown")).toBeInTheDocument();
+  });
+
+  it("shows no unknown-gate notice when both flags are known", async () => {
+    vi.spyOn(api, "getObservabilitySummary").mockResolvedValue(buildSummary(BASE_REGIME));
+    render(<MacroRegimeBanner />);
+    await screen.findByTestId("macroRegime-widget");
+    expect(screen.queryByTestId("macroRegime-gate-unknown")).toBeNull();
   });
 });
