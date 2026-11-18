@@ -1476,6 +1476,12 @@ def _asof_align(series: pd.Series, common_index: pd.DatetimeIndex) -> pd.Series:
 # report to 2025-11-20 (October 2025 was never published, hence the UNRATE
 # gap). Earlier shutdown delays (Dec 1995 data on 1996-01-19, Sep 2013 data on
 # 2013-10-22) still landed inside the following month, so the rule covers them.
+# Verified 2026-11-18 against BLS's revised release schedule
+# (https://www.bls.gov/bls/2025-lapse-revised-release-dates.htm): September 2025
+# on 2025-11-20; October 2025 household survey never collected, so no October
+# rate; November 2025 on 2025-12-16 and January 2026 on 2026-02-11 (the
+# 2026-01-31..02-03 lapse) both fall inside the following month, so the rule
+# already covers them.
 _UNRATE_LATE_RELEASES: Dict[pd.Timestamp, pd.Timestamp] = {
     pd.Timestamp("2025-09-01"): pd.Timestamp("2025-11-20"),
 }
