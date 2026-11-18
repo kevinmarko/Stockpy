@@ -373,6 +373,43 @@ def test_metrics_api_breakdown_row_is_the_evaluate_security_row(monkeypatch):
 # End to end on the production-shaped fixture
 # ---------------------------------------------------------------------------
 
+_FLOAT_RTOL = 1e-12
+_FLOAT_ATOL = 1e-12
+
+
+def _assert_trees_close(a, b, path="root"):
+    """Deep-compare two structures: floats via ``math.isclose`` (NaN == NaN,
+    same-sign inf equal), every other leaf (str/int/bool/None/...) exactly, and
+    mappings/sequences must have identical keys/length. A real divergence
+    (>> 1e-12) still fails."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        assert a.keys() == b.keys(), (path, sorted(map(str, a.keys() ^ b.keys())))
+        for k in a:
+            _assert_trees_close(a[k], b[k], f"{path}.{k}")
+    elif isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        assert len(a) == len(b), (path, len(a), len(b))
+        for i, (x, y) in enumerate(zip(a, b)):
+            _assert_trees_close(x, y, f"{path}[{i}]")
+    elif (isinstance(a, float) and isinstance(b, float)
+          and not isinstance(a, bool) and not isinstance(b, bool)):
+        if math.isnan(a) or math.isnan(b):
+            assert math.isnan(a) and math.isnan(b), (path, a, b)
+        else:
+            assert math.isclose(a, b, rel_tol=_FLOAT_RTOL, abs_tol=_FLOAT_ATOL), (path, a, b)
+    else:
+        assert a == b, (path, a, b)
+
+
+def test_tree_comparison_helper_tolerates_ulp_noise_but_not_real_divergence():
+    _assert_trees_close({"x": [1.0, float("nan")], "n": 3, "s": "a"},
+                        {"x": [1.0 + 2e-15, float("nan")], "n": 3, "s": "a"})
+    for bad in ({"x": [1.0 + 1e-9, float("nan")], "n": 3, "s": "a"},
+                {"x": [1.0, 0.0], "n": 3, "s": "a"},
+                {"x": [1.0, float("nan")], "n": 4, "s": "a"}):
+        with pytest.raises(AssertionError):
+            _assert_trees_close({"x": [1.0, float("nan")], "n": 3, "s": "a"}, bad)
+
+
 _PHASE1_MODULES = ("cross_sectional_momentum", "multifactor", "relative_strength",
                    "timeseries_momentum", "edge_garch", "aroon_trend")
 
@@ -508,10 +545,11 @@ def test_live_queue_recommendations_identical_with_and_without_the_pipeline_cont
     for sym in inputs.symbols:
         a = dataclasses.asdict(recs["with"][sym])
         b = dataclasses.asdict(recs["without"][sym])
-        # repr() so NaN key_indicators compare equal to NaN.
-        assert {k: repr(v) for k, v in a.items()} == {k: repr(v) for k, v in b.items()}, sym
-        assert with_ctx[sym]["modules"] == without_ctx[sym]["modules"], sym
-        assert with_ctx[sym]["score"] == without_ctx[sym]["score"], sym
+        # Floats compare to 1e-12 (a ~1e-15 summation-order difference shows
+        # up on some PYTHONHASHSEEDs); NaN equals NaN; everything else exact.
+        _assert_trees_close(a, b, path=sym)
+        _assert_trees_close(with_ctx[sym]["modules"], without_ctx[sym]["modules"], path=sym)
+        _assert_trees_close(with_ctx[sym]["score"], without_ctx[sym]["score"], path=sym)
 
 
 # ---------------------------------------------------------------------------

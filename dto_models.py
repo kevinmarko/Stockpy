@@ -448,7 +448,9 @@ class FundamentalDataDTO(BaseDTO):
         dto.institutional_change = cls._to_float(info.get("netPercentInstitutionsSharesOut"), _nr)
         dto.debt_to_equity = cls._to_float(info.get("debtToEquity"), _nr)
         # NaN default (NOT 0.0) — missing solvency data must be NaN (CONSTRAINT #4).
-        dto.current_ratio = info.get("currentRatio", float("nan"))
+        # ``.get(key, default)`` only covers an ABSENT key: a present key holding
+        # None leaked None. _to_float(None, NaN) -> NaN; NaN stays NaN.
+        dto.current_ratio = cls._to_float(info.get("currentRatio"), cls.NOT_REPORTED)
         # EXPLANATION: Store the raw info dictionary for down-stream access to unstructured metrics.
         dto.raw_info = info
         return dto

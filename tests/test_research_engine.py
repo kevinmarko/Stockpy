@@ -88,6 +88,27 @@ class TestSectorAdjustedValuationKnownAnswer:
         )
         assert reit > standard
 
+    def test_numpy_scalar_inputs_are_measured_not_missing(self, engine):
+        # np.float32 / np.int64 are not Python float/int subclasses: the
+        # non-finite -> "missing" coercion must still treat them as measured.
+        import numpy as np
+        plain = engine.calculate_sector_adjusted_valuation(
+            sector="Technology", pe=15.0, pb=2.0, book_value=8.0, eps=2.0, price=30.0
+        )
+        numpy_in = engine.calculate_sector_adjusted_valuation(
+            sector="Technology", pe=np.float32(15.0), pb=np.float32(2.0),
+            book_value=np.int64(8), eps=np.float32(2.0), price=np.int64(30),
+        )
+        assert numpy_in == pytest.approx(plain)
+
+    def test_nan_eps_is_reverse_engineered_like_a_missing_zero(self, engine):
+        # NaN (the DTO's "not reported") follows the documented 0 = missing path:
+        # EPS is reverse-engineered from price / P/E instead of skipping it.
+        nan_eps = engine.calculate_sector_adjusted_valuation(
+            sector="Technology", pe=15.0, pb=2.0, book_value=8.0, eps=float("nan"), price=30.0
+        )
+        assert nan_eps == pytest.approx(math.sqrt(22.5 * (30.0 / 15.0) * 8.0))
+
 
 # =============================================================================
 # Topic 22 — calculate_real_yield_drag

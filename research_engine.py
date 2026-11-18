@@ -15,6 +15,7 @@ import os
 import json
 import logging
 import math
+import numbers
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
@@ -50,6 +51,17 @@ class AdvancedResearchEngine:
         REITs and BDCs have high non-cash depreciation which penalizes standard GAAP EPS.
         If Real Estate or Financials, we apply a cash-flow proxy adjustment to fair value.
         """
+        # A missing / NaN / inf input is "not reported" and is handled exactly
+        # like the documented 0 "missing" case below. NaN fails every ``<= 0``
+        # guard, so an unreported EPS (the DTO stores NaN) used to skip the
+        # reverse-engineering and, in the REIT/BDC branches, reach
+        # ``max(0.01, nan)`` (== 0.01: a fabricated tiny EPS).
+        pe, pb, book_value, eps, price = (
+            # numbers.Real (not (int, float)) so numpy scalars such as
+            # np.float32 / np.int64 count as measured values, not missing.
+            float(v) if (isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v)) else 0.0
+            for v in (pe, pb, book_value, eps, price)
+        )
         # --- FIX: Reverse Engineer Missing Data ---
         # If EPS or Book Value is missing (0), we can reverse-engineer them from P/E and P/B
         if eps <= 0 and pe > 0 and price > 0:

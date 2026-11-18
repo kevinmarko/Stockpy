@@ -31,7 +31,7 @@ from datetime import datetime
 
 import pytest
 
-from dto_models import MarketBarDTO, MacroEconomicDTO, RobinhoodPositionDTO
+from dto_models import FundamentalDataDTO, MarketBarDTO, MacroEconomicDTO, RobinhoodPositionDTO
 
 
 # ---------------------------------------------------------------------------
@@ -245,3 +245,21 @@ class TestMacroEconomicDTOHmmNoneGap:
         assert dto._rules_based_regime == "RISK ON"
         assert dto.killSwitch is False
         assert dto.market_regime == "RISK ON"
+
+
+class TestFromRawDictCurrentRatio:
+    """``info.get(key, nan)`` only defaults an ABSENT key; a present key
+    holding None leaked None into ``current_ratio`` (declared float, NaN =
+    not reported)."""
+
+    @pytest.mark.parametrize("raw", [None, "N/A", "", float("nan")])
+    def test_missing_current_ratio_is_nan(self, raw):
+        dto = FundamentalDataDTO.from_raw_dict("ACME", {"currentRatio": raw})
+        assert isinstance(dto.current_ratio, float) and math.isnan(dto.current_ratio)
+
+    def test_absent_key_is_nan(self):
+        assert math.isnan(FundamentalDataDTO.from_raw_dict("ACME", {}).current_ratio)
+
+    def test_reported_values_survive_including_a_measured_zero(self):
+        assert FundamentalDataDTO.from_raw_dict("A", {"currentRatio": 1.7}).current_ratio == 1.7
+        assert FundamentalDataDTO.from_raw_dict("A", {"currentRatio": 0.0}).current_ratio == 0.0
