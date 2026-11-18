@@ -611,7 +611,7 @@ class TestNativeMultiIndexT1Threading:
         )
         captured = {}
 
-        def _fake_run_cpcv_evaluation(*, strategy_fn, X, y, t1, n_splits, n_test_splits):
+        def _fake_run_cpcv_evaluation(*, strategy_fn, X, y, t1, n_splits, n_test_splits, **_kw):
             captured["X"], captured["y"], captured["t1"] = X, y, t1
             return {"paths": []}
 
@@ -638,7 +638,7 @@ class TestNativeMultiIndexT1Threading:
         )
         captured = {}
 
-        def _fake_run_cpcv_evaluation(*, strategy_fn, X, y, t1, n_splits, n_test_splits):
+        def _fake_run_cpcv_evaluation(*, strategy_fn, X, y, t1, n_splits, n_test_splits, **_kw):
             captured["X"], captured["t1"] = X, t1
             return {"paths": []}
 
@@ -660,7 +660,7 @@ class TestNativeMultiIndexT1Threading:
         )
         captured = {}
 
-        def _fake_run_cpcv_evaluation(*, strategy_fn, X, y, t1, n_splits, n_test_splits):
+        def _fake_run_cpcv_evaluation(*, strategy_fn, X, y, t1, n_splits, n_test_splits, **_kw):
             captured["fn"], captured["X"], captured["y"] = strategy_fn, X, y
             return {"paths": []}
 
@@ -697,7 +697,7 @@ class TestNativeMultiIndexT1Threading:
         )
         captured = {}
 
-        def _fake_run_cpcv_evaluation(*, strategy_fn, X, y, t1, n_splits, n_test_splits):
+        def _fake_run_cpcv_evaluation(*, strategy_fn, X, y, t1, n_splits, n_test_splits, **_kw):
             captured["fn"], captured["X"], captured["y"] = strategy_fn, X, y
             return {"paths": []}
 
@@ -723,6 +723,56 @@ class TestNativeMultiIndexT1Threading:
         for call in train_calls:
             assert call["t1"] is None
             assert call["use_native_multiindex_cv"] is None
+
+
+class TestRegistryCpcvDeclaresReturnHorizon:
+    """The ML-registry CPCV (feeds ``ml/registry.yaml``'s ``deployable``)
+    annualized 21-day long-short returns as if each were one day (Sharpe
+    overstated ~sqrt(21) = 4.6x) and counted overlapping observations as
+    independent. It now passes the panel's own label geometry."""
+
+    def _capture(self, monkeypatch, panel):
+        captured = {}
+
+        def _fake(**kwargs):
+            captured.update(kwargs)
+            return {"paths": []}
+
+        monkeypatch.setattr(train_lgbm, "run_cpcv_evaluation", _fake)
+        train_lgbm.compute_cpcv_metrics(panel)
+        return captured
+
+    def test_panel_geometry_reaches_run_cpcv_evaluation(self, monkeypatch):
+        panel = _make_multiindex_training_panel()
+        panel.horizon_days, panel.step_days = 21, 5
+        kw = self._capture(monkeypatch, panel)
+        assert kw["return_horizon_days"] == 21
+        assert kw["sampling_step_days"] == 5
+        # run_cpcv_evaluation leaves annualization to the caller: 252/21 = 12.
+        assert kw["freq"] == pytest.approx(12.0)
+
+    def test_undeclared_panel_passes_none(self, monkeypatch):
+        kw = self._capture(monkeypatch, _make_multiindex_training_panel())
+        assert kw["return_horizon_days"] is None
+        assert kw["sampling_step_days"] is None
+        assert kw["freq"] == 252
+
+    def test_build_training_panel_records_step_including_fallback(self, monkeypatch):
+        calls = []
+
+        def _fake_shared(start, end, tickers, *, data_engine, horizon_days, step_days,
+                         historical_store):
+            calls.append(step_days)
+            panel = _make_multiindex_training_panel(n_dates=4 if step_days > 1 else 20)
+            X = panel.X.assign(ROC_12M=0.1)
+            return X, panel.y, panel.t1, None
+
+        monkeypatch.setattr(train_lgbm, "_shared_build_training_panel", _fake_shared)
+        out = train_lgbm.build_training_panel(None, ["T0"], horizon_days=21, step_days=5,
+                                              min_dates=12, historical_store=False)
+        # 4 dates at step 5 < min_dates -> full-density retry at step 1.
+        assert calls == [5, 1]
+        assert (out.horizon_days, out.step_days) == (21, 1)
 
 
 class TestLongShortReturnsMultiIndexDateGrouping:

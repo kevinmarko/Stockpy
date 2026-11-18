@@ -270,6 +270,21 @@ class TestDsrSampleCount:
         assert res["dsr_inputs"]["n_observations"] == pytest.approx(60.0)
 
 
+    def test_flat_index_with_repeated_dates_counts_unique_dates(self):
+        # scripts/train_lgbm.py's default CPCV path flattens its (date,
+        # ticker) panel to a date-only index: 60 dates x 4 tickers = 240 rows
+        # with each date repeated, still ONE long-short return per date.
+        dates = pd.bdate_range("2019-01-01", periods=60)
+        flat_idx = pd.DatetimeIndex(np.repeat(dates.values, 4))
+        X = pd.DataFrame({"f": np.arange(len(flat_idx), dtype=float)}, index=flat_idx)
+        y = pd.Series(0.0, index=flat_idx)
+        rng = np.random.default_rng(9)
+        a = pd.Series(rng.normal(0.002, 0.01, len(dates)), index=dates)
+        b = pd.Series(rng.normal(0.001, 0.01, len(dates)), index=dates)
+        res = run_cpcv_evaluation(_two_trial_fn(a, b), X, y, n_splits=5, n_test_splits=2)
+        assert len(X) == 240
+        assert res["dsr_inputs"]["n_observations"] == pytest.approx(60.0)
+
 # ---------------------------------------------------------------------------
 # 2. lgbm_ranker: real forward returns, no invented 0.02 scale
 # ---------------------------------------------------------------------------

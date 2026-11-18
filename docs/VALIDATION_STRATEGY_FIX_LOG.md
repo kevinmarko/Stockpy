@@ -2982,3 +2982,22 @@ the post-fix verdict is unmeasured until the re-run). Re-run:
 `python -m scripts.refresh_validations --strategies sector_quality_rank`.
 Per-strategy write-up: `docs/signals/sector_quality_rank.md` (Backtest
 Validation, 2026-11-18 entry).
+
+## 2026-11-18 — ML-registry CPCV and the Forecast Backfill purge windows (follow-ups to the validation honesty fixes)
+
+- **`lgbm_ranker` registry path** (`scripts/train_lgbm.py::compute_cpcv_metrics`,
+  feeds `ml/registry.yaml`'s `deployable`): passes the panel's horizon (21),
+  step (5, or 1 after the full-density fallback) and `freq = 252/21`; DSR's T
+  counts unique dates on the flattened panel. Lowers the registry Sharpe
+  (~√21) and DSR; effective on the next re-train. Details:
+  `docs/signals/lgbm_ranker.md`.
+- **Forecast Backfill CPCV purge windows were too short (leakage).** The
+  meta-labels are `prices.shift(-h)` (h TRADING days), but both CPCV callers
+  (`ForecastBackfillPipeline` step 5 and the registry bridge) ended each event
+  at `date + h` CALENDAR days, ~30% early, so training rows whose labels
+  overlapped the test window survived the purge. Both now use
+  `ml/forecast_backfill_registry_bridge.py::trading_day_event_ends` with the
+  price calendar (a conservative business-day bound without one). The bridge
+  also declares its h-day outcome horizon (`freq = 252/h`, effective T). The
+  backfill AUC/accuracy and the bridge's DSR/PBO can only get less optimistic;
+  they change on the next backfill run.

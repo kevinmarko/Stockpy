@@ -403,3 +403,20 @@ live `deployable` flag, so it was left out of this validation-only change).
 
 **Re-run:** `python -m scripts.refresh_validations --strategies lgbm_ranker`, then record the result
 here and in [`docs/VALIDATION_STRATEGY_FIX_LOG.md`](../VALIDATION_STRATEGY_FIX_LOG.md) (2026-11-18 entry).
+
+### 2026-11-18 follow-up: the ML-registry CPCV path gets the same horizon treatment — PENDING re-train
+
+`scripts/train_lgbm.py::compute_cpcv_metrics` (the path that writes
+`ml/registry.yaml`'s `dsr`/`pbo`/`mean_oos_sharpe` and so its `deployable` flag)
+still annualized each 21-day long-short return as if it were one day (Sharpe
+overstated by √(252 / (252/21)) = √21 ≈ 4.6×) and counted overlapping
+observations as independent. `TrainingPanel` now records its label geometry
+(`horizon_days`, and the `step_days` actually used — 5, or 1 after the
+full-density fallback), and the CPCV call passes `return_horizon_days`,
+`sampling_step_days` and the matching `freq = 252/h`. Its default flattened
+panel (one row per (date, ticker), indexed by repeated dates) also counted
+every ticker row in DSR's T; `run_cpcv_evaluation` now counts unique index
+labels for a flat index (unchanged for every unique-indexed caller). Both
+corrections can only lower the registry Sharpe and DSR. The registry row
+changes on the next `python scripts/train_lgbm.py` run; until then the stored
+`deployable` value was computed the old way.

@@ -15,9 +15,11 @@ result, never raises, and never fabricates a DSR/PBO value (CONSTRAINT #4).
 """
 
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from settings import settings
@@ -36,6 +38,51 @@ BACKFILL_ELIGIBLE_SIGNAL_IDS = frozenset([
 ])
 
 DEFAULT_LIVE_HORIZON_DAYS = 10
+
+
+def trading_day_event_ends(
+    dates: Any,
+    horizon_days: int,
+    trading_index: Optional[pd.DatetimeIndex] = None,
+) -> pd.Series:
+    """Each event's label END for CPCV purging: ``horizon_days`` TRADING days
+    after its date, indexed by ``dates`` (repeats and order kept).
+
+    The labels are ``prices.shift(-h) / prices - 1`` on daily bars, i.e. h
+    trading rows ahead. Until 2026-11-18 both CPCV callers used
+    ``date + Timedelta(days=h)`` -- h CALENDAR days, about 30% short (30
+    trading days span ~42 calendar days), so training rows whose labels
+    overlapped the test window survived the purge (leakage).
+
+    With ``trading_index`` (the price frame's index) the end is the actual
+    trading date h rows later (past the last bar: extended by business
+    days). Without it the end is a deliberately conservative bound (h plus
+    ``ceil(h/10) + 2`` business days of holiday allowance): over-purging only
+    drops training rows, under-purging leaks.
+    """
+    idx = pd.DatetimeIndex(pd.Series(dates).values)
+    h = int(horizon_days)
+    if trading_index is not None and len(trading_index) > 0:
+        cal = pd.DatetimeIndex(trading_index).sort_values().unique()
+        pos = cal.searchsorted(idx, side="left")
+        end_pos = pos + h
+        last = len(cal) - 1
+        within = np.minimum(end_pos, last)
+        ends = cal[within]
+        beyond = end_pos - last
+        over = beyond > 0
+        if over.any():
+            ends = pd.DatetimeIndex(
+                [e + pd.offsets.BDay(int(b)) if o else e
+                 for e, b, o in zip(ends, beyond, over)]
+            )
+        return pd.Series(ends, index=idx)
+    # Holiday allowance counted in BUSINESS days (a calendar-day allowance can
+    # land on a weekend and cover nothing): ceil(h/10) + 2 exceeds the US
+    # market's densest holiday clusters (Thanksgiving / Christmas / New Year
+    # fall within ~23 trading days; 5 holidays within any 60).
+    allowance = int(math.ceil(h / 10.0)) + 2
+    return pd.Series(idx + pd.offsets.BDay(h + allowance), index=idx)
 
 
 def resolve_live_horizon(signal_id: str) -> int:
@@ -75,6 +122,7 @@ def compute_backfill_cpcv_metrics(
     n_splits: int = 6,
     n_test_splits: int = 2,
     min_events: int = 100,
+    trading_index: Optional[pd.DatetimeIndex] = None,
 ) -> Dict[str, Any]:
     """Run genuine CPCV over the backfill screen's (X, target) panel and
     derive DSR/PBO via ``validation.metrics.run_cpcv_evaluation`` -- the
@@ -121,7 +169,7 @@ def compute_backfill_cpcv_metrics(
 
     from sklearn.ensemble import RandomForestClassifier
 
-    from validation.metrics import run_cpcv_evaluation
+    from validation.metrics import horizon_annualization_freq, run_cpcv_evaluation
 
     try:
         # Per-EVENT panel (one row per (date, ticker) event), keyed by a plain
@@ -144,7 +192,21 @@ def compute_backfill_cpcv_metrics(
             index=unique_dates,
         )
         y_outer = (2 * y_events - 1).groupby(level=0).mean().reindex(unique_dates)
-        t1 = pd.Series(unique_dates + pd.Timedelta(days=horizon_days), index=unique_dates)
+        # Label end = horizon_days TRADING days later (see
+        # trading_day_event_ends; calendar days under-purged).
+        t1 = trading_day_event_ends(unique_dates, horizon_days, trading_index)
+        # Each per-date outcome is an h-trading-day result sampled every
+        # ``step`` trading days (the median gap between event dates; 1 when
+        # no calendar is given -- the conservative choice, smallest
+        # effective T), so annualize with 252/h and deflate on T*step/h like
+        # every other overlapping-horizon series (validation.metrics).
+        step = 1.0
+        if trading_index is not None and len(unique_dates) > 1:
+            cal = pd.DatetimeIndex(trading_index).sort_values().unique()
+            gaps = np.diff(cal.searchsorted(unique_dates))
+            gaps = gaps[gaps > 0]
+            if len(gaps):
+                step = float(min(np.median(gaps), horizon_days))
 
         def _per_date_mean(values, idx) -> pd.Series:
             # One observation per date: the mean gated outcome across that
@@ -203,8 +265,10 @@ def compute_backfill_cpcv_metrics(
             t1=t1,
             n_splits=n_splits,
             n_test_splits=n_test_splits,
-            # One observation per trading date (see the aggregation above).
-            freq=252,
+            # One observation per event date, each an h-trading-day outcome.
+            freq=horizon_annualization_freq(horizon_days) or 252,
+            return_horizon_days=horizon_days,
+            sampling_step_days=step,
         )
         if not result.get("paths"):
             logger.warning("compute_backfill_cpcv_metrics: CPCV produced no paths -- metrics stay null (honest).")

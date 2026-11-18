@@ -56,6 +56,7 @@ from validation.metrics import (  # noqa: E402
     deflated_sharpe_ratio,
     probability_of_backtest_overfitting,
     run_cpcv_evaluation,
+    horizon_annualization_freq,
 )
 
 logger = logging.getLogger("ML.TrainLGBM")
@@ -78,6 +79,13 @@ class TrainingPanel:
     y: pd.Series             # forward-return rank ∈ [0, 1]
     t1: pd.Series            # event-end times aligned to X.index
     n_dates: int
+    # Label geometry, so CPCV annualizes/deflates on the return horizon, not
+    # the sampling interval: each row's target spans ``horizon_days`` trading
+    # days and dates are ``step_days`` apart (5, or 1 after the full-density
+    # fallback). None (an empty or hand-built panel) = undeclared, the old
+    # per-observation treatment.
+    horizon_days: Optional[int] = None
+    step_days: Optional[int] = None
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -140,7 +148,8 @@ def build_training_panel(
         if X.empty:
             return TrainingPanel(pd.DataFrame(), pd.Series(dtype=float), pd.Series(dtype=float), 0)
         n_dates = X.index.get_level_values(0).nunique()
-        return TrainingPanel(X[list(FEATURE_COLUMNS)], y, t1, n_dates)
+        return TrainingPanel(X[list(FEATURE_COLUMNS)], y, t1, n_dates,
+                             horizon_days=horizon_days, step_days=step)
 
     panel = _build(step_days)
     if panel.n_dates < min_dates and step_days > 1:
@@ -287,6 +296,15 @@ def compute_cpcv_metrics(panel: TrainingPanel) -> dict:
         t1=t1_for_cv,
         n_splits=6,
         n_test_splits=2,
+        # Each observation is a horizon_days-day long-short return sampled
+        # every step_days: annualize with 252/h and deflate on the effective
+        # T*step/h sample (validation.metrics.horizon_annualization_freq /
+        # effective_n_observations). Without this the 21-day returns were
+        # annualized as if daily (Sharpe overstated ~sqrt(21) = 4.6x) and
+        # overlapping observations counted as independent.
+        return_horizon_days=panel.horizon_days,
+        sampling_step_days=panel.step_days,
+        freq=horizon_annualization_freq(panel.horizon_days) or 252,
     )
 
     if not result.get("paths"):

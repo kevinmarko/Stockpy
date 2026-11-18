@@ -934,8 +934,11 @@ class AgenticForecastBackfiller:
                 embargo_pct = min(0.10, h / unique_dates) if unique_dates > h else 0.01
                 cv = CombinatorialPurgedCV(n_splits=10, n_test_splits=2, embargo_pct=embargo_pct)
                 
-                # 2. Dynamic purge windows (t1): event ends h days in the future
-                t1 = pd.Series(dates_only + pd.Timedelta(days=h), index=dates_only)
+                # 2. Purge windows (t1): each label is prices.shift(-h), so the
+                # event ends h TRADING days later, not h calendar days (which
+                # under-purged by ~30% and leaked overlapping labels).
+                from ml.forecast_backfill_registry_bridge import trading_day_event_ends
+                t1 = trading_day_event_ends(dates_only, h, self.prices.index)
 
                 accuracies = []
                 aucs = []
@@ -1181,7 +1184,8 @@ class AgenticForecastBackfiller:
                 theta_c=self.theta_c,
                 n_estimators=self.n_estimators,
                 max_depth=self.max_depth,
-                random_state=self.random_state
+                random_state=self.random_state,
+                trading_index=self.prices.index,
             )
 
             hyperparams = {

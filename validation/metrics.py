@@ -527,7 +527,9 @@ def run_cpcv_evaluation(
 
     DSR sample count (T): the number of unique DATES in ``X`` when ``X`` has a
     ``(Date, Ticker)`` MultiIndex (one return observation per date, not one
-    per ticker row), else ``len(X)``; then the overlap correction above.
+    per ticker row), else the number of unique index labels (``len(X)`` for
+    a unique index; a panel flattened to repeated dates counts each date
+    once); then the overlap correction above.
 
     Returns a dict with ``paths``/``dsr``/``pbo``/``mean_oos_sharpe``/``distribution``
     (pre-existing keys, unchanged in meaning) plus four new genuinely
@@ -718,10 +720,15 @@ def run_cpcv_evaluation(
     # the cross-section width (~100x) and inflated DSR. Unique dates are the
     # honest count there; a flat index already has one row per observation,
     # so len(X) is unchanged for every flat-indexed adapter.
+    #
+    # A FLAT index with repeated labels is the same panel flattened to a
+    # date-only index (scripts/train_lgbm.py's default CPCV path relabels its
+    # (date, ticker) rows by date), so it also counts unique labels; a flat
+    # index with unique labels (every other caller) still counts len(X).
     if isinstance(X.index, pd.MultiIndex):
         n_obs_raw = int(pd.Index(X.index.get_level_values(0)).nunique())
     else:
-        n_obs_raw = int(len(X))
+        n_obs_raw = int(X.index.nunique())
     # Overlapping multi-day observations carry fewer independent samples than
     # their count: T * step / h (no-op unless a horizon is declared -- see
     # effective_n_observations).

@@ -74,7 +74,7 @@ class TestBackfillBridgeOutcomeSignAndDateAggregation:
         X, sign, target, dates_s, dates = self._events()
         captured = {}
 
-        def _fake_cpcv(*, strategy_fn, X, y, t1, n_splits, n_test_splits, freq):
+        def _fake_cpcv(*, strategy_fn, X, y, t1, n_splits, n_test_splits, freq, **_kw):
             captured.update(strategy_fn=strategy_fn, X=X, y=y, t1=t1, freq=freq)
             return {"paths": []}
 
@@ -84,10 +84,13 @@ class TestBackfillBridgeOutcomeSignAndDateAggregation:
         )
         assert out == {"cpcv_dsr": None, "pbo": None, "mean_oos_sharpe": None}
 
-        # One CPCV row per DATE (40), not per event (200); freq=252 per date.
+        # One CPCV row per DATE (40), not per event (200). Each per-date
+        # outcome is a 10-trading-day result, so it is annualized with
+        # 252/10 = 25.2 (tests/test_backfill_purge_trading_days.py pins the
+        # horizon/step declaration and the trading-day purge windows).
         assert len(captured["X"]) == 40
         assert captured["X"].index.is_unique
-        assert captured["freq"] == 252
+        assert captured["freq"] == pytest.approx(25.2)
         assert len(captured["t1"]) == 40
 
         Xo, yo = captured["X"], captured["y"]
