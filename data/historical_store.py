@@ -97,6 +97,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 # Module-level binding (not a lazy import inside __init__) so the root
@@ -110,6 +111,16 @@ if TYPE_CHECKING:
     from data.robinhood_portfolio import AccountSnapshot
 
 logger = logging.getLogger(__name__)
+
+# Relative Close difference on overlapping dates above which a bars top-up is
+# treated as a moved adjustment basis (split / dividend back-adjustment) and
+# the symbol is re-backfilled. 1e-4 is a cent on a $100 share -- below quote
+# precision for most listings, so a re-fetch of the SAME basis (deterministic
+# provider arithmetic) never trips it, while every split (>= 50%) and any
+# dividend worth >= 0.01% of the price does. A dividend smaller than that
+# leaves a seam under 0.01% on one day, which is immaterial to every return
+# series. A false positive costs one BARS_BACKFILL_DAYS fetch for that symbol.
+_BARS_BASIS_REL_TOL = 1e-4
 
 # Fundamentals key mapping: yfinance .info key → typed DB column name.
 # Provider payloads are already mapped to yfinance-style keys before arriving
@@ -3849,11 +3860,125 @@ class HistoricalStore:
         if provider is not None:
             raw_df = self._live_fetch(symbol, fetch_days, provider)
             if not raw_df.empty:
-                self._upsert_bars(
-                    symbol, raw_df,
-                    source=getattr(provider, "source_name", "yfinance"),
-                )
+                source = getattr(provider, "source_name", "yfinance")
+                if max_date is not None:
+                    # Incremental top-up: providers return bars adjusted AS OF
+                    # TODAY (yfinance auto_adjust=True, FMP dividend-adjusted),
+                    # so after a split or a dividend's back-adjustment the fresh
+                    # bars sit on a different basis than the stored history.
+                    # Upserting them would leave a fake jump at the seam (NVDA
+                    # 10:1 -> a -89% "day"). Re-backfill the whole symbol
+                    # instead when the overlap shows the basis moved.
+                    moved, detail = self._adjustment_basis_moved(symbol, raw_df)
+                    if moved:
+                        return self._rebackfill_bars(
+                            symbol, lookback_days, provider, source, today, detail,
+                        )
+                self._upsert_bars(symbol, raw_df, source=source)
 
+        return self._read_from_db(symbol, lookback_days)
+
+    def _adjustment_basis_moved(self, symbol: str, fetched: pd.DataFrame) -> Tuple[bool, str]:
+        """Compare a top-up fetch's Close with the stored Close on overlapping
+        dates. Returns ``(moved, detail)``.
+
+        ``moved`` is True when any overlapping close differs by more than
+        :data:`_BARS_BASIS_REL_TOL` (the adjustment basis moved), OR when there
+        is no comparable overlap at all (a gap, or only NaN closes) -- with no
+        overlap a moved basis cannot be ruled out, and the safe answer is a
+        full re-backfill (cost: one ``BARS_BACKFILL_DAYS``-wide fetch instead
+        of a few days; in normal operation the ``delta + 5`` day window always
+        overlaps, so this only fires after a gap or a short provider reply).
+
+        Only stored bars fetched on a LATER US/Eastern date than their own bar
+        date are compared: a bar stored while its session was still open
+        carries a provisional close, and its normal revision to the final
+        close is not a basis change.
+        """
+        if "Close" not in fetched.columns:
+            return True, "fetched bars have no Close column"
+        fetched_close = pd.Series(
+            pd.to_numeric(fetched["Close"], errors="coerce").to_numpy(),
+            index=pd.to_datetime(fetched.index).strftime("%Y-%m-%d"),
+        )
+        fetched_close = fetched_close[~fetched_close.index.duplicated(keep="last")]
+        if fetched_close.empty:
+            return True, "fetched bars are empty"
+        with self._lock:
+            conn = self._get_conn()
+            rows = conn.execute(
+                "SELECT date, close, fetched_at FROM price_bars "
+                "WHERE symbol = ? AND date >= ? AND date <= ?",
+                (symbol, fetched_close.index.min(), fetched_close.index.max()),
+            ).fetchall()
+        stored = {}
+        for d, close, fetched_at in rows:
+            if close is None:
+                continue
+            try:
+                fetched_et = pd.Timestamp(fetched_at).tz_convert(_SENTIMENT_ET).date()
+            except Exception:
+                continue
+            if fetched_et > pd.Timestamp(d).date():
+                stored[d] = float(close)
+        pairs = [
+            (stored[d], float(v)) for d, v in fetched_close.items()
+            if d in stored and np.isfinite(v) and np.isfinite(stored[d]) and abs(stored[d]) >= 1e-12
+        ]
+        if not pairs:
+            return True, "no comparable overlap between the fetched and stored bars"
+        old = np.array([p[0] for p in pairs])
+        new = np.array([p[1] for p in pairs])
+        rel = np.abs(new / old - 1.0)
+        worst = int(np.argmax(rel))
+        if rel[worst] > _BARS_BASIS_REL_TOL:
+            ratio = float(np.median(new / old))
+            return True, (
+                f"fetched/stored close ratio {ratio:.6g} on {len(pairs)} overlapping "
+                f"bar(s) (max relative difference {rel[worst]:.3g})"
+            )
+        return False, ""
+
+    def _rebackfill_bars(
+        self, symbol: str, lookback_days: int, provider, source: str,
+        today: pd.Timestamp, detail: str,
+    ) -> pd.DataFrame:
+        """Replace a symbol's stored bars with a fresh full backfill (the same
+        provider call as the cold start). The fetch happens BEFORE anything is
+        deleted; delete + insert then commit in one transaction. If the full
+        fetch comes back empty, the stored history is kept as-is and the
+        new-basis top-up is NOT written (it would create the very seam this
+        avoids); the next cycle retries."""
+        from settings import settings
+
+        window = int(settings.BARS_BACKFILL_DAYS)
+        try:
+            with self._lock:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT MIN(date) FROM price_bars WHERE symbol = ?", (symbol,)
+                ).fetchone()
+            if row and row[0]:
+                # Never shrink the stored span: rows older than the backfill
+                # window are on the old basis too and are deleted with the rest.
+                window = max(window, (today - pd.Timestamp(row[0])).days + 5)
+        except Exception as exc:
+            logger.debug("HistoricalStore: MIN(date) read failed for %s: %s", symbol, exc)
+
+        logger.info(
+            "HistoricalStore: adjustment basis moved for %s (%s) -- deleting its "
+            "stored bars and re-backfilling %d days.",
+            symbol, detail, window,
+        )
+        full_df = self._live_fetch(symbol, window, provider)
+        if full_df.empty:
+            logger.warning(
+                "HistoricalStore: re-backfill fetch for %s returned no bars; keeping the "
+                "stored history and skipping the top-up (no mixed-basis seam written).",
+                symbol,
+            )
+            return self._read_from_db(symbol, lookback_days)
+        self._upsert_bars(symbol, full_df, source=source, replace_all=True)
         return self._read_from_db(symbol, lookback_days)
 
     def _live_fetch(self, symbol: str, lookback_days: int, provider) -> pd.DataFrame:
@@ -3874,8 +3999,15 @@ class HistoricalStore:
             )
             return pd.DataFrame(columns=_DF_COLUMNS)
 
-    def _upsert_bars(self, symbol: str, df: pd.DataFrame, source: str) -> None:
-        """INSERT OR REPLACE rows from *df* into price_bars."""
+    def _upsert_bars(
+        self, symbol: str, df: pd.DataFrame, source: str, *, replace_all: bool = False,
+    ) -> None:
+        """INSERT OR REPLACE rows from *df* into price_bars.
+
+        ``replace_all=True`` first deletes every stored bar for *symbol*, in
+        the same transaction (used by the adjustment-basis re-backfill), so a
+        failure leaves the old history intact rather than half-replaced.
+        """
         now_ts = self._now_utc_iso()
         n = len(df)
         # Column-wise build instead of df.iterrows() (avoids constructing a
@@ -3912,6 +4044,8 @@ class HistoricalStore:
             with session_scope(self.Session) as session:
                 raw_conn = session.connection().connection
                 conn = get_dbapi_connection(raw_conn)
+                if replace_all:
+                    conn.execute("DELETE FROM price_bars WHERE symbol = ?", (symbol,))
                 conn.executemany(
                     """
                     INSERT OR REPLACE INTO price_bars

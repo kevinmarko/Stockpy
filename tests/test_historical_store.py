@@ -286,14 +286,18 @@ class TestGetBars:
         store = HistoricalStore(db_path=db)
 
         # Seed the DB with rows ending 5 business days ago so max_date is recent.
+        # Seed and delta are slices of ONE series (same adjustment basis), as
+        # a real provider returns them: the overlapping closes agree, so the
+        # top-up is not mistaken for a split/dividend re-basing.
         five_days_ago = pd.Timestamp.now().normalize() - pd.offsets.BDay(5)
-        df_seed = _make_ohlcv(200, end=five_days_ago)
+        master = _make_ohlcv(205)  # ends today
+        df_seed = master[master.index <= five_days_ago]
         store._upsert_bars("AAPL", df_seed, source="yfinance")
 
         assert store.latest_bar_date("AAPL") is not None
 
-        # Delta: only a tiny frame for the missing days.
-        df_delta = _make_ohlcv(7)  # ends today
+        # Delta: only a tiny frame for the missing days (overlaps the seed).
+        df_delta = master.tail(7)
         provider = _make_provider(df_delta)
 
         result = store.get_bars("AAPL", lookback_days=250, provider=provider)
