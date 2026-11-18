@@ -9,7 +9,6 @@ import {
 import { Dashboard } from "./screens/Dashboard";
 import { Home } from "./screens/Home";
 import { Comparison } from "./screens/Comparison";
-import { Marketplace } from "./screens/Marketplace";
 import { PilotDetail } from "./screens/PilotDetail";
 import { Portfolio } from "./screens/Portfolio";
 import { SymbolDetail } from "./screens/SymbolDetail";
@@ -17,9 +16,6 @@ import { Activity } from "./screens/Activity";
 import { Models } from "./screens/Models";
 import { Attribution } from "./screens/Attribution";
 import { Observability } from "./screens/Observability";
-import { StrategyHealth } from "./screens/StrategyHealth";
-import { StrategyReportCard } from "./screens/StrategyReportCard";
-import { Calibration } from "./screens/Calibration";
 import { PipelineDashboard } from "./screens/PipelineDashboard";
 import { SettingsLayout } from "./screens/SettingsLayout";
 import { SettingsGeneral } from "./screens/SettingsGeneral";
@@ -40,17 +36,15 @@ import { SymbolScreener } from "./screens/SymbolScreener";
 import { TradeHistory } from "./screens/TradeHistory";
 import { SignalBreakdown } from "./screens/SignalBreakdown";
 import { SentimentDynamics } from "./screens/SentimentDynamics";
-import { ForecastViewer } from "./screens/ForecastViewer";
-import { ForecastBackfillScreen } from "./screens/ForecastBackfillScreen";
 import { SectorSelection } from "./screens/SectorSelection";
 import { Commands } from "./screens/Commands";
 import { Console } from "./screens/Console";
 import { ReportLibrary } from "./screens/ReportLibrary";
 import { PromptRegistry } from "./screens/PromptRegistry";
 import { AgenticTrading } from "./screens/AgenticTrading";
-import { PilotsManager } from "./screens/PilotsManager";
 import { TrendsAttention } from "./screens/TrendsAttention";
 import { SectionHub } from "./screens/SectionHub";
+import { ForecastsScreen, PilotsScreen, StrategiesScreen } from "./screens/TabbedScreens";
 import { Help } from "./screens/Help";
 import { Onboarding } from "./screens/Onboarding";
 import { PaperBroker } from "./screens/PaperBroker";
@@ -58,7 +52,6 @@ import { SettingsPaperBroker } from "./screens/SettingsPaperBroker";
 import { LiveTradeApprovals } from "./screens/LiveTradeApprovals";
 import { RetrospectiveJournal } from "./screens/RetrospectiveJournal";
 
-import { StrategyInsights } from "./screens/StrategyInsights";
 import { CreateDataApp } from "./screens/CreateDataApp";
 import { CustomView } from "./screens/CustomView";
 import { readOnboarding } from "./onboarding";
@@ -88,7 +81,7 @@ import AIChatInterface from "./components/AIChatInterface";
 import { useChat } from "./chat/ChatContext";
 import { MessageSquare } from "lucide-react";
 import { BottomNav, Sidebar, type SettingsAttention } from "./components/BottomNavigation";
-import { LEGACY_REDIRECTS } from "./navigation";
+import { LEGACY_REDIRECTS, routeFamilyKey } from "./navigation";
 
 /**
  * Status notes for the Settings nav entry (a waiting app update, an AI
@@ -101,6 +94,16 @@ function useSettingsAttention(): SettingsAttention {
   const pwa = usePwaStatus();
   const { data: llm } = useApi<LlmStatus>(() => api.getLlmStatus(), []);
   return { needRefresh: pwa.needRefresh, llmAttention: llm?.attention === true };
+}
+
+/**
+ * A LEGACY_REDIRECTS route: `replace` to the new path, keeping the query
+ * string and hash, so a deep link such as `/calibration?x=1#y` lands on
+ * `/strategies/calibration?x=1#y` (a plain `<Navigate to>` drops both).
+ */
+function LegacyRedirect({ to }: { to: string }) {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: to, search, hash }} replace />;
 }
 
 /** Mobile-only floating chat toggle (hidden from 900px, where the Sidebar footer carries it). */
@@ -168,11 +171,12 @@ export default function App() {
             <Sidebar settingsAttention={settingsAttention} />
             <div className="app-main">
               <TopStatusBar />
-              <ErrorBoundary key={location.pathname}>
+              <ErrorBoundary key={routeFamilyKey(location.pathname)}>
                 <Routes>
                   <Route path="/" element={<Home />} />
                   <Route path="/today" element={<Dashboard />} />
-                  <Route path="/marketplace" element={<Marketplace />} />
+                  <Route path="/marketplace" element={<PilotsScreen />} />
+                  <Route path="/marketplace/:tab" element={<PilotsScreen />} />
                   <Route path="/compare" element={<Comparison />} />
                   <Route path="/pilots/:id" element={<PilotDetail />} />
                   <Route path="/symbol/:ticker" element={<SymbolDetail />} />
@@ -181,36 +185,32 @@ export default function App() {
                   <Route path="/retrospective" element={<RetrospectiveJournal />} />
                   <Route path="/attribution" element={<Attribution />} />
                   <Route path="/observability" element={<Observability />} />
-                  <Route path="/strategy-health" element={<StrategyHealth />} />
-                  <Route path="/strategy-report-card" element={<StrategyReportCard />} />
-                  <Route path="/calibration" element={<Calibration />} />
                   <Route path="/pipeline" element={<PipelineDashboard />} />
                   <Route path="/data-explorer" element={<DataExplorer />} />
                   <Route path="/symbol-screener" element={<SymbolScreener />} />
                   <Route path="/trade-history" element={<TradeHistory />} />
                   <Route path="/signals" element={<SignalBreakdown />} />
                   <Route path="/sentiment" element={<SentimentDynamics />} />
-                  <Route path="/forecast" element={<ForecastViewer />} />
-                  <Route path="/forecast/backfill" element={<ForecastBackfillScreen />} />
+                  <Route path="/forecast" element={<ForecastsScreen />} />
+                  <Route path="/forecast/:tab" element={<ForecastsScreen />} />
                   <Route path="/sector-selection" element={<SectorSelection />} />
                   <Route path="/commands" element={<Commands />} />
                   <Route path="/console" element={<Console />} />
                   <Route path="/operations/reports" element={<ReportLibrary />} />
                   <Route path="/agentic" element={<AgenticTrading />} />
-                  <Route path="/pilots-manager" element={<PilotsManager />} />
                   <Route path="/trade" element={<SectionHub section="trade" />} />
-                  <Route path="/strategies" element={<SectionHub section="strategies" />} />
+                  <Route path="/strategies" element={<StrategiesScreen />} />
+                  <Route path="/strategies/:tab" element={<StrategiesScreen />} />
                   <Route path="/research" element={<SectionHub section="research" />} />
                   <Route path="/system" element={<SectionHub section="system" />} />
                   {Object.entries(LEGACY_REDIRECTS).map(([from, to]) => (
-                    <Route key={from} path={from} element={<Navigate to={to} replace />} />
+                    <Route key={from} path={from} element={<LegacyRedirect to={to} />} />
                   ))}
                   <Route path="/research/trends" element={<TrendsAttention />} />
                   <Route path="/universe" element={<UniverseTransparency />} />
                   <Route path="/portfolio" element={<Portfolio />} />
                   <Route path="/paper-broker" element={<PaperBroker />} />
                   <Route path="/live-trade-approvals" element={<LiveTradeApprovals />} />
-                  <Route path="/strategy-insights" element={<StrategyInsights />} />
                   <Route path="/create-data-app" element={<CreateDataApp />} />
                   <Route path="/app/:slug" element={<CustomView />} />
                   <Route path="/help" element={<Help />} />

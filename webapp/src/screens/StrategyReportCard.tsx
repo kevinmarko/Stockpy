@@ -23,7 +23,11 @@ import { TabGuide } from "../components/TabGuide";
  * into one combined verdict. A `null` value on either side renders "—",
  * never a fabricated "0"/"N/A" that could read as a real measured zero.
  */
-export function StrategyReportCard() {
+/**
+ * `embedded`: rendered as a tab of a tabbed screen (screens/TabbedScreens.tsx),
+ * where the tab strip replaces this screen's own back link.
+ */
+export function StrategyReportCard({ embedded = false }: { embedded?: boolean } = {}) {
   const navigate = useNavigate();
   const { data, loading, error, status, reload } = useApi<StrategyReportCardSnapshot>(
     () => api.getStrategyReportCard(),
@@ -32,14 +36,16 @@ export function StrategyReportCard() {
   useAutoPoll(reload, "observability", { hasError: error != null });
 
   return (
-    <div className="screen-container">
-      <button
-        className="btn btn-link"
-        style={{ paddingLeft: 0, marginBottom: "var(--s-4)" }}
-        onClick={() => navigate("/strategy-health")}
-      >
-        ← Strategy Health
-      </button>
+    <div className="screen">
+      {!embedded && (
+        <button
+          className="btn btn-link"
+          style={{ paddingLeft: 0, marginBottom: "var(--s-4)" }}
+          onClick={() => navigate("/strategies/health")}
+        >
+          ← Strategy Health
+        </button>
+      )}
 
       <div style={{ display: "flex", gap: "var(--s-2)", alignItems: "center", marginBottom: "var(--s-1)" }}>
         <h1 className="screen-title">Strategy Report Card</h1>

@@ -14,18 +14,22 @@ Plan: `.claude/operator_cockpit_ui_overhaul_implementation_plan.md`. Walkthrough
 - [x] Reviews: api-parity-reviewer (no type mismatches) + honesty-auditor (6 findings fixed)
 - [x] Docs: observability-and-apis, webapp-and-gui, testing, HOW_TO_GUIDE, RUNBOOK §3.16
 - [x] Lead browser check (9/9, 0 console errors, desktop + phone)
-- [ ] `make local-ci --profile pr` table in the PR → merge
+- [x] `make local-ci --profile pr` table in the PR → merged (#1188)
 
 ## Phase 2 — C (navigation)
-- [ ] C1: data-driven hubs from NAV_ITEMS, 5 workflow sections, redirect table, full settings rail
+- [x] C1: data-driven hubs from NAV_ITEMS, 5 workflow sections, redirect table, full settings rail
+      (PR kevinmarko/Stockpy#1190, merged; local-ci all green: 14,129 offline / 53 slow / 2,072 webapp)
 - [ ] C2: tab folds (Strategies hub, Pilots Manager → Pilots, Backfill → Forecasts)
-- [ ] Floating chat/settings buttons no longer overlap content (seen on Today)
+- [x] Floating chat/settings buttons no longer overlap content (seen on Today) — done in C1
 
 ## Phase 3 — D (surface hidden capabilities)
 - [ ] D1: wire `/data/account`, `/pilots/{id}/trades`, `/metrics/signals/registry`; render drift +
       HMM regime fields already in `/observability/summary`
-- [ ] D2: `/risk/var-es` (readonly + TTL), `/validation/pit-coverage`, `/validation/pit-audit`,
-      `/agentic/holdings`
+- [x] D2 backend: `/risk/var-es` (readonly + 300 s TTL), `/validation/pit-coverage`, `/validation/pit-audit`,
+      `/agentic/holdings` (branch `cockpit-d-surface-capabilities`, 931 targeted tests green)
+- [x] D2 contract: types / client / mock with degraded fixtures + `riskValidationMock.test.ts`
+- [ ] D UI wiring: Portfolio risk card + snapshot age, PilotDetail trades, Signals registry, Models drift,
+      HMM regime, Mission Control data integrity, Agent tab holdings
 - [ ] Deferred with reasons: lookahead check (writes to the DB), structured preflight (nothing
       persisted), models comparison (stub), `PUT /interval` (different origin and token)
 

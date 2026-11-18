@@ -10,7 +10,11 @@ import { theme } from "../theme";
 import { PHASE_LABEL, formatBackfillCountdown, backfillFailureMessage, formatEligibilityReason } from "../forecastBackfillCopy";
 import { TabGuide } from "../components/TabGuide";
 
-export function ForecastBackfillScreen() {
+/**
+ * `embedded`: rendered as a tab of a tabbed screen (screens/TabbedScreens.tsx),
+ * where the tab strip replaces this screen's own back link.
+ */
+export function ForecastBackfillScreen({ embedded = false }: { embedded?: boolean } = {}) {
   const nav = useNavigate();
   const { data, loading, error, status, reload } = useApi<ForecastBackfillSummary>(
     () => api.getForecastBackfill(),
@@ -102,10 +106,12 @@ export function ForecastBackfillScreen() {
 
   return (
     <div className="screen">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "var(--s-4)" }}>
-        <button className="btn btn-ghost" onClick={back} type="button">
-          ← Back
-        </button>
+      <div style={{ display: "flex", justifyContent: embedded ? "flex-end" : "space-between", alignItems: "center", flexWrap: "wrap", gap: "var(--s-2)", marginBottom: "var(--s-4)" }}>
+        {!embedded && (
+          <button className="btn btn-ghost" onClick={back} type="button">
+            ← Back
+          </button>
+        )}
         <div style={{ display: "flex", alignItems: "center", gap: "var(--s-4)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "var(--s-2)" }}>
             <label style={{ fontSize: "14px", fontWeight: 600 }}>

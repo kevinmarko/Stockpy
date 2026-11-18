@@ -267,4 +267,19 @@ describe("CommandPaletteModal", () => {
     rerender(<CommandPaletteModal isOpen onClose={vi.fn()} commands={COMMANDS} />);
     expect(screen.getByTestId("command-palette-input")).toHaveValue("");
   });
+
+  // Phase C2: folded screens are tabs now; the palette still finds them by
+  // name and sends the operator to the tab's own URL (never a retired path).
+  it.each([
+    ["manage", "Pilots › Manage", "/marketplace/manage"],
+    ["backfill", "Forecasts › Backfill", "/forecast/backfill"],
+    ["calibration", "Calibration", "/strategies/calibration"],
+  ])("navigation search for %s finds %s and navigates to %s", async (query, label, path) => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    render(<CommandPaletteModal isOpen onClose={vi.fn()} commands={COMMANDS} onNavigate={onNavigate} />);
+    await user.type(screen.getByTestId("command-palette-input"), query);
+    await user.click(await screen.findByText(label));
+    expect(onNavigate).toHaveBeenCalledWith(path);
+  });
 });

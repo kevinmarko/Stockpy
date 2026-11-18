@@ -88,3 +88,55 @@ Removing them would have made the UI less accurate.
   - Set as home → `/` shows the view → `/today` still shows the cockpit → Unset;
   - phone width with no horizontal scroll.
 - `make local-ci --profile pr`: the table is in the PR body.
+
+---
+
+# Phase 2 — C (navigation)
+
+## C1: five workflow sections (PR kevinmarko/Stockpy#1190, merged)
+**Why:** the old four sections (primary / trading / research / operations) grouped screens by
+codebase area, not by the operator's job. The hubs were hand-written and had drifted from the nav:
+Research had 15 nav items but only 10 hub cards. 9 of the 15 settings pages were reachable only
+from cards.
+
+**What changed:**
+- Sections are Today / Trade / Strategies / Research / System.
+- One `SectionHub` renders every hub from `NAV_ITEMS`, so a hub can no longer forget a screen. A
+  test fails if it does.
+- `LEGACY_REDIRECTS` keeps `/trading` and `/operations` working. All 54 old paths are tested.
+- The settings rail is built from the same list as `App.tsx`'s routes, and a test checks the two
+  match.
+- The floating settings and chat buttons that covered content on Today moved into the nav.
+
+**Lesson:** a list rendered in two places drifts. The fix is one source plus a test that the two
+renderings agree, not a careful one-time sync.
+
+**Verification:** `make local-ci --profile pr` all green: 14,129 offline, 53 slow and 2,072 webapp
+tests passed; typecheck, build, bandit and pip-audit passed. After merging two backend-only main
+commits, the census, liveness, docs-sync and help tests were re-run (101 passed) and the typecheck
+was clean.
+
+# Phase 3 — D (surface hidden capabilities)
+
+## D2 backend + contract (branch `cockpit-d-surface-capabilities`)
+- **Four read-tier routes:** `/risk/var-es`, `/validation/pit-coverage`, `/validation/pit-audit` and
+  `/agentic/holdings`.
+  - Each is a lazy import of a dependency-light `pilots/*.py` helper on the AST allowlist.
+  - Each returns an honest `available:false` + `reason` instead of a 500.
+- **VaR/ES is login-safe by construction.** Positions come from
+  `HistoricalStore(readonly=True).latest_account_snapshot()`, a stored read. Bars come from a
+  readonly store with an offline provider, so no network top-up runs and no Robinhood login can
+  start.
+- **Graduated degrade.** A position without `lookback` stored returns is listed in `unavailable`
+  with its reason, and the weights renormalize over the measured positions. `coverage_fraction`
+  says how much of the book the number covers. It is never zero-filled.
+- **Bringing D2 onto main.** The only conflicts were the generated settings census and liveness
+  artifacts. Those are regenerated (`measure_settings_census.py --write`,
+  `settings_liveness.py --write`), never hand-merged.
+- **Contract mocks are pinned to the backend's formulas.** `riskValidationMock.test.ts` checks:
+  - dollars equal the return times the market value;
+  - the weights sum over measured positions only;
+  - the PIT dated-row total equals the per-symbol sum;
+  - `n_evaluable` matches the rows.
+
+  A mock that can't happen trains the UI on shapes the backend never sends.

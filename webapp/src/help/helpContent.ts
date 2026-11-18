@@ -593,16 +593,12 @@ export const TAB_HELP: Record<string, TabHelp> = {
       "Everything that touches money, real or paper: the agent loop and its gated queue, the live-trade approvals only you can act on, the paper broker, your real holdings, the closed-trade record and its autopsies, attribution, and the command composer. Each card opens one screen; the list is the nav's own Trade section, so it always matches the sidebar.",
     keyConcepts: ["advisory only", "live trade proposal", "paper broker", "kill switch"],
   },
-  "hub-strategies": {
-    title: "Strategies",
-    description:
-      "Whether each strategy deserves its place: its Deployable verdict against the validation gates, its backtest next to its live paper record, per-Pilot insights, the signal weights the aggregator uses, and whether stated conviction matches realized outcomes. Each card opens one screen; the list is the nav's own Strategies section.",
-    keyConcepts: ["deployable", "pbo", "dsr", "signal weight", "calibration"],
-  },
+  // (No "hub-strategies": since Phase C2 Strategies lands on a tabbed screen,
+  // and each tab shows its own screen's guide.)
   "hub-research": {
     title: "Research",
     description:
-      "Looking before acting: the Pilots and their manager, side-by-side comparison, the model registry and published forecasts, per-symbol signal and sentiment breakdowns, sector and search-attention research, and the raw data layer. Nothing here places an order. Each card opens one screen; the list is the nav's own Research section.",
+      "Looking before acting: the Pilots (with a Manage tab for scanner profiles and the queue), side-by-side comparison, the model registry and published forecasts (with a Backfill tab), per-symbol signal and sentiment breakdowns, sector and search-attention research, and the raw data layer. Nothing here places an order. Each card opens one screen; the list is the nav's own Research section.",
     keyConcepts: ["forecast", "skill vs naive", "sentiment score", "symbol screener"],
   },
   "hub-system": {

@@ -81,7 +81,15 @@ automatically — never reorder the bar to force it. Settings/config/write
 screens are a child route under `/settings` instead, and must be added to
 `SETTINGS_RAIL` in `screens/SettingsLayout.tsx` (a test parses `App.tsx` and
 fails on a settings route missing from the rail). If a screen's path ever
-moves, keep the old one working with an entry in `LEGACY_REDIRECTS`.
+moves, keep the old one working with an entry in `LEGACY_REDIRECTS` (its
+redirect keeps the query string and hash).
+
+A screen that belongs on an existing tabbed screen (Strategies, Pilots,
+Forecasts) is a tab, not a new nav item: add it to that screen's tab table in
+`navigation.tsx` (a Strategies tab is a Strategies `NAV_ITEMS` entry; Pilots and
+Forecasts use `PILOTS_TABS` / `FORECAST_TABS`) and its panel in
+`screens/TabbedScreens.tsx`. Tabs are URL-driven and only the active one
+mounts; see `components/RoutedTabs.tsx`.
 
 ## Verification gates (all four, every time)
 

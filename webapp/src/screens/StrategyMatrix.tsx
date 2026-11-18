@@ -58,7 +58,12 @@ function parseWeight(v: string): number | null {
   return v.trim() !== "" && Number.isFinite(n) ? n : null;
 }
 
-export function StrategyMatrix() {
+/**
+ * `embedded`: rendered as the Strategies screen's Matrix tab, where "← Settings"
+ * would be wrong and the tab strip already sits above (so no full-viewport
+ * column). At /settings/strategy it renders standalone inside the Settings shell.
+ */
+export function StrategyMatrix({ embedded = false }: { embedded?: boolean } = {}) {
   const nav = useNavigate();
   const { data, loading, error, status, reload } = useApi<StrategyMatrixT>(
     () => api.getStrategyMatrix(),
@@ -69,23 +74,25 @@ export function StrategyMatrix() {
   const editor = useMatrixEditor(data, reload);
 
   return (
-    <div className="screen" style={{ display: "flex", flexDirection: "column", height: "100vh" }}>
+    <div className="screen" style={{ display: "flex", flexDirection: "column", height: embedded ? undefined : "100vh" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "var(--s-3)" }}>
         <div>
-          <button
-            onClick={back}
-            style={{
-              background: "none",
-              border: "none",
-              padding: 0,
-              cursor: "pointer",
-              color: theme.textSecondary,
-              fontSize: "var(--t-callout)",
-              marginBottom: "var(--s-2)",
-            }}
-          >
-            ← Settings
-          </button>
+          {!embedded && (
+            <button
+              onClick={back}
+              style={{
+                background: "none",
+                border: "none",
+                padding: 0,
+                cursor: "pointer",
+                color: theme.textSecondary,
+                fontSize: "var(--t-callout)",
+                marginBottom: "var(--s-2)",
+              }}
+            >
+              ← Settings
+            </button>
+          )}
           <div style={{ display: "flex", alignItems: "baseline", gap: "var(--s-2)" }}>
             <h1 className="screen-title" style={{ margin: 0 }}>Signal modules</h1>
             {data?.as_of && (

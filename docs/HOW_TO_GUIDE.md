@@ -258,15 +258,21 @@ already running (attach to it), a 423 means the kill switch is on.
 The web app is a graphical front-end over the same pipeline. Its screens are grouped into five
 sections: **Today** (`/`, plus the Activity feed), **Trade** (`/trade`: Agent, Live Trade Approvals,
 Paper Broker, Portfolio, Trade History, Retrospective Journal, Attribution, Commands), **Strategies**
-(`/strategies`: Strategy Health, Strategy Report Card, Strategy Insights, Strategy Matrix,
-Calibration), **Research** (`/research`: Pilots, Pilots Manager, Compare, Models, Forecasts, Forecast
-Backfill, Signal Breakdown, Sentiment Dynamics, Sector Selection, Search Attention, Data Explorer,
-Symbol Screener) and **System** (`/system`: Mission Control, Pipeline, Console, Universe Transparency,
+(`/strategies`, one screen with five tabs: Health, Report Card, Insights, Matrix, Calibration),
+**Research** (`/research`: Pilots, Compare, Models, Forecasts, Signal Breakdown, Sentiment Dynamics,
+Sector Selection, Search Attention, Data Explorer, Symbol Screener) and **System** (`/system`: Mission Control, Pipeline, Console, Universe Transparency,
 Report Library, Create Data App, your saved Data Apps, Help & Glossary), plus **Settings**. Each
 section heading in the desktop sidebar opens that section's hub, a page of cards for every screen in
-it. On a phone the bottom bar has Today, Trade, Strategies, Research and **More**; More lists every
-screen by section, System and Settings first. The old hub paths `/trading` and `/operations` redirect
-to `/trade` and `/system`. The AI chat toggle is at the foot of the desktop sidebar (a round button
+it (Strategies opens straight onto its Health tab instead). Three screens have tabs, each with its own
+address you can bookmark: Strategies (`/strategies/health`, `/strategies/report-card`,
+`/strategies/insights`, `/strategies/matrix`, `/strategies/calibration`), Pilots (**Browse** at
+`/marketplace`, **Manage** at `/marketplace/manage` for scanner profiles, realized performance and the
+execution queue) and Forecasts (**Forecasts** at `/forecast`, **Backfill** at `/forecast/backfill`).
+Use the arrow keys to move between tabs. On a phone the bottom bar has Today, Trade, Strategies,
+Research and **More**; More lists every screen by section, System and Settings first. Old addresses
+still work and redirect, keeping anything after `?`: `/trading` and `/operations` go to `/trade` and
+`/system`, `/strategy-health`, `/strategy-report-card`, `/strategy-insights` and `/calibration` go to
+their Strategies tabs, and `/pilots-manager` goes to `/marketplace/manage`. The AI chat toggle is at the foot of the desktop sidebar (a round button
 above the tab bar on a phone). A dot on the Settings entry (and on More, on a phone) means an app
 update is waiting or an AI capability needs attention. The Settings rail lists every settings page,
 grouped as General, Data, Trading and Models & AI. Its main screens:
@@ -290,7 +296,7 @@ grouped as General, Data, Trading and Models & AI. Its main screens:
 - **Portfolio** (`/portfolio`) — holdings, P&L, and held-vs-signal reconciliation.
 - **Signal Breakdown** (`/signals`),
   **Symbol Screener**, **Forecasts** (`/forecast`; see [The Forecasts screen](#the-forecasts-screen-web-app)), and other research screens.
-- **Calibration** (`/calibration`) and **Attribution** (`/attribution`) — decision journal,
+- **Calibration** (`/strategies/calibration`) and **Attribution** (`/attribution`) — decision journal,
   conviction calibration, and Brinson-Fachler attribution.
 - **Search Attention** (`/research/trends`) — Google Trends search interest per ticker, with the stitching work shown; see [Reading the Search Attention screen](#reading-the-search-attention-screen).
 - **Report Library** (`/operations/reports`) — generated reports.
@@ -454,7 +460,7 @@ forecast ledger. Nothing is refit when you open it, so it shows exactly what the
 
 ### Manual Execution Journal (Reports tab)
 
-The **Decision journal** section on the web app's **Calibration** screen (`/calibration`) lets you log what you did with each advisory signal — useful for post-hoc analysis and for teaching the calibration tracker which signals you actually endorsed.
+The **Decision journal** section on the web app's **Calibration** tab (`/strategies/calibration`) lets you log what you did with each advisory signal — useful for post-hoc analysis and for teaching the calibration tracker which signals you actually endorsed.
 
 **How it works:**
 
@@ -1901,8 +1907,8 @@ Each symbol's detail page (`/symbol/:ticker`) has on-demand AI sections:
 | Claude analyst note | Plain-English rationale for the current Action Signal | `LLM_COMMENTARY_ENABLED=true` + `ANTHROPIC_API_KEY` |
 | Gemini chart pattern read | Sends a price chart to Gemini Vision and returns a structured pattern/trend/support-resistance read | `LLM_COMMENTARY_ENABLED=true` + `GEMINI_API_KEY` |
 
-Nothing calls out to an AI provider until you click. The **Strategy Health** screen
-(`/strategy-health`) has an AI disagreement section comparing the latest Claude analyst
+Nothing calls out to an AI provider until you click. The **Strategy Health** tab
+(`/strategies/health`) has an AI disagreement section comparing the latest Claude analyst
 verdict and Gemini chart-pattern verdict per symbol (read from the durable commentary cache).
 
 ### AI Control Center (Settings → AI)
