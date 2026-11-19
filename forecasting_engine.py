@@ -349,25 +349,51 @@ class ForecastingEngine:
     
     @staticmethod
     def shrink_drift(mu: float, sigma: float, n: int) -> float:
-        """Positive-part James-Stein shrinkage of the mean daily log return
-        toward 0 (2026-11-19 review, finding 12).
+        """Shrink the trailing mean daily log return toward 0 before Monte
+        Carlo extrapolates it over h days (2026-11-19 review, finding 12).
 
-        The raw trailing mean was extrapolated over h days, so every forecast
-        was "the last two years' trend continues", and the naive gate showed
-        it almost never beat a random walk. A daily mean is estimated with
-        standard error sigma/sqrt(n); its squared t-statistic t2 sets how much
-        of it survives: mu * max(0, 1 - 1/t2). A drift that is not
-        statistically distinguishable from 0 (t2 <= 1) is dropped entirely; a
-        strongly measured one is kept almost whole. NaN in -> NaN out.
+        The raw trailing mean made every Monte Carlo forecast "the last two
+        years' trend continues": recent winners got a built-in bullish target
+        from drift alone, and the naive gate showed it almost never beat a
+        random walk. The sample mean of n daily log returns has standard
+        error ``se = sigma / sqrt(n)`` and t-statistic ``t = mu / se``; the
+        estimate kept is
+
+            mu * max(0, 1 - 1 / t**2)
+
+        -- the positive-part shrinkage factor of an empirical-Bayes normal
+        prior ``mu_true ~ N(0, tau^2)`` with ``tau^2`` estimated by moments as
+        ``max(0, mu^2 - se^2)`` (James-Stein form). A drift that is not
+        distinguishable from 0 (``|t| <= 1``) is dropped entirely; a strongly
+        measured one (``|t| = 3`` keeps 89%) is kept almost whole. Sign is
+        preserved; the magnitude never grows.
+
+        Measured 2026-11-19 (rolling origins on 22 cached symbols, 360-bar
+        windows; see ``.claude/forecast_review_2026_11_19_fixes_walkthrough.md``):
+        Monte Carlo's median |log error| relative to naive at h=30 went
+        1.020 -> 0.979, and its mean forecast log return 1.9% -> 1.3%.
+
+        Unmeasurable inputs return NaN, never 0.0 (CONSTRAINT #4): a
+        non-finite / non-numeric ``mu`` or ``sigma``, a negative ``sigma`` or
+        fewer than 2 returns (no standard error). ``run_monte_carlo`` then
+        returns NaN and Monte Carlo is excluded, exactly as for an unmeasured
+        raw mean. A zero-volatility series (``sigma < 1e-12``) has an
+        unbounded t-statistic, so its drift is kept whole.
         """
-        if not (np.isfinite(mu) and np.isfinite(sigma)) or n < 2:
-            return float("nan") if not np.isfinite(mu) else 0.0
-        if sigma < 1e-12:
-            return float(mu)
-        t2 = (mu / (sigma / np.sqrt(n))) ** 2
+        try:
+            mu_f = float(mu)
+            sigma_f = float(sigma)
+            n_i = int(n)
+        except (TypeError, ValueError):
+            return float("nan")
+        if not (math.isfinite(mu_f) and math.isfinite(sigma_f)) or sigma_f < 0 or n_i < 2:
+            return float("nan")
+        if sigma_f < 1e-12:
+            return mu_f
+        t2 = (mu_f / (sigma_f / math.sqrt(n_i))) ** 2
         if t2 <= 1.0:
             return 0.0
-        return float(mu * (1.0 - 1.0 / t2))
+        return mu_f * (1.0 - 1.0 / t2)
 
     def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None):
         """
@@ -465,24 +491,28 @@ class ForecastingEngine:
 
         Split out of run_arima so a single fit can serve every forecast horizon
         (the fit does not depend on days_forward). Mirrors run_arima's guards:
-        <30 rows or any exception -> None (the forecast helper then returns 0.0).
+        <30 rows or any exception -> None (the forecast helper then returns NaN).
+
+        Fit with ``trend='n'``: with ``d=1`` a ``trend='t'`` term is a constant
+        drift on the differenced series, i.e. the window's average daily move
+        extrapolated over h days (2026-11-19 review, finding 12). Measured on
+        22 cached symbols (360-bar windows, rolling origins), dropping it moved
+        the h=30 median |log error| from 1.028x to 1.008x naive and the mean
+        forecast log return from +0.69% to +0.02%.
         """
         if len(history) < 30:
             return None
         try:
             with _quiet_fit_warnings():
-                # trend='n' (no drift on the differenced series): a fitted
-                # trend='t' extrapolated the trailing window's average move
-                # over h days, and the naive gate showed it almost never beat
-                # the random walk (2026-11-19 review, finding 12).
+                # trend='n': no drift on the differenced series (see docstring).
                 model = ARIMA(history, order=order, trend='n')
                 return model.fit()
         except Exception:
             return None
 
     def forecast_from_arima_fit(self, fitted, days_forward: int) -> float:
-        """Forecasts from a pre-fitted ARIMA model. None -> 0.0 (matches run_arima's
-        insufficient-history / fit-failure sentinel)."""
+        """Forecasts from a pre-fitted ARIMA model. None or a forecast failure ->
+        NaN (run_arima's insufficient-history / fit-failure sentinel)."""
         if fitted is None:
             return float('nan')
         try:
@@ -496,68 +526,64 @@ class ForecastingEngine:
         """Runs ARIMA model. Returns forecast price.
 
         Back-compat shim: fit once + forecast once via run_arima_fit /
-        forecast_from_arima_fit. Output is identical to the pre-split path
-        (fit and forecast shared a single try/except returning 0.0 on failure).
+        forecast_from_arima_fit (NaN on insufficient history or failure).
         """
         return self.forecast_from_arima_fit(self.run_arima_fit(history, order=order), days_forward)
 
+    # Holt-Winters candidates, most parsimonious first so an exact AICc tie
+    # keeps the level-only model: (trend, damped_trend).
+    _HW_CANDIDATES = ((None, False), ("add", True), ("add", False))
+
     def run_holt_winters_fit(self, history: np.ndarray):
-        """Runs the Holt-Winters trend/damped grid search (5-day holdout, horizon-
-        independent) AND the final full-history fit ONCE, returning the fitted model.
+        """Fits the Holt-Winters candidates ONCE on the full history and returns
+        the one with the lowest AICc (horizon-independent).
+
+        Candidates: level only (simple exponential smoothing), additive damped
+        trend, additive trend. The level-only model competes so a trend is used
+        only when the data support it (2026-11-19 review, finding 12: the old
+        grid always fit an additive trend, i.e. extrapolated the window's
+        drift).
+
+        Selection is by AICc on the full history, not by a 5-bar holdout MSE.
+        A 5-bar holdout is too noisy to tell a trend from none: on 22 cached
+        symbols (360-bar windows, rolling origins) it picked a trend 63% of the
+        time and its h=30 median |log error| stayed 1.018x naive, the same as
+        the always-trend grid; 30- and 60-bar holdouts did no better (1.021x,
+        1.012x). AICc charges the trend's two extra parameters: it picked
+        level only 87% of the time and gave 1.003x naive at h=30 (1.008x at
+        h=10, vs 1.009x for the always-trend grid).
 
         Split out of run_holt_winters_grid_search so a single fit serves every
-        horizon. Returns the fitted model on success; on final-fit failure it
-        retries the ``trend="add"`` fallback fit (verbatim from the original);
-        if that also fails it returns None (the forecast helper then falls back
-        to ``float(history[-1])``). Callers must guard <30-row history themselves
-        (the shim does, exactly as before).
+        horizon. Returns the selected fitted model; a candidate that fails to
+        fit is skipped; when every candidate fails it returns None (the
+        forecast helper then returns NaN). If no successful fit has a finite
+        AICc, the first successful candidate in the order above is used.
+        Callers must guard <30-row history themselves (the shim does).
         """
-        # None (level only) competes with the additive / damped trends on the
-        # holdout, so a trend is used only when it actually validates
-        # (2026-11-19 review, finding 12: always-on trend = drift extrapolation).
-        trend_opts = [None, "add"]
-        damped_opts = [True, False]
-
-        # Validation split: hold out the last 5 days to measure validation MSE
-        split_idx = max(int(len(history) * 0.8), len(history) - 5)
-        train = history[:split_idx]
-        val = history[split_idx:]
-
-        best_mse = float('inf')
-        best_trend = "add"
-        best_damped = False
-
-        for trend in trend_opts:
-            for damped in damped_opts:
-                if damped and not trend:
-                    continue  # Damping requires a trend
-                try:
-                    # Fit model on training partition
-                    with _quiet_fit_warnings():
-                        model = ExponentialSmoothing(train, trend=trend, damped_trend=damped, seasonal=None)
-                        fit_model = model.fit()
-                        preds = fit_model.forecast(len(val))
-                    mse = np.mean((val - preds) ** 2)
-                    if mse < best_mse:
-                        best_mse = mse
-                        best_trend = trend
-                        best_damped = damped
-                except Exception:
-                    continue
-
-        # Fit best configuration on all historical data
-        try:
-            with _quiet_fit_warnings():
-                model = ExponentialSmoothing(history, trend=best_trend, damped_trend=best_damped, seasonal=None)
-                return model.fit()
-        except Exception as e:
-            logger.debug(f"Holt-Winters grid search fit failed: {e}. Falling back to default fit.")
+        best_fit = None
+        best_aicc = float("inf")
+        for trend, damped in self._HW_CANDIDATES:
             try:
                 with _quiet_fit_warnings():
-                    model = ExponentialSmoothing(history, trend="add", seasonal=None)
-                    return model.fit()
-            except Exception:
-                return None
+                    fitted = ExponentialSmoothing(
+                        history, trend=trend, damped_trend=damped, seasonal=None,
+                    ).fit()
+            except Exception as e:  # noqa: BLE001 - a failed candidate is skipped
+                logger.debug("Holt-Winters fit (trend=%s, damped=%s) failed: %s", trend, damped, e)
+                continue
+            try:
+                aicc = float(fitted.aicc)
+            except Exception:  # noqa: BLE001
+                aicc = float("nan")
+            if best_fit is None:
+                best_fit = fitted
+                if math.isfinite(aicc):
+                    best_aicc = aicc
+                continue
+            if math.isfinite(aicc) and aicc < best_aicc:
+                best_fit = fitted
+                best_aicc = aicc
+        return best_fit
 
     def forecast_from_hw_fit(self, fitted, days_forward: int, history: np.ndarray) -> float:
         """Forecasts from a pre-fitted Holt-Winters model. None -> float('nan')"""
@@ -572,12 +598,11 @@ class ForecastingEngine:
 
     def run_holt_winters_grid_search(self, history: np.ndarray, days_forward: int) -> float:
         """
-        Runs Exponential Smoothing (Holt-Winters) using a grid search over
-        trend and damping combinations to minimize Mean Squared Error (MSE).
+        Runs Exponential Smoothing (Holt-Winters), choosing level-only,
+        damped-trend or additive-trend by AICc (see run_holt_winters_fit).
 
         Back-compat shim: fit once + forecast once via run_holt_winters_fit /
-        forecast_from_hw_fit. The <30-row 0.0 sentinel is preserved here (it is
-        NOT float(history[-1])), keeping output identical to the pre-split path.
+        forecast_from_hw_fit. Fewer than 30 rows returns NaN.
         """
         if len(history) < 30:
             return float('nan')
@@ -1648,9 +1673,12 @@ class ForecastingEngine:
             if history_series is not None and not history_series.empty:
                 history = history_series
                 log_returns = np.log(history / history.shift(1)).dropna()
-                mu_raw = float(log_returns.mean())
+                # mu feeds Monte Carlo only (both run_monte_carlo calls
+                # below) and is never published, so the shrunk drift is the
+                # only one used: the raw trailing mean extrapolated the last
+                # window's trend over h days (finding 12, see shrink_drift).
                 sigma = float(log_returns.std())
-                mu = self.shrink_drift(mu_raw, sigma, len(log_returns))
+                mu = self.shrink_drift(float(log_returns.mean()), sigma, len(log_returns))
                 close_prices = history.values
             else:
                 # No price history: drift and vol are unmeasured. NaN (never

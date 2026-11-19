@@ -684,8 +684,10 @@ class TestForecastConeBands:
 # loop [10,30,60,90] (plus target_days), NOT once per horizon. The old code
 # refit ARIMA 5x and re-ran the HW grid-search (2 train fits) + final fit 5x
 # (=> 15 ExponentialSmoothing constructions). The refactor collapses those to
-# 1 ARIMA construction and 3 ExponentialSmoothing constructions (2 grid-search
-# train fits on ["add"]x{True,False} + 1 final full-history fit).
+# 1 ARIMA construction and 3 ExponentialSmoothing constructions (since the
+# 2026-11-19 finding-12 fix: the 3 AICc candidates -- level only, damped
+# trend, additive trend -- each fit once on the full history; the selected
+# fit is returned, so there is no separate final refit).
 # ============================================================================
 
 
@@ -737,7 +739,7 @@ class TestFitOnceRefactor:
         assert counts["arima"] == 1, "ARIMA must be fit exactly once, not per-horizon"
         assert counts["hw"] == 3, (
             "Holt-Winters must construct ExponentialSmoothing exactly 3x "
-            "(2 grid-search train fits + 1 final full-history fit), not per-horizon"
+            "(one full-history fit per AICc candidate), not per-horizon"
         )
         # Sanity: the run still produced all four horizons.
         for h in (10, 30, 60, 90):
