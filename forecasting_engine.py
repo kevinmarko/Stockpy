@@ -646,6 +646,12 @@ class ForecastingEngine:
         'Chandelier_Long', 'Chandelier_Short', 'Volatility_20_Annual'
     ]
     LSTM_LOOKBACK = 60
+    # Minimum number of LABELED supervised windows (window end + max horizon
+    # is a realized close) the CNN-LSTM refit needs before it trains. With
+    # lookback=60 and max_h=90 this makes the row floor 60 + 90 - 1 + 60 = 209
+    # feature rows, which the daemon's ~256-row BARS_BACKFILL_DAYS window
+    # clears (the old 2*(lookback+max_h)+10 = 310 floor skipped every symbol).
+    LSTM_MIN_TRAINING_WINDOWS = 60
 
     def build_lstm_features(self, history_df: pd.DataFrame) -> pd.DataFrame:
         """Engineer the CNN-LSTM feature frame from raw OHLCV.
@@ -716,6 +722,11 @@ class ForecastingEngine:
         these train-derived parameters (``.transform``, never ``.fit``).
 
         Returns (scaler_X, scaler_y, train_df).
+
+        Note: ``run_cnn_lstm_forecast`` no longer calls this. Withholding
+        lookback + max_horizon rows was more than lookahead-freedom needs (only
+        the last max_horizon rows lack a realized target), so it now fits on
+        every row up to the forecast origin.
         """
         if n_reserve <= 0:
             raise ValueError(f"n_reserve must be positive, got {n_reserve}")
@@ -868,6 +879,35 @@ class ForecastingEngine:
         return np.array(X_seq), np.array(Y_seq)
 
     @staticmethod
+    def walkforward_inference_scaling(
+        df_features: pd.DataFrame,
+        feature_cols: list,
+        lookback: int,
+    ) -> Tuple[np.ndarray, float, float]:
+        """Scale the live inference window the SAME way
+        ``fit_scalers_walkforward_windows`` scaled every training window: by
+        the expanding min/max through the window's own last row (here the
+        forecast origin, so nothing after "now" is used).
+
+        Returns ``(window, lo_y, denom_y)`` where ``window`` has shape
+        ``(1, lookback, n_features)`` and a scaled prediction ``p`` maps back to
+        a price as ``lo_y + p * denom_y`` -- the exact inverse of how that
+        convention scaled the training targets. A zero-range column scales to
+        0.0 (denominator 1.0), matching the training-side handling.
+        """
+        feature_values = df_features[feature_cols].values.astype(float)
+        close_values = df_features['Close'].values.astype(float)
+        lo_X = feature_values.min(axis=0)
+        hi_X = feature_values.max(axis=0)
+        range_X = hi_X - lo_X
+        denom_X = np.where(range_X == 0, 1.0, range_X)
+        window = (feature_values[-lookback:] - lo_X) / denom_X
+        lo_y = float(close_values.min())
+        range_y = float(close_values.max()) - lo_y
+        denom_y = 1.0 if range_y == 0 else range_y
+        return window[np.newaxis, ...], lo_y, denom_y
+
+    @staticmethod
     def _cnn_lstm_isolation_config() -> Tuple[bool, float, int]:
         """(enabled, timeout_seconds, max_workers) for the CNN-LSTM subprocess
         isolation fix (settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED --
@@ -884,6 +924,18 @@ class ForecastingEngine:
             )
         except Exception:  # noqa: BLE001
             return False, 300.0, 1
+
+    @staticmethod
+    def _cnn_lstm_walkforward_enabled() -> bool:
+        """Read ``settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING`` (default
+        False). A settings-read failure never blocks a forecast."""
+        try:
+            from settings import settings as _wf_settings
+            return bool(
+                getattr(_wf_settings, "FORECAST_CNN_LSTM_WALKFORWARD_SCALING", False)
+            )
+        except Exception:  # noqa: BLE001
+            return False
 
     def run_cnn_lstm_forecast(
         self,
@@ -972,8 +1024,18 @@ class ForecastingEngine:
                     if len(df_features) < lookback:
                         raise ValueError("insufficient rows for cached-model inference")
 
-                    scaled_X_all = cached_scaler_X.transform(df_features[feature_cols].values)
-                    last_window = scaled_X_all[-lookback:][np.newaxis, ...]
+                    # Inference must use the scaling convention the model was
+                    # trained on: walk-forward models saw windows scaled by
+                    # their own expanding min/max, so scale the live window by
+                    # the expanding min/max through the origin, not the pickle.
+                    cached_walkforward = self._cnn_lstm_walkforward_enabled()
+                    if cached_walkforward:
+                        last_window, wf_lo_y, wf_denom_y = self.walkforward_inference_scaling(
+                            df_features, feature_cols, lookback
+                        )
+                    else:
+                        scaled_X_all = cached_scaler_X.transform(df_features[feature_cols].values)
+                        last_window = scaled_X_all[-lookback:][np.newaxis, ...]
 
                     isolation_enabled, timeout_seconds, pool_workers = self._cnn_lstm_isolation_config()
                     if isolation_enabled:
@@ -994,7 +1056,10 @@ class ForecastingEngine:
 
                     out: Dict[int, float] = {}
                     for i, h in enumerate(horizons):
-                        inv = cached_scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
+                        if cached_walkforward:
+                            inv = wf_lo_y + float(pred_scaled[i]) * wf_denom_y
+                        else:
+                            inv = cached_scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
                         out[h] = float(inv)
                     return out
                 except Exception as exc:  # noqa: BLE001 - corrupt/stale cache -> refit below
@@ -1008,60 +1073,56 @@ class ForecastingEngine:
             feature_cols = self.LSTM_FEATURE_COLS
             lookback = self.LSTM_LOOKBACK
             max_h = max(horizons)
-            n_reserve = lookback + max_h
-
-            # Need the reserved inference tail (n_reserve rows) PLUS a train
-            # slice big enough to build at least a handful of supervised
-            # windows. make_direct_multistep_windows() needs the train slice
-            # itself to be >= n_reserve (= lookback + max_h) just to build a
-            # SINGLE window (see its range(lookback, len(scaled_X) - max_h + 1)
-            # loop), so the true minimum is 2 * n_reserve, plus a +10 buffer
-            # for "a handful" rather than exactly one.
-            min_required = 2 * n_reserve + 10
+            # Only the last max_h rows are unlabelable (their h-step target
+            # close is still in the future). Every earlier row's targets are
+            # realized past closes, so withholding lookback + max_h rows (the
+            # old n_reserve) needlessly hid the newest prices from both the
+            # scaler and the training targets -- e.g. a scaler_y topping out
+            # well below the last close, so the model could not forecast
+            # above an old range. Windows are built over the full history;
+            # make_direct_multistep_windows' own range already stops at the
+            # last window whose max_h target exists.
+            #
+            # Requirement: lookback rows for the first window's inputs, max_h
+            # rows after the last window for its target, and enough labeled
+            # windows in between for a fit plus a validation split.
+            min_windows = self.LSTM_MIN_TRAINING_WINDOWS
+            min_required = lookback + max_h - 1 + min_windows
             if len(df_features) < min_required:
-                logger.debug(
-                    "CNN-LSTM: insufficient history (%d rows, need >= %d) for "
-                    "lookback=%d, max_horizon=%d. Skipping.",
-                    len(df_features), min_required, lookback, max_h
+                logger.info(
+                    "CNN-LSTM: insufficient history for %s (%d feature rows, "
+                    "need >= %d = lookback %d + max_horizon %d - 1 + %d labeled "
+                    "windows). Skipping.",
+                    ticker or "<unlabeled>", len(df_features), min_required,
+                    lookback, max_h, min_windows,
                 )
                 return zero_result
 
-            # 1. Train-only scaler fit (no leakage), then transform everything.
-            scaler_X, scaler_y, _train_df = self.fit_scalers_on_train(
-                df_features, feature_cols, n_reserve
-            )
+            # 1. Fit the scalers on every row up to the forecast origin (the
+            # last available close). All of it is past data relative to the
+            # origin, so this is lookahead-free for the emitted forecast, and
+            # the range covers the inference window's own (latest) values.
+            scaler_X = MinMaxScaler(feature_range=(0, 1)).fit(df_features[feature_cols].values)
+            scaler_y = MinMaxScaler(feature_range=(0, 1)).fit(df_features[['Close']].values)
             scaled_X_all = scaler_X.transform(df_features[feature_cols].values)
             scaled_close_all = scaler_y.transform(df_features[['Close']].values)
 
-            # Split into train sets for supervised sequence building
-            scaled_X_train = scaled_X_all[:-n_reserve]
-            scaled_close_train = scaled_close_all[:-n_reserve]
-
-            # 2. Direct multi-step supervised windows built strictly from train
-            # data. Opt-in (Phase-1 audit item B1): when
-            # settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING is True, use the
-            # stricter per-window expanding-min/max scaling instead of the
-            # single train-span scaler above. Default False reproduces
-            # pre-existing behavior exactly -- the live inference window below
-            # (step 4) is unaffected either way, it always uses the train-span
-            # scaler since at inference time "now" is genuinely the most
-            # recent data available.
-            walkforward_scaling = False
-            try:
-                from settings import settings as _wf_settings
-                walkforward_scaling = bool(
-                    getattr(_wf_settings, "FORECAST_CNN_LSTM_WALKFORWARD_SCALING", False)
-                )
-            except Exception:  # noqa: BLE001 - never let a settings read block a forecast
-                walkforward_scaling = False
+            # 2. Direct multi-step supervised windows over every labeled
+            # window. Opt-in (Phase-1 audit item B1): when
+            # settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING is True, each
+            # training window is scaled by its own expanding min/max instead,
+            # and the inference window below is scaled the same way (see
+            # walkforward_inference_scaling) so the model is never asked to
+            # read a convention it was not trained on.
+            walkforward_scaling = self._cnn_lstm_walkforward_enabled()
 
             if walkforward_scaling:
                 X_seq, Y_seq = self.fit_scalers_walkforward_windows(
-                    df_features, feature_cols, lookback, list(horizons), n_reserve
+                    df_features, feature_cols, lookback, list(horizons), 0
                 )
             else:
                 X_seq, Y_seq = self.make_direct_multistep_windows(
-                    scaled_X_train, scaled_close_train, lookback, list(horizons)
+                    scaled_X_all, scaled_close_all, lookback, list(horizons)
                 )
             if len(X_seq) == 0:
                 logger.warning(
@@ -1082,7 +1143,12 @@ class ForecastingEngine:
             # (issue #381). Both paths use the identical model architecture
             # and hyperparameters; only WHERE the fit/predict runs differs.
             isolation_enabled, timeout_seconds, pool_workers = self._cnn_lstm_isolation_config()
-            last_window = scaled_X_all[-lookback:][np.newaxis, ...]
+            if walkforward_scaling:
+                last_window, wf_lo_y, wf_denom_y = self.walkforward_inference_scaling(
+                    df_features, feature_cols, lookback
+                )
+            else:
+                last_window = scaled_X_all[-lookback:][np.newaxis, ...]
             model_saved_in_subprocess = False
             if isolation_enabled:
                 from cnn_lstm_process_pool import run_in_subprocess
@@ -1129,7 +1195,10 @@ class ForecastingEngine:
 
             out: Dict[int, float] = {}
             for i, h in enumerate(horizons):
-                inv = scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
+                if walkforward_scaling:
+                    inv = wf_lo_y + float(pred_scaled[i]) * wf_denom_y
+                else:
+                    inv = scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
                 out[h] = float(inv)
 
             if persistence_enabled and persist and keras_path is not None:
