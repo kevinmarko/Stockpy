@@ -224,6 +224,10 @@ class TestSkillWeightsUseLiveBlendWindow:
         db = str(tmp_path / "t.db")
         self._seed_old_completed(db, days_ago=100, n=3)
         _point_at(monkeypatch, db)
+        # min_obs=1: the lookback needed for one 30-day outcome (~87 days) is
+        # shorter than both windows, so the window setting alone decides
+        # (get_skill_weights only ever widens it -- effective_lookback_days).
+        monkeypatch.setattr(_settings, "FORECAST_SKILL_MIN_OBS", 1)
 
         monkeypatch.setattr(_settings, "FORECAST_SKILL_WINDOW_DAYS", 365)
         assert forecast_skill.forecast_skill_view("AAPL", 30)["skill_weights"] == {MODEL_ARIMA: 1.0}

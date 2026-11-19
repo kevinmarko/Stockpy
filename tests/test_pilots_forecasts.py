@@ -288,7 +288,11 @@ class TestForecastSummary:
     def test_blank_symbol(self):
         assert forecasts.forecast_summary("  ")["reason"] == "no symbol"
 
-    def test_skill_gate_and_coverage(self, tmp_path, window_365):
+    def test_skill_gate_and_coverage(self, tmp_path, window_365, monkeypatch):
+        # 60 consecutive scored days of a 10-day forecast are 6 independent
+        # outcomes: the gate judges min_obs on that count (n_eff), while the
+        # skill table and coverage report the 60 daily rows.
+        monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 6)
         t = ForecastTracker(db_path=str(tmp_path / "l.db"))
         days = _days_before(AS_OF, 10, 60)
         _seed(t._db_path, "AAPL", 10, days, {
@@ -327,6 +331,17 @@ class TestForecastSummary:
         assert ev["admitted"] == [] and ev["fallback_to_naive"] is True
         assert ev["rejected"][MODEL_ARIMA] == GATE_REASON_TOO_FEW
 
+    def test_overlapping_daily_rows_do_not_reach_min_obs(self, tmp_path, window_365):
+        """2026-11-19 review, finding 12: 60 consecutive scored days at h=10
+        are 60 daily rows but only 6 independent outcomes, so at
+        FORECAST_NAIVE_GATE_MIN_OBS=60 nothing is admitted."""
+        t = ForecastTracker(db_path=str(tmp_path / "l.db"))
+        _seed(t._db_path, "AAPL", 10, _days_before(AS_OF, 10, 60), {MODEL_ARIMA: 0.001})
+        cell = forecasts.forecast_summary("AAPL", tracker=t, as_of=AS_OF)["horizons"]["10"]
+        assert {r["model"]: r for r in cell["skill"]}[MODEL_ARIMA]["n"] == 60
+        ev = cell["gate"]["evaluation"]
+        assert ev["admitted"] == [] and ev["rejected"][MODEL_ARIMA] == GATE_REASON_TOO_FEW
+
     def test_published_model_follows_the_gate_flag(self, tmp_path, window_365, monkeypatch):
         monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_ENABLED", True)
         t = ForecastTracker(db_path=str(tmp_path / "l.db"))
@@ -359,6 +374,12 @@ class TestSummaryGateHasNoLookahead:
         due_later = pd.bdate_range(start=as_of_day - pd.offsets.BDay(10), periods=65)
         _seed(t._db_path, "AAPL", 10, due_later, {MODEL_ARIMA: future_err})
         return t
+
+    @pytest.fixture(autouse=True)
+    def _six_independent_outcomes(self, monkeypatch, window_365):
+        # The 60 honest consecutive days below are 6 non-overlapping 10-day
+        # outcomes (what the gate's min_obs counts).
+        monkeypatch.setattr(settings, "FORECAST_NAIVE_GATE_MIN_OBS", 6)
 
     def test_future_rows_cannot_move_the_evaluation(self, tmp_path, window_365):
         a = forecasts.forecast_summary("AAPL", tracker=self._ledger(tmp_path, "a.db", 0.001), as_of=AS_OF)

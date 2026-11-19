@@ -12,8 +12,10 @@ Design goals
 * **No fabricated data** (CONSTRAINT #4): ``get_skill_weights()`` returns an
   empty dict when there is no history; callers interpret that as "use equal
   weights" rather than receiving fabricated skill estimates.
-* **Backward-compatible cold start**: fewer than ``min_obs`` completed rows per
-  model → equal weights for all models present in the window. The blending
+* **Backward-compatible cold start**: fewer than ``min_obs`` completed,
+  NON-OVERLAPPING outcomes per model (``count_non_overlapping_outcomes``:
+  daily rows of an h-day forecast share h-1 of their h days, so they are
+  not independent) → equal weights for all models present in the window. The blending
   formula in ``ForecastingEngine`` degrades smoothly to the prior hardcoded
   static weights when no tracker is wired.
 
@@ -183,6 +185,93 @@ _MIN_MSE = 0.0001
 MC_NOMINAL_COVERAGE = 0.90
 MC_INTERVAL_ALPHA = 1.0 - MC_NOMINAL_COVERAGE
 
+# --- Effective (independent) observation counting (2026-11-19 review,
+# finding 12) -----------------------------------------------------------------
+# The ledger holds one row per model per US/Eastern trading day, but an
+# h-day forecast's outcome spans h trading days, so the outcomes of
+# forecasts made on consecutive days share h-1 of their h daily returns.
+# n such rows carry roughly n/h independent observations, not n (for the
+# MEAN of overlapping h-day errors the variance inflation is exactly ~h; for
+# squared errors under Gaussian returns the Bartlett sum is ~2h/3, so n/h is
+# slightly conservative). Thirty daily rows of a 90-day forecast are about
+# ONE market move, not thirty. Maturity thresholds (FORECAST_SKILL_MIN_OBS,
+# FORECAST_NAIVE_GATE_MIN_OBS) are therefore judged on
+# :func:`count_non_overlapping_outcomes`, and the lookback is widened per
+# horizon (:func:`effective_lookback_days`) so it can hold that many
+# outcomes at all. The error statistics themselves (MSE, median |log
+# error|) still use every daily row: overlapping rows don't bias a mean or
+# median, they only make it look more precise than it is.
+#
+# Consequence on a young ledger: equal weights (cold start) at every horizon
+# until a model has FORECAST_SKILL_MIN_OBS (30) independent outcomes -- ~300
+# trading days of daily forecasts at h=10. That is the intended outcome, not
+# a gap: with 30 independent squared errors an MSE still has ~26% relative
+# standard error (sqrt(2/30) under Gaussian errors, more with fat tails), and
+# estimated combination weights routinely lose to equal weights when the
+# estimation sample is small (the "forecast combination puzzle": Stock &
+# Watson 2004; Smith & Wallis 2009). Weighting on fewer outcomes would be
+# weighting on noise.
+#
+# Calendar days per trading day: 365.25 calendar days hold ~252 NYSE
+# sessions (261 weekdays minus ~9 holidays).
+_CALENDAR_DAYS_PER_TRADING_DAY = 365.25 / 252.0
+
+
+def count_non_overlapping_outcomes(days: Iterable, horizon_days: int) -> int:
+    """Number of NON-overlapping ``horizon_days``-day outcomes among the
+    forecast days ``days`` -- the effective count of independent
+    observations.
+
+    Greedy from the earliest day: a day is counted when it is on or after
+    the previous counted day's due date (``day + BDay(h)``, the same
+    business-day convention as the tracker's due date and the F3 gate
+    cutoff). Two forecasts spaced that far apart share no daily return
+    (the first ends at the close the second starts from). For equal-length
+    windows this earliest-first greedy choice is the maximum possible set.
+
+    ``days`` are date-likes (``YYYY-MM-DD`` strings, dates or Timestamps);
+    duplicates and unparsable values are ignored. ``horizon_days < 1`` is
+    treated as 1 (every distinct day is its own outcome). Returns 0 for no
+    days. Pure; never raises on well-formed input.
+    """
+    idx = pd.DatetimeIndex(pd.to_datetime(pd.Series(list(days), dtype=object), errors="coerce"))
+    idx = idx.dropna()
+    if len(idx) == 0:
+        return 0
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    idx = idx.normalize().unique().sort_values()
+    h = max(1, int(horizon_days))
+    due = idx + pd.offsets.BDay(h)
+    count = 0
+    i = 0
+    n = len(idx)
+    while i < n:
+        count += 1
+        # BDay(h >= 1) always lands strictly after the day, so i advances.
+        i = int(idx.searchsorted(due[i], side="left"))
+    return count
+
+
+def effective_lookback_days(window_days: int, horizon_days: int, min_obs: int) -> int:
+    """Calendar-day lookback for a ``horizon_days`` maturity check: the
+    configured ``window_days``, widened when it is too short to ever hold
+    ``min_obs`` non-overlapping completed outcomes.
+
+    ``min_obs`` non-overlapping h-day outcomes span ``min_obs * h`` trading
+    days of forecasts, and the newest one needs another ``h`` to complete,
+    so the lookback must reach back ``(min_obs + 1) * h`` trading days
+    (converted at 365.25/252 calendar days per session). With the 365-day
+    window and ``min_obs = 30`` that is ~450 days at h=10 and ~4,000 at
+    h=90. ``window_days`` is a floor, never shortened. The query is
+    naturally bounded by what the ledger holds: a widened window over a
+    young ledger just reads all of it, and the effective count -- not the
+    window -- decides maturity.
+    """
+    h = max(1, int(horizon_days))
+    needed = int(math.ceil((max(0, int(min_obs)) + 1) * h * _CALENDAR_DAYS_PER_TRADING_DAY))
+    return max(int(window_days), needed)
+
 
 def compute_skill_weights_from_stats(
     model_stats: Dict[str, Tuple[int, float]],
@@ -350,8 +439,9 @@ def _binomial_two_sided_p(k: int, n: int) -> Optional[float]:
 
 
 def compute_skill_vs_naive(
-    pairs: "Sequence[Tuple[str, float, float, float, float]]",
+    pairs: "Sequence[Tuple]",
     min_price: float = 1.0,
+    horizon_days: Optional[int] = None,
 ) -> Dict[str, Dict[str, object]]:
     """Pure function: per-model log-error skill against the naive baseline.
 
@@ -379,11 +469,20 @@ def compute_skill_vs_naive(
       pairs where both signs are non-zero (``direction_n``); ``None`` when
       ``direction_n == 0``.
 
+    * ``n_eff`` -- only when ``horizon_days`` is given and each pair carries
+      a sixth element, its forecast day: the number of NON-overlapping
+      ``horizon_days``-day outcomes among the scored pairs
+      (:func:`count_non_overlapping_outcomes`). ``n`` counts daily pairs,
+      whose h-day outcomes overlap; ``n_eff`` is the independent count the
+      F3 gate's ``min_obs`` is judged on.
+
     A model with zero scored pairs is omitted. ``naive`` itself is never
     scored against itself. Never raises on well-formed numeric input.
     """
     buckets: Dict[str, list] = {}
-    for model_name, f, a, p0, a0 in pairs:
+    days_by_model: Dict[str, list] = {}
+    for row in pairs:
+        model_name, f, a, p0, a0 = row[:5]
         if model_name == MODEL_NAIVE:
             continue
         try:
@@ -395,6 +494,8 @@ def compute_skill_vs_naive(
         if p0 < min_price:
             continue
         buckets.setdefault(model_name, []).append((f, a, p0, a0))
+        if len(row) > 5:
+            days_by_model.setdefault(model_name, []).append(row[5])
 
     out: Dict[str, Dict[str, object]] = {}
     for model_name, rows in buckets.items():
@@ -432,6 +533,10 @@ def compute_skill_vs_naive(
             "direction_hit_rate": (hits / dir_n) if dir_n else None,
             "direction_n": dir_n,
         }
+        if horizon_days is not None and len(days_by_model.get(model_name, ())) == n:
+            out[model_name]["n_eff"] = count_non_overlapping_outcomes(
+                days_by_model[model_name], horizon_days,
+            )
     return out
 
 
@@ -466,7 +571,11 @@ def compute_naive_gate(
     A model is ADMITTED when all of these hold:
 
     * it is blend-eligible (not in ``NON_BLEND_MODEL_NAMES``);
-    * ``n >= min_obs`` scored daily pairs;
+    * ``n_eff >= min_obs`` NON-overlapping scored outcomes (2026-11-19
+      review, finding 12: daily pairs of an h-day forecast overlap, so the
+      daily count ``n`` overstates the evidence about h-fold). Stats without
+      ``n_eff`` fail closed (rejected as too few): ``naive_gate_stats``
+      always supplies it;
     * ``median_model <= median_naive * (1 - min_improvement)``.
 
     Weights over the admitted models that are also in ``candidates`` are
@@ -490,7 +599,8 @@ def compute_naive_gate(
             rejected[name] = GATE_REASON_NO_STATS
             continue
         try:
-            n = int(stats.get("n", 0))
+            n_eff = stats.get("n_eff")
+            n = int(n_eff) if n_eff is not None else 0
             med = float(stats["median_abs_log_error"])
             naive_med = float(stats["naive_median_abs_log_error"])
         except (KeyError, TypeError, ValueError):
@@ -528,7 +638,15 @@ def _latest_row_per_day(df: "pd.DataFrame") -> "pd.DataFrame":
     and ``naive_gate_stats`` so both score the same one-row-per-day ledger.
     """
     ts = pd.to_datetime(df["forecast_ts"], utc=True, format="ISO8601", errors="coerce")
-    legacy_day = ts.dt.tz_convert(_EASTERN_TZ_NAME).dt.strftime("%Y-%m-%d")
+    # ``YYYY-MM-DD`` of the US/Eastern wall-clock time, via numpy's day
+    # truncation (the same strings ``.dt.strftime("%Y-%m-%d")`` gives, at a
+    # fraction of its cost on the 10^3-10^4 pre-F1 hourly rows a symbol can
+    # have per horizon); NaT stays missing.
+    et_naive = ts.dt.tz_convert(_EASTERN_TZ_NAME).dt.tz_localize(None)
+    legacy_day = pd.Series(
+        et_naive.to_numpy(dtype="datetime64[ns]").astype("datetime64[D]").astype(str),
+        index=df.index, dtype=object,
+    ).where(ts.notna(), None)
     df = df.copy()
     df["day"] = df["forecast_day"].where(df["forecast_day"].notna(), legacy_day)
     df["_ts"] = ts
@@ -539,12 +657,13 @@ def _latest_row_per_day(df: "pd.DataFrame") -> "pd.DataFrame":
     return df.sort_values(["_ts", "id"]).drop_duplicates(subset=keys, keep="last")
 
 
-def _pairs_with_naive(df: "pd.DataFrame") -> list:
+def _pairs_with_naive(df: "pd.DataFrame", with_day: bool = False) -> list:
     """``(model, forecast, actual, naive_price, naive_actual)`` tuples for
     :func:`compute_skill_vs_naive`: every non-naive row joined to the naive
     row of the same ``(symbol, day)``. ``df`` must already be ONE horizon,
     collapsed by :func:`_latest_row_per_day`. Empty when there is no naive
-    row to pair with.
+    row to pair with. ``with_day=True`` appends the forecast day as a sixth
+    element (for the effective-count ``n_eff``).
     """
     naive = df[df["model_name"] == MODEL_NAIVE][
         ["symbol", "day", "forecast_price", "actual_price"]
@@ -553,11 +672,13 @@ def _pairs_with_naive(df: "pd.DataFrame") -> list:
         return []
     models = df[df["model_name"] != MODEL_NAIVE]
     merged = models.merge(naive, on=["symbol", "day"], how="inner")
-    return list(zip(
+    cols = [
         merged["model_name"], merged["forecast_price"], merged["actual_price"],
         merged["naive_price"], merged["naive_actual"],
-        strict=True,
-    ))
+    ]
+    if with_day:
+        cols.append(merged["day"])
+    return list(zip(*cols, strict=True))
 
 
 class ForecastTracker:
@@ -1101,18 +1222,27 @@ class ForecastTracker:
         window_days: int = 60,
         min_obs: int = 30,
     ) -> Dict[str, float]:
-        """Return normalized inverse-RMSE weights for ensemble blending.
+        """Return normalized inverse-MSE weights for ensemble blending.
 
         Algorithm (graduated degrade -- see ``compute_skill_weights_from_stats``)
         ---------------------------------------------------------------------
-        1. Query completed (``actual_price IS NOT NULL``) rows in the rolling
-           ``window_days`` window.
-        2. Compute per-model ``n`` (count) and ``mse`` (mean squared error).
-        3. **Full cold-start**: if NO model has ``n >= min_obs``, return equal
-           weights for all models seen in the window (symmetric treatment,
+        1. Read completed (``actual_price IS NOT NULL``, scored) rows over the
+           lookback :func:`effective_lookback_days` -- ``window_days``,
+           widened at long horizons so it can hold ``min_obs``
+           non-overlapping outcomes at all.
+        2. Collapse to the LAST row per (model, US/Eastern day), as the F1/F3
+           measurement paths do, so pre-F1 hourly duplicates count once.
+        3. Per model: ``mse`` = mean squared error over those daily rows, and
+           ``n`` = :func:`count_non_overlapping_outcomes` -- the number of
+           INDEPENDENT h-day outcomes. Daily rows of an h-day forecast
+           overlap (consecutive outcomes share h-1 of h days), so a raw row
+           count overstates the evidence about h-fold (2026-11-19 review,
+           finding 12).
+        4. **Full cold-start**: if NO model has ``n >= min_obs``, return equal
+           weights for all models seen in the lookback (symmetric treatment,
            unchanged from prior behavior).
-        4. **Graduated degrade**: if ANY model is mature (``n >= min_obs``),
-           compute inverse-RMSE weights over the MATURE SUBSET ONLY, normalized
+        5. **Graduated degrade**: if ANY model is mature (``n >= min_obs``),
+           compute inverse-MSE weights over the MATURE SUBSET ONLY, normalized
            to sum to 1.0 -- an immature model is simply absent from the
            returned dict rather than dragging every mature model back to
            uniform weighting.
@@ -1126,12 +1256,13 @@ class ForecastTracker:
         symbol : str
             Ticker symbol.
         horizon_days : int
-            Forecast horizon to query.
+            Forecast horizon to query (trading days).
         window_days : int
-            Rolling window size in calendar days (default 60).
+            Minimum rolling lookback in calendar days (default 60); widened
+            per horizon by :func:`effective_lookback_days`.
         min_obs : int
-            Minimum completed rows per model before skill weighting activates
-            (default 30).
+            Minimum NON-OVERLAPPING completed outcomes per model before skill
+            weighting activates (default 30).
 
         Returns
         -------
@@ -1139,35 +1270,40 @@ class ForecastTracker:
             ``{model_name: normalized_weight}``.  Empty when no history.
         """
         try:
-            since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
+            lookback = effective_lookback_days(window_days, horizon_days, min_obs)
+            since_iso = (datetime.now(timezone.utc) - timedelta(days=lookback)).isoformat()
             with self._lock:
                 conn = self._get_conn()
-                cursor = conn.execute(
-                    """SELECT model_name,
-                              COUNT(*)           AS n,
-                              AVG(squared_error) AS mse
+                rows = conn.execute(
+                    """SELECT id, symbol, model_name, forecast_ts, forecast_day,
+                              squared_error
                        FROM forecast_errors
                        WHERE symbol        = ?
                          AND horizon_days  = ?
                          AND actual_price  IS NOT NULL
-                         AND forecast_ts   >= ?
-                       GROUP BY model_name""",
+                         AND squared_error IS NOT NULL
+                         AND forecast_ts   >= ?""",
                     (symbol.upper(), horizon_days, since_iso),
-                )
-                rows = cursor.fetchall()
+                ).fetchall()
 
             if not rows:
                 return {}
 
-            # Daily rows of an h-day forecast overlap: consecutive outcomes
-            # share h-1 of their h days, so n rows hold only about n/h
-            # independent observations (2026-11-19 review, finding 12). Maturity
-            # is judged on that effective count, not the raw row count.
-            h_eff = max(1, int(horizon_days))
-            model_stats: Dict[str, tuple] = {
-                r[0]: (int(r[1]) // h_eff, float(r[2]) if r[2] is not None else 0.0)
-                for r in rows
-            }
+            df = pd.DataFrame(
+                rows,
+                columns=["id", "symbol", "model_name", "forecast_ts", "forecast_day",
+                         "squared_error"],
+            )
+            df = _latest_row_per_day(df)
+            if df.empty:
+                return {}
+
+            model_stats: Dict[str, tuple] = {}
+            for name, grp in df.groupby("model_name", sort=True):
+                model_stats[str(name)] = (
+                    count_non_overlapping_outcomes(grp["day"], horizon_days),
+                    float(grp["squared_error"].astype(float).mean()),
+                )
 
             return compute_skill_weights_from_stats(model_stats, min_obs)
 
@@ -1743,6 +1879,7 @@ class ForecastTracker:
         window_days: int,
         as_of: datetime,
         min_price: float = 1.0,
+        min_obs: Optional[int] = None,
     ) -> Dict[str, object]:
         """Per-horizon skill-vs-naive stats for ONE symbol, as the F3 naive
         gate (:func:`compute_naive_gate`) sees them at ``as_of``.
@@ -1754,8 +1891,15 @@ class ForecastTracker:
         day, i.e. ``day + BDay(h) < eastern_day(as_of)``. A row due today is
         excluded even if ``update_actuals`` already stamped it, because
         today's close is not final until the session ends. The window is
-        ``forecast_ts >= as_of - window_days`` (the live skill blend's
-        window, anchored at ``as_of``).
+        ``forecast_ts >= as_of - effective_lookback_days(window_days, h,
+        min_obs)``: the live skill blend's window anchored at ``as_of``,
+        widened per horizon so it can hold ``min_obs`` non-overlapping
+        outcomes (``min_obs`` defaults to ``settings.FORECAST_NAIVE_GATE_MIN_OBS``).
+
+        Each model's stats carry ``n`` (scored daily pairs) and ``n_eff``
+        (non-overlapping h-day outcomes among them,
+        :func:`count_non_overlapping_outcomes`); the gate's ``min_obs`` is
+        judged on ``n_eff`` (2026-11-19 review, finding 12).
 
         Returns ``{"by_horizon": {h: {model: stats}}, "reason": None | str}``.
         A horizon with nothing scorable maps to ``{}`` (the gate then admits
@@ -1772,7 +1916,14 @@ class ForecastTracker:
             if as_of_day is None or not horizons:
                 result["reason"] = "no as_of day"
                 return result
-            since_iso = (as_of_ts - pd.Timedelta(days=int(window_days))).isoformat()
+            if min_obs is None:
+                from settings import settings as _settings
+                min_obs = int(_settings.FORECAST_NAIVE_GATE_MIN_OBS)
+            since_by_h = {
+                h: as_of_ts - pd.Timedelta(days=effective_lookback_days(window_days, h, min_obs))
+                for h in horizons
+            }
+            since_iso = min(since_by_h.values()).isoformat()
             # Only "?" placeholders are interpolated into the SQL below.
             placeholders = ",".join("?" for _ in horizons)
             with self._lock:
@@ -1801,14 +1952,16 @@ class ForecastTracker:
             cutoff = pd.Timestamp(as_of_day)
             by_h = result["by_horizon"]
             for h in horizons:
-                sub = df[df["horizon_days"] == h]
+                sub = df[(df["horizon_days"] == h) & (df["_ts"] >= since_by_h[h])]
                 if sub.empty:
                     continue
                 due = pd.to_datetime(sub["day"], errors="coerce") + pd.offsets.BDay(h)
                 sub = sub[due < cutoff]
                 if sub.empty:
                     continue
-                by_h[h] = compute_skill_vs_naive(_pairs_with_naive(sub), min_price=min_price)
+                by_h[h] = compute_skill_vs_naive(
+                    _pairs_with_naive(sub, with_day=True), min_price=min_price, horizon_days=h,
+                )
             return result
         except Exception as exc:
             logger.warning("ForecastTracker.naive_gate_stats(%s) failed: %s", symbol, exc)
