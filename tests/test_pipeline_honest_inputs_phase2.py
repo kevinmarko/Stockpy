@@ -477,19 +477,42 @@ class TestRealPortfolioHeat:
         _apply_real_position_sizes(df, {})
         assert EvaluationEngine().evaluate_portfolio(df)["Portfolio_Heat"].iloc[0] == 0.0
 
-    @pytest.mark.parametrize("holdings", [None, {"GONE": 5.0}])
-    def test_unknown_holdings_nan_heat_and_halt_not_applied(self, holdings):
-        """Ledger unreadable (None) or a held symbol outside the universe:
-        heat NaN, and NaN keeps its explicit-neutral meaning (no halt)."""
+    def test_unreadable_holdings_nan_heat_and_halt_not_applied(self):
+        """Ledger unreadable (None): heat NaN, and NaN keeps its
+        explicit-neutral meaning (no halt; the order-time risk gate applies)."""
         from evaluation_engine import EvaluationEngine
         from pipeline.production_steps import _apply_real_position_sizes
 
         df = _universe(var=(0.5, 0.5, 0.5))
-        _apply_real_position_sizes(df, holdings)
+        assert _apply_real_position_sizes(df, None) == []
         assert df["position_size"].isna().all()
         out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(df)
         assert math.isnan(out["Portfolio_Heat"].iloc[0])
         assert out["Action Signal"].tolist() == ["BUY", "STRONG BUY", "BUY"]
+
+    def test_held_symbol_outside_universe_fails_closed(self):
+        """A held position known to exist but absent from this cycle (no
+        price/VaR): heat stays NaN (unmeasured) but the halt fails CLOSED
+        (2026-11-19, operator decision) -- every BUY/STRONG BUY -> AVOID."""
+        from evaluation_engine import EvaluationEngine
+        from pipeline.production_steps import _apply_real_position_sizes
+
+        df = _universe(var=(0.01, 0.01, 0.01))
+        missing = _apply_real_position_sizes(df, {"GONE": 5.0, "LOW": 1.0})
+        assert missing == ["GONE"]
+        assert df["position_size"].isna().all()
+        out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(
+            df, account_equity=1_000_000.0, unmeasured_held_symbols=missing,
+        )
+        assert math.isnan(out["Portfolio_Heat"].iloc[0])
+        assert (out["Action Signal"] == "AVOID (HEAT LIMIT)").all()
+
+    def test_zero_qty_holding_outside_universe_is_not_missing(self):
+        from pipeline.production_steps import _apply_real_position_sizes
+
+        df = _universe()
+        assert _apply_real_position_sizes(df, {"GONE": 0.0, "LOW": 100.0}) == []
+        assert df["position_size"].tolist() == [0.0, 0.0, 5000.0]
 
     def test_evaluate_portfolio_without_position_size_column_is_nan_not_10k(self):
         from evaluation_engine import EvaluationEngine

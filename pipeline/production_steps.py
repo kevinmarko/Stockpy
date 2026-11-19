@@ -481,7 +481,7 @@ def _paper_account_equity() -> Optional[float]:
     return equity
 
 
-def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Dict[str, float]]) -> None:
+def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Dict[str, float]]) -> List[str]:
     """Write ``position_size`` (|qty| × Price, the held market value) and
     ``stop_loss_pct`` (|1-day VaR 95|) for ``EvaluationEngine``'s portfolio
     heat, from REAL holdings.
@@ -494,15 +494,23 @@ def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Di
     * a row with no position -> 0.0;
     * no VaR column -> ``stop_loss_pct`` NaN, never an invented 5%.
 
+    Returns the held symbols that are not in this cycle's dashboard (sorted;
+    empty when holdings are unknown or all held symbols are present). The
+    caller passes them to ``EvaluationEngine.evaluate_portfolio`` as
+    ``unmeasured_held_symbols`` so the heat-limit halt fails CLOSED on a
+    known-but-unmeasurable position (2026-11-19) instead of reading the
+    all-NaN column as "nothing to halt on".
+
     Before 2026-11 every row got a fabricated $10,000 position, so "heat"
     was the universe-average VaR and the halt was blind to the real book
     (plan Phase 2 item 5)."""
     nan = float('nan')
     symbols = dashboard_df['Symbol'].astype(str).str.upper()
+    missing: List[str] = []
     if holdings is None:
         dashboard_df['position_size'] = nan
     else:
-        missing = sorted(set(holdings) - set(symbols))
+        missing = sorted(s for s in set(holdings) - set(symbols) if holdings.get(s))
         qty = symbols.map(lambda s: holdings.get(s, 0.0)).astype(float)
         price = _num_series(dashboard_df, ('Price',))
         sizes = (qty.abs() * price).where(qty != 0, 0.0)
@@ -519,6 +527,7 @@ def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Di
         dashboard_df['stop_loss_pct'] = pd.to_numeric(dashboard_df['VaR_95'], errors='coerce').abs()
     else:
         dashboard_df['stop_loss_pct'] = nan
+    return missing
 
 
 def _apply_insufficient_data_labels(dashboard_df: pd.DataFrame, insufficient: Dict[str, List[str]]) -> None:
@@ -3337,7 +3346,7 @@ class StrategyEvalStep(PipelineStep):
         # Portfolio heat from the REAL paper book (main_pipeline positions on
         # the FMP paper ledger), never a fabricated $10,000 per row: see
         # _apply_real_position_sizes / _paper_pipeline_holdings.
-        _apply_real_position_sizes(ctx.dashboard_df, _paper_pipeline_holdings())
+        unmeasured_held = _apply_real_position_sizes(ctx.dashboard_df, _paper_pipeline_holdings())
 
         if 'Sector' in ctx.dashboard_df.columns and 'sector' not in ctx.dashboard_df.columns:
             ctx.dashboard_df['sector'] = ctx.dashboard_df['Sector']
@@ -3364,6 +3373,7 @@ class StrategyEvalStep(PipelineStep):
         ctx.dashboard_df = ee.evaluate_portfolio(
             ctx.dashboard_df, benchmark_df, data_provider=ctx.tech_raw,
             account_equity=_paper_account_equity(),
+            unmeasured_held_symbols=unmeasured_held,
         )
 
         # NaN (-> JSON null) when uncomputable, never a fabricated 0.0. The

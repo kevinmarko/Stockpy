@@ -842,6 +842,7 @@ class EvaluationEngine:
 
     def _heat_limit_breached(
         self, df: pd.DataFrame, portfolio_heat: float, account_equity: Optional[float],
+        unmeasured_held_symbols: Optional[List[str]] = None,
     ) -> bool:
         """Whether the heat-limit halt applies this cycle.
 
@@ -862,10 +863,14 @@ class EvaluationEngine:
           so the halt fails CLOSED -- the same call
           ``execution/risk_gate.py::portfolio_heat_check`` makes for a held
           position with no live mark;
-        * EVERY row's size unknown (the holdings could not be read, or
-          ``_apply_real_position_sizes`` blanked the column because a held
-          symbol is outside this cycle's universe), or equity unknown: there
-          is nothing measured to halt on and no denominator. Kept as the
+        * a held position known to exist but outside this cycle's universe
+          (``unmeasured_held_symbols``, from ``_apply_real_position_sizes``):
+          its exposure cannot be bounded, so the halt fails CLOSED
+          (2026-11-19, operator decision) -- checked first, whatever else is
+          measured;
+        * EVERY row's size unknown because the holdings could not be read,
+          or equity unknown: there is nothing measured to halt on and no
+          denominator. Kept as the
           documented neutral (no universe-wide halt on a ledger read error);
           new paper entries stay gated by the order-time ``PreTradeRiskGate``.
 
@@ -876,6 +881,14 @@ class EvaluationEngine:
             isinstance(portfolio_heat, float) and math.isnan(portfolio_heat)
         )
         limit = self.max_portfolio_heat
+        if unmeasured_held_symbols:
+            logger.critical(
+                f"🛑 PORTFOLIO HEAT UNBOUNDED: held position(s) "
+                f"{', '.join(unmeasured_held_symbols)} are outside this cycle's "
+                f"universe (no price/VaR); failing closed against the "
+                f"{limit*100:.2f}% limit. Halting new trade allocations."
+            )
+            return True
         if heat_measured:
             if portfolio_heat > limit:
                 logger.critical(
@@ -942,6 +955,7 @@ class EvaluationEngine:
         data_provider=None,
         transactions_store: Optional["TransactionsStore"] = None,
         account_equity: Optional[float] = None,
+        unmeasured_held_symbols: Optional[List[str]] = None,
     ) -> pd.DataFrame:
         """
         Main execution method mapping MAE, MFE, Portfolio Heat, and Brinson-Fachler
@@ -1194,7 +1208,10 @@ class EvaluationEngine:
         # SYSTEMIC HALT LOGIC -- fails closed on a partly measured book; see
         # _heat_limit_breached for the exact rules (the reported heat stays
         # NaN whenever any held position is unmeasured).
-        if self._heat_limit_breached(df, portfolio_heat, account_equity):
+        if self._heat_limit_breached(
+            df, portfolio_heat, account_equity,
+            unmeasured_held_symbols=unmeasured_held_symbols,
+        ):
             if 'Action Signal' in df.columns:
                 df['Action Signal'] = df['Action Signal'].apply(
                     lambda s: "AVOID (HEAT LIMIT)" if s in ["BUY", "STRONG BUY"] else s
