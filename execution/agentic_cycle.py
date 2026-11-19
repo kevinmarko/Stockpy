@@ -47,8 +47,10 @@ deterministic code lives here, so no "should we run?", "did it finish?" or
   ``--queue``, the Scout/Analyst, the research validator, the Trader, the
   summary), so a daemon rewrite of the live queue mid-cycle cannot make the
   preflight check a different queue than the one this run_id names. The
-  snapshot is what is preflighted and what is placed; a newer live queue
-  waits for the next cycle. If the snapshot cannot be written the cycle never
+  snapshot is what is preflighted and what is placed; a newer live queue's
+  new intents wait for the next cycle, but a newer queue that downgrades the
+  mode or no longer backs an actionable snapshot intent refuses placement
+  (see :func:`verify_queue`). If the snapshot cannot be written the cycle never
   starts (``begin`` records a ``begin`` failure and alerts).
   :func:`verify_queue` (``verify-queue``) is the Trader's pre-placement
   identity check; it also re-reads the global kill switch and
@@ -207,6 +209,12 @@ VERIFY_KILL_SWITCH_UNREADABLE = "kill_switch_unreadable"
 VERIFY_SETTINGS_UNREADABLE = "settings_unreadable"
 VERIFY_SETTINGS_MODE_DOWNGRADED = "settings_mode_downgraded"
 VERIFY_CYCLE_MODE_UNKNOWN = "cycle_mode_unknown"
+# A newer live queue (rewritten mid-cycle) that supersedes the snapshot in a
+# way the snapshot must not outlive: its mode is stricter than the cycle's
+# (a ``live`` cycle under a ``review`` queue), or an actionable snapshot
+# intent is gone from it, flipped side/action, or is no longer actionable.
+VERIFY_LIVE_QUEUE_MODE_DOWNGRADED = "live_queue_mode_downgraded"
+VERIFY_LIVE_QUEUE_INTENT_SUPERSEDED = "live_queue_intent_superseded"
 # An agentic dry run (``/rh-agentic-dryrun``) holds a live ``active.json``
 # marker: its Robinhood read calls would be captured into this cycle's inputs.
 SKIP_DRYRUN_ACTIVE = "dryrun_active"
@@ -966,23 +974,35 @@ def verify_queue(run_id: str, output_dir: Optional[Any] = None) -> Dict[str, Any
     so these are re-read here, never taken from the gate.
 
     The live queue is read for information: the daemon rewriting it mid-cycle
-    is expected and NOT a failure (the snapshot is what the preflight checked
-    and what is placed; the newer queue waits for the next cycle), except that
-    a newer live queue saying the platform is paused (``kill_switch_active``)
-    or the mode is ``off`` refuses (fail closed).
+    is expected and NOT a failure by itself (the snapshot is what the
+    preflight checked and what is placed; the newer queue's new intents wait
+    for the next cycle). A newer live queue that differs from the snapshot
+    refuses (fail closed, whole queue) when: it says the platform is paused
+    (``live_queue_kill_switch_active``); its mode is ``off``
+    (``live_queue_mode_off``); its mode is stricter than the cycle's -- the
+    gate's "stricter of the two modes wins" rule, so a ``live`` cycle under a
+    ``review`` queue places nothing (``live_queue_mode_downgraded``); or any
+    snapshot intent actionable in the snapshot's own mode has no counterpart
+    in it with the same ``(SYMBOL, side)`` and action that is still
+    actionable in the newer queue's mode (dropped, flipped BUY→SELL / RISK
+    REDUCE, or now gate-blocked: ``live_queue_intent_superseded``, the
+    offending pairs in ``superseded_intents``). ``client_order_id`` and
+    sizes are not compared: the id embeds the queue's timestamp and the
+    preflight sizes from live quotes. A live queue that is missing or
+    unreadable is not a refusal (nothing newer is known).
 
     ``soft_halt_active`` is reported, never a refusal: SELLs stay allowed
     under a soft halt (BUY placement under it is denied by the Trader's
     PreToolUse guard). It is ``True`` when it can't be read.
     Output keys: ``ok``, ``run_id``, ``queue``, ``generated_at``, ``sha256``,
     ``reason``, ``live_queue``, ``cycle_mode``, ``settings_mode``,
-    ``kill_switch_active``, ``soft_halt_active``.
+    ``kill_switch_active``, ``soft_halt_active``, ``superseded_intents``.
     """
     out: Dict[str, Any] = {"ok": False, "run_id": run_id,
                            "queue": str(queue_snapshot_path(run_id, output_dir)),
                            "generated_at": None, "sha256": None, "reason": None, "live_queue": None,
                            "cycle_mode": None, "settings_mode": None, "kill_switch_active": None,
-                           "soft_halt_active": True}
+                           "soft_halt_active": True, "superseded_intents": None}
     try:
         out["soft_halt_active"] = bool(_kill_switch_for(output_dir).is_soft_halt_active())
     except Exception as exc:  # noqa: BLE001 -- can't tell → report it as on
@@ -1040,10 +1060,56 @@ def verify_queue(run_id: str, output_dir: Optional[Any] = None) -> Dict[str, Any
             if live.queue.get("kill_switch_active"):
                 out.update(live_queue=info, reason="live_queue_kill_switch_active")
                 return out
-            if str(live.queue.get("mode") or "off").strip().lower() not in ("live", "review"):
+            new_mode = str(live.queue.get("mode") or "off").strip().lower()
+            if new_mode not in ("live", "review"):
                 out.update(live_queue=info, reason="live_queue_mode_off")
                 return out
+            if c_mode == "live" and new_mode != "live":
+                out.update(live_queue=info, reason=VERIFY_LIVE_QUEUE_MODE_DOWNGRADED)
+                return out
+            superseded = superseded_intents(queue, live.queue)
+            if superseded:
+                out.update(live_queue=info, reason=VERIFY_LIVE_QUEUE_INTENT_SUPERSEDED,
+                           superseded_intents=superseded)
+                return out
     out.update(ok=True, live_queue=info)
+    return out
+
+
+def _intent_action(intent: Mapping[str, Any]) -> str:
+    return " ".join(str(intent.get("action") or "").strip().upper().split())
+
+
+def superseded_intents(snapshot: Mapping[str, Any], newer: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Snapshot intents a newer queue no longer stands behind. Pure.
+
+    Every snapshot intent actionable in the snapshot's own mode needs a
+    counterpart in ``newer`` with the same ``(SYMBOL, side)`` and action that
+    is actionable in ``newer``'s mode; each one without is returned as
+    ``{"symbol", "side", "action", "why"}`` with ``why`` one of
+    ``dropped`` (no intent for that symbol at all), ``flipped`` (the symbol
+    is there with another side/action) or ``not_actionable`` (same side and
+    action, but the daemon's gate no longer allows it). An empty list means
+    the newer queue still backs every actionable snapshot intent.
+    """
+    s_mode = str(snapshot.get("mode") or "off").strip().lower()
+    n_mode = str(newer.get("mode") or "off").strip().lower()
+    newer_intents = [i for i in (newer.get("intents") or []) if isinstance(i, Mapping)]
+    by_symbol: Dict[str, List[Mapping[str, Any]]] = {}
+    for i in newer_intents:
+        by_symbol.setdefault(_intent_key(i)[0], []).append(i)
+    out: List[Dict[str, Any]] = []
+    for intent in (snapshot.get("intents") or []):
+        if not isinstance(intent, Mapping) or not _actionable(intent, s_mode):
+            continue
+        sym, side = _intent_key(intent)
+        action = _intent_action(intent)
+        same_symbol = by_symbol.get(sym, [])
+        same = [i for i in same_symbol if _intent_key(i)[1] == side and _intent_action(i) == action]
+        if any(_actionable(i, n_mode) for i in same):
+            continue
+        why = "not_actionable" if same else ("flipped" if same_symbol else "dropped")
+        out.append({"symbol": sym, "side": side, "action": action or None, "why": why})
     return out
 
 

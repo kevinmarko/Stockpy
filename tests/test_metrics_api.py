@@ -392,7 +392,7 @@ def test_signal_importance_excludes_none_scores_from_mean_not_counted_as_zero(mo
     """A module that scored on only 1 of 2 requested symbols must average
     over that 1 real score, never treat the missing symbol as a 0
     contribution (which would silently pull the mean toward zero)."""
-    def _fake_breakdown(symbol, provider):
+    def _fake_breakdown(symbol, provider, benchmark_cache=None):
         if symbol == "AAPL":
             return {
                 "final_score": 10,
@@ -418,7 +418,7 @@ def test_signal_importance_module_with_zero_scored_symbols_is_null_not_zero(monk
     in rows (union with the real registry), with mean_abs_contribution: None
     and n_symbols_scored: 0 — never a fabricated 0.0 (CONSTRAINT #4)."""
     monkeypatch.setattr(
-        metrics_api, "_module_breakdown", lambda symbol, provider: {"final_score": 10, "modules": []}
+        metrics_api, "_module_breakdown", lambda symbol, provider, benchmark_cache=None: {"final_score": 10, "modules": []}
     )
     monkeypatch.setattr(metrics_api, "get_provider", lambda: _FakeProvider())
 
@@ -433,7 +433,7 @@ def test_signal_importance_module_with_zero_scored_symbols_is_null_not_zero(monk
 def test_signal_importance_caps_symbol_count(monkeypatch):
     seen_symbols = []
 
-    def _fake_breakdown(symbol, provider):
+    def _fake_breakdown(symbol, provider, benchmark_cache=None):
         seen_symbols.append(symbol)
         return {"final_score": 10, "modules": []}
 
@@ -449,7 +449,7 @@ def test_signal_importance_caps_symbol_count(monkeypatch):
 def test_signal_importance_dedupes_case_insensitively(monkeypatch):
     seen_symbols = []
 
-    def _fake_breakdown(symbol, provider):
+    def _fake_breakdown(symbol, provider, benchmark_cache=None):
         seen_symbols.append(symbol)
         return {"final_score": 10, "modules": []}
 
@@ -464,7 +464,7 @@ def test_signal_importance_dedupes_case_insensitively(monkeypatch):
 def test_signal_importance_one_symbol_failure_does_not_abort_batch(monkeypatch):
     """A single symbol's compute failure (CONSTRAINT #6) is logged and
     skipped — the batch still aggregates the symbols that succeeded."""
-    def _fake_breakdown(symbol, provider):
+    def _fake_breakdown(symbol, provider, benchmark_cache=None):
         if symbol == "BAD":
             raise RuntimeError("simulated failure")
         return {

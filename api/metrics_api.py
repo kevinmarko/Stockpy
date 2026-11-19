@@ -351,7 +351,28 @@ def _needs_cycle_context(module: Any) -> bool:
     return pre is not None and pre is not SignalModule.pre_compute
 
 
-def _module_breakdown(symbol: str, provider: Any) -> Dict[str, Any]:
+def _benchmark_close_for(
+    lookback_days: int, cache: Optional[Dict[int, Any]] = None
+) -> Optional[pd.Series]:
+    """SPY's sorted closes over ``lookback_days`` (``None`` when unavailable:
+    relative strength is then NaN, never 0.0). ``cache`` is request-scoped:
+    ``_signal_importance`` passes one dict so a batch of up to
+    ``_MAX_IMPORTANCE_SYMBOLS`` symbols fetches SPY once, not once each."""
+    from pipeline.advisory_inputs import BENCHMARK_SYMBOL
+
+    if cache is not None and lookback_days in cache:
+        return cache[lookback_days]
+    close = engine.advisory.benchmark_close_series(
+        benchmark_bars=_fetch_bars(BENCHMARK_SYMBOL, lookback_days)
+    )
+    if cache is not None:
+        cache[lookback_days] = close
+    return close
+
+
+def _module_breakdown(
+    symbol: str, provider: Any, benchmark_cache: Optional[Dict[int, Any]] = None
+) -> Dict[str, Any]:
     """Run the SignalAggregator directly to produce ``final_score`` + per-module
     ``[{name, score, weight, contribution}]``.
 
@@ -379,15 +400,19 @@ def _module_breakdown(symbol: str, provider: Any) -> Dict[str, Any]:
         return {"final_score": None, "modules": []}
     current_price = _current_price(symbol, bars)
 
-    tech_input: Dict[str, pd.DataFrame] = {symbol: bars}
-    if symbol != BENCHMARK_SYMBOL:
-        # None -> relative strength unmeasured (NaN), never 0.0.
-        benchmark = _fetch_bars(BENCHMARK_SYMBOL, lookback_days)
-        if benchmark is not None:
-            tech_input[BENCHMARK_SYMBOL] = benchmark
+    # None -> relative strength unmeasured (NaN), never 0.0. Measured by the
+    # advisory path's own helper (same "RS vs SPY" as passing SPY's bars to
+    # calculate_technical_metrics, without recomputing SPY's indicator set).
+    benchmark_close = (
+        _benchmark_close_for(lookback_days, benchmark_cache)
+        if symbol != BENCHMARK_SYMBOL
+        else None
+    )
     tech: Dict[str, Any] = {}
     try:
-        tech = ProcessingEngine().calculate_technical_metrics(tech_input).get(symbol, {})
+        tech = engine.advisory.technical_metrics_vs_benchmark(
+            ProcessingEngine(), symbol, bars, benchmark_close
+        )
     except Exception as exc:
         logger.warning("metrics_api: technicals for signals failed for %s: %s", symbol, exc)
 
@@ -487,12 +512,14 @@ def _signal_importance(symbols: List[str]) -> Dict[str, Any]:
     capped = seen[:_MAX_IMPORTANCE_SYMBOLS]
 
     provider = get_provider()
+    # One SPY fetch for the whole batch (request-scoped, never module-global).
+    benchmark_cache: Dict[int, Any] = {}
     sums: Dict[str, float] = {}
     counts: Dict[str, int] = {}
     n_symbols_scored = 0
     for sym in capped:
         try:
-            breakdown = _module_breakdown(sym, provider)
+            breakdown = _module_breakdown(sym, provider, benchmark_cache)
         except Exception as exc:  # noqa: BLE001 — one bad symbol never aborts the batch
             logger.warning("metrics_api: signal importance failed for %s: %s", sym, exc)
             continue

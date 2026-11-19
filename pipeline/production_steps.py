@@ -413,16 +413,13 @@ def _scoring_context_extras(shared_context: Any) -> Dict[str, Any]:
     multifactor dicts, dropping ``lgbm_scores`` / ``sector_quality_ranks``
     that the live queue's context carries. Taken from the dataclass fields so
     a newly added pre-computed field cannot be silently dropped."""
-    import dataclasses
-    from signals.base import SignalContext
+    from strategy_engine import precomputed_context_fields
 
     out: Dict[str, Any] = {}
-    for f in dataclasses.fields(SignalContext):
-        if f.name in ("bar", "fundamentals", "macro"):
-            continue
-        value = getattr(shared_context, f.name, None)
+    for name in precomputed_context_fields():
+        value = getattr(shared_context, name, None)
         if value is not None:
-            out[f.name] = value
+            out[name] = value
     return out
 
 
@@ -484,7 +481,7 @@ def _paper_account_equity() -> Optional[float]:
     return equity
 
 
-def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Dict[str, float]]) -> None:
+def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Dict[str, float]]) -> List[str]:
     """Write ``position_size`` (|qty| × Price, the held market value) and
     ``stop_loss_pct`` (|1-day VaR 95|) for ``EvaluationEngine``'s portfolio
     heat, from REAL holdings.
@@ -497,15 +494,23 @@ def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Di
     * a row with no position -> 0.0;
     * no VaR column -> ``stop_loss_pct`` NaN, never an invented 5%.
 
+    Returns the held symbols that are not in this cycle's dashboard (sorted;
+    empty when holdings are unknown or all held symbols are present). The
+    caller passes them to ``EvaluationEngine.evaluate_portfolio`` as
+    ``unmeasured_held_symbols`` so the heat-limit halt fails CLOSED on a
+    known-but-unmeasurable position (2026-11-19) instead of reading the
+    all-NaN column as "nothing to halt on".
+
     Before 2026-11 every row got a fabricated $10,000 position, so "heat"
     was the universe-average VaR and the halt was blind to the real book
     (plan Phase 2 item 5)."""
     nan = float('nan')
     symbols = dashboard_df['Symbol'].astype(str).str.upper()
+    missing: List[str] = []
     if holdings is None:
         dashboard_df['position_size'] = nan
     else:
-        missing = sorted(set(holdings) - set(symbols))
+        missing = sorted(s for s in set(holdings) - set(symbols) if holdings.get(s))
         qty = symbols.map(lambda s: holdings.get(s, 0.0)).astype(float)
         price = _num_series(dashboard_df, ('Price',))
         sizes = (qty.abs() * price).where(qty != 0, 0.0)
@@ -522,36 +527,7 @@ def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Di
         dashboard_df['stop_loss_pct'] = pd.to_numeric(dashboard_df['VaR_95'], errors='coerce').abs()
     else:
         dashboard_df['stop_loss_pct'] = nan
-
-
-def _withhold_probe_without_measured_vol(dashboard_df: pd.DataFrame) -> pd.DataFrame:
-    """Copy of the dashboard for the paper broker in which a zero-Kelly BUY
-    row whose GARCH vol is unmeasured (NaN or <= 0) has ``Kelly Target``
-    NaN, so the cold-start probe (``PAPER_PIPELINE_PROBE_WEIGHT``) cannot
-    size it: ``_execute_broker_orders`` probes only ``kelly <= 0`` and buys
-    only ``kelly > 0``, both False for NaN.
-
-    Why: with vol unmeasured the zero Kelly Target is "sizing could not
-    run" (``cold_start_no_vol``), not "Kelly has not scaled in yet", which
-    is the only zero the probe stands in for. Fail closed for NEW entries
-    only: exits never read Kelly Target, and a BUY on a symbol already held
-    places nothing. The dashboard itself is not changed."""
-    if dashboard_df is None or dashboard_df.empty or 'Action Signal' not in dashboard_df.columns:
-        return dashboard_df
-    signal = dashboard_df['Action Signal'].astype(str).str.upper()
-    kelly = _num_series(dashboard_df, ('Kelly Target',))
-    vol = _num_series(dashboard_df, ('GARCH_Vol',))
-    vol_ok = np.isfinite(vol) & (vol > 0)
-    mask = signal.str.contains('BUY') & ~(kelly > 0) & ~vol_ok
-    if not bool(mask.any()):
-        return dashboard_df
-    out = dashboard_df.copy()
-    out.loc[mask, 'Kelly Target'] = float('nan')
-    telemetry.info(
-        "Paper probe withheld for %d BUY row(s) with unmeasured GARCH vol (vol_unmeasured): %s",
-        int(mask.sum()), ", ".join(map(str, out.loc[mask, 'Symbol'].tolist())) if 'Symbol' in out.columns else "",
-    )
-    return out
+    return missing
 
 
 def _apply_insufficient_data_labels(dashboard_df: pd.DataFrame, insufficient: Dict[str, List[str]]) -> None:
@@ -3370,7 +3346,7 @@ class StrategyEvalStep(PipelineStep):
         # Portfolio heat from the REAL paper book (main_pipeline positions on
         # the FMP paper ledger), never a fabricated $10,000 per row: see
         # _apply_real_position_sizes / _paper_pipeline_holdings.
-        _apply_real_position_sizes(ctx.dashboard_df, _paper_pipeline_holdings())
+        unmeasured_held = _apply_real_position_sizes(ctx.dashboard_df, _paper_pipeline_holdings())
 
         if 'Sector' in ctx.dashboard_df.columns and 'sector' not in ctx.dashboard_df.columns:
             ctx.dashboard_df['sector'] = ctx.dashboard_df['Sector']
@@ -3397,6 +3373,7 @@ class StrategyEvalStep(PipelineStep):
         ctx.dashboard_df = ee.evaluate_portfolio(
             ctx.dashboard_df, benchmark_df, data_provider=ctx.tech_raw,
             account_equity=_paper_account_equity(),
+            unmeasured_held_symbols=unmeasured_held,
         )
 
         # NaN (-> JSON null) when uncomputable, never a fabricated 0.0. The
@@ -4278,9 +4255,8 @@ class BrokerExecutionStep(PipelineStep):
             # Going live (PAPER_TRADING=False) is handled inside:
             # resolve_broker_backend() returns None and no order is placed.
             # A zero-Kelly BUY with unmeasured GARCH vol gets no cold-start
-            # probe (fail closed for new entries; see the helper).
-            broker_df = _withhold_probe_without_measured_vol(ctx.dashboard_df)
-            await main_orchestrator._execute_broker_orders(broker_df, effective_dry_run, macro_dto=ctx.macro_dto)
+            # probe (``main_orchestrator._probe_weight_for_row``: vol_unmeasured).
+            await main_orchestrator._execute_broker_orders(ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto)
 
 
 class StateSnapshotStep(PipelineStep):

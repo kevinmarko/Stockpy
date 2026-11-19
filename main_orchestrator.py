@@ -770,7 +770,11 @@ def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
       * Dual Momentum picked the safe asset and this is one of its risky assets
         (pipeline/production_steps.py zeroes their Kelly Target);
       * the HMM regime multiplier or the meta-label composite is <= 0, or is
-        missing/NaN (fail closed: an unknown risk opinion is not a yes).
+        missing/NaN (fail closed: an unknown risk opinion is not a yes);
+      * the row's GARCH vol is unmeasured (missing, NaN or <= 0): the zero
+        Kelly Target then means "sizing could not run" (``cold_start_no_vol``),
+        not "Kelly has not scaled in yet", the only zero the probe stands in
+        for (``vol_unmeasured``). New entries only: exits never read Kelly.
     It is scaled by the regime multiplier, like a real Kelly weight would be.
     Returns ``(weight, reason)``; reason is None when the probe applies.
     """
@@ -792,6 +796,9 @@ def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
     meta = _num("Meta_Label_Composite")
     if not (meta > 0):
         return 0.0, "meta_label_not_positive"
+    vol = _num("GARCH_Vol")
+    if not (math.isfinite(vol) and vol > 0):
+        return 0.0, "vol_unmeasured"
     return base_weight * min(regime, 1.0), None
 
 

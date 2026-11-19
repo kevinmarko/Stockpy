@@ -735,7 +735,7 @@ def test_fmp_paper_probe_sizes_a_zero_kelly_buy(monkeypatch):
     df = _df([
         {"Symbol": "AGNC", "Action Signal": "STRONG BUY", "Kelly Target": 0.0,
          "Kelly_Target_Post_Regime": 0.0, "Price": 10.0,
-         "Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0},
+         "Regime_Multiplier": 1.0, "GARCH_Vol": 0.25, "Meta_Label_Composite": 1.0},
         {"Symbol": "SPY", "Action Signal": "HOLD", "Kelly Target": 0.0, "Price": 500.0},
     ])
 
@@ -812,7 +812,7 @@ def _probe_df(rows: list[dict]) -> pd.DataFrame:
     """Rows with neutral sizing-decomposition columns unless overridden."""
     full = []
     for r in rows:
-        base = {"Kelly Target": 0.0, "Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0,
+        base = {"Kelly Target": 0.0, "Regime_Multiplier": 1.0, "GARCH_Vol": 0.25, "Meta_Label_Composite": 1.0,
                 "DualMomentum_Signal": "disabled"}
         base.update(r)
         full.append(base)
@@ -926,7 +926,7 @@ def _context_df() -> pd.DataFrame:
          "Advisory_Action": "BUY", "Advisory_Conviction": 0.7},
         {"Symbol": "AGNC", "Action Signal": "BUY", "Kelly Target": 0.0,
          "Kelly_Target_Post_Regime": 0.0, "Price": 10.0, "Score": 61,
-         "Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0,
+         "Regime_Multiplier": 1.0, "GARCH_Vol": 0.25, "Meta_Label_Composite": 1.0,
          "DualMomentum_Signal": "disabled", "Macro Status": "RISK_ON",
          "Forecast_30": float("nan"), "Actionable Advice Signal": "BUY: test",
          "Advisory_Action": "", "Advisory_Conviction": 0.0},
