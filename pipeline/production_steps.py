@@ -1298,12 +1298,22 @@ class ForecastingStep(PipelineStep):
         # for the full rationale. The flag itself continues to gate ONLY the
         # skill-weighted ensemble blending read-back inside
         # ForecastingEngine.generate_forecast.
-        fallback_tracker = ForecastTracker()
-        fe = (engines.forecasting_engine if engines is not None and engines.forecasting_engine is not None
-              else ForecastingEngine(tracker=fallback_tracker))
+        #
+        # The tracker (its DDL + migration PRAGMAs on the forecast ledger) is
+        # built only when no engine is injected: an EngineContext engine
+        # already carries its own tracker, so constructing one here every
+        # cycle was pure overhead.
+        if engines is not None and engines.forecasting_engine is not None:
+            fe = engines.forecasting_engine
+        else:
+            fe = ForecastingEngine(tracker=ForecastTracker())
         
         forecast_cols = ['Target_Days', 'ARIMA', 'MC_Target', 'MC_Lower', 'MC_Upper',
                          'Forecast_10', 'Forecast_30', 'Forecast_60', 'Forecast_90',
+                         # Prophet's own 30-day point forecast (yhat), set by
+                         # generate_forecast only when Prophet produced output;
+                         # absent -> NaN via _apply_forecast_columns.
+                         'Forecast_30_Prophet',
                          'Forecast_30_Prophet_Lower', 'Forecast_30_Prophet_Upper',
                          # Disclosure flags (CONSTRAINT #4) -- True when EVERY
                          # forecasting model failed to produce output for that
@@ -1377,20 +1387,37 @@ class ForecastingStep(PipelineStep):
                     mu = float(returns.mean())
                     sigma = float(returns.std())
 
-                mc_target, mc_low, mc_high = fe.run_monte_carlo(price, mu, sigma, 30)
+                # Target_Days follows the same sector lookup generate_forecast
+                # uses (its own "Unknown"/unlisted fallback is 60 days), so the
+                # fallback row's MC_Target/_Lower/_Upper horizon matches what a
+                # healthy cycle would have reported for this symbol.
+                target_days = _fallback_target_days(fe, row)
+                mc_30, mc_30_low, mc_30_high = fe.run_monte_carlo(price, mu, sigma, 30)
                 mc_10, mc_10_low, mc_10_high = fe.run_monte_carlo(price, mu, sigma, 10)
                 mc_60, mc_60_low, mc_60_high = fe.run_monte_carlo(price, mu, sigma, 60)
                 mc_90, mc_90_low, mc_90_high = fe.run_monte_carlo(price, mu, sigma, 90)
+                _by_h = {
+                    10: (mc_10, mc_10_low, mc_10_high),
+                    30: (mc_30, mc_30_low, mc_30_high),
+                    60: (mc_60, mc_60_low, mc_60_high),
+                    90: (mc_90, mc_90_low, mc_90_high),
+                }
+                mc_target, mc_low, mc_high = (
+                    _by_h[target_days] if target_days in _by_h
+                    else fe.run_monte_carlo(price, mu, sigma, target_days)
+                )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Forecasting: {ticker} (fallback)")
                 fallback_forecasts = {
-                    'Target_Days': 30,
-                    'ARIMA': price,
+                    'Target_Days': target_days,
+                    # No ARIMA model ran on this path: NaN, never today's
+                    # price dressed up as an ARIMA target (CONSTRAINT #4).
+                    'ARIMA': float('nan'),
                     'MC_Target': mc_target,
                     'MC_Lower': mc_low,
                     'MC_Upper': mc_high,
                     'Forecast_10': mc_10,
-                    'Forecast_30': mc_target,
+                    'Forecast_30': mc_30,
                     'Forecast_60': mc_60,
                     'Forecast_90': mc_90,
                     # Deliberately no Forecast_30_Prophet_Lower/_Upper here --
@@ -1411,7 +1438,7 @@ class ForecastingStep(PipelineStep):
                 }
                 for h, lo, hi in (
                     (10, mc_10_low, mc_10_high),
-                    (30, mc_low, mc_high),
+                    (30, mc_30_low, mc_30_high),
                     (60, mc_60_low, mc_60_high),
                     (90, mc_90_low, mc_90_high),
                 ):
@@ -1480,6 +1507,22 @@ class ForecastingStep(PipelineStep):
             )
 
         _apply_forecast_columns(ctx.dashboard_df, forecast_results, forecast_cols)
+
+
+def _fallback_target_days(fe, row) -> int:
+    """Target_Days for ForecastingStep's exception fallback: the same
+    sector lookup ``ForecastingEngine.generate_forecast`` uses (the engine's
+    ``sector_configs`` when present, else ``SECTOR_FORECAST_CONFIGS_FROZEN``),
+    with the engine's own 60-day default for an unlisted/"Unknown" sector."""
+    configs = getattr(fe, "sector_configs", None)
+    if not isinstance(configs, dict):
+        from forecasting_engine import SECTOR_FORECAST_CONFIGS_FROZEN
+        configs = SECTOR_FORECAST_CONFIGS_FROZEN
+    sector = row.get('sector', 'Unknown') if hasattr(row, 'get') else 'Unknown'
+    try:
+        return int(configs.get(sector, {"days": 60})["days"])
+    except (KeyError, TypeError, ValueError):
+        return 60
 
 
 def _apply_forecast_columns(
