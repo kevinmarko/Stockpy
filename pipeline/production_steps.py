@@ -1384,8 +1384,11 @@ class ForecastingStep(PipelineStep):
                 sigma = float('nan')
                 if history_series is not None and len(history_series) > 1:
                     returns = np.log(history_series / history_series.shift(1)).dropna()
-                    mu = float(returns.mean())
                     sigma = float(returns.std())
+                    # Same drift shrinkage as generate_forecast (finding 12):
+                    # the fallback must not extrapolate the trailing trend
+                    # the healthy path no longer does.
+                    mu = ForecastingEngine.shrink_drift(float(returns.mean()), sigma, len(returns))
 
                 # Target_Days follows the same sector lookup generate_forecast
                 # uses (its own "Unknown"/unlisted fallback is 60 days), so the
