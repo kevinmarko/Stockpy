@@ -3138,6 +3138,8 @@ so their recorded numbers predate the fix. Re-run:
 `python -m scripts.refresh_validations --strategies sortino_drawdown,signal_replay_balanced_blend`.
 Tests: `tests/test_sortino_downside_deviation.py`.
 
+**Resolved 2026-11-19:** both halves re-run; `sortino_drawdown` still `deployable=True` (entry "2026-11-19 — Re-run with the live Sortino formula" below), `signal_replay_balanced_blend` in the 2026-11-18 post-#1186 entry.
+
 ## 2026-11-18 — Re-run after PR #1186: `macro_regime_pit` and `signal_replay_balanced_blend` both still `deployable=True`
 
 This closes the PENDING status of three entries above: the PR #1186 Sahm entry, the #1187 Sahm-window
@@ -3216,3 +3218,22 @@ Sortino fix, #1194's validation-unit changes) was identical in both arms.
   0.87118 vs 0.87132; MaxDD identical). Both runs happened during market hours with an end date of
   today, so the most likely cause is a different mid-session bar for 2026-11-18 in each fetch. That is
   not verified. Running validation after the close avoids it.
+
+## 2026-11-19 — Re-run with the live Sortino formula: `sortino_drawdown` still `deployable=True`
+
+Closes the `sortino_drawdown` half of the 2026-11-18 "One Sortino formula everywhere" entry (the
+`signal_replay_balanced_blend` half closed in the 2026-11-18 post-#1186 entry). No gate, threshold or
+parameter changed.
+
+**Run:** operator's machine at `3964db2c4`, real FMP data:
+`python -m scripts.refresh_validations --strategies sortino_drawdown --workers 2 --json` — SPY 5,505 rows
+(2005-01-03..2026-11-19), exit 0, no errors, 2026-11-19 08:42 local.
+
+| Run | Sharpe | PBO | DSR | MaxDD | Coverage | `deployable` |
+|---|---|---|---|---|---|---|
+| 2026-08-21 full-range (old `std()` downside) | 0.706 | 0.067 | 0.985 | 25.3% | 1/1 | True |
+| **2026-11-19 (true downside deviation)** | **0.662** | **0.067** | **0.974** | **17.1%** | **1/1** | **True** |
+
+Exact JSON: `{"sortino_drawdown": {"deployable": true, "pbo": 0.06666666666666667, "dsr": 0.9737454929513651,
+"sharpe": 0.662083310586276, "max_drawdown": 0.1709900801237862, "universe_coverage_pct": 1.0,
+"universe_coverage_ok": true}}`. No verdict flip.

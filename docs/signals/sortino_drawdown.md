@@ -148,5 +148,20 @@ The two formulas give different values (the old one is not a scaled version of
 the new one), so which dates clear the Sortino > 2.0 reward changes and the
 verdict has to be re-measured (needs network):
 `python -m scripts.refresh_validations --strategies sortino_drawdown`.
+
+### 2026-11-19 re-run with the live Sortino formula: `deployable=True` (no verdict flip)
+
+This closes the PENDING note above. Run on the operator's machine at `3964db2c4` with real FMP data:
+`python -m scripts.refresh_validations --strategies sortino_drawdown --workers 2 --json`
+(SPY, 5,505 rows, 2005-01-03..2026-11-19; exit 0, no errors). No gate, threshold or parameter changed.
+
+| Run | Sharpe | PBO | DSR | MaxDD | `deployable` |
+|---|---|---|---|---|---|
+| 2026-08-21 full-range re-run (old `std()` downside) | 0.706 | 0.067 | 0.985 | 25.3% | True |
+| **2026-11-19 (true downside deviation)** | **0.662** | **0.067** | **0.974** | **17.1%** | **True** |
+
+Exact JSON: `{"deployable": true, "pbo": 0.0667, "dsr": 0.9737, "sharpe": 0.6621, "max_drawdown": 0.1710,
+"universe_coverage_pct": 1.0}`. Sharpe and DSR fell slightly and MaxDD improved; every gate still has margin
+(DSR 0.974 vs the 0.95 bar is the tightest).
 Status: **PENDING** until that run is recorded here.
 
