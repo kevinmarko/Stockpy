@@ -555,7 +555,7 @@ def _patch_robinhood(monkeypatch, holdings=None, dividends=None,
         lambda: holdings if holdings is not None else _MOCK_HOLDINGS,
     )
     monkeypatch.setattr(
-        "data.robinhood_portfolio.r.get_dividends",
+        "data.robinhood_portfolio._fetch_dividend_records",
         lambda: dividends if dividends is not None else _MOCK_DIVIDENDS,
     )
     monkeypatch.setattr(
@@ -1267,7 +1267,7 @@ class TestFetchLiveSnapshotLoginDelegation:
         monkeypatch.setattr("data.robinhood_session.ensure_session_pickle", lambda: None)
         monkeypatch.setattr("data.robinhood_session.backup_session_pickle", lambda: None)
         monkeypatch.setattr("data.robinhood_portfolio.r.build_holdings", lambda: {})
-        monkeypatch.setattr("data.robinhood_portfolio.r.get_dividends", lambda: [])
+        monkeypatch.setattr("data.robinhood_portfolio._fetch_dividend_records", lambda: [])
         # Non-empty (genuinely-empty-account) profile dicts -- an *empty*
         # dict here is a swallowed robin_stocks API failure, not a
         # legitimate empty account, and now raises (see TestFetchLiveSnapshotFailsClosed

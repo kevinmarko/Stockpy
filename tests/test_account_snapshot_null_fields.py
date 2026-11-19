@@ -238,7 +238,7 @@ def _patch_robinhood(monkeypatch, holdings=None, dividends=None, portfolio=None,
         lambda: holdings if holdings is not None else _HOLDINGS,
     )
     monkeypatch.setattr(
-        "data.robinhood_portfolio.r.get_dividends",
+        "data.robinhood_portfolio._fetch_dividend_records",
         lambda: dividends if dividends is not None else [],
     )
     monkeypatch.setattr(
