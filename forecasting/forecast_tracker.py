@@ -307,6 +307,30 @@ def eastern_trading_day(ts) -> Optional[str]:
         return None
 
 
+def _due_date_et(forecast_ts, horizon_days: int) -> Optional[pd.Timestamp]:
+    """Due date of a forecast: its US/Eastern calendar day plus
+    ``horizon_days`` business days (tz-naive, midnight). The same convention
+    as :meth:`ForecastTracker.naive_gate_stats`. ``None`` when ``forecast_ts``
+    cannot be parsed."""
+    day = eastern_trading_day(forecast_ts)
+    if day is None:
+        return None
+    return pd.Timestamp(day) + pd.offsets.BDay(max(0, int(horizon_days)))
+
+
+def _only_holidays_between(prior_bar: pd.Timestamp, due: pd.Timestamp) -> bool:
+    """True when every weekday in ``(prior_bar, due]`` is an NYSE holiday,
+    i.e. no trading session was skipped and ``prior_bar`` is the last
+    completed session at or before ``due``. An unavailable holiday calendar
+    reads as False (fail closed: the row stays pending)."""
+    try:
+        import holidays
+        nyse = holidays.NYSE()
+        days = pd.bdate_range(prior_bar + pd.Timedelta(days=1), due)
+        return all(d.date() in nyse for d in days)
+    except Exception:
+        return False
+
 def _binomial_two_sided_p(k: int, n: int) -> Optional[float]:
     """Two-sided exact sign-test p-value for ``k`` successes in ``n`` trials
     at p = 0.5. ``None`` when ``n == 0``. Uses ``scipy.stats.binomtest`` when
@@ -890,55 +914,51 @@ class ForecastTracker:
     def update_actuals(
         self,
         symbol: str,
-        horizon_days: int,
+        horizon_days: "int | Sequence[int]",
         actual_price: float,
         as_of: datetime,
     ) -> int:
-        """Match past forecasts with actual realized prices.
+        """Match past forecasts with their realized due-date closes.
 
-        Finds all unactualized rows for ``symbol`` and ``horizon_days`` whose
-        ``forecast_ts`` is at least ``horizon_days`` trading days before
-        ``as_of`` (i.e. the full nominal horizon has genuinely elapsed), and
-        writes ``actual_price`` + ``squared_error`` into them.
+        ``horizon_days`` may be one horizon or a sequence of horizons; every
+        horizon given is resolved in ONE pass, with ONE historical-bar read
+        for the symbol (``generate_forecast`` passes all its horizons at
+        once rather than calling this once per horizon).
 
-        Each row is scored against the close ON ITS OWN due date
-        (``forecast_ts`` + ``horizon_days`` trading bars), not against
-        ``actual_price`` (today's close) — a forecast that became overdue a
-        while ago (a missed cycle, a backlog of several pending rows) was
-        previously stamped with whatever price happened to be current on the
-        call that finally actualized it, not the price on the date it was
-        actually due. See F5 in
+        **Due date** (the same convention as :meth:`naive_gate_stats`): the
+        US/Eastern calendar day of ``forecast_ts`` plus ``h`` business days,
+        ``eastern_day(forecast_ts) + BDay(h)``. A row is eligible only when
+        that due date is strictly BEFORE ``as_of``'s US/Eastern day, so the
+        due session's bar is final. A row due today stays pending even
+        after the close (the next cycle on a later ET day scores it): a row
+        is stamped exactly once and never re-scored, so stamping it against
+        an in-progress bar would be permanent.
+
+        Each eligible row is scored against the close ON ITS OWN due date,
+        never ``actual_price`` (today's price) -- see F5 in
         ``docs/known_issues/forecast_ito_double_correction_and_horizon_units.md``.
-        ``actual_price`` is now used only (a) to compute the eligibility
-        cutoff's frame of reference and (b) as the fallback price for a row
-        whose own due-date close genuinely can't be resolved (no historical
-        bar store, a due date the stored bars don't cover, or any other
-        failure) — that one row degrades to the legacy today's-price
-        behavior rather than being left permanently un-actualized
-        (CONSTRAINT #6).
+        The bar used is the one dated exactly the due date; when that date
+        has no bar, the last bar before it is used only if every weekday in
+        between is an NYSE holiday (no session was skipped). Otherwise --
+        no bar store, a stale store, any lookup failure -- the row is left
+        pending and retried next cycle, never stamped with a later bar's
+        price (CONSTRAINT #4: a wrong outcome is worse than a pending one).
 
-        No separate lateness tolerance is needed: a forecast that becomes due
-        while this cycle is skipped (a weekend, a holiday, a missed run) simply
-        stays pending until the next call, at which point ``forecast_ts <=
-        cutoff_dt`` is still true and it gets actualized then — the existing
-        ``<=`` comparison already absorbs arbitrary lateness for free. (Prior to
-        2026-08 this method also accepted a ``tolerance_days`` kwarg that
-        *subtracted* days from the cutoff, actualizing forecasts up to
-        ``tolerance_days`` early instead of late — e.g. a 30-day forecast was
-        scored against a day-25 price. That was a bug, not a grace window; see
-        ``docs/known_issues/forecast_tracker_early_actualization.md``.)
+        With ``settings.FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED`` off (the
+        test suite's default, an operator opt-out) eligible rows get the
+        legacy ``actual_price`` instead; the eligibility rule is the same.
 
         Parameters
         ----------
         symbol : str
             Ticker symbol.
-        horizon_days : int
-            Forecast horizon to actualize.
+        horizon_days : int or sequence of int
+            Forecast horizon(s) to actualize.
         actual_price : float
-            Current close price — the fallback ground truth for any row
-            whose own due-date close can't be resolved.
+            Current close price -- used only when the due-date lookup is
+            disabled.
         as_of : datetime
-            The UTC datetime of the current run.
+            The UTC datetime of the current run (naive is read as UTC).
 
         Returns
         -------
@@ -946,23 +966,38 @@ class ForecastTracker:
             Number of rows updated (0 when nothing was due).
         """
         try:
-            # A forecast made on day T is "due" when the full horizon has
-            # elapsed: now >= T + horizon. Equivalently: T <= now - horizon.
-            # (Horizon units are trading days, so we offset by BDay, not timedelta calendar days).
-            cutoff_dt = pd.Timestamp(as_of) - pd.offsets.BDay(max(0, horizon_days))
-            cutoff_iso = cutoff_dt.isoformat()
+            if isinstance(horizon_days, Iterable):
+                horizons = sorted({int(h) for h in horizon_days})
+            else:
+                horizons = [int(horizon_days)]
+            if not horizons:
+                return 0
+            as_of_ts = pd.Timestamp(as_of)
+            if as_of_ts.tzinfo is None:
+                as_of_ts = as_of_ts.tz_localize("UTC")
+            as_of_day = eastern_trading_day(as_of_ts)
+            if as_of_day is None:
+                return 0
+            today_et = pd.Timestamp(as_of_day)
 
+            # Only "?" placeholders are interpolated into the SQL below.
+            placeholders = ",".join("?" for _ in horizons)
             with self._lock:
                 conn = self._get_conn()
-                pending = conn.execute(
-                    """SELECT id, forecast_ts FROM forecast_errors
-                       WHERE symbol       = ?
-                         AND horizon_days = ?
-                         AND forecast_ts  <= ?
-                         AND actual_price IS NULL""",
-                    (symbol.upper(), horizon_days, cutoff_iso),
+                candidates = conn.execute(
+                    f"""SELECT id, forecast_ts, horizon_days FROM forecast_errors
+                        WHERE symbol       = ?
+                          AND horizon_days IN ({placeholders})
+                          AND forecast_ts  <= ?
+                          AND actual_price IS NULL""",  # nosec B608
+                    [symbol.upper(), *horizons, as_of_ts.isoformat()],
                 ).fetchall()
 
+            pending = []
+            for row_id, forecast_ts, h in candidates:
+                due = _due_date_et(forecast_ts, int(h))
+                if due is not None and due < today_et:
+                    pending.append((row_id, due))
             if not pending:
                 return 0
 
@@ -971,14 +1006,14 @@ class ForecastTracker:
                 # Resolved OUTSIDE the lock -- it may hit HistoricalStore's
                 # own DB/network path, which must never hold this tracker's
                 # lock.
-                price_by_id = self._resolve_due_date_prices(
-                    symbol, pending, horizon_days, fallback_price=actual_price
-                )
+                price_by_id = self._resolve_due_date_prices(symbol, pending)
             else:
                 price_by_id = {row_id: actual_price for row_id, _ in pending}
             rows = [
                 (price, price, price, row_id) for row_id, price in price_by_id.items()
             ]
+            if not rows:
+                return 0
 
             with self._lock:
                 conn = self._get_conn()
@@ -994,7 +1029,7 @@ class ForecastTracker:
         except Exception as exc:
             self._safe_rollback()
             logger.warning(
-                "ForecastTracker.update_actuals(%s, h=%d) failed: %s", symbol, horizon_days, exc
+                "ForecastTracker.update_actuals(%s, h=%s) failed: %s", symbol, horizon_days, exc
             )
             return 0
 
@@ -1002,78 +1037,61 @@ class ForecastTracker:
         self,
         symbol: str,
         pending: "list",
-        horizon_days: int,
-        fallback_price: float,
     ) -> Dict[int, float]:
-        """Look up each pending row's own due-date close instead of stamping
-        every row with ``fallback_price`` (today's price).
+        """Look up each pending row's own due-date close.
 
         Parameters
         ----------
-        pending : list[tuple[int, str]]
-            ``(row_id, forecast_ts_iso)`` pairs, as returned by the
-            eligibility SELECT in ``update_actuals``.
+        pending : list[tuple[int, pd.Timestamp]]
+            ``(row_id, due_date)`` pairs (US/Eastern due dates, all strictly
+            before today's ET day), possibly across several horizons. The
+            symbol's bars are read ONCE for all of them.
 
         Returns
         -------
         dict[int, float]
-            ``{row_id: price}`` for EVERY row in ``pending`` — a row whose
-            own due-date close can't be resolved falls back to
-            ``fallback_price`` for that row alone (CONSTRAINT #6: degrade
-            gracefully rather than strand a row un-actualized forever over a
-            data gap). Never raises.
+            ``{row_id: price}`` only for rows whose due-date close resolved;
+            an unresolved row is absent (left pending, retried next cycle).
+            Never raises.
         """
-        due_ts_by_id: Dict[int, Optional[pd.Timestamp]] = {}
-        for row_id, forecast_ts in pending:
-            try:
-                made_ts = pd.Timestamp(forecast_ts)
-                if made_ts.tzinfo is not None:
-                    made_ts = made_ts.tz_convert(None)
-                due_ts_by_id[row_id] = (made_ts + pd.offsets.BDay(max(0, horizon_days))).normalize()
-            except Exception:
-                due_ts_by_id[row_id] = None
-
+        if not pending:
+            return {}
         closes = None
         try:
-            due_dates = [ts for ts in due_ts_by_id.values() if ts is not None]
-            if due_dates:
-                oldest_due = min(due_dates)
-                span_days = max(0, (pd.Timestamp.now().normalize() - oldest_due).days)
-                # Generous enough to cover a long-stalled backlog without an
-                # unbounded fetch -- a due date older than ~10 years falls
-                # back to fallback_price for that row rather than paying for
-                # an ever-larger historical pull.
-                lookback_days = int(min(max(504, span_days + 30), 3650))
-                from data.historical_store import HistoricalStore
-                bars_df = HistoricalStore().get_bars(symbol, lookback_days=lookback_days)
-                if bars_df is not None and not bars_df.empty and "Close" in bars_df.columns:
-                    closes = bars_df["Close"].copy()
-                    closes.index = pd.to_datetime(closes.index).normalize()
-                    closes = closes[~closes.index.duplicated(keep="last")].sort_index()
+            oldest_due = min(due for _, due in pending)
+            span_days = max(0, (pd.Timestamp.now().normalize() - oldest_due).days)
+            # Generous enough to cover a long-stalled backlog without an
+            # unbounded fetch -- a due date older than ~10 years is simply
+            # not covered and that row stays pending.
+            lookback_days = int(min(max(504, span_days + 30), 3650))
+            from data.historical_store import HistoricalStore
+            bars_df = HistoricalStore().get_bars(symbol, lookback_days=lookback_days)
+            if bars_df is not None and not bars_df.empty and "Close" in bars_df.columns:
+                closes = bars_df["Close"].copy()
+                closes.index = pd.to_datetime(closes.index).normalize()
+                closes = closes[~closes.index.duplicated(keep="last")].sort_index()
+                closes = closes[closes.notna() & (closes > 0)]
         except Exception as exc:
-            logger.debug(
-                "ForecastTracker: due-date close lookup failed for %s (h=%d): %s",
-                symbol, horizon_days, exc,
-            )
+            logger.debug("ForecastTracker: due-date close lookup failed for %s: %s", symbol, exc)
+        if closes is None or closes.empty:
+            return {}
 
         result: Dict[int, float] = {}
-        for row_id, due_ts in due_ts_by_id.items():
-            price = fallback_price
-            if closes is not None and due_ts is not None:
-                try:
-                    if due_ts in closes.index:
-                        price = float(closes.loc[due_ts])
-                    else:
-                        # Nearest bar AT OR BEFORE the due date (a mismatch
-                        # between pandas' generic BDay calendar and the real
-                        # exchange calendar, e.g. a market holiday) -- never
-                        # a bar after it, which would be lookahead.
-                        prior = closes.index[closes.index <= due_ts]
-                        if len(prior) > 0:
-                            price = float(closes.loc[prior[-1]])
-                except Exception:
-                    pass
-            result[row_id] = price
+        for row_id, due_ts in pending:
+            try:
+                if due_ts in closes.index:
+                    result[row_id] = float(closes.loc[due_ts])
+                    continue
+                # No bar on the due date. The last bar before it stands in
+                # only when the gap is all NYSE holidays (e.g. a due date on
+                # Thanksgiving uses Wednesday's close); a gap containing a
+                # real session means the store is missing data, so the row
+                # stays pending. Never a bar after the due date.
+                prior = closes.index[closes.index < due_ts]
+                if len(prior) > 0 and _only_holidays_between(prior[-1], due_ts):
+                    result[row_id] = float(closes.loc[prior[-1]])
+            except Exception:
+                continue
         return result
 
     def get_skill_weights(

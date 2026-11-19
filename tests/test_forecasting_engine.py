@@ -411,15 +411,15 @@ class TestGenerateForecast:
         history = _price_series(90, seed=8)
         engine.generate_forecast(row, current_price=float(history.iloc[-1]), history_series=history)
 
-        # update_actuals must be invoked once per horizon (4 horizons), before
+        # update_actuals is invoked ONCE per symbol with every horizon (so the
+        # tracker reads the symbol's bars once, not once per horizon), before
         # any new forecast price is generated for that cycle.
-        assert tracker.update_actuals.call_count == 4
+        assert tracker.update_actuals.call_count == 1
         assert tracker.get_skill_weights.call_count == 4
         assert tracker.record_forecasts.call_count == 4
-        called_symbols = {call.args[0] for call in tracker.update_actuals.call_args_list}
-        assert called_symbols == {"MSFT"}
-        called_horizons = {call.args[1] for call in tracker.update_actuals.call_args_list}
-        assert called_horizons == {10, 30, 60, 90}
+        call = tracker.update_actuals.call_args_list[0]
+        assert call.args[0] == "MSFT"
+        assert sorted(call.args[1]) == [10, 30, 60, 90]
 
     def test_tracker_recording_runs_even_when_skill_weighting_disabled(self, engine, monkeypatch):
         """Regression test for the forecast_available coverage bug (2026-09,
@@ -441,7 +441,7 @@ class TestGenerateForecast:
         history = _price_series(90, seed=8)
         engine.generate_forecast(row, current_price=float(history.iloc[-1]), history_series=history)
 
-        assert tracker.update_actuals.call_count == 4
+        assert tracker.update_actuals.call_count == 1  # one call, all horizons
         assert tracker.record_forecasts.call_count == 4
         tracker.get_skill_weights.assert_not_called()
 

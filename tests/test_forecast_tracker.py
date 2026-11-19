@@ -43,6 +43,7 @@ from forecasting.forecast_tracker import (
     _MIN_MSE,
     compute_skill_weights_from_stats,
     compute_coverage_and_interval_score,
+    eastern_trading_day,
 )
 
 
@@ -169,7 +170,7 @@ class TestRecordForecasts:
 class TestUpdateActuals:
     def test_actualizes_past_due_forecasts(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(30)  # 35 days ago, horizon 30
+        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)  # due yesterday (ET), horizon 30
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         n = tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
         assert n == 1
@@ -182,15 +183,23 @@ class TestUpdateActuals:
         assert n == 0
 
     def test_full_horizon_required_for_actualization(self, tmp_path):
-        """A forecast is due exactly when the full nominal horizon has elapsed —
-        not early (the pre-2026-08 ``tolerance_days`` bug) and not late."""
+        """A forecast is due on ET-day(forecast_ts) + BDay(h) and is scored
+        only once that ET day is strictly in the past (its bar is final) —
+        not early (the pre-2026-08 ``tolerance_days`` bug), not on the due
+        day itself."""
         tracker = _make_tracker(tmp_path)
-        horizon = 30
-        # Made exactly `horizon` days ago -> full horizon elapsed, should actualize.
-        ts_due = datetime.now(timezone.utc) - pd.offsets.BDay(horizon)
-        tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 150.0}, ts_due)
-        n = tracker.update_actuals("AAPL", horizon, 155.0, datetime.now(timezone.utc))
-        assert n == 1
+        horizon = 10
+        # Made Mon 2026-11-02 10:06 ET -> due Mon 2026-11-16 (ET).
+        made = datetime(2026, 11, 2, 15, 6, tzinfo=timezone.utc)
+        tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 150.0}, made)
+        # On the due day itself (even after the close): still pending.
+        assert tracker.update_actuals(
+            "AAPL", horizon, 155.0, datetime(2026, 11, 16, 23, 0, tzinfo=timezone.utc)
+        ) == 0
+        # The next ET day: scored.
+        assert tracker.update_actuals(
+            "AAPL", horizon, 155.0, datetime(2026, 11, 17, 14, 0, tzinfo=timezone.utc)
+        ) == 1
 
     def test_not_actualized_before_full_horizon_elapses(self, tmp_path):
         """Regression test for the early-actualization bug: a forecast must
@@ -208,7 +217,7 @@ class TestUpdateActuals:
 
     def test_idempotent_already_actualized(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(30)
+        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         n1 = tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
         n2 = tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
@@ -218,7 +227,7 @@ class TestUpdateActuals:
     def test_squared_error_written_correctly(self, tmp_path):
         import sqlite3
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(30)
+        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         tracker.update_actuals("AAPL", 30, 160.0, datetime.now(timezone.utc))
         with sqlite3.connect(tracker._db_path) as conn:
@@ -263,8 +272,8 @@ class TestUpdateActualsDueDateLookup:
         made_ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 5)  # well past due
         tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 150.0}, made_ts)
 
-        made_ts_naive = pd.Timestamp(made_ts).tz_convert(None)
-        due_ts = (made_ts_naive + pd.offsets.BDay(horizon)).normalize()
+        # Due date = US/Eastern day of forecast_ts + BDay(h).
+        due_ts = pd.Timestamp(eastern_trading_day(made_ts)) + pd.offsets.BDay(horizon)
         # The real due-date close, deliberately far from both the forecast
         # (150.0) and the "today" price passed to update_actuals (155.0) --
         # if the fix regresses to the old today's-price behavior, the
@@ -287,63 +296,201 @@ class TestUpdateActualsDueDateLookup:
         assert abs(row[0] - 999.0) < 0.01
         assert abs(row[1] - (999.0 - 150.0) ** 2) < 0.01
 
-    def test_falls_back_to_passed_price_when_due_date_close_unresolvable(self, tmp_path, monkeypatch):
+    def test_unresolvable_due_date_close_leaves_row_pending(self, tmp_path, monkeypatch):
         """A row whose own due-date close can't be resolved (no historical
-        store / no covering bar) still gets actualized -- CONSTRAINT #6,
-        never stranded pending forever over a data gap -- using the legacy
-        passed-in price as its fallback."""
+        store, a lookup failure) stays PENDING and is retried next cycle --
+        it is never stamped with the passed-in price, which is a later
+        session's (possibly in-progress) price (CONSTRAINT #4)."""
         from settings import settings as _settings
         monkeypatch.setattr(_settings, "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED", True)
 
         tracker = _make_tracker(tmp_path)
         horizon = 30
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon)
+        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 2)
         tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 150.0}, ts)
 
         with mock.patch("data.historical_store.HistoricalStore", side_effect=RuntimeError("boom")):
             n = tracker.update_actuals("AAPL", horizon, 155.0, datetime.now(timezone.utc))
 
-        assert n == 1
-        import sqlite3
-        with sqlite3.connect(tracker._db_path) as conn:
-            row = conn.execute(
-                "SELECT actual_price FROM forecast_errors WHERE model_name='arima'"
-            ).fetchone()
-        assert row is not None
-        assert abs(row[0] - 155.0) < 0.01
+        assert n == 0
+        assert tracker.pending_count("AAPL", horizon) == 1
 
-    def test_uses_nearest_prior_bar_when_exact_due_date_missing(self, tmp_path, monkeypatch):
-        """A due date that pandas' generic BDay calendar lands on but the
-        real exchange calendar has no bar for (e.g. a market holiday) uses
-        the nearest bar AT OR BEFORE the due date -- never one after it,
-        which would be lookahead."""
+    def test_uses_prior_bar_only_when_due_date_is_an_exchange_holiday(self, tmp_path, monkeypatch):
+        """Due date with no bar because it is an NYSE holiday (Thanksgiving
+        2026-11-26) uses the last completed session before it (Wed 11-25) --
+        never the bar after it (Fri 11-27), which would be lookahead."""
         from settings import settings as _settings
         monkeypatch.setattr(_settings, "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED", True)
 
         tracker = _make_tracker(tmp_path)
-        horizon = 30
-        made_ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 5)
-        tracker.record_forecasts("AAPL", horizon, {MODEL_ARIMA: 150.0}, made_ts)
-
-        made_ts_naive = pd.Timestamp(made_ts).tz_convert(None)
-        due_ts = (made_ts_naive + pd.offsets.BDay(horizon)).normalize()
-        prior_bar = due_ts - pd.Timedelta(days=1)
-        later_bar = due_ts + pd.Timedelta(days=1)
+        # Made Wed 2026-11-25 10:00 ET, h=1 -> due Thu 2026-11-26 (holiday).
+        tracker.record_forecasts(
+            "AAPL", 1, {MODEL_ARIMA: 150.0}, datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
+        )
         bars = pd.DataFrame(
-            {"Close": [777.0, 888.0]}, index=[prior_bar, later_bar]
+            {"Close": [777.0, 888.0]},
+            index=[pd.Timestamp("2026-11-25"), pd.Timestamp("2026-11-27")],
         )
         fake_store = mock.Mock()
         fake_store.get_bars.return_value = bars
-
         with mock.patch("data.historical_store.HistoricalStore", return_value=fake_store):
-            tracker.update_actuals("AAPL", horizon, 155.0, datetime.now(timezone.utc))
+            n = tracker.update_actuals(
+                "AAPL", 1, 155.0, datetime(2026, 11, 30, 15, 0, tzinfo=timezone.utc)
+            )
+        assert n == 1
+        assert _arima_actual(tracker) == pytest.approx(777.0)
 
-        import sqlite3
-        with sqlite3.connect(tracker._db_path) as conn:
-            row = conn.execute(
-                "SELECT actual_price FROM forecast_errors WHERE model_name='arima'"
-            ).fetchone()
-        assert abs(row[0] - 777.0) < 0.01  # the PRIOR bar, never the later one
+    def test_missing_regular_session_bar_leaves_row_pending(self, tmp_path, monkeypatch):
+        """Due date is a regular session but the store has no bar for it: the
+        prior bar is NOT a stand-in (a session was skipped) and the later bar
+        is never used -- the row stays pending."""
+        from settings import settings as _settings
+        monkeypatch.setattr(_settings, "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED", True)
+
+        tracker = _make_tracker(tmp_path)
+        # Made Mon 2026-11-02 10:06 ET, h=10 -> due Mon 2026-11-16.
+        tracker.record_forecasts(
+            "AAPL", 10, {MODEL_ARIMA: 150.0}, datetime(2026, 11, 2, 15, 6, tzinfo=timezone.utc)
+        )
+        bars = pd.DataFrame(
+            {"Close": [777.0, 888.0]},
+            index=[pd.Timestamp("2026-11-13"), pd.Timestamp("2026-11-17")],
+        )
+        fake_store = mock.Mock()
+        fake_store.get_bars.return_value = bars
+        with mock.patch("data.historical_store.HistoricalStore", return_value=fake_store):
+            n = tracker.update_actuals(
+                "AAPL", 10, 155.0, datetime(2026, 11, 18, 15, 0, tzinfo=timezone.utc)
+            )
+        assert n == 0
+        assert tracker.pending_count("AAPL", 10) == 1
+
+
+def _arima_actual(tracker: ForecastTracker, horizon=None):
+    import sqlite3
+    sql = "SELECT actual_price FROM forecast_errors WHERE model_name='arima'"
+    params: tuple = ()
+    if horizon is not None:
+        sql += " AND horizon_days = ?"
+        params = (horizon,)
+    with sqlite3.connect(tracker._db_path) as conn:
+        row = conn.execute(sql, params).fetchone()
+    return None if row is None else row[0]
+
+
+def _bars(closes_by_day: Dict[str, float]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {"Close": list(closes_by_day.values())},
+        index=[pd.Timestamp(d) for d in closes_by_day],
+    )
+
+
+class TestUpdateActualsEasternDueDate:
+    """Due date = US/Eastern day of forecast_ts + BDay(h) (the naive gate's
+    convention); a row is scored only once that ET day is strictly past, and
+    only against the bar dated exactly the due date."""
+
+    @pytest.fixture(autouse=True)
+    def _lookup_on(self, monkeypatch):
+        from settings import settings as _settings
+        monkeypatch.setattr(_settings, "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED", True)
+
+    def test_morning_forecast_not_scored_intraday_on_due_day(self, tmp_path):
+        """Made 15:06 UTC (10:06 ET) Mon 2026-11-02, h=10 -> due Mon 11-16.
+        A cycle at 18:00 UTC on 11-16 (mid-session) must not score it against
+        the in-progress 11-16 bar; the store is not even read."""
+        tracker = _make_tracker(tmp_path)
+        tracker.record_forecasts(
+            "AAPL", 10, {MODEL_ARIMA: 150.0}, datetime(2026, 11, 2, 15, 6, tzinfo=timezone.utc)
+        )
+        fake_store = mock.Mock()
+        fake_store.get_bars.return_value = _bars({"2026-11-13": 1013.0, "2026-11-16": 1016.0})
+        with mock.patch("data.historical_store.HistoricalStore", return_value=fake_store):
+            n = tracker.update_actuals(
+                "AAPL", 10, 155.0, datetime(2026, 11, 16, 18, 0, tzinfo=timezone.utc)
+            )
+        assert n == 0
+        assert tracker.pending_count("AAPL", 10) == 1
+        fake_store.get_bars.assert_not_called()
+
+    def test_scored_with_due_day_bar_once_complete(self, tmp_path):
+        """The next ET day the row is scored with the 11-16 close."""
+        tracker = _make_tracker(tmp_path)
+        tracker.record_forecasts(
+            "AAPL", 10, {MODEL_ARIMA: 150.0}, datetime(2026, 11, 2, 15, 6, tzinfo=timezone.utc)
+        )
+        fake_store = mock.Mock()
+        fake_store.get_bars.return_value = _bars(
+            {"2026-11-13": 1013.0, "2026-11-16": 1016.0, "2026-11-17": 1017.0}
+        )
+        with mock.patch("data.historical_store.HistoricalStore", return_value=fake_store):
+            n = tracker.update_actuals(
+                "AAPL", 10, 155.0, datetime(2026, 11, 17, 15, 0, tzinfo=timezone.utc)
+            )
+        assert n == 1
+        assert _arima_actual(tracker) == pytest.approx(1016.0)
+
+    def test_missed_cycle_never_uses_the_day_after_due(self, tmp_path):
+        """A cycle skipped on 11-17: on 11-18 the row still gets the 11-16
+        close, never 11-17's (D+h+1) or 11-18's."""
+        tracker = _make_tracker(tmp_path)
+        tracker.record_forecasts(
+            "AAPL", 10, {MODEL_ARIMA: 150.0}, datetime(2026, 11, 2, 15, 6, tzinfo=timezone.utc)
+        )
+        fake_store = mock.Mock()
+        fake_store.get_bars.return_value = _bars(
+            {"2026-11-16": 1016.0, "2026-11-17": 1017.0, "2026-11-18": 1018.0}
+        )
+        with mock.patch("data.historical_store.HistoricalStore", return_value=fake_store):
+            n = tracker.update_actuals(
+                "AAPL", 10, 155.0, datetime(2026, 11, 18, 20, 0, tzinfo=timezone.utc)
+            )
+        assert n == 1
+        assert _arima_actual(tracker) == pytest.approx(1016.0)
+
+    def test_late_evening_et_forecast_uses_et_day_not_utc_day(self, tmp_path):
+        """Made 2026-11-03 04:30 UTC = Mon 11-02 23:30 ET. Its day is 11-02
+        (ET), so h=10 is due 11-16 -- not 11-17 as the UTC day would give."""
+        tracker = _make_tracker(tmp_path)
+        tracker.record_forecasts(
+            "AAPL", 10, {MODEL_ARIMA: 150.0}, datetime(2026, 11, 3, 4, 30, tzinfo=timezone.utc)
+        )
+        fake_store = mock.Mock()
+        fake_store.get_bars.return_value = _bars(
+            {"2026-11-16": 1016.0, "2026-11-17": 1017.0}
+        )
+        with mock.patch("data.historical_store.HistoricalStore", return_value=fake_store):
+            # 2026-11-17 04:30 UTC is still 11-16 (ET): the due day, not past.
+            assert tracker.update_actuals(
+                "AAPL", 10, 155.0, datetime(2026, 11, 17, 4, 30, tzinfo=timezone.utc)
+            ) == 0
+            assert tracker.update_actuals(
+                "AAPL", 10, 155.0, datetime(2026, 11, 17, 15, 0, tzinfo=timezone.utc)
+            ) == 1
+        assert _arima_actual(tracker) == pytest.approx(1016.0)
+
+    def test_multiple_horizons_share_one_bar_fetch(self, tmp_path):
+        """update_actuals with several horizons reads the symbol's bars ONCE
+        and scores each row on its own horizon's due date."""
+        tracker = _make_tracker(tmp_path)
+        made = datetime(2026, 10, 1, 15, 0, tzinfo=timezone.utc)  # Thu 10-01 ET
+        tracker.record_forecasts("AAPL", 10, {MODEL_ARIMA: 150.0}, made)  # due Thu 10-15
+        tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, made)  # due Thu 11-12
+        tracker.record_forecasts("AAPL", 60, {MODEL_ARIMA: 150.0}, made)  # due 12-24: not yet
+        fake_store = mock.Mock()
+        fake_store.get_bars.return_value = _bars(
+            {"2026-10-15": 1015.0, "2026-11-12": 1112.0, "2026-11-18": 1118.0}
+        )
+        with mock.patch("data.historical_store.HistoricalStore", return_value=fake_store) as hs:
+            n = tracker.update_actuals(
+                "AAPL", [10, 30, 60], 155.0, datetime(2026, 11, 19, 15, 0, tzinfo=timezone.utc)
+            )
+        assert n == 2
+        assert hs.call_count == 1
+        fake_store.get_bars.assert_called_once()
+        assert _arima_actual(tracker, 10) == pytest.approx(1015.0)
+        assert _arima_actual(tracker, 30) == pytest.approx(1112.0)
+        assert tracker.pending_count("AAPL", 60) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +638,7 @@ class TestGetErrorByModel:
         migration), not just RMSE."""
         tracker = _make_tracker(tmp_path)
         for actual in (110.0, 110.0, 90.0):
-            ts = datetime.now(timezone.utc) - pd.offsets.BDay(30)
+            ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
             tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 100.0}, ts)
             tracker.update_actuals("AAPL", 30, actual, datetime.now(timezone.utc))
 
@@ -510,7 +657,7 @@ class TestGetErrorByModel:
         its own AVG(ABS(...)), this would fail."""
         tracker = _make_tracker(tmp_path)
         for actual in (100.0, 100.0, 130.0):
-            ts = datetime.now(timezone.utc) - pd.offsets.BDay(30)
+            ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
             tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 100.0}, ts)
             tracker.update_actuals("AAPL", 30, actual, datetime.now(timezone.utc))
 
@@ -569,7 +716,7 @@ class TestGetErrorByModel:
         get_error_by_model still returns a real MAE."""
         import sqlite3
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(30)
+        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 100.0}, ts)
         tracker.update_actuals("AAPL", 30, 108.0, datetime.now(timezone.utc))
 
@@ -602,7 +749,7 @@ class TestCountHelpers:
 
     def test_pending_decreases_after_actualize(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(30)
+        ts = datetime.now(timezone.utc) - pd.offsets.BDay(31)
         tracker.record_forecasts("AAPL", 30, {MODEL_ARIMA: 150.0}, ts)
         tracker.update_actuals("AAPL", 30, 155.0, datetime.now(timezone.utc))
         assert tracker.pending_count("AAPL", 30) == 0
