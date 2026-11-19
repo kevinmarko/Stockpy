@@ -165,11 +165,15 @@ class _FakeProphetModel:
                  yearly_seasonality=False):
         self.fitted = False
         self.fit_calls = 0
+        self.history_dates = None
 
     def fit(self, df):
         self.fitted = True
         self.fit_calls += 1
         self._last_close = float(df["y"].iloc[-1])
+        # Like prophet.Prophet: the fit remembers the dates it was fit on.
+        if "ds" in df:
+            self.history_dates = pd.to_datetime(df["ds"])
         return self
 
     def make_future_dataframe(self, periods, freq="D", include_history=True):
@@ -223,8 +227,12 @@ class TestProphetPersistenceEnabled:
 
     def test_cache_hit_skips_fit_and_uses_cached_model(self, engine):
         artifact = mp.artifact_path("prophet", "AAPL", ".pkl")
+        series = _price_series(60)  # different prices than the cached fit
         cached = _FakeProphetModel()
-        cached.fit(pd.DataFrame({"y": [42.0]}))  # pre-fit once, out of band
+        # Pre-fit once, out of band, on a history ending on the SAME last bar
+        # as `series` (e.g. a second cycle on the same day) -- the only case
+        # the cache is reused.
+        cached.fit(pd.DataFrame({"ds": series.index[-3:], "y": [40.0, 41.0, 42.0]}))
         cached.fit_calls = 0  # reset counter to prove the NEW call doesn't refit
         with open(artifact, "wb") as f:
             pickle.dump(cached, f)
@@ -232,7 +240,6 @@ class TestProphetPersistenceEnabled:
 
         with mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
              mock.patch("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7):
-            series = _price_series(60)  # different data than the cached fit
             yhat, lo, hi = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
 
         # The cached model's fit() was never called again -- inference only.
@@ -241,6 +248,45 @@ class TestProphetPersistenceEnabled:
         assert reloaded.fit_calls == 0
         # Result reflects the CACHED model's state (42.0), not a fresh fit on `series`.
         assert yhat == pytest.approx(42.0)
+
+    @pytest.mark.parametrize("offset_bars", [5, -5])
+    def test_fresh_cache_fit_on_other_history_end_is_refit(self, engine, offset_bars):
+        """A cached model fit up to an OLDER last bar (5 bars stale) would
+        forecast from that old date and never see the newest bars; one fit
+        past the current last bar would be lookahead. Both are refit on the
+        current history (and the refit replaces the artifact)."""
+        series = _price_series(60)
+        artifact = mp.artifact_path("prophet", "AAPL", ".pkl")
+        cached = _FakeProphetModel()
+        end = series.index[-1] - pd.tseries.offsets.BDay(offset_bars)
+        cached.fit(pd.DataFrame({"ds": pd.date_range(end=end, periods=3, freq="B"),
+                                 "y": [40.0, 41.0, 42.0]}))
+        with open(artifact, "wb") as f:
+            pickle.dump(cached, f)
+        mp.touch(artifact)
+
+        with mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
+             mock.patch("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7):
+            yhat, lo, hi = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
+
+        assert yhat == pytest.approx(float(series.iloc[-1]))  # not the cached 42.0
+        with open(artifact, "rb") as f:
+            reloaded = pickle.load(f)
+        assert reloaded.fit_calls == 1
+        assert reloaded.history_dates.max() == series.index[-1]
+
+    def test_cached_model_without_fit_dates_is_refit(self, engine):
+        artifact = mp.artifact_path("prophet", "AAPL", ".pkl")
+        cached = _FakeProphetModel()
+        cached.fit(pd.DataFrame({"y": [42.0]}))  # no ds -> fit end unknown
+        with open(artifact, "wb") as f:
+            pickle.dump(cached, f)
+        mp.touch(artifact)
+        with mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
+             mock.patch("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7):
+            series = _price_series(60)
+            yhat, _, _ = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
+        assert yhat == pytest.approx(float(series.iloc[-1]))
 
     def test_stale_cache_triggers_refit(self, engine, monkeypatch):
         artifact = mp.artifact_path("prophet", "AAPL", ".pkl")

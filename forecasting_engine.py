@@ -8,6 +8,7 @@
 #              Returns a FLAT dictionary matching config.py Schema keys.
 # =============================================================================
 
+import contextlib
 import logging
 import math
 import threading
@@ -47,14 +48,31 @@ import pandas as pd
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from sklearn.preprocessing import MinMaxScaler
-from typing import Dict, Any, List, Mapping, Optional, Tuple, Union
+from typing import Dict, Any, Iterator, List, Mapping, Optional, Tuple, Union
 
-# Suppress harmless warnings from statsmodels optimization
-warnings.filterwarnings("ignore")
-
-# Setup module logger
+# No module-level warnings.filterwarnings("ignore") / logging.basicConfig():
+# importing this module used to silence EVERY warning process-wide and
+# configure the root logger for whichever process imported it (the daemon).
+# The noisy statsmodels / Holt-Winters / Prophet fits are instead wrapped
+# locally in ``_quiet_fit_warnings()`` below, and logging configuration is the
+# entry point's job.
 logger = logging.getLogger("ForecastingEngine")
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+
+@contextlib.contextmanager
+def _quiet_fit_warnings() -> Iterator[None]:
+    """Ignore warnings for the duration of one model fit/predict call.
+
+    statsmodels (ConvergenceWarning, ValueWarning about the unindexed
+    series) and Prophet emit harmless optimizer chatter on almost every fit.
+    Note ``warnings.catch_warnings`` swaps the process-global filter list, so
+    concurrent fits on ForecastingStep's thread pool can briefly overlap;
+    the worst case is a stray fit warning printed or suppressed, never a
+    changed forecast.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        yield
 
 if not TENSORFLOW_AVAILABLE:
     logger.debug("tensorflow library not available. Hybrid CNN-LSTM will fall back.")
@@ -430,8 +448,9 @@ class ForecastingEngine:
         if len(history) < 30:
             return None
         try:
-            model = ARIMA(history, order=order, trend='t')
-            return model.fit()
+            with _quiet_fit_warnings():
+                model = ARIMA(history, order=order, trend='t')
+                return model.fit()
         except Exception:
             return None
 
@@ -441,7 +460,8 @@ class ForecastingEngine:
         if fitted is None:
             return float('nan')
         try:
-            forecast = fitted.forecast(steps=days_forward)
+            with _quiet_fit_warnings():
+                forecast = fitted.forecast(steps=days_forward)
             return self._get_last_forecast_value(forecast)
         except Exception:
             return float('nan')
@@ -484,9 +504,10 @@ class ForecastingEngine:
                     continue  # Damping requires a trend
                 try:
                     # Fit model on training partition
-                    model = ExponentialSmoothing(train, trend=trend, damped_trend=damped, seasonal=None)
-                    fit_model = model.fit()
-                    preds = fit_model.forecast(len(val))
+                    with _quiet_fit_warnings():
+                        model = ExponentialSmoothing(train, trend=trend, damped_trend=damped, seasonal=None)
+                        fit_model = model.fit()
+                        preds = fit_model.forecast(len(val))
                     mse = np.mean((val - preds) ** 2)
                     if mse < best_mse:
                         best_mse = mse
@@ -497,13 +518,15 @@ class ForecastingEngine:
 
         # Fit best configuration on all historical data
         try:
-            model = ExponentialSmoothing(history, trend=best_trend, damped_trend=best_damped, seasonal=None)
-            return model.fit()
+            with _quiet_fit_warnings():
+                model = ExponentialSmoothing(history, trend=best_trend, damped_trend=best_damped, seasonal=None)
+                return model.fit()
         except Exception as e:
             logger.debug(f"Holt-Winters grid search fit failed: {e}. Falling back to default fit.")
             try:
-                model = ExponentialSmoothing(history, trend="add", seasonal=None)
-                return model.fit()
+                with _quiet_fit_warnings():
+                    model = ExponentialSmoothing(history, trend="add", seasonal=None)
+                    return model.fit()
             except Exception:
                 return None
 
@@ -512,7 +535,8 @@ class ForecastingEngine:
         if fitted is None:
             return float('nan')
         try:
-            forecast = fitted.forecast(days_forward)
+            with _quiet_fit_warnings():
+                forecast = fitted.forecast(days_forward)
             return self._get_last_forecast_value(forecast)
         except Exception:
             return float('nan')
@@ -546,10 +570,16 @@ class ForecastingEngine:
         ``persist=False`` (a synthetic-data cycle, ``pipeline/synthetic_gate.py``)
         still LOADS a fresh cached model but never SAVES one, so a model fitted
         on synthetic bars is never reused by a later real cycle.
+
+        Returns ``(nan, nan, nan)`` when Prophet is unavailable or its fit /
+        predict fails -- never the last price x3, which would enter the h=30
+        blend, the ledger and ``Forecast_30_Prophet`` as a genuine flat
+        forecast (CONSTRAINT #4; same rule as ``run_monte_carlo``).
+        generate_forecast's ``> 0`` test then excludes Prophet everywhere.
         """
+        nan_triplet = (float('nan'), float('nan'), float('nan'))
         if not PROPHET_AVAILABLE:
-            last_price = float(history_series.iloc[-1])
-            return last_price, last_price, last_price
+            return nan_triplet
 
         try:
             persistence_enabled = False
@@ -580,6 +610,34 @@ class ForecastingEngine:
             else:
                 model = None
 
+            # A cached Prophet model can only forecast forward from the last
+            # date it was FIT on: make_future_dataframe() extends the fit's own
+            # history, and Prophet has no way to absorb new bars without a
+            # refit. A model cached up to FORECAST_MODEL_RETRAIN_DAYS ago would
+            # therefore answer "30 bars after an old date" (~23 bars from
+            # today) while never seeing the newest bars, and the F2 guard's
+            # anchor (last_close) would be wrong for it. So the cache is only
+            # reused when its fit history ends on exactly the current history's
+            # last date (e.g. a second cycle on the same bar); otherwise --
+            # including an unreadable fit end, or a fit end AFTER the current
+            # data (that would be lookahead) -- it is refit, and the refit is
+            # saved below as usual.
+            if model is not None:
+                try:
+                    current_last_ds = pd.Timestamp(
+                        pd.to_datetime(history_series.index[-1])
+                    ).tz_localize(None)
+                    cached_dates = getattr(model, "history_dates", None)
+                    if cached_dates is None:
+                        cached_dates = model.history["ds"]
+                    cached_last_ds = pd.Timestamp(pd.to_datetime(cached_dates).max()).tz_localize(None)
+                    cache_current = cached_last_ds == current_last_ds
+                except Exception:  # noqa: BLE001 - unknown fit end -> refit
+                    cache_current = False
+                if not cache_current:
+                    logger.debug("Prophet cache for %s does not end on the latest bar. Refitting.", ticker)
+                    model = None
+
             if model is None:
                 # Silence Prophet logger
                 logging.getLogger('prophet').setLevel(logging.ERROR)
@@ -593,7 +651,8 @@ class ForecastingEngine:
                 df_prophet['ds'] = pd.to_datetime(df_prophet['ds']).dt.tz_localize(None)
 
                 model = Prophet(daily_seasonality=False, weekly_seasonality=True, yearly_seasonality=False)
-                model.fit(df_prophet)
+                with _quiet_fit_warnings():
+                    model.fit(df_prophet)
 
                 if persistence_enabled and persist and artifact is not None:
                     try:
@@ -612,14 +671,14 @@ class ForecastingEngine:
             # the last history date. (US market holidays are not excluded;
             # "B" is Mon-Fri, off by at most a day or two over 30 bars.)
             future = model.make_future_dataframe(periods=days_forward, freq="B")
-            forecast = model.predict(future)
+            with _quiet_fit_warnings():
+                forecast = model.predict(future)
 
             latest = forecast.iloc[-1]
             return float(latest['yhat']), float(latest['yhat_lower']), float(latest['yhat_upper'])
         except Exception as e:
-            logger.warning(f"Prophet baseline forecast failed: {e}. Returning history tail fallback.")
-            last_price = float(history_series.iloc[-1])
-            return last_price, last_price, last_price
+            logger.warning(f"Prophet baseline forecast failed: {e}. Excluding Prophet (NaN).")
+            return nan_triplet
 
     # =========================================================================
     # HYBRID CNN-LSTM MODEL PIPELINE
@@ -1496,18 +1555,42 @@ class ForecastingEngine:
         The tracker READS (naive-gate stats, skill weights) and cached-model
         loads still run, so the forecast is computed exactly as on a real
         cycle, except that the reads do not see this cycle's own actuals.
+
+        Failure contract: every price key is pre-seeded NaN (unmeasured), never
+        0.0 -- a $0 target is a fabricated number (CONSTRAINT #4). An
+        unexpected exception mid-run is logged and RE-RAISED rather than
+        returning a half-filled dict (some horizons real, the rest unset), so
+        each caller's existing failure path runs: ForecastingStep's disclosed
+        Monte Carlo fallback (``pipeline/production_steps.py``), advisory's
+        ``forecast_failed`` partial flag (``engine/advisory.py``) and
+        metrics_api's 404. Expected degradations (a model failing, thin
+        history, the guards) never raise -- they are handled per model below.
         """
+        _nan = float('nan')
         results = {
             'Target_Days': 60,
-            'ARIMA': 0.0,
-            'MC_Target': 0.0,
-            'MC_Lower': 0.0,
-            'MC_Upper': 0.0,
-            'Forecast_10': 0.0,
-            'Forecast_30': 0.0,
-            'Forecast_60': 0.0,
-            'Forecast_90': 0.0
+            'ARIMA': _nan,
+            'MC_Target': _nan,
+            'MC_Lower': _nan,
+            'MC_Upper': _nan,
+            'Forecast_10': _nan,
+            'Forecast_30': _nan,
+            'Forecast_60': _nan,
+            'Forecast_90': _nan,
         }
+
+        def _publish_primary(guarded: Mapping[str, float], mc_lo: float, mc_hi: float) -> None:
+            """Fill the Target_Days columns from one horizon's GUARDED model
+            dict: a model that failed or that an F2 guard dropped stays NaN,
+            and so does its Monte Carlo band."""
+            if "arima" in guarded:
+                results['ARIMA'] = float(guarded["arima"])
+            if "monte_carlo" in guarded:
+                results['MC_Target'] = float(guarded["monte_carlo"])
+                if mc_lo is not None and math.isfinite(mc_lo) and mc_lo > 0:
+                    results['MC_Lower'] = float(mc_lo)
+                if mc_hi is not None and math.isfinite(mc_hi) and mc_hi > 0:
+                    results['MC_Upper'] = float(mc_hi)
 
         if not current_price or current_price == 0:
             return results
@@ -1616,16 +1699,12 @@ class ForecastingEngine:
                 arima_fit = self.run_arima_fit(close_prices)
                 hw_fit = self.run_holt_winters_fit(close_prices)
 
-            # 1. Primary Forecasts
-            if len(close_prices) > 30:
-                results['ARIMA'] = self.forecast_from_arima_fit(arima_fit, target_days)
-
-            mc_mean, mc_low, mc_high = self.run_monte_carlo(
-                current_price, mu, mc_sigma_by_horizon[target_days], target_days,
-            )
-            results['MC_Target'] = mc_mean
-            results['MC_Lower'] = mc_low
-            results['MC_Upper'] = mc_high
+            # 1. Primary (Target_Days) columns ARIMA / MC_Target / MC_Lower /
+            # MC_Upper are taken from the GUARDED per-horizon results in the
+            # loop below (_publish_primary), not from a separate unguarded
+            # ARIMA forecast + Monte Carlo simulation here: that duplicated
+            # the h=target_days work and published a model's value/band even
+            # after an F2 guard had dropped it.
 
             # Symbol and timestamp for skill tracker integration (Tier 2.2)
             symbol = str(row.get('Symbol', row.get('Ticker', 'UNKNOWN'))).upper()
@@ -1647,9 +1726,9 @@ class ForecastingEngine:
             # Run Facebook Prophet ONCE (30-day only; it is expensive) and stash its
             # forecast so it can both feed the h=30 blend below AND populate the
             # Forecast_30_Prophet result columns after the loop without a second run.
-            prophet_yhat_30 = 0.0
-            prophet_30_lower = 0.0
-            prophet_30_upper = 0.0
+            prophet_yhat_30 = float('nan')
+            prophet_30_lower = float('nan')
+            prophet_30_upper = float('nan')
             if PROPHET_AVAILABLE and history_series is not None and len(history_series) > 30:
                 prophet_yhat_30, prophet_30_lower, prophet_30_upper = self.run_prophet_forecast(
                     history_series, days_forward=30, ticker=persist_ticker,
@@ -1715,7 +1794,7 @@ class ForecastingEngine:
                     model_forecasts["cnn_lstm"] = lstm_res
                 # Prophet only participates in the 30-day horizon (it is computed
                 # once for 30 days only above).
-                if h == 30 and prophet_yhat_30 > 0:
+                if h == 30 and math.isfinite(prophet_yhat_30) and prophet_yhat_30 > 0:
                     model_forecasts["prophet"] = prophet_yhat_30
                 # Forecasting rebuild F2: drop any model that fails the input-
                 # price check or the k*sigma*sqrt(h) clamp BEFORE it reaches the
@@ -1899,16 +1978,45 @@ class ForecastingEngine:
                 if mc_hi > 0 and mc_band_ok:
                     results[f'Forecast_{h}_Upper'] = mc_hi
 
+                if h == target_days:
+                    _publish_primary(model_forecasts, mc_lo, mc_hi)
+
+            # Target_Days outside the published horizon set (no sector config
+            # does this today: every config is 30 or 60): run the same two
+            # models through the same guards for that one horizon.
+            if target_days not in horizons:
+                t_raw: Dict[str, float] = {}
+                if len(close_prices) > 30:
+                    t_arima = self.forecast_from_arima_fit(arima_fit, target_days)
+                    if t_arima > 0:
+                        t_raw["arima"] = t_arima
+                t_mc, t_lo, t_hi = self.run_monte_carlo(
+                    current_price, mu, mc_sigma_by_horizon[target_days], days_forward=target_days,
+                )
+                if t_mc > 0:
+                    t_raw["monte_carlo"] = t_mc
+                t_guarded, _t_drops = apply_forecast_guards(
+                    t_raw, guard_anchors, last_close,
+                    mc_sigma_by_horizon[target_days] if sigma_from_garch else None,
+                    target_days, clamp_k, input_tol,
+                )
+                _publish_primary(t_guarded, t_lo, t_hi)
+
             # Surface the Facebook Prophet 30-day baseline forecasts (already computed
             # ONCE before the horizon loop and folded into the h=30 blend above).
             # Only write the result keys when Prophet actually produced output, exactly
             # as before (keys stay unset when Prophet is unavailable).
-            if prophet_yhat_30 > 0:
+            if math.isfinite(prophet_yhat_30) and prophet_yhat_30 > 0:
                 results['Forecast_30_Prophet'] = prophet_yhat_30
                 results['Forecast_30_Prophet_Lower'] = prophet_30_lower
                 results['Forecast_30_Prophet_Upper'] = prophet_30_upper
 
         except Exception as e:
+            # Re-raised, not swallowed: see the failure contract in the
+            # docstring. Returning `results` here published whichever
+            # horizons happened to finish next to NaN/unset ones, with no
+            # Is_Fallback flag, and made the callers' fallbacks unreachable.
             logger.error(f"Forecasting Engine Error for {row.get('Symbol', 'Unknown')}: {e}")
-            
+            raise
+
         return results

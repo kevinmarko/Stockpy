@@ -304,17 +304,53 @@ class TestGenerateForecastGuards:
             assert f"Forecast_{h}_Lower" not in out and f"Forecast_{h}_Upper" not in out
         assert engine.pop_guard_stats()["dropped_input_price"] == len(HORIZONS)
 
+    def test_dropped_mc_leaves_primary_mc_columns_nan(self):
+        """The Target_Days columns come from the GUARDED per-horizon result:
+        when the guard drops Monte Carlo at target_days, MC_Target/Lower/Upper
+        are NaN instead of publishing the bad mean and band."""
+        history = _price_series(start=20.0)
+        last = float(history.iloc[-1])
+        out = _run(ForecastingEngine(), history, current_price=last * 5.0)
+        assert out["Target_Days"] == 60
+        assert math.isnan(out["MC_Target"])
+        assert math.isnan(out["MC_Lower"])
+        assert math.isnan(out["MC_Upper"])
+        # ARIMA was not dropped (its anchor is last_close), so it is published.
+        assert math.isfinite(out["ARIMA"]) and out["ARIMA"] > 0
+
+    def test_primary_columns_reuse_the_target_horizon_run(self, monkeypatch):
+        """No second, unguarded Monte Carlo simulation / ARIMA forecast for
+        target_days: one MC run per horizon, and the primary columns are that
+        horizon's values (MC band == the published Forecast_60 cone)."""
+        history = _price_series()
+        engine = ForecastingEngine()
+        calls: List[int] = []
+        real_mc = engine.run_monte_carlo
+
+        def _spy(*a, **k):
+            calls.append(int(k.get("days_forward", a[3] if len(a) > 3 else -1)))
+            return real_mc(*a, **k)
+
+        monkeypatch.setattr(engine, "run_monte_carlo", _spy)
+        out = _run(engine, history)
+        assert sorted(calls) == list(HORIZONS)
+        assert out["MC_Lower"] == out["Forecast_60_Lower"]
+        assert out["MC_Upper"] == out["Forecast_60_Upper"]
+        assert out["ARIMA"] == pytest.approx(
+            ForecastingEngine().run_arima(history.values, 60)
+        )
+
     def test_blown_up_cnn_lstm_is_dropped(self, monkeypatch):
         history = _price_series()
         last = float(history.iloc[-1])
         monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", True)
         engine = ForecastingEngine()
         monkeypatch.setattr(engine, "run_cnn_lstm_forecast",
-                            lambda df, horizons, ticker=None: {h: last * 1e12 for h in horizons})
+                            lambda df, horizons, ticker=None, **_kw: {h: last * 1e12 for h in horizons})
         out = _run(engine, history)
         engine_off = ForecastingEngine()  # TF on, but LSTM produces nothing
         monkeypatch.setattr(engine_off, "run_cnn_lstm_forecast",
-                            lambda df, horizons, ticker=None: {h: float("nan") for h in horizons})
+                            lambda df, horizons, ticker=None, **_kw: {h: float("nan") for h in horizons})
         ref = _run(engine_off, history)
         for h in HORIZONS:
             assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
