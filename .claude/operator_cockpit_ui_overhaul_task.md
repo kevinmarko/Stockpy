@@ -39,10 +39,12 @@ Plan: `.claude/operator_cockpit_ui_overhaul_implementation_plan.md`. Walkthrough
       persisted), models comparison (stub), `PUT /interval` (different origin and token)
 
 ## Known follow-ups (not in scope, recorded)
-- `HistoricalStore.latest_account_snapshot` coerces NULL columns (qty, prices, market value, equity)
-  to `0.0`. A fabricated-zero risk with many pipeline consumers; needs its own reviewed change.
-- `pilots/scoring.py::pilot_trades` turns any read error into `[]` (debug log only). The UI copy now
-  allows for it; the backend should report the failure.
+- ~~`HistoricalStore.latest_account_snapshot` coerces NULL columns (qty, prices, market value, equity)
+  to `0.0`.~~ **Resolved in #1202** (`.claude/account_snapshot_null_fields_walkthrough.md`); a NULL qty
+  deliberately still reads as 0 shares, with a warning.
+- ~~`pilots/scoring.py::pilot_trades` turns any read error into `[]` (debug log only).~~ **Resolved
+  2026-11-19:** `pilot_trades_status()` reports why a trail is empty (`recent_trades_reason` on
+  `GET /pilots/{id}`), and `GET /pilots/{id}/trades` answers 503 on a read error.
 - The PIT audit checks only the newest cached fundamentals row against the decision date. An as-of
   audit (the row that was current on the decision date) would be new capability.
 - Mock mode serves only the populated fixtures for the D routes; the degraded states are covered by

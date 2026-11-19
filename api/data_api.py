@@ -89,7 +89,7 @@ from pilots.catalog import get_pilot as _catalog_get_pilot, list_pilots as _cata
 from pilots.observability import observability_summary as _pilots_observability_summary
 from pilots.scoring import _coerce_float, load_snapshot
 from pilots.scoring import pilot_holdings as _pilots_pilot_holdings
-from pilots.scoring import pilot_trades as _pilots_pilot_trades
+from pilots.scoring import pilot_trades_status as _pilots_pilot_trades_status
 # `find_signal`/`_clean_str` are the SAME persisted-per-cycle read
 # `pilots.symbols.symbol_detail` uses for the Symbol Detail / Today's Radar
 # surfaces (`output/state_snapshot.json`'s `signals[]` list) — reused here
@@ -2099,8 +2099,13 @@ def get_pilot_recent_trades(pilot_id: str) -> Dict[str, Any]:
         pilot = _catalog_get_pilot(pilot_id)
         if pilot is None:
             return {"error": f"Unknown pilot_id '{pilot_id}'."}
-        trades = _pilots_pilot_trades(pilot, history_dir=_chat_tool_history_dir())
-        return {"pilot_id": pilot_id, "trades": trades}
+        status = _pilots_pilot_trades_status(pilot, history_dir=_chat_tool_history_dir())
+        if status["read_error"]:
+            # Not "no trades": the history could not be read (CONSTRAINT #4).
+            return {"error": status["reason"]}
+        # reason is None when [] really means "no changes"; otherwise it says
+        # why the trail is empty or partial (thin or partly unreadable history).
+        return {"pilot_id": pilot_id, "trades": status["trades"], "reason": status["reason"]}
     except Exception as exc:  # noqa: BLE001 - dead-letter
         logger.warning("chat tool get_pilot_recent_trades failed: %s", exc)
         return {"error": "Could not fetch pilot trades."}

@@ -193,6 +193,13 @@ export interface PilotDetail extends PilotSummary {
   holdings: Holding[];
   sector_allocation: SectorSlice[];
   recent_trades: PilotTrade[];
+  /**
+   * Why `recent_trades` is empty or partial (`pilots/scoring.py::pilot_trades_status`):
+   * no snapshot history yet, fewer than two snapshots in the window, some snapshot
+   * files unreadable, or the history could not be read. `null` = two or more
+   * snapshots were read, so an empty list really means "holdings did not change".
+   */
+  recent_trades_reason?: string | null;
   as_of: string | null; // ISO timestamp of the snapshot the holdings came from
   news_coverage: NewsCoverage | null;
   /** Present when the Pilot has no snapshot yet (honest cold-start reason). */

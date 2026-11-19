@@ -31,11 +31,19 @@ export function PilotTradeTrail({
   pilotId,
   recent,
   reason,
+  tradesReason,
 }: {
   pilotId: string;
   recent: PilotTrade[];
   /** `GET /pilots/{id}`'s `reason` (no snapshot) — shown instead of "No trades yet". */
   reason?: string | null;
+  /**
+   * `GET /pilots/{id}`'s `recent_trades_reason`: why the trail is empty or partial
+   * (thin, partly unreadable or unreadable history). `null` means two or more
+   * snapshots were read, so an empty trail really is "no changes"; `undefined`
+   * (a backend older than the field) keeps the hedged "maybe unreadable" copy.
+   */
+  tradesReason?: string | null;
 }) {
   const [full, setFull] = useState<PilotTrade[] | null>(null);
   const load = useMutation((id: string) => api.getPilotTrades(id, FULL_TRAIL_LIMIT));
@@ -70,7 +78,14 @@ export function PilotTradeTrail({
         <div className="empty" style={{ padding: "var(--s-5)" }} data-testid="pilot-trade-trail-empty">
           {reason ? (
             reason
+          ) : tradesReason ? (
+            <span data-testid="pilot-trade-trail-reason">{tradesReason}</span>
+          ) : tradesReason === null ? (
+            // null = two or more snapshots were read, so [] really is "no change".
+            <>No changes in the last 30 days: this Pilot's holdings were the same in every daily snapshot compared.</>
           ) : (
+            // undefined = a backend older than recent_trades_reason: it can't
+            // say which of these it is, so neither can we.
             <>
               No changes found — either holdings haven't changed, fewer than two snapshots exist, or the history could
               not be read. The trail compares consecutive daily snapshots from the last 30 days.
@@ -116,6 +131,14 @@ export function PilotTradeTrail({
                 ? `Newest ${shown.length} changes — the trail is capped at ${FULL_TRAIL_LIMIT}, so older changes may be missing.`
                 : `All ${shown.length} change${shown.length === 1 ? "" : "s"} in the 30-day window.`}
           </Caption>
+          {tradesReason && (
+            <p
+              style={{ color: theme.caution, fontSize: "var(--t-caption)", margin: "var(--s-1) 0 0" }}
+              data-testid="pilot-trade-trail-partial"
+            >
+              {tradesReason}
+            </p>
+          )}
         </>
       )}
     </section>

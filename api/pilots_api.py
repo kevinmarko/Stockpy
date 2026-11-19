@@ -1211,6 +1211,7 @@ def get_pilot_detail(pilot_id: str) -> Any:
                 "holdings": [],
                 "sector_allocation": [],
                 "recent_trades": [],
+                "recent_trades_reason": None,
                 "as_of": None,
                 "reason": _MISSING_SNAPSHOT_DETAIL,
             }
@@ -1218,12 +1219,17 @@ def get_pilot_detail(pilot_id: str) -> Any:
         return payload
 
     holdings = scoring.pilot_holdings(pilot, snapshot)
-    trades = scoring.pilot_trades(pilot, history_dir=_history_dir())
+    # The status, not the bare list: an empty trail can mean "no changes", "not
+    # enough history yet" or "history unreadable" -- recent_trades_reason says
+    # which (None = two or more snapshots were read, so [] really is no change).
+    trade_status = scoring.pilot_trades_status(pilot, history_dir=_history_dir())
+    trades = trade_status["trades"]
     payload.update(
         {
             "holdings": holdings,
             "sector_allocation": scoring.sector_allocation(holdings),
             "recent_trades": trades[-_DETAIL_TRADES_LIMIT:],
+            "recent_trades_reason": trade_status["reason"],
             "as_of": snapshot.get("timestamp"),
             "reason": None,
         }
@@ -1274,12 +1280,15 @@ def get_pilot_trades(
 ) -> List[Dict[str, Any]]:
     """Recent signal-change trades (ENTER/EXIT/REWEIGHT) for a Pilot, most
     recent last, capped at ``limit``. 404 on unknown Pilot; empty when history
-    holds fewer than two snapshots."""
+    holds fewer than two snapshots; 503 when the history could not be read
+    (never an ``[]`` that reads as "no changes" -- CONSTRAINT #4)."""
     pilot = catalog.get_pilot(pilot_id)
     if pilot is None:
         raise HTTPException(status_code=404, detail=_UNKNOWN_PILOT_DETAIL)
-    trades = scoring.pilot_trades(pilot, history_dir=_history_dir())
-    return trades[-limit:]
+    status = scoring.pilot_trades_status(pilot, history_dir=_history_dir())
+    if status["read_error"]:
+        raise HTTPException(status_code=503, detail=status["reason"])
+    return status["trades"][-limit:]
 
 
 @app.post("/pilots/{pilot_id}/simulate", dependencies=[Depends(require_read_token)])

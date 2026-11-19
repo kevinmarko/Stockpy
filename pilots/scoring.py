@@ -350,15 +350,18 @@ def _parse_history_timestamp(name: str) -> Optional[datetime]:
         return None
 
 
-def _load_history(directory: Path, lookback_days: int) -> List[tuple]:
-    """Return ``(timestamp, snapshot_dict)`` pairs, oldest → newest.
+def _load_history(directory: Path, lookback_days: int) -> tuple:
+    """Return ``(entries, skipped)``: ``(timestamp, snapshot_dict)`` pairs,
+    oldest → newest, and how many rotation-named files could not be read.
 
     Only files matching the rotation convention are considered; unreadable files
-    are skipped. When ``lookback_days > 0`` the window is measured relative to
-    the NEWEST available snapshot's timestamp (deterministic and replay-safe —
+    are skipped and counted (so a caller can say so, rather than silently diff
+    across the gap). When ``lookback_days > 0`` the window is measured relative
+    to the NEWEST available snapshot's timestamp (deterministic and replay-safe —
     independent of when this runs).
     """
     entries: List[tuple] = []
+    skipped = 0
     for p in directory.iterdir():
         if not p.is_file():
             continue
@@ -367,47 +370,69 @@ def _load_history(directory: Path, lookback_days: int) -> List[tuple]:
             continue
         data = _read_json_object(p)
         if data is None:
+            skipped += 1
             continue
         entries.append((ts, data))
 
     entries.sort(key=lambda x: x[0])
     if not entries:
-        return []
+        return [], skipped
 
     if lookback_days and lookback_days > 0:
         cutoff = entries[-1][0] - timedelta(days=lookback_days)
         entries = [(ts, d) for ts, d in entries if ts >= cutoff]
-    return entries
+    return entries, skipped
 
 
-def pilot_trades(
+def pilot_trades_status(
     pilot: Pilot,
     lookback_days: int = 30,
     history_dir: Optional[str] = None,
-) -> List[dict]:
-    """Diff a Pilot's holdings across consecutive historical snapshots.
+) -> Dict[str, Any]:
+    """:func:`pilot_trades` plus an honest account of why the list may be empty.
 
-    Loads the rotated snapshots under ``history_dir`` (default
-    ``output/history/``), recomputes :func:`pilot_holdings` for each, and diffs
-    the resulting symbol sets day-over-day into events:
+    Returns ``{"trades", "reason", "read_error", "snapshots_used", "skipped_files"}``:
 
-    * ``ENTER``    — symbol newly in the top-N (``weight_delta`` = its new weight);
-    * ``EXIT``     — symbol dropped from the top-N (``weight_delta`` = ``-old weight``);
-    * ``REWEIGHT`` — symbol present in both but its weight moved by
-      ``>= _REWEIGHT_EPSILON`` (``weight_delta`` = new − old).
+    * ``reason`` is ``None`` when at least two snapshots were read, so an empty
+      ``trades`` really means "holdings did not change". Otherwise it says why
+      there is nothing to show: no history yet, fewer than two snapshots in the
+      window, or the history could not be read. A non-``None`` ``reason`` can
+      also accompany real trades when some snapshot files were unreadable and
+      skipped (the diff then spans the gap).
+    * ``read_error`` is ``True`` only when the history could not be read at all
+      (the API answers 503 for it); a cold or thin history is not an error.
 
-    Each event is ``{"date", "symbol", "side", "weight_delta"}`` where ``date`` is
-    the *later* snapshot's timestamp. Returns ``[]`` when the history directory is
-    missing, empty, or holds fewer than two usable snapshots. Never raises.
+    Never raises (CONSTRAINT #6).
     """
+    out: Dict[str, Any] = {
+        "trades": [], "reason": None, "read_error": False,
+        "snapshots_used": 0, "skipped_files": 0,
+    }
     try:
         directory = Path(history_dir) if history_dir else Path(_DEFAULT_HISTORY_DIR)
         if not directory.exists() or not directory.is_dir():
-            return []
+            out["reason"] = "No snapshot history yet; the trail starts after two daily snapshots."
+            return out
 
-        snaps = _load_history(directory, lookback_days)
+        snaps, skipped = _load_history(directory, lookback_days)
+        out["snapshots_used"] = len(snaps)
+        out["skipped_files"] = skipped
+        skipped_note = (
+            f" {skipped} snapshot file(s) could not be read and were skipped."
+            if skipped else ""
+        )
         if len(snaps) < 2:
-            return []
+            out["reason"] = (
+                f"Only {len(snaps)} readable snapshot(s) in the last {lookback_days} days; "
+                "the trail needs two to compare." + skipped_note
+            )
+            return out
+        if skipped:
+            logger.warning(
+                "pilot_trades %s: %d unreadable snapshot file(s) skipped; the diff spans the gap.",
+                getattr(pilot, "id", "?"), skipped,
+            )
+            out["reason"] = skipped_note.strip()
 
         events: List[dict] = []
         for (_prev_ts, prev), (curr_ts, curr) in zip(snaps, snaps[1:]):
@@ -441,7 +466,39 @@ def pilot_trades(
                             "side": "REWEIGHT",
                             "weight_delta": round(delta, 6),
                         })
-        return events
-    except Exception as exc:  # pragma: no cover - defensive dead-letter
-        logger.debug("pilot_trades failed for %s: %s", getattr(pilot, "id", "?"), exc)
-        return []
+        out["trades"] = events
+        return out
+    except Exception as exc:  # noqa: BLE001 - dead-letter, but reported, not hidden
+        # A read failure is NOT "no trades": say so (the API answers 503), and
+        # log at WARNING -- this used to be a silent DEBUG line behind an [].
+        logger.warning("pilot_trades failed for %s: %s", getattr(pilot, "id", "?"), exc)
+        out.update(
+            trades=[],
+            reason=f"Trade history could not be read ({type(exc).__name__}).",
+            read_error=True,
+        )
+        return out
+
+
+def pilot_trades(
+    pilot: Pilot,
+    lookback_days: int = 30,
+    history_dir: Optional[str] = None,
+) -> List[dict]:
+    """Diff a Pilot's holdings across consecutive historical snapshots.
+
+    Loads the rotated snapshots under ``history_dir`` (default
+    ``output/history/``), recomputes :func:`pilot_holdings` for each, and diffs
+    the resulting symbol sets day-over-day into events:
+
+    * ``ENTER``    — symbol newly in the top-N (``weight_delta`` = its new weight);
+    * ``EXIT``     — symbol dropped from the top-N (``weight_delta`` = ``-old weight``);
+    * ``REWEIGHT`` — symbol present in both but its weight moved by
+      ``>= _REWEIGHT_EPSILON`` (``weight_delta`` = new − old).
+
+    Each event is ``{"date", "symbol", "side", "weight_delta"}`` where ``date`` is
+    the *later* snapshot's timestamp. Returns ``[]`` when the history directory is
+    missing, empty, holds fewer than two usable snapshots, or cannot be read --
+    use :func:`pilot_trades_status` to tell those apart. Never raises.
+    """
+    return pilot_trades_status(pilot, lookback_days, history_dir)["trades"]

@@ -383,6 +383,19 @@ function sectorAlloc(hs: Holding[]): SectorSlice[] {
  *  for fewer than two snapshots). */
 export const MOCK_PILOTS_WITHOUT_TRADES: ReadonlySet<string> = new Set(["deep-value"]);
 
+/** Pilots whose mock trail is empty because the history is too thin to diff
+ *  (the backend's `recent_trades_reason` case, `pilots/scoring.py::pilot_trades_status`):
+ *  `[]` from GET /pilots/{id}/trades, and a reason on GET /pilots/{id}. */
+export const MOCK_PILOTS_THIN_TRADE_HISTORY: ReadonlySet<string> = new Set(["value-quality"]);
+
+/** GET /pilots/{id}'s `recent_trades_reason`, worded as the backend words it.
+ *  `null` = two or more snapshots were read (an empty trail is "no changes"). */
+export function mockPilotTradesReason(id: string): string | null {
+  return MOCK_PILOTS_THIN_TRADE_HISTORY.has(id)
+    ? "Only 1 readable snapshot(s) in the last 30 days; the trail needs two to compare."
+    : null;
+}
+
 /**
  * GET /pilots/{id}/trades — the model-portfolio change trail, built the way
  * `pilots/scoring.py::pilot_trades` shapes it: events dated by the later of
@@ -392,7 +405,13 @@ export const MOCK_PILOTS_WITHOUT_TRADES: ReadonlySet<string> = new Set(["deep-va
  */
 export function mockPilotTrades(id: string): PilotTrade[] {
   const p = findPilot(id);
-  if (!p || MOCK_PILOTS_WITHOUT_TRADES.has(id) || p.holdings.length === 0) return [];
+  if (
+    !p ||
+    MOCK_PILOTS_WITHOUT_TRADES.has(id) ||
+    MOCK_PILOTS_THIN_TRADE_HISTORY.has(id) ||
+    p.holdings.length === 0
+  )
+    return [];
   const sides = ["ENTER", "REWEIGHT", "EXIT", "REWEIGHT"] as const;
   const out: PilotTrade[] = [];
   const day = 86_400_000;
@@ -9310,6 +9329,7 @@ export const mockApi = {
       // Mirrors api/pilots_api.py: the last 10 of the same trail
       // GET /pilots/{id}/trades serves (most recent last).
       recent_trades: mockPilotTrades(id).slice(-10),
+      recent_trades_reason: mockPilotTradesReason(id),
       as_of: new Date(Date.now() - 5400_000).toISOString(),
       news_coverage: newsCoverageFor(id),
     };
