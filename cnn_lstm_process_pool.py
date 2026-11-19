@@ -105,7 +105,13 @@ class _PopenWorker:
                     # process this parent itself spawned (see the module
                     # docstring), never network/attacker-controlled data.
                     result_box["value"] = pickle.load(self.proc.stdout)  # nosec B301
-                except (EOFError, OSError) as exc:
+                except Exception as exc:  # noqa: BLE001
+                    # EOF/OSError (dead worker) and also a garbled reply
+                    # (UnpicklingError, ValueError, ...: e.g. stray bytes the
+                    # worker wrote to stdout) -- all mean the pipe can no
+                    # longer be trusted, so the worker is treated as broken
+                    # instead of the thread dying silently and the caller
+                    # hitting a bare KeyError below.
                     result_box["error"] = exc
 
             reader_thread = threading.Thread(target=_reader, daemon=True)
@@ -117,7 +123,12 @@ class _PopenWorker:
             if "error" in result_box:
                 raise BrokenWorkerPool(f"worker pipe broken on receive: {result_box['error']}")
 
-            ok, payload = result_box["value"]
+            if "value" not in result_box:
+                raise BrokenWorkerPool("worker pipe returned no reply")
+            try:
+                ok, payload = result_box["value"]
+            except (TypeError, ValueError) as exc:
+                raise BrokenWorkerPool(f"worker reply malformed: {exc}") from exc
             if ok:
                 return payload
             raise payload
