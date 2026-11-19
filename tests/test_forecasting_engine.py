@@ -214,11 +214,13 @@ class TestRunHoltWinters:
 # ============================================================================
 
 class TestRunProphetForecast:
-    def test_unavailable_returns_last_price_triple(self, engine):
+    def test_unavailable_returns_nan_triple(self, engine):
+        """Unavailable Prophet is "no forecast" (NaN), never the last price
+        x3 -- that flat number entered the h=30 blend as a real model
+        (CONSTRAINT #4)."""
         series = _price_series(60, seed=5)
         result = engine.run_prophet_forecast(series, days_forward=30)
-        last_price = float(series.iloc[-1])
-        assert result == (last_price, last_price, last_price)
+        assert all(math.isnan(v) for v in result)
 
 
 # ============================================================================
@@ -344,8 +346,10 @@ class TestGenerateForecast:
     def test_zero_current_price_returns_default_dict_immediately(self, engine):
         row = pd.Series({"sector": "Technology", "Symbol": "AAPL"})
         result = engine.generate_forecast(row, current_price=0.0)
-        assert result["Forecast_30"] == 0.0
-        assert result["ARIMA"] == 0.0
+        # NaN (unmeasured), never a fabricated $0 target (CONSTRAINT #4).
+        for key in ("Forecast_10", "Forecast_30", "Forecast_60", "Forecast_90",
+                    "ARIMA", "MC_Target", "MC_Lower", "MC_Upper"):
+            assert math.isnan(result[key]), key
 
     def test_end_to_end_populates_all_forecast_horizons(self, engine):
         row = pd.Series({"sector": "Technology", "Symbol": "AAPL"})
@@ -1203,3 +1207,130 @@ class TestNoHistoryForecastIsFallbackNotInvented:
             None,
         )
         assert out.score == 0.0
+
+
+# ============================================================================
+# Review fixes (2026-11-19): failure contract, Prophet NaN, import side effects
+# ============================================================================
+
+class TestGenerateForecastFailureContract:
+    """An unexpected mid-run exception is re-raised so the callers' own
+    failure paths run (ForecastingStep's disclosed Monte Carlo fallback --
+    tests/test_forecasting_step_fallback_disclosure.py -- and advisory's
+    forecast_failed flag), instead of returning a dict with some horizons
+    real, the rest $0, and no Is_Fallback flag."""
+
+    def test_mid_loop_failure_reraises(self, engine, monkeypatch):
+        real_guards = forecasting_engine.apply_forecast_guards
+        seen = []
+
+        def _boom_at_60(*a, **k):
+            seen.append(a[4])
+            if a[4] == 60:
+                raise RuntimeError("mid-loop failure")
+            return real_guards(*a, **k)
+
+        monkeypatch.setattr(forecasting_engine, "apply_forecast_guards", _boom_at_60)
+        history = _price_series(90, seed=6)
+        row = pd.Series({"sector": "Technology", "Symbol": "AAPL"})
+        with pytest.raises(RuntimeError, match="mid-loop failure"):
+            engine.generate_forecast(row, current_price=float(history.iloc[-1]), history_series=history)
+        assert seen == [10, 30, 60]  # h=10/30 had finished: a partial dict existed
+
+
+class TestProphetFailureExcluded:
+    class _FailingProphet:
+        def __init__(self, *a, **k):
+            pass
+
+        def fit(self, df):
+            raise RuntimeError("stan blew up")
+
+    def test_fit_failure_returns_nan_triple(self, engine, monkeypatch):
+        monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", True)
+        monkeypatch.setattr(forecasting_engine, "Prophet", self._FailingProphet, raising=False)
+        out = engine.run_prophet_forecast(_price_series(60, seed=5), days_forward=30)
+        assert all(math.isnan(v) for v in out)
+
+    def test_failed_prophet_not_blended_recorded_or_published(self, monkeypatch):
+        monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", True)
+        monkeypatch.setattr(forecasting_engine, "Prophet", self._FailingProphet, raising=False)
+        tracker = mock.MagicMock()
+        tracker.get_skill_weights.return_value = {}
+        tracker.naive_gate_stats.return_value = {"by_horizon": {}, "reason": "no_data"}
+        eng = ForecastingEngine()
+        eng._tracker = tracker
+        blended_inputs = []
+        real_blend = ForecastingEngine._blend_with_skill
+
+        def _spy(model_forecasts, *a, **k):
+            blended_inputs.append(dict(model_forecasts))
+            return real_blend(model_forecasts, *a, **k)
+
+        monkeypatch.setattr(eng, "_blend_with_skill", _spy)
+        history = _price_series(90, seed=6)
+        out = eng.generate_forecast(
+            pd.Series({"sector": "Technology", "Symbol": "AAPL"}),
+            current_price=float(history.iloc[-1]), history_series=history,
+        )
+        assert len(blended_inputs) == 4
+        assert all("prophet" not in m for m in blended_inputs)
+        assert tracker.record_forecasts.call_count == 4
+        for call in tracker.record_forecasts.call_args_list:
+            assert "prophet" not in call.args[2]
+        assert "Forecast_30_Prophet" not in out
+        assert out["Forecast_30"] > 0 and out["Forecast_30_Is_Fallback"] is False
+
+
+class TestImportHasNoGlobalSideEffects:
+    def test_no_module_level_filterwarnings_or_basicconfig(self):
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(forecasting_engine))
+        bad = []
+        for node in tree.body:  # module level only
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                fn = node.value.func
+                if isinstance(fn, ast.Attribute) and fn.attr in {"filterwarnings", "simplefilter", "basicConfig"}:
+                    bad.append(fn.attr)
+        assert bad == []
+
+    def test_import_adds_no_blanket_ignore_filter_or_root_handler(self):
+        """Fresh interpreter: pre-import the third-party deps (they add their
+        own narrow filters), then import forecasting_engine and check it adds
+        no catch-all 'ignore' filter and no root-logger handler."""
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        code = (
+            "import warnings, logging\n"
+            "import numpy, pandas, sklearn.preprocessing\n"
+            "import statsmodels.tsa.arima.model, statsmodels.tsa.holtwinters\n"
+            "try:\n    import prophet\nexcept Exception:\n    pass\n"
+            "import settings\n"
+            "before = list(warnings.filters); handlers = list(logging.getLogger().handlers)\n"
+            "import forecasting_engine\n"
+            "new = [f for f in warnings.filters if f not in before]\n"
+            "blanket = [f for f in new if f[0] == 'ignore' and f[1] is None and f[2] is Warning and f[3] is None]\n"
+            "assert not blanket, blanket\n"
+            "assert logging.getLogger().handlers == handlers\n"
+            "print('OK')\n"
+        )
+        repo = Path(forecasting_engine.__file__).resolve().parent
+        proc = subprocess.run(
+            [sys.executable, "-c", code], cwd=str(repo), capture_output=True,
+            text=True, timeout=180,
+        )
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        assert "OK" in proc.stdout
+
+    def test_fit_helpers_restore_warning_filters(self, engine):
+        import warnings
+
+        before = list(warnings.filters)
+        history = _price_series(80, seed=4).values
+        engine.forecast_from_arima_fit(engine.run_arima_fit(history), 10)
+        engine.forecast_from_hw_fit(engine.run_holt_winters_fit(history), 10, history)
+        assert list(warnings.filters) == before

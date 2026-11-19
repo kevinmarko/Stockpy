@@ -480,7 +480,12 @@ def test_forecasting_engine_prophet_resilience():
     assert isinstance(yhat, float)
     assert isinstance(lower, float)
     assert isinstance(upper, float)
-    assert lower <= yhat <= upper
+    if math.isnan(yhat):
+        # Prophet unavailable or its fit failed: an honest NaN triple,
+        # never the last price x3 (CONSTRAINT #4).
+        assert math.isnan(lower) and math.isnan(upper)
+    else:
+        assert lower <= yhat <= upper
 
 def test_forecasting_engine_cnn_lstm_slicing_and_fallbacks():
     """
