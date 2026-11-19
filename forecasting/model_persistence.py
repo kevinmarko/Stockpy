@@ -26,7 +26,9 @@ Design goals
 * Callers are responsible for the actual (de)serialization of a specific
   object type (``pickle.dump``/``pickle.load`` for scalers/Prophet models,
   ``model.save()``/``tf.keras.models.load_model()`` for Keras models) --
-  this module only owns path construction and the staleness decision.
+  this module only owns path construction, the staleness decision and a
+  small JSON metadata sidecar (``write_metadata``/``read_metadata``) a caller
+  can stamp with the conventions an artifact was built under.
 """
 
 from __future__ import annotations
@@ -89,3 +91,48 @@ def touch(path: Path) -> None:
         path.touch(exist_ok=True)
     except OSError as exc:  # noqa: BLE001
         logger.debug("touch() failed for %s: %s", path, exc)
+
+
+def write_metadata(path: Path, metadata: dict) -> bool:
+    """Atomically write a JSON metadata sidecar (temp file + ``os.replace``).
+
+    Returns False instead of raising on any failure -- the caller treats an
+    unwritten stamp as "cache not reusable", so the next cycle refits.
+    """
+    import json
+    import os
+    import tempfile
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(metadata, f, sort_keys=True)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True
+    except Exception as exc:  # noqa: BLE001 - dead-letter, never raise into the forecast path
+        logger.debug("write_metadata() failed for %s: %s", path, exc)
+        return False
+
+
+def read_metadata(path: Path) -> Optional[dict]:
+    """Read a JSON metadata sidecar; ``None`` when missing, unreadable or not
+    a JSON object (the caller treats that as a stale cache and refits)."""
+    import json
+
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # noqa: BLE001 - dead-letter, never raise into the forecast path
+        logger.debug("read_metadata() failed for %s: %s", path, exc)
+        return None

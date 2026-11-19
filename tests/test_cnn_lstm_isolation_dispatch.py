@@ -101,6 +101,66 @@ class TestFreshFitIsolationDispatch:
         assert save_path is not None
         assert "ISOTEST" in str(save_path) or "cnn_lstm" in str(save_path)
 
+    def test_worker_no_validation_fit_is_logged_at_info_by_the_parent(self, engine, caplog):
+        """The worker process's logging is unconfigured, so when it reports
+        validated=False (purge impossible) the parent logs it at INFO -- and
+        nothing mentions the old leaking fallback."""
+        import logging
+        fake_result = {"pred_scaled": [0.5, 0.5, 0.5, 0.5], "saved": False, "validated": False}
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"), \
+             mock.patch("settings.settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED", True), \
+             mock.patch("cnn_lstm_process_pool.run_in_subprocess", return_value=fake_result):
+            engine.run_cnn_lstm_forecast(_bars_df(277), horizons=(10, 30, 60, 90), ticker="LIVE")
+
+        infos = [r for r in caplog.records if r.levelno == logging.INFO]
+        assert any("trained without validation data" in r.getMessage() for r in infos)
+        assert not any("accepting lookahead leak" in r.getMessage() for r in caplog.records)
+
+    def test_isolated_save_writes_the_cache_stamp_last(self, engine, tmp_path, monkeypatch):
+        """After an isolated fit+save the metadata sidecar carries the
+        current scaling-convention stamp, so the next cycle can reuse it."""
+        from forecasting import model_persistence as mp
+        monkeypatch.setattr(mp, "MODELS_DIR", tmp_path / "forecast_cache")
+        horizons = (10, 30, 60, 90)
+        fake_result = {"pred_scaled": [0.5, 0.5, 0.5, 0.5], "saved": True, "validated": False}
+
+        with mock.patch("settings.settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED", True), \
+             mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
+             mock.patch("cnn_lstm_process_pool.run_in_subprocess", return_value=fake_result):
+            engine.run_cnn_lstm_forecast(_bars_df(340), horizons=horizons, ticker="STAMP")
+
+        meta = mp.read_metadata(mp.artifact_path("cnn_lstm", "STAMP", "_meta.json"))
+        assert meta == engine._cnn_lstm_cache_stamp(
+            engine._cnn_lstm_walkforward_enabled(), horizons
+        )
+        assert meta["scaling_convention_version"] == ForecastingEngine.LSTM_CACHE_SCALING_VERSION
+
+    def test_partial_save_leaves_no_valid_stamp(self, engine, tmp_path, monkeypatch):
+        """The worker overwrites the .keras before the parent saves the
+        scalers. If a scaler save then fails, an OLD valid stamp must not
+        survive to pair the new model with old scalers on the next load."""
+        from forecasting import model_persistence as mp
+        monkeypatch.setattr(mp, "MODELS_DIR", tmp_path / "forecast_cache")
+        horizons = (10, 30, 60, 90)
+        meta_path = mp.artifact_path("cnn_lstm", "PARTIAL", "_meta.json")
+        mp.write_metadata(
+            meta_path,
+            engine._cnn_lstm_cache_stamp(engine._cnn_lstm_walkforward_enabled(), horizons),
+        )
+        fake_result = {"pred_scaled": [0.5, 0.5, 0.5, 0.5], "saved": True, "validated": False}
+
+        with mock.patch("settings.settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED", True), \
+             mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
+             mock.patch("cnn_lstm_process_pool.run_in_subprocess", return_value=fake_result), \
+             mock.patch("pickle.dump", side_effect=OSError("disk full")):
+            result = engine.run_cnn_lstm_forecast(_bars_df(340), horizons=horizons, ticker="PARTIAL")
+
+        assert set(result) == set(horizons)  # the save failure never fails the forecast
+        stored = mp.read_metadata(meta_path)
+        assert ForecastingEngine._cnn_lstm_cache_stamp_mismatch(
+            stored, engine._cnn_lstm_cache_stamp(engine._cnn_lstm_walkforward_enabled(), horizons)
+        ) is not None
+
     def test_subprocess_failure_degrades_to_nan_result(self, engine):
         """Timeout / BrokenWorkerPool / a real training exception inside the
         worker must never crash the pipeline -- CONSTRAINT #6 -- and must
@@ -214,6 +274,11 @@ class TestCachedModelIsolationDispatch:
             pickle.dump(scaler_y, f)
         for p in (keras_path, scaler_x_path, scaler_y_path):
             mp.touch(p)
+        # A reusable cache must carry the current scaling-convention stamp.
+        mp.write_metadata(
+            mp.artifact_path("cnn_lstm", "AAPL", "_meta.json"),
+            engine._cnn_lstm_cache_stamp(engine._cnn_lstm_walkforward_enabled(), horizons),
+        )
 
         fake_result = {"pred_scaled": [0.5, 0.5, 0.5, 0.5]}
         with mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \

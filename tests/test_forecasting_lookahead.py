@@ -371,41 +371,111 @@ class TestPurgedTrainValSplit:
         )
         assert len(X_val) == 20
 
-    def test_degenerate_small_input_falls_back_without_raising(self):
-        """When there isn't enough data to both purge and keep a non-empty
-        training set, degrade to the unpurged split rather than raising or
-        returning an empty training set."""
-        lookback = 60
-        max_h = 30
-        n_samples = 5
+    @pytest.mark.parametrize("n_samples", [5, 107, 170])
+    def test_impossible_purge_trains_on_all_windows_without_validation(self, n_samples, caplog):
+        """When the embargo (lookback - 1 + max_h) leaves no training window
+        -- 107 windows is the live ~256-row refit -- the split must return
+        every window as training data and an EMPTY validation set. It must
+        never fall back to an unpurged (leaking) split."""
+        import logging
+        lookback, max_h = 60, 90
+        X_seq = np.arange(n_samples, dtype=float).reshape(-1, 1, 1).repeat(lookback, axis=1)
+        Y_seq = np.arange(n_samples, dtype=float).reshape(-1, 1)
+
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"):
+            X_tr, Y_tr, X_val, Y_val = ForecastingEngine.purged_train_val_split(
+                X_seq, Y_seq, lookback, max_h
+            )
+        np.testing.assert_array_equal(X_tr, X_seq)
+        np.testing.assert_array_equal(Y_tr, Y_seq)
+        assert len(X_val) == 0 and len(Y_val) == 0
+        assert X_val.shape[1:] == X_seq.shape[1:] and Y_val.shape[1:] == Y_seq.shape[1:]
+        assert not any("accepting lookahead leak" in r.getMessage() for r in caplog.records)
+        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+        assert any(
+            r.levelno == logging.INFO and "without validation data" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_smallest_possible_purge_is_kept(self):
+        """One window above the impossibility threshold the purged split is
+        still used -- the no-validation path is only for when it can't be."""
+        lookback, max_h = 60, 90
+        embargo = lookback - 1 + max_h
+        # n - round(0.2 n) - embargo >= 1  ->  n = 187 is the first size that works
+        n_samples = 187
+        assert ForecastingEngine.purged_train_val_split(
+            np.zeros((186, lookback, 1)), np.zeros((186, 1)), lookback, max_h
+        )[2].shape[0] == 0
         X_seq = np.zeros((n_samples, lookback, 1))
         Y_seq = np.zeros((n_samples, 1))
+        X_tr, _, X_val, _ = ForecastingEngine.purged_train_val_split(X_seq, Y_seq, lookback, max_h)
+        assert len(X_val) == round(0.2 * n_samples)
+        assert len(X_tr) == n_samples - len(X_val) - embargo >= 1
 
-        X_tr, Y_tr, X_val, Y_val = ForecastingEngine.purged_train_val_split(
-            X_seq, Y_seq, lookback, max_h
-        )
-        assert len(X_tr) > 0
-        assert len(X_val) > 0
-        assert len(X_tr) + len(X_val) <= n_samples
-
-    def test_run_cnn_lstm_forecast_uses_validation_data_not_validation_split(self, sine_wave_data):
-        """The in-process training path must call model.fit with an explicit
-        purged validation_data=(...), never the unpurged validation_split
-        kwarg."""
+    def test_run_cnn_lstm_forecast_uses_validation_data_not_validation_split(self):
+        """When a purged split is possible (a long history), the in-process
+        training path must call model.fit with an explicit purged
+        validation_data=(...) and val_loss early stopping, never the
+        unpurged validation_split kwarg."""
+        import cnn_lstm_worker
         engine = ForecastingEngine()
         horizons = (10, 30, 60, 90)
-
-        forecasts = engine.run_cnn_lstm_forecast(sine_wave_data, horizons=horizons)
-        assert isinstance(forecasts, dict) and len(forecasts) == len(horizons)
+        history = _trending_history(520)
 
         fit_mock = forecasting_engine.Sequential.return_value.fit
+        fit_mock.reset_mock()
+        forecasts = engine.run_cnn_lstm_forecast(history, horizons=horizons)
+        assert isinstance(forecasts, dict) and len(forecasts) == len(horizons)
+
         assert fit_mock.called, "model.fit was never called"
-        _, fit_kwargs = fit_mock.call_args
+        fit_args, fit_kwargs = fit_mock.call_args
         assert "validation_data" in fit_kwargs, (
             "run_cnn_lstm_forecast must pass a purged validation_data=(...) "
             "split, not rely on Keras's unpurged validation_split kwarg"
         )
         assert "validation_split" not in fit_kwargs
+        assert len(fit_kwargs["validation_data"][0]) > 0
+        assert fit_kwargs["epochs"] == cnn_lstm_worker.CNN_LSTM_EPOCHS
+        es_kwargs = sys.modules["tensorflow.keras.callbacks"].EarlyStopping.call_args.kwargs
+        assert es_kwargs["monitor"] == "val_loss"
+        assert es_kwargs["restore_best_weights"] is True
+
+    def test_live_size_refit_trains_without_validation_and_never_leaks(self, caplog):
+        """The live ~256-feature-row refit (~107 windows) cannot be purged:
+        model.fit must get every window, NO validation_data, the fixed
+        no-validation epoch cap shared with the subprocess worker, and early
+        stopping on the training loss -- and nothing may log the old
+        'accepting lookahead leak' fallback."""
+        import logging
+        import cnn_lstm_worker
+        engine = ForecastingEngine()
+        history = _trending_history(277)
+
+        fit_mock = forecasting_engine.Sequential.return_value.fit
+        fit_mock.reset_mock()
+        captured = {}
+        orig = ForecastingEngine.purged_train_val_split
+
+        def spy(X_seq, Y_seq, lookback, max_h, val_fraction=0.2):
+            captured["n_windows"] = len(X_seq)
+            return orig(X_seq, Y_seq, lookback, max_h, val_fraction)
+
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"), \
+             patch.object(ForecastingEngine, "purged_train_val_split", staticmethod(spy)):
+            forecasts = engine.run_cnn_lstm_forecast(history, horizons=(10, 30, 60, 90))
+
+        assert all(np.isfinite(v) for v in forecasts.values())
+        assert fit_mock.call_count == 1
+        fit_args, fit_kwargs = fit_mock.call_args
+        assert "validation_data" not in fit_kwargs
+        assert "validation_split" not in fit_kwargs
+        assert len(fit_args[0]) == captured["n_windows"]
+        assert fit_kwargs["epochs"] == cnn_lstm_worker.CNN_LSTM_NO_VAL_EPOCHS
+        assert fit_kwargs["batch_size"] == cnn_lstm_worker.CNN_LSTM_BATCH_SIZE
+        es_kwargs = sys.modules["tensorflow.keras.callbacks"].EarlyStopping.call_args.kwargs
+        assert es_kwargs["monitor"] == "loss"
+        assert not any("accepting lookahead leak" in r.getMessage() for r in caplog.records)
 
 
 # =============================================================================
@@ -684,7 +754,10 @@ class TestLiveSizedHistory:
         assert out_a == out_b
         np.testing.assert_array_equal(fa[0], fb[0])
         np.testing.assert_array_equal(fa[1], fb[1])
-        np.testing.assert_array_equal(fka["validation_data"][0], fkb["validation_data"][0])
+        # At this size (~111 windows) a purged split is impossible, so both
+        # runs train on every window with no validation data at all.
+        assert "validation_data" not in fka and "validation_data" not in fkb
+        assert fka == fkb
         np.testing.assert_array_equal(wa, wb)
 
 
