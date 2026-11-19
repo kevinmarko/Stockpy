@@ -512,12 +512,12 @@ HTML_REPORT_TEMPLATE = """
         <div class="summary-band">
             <div class="summary-tile">
                 <div class="label">Total Equity</div>
-                <div class="value">${{ "{:,.0f}".format(account_summary.total_equity) }}</div>
+                <div class="value">{{ "—" if account_summary.total_equity is none else "$" ~ "{:,.0f}".format(account_summary.total_equity) }}</div>
                 <div class="sub">{{ account_summary.num_positions }} position(s) held</div>
             </div>
             <div class="summary-tile">
                 <div class="label">Buying Power</div>
-                <div class="value">${{ "{:,.0f}".format(account_summary.buying_power) }}</div>
+                <div class="value">{{ "—" if account_summary.buying_power is none else "$" ~ "{:,.0f}".format(account_summary.buying_power) }}</div>
                 <div class="sub">Unallocated cash</div>
             </div>
             <div class="summary-tile">
@@ -529,7 +529,7 @@ HTML_REPORT_TEMPLATE = """
             </div>
             <div class="summary-tile">
                 <div class="label">Dividends Received</div>
-                <div class="value">${{ "{:,.0f}".format(account_summary.total_dividends) }}</div>
+                <div class="value">{{ "—" if account_summary.total_dividends is none else "$" ~ "{:,.0f}".format(account_summary.total_dividends) }}</div>
                 <div class="sub">Paid + reinvested</div>
             </div>
             <div class="summary-tile">

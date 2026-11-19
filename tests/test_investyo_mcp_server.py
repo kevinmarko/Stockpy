@@ -1689,6 +1689,28 @@ class TestGetRobinhoodAccountSnapshot:
         assert "unavailable" in result
         assert "-100" not in result
 
+    def test_unknown_account_totals_and_avg_cost_render_unavailable(self, monkeypatch):
+        """CONSTRAINT #4: None equity / buying power / dividends / avg cost
+        render "unavailable" instead of raising on a None money format."""
+        import data.robinhood_portfolio as rhp
+
+        snap = self._snapshot(positions={"AAPL": self._position(average_cost=None)})
+        import dataclasses
+
+        snap = dataclasses.replace(
+            snap, total_equity=None, buying_power=None, total_dividends=None
+        )
+        monkeypatch.setattr(rhp, "fetch_account_snapshot", lambda *a, **k: snap)
+
+        result = srv.get_robinhood_account_snapshot()
+
+        assert "- **Total equity**: unavailable" in result
+        assert "- **Buying power**: unavailable" in result
+        assert "- **Total dividends received**: unavailable" in result
+        assert "AAPL" in result
+        assert "$0.00" not in result
+        assert "$None" not in result
+
     def test_stale_snapshot_is_flagged(self, monkeypatch):
         import data.robinhood_portfolio as rhp
 

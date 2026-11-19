@@ -146,6 +146,22 @@ class TestHoldingsAndRationale:
         assert "1 SELL" in html
 
 
+class TestAccountSummaryUnknownTotals:
+    def test_none_totals_render_dash_not_dollar_zero_or_crash(
+        self, tmp_path, advisory_rows, account_summary
+    ):
+        summary = dict(account_summary)
+        summary.update(total_equity=None, buying_power=None, total_dividends=None)
+        html = _render(tmp_path, advisory_rows, account_summary=summary)
+        assert "Total Equity" in html
+        assert "$None" not in html
+        assert "$0<" not in html
+        for label in ("Total Equity", "Buying Power", "Dividends Received"):
+            tail = html.split(label, 1)[1]
+            value = tail.split('<div class="value">', 1)[1].split("</div>", 1)[0].strip()
+            assert value == "\u2014", (label, value)
+
+
 # ---------------------------------------------------------------------------
 # Backward compatibility with main_orchestrator.py's wide schema
 # ---------------------------------------------------------------------------

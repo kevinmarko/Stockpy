@@ -1428,9 +1428,19 @@ class HistoricalStore:
             positions: Dict[str, "PortfolioPosition"] = {}
             for row in pos_rows:
                 sym, qty, avg_cost, current_price, market_value, unrealized_pl, divs, name = row
-                qty = qty or 0.0
-                avg_cost = avg_cost or 0.0
-                cost_basis = qty * avg_cost
+                if qty is None:
+                    # Same rule as the live fetch: a holding with no share
+                    # count stays in the dict as 0 shares ("not held"), so the
+                    # symbol stays tracked (data/portfolio_sync.py keys off
+                    # these keys); logged so it isn't silent.
+                    logger.warning(
+                        "HistoricalStore: stored position %s has NULL qty; "
+                        "read as 0 shares (not held).", sym,
+                    )
+                    qty = 0.0
+                # NULL avg_cost stays None (unknown), never a fabricated 0.0
+                # "$0.00 avg cost" (CONSTRAINT #4); no basis -> no P&L below.
+                cost_basis = qty * avg_cost if avg_cost is not None else None
                 # CONSTRAINT #4: an unpriced position stays unpriced. NULL
                 # (and a legacy 0.0 price written before the fix, which was
                 # always the `price or 0.0` stand-in) -> all four value
@@ -1456,11 +1466,14 @@ class HistoricalStore:
                 )
 
             fetched_at = datetime.fromisoformat(fetched_at_str)
+            # NULL columns stay None (unknown), never `or 0.0`: a missing
+            # equity is not a $0 equity (CONSTRAINT #4). A stored real 0.0 is
+            # returned as 0.0.
             return AccountSnapshot(
                 positions=positions,
-                buying_power=buying_power or 0.0,
-                total_equity=total_equity or 0.0,
-                total_dividends=total_dividends or 0.0,
+                buying_power=buying_power,
+                total_equity=total_equity,
+                total_dividends=total_dividends,
                 fetched_at=fetched_at,
             )
 

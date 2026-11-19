@@ -671,7 +671,11 @@ def build_sync_report(
         pos = positions_map.get(sym)
         held = pos is not None
         qty = float(getattr(pos, "quantity", 0.0) or 0.0) if held else 0.0
-        avg = float(getattr(pos, "average_cost", float("nan"))) if held else float("nan")
+        # average_cost is None when unknown (data/robinhood_portfolio.py);
+        # NaN is this module's "no average cost" (see held_total_equity), and
+        # float(None) would raise inside the per-symbol loop.
+        raw_avg = getattr(pos, "average_cost", None) if held else None
+        avg = float(raw_avg) if raw_avg is not None else float("nan")
 
         if sym in probes:
             probe = probes[sym]

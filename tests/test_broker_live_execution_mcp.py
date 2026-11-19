@@ -670,3 +670,24 @@ def test_get_broker_uses_fmp_paper_when_not_going_live():
         broker = _get_broker()
 
     assert isinstance(broker, FMPPaperBroker)
+
+
+def test_get_live_positions_unknown_account_totals_are_null_not_a_crash():
+    """total_equity / buying_power are None when the account figure is unknown
+    (CONSTRAINT #4). float(None) used to raise and fail the whole read; both the
+    empty-positions and populated branches must report JSON null."""
+    for positions in ({}, _real_multi_position_snapshot().positions):
+        snapshot = RHAccountSnapshot(
+            positions=positions,
+            buying_power=None,
+            total_equity=None,
+            total_dividends=None,
+            fetched_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+        )
+        with patch("data.historical_store.HistoricalStore") as mock_store:
+            mock_store.return_value.latest_account_snapshot.return_value = snapshot
+            data = json.loads(get_live_positions())
+
+        assert data["status"] == "success"
+        assert data["total_equity"] is None
+        assert data["buying_power"] is None

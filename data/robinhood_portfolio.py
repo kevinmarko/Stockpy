@@ -106,13 +106,18 @@ class PortfolioPosition:
     are ``None`` when Robinhood returned no usable price for the holding (an
     unpriced position, CONSTRAINT #4) -- never 0.0, which made the P&L read
     -100 %. ``unrealized_pl``/``unrealized_pl_pct`` are also ``None`` when
-    the cost basis is 0 or less (no real average cost to measure against).
-    Consumers must treat ``None`` as "unpriced", not as zero.
+    the cost basis is unknown or 0 or less (no real average cost to measure
+    against). Consumers must treat ``None`` as "unpriced", not as zero.
+
+    ``average_cost`` is ``None`` when Robinhood (or the stored row) gave no
+    average cost -- never a fabricated ``0.0`` shown as "$0.00 avg cost".
+    ``quantity`` is always a real number: a holding whose share count is
+    unknown is skipped (and logged) rather than built with 0 shares.
     """
 
     symbol: str
     quantity: float
-    average_cost: float        # per-share average cost basis
+    average_cost: Optional[float]  # per-share average cost basis; None = unknown
     current_price: Optional[float]      # last known price from build_holdings; None = unpriced
     market_value: Optional[float]       # qty * current_price (or RH's equity field); None = unpriced
     unrealized_pl: Optional[float]      # market_value - (qty * average_cost); None = unpriced/no basis
@@ -145,7 +150,7 @@ class PortfolioPosition:
         return cls(
             symbol=str(d["symbol"]),
             quantity=float(d["quantity"]),
-            average_cost=float(d["average_cost"]),
+            average_cost=_opt_float(d["average_cost"]),
             current_price=_opt_float(d.get("current_price")),
             market_value=_opt_float(d.get("market_value")),
             unrealized_pl=_opt_float(d.get("unrealized_pl")),
@@ -168,22 +173,25 @@ def _opt_float(value: Any) -> Optional[float]:
 
 
 def position_values(
-    qty: float, avg_cost: float, price: Any, rh_equity: Any = None
+    qty: float, avg_cost: Optional[float], price: Any, rh_equity: Any = None
 ) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
     """``(current_price, market_value, unrealized_pl, unrealized_pl_pct)`` for
     one holding, honest about gaps (CONSTRAINT #4).
 
     A missing or non-positive ``price`` makes all four ``None`` (the old
-    ``price or 0.0`` gave market_value 0 and a fabricated -100 % P&L). A cost
-    basis of 0 or less makes the two P&L fields ``None`` (no real basis to
-    measure against). ``rh_equity`` (Robinhood's own pre-computed equity) is
-    preferred for market_value when it is a finite positive number.
+    ``price or 0.0`` gave market_value 0 and a fabricated -100 % P&L). An
+    unknown (``None``) average cost, or a cost basis of 0 or less, makes the
+    two P&L fields ``None`` (no real basis to measure against). ``rh_equity``
+    (Robinhood's own pre-computed equity) is preferred for market_value when
+    it is a finite positive number.
     """
     current_price = _opt_float(price)
     if current_price is None or current_price <= 0.0:
         return None, None, None, None
     equity = _opt_float(rh_equity)
     market_value = equity if equity is not None and equity > 0.0 else qty * current_price
+    if avg_cost is None:
+        return current_price, market_value, None, None
     cost_basis = qty * avg_cost
     if not math.isfinite(cost_basis) or cost_basis <= 0.0:
         return current_price, market_value, None, None
@@ -197,13 +205,19 @@ class AccountSnapshot:
 
     ``fetched_at`` is always UTC-aware (``datetime.now(timezone.utc)``).
     Monetary fields are in USD.
+
+    ``buying_power``/``total_equity``/``total_dividends`` are ``None`` when
+    the value is unknown -- Robinhood's response lacked the field, or a stored
+    row holds NULL (CONSTRAINT #4). ``None`` never means zero: a reader must
+    show it as unavailable, or fail closed (e.g. ``execution/queue_builder``
+    sizes no BUY against an unknown equity), never treat it as $0.
     """
 
-    positions: dict          # symbol (str) -> PortfolioPosition
-    buying_power: float      # unallocated cash available to trade
-    total_equity: float      # portfolio equity at time of snapshot
-    total_dividends: float   # sum of all paid + reinvested dividends across symbols
-    fetched_at: datetime     # UTC-aware timestamp of the live fetch
+    positions: dict                    # symbol (str) -> PortfolioPosition
+    buying_power: Optional[float]      # unallocated cash available to trade; None = unknown
+    total_equity: Optional[float]      # portfolio equity at time of snapshot; None = unknown
+    total_dividends: Optional[float]   # paid + reinvested dividends across symbols; None = unknown
+    fetched_at: datetime               # UTC-aware timestamp of the live fetch
 
     # ---- freshness helpers ----
 
@@ -242,9 +256,12 @@ class AccountSnapshot:
         }
         return cls(
             positions=positions,
-            buying_power=float(d["buying_power"]),
-            total_equity=float(d["total_equity"]),
-            total_dividends=float(d["total_dividends"]),
+            # A key that is present but null (an unknown value) stays None; a
+            # MISSING key still raises KeyError, so a malformed cache file
+            # keeps reading as a cache failure rather than a valid snapshot.
+            buying_power=_opt_float(d["buying_power"]),
+            total_equity=_opt_float(d["total_equity"]),
+            total_dividends=_opt_float(d["total_dividends"]),
             # fromisoformat preserves the tz-offset stored by isoformat()
             fetched_at=datetime.fromisoformat(d["fetched_at"]),
         )
@@ -450,18 +467,28 @@ def _fetch_live_snapshot() -> AccountSnapshot:
             "power reading."
         )
 
-    equity_str: str = (
+    # The fallback order is unchanged (first present, non-empty field wins).
+    # What changed: when NO field gives a number, the value is None (unknown),
+    # never the old `or "0"` stand-in that read as a real $0 (CONSTRAINT #4).
+    # A genuine "0.0000" from Robinhood still parses to 0.0.
+    total_equity = _opt_float(
         portfolio_profile.get("equity")
         or portfolio_profile.get("extended_hours_equity")
-        or "0"
     )
-    buying_power_str: str = (
+    buying_power = _opt_float(
         account_profile.get("buying_power")
         or account_profile.get("cash")
-        or "0"
     )
-    total_equity = float(equity_str or 0.0)
-    buying_power = float(buying_power_str or 0.0)
+    if total_equity is None:
+        logger.warning(
+            "Robinhood portfolio profile has no usable equity / "
+            "extended_hours_equity; total_equity stored as unknown (None)."
+        )
+    if buying_power is None:
+        logger.warning(
+            "Robinhood account profile has no usable buying_power / cash; "
+            "buying_power stored as unknown (None)."
+        )
 
     # ------------------------------------------------------------------ #
     # Build per-symbol PortfolioPosition objects.
@@ -470,8 +497,25 @@ def _fetch_live_snapshot() -> AccountSnapshot:
     positions: dict[str, PortfolioPosition] = {}
     for symbol, data in holdings.items():
         try:
-            qty = float(data.get("quantity") or 0.0)
-            avg_cost = float(data.get("average_buy_price") or 0.0)
+            raw_qty = data.get("quantity")
+            if raw_qty is None or raw_qty == "":
+                # Kept as a 0-share position, NOT skipped: the tracked
+                # universe and the "held now" / recently-closed logic in
+                # data/portfolio_sync.py key off this dict, so dropping the
+                # holding would untrack the symbol and could record a fake
+                # close. 0 shares reads as "not held" to engine/advisory
+                # (quantity > 0), the safe direction. Logged so it isn't
+                # silent. (An unparseable quantity still raises below and the
+                # holding is skipped, as before.)
+                logger.warning(
+                    "Position %s: Robinhood gave no quantity; kept as 0 shares "
+                    "(not held) so the symbol stays tracked.",
+                    symbol,
+                )
+            qty = float(raw_qty or 0.0)
+            # None (not 0.0) when Robinhood gave no average cost: shown as
+            # unknown, and position_values() then reports no P&L.
+            avg_cost = _opt_float(data.get("average_buy_price"))
             # Robinhood's pre-computed equity is used for market_value when
             # available, else qty * price. No usable price -> all four value
             # fields None (unpriced), never 0.0 (see position_values).
@@ -504,10 +548,10 @@ def _fetch_live_snapshot() -> AccountSnapshot:
         fetched_at=datetime.now(timezone.utc),
     )
     logger.info(
-        "Live Robinhood snapshot fetched: %d positions, equity=%.2f, buying_power=%.2f",
+        "Live Robinhood snapshot fetched: %d positions, equity=%s, buying_power=%s",
         len(positions),
-        total_equity,
-        buying_power,
+        "unknown" if total_equity is None else f"{total_equity:.2f}",
+        "unknown" if buying_power is None else f"{buying_power:.2f}",
     )
     return snapshot
 

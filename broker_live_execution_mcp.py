@@ -307,12 +307,17 @@ def get_live_positions() -> str:
         if snapshot is None:
             return json.dumps({"status": "error", "message": "No account snapshot available."})
 
+        # Unknown account figures / unpriced holdings are None (never a fake
+        # 0.0) -- pass them through as JSON null rather than crashing on float(None).
+        def _opt(v):
+            return None if v is None else float(v)
+
         positions = getattr(snapshot, "positions", {}) or {}
         if not positions:
             return json.dumps({
                 "status": "success",
-                "total_equity": float(snapshot.total_equity),
-                "buying_power": float(snapshot.buying_power),
+                "total_equity": _opt(snapshot.total_equity),
+                "buying_power": _opt(snapshot.buying_power),
                 "positions": [],
             })
 
@@ -320,11 +325,7 @@ def get_live_positions() -> str:
         # AccountSnapshot.positions is dict[symbol -> PortfolioPosition] --
         # iterate .values(), not the dict itself (which yields string keys).
         # market_value / unrealized_pl are None for an unpriced holding
-        # (data/robinhood_portfolio.py::position_values) -- pass that through
-        # as null rather than crashing the whole read on float(None).
-        def _opt(v):
-            return None if v is None else float(v)
-
+        # (data/robinhood_portfolio.py::position_values).
         for p in positions.values():
             pos_list.append({
                 "symbol": p.symbol,
@@ -335,8 +336,8 @@ def get_live_positions() -> str:
 
         return json.dumps({
             "status": "success",
-            "total_equity": float(snapshot.total_equity),
-            "buying_power": float(snapshot.buying_power),
+            "total_equity": _opt(snapshot.total_equity),
+            "buying_power": _opt(snapshot.buying_power),
             "positions": pos_list
         }, indent=2)
     except Exception as e:

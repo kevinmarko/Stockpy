@@ -1,6 +1,6 @@
 # Known issue (2026-08-24): Robinhood live snapshot fabricated $0 equity/buying-power on a swallowed robin_stocks API failure
 
-**Status: fixed.** Branch `fix-rh-snapshot-fabrication`.
+**Status: fixed.** Branch `fix-rh-snapshot-fabrication`; residual paths closed 2026-11-19 (see "Follow-up" at the end).
 
 ## What happened
 
@@ -177,3 +177,53 @@ test.
   signal than emptiness alone (e.g. retrying `build_holdings()` once before
   giving up, or reading Robinhood's raw HTTP status rather than
   `robin_stocks`' already-swallowed result) — out of scope for this change.
+
+## Follow-up (2026-11-19): the residual missing-field path and the DB reader
+
+The fix above raises on an **empty** profile. Two smaller paths still made a
+fake `0.0`, and both are now closed:
+
+1. **A non-empty profile missing the field.** `equity … or "0"` and
+   `buying_power … or "0"` still turned a profile that lacked both fields of
+   its fallback chain into a real-looking `$0`. The chains are unchanged
+   (first present, non-empty field wins), but no parsable field now gives
+   `None` plus a WARNING. A genuine `"0.0000"` still parses to `0.0`.
+   `average_buy_price` likewise gives `average_cost=None`, not `0.0`.
+2. **`HistoricalStore.latest_account_snapshot()`** read NULL
+   `buying_power`/`total_equity`/`total_dividends` and NULL `avg_cost` with
+   `or 0.0`. They are now passed through as `None`.
+
+To allow this, `AccountSnapshot.buying_power/total_equity/total_dividends`
+and `PortfolioPosition.average_cost` are now `Optional[float]`, where `None`
+means unknown and never zero. Readers that formatted or `float()`-ed these
+fields were made `None`-safe:
+- `investyo_mcp_server.py` shows "unavailable";
+- `broker_live_execution_mcp.py` emits `null`;
+- the HTML report shows "—";
+- `data/portfolio_sync.py::build_sync_report` reads it as NaN. It used to
+  call `float(None)` and would have broken the tracked-universe sync.
+
+The execution readers (`execution/queue_builder.py`, `execution/compose.py`)
+already coerce an unknown equity to "no BUY intent", so they fail closed
+with no change.
+
+**Deliberately unchanged: a missing `quantity` still reads as 0 shares, now
+with a WARNING.** Dropping the holding instead would remove the symbol from
+the tracked universe and from the "held now" set that
+`data/portfolio_sync.py` builds from the position keys, which could record a
+fake close. 0 shares means "not held" to `engine/advisory.py`, the safe
+direction. An unparseable quantity still skips the holding, as before.
+
+Still open (pre-existing, separate):
+- `r.get_dividends() or []` reads a swallowed dividends failure as $0
+  dividends. robin_stocks gives no signal to tell that apart from "no
+  dividends".
+- `dto_models.RobinhoodPositionDTO._to_float` defaults `None` to `0.0`
+  for every DTO field.
+
+Tests:
+- `tests/test_account_snapshot_null_fields.py`;
+- the `None`-reader tests in `tests/test_investyo_mcp_server.py`,
+  `tests/test_broker_live_execution_mcp.py`, `tests/test_html_report.py`
+  and `tests/test_portfolio_sync.py`;
+- `webapp/src/screens/Portfolio.test.tsx`.
