@@ -464,7 +464,10 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
     """
     path = pathlib.Path(__file__).resolve().parent.parent / "pilots" / f"{module_name}.py"
     roots = _import_roots(path.read_text(encoding="utf-8"))
-    allowed = {"__future__", "json", "logging", "math", "pathlib", "typing", "settings"}
+    # numeric_utils: the shared finite-number coercion helpers (safe_float /
+    # finite_or_none / finite_or_nan), a stdlib-only leaf (math + typing), so
+    # importing it keeps a read helper exactly as light as its own copy did.
+    allowed = {"__future__", "json", "logging", "math", "pathlib", "typing", "settings", "numeric_utils"}
     if module_name == "strategy_matrix":
         # Backlog item #13a's inline sha256+mtime version fingerprint —
         # stdlib only, deliberately NOT shared.strategy_registry (see this
@@ -680,3 +683,10 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
     assert roots <= allowed, f"pilots/{module_name}.py imports outside the allowlist: {roots - allowed}"
 
 
+
+
+def test_numeric_utils_stays_a_stdlib_only_leaf():
+    """The base allowlist above admits ``numeric_utils`` only because it is a
+    stdlib-only leaf; if it ever imports more, that allowance is a hole."""
+    src = (_PILOTS_DIR.parent / "numeric_utils.py").read_text(encoding="utf-8")
+    assert _import_roots(src) <= {"__future__", "math", "typing"}

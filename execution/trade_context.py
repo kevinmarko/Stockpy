@@ -62,15 +62,7 @@ def _get(row: Any, key: str) -> Any:
         return None
 
 
-def _finite_or_none(value: Any) -> Optional[float]:
-    """Finite float or None. Bools and non-numeric values are None."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
+from numeric_utils import finite_or_none as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _positive_or_none(value: Any) -> Optional[float]:

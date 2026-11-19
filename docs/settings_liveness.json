@@ -1886,7 +1886,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:126",
+        "site": "processing_engine.py:109",
         "via": []
       }
     ],
@@ -2379,9 +2379,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:382",
+        "site": "signals/aggregator.py:375",
         "via": [
-          541
+          534
         ]
       },
       {
@@ -2390,7 +2390,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "signals/aggregator.py:541",
+        "site": "signals/aggregator.py:534",
         "via": []
       }
     ],
@@ -2401,7 +2401,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:127",
+        "site": "processing_engine.py:110",
         "via": []
       }
     ],
@@ -2412,7 +2412,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "processing_engine.py:125",
+        "site": "processing_engine.py:108",
         "via": []
       }
     ],
@@ -2491,9 +2491,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "signals/aggregator.py:380",
+        "site": "signals/aggregator.py:373",
         "via": [
-          541
+          534
         ]
       },
       {
@@ -2502,7 +2502,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "signals/aggregator.py:530",
+        "site": "signals/aggregator.py:523",
         "via": []
       }
     ],

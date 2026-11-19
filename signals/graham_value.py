@@ -30,15 +30,7 @@ from signals.registry import global_registry
 UNAVAILABLE_EXPLANATION = "0pts: Graham value unavailable (EPS or book value not reported)"
 
 
-def _graham_or_nan(value) -> float:
-    """``float(value)`` when finite, else NaN (None/NaN/inf/unparseable)."""
-    if value is None or isinstance(value, bool):
-        return float("nan")
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return float("nan")
-    return f if math.isfinite(f) else float("nan")
+from numeric_utils import finite_or_nan as _graham_or_nan  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 class GrahamValueSignal(SignalModule):

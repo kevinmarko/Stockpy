@@ -458,13 +458,11 @@ class FundamentalDataDTO(BaseDTO):
 
     @staticmethod
     def is_reported(value: Any) -> bool:
-        """True when ``value`` is a measured finite number (not None/NaN/inf)."""
-        if value is None or isinstance(value, bool):
-            return False
-        try:
-            return math.isfinite(float(value))
-        except (TypeError, ValueError):
-            return False
+        """True when ``value`` is a measured finite number (not None/NaN/inf/bool).
+        Delegates to the shared ``numeric_utils.is_finite_number``."""
+        from numeric_utils import is_finite_number
+
+        return is_finite_number(value)
 
     @classmethod
     def unavailable(cls, ticker: str, sector: str = "Unknown",

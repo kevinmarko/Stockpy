@@ -35,7 +35,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import statistics
 import sys
 from collections import Counter
@@ -122,12 +121,7 @@ def summarize(closed: List[Dict[str, Any]], open_positions: List[Any],
 # Quality report (observability only; never feeds the freeze gate)
 # --------------------------------------------------------------------------
 
-def _finite(x: Any) -> Optional[float]:
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return None
-    return v if math.isfinite(v) else None
+from numeric_utils import safe_float as _finite  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _parse_ts(value: Any) -> Optional[datetime]:
