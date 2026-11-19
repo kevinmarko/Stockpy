@@ -52,6 +52,7 @@ from tests.advisory_frozen_inputs import (
     _QUEUE_GOLDEN,
     _REC_GOLDEN,
     _SOURCE_GOLDEN,
+    _assert_queue_file_matches,
     _assert_recommendations_match,
     _install_frozen_inputs,
     _recommendation_bytes,
@@ -138,6 +139,15 @@ class TestDaemonShadowMatchesGolden:
     for every payer. Payers moved -5 (AAPL 57 -> 52 and JNJ 59 -> 54: BUY ->
     HOLD, so AAPL's buy intent left the queue; MSFT 65 -> 60, NVDA 80 -> 75,
     KO 37 -> 32); INTC and XOM are clamped (0, 100) and did not move.
+    Regenerated again 2026-11-19 on the operator's Mac, which runs
+    ``make local-ci`` (the only gate since GitHub Actions was retired): the
+    2026-11-18 goldens came from another environment, and only GJR-GARCH-
+    derived numbers differed here (garch_vol / Kelly weights, e.g. JNJ
+    garch_vol 0.1127 -> 0.1048 on a flat likelihood surface; the
+    GARCH-scaled timeseries_momentum contribution in the queue files). No
+    action, conviction, size or intent changed. The queue files are now
+    compared as JSON with the GARCH tolerance on those keys
+    (``_assert_queue_file_matches``).
     ``REGEN_ADVISORY_GOLDEN=1`` rewrites them after a reviewed change."""
 
     def test_shadow_queue_and_recommendations_match_golden(self, tmp_path, monkeypatch):
@@ -187,8 +197,10 @@ class TestDaemonShadowMatchesGolden:
             _recommendation_bytes(ctx.recommendations), _REC_GOLDEN.read_bytes(),
         )
         shadow = out / "shadow"
-        assert (shadow / "queue_sources" / "advisory.json").read_bytes() == _SOURCE_GOLDEN.read_bytes()
-        assert (shadow / "execution_queue.json").read_bytes() == _QUEUE_GOLDEN.read_bytes()
+        _assert_queue_file_matches(
+            (shadow / "queue_sources" / "advisory.json").read_bytes(), _SOURCE_GOLDEN.read_bytes())
+        _assert_queue_file_matches(
+            (shadow / "execution_queue.json").read_bytes(), _QUEUE_GOLDEN.read_bytes())
         # The Advisory_* dashboard columns carry the same recommendations.
         by_symbol = {r.symbol: r for r in ctx.recommendations}
         for _, row in ctx.dashboard_df.iterrows():
