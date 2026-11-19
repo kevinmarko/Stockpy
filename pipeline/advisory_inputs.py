@@ -973,64 +973,75 @@ def build_context_extras(
         # inputs in this (advisory) path too, instead of silently scoring
         # 0 for every symbol every cycle. Any failure here degrades to an empty
         # dict (below) rather than aborting the whole pre-compute pass.
-        fund_metrics: Dict[str, Dict[str, Any]] = {}
+        #
+        # With the pipeline's shared_context the pass below is skipped, so the
+        # realized-vol map, the fundamental metrics and the universe frame --
+        # which only feed run_pre_compute -- are not built. The fundamentals
+        # DTOs are still fetched: they are exported as extras["fundamentals"]
+        # (evaluate()'s Step 3 reuses them instead of a per-symbol fetch).
         fund_dtos: Dict[str, FundamentalDataDTO] = {}
-        try:
-            from processing_engine import ProcessingEngine
-
-            _pe = ProcessingEngine()
-            realized_vol_60d_map = build_realized_vol_60d_map(bars_dict, _pe)
-            fund_dtos = fetch_fundamentals_for_universe(symbols, market)
-            fund_metrics = _pe.calculate_fundamental_metrics(fund_dtos, realized_vol_60d_map)
-        except Exception as exc:
-            logger.warning(
-                "Multifactor raw-input pre-compute failed (%s); "
-                "MultifactorSignal will score 0 for this cycle.", exc,
-            )
-
-        # ── Step 2: build a minimal universe DataFrame for pre_compute ────────
-        rows = []
-        for sym in symbols:
-            df = bars_dict.get(sym)
-            price = float(df["Close"].iloc[-1]) if df is not None and not df.empty else 0.0
-            fm = fund_metrics.get(sym, {})
-            rows.append({
-                "Symbol": sym,
-                "Price": price,
-                "XSec_12_1M": xsec_return.get(sym, float("nan")),
-                "XSec_Momentum_Rank": (
-                    float(xsec_rank_series[sym])
-                    if sym in xsec_rank_series.index
-                    else float("nan")
-                ),
-                "Market Cap": fm.get("Market Cap", float("nan")),
-                "book_to_market": fm.get("book_to_market", float("nan")),
-                "earnings_yield": fm.get("earnings_yield", float("nan")),
-                "quality_factor_score": fm.get("quality_factor_score", float("nan")),
-                "low_vol_score": fm.get("low_vol_score", float("nan")),
-                "log_market_cap": fm.get("log_market_cap", float("nan")),
-            })
-        universe_df = pd.DataFrame(rows)
-
-        # ── Step 3: run global_registry.run_pre_compute() ────────────────────
-        stub_bar = MarketBarDTO(
-            date=datetime.now(),
-            ticker="__UNIVERSE__",
-            open_price=100.0,
-            high_price=100.0,
-            low_price=100.0,
-            close_price=100.0,
-            volume=0,
-        )
-        # Universe stub for pre_compute (which reads the universe frame, never
-        # this): every fundamentals field "not reported", not fabricated zeros.
-        stub_fund = FundamentalDataDTO.unavailable("__UNIVERSE__", company_name="Universe stub")
         if shared_context is not None:
+            try:
+                fund_dtos = fetch_fundamentals_for_universe(symbols, market)
+            except Exception as exc:
+                logger.warning("Fundamentals pre-fetch failed (%s); the advisory "
+                               "path fetches per symbol this cycle.", exc)
             # The pipeline already ran the pass over the same universe this
             # cycle: reuse its context rather than recompute it.
             shared_ctx = shared_context
             _ctx_source = "pipeline shared_context"
         else:
+            fund_metrics: Dict[str, Dict[str, Any]] = {}
+            try:
+                from processing_engine import ProcessingEngine
+
+                _pe = ProcessingEngine()
+                realized_vol_60d_map = build_realized_vol_60d_map(bars_dict, _pe)
+                fund_dtos = fetch_fundamentals_for_universe(symbols, market)
+                fund_metrics = _pe.calculate_fundamental_metrics(fund_dtos, realized_vol_60d_map)
+            except Exception as exc:
+                logger.warning(
+                    "Multifactor raw-input pre-compute failed (%s); "
+                    "MultifactorSignal will score 0 for this cycle.", exc,
+                )
+
+            # ── Step 2: build a minimal universe DataFrame for pre_compute ────
+            rows = []
+            for sym in symbols:
+                df = bars_dict.get(sym)
+                price = float(df["Close"].iloc[-1]) if df is not None and not df.empty else 0.0
+                fm = fund_metrics.get(sym, {})
+                rows.append({
+                    "Symbol": sym,
+                    "Price": price,
+                    "XSec_12_1M": xsec_return.get(sym, float("nan")),
+                    "XSec_Momentum_Rank": (
+                        float(xsec_rank_series[sym])
+                        if sym in xsec_rank_series.index
+                        else float("nan")
+                    ),
+                    "Market Cap": fm.get("Market Cap", float("nan")),
+                    "book_to_market": fm.get("book_to_market", float("nan")),
+                    "earnings_yield": fm.get("earnings_yield", float("nan")),
+                    "quality_factor_score": fm.get("quality_factor_score", float("nan")),
+                    "low_vol_score": fm.get("low_vol_score", float("nan")),
+                    "log_market_cap": fm.get("log_market_cap", float("nan")),
+                })
+            universe_df = pd.DataFrame(rows)
+
+            # ── Step 3: run global_registry.run_pre_compute() ────────────────
+            stub_bar = MarketBarDTO(
+                date=datetime.now(),
+                ticker="__UNIVERSE__",
+                open_price=100.0,
+                high_price=100.0,
+                low_price=100.0,
+                close_price=100.0,
+                volume=0,
+            )
+            # Universe stub for pre_compute (which reads the universe frame, never
+            # this): every fundamentals field "not reported", not fabricated zeros.
+            stub_fund = FundamentalDataDTO.unavailable("__UNIVERSE__", company_name="Universe stub")
             shared_ctx = SignalContext(bar=stub_bar, fundamentals=stub_fund, macro=macro_dto)
             global_registry.run_pre_compute(universe_df, shared_ctx)
             _ctx_source = "advisory pre_compute"
@@ -1048,9 +1059,9 @@ def build_context_extras(
             # (xsec_percentile_ranks, multifactor_scores, lgbm_scores,
             # news_sentiment_scores, earnings_dates,
             # sentiment_credibility_scores, sector_quality_ranks).
+            # (Both xsec_percentile_ranks and multifactor_scores are among
+            # them; they are not listed a second time.)
             **{name: getattr(shared_ctx, name) for name in precomputed_context_fields()},
-            "xsec_percentile_ranks": shared_ctx.xsec_percentile_ranks,
-            "multifactor_scores": shared_ctx.multifactor_scores,
             # Raw 12-1m cross-sectional return per symbol (already computed above
             # as `xsec_return`); surfaced so the advisory path reaches parity with
             # main_orchestrator's rich snapshot for factors.xsec_12_1m. {} when no
@@ -1068,6 +1079,12 @@ def build_context_extras(
             _bench = fetch_benchmark_bars(market, bars_dict)
         if _bench is not None and not _bench.empty:
             extras["benchmark_bars"] = _bench
+            # Its sorted closes, once per cycle: evaluate() measures each
+            # symbol's relative strength against these instead of re-running
+            # SPY's whole indicator set per symbol
+            # (engine.advisory.technical_metrics_vs_benchmark).
+            if "Close" in _bench.columns:
+                extras["benchmark_close"] = _bench.sort_index()["Close"]
 
         # news_catalyst.pre_compute() (run inside run_pre_compute above) wrote
         # per-symbol FinBERT scores onto shared_ctx.news_sentiment_scores. Empty /

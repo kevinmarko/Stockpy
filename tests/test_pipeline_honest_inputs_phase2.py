@@ -477,19 +477,42 @@ class TestRealPortfolioHeat:
         _apply_real_position_sizes(df, {})
         assert EvaluationEngine().evaluate_portfolio(df)["Portfolio_Heat"].iloc[0] == 0.0
 
-    @pytest.mark.parametrize("holdings", [None, {"GONE": 5.0}])
-    def test_unknown_holdings_nan_heat_and_halt_not_applied(self, holdings):
-        """Ledger unreadable (None) or a held symbol outside the universe:
-        heat NaN, and NaN keeps its explicit-neutral meaning (no halt)."""
+    def test_unreadable_holdings_nan_heat_and_halt_not_applied(self):
+        """Ledger unreadable (None): heat NaN, and NaN keeps its
+        explicit-neutral meaning (no halt; the order-time risk gate applies)."""
         from evaluation_engine import EvaluationEngine
         from pipeline.production_steps import _apply_real_position_sizes
 
         df = _universe(var=(0.5, 0.5, 0.5))
-        _apply_real_position_sizes(df, holdings)
+        assert _apply_real_position_sizes(df, None) == []
         assert df["position_size"].isna().all()
         out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(df)
         assert math.isnan(out["Portfolio_Heat"].iloc[0])
         assert out["Action Signal"].tolist() == ["BUY", "STRONG BUY", "BUY"]
+
+    def test_held_symbol_outside_universe_fails_closed(self):
+        """A held position known to exist but absent from this cycle (no
+        price/VaR): heat stays NaN (unmeasured) but the halt fails CLOSED
+        (2026-11-19, operator decision) -- every BUY/STRONG BUY -> AVOID."""
+        from evaluation_engine import EvaluationEngine
+        from pipeline.production_steps import _apply_real_position_sizes
+
+        df = _universe(var=(0.01, 0.01, 0.01))
+        missing = _apply_real_position_sizes(df, {"GONE": 5.0, "LOW": 1.0})
+        assert missing == ["GONE"]
+        assert df["position_size"].isna().all()
+        out = EvaluationEngine(max_portfolio_heat=0.06).evaluate_portfolio(
+            df, account_equity=1_000_000.0, unmeasured_held_symbols=missing,
+        )
+        assert math.isnan(out["Portfolio_Heat"].iloc[0])
+        assert (out["Action Signal"] == "AVOID (HEAT LIMIT)").all()
+
+    def test_zero_qty_holding_outside_universe_is_not_missing(self):
+        from pipeline.production_steps import _apply_real_position_sizes
+
+        df = _universe()
+        assert _apply_real_position_sizes(df, {"GONE": 0.0, "LOW": 100.0}) == []
+        assert df["position_size"].tolist() == [0.0, 0.0, 5000.0]
 
     def test_evaluate_portfolio_without_position_size_column_is_nan_not_10k(self):
         from evaluation_engine import EvaluationEngine
@@ -566,36 +589,42 @@ class TestRealPortfolioHeat:
 # ---------------------------------------------------------------------------
 
 class TestProbeRefusesUnmeasuredVol:
-    def _dash(self):
-        return pd.DataFrame({
-            "Symbol": ["NOVOL", "ZEROVOL", "VOL", "KELLY", "EXIT"],
-            "Action Signal": ["BUY", "STRONG BUY", "BUY", "BUY", "RISK REDUCE"],
-            "Kelly Target": [0.0, 0.0, 0.0, 0.05, 0.0],
-            "GARCH_Vol": [np.nan, 0.0, 0.25, np.nan, np.nan],
-        })
+    """The unmeasured-vol rule lives in ``main_orchestrator._probe_weight_for_row``
+    (reason ``vol_unmeasured``), so it is recorded in ``probe_skips`` and every
+    caller of ``_execute_broker_orders`` gets it; Kelly Target is untouched."""
 
-    def test_zero_kelly_buy_without_vol_cannot_be_probe_sized(self):
-        from main_orchestrator import _probe_weight_for_row  # noqa: F401 (contract below)
-        from pipeline.production_steps import _withhold_probe_without_measured_vol
+    @staticmethod
+    def _row(**over):
+        row = {"Symbol": "AGNC", "Action Signal": "BUY", "Kelly Target": 0.0,
+               "Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0,
+               "DualMomentum_Signal": "disabled", "GARCH_Vol": 0.25}
+        row.update(over)
+        return row
 
-        dash = self._dash()
-        out = _withhold_probe_without_measured_vol(dash)
-        assert dash["Kelly Target"].tolist() == [0.0, 0.0, 0.0, 0.05, 0.0]  # input untouched
-        k = out.set_index("Symbol")["Kelly Target"]
-        assert math.isnan(k["NOVOL"]) and math.isnan(k["ZEROVOL"])
-        assert k["VOL"] == 0.0  # measured vol: the probe may still size it
-        assert k["KELLY"] == 0.05  # a measured Kelly weight is never touched
-        assert k["EXIT"] == 0.0  # exits never read Kelly Target
-        # _execute_broker_orders reads `float(row.get("Kelly Target", 0.0) or
-        # 0.0)` and probes only `kelly <= 0`, buys only `kelly > 0`: NaN is
-        # neither (old: 0.0 <= 0 -> probe-sized).
-        kelly = float(k["NOVOL"] or 0.0)
-        assert not (kelly <= 0) and not (kelly > 0)
+    @pytest.mark.parametrize("vol", [np.nan, 0.0, -0.1, np.inf, None])
+    def test_unmeasured_vol_gets_no_probe(self, vol):
+        from main_orchestrator import _probe_weight_for_row
 
-    def test_broker_step_hands_the_guarded_frame_to_the_broker(self):
+        assert _probe_weight_for_row(self._row(GARCH_Vol=vol), 0.01) == (0.0, "vol_unmeasured")
+
+    def test_missing_vol_column_gets_no_probe(self):
+        from main_orchestrator import _probe_weight_for_row
+
+        row = self._row()
+        del row["GARCH_Vol"]
+        assert _probe_weight_for_row(row, 0.01) == (0.0, "vol_unmeasured")
+
+    def test_measured_vol_keeps_the_probe(self):
+        from main_orchestrator import _probe_weight_for_row
+
+        assert _probe_weight_for_row(self._row(), 0.01) == (0.01, None)
+
+    def test_broker_step_no_longer_rewrites_the_dashboard(self):
+        from pipeline import production_steps
         from pipeline.context import RunContext
         from pipeline.production_steps import BrokerExecutionStep
 
+        assert not hasattr(production_steps, "_withhold_probe_without_measured_vol")
         ctx = RunContext(
             force_account=False, started_at=datetime.now(), watchlist_file="watchlist.txt",
             fetch_account_snapshot_fn=lambda *a, **k: None, build_universe_fn=lambda *a, **k: [],
@@ -603,12 +632,33 @@ class TestProbeRefusesUnmeasuredVol:
             fetch_bars_fn=lambda *a, **k: {}, build_context_extras_fn=lambda *a, **k: {},
             advisory_evaluate_fn=lambda *a, **k: None,
         )
-        ctx.dashboard_df = self._dash()
+        ctx.dashboard_df = pd.DataFrame([self._row(GARCH_Vol=np.nan)])
         ctx.macro_dto = None
         with mock.patch("settings.settings.ADVISORY_ONLY", False), \
              mock.patch("settings.settings.PAPER_TRADING", True), \
              mock.patch("main_orchestrator._execute_broker_orders", new_callable=mock.AsyncMock) as m_exec:
             asyncio.run(BrokerExecutionStep().run(ctx))
-        sent = m_exec.call_args.args[0].set_index("Symbol")["Kelly Target"]
-        assert math.isnan(sent["NOVOL"]) and sent["VOL"] == 0.0
-        assert ctx.dashboard_df.set_index("Symbol")["Kelly Target"]["NOVOL"] == 0.0
+        sent = m_exec.call_args.args[0]
+        assert sent["Kelly Target"].tolist() == [0.0]  # as the risk logic set it
+
+    def test_execute_broker_orders_places_nothing_and_records_probe_skip(self, monkeypatch):
+        import main_orchestrator
+        from tests.test_execute_broker_orders import (
+            MockBroker, _install_fmp_paper_stack, _make_ts_store,
+        )
+
+        broker = MockBroker(equity=100_000.0)
+        _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+        monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_WEIGHT", 0.01, raising=False)
+        import data.paper_account_store as pas
+        monkeypatch.setattr(pas.PaperAccountStore, "count_closed_trades", lambda self, sid: 0)
+        df = pd.DataFrame([
+            self._row(Symbol="NOVOL", Price=10.0, GARCH_Vol=np.nan),
+            self._row(Symbol="VOL", Price=10.0),
+        ])
+        with mock.patch.object(main_orchestrator.telemetry, "info") as m_info:
+            asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+        assert [o.symbol for o in broker.submitted] == ["VOL"]
+        assert df["Kelly Target"].tolist() == [0.0, 0.0]
+        skip_calls = [c for c in m_info.call_args_list if c.args and "Paper probe withheld" in c.args[0]]
+        assert len(skip_calls) == 1 and skip_calls[0].args[1] == "vol_unmeasured=1"

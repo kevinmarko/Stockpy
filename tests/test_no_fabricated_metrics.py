@@ -547,13 +547,14 @@ class TestEvaluatePortfolioDefaultInjection:
         base.update(overrides)
         return pd.DataFrame(base)
 
-    def test_covar_proxy_defaults_to_zero_when_var_and_beta_columns_absent(self):
-        """Neither 'VaR 95'/'VaR_95' nor 'Beta' present -- CoVaR Proxy must
-        be the documented unconditional 0.0, not NaN, not a crash."""
+    def test_covar_proxy_is_nan_when_var_and_beta_columns_absent(self):
+        """Neither 'VaR 95'/'VaR_95' nor 'Beta' present -- CoVaR Proxy is
+        unmeasured: NaN (-> JSON null), never a fabricated 0.0 "no tail
+        risk" (CONSTRAINT #4; was 0.0 until 2026-11-19), and no crash."""
         ee = _patched_ee()
         df = self._minimal_df()
         result = ee.evaluate_portfolio(df)
-        assert (result["CoVaR Proxy"] == 0.0).all()
+        assert result["CoVaR Proxy"].isna().all()
 
     def test_missing_sector_column_entirely_leaves_bf_nan(self):
         """Distinct from the zero-position-size case already covered

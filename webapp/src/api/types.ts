@@ -3040,6 +3040,8 @@ export interface EdgeByStrategyRow {
   median_edge_ratio: number | null;
   mean_mfe: number | null;
   mean_mae: number | null;
+  /** Trades that never moved against entry (MAE 0): ratio +inf, kept in n/median/means. */
+  n_zero_mae_trades: number;
 }
 
 /** GET /calibration/edge-by-strategy — the heavier, lazy-loaded recompute. */

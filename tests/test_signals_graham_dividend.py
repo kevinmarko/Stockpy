@@ -149,8 +149,13 @@ class TestIsDividendSustainable:
         assert _fund(dividend_yield=0.05, payout_ratio=None).is_dividend_sustainable is None
         assert _fund(dividend_yield=0.05, payout_ratio=float("nan")).is_dividend_sustainable is None
 
-    def test_zero_payout_with_reported_yield_is_not_sustainable(self):
-        assert _fund(dividend_yield=0.04, payout_ratio=0.0).is_dividend_sustainable is False
+    def test_zero_payout_with_reported_yield_is_unknown(self):
+        # Contradictory vendor data (a payer cannot have a 0 payout): unknown,
+        # never the -25 "Yield Trap" penalty (CONSTRAINT #4).
+        assert _fund(dividend_yield=0.04, payout_ratio=0.0).is_dividend_sustainable is None
+        row_out, vec = _dividend_both_paths(_fund(dividend_yield=0.04, payout_ratio=0.0))
+        assert row_out.score == 0.0 and vec["score"] == 0.0
+        assert "Yield Trap" not in row_out.explanation
 
     @pytest.mark.parametrize("payout,sector,expected", [
         (0.5, "Technology", True), (0.74, "Technology", True), (0.75, "Technology", False),

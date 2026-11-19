@@ -518,10 +518,11 @@ class FundamentalDataDTO(BaseDTO):
             penalty and not the +10 sustainable credit.
           * ``False`` -- a NEGATIVE payout ratio (the payer has negative
             earnings, e.g. a loss-making mREIT: the dividend is not covered by
-            earnings at all), a zero payout ratio while a positive dividend
-            yield is reported (no earnings cover on record), or a payout at or
+            earnings at all), or a payout at or
             above the limit: 0.95 for REITs/BDCs/financials (90% statutory
             distribution), 0.75 for everything else.
+          * ``None`` also for a zero payout ratio while a positive dividend
+            yield is reported: contradictory vendor data, not evidence.
           * ``True`` -- 0 <= payout below the limit (a zero payout with no
             reported dividend is vacuously sustainable: nothing to fund).
 
@@ -535,7 +536,10 @@ class FundamentalDataDTO(BaseDTO):
         if payout < 0:
             return False
         if payout == 0 and self.is_reported(self.dividend_yield) and self.dividend_yield > 0:
-            return False
+            # Contradictory vendor data (a paying stock cannot have a 0 payout;
+            # e.g. a derived |CashDividendsPaid|/NI with a 0 line, or an FMP 0
+            # placeholder): unknown, never negative evidence (CONSTRAINT #4).
+            return None
         if "REIT" in self.sector or "Real Estate" in self.sector or "Financial" in self.sector:
             # REITs/BDCs operate under structurally high payouts (90% statutory distributions)
             return payout < 0.95
