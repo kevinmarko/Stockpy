@@ -1597,11 +1597,11 @@ class ForecastingEngine:
             # views) depend on actual_price being filled in regardless of whether
             # skill-weighted blending is enabled.
             if self._tracker is not None and persist:
-                for h in horizons:
-                    try:
-                        self._tracker.update_actuals(symbol, h, current_price, now_utc)
-                    except Exception as _exc:
-                        logger.debug("ForecastTracker.update_actuals skipped for %s h=%d: %s", symbol, h, _exc)
+                # One call for every horizon: one historical-bar read per symbol.
+                try:
+                    self._tracker.update_actuals(symbol, list(horizons), current_price, now_utc)
+                except Exception as _exc:
+                    logger.debug("ForecastTracker.update_actuals skipped for %s: %s", symbol, _exc)
 
             # Forecasting rebuild F3: naive-gate inputs, read ONCE per symbol
             # for all horizons. Only when a tracker (the ledger) is attached:
