@@ -181,6 +181,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -1943,6 +1944,27 @@ class TestRunPlatformTests:
         result = srv.run_platform_tests()
 
         assert result == "Test suite timed out after 900 seconds."
+
+    def test_runs_pytest_via_this_interpreter_from_repo_root(self, monkeypatch):
+        """Regression: the tool used to call a bare ``pytest`` looked up on
+        PATH, which the MCP server's launcher does not include, so every call
+        returned "pytest is not installed". It must run ``<this python> -m
+        pytest`` from the repo root, offline-only, in parallel."""
+        captured = {}
+
+        def _mock_run(cmd, **k):
+            captured["cmd"] = cmd
+            captured.update(k)
+            return SimpleNamespace(stdout="5 passed", returncode=0)
+
+        monkeypatch.setattr(subprocess, "run", _mock_run)
+        srv.run_platform_tests()
+
+        assert captured["cmd"][:3] == [sys.executable, "-m", "pytest"]
+        assert "not network and not slow" in captured["cmd"]
+        assert "-n" in captured["cmd"]
+        assert captured["cwd"] == srv._REPO_ROOT
+        assert captured["env"]["OMP_THREAD_LIMIT"] == "1"
 
 
 class TestRunBugHunter:

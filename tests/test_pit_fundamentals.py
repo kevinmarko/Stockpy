@@ -139,6 +139,61 @@ class TestCoverageReport:
         assert len(hist) == 1
         assert hist.iloc[0]["report_date"] == "2020-01-01"
 
+    @staticmethod
+    def _rows_via_fresh_connection(db_path, symbol):
+        """Read through a brand-new sqlite3 connection, so an uncommitted
+        DELETE on the store's cached connection cannot hide the row."""
+        import sqlite3
+
+        con = sqlite3.connect(db_path)
+        try:
+            return con.execute(
+                "SELECT report_date, pe_ratio, source FROM fundamentals_history "
+                "WHERE symbol = ? ORDER BY report_date",
+                (symbol,),
+            ).fetchall()
+        finally:
+            con.close()
+
+    def test_audit_cleanup_is_committed(self, tmp_path):
+        """Regression: the cleanup DELETE used to run on the cached connection
+        without a commit, so the fake pe_ratio=999 row survived for any other
+        connection (and for good once the auditing process exited)."""
+        db_path = str(tmp_path / "commit.db")
+        store = HistoricalStore(db_path=db_path)
+        store.upsert_fundamentals_pit("AAPL", {"pe_ratio": 10.0}, {}, report_date="2020-01-01", source="edgar")
+
+        assert audit_no_lookahead_sample(store, "AAPL", "2020-02-01") is True
+
+        assert store._conn.in_transaction is False
+        assert self._rows_via_fresh_connection(db_path, "AAPL") == [("2020-01-01", 10.0, "edgar")]
+
+    def test_audit_never_overwrites_a_real_filing(self, tmp_path):
+        """Regression: a genuine filing exactly 30 days after the decision date
+        used to be replaced by the injection (INSERT OR REPLACE on the
+        (symbol, as_of) key) and then deleted by the cleanup."""
+        db_path = str(tmp_path / "overwrite.db")
+        store = HistoricalStore(db_path=db_path)
+        store.upsert_fundamentals_pit("AAPL", {"pe_ratio": 10.0}, {}, report_date="2020-01-01", source="edgar")
+        store.upsert_fundamentals_pit("AAPL", {"pe_ratio": 12.0}, {}, report_date="2020-03-02", source="edgar")
+
+        assert audit_no_lookahead_sample(store, "AAPL", "2020-02-01") is True
+
+        assert self._rows_via_fresh_connection(db_path, "AAPL") == [
+            ("2020-01-01", 10.0, "edgar"),
+            ("2020-03-02", 12.0, "edgar"),
+        ]
+
+    def test_audit_fails_closed_when_injection_does_not_land(self, tmp_path, monkeypatch):
+        """If the injection write silently fails, the audit must not report
+        a vacuous 'isolated'."""
+        store = HistoricalStore(db_path=str(tmp_path / "noland.db"))
+        store.upsert_fundamentals_pit("AAPL", {"pe_ratio": 10.0}, {}, report_date="2020-01-01", source="edgar")
+        monkeypatch.setattr(store, "upsert_fundamentals_pit", lambda *a, **k: None)
+
+        with pytest.raises(RuntimeError, match="did not land"):
+            audit_no_lookahead_sample(store, "AAPL", "2020-02-01")
+
     def test_none_payload_is_unverifiable(self):
         result = audit_fundamentals_snapshot("TSLA", "2024-02-01", None)
         assert result.verdict == "UNVERIFIABLE"

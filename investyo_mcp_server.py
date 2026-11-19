@@ -1437,13 +1437,30 @@ def run_platform_tests() -> str:
     """
     Runs the pytest test suite to ensure the synchronized branch is fully healthy.
     """
+    # Run pytest through THIS interpreter (the project's .venv when the server
+    # is launched from it) instead of a bare ``pytest`` looked up on PATH: the
+    # MCP server is usually started by a launcher whose PATH does not include
+    # .venv/bin, so the bare name was never found ("pytest is not installed").
+    # cwd is pinned to the repo root so pytest.ini (testpaths = tests) applies
+    # no matter where the server was started. The offline marker filter and
+    # xdist fan-out mirror `make ci`; the full suite (slow + network tests)
+    # cannot finish inside the 900s bound below. OMP_THREAD_LIMIT=1 is the
+    # same LightGBM oversubscription guard scripts/local_ci.py applies.
+    cmd = [
+        sys.executable, "-m", "pytest",
+        "-m", "not network and not slow",
+        "-q", "--tb=short",
+        "-n", "auto", "--dist", "loadgroup",
+    ]
     try:
         result = subprocess.run(
-            ["pytest"],
+            cmd,
             capture_output=True,
             text=True,
             check=True,
             timeout=900,
+            cwd=_REPO_ROOT,
+            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
         )
         return f"Test suite passed successfully:\n{result.stdout}"
     except subprocess.CalledProcessError as e:
