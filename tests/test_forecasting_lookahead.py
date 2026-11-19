@@ -89,12 +89,10 @@ def sine_wave_data():
     """Generates a deterministic sine-wave series (340 days).
 
     340 raw rows survives build_lstm_features' warm-up dropna at ~319 feature
-    rows -- comfortably above the 2*(lookback+max_horizon)+10 = 310-row floor
-    run_cnn_lstm_forecast actually needs to build a real supervised window
-    (see the min_required gate there). A smaller fixture used to sit between
-    the (buggy, too-low) old gate and this true floor, so the model silently
-    never trained and every consuming test still passed on the zero-fallback
-    sentinel without anyone noticing.
+    rows -- comfortably above the lookback + max_horizon - 1 +
+    LSTM_MIN_TRAINING_WINDOWS = 209-row floor run_cnn_lstm_forecast needs
+    (see the min_required gate there), so the model really trains and no
+    consuming test passes on the zero-fallback sentinel.
     """
     PERIODS = 340
     dates = pd.date_range(end="2026-06-24", periods=PERIODS)
@@ -111,22 +109,23 @@ def sine_wave_data():
     }, index=dates)
     return df
 
-def test_forecasting_scaler_fit_on_train_only(sine_wave_data):
+def test_forecasting_scaler_fit_on_rows_through_origin(sine_wave_data):
     """
     Asserts:
-    1. MinMaxScaler.fit is called strictly on the training slice (excluding last lookback + max_horizon rows).
+    1. MinMaxScaler.fit is called on every feature row up to the forecast
+       origin (the last available close). Only the last max_horizon rows lack
+       a realized target, and those are excluded from the training WINDOWS,
+       not from the scaler -- withholding lookback + max_horizon rows (the old
+       behavior) left the scaler blind to the newest prices.
     2. The forecast horizon shape is correct.
     """
     engine = ForecastingEngine()
     horizons = (10, 30, 60, 90)
-    max_h = max(horizons)
-    lookback = engine.LSTM_LOOKBACK
-    n_reserve = lookback + max_h # 60 + 90 = 150
-    
+
     # Pre-calculate features to know the expected length after dropna
     df_features = engine.build_lstm_features(sine_wave_data)
     N_features = len(df_features)
-    expected_train_len = N_features - n_reserve
+    expected_train_len = N_features
     
     fit_call_args = []
     
@@ -372,41 +371,111 @@ class TestPurgedTrainValSplit:
         )
         assert len(X_val) == 20
 
-    def test_degenerate_small_input_falls_back_without_raising(self):
-        """When there isn't enough data to both purge and keep a non-empty
-        training set, degrade to the unpurged split rather than raising or
-        returning an empty training set."""
-        lookback = 60
-        max_h = 30
-        n_samples = 5
+    @pytest.mark.parametrize("n_samples", [5, 107, 170])
+    def test_impossible_purge_trains_on_all_windows_without_validation(self, n_samples, caplog):
+        """When the embargo (lookback - 1 + max_h) leaves no training window
+        -- 107 windows is the live ~256-row refit -- the split must return
+        every window as training data and an EMPTY validation set. It must
+        never fall back to an unpurged (leaking) split."""
+        import logging
+        lookback, max_h = 60, 90
+        X_seq = np.arange(n_samples, dtype=float).reshape(-1, 1, 1).repeat(lookback, axis=1)
+        Y_seq = np.arange(n_samples, dtype=float).reshape(-1, 1)
+
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"):
+            X_tr, Y_tr, X_val, Y_val = ForecastingEngine.purged_train_val_split(
+                X_seq, Y_seq, lookback, max_h
+            )
+        np.testing.assert_array_equal(X_tr, X_seq)
+        np.testing.assert_array_equal(Y_tr, Y_seq)
+        assert len(X_val) == 0 and len(Y_val) == 0
+        assert X_val.shape[1:] == X_seq.shape[1:] and Y_val.shape[1:] == Y_seq.shape[1:]
+        assert not any("accepting lookahead leak" in r.getMessage() for r in caplog.records)
+        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+        assert any(
+            r.levelno == logging.INFO and "without validation data" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_smallest_possible_purge_is_kept(self):
+        """One window above the impossibility threshold the purged split is
+        still used -- the no-validation path is only for when it can't be."""
+        lookback, max_h = 60, 90
+        embargo = lookback - 1 + max_h
+        # n - round(0.2 n) - embargo >= 1  ->  n = 187 is the first size that works
+        n_samples = 187
+        assert ForecastingEngine.purged_train_val_split(
+            np.zeros((186, lookback, 1)), np.zeros((186, 1)), lookback, max_h
+        )[2].shape[0] == 0
         X_seq = np.zeros((n_samples, lookback, 1))
         Y_seq = np.zeros((n_samples, 1))
+        X_tr, _, X_val, _ = ForecastingEngine.purged_train_val_split(X_seq, Y_seq, lookback, max_h)
+        assert len(X_val) == round(0.2 * n_samples)
+        assert len(X_tr) == n_samples - len(X_val) - embargo >= 1
 
-        X_tr, Y_tr, X_val, Y_val = ForecastingEngine.purged_train_val_split(
-            X_seq, Y_seq, lookback, max_h
-        )
-        assert len(X_tr) > 0
-        assert len(X_val) > 0
-        assert len(X_tr) + len(X_val) <= n_samples
-
-    def test_run_cnn_lstm_forecast_uses_validation_data_not_validation_split(self, sine_wave_data):
-        """The in-process training path must call model.fit with an explicit
-        purged validation_data=(...), never the unpurged validation_split
-        kwarg."""
+    def test_run_cnn_lstm_forecast_uses_validation_data_not_validation_split(self):
+        """When a purged split is possible (a long history), the in-process
+        training path must call model.fit with an explicit purged
+        validation_data=(...) and val_loss early stopping, never the
+        unpurged validation_split kwarg."""
+        import cnn_lstm_worker
         engine = ForecastingEngine()
         horizons = (10, 30, 60, 90)
-
-        forecasts = engine.run_cnn_lstm_forecast(sine_wave_data, horizons=horizons)
-        assert isinstance(forecasts, dict) and len(forecasts) == len(horizons)
+        history = _trending_history(520)
 
         fit_mock = forecasting_engine.Sequential.return_value.fit
+        fit_mock.reset_mock()
+        forecasts = engine.run_cnn_lstm_forecast(history, horizons=horizons)
+        assert isinstance(forecasts, dict) and len(forecasts) == len(horizons)
+
         assert fit_mock.called, "model.fit was never called"
-        _, fit_kwargs = fit_mock.call_args
+        fit_args, fit_kwargs = fit_mock.call_args
         assert "validation_data" in fit_kwargs, (
             "run_cnn_lstm_forecast must pass a purged validation_data=(...) "
             "split, not rely on Keras's unpurged validation_split kwarg"
         )
         assert "validation_split" not in fit_kwargs
+        assert len(fit_kwargs["validation_data"][0]) > 0
+        assert fit_kwargs["epochs"] == cnn_lstm_worker.CNN_LSTM_EPOCHS
+        es_kwargs = sys.modules["tensorflow.keras.callbacks"].EarlyStopping.call_args.kwargs
+        assert es_kwargs["monitor"] == "val_loss"
+        assert es_kwargs["restore_best_weights"] is True
+
+    def test_live_size_refit_trains_without_validation_and_never_leaks(self, caplog):
+        """The live ~256-feature-row refit (~107 windows) cannot be purged:
+        model.fit must get every window, NO validation_data, the fixed
+        no-validation epoch cap shared with the subprocess worker, and early
+        stopping on the training loss -- and nothing may log the old
+        'accepting lookahead leak' fallback."""
+        import logging
+        import cnn_lstm_worker
+        engine = ForecastingEngine()
+        history = _trending_history(277)
+
+        fit_mock = forecasting_engine.Sequential.return_value.fit
+        fit_mock.reset_mock()
+        captured = {}
+        orig = ForecastingEngine.purged_train_val_split
+
+        def spy(X_seq, Y_seq, lookback, max_h, val_fraction=0.2):
+            captured["n_windows"] = len(X_seq)
+            return orig(X_seq, Y_seq, lookback, max_h, val_fraction)
+
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"), \
+             patch.object(ForecastingEngine, "purged_train_val_split", staticmethod(spy)):
+            forecasts = engine.run_cnn_lstm_forecast(history, horizons=(10, 30, 60, 90))
+
+        assert all(np.isfinite(v) for v in forecasts.values())
+        assert fit_mock.call_count == 1
+        fit_args, fit_kwargs = fit_mock.call_args
+        assert "validation_data" not in fit_kwargs
+        assert "validation_split" not in fit_kwargs
+        assert len(fit_args[0]) == captured["n_windows"]
+        assert fit_kwargs["epochs"] == cnn_lstm_worker.CNN_LSTM_NO_VAL_EPOCHS
+        assert fit_kwargs["batch_size"] == cnn_lstm_worker.CNN_LSTM_BATCH_SIZE
+        es_kwargs = sys.modules["tensorflow.keras.callbacks"].EarlyStopping.call_args.kwargs
+        assert es_kwargs["monitor"] == "loss"
+        assert not any("accepting lookahead leak" in r.getMessage() for r in caplog.records)
 
 
 # =============================================================================
@@ -558,3 +627,194 @@ class TestMakeDirectMultistepWindowsIndexing:
         assert n_shared > 0
         np.testing.assert_array_equal(X_long[:n_shared], X_short)
         np.testing.assert_array_equal(Y_long[:n_shared], Y_short)
+
+
+# =============================================================================
+# Live-sized history, scaler range and walk-forward inference convention
+# (2026-11-19 review findings 1, 6, 7)
+# =============================================================================
+
+def _trending_history(n_rows: int, seed: int = 7) -> pd.DataFrame:
+    """A rising random-walk series whose last close is its all-time high --
+    the AAPL-in-November shape where the old reserve-the-tail scaler topped
+    out far below the last close."""
+    rng = np.random.default_rng(seed)
+    close = 100.0 * np.exp(np.cumsum(0.002 + 0.01 * rng.standard_normal(n_rows)))
+    close[-1] = close.max() * 1.01
+    dates = pd.date_range(end="2026-11-18", periods=n_rows, freq="B")
+    return pd.DataFrame({
+        "Open": close * 0.999,
+        "High": close * 1.005,
+        "Low": close * 0.995,
+        "Close": close,
+        "Volume": [1_000_000.0] * n_rows,
+    }, index=dates)
+
+
+class TestLiveSizedHistory:
+    def test_min_required_is_honest_labeled_window_floor(self):
+        engine = ForecastingEngine()
+        assert engine.LSTM_LOOKBACK + 90 - 1 + engine.LSTM_MIN_TRAINING_WINDOWS == 209
+
+    def test_256_feature_rows_now_train(self):
+        """~277 daemon bars -> ~256 feature rows used to be skipped by the
+        310-row gate for every symbol. It must now train and emit real
+        (non-NaN) forecasts."""
+        engine = ForecastingEngine()
+        history = _trending_history(277)
+        n_feat = len(engine.build_lstm_features(history))
+        assert 209 <= n_feat <= 260, n_feat
+
+        fit_mock = forecasting_engine.Sequential.return_value.fit
+        fit_mock.reset_mock()
+        forecasts = engine.run_cnn_lstm_forecast(history, horizons=(10, 30, 60, 90))
+        assert fit_mock.called, "model never trained on a ~256-row history"
+        assert all(np.isfinite(v) for v in forecasts.values()), forecasts
+
+    def test_below_floor_skips_with_info_log(self, caplog):
+        import logging
+        engine = ForecastingEngine()
+        history = _trending_history(200)  # < 209 feature rows after warm-up
+        with caplog.at_level(logging.INFO, logger=forecasting_engine.logger.name):
+            forecasts = engine.run_cnn_lstm_forecast(
+                history, horizons=(10, 30, 60, 90), ticker="TEST"
+            )
+        assert all(np.isnan(v) for v in forecasts.values())
+        msgs = [r for r in caplog.records if "insufficient history" in r.getMessage()]
+        assert msgs and msgs[0].levelno >= logging.INFO
+        assert "TEST" in msgs[0].getMessage()
+
+    def test_scaler_range_covers_latest_close(self):
+        """scaler_y must be fit on data that includes the last close, so its
+        max is >= the latest price and the model can forecast at today's
+        level instead of being pinned to an old range."""
+        engine = ForecastingEngine()
+        history = _trending_history(277)
+        df_features = engine.build_lstm_features(history)
+        last_close = float(df_features["Close"].iloc[-1])
+
+        fitted = []
+        original_fit = MinMaxScaler.fit
+
+        def spy_fit(self, X, y=None):
+            fitted.append(np.asarray(X))
+            return original_fit(self, X, y)
+
+        with patch.object(MinMaxScaler, "fit", autospec=True, side_effect=spy_fit):
+            engine.run_cnn_lstm_forecast(history, horizons=(10, 30, 60, 90))
+
+        close_fits = [a for a in fitted if a.ndim == 2 and a.shape[1] == 1]
+        assert close_fits, "scaler_y was never fit"
+        assert close_fits[-1].max() >= last_close
+        assert close_fits[-1][-1, 0] == last_close
+
+    def test_training_targets_include_the_newest_labelable_close(self):
+        """The last training window's longest-horizon target is the last row:
+        only the final max_h rows are withheld, and only as window ENDS."""
+        engine = ForecastingEngine()
+        history = _trending_history(277)
+        captured = {}
+        orig = ForecastingEngine.make_direct_multistep_windows
+
+        def spy(scaled_X, scaled_close, lookback, horizons):
+            captured["n_rows"] = len(scaled_X)
+            X, Y = orig(scaled_X, scaled_close, lookback, horizons)
+            captured["Y_last"] = Y[-1]
+            captured["close_last"] = scaled_close[-1, 0]
+            return X, Y
+
+        with patch.object(ForecastingEngine, "make_direct_multistep_windows", staticmethod(spy)):
+            engine.run_cnn_lstm_forecast(history, horizons=(10, 30, 60, 90))
+        assert captured["n_rows"] == len(engine.build_lstm_features(history))
+        assert captured["Y_last"][-1] == captured["close_last"]
+
+    def test_perturbing_rows_after_origin_never_changes_the_forecast(self):
+        """Lookahead check at the forecast level: a forecast made at origin k
+        sees only rows before k. Mutating every row from k on (in a longer
+        frame) must leave the training inputs, inference window and output
+        bit-identical."""
+        engine = ForecastingEngine()
+        base = _trending_history(320)
+        origin = 280
+        perturbed = base.copy()
+        for col in ("Open", "High", "Low", "Close"):
+            perturbed.iloc[origin:, perturbed.columns.get_loc(col)] *= 3.0
+
+        def run(df):
+            seq = forecasting_engine.Sequential.return_value
+            seq.fit.reset_mock()
+            seq.predict.reset_mock()
+            out = engine.run_cnn_lstm_forecast(df.iloc[:origin], horizons=(10, 30, 60, 90))
+            fit_args, fit_kwargs = seq.fit.call_args
+            pred_window = seq.predict.call_args[0][0]
+            return out, fit_args, fit_kwargs, pred_window
+
+        out_a, fa, fka, wa = run(base)
+        out_b, fb, fkb, wb = run(perturbed)
+        assert out_a == out_b
+        np.testing.assert_array_equal(fa[0], fb[0])
+        np.testing.assert_array_equal(fa[1], fb[1])
+        # At this size (~111 windows) a purged split is impossible, so both
+        # runs train on every window with no validation data at all.
+        assert "validation_data" not in fka and "validation_data" not in fkb
+        assert fka == fkb
+        np.testing.assert_array_equal(wa, wb)
+
+
+class TestWalkforwardInferenceConvention:
+    def test_inference_window_matches_training_window_convention(self):
+        """The inference window for origin E must be scaled exactly like the
+        training window that ends at E (expanding min/max through its own last
+        row), and inverse-mapping a training target with the inference
+        (lo_y, denom_y) must recover that target's real close."""
+        engine = ForecastingEngine()
+        history = _trending_history(277)
+        df_features = engine.build_lstm_features(history)
+        cols = engine.LSTM_FEATURE_COLS
+        lookback = engine.LSTM_LOOKBACK
+        horizons = [10, 30, 60, 90]
+
+        X_seq, Y_seq = ForecastingEngine.fit_scalers_walkforward_windows(
+            df_features, cols, lookback, horizons, 0
+        )
+        # The last training window's last input row is len - max_h - 1.
+        last = len(df_features) - max(horizons) - 1
+        window, lo_y, denom_y = ForecastingEngine.walkforward_inference_scaling(
+            df_features.iloc[:last + 1], cols, lookback
+        )
+        np.testing.assert_allclose(window[0], X_seq[-1])
+        closes = df_features["Close"].values
+        recovered = lo_y + Y_seq[-1] * denom_y
+        np.testing.assert_allclose(recovered, [closes[last + h] for h in horizons])
+
+    def test_walkforward_run_uses_matching_inference_and_inverse(self, monkeypatch):
+        from settings import settings as live_settings
+        monkeypatch.setattr(
+            live_settings, "FORECAST_CNN_LSTM_WALKFORWARD_SCALING", True, raising=False
+        )
+        engine = ForecastingEngine()
+        history = _trending_history(277)
+        df_features = engine.build_lstm_features(history)
+        expected_window, lo_y, denom_y = ForecastingEngine.walkforward_inference_scaling(
+            df_features, engine.LSTM_FEATURE_COLS, engine.LSTM_LOOKBACK
+        )
+        seq = forecasting_engine.Sequential.return_value
+        seq.predict.reset_mock()
+        out = engine.run_cnn_lstm_forecast(history, horizons=(10, 30, 60, 90))
+        np.testing.assert_allclose(seq.predict.call_args[0][0], expected_window)
+        # The module-level mock predict returns 0.5 for every horizon.
+        for v in out.values():
+            assert v == pytest.approx(lo_y + 0.5 * denom_y)
+
+    def test_walkforward_inference_ignores_rows_after_origin(self):
+        engine = ForecastingEngine()
+        base = engine.build_lstm_features(_trending_history(300))
+        origin = 250
+        pert = base.copy()
+        pert.iloc[origin:] = pert.iloc[origin:] * 5.0
+        a = ForecastingEngine.walkforward_inference_scaling(
+            base.iloc[:origin], engine.LSTM_FEATURE_COLS, engine.LSTM_LOOKBACK)
+        b = ForecastingEngine.walkforward_inference_scaling(
+            pert.iloc[:origin], engine.LSTM_FEATURE_COLS, engine.LSTM_LOOKBACK)
+        np.testing.assert_array_equal(a[0], b[0])
+        assert a[1:] == b[1:]

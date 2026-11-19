@@ -8,6 +8,7 @@
 #              Returns a FLAT dictionary matching config.py Schema keys.
 # =============================================================================
 
+import contextlib
 import logging
 import math
 import threading
@@ -47,14 +48,31 @@ import pandas as pd
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from sklearn.preprocessing import MinMaxScaler
-from typing import Dict, Any, List, Mapping, Optional, Tuple, Union
+from typing import Dict, Any, Iterator, List, Mapping, Optional, Tuple, Union
 
-# Suppress harmless warnings from statsmodels optimization
-warnings.filterwarnings("ignore")
-
-# Setup module logger
+# No module-level warnings.filterwarnings("ignore") / logging.basicConfig():
+# importing this module used to silence EVERY warning process-wide and
+# configure the root logger for whichever process imported it (the daemon).
+# The noisy statsmodels / Holt-Winters / Prophet fits are instead wrapped
+# locally in ``_quiet_fit_warnings()`` below, and logging configuration is the
+# entry point's job.
 logger = logging.getLogger("ForecastingEngine")
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+
+@contextlib.contextmanager
+def _quiet_fit_warnings() -> Iterator[None]:
+    """Ignore warnings for the duration of one model fit/predict call.
+
+    statsmodels (ConvergenceWarning, ValueWarning about the unindexed
+    series) and Prophet emit harmless optimizer chatter on almost every fit.
+    Note ``warnings.catch_warnings`` swaps the process-global filter list, so
+    concurrent fits on ForecastingStep's thread pool can briefly overlap;
+    the worst case is a stray fit warning printed or suppressed, never a
+    changed forecast.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        yield
 
 if not TENSORFLOW_AVAILABLE:
     logger.debug("tensorflow library not available. Hybrid CNN-LSTM will fall back.")
@@ -167,6 +185,12 @@ def apply_forecast_guards(
                 continue
         kept[name] = price
     return kept, drops
+
+
+class _StaleCnnLstmCache(Exception):
+    """A persisted CNN-LSTM cache that is readable but must not be reused
+    (scaling-convention / walk-forward stamp mismatch, or the latest close far
+    outside the cached scaler range). Logged at INFO, then refit."""
 
 
 class ForecastingEngine:
@@ -329,6 +353,54 @@ class ForecastingEngine:
     # CORE MODELS
     # =========================================================================
     
+    @staticmethod
+    def shrink_drift(mu: float, sigma: float, n: int) -> float:
+        """Shrink the trailing mean daily log return toward 0 before Monte
+        Carlo extrapolates it over h days (2026-11-19 review, finding 12).
+
+        The raw trailing mean made every Monte Carlo forecast "the last two
+        years' trend continues": recent winners got a built-in bullish target
+        from drift alone, and the naive gate showed it almost never beat a
+        random walk. The sample mean of n daily log returns has standard
+        error ``se = sigma / sqrt(n)`` and t-statistic ``t = mu / se``; the
+        estimate kept is
+
+            mu * max(0, 1 - 1 / t**2)
+
+        -- the positive-part shrinkage factor of an empirical-Bayes normal
+        prior ``mu_true ~ N(0, tau^2)`` with ``tau^2`` estimated by moments as
+        ``max(0, mu^2 - se^2)`` (James-Stein form). A drift that is not
+        distinguishable from 0 (``|t| <= 1``) is dropped entirely; a strongly
+        measured one (``|t| = 3`` keeps 89%) is kept almost whole. Sign is
+        preserved; the magnitude never grows.
+
+        Measured 2026-11-19 (rolling origins on 22 cached symbols, 360-bar
+        windows; see ``.claude/forecast_review_2026_11_19_fixes_walkthrough.md``):
+        Monte Carlo's median |log error| relative to naive at h=30 went
+        1.020 -> 0.979, and its mean forecast log return 1.9% -> 1.3%.
+
+        Unmeasurable inputs return NaN, never 0.0 (CONSTRAINT #4): a
+        non-finite / non-numeric ``mu`` or ``sigma``, a negative ``sigma`` or
+        fewer than 2 returns (no standard error). ``run_monte_carlo`` then
+        returns NaN and Monte Carlo is excluded, exactly as for an unmeasured
+        raw mean. A zero-volatility series (``sigma < 1e-12``) has an
+        unbounded t-statistic, so its drift is kept whole.
+        """
+        try:
+            mu_f = float(mu)
+            sigma_f = float(sigma)
+            n_i = int(n)
+        except (TypeError, ValueError):
+            return float("nan")
+        if not (math.isfinite(mu_f) and math.isfinite(sigma_f)) or sigma_f < 0 or n_i < 2:
+            return float("nan")
+        if sigma_f < 1e-12:
+            return mu_f
+        t2 = (mu_f / (sigma_f / math.sqrt(n_i))) ** 2
+        if t2 <= 1.0:
+            return 0.0
+        return mu_f * (1.0 - 1.0 / t2)
+
     def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None):
         """
         Runs Geometric Brownian Motion simulations.
@@ -425,23 +497,33 @@ class ForecastingEngine:
 
         Split out of run_arima so a single fit can serve every forecast horizon
         (the fit does not depend on days_forward). Mirrors run_arima's guards:
-        <30 rows or any exception -> None (the forecast helper then returns 0.0).
+        <30 rows or any exception -> None (the forecast helper then returns NaN).
+
+        Fit with ``trend='n'``: with ``d=1`` a ``trend='t'`` term is a constant
+        drift on the differenced series, i.e. the window's average daily move
+        extrapolated over h days (2026-11-19 review, finding 12). Measured on
+        22 cached symbols (360-bar windows, rolling origins), dropping it moved
+        the h=30 median |log error| from 1.028x to 1.008x naive and the mean
+        forecast log return from +0.69% to +0.02%.
         """
         if len(history) < 30:
             return None
         try:
-            model = ARIMA(history, order=order, trend='t')
-            return model.fit()
+            with _quiet_fit_warnings():
+                # trend='n': no drift on the differenced series (see docstring).
+                model = ARIMA(history, order=order, trend='n')
+                return model.fit()
         except Exception:
             return None
 
     def forecast_from_arima_fit(self, fitted, days_forward: int) -> float:
-        """Forecasts from a pre-fitted ARIMA model. None -> 0.0 (matches run_arima's
-        insufficient-history / fit-failure sentinel)."""
+        """Forecasts from a pre-fitted ARIMA model. None or a forecast failure ->
+        NaN (run_arima's insufficient-history / fit-failure sentinel)."""
         if fitted is None:
             return float('nan')
         try:
-            forecast = fitted.forecast(steps=days_forward)
+            with _quiet_fit_warnings():
+                forecast = fitted.forecast(steps=days_forward)
             return self._get_last_forecast_value(forecast)
         except Exception:
             return float('nan')
@@ -450,81 +532,83 @@ class ForecastingEngine:
         """Runs ARIMA model. Returns forecast price.
 
         Back-compat shim: fit once + forecast once via run_arima_fit /
-        forecast_from_arima_fit. Output is identical to the pre-split path
-        (fit and forecast shared a single try/except returning 0.0 on failure).
+        forecast_from_arima_fit (NaN on insufficient history or failure).
         """
         return self.forecast_from_arima_fit(self.run_arima_fit(history, order=order), days_forward)
 
+    # Holt-Winters candidates, most parsimonious first so an exact AICc tie
+    # keeps the level-only model: (trend, damped_trend).
+    _HW_CANDIDATES = ((None, False), ("add", True), ("add", False))
+
     def run_holt_winters_fit(self, history: np.ndarray):
-        """Runs the Holt-Winters trend/damped grid search (5-day holdout, horizon-
-        independent) AND the final full-history fit ONCE, returning the fitted model.
+        """Fits the Holt-Winters candidates ONCE on the full history and returns
+        the one with the lowest AICc (horizon-independent).
+
+        Candidates: level only (simple exponential smoothing), additive damped
+        trend, additive trend. The level-only model competes so a trend is used
+        only when the data support it (2026-11-19 review, finding 12: the old
+        grid always fit an additive trend, i.e. extrapolated the window's
+        drift).
+
+        Selection is by AICc on the full history, not by a 5-bar holdout MSE.
+        A 5-bar holdout is too noisy to tell a trend from none: on 22 cached
+        symbols (360-bar windows, rolling origins) it picked a trend 63% of the
+        time and its h=30 median |log error| stayed 1.018x naive, the same as
+        the always-trend grid; 30- and 60-bar holdouts did no better (1.021x,
+        1.012x). AICc charges the trend's two extra parameters: it picked
+        level only 87% of the time and gave 1.003x naive at h=30 (1.008x at
+        h=10, vs 1.009x for the always-trend grid).
 
         Split out of run_holt_winters_grid_search so a single fit serves every
-        horizon. Returns the fitted model on success; on final-fit failure it
-        retries the ``trend="add"`` fallback fit (verbatim from the original);
-        if that also fails it returns None (the forecast helper then falls back
-        to ``float(history[-1])``). Callers must guard <30-row history themselves
-        (the shim does, exactly as before).
+        horizon. Returns the selected fitted model; a candidate that fails to
+        fit is skipped; when every candidate fails it returns None (the
+        forecast helper then returns NaN). If no successful fit has a finite
+        AICc, the first successful candidate in the order above is used.
+        Callers must guard <30-row history themselves (the shim does).
         """
-        trend_opts = ["add"]
-        damped_opts = [True, False]
-
-        # Validation split: hold out the last 5 days to measure validation MSE
-        split_idx = max(int(len(history) * 0.8), len(history) - 5)
-        train = history[:split_idx]
-        val = history[split_idx:]
-
-        best_mse = float('inf')
-        best_trend = "add"
-        best_damped = False
-
-        for trend in trend_opts:
-            for damped in damped_opts:
-                if damped and not trend:
-                    continue  # Damping requires a trend
-                try:
-                    # Fit model on training partition
-                    model = ExponentialSmoothing(train, trend=trend, damped_trend=damped, seasonal=None)
-                    fit_model = model.fit()
-                    preds = fit_model.forecast(len(val))
-                    mse = np.mean((val - preds) ** 2)
-                    if mse < best_mse:
-                        best_mse = mse
-                        best_trend = trend
-                        best_damped = damped
-                except Exception:
-                    continue
-
-        # Fit best configuration on all historical data
-        try:
-            model = ExponentialSmoothing(history, trend=best_trend, damped_trend=best_damped, seasonal=None)
-            return model.fit()
-        except Exception as e:
-            logger.debug(f"Holt-Winters grid search fit failed: {e}. Falling back to default fit.")
+        best_fit = None
+        best_aicc = float("inf")
+        for trend, damped in self._HW_CANDIDATES:
             try:
-                model = ExponentialSmoothing(history, trend="add", seasonal=None)
-                return model.fit()
-            except Exception:
-                return None
+                with _quiet_fit_warnings():
+                    fitted = ExponentialSmoothing(
+                        history, trend=trend, damped_trend=damped, seasonal=None,
+                    ).fit()
+            except Exception as e:  # noqa: BLE001 - a failed candidate is skipped
+                logger.debug("Holt-Winters fit (trend=%s, damped=%s) failed: %s", trend, damped, e)
+                continue
+            try:
+                aicc = float(fitted.aicc)
+            except Exception:  # noqa: BLE001
+                aicc = float("nan")
+            if best_fit is None:
+                best_fit = fitted
+                if math.isfinite(aicc):
+                    best_aicc = aicc
+                continue
+            if math.isfinite(aicc) and aicc < best_aicc:
+                best_fit = fitted
+                best_aicc = aicc
+        return best_fit
 
     def forecast_from_hw_fit(self, fitted, days_forward: int, history: np.ndarray) -> float:
         """Forecasts from a pre-fitted Holt-Winters model. None -> float('nan')"""
         if fitted is None:
             return float('nan')
         try:
-            forecast = fitted.forecast(days_forward)
+            with _quiet_fit_warnings():
+                forecast = fitted.forecast(days_forward)
             return self._get_last_forecast_value(forecast)
         except Exception:
             return float('nan')
 
     def run_holt_winters_grid_search(self, history: np.ndarray, days_forward: int) -> float:
         """
-        Runs Exponential Smoothing (Holt-Winters) using a grid search over
-        trend and damping combinations to minimize Mean Squared Error (MSE).
+        Runs Exponential Smoothing (Holt-Winters), choosing level-only,
+        damped-trend or additive-trend by AICc (see run_holt_winters_fit).
 
         Back-compat shim: fit once + forecast once via run_holt_winters_fit /
-        forecast_from_hw_fit. The <30-row 0.0 sentinel is preserved here (it is
-        NOT float(history[-1])), keeping output identical to the pre-split path.
+        forecast_from_hw_fit. Fewer than 30 rows returns NaN.
         """
         if len(history) < 30:
             return float('nan')
@@ -546,10 +630,16 @@ class ForecastingEngine:
         ``persist=False`` (a synthetic-data cycle, ``pipeline/synthetic_gate.py``)
         still LOADS a fresh cached model but never SAVES one, so a model fitted
         on synthetic bars is never reused by a later real cycle.
+
+        Returns ``(nan, nan, nan)`` when Prophet is unavailable or its fit /
+        predict fails -- never the last price x3, which would enter the h=30
+        blend, the ledger and ``Forecast_30_Prophet`` as a genuine flat
+        forecast (CONSTRAINT #4; same rule as ``run_monte_carlo``).
+        generate_forecast's ``> 0`` test then excludes Prophet everywhere.
         """
+        nan_triplet = (float('nan'), float('nan'), float('nan'))
         if not PROPHET_AVAILABLE:
-            last_price = float(history_series.iloc[-1])
-            return last_price, last_price, last_price
+            return nan_triplet
 
         try:
             persistence_enabled = False
@@ -580,6 +670,34 @@ class ForecastingEngine:
             else:
                 model = None
 
+            # A cached Prophet model can only forecast forward from the last
+            # date it was FIT on: make_future_dataframe() extends the fit's own
+            # history, and Prophet has no way to absorb new bars without a
+            # refit. A model cached up to FORECAST_MODEL_RETRAIN_DAYS ago would
+            # therefore answer "30 bars after an old date" (~23 bars from
+            # today) while never seeing the newest bars, and the F2 guard's
+            # anchor (last_close) would be wrong for it. So the cache is only
+            # reused when its fit history ends on exactly the current history's
+            # last date (e.g. a second cycle on the same bar); otherwise --
+            # including an unreadable fit end, or a fit end AFTER the current
+            # data (that would be lookahead) -- it is refit, and the refit is
+            # saved below as usual.
+            if model is not None:
+                try:
+                    current_last_ds = pd.Timestamp(
+                        pd.to_datetime(history_series.index[-1])
+                    ).tz_localize(None)
+                    cached_dates = getattr(model, "history_dates", None)
+                    if cached_dates is None:
+                        cached_dates = model.history["ds"]
+                    cached_last_ds = pd.Timestamp(pd.to_datetime(cached_dates).max()).tz_localize(None)
+                    cache_current = cached_last_ds == current_last_ds
+                except Exception:  # noqa: BLE001 - unknown fit end -> refit
+                    cache_current = False
+                if not cache_current:
+                    logger.debug("Prophet cache for %s does not end on the latest bar. Refitting.", ticker)
+                    model = None
+
             if model is None:
                 # Silence Prophet logger
                 logging.getLogger('prophet').setLevel(logging.ERROR)
@@ -593,7 +711,8 @@ class ForecastingEngine:
                 df_prophet['ds'] = pd.to_datetime(df_prophet['ds']).dt.tz_localize(None)
 
                 model = Prophet(daily_seasonality=False, weekly_seasonality=True, yearly_seasonality=False)
-                model.fit(df_prophet)
+                with _quiet_fit_warnings():
+                    model.fit(df_prophet)
 
                 if persistence_enabled and persist and artifact is not None:
                     try:
@@ -612,14 +731,14 @@ class ForecastingEngine:
             # the last history date. (US market holidays are not excluded;
             # "B" is Mon-Fri, off by at most a day or two over 30 bars.)
             future = model.make_future_dataframe(periods=days_forward, freq="B")
-            forecast = model.predict(future)
+            with _quiet_fit_warnings():
+                forecast = model.predict(future)
 
             latest = forecast.iloc[-1]
             return float(latest['yhat']), float(latest['yhat_lower']), float(latest['yhat_upper'])
         except Exception as e:
-            logger.warning(f"Prophet baseline forecast failed: {e}. Returning history tail fallback.")
-            last_price = float(history_series.iloc[-1])
-            return last_price, last_price, last_price
+            logger.warning(f"Prophet baseline forecast failed: {e}. Excluding Prophet (NaN).")
+            return nan_triplet
 
     # =========================================================================
     # HYBRID CNN-LSTM MODEL PIPELINE
@@ -646,6 +765,27 @@ class ForecastingEngine:
         'Chandelier_Long', 'Chandelier_Short', 'Volatility_20_Annual'
     ]
     LSTM_LOOKBACK = 60
+    # Minimum number of LABELED supervised windows (window end + max horizon
+    # is a realized close) the CNN-LSTM refit needs before it trains. With
+    # lookback=60 and max_h=90 this makes the row floor 60 + 90 - 1 + 60 = 209
+    # feature rows, which the daemon's ~256-row BARS_BACKFILL_DAYS window
+    # clears (the old 2*(lookback+max_h)+10 = 310 floor skipped every symbol).
+    LSTM_MIN_TRAINING_WINDOWS = 60
+    # Scaling-convention version stamped into the CNN-LSTM cache's metadata
+    # sidecar (cnn_lstm_<T>_meta.json). Bump it whenever the way the scalers
+    # or training windows are built changes, so a model/scaler pair saved
+    # under an older convention is refit instead of reused until
+    # FORECAST_MODEL_RETRAIN_DAYS staleness. 1 = the unstamped pre-2026-11-19
+    # caches (scalers fit on train only, the newest lookback + max_h rows
+    # withheld); 2 = scalers fit through the forecast origin, windows over the
+    # full labeled history.
+    LSTM_CACHE_SCALING_VERSION = 2
+    # A cached model is refit when the latest close lies outside its cached
+    # scaler_y fit range by more than this fraction of that range. A cache fit
+    # through its own origin contains that close, so a drift this large
+    # within the retrain window means the model would be reading inputs
+    # (and emitting outputs) well outside the range it was trained on.
+    LSTM_CACHE_SCALER_RANGE_TOLERANCE = 0.20
 
     def build_lstm_features(self, history_df: pd.DataFrame) -> pd.DataFrame:
         """Engineer the CNN-LSTM feature frame from raw OHLCV.
@@ -716,6 +856,11 @@ class ForecastingEngine:
         these train-derived parameters (``.transform``, never ``.fit``).
 
         Returns (scaler_X, scaler_y, train_df).
+
+        Note: ``run_cnn_lstm_forecast`` no longer calls this. Withholding
+        lookback + max_horizon rows was more than lookahead-freedom needs (only
+        the last max_horizon rows lack a realized target), so it now fits on
+        every row up to the forecast origin.
         """
         if n_reserve <= 0:
             raise ValueError(f"n_reserve must be positive, got {n_reserve}")
@@ -782,11 +927,19 @@ class ForecastingEngine:
         validation/purged_cv.py's CombinatorialPurgedCV applies to the
         cross-sectional LGBM ranker.
 
-        Returns (X_train, Y_train, X_val, Y_val). Degrades to an unpurged
-        chronological split (matching the pre-existing validation_split=0.2
-        behavior) when there isn't enough data left after purging to build a
-        non-empty training set -- never raises, never returns an empty
-        training set silently swapped in for a real one.
+        The embargo is ``lookback - 1 + max_h`` windows: a training window's
+        TARGET reaches max_h rows past its own last input row, so it must end
+        that far before the first validation window starts.
+
+        Returns (X_train, Y_train, X_val, Y_val). When the embargo leaves no
+        training window (the live refit: ~107 windows at lookback=60,
+        max_h=90 against an embargo of 149), a purged split is impossible and
+        this returns EVERY window as training data with an EMPTY validation
+        set -- the caller then trains without validation data (fixed epoch
+        cap, no val_loss early stopping). It never falls back to an unpurged
+        split: validation windows overlapping the training targets would bias
+        EarlyStopping's epoch choice. Never raises.
+        cnn_lstm_worker._purged_train_val_split mirrors this exactly.
         """
         n_total = len(X_seq)
         n_val = max(1, int(round(n_total * val_fraction)))
@@ -794,8 +947,12 @@ class ForecastingEngine:
         embargo = max(0, lookback - 1 + max_h)
         train_end = val_start - embargo
         if train_end <= 0:
-            logger.warning('Purged split exhausted training data. Falling back to unpurged split, accepting lookahead leak.')
-            train_end = val_start
+            logger.info(
+                "CNN-LSTM: purged train/val split impossible (%d windows, "
+                "embargo %d); training on all windows without validation data.",
+                n_total, embargo,
+            )
+            return X_seq, Y_seq, X_seq[:0], Y_seq[:0]
         return X_seq[:train_end], Y_seq[:train_end], X_seq[val_start:], Y_seq[val_start:]
 
     @staticmethod
@@ -868,6 +1025,35 @@ class ForecastingEngine:
         return np.array(X_seq), np.array(Y_seq)
 
     @staticmethod
+    def walkforward_inference_scaling(
+        df_features: pd.DataFrame,
+        feature_cols: list,
+        lookback: int,
+    ) -> Tuple[np.ndarray, float, float]:
+        """Scale the live inference window the SAME way
+        ``fit_scalers_walkforward_windows`` scaled every training window: by
+        the expanding min/max through the window's own last row (here the
+        forecast origin, so nothing after "now" is used).
+
+        Returns ``(window, lo_y, denom_y)`` where ``window`` has shape
+        ``(1, lookback, n_features)`` and a scaled prediction ``p`` maps back to
+        a price as ``lo_y + p * denom_y`` -- the exact inverse of how that
+        convention scaled the training targets. A zero-range column scales to
+        0.0 (denominator 1.0), matching the training-side handling.
+        """
+        feature_values = df_features[feature_cols].values.astype(float)
+        close_values = df_features['Close'].values.astype(float)
+        lo_X = feature_values.min(axis=0)
+        hi_X = feature_values.max(axis=0)
+        range_X = hi_X - lo_X
+        denom_X = np.where(range_X == 0, 1.0, range_X)
+        window = (feature_values[-lookback:] - lo_X) / denom_X
+        lo_y = float(close_values.min())
+        range_y = float(close_values.max()) - lo_y
+        denom_y = 1.0 if range_y == 0 else range_y
+        return window[np.newaxis, ...], lo_y, denom_y
+
+    @staticmethod
     def _cnn_lstm_isolation_config() -> Tuple[bool, float, int]:
         """(enabled, timeout_seconds, max_workers) for the CNN-LSTM subprocess
         isolation fix (settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED --
@@ -885,6 +1071,65 @@ class ForecastingEngine:
         except Exception:  # noqa: BLE001
             return False, 300.0, 1
 
+    @staticmethod
+    def _cnn_lstm_walkforward_enabled() -> bool:
+        """Read ``settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING`` (default
+        False). A settings-read failure never blocks a forecast."""
+        try:
+            from settings import settings as _wf_settings
+            return bool(
+                getattr(_wf_settings, "FORECAST_CNN_LSTM_WALKFORWARD_SCALING", False)
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _cnn_lstm_cache_stamp(
+        self, walkforward_scaling: bool, horizons: Tuple[int, ...]
+    ) -> Dict[str, Any]:
+        """The metadata a reusable CNN-LSTM cache must carry: the scaling
+        convention version, the walk-forward flag it was trained under, and
+        the window shape (lookback, horizons, feature columns)."""
+        return {
+            "scaling_convention_version": int(self.LSTM_CACHE_SCALING_VERSION),
+            "walkforward_scaling": bool(walkforward_scaling),
+            "lookback": int(self.LSTM_LOOKBACK),
+            "horizons": [int(h) for h in horizons],
+            "feature_cols": list(self.LSTM_FEATURE_COLS),
+        }
+
+    @staticmethod
+    def _cnn_lstm_cache_stamp_mismatch(
+        stored: Optional[Dict[str, Any]], expected: Dict[str, Any]
+    ) -> Optional[str]:
+        """Why a stored cache stamp does not match ``expected`` (None when it
+        matches). A missing stamp is a cache saved before stamping existed."""
+        if stored is None:
+            return "no scaling-convention stamp (saved before stamping)"
+        for key, want in expected.items():
+            got = stored.get(key)
+            if got != want:
+                return f"{key} {got!r} != {want!r}"
+        return None
+
+    @classmethod
+    def _cnn_lstm_scaler_range_mismatch(
+        cls, scaler_y: Any, last_close: float
+    ) -> Optional[str]:
+        """Why ``last_close`` is too far outside the cached scaler_y's fit
+        range to reuse the cache (None when within tolerance)."""
+        lo = float(np.asarray(scaler_y.data_min_).ravel()[0])
+        hi = float(np.asarray(scaler_y.data_max_).ravel()[0])
+        if not (np.isfinite(lo) and np.isfinite(hi) and np.isfinite(last_close)):
+            return "non-finite cached scaler range or latest close"
+        margin = cls.LSTM_CACHE_SCALER_RANGE_TOLERANCE * max(hi - lo, 0.0)
+        if last_close < lo - margin or last_close > hi + margin:
+            return (
+                f"latest close {last_close:.4g} outside cached scaler_y range "
+                f"[{lo:.4g}, {hi:.4g}] by more than "
+                f"{cls.LSTM_CACHE_SCALER_RANGE_TOLERANCE:.0%} of its width"
+            )
+        return None
+
     def run_cnn_lstm_forecast(
         self,
         history_df: pd.DataFrame,
@@ -897,8 +1142,11 @@ class ForecastingEngine:
         """Hybrid CNN-LSTM multi-horizon price forecaster.
 
         Architecture decisions:
-        * Trained ONCE per ticker (not once per horizon) for >= 20 epochs with an
-          EarlyStopping(patience=5) callback on a validation split.
+        * Trained ONCE per ticker (not once per horizon): up to 50 epochs with
+          EarlyStopping(patience=5) on a PURGED validation split when one is
+          possible (see ``purged_train_val_split``); otherwise -- the live
+          ~256-row window -- a fixed 20-epoch cap on every window with no
+          validation data, never an unpurged (leaking) split.
         * DIRECT multi-step: a single Dense head of width ``len(horizons)`` emits
           all horizon prices at once. Chosen over recursive single-step rollout
           because recursion required freezing non-Close features at stale values,
@@ -917,7 +1165,12 @@ class ForecastingEngine:
         on the loaded model -- the single-horizon path (``days_forward`` set) is
         intentionally left out of scope for persistence. Any load/inference failure
         (corrupt artifact, horizon-count mismatch, insufficient rows) degrades to a
-        fresh fit (never raises -- CONSTRAINT #6). ``persist=False`` (a
+        fresh fit (never raises -- CONSTRAINT #6). A cache is also refit (logged
+        at INFO) when its ``_meta.json`` stamp is missing or does not match the
+        current ``LSTM_CACHE_SCALING_VERSION``, walk-forward flag, lookback,
+        horizons or feature columns, or when the latest close lies outside the
+        cached scaler_y range by more than ``LSTM_CACHE_SCALER_RANGE_TOLERANCE``
+        of its width. ``persist=False`` (a
         synthetic-data cycle) keeps the load but skips every save, including
         the subprocess worker's ``.keras`` save.
 
@@ -938,7 +1191,7 @@ class ForecastingEngine:
             return zero_result
 
         persistence_enabled = False
-        keras_path = scaler_x_path = scaler_y_path = None
+        keras_path = scaler_x_path = scaler_y_path = meta_path = None
         retrain_days = 7
         if ticker and days_forward is None:
             try:
@@ -949,15 +1202,28 @@ class ForecastingEngine:
                 persistence_enabled = False
 
         if persistence_enabled:
-            from forecasting.model_persistence import artifact_path, is_fresh, touch
+            from forecasting.model_persistence import artifact_path, is_fresh, read_metadata
             keras_path = artifact_path("cnn_lstm", ticker, ".keras")
             scaler_x_path = artifact_path("cnn_lstm", ticker, "_scaler_x.pkl")
             scaler_y_path = artifact_path("cnn_lstm", ticker, "_scaler_y.pkl")
+            meta_path = artifact_path("cnn_lstm", ticker, "_meta.json")
 
             if (is_fresh(keras_path, retrain_days) and is_fresh(scaler_x_path, retrain_days)
                     and is_fresh(scaler_y_path, retrain_days)):
                 try:
                     import pickle
+                    # A cache saved under another scaling convention, or with
+                    # the walk-forward flag set the other way, must not be
+                    # reused: its model was trained on differently-scaled
+                    # windows. A missing stamp is a pre-stamping cache.
+                    cached_walkforward = self._cnn_lstm_walkforward_enabled()
+                    stale_reason = self._cnn_lstm_cache_stamp_mismatch(
+                        read_metadata(meta_path),
+                        self._cnn_lstm_cache_stamp(cached_walkforward, horizons),
+                    )
+                    if stale_reason is not None:
+                        raise _StaleCnnLstmCache(stale_reason)
+
                     # Bandit B301 (both loads below): same local model-cache
                     # convention as the Prophet cache load above -- written by
                     # this same pipeline's own prior cycle, not external data.
@@ -972,8 +1238,23 @@ class ForecastingEngine:
                     if len(df_features) < lookback:
                         raise ValueError("insufficient rows for cached-model inference")
 
-                    scaled_X_all = cached_scaler_X.transform(df_features[feature_cols].values)
-                    last_window = scaled_X_all[-lookback:][np.newaxis, ...]
+                    stale_reason = self._cnn_lstm_scaler_range_mismatch(
+                        cached_scaler_y, float(df_features['Close'].iloc[-1])
+                    )
+                    if stale_reason is not None:
+                        raise _StaleCnnLstmCache(stale_reason)
+
+                    # Inference must use the scaling convention the model was
+                    # trained on: walk-forward models saw windows scaled by
+                    # their own expanding min/max, so scale the live window by
+                    # the expanding min/max through the origin, not the pickle.
+                    if cached_walkforward:
+                        last_window, wf_lo_y, wf_denom_y = self.walkforward_inference_scaling(
+                            df_features, feature_cols, lookback
+                        )
+                    else:
+                        scaled_X_all = cached_scaler_X.transform(df_features[feature_cols].values)
+                        last_window = scaled_X_all[-lookback:][np.newaxis, ...]
 
                     isolation_enabled, timeout_seconds, pool_workers = self._cnn_lstm_isolation_config()
                     if isolation_enabled:
@@ -994,9 +1275,16 @@ class ForecastingEngine:
 
                     out: Dict[int, float] = {}
                     for i, h in enumerate(horizons):
-                        inv = cached_scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
+                        if cached_walkforward:
+                            inv = wf_lo_y + float(pred_scaled[i]) * wf_denom_y
+                        else:
+                            inv = cached_scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
                         out[h] = float(inv)
                     return out
+                except _StaleCnnLstmCache as exc:
+                    logger.info(
+                        "CNN-LSTM cache for %s not reused (%s). Refitting.", ticker, exc,
+                    )
                 except Exception as exc:  # noqa: BLE001 - corrupt/stale cache -> refit below
                     logger.debug(
                         "CNN-LSTM cache load/inference failed for %s: %s. Refitting.",
@@ -1008,60 +1296,56 @@ class ForecastingEngine:
             feature_cols = self.LSTM_FEATURE_COLS
             lookback = self.LSTM_LOOKBACK
             max_h = max(horizons)
-            n_reserve = lookback + max_h
-
-            # Need the reserved inference tail (n_reserve rows) PLUS a train
-            # slice big enough to build at least a handful of supervised
-            # windows. make_direct_multistep_windows() needs the train slice
-            # itself to be >= n_reserve (= lookback + max_h) just to build a
-            # SINGLE window (see its range(lookback, len(scaled_X) - max_h + 1)
-            # loop), so the true minimum is 2 * n_reserve, plus a +10 buffer
-            # for "a handful" rather than exactly one.
-            min_required = 2 * n_reserve + 10
+            # Only the last max_h rows are unlabelable (their h-step target
+            # close is still in the future). Every earlier row's targets are
+            # realized past closes, so withholding lookback + max_h rows (the
+            # old n_reserve) needlessly hid the newest prices from both the
+            # scaler and the training targets -- e.g. a scaler_y topping out
+            # well below the last close, so the model could not forecast
+            # above an old range. Windows are built over the full history;
+            # make_direct_multistep_windows' own range already stops at the
+            # last window whose max_h target exists.
+            #
+            # Requirement: lookback rows for the first window's inputs, max_h
+            # rows after the last window for its target, and enough labeled
+            # windows in between for a fit plus a validation split.
+            min_windows = self.LSTM_MIN_TRAINING_WINDOWS
+            min_required = lookback + max_h - 1 + min_windows
             if len(df_features) < min_required:
-                logger.debug(
-                    "CNN-LSTM: insufficient history (%d rows, need >= %d) for "
-                    "lookback=%d, max_horizon=%d. Skipping.",
-                    len(df_features), min_required, lookback, max_h
+                logger.info(
+                    "CNN-LSTM: insufficient history for %s (%d feature rows, "
+                    "need >= %d = lookback %d + max_horizon %d - 1 + %d labeled "
+                    "windows). Skipping.",
+                    ticker or "<unlabeled>", len(df_features), min_required,
+                    lookback, max_h, min_windows,
                 )
                 return zero_result
 
-            # 1. Train-only scaler fit (no leakage), then transform everything.
-            scaler_X, scaler_y, _train_df = self.fit_scalers_on_train(
-                df_features, feature_cols, n_reserve
-            )
+            # 1. Fit the scalers on every row up to the forecast origin (the
+            # last available close). All of it is past data relative to the
+            # origin, so this is lookahead-free for the emitted forecast, and
+            # the range covers the inference window's own (latest) values.
+            scaler_X = MinMaxScaler(feature_range=(0, 1)).fit(df_features[feature_cols].values)
+            scaler_y = MinMaxScaler(feature_range=(0, 1)).fit(df_features[['Close']].values)
             scaled_X_all = scaler_X.transform(df_features[feature_cols].values)
             scaled_close_all = scaler_y.transform(df_features[['Close']].values)
 
-            # Split into train sets for supervised sequence building
-            scaled_X_train = scaled_X_all[:-n_reserve]
-            scaled_close_train = scaled_close_all[:-n_reserve]
-
-            # 2. Direct multi-step supervised windows built strictly from train
-            # data. Opt-in (Phase-1 audit item B1): when
-            # settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING is True, use the
-            # stricter per-window expanding-min/max scaling instead of the
-            # single train-span scaler above. Default False reproduces
-            # pre-existing behavior exactly -- the live inference window below
-            # (step 4) is unaffected either way, it always uses the train-span
-            # scaler since at inference time "now" is genuinely the most
-            # recent data available.
-            walkforward_scaling = False
-            try:
-                from settings import settings as _wf_settings
-                walkforward_scaling = bool(
-                    getattr(_wf_settings, "FORECAST_CNN_LSTM_WALKFORWARD_SCALING", False)
-                )
-            except Exception:  # noqa: BLE001 - never let a settings read block a forecast
-                walkforward_scaling = False
+            # 2. Direct multi-step supervised windows over every labeled
+            # window. Opt-in (Phase-1 audit item B1): when
+            # settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING is True, each
+            # training window is scaled by its own expanding min/max instead,
+            # and the inference window below is scaled the same way (see
+            # walkforward_inference_scaling) so the model is never asked to
+            # read a convention it was not trained on.
+            walkforward_scaling = self._cnn_lstm_walkforward_enabled()
 
             if walkforward_scaling:
                 X_seq, Y_seq = self.fit_scalers_walkforward_windows(
-                    df_features, feature_cols, lookback, list(horizons), n_reserve
+                    df_features, feature_cols, lookback, list(horizons), 0
                 )
             else:
                 X_seq, Y_seq = self.make_direct_multistep_windows(
-                    scaled_X_train, scaled_close_train, lookback, list(horizons)
+                    scaled_X_all, scaled_close_all, lookback, list(horizons)
                 )
             if len(X_seq) == 0:
                 logger.warning(
@@ -1082,7 +1366,20 @@ class ForecastingEngine:
             # (issue #381). Both paths use the identical model architecture
             # and hyperparameters; only WHERE the fit/predict runs differs.
             isolation_enabled, timeout_seconds, pool_workers = self._cnn_lstm_isolation_config()
-            last_window = scaled_X_all[-lookback:][np.newaxis, ...]
+            if walkforward_scaling:
+                last_window, wf_lo_y, wf_denom_y = self.walkforward_inference_scaling(
+                    df_features, feature_cols, lookback
+                )
+            else:
+                last_window = scaled_X_all[-lookback:][np.newaxis, ...]
+            if persistence_enabled and persist and meta_path is not None:
+                # Invalidate the stamp BEFORE anything is overwritten (the
+                # subprocess worker saves the .keras itself): a save that
+                # fails partway must leave a cache the next load rejects,
+                # never a new model paired with old scalers under a valid
+                # stamp. The stamp is rewritten only after every save below.
+                from forecasting.model_persistence import write_metadata
+                write_metadata(meta_path, {"status": "saving"})
             model_saved_in_subprocess = False
             if isolation_enabled:
                 from cnn_lstm_process_pool import run_in_subprocess
@@ -1096,9 +1393,23 @@ class ForecastingEngine:
                 )
                 pred_scaled = np.array(result["pred_scaled"])
                 model_saved_in_subprocess = bool(result.get("saved"))
+                if result.get("validated") is False:
+                    # The worker process's logging is unconfigured, so the
+                    # parent records the no-validation fit for it.
+                    logger.info(
+                        "CNN-LSTM: purged train/val split impossible for %s "
+                        "(%d windows); trained without validation data.",
+                        ticker or "<unlabeled>", len(X_seq),
+                    )
             else:
                 from tensorflow.keras.callbacks import EarlyStopping
-                from cnn_lstm_worker import CNN_LSTM_RANDOM_SEED
+                from cnn_lstm_worker import (
+                    CNN_LSTM_BATCH_SIZE,
+                    CNN_LSTM_EPOCHS,
+                    CNN_LSTM_NO_VAL_EPOCHS,
+                    CNN_LSTM_PATIENCE,
+                    CNN_LSTM_RANDOM_SEED,
+                )
                 np.random.seed(CNN_LSTM_RANDOM_SEED)
                 tf.random.set_seed(CNN_LSTM_RANDOM_SEED)
                 model = Sequential([
@@ -1109,33 +1420,52 @@ class ForecastingEngine:
                     Dense(units=len(horizons)),
                 ])
                 model.compile(optimizer='adam', loss='mse')
-                early_stop = EarlyStopping(
-                    monitor='val_loss', patience=5, restore_best_weights=True
-                )
                 # Purged internal train/val split (see purged_train_val_split's
                 # docstring) instead of Keras's own validation_split=0.2, which
                 # would leave the last lookback-1 training windows overlapping
-                # the first validation windows almost entirely.
+                # the first validation windows almost entirely. Mirrors
+                # cnn_lstm_worker._fit_with_purged_split line for line.
                 X_tr, Y_tr, X_val, Y_val = self.purged_train_val_split(
                     X_seq, Y_seq, lookback, max(horizons)
                 )
-                model.fit(
-                    X_tr, Y_tr,
-                    validation_data=(X_val, Y_val),
-                    epochs=50, batch_size=16, verbose=0,
-                    callbacks=[early_stop],
-                )
+                if len(X_val) > 0:
+                    early_stop = EarlyStopping(
+                        monitor='val_loss', patience=CNN_LSTM_PATIENCE,
+                        restore_best_weights=True,
+                    )
+                    model.fit(
+                        X_tr, Y_tr,
+                        validation_data=(X_val, Y_val),
+                        epochs=CNN_LSTM_EPOCHS, batch_size=CNN_LSTM_BATCH_SIZE,
+                        verbose=0, callbacks=[early_stop],
+                    )
+                else:
+                    # No purged validation set possible: a fixed, modest epoch
+                    # cap, stopping early only once the training loss plateaus.
+                    early_stop = EarlyStopping(
+                        monitor='loss', patience=CNN_LSTM_PATIENCE,
+                        restore_best_weights=False,
+                    )
+                    model.fit(
+                        X_tr, Y_tr,
+                        epochs=CNN_LSTM_NO_VAL_EPOCHS,
+                        batch_size=CNN_LSTM_BATCH_SIZE,
+                        verbose=0, callbacks=[early_stop],
+                    )
                 pred_scaled = model.predict(last_window, verbose=0)[0]  # (n_horizons,)
 
             out: Dict[int, float] = {}
             for i, h in enumerate(horizons):
-                inv = scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
+                if walkforward_scaling:
+                    inv = wf_lo_y + float(pred_scaled[i]) * wf_denom_y
+                else:
+                    inv = scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
                 out[h] = float(inv)
 
             if persistence_enabled and persist and keras_path is not None:
                 try:
                     import pickle
-                    from forecasting.model_persistence import touch
+                    from forecasting.model_persistence import touch, write_metadata
                     if not model_saved_in_subprocess:
                         model.save(keras_path)
                     with open(scaler_x_path, "wb") as f:
@@ -1143,6 +1473,9 @@ class ForecastingEngine:
                     with open(scaler_y_path, "wb") as f:
                         pickle.dump(scaler_y, f)
                     touch(keras_path)
+                    write_metadata(
+                        meta_path, self._cnn_lstm_cache_stamp(walkforward_scaling, horizons)
+                    )
                 except Exception as exc:  # noqa: BLE001 - persistence is best-effort
                     logger.debug("CNN-LSTM cache save failed for %s: %s", ticker, exc)
 
@@ -1427,18 +1760,42 @@ class ForecastingEngine:
         The tracker READS (naive-gate stats, skill weights) and cached-model
         loads still run, so the forecast is computed exactly as on a real
         cycle, except that the reads do not see this cycle's own actuals.
+
+        Failure contract: every price key is pre-seeded NaN (unmeasured), never
+        0.0 -- a $0 target is a fabricated number (CONSTRAINT #4). An
+        unexpected exception mid-run is logged and RE-RAISED rather than
+        returning a half-filled dict (some horizons real, the rest unset), so
+        each caller's existing failure path runs: ForecastingStep's disclosed
+        Monte Carlo fallback (``pipeline/production_steps.py``), advisory's
+        ``forecast_failed`` partial flag (``engine/advisory.py``) and
+        metrics_api's 404. Expected degradations (a model failing, thin
+        history, the guards) never raise -- they are handled per model below.
         """
+        _nan = float('nan')
         results = {
             'Target_Days': 60,
-            'ARIMA': 0.0,
-            'MC_Target': 0.0,
-            'MC_Lower': 0.0,
-            'MC_Upper': 0.0,
-            'Forecast_10': 0.0,
-            'Forecast_30': 0.0,
-            'Forecast_60': 0.0,
-            'Forecast_90': 0.0
+            'ARIMA': _nan,
+            'MC_Target': _nan,
+            'MC_Lower': _nan,
+            'MC_Upper': _nan,
+            'Forecast_10': _nan,
+            'Forecast_30': _nan,
+            'Forecast_60': _nan,
+            'Forecast_90': _nan,
         }
+
+        def _publish_primary(guarded: Mapping[str, float], mc_lo: float, mc_hi: float) -> None:
+            """Fill the Target_Days columns from one horizon's GUARDED model
+            dict: a model that failed or that an F2 guard dropped stays NaN,
+            and so does its Monte Carlo band."""
+            if "arima" in guarded:
+                results['ARIMA'] = float(guarded["arima"])
+            if "monte_carlo" in guarded:
+                results['MC_Target'] = float(guarded["monte_carlo"])
+                if mc_lo is not None and math.isfinite(mc_lo) and mc_lo > 0:
+                    results['MC_Lower'] = float(mc_lo)
+                if mc_hi is not None and math.isfinite(mc_hi) and mc_hi > 0:
+                    results['MC_Upper'] = float(mc_hi)
 
         if not current_price or current_price == 0:
             return results
@@ -1467,8 +1824,12 @@ class ForecastingEngine:
             if history_series is not None and not history_series.empty:
                 history = history_series
                 log_returns = np.log(history / history.shift(1)).dropna()
-                mu = float(log_returns.mean())
+                # mu feeds Monte Carlo only (both run_monte_carlo calls
+                # below) and is never published, so the shrunk drift is the
+                # only one used: the raw trailing mean extrapolated the last
+                # window's trend over h days (finding 12, see shrink_drift).
                 sigma = float(log_returns.std())
+                mu = self.shrink_drift(float(log_returns.mean()), sigma, len(log_returns))
                 close_prices = history.values
             else:
                 # No price history: drift and vol are unmeasured. NaN (never
@@ -1547,16 +1908,12 @@ class ForecastingEngine:
                 arima_fit = self.run_arima_fit(close_prices)
                 hw_fit = self.run_holt_winters_fit(close_prices)
 
-            # 1. Primary Forecasts
-            if len(close_prices) > 30:
-                results['ARIMA'] = self.forecast_from_arima_fit(arima_fit, target_days)
-
-            mc_mean, mc_low, mc_high = self.run_monte_carlo(
-                current_price, mu, mc_sigma_by_horizon[target_days], target_days,
-            )
-            results['MC_Target'] = mc_mean
-            results['MC_Lower'] = mc_low
-            results['MC_Upper'] = mc_high
+            # 1. Primary (Target_Days) columns ARIMA / MC_Target / MC_Lower /
+            # MC_Upper are taken from the GUARDED per-horizon results in the
+            # loop below (_publish_primary), not from a separate unguarded
+            # ARIMA forecast + Monte Carlo simulation here: that duplicated
+            # the h=target_days work and published a model's value/band even
+            # after an F2 guard had dropped it.
 
             # Symbol and timestamp for skill tracker integration (Tier 2.2)
             symbol = str(row.get('Symbol', row.get('Ticker', 'UNKNOWN'))).upper()
@@ -1578,9 +1935,9 @@ class ForecastingEngine:
             # Run Facebook Prophet ONCE (30-day only; it is expensive) and stash its
             # forecast so it can both feed the h=30 blend below AND populate the
             # Forecast_30_Prophet result columns after the loop without a second run.
-            prophet_yhat_30 = 0.0
-            prophet_30_lower = 0.0
-            prophet_30_upper = 0.0
+            prophet_yhat_30 = float('nan')
+            prophet_30_lower = float('nan')
+            prophet_30_upper = float('nan')
             if PROPHET_AVAILABLE and history_series is not None and len(history_series) > 30:
                 prophet_yhat_30, prophet_30_lower, prophet_30_upper = self.run_prophet_forecast(
                     history_series, days_forward=30, ticker=persist_ticker,
@@ -1597,11 +1954,11 @@ class ForecastingEngine:
             # views) depend on actual_price being filled in regardless of whether
             # skill-weighted blending is enabled.
             if self._tracker is not None and persist:
-                for h in horizons:
-                    try:
-                        self._tracker.update_actuals(symbol, h, current_price, now_utc)
-                    except Exception as _exc:
-                        logger.debug("ForecastTracker.update_actuals skipped for %s h=%d: %s", symbol, h, _exc)
+                # One call for every horizon: one historical-bar read per symbol.
+                try:
+                    self._tracker.update_actuals(symbol, list(horizons), current_price, now_utc)
+                except Exception as _exc:
+                    logger.debug("ForecastTracker.update_actuals skipped for %s: %s", symbol, _exc)
 
             # Forecasting rebuild F3: naive-gate inputs, read ONCE per symbol
             # for all horizons. Only when a tracker (the ledger) is attached:
@@ -1646,7 +2003,7 @@ class ForecastingEngine:
                     model_forecasts["cnn_lstm"] = lstm_res
                 # Prophet only participates in the 30-day horizon (it is computed
                 # once for 30 days only above).
-                if h == 30 and prophet_yhat_30 > 0:
+                if h == 30 and math.isfinite(prophet_yhat_30) and prophet_yhat_30 > 0:
                     model_forecasts["prophet"] = prophet_yhat_30
                 # Forecasting rebuild F2: drop any model that fails the input-
                 # price check or the k*sigma*sqrt(h) clamp BEFORE it reaches the
@@ -1830,16 +2187,45 @@ class ForecastingEngine:
                 if mc_hi > 0 and mc_band_ok:
                     results[f'Forecast_{h}_Upper'] = mc_hi
 
+                if h == target_days:
+                    _publish_primary(model_forecasts, mc_lo, mc_hi)
+
+            # Target_Days outside the published horizon set (no sector config
+            # does this today: every config is 30 or 60): run the same two
+            # models through the same guards for that one horizon.
+            if target_days not in horizons:
+                t_raw: Dict[str, float] = {}
+                if len(close_prices) > 30:
+                    t_arima = self.forecast_from_arima_fit(arima_fit, target_days)
+                    if t_arima > 0:
+                        t_raw["arima"] = t_arima
+                t_mc, t_lo, t_hi = self.run_monte_carlo(
+                    current_price, mu, mc_sigma_by_horizon[target_days], days_forward=target_days,
+                )
+                if t_mc > 0:
+                    t_raw["monte_carlo"] = t_mc
+                t_guarded, _t_drops = apply_forecast_guards(
+                    t_raw, guard_anchors, last_close,
+                    mc_sigma_by_horizon[target_days] if sigma_from_garch else None,
+                    target_days, clamp_k, input_tol,
+                )
+                _publish_primary(t_guarded, t_lo, t_hi)
+
             # Surface the Facebook Prophet 30-day baseline forecasts (already computed
             # ONCE before the horizon loop and folded into the h=30 blend above).
             # Only write the result keys when Prophet actually produced output, exactly
             # as before (keys stay unset when Prophet is unavailable).
-            if prophet_yhat_30 > 0:
+            if math.isfinite(prophet_yhat_30) and prophet_yhat_30 > 0:
                 results['Forecast_30_Prophet'] = prophet_yhat_30
                 results['Forecast_30_Prophet_Lower'] = prophet_30_lower
                 results['Forecast_30_Prophet_Upper'] = prophet_30_upper
 
         except Exception as e:
+            # Re-raised, not swallowed: see the failure contract in the
+            # docstring. Returning `results` here published whichever
+            # horizons happened to finish next to NaN/unset ones, with no
+            # Is_Fallback flag, and made the callers' fallbacks unreachable.
             logger.error(f"Forecasting Engine Error for {row.get('Symbol', 'Unknown')}: {e}")
-            
+            raise
+
         return results

@@ -175,3 +175,87 @@ class TestForecastingStepExceptionPathDisclosure:
         # h=90: (-1.0, 360.0) -> lower NaN, upper copied
         assert pd.isna(row["Forecast_90_Lower"])
         assert row["Forecast_90_Upper"] == pytest.approx(360.0)
+
+
+class TestForecastingStepFallbackHonesty:
+    """Review findings 9 / 13 / 11 (2026-11-19)."""
+
+    def test_engine_exception_arima_is_nan_not_current_price(self):
+        df = pd.DataFrame({"Symbol": ["MSFT"], "Price": [300.0]})
+        ForecastingStep().run(_ctx(df, _FakeEngineBlowsUp()))
+        row = df.iloc[0]
+        assert pd.isna(row["ARIMA"]), f"fallback ARIMA must be NaN, got {row['ARIMA']!r}"
+
+    def test_engine_exception_target_days_follows_sector_config(self):
+        from forecasting_engine import SECTOR_FORECAST_CONFIGS_FROZEN
+
+        df = pd.DataFrame({
+            "Symbol": ["TECH", "NOSECTOR"],
+            "Price": [300.0, 100.0],
+            "sector": ["Technology", "Unknown"],
+        })
+        ForecastingStep().run(_ctx(df, _FakeEngineBlowsUp()))
+        tech, unknown = df.iloc[0], df.iloc[1]
+        assert tech["Target_Days"] == SECTOR_FORECAST_CONFIGS_FROZEN["Technology"]["days"]
+        # generate_forecast's own default for an unlisted sector is 60 days;
+        # MC_Target/_Lower/_Upper are the 60-day MC, Forecast_30 the 30-day one.
+        assert unknown["Target_Days"] == 60
+        assert unknown["MC_Lower"] == pytest.approx(100.0 * (1.0 - 0.60))
+        assert unknown["MC_Upper"] == pytest.approx(100.0 * (1.0 + 0.60))
+        assert unknown["Forecast_30_Lower"] == pytest.approx(100.0 * (1.0 - 0.30))
+
+    def test_prophet_point_forecast_reaches_dashboard_df(self):
+        class _FakeEngineWithProphet(_FakeEngineHealthy):
+            def generate_forecast(self, row, price, *a, **k):
+                out = super().generate_forecast(row, price, None)
+                out.update({
+                    "Forecast_30_Prophet": price * 1.02,
+                    "Forecast_30_Prophet_Lower": price * 0.95,
+                    "Forecast_30_Prophet_Upper": price * 1.09,
+                })
+                return out
+
+        df = pd.DataFrame({"Symbol": ["AAPL"], "Price": [150.0]})
+        ForecastingStep().run(_ctx(df, _FakeEngineWithProphet()))
+        row = df.iloc[0]
+        assert row["Forecast_30_Prophet"] == pytest.approx(150.0 * 1.02)
+        assert row["Forecast_30_Prophet_Lower"] == pytest.approx(150.0 * 0.95)
+
+    def test_prophet_point_forecast_nan_when_engine_omits_it(self):
+        df = pd.DataFrame({"Symbol": ["AAPL"], "Price": [150.0]})
+        ForecastingStep().run(_ctx(df, _FakeEngineHealthy()))
+        assert pd.isna(df.iloc[0]["Forecast_30_Prophet"])
+
+    def test_no_tracker_constructed_when_engine_is_injected(self, monkeypatch):
+        import main_orchestrator
+
+        def _boom(*a, **k):
+            raise AssertionError("ForecastTracker() must not be built when an engine is injected")
+
+        monkeypatch.setattr(main_orchestrator, "ForecastTracker", _boom)
+        df = pd.DataFrame({"Symbol": ["AAPL"], "Price": [150.0]})
+        ForecastingStep().run(_ctx(df, _FakeEngineHealthy()))
+        assert df.iloc[0]["Forecast_30"] == pytest.approx(150.0 * 1.03)
+
+    def test_tracker_constructed_once_when_no_engine_injected(self, monkeypatch):
+        import main_orchestrator
+
+        built = []
+
+        class _FakeTracker:
+            def __init__(self, *a, **k):
+                built.append(self)
+
+        class _FakeFE:
+            def __init__(self, tracker=None):
+                self.tracker = tracker
+
+            def generate_forecast(self, row, price, *a, **k):
+                return _FakeEngineHealthy().generate_forecast(row, price, None)
+
+        monkeypatch.setattr(main_orchestrator, "ForecastTracker", _FakeTracker)
+        monkeypatch.setattr(main_orchestrator, "ForecastingEngine", _FakeFE)
+        df = pd.DataFrame({"Symbol": ["AAPL"], "Price": [150.0]})
+        ForecastingStep().run(_ctx(df, None))
+        assert len(built) == 1
+        assert df.iloc[0]["Forecast_30"] == pytest.approx(150.0 * 1.03)

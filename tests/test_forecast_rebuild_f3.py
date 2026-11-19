@@ -61,7 +61,9 @@ TERM_STRUCTURE = {10: 0.30, 30: 0.30, 60: 0.30, 90: 0.30}
 # ============================================================================
 
 def _stats(n: int, med: float, naive_med: float) -> Dict[str, object]:
-    return {"n": n, "median_abs_log_error": med, "naive_median_abs_log_error": naive_med}
+    # n_eff = n: the hand-built stats stand for n NON-overlapping outcomes
+    # (what the gate's min_obs is judged on since the 2026-11-19 review).
+    return {"n": n, "n_eff": n, "median_abs_log_error": med, "naive_median_abs_log_error": naive_med}
 
 
 def _price_series(n: int = 260, seed: int = 0, start: float = 50.0) -> pd.Series:
@@ -238,17 +240,52 @@ class TestComputeNaiveGate:
 AS_OF = datetime(2026, 6, 1, 15, 0, tzinfo=timezone.utc)  # a Monday
 
 
-def _days_before(as_of: datetime, horizon: int, n: int, gap: int = 1) -> pd.DatetimeIndex:
-    """n business days whose h-day outcome matured ``gap`` business days
-    before ``as_of``'s trading day (strictly before, as the gate requires)."""
+def _days_before(as_of: datetime, horizon: int, n: int, gap: int = 1,
+                 step: int = 1) -> pd.DatetimeIndex:
+    """n business days, ``step`` business days apart, whose h-day outcome
+    matured ``gap`` business days before ``as_of``'s trading day (strictly
+    before, as the gate requires). ``step=horizon`` makes every outcome
+    non-overlapping (n daily pairs = n independent outcomes)."""
     last_forecast = pd.Timestamp(as_of.date()) - pd.offsets.BDay(horizon + gap)
-    return pd.bdate_range(end=last_forecast, periods=n)
+    return pd.bdate_range(end=last_forecast, periods=n, freq=pd.offsets.BDay(step))
+
+
+class TestGateJudgesIndependentOutcomes:
+    """2026-11-19 review, finding 12: daily pairs of an h-day forecast overlap,
+    so min_obs is judged on n_eff (non-overlapping outcomes), not n."""
+
+    def test_many_daily_pairs_but_few_independent_outcomes_is_too_few(self):
+        stats = {MODEL_ARIMA: {**_stats(600, 0.01, 0.1), "n_eff": 59}}
+        d = compute_naive_gate(stats, [MODEL_ARIMA], 0.005, 60)
+        assert d["fallback_to_naive"] is True
+        assert d["rejected"][MODEL_ARIMA] == GATE_REASON_TOO_FEW
+        stats[MODEL_ARIMA]["n_eff"] = 60
+        assert compute_naive_gate(stats, [MODEL_ARIMA], 0.005, 60)["admitted"] == [MODEL_ARIMA]
+
+    def test_stats_without_n_eff_fail_closed(self):
+        stats = {MODEL_ARIMA: {"n": 500, "median_abs_log_error": 0.01, "naive_median_abs_log_error": 0.1}}
+        d = compute_naive_gate(stats, [MODEL_ARIMA], 0.005, 60)
+        assert d["fallback_to_naive"] is True
+        assert d["rejected"][MODEL_ARIMA] == GATE_REASON_TOO_FEW
+
+    def test_graduated_degrade_one_model_mature_others_not(self):
+        """ARIMA has 60 independent outcomes; Holt-Winters beats naive by
+        more but on overlapping evidence (n=300 daily pairs, n_eff=30). Only
+        ARIMA is admitted and carries all the weight -- HW's immaturity
+        neither blocks it nor dilutes it."""
+        stats = {
+            MODEL_ARIMA: _stats(60, 0.05, 0.1),
+            MODEL_HOLT_WINTERS: {**_stats(300, 0.01, 0.1), "n_eff": 30},
+        }
+        d = compute_naive_gate(stats, [MODEL_ARIMA, MODEL_HOLT_WINTERS], 0.005, 60)
+        assert d["weights"] == {MODEL_ARIMA: pytest.approx(1.0)}
+        assert d["rejected"][MODEL_HOLT_WINTERS] == GATE_REASON_TOO_FEW
 
 
 class TestGateOnSyntheticLedger:
     def test_ground_truth_margins_and_min_obs(self, tmp_path):
         t = _tracker(tmp_path)
-        days = _days_before(AS_OF, 10, 60)
+        days = _days_before(AS_OF, 10, 60, step=10)
         # naive |log error| = 0.02 every day.
         _seed_ledger(t._db_path, "AAPL", 10, days, {
             MODEL_ARIMA: 0.02 * 0.99,          # 1% better  -> admitted
@@ -259,6 +296,7 @@ class TestGateOnSyntheticLedger:
         assert stats["reason"] is None
         by = stats["by_horizon"][10]
         assert by[MODEL_ARIMA]["n"] == 60
+        assert by[MODEL_ARIMA]["n_eff"] == 60
         assert by[MODEL_ARIMA]["naive_median_abs_log_error"] == pytest.approx(0.02)
         assert by[MODEL_ARIMA]["median_abs_log_error"] == pytest.approx(0.0198)
         d = compute_naive_gate(by, [MODEL_ARIMA, MODEL_HOLT_WINTERS, MODEL_MONTE_CARLO], 0.005, 60)
@@ -268,12 +306,41 @@ class TestGateOnSyntheticLedger:
 
     def test_n_59_scored_days_is_not_enough(self, tmp_path):
         t = _tracker(tmp_path)
-        _seed_ledger(t._db_path, "AAPL", 10, _days_before(AS_OF, 10, 59), {MODEL_ARIMA: 0.01})
+        _seed_ledger(t._db_path, "AAPL", 10, _days_before(AS_OF, 10, 59, step=10), {MODEL_ARIMA: 0.01})
         by = t.naive_gate_stats("AAPL", [10], window_days=365, as_of=AS_OF)["by_horizon"][10]
-        assert by[MODEL_ARIMA]["n"] == 59
+        assert by[MODEL_ARIMA]["n"] == by[MODEL_ARIMA]["n_eff"] == 59
         d = compute_naive_gate(by, [MODEL_ARIMA], 0.005, 60)
         assert d["fallback_to_naive"] is True
         assert d["rejected"][MODEL_ARIMA] == GATE_REASON_TOO_FEW
+
+    def test_overlapping_daily_pairs_are_not_independent(self, tmp_path):
+        """600 consecutive scored days of a 10-day forecast are 60
+        independent outcomes; 300 are 30 -- n (daily pairs) is not the count
+        the gate's min_obs is judged on (2026-11-19 review, finding 12)."""
+        t = _tracker(tmp_path)
+        _seed_ledger(t._db_path, "AAPL", 10, _days_before(AS_OF, 10, 300), {MODEL_ARIMA: 0.01})
+        by = t.naive_gate_stats("AAPL", [10], window_days=365, as_of=AS_OF)["by_horizon"][10]
+        assert by[MODEL_ARIMA]["n"] == 300
+        assert by[MODEL_ARIMA]["n_eff"] == 30
+        d = compute_naive_gate(by, [MODEL_ARIMA], 0.005, 60)
+        assert d["rejected"][MODEL_ARIMA] == GATE_REASON_TOO_FEW
+        t2 = _tracker(tmp_path, "long.db")
+        _seed_ledger(t2._db_path, "AAPL", 10, _days_before(AS_OF, 10, 600), {MODEL_ARIMA: 0.01})
+        by2 = t2.naive_gate_stats("AAPL", [10], window_days=365, as_of=AS_OF)["by_horizon"][10]
+        assert by2[MODEL_ARIMA]["n_eff"] == 60
+        assert compute_naive_gate(by2, [MODEL_ARIMA], 0.005, 60)["admitted"] == [MODEL_ARIMA]
+
+    def test_lookback_widens_per_horizon_to_hold_min_obs_outcomes(self, tmp_path):
+        """60 non-overlapping h=10 outcomes reach ~610 business days back,
+        past a 365-day window: the per-horizon lookback is widened
+        (effective_lookback_days), and with min_obs=1 the 365-day window
+        alone applies."""
+        t = _tracker(tmp_path)
+        _seed_ledger(t._db_path, "AAPL", 10, _days_before(AS_OF, 10, 60, step=10), {MODEL_ARIMA: 0.01})
+        wide = t.naive_gate_stats("AAPL", [10], window_days=365, as_of=AS_OF, min_obs=60)
+        assert wide["by_horizon"][10][MODEL_ARIMA]["n_eff"] == 60
+        narrow = t.naive_gate_stats("AAPL", [10], window_days=365, as_of=AS_OF, min_obs=1)
+        assert narrow["by_horizon"][10][MODEL_ARIMA]["n_eff"] < 30
 
     def test_intraday_duplicates_count_once(self, tmp_path):
         # 30 days, each recorded twice (a pre-F1 hourly duplicate, NULL day):
@@ -291,6 +358,7 @@ class TestGateOnSyntheticLedger:
             )
         by = t.naive_gate_stats("AAPL", [10], window_days=365, as_of=AS_OF)["by_horizon"][10]
         assert by[MODEL_ARIMA]["n"] == 30
+        assert by[MODEL_ARIMA]["n_eff"] == 3
 
     def test_sub_dollar_symbols_are_never_admitted(self, tmp_path):
         t = _tracker(tmp_path)
@@ -308,9 +376,11 @@ class TestGateOnSyntheticLedger:
         assert by[30][MODEL_ARIMA]["n"] == 80
 
     def test_window_is_respected(self, tmp_path):
+        # min_obs=1: the lookback needed for one 10-day outcome (~29 days) is
+        # shorter than window_days, so window_days alone applies.
         t = _tracker(tmp_path)
         _seed_ledger(t._db_path, "AAPL", 10, _days_before(AS_OF, 10, 80), {MODEL_ARIMA: 0.001})
-        by = t.naive_gate_stats("AAPL", [10], window_days=30, as_of=AS_OF)["by_horizon"][10]
+        by = t.naive_gate_stats("AAPL", [10], window_days=30, as_of=AS_OF, min_obs=1)["by_horizon"][10]
         assert 0 < by[MODEL_ARIMA]["n"] < 30
 
     def test_read_error_is_reported_never_raised(self, tmp_path):
@@ -332,8 +402,9 @@ class TestGateHasNoLookahead:
 
     def _ledger_with_future_rows(self, tmp_path, name: str, future_err: float) -> str:
         t = _tracker(tmp_path, name)
-        # 60 honest, matured-before-AS_OF days where ARIMA beats naive (admitted)...
-        _seed_ledger(t._db_path, "AAPL", 10, _days_before(AS_OF, 10, 60), {MODEL_ARIMA: 0.01})
+        # 60 honest, matured-before-AS_OF, non-overlapping outcomes where
+        # ARIMA beats naive (admitted)...
+        _seed_ledger(t._db_path, "AAPL", 10, _days_before(AS_OF, 10, 60, step=10), {MODEL_ARIMA: 0.01})
         # ...plus 65 days whose outcome is due ON or AFTER AS_OF's trading day
         # (actual already stamped, as update_actuals / a later backfill would),
         # and 5 days forecast AFTER AS_OF. These are the future.
@@ -351,6 +422,7 @@ class TestGateHasNoLookahead:
         sb = ForecastTracker(db_path=db_b).naive_gate_stats("AAPL", [10], 365, as_of=AS_OF)
         assert sa == sb
         assert sa["by_horizon"][10][MODEL_ARIMA]["n"] == 60
+        assert sa["by_horizon"][10][MODEL_ARIMA]["n_eff"] == 60
         da = compute_naive_gate(sa["by_horizon"][10], [MODEL_ARIMA], 0.005, 60)
         db = compute_naive_gate(sb["by_horizon"][10], [MODEL_ARIMA], 0.005, 60)
         assert da == db
@@ -409,10 +481,11 @@ def _run_engine(engine: ForecastingEngine, history: Optional[pd.Series] = None, 
 
 
 def _seed_admits_arima_at_h10(db: str, symbol: str = "AAPL") -> None:
-    """70 matured days at h=10 where ARIMA beats naive by far (0.005 vs
-    0.02); every other model/horizon has no scored history."""
+    """64 matured, non-overlapping (one every 10 business days) outcomes at
+    h=10 where ARIMA beats naive by far (0.005 vs 0.02); every other
+    model/horizon has no scored history."""
     today = pd.Timestamp(_today_et())
-    days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=70)
+    days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=64, freq=pd.offsets.BDay(10))
     _seed_ledger(db, symbol, 10, days, {MODEL_ARIMA: 0.005, MODEL_MONTE_CARLO: 0.04})
 
 
@@ -513,15 +586,18 @@ class TestGatedBlendNeverEntersSkillArithmetic:
 
     def test_ledger_weights_ignore_gated_blend_rows(self, tmp_path):
         t = _tracker(tmp_path)
-        days = pd.bdate_range(end=pd.Timestamp.now().normalize() - pd.offsets.BDay(15), periods=40)
+        # 40 non-overlapping h=10 outcomes: the weights are on the warm path.
+        days = pd.bdate_range(end=pd.Timestamp.now().normalize() - pd.offsets.BDay(15), periods=40,
+                              freq=pd.offsets.BDay(10))
         _seed_ledger(t._db_path, "AAPL", 10, days, {MODEL_ARIMA: 0.01, MODEL_HOLT_WINTERS: 0.03})
-        before = t.get_skill_weights("AAPL", 10, window_days=365, min_obs=30)
+        before = t.get_skill_weights("AAPL", 10, window_days=600, min_obs=30)
+        assert before[MODEL_ARIMA] > before[MODEL_HOLT_WINTERS]
         _seed_ledger(t._db_path, "AAPL", 10, days, {MODEL_GATED_BLEND: 0.0001})
         with closing(sqlite3.connect(t._db_path)) as conn, conn:  # drop the extra naive rows the seeder added
             conn.execute("""DELETE FROM forecast_errors WHERE model_name = 'naive' AND id NOT IN (
                                 SELECT MIN(id) FROM forecast_errors WHERE model_name = 'naive'
                                 GROUP BY forecast_day)""")
-        after = t.get_skill_weights("AAPL", 10, window_days=365, min_obs=30)
+        after = t.get_skill_weights("AAPL", 10, window_days=600, min_obs=30)
         assert after == before
         assert MODEL_GATED_BLEND not in after
 

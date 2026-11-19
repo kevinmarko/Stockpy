@@ -436,6 +436,14 @@ class TestRegimeOverlay:
 # ---------------------------------------------------------------------------
 
 
+# Since 2026-11-19 skill maturity counts NON-overlapping h-day outcomes, so
+# rows meant as independent observations are spaced one 30-business-day
+# horizon apart (46 calendar days always holds >= 30 weekdays), and the
+# window is wide enough to hold them all.
+_H30_SPACING = 46
+_WIDE_WINDOW = 2000
+
+
 def _make_forecast_db(path, rows):
     """Create a ``forecast_errors`` table at ``path`` with the given rows.
 
@@ -537,7 +545,7 @@ class TestPortfolioForecastSkill:
         rows = []
         for sym in ("AAPL", "MSFT", "NVDA"):
             for j in range(12):
-                ts = _iso(now - timedelta(days=5 + j))
+                ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
                 forecast_price = 100.0
                 actual_price = 101.0 + (j % 3)
                 sq_err = (actual_price - forecast_price) ** 2
@@ -548,7 +556,7 @@ class TestPortfolioForecastSkill:
             "forecasting.forecast_tracker.ForecastTracker",
             side_effect=_tracker_factory_for(db_path),
         ):
-            out = obs.portfolio_forecast_skill(horizon_days=30, window_days=90, min_obs=10)
+            out = obs.portfolio_forecast_skill(horizon_days=30, window_days=_WIDE_WINDOW, min_obs=10)
 
         assert out["completed"] == 36  # 3 symbols * 12 rows
         assert out["pending"] == 0
@@ -565,11 +573,11 @@ class TestPortfolioForecastSkill:
         rows = []
         # arima: plenty of history -> mature.
         for j in range(20):
-            ts = _iso(now - timedelta(days=5 + j))
+            ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
             rows.append(("AAPL", "arima", 30, ts, 100.0, 101.0, 1.0, ts))
         # monte_carlo: too few rows to be confident -> immature, excluded.
         for j in range(3):
-            ts = _iso(now - timedelta(days=5 + j))
+            ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
             rows.append(("AAPL", "monte_carlo", 30, ts, 100.0, 102.0, 4.0, ts))
         _make_forecast_db(db_path, rows)
 
@@ -577,7 +585,7 @@ class TestPortfolioForecastSkill:
             "forecasting.forecast_tracker.ForecastTracker",
             side_effect=_tracker_factory_for(db_path),
         ):
-            out = obs.portfolio_forecast_skill(horizon_days=30, window_days=90, min_obs=10)
+            out = obs.portfolio_forecast_skill(horizon_days=30, window_days=_WIDE_WINDOW, min_obs=10)
 
         assert out["skill_weights"] == {"arima": pytest.approx(1.0)}
         assert out["n_by_model"] == {"arima": 20, "monte_carlo": 3}
@@ -637,12 +645,12 @@ class TestForecastSkillBySymbol:
         rows = []
         # AAPL: arima alone -> full weight 1.0.
         for j in range(12):
-            ts = _iso(now - timedelta(days=5 + j))
+            ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
             rows.append(("AAPL", "arima", 30, ts, 100.0, 101.0, 1.0, ts))
         # MSFT: arima clearly beats monte_carlo (lower MSE) -> arima gets the
         # larger inverse-RMSE share, not an even split with AAPL's numbers.
         for j in range(12):
-            ts = _iso(now - timedelta(days=5 + j))
+            ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
             rows.append(("MSFT", "arima", 30, ts, 100.0, 100.5, 0.25, ts))
             rows.append(("MSFT", "monte_carlo", 30, ts, 100.0, 104.0, 16.0, ts))
         _make_forecast_db(db_path, rows)
@@ -654,7 +662,7 @@ class TestForecastSkillBySymbol:
             out = obs.forecast_skill_by_symbol_summary(
                 snapshot=_snapshot_with_symbols(["AAPL", "MSFT", "NVDA"]),
                 horizon_days=30,
-                window_days=90,
+                window_days=_WIDE_WINDOW,
                 min_obs=10,
             )
 
@@ -694,10 +702,10 @@ class TestForecastSkillBySymbol:
         now = datetime.now(timezone.utc)
         rows = []
         for j in range(20):
-            ts = _iso(now - timedelta(days=5 + j))
+            ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
             rows.append(("AAPL", "arima", 30, ts, 100.0, 101.0, 1.0, ts))
         for j in range(3):  # too few rows to clear min_obs
-            ts = _iso(now - timedelta(days=5 + j))
+            ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
             rows.append(("AAPL", "monte_carlo", 30, ts, 100.0, 102.0, 4.0, ts))
         _make_forecast_db(db_path, rows)
 
@@ -708,7 +716,7 @@ class TestForecastSkillBySymbol:
             out = obs.forecast_skill_by_symbol_summary(
                 snapshot=_snapshot_with_symbols(["AAPL"]),
                 horizon_days=30,
-                window_days=90,
+                window_days=_WIDE_WINDOW,
                 min_obs=10,
             )
 
@@ -765,7 +773,7 @@ class TestForecastSkillBySymbol:
         rows = []
         for sym in symbols:  # give every symbol (including the 31st+) real history
             for j in range(12):
-                ts = _iso(now - timedelta(days=5 + j))
+                ts = _iso(now - timedelta(days=5 + _H30_SPACING * j))
                 rows.append((sym, "arima", 30, ts, 100.0, 101.0, 1.0, ts))
         _make_forecast_db(db_path, rows)
 
@@ -774,7 +782,7 @@ class TestForecastSkillBySymbol:
             side_effect=_tracker_factory_for(db_path),
         ):
             out = obs.forecast_skill_by_symbol_summary(
-                snapshot=_snapshot_with_symbols(symbols), horizon_days=30, window_days=90, min_obs=10
+                snapshot=_snapshot_with_symbols(symbols), horizon_days=30, window_days=_WIDE_WINDOW, min_obs=10
             )
 
         assert len(out["rows"]) == 30
@@ -1682,3 +1690,44 @@ class TestForecastSectionCache:
         obs.observability_summary(snapshot=None)
         obs.observability_summary(snapshot=None)
         assert calls == {"portfolio": 2, "by_symbol": 2}
+
+
+class TestObservabilityCountsNonOverlappingOutcomes:
+    """The observability aggregates judge maturity like get_skill_weights:
+    20 consecutive daily h=30 rows are ONE independent outcome, not 20
+    (2026-11-19 review, finding 12)."""
+
+    def test_consecutive_daily_rows_are_one_outcome(self, tmp_path):
+        db_path = tmp_path / "forecasts.db"
+        now = datetime.now(timezone.utc)
+        rows = []
+        for j in range(20):
+            ts = _iso(now - timedelta(days=5 + j))
+            rows.append(("AAPL", "arima", 30, ts, 100.0, 100.5, 0.25, ts))
+            rows.append(("AAPL", "monte_carlo", 30, ts, 100.0, 104.0, 16.0, ts))
+        _make_forecast_db(db_path, rows)
+
+        with mock.patch(
+            "forecasting.forecast_tracker.ForecastTracker",
+            side_effect=_tracker_factory_for(db_path),
+        ):
+            portfolio = obs.portfolio_forecast_skill(horizon_days=30, window_days=90, min_obs=10)
+            by_symbol = obs.forecast_skill_by_symbol_summary(
+                snapshot=_snapshot_with_symbols(["AAPL"]), horizon_days=30,
+                window_days=90, min_obs=10,
+            )
+
+        # 20 raw rows each would clear min_obs=10 and skill-weight arima far
+        # above monte_carlo; as ONE independent outcome each, neither is
+        # mature, so the blend cold-starts to equal weights.
+        assert portfolio["n_by_model"] == {"arima": 1, "monte_carlo": 1}
+        assert portfolio["skill_weights"] == {
+            "arima": pytest.approx(0.5), "monte_carlo": pytest.approx(0.5),
+        }
+        row = by_symbol["rows"][0]
+        assert row["n_by_model"] == {"arima": 1, "monte_carlo": 1}
+        assert row["skill_weights"] == {
+            "arima": pytest.approx(0.5), "monte_carlo": pytest.approx(0.5),
+        }
+        # Raw row counts are still reported as "completed".
+        assert portfolio["completed"] == 40

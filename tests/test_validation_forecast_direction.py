@@ -45,12 +45,13 @@ from scripts.refresh_validations import (
 )
 
 
-def _synthetic_closes(tickers, n_days: int = 90, start: str = "2023-01-01", seed: int = 5) -> pd.DataFrame:
+def _synthetic_closes(tickers, n_days: int = 90, start: str = "2023-01-01", seed: int = 5,
+                      drift: float = 0.0003, vol: float = 0.01) -> pd.DataFrame:
     idx = pd.bdate_range(start=start, periods=n_days)
     rng = np.random.RandomState(seed)
     data = {}
     for t in tickers:
-        rets = rng.normal(0.0003, 0.01, n_days)
+        rets = rng.normal(drift, vol, n_days)
         data[t] = 150.0 * np.cumprod(1 + rets)
     return pd.DataFrame(data, index=idx)
 
@@ -210,7 +211,13 @@ class TestBuildForecastDirectionAdapter:
             calls.append(dict(row))
             return original_compute(self, row, context)
 
-        closes = _synthetic_closes(["AAPL"], n_days=90)
+        # A genuine trend (0.5%/day, low noise), so the forecast clears the
+        # adapter's 1.5% conviction threshold and compute() is reached. The
+        # old near-driftless fixture only got there because ARIMA's
+        # trend='t' and Holt-Winters' always-on trend extrapolated noise;
+        # since the 2026-11-19 finding-12 fix (ARIMA trend='n', Holt-Winters
+        # level-only by AICc) a driftless series rightly forecasts ~flat.
+        closes = _synthetic_closes(["AAPL"], n_days=90, drift=0.005, vol=0.003)
         orig = ForecastAlignmentSignal.compute
         try:
             ForecastAlignmentSignal.compute = _spy_compute

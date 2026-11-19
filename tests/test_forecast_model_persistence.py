@@ -25,6 +25,8 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import math
 import pickle
 import time
@@ -165,11 +167,15 @@ class _FakeProphetModel:
                  yearly_seasonality=False):
         self.fitted = False
         self.fit_calls = 0
+        self.history_dates = None
 
     def fit(self, df):
         self.fitted = True
         self.fit_calls += 1
         self._last_close = float(df["y"].iloc[-1])
+        # Like prophet.Prophet: the fit remembers the dates it was fit on.
+        if "ds" in df:
+            self.history_dates = pd.to_datetime(df["ds"])
         return self
 
     def make_future_dataframe(self, periods, freq="D", include_history=True):
@@ -223,8 +229,12 @@ class TestProphetPersistenceEnabled:
 
     def test_cache_hit_skips_fit_and_uses_cached_model(self, engine):
         artifact = mp.artifact_path("prophet", "AAPL", ".pkl")
+        series = _price_series(60)  # different prices than the cached fit
         cached = _FakeProphetModel()
-        cached.fit(pd.DataFrame({"y": [42.0]}))  # pre-fit once, out of band
+        # Pre-fit once, out of band, on a history ending on the SAME last bar
+        # as `series` (e.g. a second cycle on the same day) -- the only case
+        # the cache is reused.
+        cached.fit(pd.DataFrame({"ds": series.index[-3:], "y": [40.0, 41.0, 42.0]}))
         cached.fit_calls = 0  # reset counter to prove the NEW call doesn't refit
         with open(artifact, "wb") as f:
             pickle.dump(cached, f)
@@ -232,7 +242,6 @@ class TestProphetPersistenceEnabled:
 
         with mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
              mock.patch("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7):
-            series = _price_series(60)  # different data than the cached fit
             yhat, lo, hi = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
 
         # The cached model's fit() was never called again -- inference only.
@@ -241,6 +250,45 @@ class TestProphetPersistenceEnabled:
         assert reloaded.fit_calls == 0
         # Result reflects the CACHED model's state (42.0), not a fresh fit on `series`.
         assert yhat == pytest.approx(42.0)
+
+    @pytest.mark.parametrize("offset_bars", [5, -5])
+    def test_fresh_cache_fit_on_other_history_end_is_refit(self, engine, offset_bars):
+        """A cached model fit up to an OLDER last bar (5 bars stale) would
+        forecast from that old date and never see the newest bars; one fit
+        past the current last bar would be lookahead. Both are refit on the
+        current history (and the refit replaces the artifact)."""
+        series = _price_series(60)
+        artifact = mp.artifact_path("prophet", "AAPL", ".pkl")
+        cached = _FakeProphetModel()
+        end = series.index[-1] - pd.tseries.offsets.BDay(offset_bars)
+        cached.fit(pd.DataFrame({"ds": pd.date_range(end=end, periods=3, freq="B"),
+                                 "y": [40.0, 41.0, 42.0]}))
+        with open(artifact, "wb") as f:
+            pickle.dump(cached, f)
+        mp.touch(artifact)
+
+        with mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
+             mock.patch("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7):
+            yhat, lo, hi = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
+
+        assert yhat == pytest.approx(float(series.iloc[-1]))  # not the cached 42.0
+        with open(artifact, "rb") as f:
+            reloaded = pickle.load(f)
+        assert reloaded.fit_calls == 1
+        assert reloaded.history_dates.max() == series.index[-1]
+
+    def test_cached_model_without_fit_dates_is_refit(self, engine):
+        artifact = mp.artifact_path("prophet", "AAPL", ".pkl")
+        cached = _FakeProphetModel()
+        cached.fit(pd.DataFrame({"y": [42.0]}))  # no ds -> fit end unknown
+        with open(artifact, "wb") as f:
+            pickle.dump(cached, f)
+        mp.touch(artifact)
+        with mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
+             mock.patch("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7):
+            series = _price_series(60)
+            yhat, _, _ = engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
+        assert yhat == pytest.approx(float(series.iloc[-1]))
 
     def test_stale_cache_triggers_refit(self, engine, monkeypatch):
         artifact = mp.artifact_path("prophet", "AAPL", ".pkl")
@@ -310,6 +358,15 @@ class _FakeTF:
         self.keras = _FakeTFKerasNamespace(models_ns)
 
 
+def _write_stamp(engine, horizons, ticker="AAPL", **overrides):
+    """Write the cache metadata stamp the current code expects (optionally
+    with fields overridden, to simulate a cache saved under other conventions)."""
+    stamp = engine._cnn_lstm_cache_stamp(engine._cnn_lstm_walkforward_enabled(), horizons)
+    stamp.update(overrides)
+    assert mp.write_metadata(mp.artifact_path("cnn_lstm", ticker, "_meta.json"), stamp)
+    return stamp
+
+
 class TestCnnLstmPersistenceDisabledByDefault:
     def test_default_settings_never_touches_artifact_cache(self, engine):
         df = _bars_df(100)
@@ -370,6 +427,7 @@ class TestCnnLstmCacheHit:
             pickle.dump(scaler_y, f)
         for p in (keras_path, scaler_x_path, scaler_y_path):
             mp.touch(p)
+        _write_stamp(engine, horizons)
 
         with mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True), \
              mock.patch("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7):
@@ -389,6 +447,173 @@ class TestCnnLstmCacheHit:
             df = _bars_df(100)
             engine.run_cnn_lstm_forecast(df, days_forward=30, ticker="AAPL")
         assert not mp.MODELS_DIR.exists() or not list(mp.MODELS_DIR.glob("cnn_lstm_*"))
+
+
+class TestCnnLstmCacheConventionStamp:
+    """A fresh-by-mtime cache is reused only when its metadata stamp matches
+    the current scaling convention and walk-forward flag, and its scaler_y
+    range still covers the latest close; otherwise it is refit (INFO log)."""
+
+    HORIZONS = (10, 30, 60, 90)
+
+    @pytest.fixture
+    def cache(self, engine, monkeypatch):
+        fake_model = _FakeKerasModel(n_horizons=len(self.HORIZONS), out_value=0.5)
+        fake_models_ns = _FakeTFKerasModelsNamespace(fake_model)
+        monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", True)
+        fake_tf = _FakeTF(fake_models_ns)
+        fake_tf.random = mock.MagicMock()  # the refit seeds tf.random before Sequential
+        monkeypatch.setattr(forecasting_engine, "tf", fake_tf, raising=False)
+        # A refit reaches Sequential; record it and stop there (the refit's
+        # own outcome is covered elsewhere -- here only reuse-vs-refit matters).
+        refit = mock.Mock(side_effect=RuntimeError("refit path entered"))
+        monkeypatch.setattr(forecasting_engine, "Sequential", refit, raising=False)
+
+        from sklearn.preprocessing import MinMaxScaler
+
+        def write(df, *, scaler_close=None):
+            df_features = engine.build_lstm_features(df)
+            cols = engine.LSTM_FEATURE_COLS
+            scaler_X = MinMaxScaler().fit(df_features[cols].values)
+            close = df_features[["Close"]].values if scaler_close is None else scaler_close
+            scaler_y = MinMaxScaler().fit(close)
+            keras_path = mp.artifact_path("cnn_lstm", "AAPL", ".keras")
+            keras_path.write_bytes(b"stub")
+            for suffix, obj in (("_scaler_x.pkl", scaler_X), ("_scaler_y.pkl", scaler_y)):
+                with open(mp.artifact_path("cnn_lstm", "AAPL", suffix), "wb") as f:
+                    pickle.dump(obj, f)
+            for suffix in (".keras", "_scaler_x.pkl", "_scaler_y.pkl"):
+                mp.touch(mp.artifact_path("cnn_lstm", "AAPL", suffix))
+
+        return {"write": write, "models_ns": fake_models_ns, "refit": refit}
+
+    def _run(self, engine, df, walkforward=None):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", True))
+            stack.enter_context(mock.patch("settings.settings.FORECAST_MODEL_RETRAIN_DAYS", 7))
+            if walkforward is not None:
+                stack.enter_context(mock.patch(
+                    "settings.settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING", walkforward
+                ))
+            return engine.run_cnn_lstm_forecast(df, horizons=self.HORIZONS, ticker="AAPL")
+
+    @staticmethod
+    def _not_reused_infos(caplog):
+        return [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.INFO and "not reused" in r.getMessage()
+        ]
+
+    @pytest.mark.parametrize("walkforward", [False, True])
+    def test_stamped_matching_cache_is_reused(self, engine, cache, walkforward, caplog):
+        df = _bars_df(277)  # live size: a refit really reaches training
+        cache["write"](df)
+        with mock.patch("settings.settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING", walkforward):
+            _write_stamp(engine, self.HORIZONS)
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"):
+            result = self._run(engine, df, walkforward=walkforward)
+        assert cache["models_ns"].load_calls == 1
+        cache["refit"].assert_not_called()
+        assert all(np.isfinite(v) for v in result.values())
+        assert self._not_reused_infos(caplog) == []
+
+    def test_old_unstamped_cache_is_refit(self, engine, cache, caplog):
+        """A cache saved before stamping (e.g. the old train-only scalers)
+        has no _meta.json and must be refit, not reused until staleness."""
+        df = _bars_df(277)  # live size: a refit really reaches training
+        cache["write"](df)
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"):
+            self._run(engine, df)
+        assert cache["models_ns"].load_calls == 0
+        cache["refit"].assert_called_once()
+        infos = self._not_reused_infos(caplog)
+        assert len(infos) == 1 and "stamp" in infos[0]
+
+    def test_older_scaling_convention_version_is_refit(self, engine, cache, caplog):
+        df = _bars_df(277)  # live size: a refit really reaches training
+        cache["write"](df)
+        _write_stamp(
+            engine, self.HORIZONS,
+            scaling_convention_version=ForecastingEngine.LSTM_CACHE_SCALING_VERSION - 1,
+        )
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"):
+            self._run(engine, df)
+        assert cache["models_ns"].load_calls == 0
+        cache["refit"].assert_called_once()
+        assert "scaling_convention_version" in self._not_reused_infos(caplog)[0]
+
+    @pytest.mark.parametrize("saved_with,running_with", [(True, False), (False, True)])
+    def test_walkforward_flag_mismatch_is_refit(self, engine, cache, saved_with, running_with, caplog):
+        """A cache trained with FORECAST_CNN_LSTM_WALKFORWARD_SCALING one way
+        must not be reused after the flag is flipped."""
+        df = _bars_df(277)  # live size: a refit really reaches training
+        cache["write"](df)
+        with mock.patch("settings.settings.FORECAST_CNN_LSTM_WALKFORWARD_SCALING", saved_with):
+            _write_stamp(engine, self.HORIZONS)
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"):
+            self._run(engine, df, walkforward=running_with)
+        assert cache["models_ns"].load_calls == 0
+        cache["refit"].assert_called_once()
+        assert "walkforward_scaling" in self._not_reused_infos(caplog)[0]
+
+    def test_unreadable_or_saving_stamp_is_refit(self, engine, cache):
+        df = _bars_df(277)  # live size: a refit really reaches training
+        cache["write"](df)
+        meta_path = mp.artifact_path("cnn_lstm", "AAPL", "_meta.json")
+        meta_path.write_text("{not json")
+        self._run(engine, df)
+        assert cache["models_ns"].load_calls == 0
+        mp.write_metadata(meta_path, {"status": "saving"})
+        self._run(engine, df)
+        assert cache["models_ns"].load_calls == 0
+        assert cache["refit"].call_count == 2
+
+    def test_latest_close_far_outside_cached_scaler_range_is_refit(self, engine, cache, caplog):
+        """AAPL-shaped: a stamped cache whose scaler_y tops out far below the
+        latest close (e.g. [171, 285] vs 349) is refit."""
+        df = _bars_df(277)  # live size: a refit really reaches training
+        last_close = float(engine.build_lstm_features(df)["Close"].iloc[-1])
+        lo, hi = last_close * 0.49, last_close * 0.82  # ~[171, 285] at a 349 close
+        cache["write"](df, scaler_close=np.array([[lo], [hi]]))
+        _write_stamp(engine, self.HORIZONS)
+        with caplog.at_level(logging.INFO, logger="ForecastingEngine"):
+            self._run(engine, df)
+        assert cache["models_ns"].load_calls == 0
+        cache["refit"].assert_called_once()
+        assert "outside cached scaler_y range" in self._not_reused_infos(caplog)[0]
+
+    def test_latest_close_slightly_above_cached_range_is_still_reused(self, engine, cache):
+        df = _bars_df(277)  # live size: a refit really reaches training
+        last_close = float(engine.build_lstm_features(df)["Close"].iloc[-1])
+        # Range width 0.2*close; close sits 10% of that width above the max.
+        hi = last_close - 0.02 * last_close
+        lo = hi - 0.2 * last_close
+        cache["write"](df, scaler_close=np.array([[lo], [hi]]))
+        _write_stamp(engine, self.HORIZONS)
+        self._run(engine, df)
+        assert cache["models_ns"].load_calls == 1
+        cache["refit"].assert_not_called()
+
+
+class TestModelPersistenceMetadataHelpers:
+    def test_round_trip(self, tmp_path):
+        path = tmp_path / "x_meta.json"
+        assert mp.write_metadata(path, {"a": 1, "b": [1, 2]})
+        assert mp.read_metadata(path) == {"a": 1, "b": [1, 2]}
+        assert not list(tmp_path.glob("*.tmp"))
+
+    def test_missing_corrupt_or_non_object_reads_none(self, tmp_path):
+        assert mp.read_metadata(tmp_path / "missing.json") is None
+        bad = tmp_path / "bad.json"
+        bad.write_text("{nope")
+        assert mp.read_metadata(bad) is None
+        bad.write_text("[1, 2]")
+        assert mp.read_metadata(bad) is None
+
+    def test_write_failure_returns_false_never_raises(self, tmp_path):
+        target = tmp_path / "file_not_dir"
+        target.write_text("x")
+        assert mp.write_metadata(target / "meta.json", {"a": 1}) is False
 
 
 # ============================================================================

@@ -60,8 +60,12 @@ try:
 except ImportError:
     TENSORFLOW_AVAILABLE = False
 
+import logging
+
 import numpy as np
 from typing import Any, Dict, Optional, Tuple
+
+_logger = logging.getLogger("CNNLSTMWorker")
 
 
 def _purged_train_val_split(
@@ -74,27 +78,91 @@ def _purged_train_val_split(
     """Mirrors ForecastingEngine.purged_train_val_split (forecasting_engine.py)
     exactly -- pure numpy, duplicated rather than imported because this module
     must never import forecasting_engine (see module docstring). Purges the
-    lookback-1 training windows whose raw row span overlaps the first
-    validation window's span, instead of Keras's own unpurged
-    validation_split=0.2, which would leave the last lookback-1 training
-    windows overlapping the first validation windows almost entirely.
+    ``lookback - 1 + max_h`` training windows whose input or target rows reach
+    into the validation span, instead of Keras's own unpurged
+    validation_split=0.2.
+
+    When the embargo leaves no training window (e.g. the live ~107-window
+    refit with lookback=60, max_h=90 -> embargo 149), the purged split is
+    impossible: this returns every window as training data and an EMPTY
+    validation set, so the caller trains without validation (see
+    ``_fit_with_purged_split``). It never falls back to an unpurged split --
+    that would put windows overlapping the training targets into val_loss and
+    bias EarlyStopping's epoch choice.
     """
     n_total = len(X_seq)
     n_val = max(1, int(round(n_total * val_fraction)))
     val_start = max(0, n_total - n_val)
     embargo = max(0, lookback - 1 + max_h)
-    # Note: Duplicated from forecasting_engine.py to avoid circular imports
     train_end = val_start - embargo
     if train_end <= 0:
-        print("WARNING: Purged split exhausted training data. Falling back to unpurged split, accepting lookahead leak.")
-        train_end = val_start
+        # Never print here: stdout is this worker's pickle-framed response
+        # channel (see _run_worker_loop) -- a stray line corrupts the reply.
+        _logger.info(
+            "Purged train/val split impossible (%d windows, embargo %d); "
+            "training on all windows without validation data.",
+            n_total, embargo,
+        )
+        return X_seq, Y_seq, X_seq[:0], Y_seq[:0]
     return X_seq[:train_end], Y_seq[:train_end], X_seq[val_start:], Y_seq[val_start:]
+
+
+def _fit_with_purged_split(
+    model: Any,
+    X_seq: np.ndarray,
+    Y_seq: np.ndarray,
+    lookback: int,
+    max_h: int,
+) -> bool:
+    """Fit ``model`` on a purged train/val split; returns True when a
+    validation set was used.
+
+    With validation data: up to CNN_LSTM_EPOCHS epochs, EarlyStopping on
+    val_loss (patience CNN_LSTM_PATIENCE, best weights restored) -- unchanged.
+    Without (purge impossible): a fixed CNN_LSTM_NO_VAL_EPOCHS cap plus
+    EarlyStopping on the TRAINING loss (stops once the fit plateaus, no
+    weight restore -- restoring the lowest-training-loss epoch would only
+    pick the most overfit one). Mirrored line for line by
+    ForecastingEngine.run_cnn_lstm_forecast's in-process branch.
+    """
+    X_tr, Y_tr, X_val, Y_val = _purged_train_val_split(X_seq, Y_seq, lookback, max_h)
+    if len(X_val) > 0:
+        early_stop = EarlyStopping(
+            monitor='val_loss', patience=CNN_LSTM_PATIENCE, restore_best_weights=True
+        )
+        model.fit(
+            X_tr, Y_tr,
+            validation_data=(X_val, Y_val),
+            epochs=CNN_LSTM_EPOCHS, batch_size=CNN_LSTM_BATCH_SIZE, verbose=0,
+            callbacks=[early_stop],
+        )
+        return True
+    early_stop = EarlyStopping(
+        monitor='loss', patience=CNN_LSTM_PATIENCE, restore_best_weights=False
+    )
+    model.fit(
+        X_tr, Y_tr,
+        epochs=CNN_LSTM_NO_VAL_EPOCHS, batch_size=CNN_LSTM_BATCH_SIZE, verbose=0,
+        callbacks=[early_stop],
+    )
+    return False
 
 # Fixed seed for reproducible CNN-LSTM weight init / dropout / validation-split
 # shuffling. Re-applied at the top of every fit call (not just once at import
 # time) so reproducibility holds per-ticker, per-call -- not just for whichever
 # ticker happens to train first in a given worker process.
 CNN_LSTM_RANDOM_SEED = 42
+
+# Training schedule shared by this worker and ForecastingEngine's in-process
+# branch (which imports these constants) so the two paths cannot drift.
+CNN_LSTM_EPOCHS = 50
+CNN_LSTM_BATCH_SIZE = 16
+CNN_LSTM_PATIENCE = 5
+# Epoch cap when no purged validation set exists. Lower than CNN_LSTM_EPOCHS
+# because nothing out-of-sample guards against overfitting ~100 stride-1
+# windows that share most of their rows; 20 is the training floor the
+# run_cnn_lstm_forecast docstring has always promised.
+CNN_LSTM_NO_VAL_EPOCHS = 20
 
 
 def fit_predict_cnn_lstm(
@@ -108,13 +176,18 @@ def fit_predict_cnn_lstm(
     """Build, compile, fit, and predict the direct multi-step CNN-LSTM model.
 
     Mirrors ForecastingEngine.run_cnn_lstm_forecast's architecture exactly
-    (Conv1D -> MaxPooling1D -> LSTM -> Dense, Adam/MSE, 50 epochs with
-    EarlyStopping(patience=5) on a purged internal train/val split -- see
-    _purged_train_val_split) so isolating this into a subprocess is
+    (Conv1D -> MaxPooling1D -> LSTM -> Dense, Adam/MSE, trained by
+    _fit_with_purged_split: 50 epochs with EarlyStopping(patience=5) on a
+    purged internal train/val split, or a fixed 20-epoch cap with no
+    validation data when the purge is impossible) so isolating this into a
+    subprocess is
     behavior-preserving, not a second implementation to keep in sync by hand
     -- only WHERE it runs changes.
 
-    Pure numpy in, JSON-safe dict out -- safe to submit to a
+    Returns ``pred_scaled``, ``saved`` and ``validated`` (False when the fit
+    ran without a validation set, so the parent can log it -- this process's
+    own logging is unconfigured). Pure numpy in, JSON-safe dict out -- safe
+    to submit to a
     ProcessPoolExecutor and pickle across the process boundary. Raises on
     failure; the caller (ForecastingEngine.run_cnn_lstm_forecast) already
     wraps this in a try/except that degrades to the zero-result sentinel
@@ -135,14 +208,7 @@ def fit_predict_cnn_lstm(
         Dense(units=num_horizons),
     ])
     model.compile(optimizer='adam', loss='mse')
-    early_stop = EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True)
-    X_tr, Y_tr, X_val, Y_val = _purged_train_val_split(X_seq, Y_seq, time_steps, max_h)
-    model.fit(
-        X_tr, Y_tr,
-        validation_data=(X_val, Y_val),
-        epochs=50, batch_size=16, verbose=0,
-        callbacks=[early_stop],
-    )
+    validated = _fit_with_purged_split(model, X_seq, Y_seq, time_steps, max_h)
     pred_scaled = model.predict(last_window, verbose=0)[0]
 
     saved = False
@@ -150,7 +216,11 @@ def fit_predict_cnn_lstm(
         model.save(keras_save_path)
         saved = True
 
-    return {"pred_scaled": [float(x) for x in pred_scaled], "saved": saved}
+    return {
+        "pred_scaled": [float(x) for x in pred_scaled],
+        "saved": saved,
+        "validated": validated,
+    }
 
 
 def load_predict_cnn_lstm(
@@ -228,14 +298,7 @@ def fit_predict_or_infer_lstm(
     if weights is None:
         if Y_seq is None:
             raise ValueError("Y_seq is required when weights is None (fit mode)")
-        early_stop = EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True)
-        X_tr, Y_tr, X_val, Y_val = _purged_train_val_split(X_seq, Y_seq, time_steps, max_h=1)
-        model.fit(
-            X_tr, Y_tr,
-            validation_data=(X_val, Y_val),
-            epochs=50, batch_size=16, verbose=0,
-            callbacks=[early_stop],
-        )
+        _fit_with_purged_split(model, X_seq, Y_seq, time_steps, max_h=1)
     else:
         model.set_weights([np.asarray(w) for w in weights])
 
@@ -282,17 +345,10 @@ def fit_predict_lstm_attention(
     if weights is None:
         if Y_seq is None:
             raise ValueError("Y_seq is required when weights is None (fit mode)")
-        early_stop = EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True)
         # Single-horizon regressor (Dense(units=1) output below), so
         # max_h=1 -- same rationale/precedent as fit_predict_or_infer_lstm's
         # identical call above.
-        X_tr, Y_tr, X_val, Y_val = _purged_train_val_split(X_seq, Y_seq, time_steps, max_h=1)
-        model.fit(
-            X_tr, Y_tr,
-            validation_data=(X_val, Y_val),
-            epochs=50, batch_size=16, verbose=0,
-            callbacks=[early_stop],
-        )
+        _fit_with_purged_split(model, X_seq, Y_seq, time_steps, max_h=1)
     else:
         model.set_weights([np.asarray(w) for w in weights])
 

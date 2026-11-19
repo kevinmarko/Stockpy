@@ -2048,7 +2048,7 @@ class Settings(BaseSettings):
             "is the NAIVE-GATED blend: only component models that beat the "
             "naive (price-stays-flat) forecast on rolling median |log error| by "
             "at least FORECAST_NAIVE_GATE_MIN_IMPROVEMENT, with at least "
-            "FORECAST_NAIVE_GATE_MIN_OBS scored daily observations for that "
+            "FORECAST_NAIVE_GATE_MIN_OBS non-overlapping scored outcomes (n_eff) for that "
             "symbol and horizon (over FORECAST_SKILL_WINDOW_DAYS, using only "
             "outcomes that matured before the forecast), weighted by inverse "
             "median |log error|. If no model qualifies, the published value is "
@@ -2073,25 +2073,29 @@ class Settings(BaseSettings):
     FORECAST_NAIVE_GATE_MIN_OBS: int = Field(
         default=60,
         description=(
-            "Forecasting rebuild F3 naive gate: minimum scored daily "
-            "observations (one per US/Eastern trading day after the F1 upsert, "
-            "paired with naive) a model needs for a symbol and horizon before "
-            "it can be admitted."
+            "Forecasting rebuild F3 naive gate: minimum NON-overlapping scored "
+            "outcomes (n_eff: forecast days at least horizon_days business days "
+            "apart, one row per US/Eastern day, paired with naive) a model needs "
+            "for a symbol and horizon before it can be admitted. Daily rows of an "
+            "h-day forecast share h-1 of their h days, so they are not counted "
+            "as independent (2026-11-19 review, finding 12)."
         ),
     )
     FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED: bool = Field(
         default=True,
         description=(
             "When True (default), ForecastTracker.update_actuals looks up each "
-            "pending forecast's own due date's close (forecast_ts + horizon_days "
-            "trading bars) via a lazily-imported data.historical_store."
+            "pending forecast's own due date's close (the US/Eastern day of "
+            "forecast_ts + horizon_days business days, scored only once that "
+            "day is complete) via a lazily-imported data.historical_store."
             "HistoricalStore instead of stamping every overdue row with today's "
             "price -- see F5 in docs/known_issues/forecast_ito_double_correction_"
             "and_horizon_units.md (a backlog of several pending rows previously "
             "actualized against whatever price happened to be current on the "
             "call that finally caught up with them, not the price on each row's "
             "own due date). A row whose own due-date close can't be resolved "
-            "still falls back to the passed-in price (CONSTRAINT #6). False "
+            "stays pending and is retried next cycle -- it is never stamped "
+            "with a later or in-progress price (CONSTRAINT #4/#6). False "
             "restores the exact pre-fix behavior (every due row stamped with "
             "the passed-in price) -- set by the test suite's own conftest.py "
             "autouse fixture so a bare unit test's ForecastTracker never "
@@ -3540,15 +3544,19 @@ class Settings(BaseSettings):
             "docs/known_issues/forecast_tracker_early_actualization.md), while the "
             "window only counts forecast_ts ≥ now-WINDOW; with WINDOW=60 those two "
             "bands are mutually exclusive so h=60/h=90 could never warm up. 180 "
-            "gives every horizon a real eligibility band."
+            "gives every horizon a real eligibility band. Since 2026-11-19 this is "
+            "a floor: per horizon the lookback widens to (FORECAST_SKILL_MIN_OBS+1)*h "
+            "trading days so it can hold MIN_OBS non-overlapping outcomes."
         ),
     )
     FORECAST_SKILL_MIN_OBS: int = Field(
         default=30,
         description=(
-            "Minimum number of completed (actualized) forecast rows required per "
-            "model before skill-based weighting activates. Below this threshold, "
-            "all models receive equal weight (cold-start fallback)."
+            "Minimum number of NON-overlapping completed h-day outcomes per model "
+            "(forecast days at least h business days apart, one row per US/Eastern "
+            "day) before skill-based weighting activates. Below this threshold, "
+            "all models receive equal weight (cold-start fallback). Raw daily rows "
+            "overlap and are not independent (2026-11-19 review, finding 12)."
         ),
     )
 

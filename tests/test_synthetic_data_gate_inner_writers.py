@@ -302,7 +302,11 @@ class TestComputationUnchanged:
         # in both runs so the comparison isolates the flag. Monte Carlo is
         # seeded in _run_cycle.
         monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
-        synthetic = _run_cycle(tmp_path / "synthetic", monkeypatch, MockDataEngine(preset_prices=_price_path()))
+        # Same for CNN-LSTM: since the 2026-11-19 history-floor fix (209 feature
+        # rows) this 260-bar path trains it, and unseeded Keras training is not
+        # reproducible across two runs. Off in both, for the same reason.
+        monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
+        synthetic =_run_cycle(tmp_path / "synthetic", monkeypatch, MockDataEngine(preset_prices=_price_path()))
         real = _run_cycle(
             tmp_path / "real", monkeypatch,
             _RealEngineOverMockData(MockDataEngine(preset_prices=_price_path())),

@@ -59,7 +59,10 @@ forecast-math half plus one directly-coupled options-engine regression the fix s
 - **F4:** `ForecastingEngine.purged_train_val_split`/`cnn_lstm_worker.py::_purged_train_val_split`
   changed `embargo = max(0, lookback - 1)` → `embargo = max(0, lookback - 1 + max_h)`. The degenerate
   case (embargo exhausts the training set on a short history) now logs a WARNING naming the leak it is
-  accepting instead of silently reverting to an unpurged split.
+  accepting instead of silently reverting to an unpurged split. **Superseded 2026-11-19:** that
+  fallback is gone — when no purged split is possible the model trains on every window with no
+  validation data (20-epoch cap, EarlyStopping on training loss), in both the engine and the worker
+  (whose old `print()` of the warning also corrupted its pickle-framed stdout reply channel).
 - **F5:** Two independent fixes in `ForecastTracker`. (a) The eligibility cutoff now offsets by
   `pd.offsets.BDay(horizon_days)` (trading days) instead of `timedelta(days=horizon_days)` (calendar
   days) — a 30-bar forecast now actualizes after 30 trading days, not ~21. (b) `update_actuals` now
@@ -67,7 +70,11 @@ forecast-math half plus one directly-coupled options-engine regression the fix s
   lazily-imported `data.historical_store.HistoricalStore`, instead of stamping every overdue row with
   whatever price happened to be passed in when the call finally caught up with a backlog. A row whose
   own due-date close can't be resolved falls back to the legacy passed-in price for that row alone
-  (CONSTRAINT #6 — never stranded pending forever). Gated by
+  (CONSTRAINT #6 — never stranded pending forever). **Superseded 2026-11-19:** the due date is now
+  the US/Eastern day of `forecast_ts` + `BDay(h)` (the naive gate's convention), a row is scored only
+  once that ET day is strictly before today's, only against the bar dated exactly the due date (the
+  prior bar only across NYSE holidays), and an unresolvable row stays pending instead of taking the
+  passed-in price — the old path stamped intraday or next-day prices as "actuals". Gated by
   `settings.FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED` (default `True` in production; the test suite's
   own `conftest.py` autouse fixture disables it so a bare unit test's `ForecastTracker` never reaches a
   live `HistoricalStore`/network path). A historic-repair script

@@ -239,3 +239,34 @@ class TestRealTensorFlowThroughThePool:
         assert len(result["predictions"]) == 5
         assert all(np.isfinite(x) for x in result["predictions"])
         assert len(result["weights"]) > 0
+
+
+class TestGarbledReplyIsBrokenWorker:
+    """A worker that writes stray bytes to stdout (its pickle-framed reply
+    channel) must surface as BrokenWorkerPool -- so the pool replaces it --
+    not as a silently dead reader thread and a bare KeyError (2026-11-19)."""
+
+    @staticmethod
+    def _worker_with_stdout(data: bytes) -> "pool_mod._PopenWorker":
+        import io
+        import threading
+        from types import SimpleNamespace
+
+        worker = pool_mod._PopenWorker.__new__(pool_mod._PopenWorker)
+        worker.proc = SimpleNamespace(
+            stdin=io.BytesIO(), stdout=io.BytesIO(data), poll=lambda: None,
+        )
+        worker._lock = threading.Lock()
+        return worker
+
+    def test_unpicklable_reply_raises_broken_worker_pool(self):
+        worker = self._worker_with_stdout(b"WARNING: accepting lookahead leak\n")
+        with pytest.raises(pool_mod.BrokenWorkerPool):
+            worker.call("anything", (), timeout_seconds=5)
+
+    def test_wrong_shape_reply_raises_broken_worker_pool(self):
+        import pickle
+
+        worker = self._worker_with_stdout(pickle.dumps("not a tuple"))
+        with pytest.raises(pool_mod.BrokenWorkerPool):
+            worker.call("anything", (), timeout_seconds=5)
