@@ -327,14 +327,50 @@ def _recommendation_bytes(recommendations) -> bytes:
 
 # The GJR-GARCH fit (arch's optimizer) lands ~0.2% apart across platforms
 # (macOS vs the Linux CI runner), same as tests/test_volatility_garch.py's
-# _GARCH_REL_TOL. Only the GARCH vol and the Kelly weights computed from it
-# get a tolerance; every other field (actions, conviction, sizing, rationale,
-# the pre-compute outputs) stays exact. The queue is capped at 5% per name,
-# so it does not depend on these values and is still compared byte-for-byte.
+# _GARCH_REL_TOL. Only the GARCH vol and the values computed from it get a
+# tolerance; every other field (actions, conviction, sizing, rationale, the
+# pre-compute outputs) stays exact.
 _GARCH_DERIVED_KEYS = frozenset({
     "garch_vol", "kelly_raw", "kelly_target_pre_regime", "kelly_target_post_regime",
 })
 _GARCH_DERIVED_REL_TOL = 1e-2
+
+# The queue/advisory-source files used to be GARCH-free (sizing is capped at
+# 5% per name) and were compared byte-for-byte. Since the per-module score
+# breakdown went into each intent's context (2026-11-17, #1183) they carry the
+# timeseries_momentum contribution, which is vol-scaled by GARCH_Vol
+# (signals/timeseries_momentum.py: min(1, 0.10 / GARCH_Vol)). A golden written
+# on one platform then failed byte-for-byte on another although no action,
+# size or intent changed (2026-11-19). Those keys get the GARCH tolerance;
+# everything else in the files stays exact.
+_GARCH_DERIVED_QUEUE_KEYS = _GARCH_DERIVED_KEYS | frozenset({"timeseries_momentum"})
+
+
+def _assert_json_match_with_garch_tolerance(got: Any, want: Any, path: str = "$") -> None:
+    if isinstance(want, dict):
+        assert isinstance(got, dict) and list(got) == list(want), (path, sorted(got), sorted(want))
+        for key, w in want.items():
+            g = got[key]
+            sub = f"{path}.{key}"
+            if (key in _GARCH_DERIVED_QUEUE_KEYS and isinstance(w, (int, float))
+                    and not isinstance(w, bool) and isinstance(g, (int, float))):
+                assert g == pytest.approx(w, rel=_GARCH_DERIVED_REL_TOL), sub
+            else:
+                _assert_json_match_with_garch_tolerance(g, w, sub)
+    elif isinstance(want, list):
+        assert isinstance(got, list) and len(got) == len(want), path
+        for i, (g, w) in enumerate(zip(got, want)):
+            _assert_json_match_with_garch_tolerance(g, w, f"{path}[{i}]")
+    else:
+        assert got == want, (path, got, want)
+
+
+def _assert_queue_file_matches(actual: bytes, expected: bytes) -> None:
+    """Byte-equal, or equal as JSON (same key order, same list order)
+    except GARCH-derived numbers within ``_GARCH_DERIVED_REL_TOL``."""
+    if actual == expected:
+        return
+    _assert_json_match_with_garch_tolerance(json.loads(actual), json.loads(expected))
 
 
 def _assert_recommendations_match(actual: bytes, expected: bytes) -> None:

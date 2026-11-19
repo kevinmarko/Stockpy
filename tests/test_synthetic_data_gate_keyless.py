@@ -35,7 +35,9 @@ import data_engine
 from data_engine import MockDataEngine
 from pipeline import synthetic_gate as sg
 from pipeline.context import RunContext
-from tests.advisory_frozen_inputs import _BARS, _NOW, _QUEUE_GOLDEN, _SOURCE_GOLDEN
+from tests.advisory_frozen_inputs import (
+    _BARS, _NOW, _QUEUE_GOLDEN, _SOURCE_GOLDEN, _assert_queue_file_matches,
+)
 from tests.test_daemon_advisory_shadow_equivalence import _frozen_fetch_all_data_async, _snapshot
 from tests.test_daemon_agentic_queue_primary import (  # noqa: F401 (fixture)
     _REAL_FILES,
@@ -402,8 +404,8 @@ class TestFullCycleOnMockEngine:
         r = _run_full_cycle(monkeypatch, out, mock.MagicMock(name="real_engine"), queue_mode="primary")
 
         files = r["after"]
-        assert files["queue_sources/advisory.json"] == _SOURCE_GOLDEN.read_bytes()
-        assert files["execution_queue.json"] == _QUEUE_GOLDEN.read_bytes()
+        _assert_queue_file_matches(files["queue_sources/advisory.json"], _SOURCE_GOLDEN.read_bytes())
+        _assert_queue_file_matches(files["execution_queue.json"], _QUEUE_GOLDEN.read_bytes())
         assert files["watch_state.json"] != r["before"]["watch_state.json"]
         assert any(p[0] == "InvestYo ✓ Refresh Complete" for p in pushes)
         r["broker"].assert_awaited_once()

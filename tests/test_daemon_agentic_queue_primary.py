@@ -45,6 +45,7 @@ from tests.advisory_frozen_inputs import (
     _NOW,
     _QUEUE_GOLDEN,
     _SOURCE_GOLDEN,
+    _assert_queue_file_matches,
     _install_frozen_inputs,
 )
 
@@ -188,8 +189,8 @@ class TestPrimaryMatchesGolden:
 
         assert not ctx.errors, ctx.errors
         files = _files(out)
-        assert files["queue_sources/advisory.json"] == _SOURCE_GOLDEN.read_bytes()
-        assert files["execution_queue.json"] == _QUEUE_GOLDEN.read_bytes()
+        _assert_queue_file_matches(files["queue_sources/advisory.json"], _SOURCE_GOLDEN.read_bytes())
+        _assert_queue_file_matches(files["execution_queue.json"], _QUEUE_GOLDEN.read_bytes())
         assert files["execution_queue_notified.json"] != b"<absent>"
         assert not (out / "shadow").exists(), "primary must not write the shadow queue"
         titles = [p[0] for p in pushes]
