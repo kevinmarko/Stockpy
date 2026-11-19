@@ -56,7 +56,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,14 +86,7 @@ def holdings_path(output_dir: Optional[Any] = None) -> Path:
     return _output_dir(output_dir) / HOLDINGS_DIRNAME / HOLDINGS_FILENAME
 
 
-def _finite(x: Any) -> Optional[float]:
-    if x is None or isinstance(x, bool):
-        return None
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return None
-    return v if math.isfinite(v) else None
+from numeric_utils import finite_or_none as _finite  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _parse_dt(ts: Any) -> Optional[datetime]:

@@ -221,13 +221,7 @@ _NO_SNAPSHOTS_REASON = (
 )
 
 
-def _finite_or_none(value: Any) -> Optional[float]:
-    """Coerce to a finite float, else ``None`` (NaN -> ``null``, CONSTRAINT #4)."""
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+from numeric_utils import safe_float as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 # ---------------------------------------------------------------------------

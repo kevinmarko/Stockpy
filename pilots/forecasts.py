@@ -83,15 +83,7 @@ _SELL_ZONE_RE = re.compile(r"Sell Zone:\s*\$([0-9][0-9,]*\.?[0-9]*)\s*-\s*\$([0-
 _SELL_HI_TOLERANCE = 0.02
 
 
-def _finite_or_none(value: Any) -> Optional[float]:
-    """Coerce to a finite float, else ``None`` (bools are not numbers here)."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+from numeric_utils import finite_or_none as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _positive_or_none(value: Any) -> Optional[float]:

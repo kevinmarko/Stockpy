@@ -21,15 +21,7 @@ from validation.metrics import _DEGENERATE_STD, downside_deviation
 logger = logging.getLogger(__name__)
 
 
-def _finite_or_none(value: Any) -> Optional[float]:
-    """``float(value)`` when it is a finite number, else ``None``."""
-    if value is None:
-        return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+from numeric_utils import safe_float as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _criterion_sort_key(result: Dict[str, Any], criterion: str) -> Tuple[int, float]:

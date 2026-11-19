@@ -58,3 +58,40 @@ def safe_float(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return None if math.isnan(f) or math.isinf(f) else f
+
+
+# ---------------------------------------------------------------------------
+# Strict variants: a ``bool`` is a flag, never a measurement (2026-11-19).
+# ``safe_float`` above accepts ``True``/``False`` as 1.0/0.0 (``float(True)``),
+# which is what its callers always had. These reject bools, matching the
+# copies in execution/, pilots/{forecasts,var_es}.py, processing_engine.py,
+# signals/{dividend_quality,graham_value}.py and
+# ``FundamentalDataDTO.is_reported``, which were consolidated onto them.
+# NumPy bools and numeric strings ("1.5") are NOT special-cased (they
+# coerce, as they did in every consolidated copy);
+# ``pipeline/production_steps.py::_finite_number`` rejects both and stays
+# separate for that reason.
+# ---------------------------------------------------------------------------
+
+
+def is_finite_number(value: Any) -> bool:
+    """True when *value* is a measured finite number: not None, not a bool,
+    coercible by ``float()`` and neither NaN nor +/-inf. Never raises."""
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def finite_or_none(value: Any) -> Optional[float]:
+    """``float(value)`` when ``is_finite_number(value)``, else ``None``."""
+    return float(value) if is_finite_number(value) else None
+
+
+def finite_or_nan(value: Any) -> float:
+    """``float(value)`` when ``is_finite_number(value)``, else NaN -- for
+    numeric columns/series where "not measured" must stay NaN, never a
+    plausible 0.0 (CONSTRAINT #4)."""
+    return float(value) if is_finite_number(value) else float("nan")

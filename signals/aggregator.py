@@ -251,14 +251,7 @@ def _insufficient_data_line(missing: List[str], n_groups: int, raw_score: float)
     )
 
 
-def _finite_float_or_none(value: Any) -> Optional[float]:
-    """``float(value)`` when it is a finite number, else ``None`` (NaN, ±inf,
-    ``None``, or anything ``float()`` rejects). Never raises."""
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+from numeric_utils import safe_float as _finite_float_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _float_or_nan(value: Any) -> float:

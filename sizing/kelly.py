@@ -81,12 +81,14 @@ def _clean_trade_returns(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series]:
 
 
 def _finite_or_nan(x: float) -> float:
-    """``x`` when finite, else NaN (an inf payoff ratio is undefined, not huge)."""
-    try:
-        f = float(x)
-    except (TypeError, ValueError):
-        return float("nan")
-    return f if math.isfinite(f) else float("nan")
+    """``x`` when finite, else NaN (an inf payoff ratio is undefined, not huge).
+
+    Lenient like ``numeric_utils.safe_float`` (a bool coerces to 1.0/0.0, as
+    this copy always did); only the None -> NaN mapping is local."""
+    from numeric_utils import safe_float
+
+    f = safe_float(x)
+    return float("nan") if f is None else f
 
 
 def estimate_win_rate_and_payoff(

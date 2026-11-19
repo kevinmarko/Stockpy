@@ -38,7 +38,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -63,14 +62,7 @@ WORDING_NOTE = (
 # Small helpers (never raise, never fabricate)
 # ---------------------------------------------------------------------------
 
-def _finite(x: Any) -> Optional[float]:
-    if x is None or isinstance(x, bool):
-        return None
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return None
-    return v if math.isfinite(v) else None
+from numeric_utils import finite_or_none as _finite  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _prob(x: Any) -> Optional[float]:

@@ -267,7 +267,46 @@ risk context. That is harmless: `PreTradeRiskGate` never reads
 account-level checks (`QUEUE_DEFERRED_CHECKS = ACCOUNT_LEVEL_CHECKS`), which
 the Agentic preflight runs against the live Agentic account.
 
-Still open: `r.get_dividends() or []` (above), and
-`data/robinhood_client.py::fetch_positions` (`float(... or 0.0)`), which has
-no production caller.
+Still open: `data/robinhood_client.py::fetch_positions` (`float(... or 0.0)`),
+which has no production caller. (`r.get_dividends() or []` is fixed in
+follow-up 3 below.)
+
+## Follow-up 3 (2026-11-19): a failed dividends read is unknown, not $0
+
+`_fetch_live_snapshot` read `r.get_dividends() or []`. The installed
+robin_stocks source shows why a failure could not be told apart:
+`get_dividends()` is `filter_data(request_get(dividends_url(), 'pagination'))`.
+On an HTTP error or a reply without a `results` key, `request_get` returns
+`[None]`, and `filter_data([None])` returns `[]`, the same value a
+dividend-free account gets. So a failed fetch recorded **$0** total and $0
+per position. Worse, when page 1 loaded but a later page failed, `request_get`
+only printed "Additional pages exist but could not be loaded" and returned
+page 1, so the total was silently **too low**.
+
+Fix (`data/robinhood_portfolio.py`):
+- `_fetch_dividend_records()` walks the endpoint page by page with
+  robin_stocks' own authenticated session (`helper.SESSION`), with a 30 s
+  per-page timeout (robin_stocks passed none) and a 100-page cap. Any HTTP
+  error, transport error, unparseable JSON, missing/non-list `results` or
+  runaway `next` chain returns `None` plus a WARNING. A real empty account is
+  `[]`.
+- `None` makes `AccountSnapshot.total_dividends` and every position's
+  `dividends_received` `None` (unknown). The DB stores NULL and reads it back
+  as `None`; every reader already handled `None` (#1202, #1206).
+- A `paid`/`reinvested` record with no usable amount used to be skipped or
+  read as 0 (`or 0.0`), undercounting. It now makes that symbol's dividends
+  and the total unknown. A record with no instrument makes only the total
+  unknown. A record for a symbol no longer held still counts toward the total
+  only (unchanged).
+
+Decision effect: `engine/advisory.py` treats `None` exactly like `0.0` in both
+places it reads dividends (the cost-basis adjustment and the dividend hold
+bias), so a plain failed fetch gives the same advice as before. The one
+difference is the truncated-pages case: an undercounted total that still
+crossed the hold-bias threshold no longer does, because the total is unknown.
+
+Tests: `tests/test_robinhood_dividends_fetch.py`. The `_patch_robinhood`
+stubs in `tests/test_robinhood_portfolio.py` and
+`tests/test_account_snapshot_null_fields.py` now stub
+`_fetch_dividend_records` instead of `r.get_dividends`.
 
