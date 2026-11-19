@@ -67,7 +67,11 @@ forecast-math half plus one directly-coupled options-engine regression the fix s
   lazily-imported `data.historical_store.HistoricalStore`, instead of stamping every overdue row with
   whatever price happened to be passed in when the call finally caught up with a backlog. A row whose
   own due-date close can't be resolved falls back to the legacy passed-in price for that row alone
-  (CONSTRAINT #6 — never stranded pending forever). Gated by
+  (CONSTRAINT #6 — never stranded pending forever). **Superseded 2026-11-19:** the due date is now
+  the US/Eastern day of `forecast_ts` + `BDay(h)` (the naive gate's convention), a row is scored only
+  once that ET day is strictly before today's, only against the bar dated exactly the due date (the
+  prior bar only across NYSE holidays), and an unresolvable row stays pending instead of taking the
+  passed-in price — the old path stamped intraday or next-day prices as "actuals". Gated by
   `settings.FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED` (default `True` in production; the test suite's
   own `conftest.py` autouse fixture disables it so a bare unit test's `ForecastTracker` never reaches a
   live `HistoricalStore`/network path). A historic-repair script
