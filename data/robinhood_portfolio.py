@@ -172,6 +172,65 @@ def _opt_float(value: Any) -> Optional[float]:
     return out if math.isfinite(out) else None
 
 
+#: Per-page timeout for the dividends walk. The whole live fetch is also bounded
+#: by the login worker's RH_LOGIN_DEADLINE_SECONDS; robin_stocks' own
+#: get_dividends() passed no timeout at all.
+_DIVIDEND_PAGE_TIMEOUT_SECONDS = 30
+#: More pages than this is treated as a broken "next" chain (unknown), not
+#: read forever. 100 pages is thousands of dividend records.
+_DIVIDEND_MAX_PAGES = 100
+
+
+def _fetch_dividend_records(session: Any = None) -> Optional[list]:
+    """Every dividend record on the account, or ``None`` when the read failed.
+
+    ``robin_stocks.get_dividends()`` cannot tell a failure from "no
+    dividends": on an HTTP error or a reply without ``results`` its
+    ``request_get(..., 'pagination')`` returns ``[None]``, which
+    ``filter_data`` turns into ``[]``; and when a later page fails it only
+    prints a message and returns the pages it had. This walks the same
+    endpoint page by page with robin_stocks' authenticated session
+    (``robin_stocks.robinhood.helper.SESSION``, the one ``request_get`` uses)
+    and returns ``None`` for any failed, malformed or truncated read, so the
+    caller records the dividends as unknown instead of a fabricated $0 or an
+    undercount (CONSTRAINT #4). A real dividend-free account returns ``[]``.
+    Never raises (CONSTRAINT #6).
+    """
+    try:
+        if session is None:
+            from robin_stocks.robinhood import helper as _rh_helper
+            session = _rh_helper.SESSION
+        url: Optional[str] = r.urls.dividends_url()
+        records: list = []
+        pages = 0
+        while url:
+            pages += 1
+            if pages > _DIVIDEND_MAX_PAGES:
+                logger.warning(
+                    "Dividends read stopped after %d pages (broken next chain?); "
+                    "dividends are unknown, not $0.", _DIVIDEND_MAX_PAGES,
+                )
+                return None
+            res = session.get(url, timeout=_DIVIDEND_PAGE_TIMEOUT_SECONDS)
+            res.raise_for_status()
+            data = res.json()
+            results = data.get("results") if isinstance(data, dict) else None
+            if not isinstance(results, list):
+                logger.warning(
+                    "Dividends page %d had no results list; dividends are unknown, not $0.",
+                    pages,
+                )
+                return None
+            records.extend(results)
+            url = data.get("next")
+        return records
+    except Exception as exc:  # noqa: BLE001 - any failure means "unknown", never a crash
+        logger.warning(
+            "Dividends read failed (%s); dividends are unknown, not $0.", type(exc).__name__,
+        )
+        return None
+
+
 def position_values(
     qty: float, avg_cost: Optional[float], price: Any, rh_equity: Any = None
 ) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
@@ -335,8 +394,10 @@ def _fetch_live_snapshot() -> AccountSnapshot:
       0. Login (see below — differs depending on whether this process IS
          the isolated login worker).
       1. robin_stocks.build_holdings() → per-symbol price + quantity + cost.
-      2. robin_stocks.get_dividends() → correlate paid/reinvested totals
-         to symbols via instrument UUID extracted from the dividend URL.
+      2. _fetch_dividend_records() (robin_stocks' dividends endpoint, walked
+         page by page; None when the read fails) → correlate paid/reinvested
+         totals to symbols via instrument UUID extracted from the dividend
+         URL. Unknown dividends are None, never $0.
       3. robin_stocks.load_portfolio_profile() → total equity.
       4. robin_stocks.load_account_profile()   → buying power.
       5. Build PortfolioPosition objects; isolate per-symbol failures.
@@ -399,24 +460,50 @@ def _fetch_live_snapshot() -> AccountSnapshot:
     #   https://api.robinhood.com/instruments/{uuid}/
     # Extract the UUID from the URL to correlate back to the symbol.
     # ------------------------------------------------------------------ #
+    #
+    # Unknown is None, never $0 (CONSTRAINT #4): robin_stocks'
+    # get_dividends() hands back the same [] for a failed request as for an
+    # account with no dividends, and a failed later page silently truncates
+    # the list. _fetch_dividend_records() walks the pages itself and returns
+    # None for any failed, malformed or truncated read. A paid/reinvested
+    # record we cannot parse makes the affected sums unknown too, since
+    # skipping it would undercount.
+    # ------------------------------------------------------------------ #
     dividends_by_symbol: dict[str, float] = {}
-    total_dividends: float = 0.0
+    total_dividends: Optional[float] = 0.0
+    unknown_dividend_symbols: set[str] = set()
 
-    dividends_raw: list = r.get_dividends() or []
-    for div in dividends_raw:
-        if div.get("state") not in ("paid", "reinvested"):
-            continue
-        try:
-            amount = float(div.get("amount") or 0.0)
+    dividend_records = _fetch_dividend_records()
+    if dividend_records is None:
+        total_dividends = None
+    else:
+        for div in dividend_records:
+            if not isinstance(div, dict) or div.get("state") not in ("paid", "reinvested"):
+                continue
             inst_url: str = str(div.get("instrument") or "")
             # Extract UUID: strip trailing slash, take last path segment.
             inst_id = inst_url.rstrip("/").rsplit("/", 1)[-1] if inst_url else ""
             sym = instrument_to_symbol.get(inst_id)
+            amount = _opt_float(div.get("amount"))
+            if amount is None:
+                logger.warning(
+                    "Dividend record with no usable amount (instrument %s); "
+                    "dividends for it are unknown, not $0.", inst_id or "unknown",
+                )
+                total_dividends = None
+                if sym:
+                    unknown_dividend_symbols.add(sym)
+                continue
+            if not inst_id:
+                # Cannot tell which symbol it belongs to: the account total is
+                # unknown; per-symbol sums stay (it is not one we can identify).
+                logger.warning("Dividend record with no instrument; total dividends unknown.")
+                total_dividends = None
+                continue
             if sym:
                 dividends_by_symbol[sym] = dividends_by_symbol.get(sym, 0.0) + amount
-            total_dividends += amount
-        except Exception as exc:
-            logger.warning("Skipping unparseable dividend record: %s", exc)
+            if total_dividends is not None:
+                total_dividends += amount
 
     # ------------------------------------------------------------------ #
     # Portfolio profile (equity) and account profile (buying power).
@@ -522,7 +609,10 @@ def _fetch_live_snapshot() -> AccountSnapshot:
             current_price, market_value, unrealized_pl, unrealized_pl_pct = position_values(
                 qty, avg_cost, data.get("price"), data.get("equity")
             )
-            divs = dividends_by_symbol.get(symbol, 0.0)
+            divs = (
+                None if dividend_records is None or symbol in unknown_dividend_symbols
+                else dividends_by_symbol.get(symbol, 0.0)
+            )
 
             positions[symbol] = PortfolioPosition(
                 symbol=symbol,
