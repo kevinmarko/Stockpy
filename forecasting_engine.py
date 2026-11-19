@@ -347,6 +347,28 @@ class ForecastingEngine:
     # CORE MODELS
     # =========================================================================
     
+    @staticmethod
+    def shrink_drift(mu: float, sigma: float, n: int) -> float:
+        """Positive-part James-Stein shrinkage of the mean daily log return
+        toward 0 (2026-11-19 review, finding 12).
+
+        The raw trailing mean was extrapolated over h days, so every forecast
+        was "the last two years' trend continues", and the naive gate showed
+        it almost never beat a random walk. A daily mean is estimated with
+        standard error sigma/sqrt(n); its squared t-statistic t2 sets how much
+        of it survives: mu * max(0, 1 - 1/t2). A drift that is not
+        statistically distinguishable from 0 (t2 <= 1) is dropped entirely; a
+        strongly measured one is kept almost whole. NaN in -> NaN out.
+        """
+        if not (np.isfinite(mu) and np.isfinite(sigma)) or n < 2:
+            return float("nan") if not np.isfinite(mu) else 0.0
+        if sigma < 1e-12:
+            return float(mu)
+        t2 = (mu / (sigma / np.sqrt(n))) ** 2
+        if t2 <= 1.0:
+            return 0.0
+        return float(mu * (1.0 - 1.0 / t2))
+
     def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None):
         """
         Runs Geometric Brownian Motion simulations.
@@ -449,7 +471,11 @@ class ForecastingEngine:
             return None
         try:
             with _quiet_fit_warnings():
-                model = ARIMA(history, order=order, trend='t')
+                # trend='n' (no drift on the differenced series): a fitted
+                # trend='t' extrapolated the trailing window's average move
+                # over h days, and the naive gate showed it almost never beat
+                # the random walk (2026-11-19 review, finding 12).
+                model = ARIMA(history, order=order, trend='n')
                 return model.fit()
         except Exception:
             return None
@@ -486,7 +512,10 @@ class ForecastingEngine:
         to ``float(history[-1])``). Callers must guard <30-row history themselves
         (the shim does, exactly as before).
         """
-        trend_opts = ["add"]
+        # None (level only) competes with the additive / damped trends on the
+        # holdout, so a trend is used only when it actually validates
+        # (2026-11-19 review, finding 12: always-on trend = drift extrapolation).
+        trend_opts = [None, "add"]
         damped_opts = [True, False]
 
         # Validation split: hold out the last 5 days to measure validation MSE
@@ -1619,8 +1648,9 @@ class ForecastingEngine:
             if history_series is not None and not history_series.empty:
                 history = history_series
                 log_returns = np.log(history / history.shift(1)).dropna()
-                mu = float(log_returns.mean())
+                mu_raw = float(log_returns.mean())
                 sigma = float(log_returns.std())
+                mu = self.shrink_drift(mu_raw, sigma, len(log_returns))
                 close_prices = history.values
             else:
                 # No price history: drift and vol are unmeasured. NaN (never

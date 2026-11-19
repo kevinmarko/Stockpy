@@ -1159,8 +1159,13 @@ class ForecastTracker:
             if not rows:
                 return {}
 
+            # Daily rows of an h-day forecast overlap: consecutive outcomes
+            # share h-1 of their h days, so n rows hold only about n/h
+            # independent observations (2026-11-19 review, finding 12). Maturity
+            # is judged on that effective count, not the raw row count.
+            h_eff = max(1, int(horizon_days))
             model_stats: Dict[str, tuple] = {
-                r[0]: (int(r[1]), float(r[2]) if r[2] is not None else 0.0)
+                r[0]: (int(r[1]) // h_eff, float(r[2]) if r[2] is not None else 0.0)
                 for r in rows
             }
 
