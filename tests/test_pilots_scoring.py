@@ -17,6 +17,7 @@ from pilots.scoring import (
     load_snapshot,
     pilot_holdings,
     pilot_trades,
+    pilot_trades_status,
     sector_allocation,
 )
 from settings import settings
@@ -521,3 +522,82 @@ class TestPilotTrades:
         sides = {(e["symbol"], e["side"]) for e in events}
         assert ("NVDA", "ENTER") in sides
         assert ("AAPL", "EXIT") in sides
+
+
+class TestPilotTradesStatus:
+    """``pilot_trades_status`` tells apart the cases ``pilot_trades`` collapses
+    into ``[]``: no history, too-thin history, partly unreadable history, an
+    unreadable history (read_error), and real history with no changes
+    (reason None). The bare ``pilot_trades`` list is unchanged."""
+
+    def _pilot(self):
+        return Pilot(id="tf", name="tf", category="Momentum", description="",
+                     weights={"timeseries_momentum": 1.0})
+
+    def test_missing_history_dir_has_a_reason_not_an_error(self, tmp_path):
+        st = pilot_trades_status(self._pilot(), history_dir=str(tmp_path / "nope"))
+        assert st["trades"] == []
+        assert st["read_error"] is False
+        assert "No snapshot history yet" in st["reason"]
+
+    def test_single_snapshot_says_two_are_needed(self, tmp_path):
+        hist = tmp_path / "history"
+        _write_history_snapshot(hist, datetime.now(timezone.utc),
+                                _ts_signals([("AAPL", "Tech", 9.0)]))
+        st = pilot_trades_status(self._pilot(), history_dir=str(hist))
+        assert st["trades"] == []
+        assert st["read_error"] is False
+        assert st["snapshots_used"] == 1
+        assert "Only 1 readable snapshot(s)" in st["reason"]
+
+    def test_real_history_with_no_changes_has_no_reason(self, tmp_path):
+        """reason None is the contract that makes the UI's "No changes" true."""
+        hist = tmp_path / "history"
+        now = datetime.now(timezone.utc)
+        sigs = _ts_signals([("AAPL", "Tech", 9.0), ("MSFT", "Tech", 6.0)])
+        _write_history_snapshot(hist, now - timedelta(days=2), sigs)
+        _write_history_snapshot(hist, now - timedelta(days=1), sigs)
+        st = pilot_trades_status(self._pilot(), history_dir=str(hist))
+        assert st == {"trades": [], "reason": None, "read_error": False,
+                      "snapshots_used": 2, "skipped_files": 0}
+
+    def test_unreadable_snapshot_is_counted_and_reported(self, tmp_path, caplog):
+        """An unreadable file used to vanish silently; now it is counted, logged
+        at WARNING, and named in the reason alongside the trades it spans."""
+        hist = tmp_path / "history"
+        now = datetime.now(timezone.utc)
+        _write_history_snapshot(hist, now - timedelta(days=3),
+                                _ts_signals([("AAPL", "Tech", 9.0)]))
+        bad = hist / f"state_snapshot_{(now - timedelta(days=2)).strftime('%Y%m%dT%H%M%SZ')}.json"
+        bad.write_text("{not json", encoding="utf-8")
+        _write_history_snapshot(hist, now - timedelta(days=1),
+                                _ts_signals([("NVDA", "Tech", 9.0)]))
+        with caplog.at_level("WARNING", logger="pilots.scoring"):
+            st = pilot_trades_status(self._pilot(), history_dir=str(hist))
+        assert st["skipped_files"] == 1
+        assert st["snapshots_used"] == 2
+        assert st["read_error"] is False
+        assert "1 snapshot file(s) could not be read" in st["reason"]
+        assert {(e["symbol"], e["side"]) for e in st["trades"]} >= {("NVDA", "ENTER"), ("AAPL", "EXIT")}
+        assert any("unreadable snapshot" in r.getMessage() for r in caplog.records)
+
+    def test_a_read_failure_is_a_read_error_not_no_trades(self, tmp_path, monkeypatch, caplog):
+        """Before: any exception became a silent DEBUG line and [] -- the same as
+        "no changes". Now it is read_error=True with the exception type, at WARNING."""
+        import pilots.scoring as scoring
+
+        hist = tmp_path / "history"
+        hist.mkdir()
+
+        def _boom(directory, lookback_days):
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(scoring, "_load_history", _boom)
+        with caplog.at_level("WARNING", logger="pilots.scoring"):
+            st = pilot_trades_status(self._pilot(), history_dir=str(hist))
+        assert st["trades"] == []
+        assert st["read_error"] is True
+        assert st["reason"] == "Trade history could not be read (PermissionError)."
+        assert any(r.levelname == "WARNING" for r in caplog.records)
+        # The plain list API is unchanged: still [] and never raises.
+        assert scoring.pilot_trades(self._pilot(), history_dir=str(hist)) == []

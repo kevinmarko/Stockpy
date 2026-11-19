@@ -794,6 +794,48 @@ def test_trades_unknown_404(monkeypatch):
     assert resp.status_code == 404
 
 
+def test_trades_endpoint_unreadable_history_is_503_not_empty(tmp_path, monkeypatch):
+    """A trade history that cannot be read used to come back as 200 [] --
+    indistinguishable from "this Pilot's holdings never changed" (CONSTRAINT #4).
+    It is now a 503 naming the failure; a cold history above stays 200 []."""
+    import pilots.scoring as scoring
+
+    monkeypatch.setattr(settings, "STATE_API_TOKEN", "", raising=False)
+    (tmp_path / "history").mkdir()
+
+    def _boom(directory, lookback_days):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(scoring, "_load_history", _boom)
+    monkeypatch.setattr(pilots_api, "_history_dir", lambda: str(tmp_path / "history"))
+    resp = client.get("/pilots/trend-following/trades")
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Trade history could not be read (PermissionError)."
+
+
+def test_pilot_detail_carries_recent_trades_reason(tmp_path, monkeypatch):
+    """GET /pilots/{id} says WHY recent_trades is empty: no history -> a reason;
+    an unreadable history -> its read-error reason (the detail never 503s for it)."""
+    import pilots.scoring as scoring
+
+    monkeypatch.setattr(settings, "STATE_API_TOKEN", "", raising=False)
+    _point_reports_at_fixtures(monkeypatch)
+    with mock.patch.object(settings, "OUTPUT_DIR", FIXTURES):
+        monkeypatch.setattr(pilots_api, "_history_dir", lambda: str(tmp_path / "no_history"))
+        body = client.get("/pilots/trend-following").json()
+        assert body["holdings"]  # a real snapshot: the trail branch ran
+        assert body["recent_trades"] == []
+        assert "No snapshot history yet" in body["recent_trades_reason"]
+
+        (tmp_path / "history").mkdir()
+        monkeypatch.setattr(pilots_api, "_history_dir", lambda: str(tmp_path / "history"))
+        monkeypatch.setattr(scoring, "_load_history",
+                            lambda d, n: (_ for _ in ()).throw(OSError("disk")))
+        resp = client.get("/pilots/trend-following")
+    assert resp.status_code == 200
+    assert resp.json()["recent_trades_reason"] == "Trade history could not be read (OSError)."
+
+
 # ---------------------------------------------------------------------------
 # GET /portfolio & /portfolio/equity-curve
 # ---------------------------------------------------------------------------

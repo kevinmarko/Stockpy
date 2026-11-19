@@ -53,11 +53,40 @@ describe("PilotTradeTrail", () => {
     expect(screen.getAllByTestId("pilot-trade-row")).toHaveLength(2);
   });
 
-  it("an empty trail says why, never a fabricated row, and offers no load button", () => {
-    render(<PilotTradeTrail pilotId="deep-value" recent={[]} />);
-    expect(screen.getByTestId("pilot-trade-trail-empty")).toHaveTextContent(/No changes found/);
+  it("an empty trail with no reason means 'no changes', never a fabricated row, and offers no load button", () => {
+    render(<PilotTradeTrail pilotId="deep-value" recent={[]} tradesReason={null} />);
+    const empty = screen.getByTestId("pilot-trade-trail-empty");
+    expect(empty).toHaveTextContent(/No changes in the last 30 days/);
+    // The old three-way "maybe no changes, maybe unreadable" copy is gone:
+    // a null reason now really means the holdings did not change.
+    expect(empty.textContent).not.toMatch(/could not be read|fewer than two/);
     expect(screen.queryByTestId("pilot-trade-row")).toBeNull();
     expect(screen.queryByTestId("pilot-trade-trail-load")).toBeNull();
+  });
+
+  it("an empty trail with a reason shows that reason instead of 'no changes'", () => {
+    const why = "Only 1 readable snapshot(s) in the last 30 days; the trail needs two to compare.";
+    render(<PilotTradeTrail pilotId="value-quality" recent={[]} tradesReason={why} />);
+    expect(screen.getByTestId("pilot-trade-trail-reason")).toHaveTextContent(why);
+    expect(screen.getByTestId("pilot-trade-trail-empty").textContent).not.toMatch(/No changes/);
+  });
+
+  it("a reason alongside real trades (some snapshots unreadable) is shown under the list", () => {
+    const why = "2 snapshot file(s) could not be read and were skipped.";
+    render(<PilotTradeTrail pilotId="x" recent={RECENT} tradesReason={why} />);
+    expect(screen.getAllByTestId("pilot-trade-row")).toHaveLength(RECENT.length);
+    expect(screen.getByTestId("pilot-trade-trail-partial")).toHaveTextContent(why);
+  });
+
+  it("PilotDetail passes recent_trades_reason through (mock value-quality: thin history)", async () => {
+    render(
+      <MemoryRouter initialEntries={["/pilots/value-quality"]}>
+        <Routes>
+          <Route path="/pilots/:id" element={<PilotDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    expect(await screen.findByTestId("pilot-trade-trail-reason")).toHaveTextContent(/readable snapshot/);
   });
 
   it("PilotDetail renders the trail (empty for the mock's deep-value Pilot)", async () => {
@@ -106,7 +135,7 @@ describe("PilotTradeTrail", () => {
     expect(count.textContent).not.toMatch(/^All/);
   });
 
-  it("the empty state allows that history could not be read", () => {
+  it("with no recent_trades_reason at all (an older backend) the empty state still allows that history could not be read", () => {
     render(<PilotTradeTrail pilotId="p" recent={[]} />);
     expect(screen.getByTestId("pilot-trade-trail-empty")).toHaveTextContent(/history could\s+not be read/);
   });
