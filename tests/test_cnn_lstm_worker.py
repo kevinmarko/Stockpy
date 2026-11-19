@@ -179,14 +179,57 @@ class TestFitPredictCnnLstm:
         never Keras's own unpurged validation_split kwarg, which would leave
         the last lookback-1 overlapping training windows contaminating the
         first validation windows."""
-        X_seq, Y_seq, last_window = _windows(n_samples=40, lookback=60)
-        cnn_lstm_worker.fit_predict_cnn_lstm(X_seq, Y_seq, last_window, num_horizons=4, max_h=30)
+        # 200 windows, lookback 10, max_h 30: embargo 39 leaves a real train side.
+        X_seq, Y_seq, last_window = _windows(n_samples=200, lookback=10)
+        result = cnn_lstm_worker.fit_predict_cnn_lstm(X_seq, Y_seq, last_window, num_horizons=4, max_h=30)
 
         _, fit_kwargs = mock_sequential.return_value.fit.call_args
         assert "validation_data" in fit_kwargs
         assert "validation_split" not in fit_kwargs
         X_val, Y_val = fit_kwargs["validation_data"]
         assert len(X_val) > 0 and len(Y_val) > 0
+        assert fit_kwargs["epochs"] == cnn_lstm_worker.CNN_LSTM_EPOCHS
+        assert mock_callbacks.EarlyStopping.call_args.kwargs["monitor"] == "val_loss"
+        assert result["validated"] is True
+
+    def test_impossible_purge_fits_without_validation_and_keeps_stdout_clean(self, capsys):
+        """Live size: 107 windows, lookback 60, max_h 90 (embargo 149). The
+        worker must train on every window with NO validation_data (never the
+        old leaking fallback), report validated=False, and write nothing to
+        stdout -- stdout is the pickle-framed reply channel, so the old
+        print() there corrupted the response to the parent."""
+        X_seq, Y_seq, last_window = _windows(n_samples=107, lookback=60)
+        result = cnn_lstm_worker.fit_predict_cnn_lstm(X_seq, Y_seq, last_window, num_horizons=4, max_h=90)
+
+        fit_args, fit_kwargs = mock_sequential.return_value.fit.call_args
+        assert "validation_data" not in fit_kwargs
+        assert "validation_split" not in fit_kwargs
+        np.testing.assert_array_equal(fit_args[0], X_seq)
+        np.testing.assert_array_equal(fit_args[1], Y_seq)
+        assert fit_kwargs["epochs"] == cnn_lstm_worker.CNN_LSTM_NO_VAL_EPOCHS
+        assert fit_kwargs["batch_size"] == cnn_lstm_worker.CNN_LSTM_BATCH_SIZE
+        assert mock_callbacks.EarlyStopping.call_args.kwargs["monitor"] == "loss"
+        assert result["validated"] is False
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize(
+        "n_samples,lookback,max_h",
+        [(5, 60, 90), (107, 60, 90), (186, 60, 90), (187, 60, 90), (400, 60, 90),
+         (200, 10, 30), (40, 60, 1), (100, 5, 10)],
+    )
+    def test_split_is_identical_to_forecasting_engine(self, n_samples, lookback, max_h):
+        """Exact output parity with ForecastingEngine.purged_train_val_split
+        across possible and impossible purges -- the worker duplicates that
+        logic (it must never import forecasting_engine), so drift would make
+        the isolated path train differently from the in-process one."""
+        from forecasting_engine import ForecastingEngine
+        X_seq = np.arange(n_samples, dtype=float).reshape(-1, 1, 1).repeat(lookback, axis=1)
+        Y_seq = np.arange(n_samples, dtype=float).reshape(-1, 1)
+        worker_out = cnn_lstm_worker._purged_train_val_split(X_seq, Y_seq, lookback, max_h)
+        engine_out = ForecastingEngine.purged_train_val_split(X_seq, Y_seq, lookback, max_h)
+        for w, e in zip(worker_out, engine_out):
+            assert w.shape == e.shape
+            np.testing.assert_array_equal(w, e)
 
     def test_purged_train_val_split_matches_forecasting_engine(self):
         """Pure index-arithmetic parity check against

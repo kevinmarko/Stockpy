@@ -187,6 +187,12 @@ def apply_forecast_guards(
     return kept, drops
 
 
+class _StaleCnnLstmCache(Exception):
+    """A persisted CNN-LSTM cache that is readable but must not be reused
+    (scaling-convention / walk-forward stamp mismatch, or the latest close far
+    outside the cached scaler range). Logged at INFO, then refit."""
+
+
 class ForecastingEngine:
     """Quantitative forecasting engine wrapping ARIMA, Monte Carlo,
     Holt-Winters, and CNN-LSTM models.
@@ -765,6 +771,21 @@ class ForecastingEngine:
     # feature rows, which the daemon's ~256-row BARS_BACKFILL_DAYS window
     # clears (the old 2*(lookback+max_h)+10 = 310 floor skipped every symbol).
     LSTM_MIN_TRAINING_WINDOWS = 60
+    # Scaling-convention version stamped into the CNN-LSTM cache's metadata
+    # sidecar (cnn_lstm_<T>_meta.json). Bump it whenever the way the scalers
+    # or training windows are built changes, so a model/scaler pair saved
+    # under an older convention is refit instead of reused until
+    # FORECAST_MODEL_RETRAIN_DAYS staleness. 1 = the unstamped pre-2026-11-19
+    # caches (scalers fit on train only, the newest lookback + max_h rows
+    # withheld); 2 = scalers fit through the forecast origin, windows over the
+    # full labeled history.
+    LSTM_CACHE_SCALING_VERSION = 2
+    # A cached model is refit when the latest close lies outside its cached
+    # scaler_y fit range by more than this fraction of that range. A cache fit
+    # through its own origin contains that close, so a drift this large
+    # within the retrain window means the model would be reading inputs
+    # (and emitting outputs) well outside the range it was trained on.
+    LSTM_CACHE_SCALER_RANGE_TOLERANCE = 0.20
 
     def build_lstm_features(self, history_df: pd.DataFrame) -> pd.DataFrame:
         """Engineer the CNN-LSTM feature frame from raw OHLCV.
@@ -906,11 +927,19 @@ class ForecastingEngine:
         validation/purged_cv.py's CombinatorialPurgedCV applies to the
         cross-sectional LGBM ranker.
 
-        Returns (X_train, Y_train, X_val, Y_val). Degrades to an unpurged
-        chronological split (matching the pre-existing validation_split=0.2
-        behavior) when there isn't enough data left after purging to build a
-        non-empty training set -- never raises, never returns an empty
-        training set silently swapped in for a real one.
+        The embargo is ``lookback - 1 + max_h`` windows: a training window's
+        TARGET reaches max_h rows past its own last input row, so it must end
+        that far before the first validation window starts.
+
+        Returns (X_train, Y_train, X_val, Y_val). When the embargo leaves no
+        training window (the live refit: ~107 windows at lookback=60,
+        max_h=90 against an embargo of 149), a purged split is impossible and
+        this returns EVERY window as training data with an EMPTY validation
+        set -- the caller then trains without validation data (fixed epoch
+        cap, no val_loss early stopping). It never falls back to an unpurged
+        split: validation windows overlapping the training targets would bias
+        EarlyStopping's epoch choice. Never raises.
+        cnn_lstm_worker._purged_train_val_split mirrors this exactly.
         """
         n_total = len(X_seq)
         n_val = max(1, int(round(n_total * val_fraction)))
@@ -918,8 +947,12 @@ class ForecastingEngine:
         embargo = max(0, lookback - 1 + max_h)
         train_end = val_start - embargo
         if train_end <= 0:
-            logger.warning('Purged split exhausted training data. Falling back to unpurged split, accepting lookahead leak.')
-            train_end = val_start
+            logger.info(
+                "CNN-LSTM: purged train/val split impossible (%d windows, "
+                "embargo %d); training on all windows without validation data.",
+                n_total, embargo,
+            )
+            return X_seq, Y_seq, X_seq[:0], Y_seq[:0]
         return X_seq[:train_end], Y_seq[:train_end], X_seq[val_start:], Y_seq[val_start:]
 
     @staticmethod
@@ -1050,6 +1083,53 @@ class ForecastingEngine:
         except Exception:  # noqa: BLE001
             return False
 
+    def _cnn_lstm_cache_stamp(
+        self, walkforward_scaling: bool, horizons: Tuple[int, ...]
+    ) -> Dict[str, Any]:
+        """The metadata a reusable CNN-LSTM cache must carry: the scaling
+        convention version, the walk-forward flag it was trained under, and
+        the window shape (lookback, horizons, feature columns)."""
+        return {
+            "scaling_convention_version": int(self.LSTM_CACHE_SCALING_VERSION),
+            "walkforward_scaling": bool(walkforward_scaling),
+            "lookback": int(self.LSTM_LOOKBACK),
+            "horizons": [int(h) for h in horizons],
+            "feature_cols": list(self.LSTM_FEATURE_COLS),
+        }
+
+    @staticmethod
+    def _cnn_lstm_cache_stamp_mismatch(
+        stored: Optional[Dict[str, Any]], expected: Dict[str, Any]
+    ) -> Optional[str]:
+        """Why a stored cache stamp does not match ``expected`` (None when it
+        matches). A missing stamp is a cache saved before stamping existed."""
+        if stored is None:
+            return "no scaling-convention stamp (saved before stamping)"
+        for key, want in expected.items():
+            got = stored.get(key)
+            if got != want:
+                return f"{key} {got!r} != {want!r}"
+        return None
+
+    @classmethod
+    def _cnn_lstm_scaler_range_mismatch(
+        cls, scaler_y: Any, last_close: float
+    ) -> Optional[str]:
+        """Why ``last_close`` is too far outside the cached scaler_y's fit
+        range to reuse the cache (None when within tolerance)."""
+        lo = float(np.asarray(scaler_y.data_min_).ravel()[0])
+        hi = float(np.asarray(scaler_y.data_max_).ravel()[0])
+        if not (np.isfinite(lo) and np.isfinite(hi) and np.isfinite(last_close)):
+            return "non-finite cached scaler range or latest close"
+        margin = cls.LSTM_CACHE_SCALER_RANGE_TOLERANCE * max(hi - lo, 0.0)
+        if last_close < lo - margin or last_close > hi + margin:
+            return (
+                f"latest close {last_close:.4g} outside cached scaler_y range "
+                f"[{lo:.4g}, {hi:.4g}] by more than "
+                f"{cls.LSTM_CACHE_SCALER_RANGE_TOLERANCE:.0%} of its width"
+            )
+        return None
+
     def run_cnn_lstm_forecast(
         self,
         history_df: pd.DataFrame,
@@ -1062,8 +1142,11 @@ class ForecastingEngine:
         """Hybrid CNN-LSTM multi-horizon price forecaster.
 
         Architecture decisions:
-        * Trained ONCE per ticker (not once per horizon) for >= 20 epochs with an
-          EarlyStopping(patience=5) callback on a validation split.
+        * Trained ONCE per ticker (not once per horizon): up to 50 epochs with
+          EarlyStopping(patience=5) on a PURGED validation split when one is
+          possible (see ``purged_train_val_split``); otherwise -- the live
+          ~256-row window -- a fixed 20-epoch cap on every window with no
+          validation data, never an unpurged (leaking) split.
         * DIRECT multi-step: a single Dense head of width ``len(horizons)`` emits
           all horizon prices at once. Chosen over recursive single-step rollout
           because recursion required freezing non-Close features at stale values,
@@ -1082,7 +1165,12 @@ class ForecastingEngine:
         on the loaded model -- the single-horizon path (``days_forward`` set) is
         intentionally left out of scope for persistence. Any load/inference failure
         (corrupt artifact, horizon-count mismatch, insufficient rows) degrades to a
-        fresh fit (never raises -- CONSTRAINT #6). ``persist=False`` (a
+        fresh fit (never raises -- CONSTRAINT #6). A cache is also refit (logged
+        at INFO) when its ``_meta.json`` stamp is missing or does not match the
+        current ``LSTM_CACHE_SCALING_VERSION``, walk-forward flag, lookback,
+        horizons or feature columns, or when the latest close lies outside the
+        cached scaler_y range by more than ``LSTM_CACHE_SCALER_RANGE_TOLERANCE``
+        of its width. ``persist=False`` (a
         synthetic-data cycle) keeps the load but skips every save, including
         the subprocess worker's ``.keras`` save.
 
@@ -1103,7 +1191,7 @@ class ForecastingEngine:
             return zero_result
 
         persistence_enabled = False
-        keras_path = scaler_x_path = scaler_y_path = None
+        keras_path = scaler_x_path = scaler_y_path = meta_path = None
         retrain_days = 7
         if ticker and days_forward is None:
             try:
@@ -1114,15 +1202,28 @@ class ForecastingEngine:
                 persistence_enabled = False
 
         if persistence_enabled:
-            from forecasting.model_persistence import artifact_path, is_fresh, touch
+            from forecasting.model_persistence import artifact_path, is_fresh, read_metadata
             keras_path = artifact_path("cnn_lstm", ticker, ".keras")
             scaler_x_path = artifact_path("cnn_lstm", ticker, "_scaler_x.pkl")
             scaler_y_path = artifact_path("cnn_lstm", ticker, "_scaler_y.pkl")
+            meta_path = artifact_path("cnn_lstm", ticker, "_meta.json")
 
             if (is_fresh(keras_path, retrain_days) and is_fresh(scaler_x_path, retrain_days)
                     and is_fresh(scaler_y_path, retrain_days)):
                 try:
                     import pickle
+                    # A cache saved under another scaling convention, or with
+                    # the walk-forward flag set the other way, must not be
+                    # reused: its model was trained on differently-scaled
+                    # windows. A missing stamp is a pre-stamping cache.
+                    cached_walkforward = self._cnn_lstm_walkforward_enabled()
+                    stale_reason = self._cnn_lstm_cache_stamp_mismatch(
+                        read_metadata(meta_path),
+                        self._cnn_lstm_cache_stamp(cached_walkforward, horizons),
+                    )
+                    if stale_reason is not None:
+                        raise _StaleCnnLstmCache(stale_reason)
+
                     # Bandit B301 (both loads below): same local model-cache
                     # convention as the Prophet cache load above -- written by
                     # this same pipeline's own prior cycle, not external data.
@@ -1137,11 +1238,16 @@ class ForecastingEngine:
                     if len(df_features) < lookback:
                         raise ValueError("insufficient rows for cached-model inference")
 
+                    stale_reason = self._cnn_lstm_scaler_range_mismatch(
+                        cached_scaler_y, float(df_features['Close'].iloc[-1])
+                    )
+                    if stale_reason is not None:
+                        raise _StaleCnnLstmCache(stale_reason)
+
                     # Inference must use the scaling convention the model was
                     # trained on: walk-forward models saw windows scaled by
                     # their own expanding min/max, so scale the live window by
                     # the expanding min/max through the origin, not the pickle.
-                    cached_walkforward = self._cnn_lstm_walkforward_enabled()
                     if cached_walkforward:
                         last_window, wf_lo_y, wf_denom_y = self.walkforward_inference_scaling(
                             df_features, feature_cols, lookback
@@ -1175,6 +1281,10 @@ class ForecastingEngine:
                             inv = cached_scaler_y.inverse_transform([[float(pred_scaled[i])]])[0][0]
                         out[h] = float(inv)
                     return out
+                except _StaleCnnLstmCache as exc:
+                    logger.info(
+                        "CNN-LSTM cache for %s not reused (%s). Refitting.", ticker, exc,
+                    )
                 except Exception as exc:  # noqa: BLE001 - corrupt/stale cache -> refit below
                     logger.debug(
                         "CNN-LSTM cache load/inference failed for %s: %s. Refitting.",
@@ -1262,6 +1372,14 @@ class ForecastingEngine:
                 )
             else:
                 last_window = scaled_X_all[-lookback:][np.newaxis, ...]
+            if persistence_enabled and persist and meta_path is not None:
+                # Invalidate the stamp BEFORE anything is overwritten (the
+                # subprocess worker saves the .keras itself): a save that
+                # fails partway must leave a cache the next load rejects,
+                # never a new model paired with old scalers under a valid
+                # stamp. The stamp is rewritten only after every save below.
+                from forecasting.model_persistence import write_metadata
+                write_metadata(meta_path, {"status": "saving"})
             model_saved_in_subprocess = False
             if isolation_enabled:
                 from cnn_lstm_process_pool import run_in_subprocess
@@ -1275,9 +1393,23 @@ class ForecastingEngine:
                 )
                 pred_scaled = np.array(result["pred_scaled"])
                 model_saved_in_subprocess = bool(result.get("saved"))
+                if result.get("validated") is False:
+                    # The worker process's logging is unconfigured, so the
+                    # parent records the no-validation fit for it.
+                    logger.info(
+                        "CNN-LSTM: purged train/val split impossible for %s "
+                        "(%d windows); trained without validation data.",
+                        ticker or "<unlabeled>", len(X_seq),
+                    )
             else:
                 from tensorflow.keras.callbacks import EarlyStopping
-                from cnn_lstm_worker import CNN_LSTM_RANDOM_SEED
+                from cnn_lstm_worker import (
+                    CNN_LSTM_BATCH_SIZE,
+                    CNN_LSTM_EPOCHS,
+                    CNN_LSTM_NO_VAL_EPOCHS,
+                    CNN_LSTM_PATIENCE,
+                    CNN_LSTM_RANDOM_SEED,
+                )
                 np.random.seed(CNN_LSTM_RANDOM_SEED)
                 tf.random.set_seed(CNN_LSTM_RANDOM_SEED)
                 model = Sequential([
@@ -1288,22 +1420,38 @@ class ForecastingEngine:
                     Dense(units=len(horizons)),
                 ])
                 model.compile(optimizer='adam', loss='mse')
-                early_stop = EarlyStopping(
-                    monitor='val_loss', patience=5, restore_best_weights=True
-                )
                 # Purged internal train/val split (see purged_train_val_split's
                 # docstring) instead of Keras's own validation_split=0.2, which
                 # would leave the last lookback-1 training windows overlapping
-                # the first validation windows almost entirely.
+                # the first validation windows almost entirely. Mirrors
+                # cnn_lstm_worker._fit_with_purged_split line for line.
                 X_tr, Y_tr, X_val, Y_val = self.purged_train_val_split(
                     X_seq, Y_seq, lookback, max(horizons)
                 )
-                model.fit(
-                    X_tr, Y_tr,
-                    validation_data=(X_val, Y_val),
-                    epochs=50, batch_size=16, verbose=0,
-                    callbacks=[early_stop],
-                )
+                if len(X_val) > 0:
+                    early_stop = EarlyStopping(
+                        monitor='val_loss', patience=CNN_LSTM_PATIENCE,
+                        restore_best_weights=True,
+                    )
+                    model.fit(
+                        X_tr, Y_tr,
+                        validation_data=(X_val, Y_val),
+                        epochs=CNN_LSTM_EPOCHS, batch_size=CNN_LSTM_BATCH_SIZE,
+                        verbose=0, callbacks=[early_stop],
+                    )
+                else:
+                    # No purged validation set possible: a fixed, modest epoch
+                    # cap, stopping early only once the training loss plateaus.
+                    early_stop = EarlyStopping(
+                        monitor='loss', patience=CNN_LSTM_PATIENCE,
+                        restore_best_weights=False,
+                    )
+                    model.fit(
+                        X_tr, Y_tr,
+                        epochs=CNN_LSTM_NO_VAL_EPOCHS,
+                        batch_size=CNN_LSTM_BATCH_SIZE,
+                        verbose=0, callbacks=[early_stop],
+                    )
                 pred_scaled = model.predict(last_window, verbose=0)[0]  # (n_horizons,)
 
             out: Dict[int, float] = {}
@@ -1317,7 +1465,7 @@ class ForecastingEngine:
             if persistence_enabled and persist and keras_path is not None:
                 try:
                     import pickle
-                    from forecasting.model_persistence import touch
+                    from forecasting.model_persistence import touch, write_metadata
                     if not model_saved_in_subprocess:
                         model.save(keras_path)
                     with open(scaler_x_path, "wb") as f:
@@ -1325,6 +1473,9 @@ class ForecastingEngine:
                     with open(scaler_y_path, "wb") as f:
                         pickle.dump(scaler_y, f)
                     touch(keras_path)
+                    write_metadata(
+                        meta_path, self._cnn_lstm_cache_stamp(walkforward_scaling, horizons)
+                    )
                 except Exception as exc:  # noqa: BLE001 - persistence is best-effort
                     logger.debug("CNN-LSTM cache save failed for %s: %s", ticker, exc)
 
