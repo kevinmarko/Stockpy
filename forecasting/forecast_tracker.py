@@ -657,6 +657,34 @@ def _latest_row_per_day(df: "pd.DataFrame") -> "pd.DataFrame":
     return df.sort_values(["_ts", "id"]).drop_duplicates(subset=keys, keep="last")
 
 
+def skill_model_stats_from_rows(
+    df: "pd.DataFrame", horizon_days: int
+) -> Dict[str, Dict[str, tuple]]:
+    """``{symbol: {model_name: (n_eff, mse)}}`` from completed
+    ``forecast_errors`` rows (columns ``id, symbol, model_name, forecast_ts,
+    forecast_day, squared_error``) -- the inputs
+    ``compute_skill_weights_from_stats`` expects.
+
+    One row per (symbol, model, US/Eastern day) via ``_latest_row_per_day``;
+    ``n_eff`` is the count of NON-overlapping ``horizon_days`` outcomes
+    (``count_non_overlapping_outcomes``), ``mse`` the per-day mean squared
+    error. Shared by ``ForecastTracker.get_skill_weights`` and the
+    read-only ``pilots/observability.py`` aggregates so every reader judges
+    maturity the same way (2026-11-19 review, finding 12). Empty dict for
+    an empty frame.
+    """
+    if df is None or df.empty:
+        return {}
+    df = _latest_row_per_day(df)
+    out: Dict[str, Dict[str, tuple]] = {}
+    for (sym, name), grp in df.groupby(["symbol", "model_name"], sort=True):
+        out.setdefault(str(sym), {})[str(name)] = (
+            count_non_overlapping_outcomes(grp["day"], horizon_days),
+            float(grp["squared_error"].astype(float).mean()),
+        )
+    return out
+
+
 def _pairs_with_naive(df: "pd.DataFrame", with_day: bool = False) -> list:
     """``(model, forecast, actual, naive_price, naive_actual)`` tuples for
     :func:`compute_skill_vs_naive`: every non-naive row joined to the naive
@@ -1294,16 +1322,9 @@ class ForecastTracker:
                 columns=["id", "symbol", "model_name", "forecast_ts", "forecast_day",
                          "squared_error"],
             )
-            df = _latest_row_per_day(df)
-            if df.empty:
+            model_stats = skill_model_stats_from_rows(df, horizon_days).get(symbol.upper(), {})
+            if not model_stats:
                 return {}
-
-            model_stats: Dict[str, tuple] = {}
-            for name, grp in df.groupby("model_name", sort=True):
-                model_stats[str(name)] = (
-                    count_non_overlapping_outcomes(grp["day"], horizon_days),
-                    float(grp["squared_error"].astype(float).mean()),
-                )
 
             return compute_skill_weights_from_stats(model_stats, min_obs)
 

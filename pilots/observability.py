@@ -568,6 +568,19 @@ def regime_overlay(snapshot: Optional[dict]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _forecast_day_expr(conn) -> str:
+    """``forecast_day`` when the ledger has the column (added by the tracker's
+    F1 migration), else ``NULL AS forecast_day`` -- a read-only reader can open
+    a ledger the tracker has not migrated yet, and the per-day collapse then
+    keys legacy rows on the US/Eastern day of ``forecast_ts``. Fixed SQL text,
+    never user data."""
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(forecast_errors)").fetchall()}
+    except Exception:  # noqa: BLE001
+        cols = set()
+    return "forecast_day" if "forecast_day" in cols else "NULL AS forecast_day"
+
+
 def _portfolio_forecast_stats(
     db_path: str, horizon_days: int, window_days: int, min_obs: int
 ) -> Dict[str, Any]:
@@ -585,19 +598,31 @@ def _portfolio_forecast_stats(
     from datetime import datetime, timedelta as _timedelta, timezone
 
     from db_config import sqlite_readonly_uri
-    from forecasting.forecast_tracker import compute_skill_weights_from_stats
+    import pandas as pd
+
+    from forecasting.forecast_tracker import (
+        compute_skill_weights_from_stats,
+        effective_lookback_days,
+        skill_model_stats_from_rows,
+    )
 
     since_iso = (datetime.now(timezone.utc) - _timedelta(days=window_days)).isoformat()
+    # Maturity uses the same widened lookback and non-overlapping outcome
+    # count as ForecastTracker.get_skill_weights (2026-11-19, finding 12).
+    skill_since_iso = (
+        datetime.now(timezone.utc)
+        - _timedelta(days=effective_lookback_days(window_days, horizon_days, min_obs))
+    ).isoformat()
     conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
     try:
         skill_rows = conn.execute(
-            """SELECT model_name, COUNT(*) AS n, AVG(squared_error) AS mse
+            f"""SELECT id, symbol, model_name, forecast_ts, {_forecast_day_expr(conn)}, squared_error
                FROM forecast_errors
                WHERE horizon_days   = ?
                  AND actual_price   IS NOT NULL
-                 AND forecast_ts    >= ?
-               GROUP BY model_name""",
-            (horizon_days, since_iso),
+                 AND squared_error  IS NOT NULL
+                 AND forecast_ts    >= ?""",
+            (horizon_days, skill_since_iso),
         ).fetchall()
         pending_row = conn.execute(
             """SELECT COUNT(*) FROM forecast_errors
@@ -618,9 +643,23 @@ def _portfolio_forecast_stats(
     if not skill_rows:
         return {"skill_weights": {}, "pending": pending, "completed": completed, "n_by_model": {}}
 
-    model_stats = {
-        r[0]: (int(r[1]), float(r[2]) if r[2] is not None else 0.0) for r in skill_rows
-    }
+    per_symbol = skill_model_stats_from_rows(
+        pd.DataFrame(skill_rows, columns=["id", "symbol", "model_name", "forecast_ts",
+                                          "forecast_day", "squared_error"]),
+        horizon_days,
+    )
+    # Portfolio-wide: independent outcomes add across symbols; the MSE is the
+    # row-weighted mean of the per-symbol per-day MSEs' rows.
+    sums: Dict[str, list] = {}
+    for stats in per_symbol.values():
+        for name, (n_eff, mse) in stats.items():
+            acc = sums.setdefault(name, [0, 0.0, 0])
+            acc[0] += n_eff
+            acc[1] += mse
+            acc[2] += 1
+    model_stats = {name: (n, tot / cnt) for name, (n, tot, cnt) in sums.items()}
+    if not model_stats:
+        return {"skill_weights": {}, "pending": pending, "completed": completed, "n_by_model": {}}
     weights = compute_skill_weights_from_stats(model_stats, min_obs)
 
     return {
@@ -739,7 +778,13 @@ def _forecast_stats_by_symbol(
     from datetime import datetime, timedelta as _timedelta, timezone
 
     from db_config import sqlite_readonly_uri
-    from forecasting.forecast_tracker import compute_skill_weights_from_stats
+    import pandas as pd
+
+    from forecasting.forecast_tracker import (
+        compute_skill_weights_from_stats,
+        effective_lookback_days,
+        skill_model_stats_from_rows,
+    )
 
     if not symbols:
         return {}
@@ -755,15 +800,19 @@ def _forecast_stats_by_symbol(
     since_iso = (datetime.now(timezone.utc) - _timedelta(days=window_days)).isoformat()
     conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
     try:
+        skill_since_iso = (
+            datetime.now(timezone.utc)
+            - _timedelta(days=effective_lookback_days(window_days, horizon_days, min_obs))
+        ).isoformat()
         skill_rows = conn.execute(
-            f"""SELECT symbol, model_name, COUNT(*) AS n, AVG(squared_error) AS mse
+            f"""SELECT id, symbol, model_name, forecast_ts, {_forecast_day_expr(conn)}, squared_error
                 FROM forecast_errors
-                WHERE horizon_days = ?
-                  AND actual_price IS NOT NULL
-                  AND forecast_ts  >= ?
-                  AND symbol IN ({placeholders})
-                GROUP BY symbol, model_name""",  # nosec B608
-            (horizon_days, since_iso, *symbols),
+                WHERE horizon_days  = ?
+                  AND actual_price  IS NOT NULL
+                  AND squared_error IS NOT NULL
+                  AND forecast_ts   >= ?
+                  AND symbol IN ({placeholders})""",  # nosec B608
+            (horizon_days, skill_since_iso, *symbols),
         ).fetchall()
         pending_rows = conn.execute(
             f"""SELECT symbol, COUNT(*) FROM forecast_errors
@@ -785,9 +834,12 @@ def _forecast_stats_by_symbol(
     pending_by_symbol = {r[0]: int(r[1]) for r in pending_rows}
     completed_by_symbol = {r[0]: int(r[1]) for r in completed_rows}
 
-    stats_by_symbol: Dict[str, Dict[str, Any]] = {}
-    for sym, model_name, n, mse in skill_rows:
-        stats_by_symbol.setdefault(sym, {})[model_name] = (int(n), float(mse) if mse is not None else 0.0)
+    # Same per-day, non-overlapping-outcome stats as get_skill_weights.
+    stats_by_symbol = skill_model_stats_from_rows(
+        pd.DataFrame(skill_rows, columns=["id", "symbol", "model_name", "forecast_ts",
+                                          "forecast_day", "squared_error"]),
+        horizon_days,
+    )
 
     result: Dict[str, Dict[str, Any]] = {}
     for sym, model_stats in stats_by_symbol.items():
