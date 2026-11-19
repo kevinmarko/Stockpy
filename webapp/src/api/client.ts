@@ -905,8 +905,10 @@ const liveApi = {
   getDataAccount: () => http<DataAccountSnapshot>("/data/account"),
   /** GET /pilots/{id}/trades — the Pilot's model-portfolio change trail
    * (ENTER/EXIT/REWEIGHT diffed across daily snapshots, 30-day window, most
-   * recent LAST). `[]` = fewer than two snapshots or no change. 404 = unknown
-   * Pilot. Server caps `limit` at 500. */
+   * recent LAST). `[]` = fewer than two snapshots or no change (GET
+   * /pilots/{id}'s `recent_trades_reason` says which). 404 = unknown Pilot,
+   * 503 = the history could not be read (shown as the trail's load error).
+   * Server caps `limit` at 500. */
   getPilotTrades: (id: string, limit = 100) =>
     http<PilotTrade[]>(`/pilots/${encodeURIComponent(id)}/trades?limit=${limit}`),
   getAgenticDiscovery: () => http<AgenticDiscovery>("/agentic/discovery"),
