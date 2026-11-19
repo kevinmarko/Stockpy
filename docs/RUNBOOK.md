@@ -1779,7 +1779,11 @@ queue it was started for and places only what that queue's preflight passed;
 the new queue gets its own cycle on a later tick. `verify-queue` refuses (the
 Trader places nothing and the cycle fails) when the snapshot is missing,
 modified or a dry-run queue, or when a newer live queue says the kill switch is
-on or the mode is `off`. If the snapshot can't be written, `begin` exits 2,
+on, the mode is `off`, the mode is stricter than the cycle's (a `live` cycle
+under a `review` queue: `live_queue_mode_downgraded`), or it no longer backs an
+actionable snapshot intent -- same symbol, side and action, still actionable --
+(dropped, flipped or now gate-blocked: `live_queue_intent_superseded`, listed in
+`superseded_intents`). The refusal is whole-queue. If the snapshot can't be written, `begin` exits 2,
 records the cycle as failed at stage `begin` and pushes one alert; nothing runs.
 
 **Queue age.** The daemon rewrites `execution_queue.json` about once an hour

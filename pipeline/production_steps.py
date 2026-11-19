@@ -413,16 +413,13 @@ def _scoring_context_extras(shared_context: Any) -> Dict[str, Any]:
     multifactor dicts, dropping ``lgbm_scores`` / ``sector_quality_ranks``
     that the live queue's context carries. Taken from the dataclass fields so
     a newly added pre-computed field cannot be silently dropped."""
-    import dataclasses
-    from signals.base import SignalContext
+    from strategy_engine import precomputed_context_fields
 
     out: Dict[str, Any] = {}
-    for f in dataclasses.fields(SignalContext):
-        if f.name in ("bar", "fundamentals", "macro"):
-            continue
-        value = getattr(shared_context, f.name, None)
+    for name in precomputed_context_fields():
+        value = getattr(shared_context, name, None)
         if value is not None:
-            out[f.name] = value
+            out[name] = value
     return out
 
 
@@ -522,36 +519,6 @@ def _apply_real_position_sizes(dashboard_df: pd.DataFrame, holdings: Optional[Di
         dashboard_df['stop_loss_pct'] = pd.to_numeric(dashboard_df['VaR_95'], errors='coerce').abs()
     else:
         dashboard_df['stop_loss_pct'] = nan
-
-
-def _withhold_probe_without_measured_vol(dashboard_df: pd.DataFrame) -> pd.DataFrame:
-    """Copy of the dashboard for the paper broker in which a zero-Kelly BUY
-    row whose GARCH vol is unmeasured (NaN or <= 0) has ``Kelly Target``
-    NaN, so the cold-start probe (``PAPER_PIPELINE_PROBE_WEIGHT``) cannot
-    size it: ``_execute_broker_orders`` probes only ``kelly <= 0`` and buys
-    only ``kelly > 0``, both False for NaN.
-
-    Why: with vol unmeasured the zero Kelly Target is "sizing could not
-    run" (``cold_start_no_vol``), not "Kelly has not scaled in yet", which
-    is the only zero the probe stands in for. Fail closed for NEW entries
-    only: exits never read Kelly Target, and a BUY on a symbol already held
-    places nothing. The dashboard itself is not changed."""
-    if dashboard_df is None or dashboard_df.empty or 'Action Signal' not in dashboard_df.columns:
-        return dashboard_df
-    signal = dashboard_df['Action Signal'].astype(str).str.upper()
-    kelly = _num_series(dashboard_df, ('Kelly Target',))
-    vol = _num_series(dashboard_df, ('GARCH_Vol',))
-    vol_ok = np.isfinite(vol) & (vol > 0)
-    mask = signal.str.contains('BUY') & ~(kelly > 0) & ~vol_ok
-    if not bool(mask.any()):
-        return dashboard_df
-    out = dashboard_df.copy()
-    out.loc[mask, 'Kelly Target'] = float('nan')
-    telemetry.info(
-        "Paper probe withheld for %d BUY row(s) with unmeasured GARCH vol (vol_unmeasured): %s",
-        int(mask.sum()), ", ".join(map(str, out.loc[mask, 'Symbol'].tolist())) if 'Symbol' in out.columns else "",
-    )
-    return out
 
 
 def _apply_insufficient_data_labels(dashboard_df: pd.DataFrame, insufficient: Dict[str, List[str]]) -> None:
@@ -4278,9 +4245,8 @@ class BrokerExecutionStep(PipelineStep):
             # Going live (PAPER_TRADING=False) is handled inside:
             # resolve_broker_backend() returns None and no order is placed.
             # A zero-Kelly BUY with unmeasured GARCH vol gets no cold-start
-            # probe (fail closed for new entries; see the helper).
-            broker_df = _withhold_probe_without_measured_vol(ctx.dashboard_df)
-            await main_orchestrator._execute_broker_orders(broker_df, effective_dry_run, macro_dto=ctx.macro_dto)
+            # probe (``main_orchestrator._probe_weight_for_row``: vol_unmeasured).
+            await main_orchestrator._execute_broker_orders(ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto)
 
 
 class StateSnapshotStep(PipelineStep):

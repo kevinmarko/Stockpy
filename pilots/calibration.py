@@ -345,9 +345,11 @@ def edge_by_strategy_view() -> Dict[str, Any]:
     ``{strategy, n_trades, mean_edge_ratio, median_edge_ratio, mean_mfe,
     mean_mae}``. MFE/MAE follow the trade's ``side`` (short: favorable = the
     drop). ``n_trades`` and every mean cover only trades with a measurable Edge
-    Ratio: a trade whose MAE is below 1e-12 (never moved against its entry) has
-    no finite MFE/MAE ratio (NaN) and is left out of that strategy's row rather
-    than counted as 0 or as a huge proxy. Rows are ranked by
+    Ratio or measured MFE/MAE: a trade whose MAE is below 1e-12 (never moved against its
+    entry -- the best trades) is KEPT, counted in ``n_trades`` and the MFE/MAE means,
+    with its ratio treated as +inf for the median/ranking (``n_zero_mae_trades``
+    says how many); an inf mean/median is emitted as ``null``, never ``Infinity``.
+    Trades with unmeasured MFE or MAE are dropped. Rows are ranked by
     ``median_edge_ratio`` descending (ties: ``n_trades`` descending, then
     ``strategy`` name), NOT by ``mean_edge_ratio``: MFE/MAE is heavy-tailed, so a
     single trade with a near-zero adverse move (MAE 1e-4, MFE 0.05 -> ratio 500)
@@ -425,7 +427,22 @@ def edge_by_strategy_view() -> Dict[str, Any]:
                 "reason": "No closed trades with recoverable OHLC history yet.",
             }
 
-        per_trade_df = pd.DataFrame(per_trade).dropna(subset=["Edge Ratio"])
+        per_trade_df = pd.DataFrame(per_trade)
+        # Keep zero-MAE trades (never moved against entry -- the best trades):
+        # their MFE/MAE ratio is undefined (NaN) but MFE and MAE are both
+        # measured, so count them and treat the ratio as +inf for the median
+        # and ranking. Only trades whose MFE or MAE is genuinely unmeasured
+        # are dropped.
+        measured = per_trade_df["MFE"].notna() & per_trade_df["MAE"].notna()
+        per_trade_df = per_trade_df[measured].copy()
+        zero_mae = (
+            per_trade_df["Edge Ratio"].isna()
+            & (per_trade_df["MAE"].abs() < 1e-12)
+            & (per_trade_df["MFE"] >= 0)
+        )
+        per_trade_df["zero_mae"] = zero_mae
+        per_trade_df.loc[zero_mae, "Edge Ratio"] = float("inf")
+        per_trade_df = per_trade_df.dropna(subset=["Edge Ratio"])
         if per_trade_df.empty:
             return {
                 "rows": [],
@@ -440,6 +457,7 @@ def edge_by_strategy_view() -> Dict[str, Any]:
                 median_edge_ratio=("Edge Ratio", "median"),
                 mean_mfe=("MFE", "mean"),
                 mean_mae=("MAE", "mean"),
+                n_zero_mae_trades=("zero_mae", "sum"),
             )
             .reset_index()
             # Rank by the MEDIAN edge ratio, not the mean: MFE/MAE is heavy-tailed
@@ -464,6 +482,9 @@ def edge_by_strategy_view() -> Dict[str, Any]:
                     "median_edge_ratio": _finite_or_none(r.get("median_edge_ratio")),
                     "mean_mfe": _finite_or_none(r.get("mean_mfe")),
                     "mean_mae": _finite_or_none(r.get("mean_mae")),
+                    # Additive: how many of n_trades never moved against entry
+                    # (edge ratio +inf; an inf mean/median serializes as null).
+                    "n_zero_mae_trades": int(r.get("n_zero_mae_trades") or 0),
                 }
             )
     except Exception as exc:  # noqa: BLE001 — dead-letter

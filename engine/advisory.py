@@ -557,6 +557,71 @@ def _tech_num(tech: Dict[str, Any], key: str, missing: float) -> float:
         return missing
 
 
+def benchmark_close_series(
+    context_extras: Optional[Dict[str, Any]] = None,
+    benchmark_bars: Optional[pd.DataFrame] = None,
+) -> Optional[pd.Series]:
+    """The benchmark's (SPY) sorted ``Close`` series, or ``None``.
+
+    Prefers ``context_extras["benchmark_close"]`` (built once per cycle by
+    ``pipeline.advisory_inputs.build_context_extras``), else derives it from
+    ``context_extras["benchmark_bars"]`` / ``benchmark_bars`` exactly as
+    ``ProcessingEngine.calculate_technical_metrics`` derives ``spy_close``
+    (``sort_index()["Close"]``). ``None`` when unavailable -- relative strength
+    is then NaN, never 0.0. Never raises."""
+    try:
+        extras = context_extras or {}
+        close = extras.get("benchmark_close")
+        if isinstance(close, pd.Series) and not close.empty:
+            return close
+        bars = benchmark_bars if benchmark_bars is not None else extras.get("benchmark_bars")
+        if isinstance(bars, pd.DataFrame) and not bars.empty and "Close" in bars.columns:
+            return bars.sort_index()["Close"]
+    except Exception as exc:  # noqa: BLE001 -- unmeasured RS, never a crash
+        logger.debug("advisory: benchmark close unavailable — %s", exc)
+    return None
+
+
+def technical_metrics_vs_benchmark(
+    pe: Any,
+    symbol: str,
+    bars_df: pd.DataFrame,
+    benchmark_close: Optional[pd.Series],
+) -> Dict[str, Any]:
+    """``pe.calculate_technical_metrics({symbol: bars})[symbol]`` with
+    ``"RS vs SPY"`` measured against ``benchmark_close``.
+
+    Numerically identical "RS vs SPY" to passing SPY's bars in the same call
+    (the engine's formula: the stock's first-to-last return minus
+    ``processing_engine.benchmark_return_over_window`` over the stock's own
+    dates), without recomputing SPY's full indicator set once per evaluated
+    symbol. The SPY-dependent keys this path never reads stay as the
+    single-symbol call reports them: ``RS-MACD`` NaN (unmeasured; the advisory
+    passes ``edge_ratio`` NaN regardless) and the per-call ``CoVaR Proxy``
+    (the advisory's covar comes from ``context_extras["covar_proxy"]``).
+
+    For the benchmark itself the engine's own self-relative value is kept
+    (unchanged behaviour). ``{}`` when the engine produced nothing for the
+    symbol. Raises whatever ``calculate_technical_metrics`` raises (callers
+    already wrap it)."""
+    tech = dict(pe.calculate_technical_metrics({symbol: bars_df.copy()}).get(symbol, {}) or {})
+    if not tech or symbol == _BENCHMARK_SYMBOL:
+        return tech
+    rs = float("nan")
+    try:
+        from processing_engine import benchmark_return_over_window
+
+        close = bars_df.sort_index()["Close"]
+        if len(close) >= 2 and benchmark_close is not None:
+            stock_return = (close.iloc[-1] - close.iloc[0]) / close.iloc[0]
+            rs = float(stock_return - benchmark_return_over_window(close.index, benchmark_close))
+    except Exception as exc:  # noqa: BLE001 -- unmeasured RS, never a crash
+        logger.debug("advisory[%s]: relative strength unavailable — %s", symbol, exc)
+        rs = float("nan")
+    tech["RS vs SPY"] = rs
+    return tech
+
+
 def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dict[str, Any]:
     """Map one symbol's ``ProcessingEngine.calculate_technical_metrics`` dict
     to ``StrategyEngine.evaluate_security``'s technical keyword arguments.
@@ -578,17 +643,28 @@ def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dic
       +/-15 points of noise.
     * ``roc_12m`` -- NaN with fewer than :data:`ROC_12M_MIN_BARS` bars (the
       engine's 0.0 there is a fill, not a measurement).
-    * Everything else keeps its previous default (MACD/ATR/chandelier 0.0,
-      RSI_2 50.0, SMA_200/ROC 0.0 when absent; NaN passes through), except
-      that a measured 0.0 is no longer replaced by the default.
+    * MACD line/signal, ATR, chandelier stops, SMA_200 and ROC_6M/5/20 --
+      NaN when absent, exactly as the pipeline's ``_build_scoring_inputs``
+      keeps them (``MISSING_SCORING_INPUT`` / ``MISSING_NEUTRAL_INPUT``). They
+      used to default to 0.0, which on an empty ``tech`` made the core-input
+      coverage floor (``signals.aggregator.core_input_coverage``) count the
+      MACD group as measured on the live-queue path only: a short-history
+      symbol could score BUY there while the paper pipeline held it at
+      "HOLD (insufficient data)"; SMA_200 0.0 also fabricated an uptrend for
+      the RSI(2) long. Every consumer already handles NaN (the engine emits
+      NaN for these on short history): stops/ATR are used only when ``> 0``,
+      macd_momentum and rsi2 treat NaN as "not measured", and a registered
+      MetaLabeler fills NaN with 0.0.
+    * RSI_2 keeps its 50.0 fill (the pipeline's too); NaN passes through and
+      a measured 0.0 is never replaced by a default.
     """
     nan = float("nan")
     roc_12m = _tech_num(tech, "ROC_12M", nan) if n_bars >= ROC_12M_MIN_BARS else nan
     return {
         "trend_strength": _tech_num(tech, "Aroon Up", nan),
-        "atr": _tech_num(tech, "ATR", 0.0),
-        "macd_line": _tech_num(tech, "MACD_Line", 0.0),
-        "macd_signal": _tech_num(tech, "MACD_Signal", 0.0),
+        "atr": _tech_num(tech, "ATR", nan),
+        "macd_line": _tech_num(tech, "MACD_Line", nan),
+        "macd_signal": _tech_num(tech, "MACD_Signal", nan),
         "aroon_osc": tech.get("Aroon Oscillator"),
         "rsi": tech.get("RSI"),
         "sortino_ratio": tech.get("Sortino Ratio"),
@@ -596,18 +672,18 @@ def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dic
         "relative_strength": tech.get("RS vs SPY"),
         "edge_ratio": nan,
         # Chandelier Exit from processing_engine is the long (bull) exit level.
-        "chandelier_long": _tech_num(tech, "Chandelier Exit", 0.0),
-        "chandelier_short": 0.0,
+        "chandelier_long": _tech_num(tech, "Chandelier Exit", nan),
+        "chandelier_short": nan,
         "roc_12m": roc_12m,
-        "sma_200": _tech_num(tech, "SMA_200", 0.0),
+        "sma_200": _tech_num(tech, "SMA_200", nan),
         "rsi_2": _tech_num(tech, "RSI_2", 50.0),
         "sma_5": tech.get("SMA_5"),
-        "roc_6m": _tech_num(tech, "ROC_6M", 0.0),
+        "roc_6m": _tech_num(tech, "ROC_6M", nan),
         "vol_20": tech.get("Vol_20"),
         "vol_50": tech.get("Vol_50"),
         "vol_ratio": tech.get("Vol_Ratio"),
-        "roc_5": _tech_num(tech, "ROC_5", 0.0),
-        "roc_20": _tech_num(tech, "ROC_20", 0.0),
+        "roc_5": _tech_num(tech, "ROC_5", nan),
+        "roc_20": _tech_num(tech, "ROC_20", nan),
     }
 
 
@@ -898,22 +974,17 @@ def evaluate(
     if has_sufficient_history:
         try:
             pe = processing_engine if processing_engine is not None else _get_processing_engine()
-            # With the cycle's SPY bars (context_extras["benchmark_bars"], from
-            # pipeline.advisory_inputs.build_context_extras) relative strength is
-            # measured exactly as the pipeline measures it; without them it is
-            # NaN (unmeasured), never 0.0. Before this, the call carried only
-            # the symbol and RS was neutral on every live-queue symbol
-            # (scoring-parity reason E).
-            tech_input: Dict[str, pd.DataFrame] = {symbol: bars_df.copy()}
-            benchmark = (context_extras or {}).get("benchmark_bars")
-            if (
-                symbol != _BENCHMARK_SYMBOL
-                and isinstance(benchmark, pd.DataFrame)
-                and not benchmark.empty
-            ):
-                tech_input[_BENCHMARK_SYMBOL] = benchmark.copy()
-            tech_results = pe.calculate_technical_metrics(tech_input)
-            tech = tech_results.get(symbol, {})
+            # With the cycle's SPY closes (context_extras["benchmark_close"] /
+            # ["benchmark_bars"], from pipeline.advisory_inputs.build_context_extras)
+            # relative strength is measured exactly as the pipeline measures it;
+            # without them it is NaN (unmeasured), never 0.0 (scoring-parity
+            # reason E). SPY is no longer added to this call: that recomputed
+            # SPY's whole indicator set once per evaluated symbol only to read
+            # its return over the symbol's window (see
+            # technical_metrics_vs_benchmark).
+            tech = technical_metrics_vs_benchmark(
+                pe, symbol, bars_df, benchmark_close_series(context_extras),
+            )
         except Exception as exc:
             logger.warning("advisory[%s]: technical metrics failed — %s", symbol, exc)
             partial_flags.append("technical_metrics_failed")

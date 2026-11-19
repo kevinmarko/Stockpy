@@ -218,18 +218,39 @@ class EvaluationEngine:
         return t
 
     @staticmethod
-    def _exchange_date(ts_naive_utc: pd.Timestamp) -> pd.Timestamp:
+    def _is_tz_aware(ts: Any) -> bool:
+        """True when ``ts`` carries its own UTC offset (an aware datetime /
+        Timestamp, or a string with an explicit offset such as ``Z`` or
+        ``-05:00``). Checked on the ORIGINAL input, before ``_to_naive_utc``
+        drops the timezone. Unparseable -> False."""
+        try:
+            return pd.Timestamp(ts).tzinfo is not None
+        except Exception:  # noqa: BLE001 - unparseable: let _to_naive_utc raise/handle
+            return False
+
+    @staticmethod
+    def _exchange_date(ts_naive_utc: pd.Timestamp, was_aware: bool = False) -> pd.Timestamp:
         """America/New_York calendar date (midnight, naive) of a naive-UTC stamp.
 
-        A value at exactly 00:00:00 is a DATE-ONLY value (a ``date``, a
+        ``was_aware``: the ORIGINAL input carried a timezone (see
+        ``_is_tz_aware``). An aware input is a real instant and is ALWAYS
+        converted to New York time -- including one that lands on exactly
+        00:00:00 UTC: 2026-11-17T19:00:00-05:00 (an after-hours fill) is
+        2026-11-18 00:00 UTC and must stay on the 11-17 session, not move a
+        session late (bug fixed 2026-11-19: the midnight check below used to
+        run on the converted value).
+
+        A NAIVE value at exactly 00:00:00 is a DATE-ONLY value (a ``date``, a
         ``"YYYY-MM-DD"`` string, or a ledger row stored at midnight), not a
         UTC instant, and keeps its own date -- otherwise every date-only input
-        would shift back to the previous New York day. (A real fill at exactly
-        00:00:00.000000 UTC is 19:00/20:00 ET, at or past the end of extended
-        hours.)
+        would shift back to the previous New York day. Honest limitation: a
+        naive ledger stamp of exactly 00:00:00.000000 (which this repo's
+        convention reads as UTC = 19:00/20:00 ET) is indistinguishable from a
+        date-only value and is read as the date; write fills with an offset
+        to avoid the ambiguity.
         """
         t = pd.Timestamp(ts_naive_utc)
-        if t == t.normalize():
+        if not was_aware and t == t.normalize():
             return t
         return t.tz_localize("UTC").tz_convert(_EXCHANGE_TZ).tz_localize(None).normalize()
 
@@ -305,8 +326,8 @@ class EvaluationEngine:
 
         if cls._is_daily_index(history_df.index):
             bar_dates = cls._daily_bar_dates(history_df.index)
-            entry_day = cls._exchange_date(entry_utc)
-            exit_day = cls._exchange_date(exit_utc)
+            entry_day = cls._exchange_date(entry_utc, was_aware=cls._is_tz_aware(entry_date))
+            exit_day = cls._exchange_date(exit_utc, was_aware=cls._is_tz_aware(exit_date))
             mask = (bar_dates >= entry_day) & (bar_dates <= exit_day)
             return history_df[np.asarray(mask)], "daily", entry_utc, exit_utc
 
@@ -685,6 +706,65 @@ class EvaluationEngine:
                 "Sector Details": {}
             }
 
+    @staticmethod
+    def _portfolio_heat_components(
+        positions_df: pd.DataFrame, account_equity: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """The pieces of Portfolio Heat, split by what could be measured.
+
+        Shared by ``calculate_portfolio_heat`` (which reports heat only when
+        the WHOLE book is measured) and ``evaluate_portfolio``'s heat-limit
+        halt (which must still act on a partly measured book). Keys:
+
+        * ``status``: ``"ok"`` | ``"no_columns"`` | ``"error"``;
+        * ``equity``: finite equity > 0, else NaN;
+        * ``n_held``: rows with a finite, non-zero ``position_size``;
+        * ``n_unknown_size``: rows whose ``position_size`` is NaN (holdings
+          or the position's price unknown -- exposure cannot be bounded);
+        * ``n_rows``: all rows;
+        * ``measured_risk``: Σ|size| x stop over held rows WITH a stop;
+        * ``n_unknown_stop``: held rows with a known size but NaN stop;
+        * ``unknown_stop_exposure``: Σ|size| over those rows -- the
+          worst-case (whole-position) loss they could add;
+        * ``measured_mask``: held rows with both size and stop measured.
+        """
+        out: Dict[str, Any] = {
+            "status": "error", "equity": float('nan'), "n_rows": 0, "n_held": 0,
+            "n_unknown_size": 0, "measured_risk": float('nan'), "n_unknown_stop": 0,
+            "unknown_stop_exposure": float('nan'), "measured_mask": None,
+        }
+        try:
+            if 'position_size' not in positions_df.columns or 'stop_loss_pct' not in positions_df.columns:
+                out["status"] = "no_columns"
+                return out
+            sizes = pd.to_numeric(positions_df['position_size'], errors='coerce').astype(float)
+            stops = pd.to_numeric(positions_df['stop_loss_pct'], errors='coerce').astype(float)
+            unknown_size = sizes.isna()
+            held = (~unknown_size) & (sizes.abs() > 0)
+            stop_known = stops.notna()
+            measured = held & stop_known
+            unknown_stop = held & ~stop_known
+            try:
+                equity = float(account_equity) if account_equity is not None else float('nan')
+            except (TypeError, ValueError):
+                equity = float('nan')
+            out.update({
+                "status": "ok",
+                "equity": equity if (math.isfinite(equity) and equity > 0) else float('nan'),
+                "n_rows": int(len(sizes)),
+                "n_held": int(held.sum()),
+                "n_unknown_size": int(unknown_size.sum()),
+                "measured_risk": float((sizes[measured].abs() * stops[measured]).sum()),
+                "n_unknown_stop": int(unknown_stop.sum()),
+                "unknown_stop_exposure": float(sizes[unknown_stop].abs().sum()),
+                "measured_mask": measured,
+            })
+            return out
+        except Exception as e:  # noqa: BLE001 - CONSTRAINT #6: degrade, never raise
+            logger.error(f"Error splitting portfolio heat components: {e}")
+            out["status"] = "error"
+            return out
+
     def calculate_portfolio_heat(
         self, positions_df: pd.DataFrame, account_equity: Optional[float] = None,
     ) -> float:
@@ -716,6 +796,10 @@ class EvaluationEngine:
           (its risk cannot be counted; dropping it from the sum while keeping
           it in the denominator used to understate heat).
 
+        NaN here means "the FULL heat is not measured"; it does not switch
+        the heat-limit halt off -- ``evaluate_portfolio`` still halts on the
+        measured part and a worst-case bound for the rest (see there).
+
         A row that holds nothing contributes nothing, whatever its stop. Before
         2026-11 every universe row was given a fabricated $10,000 position, so
         "heat" was the universe-average VaR, not the portfolio's (plan
@@ -723,15 +807,10 @@ class EvaluationEngine:
         Phase 2 item 5).
         """
         try:
-            if 'position_size' not in positions_df.columns or 'stop_loss_pct' not in positions_df.columns:
+            c = self._portfolio_heat_components(positions_df, account_equity)
+            if c["status"] != "ok" or c["n_unknown_size"] > 0:
                 return float('nan')
-
-            sizes = pd.to_numeric(positions_df['position_size'], errors='coerce').astype(float)
-            if sizes.isna().any():
-                return float('nan')
-            held = sizes.abs() > 0
-            total_capital = float(sizes[held].abs().sum())
-            if not bool(held.any()) or total_capital == 0:
+            if c["n_held"] == 0:
                 # Genuinely zero capital deployed (a watchlist-only/no-holdings
                 # cycle) is a measured "no open risk", not missing data --
                 # matches this same zero-positions scenario's sibling
@@ -740,31 +819,117 @@ class EvaluationEngine:
                 # missing-columns/exception branches above and below, which
                 # really can't compute anything and stay NaN.
                 return 0.0
-
-            stops = pd.to_numeric(positions_df['stop_loss_pct'], errors='coerce').astype(float)[held]
-            if stops.isna().any():
+            if c["n_unknown_stop"] > 0:
                 return float('nan')
-
-            try:
-                equity = float(account_equity) if account_equity is not None else float('nan')
-            except (TypeError, ValueError):
-                equity = float('nan')
-            if not (math.isfinite(equity) and equity > 0):
+            equity = c["equity"]
+            if not math.isfinite(equity):
                 # Positions are held but the account's equity is unknown:
                 # heat (a fraction of equity) cannot be measured.
                 return float('nan')
 
             # Open Risk per held position = |Position Size| * Stop Loss Penalty
-            open_risk = sizes[held].abs() * stops
+            measured = c["measured_mask"]
+            sizes = pd.to_numeric(positions_df['position_size'], errors='coerce').astype(float)
+            stops = pd.to_numeric(positions_df['stop_loss_pct'], errors='coerce').astype(float)
             positions_df['open_risk'] = 0.0
-            positions_df.loc[held, 'open_risk'] = open_risk
-            total_portfolio_risk = float(open_risk.sum())
+            positions_df.loc[measured, 'open_risk'] = sizes[measured].abs() * stops[measured]
 
-            portfolio_heat = total_portfolio_risk / equity
+            portfolio_heat = c["measured_risk"] / equity
             return round(portfolio_heat, 4)
         except Exception as e:
             logger.error(f"Error calculating portfolio heat: {e}")
             return float('nan')
+
+    def _heat_limit_breached(
+        self, df: pd.DataFrame, portfolio_heat: float, account_equity: Optional[float],
+    ) -> bool:
+        """Whether the heat-limit halt applies this cycle.
+
+        Full heat measured: ``heat > max_portfolio_heat``.
+
+        Full heat NOT measured (NaN) -- the halt keeps working on what IS
+        known instead of switching off (before 2026-11-19 one unmeasurable
+        held position disabled it for the whole book, failing OPEN):
+
+        * held positions with a known size but no stop measure (e.g. a newly
+          listed name with NaN ``VaR 95``) are counted at their worst case,
+          the whole position lost (stop = 100%). That is a bound, not an
+          estimate: the halt fires when the measured risk plus that bound
+          could exceed the limit -- in particular whenever the measured
+          positions alone already do;
+        * some rows' sizes unknown while others are measured (a held
+          position whose price is missing): its exposure cannot be bounded,
+          so the halt fails CLOSED -- the same call
+          ``execution/risk_gate.py::portfolio_heat_check`` makes for a held
+          position with no live mark;
+        * EVERY row's size unknown (the holdings could not be read, or
+          ``_apply_real_position_sizes`` blanked the column because a held
+          symbol is outside this cycle's universe), or equity unknown: there
+          is nothing measured to halt on and no denominator. Kept as the
+          documented neutral (no universe-wide halt on a ledger read error);
+          new paper entries stay gated by the order-time ``PreTradeRiskGate``.
+
+        The reported ``Portfolio_Heat`` stays NaN in every unmeasured case --
+        a partial sum is logged as a lower bound, never written as the heat.
+        """
+        heat_measured = portfolio_heat is not None and not (
+            isinstance(portfolio_heat, float) and math.isnan(portfolio_heat)
+        )
+        limit = self.max_portfolio_heat
+        if heat_measured:
+            if portfolio_heat > limit:
+                logger.critical(
+                    f"🛑 PORTFOLIO HEAT BREACH: {portfolio_heat*100:.2f}% exceeds "
+                    f"{limit*100:.2f}% limit. Halting new trade allocations."
+                )
+                return True
+            return False
+
+        c = self._portfolio_heat_components(df, account_equity)
+        equity = c["equity"]
+        if c["status"] != "ok" or not math.isfinite(equity):
+            logger.warning(
+                "Portfolio heat unmeasured this cycle (NaN; %s); no measured book "
+                "to apply the heat-limit halt to.",
+                "position/stop columns missing" if c["status"] == "no_columns"
+                else "account equity unknown" if c["status"] == "ok"
+                else "heat inputs unreadable",
+            )
+            return False
+        n_unknown_size = c["n_unknown_size"]
+        if n_unknown_size > 0 and n_unknown_size >= c["n_rows"]:
+            logger.warning(
+                "Portfolio heat unmeasured this cycle (NaN): every position_size is "
+                "unknown (holdings unreadable or a held symbol is outside the "
+                "universe); the heat-limit halt has no measured book to act on."
+            )
+            return False
+
+        lower = c["measured_risk"] / equity
+        upper = (c["measured_risk"] + c["unknown_stop_exposure"]) / equity
+        logger.warning(
+            "Portfolio heat partly unmeasured (reported NaN): measured heat %.2f%% "
+            "(lower bound) over %d measured held position(s); %d held position(s) "
+            "with no stop (worst-case bound %.2f%%), %d row(s) with unknown size.",
+            lower * 100, int(c["measured_mask"].sum()), c["n_unknown_stop"],
+            upper * 100, n_unknown_size,
+        )
+        if n_unknown_size > 0:
+            logger.critical(
+                f"🛑 PORTFOLIO HEAT UNBOUNDED: {n_unknown_size} position(s) with unknown "
+                f"size; failing closed against the {limit*100:.2f}% limit. Halting new "
+                "trade allocations."
+            )
+            return True
+        if upper > limit:
+            logger.critical(
+                f"🛑 PORTFOLIO HEAT BREACH (bound): measured {lower*100:.2f}% plus "
+                f"worst case for {c['n_unknown_stop']} unstopped position(s) = "
+                f"{upper*100:.2f}% exceeds {limit*100:.2f}% limit. Halting new trade "
+                "allocations."
+            )
+            return True
+        return False
 
     def evaluate_portfolio(
         self,
@@ -1026,27 +1191,10 @@ class EvaluationEngine:
         # NaN (-> JSON null) when heat cannot be computed; never a fabricated 0.0.
         df['Portfolio_Heat'] = portfolio_heat
 
-        # SYSTEMIC HALT LOGIC
-        # Explicit neutral for an unmeasured heat: NaN does NOT trigger the
-        # halt (what `nan > limit` always did). Kept deliberately after heat
-        # became holdings-based (plan Phase 2 item 5): heat is NaN when the
-        # paper ledger cannot be read or a held position cannot be priced or
-        # stopped, and failing closed there would rewrite EVERY BUY to
-        # "AVOID (HEAT LIMIT)" on a ledger read error -- a universe-wide halt
-        # on missing data. New paper entries stay gated by the order-time
-        # PreTradeRiskGate (execution/risk_gate.py: its portfolio-heat check
-        # runs on the paper broker's own positions and equity); the WARNING
-        # below makes the unmeasured cycle visible.
-        heat_measured = portfolio_heat is not None and not (
-            isinstance(portfolio_heat, float) and math.isnan(portfolio_heat)
-        )
-        if not heat_measured:
-            logger.warning(
-                "Portfolio heat unmeasured this cycle (NaN); the heat-limit halt "
-                "is not applied (unchanged behaviour)."
-            )
-        if heat_measured and portfolio_heat > self.max_portfolio_heat:
-            logger.critical(f"🛑 PORTFOLIO HEAT BREACH: {portfolio_heat*100:.2f}% exceeds {self.max_portfolio_heat*100:.2f}% limit. Halting new trade allocations.")
+        # SYSTEMIC HALT LOGIC -- fails closed on a partly measured book; see
+        # _heat_limit_breached for the exact rules (the reported heat stays
+        # NaN whenever any held position is unmeasured).
+        if self._heat_limit_breached(df, portfolio_heat, account_equity):
             if 'Action Signal' in df.columns:
                 df['Action Signal'] = df['Action Signal'].apply(
                     lambda s: "AVOID (HEAT LIMIT)" if s in ["BUY", "STRONG BUY"] else s
@@ -1104,7 +1252,10 @@ class EvaluationEngine:
                 lambda row: self.calculate_tail_dependency(row[var_key], row['Beta']), axis=1
             )
         else:
-            df['CoVaR Proxy'] = 0.0
+            # No VaR or Beta column: the tail-dependency proxy is unmeasured.
+            # NaN (-> JSON null via the writers' finite-or-None coercion, like
+            # the BF_* fields above), never a fabricated 0.0 "no tail risk".
+            df['CoVaR Proxy'] = np.nan
 
         return df
 

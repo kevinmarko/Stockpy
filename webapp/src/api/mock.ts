@@ -10938,6 +10938,7 @@ export const mockApi = {
           median_edge_ratio: 2.05,
           mean_mfe: 0.074,
           mean_mae: 0.033,
+          n_zero_mae_trades: 1,
         },
         {
           strategy: "dip-buyer",
@@ -10946,6 +10947,7 @@ export const mockApi = {
           median_edge_ratio: 1.28,
           mean_mfe: 0.051,
           mean_mae: 0.041,
+          n_zero_mae_trades: 0,
         },
         {
           strategy: "(untagged)",
@@ -10954,6 +10956,7 @@ export const mockApi = {
           median_edge_ratio: 0.9,
           mean_mfe: 0.029,
           mean_mae: 0.036,
+          n_zero_mae_trades: 0,
         },
       ],
       reason: null,

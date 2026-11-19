@@ -451,6 +451,17 @@ class StrategyEngine:
             _weight = _effective_weights.get(_name, 0.0)
             score_components[_name] = float(_output.score) * float(_weight)
 
+        # Coverage floor: the aggregator holds a ticker with too few measured
+        # core inputs at INSUFFICIENT_DATA_SCORE, so the raw per-module
+        # contributions no longer add up to final_score_raw. Record the gap
+        # as an explicit additive "coverage_floor" entry (not a module; no
+        # consumer keys on it) so ``sum(components) + 50 == final_score_raw``
+        # always holds and the breakdown shows why. Raw contributions are kept.
+        from signals.aggregator import INSUFFICIENT_DATA_TEXT as _FLOOR_TEXT
+        if any(str(_ln).startswith(_FLOOR_TEXT) for _ln in (score_log or [])):
+            _raw_sum = sum(score_components.values())
+            score_components["coverage_floor"] = float(final_score_raw) - 50.0 - _raw_sum
+
         # Determine trend direction for sizing and advice
         if aroon_osc is not None and not pd.isna(aroon_osc):
             is_uptrend = aroon_osc >= 50
@@ -473,7 +484,13 @@ class StrategyEngine:
                 advice = f"Favorable setup. Scale in on minor intraday pullbacks (Choppy Market filter active)."
             else:
                 signal = "STRONG BUY"
-                advice = f"High-conviction entry. Intrinsic value (${graham_val:.2f}) and trend confirm accumulation."
+                if graham_val is not None and math.isfinite(graham_val):
+                    advice = f"High-conviction entry. Intrinsic value (${graham_val:.2f}) and trend confirm accumulation."
+                else:
+                    # Graham number unmeasured (NaN EPS/book): never claim
+                    # intrinsic value confirms anything (CONSTRAINT #4).
+                    advice = "High-conviction entry. Intrinsic value unavailable; trend confirms accumulation."
+
         elif 55 <= final_score < 75:
             signal = "BUY"
             advice = f"Favorable setup. Scale in on minor intraday pullbacks."

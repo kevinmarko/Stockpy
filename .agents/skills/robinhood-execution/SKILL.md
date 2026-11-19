@@ -229,7 +229,10 @@ overrides (the coordinator passes them verbatim):
   Before the first preview run
   `.venv/bin/python3 -m execution.agentic_cycle verify-queue <run_id>`; any
   non-zero exit → place nothing and report a failure with its `reason`. A newer
-  live queue on its own is not a failure: it waits for the next cycle.
+  live queue that only re-times or re-sizes the same intents is not a failure, but
+  verify-queue refuses (non-zero) when it is in a stricter mode than this cycle
+  (e.g. live → review) or has dropped, flipped or blocked an intent the snapshot
+  allowed.
 - **Queue staleness is the preflight's call, not the ~30-minute hard stop.**
   The daemon rewrites the queue once an hour, so the cycle's budget is
   `execution.agentic_preflight.DEFAULT_STALE_AFTER_MINUTES` (75 min), checked

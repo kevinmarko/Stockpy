@@ -363,7 +363,7 @@ class TestEdgeByStrategyView:
         assert row["mean_mae"] == pytest.approx(0.10)
         assert row["mean_edge_ratio"] == pytest.approx(0.5)
 
-    def test_zero_mae_trade_is_excluded_not_counted_as_zero_or_huge(self):
+    def test_zero_mae_trade_is_kept_with_infinite_edge_ratio(self):
         closed = pd.DataFrame({
             "symbol": ["AAPL", "MSFT"], "entry_price": [100.0, 100.0], "side": ["long", "long"],
             "entry_ts": [pd.Timestamp("2026-01-05 14:30")] * 2,
@@ -391,8 +391,82 @@ class TestEdgeByStrategyView:
             with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
                 out = cal.edge_by_strategy_view()
         (row,) = out["rows"]
-        assert row["n_trades"] == 1  # only MSFT has a measurable ratio
-        assert row["mean_edge_ratio"] == pytest.approx(2.0)
+        # The zero-MAE trade (best kind) is kept: counted, in the MFE/MAE means,
+        # ratio +inf -> mean/median over [inf, 2.0] is inf -> null (never Infinity).
+        assert row["n_trades"] == 2
+        assert row["n_zero_mae_trades"] == 1
+        assert row["mean_mfe"] == pytest.approx(0.10)
+        assert row["mean_mae"] == pytest.approx(0.025)
+        assert row["mean_edge_ratio"] is None
+        assert row["median_edge_ratio"] is None
+        import json
+        assert "Infinity" not in json.dumps(out, allow_nan=False)
+
+    def test_zero_mae_trade_median_stays_finite_when_minority(self):
+        closed = pd.DataFrame({
+            "symbol": ["Z", "A", "B"], "entry_price": [100.0] * 3,
+            "entry_ts": [pd.Timestamp("2026-01-05")] * 3,
+            "exit_ts": [pd.Timestamp("2026-01-07")] * 3, "strategy": ["s"] * 3,
+        })
+        edges = {"Z": (0.05, 0.0, float("nan")), "A": (0.04, 0.02, 2.0), "B": (0.06, 0.02, 3.0)}
+
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                idx = pd.date_range("2026-01-05", periods=3, freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0,
+                                     "Close": 100.0, "Volume": 1000}, index=idx)
+
+        def _edge(bars, entry_price, entry_ts, exit_ts, symbol=None, side=None):
+            mfe, mae, er = edges[symbol]
+            return {"MFE": mfe, "MAE": mae, "Edge Ratio": er}
+
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                with mock.patch("evaluation_engine.EvaluationEngine") as MockEE:
+                    MockEE.return_value.calculate_edge_ratio.side_effect = _edge
+                    out = cal.edge_by_strategy_view()
+        (row,) = out["rows"]
+        assert row["n_trades"] == 3
+        assert row["n_zero_mae_trades"] == 1
+        assert row["median_edge_ratio"] == pytest.approx(3.0)  # median of [2, 3, inf]
+        assert row["mean_edge_ratio"] is None  # mean with +inf is not finite
+        assert row["mean_mfe"] == pytest.approx(0.05)
+        assert row["mean_mae"] == pytest.approx(0.04 / 3)
+
+    def test_unmeasured_mfe_mae_trade_is_dropped(self):
+        closed = pd.DataFrame({
+            "symbol": ["N", "A"], "entry_price": [100.0] * 2,
+            "entry_ts": [pd.Timestamp("2026-01-05")] * 2,
+            "exit_ts": [pd.Timestamp("2026-01-07")] * 2, "strategy": ["s"] * 2,
+        })
+        nan = float("nan")
+        edges = {"N": (nan, nan, nan), "A": (0.04, 0.02, 2.0)}
+
+        class _Store:
+            def closed_trades_df(self):
+                return closed
+
+        class _HStore:
+            def get_bars(self, sym, lookback_days=756):
+                idx = pd.date_range("2026-01-05", periods=3, freq="D")
+                return pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0,
+                                     "Close": 100.0, "Volume": 1000}, index=idx)
+
+        def _edge(bars, entry_price, entry_ts, exit_ts, symbol=None, side=None):
+            mfe, mae, er = edges[symbol]
+            return {"MFE": mfe, "MAE": mae, "Edge Ratio": er}
+
+        with mock.patch("transactions_store.TransactionsStore", return_value=_Store()):
+            with mock.patch("data.historical_store.HistoricalStore", return_value=_HStore()):
+                with mock.patch("evaluation_engine.EvaluationEngine") as MockEE:
+                    MockEE.return_value.calculate_edge_ratio.side_effect = _edge
+                    out = cal.edge_by_strategy_view()
+        (row,) = out["rows"]
+        assert row["n_trades"] == 1 and row["n_zero_mae_trades"] == 0
 
     def test_ranks_by_median_not_outlier_driven_mean(self):
         """One trade with a one-tick adverse move (MFE 0.05 / MAE 0.0001 = 500)
@@ -439,7 +513,8 @@ class TestEdgeByStrategyView:
         assert lucky["median_edge_ratio"] == pytest.approx(0.5)
         assert rows[0]["median_edge_ratio"] == pytest.approx(2.0)
         assert set(rows[0]) == {"strategy", "n_trades", "mean_edge_ratio",
-                                "median_edge_ratio", "mean_mfe", "mean_mae"}
+                                "median_edge_ratio", "mean_mfe", "mean_mae",
+                                "n_zero_mae_trades"}
 
     def test_median_ties_break_by_n_trades_then_name(self):
         closed = pd.DataFrame({

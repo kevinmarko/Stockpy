@@ -117,7 +117,7 @@ class TestOrdersIgnoreUnscoredNanKelly:
             {"Symbol": "ZRO", "Action Signal": "", "Kelly Target": kelly, "Price": 10.0,
              "Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0},
             {"Symbol": "AGNC", "Action Signal": "BUY", "Kelly Target": 0.0, "Price": 10.0,
-             "Kelly_Target_Post_Regime": 0.0, "Regime_Multiplier": 1.0,
+             "Kelly_Target_Post_Regime": 0.0, "Regime_Multiplier": 1.0, "GARCH_Vol": 0.25,
              "Meta_Label_Composite": 1.0},
         ])
         asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
