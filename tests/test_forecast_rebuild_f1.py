@@ -299,8 +299,10 @@ class TestSkillWeightExclusion:
         t = _tracker(tmp_path)
         now = datetime.now(timezone.utc)
         with sqlite3.connect(t._db_path) as conn:
+            # One row every 50 calendar days (>= 30 business days): 40
+            # non-overlapping 30-day outcomes, so the warm path applies.
             for i in range(40):
-                ts = (now - timedelta(days=5 + i)).isoformat()
+                ts = (now - timedelta(days=5 + 50 * i)).isoformat()
                 for model, sq in ((MODEL_ARIMA, 4.0), (MODEL_HOLT_WINTERS, 1.0), (MODEL_BLEND, 1e-6)):
                     conn.execute(
                         "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
@@ -308,7 +310,7 @@ class TestSkillWeightExclusion:
                         "('AAPL', ?, 30, ?, 1, 1, ?, ?)",
                         (model, ts, sq, ts),
                     )
-        w = t.get_skill_weights("AAPL", 30, window_days=365, min_obs=30)
+        w = t.get_skill_weights("AAPL", 30, window_days=2100, min_obs=30)
         assert set(w) == {MODEL_ARIMA, MODEL_HOLT_WINTERS}
         assert w[MODEL_HOLT_WINTERS] == pytest.approx(0.8)
 

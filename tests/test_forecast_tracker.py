@@ -43,7 +43,9 @@ from forecasting.forecast_tracker import (
     _MIN_MSE,
     compute_skill_weights_from_stats,
     compute_coverage_and_interval_score,
+    count_non_overlapping_outcomes,
     eastern_trading_day,
+    effective_lookback_days,
 )
 
 
@@ -64,11 +66,14 @@ def _record(tracker: ForecastTracker, symbol="AAPL", horizon=30, **model_prices)
 
 
 def _fill_window(tracker: ForecastTracker, symbol: str, horizon: int, n: int,
-                 actual: float, arima_delta: float = 0.0, mc_delta: float = 0.5) -> None:
-    """Insert ``n`` completed observations with controlled errors."""
+                 actual: float, arima_delta: float = 0.0, mc_delta: float = 0.5,
+                 spacing: int = 1) -> None:
+    """Insert ``n`` completed observations with controlled errors, one every
+    ``spacing`` business days (``spacing=horizon`` makes every outcome
+    non-overlapping, so ``n`` rows are ``n`` independent observations)."""
     base_price = 100.0
     for i in range(n):
-        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 2 + i)
+        ts = datetime.now(timezone.utc) - pd.offsets.BDay(horizon + 2 + i * spacing)
         tracker.record_forecasts(symbol, horizon, {
             MODEL_ARIMA: base_price + arima_delta,
             MODEL_MONTE_CARLO: base_price + mc_delta,
@@ -515,10 +520,12 @@ class TestGetSkillWeights:
 
     def test_warm_path_at_exactly_min_obs(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        # Exactly 30 rows per model → warm path activates.
-        # Use a wide window (180 days) so all 30 inserted rows are within the window
-        # regardless of how far back _fill_window stamps them.
-        _fill_window(tracker, "AAPL", 30, n=30, actual=100.0, arima_delta=0.0, mc_delta=2.0)
+        # Exactly 30 NON-overlapping outcomes per model (one every 30 business
+        # days) → warm path activates. They reach back ~900 business days; the
+        # 180-day window is widened per horizon to hold them
+        # (effective_lookback_days).
+        _fill_window(tracker, "AAPL", 30, n=30, actual=100.0, arima_delta=0.0, mc_delta=2.0,
+                     spacing=30)
         weights = tracker.get_skill_weights("AAPL", 30, window_days=180, min_obs=30)
         # ARIMA (perfect prediction, RMSE→clamped) should outweigh MC (off by 2, RMSE=2)
         assert MODEL_ARIMA in weights
@@ -527,16 +534,20 @@ class TestGetSkillWeights:
 
     def test_warm_path_weights_sum_to_one(self, tmp_path):
         tracker = _make_tracker(tmp_path)
-        _fill_window(tracker, "AAPL", 30, n=35, actual=100.0, arima_delta=0.5, mc_delta=2.0)
-        weights = tracker.get_skill_weights("AAPL", 30, window_days=180, min_obs=30)
+        _fill_window(tracker, "AAPL", 10, n=35, actual=100.0, arima_delta=0.5, mc_delta=2.0,
+                     spacing=10)
+        weights = tracker.get_skill_weights("AAPL", 10, window_days=180, min_obs=30)
+        assert weights[MODEL_ARIMA] > weights[MODEL_MONTE_CARLO]
         assert abs(sum(weights.values()) - 1.0) < 1e-9
 
     def test_min_rmse_guard_applied(self, tmp_path):
         """Perfect model (RMSE=0) should not get infinite weight (clamped to _MIN_MSE)."""
         tracker = _make_tracker(tmp_path)
         # arima_delta=0 → perfect prediction (RMSE=0)
-        _fill_window(tracker, "AAPL", 30, n=35, actual=100.0, arima_delta=0.0, mc_delta=5.0)
-        weights = tracker.get_skill_weights("AAPL", 30, window_days=180, min_obs=30)
+        _fill_window(tracker, "AAPL", 10, n=35, actual=100.0, arima_delta=0.0, mc_delta=5.0,
+                     spacing=10)
+        weights = tracker.get_skill_weights("AAPL", 10, window_days=180, min_obs=30)
+        assert weights[MODEL_ARIMA] > weights[MODEL_MONTE_CARLO]
         # All weights should be valid floats in (0, 1)
         for w in weights.values():
             assert 0.0 < w <= 1.0
@@ -565,6 +576,147 @@ class TestGetSkillWeights:
             conn.commit()
         weights = tracker.get_skill_weights("AAPL", 30, window_days=60, min_obs=1)
         assert weights == {}  # row is outside the window
+
+    # -- effective (non-overlapping) observation counting, 2026-11-19 review
+    # finding 12 ------------------------------------------------------------
+
+    def test_overlapping_daily_rows_are_not_independent_observations(self, tmp_path):
+        """35 consecutive daily rows of a 30-day forecast overlap almost
+        entirely (2 independent outcomes), so they must NOT end the cold
+        start at min_obs=30 -- even though ARIMA is clearly better on them."""
+        tracker = _make_tracker(tmp_path)
+        _fill_window(tracker, "AAPL", 30, n=35, actual=100.0, arima_delta=0.0, mc_delta=5.0)
+        weights = tracker.get_skill_weights("AAPL", 30, window_days=180, min_obs=30)
+        assert weights == {MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO: pytest.approx(0.5)}
+        # The same rows spaced one horizon apart are 35 outcomes: warm.
+        tracker2 = ForecastTracker(db_path=os.path.join(str(tmp_path), "spaced.db"))
+        _fill_window(tracker2, "AAPL", 30, n=35, actual=100.0, arima_delta=0.0, mc_delta=5.0,
+                     spacing=30)
+        warm = tracker2.get_skill_weights("AAPL", 30, window_days=180, min_obs=30)
+        assert warm[MODEL_ARIMA] > 0.99
+
+    def test_effective_count_threshold_is_exact(self, tmp_path):
+        """29 non-overlapping outcomes stay cold at min_obs=30; 30 warm up."""
+        t29 = ForecastTracker(db_path=os.path.join(str(tmp_path), "a.db"))
+        _fill_window(t29, "AAPL", 10, n=29, actual=100.0, arima_delta=0.0, mc_delta=2.0, spacing=10)
+        assert t29.get_skill_weights("AAPL", 10, window_days=60, min_obs=30) == {
+            MODEL_ARIMA: pytest.approx(0.5), MODEL_MONTE_CARLO: pytest.approx(0.5),
+        }
+        t30 = ForecastTracker(db_path=os.path.join(str(tmp_path), "b.db"))
+        _fill_window(t30, "AAPL", 10, n=30, actual=100.0, arima_delta=0.0, mc_delta=2.0, spacing=10)
+        w = t30.get_skill_weights("AAPL", 10, window_days=60, min_obs=30)
+        assert w[MODEL_ARIMA] > w[MODEL_MONTE_CARLO]
+
+    def test_graduated_degrade_mature_model_alone_carries_weight(self, tmp_path):
+        """ARIMA has 30 non-overlapping outcomes; Holt-Winters has 40 daily
+        rows but they overlap (4 outcomes at h=10). ARIMA is mature, HW is
+        not: HW is absent from the weights (not 0.0) and does not drag ARIMA
+        back to a cold-start split."""
+        import sqlite3
+        tracker = _make_tracker(tmp_path)
+        now = datetime.now(timezone.utc)
+        rows = []
+        for i in range(30):
+            ts = (now - pd.offsets.BDay(12 + 10 * i)).isoformat()
+            rows.append(("AAPL", MODEL_ARIMA, 10, ts, 101.0, 100.0, 1.0, ts))
+        for i in range(40):
+            ts = (now - pd.offsets.BDay(12 + i)).isoformat()
+            rows.append(("AAPL", MODEL_HOLT_WINTERS, 10, ts, 100.5, 100.0, 0.25, ts))
+        with sqlite3.connect(tracker._db_path) as conn:
+            conn.executemany(
+                "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
+                "forecast_price, actual_price, squared_error, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        weights = tracker.get_skill_weights("AAPL", 10, window_days=365, min_obs=30)
+        # HW's lower MSE (0.25 < 1.0) must not buy it weight on overlapping evidence.
+        assert weights == {MODEL_ARIMA: pytest.approx(1.0)}
+        # Under the old raw row count HW (40 rows) would have been mature and won.
+        assert compute_skill_weights_from_stats(
+            {MODEL_ARIMA: (30, 1.0), MODEL_HOLT_WINTERS: (40, 0.25)}, 30,
+        )[MODEL_HOLT_WINTERS] == pytest.approx(0.8)
+
+    def test_intraday_duplicates_count_once_and_mse_is_per_day(self, tmp_path):
+        """Pre-F1 hourly duplicates (several rows on one US/Eastern day, NULL
+        forecast_day) collapse to the LAST row of the day, for both the
+        effective count and the MSE."""
+        import sqlite3
+        tracker = _make_tracker(tmp_path)
+        now = datetime.now(timezone.utc)
+        rows = []
+        for i in range(30):
+            day_ts = pd.Timestamp(now - pd.offsets.BDay(12 + 10 * i)).normalize() + pd.Timedelta(hours=15)
+            for k, se in enumerate((100.0, 100.0, 4.0)):  # last row of the day: se=4
+                ts = (day_ts + pd.Timedelta(hours=k)).isoformat()
+                rows.append(("AAPL", MODEL_ARIMA, 10, ts, 102.0, 100.0, se, ts))
+            ts = day_ts.isoformat()
+            rows.append(("AAPL", MODEL_MONTE_CARLO, 10, ts, 103.0, 100.0, 9.0, ts))
+        with sqlite3.connect(tracker._db_path) as conn:
+            conn.executemany(
+                "INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts, "
+                "forecast_price, actual_price, squared_error, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        weights = tracker.get_skill_weights("AAPL", 10, window_days=365, min_obs=30)
+        # per-day MSE: arima 4, mc 9 -> inverse-MSE weights 9/13 and 4/13
+        # (the raw-row average, 68, would have made ARIMA the worse model).
+        assert weights[MODEL_ARIMA] == pytest.approx(9.0 / 13.0)
+        assert weights[MODEL_MONTE_CARLO] == pytest.approx(4.0 / 13.0)
+
+    def test_lookback_is_widened_to_hold_min_obs_outcomes(self, tmp_path):
+        """30 non-overlapping h=10 outcomes reach ~300 business days back;
+        a 60-day window alone could hold ~3. The lookback is widened per
+        horizon (effective_lookback_days), never shortened."""
+        tracker = _make_tracker(tmp_path)
+        _fill_window(tracker, "AAPL", 10, n=30, actual=100.0, arima_delta=0.0, mc_delta=2.0, spacing=10)
+        w = tracker.get_skill_weights("AAPL", 10, window_days=60, min_obs=30)
+        assert w[MODEL_ARIMA] > 0.99
+
+
+class TestEffectiveObservationCounting:
+    def test_contiguous_days_count_one_per_horizon(self):
+        days = pd.bdate_range("2026-01-05", periods=60)
+        assert count_non_overlapping_outcomes(days, 10) == 6
+        assert count_non_overlapping_outcomes(days, 30) == 2
+        assert count_non_overlapping_outcomes(days, 90) == 1
+        assert count_non_overlapping_outcomes(days, 1) == 60
+
+    def test_days_spaced_one_horizon_apart_all_count(self):
+        days = pd.bdate_range("2026-01-05", periods=12, freq=pd.offsets.BDay(10))
+        assert count_non_overlapping_outcomes(days, 10) == 12
+        # One business day short of a horizon apart: every other one counts.
+        days9 = pd.bdate_range("2026-01-05", periods=12, freq=pd.offsets.BDay(9))
+        assert count_non_overlapping_outcomes(days9, 10) == 6
+
+    def test_gaps_in_the_ledger_are_not_penalized(self):
+        """Five forecasts a month apart are five independent 10-day outcomes
+        (a naive n // h would say 0)."""
+        days = ["2026-01-05", "2026-02-05", "2026-03-05", "2026-04-06", "2026-05-05"]
+        assert count_non_overlapping_outcomes(days, 10) == 5
+
+    def test_duplicates_unparsable_and_empty(self):
+        assert count_non_overlapping_outcomes([], 10) == 0
+        assert count_non_overlapping_outcomes(["not a date", None], 10) == 0
+        assert count_non_overlapping_outcomes(["2026-01-05"] * 5, 10) == 1
+        # Order doesn't matter; tz-aware timestamps are taken by their date.
+        assert count_non_overlapping_outcomes(
+            [pd.Timestamp("2026-01-20", tz="UTC"), pd.Timestamp("2026-01-05", tz="UTC")], 10,
+        ) == 2
+
+    def test_nonpositive_horizon_counts_distinct_days(self):
+        assert count_non_overlapping_outcomes(["2026-01-05", "2026-01-06"], 0) == 2
+
+    def test_effective_lookback_days(self):
+        # (min_obs + 1) horizons of trading days at 365.25/252 calendar days each.
+        assert effective_lookback_days(365, 10, 30) == math.ceil(31 * 10 * 365.25 / 252)
+        assert effective_lookback_days(365, 90, 30) == math.ceil(31 * 90 * 365.25 / 252)
+        # A window already long enough is kept, never shortened.
+        assert effective_lookback_days(5000, 10, 30) == 5000
+        assert effective_lookback_days(60, 10, 1) == 60
 
 
 # ---------------------------------------------------------------------------

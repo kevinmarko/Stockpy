@@ -81,7 +81,10 @@ def _warm_tracker(tracker: ForecastTracker, symbol: str,
     base_price = 100.0
     for h in horizons:
         for i in range(n_per_model):
-            ts = datetime.now(timezone.utc) - pd.offsets.BDay(h + 2 + i)
+            # One row every h business days: every outcome is non-overlapping,
+            # so n_per_model rows are n_per_model independent observations
+            # (the count get_skill_weights judges min_obs on).
+            ts = datetime.now(timezone.utc) - pd.offsets.BDay(h + 2 + i * h)
             tracker.record_forecasts(symbol, h, {
                 MODEL_ARIMA: base_price + 0.2,        # near-perfect → low RMSE
                 MODEL_MONTE_CARLO: base_price + 2.0,  # off by ~2 → higher RMSE
