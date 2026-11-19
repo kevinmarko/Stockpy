@@ -2515,9 +2515,13 @@ def get_robinhood_account_snapshot() -> str:
     lines = ["# Robinhood Account Snapshot (read-only)\n"]
     staleness = f" -- STALE ({snap.age_hours():.1f}h old)" if snap.is_stale() else ""
     lines.append(f"- **Snapshot age**: {snap.age_hours():.1f}h{staleness}")
-    lines.append(f"- **Total equity**: ${snap.total_equity:,.2f}")
-    lines.append(f"- **Buying power**: ${snap.buying_power:,.2f}")
-    lines.append(f"- **Total dividends received**: ${snap.total_dividends:,.2f}\n")
+    # Unknown account figures are None (never a fake 0.0) -- say "unavailable".
+    def _usd_or_unavailable(v, fmt=",.2f"):
+        return "unavailable" if v is None else f"${v:{fmt}}"
+
+    lines.append(f"- **Total equity**: {_usd_or_unavailable(snap.total_equity)}")
+    lines.append(f"- **Buying power**: {_usd_or_unavailable(snap.buying_power)}")
+    lines.append(f"- **Total dividends received**: {_usd_or_unavailable(snap.total_dividends)}\n")
 
     if snap.positions:
         import pandas as pd
@@ -2527,7 +2531,7 @@ def get_robinhood_account_snapshot() -> str:
             {
                 "Symbol": sym,
                 "Qty": pos.quantity,
-                "Avg Cost": f"${pos.average_cost:.2f}",
+                "Avg Cost": _usd_or_unavailable(pos.average_cost, ".2f"),
                 # An unpriced holding carries None (never 0.0) -- show "unavailable".
                 "Current Price": ("unavailable" if pos.current_price is None
                                   else f"${pos.current_price:.2f}"),

@@ -441,6 +441,35 @@ def test_held_unpriced_robinhood_position_with_none_market_value(monkeypatch):
     assert report.held_total_equity() == pytest.approx(100 * 5.0)
 
 
+def test_held_position_with_unknown_average_cost_does_not_crash(monkeypatch):
+    """``PortfolioPosition.average_cost`` is None when Robinhood (or the stored
+    row) gave no average cost. The per-symbol loop used to do
+    ``float(getattr(pos, "average_cost", nan))``, i.e. ``float(None)`` ->
+    TypeError, which broke the whole sync report. It must read as NaN (this
+    module's "no average cost"), and an unpriced holding with no cost then
+    contributes nothing to held equity rather than a made-up number."""
+    import data.market_data as md
+    from data import portfolio_sync as ps
+    from data import robinhood_client as rc
+
+    held = {
+        "NOCOST": _FakePosition("NOCOST", 10, None, None, None, None),
+        "OK": _FakePosition("OK", 2, 50.0, 60.0, 120.0, 20.0),
+    }
+    snap = _FakeSnapshot(positions=held)
+    client = _FakeRobinhoodClient(holdings=held, watchlists={})
+    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
+    monkeypatch.setattr(md, "get_provider", lambda: _FakeProvider(covered=set()))
+
+    report = ps.build_sync_report(snap, client=client)
+
+    nocost = report.symbols["NOCOST"]
+    assert nocost.held is True
+    assert nocost.avg_cost != nocost.avg_cost  # NaN: unknown, never 0.0
+    assert report.symbols["OK"].avg_cost == pytest.approx(50.0)
+    assert report.held_total_equity() == pytest.approx(120.0)
+
+
 # ---------------------------------------------------------------------------
 # Dedup + sort
 # ---------------------------------------------------------------------------

@@ -94,6 +94,40 @@ describe("Portfolio screen (real mock API)", () => {
     expect(screen.queryByText(/\(now/)).not.toBeInTheDocument();
   });
 
+  it("an unknown account total (null equity/buying power/dividends, null avg cost) renders '—', never $0", async () => {
+    vi.spyOn(api, "getPortfolio").mockResolvedValueOnce({
+      total_equity: null,
+      buying_power: null,
+      total_unrealized_pl: 0,
+      total_dividends: null,
+      position_count: 1,
+      positions: [
+        {
+          symbol: "NULLCOST",
+          qty: 3,
+          avg_cost: null,
+          current_price: 10,
+          market_value: 30,
+          unrealized_pl: null,
+          unrealized_pl_pct: null,
+        },
+      ],
+      source: "cache",
+      fetched_at: new Date().toISOString(),
+      is_stale: false,
+      age_hours: 1,
+    });
+
+    renderPortfolio();
+
+    const label = await screen.findByText("Total equity");
+    expect(label).toBeInTheDocument();
+    expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(3);
+    expect(screen.queryByText("$0")).not.toBeInTheDocument();
+    expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
+    expect(screen.getByText(/3 sh @ —/)).toBeInTheDocument();
+  });
+
   it("an unavailable account snapshot renders the honest error state, never a fabricated $0 portfolio", async () => {
     vi.spyOn(api, "getPortfolio").mockRejectedValueOnce(
       new ApiError("no account snapshot cached yet", 404)

@@ -255,7 +255,7 @@ export interface PerformanceResponse {
 export interface PortfolioPositionView {
   symbol: string;
   qty: number;
-  avg_cost: number;
+  avg_cost: number | null;
   current_price: number | null;
   market_value: number | null;
   unrealized_pl: number | null;
@@ -264,10 +264,10 @@ export interface PortfolioPositionView {
 }
 
 export interface Portfolio {
-  total_equity: number;
-  buying_power: number;
+  total_equity: number | null;
+  buying_power: number | null;
   total_unrealized_pl: number;
-  total_dividends: number;
+  total_dividends: number | null;
   position_count: number;
   positions: PortfolioPositionView[];
   fetched_at: string | null;
