@@ -83,6 +83,25 @@ class TestUnscoredAndRobinhoodColumns:
         empty = _run_step(monkeypatch, robinhood_positions={})[decision]
         pd.testing.assert_frame_equal(unknown, empty)
 
+    def test_held_position_with_unknown_cost_is_nan_not_zero(self, monkeypatch):
+        """A held position whose average cost and dividend total are unknown
+        (``None`` from the account snapshot) shows NaN Avg Cost / Dividends,
+        never a fabricated 0.0, a real share count, and advice that states no
+        return. Every decision column matches the known-cost case."""
+        unknown = {"UPT": RobinhoodPositionDTO(ticker="UPT", shares=7.0, average_cost=None,
+                                               total_dividends=None)}
+        known = {"UPT": RobinhoodPositionDTO(ticker="UPT", shares=7.0, average_cost=90.0,
+                                             total_dividends=1.5)}
+        df_u = _run_step(monkeypatch, robinhood_positions=unknown)
+        assert df_u.loc["UPT", "Robinhood Shares"] == 7.0
+        assert math.isnan(df_u.loc["UPT", "Robinhood Avg Cost"])
+        assert math.isnan(df_u.loc["UPT", "Robinhood Dividends"])
+        advice = df_u.loc["UPT", "Robinhood Advice"]
+        assert "unknown" in advice.lower() and "%" not in advice
+        decision = ["Action Signal", "Advice", "Kelly Target", "Score", "buyRange", "sellRange"]
+        df_k = _run_step(monkeypatch, robinhood_positions=known)
+        pd.testing.assert_frame_equal(df_u[decision], df_k[decision])
+
     def test_snapshot_rows_are_null_and_held_set_unchanged(self, monkeypatch, tmp_path):
         import main_orchestrator as mo
         from settings import settings

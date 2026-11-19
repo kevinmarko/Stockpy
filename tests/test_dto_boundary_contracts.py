@@ -79,43 +79,64 @@ class TestTrueBreakEven:
         )
         assert pos.true_break_even == 42.0
 
-    def test_nan_dividends_field_itself_stays_nan(self):
-        """NaN total_dividends is honestly NaN on the raw field — not
-        silently replaced with 0.0 (BaseDTO._to_float passes NaN through
-        unchanged since isinstance(nan, float) is True)."""
+    def test_nan_dividends_is_unknown_not_nan(self):
+        """A NaN dividend total is stored as ``None`` (the one "unknown"
+        spelling), never NaN or a fabricated 0.0."""
         pos = RobinhoodPositionDTO(
             ticker="X", shares=10.0, average_cost=50.0, total_dividends=float("nan")
         )
-        assert math.isnan(pos.total_dividends)
+        assert pos.total_dividends is None
 
-    def test_nan_dividends_fabricates_zero_break_even_via_max_nan_quirk(self):
-        """CORRECTED BY DIRECT EXECUTION (not source-reading alone): the raw
-        ``total_dividends`` field stays honestly NaN, but ``true_break_even``
-        does NOT propagate that NaN as one might assume. ``divs_per_share =
-        nan / shares`` is NaN, so ``average_cost - divs_per_share`` is NaN,
-        but the property's own guard is ``max(0.0, average_cost -
-        divs_per_share)`` — and ``max(0.0, nan)`` evaluates to ``0.0`` in
-        Python, because ``nan > 0.0`` is always False so the first argument
-        (0.0) never loses the comparison to the NaN candidate. Net effect: a
-        NaN dividend total silently fabricates a break-even of exactly
-        ``0.0`` rather than propagating NaN. This mirrors the NaN-
-        comparison-is-always-False fabrication pattern already documented
-        for several ``signals/*.py`` modules in
-        ``tests/test_signal_module_contracts.py`` — pinned as current
-        behavior, not fixed here."""
+    def test_nan_dividends_break_even_is_plain_average_cost(self):
+        """Used to be pinned as a quirk: ``max(0.0, nan)`` is ``0.0`` in Python,
+        so a NaN dividend total fabricated a break-even of exactly 0.0. An
+        unknown dividend total now means no dividend adjustment -- the plain
+        average cost, the same rule engine/advisory.py applies."""
         pos = RobinhoodPositionDTO(
             ticker="X", shares=10.0, average_cost=50.0, total_dividends=float("nan")
         )
-        result = pos.true_break_even
-        assert not math.isnan(result), (
-            "if this now fails, max(0.0, nan) semantics changed and the "
-            "docstring above needs re-verifying against the new behavior"
-        )
-        assert result == 0.0
+        assert pos.true_break_even == 50.0
 
     def test_repr_does_not_raise(self):
         pos = RobinhoodPositionDTO(ticker="T", shares=1.0, average_cost=1.0, total_dividends=0.0)
         assert "T" in repr(pos)
+
+
+class TestRobinhoodPositionDTOUnknownValues:
+    """An unknown cost basis or dividend total is ``None``, never ``0.0``
+    (CONSTRAINT #4). data/robinhood_portfolio.py keeps them as ``None`` in the
+    account snapshot; this DTO used to turn them back into a real-looking zero,
+    which printed "$0.00 avg cost" and a fabricated "Up 0.00%" advice."""
+
+    def test_unknown_average_cost_is_none(self):
+        pos = RobinhoodPositionDTO(ticker="X", shares=7.0, average_cost=None, total_dividends=1.5)
+        assert pos.average_cost is None
+        assert pos.true_break_even is None
+
+    @pytest.mark.parametrize("raw", [float("nan"), float("inf"), "N/A", ""])
+    def test_unparseable_or_non_finite_average_cost_is_none(self, raw):
+        pos = RobinhoodPositionDTO(ticker="X", shares=7.0, average_cost=raw)
+        assert pos.average_cost is None
+        assert pos.true_break_even is None
+
+    def test_unknown_dividends_is_none_and_break_even_unadjusted(self):
+        pos = RobinhoodPositionDTO(ticker="X", shares=10.0, average_cost=50.0, total_dividends=None)
+        assert pos.total_dividends is None
+        assert pos.true_break_even == 50.0
+
+    def test_omitted_dividends_still_means_no_dividends(self):
+        pos = RobinhoodPositionDTO(ticker="X", shares=10.0, average_cost=50.0)
+        assert pos.total_dividends == 0.0
+
+    def test_real_zero_average_cost_stays_zero(self):
+        """A measured 0.0 (e.g. a gifted share) is a real value, not unknown."""
+        pos = RobinhoodPositionDTO(ticker="X", shares=1.0, average_cost=0.0, total_dividends=0.0)
+        assert pos.average_cost == 0.0
+        assert pos.true_break_even == 0.0
+
+    def test_repr_with_unknowns_does_not_raise(self):
+        pos = RobinhoodPositionDTO(ticker="X", shares=1.0, average_cost=None, total_dividends=None)
+        assert "unknown" in repr(pos)
 
 
 # ---------------------------------------------------------------------------

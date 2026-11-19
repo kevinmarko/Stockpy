@@ -1431,6 +1431,25 @@ class TestAccountSnapshotToRobinhoodPositions:
         assert dto.total_dividends == pytest.approx(7.0)
         assert dto.shares != dto.total_dividends
 
+    def test_unknown_cost_and_dividends_stay_unknown_end_to_end(self) -> None:
+        """The snapshot keeps an unknown average cost / dividend total as None
+        (#1202); the DTO used to turn both back into 0.0, which became a
+        "$0.00 avg cost" column and a fabricated "Up 0.00%" advice."""
+        pos = PortfolioPosition(
+            symbol="UPT", quantity=7.0, average_cost=None, current_price=95.0,
+            market_value=665.0, unrealized_pl=None, unrealized_pl_pct=None,
+            dividends_received=None, name="UPT Inc.",
+        )
+        snap = AccountSnapshot(
+            positions={"UPT": pos}, buying_power=None, total_equity=None,
+            total_dividends=None, fetched_at=datetime.now(timezone.utc),
+        )
+        dto = account_snapshot_to_robinhood_positions(snap)["UPT"]
+        assert dto.shares == pytest.approx(7.0)
+        assert dto.average_cost is None
+        assert dto.total_dividends is None
+        assert dto.true_break_even is None
+
     def test_empty_positions_returns_empty_dict(self) -> None:
         snap = AccountSnapshot(
             positions={}, buying_power=0.0, total_equity=0.0,

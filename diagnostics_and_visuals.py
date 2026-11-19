@@ -722,14 +722,14 @@ HTML_REPORT_TEMPLATE = """
                                 <td class="num" data-sort="{{ row.Price }}">{{ "$%.2f"|format(row.Price) if row.Price else '—' }}</td>
                                 <td class="num" data-sort="{{ row.MarketValue }}">{{ "${:,.0f}".format(row.MarketValue) if row.MarketValue else '—' }}</td>
                                 <td class="num" data-sort="{{ row.UnrealizedPL }}">
-                                    {% if row.Shares and row.Shares > 0 %}
+                                    {% if row.Shares and row.Shares > 0 and row.UnrealizedPL is not none %}
                                         <span class="{{ 'pos' if row.UnrealizedPL >= 0 else 'neg' }}">
                                             {{ '+' if row.UnrealizedPL >= 0 else '-' }}${{ "{:,.0f}".format(row.UnrealizedPL|abs) }}
                                         </span>
                                     {% else %}—{% endif %}
                                 </td>
                                 <td class="num" data-sort="{{ row.UnrealizedPLPct }}">
-                                    {% if row.Shares and row.Shares > 0 %}
+                                    {% if row.Shares and row.Shares > 0 and row.UnrealizedPLPct is not none %}
                                         <span class="{{ 'pos' if row.UnrealizedPLPct >= 0 else 'neg' }}">
                                             {{ '+' if row.UnrealizedPLPct >= 0 else '' }}{{ "%.1f"|format(row.UnrealizedPLPct * 100) }}%
                                         </span>
@@ -748,7 +748,7 @@ HTML_REPORT_TEMPLATE = """
                                         <div><div class="di-label">Strategy</div><div class="di-val">{{ row.Strategy|default('—', true) }}</div></div>
                                         <div><div class="di-label">Conviction</div><div class="di-val">{{ "%.0f"|format((row.Conviction or 0) * 100) }}%</div></div>
                                         <div><div class="di-label">Suggested Size</div><div class="di-val">{{ "%.2f"|format((row.SuggestedPct or 0) * 100) }}%</div></div>
-                                        <div><div class="di-label">Dividends</div><div class="di-val">${{ "{:,.2f}".format(row.Dividends or 0) }}</div></div>
+                                        <div><div class="di-label">Dividends</div><div class="di-val">{{ "${:,.2f}".format(row.Dividends) if row.Dividends is not none else '—' }}</div></div>
                                         <div><div class="di-label">RSI (14)</div><div class="di-val">{{ "%.1f"|format(row.RSI) if row.RSI else '—' }}</div></div>
                                         <div><div class="di-label">GARCH Vol</div><div class="di-val">{{ "%.1f"|format((row.GARCH_Vol or 0) * 100) }}%</div></div>
                                         <div><div class="di-label">Max Drawdown</div><div class="di-val">{{ "%.1f"|format((row.Max_Drawdown or 0) * 100) }}%</div></div>
@@ -1017,9 +1017,12 @@ def generate_html_report(
 
         # Holdings (source of truth: Robinhood snapshot fields injected by the advisory path, formerly main.py)
         row["Shares"]   = _num(row, "Shares", "Robinhood Shares")
-        row["AvgCost"]  = _num(row, "AvgCost", "Robinhood Avg Cost")
+        # None (rendered "—") when unknown, never a fabricated 0.0 (CONSTRAINT
+        # #4): an unknown cost basis used to make unrealized P&L the whole
+        # market value, and an unknown dividend total showed "$0.00".
+        row["AvgCost"]  = _num(row, "AvgCost", "Robinhood Avg Cost", default=None)
         row["Price"]    = _num(row, "Price", "Robinhood Current Price")
-        row["Dividends"] = _num(row, "Dividends", "Robinhood Dividends")
+        row["Dividends"] = _num(row, "Dividends", "Robinhood Dividends", default=None)
         row["CompanyName"] = (row.get("CompanyName") or row.get("Company Name")
                               or row.get("shortName") or "")
 
@@ -1030,15 +1033,21 @@ def generate_html_report(
         row["MarketValue"] = mv
 
         # Unrealized P&L: prefer snapshot value, else (price - avg cost) × shares
+        # Derived only from a known cost basis and a real price (> 0); else
+        # None ("—"). Price 0 is the "unpriced" stand-in above, and deriving
+        # from it would show the whole cost basis as a loss.
+        cost_known = row["AvgCost"] is not None
+        priced = row["Price"] > 0
         upl = _num(row, "UnrealizedPL", "Robinhood Unrealized PL", default=float("nan"))
         if np.isnan(upl):
-            upl = (row["Price"] - row["AvgCost"]) * row["Shares"]
+            upl = ((row["Price"] - row["AvgCost"]) * row["Shares"]
+                   if cost_known and priced else None)
         row["UnrealizedPL"] = upl
 
         uplp = _num(row, "UnrealizedPLPct", "Robinhood Unrealized PL Pct", default=float("nan"))
         if np.isnan(uplp):
-            cost_basis = row["AvgCost"] * row["Shares"]
-            uplp = (upl / cost_basis) if cost_basis > 0 else 0.0
+            cost_basis = row["AvgCost"] * row["Shares"] if cost_known else 0.0
+            uplp = (upl / cost_basis) if (upl is not None and cost_basis > 0) else None
         row["UnrealizedPLPct"] = uplp
 
         # Action & rationale

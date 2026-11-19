@@ -218,8 +218,8 @@ Still open (pre-existing, separate):
 - `r.get_dividends() or []` reads a swallowed dividends failure as $0
   dividends. robin_stocks gives no signal to tell that apart from "no
   dividends".
-- `dto_models.RobinhoodPositionDTO._to_float` defaults `None` to `0.0`
-  for every DTO field.
+- ~~`dto_models.RobinhoodPositionDTO._to_float` defaults `None` to `0.0`
+  for every DTO field.~~ Fixed 2026-11-19, see the next section.
 
 Tests:
 - `tests/test_account_snapshot_null_fields.py`;
@@ -227,3 +227,47 @@ Tests:
   `tests/test_broker_live_execution_mcp.py`, `tests/test_html_report.py`
   and `tests/test_portfolio_sync.py`;
 - `webapp/src/screens/Portfolio.test.tsx`.
+
+## Follow-up 2 (2026-11-19): the DTO stops turning the unknown back into 0.0
+
+The snapshot kept an unknown average cost / dividend total as `None`, but one
+hop downstream `account_snapshot_to_robinhood_positions` built a
+`dto_models.RobinhoodPositionDTO`, whose constructor ran
+`_to_float(x)` with its default `0.0`. The unknown became a real-looking
+zero again:
+- `StrategyEngine.evaluate_security` wrote `"Robinhood Avg Cost": 0.0`;
+- `true_break_even` became `max(0, 0 - divs/shares) = 0`, so
+  `_generate_robinhood_advice` printed a fabricated **"Up 0.00%"**;
+- a NaN dividend total also gave break-even 0, because `max(0.0, nan)` is
+  `0.0` in Python (a quirk `tests/test_dto_boundary_contracts.py` had pinned);
+- the HTML report read the unknown cost as 0, so its derived unrealized P&L
+  was the whole market value. An unpriced holding (price 0 stand-in) likewise
+  showed its whole cost basis as a loss.
+
+Fix:
+- `RobinhoodPositionDTO.average_cost` / `total_dividends` are
+  `Optional[float]` (`None` for an explicit `None`, NaN/inf or unparseable).
+  Omitting `total_dividends` still means "no dividends" (`0.0`).
+- `true_break_even` is `None` for an unknown cost; an unknown dividend total
+  means no dividend adjustment (the rule `engine/advisory.py` already uses).
+- `strategy_engine.py` writes NaN (JSON `null`) for those two columns and
+  advice that keeps the signal but says the return is unknown.
+- The HTML report derives unrealized P&L / % only from a known cost basis and
+  a real price; otherwise "—". An unknown dividend total renders "—".
+
+No trading decision reads these values: the DTO feeds only the four
+Robinhood display columns and the advice string (`is_held` reads
+`Robinhood Shares`, unchanged). Pinned by
+`tests/test_strategy_eval_display_honesty.py::test_held_position_with_unknown_cost_is_nan_not_zero`.
+
+Checked and left unchanged: `execution/queue_builder._build_risk_context`
+maps an unknown average cost (and unrealized P&L) to `0.0` in the queue's
+risk context. That is harmless: `PreTradeRiskGate` never reads
+`avg_entry_price`, and the queue skips `portfolio_heat` with the other
+account-level checks (`QUEUE_DEFERRED_CHECKS = ACCOUNT_LEVEL_CHECKS`), which
+the Agentic preflight runs against the live Agentic account.
+
+Still open: `r.get_dividends() or []` (above), and
+`data/robinhood_client.py::fetch_positions` (`float(... or 0.0)`), which has
+no production caller.
+

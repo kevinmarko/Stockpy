@@ -543,6 +543,28 @@ class TestGenerateRobinhoodAdvice:
         adj = eng._generate_robinhood_advice("BUY", 100.0, self._pos(divs=50.0))
         assert flat != adj
 
+    @pytest.mark.parametrize(
+        "signal,expected",
+        [("BUY", "Accumulate more"), ("STRONG BUY", "Accumulate more"),
+         ("HOLD", "Maintain existing"), ("RISK REDUCE", "trimming")],
+    )
+    def test_unknown_cost_basis_states_no_return(self, signal, expected):
+        """An unknown average cost used to become 0.0, so break-even was 0 and
+        the advice printed a fabricated "Up 0.00%" (CONSTRAINT #4). The
+        signal's advice is kept; the return is said to be unknown."""
+        eng = _engine()
+        out = eng._generate_robinhood_advice(signal, 104.5, self._pos(avg=None))
+        assert expected.lower() in out.lower()
+        assert "unknown" in out.lower()
+        assert "%" not in out
+
+    def test_unknown_dividends_uses_plain_cost(self):
+        eng = _engine()
+        unknown = eng._generate_robinhood_advice("BUY", 110.0, self._pos(avg=100.0, divs=None))
+        zero = eng._generate_robinhood_advice("BUY", 110.0, self._pos(avg=100.0, divs=0.0))
+        assert unknown == zero
+        assert "10.00%" in unknown
+
 
 # ===========================================================================
 # 6. The options overlay is gone (options desk left core, 2026-09, step 3d)
