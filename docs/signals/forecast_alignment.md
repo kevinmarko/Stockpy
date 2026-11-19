@@ -27,9 +27,9 @@ have different strengths:
 
 | Model | Strength | Weakness |
 |-------|----------|----------|
-| **ARIMA** | Linear trend extrapolation, well-calibrated for mean-reverting series | Misses regime changes |
-| **Monte Carlo** | Captures skew and tail paths via structural drift μ − 0.5σ² | No conditional information |
-| **Holt-Winters** | Captures seasonality and trend damping | Slow to react to sudden moves |
+| **ARIMA** | Short-memory AR/MA dynamics around the last price (no drift term since 2026-11-19) | Misses regime changes |
+| **Monte Carlo** | Captures skew and tail paths; trailing log drift μ shrunk toward 0 (μ·max(0, 1−1/t²)); the point forecast is the lognormal mean, so it sits +0.5σ²h above the median | No conditional information |
+| **Holt-Winters** | Captures seasonality and trend damping; a trend is used only when AICc prefers it over level-only (since 2026-11-19) | Slow to react to sudden moves |
 | **CNN-LSTM** | Non-linear pattern recognition, multi-horizon | Lookahead-sensitive; must use strict train-only scaler |
 
 When all four agree on direction, the signal has cross-model consensus — a condition
@@ -137,7 +137,7 @@ evaluates a 5-year rolling ARIMA + Holt-Winters directional consensus proxy acro
 
 **Phase 3 Optimizations (2026-08):**
 1. **Market Trend Overlay (SPY > SMA-200):** Added SPY as a benchmark-only trend gate to prevent the linear
-   extrapolation models (ARIMA & Holt-Winters) from buying into sustained market-wide downtrends (e.g. 2022 bear market).
+   extrapolation models (ARIMA & Holt-Winters, as they were before 2026-11-19; re-validation pending) from buying into sustained market-wide downtrends (e.g. 2022 bear market).
 2. **Conviction Thresholding:** Filtered out weak forecast fluctuations (< 1.5% expected gain), gating low-conviction
    names to cash (0.0) and concentrating capital strictly on high-conviction projections.
 3. **Turnover Alignment:** Weekly rebalancing combined with conviction gating reduces churn; declared turnover in
