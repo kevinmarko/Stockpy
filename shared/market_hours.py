@@ -86,19 +86,31 @@ def is_us_market_open_now(now_utc: datetime) -> bool:
 
     value = _fmp_market_is_open()
     if value is None:
-        value = is_us_market_open(now_utc)
-        if value:
-            try:
-                import holidays
-
-                if now_utc.astimezone(_ET).date() in holidays.NYSE():
-                    value = False
-            except Exception as exc:  # noqa: BLE001 -- no calendar: fail closed
-                logger.warning("NYSE holiday calendar unavailable (%s); treating market as closed.", exc)
-                value = False
+        value = offline_us_market_open(now_utc)
     _MARKET_OPEN_CACHE["at"] = now_utc
     _MARKET_OPEN_CACHE["value"] = value
     return value
+
+
+def offline_us_market_open(now_utc: datetime) -> bool:
+    """:func:`is_us_market_open_now`'s no-network fallback: weekday 09:30-16:00
+    ET (:func:`is_us_market_open`) AND today is not an NYSE holiday
+    (``holidays.NYSE``). No early-close data (a half day reads open until
+    16:00). An unavailable holiday calendar reads as CLOSED (fail closed).
+    Never touches the network, so callers with a hard deadline can use it when
+    the FMP read is too slow.
+    """
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    if not is_us_market_open(now_utc):
+        return False
+    try:
+        import holidays
+
+        return now_utc.astimezone(_ET).date() not in holidays.NYSE()
+    except Exception as exc:  # noqa: BLE001 -- no calendar: fail closed
+        logger.warning("NYSE holiday calendar unavailable (%s); treating market as closed.", exc)
+        return False
 
 
 def reset_market_open_cache() -> None:

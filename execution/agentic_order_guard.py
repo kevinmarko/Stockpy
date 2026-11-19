@@ -35,20 +35,28 @@ other ``place_*`` / ``cancel_*`` /    allow                 deny ``order_tool_fo
 ====================================  ====================  ==========================
 
 ``place_equity_order`` during a running cycle is allowed only when ALL hold
-(each failure has its own stable reason code): the caller is not a subagent
-other than ``rh-trader`` (only checked when the hook input carries
-``agent_type``); ``cycle.json`` is readable and its ``mode`` is ``live``;
+(each failure has its own stable reason code): the caller is the ``rh-trader``
+subagent (hook input ``agent_type`` ``rh-trader`` or ``…:rh-trader``; a missing
+``agent_type`` is the top-level session, where the headless coordinator runs,
+and is denied ``not_trader_agent``); ``cycle.json`` is readable and its ``mode`` is ``live``;
 ``settings.ROBINHOOD_EXECUTION_MODE`` is ``live``; the hard kill switch is off;
 ``agentic_cycle.verify_queue`` is ``ok``; for a BUY, no soft halt
 (``verify_queue``'s ``soft_halt_active``, else the sentinel file; unreadable →
 deny); the input carries ``account_number``, ``symbol``, ``side``, ``type``,
-``quantity`` and ``ref_id`` and no ``dollar_amount`` / ``stop_price``; the
+``quantity`` and ``ref_id`` and no ``dollar_amount`` / ``stop_price``; its
+``account_number`` is the one account this run's account-scoped inputs
+(:data:`ACCOUNT_SCOPED_INPUTS`) were read from, taken from the captures of every
+such input ``agentic_inputs.assemble`` wrote and ``verify_assembled`` still
+re-derives (none, several, unverified → ``agentic_account_unknown``; another
+account → ``account_not_agentic``; account numbers are never logged); the
 run's ``preflight.json`` is for this cycle's queue with no run blockers and has
 a ``passed: true`` verdict whose ``make_ref_id(client_order_id)`` equals
 ``ref_id``; symbol and side match it; ``quantity`` is positive and at most the
 verdict's ``qty``; a limit verdict needs ``type: limit`` with a BUY limit at or
 below (SELL: at or above) the verdict's ``limit_price``, a market verdict needs
-``type: market``; the US market is open (``is_us_market_open_now``); and today's
+``type: market``; the US market is open (``is_us_market_open_now`` within
+:data:`MARKET_CHECK_BUDGET_S`, else the network-free NYSE calendar
+``offline_us_market_open``; both failing → ``market_hours_unavailable``); and today's
 dedup key for symbol + side (and this ``ref_id``) is not in the placed ledger,
 read with ``read_placed_ledger_checked`` (an error → deny). Any exception inside
 the guard denies an in-scope tool (``guard_error: ...``).
@@ -58,18 +66,21 @@ What it does NOT cover (stated limits):
 * With no running cycle every call is allowed: an attended ``/rh-execute``
   session keeps the skill's in-chat confirmation / phone-approval flow, and this
   guard adds nothing there. A cycle whose ``cycle.json`` is older than
-  ``agentic_inputs.MAX_RUNNING_AGE`` counts as not running, and an unreadable
-  ``agentic/`` folder reads as "no cycle" (``running_run_dir`` never raises).
+  ``agentic_inputs.MAX_RUNNING_AGE`` counts as not running. An ``agentic/``
+  folder that exists but can't be listed, or a recent run's ``cycle.json`` that
+  can't be read, denies every in-scope tool (``cycle_state_unknown``) rather
+  than reading as "no cycle".
 * While a cycle runs, the hook is project-wide: an operator's concurrent
-  attended placement is held to the same checks (it must match a passed
-  verdict of the running cycle), and an attended decline or cancel is denied
-  until the cycle ends.
-* It cannot tell the coordinator from ``rh-trader`` when the hook input has no
-  ``agent_type`` (the main conversation has none); the checks above are what
-  confine the coordinator. It does not check ``account_number`` against the
-  Agentic account, ``market_hours`` / ``time_in_force`` / ``tax_lots``, or
+  attended session can't place (it isn't the ``rh-trader`` subagent) and an
+  attended decline or cancel is denied until the cycle ends.
+* The account check trusts this run's assembled captures: an agent able to
+  write both ``inputs/raw/`` and the assemble manifest could still forge them.
+  It does not check ``market_hours`` / ``time_in_force`` / ``tax_lots``, or
   approval-path-vs-in-chat (that is the skill's ``review_equity_order`` step);
   Robinhood's own trade approval (the operator's tap) is still the final gate.
+  If the Risk Manager had to hand-write an account-scoped input (``assemble``
+  exited 2), the preflight still runs but every placement is denied
+  ``agentic_account_unknown``.
 * A Claude Code version without ``onFailure`` support lets a hook that cannot
   start through; the shell hook's own fail-closed paths still deny.
 
@@ -82,7 +93,7 @@ import argparse
 import json
 import math
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -92,6 +103,14 @@ GUARD_LOG_FILENAME = "order_guard.jsonl"
 GUARD_LOG_MAX_BYTES = 2_000_000
 TRADER_AGENT = "rh-trader"
 QTY_TOLERANCE = 1e-9
+#: The run's account-scoped inputs the Risk Manager assembles with
+#: ``--where account_number=<Agentic>``; the preflight's numbers come from them,
+#: so an order must go to the account they were read from.
+ACCOUNT_SCOPED_INPUTS = ("portfolio.json", "positions.json", "open_orders.json", "approvals.json")
+#: Budget for the FMP-backed market-hours read inside the hook (the shell hook
+#: kills the guard at 10 s). Past it the guard uses the network-free NYSE
+#: calendar check (``shared.market_hours.offline_us_market_open``).
+MARKET_CHECK_BUDGET_S = 4.0
 
 PLACE_EQUITY = "place_equity_order"
 
@@ -131,6 +150,9 @@ DENY_MARKET_UNKNOWN = "market_hours_unavailable"
 DENY_ALREADY_PLACED = "already_placed_today"
 DENY_LEDGER = "ledger_unreadable"
 DENY_GUARD_ERROR = "guard_error"
+DENY_ACCOUNT_UNKNOWN = "agentic_account_unknown"
+DENY_ACCOUNT = "account_not_agentic"
+DENY_CYCLE_STATE_UNKNOWN = "cycle_state_unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +242,119 @@ def _placed_records(out: Path) -> Tuple[Optional[list], Optional[str]]:
     return list(rs.read_placed_ledger(out)), None
 
 
+def _agentic_account(run_dir: Path) -> Tuple[Optional[str], str]:
+    """``(account, detail)``: the one account this run's account-scoped inputs were read from.
+
+    Only inputs ``agentic_inputs.assemble`` wrote and ``verify_assembled`` still
+    re-derives from the raw captures count; the account is each such file's
+    captured calls' ``tool_input.account_number`` (and any ``account_number=``
+    in its recorded ``--where``). ``account`` is None (with why) when no
+    verified input names one, a verified input mixes accounts or omits one, or
+    the inputs disagree.
+    """
+    from execution import agentic_inputs as ai
+    inputs = run_dir / ai.INPUTS_DIRNAME
+    try:
+        manifest = _read_json(inputs / ai.ASSEMBLED_MANIFEST_FILENAME)
+    except FileNotFoundError:
+        return None, "no assembled inputs (assemble manifest missing)"
+    if not isinstance(manifest, Mapping):
+        return None, "assemble manifest unreadable"
+    accounts: set = set()
+    used = []
+    for name in ACCOUNT_SCOPED_INPUTS:
+        entry = manifest.get(name)
+        if not isinstance(entry, Mapping):
+            continue
+        why = ai.verify_assembled(run_dir, name)
+        if why is not None:
+            return None, f"{name} {why}"
+        found: set = set()
+        for item in entry.get("where") or []:
+            key, sep, value = str(item).partition("=")
+            if sep and key.strip() == "account_number" and value.strip():
+                found.add(value.strip())
+        for seq in entry.get("seqs") or []:
+            raws = sorted((inputs / ai.RAW_DIRNAME).glob(f"{int(seq):04d}_*.json"))
+            if len(raws) != 1:
+                return None, f"{name}: raw capture {seq} not found once"
+            rec = _read_json(raws[0])
+            ti = rec.get("tool_input") if isinstance(rec, Mapping) else None
+            acct = _text(ti.get("account_number")) if isinstance(ti, Mapping) else None
+            if acct is None:
+                return None, f"{name}: capture {seq} names no account_number"
+            found.add(acct)
+        if len(found) != 1:
+            return None, f"{name} names {len(found)} accounts"
+        accounts |= found
+        used.append(name)
+    if not used:
+        return None, "no assembled account-scoped input (" + ", ".join(ACCOUNT_SCOPED_INPUTS) + ")"
+    if len(accounts) != 1:
+        return None, f"inputs disagree on the account ({len(accounts)} accounts)"
+    return next(iter(accounts)), ",".join(used)
+
+
+def _market_open(now: datetime) -> Tuple[Optional[bool], str]:
+    """``(open, source)``: the FMP-backed check within :data:`MARKET_CHECK_BUDGET_S`,
+    else the network-free NYSE calendar. ``open`` is None only when both fail."""
+    import threading
+
+    from shared import market_hours
+    box: Dict[str, Any] = {}
+
+    def _work() -> None:
+        try:
+            box["value"] = market_hours.is_us_market_open_now(now)
+        except BaseException as exc:  # noqa: BLE001 -- reported below
+            box["error"] = exc
+
+    worker = threading.Thread(target=_work, name="order-guard-market-hours", daemon=True)
+    worker.start()
+    worker.join(MARKET_CHECK_BUDGET_S)
+    if not worker.is_alive() and "value" in box:
+        return bool(box["value"]), "fmp_or_calendar"
+    try:
+        return bool(market_hours.offline_us_market_open(now)), "offline_calendar"
+    except Exception:  # noqa: BLE001
+        return None, "unavailable"
+
+
+def _running_cycle(out: Path, now: datetime) -> Tuple[Optional[Path], Optional[str]]:
+    """``(run_dir, None)`` for the running cycle (or ``(None, None)`` when none),
+    or ``(None, why)`` when that can't be told: the ``agentic/`` folder exists but
+    can't be listed, or a recent run's ``cycle.json`` exists but can't be read.
+    (``agentic_inputs.running_run_dir`` reads both cases as "no cycle".)
+    """
+    from execution import agentic_inputs as ai
+    root = out / "agentic"
+    if not root.exists():
+        return None, None
+    try:
+        names = sorted((p.name for p in root.iterdir() if ai._RUN_ID_RE.match(p.name)), reverse=True)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"agentic folder unlistable ({type(exc).__name__})"
+    for name in names[:ai.MAX_RUNS_SCANNED]:
+        try:
+            started = datetime.strptime(name, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        # The run id is the QUEUE's time, up to the 75-min staleness budget
+        # before the cycle's start; 2 h of slack keeps a running cycle in view.
+        if now - started > ai.MAX_RUNNING_AGE + timedelta(hours=2):
+            break   # newest first: every later name is older still
+        path = root / name / CYCLE_FILENAME
+        if not path.exists():
+            continue
+        try:
+            state = _read_json(path)
+        except Exception as exc:  # noqa: BLE001
+            return None, f"{name}/cycle.json unreadable ({type(exc).__name__})"
+        if not isinstance(state, Mapping):
+            return None, f"{name}/cycle.json is not an object"
+    return ai.running_run_dir(out, now=now), None
+
+
 def _soft_halt(vq: Mapping[str, Any], out: Path) -> Optional[bool]:
     """Soft-halt state: verify_queue's report, else the sentinel file. None = unreadable."""
     val = vq.get("soft_halt_active")
@@ -277,6 +412,13 @@ def _check_equity_placement(tool_input: Mapping[str, Any], *, run_dir: Path, out
         return _deny(DENY_INVALID_FIELD, f"quantity {tool_input['quantity']!r}")
     ref_id = str(tool_input["ref_id"]).strip()
 
+    # The order must go to the account the preflight's inputs were read from.
+    account, detail = _agentic_account(run_dir)
+    if account is None:
+        return _deny(DENY_ACCOUNT_UNKNOWN, detail)
+    if str(tool_input["account_number"]).strip() != account:
+        return _deny(DENY_ACCOUNT, f"order account is not the account this run's preflight read ({detail})")
+
     if side == "buy":
         halted = _soft_halt(vq, out)
         if halted is None:
@@ -333,13 +475,11 @@ def _check_equity_placement(tool_input: Mapping[str, Any], *, run_dir: Path, out
     elif order_type != "market":
         return _deny(DENY_ORDER_TYPE, f"market verdict, order type {order_type!r}")
 
-    from shared import market_hours
-    try:
-        is_open = market_hours.is_us_market_open_now(now)
-    except Exception as exc:  # noqa: BLE001
-        return _deny(DENY_MARKET_UNKNOWN, f"{type(exc).__name__}: {exc}")
+    is_open, source = _market_open(now)
+    if is_open is None:
+        return _deny(DENY_MARKET_UNKNOWN, source)
     if is_open is not True:
-        return _deny(DENY_MARKET_CLOSED)
+        return _deny(DENY_MARKET_CLOSED, source if source != "fmp_or_calendar" else "")
 
     records, err = _placed_records(out)
     if err is not None or records is None:
@@ -365,8 +505,9 @@ def _decide(tool_name: Any, tool_input: Any, *, output_dir: Optional[Any], now: 
         return True, ALLOW_OUT_OF_SCOPE, None
     now = now or _now()
     out = _resolve_output_dir(output_dir)
-    from execution.agentic_inputs import running_run_dir
-    run_dir = running_run_dir(out, now=now)
+    run_dir, unknown = _running_cycle(out, now)
+    if unknown is not None:
+        return (*_deny(DENY_CYCLE_STATE_UNKNOWN, unknown), None)
     if run_dir is None:
         return True, ALLOW_NO_CYCLE, None
     short = short_name(tool_name)
@@ -374,8 +515,14 @@ def _decide(tool_name: Any, tool_input: Any, *, output_dir: Optional[Any], now: 
         return (*_deny(DENY_DECLINE_IN_CYCLE, short), run_dir.name)
     if short != PLACE_EQUITY:
         return (*_deny(DENY_TOOL_IN_CYCLE, short), run_dir.name)
+    # Only the rh-trader subagent may place during a cycle. Claude Code sends
+    # agent_type "rh-trader" for it (measured 2026-11-18) and none for the
+    # top-level session, which is where the headless coordinator runs.
     agent = _text(agent_type)
-    if agent is not None and agent != TRADER_AGENT and not agent.endswith(":" + TRADER_AGENT):
+    if agent is None:
+        return (*_deny(DENY_NOT_TRADER, "no agent_type (top-level session, not the rh-trader subagent)"),
+                run_dir.name)
+    if agent != TRADER_AGENT and not agent.endswith(":" + TRADER_AGENT):
         return (*_deny(DENY_NOT_TRADER, agent), run_dir.name)
     if not isinstance(tool_input, Mapping):
         return (*_deny(DENY_MISSING_FIELD, "tool_input"), run_dir.name)
