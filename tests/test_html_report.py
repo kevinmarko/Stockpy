@@ -230,6 +230,36 @@ class TestRobustness:
         assert "$4,000" in html          # 10 × 400 market value
         assert "+$1,000" in html         # (400 - 300) × 10 unrealized P&L
 
+    def test_unknown_cost_basis_is_dash_not_market_value_as_profit(self, tmp_path):
+        """An unknown average cost (NaN -> None) used to read as 0.0, so the
+        derived unrealized P&L was the whole market value (+$4,000) and the
+        P&L % 0.0 (CONSTRAINT #4). Now both are "—"."""
+        rows = [{
+            "Symbol": "MSFT",
+            "Action Signal": "HOLD",
+            "Robinhood Shares": 10.0,
+            "Robinhood Avg Cost": float("nan"),
+            "Robinhood Dividends": float("nan"),
+            "Robinhood Current Price": 400.0,
+        }]
+        html = _render(tmp_path, rows)
+        assert "$4,000" in html          # market value is still real
+        assert "+$4,000" not in html     # never the market value as profit
+        assert "+0.0%" not in html
+        assert "Dividends</div><div class=\"di-val\">—" in html
+        assert "$0.00" not in html
+
+    def test_unpriced_holding_never_shows_cost_basis_as_loss(self, tmp_path):
+        rows = [{
+            "Symbol": "MSFT",
+            "Action Signal": "HOLD",
+            "Robinhood Shares": 10.0,
+            "Robinhood Avg Cost": 300.0,
+            # no price -> 0 stand-in; deriving would print -$3,000
+        }]
+        html = _render(tmp_path, rows)
+        assert "-$3,000" not in html
+
 
 # ---------------------------------------------------------------------------
 # No-secrets guard

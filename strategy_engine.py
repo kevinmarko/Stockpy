@@ -33,6 +33,13 @@ from sizing.position_sizer import size_position
 logger = logging.getLogger(__name__)
 
 
+def _nan_if_none(value: Optional[float]) -> float:
+    """An unknown (``None``) holdings value as NaN, so it reaches the dashboard
+    as null/"—" and ``float(...)`` downstream (pipeline/production_steps.py)
+    never sees ``None``."""
+    return float("nan") if value is None else float(value)
+
+
 def precomputed_context_fields() -> Tuple[str, ...]:
     """Names of the ``SignalContext`` fields a universe-wide
     ``global_registry.run_pre_compute()`` pass fills (everything except the
@@ -629,8 +636,10 @@ class StrategyEngine:
             # See ``apply_sell_side_range`` docstring for construction details.
             "sellRange": sell_side_range,
             "Robinhood Shares": robinhood_position.shares if robinhood_position else 0.0,
-            "Robinhood Avg Cost": robinhood_position.average_cost if robinhood_position else 0.0,
-            "Robinhood Dividends": robinhood_position.total_dividends if robinhood_position else 0.0,
+            # NaN (unknown -> JSON null) when the position's cost basis or
+            # dividend total is unknown; 0.0 only for a measured "no position".
+            "Robinhood Avg Cost": _nan_if_none(robinhood_position.average_cost) if robinhood_position else 0.0,
+            "Robinhood Dividends": _nan_if_none(robinhood_position.total_dividends) if robinhood_position else 0.0,
             "Robinhood Advice": self._generate_robinhood_advice(actionable_advice_signal, current_price, robinhood_position) if robinhood_position else "N/A",
             "Strategy Explainer Notes": "\n".join(verbose_notes)
         }
@@ -639,7 +648,17 @@ class StrategyEngine:
         """Generates contextual advice based on actual holdings."""
         if position.shares <= 0:
             return "No current position. Follow system signal for entry."
-            
+
+        if position.true_break_even is None:
+            # Unknown cost basis: keep the signal's advice, state no return
+            # (a fabricated "Up 0.00%" was printed here before).
+            if signal in ["STRONG BUY", "BUY"]:
+                return "Accumulate more. Cost basis unknown, so the return can't be measured."
+            elif signal == "HOLD":
+                return f"Maintain existing {position.shares} shares. Return unknown (no cost basis)."
+            else:
+                return f"Consider trimming {position.shares} shares. Return unknown (no cost basis)."
+
         unrealized_return = (current_price / position.true_break_even) - 1.0 if position.true_break_even > 0 else 0.0
         pct_str = f"{unrealized_return * 100:.2f}%"
         

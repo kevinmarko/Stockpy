@@ -811,23 +811,47 @@ class RobinhoodPositionDTO(BaseDTO):
     """
     Represents an open position and its accumulated dividend history from Robinhood.
     Used to adjust true break-even costs and provide holding-aware advice.
+
+    ``average_cost`` and ``total_dividends`` are ``None`` when unknown (an
+    explicit ``None``, or a NaN/inf/unparseable value), never a fabricated
+    ``0.0`` (CONSTRAINT #4): ``data/robinhood_portfolio.py``'s snapshot keeps
+    an unknown average cost or dividend total as ``None``, and this DTO used to
+    turn it back into a real-looking zero. Omitting ``total_dividends`` still
+    means "no dividends" (``0.0``). ``shares`` stays a float: the snapshot
+    always has a real quantity.
     """
-    def __init__(self, ticker: str, shares: float, average_cost: float, total_dividends: float = 0.0):
+    def __init__(self, ticker: str, shares: float, average_cost: Optional[float],
+                 total_dividends: Optional[float] = 0.0):
         self.ticker: str = ticker.upper().strip()
         self.shares: float = self._to_float(shares)
-        self.average_cost: float = self._to_float(average_cost)
-        self.total_dividends: float = self._to_float(total_dividends)
-        
+        self.average_cost: Optional[float] = self._finite_or_none(average_cost)
+        self.total_dividends: Optional[float] = self._finite_or_none(total_dividends)
+
+    @classmethod
+    def _finite_or_none(cls, value: Any) -> Optional[float]:
+        """``_to_float`` with ``None`` for missing/unparseable, and NaN/inf -> ``None``."""
+        v = cls._to_float(value, None)
+        return v if v is not None and math.isfinite(v) else None
+
     @property
-    def true_break_even(self) -> float:
-        """Returns the effective average cost after factoring in dividends received per share."""
-        if self.shares <= 0:
+    def true_break_even(self) -> Optional[float]:
+        """Effective average cost after dividends received per share.
+
+        ``None`` when the average cost is unknown. An unknown dividend total
+        means no dividend adjustment (the plain average cost), the same rule
+        ``engine/advisory.py`` applies -- never a break-even of 0.
+        """
+        if self.average_cost is None:
+            return None
+        if self.shares <= 0 or self.total_dividends is None:
             return self.average_cost
         divs_per_share = self.total_dividends / self.shares
         return max(0.0, self.average_cost - divs_per_share)
 
     def __repr__(self) -> str:
-        return f"<RobinhoodPositionDTO {self.ticker} - {self.shares} shares @ ${self.average_cost:.2f} (Divs: ${self.total_dividends:.2f})>"
+        cost = f"${self.average_cost:.2f}" if self.average_cost is not None else "unknown cost"
+        divs = f"${self.total_dividends:.2f}" if self.total_dividends is not None else "unknown"
+        return f"<RobinhoodPositionDTO {self.ticker} - {self.shares} shares @ {cost} (Divs: {divs})>"
 
 
 def test_dto_pipeline():
