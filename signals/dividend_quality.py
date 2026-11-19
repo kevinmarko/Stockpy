@@ -36,15 +36,7 @@ UNKNOWN_SUSTAINABILITY_EXPLANATION = (
 YIELD_NOT_REPORTED_EXPLANATION = "0pts: Dividend yield not reported"
 
 
-def _finite_or_nan(value) -> float:
-    """``float(value)`` when finite, else NaN (None/NaN/inf/unparseable/bool)."""
-    if value is None or isinstance(value, bool):
-        return float("nan")
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return float("nan")
-    return f if math.isfinite(f) else float("nan")
+from numeric_utils import finite_or_nan as _finite_or_nan  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _sustainability_flag(value) -> float:

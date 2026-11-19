@@ -174,17 +174,7 @@ class ValidationHistoryStore:
         return latest
 
 
-def _safe_float(value: Any) -> Optional[float]:
-    """Finite float, else ``None`` -- never a fabricated 0.0 (CONSTRAINT #4)."""
-    if value is None:
-        return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    import math
-
-    return f if math.isfinite(f) else None
+from numeric_utils import safe_float as _safe_float  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _row_to_dict(row: ValidationRun) -> Dict[str, Any]:

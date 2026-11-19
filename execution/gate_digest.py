@@ -82,15 +82,7 @@ def _num(text: Optional[str]) -> Optional[float]:
     return value if math.isfinite(value) else None
 
 
-def _safe_float(value: Any) -> Optional[float]:
-    """A finite float from a JSON value, else None (never 0.0 for missing)."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+from numeric_utils import finite_or_none as _safe_float  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 @dataclass

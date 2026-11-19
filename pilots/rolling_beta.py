@@ -66,13 +66,7 @@ def _clamp_window(window: Any) -> int:
     return max(_MIN_WINDOW, min(_MAX_WINDOW, w))
 
 
-def _finite_or_none(value: Any) -> Optional[float]:
-    """Coerce to a finite float, else ``None`` (NaN/inf → ``null``, CONSTRAINT #4)."""
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if f == f and f not in (float("inf"), float("-inf")) else None
+from numeric_utils import safe_float as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _empty_view(symbol: str, window: int, reason: str) -> Dict[str, Any]:

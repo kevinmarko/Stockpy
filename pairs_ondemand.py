@@ -30,7 +30,6 @@ raises.
 from __future__ import annotations
 
 import logging
-import math
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -77,13 +76,7 @@ SCAN_MIN_SYMBOLS = 2
 SCAN_MAX_SYMBOLS = 15
 
 
-def _finite_or_none(value: Any) -> Optional[float]:
-    """Coerce to a finite float, else ``None`` (CONSTRAINT #4: never NaN/inf)."""
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
+from numeric_utils import safe_float as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _signal_label(position: Any, z: Any, rolling_p: Any) -> str:

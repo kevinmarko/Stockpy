@@ -28,27 +28,10 @@ from config import COLUMN_SCHEMA, get_internal_keys
 from settings import settings
 
 
-def _finite_or_none(v) -> Optional[float]:
-    """``float(v)`` when ``v`` is a measured finite number, else None.
-
-    The one finiteness rule for this module (``FundamentalDataDTO.is_reported``:
-    None/NaN/inf/bool and unparseable values are "not measured"; a bool is a
-    flag, not a measurement). ``_finite_or_nan`` wraps it for the indicator
-    reads, so the two cannot drift apart.
-    """
-    return float(v) if FundamentalDataDTO.is_reported(v) else None
+from numeric_utils import finite_or_none as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
-def _finite_or_nan(value) -> float:
-    """``float(value)`` when it is a finite number, else NaN.
-
-    For the latest-bar indicator reads below: a value pandas_ta could not
-    compute (too little history -> NaN, or a whole column of ``None`` when
-    the series is shorter than the window) is "not measured", never a
-    plausible-looking 0.0 / 50.0 (CONSTRAINT #4). Never raises.
-    """
-    f = _finite_or_none(value)
-    return float("nan") if f is None else f
+from numeric_utils import finite_or_nan as _finite_or_nan  # shared finite-number helper (one implementation; 2026-11-19)
 
 
 def _naive_datetime_index(index) -> Optional[pd.DatetimeIndex]:
