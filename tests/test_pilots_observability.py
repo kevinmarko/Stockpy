@@ -1703,7 +1703,8 @@ class TestObservabilityCountsNonOverlappingOutcomes:
         rows = []
         for j in range(20):
             ts = _iso(now - timedelta(days=5 + j))
-            rows.append(("AAPL", "arima", 30, ts, 100.0, 101.0, 1.0, ts))
+            rows.append(("AAPL", "arima", 30, ts, 100.0, 100.5, 0.25, ts))
+            rows.append(("AAPL", "monte_carlo", 30, ts, 100.0, 104.0, 16.0, ts))
         _make_forecast_db(db_path, rows)
 
         with mock.patch(
@@ -1716,10 +1717,17 @@ class TestObservabilityCountsNonOverlappingOutcomes:
                 window_days=90, min_obs=10,
             )
 
-        assert portfolio["n_by_model"] == {"arima": 1}
-        assert portfolio["skill_weights"] == {}
+        # 20 raw rows each would clear min_obs=10 and skill-weight arima far
+        # above monte_carlo; as ONE independent outcome each, neither is
+        # mature, so the blend cold-starts to equal weights.
+        assert portfolio["n_by_model"] == {"arima": 1, "monte_carlo": 1}
+        assert portfolio["skill_weights"] == {
+            "arima": pytest.approx(0.5), "monte_carlo": pytest.approx(0.5),
+        }
         row = by_symbol["rows"][0]
-        assert row["n_by_model"] == {"arima": 1}
-        assert row["skill_weights"] == {}
+        assert row["n_by_model"] == {"arima": 1, "monte_carlo": 1}
+        assert row["skill_weights"] == {
+            "arima": pytest.approx(0.5), "monte_carlo": pytest.approx(0.5),
+        }
         # Raw row counts are still reported as "completed".
-        assert portfolio["completed"] == 20
+        assert portfolio["completed"] == 40

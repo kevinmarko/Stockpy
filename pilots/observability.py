@@ -621,7 +621,7 @@ def _portfolio_forecast_stats(
                WHERE horizon_days   = ?
                  AND actual_price   IS NOT NULL
                  AND squared_error  IS NOT NULL
-                 AND forecast_ts    >= ?""",
+                 AND forecast_ts    >= ?""",  # nosec B608 -- only the fixed _forecast_day_expr column text is interpolated
             (horizon_days, skill_since_iso),
         ).fetchall()
         pending_row = conn.execute(
