@@ -124,6 +124,20 @@ class TestSymbolValueRefusal:
             _fmp_get("news/stock", {"symbols": "AAPL", "limit": 5})
         assert get.call_count == 1
 
+    def test_old_from_date_on_news_does_not_latch_news(self, fmp):
+        """Measured 2026-11-20: news/stock?from=2024-01-01 → 402 "value set for
+        'from'" while recent news on the same endpoint is 200. That one
+        history request used to switch company news off for the process."""
+        body = VIX_BODY.replace("'symbol'", "'from'")
+        with _get(_resp(402, text=body)):
+            with pytest.raises(FMPUnavailable, match="from value"):
+                _fmp_get("news/stock", {"symbols": "AAPL", "from": "2024-01-01", "limit": 50})
+        assert not is_endpoint_out_of_plan("news/stock")
+        assert "news/stock?from=2024-01-01" in fmp_client._fmp_dead_param_values
+        with _get(_resp(200, payload=[{"symbol": "AAPL", "title": "t"}])) as get:
+            _fmp_get("news/stock", {"symbols": "AAPL", "from": "2026-11-13", "limit": 50})
+        assert get.call_count == 1
+
     def test_value_refusal_is_not_written_to_the_plan_skips_file(self, fmp):
         """Entries in fmp_plan_skips.json mean "endpoint out of plan"
         (observability/data_health.py reads them that way)."""

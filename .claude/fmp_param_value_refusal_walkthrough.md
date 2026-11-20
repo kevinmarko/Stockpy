@@ -20,7 +20,7 @@ entitlement body; `_mark_param_value_dead` skips only `path?<param>=<value>` for
 each request; `reset_fmp_rate_limiter` clears it. Endpoint refusals are unchanged.
 
 ## Verification
-- `tests/test_fmp_client_param_value_refusal.py` (11) + `tests/test_fmp_client.py` +
+- `tests/test_fmp_client_param_value_refusal.py` (12 after the news case) + `tests/test_fmp_client.py` +
   `tests/test_fmp_client_key_redaction.py`: 139 passed.
 - `/verify`: ruff F821/F822/F823/E9 clean; `make ci` 15314 passed, 29 skipped, 0 failed.
 - Live on the Mac, patched module loaded from `/tmp` (checkout untouched): `^VIX` refused once
@@ -29,6 +29,7 @@ each request; `reset_fmp_rate_limiter` clears it. Endpoint refusals are unchange
 - `make local-ci`: lint, offline (15314 passed), coverage, slow, webapp typecheck/test/build, bandit, pip-audit PASS; ml-audit and ml-lookahead SKIPPED (no watched path changed).
 
 ## Not done / disclosed
-- The repeated `news/stock` latches in `fmp_plan_skips.json` are plausibly the same bug
-  (AAPL news returns 200 on this plan) but the refused request was not recorded; not confirmed.
+- (Confirmed after the PR opened) `news/stock` was the same bug: `from=2024-01-01` → 402 "value
+  set for 'from'" while recent news is 200; the old code latched company news for the process.
+  Covered by the same fix; test added.
 - A running daemon keeps the old behavior until it restarts (operator's call).

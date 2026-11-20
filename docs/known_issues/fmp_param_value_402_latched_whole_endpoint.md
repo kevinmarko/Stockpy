@@ -15,9 +15,14 @@ the rest of the process. Reproduced on the operator's Mac: after one `^VIX` bars
 AAPL were refused with zero network (`'historical-price-eod/dividend-adjusted' is out of plan;
 request skipped`) and `CompositeProvider` served them from yfinance; in a fresh process both came
 from FMP. In a long-lived daemon that is every later bar fetch until a restart, with only a
-fallback WARNING per symbol to show it. The same rule plausibly explains the repeated
-`news/stock` latches in `fmp_plan_skips.json` while `news/stock?symbols=AAPL` returns 200 on
-this plan (not confirmed: the refused request was not recorded).
+fallback WARNING per symbol to show it.
+
+The same rule latched **company news**: `news/stock?symbols=AAPL&from=2024-01-01` answers 402
+"Premium Query Parameter: … This value set for 'from' is not available …" while recent news on
+the same endpoint is 200 (measured 2026-11-20). One history request (e.g. a backfill or a long
+lookback) switched `news/stock` off for the process, which matches the repeated `news/stock`
+latches in `fmp_plan_skips.json`. (`page` above 100 is a 400 "Maxmium Query Parameter", which
+never latched.)
 
 At the time it was found the daemon (pid 39874) had not latched the bars endpoint; the only
 `dividend-adjusted` latches in `fmp_plan_skips.json` were the two reproduction processes.
