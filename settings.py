@@ -349,6 +349,42 @@ class Settings(BaseSettings):
             "closed). 0 = no cooldown."
         ),
     )
+    # 2026-11-20 (paper-losses write-up, Options 5 and 3): two more opt-in
+    # entry filters for the pipeline's own paper BUYs. Both default to today's
+    # exact behavior (off). execution/paper_entry_rules.py holds the logic;
+    # they change WHICH BUYs go, never a size, and never touch an exit.
+    PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS: int = Field(
+        default=0,
+        ge=0,
+        le=30,
+        description=(
+            "Paper ledger only, main_pipeline only: withhold a new BUY when the "
+            "symbol's next scheduled earnings date (earnings_events table, FMP) is "
+            "0..this many US/Eastern calendar days away -- the same window test as "
+            "the Agentic preflight. Fails closed: if the earnings table can't be "
+            "read, no new BUYs that cycle; a symbol with no stored earnings rows, "
+            "or rows fetched more than 72 h ago, is withheld "
+            "(earnings_date_unavailable). A fresh fetch with no upcoming date (ETFs) "
+            "is allowed. Needs FMP_EARNINGS_ENABLED (otherwise the table goes stale "
+            "and every BUY is withheld). Exits always run. Not validated by any "
+            "replay; measured forward on the paper ledger. 0 (default) = off, "
+            "today's behavior. Never applies to the Robinhood queue."
+        ),
+    )
+    PAPER_PIPELINE_MAX_RUNUP_20D: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        description=(
+            "Paper ledger only, main_pipeline only: withhold a new BUY when the "
+            "dashboard's 20-day run-up ROC_20 (Close[t-1] / Close[t-21] - 1) is "
+            "above this fraction (0.10 = +10%); a value equal to it passes. A "
+            "missing, NaN, non-numeric or infinite ROC_20 withholds the BUY "
+            "(runup_20d_unavailable), never read as 0. Exits always run. 0 "
+            "(default) = off, today's behavior. Never applies to the Robinhood queue."
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,
@@ -5242,6 +5278,41 @@ class Settings(BaseSettings):
             "throttle and re-dispatching the digest on every timer wake."
         )
     )
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _env_inline_comment_is_unset(cls, value, info: ValidationInfo):
+        """Treat a value that is only a ``#`` comment as unset (field default).
+
+        python-dotenv parses ``KEY=      # description`` as the value
+        ``'# description'`` (the whitespace before ``#`` is eaten by the ``=``
+        rule, so its inline-comment strip never fires). Without this guard
+        that comment text became the setting -- a garbage alert channel or
+        API id, or a ValidationError for a numeric key that crashed
+        ``Settings()`` at import. See
+        docs/known_issues/watchlist_env_inline_comment_hang.md.
+
+        A comment here is a stripped string that starts with a run of ``#``
+        followed by whitespace or the end of the string. ``#`` later in a
+        value (a URL fragment) is a value, and so is a token that merely
+        starts with ``#`` with no whitespace after it (a secret may), so
+        neither is touched. Declared after every other field validator so,
+        as a ``before`` validator, it runs first. The WARNING names the key
+        only, never the value (it may sit on a secret's line).
+        """
+        if not isinstance(value, str) or not re.match(r"#+(?:\s|$)", value.strip()):
+            return value
+        field_name = info.field_name or "?"
+        field = cls.model_fields.get(field_name)
+        if field is None or field.is_required():
+            return value
+        logger.warning(
+            "Setting %s holds only an inline '#' comment (a `KEY=   # note` line in "
+            ".env or the environment); treating it as unset and using the field "
+            "default. Put the comment on its own line above the key.",
+            field_name,
+        )
+        return field.get_default(call_default_factory=True)
 
     @model_validator(mode="after")
     def _derive_local_data_root_paths(self) -> "Settings":

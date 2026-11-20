@@ -128,33 +128,33 @@ class TestMacroDataNullabilityMirror:
         assert not math.isnan(value)
         assert value == 0.0
 
-    def test_sahm_rule_indicator_none_is_not_coerced_and_crashes_downstream(self):
-        """DOCUMENTED GAP (verified by direct execution): unlike its four
-        sibling macro fields above, sahm_rule_indicator is assigned directly
-        in MacroEconomicDTO.__init__ (`self.sahm_rule_indicator =
-        sahm_rule_indicator`) with NO _to_float() coercion. Construction
-        with sahm_rule_indicator=None does not raise, but the very next
-        access of market_regime/killSwitch/_rules_based_regime DOES --
-        `TypeError: '>=' not supported between instances of 'NoneType' and
-        'float'`. This is exactly the crash risk Gravity's MacroDataSchema
-        nullable=False assertion exists to catch, and it is NOT currently
-        guarded anywhere in the DTO layer. Pinned as current behavior, not
-        fixed here (a production fix would add sahm_rule_indicator to the
-        _to_float() coercions alongside its siblings)."""
+    @pytest.mark.parametrize("missing", [None, float("nan"), float("inf"), "N/A", "garbage"])
+    def test_missing_sahm_rule_indicator_fails_closed_without_raising(self, missing):
+        """Fixed 2026-11-20 (was pinned as a crash): sahm_rule_indicator used
+        to be assigned with NO coercion, so None made market_regime/killSwitch
+        raise `TypeError: '>=' not supported between 'NoneType' and 'float'`,
+        and NaN read as a benign "below threshold" Sahm (fail open). It now
+        goes through _to_float like its siblings; a missing or non-finite
+        reading is NaN and sets data_unavailable, so the macro gate fails
+        CLOSED (killSwitch True, regime RECESSION) instead of crashing."""
         dto = MacroEconomicDTO(
             yield_curve_10y_2y=0.5, high_yield_oas=2.0, inflation_rate=2.0,
-            sahm_rule_indicator=None,
+            sahm_rule_indicator=missing,
         )
-        assert dto.sahm_rule_indicator is None  # construction itself doesn't raise
+        assert math.isnan(dto.sahm_rule_indicator)
+        assert dto.data_unavailable is True
+        assert dto._rules_based_regime == "RECESSION"
+        assert dto.market_regime == "RECESSION"
+        assert dto.killSwitch is True
 
-        with pytest.raises(TypeError):
-            _ = dto._rules_based_regime
-
-        with pytest.raises(TypeError):
-            _ = dto.market_regime
-
-        with pytest.raises(TypeError):
-            _ = dto.killSwitch
+    def test_numeric_string_sahm_is_coerced_like_siblings(self):
+        dto = MacroEconomicDTO(
+            yield_curve_10y_2y=0.5, high_yield_oas=2.0, inflation_rate=2.0,
+            sahm_rule_indicator="0.1",
+        )
+        assert dto.sahm_rule_indicator == pytest.approx(0.1)
+        assert dto.data_unavailable is False
+        assert dto.killSwitch is False
 
     def test_realistic_sahm_rule_indicator_values_never_none(self):
         """Contrast case: every REAL call site in this codebase passes a

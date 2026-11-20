@@ -3308,6 +3308,15 @@ differences between variants. Replay BUY rate 38.5/day vs about 15-29 per live c
 no dividends. Full tables, windows and deltas: `docs/signals/regime_multiplier.md` -> Backtest
 Validation. Thresholds unchanged.
 
+**Post-result addendum (2026-11-20): run-up variants V0X / V3RX, not yet run.** Added to the family
+after the 7-variant result above existed: `paper_rules_v0x_hmm_raw_runup` (V0 + skip BUYs whose
+`ROC_20` > 0.10) and `paper_rules_v3rx_raw_caps_stop_runup` (V3R + the same). The 0.10 ceiling was
+fixed in the plan before that result was seen and is not fitted to the 23 live trades, but the
+variants are not pre-registered in the strict sense. The 7-trial PASS above stays the published
+verdict; the next run reports the 9-variant family (`n_trials = 9`, `effective_trials = 14`) as a
+second, stricter test. The earnings blackout is not replayed (no point-in-time scheduled-earnings
+source) and will be measured forward on the paper ledger. Detail: `docs/signals/regime_multiplier.md`.
+
 ## 2026-11-20 — Re-run after the twelve-month EDGAR period fix: `sector_quality_rank` still `deployable=True`
 
 Closes the 2026-11-18 PENDING entry. Same settings as the 2026-08-22 coverage-verified

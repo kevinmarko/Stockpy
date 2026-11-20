@@ -393,13 +393,17 @@ def _fetch_live_snapshot() -> AccountSnapshot:
     Workflow:
       0. Login (see below — differs depending on whether this process IS
          the isolated login worker).
-      1. robin_stocks.build_holdings() → per-symbol price + quantity + cost.
-      2. _fetch_dividend_records() (robin_stocks' dividends endpoint, walked
+      1. robin_stocks.load_portfolio_profile() → total equity (and the
+         held-securities market_value used in step 2);
+         robin_stocks.load_account_profile()   → buying power.
+         An empty response from either raises.
+      2. robin_stocks.build_holdings() → per-symbol price + quantity + cost.
+         Empty while market_value > 0: retried once, then raises.
+      3. _fetch_dividend_records() (robin_stocks' dividends endpoint, walked
          page by page; None when the read fails) → correlate paid/reinvested
          totals to symbols via instrument UUID extracted from the dividend
          URL. Unknown dividends are None, never $0.
-      3. robin_stocks.load_portfolio_profile() → total equity.
-      4. robin_stocks.load_account_profile()   → buying power.
+      4. Parse equity / buying power from the step-1 profiles.
       5. Build PortfolioPosition objects; isolate per-symbol failures.
       6. Return a fully populated AccountSnapshot.
 
@@ -442,9 +446,88 @@ def _fetch_live_snapshot() -> AccountSnapshot:
         )
 
     # ------------------------------------------------------------------ #
+    # Portfolio profile (equity) and account profile (buying power).
+    #
+    # robin_stocks 3.x exposes these at the top-level namespace:
+    #   r.load_portfolio_profile() → {"equity": "...", ...}
+    #   r.load_account_profile()   → {"buying_power": "...", ...}
+    # Fall back to allied fields when the primary field is absent
+    # (e.g. outside market hours the "equity" key may be 0 and
+    # "extended_hours_equity" carries the current value).
+    #
+    # robin_stocks' own request_get(..., dataType='indexzero') helper (what
+    # both of these call internally) does NOT raise on a non-200 response,
+    # a missing "results" key, or an empty "results" list — it swallows the
+    # failure and returns bare `None`. Left unchecked, the `or {}` below
+    # would silently turn that swallowed failure into an empty dict, and
+    # every field read from it would then fall through to a fabricated "0"
+    # (CONSTRAINT #4) with no indication anything went wrong — see
+    # docs/known_issues/robinhood_snapshot_fabricated_zero_on_swallowed_api_failure.md.
+    #
+    # A GENUINE response (success OR a real, brand-new empty account) is
+    # always a non-empty dict — Robinhood's own "indexzero" record always
+    # carries its full field set, with legitimately-zero values still
+    # present as real (non-missing) entries. So an EMPTY dict here is an
+    # unambiguous signal of a swallowed API failure, never a legitimate
+    # empty-account state — the right thing to do is raise and let the
+    # existing three-tier DB → JSON-cache → live fallback in
+    # fetch_account_snapshot() take over, exactly as it already does for
+    # any other live-fetch exception.
+    # ------------------------------------------------------------------ #
+    portfolio_profile: dict = r.load_portfolio_profile() or {}
+    account_profile: dict = r.load_account_profile() or {}
+
+    if not portfolio_profile:
+        raise RuntimeError(
+            "Robinhood load_portfolio_profile() returned an empty/malformed "
+            "response (auth failure, rate limit, or a transient error "
+            "swallowed internally by robin_stocks). Refusing to treat this "
+            "as a successful live fetch rather than fabricate a $0 equity "
+            "reading."
+        )
+    if not account_profile:
+        raise RuntimeError(
+            "Robinhood load_account_profile() returned an empty/malformed "
+            "response (auth failure, rate limit, or a transient error "
+            "swallowed internally by robin_stocks). Refusing to treat this "
+            "as a successful live fetch rather than fabricate a $0 buying "
+            "power reading."
+        )
+
+    # ------------------------------------------------------------------ #
     # Holdings — dict[symbol, {quantity, average_buy_price, price, ...}]
+    #
+    # build_holdings() returns {} both for an account that holds nothing
+    # and whenever one of its own internal calls (positions, or its own
+    # separate profile round-trips) fails ("Scenario B" in
+    # docs/known_issues/robinhood_snapshot_fabricated_zero_on_swallowed_api_failure.md).
+    # The portfolio profile's market_value (securities held, cash excluded)
+    # tells them apart: above 0 means the account holds stock, so {} is a
+    # failed read. Retry once, then raise into fetch_account_snapshot()'s
+    # DB -> JSON-cache fallback rather than persist a fabricated empty book
+    # (CONSTRAINT #4). An unknown market_value keeps the old behavior: {}
+    # cannot be told apart from a cash-only account then.
     # ------------------------------------------------------------------ #
     holdings: dict = r.build_holdings() or {}
+    if not holdings:
+        held_value = _opt_float(
+            portfolio_profile.get("market_value")
+            or portfolio_profile.get("extended_hours_market_value")
+        )
+        if held_value is not None and held_value > 0:
+            logger.warning(
+                "Robinhood build_holdings() returned no positions while the "
+                "portfolio profile reports $%.2f of securities held; retrying once.",
+                held_value,
+            )
+            holdings = r.build_holdings() or {}
+            if not holdings:
+                raise RuntimeError(
+                    "Robinhood build_holdings() returned no positions twice while "
+                    f"the portfolio profile reports ${held_value:.2f} of securities "
+                    "held (a failed read swallowed by robin_stocks). Refusing to "
+                    "record an empty book for an account that holds stock."
+                )
 
     # Map instrument UUID → symbol for dividend correlation.
     # robin_stocks stores the instrument UUID in holdings[sym]["id"].
@@ -504,55 +587,6 @@ def _fetch_live_snapshot() -> AccountSnapshot:
                 dividends_by_symbol[sym] = dividends_by_symbol.get(sym, 0.0) + amount
             if total_dividends is not None:
                 total_dividends += amount
-
-    # ------------------------------------------------------------------ #
-    # Portfolio profile (equity) and account profile (buying power).
-    #
-    # robin_stocks 3.x exposes these at the top-level namespace:
-    #   r.load_portfolio_profile() → {"equity": "...", ...}
-    #   r.load_account_profile()   → {"buying_power": "...", ...}
-    # Fall back to allied fields when the primary field is absent
-    # (e.g. outside market hours the "equity" key may be 0 and
-    # "extended_hours_equity" carries the current value).
-    #
-    # robin_stocks' own request_get(..., dataType='indexzero') helper (what
-    # both of these call internally) does NOT raise on a non-200 response,
-    # a missing "results" key, or an empty "results" list — it swallows the
-    # failure and returns bare `None`. Left unchecked, the `or {}` below
-    # would silently turn that swallowed failure into an empty dict, and
-    # every field read from it would then fall through to a fabricated "0"
-    # (CONSTRAINT #4) with no indication anything went wrong — see
-    # docs/known_issues/robinhood_snapshot_fabricated_zero_on_swallowed_api_failure.md.
-    #
-    # A GENUINE response (success OR a real, brand-new empty account) is
-    # always a non-empty dict — Robinhood's own "indexzero" record always
-    # carries its full field set, with legitimately-zero values still
-    # present as real (non-missing) entries. So an EMPTY dict here is an
-    # unambiguous signal of a swallowed API failure, never a legitimate
-    # empty-account state — the right thing to do is raise and let the
-    # existing three-tier DB → JSON-cache → live fallback in
-    # fetch_account_snapshot() take over, exactly as it already does for
-    # any other live-fetch exception.
-    # ------------------------------------------------------------------ #
-    portfolio_profile: dict = r.load_portfolio_profile() or {}
-    account_profile: dict = r.load_account_profile() or {}
-
-    if not portfolio_profile:
-        raise RuntimeError(
-            "Robinhood load_portfolio_profile() returned an empty/malformed "
-            "response (auth failure, rate limit, or a transient error "
-            "swallowed internally by robin_stocks). Refusing to treat this "
-            "as a successful live fetch rather than fabricate a $0 equity "
-            "reading."
-        )
-    if not account_profile:
-        raise RuntimeError(
-            "Robinhood load_account_profile() returned an empty/malformed "
-            "response (auth failure, rate limit, or a transient error "
-            "swallowed internally by robin_stocks). Refusing to treat this "
-            "as a successful live fetch rather than fabricate a $0 buying "
-            "power reading."
-        )
 
     # The fallback order is unchanged (first present, non-empty field wins).
     # What changed: when NO field gives a number, the value is None (unknown),

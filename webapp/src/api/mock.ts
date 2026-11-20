@@ -4495,6 +4495,30 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
   },
   {
     group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",
+    type: "number",
+    value: 0,
+    default: 0,
+    min: 0,
+    max: 30,
+    step: 1,
+    description:
+      "Paper ledger only: withhold a main_pipeline BUY when the next scheduled earnings date is 0..N US/Eastern days away. Fails closed on an unreadable or stale (> 72 h) earnings table. Needs FMP_EARNINGS_ENABLED. 0 = off.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_MAX_RUNUP_20D",
+    type: "number",
+    value: 0.0,
+    default: 0.0,
+    min: 0,
+    max: 2,
+    step: 0.01,
+    description:
+      "Paper ledger only: withhold a main_pipeline BUY whose 20-day run-up (ROC_20) is above this fraction; a missing or NaN ROC_20 is withheld too. 0 = off.",
+  },
+  {
+    group: "Write & Execution Gates",
     key: "META_LABELING_BACKFILL_BRIDGE_ENABLED",
     type: "boolean",
     value: false,

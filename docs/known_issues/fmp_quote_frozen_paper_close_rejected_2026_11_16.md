@@ -2,7 +2,7 @@
 
 **Status:** Fixed (PR #1174, merged 2026-11-16) behind an opt-in flag (`PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED`, code default off). The runtime-flags store has it `true`
 since 2026-11-16 20:14Z ("operator approved 2026-11-16: 'turn both on'"), and the daemon has run on the code since the 2026-11-19 13:21 ET restart.
-The paper-marking gap below is disclosed, not fixed.
+The paper-marking gap below was fixed 2026-11-20 (see "Fixed 2026-11-20: paper marking").
 
 ## What happened
 
@@ -56,10 +56,65 @@ covers the paper ledger only; the Robinhood queue never uses this broker.
 
 ## Not fixed (disclosed)
 
-- **Paper marking.** `PaperAccountStore` marks positions through `CompositeProvider` batch
+- ~~**Paper marking.** `PaperAccountStore` marks positions through `CompositeProvider` batch
   quotes, which still serve FMP's frozen $20.245 for ET as the mark. Unrealized P&L for ET
-  is therefore overstated until the position closes.
+  is therefore overstated until the position closes.~~ Fixed 2026-11-20, see below.
 - **Root cause at FMP.** The fallback works around the symbol-level freeze; it does not
   detect or report which other symbols FMP has stopped updating.
 
 Tests: `tests/test_fmp_paper_broker_stale_quote_fallback.py`.
+
+## Fixed 2026-11-20: paper marking
+
+`pilots/price_provider.py::get_latest_prices` (the quote seam behind
+`PaperAccountStore._resolve_position_prices` and
+`scripts/feature_freeze_status.py --live-quotes`) now drops a frozen quote. A
+quote is current when its own timestamp is at or after the 09:30 ET open of
+the most recent COMPLETED regular session
+(`shared/market_hours.py::last_completed_session_open`: weekends and
+`holidays.NYSE` skipped) less `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`. For a stale
+symbol:
+- with `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED` on, it is marked at
+  yfinance's latest 1-minute trade under the broker's rule (that bar's own
+  time within `PAPER_FILL_MAX_QUOTE_AGE_SECONDS`, so in practice only during
+  the session);
+- otherwise, or when that trade is not fresh, it is left out of the result:
+  price unknown, never the frozen price. A WARNING names the symbol and why.
+
+The stale decision and fallback lookup are cached per symbol for
+`MARKET_DATA_QUOTE_TTL_SECONDS`, so the 1 Hz risk stream does not refetch
+yfinance or repeat the WARNING every tick.
+
+**Why not the broker's plain 900 s bound.** The broker only fills during the
+session. A mark is also needed overnight, on weekends and holidays, and for a
+thin name before its first trade of the day, when the last trade of the latest
+session is the honest price. A plain 900 s bound would mark every position
+unknown every night. The session-based cutoff still catches ET (a month old)
+on the next day; the worst case it accepts is about one and a half sessions
+old. It uses no early-close data, so the cutoff is conservative on a half day.
+
+**What callers do with a missing symbol (unchanged contracts):**
+`PaperAccountStore._resolve_position_prices` values the position at cost basis
+and lists it in `last_unpriced_symbols`; `get_positions` then sets
+`PositionSnapshot.mark_is_estimated`. `PreTradeRiskGate`'s
+`max_position_size` and `portfolio_heat` checks fail closed for every BUY
+while any open position is estimated, and `main_orchestrator.py` does not
+record start-of-day equity from such a book. So when a held symbol's quote is
+frozen and no fresh yfinance trade is available (fallback flag off, or no bar
+today), the paper pipeline makes no new BUYs; SELLs and closes are unaffected.
+With the flag on (the live store since 2026-11-16) a frozen symbol gets a
+yfinance mark during the session, which is when `BrokerExecutionStep` trades.
+The ATR stop (`execution/paper_entry_rules.py`) prices off the dashboard
+`Price`, not this mark, so it is unaffected.
+`scripts/feature_freeze_status.py`'s live marks leave the symbol `None`.
+
+**Limits (disclosed).** FMP quotes with no `timestamp` field are stamped with
+the fetch time by `data/market_data.py::_fmp_quote_timestamp_to_datetime`, and
+yfinance `get_latest_quote` quotes always carry the fetch time, so neither can
+be detected as frozen here. The yfinance fallback mirrors
+`FMPPaperBroker._fresh_fallback_price`'s rule in a few lines (same settings,
+no copied thresholds) rather than importing the broker, which would break the
+`pilots/*` dependency-light guard.
+
+Tests: `tests/test_price_provider.py::TestGetLatestPricesDropsFrozenQuotes`,
+`tests/test_shared_market_hours.py::TestLastCompletedSessionOpen`.

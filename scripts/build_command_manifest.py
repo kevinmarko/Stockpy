@@ -117,6 +117,13 @@ def _fetch_strategy_registry(*, timeout: int = _STRATEGY_REGISTRY_TIMEOUT) -> li
     return _fetch_registry_via_subprocess(label="strategy_registry", child_code=child_code, timeout=timeout)
 
 
+#: Name prefix of the per-build temp directory holding the sentinel roots. It is
+#: random per build, so any trace of it in the written manifest would break the
+#: "byte-identical on every machine" property; tests/test_command_manifest_freshness.py
+#: scans the committed file for it.
+SENTINEL_DIR_PREFIX = "command_manifest_"
+
+
 def _sentinel_data_roots(base: Path) -> tuple[Path, Path]:
     """``(LOCAL_DATA_ROOT, OUTPUT_DIR)`` sentinel directories under ``base``.
 
@@ -154,7 +161,7 @@ def _path_roots(local_data_root: Path, output_dir: Path) -> list[tuple[Path, str
 def build_manifest() -> dict:
     commands: list[dict] = []
     dead_letters: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="command_manifest_") as tmp:
+    with tempfile.TemporaryDirectory(prefix=SENTINEL_DIR_PREFIX) as tmp:
         local_data_root, output_dir = _sentinel_data_roots(Path(tmp))
         child_env = {"LOCAL_DATA_ROOT": str(local_data_root), "OUTPUT_DIR": str(output_dir)}
         for t in TARGETS:

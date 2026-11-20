@@ -962,7 +962,12 @@ class TestFetchLiveSnapshotHoldingsAmbiguity:
     coming back empty."""
 
     def test_holdings_empty_but_profiles_well_formed_does_not_raise(self, monkeypatch) -> None:
-        """Reproduces Scenario B: build_holdings()'s own internal profile
+        """Still true when the profile carries NO market_value (as here):
+        without it an empty book cannot be told from a cash-only account.
+        With market_value > 0 this case now raises after one retry, see
+        TestFetchLiveSnapshotEmptyHoldingsWithMarketValue (2026-11-20).
+
+        Reproduces Scenario B: build_holdings()'s own internal profile
         round-trip transiently failed (returning {} from build_holdings()),
         but THIS module's later, separate direct profile calls succeeded
         with real values. Since the two profile dicts this module actually
@@ -999,6 +1004,104 @@ class TestFetchLiveSnapshotHoldingsAmbiguity:
         assert snap.positions == {}
         assert snap.total_equity == pytest.approx(0.0)
         assert snap.buying_power == pytest.approx(0.0)
+
+
+class TestFetchLiveSnapshotEmptyHoldingsWithMarketValue:
+    """Scenario B closed (2026-11-20): build_holdings() returns {} whenever
+    one of its own internal calls fails, which used to give a fabricated
+    empty book for an account that holds stock. The portfolio profile's
+    ``market_value`` (the value of the securities held, excluding cash)
+    tells the two apart: above 0 means the account holds something, so an
+    empty holdings dict is a failed read. It is retried once, then the live
+    fetch raises and fetch_account_snapshot()'s DB -> JSON-cache fallback
+    takes over, as for Scenario A."""
+
+    def _patch_holdings_sequence(self, monkeypatch, *results):
+        calls = []
+
+        def fake_build_holdings():
+            calls.append(1)
+            return results[min(len(calls), len(results)) - 1]
+
+        monkeypatch.setattr("data.robinhood_portfolio.r.build_holdings", fake_build_holdings)
+        return calls
+
+    def test_empty_holdings_with_market_value_raises_after_one_retry(self, monkeypatch) -> None:
+        _patch_robinhood(
+            monkeypatch,
+            holdings={},
+            dividends=[],
+            portfolio={"equity": "5500.00", "market_value": "5000.00"},
+            account={"buying_power": "500.00"},
+        )
+        calls = self._patch_holdings_sequence(monkeypatch, {}, {})
+        with pytest.raises(RuntimeError, match="build_holdings"):
+            _fetch_live_snapshot()
+        assert len(calls) == 2
+
+    def test_extended_hours_market_value_also_counts(self, monkeypatch) -> None:
+        _patch_robinhood(
+            monkeypatch,
+            holdings={},
+            dividends=[],
+            portfolio={"equity": "5500.00", "market_value": None,
+                       "extended_hours_market_value": "5000.00"},
+            account={"buying_power": "500.00"},
+        )
+        self._patch_holdings_sequence(monkeypatch, {}, {})
+        with pytest.raises(RuntimeError, match="build_holdings"):
+            _fetch_live_snapshot()
+
+    def test_retry_that_returns_holdings_is_used(self, monkeypatch) -> None:
+        _patch_robinhood(
+            monkeypatch,
+            dividends=[],
+            portfolio={"equity": "3900.00", "market_value": "3400.00"},
+            account={"buying_power": "500.00"},
+        )
+        calls = self._patch_holdings_sequence(monkeypatch, {}, _MOCK_HOLDINGS)
+        snap = _fetch_live_snapshot()
+        assert len(calls) == 2
+        assert set(snap.positions) == set(_MOCK_HOLDINGS)
+
+    def test_cash_only_account_is_not_a_failure(self, monkeypatch) -> None:
+        _patch_robinhood(
+            monkeypatch,
+            holdings={},
+            dividends=[],
+            portfolio={"equity": "50000.00", "market_value": "0.0000"},
+            account={"buying_power": "50000.00"},
+        )
+        calls = self._patch_holdings_sequence(monkeypatch, {})
+        snap = _fetch_live_snapshot()
+        assert snap.positions == {}
+        assert snap.total_equity == pytest.approx(50000.0)
+        assert len(calls) == 1
+
+    def test_public_fetch_falls_back_to_cache_not_an_empty_book(self, tmp_path, monkeypatch) -> None:
+        """End to end: the raise reaches fetch_account_snapshot()'s fallback,
+        which serves the last real snapshot instead of persisting {}."""
+        from unittest.mock import MagicMock
+
+        mock_store = MagicMock()
+        mock_store.latest_account_snapshot.return_value = None
+        monkeypatch.setattr("data.historical_store.HistoricalStore", lambda **kw: mock_store)
+        cache_file = tmp_path / "account_snapshot.json"
+        monkeypatch.setattr("data.robinhood_portfolio._CACHE_PATH", cache_file)
+        stale = _make_snapshot(age_hours=30.0)
+        cache_file.write_text(json.dumps(stale.to_dict()))
+        _patch_robinhood(
+            monkeypatch,
+            holdings={},
+            dividends=[],
+            portfolio={"equity": "5500.00", "market_value": "5000.00"},
+            account={"buying_power": "500.00"},
+        )
+        self._patch_holdings_sequence(monkeypatch, {}, {})
+        result = fetch_account_snapshot(max_age_hours=20.0, force=True)
+        assert set(result.positions) == {"AAPL"}
+        assert result.is_stale(max_age_hours=20.0)
+        mock_store.save_account_snapshot.assert_not_called()
 
 
 class TestLiveFetchExceptionFallbackChecksBothTiers:

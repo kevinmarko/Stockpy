@@ -20,7 +20,9 @@ Quote structure returned by `get_stock_quote`:
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+import threading
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +86,15 @@ def get_latest_prices(symbols: List[str]) -> Dict[str, float]:
     fabricated 0.0, so a caller can distinguish "no price available" (key
     absent) from a real price. A failure of the batch call itself degrades
     to an empty dict with a WARNING logged.
+
+    Frozen quotes are dropped too (fixed 2026-11-20): FMP can stop updating
+    one symbol's quote and keep serving the old price (ET, frozen from
+    2026-10-16). A quote stamped before :func:`_stale_quote_cutoff` is not
+    current. When ``settings.PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED`` is on
+    it is replaced by yfinance's latest 1-minute trade under the same rule
+    ``FMPPaperBroker`` fills with (that bar's own time within
+    ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``); otherwise, or when that trade is
+    not fresh, the symbol is left out (price unknown) and logged.
     """
     import math
 
@@ -99,16 +110,155 @@ def get_latest_prices(symbols: List[str]) -> Dict[str, float]:
         logger.warning(f"Failed to fetch batch quotes for {clean_symbols}: {e}")
         return {}
 
+    cutoff = _stale_quote_cutoff()
     prices: Dict[str, float] = {}
+    stale: Dict[str, str] = {}
     for sym, quote in (quotes or {}).items():
         try:
             price = float(getattr(quote, "price", None))
         except (TypeError, ValueError):
             continue
-        if math.isfinite(price) and price > 0.0:
-            prices[str(sym).strip().upper()] = price
+        if not (math.isfinite(price) and price > 0.0):
+            continue
+        key = str(sym).strip().upper()
+        reason = _quote_staleness(quote, cutoff)
+        if reason is not None:
+            stale[key] = reason
+            continue
+        prices[key] = price
+
+    for sym, reason in stale.items():
+        fallback = _fresh_fallback_mark(sym, reason)
+        if fallback is not None:
+            prices[sym] = fallback
 
     return prices
+
+
+def _now_utc() -> datetime:
+    """The current time (a seam for tests)."""
+    return datetime.now(timezone.utc)
+
+
+def _stale_quote_cutoff() -> Optional[datetime]:
+    """The oldest quote time still accepted as a current mark, or ``None``
+    when the check is off (``PAPER_FILL_MAX_QUOTE_AGE_SECONDS <= 0``, the same
+    switch that turns off ``FMPPaperBroker``'s fill check).
+
+    The cutoff is the open of the most recent COMPLETED regular session
+    (``shared.market_hours.last_completed_session_open``) less
+    ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``. It is looser than the broker's fill
+    rule (quote within that many seconds of now) on purpose: a mark is still
+    needed overnight, on weekends and holidays, and between the open and a
+    thin name's first trade, when the last trade of the latest session is the
+    honest price. A quote from before that session is a frozen feed, not a
+    quiet market. Worst case a mark is about one and a half sessions old.
+    """
+    from datetime import timedelta
+
+    from settings import settings
+    from shared.market_hours import last_completed_session_open
+
+    try:
+        max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
+    except (TypeError, ValueError):
+        max_age = 900.0
+    if max_age <= 0:
+        return None
+    session_open = last_completed_session_open(_now_utc())
+    if session_open is None:
+        return None
+    return session_open - timedelta(seconds=max_age)
+
+
+def _quote_staleness(quote: Any, cutoff: Optional[datetime]) -> Optional[str]:
+    """``None`` when ``quote`` is current, else why it is not. A quote with
+    no usable timestamp is not current (fail closed, as in the broker)."""
+    if cutoff is None:
+        return None
+    ts = getattr(quote, "timestamp", None)
+    if not isinstance(ts, datetime):
+        return "quote has no timestamp"
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    if ts < cutoff:
+        return f"quote is from {ts.isoformat(timespec='minutes')}, before {cutoff.isoformat(timespec='minutes')}"
+    return None
+
+
+# symbol -> (monotonic time, fallback price or None). Paper marking runs on a
+# 1 Hz risk stream, so a stale symbol's yfinance lookup (and its WARNING) is
+# repeated at most once per MARKET_DATA_QUOTE_TTL_SECONDS, not every tick.
+_STALE_FALLBACK_CACHE: Dict[str, Tuple[float, Optional[float]]] = {}
+_STALE_FALLBACK_LOCK = threading.Lock()
+
+
+def _reset_stale_quote_fallback_cache() -> None:
+    """Clear the stale-quote fallback cache (tests)."""
+    with _STALE_FALLBACK_LOCK:
+        _STALE_FALLBACK_CACHE.clear()
+
+
+def _fresh_fallback_mark(symbol: str, reason: str) -> Optional[float]:
+    """yfinance's latest trade for a symbol whose quote is stale, or ``None``.
+
+    Same rule as ``FMPPaperBroker._fresh_fallback_price``: only when
+    ``PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED``, and only when the latest
+    1-minute bar's OWN time is within ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``.
+    Never raises.
+    """
+    import time
+
+    from settings import settings
+
+    try:
+        ttl = float(getattr(settings, "MARKET_DATA_QUOTE_TTL_SECONDS", 60) or 0)
+    except (TypeError, ValueError):
+        ttl = 60.0
+    now_mono = time.monotonic()
+    with _STALE_FALLBACK_LOCK:
+        hit = _STALE_FALLBACK_CACHE.get(symbol)
+        if hit is not None and (now_mono - hit[0]) < ttl:
+            return hit[1]
+
+    price: Optional[float] = None
+    if not bool(getattr(settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", False)):
+        logger.warning(
+            "price_provider: dropping %s: %s; price unknown "
+            "(PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED is off)", symbol, reason,
+        )
+    else:
+        try:
+            max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
+            from data.market_data import YFinanceProvider
+
+            trade = YFinanceProvider().get_latest_trade(symbol)
+        except Exception as exc:  # noqa: BLE001 -- fail closed: price unknown
+            logger.warning("price_provider: yfinance fallback for %s failed: %s", symbol, exc)
+            trade = None
+        if trade is None:
+            logger.warning(
+                "price_provider: dropping %s: %s; yfinance has no trade today either; price unknown",
+                symbol, reason,
+            )
+        else:
+            fb_price, traded_at = trade
+            age = (_now_utc() - traded_at).total_seconds()
+            if max_age > 0 and age > max_age:
+                logger.warning(
+                    "price_provider: dropping %s: %s; yfinance's last trade is %.0fs old too "
+                    "(max %.0fs); price unknown", symbol, reason, age, max_age,
+                )
+            else:
+                price = float(fb_price)
+                logger.warning(
+                    "price_provider: %s: %s; marking at yfinance's last 1-minute trade %s "
+                    "(%.0fs old, PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED)",
+                    symbol, reason, price, age,
+                )
+    with _STALE_FALLBACK_LOCK:
+        _STALE_FALLBACK_CACHE[symbol] = (now_mono, price)
+    return price
 
 
 def get_current_price(symbol: str, fallback_price: Optional[float] = None) -> float:

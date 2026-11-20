@@ -2332,14 +2332,27 @@ def _apply_fmp_earnings(dashboard_df: pd.DataFrame, deadline: Optional[float] = 
             fresh_enough = age_hours is not None and age_hours < refresh_hours
 
             if not fresh_enough and not budget_exhausted:
-                rows = fetch_earnings_rows(sym)
+                rows = fetch_earnings_rows(sym, strict=True)
                 if rows:
                     store.upsert_earnings_events(rows)
-                else:
-                    # Persist a no-data sentinel so fresh_enough evaluates
-                    # True on subsequent cycles — prevents endlessly
-                    # re-fetching symbols with no earnings data.
+                elif rows is not None:
+                    # FMP answered and lists nothing: persist the no-data
+                    # sentinel so fresh_enough evaluates True on subsequent
+                    # cycles (prevents endlessly re-fetching symbols with no
+                    # earnings data).
                     store.mark_earnings_fetched(sym)
+                else:
+                    # The fetch FAILED (rows is None). Write nothing: a
+                    # sentinel here would claim "checked, none listed" for
+                    # an unchecked symbol (CONSTRAINT #4), and the paper
+                    # path's earnings blackout reads that sentinel as
+                    # "allowed". The symbol stays stale, so the blackout
+                    # withholds its BUY (fails closed) and the next cycle
+                    # retries the fetch.
+                    logger.info(
+                        "FMP earnings feed: fetch failed for %s; no sentinel written "
+                        "(retried next cycle).", sym,
+                    )
 
             # Trailing surprise: rules 1 + 2 -- event_date <= as_of AND a
             # non-null actual, BOTH filters, so a vendor bug populating an
