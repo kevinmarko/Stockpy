@@ -3270,6 +3270,20 @@ back to 2005, long-only, inflates absolute results (NONE most). Thresholds uncha
 2023-01..2025-11 ran end to end through `run_validations`. Its numbers are not recorded here on
 purpose.
 
+**Pre-registration addendum (2026-11-20, still no results).** Two variants were added before any
+`paper_rules_*` run existed: `paper_rules_v0x_hmm_raw_runup` (V0X = V0 + a 20-day run-up filter)
+and `paper_rules_v3rx_raw_caps_stop_runup` (V3RX = V3R + the same filter). They replay the live
+`PAPER_PIPELINE_MAX_RUNUP_20D` flag (default off). A BUY is skipped when the dashboard's `ROC_20`
+on the decision row is above 0.10. That value uses closes up to the day before, so it is causal. An
+equal value passes, and a NaN or infinite run-up skips the BUY as unavailable. 0.10 is a round
+convention fixed in advance. It was NOT fitted to the 23 live trades in
+`docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md`. The family is now nine
+variants (`n_trials = 9`). `effective_trials` is 14 (nine variants plus the five unused calibration
+cells), so every variant's DSR deflates for the two extra trials. The 12-trial figures above are
+superseded. The paper path's earnings blackout is not replayed: there is no point-in-time source
+of scheduled earnings dates back to 2005, so it is unvalidated and will be measured forward on
+the paper ledger.
+
 TODO after the real runs: the per-variant and family PBO / DSR / Sharpe / MaxDD table, the
-calibration grid, the deltas against V0, the window results, and the verdict (HMM vs N; honest
-FAIL if every variant fails).
+calibration grid, the deltas against V0, V0X vs V0 and V3RX vs V3R, the window results, and the
+verdict (HMM vs N; honest FAIL if every variant fails).

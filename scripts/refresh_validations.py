@@ -2699,16 +2699,20 @@ def _build_signal_replay_adapter(
 # (_signal_replay_panel, memoized per run) and, for the HMM variants, by the
 # point-in-time HMM series (validation/pit_hmm_regime.py).
 #
-# Seven PRE-REGISTERED variants (VARIANTS: V0, V1, V2, V3, V3R, N, NONE) are one
-# family. Each is registered on its own (per-variant Sharpe / MaxDD; its own
-# DSR is single-trial) AND as one combined entry, paper_rules_family, whose
-# strategy_fn returns all six as trials: the harness then counts n_trials=6,
+# Nine PRE-REGISTERED variants (VARIANTS: V0, V0X, V1, V2, V3, V3R, V3RX, N,
+# NONE) are one family. V0X / V3RX (V0 / V3R + a 20-day run-up ceiling of
+# 0.10, a round convention declared before any result existed, not fitted to
+# the 23 live trades) were added 2026-11-20, still before any run. Each is
+# registered on its own (per-variant Sharpe / MaxDD; its own DSR is
+# single-trial) AND as one combined entry, paper_rules_family, whose
+# strategy_fn returns all nine as trials: the harness then counts n_trials=9,
 # measures the Sharpe variance across them for the DSR and computes PBO
 # across them. The family entry's DSR/PBO is the multiple-testing-honest
 # verdict; a variant's own DSR is single-trial and its deployable flag is NOT
 # authoritative. The diagnostics also count V1's five unpicked calibration
-# cells as trials (effective_trials = 11) and report every variant's DSR
-# deflated for 11, plus which variant the harness selects for the family.
+# cells as trials (effective_trials = 14, prr.EFFECTIVE_TRIALS) and report
+# every variant's DSR deflated for 14, plus which variant the harness selects
+# for the family.
 #
 # Costs are charged per fill inside the simulator (TieredCostModel, as the
 # FMP paper broker charges the ledger), so every trial declares turnover=0.0
@@ -2737,7 +2741,7 @@ def _json_safe(value: Any) -> Any:
 
 
 def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional[Dict[str, Any]]:
-    """Replay all seven variants on one panel. Returns None when the window
+    """Replay all nine variants on one panel. Returns None when the window
     is too short for the score panel. When no grid cell passes the calibration
     test, V1/V2/V3 use the flag's shipped defaults and ``calibration_test``
     records the failure (never a hand-picked cell). A variant that raises gets
@@ -2771,6 +2775,11 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
         vol=pd.DataFrame(panel.vol_proxy).reindex(dates),
         atr=prr.compute_atr(panel.ohlcv, dates, tickers),
         sectors=dict(panel.sectors),
+        # V0X / V3RX's run-up: the live ROC_20 on each ticker's FULL close
+        # history (so the first decision dates after the warm-up trim are
+        # measured too), aligned to the decision dates. Causal: the value on
+        # decision row i reads closes up to day i-1 (compute_runup_20d).
+        runup_20d=prr.compute_runup_20d(closes[tickers], index=dates),
     )
 
     from settings import Settings as _Settings
@@ -2928,7 +2937,7 @@ def _delta(a: Any, b: Any) -> Optional[float]:
 
 def _paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional[Dict[str, Any]]:
     """:func:`_compute_paper_rules_family`, memoized in the same run scope as
-    the score panel (so seven registry entries simulate once)."""
+    the score panel (so the ten paper_rules_* registry entries simulate once)."""
     if _SIGNAL_REPLAY_PANEL_MEMO is None:
         return _compute_paper_rules_family(closes, cache=cache)
     with _SIGNAL_REPLAY_PANEL_LOCK:
@@ -2950,7 +2959,7 @@ def _paper_rules_strategy_fn(returns: Dict[str, pd.Series], diagnostics: Dict[st
 
 def _build_paper_rules_adapter(variant_key: Optional[str]) -> Callable:
     """Adapter for one variant (``variant_key`` in VARIANTS) or, with None, the
-    whole pre-registered family (all seven variants as trials)."""
+    whole pre-registered family (all nine variants as trials)."""
     from validation import paper_rules_replay as prr
 
     def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None):
@@ -2960,7 +2969,7 @@ def _build_paper_rules_adapter(variant_key: Optional[str]) -> Callable:
         keys = [variant_key] if variant_key is not None else list(prr.VARIANTS)
         missing = [bundle["errors"].get(k, f"{k}: not simulated") for k in keys if k not in bundle["sims"]]
         if missing:
-            # Never a partial family: its n_trials is pre-registered as seven.
+            # Never a partial family: its n_trials is pre-registered as nine.
             raise RuntimeError("; ".join(missing))
         returns = {prr.VARIANTS[k].strategy_id: bundle["sims"][k].returns for k in keys}
         idx = next(iter(returns.values())).index
@@ -4000,8 +4009,8 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     "lgbm_ranker": (_build_lgbm_ranker_adapter, 0.03, _XSEC_UNIVERSE_CAPPED),
     "pairs_trading": (_build_pairs_trading_adapter, 0.04, ["SPY", "XOM", "CVX"]),
     "aroon_trend": (_build_aroon_trend_adapter, 0.02, ["SPY"]),
-    # main_pipeline paper-rules replay (PR C): six pre-registered variants
-    # plus their combined family entry (paper_rules_family, n_trials=6). See
+    # main_pipeline paper-rules replay (PR C): nine pre-registered variants
+    # plus their combined family entry (paper_rules_family, n_trials=9). See
     # the "main_pipeline paper-rules replay" block above and
     # validation/paper_rules_replay.py. Same universe as
     # signal_replay_balanced_blend; the score panel is computed once per run.
@@ -4516,7 +4525,7 @@ def run_validations(
     workers = int(max_workers) if max_workers is not None else 1
     # One score panel (and one paper-rules simulation) per run, however many
     # registry entries read it (signal_replay_balanced_blend +
-    # the seven paper_rules_* entries).
+    # the ten paper_rules_* entries).
     with signal_replay_panel_memo():
         _run_strategy_workers(worker, strategies, workers, results)
     return results

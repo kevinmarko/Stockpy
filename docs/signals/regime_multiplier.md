@@ -112,13 +112,26 @@ agreement input:
 | V2 | `paper_rules_v2_caps` | V1 + 3 entries/day + 2 positions/sector |
 | V3 | `paper_rules_v3_caps_stop` | V2 + 2.5 x ATR14 stop, 5-day cooldown |
 | V3R | `paper_rules_v3r_raw_caps_stop` | V0 (raw HMM) + the same caps and stop: PR B's controls without the calibration flag |
+| V0X | `paper_rules_v0x_hmm_raw_runup` | V0 + skip a BUY whose 20-day run-up is above 0.10 (pre-registered 2026-11-20) |
+| V3RX | `paper_rules_v3rx_raw_caps_stop_runup` | V3R + the same run-up filter (pre-registered 2026-11-20) |
 | N | `paper_rules_naive_sma200_vix` | SPY > SMA200 and VIX < 25, multiplier 1.0 |
 | NONE | `paper_rules_no_regime` | no regime input |
-| family | `paper_rules_family` | all seven as trials (n_trials = 7) |
+| family | `paper_rules_family` | all nine as trials (n_trials = 9) |
+
+V0X and V3RX were added on 2026-11-20, before any `paper_rules_*` result existed, so they are still
+pre-registered. They replay the live `PAPER_PIPELINE_MAX_RUNUP_20D` filter (default 0, off). The
+run-up is the dashboard's `ROC_20` (`Close.shift(1) / Close.shift(21) - 1`) on the decision row,
+from closes up to the day before. An equal value passes. A NaN or infinite run-up skips the BUY as
+unavailable; it is never read as 0. The skips are counted as `skipped_runup` and
+`skipped_runup_unavailable`. The ceiling 0.10 is a round convention fixed in advance. It was NOT
+fitted to the 23 live trades in
+`docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md`. The live earnings
+blackout (`PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`) is not replayed: there is no point-in-time
+source of scheduled earnings dates back to 2005, so it stays unvalidated here.
 
 Read before citing any number:
-- **Authority.** Cite `paper_rules_family` (PBO/DSR across the seven, n_trials = 7) and the
-  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 12`: seven variants
+- **Authority.** Cite `paper_rules_family` (PBO/DSR across the nine, n_trials = 9) and the
+  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 14`: nine variants
   plus the five calibration cells searched but not used).
 - **Calibration test.** Read `calibration_test` first. If `passed` is false, V1/V2/V3 ran with the
   flag's shipped defaults (T = 1, k = 1, w = 0.5) and this section must say plainly that the
@@ -132,13 +145,15 @@ Read before citing any number:
   `validation/paper_rules_replay.py`. Harness `turnover` reads 0.0 (costs are per fill).
 
 TODO after the real runs:
-- PBO, DSR, net Sharpe and MaxDD per variant, plus the family entry's PBO/DSR and the 11-trial DSRs.
+- PBO, DSR, net Sharpe and MaxDD per variant, plus the family entry's PBO/DSR and the 14-trial DSRs.
 - V1-V3 headline numbers from 2025-01-01 (out of sample for the calibration choice) next to the
   full period.
 - The FRED-lag sensitivity (V0 and N at lag 0 / 1 / 2).
 - V1's whole calibration grid and `calibration_test` (passed, or failed with V1/V2/V3 on the shipped
   defaults T = 1, k = 1, w = 0.5).
 - V3R vs V0 (PR B's caps and stop alone) and V3 vs V2 (the stop on top of the calibrated caps).
+- V0X vs V0 and V3RX vs V3R (the run-up filter alone, and on top of the caps and stop), with each
+  variant's `skipped_runup` / `skipped_runup_unavailable` counts.
 - Deltas against V0: exposure, entries per day, regime flips per year, relabel rate, labels_ambiguous
   rate; and the 2018Q4, 2020-02..06, 2022 and 2025 windows (state coverage).
 - Verdict: if the HMM variants do not beat N, say so and recommend N or no veto. If every variant
