@@ -3,8 +3,9 @@
 **Status:** Fixed for the test-suite leak (#1107: the root `conftest.py` fixture, the writer
 backstop, and value-free audit provenance). **Fail-open fixed (2026-10-05, operator-approved):**
 `PUT /automation/execution-mode` now also writes the runtime-flags store and reports
-`quarantine_engaged`/`store_conflict` (see "Latent fail-open" below). **Still open:** the one-time
-cleanup of the two test-planted live store entries, which waits on operator sign-off.
+`quarantine_engaged`/`store_conflict` (see "Latent fail-open" below). **Done (2026-10-05, 17:00Z, actor
+"operator: remove test-planted entries"):** the one-time cleanup of the two test-planted live store entries
+(`ADVISORY_ONLY`, `SECTOR_HEAT_ENABLED`), recorded in `runtime_flags_audit.jsonl`.
 
 ## Symptom
 
@@ -80,7 +81,7 @@ fresh runtime-flags apply) and `webapp/src/screens/SettingsGeneral.test.tsx`. Ru
 CLAUDE.md now carries the rule that a `.env` write of a key must also update or clear that
 key's store override.
 
-The one-time removal of the two test-planted live entries still needs operator sign-off.
+The two test-planted live entries were removed on 2026-10-05 (operator-approved, see the audit log).
 
 ## Fix
 

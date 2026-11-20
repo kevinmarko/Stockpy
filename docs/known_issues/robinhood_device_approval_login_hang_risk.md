@@ -1,7 +1,9 @@
 # Known issue (mitigated by design): Robinhood device-approval login has no built-in timeout
 
-**Status (2026-08): mitigated by construction, not yet verified against a real Robinhood
-account.** Robinhood retired TOTP/SMS-code MFA in favor of a device-approval push
+**Status (2026-08): mitigated by construction. Updated 2026-11-20: the happy path and the 180 s
+deadline are now verified against the operator's real account (see "Update 2026-11-20"); the
+denied-vs-ignored question and the cold order-ingest budget below are still unverified.**
+Robinhood retired TOTP/SMS-code MFA in favor of a device-approval push
 notification (the operator taps "approve" in the Robinhood app). `robin_stocks >= 3.4`
 already implements the client side of this — omitting `mfa_code` from `login()` is what
 triggers it — but the library's own implementation of the wait has two structural hazards
@@ -50,6 +52,14 @@ the frozen `gui/panels/live_inventory.py` for watchlist discovery — is likewis
 the same marker and now always returns `False` outside the worker, since nothing routes it
 through the isolated flow. That degrades watchlist discovery to unavailable rather than
 hanging the Streamlit process.
+
+## Update 2026-11-20: verified against the real account (from `~/.stockpy_local/logs/investyo.log*`)
+- The scheduled 08:40 ET login (`ROBINHOOD_SCHEDULED_LOGIN_ENABLED`) has logged "Scheduled Robinhood login ... succeeded" at least 15 times
+  across the rotated logs, the first on 2026-10-29 and the latest on 2026-11-19 (08:40:19, 18 s after the push was sent). So omitting `mfa_code`
+  does produce a real push for the real account and approving it completes the login inside the deadline.
+- The deadline fires instead of hanging: a live fetch on 2026-11-20 05:37 logged
+  "Robinhood login did not receive approval within 180s." (the push was not approved) and failed cleanly rather than blocking.
+- Still NOT verified: whether a *denied* approval is distinguishable from an *ignored* one, and whether a cold first order-history ingest fits the 60 s budget.
 
 ## What is, and isn't, verified
 

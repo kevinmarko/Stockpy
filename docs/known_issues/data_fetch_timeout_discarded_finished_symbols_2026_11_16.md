@@ -1,6 +1,7 @@
 # Data-fetch timeout discarded every finished symbol (2026-11-16)
 
-**Status:** Fixed behind an opt-in flag (`DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT`, default off).
+**Status:** Fixed (PR #1173, merged 2026-11-16) behind an opt-in flag (`DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT`, code default off). The runtime-flags store has it `true`
+since 2026-11-16 20:14Z ("operator approved 2026-11-16: 'turn both on'"), and the daemon has run on the code since the 2026-11-19 13:21 ET restart.
 
 ## What happened
 

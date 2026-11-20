@@ -1,6 +1,6 @@
 # HistoricalStore `schema_version=2` stamp drift and log flood
 
-**Status**: Code fix in PR (`fix-historical-store-schema-version-noise`). The live DB's stamp correction is **proposed and waits for operator approval**.
+**Status**: Fixed. Code fix merged as PR #1099 (2026-10-02). The live DB's stamp was corrected too: on 2026-11-20 it reads `schema_version = (1, 1, '2026-10-02T15:13:54.593Z')`, the exact shape of the update proposed below, applied before #1099 merged. The "Proposed live-DB correction" section is kept as the record of what was done.
 **Date found**: 2026-09-30. **Root-caused**: 2026-10-02.
 
 ## Symptom
@@ -72,7 +72,7 @@ only catches *literal* constructions inside test files, so it missed all of thes
    `test_bare_construction_never_resolves_to_live_db`). With the fixture
    disabled, the second one fails, and so do two contract-test checks.
 
-## Proposed live-DB correction (NOT executed; needs operator approval)
+## Live-DB correction (applied 2026-10-02; verified 2026-11-20)
 
 Back up first, then make a one-row update:
 

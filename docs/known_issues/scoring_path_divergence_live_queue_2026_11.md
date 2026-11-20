@@ -1,7 +1,7 @@
 # Known issue (2026-11-17): the live Robinhood queue scored with a different model than the paper pipeline
 
-**Status: fixed on branch (Phases 1–2, 2026-11-17); pending merge and a daemon
-restart (cutover 2026-11-17, `docs/RUNBOOK.md` §3.16).** Phase 1 fixed the
+**Status: fixed and live (Phase 0 PR #1182 and Phases 1–2 PR #1183, merged 2026-11-17;
+running since the 2026-11-19 13:21 ET daemon restart; cutover notes in `docs/RUNBOOK.md` §3.16).** Phase 1 fixed the
 live-queue inputs (reasons C, E, F, G, H in `strategy_engine.py`,
 `engine/advisory.py`, `pipeline/advisory_inputs.py`, `api/metrics_api.py`).
 Phase 2 fixed the paper pipeline's inputs (reasons A, A2, B, C1 in

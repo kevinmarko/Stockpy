@@ -1,7 +1,8 @@
 # Agentic review launcher hid a failed run (expired Claude Code login, 2026-11)
 
-**Status:** Fixed in code (2026-11-13). The operator still has to log Claude Code in again
-(`claude`, then `/login`) for the headless timers to work.
+**Status:** Fixed (PR #1152, merged 2026-11-13). The launcher now decides from `review.json`. On 2026-11-20 the Reviewer had recorded
+`OUTPUT_DIR/agentic/review/2026-11-19/review.json` (written 2026-11-19 16:41 local), so the Claude Code login the headless timers need is working
+again; if a day's review is missing, the launcher now alerts instead of passing silently (`claude`, then `/login` if that is the cause).
 
 ## Symptom
 The first burn-in day's 16:40 `com.investyo.rh-agentic-review` run exited 0 and wrote nothing:
