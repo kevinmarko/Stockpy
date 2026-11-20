@@ -1385,12 +1385,14 @@ class TestForecastSkill:
         assert set(body) == {
             "symbol", "horizon_days", "reliability_curve",
             "skill_weights", "error_by_model", "pending", "completed", "reason",
+            "matched_skill",
         }
         assert body["symbol"] == "AAPL"
         assert body["horizon_days"] == 30
         assert isinstance(body["reliability_curve"], list)
         assert isinstance(body["skill_weights"], dict)
         assert isinstance(body["error_by_model"], list)
+        assert isinstance(body["matched_skill"], dict)
 
 
 class TestSectorSelection:
