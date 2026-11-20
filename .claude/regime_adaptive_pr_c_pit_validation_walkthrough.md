@@ -1,7 +1,7 @@
 # Regime-adaptive PR C: point-in-time HMM series and the paper-rules replay (walkthrough)
 
 Plan: `/Users/kevinlee/.claude/plans/swift-purring-bubble.md`, section "PR C". Branch
-`regime-pit-validation`, on top of PR A (#1227). Real runs: checklist in
+`regime-pit-validation`, rebased on origin/main after PR A (#1227) and PR B (#1224) merged. Real runs: checklist in
 `.claude/regime_adaptive_pr_c_pit_validation_task.md`. No result numbers are recorded yet.
 
 ## What
@@ -62,8 +62,10 @@ Plan: `/Users/kevinlee/.claude/plans/swift-purring-bubble.md`, section "PR C". B
   `sha256("<fill date>|<SYMBOL>")`. Capped variants: weight desc, that hash, symbol (as PR B).
 - **Variants.** V0 raw; V1 calibrated; V2 = V1 + 3/day + 2/sector (UNKNOWN capped); V3 = V2 +
   2.5 x ATR14 stop (entry ATR, current ATR fallback), price-ratio guard 0.5-2.0, 5-calendar-day
-  cooldown; N = SPY > SMA200 and VIX < 25, multiplier 1; NONE. PR B's module is not on this
-  branch, so its constants are restated.
+  cooldown; N = SPY > SMA200 and VIX < 25, multiplier 1; NONE. PR B (#1224) is on main: the
+  sector buckets (`normalize_sector`, UNKNOWN) and the stop's 0.5-2.0 guard are imported from
+  `execution/paper_entry_rules.py`; the cap sizes, multiple and cooldown are this study's
+  pre-registered values; the tie-break builds PR B's exact `"<date>|<SYMBOL>"` key (pinned).
 - **V1 calibration (pre-registered, before any return is seen).** For each cell in T in {1, 5, 20} x
   k in {1, 5}, w = 0.5: bucket the readings whose forward 20-session window ends before 2025-01-01
   by risk score (edges 0, .2, .4, .6, .8, 1), mean forward SPY max drawdown per bucket with >= 20
@@ -108,7 +110,7 @@ unmodified code before the refactor (`IDENTICAL`).
 ## Tests (real output)
 
 - `tests/test_pit_hmm_regime.py`: 13 passed.
-- `tests/test_paper_rules_replay.py`: 38 passed.
+- `tests/test_paper_rules_replay.py`: 39 passed.
 - Existing, re-run one file at a time: `test_refresh_validations.py` 149 passed;
   `test_validation_signal_replay.py` 24; `test_refresh_validations_sahm_window_2026_11.py` 18;
   `test_command_manifest_freshness.py` 3; `test_build_command_manifest.py` 8;

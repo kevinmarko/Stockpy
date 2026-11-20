@@ -62,9 +62,12 @@ per sector (unknown sector is its own capped bucket); V3 = V2 + 2.5 x ATR14
 stop (entry ATR, current ATR as fallback; skipped when price/entry is outside
 0.5-2.0) with a 5-calendar-day re-entry cooldown after a stop; N = naive gate
 (SPY > SMA200 and VIX < 25, multiplier 1.0); NONE = no regime input at all.
-The entry-cap, sector-cap and stop mechanics mirror PR B
-(``paper-entry-discipline-atr-stop``), whose module is not on this branch, so
-its constants are restated here.
+The entry-cap, sector-cap and stop mechanics mirror PR B (#1224,
+``execution/paper_entry_rules.py``): the sector buckets and the stop's
+price-ratio guard are imported from it; the cap sizes (3, 2), the 2.5 multiple
+and the 5-day cooldown are this study's pre-registered values (PR B's settings
+default to off). ``neutral_tiebreak`` builds PR B's exact key
+(``"<date>|<SYMBOL>"``) from a session date instead of a wall-clock time.
 """
 
 from __future__ import annotations
@@ -85,15 +88,19 @@ logger = logging.getLogger(__name__)
 BUY_SCORE_THRESHOLD = 55.0
 RISK_REDUCE_THRESHOLD = 35.0
 
-# PR B (execution/paper_entry_rules.py on paper-entry-discipline-atr-stop).
+# PR B's live mechanics (execution/paper_entry_rules.py): one definition.
+from execution.paper_entry_rules import (  # noqa: E402,F401 -- UNKNOWN_SECTOR re-exported
+    STOP_MAX_PRICE_RATIO,
+    STOP_MIN_PRICE_RATIO,
+    UNKNOWN_SECTOR,
+    normalize_sector,
+)
+
+# This study's pre-registered values (the PR C brief; PR B's settings default off).
 ATR_STOP_MULTIPLE = 2.5
 STOP_REENTRY_COOLDOWN_DAYS = 5
-STOP_MIN_PRICE_RATIO = 0.5
-STOP_MAX_PRICE_RATIO = 2.0
 MAX_NEW_ENTRIES_PER_DAY = 3
 MAX_POSITIONS_PER_SECTOR = 2
-UNKNOWN_SECTOR = "UNKNOWN"
-_UNKNOWN_SECTOR_NAMES = {"", "n/a", "na", "none", "unknown", "nan", "null", "-"}
 
 # Naive reference gate (variant N): Faber (2007) SMA-200 plus a VIX ceiling.
 NAIVE_SMA_WINDOW = 200
@@ -146,16 +153,6 @@ VARIANTS: Dict[str, VariantSpec] = {
                         description="No regime gate; multiplier 1.0 (reference)"),
 }
 FAMILY_STRATEGY_ID = "paper_rules_family"
-
-
-def normalize_sector(raw: Any) -> str:
-    """Sector bucket; missing/blank/NaN is the capped ``UNKNOWN`` bucket."""
-    if raw is None or isinstance(raw, bool):
-        return UNKNOWN_SECTOR
-    if isinstance(raw, float) and not math.isfinite(raw):
-        return UNKNOWN_SECTOR
-    text = str(raw).strip()
-    return UNKNOWN_SECTOR if text.lower() in _UNKNOWN_SECTOR_NAMES else text
 
 
 def neutral_tiebreak(day: pd.Timestamp, symbol: str) -> str:

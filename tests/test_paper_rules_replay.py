@@ -193,10 +193,23 @@ class TestCaps:
         assert prr.neutral_tiebreak(d, "aapl") == prr.neutral_tiebreak(d, "AAPL")
         assert prr.neutral_tiebreak(d, "AAPL") != prr.neutral_tiebreak(d + pd.Timedelta(days=1), "AAPL")
 
-    def test_normalize_sector(self):
-        for raw in (None, float("nan"), "", " n/a ", "Unknown", True):
+    def test_sector_buckets_and_stop_guard_are_pr_bs_own(self):
+        from execution import paper_entry_rules as per
+
+        assert prr.normalize_sector is per.normalize_sector
+        assert (prr.STOP_MIN_PRICE_RATIO, prr.STOP_MAX_PRICE_RATIO) == (per.STOP_MIN_PRICE_RATIO,
+                                                                         per.STOP_MAX_PRICE_RATIO)
+        for raw in (None, float("nan"), "", "Unknown", True):
             assert prr.normalize_sector(raw) == prr.UNKNOWN_SECTOR
         assert prr.normalize_sector(" Energy ") == "Energy"
+
+    def test_tiebreak_key_matches_pr_b_for_the_same_et_date(self):
+        from datetime import datetime, timezone
+
+        from execution import paper_entry_rules as per
+
+        noon_et_in_utc = datetime(2024, 1, 2, 17, 0, tzinfo=timezone.utc)
+        assert prr.neutral_tiebreak(pd.Timestamp("2024-01-02"), "msft") == per.neutral_tiebreak("MSFT", noon_et_in_utc)
 
 
 class TestAtrStop:

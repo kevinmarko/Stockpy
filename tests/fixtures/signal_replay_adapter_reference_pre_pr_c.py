@@ -1,3 +1,4 @@
+# ruff: noqa: F821 -- exec'd with scripts.refresh_validations' globals (see below)
 # Verbatim copy (comments and docstring stripped) of
 # scripts/refresh_validations.py::_build_signal_replay_adapter as it stood
 # before PR C (commit e1f27ca5a), renamed _reference_build_signal_replay_adapter.
