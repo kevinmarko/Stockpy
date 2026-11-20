@@ -116,6 +116,35 @@ def test_revenue_minus_cost_falls_back_to_matching_annual_totals():
     assert out.loc["2023-10-25", "gross_profitability"] == pytest.approx(400 / 1200)
 
 
+ASC606 = "RevenueFromContractWithCustomerExcludingAssessedTax"
+FY22 = ("2022-01-01", "2022-12-31")
+
+
+def _fy(val):
+    return [_pt(*FY22, val, "2023-02-15", "10-K")]
+
+
+def test_asc606_revenue_tag_feeds_the_revenue_minus_cost_fallback():
+    # MPC / PBF shape: revenue tagged only under the ASC 606 concept.
+    out = _run(_facts(**{ASC606: _fy(1000)}, CostOfRevenue=_fy(700), Assets=ASSETS))
+    assert out.loc["2023-10-25", "gross_profitability"] == pytest.approx(300 / 1200)
+
+
+def test_total_revenues_tag_wins_a_tie_with_the_asc606_tag():
+    # Same period: ``Revenues`` (total revenue) is preferred over the
+    # contract-revenue subset.
+    out = _run(_facts(Revenues=_fy(1100), **{ASC606: _fy(1000)},
+                      CostOfGoodsAndServicesSold=_fy(700), Assets=ASSETS))
+    assert out.loc["2023-10-25", "gross_profitability"] == pytest.approx(400 / 1200)
+
+
+def test_total_costs_are_not_used_as_cost_of_revenue():
+    # XOM shape: revenue plus only ``CostsAndExpenses`` (total costs). Revenue
+    # minus total costs is operating profit, not gross profit -> NaN.
+    out = _run(_facts(Revenues=_fy(1000), CostsAndExpenses=_fy(900), Assets=ASSETS))
+    assert math.isnan(out.loc["2023-10-25", "gross_profitability"])
+
+
 def test_no_common_period_is_nan():
     ni = [_pt("2022-01-01", "2022-12-31", 100, "2023-02-15", "10-K")]
     cfo = [_pt("2021-01-01", "2021-12-31", 80, "2022-02-15", "10-K")]
@@ -162,5 +191,6 @@ def test_concept_tuple_covers_every_tag_the_ratios_read():
         "NetCashProvidedByUsedInOperatingActivities",
         "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
         "GrossProfit", "Revenues", "SalesRevenueNet",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
         "CostOfRevenue", "CostOfGoodsAndServicesSold",
     }
