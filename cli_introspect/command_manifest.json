@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-20T15:07:05.575097+00:00",
+  "generated_at": "2026-11-20T18:47:00.120298+00:00",
   "command_count": 16,
   "dead_letters": [],
   "commands": [
@@ -637,8 +637,8 @@
           "aliases": [
             "--output-dir"
           ],
-          "description": "Directory containing state_snapshot.json, dead_letter.json, history/. Default: ./output",
-          "default": "/Users/kevinlee/Stockpy-live/.claude/worktrees/agent-af2363feaa6d7e652/output",
+          "description": "Directory containing state_snapshot.json, dead_letter.json, history/. Default: settings.OUTPUT_DIR (<LOCAL_DATA_ROOT>/output unless overridden).",
+          "default": "/root/.stockpy_local/output",
           "choices": null,
           "required": false,
           "arg_kind": "optional",
@@ -673,8 +673,8 @@
           "aliases": [
             "--output-dir"
           ],
-          "description": "Directory containing decision_log.jsonl, heartbeat.txt, state_snapshot.json. Default: ./output",
-          "default": "/Users/kevinlee/Stockpy-live/.claude/worktrees/agent-af2363feaa6d7e652/output",
+          "description": "Directory containing decision_log.jsonl, heartbeat.txt, state_snapshot.json. Default: settings.OUTPUT_DIR (<LOCAL_DATA_ROOT>/output unless overridden).",
+          "default": "/root/.stockpy_local/output",
           "choices": null,
           "required": false,
           "arg_kind": "optional",

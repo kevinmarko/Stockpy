@@ -4,15 +4,16 @@ scripts/daily_briefing.py
 Daily morning digest for the InvestYo advisory platform.
 
 Reads the latest pipeline state and writes a compact Markdown briefing to
-``output/briefing_YYYY-MM-DD.md`` so the operator gets an at-a-glance view
+``<OUTPUT_DIR>/briefing_YYYY-MM-DD.md`` so the operator gets an at-a-glance view
 of the current market regime, the day's top advisory actions, what changed
 since yesterday, any symbols that failed to process, and a 30-day calibration
 score.
 
 Design
 ------
-*  **No live network calls** — reads only existing output files:
-   ``output/state_snapshot.json``, ``output/dead_letter.json``, the history
+*  **No live network calls** — reads only existing output files in
+   ``settings.OUTPUT_DIR`` (``<LOCAL_DATA_ROOT>/output`` by default):
+   ``state_snapshot.json``, ``dead_letter.json``, the history
    dir for snapshot diffs, and the SQLite database for calibration.
 *  **Dead-letter tolerant** (CONSTRAINT #6): every section is wrapped in
    try/except and degrades gracefully to "No data yet" — a missing file or
@@ -23,7 +24,7 @@ Design
 
 Usage
 -----
-    python -m scripts.daily_briefing                 # write to output/
+    python -m scripts.daily_briefing                 # write to settings.OUTPUT_DIR
     python -m scripts.daily_briefing --print         # also print to stdout
     python -m scripts.daily_briefing --output-dir /tmp/briefings
 
@@ -35,8 +36,8 @@ get the same digest after any daemon cycle, run::
 
     python -m scripts.daily_briefing --print
 
-(pass ``--output-dir`` when ``OUTPUT_DIR`` is not the repo's ``output/``, e.g. a
-``LOCAL_DATA_ROOT`` install).
+It reads and writes ``settings.OUTPUT_DIR`` by default -- the same directory the
+daemon writes -- so no ``--output-dir`` is needed on a ``LOCAL_DATA_ROOT`` install.
 """
 
 from __future__ import annotations
@@ -59,10 +60,24 @@ if str(_REPO_ROOT) not in sys.path:
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Paths — resolved lazily so the module imports cleanly without ``settings``
-# (important for test environments that lack all env-vars).
+# Default output directory -- the platform's real one, ``settings.OUTPUT_DIR``
+# (``<LOCAL_DATA_ROOT>/output`` by default), where the daemon writes
+# ``state_snapshot.json``, ``dead_letter.json`` and
+# ``history/``. Resolved at call time, never
+# the repo's ``output/`` (which a LOCAL_DATA_ROOT install never writes -- the
+# shared/dead_letter.py bug class, fixed there in #1231). ``settings`` is
+# imported lazily so this module stays import-light; if it cannot be imported
+# the fallback is CWD-relative ``./output`` (shared/dead_letter.py's). Never raises.
 # ---------------------------------------------------------------------------
-_DEFAULT_OUTPUT_DIR = _REPO_ROOT / "output"
+def _resolve_default_output_dir() -> Path:
+    """Return ``settings.OUTPUT_DIR`` (the directory the pipeline writes)."""
+    try:
+        from settings import settings  # local import -- keep this module light
+
+        return Path(settings.OUTPUT_DIR)
+    except Exception as exc:
+        logger.debug("daily_briefing: settings.OUTPUT_DIR unavailable (%s); using ./output", exc)
+        return Path("./output")
 
 
 # ===========================================================================
@@ -272,21 +287,22 @@ def _section_calibration() -> str:
 # Main assembler
 # ===========================================================================
 
-def generate_briefing(output_dir: Path = _DEFAULT_OUTPUT_DIR) -> str:
+def generate_briefing(output_dir: Optional[Path] = None) -> str:
     """Assemble the full daily briefing as a Markdown string.
 
     Parameters
     ----------
     output_dir:
         Directory containing ``state_snapshot.json``, ``dead_letter.json``,
-        and the ``history/`` subfolder.  Defaults to ``./output``.
+        and the ``history/`` subfolder.  Defaults to ``settings.OUTPUT_DIR``,
+        resolved now.
 
     Returns
     -------
     str
         Complete Markdown content — never raises (CONSTRAINT #6).
     """
-    output_dir = Path(output_dir)
+    output_dir = Path(output_dir) if output_dir is not None else _resolve_default_output_dir()
     today = date.today().isoformat()
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -316,14 +332,16 @@ def generate_briefing(output_dir: Path = _DEFAULT_OUTPUT_DIR) -> str:
     return "".join(sections)
 
 
-def write_briefing(output_dir: Path = _DEFAULT_OUTPUT_DIR) -> Path:
-    """Write the daily briefing to ``output/briefing_YYYY-MM-DD.md``.
+def write_briefing(output_dir: Optional[Path] = None) -> Path:
+    """Write the daily briefing to ``<output_dir>/briefing_YYYY-MM-DD.md``.
+
+    ``output_dir`` defaults to ``settings.OUTPUT_DIR``, resolved now.
 
     Returns the path of the written file.  Never raises — write failures are
     logged at ERROR level and the generated content is returned so callers can
     still print it (CONSTRAINT #6).
     """
-    output_dir = Path(output_dir)
+    output_dir = Path(output_dir) if output_dir is not None else _resolve_default_output_dir()
     content = generate_briefing(output_dir)
     today = date.today().isoformat()
     out_path = output_dir / f"briefing_{today}.md"
@@ -347,9 +365,9 @@ def main(argv: List[str] | None = None) -> int:
     )
     parser.add_argument(
         "--output-dir",
-        default=str(_DEFAULT_OUTPUT_DIR),
+        default=str(_resolve_default_output_dir()),
         help="Directory containing state_snapshot.json, dead_letter.json, history/. "
-             "Default: ./output",
+             "Default: settings.OUTPUT_DIR (<LOCAL_DATA_ROOT>/output unless overridden).",
     )
     parser.add_argument(
         "--print",

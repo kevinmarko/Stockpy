@@ -144,6 +144,21 @@ future caller) was. The old test pinned only the path's last two parts,
 `tests/test_dead_letter.py` pin the full writer path and a no-argument read of
 a file in `OUTPUT_DIR`, and both fail on the old code.
 
+**Update 2026-11-20: two scripts fixed.** `scripts/daily_briefing.py` and
+`scripts/track_record_status.py` both defaulted `--output-dir` (and their
+`generate_briefing`/`write_briefing`/`build_status` library defaults) to the
+repo's `output/`, so a plain run on a `LOCAL_DATA_ROOT` install read an empty or
+stale folder. The briefing it wrote also landed where the Reports screen
+(`pilots/reports.py`, which lists `briefing_*.md` from `settings.OUTPUT_DIR`)
+never looks, and `deploy/crontab.txt`'s daily-briefing line runs the script with
+no `--output-dir`. Both now resolve `settings.OUTPUT_DIR` at call time through
+`_resolve_default_output_dir()` (same pattern as `shared/dead_letter.py`:
+lazy `settings` import, `./output` fallback only if `settings` cannot be
+imported, never raises). Callers that pass a path
+(`scripts/step5_4_verify_cycle.py`, used by `make verify`) are unchanged. Tests:
+`tests/test_daily_briefing.py` and `TestDefaultOutputDir` in
+`tests/test_track_record_status.py`.
+
 ## Related
 
 - CLAUDE.md's `settings.LOCAL_DATA_ROOT` bullet — the migration this
