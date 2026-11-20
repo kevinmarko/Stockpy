@@ -614,7 +614,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:813",
+        "site": "data/historical_store.py:823",
         "via": []
       },
       {
@@ -778,7 +778,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:824",
+        "site": "data/historical_store.py:834",
         "via": []
       },
       {
@@ -787,7 +787,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:827",
+        "site": "data/historical_store.py:837",
         "via": []
       },
       {
@@ -1041,7 +1041,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:824",
+        "site": "data/historical_store.py:834",
         "via": []
       },
       {
@@ -1050,7 +1050,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:827",
+        "site": "data/historical_store.py:837",
         "via": []
       },
       {
@@ -1565,7 +1565,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2153",
+        "site": "data/market_data.py:2258",
         "via": []
       },
       {
@@ -1574,7 +1574,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2298",
+        "site": "data/market_data.py:2403",
         "via": []
       }
     ],
@@ -1612,7 +1612,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2154",
+        "site": "data/market_data.py:2259",
         "via": []
       },
       {
@@ -1621,7 +1621,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2299",
+        "site": "data/market_data.py:2404",
         "via": []
       }
     ],
@@ -1967,7 +1967,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:824",
+        "site": "data/historical_store.py:834",
         "via": []
       },
       {

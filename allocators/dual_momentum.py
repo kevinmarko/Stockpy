@@ -32,14 +32,28 @@ CONSTRAINTS
   (FMP first, yfinance only as that provider's logged fallback).
 - No iterrows() or inplace DataFrame mutation over price series.
 - Returns NaN, not a fabricated value, when history is insufficient.
-- The allocator produces a dict of {ticker: weight} whose weights sum to 1.0.
+- The allocator produces a dict of {ticker: weight} whose weights sum to 1.0,
+  or an EMPTY dict when no decision can be made (see "UNAVAILABLE" below).
+
+UNAVAILABLE IS NOT "SAFE ASSET"
+-------------------------------
+A proxy that ``price_data`` lacks (the pipeline's bars hold the universe plus
+SPY only, so VEU and BIL are usually absent) is fetched through
+``_provider_daily_bars``. When the 12-month return of the safe asset or of
+ANY risky asset still can't be computed, ``decide_detailed()`` returns
+``available=False`` with a reason naming the missing tickers and an empty
+allocation. Until 2026-11 this case returned ``{BIL: 1.0}``, a fabricated
+"go defensive" decision indistinguishable from the real one (and the rule
+read a missing T-bill return as 0.0%). The real safe-asset outcome --
+absolute momentum <= the safe asset's return -- is unchanged.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -60,6 +74,25 @@ def _provider_daily_bars(ticker: str, start: date, end: date) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
     return df
+
+
+@dataclass(frozen=True)
+class DualMomentumDecision:
+    """One Dual Momentum decision.
+
+    ``available`` False means NO decision could be made (missing data): the
+    ``allocation`` is empty and callers must skip anything that acts on it.
+    It is never the safe asset. ``reason`` explains the outcome
+    (``"absolute_momentum_negative"``, ``"relative_momentum_winner"``, or why
+    it is unavailable). ``missing_tickers`` lists proxies with no usable
+    12-month return. An available decision always has every proxy's return,
+    so it is empty then.
+    """
+
+    allocation: Dict[str, float]
+    available: bool
+    reason: str
+    missing_tickers: Tuple[str, ...] = field(default_factory=tuple)
 
 
 # ---------------------------------------------------------------------------
@@ -123,34 +156,62 @@ class DualMomentumAllocator:
         as_of_date : date
             The calendar date on which the allocation decision is made.
         price_data : dict[str, pd.DataFrame], optional
-            Pre-loaded OHLCV DataFrames keyed by ticker. Fetched if None.
+            Pre-loaded OHLCV DataFrames keyed by ticker. Fetched if None; a
+            proxy missing from it is fetched through the provider.
 
         Returns
         -------
         dict[str, float]
-            A weight dictionary summing to 1.0, e.g. ``{"SPY": 1.0}``.
+            A weight dictionary summing to 1.0, e.g. ``{"SPY": 1.0}``, or an
+            EMPTY dict when the decision is unavailable (missing data -- see
+            :meth:`decide_detailed` for the reason). Never a fabricated
+            safe-asset allocation.
         """
+        return self.decide_detailed(as_of_date, price_data).allocation
+
+    def decide_detailed(
+        self,
+        as_of_date: date,
+        price_data: Optional[Dict[str, pd.DataFrame]] = None,
+    ) -> DualMomentumDecision:
+        """Like :meth:`decide`, but returns a :class:`DualMomentumDecision`
+        that keeps "unavailable" (missing data, ``available=False``, reason
+        naming the missing tickers) distinct from the real safe-asset
+        outcome."""
         prices = self._get_close_series(as_of_date, price_data)
-        if prices is None:
-            logger.warning(
-                "DualMomentumAllocator: insufficient price data for %s; "
-                "defaulting to safe asset (%s).",
-                as_of_date,
-                self.safe_asset,
-            )
-            return {self.safe_asset: 1.0}
+        returns_12m = (
+            self._compute_lookback_returns(prices, as_of_date) if prices else None
+        ) or {}
+        missing = tuple(sorted(t for t in self._all_tickers if t not in returns_12m))
 
-        returns_12m = self._compute_lookback_returns(prices, as_of_date)
-        if returns_12m is None:
-            logger.warning(
-                "DualMomentumAllocator: could not compute 12M returns for %s; "
-                "defaulting to safe asset (%s).",
-                as_of_date,
-                self.safe_asset,
+        if self.safe_asset not in returns_12m:
+            reason = (
+                f"no 12-month return for the safe asset {self.safe_asset} "
+                f"(missing or insufficient history: {', '.join(missing)})"
             )
-            return {self.safe_asset: 1.0}
+            logger.warning(
+                "DualMomentumAllocator: decision UNAVAILABLE for %s -- %s.",
+                as_of_date, reason,
+            )
+            return DualMomentumDecision({}, False, reason, missing)
 
-        return self._apply_dual_momentum_rule(returns_12m)
+        missing_risky = [t for t in self.risky_assets if t not in returns_12m]
+        if missing_risky:
+            # Every risky return is required: deciding on a subset could pick
+            # the safe asset (and zero Kelly for ALL risky assets) only because
+            # the missing one was never compared.
+            reason = (
+                f"no 12-month return for risky asset(s) {', '.join(missing_risky)} "
+                f"(missing or insufficient history: {', '.join(missing)})"
+            )
+            logger.warning(
+                "DualMomentumAllocator: decision UNAVAILABLE for %s -- %s.",
+                as_of_date, reason,
+            )
+            return DualMomentumDecision({}, False, reason, missing)
+
+        allocation, reason = self._apply_dual_momentum_rule(returns_12m)
+        return DualMomentumDecision(allocation, True, reason, missing)
 
     def backtest(
         self,
@@ -189,7 +250,9 @@ class DualMomentumAllocator:
         rebalance_dates = self._monthly_eom_dates(start, end)
         records = []
         prev_date: Optional[date] = None
-        current_alloc: Dict[str, float] = {self.safe_asset: 1.0}
+        # No position until the first real decision: a month the allocator
+        # cannot decide (too little history) is not a month in the safe asset.
+        current_alloc: Dict[str, float] = {}
 
         for rebal_date in rebalance_dates:
             try:
@@ -200,8 +263,12 @@ class DualMomentumAllocator:
                     rebal_date, exc,
                 )
                 alloc = current_alloc
+            if not alloc:
+                # Unavailable: keep holding the last real decision (none yet
+                # -> no position, no record).
+                alloc = current_alloc
 
-            if prev_date is not None:
+            if prev_date is not None and current_alloc:
                 port_ret = self._portfolio_return(
                     current_alloc, close_series, prev_date, rebal_date
                 )
@@ -229,44 +296,37 @@ class DualMomentumAllocator:
         self,
         as_of_date: date,
         price_data: Optional[Dict[str, pd.DataFrame]],
-    ) -> Optional[Dict[str, pd.Series]]:
-        """Return {ticker: Close series up to as_of_date - 1 bday} or None."""
+    ) -> Dict[str, pd.Series]:
+        """Return ``{ticker: Close series up to as_of_date - 1 bday}`` for every
+        proxy with at least ``min_history_days`` bars by then (possibly empty).
+
+        A proxy that ``price_data`` lacks (or no ``price_data`` at all) is
+        fetched through ``_provider_daily_bars`` (FMP first, yfinance only as
+        its logged fallback); each ticker's fetch is isolated. Tickers that
+        still lack data are simply absent -- :meth:`decide_detailed` turns
+        that into an explicit "unavailable" decision.
+        """
         cutoff = pd.Timestamp(as_of_date) - pd.offsets.BDay(1)
-
-        if price_data is not None:
-            series: Dict[str, pd.Series] = {}
-            for ticker in self._all_tickers:
-                df = price_data.get(ticker)
-                if df is None or df.empty or "Close" not in df.columns:
-                    continue
-                s = df["Close"].sort_index()
-                # Normalise timezone so slicing works uniformly
-                if s.index.tz is not None:
-                    s.index = s.index.tz_localize(None)
-                s = s[s.index <= cutoff]
-                if len(s) >= self.min_history_days:
-                    series[ticker] = s
-            # Need at least one risky asset + safe to make a decision
-            return series if len(series) >= 2 else None
-
-        # No price_data: fetch the as_of_date window through the provider
-        # layer (FMP first, yfinance only as its logged fallback).
         fetch_start = as_of_date - timedelta(days=self.lookback_months * 31 + 60)
         result: Dict[str, pd.Series] = {}
         for ticker in self._all_tickers:
-            try:
-                df = _provider_daily_bars(ticker, fetch_start, as_of_date)
-                if df.empty or "Close" not in df.columns:
+            df = price_data.get(ticker) if price_data is not None else None
+            if df is None:
+                try:
+                    df = _provider_daily_bars(ticker, fetch_start, as_of_date)
+                except Exception as exc:  # noqa: BLE001 - per-ticker isolation
+                    logger.error("Failed to fetch %s: %s", ticker, exc)
                     continue
-                s = df["Close"].sort_index()
-                if s.index.tz is not None:
-                    s.index = s.index.tz_localize(None)
-                s = s[s.index <= cutoff]
-                if len(s) >= self.min_history_days:
-                    result[ticker] = s
-            except Exception as exc:
-                logger.error("Failed to fetch %s: %s", ticker, exc)
-        return result if len(result) >= 2 else None
+            if df is None or df.empty or "Close" not in df.columns:
+                continue
+            s = df["Close"].sort_index()
+            # Normalise timezone so slicing works uniformly
+            if getattr(s.index, "tz", None) is not None:
+                s.index = s.index.tz_localize(None)
+            s = s[s.index <= cutoff]
+            if len(s) >= self.min_history_days:
+                result[ticker] = s
+        return result
 
     def _fetch_history(self, start: date, end: date) -> Dict[str, pd.DataFrame]:
         """Batch-fetch full OHLCV history for backtesting (provider layer)."""
@@ -316,23 +376,26 @@ class DualMomentumAllocator:
 
     def _apply_dual_momentum_rule(
         self, returns_12m: Dict[str, float]
-    ) -> Dict[str, float]:
+    ) -> Tuple[Dict[str, float], str]:
         """
         Core Antonacci logic:
           Step 1 – Absolute momentum: best risky return vs. safe return.
           Step 2 – Relative momentum: which risky asset had the higher return?
+
+        Precondition (checked by :meth:`decide_detailed`): ``returns_12m``
+        holds the safe asset and at least one risky asset. A missing safe
+        return is never read as 0.0% -- it raises ``KeyError`` here.
+        Returns ``(allocation, reason)``.
         """
-        safe_ret = returns_12m.get(self.safe_asset, 0.0)
+        safe_ret = returns_12m[self.safe_asset]
 
         risky_rets = {
             t: returns_12m[t]
             for t in self.risky_assets
             if t in returns_12m
         }
-
         if not risky_rets:
-            logger.info("No risky asset return data – defaulting to safe asset.")
-            return {self.safe_asset: 1.0}
+            raise KeyError("no risky asset return (checked by decide_detailed)")
 
         best_risky_ticker = max(risky_rets, key=lambda t: risky_rets[t])
         best_risky_ret = risky_rets[best_risky_ticker]
@@ -343,14 +406,14 @@ class DualMomentumAllocator:
                 "Absolute momentum NEGATIVE (best risky=%.4f <= safe=%.4f) -> %s",
                 best_risky_ret, safe_ret, self.safe_asset,
             )
-            return {self.safe_asset: 1.0}
+            return {self.safe_asset: 1.0}, "absolute_momentum_negative"
 
         # Relative momentum filter
         logger.info(
             "Absolute momentum POSITIVE -> Relative winner: %s (%.4f)",
             best_risky_ticker, best_risky_ret,
         )
-        return {best_risky_ticker: 1.0}
+        return {best_risky_ticker: 1.0}, "relative_momentum_winner"
 
     @staticmethod
     def _monthly_eom_dates(start: date, end: date) -> List[date]:
