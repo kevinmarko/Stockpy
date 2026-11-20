@@ -90,11 +90,13 @@ from data.trends_store import (
     BATCH_COMPLETE,
     BATCH_FAILED,
     BATCH_PARTIAL,
+    RATE_LIMIT_REASON,
     batch_window_id,
+    is_rate_limited_reason,
 )
 
 
-def _record(store, term, batch_id, started, status=BATCH_COMPLETE, n_windows=2):
+def _record(store, term, batch_id, started, status=BATCH_COMPLETE, n_windows=2, reason=None):
     windows = []
     for i in range(n_windows):
         d0 = date(2026, 1, 1) + timedelta(days=60 * i)
@@ -105,7 +107,8 @@ def _record(store, term, batch_id, started, status=BATCH_COMPLETE, n_windows=2):
         batch_id=batch_id, query_term=term, started_at=started,
         finished_at=started + timedelta(minutes=1), windows_expected=n_windows,
         windows=windows if status != BATCH_FAILED else [],
-        status=status, reason=None if status == BATCH_COMPLETE else "test",
+        status=status,
+        reason=reason if reason is not None else (None if status == BATCH_COMPLETE else "test"),
     )
 
 
@@ -155,8 +158,38 @@ def test_last_attempts_reports_latest_attempt_and_latest_complete():
     _record(store, "ABR", "only_fail", t0, status=BATCH_FAILED)
 
     out = store.last_attempts()
-    assert out["AAL"] == {"attempt": t0 + timedelta(hours=2), "complete": t0}
-    assert out["ABR"] == {"attempt": t0, "complete": None}
+    assert out["AAL"] == {"attempt": t0 + timedelta(hours=2), "complete": t0, "rate_limited": False}
+    assert out["ABR"] == {"attempt": t0, "complete": None, "rate_limited": False}
+
+
+def test_last_attempts_flags_a_latest_attempt_cut_short_by_the_rate_limit():
+    """Only the LATEST attempt counts: an old 429 followed by a normal
+    attempt is not rate-limited any more."""
+    store = TrendsStore()
+    t0 = datetime(2026, 11, 19, 3, 0)
+    _record(store, "ARR", "arr_ok", t0 - timedelta(days=1))
+    _record(store, "ARR", "arr_429", t0, status=BATCH_FAILED, reason=RATE_LIMIT_REASON)
+    _record(store, "UPBD", "upbd_part", t0, status=BATCH_PARTIAL,
+            reason=f"4 of 6 windows returned; {RATE_LIMIT_REASON} opened")
+    _record(store, "GS", "gs_429", t0 - timedelta(hours=5), status=BATCH_FAILED, reason=RATE_LIMIT_REASON)
+    _record(store, "GS", "gs_ok", t0)
+    _record(store, "DEAD", "dead", t0, status=BATCH_FAILED,
+            reason="no data returned (or pytrends unavailable; see log)")
+
+    out = store.last_attempts()
+    assert out["ARR"]["rate_limited"] is True
+    assert out["ARR"]["complete"] == t0 - timedelta(days=1)
+    assert out["UPBD"]["rate_limited"] is True
+    assert out["GS"]["rate_limited"] is False
+    assert out["DEAD"]["rate_limited"] is False
+
+
+def test_is_rate_limited_reason():
+    assert is_rate_limited_reason(RATE_LIMIT_REASON)
+    assert is_rate_limited_reason(f"5 of 6 windows returned; {RATE_LIMIT_REASON} opened")
+    assert not is_rate_limited_reason("3 of 6 windows returned")
+    assert not is_rate_limited_reason(None)
+    assert not is_rate_limited_reason("")
 
 
 def test_save_stitched_series_replace_leaves_no_orphan_days():

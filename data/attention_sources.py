@@ -109,7 +109,9 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import statistics
+import threading
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
@@ -127,6 +129,41 @@ logger = logging.getLogger(__name__)
 # policy (https://meta.wikimedia.org/wiki/User-Agent_policy) -- a generic,
 # non-secret string, not fabricated data.
 _WIKIMEDIA_USER_AGENT = "InvestYo-QuantPlatform/1.0 (github.com/kevinmarko/stockpy)"
+
+# One module-level throttle for the Wikimedia host (a per-ticker loop issues
+# several requests per symbol; Wikimedia answers a burst with HTTP 429), plus a
+# bounded retry on 429 that honors Retry-After. Every request keeps its timeout.
+_WIKI_MIN_REQUEST_INTERVAL_SECONDS = 0.1
+_WIKI_MAX_429_RETRIES = 2
+_WIKI_DEFAULT_429_BACKOFF_SECONDS = 2.0
+_WIKI_MAX_RETRY_WAIT_SECONDS = 30.0
+_wiki_throttle_lock = threading.Lock()
+_wiki_last_request_time: float = 0.0
+
+
+def _wiki_throttle() -> None:
+    """Space consecutive Wikimedia requests at least the minimum interval apart."""
+    global _wiki_last_request_time
+    with _wiki_throttle_lock:
+        elapsed = time.monotonic() - _wiki_last_request_time
+        if elapsed < _WIKI_MIN_REQUEST_INTERVAL_SECONDS:
+            time.sleep(_WIKI_MIN_REQUEST_INTERVAL_SECONDS - elapsed)
+        _wiki_last_request_time = time.monotonic()
+
+
+def _wiki_retry_wait(resp: object, attempt: int) -> float:
+    """Seconds to wait before retrying a 429: the server's ``Retry-After``
+    (delta-seconds) when parseable, else exponential backoff; always capped."""
+    wait = _WIKI_DEFAULT_429_BACKOFF_SECONDS * (2 ** attempt)
+    try:
+        raw = resp.headers.get("Retry-After")  # type: ignore[attr-defined]
+        if raw:
+            wait = float(str(raw).strip())
+    except Exception:  # noqa: BLE001 -- fall back to the computed backoff
+        pass
+    if wait != wait or wait < 0:  # NaN / negative
+        wait = _WIKI_DEFAULT_429_BACKOFF_SECONDS
+    return min(wait, _WIKI_MAX_RETRY_WAIT_SECONDS)
 
 # "Recent" window for the abnormal-attention transform -- last N days'
 # average pageviews vs. the earlier baseline median.
@@ -192,9 +229,20 @@ class WikipediaPageviewsSource(AttentionSource):
                 start=start.strftime("%Y%m%d"),
                 end=end.strftime("%Y%m%d"),
             )
-            resp = requests.get(
-                url, headers={"User-Agent": _WIKIMEDIA_USER_AGENT}, timeout=10,
-            )
+            resp = None
+            for attempt in range(_WIKI_MAX_429_RETRIES + 1):
+                _wiki_throttle()
+                resp = requests.get(
+                    url, headers={"User-Agent": _WIKIMEDIA_USER_AGENT}, timeout=10,
+                )
+                if getattr(resp, "status_code", None) != 429 or attempt >= _WIKI_MAX_429_RETRIES:
+                    break
+                wait = _wiki_retry_wait(resp, attempt)
+                logger.info(
+                    "Wikimedia HTTP 429 for %r -- retrying in %.1fs (attempt %d/%d).",
+                    article_title, wait, attempt + 1, _WIKI_MAX_429_RETRIES,
+                )
+                time.sleep(wait)
             resp.raise_for_status()
             payload = resp.json()
             series: Dict[str, float] = {}
@@ -217,6 +265,24 @@ class WikipediaPageviewsSource(AttentionSource):
             return None
 
 
+_LEGAL_SUFFIX_RE = re.compile(
+    r"[\s,]+(?:corporation|corp|incorporated|inc|limited|ltd|plc|llc|l\.p|lp|co|company)\.?$",
+    re.IGNORECASE,
+)
+
+
+def _strip_legal_suffix(name: str) -> str:
+    """Strip trailing legal-form words (Corp., Inc., Ltd., PLC, ...) from a
+    company name, repeatedly ("Foo Co., Ltd." -> "Foo"). Conservative: only
+    trailing tokens, never "Holdings"/"Group"/"Financial" (real name words)."""
+    out = name.strip()
+    while True:
+        new = _LEGAL_SUFFIX_RE.sub("", out).strip(" ,")
+        if new == out or not new:
+            return new or out
+        out = new
+
+
 def resolve_article_title(symbol: str, company_name: Optional[str] = None) -> List[str]:
     """Ordered, best-effort list of candidate Wikipedia article titles for
     ``symbol`` -- SIMPLE by design, see module docstring. Try order:
@@ -225,6 +291,12 @@ def resolve_article_title(symbol: str, company_name: Optional[str] = None) -> Li
     2. ``company_name`` (if supplied and distinct/non-placeholder) -- the
        more reliable candidate in practice, tried second since it requires
        the caller to already have fundamentals for this symbol on hand.
+    3. ``company_name`` with trailing legal suffixes stripped ("Medallion
+       Financial Corp." -> "Medallion Financial"), because Wikipedia titles
+       rarely carry them. Tried LAST and only when at least two words remain:
+       a one-word remainder ("Apple") is too likely to be an unrelated article
+       (the fruit), and a wrong article's pageviews would be a fabricated
+       attention signal.
     """
     candidates: List[str] = []
     sym = (symbol or "").strip()
@@ -234,6 +306,9 @@ def resolve_article_title(symbol: str, company_name: Optional[str] = None) -> Li
         cleaned = str(company_name).strip()
         if cleaned and cleaned.upper() not in ("N/A", "UNKNOWN", "UNKNOWN ASSET") and cleaned != sym:
             candidates.append(cleaned)
+            stripped = _strip_legal_suffix(cleaned)
+            if stripped and stripped not in candidates and len(stripped.split()) >= 2:
+                candidates.append(stripped)
     return candidates
 
 
