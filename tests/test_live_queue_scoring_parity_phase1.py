@@ -437,7 +437,7 @@ def _overlay_ctx(tech_raw: Dict[str, pd.DataFrame], shared_context: Any):
     ctx = RunContext(
         force_account=False, started_at=pd.Timestamp("2026-11-17").to_pydatetime(),
         watchlist_file="watchlist.txt",
-        fetch_account_snapshot_fn=lambda *a, **k: None, build_universe_fn=lambda *a, **k: [],
+        fetch_account_snapshot_fn=lambda *a, **k: None,
         build_macro_dto_fn=lambda *a, **k: None, get_provider_fn=lambda *a, **k: None,
         fetch_bars_fn=lambda *a, **k: {}, build_context_extras_fn=lambda *a, **k: {},
         advisory_evaluate_fn=lambda *a, **k: None,

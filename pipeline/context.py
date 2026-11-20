@@ -36,10 +36,9 @@ class RunContext:
     watchlist_file: str
 
     # ── Injected dependencies ────────────────────────────────────────────────
-    # Bound from main.py's own module globals inside run_once() at call time
-    # (see module docstring); main_orchestrator.py now passes no-op stubs.
+    # main_orchestrator.py passes no-op stubs for these (the daemon steps
+    # build their inputs themselves).
     fetch_account_snapshot_fn: Callable[..., "AccountSnapshot"]
-    build_universe_fn: Callable[["AccountSnapshot"], List[str]]
     build_macro_dto_fn: Callable[[], "MacroEconomicDTO"]
     get_provider_fn: Callable[[], "MarketDataProvider"]
     fetch_bars_fn: Callable[[List[str], "MarketDataProvider"], Dict[str, Any]]

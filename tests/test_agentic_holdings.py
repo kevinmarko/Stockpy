@@ -409,7 +409,6 @@ def _overlay_ctx(symbols: List[str], main_positions: Dict[str, Any]):
         started_at=datetime.now(timezone.utc),
         watchlist_file="watchlist.txt",
         fetch_account_snapshot_fn=lambda **_kw: None,
-        build_universe_fn=lambda snapshot: [],
         build_macro_dto_fn=lambda: None,
         get_provider_fn=lambda: None,
         fetch_bars_fn=lambda symbols, market: {},

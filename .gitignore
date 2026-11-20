@@ -71,7 +71,6 @@ venv/
 *.html
 *.json
 *.jsonl
-!Gravity_Verification_Report.json
 # The archived per-sector forecast config artifact (forecasting rebuild F4
 # part 1; its mapping is frozen in forecasting_engine.py's
 # SECTOR_FORECAST_CONFIGS_FROZEN). Kept so legacy/ can be restored.

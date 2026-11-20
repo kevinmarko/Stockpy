@@ -933,8 +933,8 @@ def generate_html_report(
         never a placeholder number (CONSTRAINT #4; the defaults used to be
         invented -0.25 / 6.0 / 0.6 / 2.5).
     audit_log:
-        Gravity AI verification JSON.  Falls back to the on-disk
-        ``Gravity_Verification_Report.json`` then to a warning stub.
+        Gravity AI verification JSON.  Falls back to a warning stub
+        when none is supplied.
     account_summary:
         Optional portfolio-level totals dict.  When provided (only the archived
         ``main.py`` advisory path ever passed it) the report renders a summary band; when ``None``
@@ -953,29 +953,13 @@ def generate_html_report(
     """
     telemetry.info("Generating Daily Jinja2 HTML Report (holdings + rationale layout)...")
 
-    # 1. Gravity AI audit-log fallback chain
+    # 1. Gravity AI audit-log fallback (warning stub when none supplied)
     if not audit_log:
-        gravity_report_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "Gravity_Verification_Report.json"
-        )
-        if os.path.exists(gravity_report_path):
-            try:
-                with open(gravity_report_path, "r", encoding="utf-8") as _f:
-                    audit_log = json.load(_f)
-                telemetry.info(f"Audit log loaded from {gravity_report_path}")
-            except Exception as _e:
-                telemetry.warning(f"Could not load Gravity_Verification_Report.json: {_e}")
-                audit_log = {
-                    "status": "WARNING",
-                    "message": f"Could not parse Gravity_Verification_Report.json: {_e}",
-                    "timestamp": datetime.now().isoformat(),
-                }
-        else:
-            audit_log = {
-                "status": "WARNING",
-                "message": "GravityAIAuditor payload missing for this execution cycle. Run ai_verification_prompts.py to generate.",
-                "timestamp": datetime.now().isoformat(),
-            }
+        audit_log = {
+            "status": "WARNING",
+            "message": "GravityAIAuditor payload missing for this execution cycle. Run ai_verification_prompts.py to generate.",
+            "timestamp": datetime.now().isoformat(),
+        }
 
     # 2. Sanitize NaN/Inf for JSON + Jinja safety
     cleaned_portfolio: List[Dict[str, Any]] = []

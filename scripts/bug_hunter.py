@@ -227,15 +227,6 @@ def run_gravity_audit(root_dir: Path) -> Dict[str, Any]:
                     except json.JSONDecodeError:
                         continue
 
-        # Also check for Gravity_Verification_Report.json on disk
-        report_file = root_dir / "Gravity_Verification_Report.json"
-        if not report_data and report_file.exists():
-            try:
-                with open(report_file, "r", encoding="utf-8") as f:
-                    report_data = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                pass
-
         failed_steps = []
         total_steps = 0
         if report_data:

@@ -86,7 +86,6 @@ def _make_ctx(**kwargs) -> RunContext:
         started_at=datetime.now(timezone.utc),
         watchlist_file="watchlist.txt",
         fetch_account_snapshot_fn=lambda *a, **k: None,
-        build_universe_fn=lambda *a, **k: [],
         build_macro_dto_fn=lambda *a, **k: None,
         get_provider_fn=lambda *a, **k: None,
         fetch_bars_fn=lambda *a, **k: {},
