@@ -1,6 +1,6 @@
 # Daemon benchmark SPY leaked into the per-symbol pipeline (2026-10)
 
-**Status:** fixed in code on branch `fix-advisory-spy-leak` (2026-10-11). Live effect needs a daemon restart after merge. The one leaked paper trade is left in the ledger, pending the operator's decision (see below).
+**Status:** Fixed and live (PR #1116, merged 2026-10-11; running since the 2026-11-19 13:21 ET daemon restart). The one leaked paper trade is left in the ledger, pending the operator's decision (see below).
 
 ## Symptom
 
