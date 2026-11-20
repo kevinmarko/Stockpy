@@ -60,6 +60,18 @@ logger = logging.getLogger(__name__)
 FEATURE_COLUMNS = ["spy_return", "realized_vol_20d", "vix_level", "yield_curve_spread"]
 DEFAULT_STATE_LABELS_3 = ["bull", "sideways", "bear"]
 
+# Calibrated-measure tiering (identify_states_by_mean_risk / mean_risk_tiering).
+# Two fitted states are the SAME risk tier when their raw mean 20d realized vol
+# differs by less than this RELATIVE amount |a-b|/max(a,b) AND their mean VIX
+# differs by less than MEAN_RISK_TIE_VIX_POINTS. Both are set a priori, not
+# fitted to any outcome: 10% of a 20d vol level (e.g. 0.104 vs 0.114) is well
+# inside the day-to-day noise of a 20-session window, and 1.5 VIX points is
+# about one ordinary daily VIX move. States closer than that are one regime the
+# EM split in two (e.g. 2026-11-18 live fit: vol 0.104064 vs 0.104069, VIX
+# 16.29 vs 16.04), so ordering them against each other would be noise.
+MEAN_RISK_TIE_VOL_REL = 0.10
+MEAN_RISK_TIE_VIX_POINTS = 1.5
+
 
 def build_feature_matrix(
     spy_price_df: pd.DataFrame,
@@ -539,49 +551,109 @@ class HMMRegimeDetector:
         means_scaled = np.asarray(self.model.means_, dtype=float)
         return means_scaled * self.feature_stds_ + self.feature_means_
 
-    def identify_states_by_mean_risk(self) -> Optional[Dict[int, str]]:
-        """Labels states by WHERE they sit (fitted means), not how spread they are.
+    def mean_risk_tiering(self) -> Dict[str, Any]:
+        """Groups states into risk tiers by WHERE they sit (fitted means).
 
         identify_states_by_vol() ranks states by summed emission variance, so
         a calm, tightly-clustered "sideways" state can rank as the riskiest
-        and read as fully risk-off. This ranks states by their fitted means
-        of ``realized_vol_20d`` and ``vix_level`` in raw units (the same
-        "higher mean = riskier" contract _tied_covariance_risk_proxy() uses
-        for tied covariance): lowest -> "bull", highest -> "bear", the rest
-        "sideways" (n_states == 3) or "state_<rank>" (n_states >= 4). For
-        n_states == 2 the labels are "bull" / "bear".
+        and read as fully risk-off. This uses the fitted means of
+        ``realized_vol_20d`` and ``vix_level`` in raw units instead ("higher
+        mean = riskier", the contract _tied_covariance_risk_proxy() uses).
 
-        Returns None (labels ambiguous -- never a guessed ordering) when
-        either feature column is absent, a mean is not finite, the two
-        features rank the states differently, or two states tie on either
-        feature (within 1e-12). Does NOT modify ``self.state_labels``.
+        1. Near-ties merge: two states whose mean vol differs by less than
+           MEAN_RISK_TIE_VOL_REL (relative) AND whose mean VIX differs by less
+           than MEAN_RISK_TIE_VIX_POINTS are one tier; merging is transitive
+           (union-find).
+        2. Tiers are ordered by their mean vol (the simple mean of the member
+           states' means). The ordering is ambiguous -- labels None, fail
+           closed -- if the tiers' mean VIX does not rise in the same order, or
+           two tiers tie on either feature (within 1e-12). Order disagreement
+           INSIDE a merged tier is ignored by construction.
+        3. Labels: lowest tier "bull", highest "bear", any tier between
+           "sideways" (2 tiers: no sideways). One tier (everything merged)
+           means the model cannot separate risk at all: ambiguous.
+
+        Returns a dict: ``labels`` (state -> label, or None), ``tiers`` (list,
+        low to high risk, of {"label", "states", "mean_vol", "mean_vix"}; None
+        when not computable), ``merged_states`` (member lists of every tier
+        with more than one state) and ``ambiguity_reason`` (None, or one of
+        ``missing_feature``, ``non_finite_means``, ``single_tier``,
+        ``tied_tiers``, ``order_disagreement``). Does NOT modify
+        ``self.state_labels``.
         """
         if self.model is None:
-            raise RuntimeError("HMMRegimeDetector.identify_states_by_mean_risk: model not fit yet.")
+            raise RuntimeError("HMMRegimeDetector.mean_risk_tiering: model not fit yet.")
+        out: Dict[str, Any] = {
+            "labels": None, "tiers": None, "merged_states": [], "ambiguity_reason": None,
+            "tie_vol_rel": MEAN_RISK_TIE_VOL_REL, "tie_vix_points": MEAN_RISK_TIE_VIX_POINTS,
+        }
         names = self.feature_names_ or []
-        if "realized_vol_20d" not in names or "vix_level" not in names:
-            return None
         raw_means = self.state_means_raw()
-        if raw_means is None or raw_means.shape[0] != self.n_states:
-            return None
+        if ("realized_vol_20d" not in names or "vix_level" not in names
+                or raw_means is None or raw_means.shape[0] != self.n_states):
+            out["ambiguity_reason"] = "missing_feature"
+            return out
         vol = raw_means[:, names.index("realized_vol_20d")]
         vix = raw_means[:, names.index("vix_level")]
         if not (np.all(np.isfinite(vol)) and np.all(np.isfinite(vix))):
-            return None
-        order_vol = np.argsort(vol, kind="stable")
-        order_vix = np.argsort(vix, kind="stable")
-        if not np.array_equal(order_vol, order_vix):
-            return None
-        if np.any(np.diff(vol[order_vol]) < 1e-12) or np.any(np.diff(vix[order_vix]) < 1e-12):
-            return None
+            out["ambiguity_reason"] = "non_finite_means"
+            return out
 
-        if self.n_states == 2:
-            labels = ["bull", "bear"]
-        elif self.n_states == 3:
-            labels = DEFAULT_STATE_LABELS_3
-        else:
-            labels = ["bull"] + [f"state_{i}" for i in range(1, self.n_states - 1)] + ["bear"]
-        return {int(state_idx): labels[rank] for rank, state_idx in enumerate(order_vol)}
+        # Union-find over near-tied pairs.
+        parent = list(range(self.n_states))
+
+        def _find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(self.n_states):
+            for j in range(i + 1, self.n_states):
+                denom = max(abs(vol[i]), abs(vol[j]))
+                rel = abs(vol[i] - vol[j]) / denom if denom >= 1e-12 else 0.0
+                if rel < MEAN_RISK_TIE_VOL_REL and abs(vix[i] - vix[j]) < MEAN_RISK_TIE_VIX_POINTS:
+                    parent[_find(j)] = _find(i)
+
+        groups: Dict[int, List[int]] = {}
+        for i in range(self.n_states):
+            groups.setdefault(_find(i), []).append(i)
+        tiers = [
+            {"states": sorted(members),
+             "mean_vol": float(np.mean(vol[members])),
+             "mean_vix": float(np.mean(vix[members]))}
+            for members in groups.values()
+        ]
+        tiers.sort(key=lambda t: (t["mean_vol"], t["states"][0]))
+        out["tiers"] = tiers
+        out["merged_states"] = [t["states"] for t in tiers if len(t["states"]) > 1]
+
+        if len(tiers) < 2:
+            out["ambiguity_reason"] = "single_tier"
+            return out
+        tier_vol = np.array([t["mean_vol"] for t in tiers])
+        tier_vix = np.array([t["mean_vix"] for t in tiers])
+        if np.any(np.diff(tier_vol) < 1e-12) or np.any(np.abs(np.diff(tier_vix)) < 1e-12):
+            out["ambiguity_reason"] = "tied_tiers"
+            return out
+        if np.any(np.diff(tier_vix) < 0.0):
+            out["ambiguity_reason"] = "order_disagreement"
+            return out
+
+        labels: Dict[int, str] = {}
+        last = len(tiers) - 1
+        for rank, tier in enumerate(tiers):
+            tier["label"] = "bull" if rank == 0 else ("bear" if rank == last else "sideways")
+            for state in tier["states"]:
+                labels[int(state)] = tier["label"]
+        out["labels"] = labels
+        return out
+
+    def identify_states_by_mean_risk(self) -> Optional[Dict[int, str]]:
+        """State -> "bull"/"sideways"/"bear" from :meth:`mean_risk_tiering`
+        (near-tied states share a tier and a label), or None when the tiering
+        is ambiguous (fail closed: never a guessed ordering)."""
+        return self.mean_risk_tiering()["labels"]
 
     def filtered_posteriors(self, features_df: pd.DataFrame, temperature: float = 1.0) -> np.ndarray:
         """Forward-only (filtering) state posteriors for EVERY row, in log space.
@@ -657,8 +729,9 @@ class HMMRegimeDetector:
         ``smoothing_sessions`` rows (all dated <= ``as_of``), then
             risk_score = clip(sideways_weight * P(sideways) + P(bear), 0, 1)
             calibrated_risk_on_probability = 1 - risk_score
-        For n_states >= 4 every middle state's mass counts as "sideways";
-        for n_states == 2 P(sideways) is 0.
+        Near-tied states share a tier and a label (mean_risk_tiering); every
+        tier between the lowest and the highest counts as "sideways", and with
+        only two tiers P(sideways) is 0.
 
         The caller must slice ``features_df`` to end at the last COMPLETED
         session it wants a reading for (macro_engine drops today's partial
@@ -695,6 +768,9 @@ class HMMRegimeDetector:
             "as_of": pd.Timestamp(features_df.index[-1]).date().isoformat(),
             "state_means_raw": means_by_feature,
             "labels_ambiguous": False,
+            "ambiguity_reason": None,
+            "tiers": None,
+            "merged_states": [],
             "state_labels": None,
             "sessions_used": None,
             "p_bull": None,
@@ -707,13 +783,16 @@ class HMMRegimeDetector:
             "regime_state_label": None,
         }
 
-        labels = self.identify_states_by_mean_risk()
+        tiering = self.mean_risk_tiering()
+        labels = tiering["labels"]
+        result["tiers"] = tiering["tiers"]
+        result["merged_states"] = tiering["merged_states"]
+        result["ambiguity_reason"] = tiering["ambiguity_reason"]
+        result["tie_tolerances"] = {"vol_rel": tiering["tie_vol_rel"],
+                                    "vix_points": tiering["tie_vix_points"]}
         if labels is None:
             result["labels_ambiguous"] = True
-            result["reason"] = (
-                "state labels ambiguous: realized_vol_20d / vix_level missing, non-finite, "
-                "tied, or ranking the states differently"
-            )
+            result["reason"] = f"state labels ambiguous: {tiering['ambiguity_reason']}"
             return result
 
         posteriors = self.filtered_posteriors(features_df, temperature=temperature)
@@ -726,6 +805,11 @@ class HMMRegimeDetector:
         p_sideways = float(sum(mean_post[s] for s, lab in labels.items() if lab not in ("bull", "bear")))
         risk_score = float(min(1.0, max(0.0, w * p_sideways + p_bear)))
         dominant = int(np.argmax(mean_post))
+        # Label = the label with the most smoothed mass (two merged "bull"
+        # states split their mass, so the single argmax state can mislead);
+        # an exact tie goes to the riskier label.
+        label_mass = [("bear", p_bear), ("sideways", p_sideways), ("bull", p_bull)]
+        dominant_label = max(label_mass, key=lambda kv: kv[1])[0]
 
         result.update({
             "state_labels": {str(s): lab for s, lab in sorted(labels.items())},
@@ -737,7 +821,7 @@ class HMMRegimeDetector:
             "calibrated_risk_on_probability": float(1.0 - risk_score),
             "calibrated_bear_probability": p_bear,
             "dominant_state": dominant,
-            "regime_state_label": labels[dominant],
+            "regime_state_label": dominant_label,
         })
         return result
 

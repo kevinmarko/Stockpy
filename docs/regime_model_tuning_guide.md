@@ -43,11 +43,30 @@ downstream (`pipeline/production_steps.py`, `pipeline/advisory_inputs.py`) neede
 regime explainer and the agentic preflight regime re-check also read it, through
 `build_macro_dto`.
 
-1. **Mean-based labels** (`HMMRegimeDetector.identify_states_by_mean_risk`). The fitted means are
-   un-scaled back to the feature matrix's units. States are ranked by their mean
-   `realized_vol_20d` and by their mean `vix_level`: lowest = `bull`, highest = `bear`, the rest
-   `sideways` (or `state_<rank>` for 4+ states; 2 states = `bull`/`bear`). If the two rankings
-   disagree, a feature is missing, or two states tie, the labels are **ambiguous** (`None`).
+1. **Mean-based risk tiers** (`HMMRegimeDetector.mean_risk_tiering`;
+   `identify_states_by_mean_risk` returns its labels). The fitted means are un-scaled back to the
+   feature matrix's units.
+   - **Near-tie merge.** Two states are one risk tier when their mean `realized_vol_20d` differs
+     by less than `MEAN_RISK_TIE_VOL_REL = 0.10` (relative, |a−b|/max(a,b)) **and** their mean
+     `vix_level` differs by less than `MEAN_RISK_TIE_VIX_POINTS = 1.5`. Merging is transitive
+     (union-find). Both tolerances are set a priori, not fitted to outcomes: 10% of a 20d vol level
+     is inside a 20-session window's noise, and 1.5 points is about one ordinary daily VIX move.
+     Without the merge, the 2026-11-18 live fit was ambiguous every cycle. EM had split one calm
+     regime into two states (vol 0.104064 vs 0.104069, VIX 16.29 vs 16.04, in opposite orders).
+   - **Ordering.** Tiers are ordered by mean vol (the simple mean of their states' means). The
+     result is ambiguous (`None`, fail closed) only when the tiers' mean VIX does not rise in the
+     same order (`order_disagreement`), or two tiers tie (`tied_tiers`). A disagreement inside a
+     merged tier is ignored.
+   - **Labels.** The lowest tier is `bull`, the highest is `bear`, and any tier between is
+     `sideways`. With two tiers there is no sideways mass. A single tier (everything merged) means
+     the model cannot separate risk at all, so the result is ambiguous (`single_tier`). Other
+     reasons: `missing_feature`, `non_finite_means`.
+   - The `tiers`, `merged_states`, `ambiguity_reason` and `tie_tolerances` fields are recorded in
+     the calibration sub-dict and the sidecar.
+   - **Option B, the fit itself.** Duplicate states are a symptom of a single EM start.
+     `HMM_N_INITS` (default 1, unchanged here) is the existing tunable for more random restarts.
+     The best fit by in-sample likelihood is kept. Raising it costs proportionally more compute
+     per refit and may separate a real middle state.
 2. **Filtered, tempered posteriors** (`filtered_posteriors`). An explicit forward-only pass in log
    space: `log a_t = logsumexp(log a_{t-1} + log A) + l_t / T`, normalized each row, where `l_t` is
    `model._compute_log_likelihood` and `T = HMM_CALIBRATION_TEMPERATURE` (>= 1). hmmlearn's
@@ -83,8 +102,8 @@ The defaults for T and k are placeholders. They will be chosen by the point-in-t
 `risk_score`, `calibrated_risk_on_probability`, `calibrated_bear_probability`, `labels_ambiguous`,
 `state_labels`, `state_means_raw`, `sessions_used`, `as_of`, `partial_session_row_dropped`, T, k,
 w, `fit_id` = last fit date + a short hash of the fitted means, `error`).
-`regime_state_label` becomes the mean-based label of the dominant smoothed state when the labels
-are not ambiguous. One INFO log line per cycle compares raw and calibrated values. When
+`regime_state_label` becomes the label with the most smoothed probability mass (bull, sideways or
+bear; an exact tie goes to the riskier label) when the labels are not ambiguous. One INFO log line per cycle compares raw and calibrated values. When
 `persist=True` (a real-data cycle), `OUTPUT_DIR/hmm_regime_calibration.json` is written
 atomically (temp file + `os.replace`, NaN -> `null`). A synthetic cycle (`persist=False`) writes
 nothing.
@@ -106,6 +125,31 @@ nothing.
   with the same `HMM_N_INITS` and refit cadence. Only the labelling and the read-out are
   calibrated. The filter is causal given a fit (the perturbation test proves row t is
   bit-identical when rows after t change).
+
+**Measured on live data (2026-11-20, read-only dry check, nothing written).** Production
+settings: 3 states, diag, `HMM_N_INITS=1`. For the point-in-time rows, each date gets a fresh
+detector fit only on rows ≤ that date, from production's 504-day SPY window ending at that date.
+The daemon's warm-started detector can differ from a fresh fit.
+
+| As of | Raw P(bull) (variance label) | Calibrated risk-on T=1,k=1 | T=5,k=5 | Tiers (mean vol / VIX) |
+|---|---|---|---|---|
+| 2026-10-20 (PIT) | 6.8e-9 (sideways) | 0.99999993 (bull) | 0.9965 (bull) | {1,2} bull 0.107/16.2 · {0} bear 0.145/20.9 |
+| 2026-11-03 (PIT) | 0.0081 (sideways) | 0.99999997 (bull) | 0.9973 (bull) | {0,1} bull 0.109/16.4 · {2} bear 0.145/21.1 |
+| 2026-11-18 (PIT) | 1.6e-19 (bear) | 0.0 (bear) | 0.00043 (bear) | {0,1} bull 0.104/16.2 · {2} bear 0.152/20.5 |
+| live (as of 11-18) | 1.4e-19 (bear) | 0.0 (bear) | 0.00042 (bear) | {0,1} bull 0.104/16.2 · {2} bear 0.152/20.4 |
+
+What this shows, as measured:
+
+- On 10-20 and 11-03, the raw measure read the calm market as "sideways", so P(bull) was about 0
+  and BUYs were vetoed and sized to about 0. That is consistent with the October lock-out. The
+  calibrated measure reads the same days as bull, about 1.0.
+- **No fit had a separate sideways tier.** Each split the calm regime into two near-identical
+  states plus one stress state. So `HMM_SIDEWAYS_RISK_WEIGHT` had no effect on these dates, and
+  the calibrated measure is close to 1 − P(stress state). It is a calm/stress switch, not the
+  "partial size in sideways" the plan expected.
+- It is still saturated. T=5, k=5 moves 0.99999993 only to 0.9965 and 0.0 to 0.00042. A one-day
+  calm→stress flip still moves size from full to about zero. Larger T (the PR C grid includes 20)
+  or larger k is what would change that.
 
 **Rollback.** Set `HMM_REGIME_CALIBRATION_ENABLED=False` (Settings -> Feature Flags, or the runtime
 flags store). The daemon re-reads the store each wake when `RUNTIME_FLAGS_REFRESH_ENABLED`.

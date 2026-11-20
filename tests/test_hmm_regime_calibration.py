@@ -25,7 +25,12 @@ from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
 from execution.broker_base import OrderIntent, OrderSide, OrderType
 from execution.risk_gate import PreTradeRiskGate, RiskContext
 from macro_engine import MacroEngine, drop_partial_session_row
-from regime.hmm_regime import FEATURE_COLUMNS, HMMRegimeDetector
+from regime.hmm_regime import (
+    FEATURE_COLUMNS,
+    MEAN_RISK_TIE_VIX_POINTS,
+    MEAN_RISK_TIE_VOL_REL,
+    HMMRegimeDetector,
+)
 from settings import settings
 from shared.market_hours import has_regular_session_closed
 from signals.base import SignalContext
@@ -161,7 +166,77 @@ class TestMeanRiskLabels:
         means = _MEANS_RAW[:2] + [[0.0, 0.25, 25.0, 0.3]] + _MEANS_RAW[2:]
         variances = _VARIANCES[:2] + [[0.3] * 4] + _VARIANCES[2:]
         labels = _manual_detector(means, variances).identify_states_by_mean_risk()
-        assert labels == {0: "bull", 1: "state_1", 2: "state_2", 3: "bear"}
+        assert labels == {0: "bull", 1: "sideways", 2: "sideways", 3: "bear"}
+
+    def test_tolerances_are_the_documented_constants(self):
+        assert (MEAN_RISK_TIE_VOL_REL, MEAN_RISK_TIE_VIX_POINTS) == (0.10, 1.5)
+
+    def test_live_like_near_duplicate_calm_states_merge(self):
+        """2026-11-18 live fit: two calm states 0.104064/0.104069 vol with VIX
+        16.29/16.04 (opposite order) plus a stressed state 0.1516/20.44."""
+        means = [[0.0, 0.104064, 16.29, 0.5], [0.0, 0.104069, 16.04, 0.5], [0.0, 0.1516, 20.44, 0.5]]
+        det = _manual_detector(means, _VARIANCES)
+        tiering = det.mean_risk_tiering()
+        assert tiering["ambiguity_reason"] is None
+        assert det.identify_states_by_mean_risk() == {0: "bull", 1: "bull", 2: "bear"}
+        assert tiering["merged_states"] == [[0, 1]]
+        assert [t["states"] for t in tiering["tiers"]] == [[0, 1], [2]]
+        assert [t["label"] for t in tiering["tiers"]] == ["bull", "bear"]
+
+    def test_live_like_calibrated_has_no_sideways_mass(self):
+        means = [[0.0, 0.104064, 16.29, 0.5], [0.0, 0.104069, 16.04, 0.5], [0.0, 0.1516, 20.44, 0.5]]
+        det = _manual_detector(means, _VARIANCES)
+        cal = det.calibrated_regime(_rows_at([means[0]] * 30))
+        assert cal["labels_ambiguous"] is False
+        assert cal["p_sideways"] == 0.0
+        assert cal["p_bull"] + cal["p_bear"] == pytest.approx(1.0, abs=1e-12)
+        assert cal["calibrated_risk_on_probability"] == pytest.approx(1.0 - cal["p_bear"], abs=1e-15)
+        assert cal["regime_state_label"] == "bull"
+        assert cal["merged_states"] == [[0, 1]]
+        assert cal["tie_tolerances"] == {"vol_rel": 0.10, "vix_points": 1.5}
+
+    def test_disagreement_beyond_tolerance_is_ambiguous(self):
+        # Vol 0.10 vs 0.12 (16.7% apart) is NOT a near-tie; VIX ranks them the other way.
+        means = [[0.0, 0.10, 18.0, 0.5], [0.0, 0.12, 15.0, 0.5], [0.0, 0.30, 30.0, 0.5]]
+        tiering = _manual_detector(means, _VARIANCES).mean_risk_tiering()
+        assert tiering["labels"] is None
+        assert tiering["ambiguity_reason"] == "order_disagreement"
+
+    def test_vix_gap_beyond_tolerance_blocks_merge(self):
+        # Vol within 10% but VIX 2 points apart -> not merged; orders agree -> 3 tiers.
+        means = [[0.0, 0.100, 15.0, 0.5], [0.0, 0.105, 17.0, 0.5], [0.0, 0.30, 30.0, 0.5]]
+        tiering = _manual_detector(means, _VARIANCES).mean_risk_tiering()
+        assert tiering["merged_states"] == []
+        assert tiering["labels"] == {0: "bull", 1: "sideways", 2: "bear"}
+
+    def test_single_tier_is_ambiguous(self):
+        means = [[0.0, 0.100, 15.0, 0.5], [0.0, 0.104, 15.5, 0.5], [0.0, 0.106, 16.0, 0.5]]
+        det = _manual_detector(means, _VARIANCES)
+        tiering = det.mean_risk_tiering()
+        assert tiering["labels"] is None
+        assert tiering["ambiguity_reason"] == "single_tier"
+        assert tiering["merged_states"] == [[0, 1, 2]]
+        cal = det.calibrated_regime(_rows_at([means[0]] * 5))
+        assert cal["labels_ambiguous"] is True and cal["calibrated_risk_on_probability"] is None
+        assert cal["ambiguity_reason"] == "single_tier"
+
+    def test_transitive_merge(self):
+        # 0~1 and 1~2 are near-ties, 0 and 2 are not (13.8% vol, 2.0 VIX apart):
+        # union-find still puts all three in one tier; state 3 is the stress tier.
+        means = [[0.0, 0.100, 15.0, 0.5], [0.0, 0.108, 16.0, 0.5], [0.0, 0.116, 17.0, 0.5],
+                 [0.0, 0.300, 30.0, 0.5]]
+        variances = [[1.0] * 4, [0.6] * 4, [0.3] * 4, [0.1] * 4]
+        tiering = _manual_detector(means, variances).mean_risk_tiering()
+        assert tiering["merged_states"] == [[0, 1, 2]]
+        assert tiering["labels"] == {0: "bull", 1: "bull", 2: "bull", 3: "bear"}
+
+    def test_internal_disagreement_ignored_but_between_tiers_checked(self):
+        # States 0/1 merged (their VIX order disagrees inside the tier: ignored);
+        # tier {0,1} vs tier {2}: tier VIX 16.2 > 15.0 while tier vol rises -> disagreement.
+        means = [[0.0, 0.104, 16.4, 0.5], [0.0, 0.105, 16.0, 0.5], [0.0, 0.30, 15.0, 0.5]]
+        tiering = _manual_detector(means, _VARIANCES).mean_risk_tiering()
+        assert tiering["merged_states"] == [[0, 1]]
+        assert tiering["ambiguity_reason"] == "order_disagreement"
 
     def test_fitted_detector_labels_by_mean(self, fitted):
         det, _ = fitted
@@ -427,6 +502,8 @@ class TestMacroEngineWiring:
         assert payload["raw_risk_on_probability"] == raw_result["risk_on_probability"]
         assert payload["risk_on_probability"] == result["risk_on_probability"]
         assert payload["calibration"]["fit_id"] == cal["fit_id"]
+        for key in ("tiers", "merged_states", "ambiguity_reason"):
+            assert key in payload["calibration"]
 
     def test_flag_on_persist_false_writes_nothing(self, macro_inputs, monkeypatch):
         mde, spy_df, out_dir = macro_inputs
@@ -438,8 +515,9 @@ class TestMacroEngineWiring:
     def test_flag_on_drops_todays_partial_bar(self, macro_inputs, monkeypatch):
         mde, spy_df, _ = macro_inputs
         _with_flag(monkeypatch, True)
-        monkeypatch.setattr(HMMRegimeDetector, "identify_states_by_mean_risk",
-                            lambda self: {0: "bull", 1: "sideways", 2: "bear"})
+        monkeypatch.setattr(HMMRegimeDetector, "mean_risk_tiering", lambda self: {
+            "labels": {0: "bull", 1: "sideways", 2: "bear"}, "tiers": [], "merged_states": [],
+            "ambiguity_reason": None, "tie_vol_rel": 0.10, "tie_vix_points": 1.5})
         last_day = pd.Timestamp(spy_df.index[-1]).normalize()
         monkeypatch.setattr(macro_engine, "_utc_now",
                             lambda: _et(last_day.year, last_day.month, last_day.day, 11, 0))
@@ -451,10 +529,13 @@ class TestMacroEngineWiring:
     def test_flag_on_ambiguous_labels_fail_closed(self, macro_inputs, monkeypatch):
         mde, spy_df, _ = macro_inputs
         _with_flag(monkeypatch, True)
-        monkeypatch.setattr(HMMRegimeDetector, "identify_states_by_mean_risk", lambda self: None)
+        monkeypatch.setattr(HMMRegimeDetector, "mean_risk_tiering", lambda self: {
+            "labels": None, "tiers": None, "merged_states": [], "ambiguity_reason": "single_tier",
+            "tie_vol_rel": 0.10, "tie_vix_points": 1.5})
         result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)
         assert result["risk_on_probability"] is None
         assert result["calibration"]["labels_ambiguous"] is True
+        assert result["calibration"]["ambiguity_reason"] == "single_tier"
         assert result["raw_risk_on_probability"] is not None
 
     def test_flag_on_calibration_error_fails_closed(self, macro_inputs, monkeypatch):

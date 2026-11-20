@@ -101,3 +101,47 @@ Here `risk_score = clip(HMM_SIDEWAYS_RISK_WEIGHT * P(sideways) + P(bear), 0, 1)`
 
 `HMM_REGIME_CALIBRATION_ENABLED=False` (Settings -> Feature Flags / runtime flags store; typed
 confirmation). The next cycle returns the raw P(bull). A leftover sidecar is inert.
+
+## Follow-up commit: near-tie tier merge (coordinator decision "Option A")
+
+**Problem found by the first live dry check.** The 2026-11-18 live fit had two near-identical calm
+states: vol 0.104064 vs 0.104069, VIX 16.29 vs 16.04, ranked in opposite orders. The strict
+"orderings must agree" rule returned None every cycle. With the flag on, sizing would have been 0
+indefinitely.
+
+**Change.**
+- `HMMRegimeDetector.mean_risk_tiering()` merges near-tied states into risk tiers with union-find.
+  Two states are one tier when their vol means are less than `MEAN_RISK_TIE_VOL_REL = 0.10` apart
+  (relative) and their VIX means less than `MEAN_RISK_TIE_VIX_POINTS = 1.5` points apart. Both are
+  module constants, set a priori.
+- Tiers are ordered by mean vol. The result is ambiguous (None) only if the tier VIX order
+  disagrees (`order_disagreement`), tiers tie (`tied_tiers`) or there is a single tier
+  (`single_tier`).
+- Labels are bull (lowest tier), sideways (between) and bear (highest). For 4+ states the middle
+  tiers are now "sideways", not `state_<rank>`.
+- `identify_states_by_mean_risk` returns the tiering's labels.
+- `calibrated_regime` records `tiers`, `merged_states`, `ambiguity_reason` and `tie_tolerances`.
+  Its `regime_state_label` is now the label with the most smoothed mass, so two merged bull states
+  splitting their mass can't mislead it.
+- Option B (more EM restarts) remains the existing `HMM_N_INITS` tunable, default unchanged. The
+  tuning guide mentions it.
+
+**New tests (66 in the file now).**
+- The live-like case: states 0 and 1 both bull, state 2 bear, not ambiguous, no sideways mass.
+- A vol gap above the tolerance with VIX in the opposite order gives `order_disagreement`.
+- A VIX gap above the tolerance blocks a merge.
+- A single tier gives `single_tier`, and `calibrated_regime` returns None for it.
+- Transitive merge: 0~1 and 1~2 merge although 0 and 2 are not near each other.
+- A disagreement inside a merged tier is ignored, but one between tiers is caught.
+- The constants are pinned, and the sidecar carries the new fields.
+
+**Live dry check and point-in-time check (nothing written).** The table is in
+`docs/regime_model_tuning_guide.md` ("Measured on live data"). In short:
+- PIT 2026-10-20 and 2026-11-03: raw P(bull) was 6.8e-9 and 0.008 (variance label "sideways").
+  Calibrated reads about 1.0 (bull). This is consistent with the October lock-out hypothesis.
+- 2026-11-18 and live: raw and calibrated both read bear, about 0.
+- **No fit had a separate sideways tier.** The measure is therefore close to a calm/stress switch.
+  `HMM_SIDEWAYS_RISK_WEIGHT` was inert on these dates, and T=5, k=5 barely softens the saturation
+  (0.9965 / 0.00042). It would remove the calm-market lock-out, but it would not give partial size
+  or stop full→zero flips. Choosing T and k is PR C's job.
+
