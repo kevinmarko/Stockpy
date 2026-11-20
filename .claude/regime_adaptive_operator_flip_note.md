@@ -58,4 +58,4 @@ the runtime-flags store. The daemon re-reads runtime flags on its next wake when
 The snapshot's `hmm_risk_on_probability` shows the calibrated value when the flag is on. The raw
 P(bull) is published beside it as `hmm_raw_risk_on_probability`, and `hmm_data_as_of` is the
 calibrated session date (`calibrated_as_of`). Both keys appear only with the flag on. (This was the
-follow-up of PR #1227, done in the `hmm-raw-pbull-snapshot` PR.)
+follow-up of PR #1227, done in PR #1237, merged 2026-11-20.)
