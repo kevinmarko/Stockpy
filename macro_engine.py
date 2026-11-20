@@ -270,6 +270,40 @@ def _finite_or_placeholder(value: Any, placeholder: float) -> float:
 HMM_CALIBRATION_SIDECAR_NAME = "hmm_regime_calibration.json"
 
 
+def hmm_calibration_dto_kwargs(
+    hmm_result: Optional[Dict[str, Any]], *, calibration_enabled: bool,
+) -> Dict[str, Any]:
+    """Extra ``MacroEconomicDTO`` kwargs describing the calibrated HMM reading.
+
+    With ``HMM_REGIME_CALIBRATION_ENABLED`` off this returns ``{}``, so every
+    DTO builder constructs its DTO exactly as before. With it on,
+    ``hmm_risk_on_probability`` is the calibrated measure, so the DTO also
+    carries:
+
+    - ``hmm_calibration_enabled=True``;
+    - ``hmm_raw_risk_on_probability`` -- the raw P(bull) kept by
+      ``MacroEngine._apply_hmm_calibration`` (None when the HMM produced no
+      reading; never 0.0, CONSTRAINT #4);
+    - ``hmm_data_as_of`` -- ``calibrated_as_of``, the session the calibrated
+      value describes (FRED VIX lags, so it can be older than the last SPY
+      bar), or None when unknown. It replaces the SPY last-bar date
+      ``build_macro_dto`` would otherwise use.
+
+    ``calibration_enabled`` is the flag as read by the caller right before
+    ``compute_hmm_risk_on_probability`` (the daemon refreshes runtime flags
+    between cycles, never inside one).
+    """
+    if not calibration_enabled:
+        return {}
+    result = hmm_result if isinstance(hmm_result, dict) else {}
+    as_of = result.get("calibrated_as_of")
+    return {
+        "hmm_calibration_enabled": True,
+        "hmm_raw_risk_on_probability": result.get("raw_risk_on_probability"),
+        "hmm_data_as_of": str(as_of) if as_of else None,
+    }
+
+
 def _utc_now() -> datetime.datetime:
     """Current UTC time (a seam for tests)."""
     return datetime.datetime.now(datetime.timezone.utc)

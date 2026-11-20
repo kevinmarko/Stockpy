@@ -89,7 +89,10 @@ k-session-averaged filtered posteriors. The multiplier then reads about **1.0 in
 about **1 - w in a sideways state** (0.5 at the default `w = 0.5`) and about **0 in a bear state**,
 instead of the raw P(bull), which reads about 0 in a calm sideways market. Ambiguous labels give
 `None`, so the multiplier is NaN and new entries are sized at 0. The same value drives the risk
-gate, the RISK ON downgrade and the kill-switch agreement. Details:
+gate, the RISK ON downgrade and the kill-switch agreement. With the flag on, `state_snapshot.json`
+also publishes the raw P(bull) as `hmm_raw_risk_on_probability` (`null` when unavailable, never
+0.0) and the calibrated session date as `hmm_data_as_of`; with it off neither key is written.
+These are reporting-only: nothing sizes or gates on the raw value. Details:
 `docs/regime_model_tuning_guide.md` ("Calibrated regime measure (opt-in)").
 
 ## Backtest Validation
