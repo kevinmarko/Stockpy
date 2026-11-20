@@ -80,7 +80,9 @@ stop (entry ATR, current ATR as fallback; skipped when price/entry is outside
 0.5-2.0) with a 5-calendar-day re-entry cooldown after a stop; N = naive gate
 (SPY > SMA200 and VIX < 25, multiplier 1.0); NONE = no regime input at all.
 V0X = V0 + the 20-day run-up filter and V3RX = V3R + the same filter (added
-2026-11-20, before any result of this family existed: still pre-registration):
+2026-11-20, after the first 7-variant result (#1233) was published, so NOT
+pre-registered in the strict sense; the 0.10 ceiling was fixed in the plan before
+that result was seen, and the 7-trial PASS stays the published verdict):
 a BUY is skipped when its 20-trading-day run-up (``RUNUP_LOOKBACK_SESSIONS``,
 the live dashboard's ``ROC_20``; ``compute_runup_20d``) is above
 ``MAX_RUNUP_20D`` = 0.10; an equal value passes; a NaN / infinite run-up skips
@@ -128,7 +130,8 @@ STOP_REENTRY_COOLDOWN_DAYS = 5
 MAX_NEW_ENTRIES_PER_DAY = 3
 MAX_POSITIONS_PER_SECTOR = 2
 # V0X / V3RX: the 20-day run-up ceiling. A pre-declared round convention
-# (2026-11-20, before any replay result existed), NOT fitted to the 23 live
+# (2026-11-20, fixed in the plan before the first family result was seen,
+# but added to the family after it), NOT fitted to the 23 live
 # trades whose run-up correlated -0.66 with their result.
 MAX_RUNUP_20D = 0.10
 RUNUP_LOOKBACK_SESSIONS = 20
@@ -158,7 +161,7 @@ CALIBRATION_MIN_KENDALL_TAU = 0.8
 # cells V1's calibration searched but did not use (a researcher degree of
 # freedom, counted even though the search used no returns and even when V1
 # falls back to the shipped default). V0X and V3RX (the run-up filter, added
-# 2026-11-20 before any result existed) took the variants from 7 to 9 and the
+# 2026-11-20, after the 7-variant result) took the variants from 7 to 9 and the
 # effective trials from 12 to 14, so every variant's DSR deflates for them.
 GRID_EXTRA_TRIALS = 5
 N_VARIANTS = 9

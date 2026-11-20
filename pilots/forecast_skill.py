@@ -5,7 +5,13 @@ Surfaces the forecast-skill tracker (``forecasting/forecast_tracker.py``, backed
 by the ``forecast_errors`` table in ``quant_platform.db``) for the mobile
 SymbolDetail screen (``GET /symbols/{ticker}/forecast``): a reliability curve
 (realized percent-error by bin, per model) plus the live inverse-RMSE skill
-weights and pending/completed counts.
+weights and pending/completed counts, and (2026-11) ``matched_skill``: every
+model's median |log error| vs naive on ONE matched set of (symbol, day) rows
+(``ForecastTracker.matched_skill_vs_naive``), the only fair way to rank models
+against each other. Rows whose price at forecast origin was below $1
+(the tracker's ``MIN_SCORABLE_ORIGIN_PRICE``) are unscorable and excluded
+from the reporting numbers here, but NOT from ``skill_weights``: those are
+the live blend weights, which the rule leaves unchanged.
 
 Design invariants (identical to the rest of the Pilots read layer):
 
@@ -44,7 +50,39 @@ def _empty_view(symbol: str, horizon_days: int) -> Dict[str, Any]:
         "error_by_model": [],
         "pending": 0,
         "completed": 0,
+        "matched_skill": _empty_matched(),
         "reason": "No forecast history yet — run the pipeline to accumulate it.",
+    }
+
+
+def _empty_matched(reason: str = "no forecast history") -> Dict[str, Any]:
+    return {"n_common_days": 0, "models": [], "excluded_models": {}, "reason": reason}
+
+
+def _matched_view(raw: Any) -> Dict[str, Any]:
+    """JSON-safe ``matched_skill`` block from
+    ``ForecastTracker.matched_skill_vs_naive``: one row per compared model,
+    best (lowest median |log error|) first."""
+    if not isinstance(raw, dict):
+        return _empty_matched("error")
+    rows: List[Dict[str, Any]] = []
+    for name, st in (raw.get("models") or {}).items():
+        if not isinstance(st, dict):
+            continue
+        rows.append({
+            "model_name": str(name),
+            "n": int(st.get("n") or 0),
+            "median_abs_log_error": _finite_or_none(st.get("median_abs_log_error")),
+            "naive_median_abs_log_error": _finite_or_none(st.get("naive_median_abs_log_error")),
+            "pct_beating_naive": _finite_or_none(st.get("pct_beating_naive")),
+            "sign_test_p": _finite_or_none(st.get("sign_test_p")),
+        })
+    rows.sort(key=lambda r: (r["median_abs_log_error"] is None, r["median_abs_log_error"] or 0.0))
+    return {
+        "n_common_days": int(raw.get("n_common_days") or 0),
+        "models": rows,
+        "excluded_models": {str(k): str(v) for k, v in (raw.get("excluded_models") or {}).items()},
+        "reason": raw.get("reason"),
     }
 
 
@@ -56,7 +94,9 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
         {symbol, horizon_days, reliability_curve: [{model_name, horizon_days,
          bin_center, mean_pct_error, count}], skill_weights: {model: weight},
          error_by_model: [{model_name, n, rmse, mae}], pending, completed,
-         reason}
+         matched_skill: {n_common_days, models: [{model_name, n,
+         median_abs_log_error, naive_median_abs_log_error, pct_beating_naive,
+         sign_test_p}], excluded_models: {model: why}, reason}, reason}
 
     ``reason`` is ``None`` on a normal hit, else an honest "no history" string.
     Never raises (CONSTRAINT #6).
@@ -136,6 +176,16 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
         error_by_model = []
 
     try:
+        from settings import settings as _settings
+
+        matched = _matched_view(tracker.matched_skill_vs_naive(
+            horizon, int(_settings.FORECAST_SKILL_WINDOW_DAYS), symbol=sym,
+        ))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("matched skill failed for %s: %s", sym, exc)
+        matched = _empty_matched("error")
+
+    try:
         pending = int(tracker.pending_count(sym, horizon))
     except Exception:  # noqa: BLE001
         pending = 0
@@ -153,5 +203,6 @@ def forecast_skill_view(symbol: str, horizon_days: int = _DEFAULT_HORIZON) -> Di
         "error_by_model": error_by_model,
         "pending": pending,
         "completed": completed,
+        "matched_skill": matched,
         "reason": None if has_data else _empty_view(sym, horizon)["reason"],
     }

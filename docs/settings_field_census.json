@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "b788214acb737dae94b4a30ce31d03ed432e3cec",
+    "git_commit": "31f3733583ec2a986d447443f3e95bf9e067cfea",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2972,7 +2972,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 395,
+    "files_scanned": 396,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3002,7 +3002,7 @@
     ],
     "distinct_settings_alias_count": 23,
     "form_a_attribute": {
-      "total_reads": 791,
+      "total_reads": 792,
       "distinct_fields": 259,
       "counts": {
         "OUTPUT_DIR": 117,
@@ -3010,8 +3010,8 @@
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
         "DISABLED_SIGNAL_MODULES": 12,
+        "FORECAST_SKILL_WINDOW_DAYS": 12,
         "DEFAULT_TICKERS": 11,
-        "FORECAST_SKILL_WINDOW_DAYS": 11,
         "BARS_BACKFILL_DAYS": 9,
         "REGIME_SIGNAL_WEIGHTS": 9,
         "FORECAST_SKILL_MIN_OBS": 8,

@@ -64,6 +64,14 @@ Database table: ``forecast_errors``
 | recorded_at    | TEXT       | UTC ISO-8601 when the row was last written.      |
 | forecast_day   | TEXT       | US/Eastern date of forecast_ts (F1 upsert key).  |
 |                |            | NULL on rows written before F1.                  |
+| origin_price   | REAL       | Price at forecast time (the naive price), 2026-11.|
+|                |            | NULL on older rows until a scoring pass finds the |
+|                |            | same-cycle naive row.                             |
+| unscorable_    | TEXT       | Why the row can never be scored (today only      |
+|   reason       |            | 'origin_price_below_min': origin < $1). NULL =   |
+|                |            | scorable. Unscorable rows carry no error and are |
+|                |            | excluded from the reporting aggregates (2026-11; |
+|                |            | the blend-weight/gate reads keep them).           |
 +----------------+------------+--------------------------------------------------+
 
 One row per symbol x model x horizon x US/Eastern trading day (forecasting
@@ -86,6 +94,7 @@ the empirical-coverage and proper-scoring-rule measurements the original
 audit asked for and that this codebase had no baseline for until now.
 """
 
+import functools
 import logging
 import math
 import sqlite3
@@ -136,9 +145,16 @@ MODEL_BLEND = "blend"
 # carries ``gate_fallback`` / ``gate_admitted``. Measurement only: never
 # blend-eligible and never in the skill-weight arithmetic.
 MODEL_GATED_BLEND = "gated_blend"
+# The MEDIAN of the same Monte Carlo simulation whose MEAN is published as
+# ``monte_carlo`` (2026-11, forecast-ledger honesty). Measurement only: the
+# lognormal mean sits above the median by exp(sigma^2 T / 2), so on |log
+# error| the median is the natural point forecast and the ledger can now say
+# which of the two scores better. Never blend-eligible, never in the
+# skill-weight arithmetic, never published.
+MODEL_MONTE_CARLO_MEDIAN = "monte_carlo_median"
 ALL_MODEL_NAMES = (
     MODEL_ARIMA, MODEL_MONTE_CARLO, MODEL_HOLT_WINTERS, MODEL_CNN_LSTM,
-    MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND,
+    MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
 )
 
 # Names that are recorded to ``forecast_errors`` for measurement but can
@@ -152,7 +168,7 @@ ALL_MODEL_NAMES = (
 # blend. (Zero (symbol, horizon) pairs were in that state on the live ledger
 # on 2026-09-27, so closing it changed no published value.)
 NON_BLEND_MODEL_NAMES = frozenset({
-    MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND,
+    MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
 })
 
 # The subset dropped from the skill-weight ARITHMETIC altogether. ``naive``
@@ -165,8 +181,44 @@ NON_BLEND_MODEL_NAMES = frozenset({
 # here and in NON_BLEND_MODEL_NAMES were removed with BERT-LLA itself in
 # forecasting rebuild F4 part 1; the ledger never held a row for them.)
 _SKILL_ARITHMETIC_EXCLUDED = frozenset({
-    MODEL_BLEND, MODEL_GATED_BLEND,
+    MODEL_BLEND, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN,
 })
+
+# --- Minimum scorable price (2026-11, forecast-ledger honesty) ---------------
+# A forecast whose price AT ORIGIN (the price when it was made -- the naive
+# row's price) is below this many dollars is UNSCORABLE: it is still recorded
+# (coverage telemetry) and keeps its realized close, but it gets no error --
+# ``squared_error`` stays/becomes NULL and ``unscorable_reason`` says why --
+# and every REPORTING aggregate excludes it (``scorable_rows_sql``). The
+# reads that feed published values (get_skill_weights, naive_gate_stats)
+# keep it, so the rule changes no published forecast. Never a zero error, never
+# deleted. Eleven sub-penny / OTC names were dominating the dollar-MSE
+# statistics; the log-error paths (``compute_skill_vs_naive``'s
+# ``min_price``) already dropped them, the dollar paths did not. Same $1 as
+# ``compute_skill_vs_naive``'s default. A fixed measurement rule, not a
+# tunable setting.
+MIN_SCORABLE_ORIGIN_PRICE = 1.0
+# ``unscorable_reason`` value for a row whose origin price is below
+# MIN_SCORABLE_ORIGIN_PRICE.
+UNSCORABLE_ORIGIN_BELOW_MIN = "origin_price_below_min"
+
+# The stored-close stand-in for an unknown origin price is the last stored
+# close STRICTLY BEFORE the forecast's US/Eastern day, and only when that bar
+# is at most this many calendar days older (~5 sessions). Older -> unknown.
+ORIGIN_PROXY_MAX_AGE_DAYS = 7
+
+# Backlog-scoring scale check (``plan_actuals(check_scale=True)``, used by
+# scripts/score_pending_forecasts.py): ``price_bars`` is rescaled in place when
+# the vendor re-adjusts a symbol's history (split / dividend), while a ledger
+# row's prices stay in the forecast day's scale. When a row's exact origin
+# price (own column or naive) and a stored close around the forecast day both
+# exist, they must agree within this relative tolerance; otherwise the row is
+# left PENDING ("scale_mismatch"): never scored, never marked.
+ORIGIN_BAR_SCALE_TOLERANCE = 0.05
+
+# Origin sources that are the price actually used at forecast time (not a
+# stored-bar stand-in), i.e. the ones the scale check can compare to bars.
+_EXACT_ORIGIN_SOURCES = frozenset({"origin_price", "naive_same_cycle", "naive_same_day"})
 
 # US/Eastern calendar date is the "trading day" key for the one-row-per-day
 # upsert (forecasting rebuild F1). An hourly cycle at 21:00 ET on day D is
@@ -402,6 +454,24 @@ def _due_date_et(forecast_ts, horizon_days: int) -> Optional[pd.Timestamp]:
     as :meth:`ForecastTracker.naive_gate_stats`. ``None`` when ``forecast_ts``
     cannot be parsed."""
     day = eastern_trading_day(forecast_ts)
+    if day is None:
+        return None
+    return pd.Timestamp(day) + pd.offsets.BDay(max(0, int(horizon_days)))
+
+
+@functools.lru_cache(maxsize=131072)
+def _et_day_of_ts_str(ts: str) -> Optional[str]:
+    """Memoized :func:`eastern_trading_day` for a ledger ``forecast_ts``
+    string. Pre-F1 cycles stamped every model x horizon of a cycle with one
+    timestamp, so a backlog of ~10^6 rows has only ~10^4 distinct values."""
+    return eastern_trading_day(ts)
+
+
+@functools.lru_cache(maxsize=131072)
+def _due_of_ts_str(ts: str, horizon_days: int) -> Optional[pd.Timestamp]:
+    """Memoized :func:`_due_date_et` for a ledger ``forecast_ts`` string
+    (identical result)."""
+    day = _et_day_of_ts_str(ts)
     if day is None:
         return None
     return pd.Timestamp(day) + pd.offsets.BDay(max(0, int(horizon_days)))
@@ -709,6 +779,189 @@ def _pairs_with_naive(df: "pd.DataFrame", with_day: bool = False) -> list:
     return list(zip(*cols, strict=True))
 
 
+def _positive_or_none(value) -> Optional[float]:
+    """``float(value)`` when it is a finite, strictly positive number, else
+    ``None``."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def closes_from_bars(bars) -> "Optional[pd.Series]":
+    """Positive closes indexed by tz-naive, date-normalized day (last value
+    per day, sorted) from a bars DataFrame with a ``Close`` column or a
+    Series of closes. ``None`` for anything unusable. Never raises."""
+    try:
+        if bars is None:
+            return None
+        if isinstance(bars, pd.DataFrame):
+            if bars.empty or "Close" not in bars.columns:
+                return None
+            closes = bars["Close"].copy()
+        else:
+            closes = pd.Series(bars).copy()
+        if closes.empty:
+            return None
+        idx = pd.to_datetime(closes.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        closes.index = idx.normalize()
+        closes = pd.to_numeric(closes, errors="coerce")
+        closes = closes[~closes.index.duplicated(keep="last")].sort_index()
+        closes = closes[closes.notna() & (closes > 0)]
+        return closes if not closes.empty else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _naive_origin_maps(naive_rows: "Iterable[tuple]") -> "Tuple[dict, dict]":
+    """``(by_ts, by_day)`` naive prices from ``(forecast_ts, forecast_day,
+    forecast_price)`` rows ordered oldest first: the price recorded in the
+    same cycle (identical ``forecast_ts`` -- ``record_forecasts`` stamps every
+    model of a call with one timestamp) and the LAST price of each
+    US/Eastern day (legacy NULL-day rows keyed on their ET day)."""
+    by_ts: Dict[str, float] = {}
+    by_day: Dict[str, float] = {}
+    for ts, day, price in naive_rows:
+        p = _positive_or_none(price)
+        if p is None:
+            continue
+        by_ts[str(ts)] = p
+        d = day or _et_day_of_ts_str(str(ts))
+        if d:
+            by_day[str(d)] = p
+    return by_ts, by_day
+
+
+def _prior_close(closes, day) -> Optional[float]:
+    """Last stored close STRICTLY BEFORE ``day`` (a ``YYYY-MM-DD`` US/Eastern
+    date), only when it is at most ``ORIGIN_PROXY_MAX_AGE_DAYS`` calendar
+    days older; else ``None``. Never a bar from the forecast day or later
+    (that close happened after an intraday forecast)."""
+    if closes is None or not day:
+        return None
+    try:
+        d = pd.Timestamp(day)
+        pos = int(closes.index.searchsorted(d, side="left")) - 1  # closes is sorted
+        if pos < 0:
+            return None
+        if (d - closes.index[pos]).days > ORIGIN_PROXY_MAX_AGE_DAYS:
+            return None
+        return float(closes.iloc[pos])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _scale_agrees(origin: float, day, closes) -> Optional[bool]:
+    """Does an exact origin price agree with the stored bars' scale around
+    the forecast day? References: the recent close strictly before the day
+    (:func:`_prior_close`) and the forecast day's own close. ``True`` when
+    any reference is within ``ORIGIN_BAR_SCALE_TOLERANCE`` (relative),
+    ``False`` when references exist and none is, ``None`` when there is no
+    reference to compare with."""
+    if closes is None or not day:
+        return None
+    refs = []
+    prior = _prior_close(closes, day)
+    if prior is not None:
+        refs.append(prior)
+    try:
+        d = pd.Timestamp(day)
+        if d in closes.index:
+            refs.append(float(closes.loc[d]))
+    except Exception:  # noqa: BLE001
+        pass
+    if not refs:
+        return None
+    return any(abs(r / float(origin) - 1.0) <= ORIGIN_BAR_SCALE_TOLERANCE for r in refs)
+
+
+def _resolve_origin(origin_col, forecast_ts, day, by_ts, by_day, closes):
+    """``(origin_price, source)`` for one ledger row, in order of exactness:
+    the row's own ``origin_price``; the naive price of the same cycle; the
+    naive price of the same US/Eastern day; the last stored close strictly
+    before the forecast day, if at most ``ORIGIN_PROXY_MAX_AGE_DAYS`` old
+    (a classification stand-in for rows that predate naive recording --
+    never written back into ``origin_price``). ``(None, None)`` when nothing
+    is known."""
+    own = _positive_or_none(origin_col)
+    if own is not None:
+        return own, "origin_price"
+    if str(forecast_ts) in by_ts:
+        return by_ts[str(forecast_ts)], "naive_same_cycle"
+    if day and str(day) in by_day:
+        return by_day[str(day)], "naive_same_day"
+    proxy = _prior_close(closes, day)
+    if proxy is not None:
+        return proxy, "bar_close"
+    return None, None
+
+
+def _restrict_to_common_days(done: "pd.DataFrame", need: "Iterable[str]") -> "pd.DataFrame":
+    """Keep only the ``(symbol, day)`` groups of ``done`` (completed rows of
+    ONE horizon, collapsed by :func:`_latest_row_per_day`) on which EVERY
+    model in ``need`` has a row -- the matched subset on which models can be
+    compared with each other. Rows of models outside ``need`` on those days
+    are dropped too. Empty frame when no day qualifies."""
+    need = set(need)
+    if done.empty or not need:
+        return done.iloc[0:0]
+    sub = done[done["model_name"].isin(need)]
+    per_day = sub.groupby(["symbol", "day"])["model_name"].agg(set)
+    common = per_day[per_day.apply(lambda s: need <= s)].index
+    if len(common) == 0:
+        return done.iloc[0:0]
+    return sub.set_index(["symbol", "day"]).loc[common].reset_index()
+
+
+def ledger_columns(conn: sqlite3.Connection) -> "set[str]":
+    """Column names of ``forecast_errors`` on ``conn`` (empty set when the
+    table is missing or the PRAGMA fails). Never raises."""
+    try:
+        return {r[1] for r in conn.execute("PRAGMA table_info(forecast_errors)").fetchall()}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def scorable_rows_sql(columns: "Iterable[str]", alias: str = "") -> str:
+    """SQL predicate fragment, with a leading ``" AND "``, that keeps only
+    SCORABLE ``forecast_errors`` rows: not marked ``unscorable_reason`` and
+    not known to have an origin price below ``MIN_SCORABLE_ORIGIN_PRICE``.
+
+    Every skill aggregate over the ledger appends it (the tracker's own
+    readers and ``pilots/observability.py``'s bulk siblings). A ledger the
+    tracker has not migrated yet (a read-only reader opening an older DB) has
+    neither column; the fragment is then ``""`` so the query still runs.
+    ``alias`` qualifies the columns (``"fe"`` -> ``fe.unscorable_reason``).
+    Only fixed column names and the module constant are interpolated --
+    never caller data.
+    """
+    cols = set(columns or ())
+    pre = f"{alias}." if alias else ""
+    parts = []
+    if "unscorable_reason" in cols:
+        parts.append(f"{pre}unscorable_reason IS NULL")
+    if "origin_price" in cols:
+        parts.append(
+            f"({pre}origin_price IS NULL OR {pre}origin_price >= {float(MIN_SCORABLE_ORIGIN_PRICE)!r})"
+        )
+    return "".join(f" AND {p}" for p in parts)
+
+
+def _origin_is_unscorable(origin: Optional[float]) -> bool:
+    """True when ``origin`` is a real (finite, positive) price below
+    ``MIN_SCORABLE_ORIGIN_PRICE``. An unknown origin (None/NaN/non-positive)
+    is NOT unscorable: nothing is known about it, so it keeps today's
+    treatment rather than being excluded on a guess."""
+    try:
+        o = float(origin)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(o) and 0.0 < o < MIN_SCORABLE_ORIGIN_PRICE
+
+
 class ForecastTracker:
     """Per-model RMSE-based forecast skill tracker backed by SQLite.
 
@@ -764,7 +1017,9 @@ class ForecastTracker:
         forecast_day   TEXT,
         gate_fallback  INTEGER,
         gate_admitted  TEXT,
-        blend_models   TEXT
+        blend_models   TEXT,
+        origin_price   REAL,
+        unscorable_reason TEXT
     )
     """
 
@@ -941,6 +1196,15 @@ class ForecastTracker:
         # backfilled: their composition was not recorded).
         if "blend_models" not in cols:
             conn.execute("ALTER TABLE forecast_errors ADD COLUMN blend_models TEXT")
+        # Forecast-ledger honesty (2026-11): the price at forecast ORIGIN
+        # (the naive row's price; NULL on rows written before the column,
+        # filled in by update_actuals / scripts/score_pending_forecasts.py
+        # when the same-cycle naive row is found) and why a row can never be
+        # scored (MIN_SCORABLE_ORIGIN_PRICE). NULL reason = scorable.
+        if "origin_price" not in cols:
+            conn.execute("ALTER TABLE forecast_errors ADD COLUMN origin_price REAL")
+        if "unscorable_reason" not in cols:
+            conn.execute("ALTER TABLE forecast_errors ADD COLUMN unscorable_reason TEXT")
 
     # -------------------------------------------------------------------------
     # Public API
@@ -954,6 +1218,7 @@ class ForecastTracker:
         model_bounds: Optional[Dict[str, Tuple[float, float]]] = None,
         gate_meta: Optional[Dict[str, Tuple[bool, Sequence[str]]]] = None,
         blend_meta: Optional[Dict[str, Sequence[str]]] = None,
+        origin_price: Optional[float] = None,
     ) -> None:
         """Record per-model forecast prices for future validation.
 
@@ -1006,11 +1271,27 @@ class ForecastTracker:
             sorted and comma-separated to ``blend_models`` (in practice only
             on the published ``blend`` row). Every other row gets ``NULL``;
             the upsert overwrites it with the price.
+        origin_price : float, optional
+            The price at forecast time, written to ``origin_price`` on every
+            row of this call. Defaults to ``model_prices["naive"]`` (naive IS
+            the price at forecast time); ``NULL`` when neither is a finite
+            positive number. When it is below ``MIN_SCORABLE_ORIGIN_PRICE``
+            every row of the call is marked ``unscorable_reason`` at write
+            time: still recorded (coverage), never scored.
         """
         model_bounds = model_bounds or {}
         gate_meta = gate_meta or {}
         blend_meta = blend_meta or {}
         try:
+            origin: Optional[float] = None
+            for cand in (origin_price, model_prices.get(MODEL_NAIVE)):
+                try:
+                    if cand is not None and math.isfinite(float(cand)) and float(cand) > 0:
+                        origin = float(cand)
+                        break
+                except (TypeError, ValueError):
+                    continue
+            reason = UNSCORABLE_ORIGIN_BELOW_MIN if _origin_is_unscorable(origin) else None
             now_iso = datetime.now(timezone.utc).isoformat()
             ts_iso = forecast_ts.isoformat() if isinstance(forecast_ts, datetime) else str(forecast_ts)
             day = eastern_trading_day(forecast_ts)
@@ -1057,13 +1338,16 @@ class ForecastTracker:
                                    recorded_at    = ?,
                                    gate_fallback  = ?,
                                    gate_admitted  = ?,
-                                   blend_models   = ?
+                                   blend_models   = ?,
+                                   origin_price   = ?,
+                                   unscorable_reason = ?
                                WHERE symbol       = ?
                                  AND model_name   = ?
                                  AND horizon_days = ?
                                  AND forecast_day = ?
                                  AND actual_price IS NULL""",
-                            (price, lower, upper, ts, rec, g_fb, g_adm, b_mod, sym, name, h, day),
+                            (price, lower, upper, ts, rec, g_fb, g_adm, b_mod, origin, reason,
+                             sym, name, h, day),
                         )
                         updated = cur.rowcount or 0
                     if updated == 0:
@@ -1072,9 +1356,10 @@ class ForecastTracker:
                                (symbol, model_name, horizon_days, forecast_ts,
                                 forecast_price, forecast_lower, forecast_upper,
                                 recorded_at, forecast_day, gate_fallback, gate_admitted,
-                                blend_models)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (sym, name, h, ts, price, lower, upper, rec, day, g_fb, g_adm, b_mod),
+                                blend_models, origin_price, unscorable_reason)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (sym, name, h, ts, price, lower, upper, rec, day, g_fb, g_adm, b_mod,
+                             origin, reason),
                         )
                 conn.commit()
         except Exception as exc:
@@ -1085,8 +1370,11 @@ class ForecastTracker:
         self,
         symbol: str,
         horizon_days: "int | Sequence[int]",
-        actual_price: float,
+        actual_price: Optional[float],
         as_of: datetime,
+        *,
+        bars: "Optional[pd.DataFrame | pd.Series]" = None,
+        check_scale: bool = False,
     ) -> int:
         """Match past forecasts with their realized due-date closes.
 
@@ -1114,99 +1402,319 @@ class ForecastTracker:
         pending and retried next cycle, never stamped with a later bar's
         price (CONSTRAINT #4: a wrong outcome is worse than a pending one).
 
+        **Unscorable rows** (2026-11): a row whose price at forecast ORIGIN
+        is below ``MIN_SCORABLE_ORIGIN_PRICE`` is marked ``unscorable_reason``
+        and gets NO error: when it matures, its real due-date close is still
+        stored in ``actual_price`` but ``squared_error`` stays NULL (never
+        0.0, never deleted). The reporting aggregates exclude such rows
+        (``scorable_rows_sql``); the blend-weight read (``get_skill_weights``)
+        deliberately keeps them, so published values do not change. The
+        origin price is the row's ``origin_price``, else the ``naive`` row
+        recorded in the same cycle (same ``forecast_ts``) or on the same
+        US/Eastern day, else the last stored close strictly before the
+        forecast day if at most ``ORIGIN_PROXY_MAX_AGE_DAYS`` old (only when
+        bars were loaded). An unknown origin keeps today's treatment. A
+        same-cycle naive price is also written back into ``origin_price``.
+
+        ``check_scale=True`` (backlog scoring, see :meth:`plan_actuals`)
+        additionally leaves a row pending when its exact origin price and
+        the stored bars around its forecast day disagree (a vendor
+        re-adjustment) or when its origin price is unknown.
+
         With ``settings.FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED`` off (the
         test suite's default, an operator opt-out) eligible rows get the
         legacy ``actual_price`` instead; the eligibility rule is the same.
-
-        Parameters
-        ----------
-        symbol : str
-            Ticker symbol.
-        horizon_days : int or sequence of int
-            Forecast horizon(s) to actualize.
-        actual_price : float
-            Current close price -- used only when the due-date lookup is
-            disabled.
-        as_of : datetime
-            The UTC datetime of the current run (naive is read as UTC).
+        ``bars`` given explicitly always means due-date scoring from those
+        bars (``scripts/score_pending_forecasts.py`` passes the STORED bars
+        of a symbol that has left the universe), whatever the flag says.
 
         Returns
         -------
         int
-            Number of rows updated (0 when nothing was due).
+            Number of rows scored (with an error) by this call. Rows that are
+            only marked, or unscorable rows given their realized close, are
+            not counted; :meth:`update_actuals_detail` reports every count.
         """
+        return int(self.update_actuals_detail(
+            symbol, horizon_days, actual_price, as_of, bars=bars, check_scale=check_scale,
+        )["scored"])
+
+    def update_actuals_detail(
+        self,
+        symbol: str,
+        horizon_days: "int | Sequence[int]",
+        actual_price: Optional[float],
+        as_of: datetime,
+        *,
+        bars: "Optional[pd.DataFrame | pd.Series]" = None,
+        check_scale: bool = False,
+    ) -> Dict[str, object]:
+        """:meth:`update_actuals` with every count: ``{"scored", "marked",
+        "unscorable_actuals"}`` rows actually written, the matching
+        ``planned_*`` counts from the plan made in this same call, and
+        ``"error"`` (``None``, or the failure text -- e.g. a lock timeout --
+        in which case nothing was written: the transaction is rolled back).
+        Never raises."""
+        out: Dict[str, object] = {
+            "scored": 0, "marked": 0, "unscorable_actuals": 0,
+            "planned_scored": 0, "planned_marked": 0, "planned_unscorable_actuals": 0,
+            "error": None,
+        }
         try:
-            if isinstance(horizon_days, Iterable):
-                horizons = sorted({int(h) for h in horizon_days})
-            else:
-                horizons = [int(horizon_days)]
-            if not horizons:
-                return 0
-            as_of_ts = pd.Timestamp(as_of)
-            if as_of_ts.tzinfo is None:
-                as_of_ts = as_of_ts.tz_localize("UTC")
-            as_of_day = eastern_trading_day(as_of_ts)
-            if as_of_day is None:
-                return 0
-            today_et = pd.Timestamp(as_of_day)
-
-            # Only "?" placeholders are interpolated into the SQL below.
-            placeholders = ",".join("?" for _ in horizons)
+            plan = self.plan_actuals(symbol, horizon_days, as_of, actual_price=actual_price,
+                                     bars=bars, check_scale=check_scale)
+            score = plan["score"]
+            unscorable = plan["unscorable"]
+            unsc_actuals = plan["unscorable_actuals"]
+            out["planned_scored"] = len(score)
+            out["planned_marked"] = len(unscorable)
+            out["planned_unscorable_actuals"] = len(unsc_actuals)
+            if not score and not unscorable and not unsc_actuals:
+                return out
+            origins = plan["origin_writeback"]
             with self._lock:
                 conn = self._get_conn()
-                candidates = conn.execute(
-                    f"""SELECT id, forecast_ts, horizon_days FROM forecast_errors
-                        WHERE symbol       = ?
-                          AND horizon_days IN ({placeholders})
-                          AND forecast_ts  <= ?
-                          AND actual_price IS NULL""",  # nosec B608
-                    [symbol.upper(), *horizons, as_of_ts.isoformat()],
-                ).fetchall()
-
-            pending = []
-            for row_id, forecast_ts, h in candidates:
-                due = _due_date_et(forecast_ts, int(h))
-                if due is not None and due < today_et:
-                    pending.append((row_id, due))
-            if not pending:
-                return 0
-
-            from settings import settings as _settings
-            if getattr(_settings, "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED", True):
-                # Resolved OUTSIDE the lock -- it may hit HistoricalStore's
-                # own DB/network path, which must never hold this tracker's
-                # lock.
-                price_by_id = self._resolve_due_date_prices(symbol, pending)
-            else:
-                price_by_id = {row_id: actual_price for row_id, _ in pending}
-            rows = [
-                (price, price, price, row_id) for row_id, price in price_by_id.items()
-            ]
-            if not rows:
-                return 0
-
-            with self._lock:
-                conn = self._get_conn()
-                conn.executemany(
-                    """UPDATE forecast_errors
-                       SET actual_price  = ?,
-                           squared_error = (? - forecast_price) * (? - forecast_price)
-                       WHERE id = ? AND actual_price IS NULL""",
-                    rows,
-                )
+                counts = {}
+                before = conn.total_changes
+                if unscorable:
+                    conn.executemany(
+                        """UPDATE forecast_errors
+                           SET unscorable_reason = ?
+                           WHERE id = ? AND actual_price IS NULL
+                             AND unscorable_reason IS NULL""",
+                        [(UNSCORABLE_ORIGIN_BELOW_MIN, row_id) for row_id in unscorable],
+                    )
+                counts["marked"] = conn.total_changes - before
+                before = conn.total_changes
+                if unsc_actuals:
+                    # The realized close is a real observation; the row still
+                    # gets no error (squared_error stays NULL).
+                    conn.executemany(
+                        """UPDATE forecast_errors
+                           SET actual_price  = ?,
+                               squared_error = NULL,
+                               origin_price  = COALESCE(origin_price, ?)
+                           WHERE id = ? AND actual_price IS NULL""",
+                        [(price, origins.get(row_id), row_id) for row_id, price in unsc_actuals.items()],
+                    )
+                counts["unscorable_actuals"] = conn.total_changes - before
+                before = conn.total_changes
+                if score:
+                    conn.executemany(
+                        """UPDATE forecast_errors
+                           SET actual_price  = ?,
+                               squared_error = (? - forecast_price) * (? - forecast_price),
+                               origin_price  = COALESCE(origin_price, ?)
+                           WHERE id = ? AND actual_price IS NULL""",
+                        [(price, price, price, origins.get(row_id), row_id)
+                         for row_id, price in score.items()],
+                    )
+                counts["scored"] = conn.total_changes - before
                 conn.commit()
-            return len(rows)
+            out.update({k: int(v) for k, v in counts.items()})
+            return out
         except Exception as exc:
             self._safe_rollback()
             logger.warning(
                 "ForecastTracker.update_actuals(%s, h=%s) failed: %s", symbol, horizon_days, exc
             )
-            return 0
+            out.update({"scored": 0, "marked": 0, "unscorable_actuals": 0, "error": str(exc)})
+            return out
+
+    def plan_actuals(
+        self,
+        symbol: str,
+        horizon_days: "int | Sequence[int]",
+        as_of: datetime,
+        *,
+        actual_price: Optional[float] = None,
+        bars: "Optional[pd.DataFrame | pd.Series]" = None,
+        check_scale: bool = False,
+    ) -> Dict[str, object]:
+        """READ-ONLY: what :meth:`update_actuals` would write for ``symbol``
+        right now (same rules; it is what ``update_actuals`` itself runs).
+
+        Each pending row lands in exactly one of:
+
+        * ``score`` ``{row_id: price}`` -- due, scorable, close resolved;
+        * ``unscorable_actuals`` ``{row_id: price}`` -- due, unscorable
+          (already marked or newly found below the minimum), close resolved:
+          gets ``actual_price``, no error;
+        * ``waiting`` ``[row_id]`` -- due, close not resolvable (stays pending);
+        * ``not_due`` (count) -- not yet due;
+        * ``scale_mismatch`` / ``origin_unknown`` ``[row_id]`` -- only with
+          ``check_scale``: the exact origin price disagrees with the stored
+          bars around the forecast day by more than
+          ``ORIGIN_BAR_SCALE_TOLERANCE`` (the bars were re-adjusted after the
+          forecast), or no origin price is known at all. Such rows are left
+          pending: never scored, never marked.
+
+        ``unscorable`` ``{row_id: (origin, source)}`` lists the rows to mark
+        newly (it overlaps ``unscorable_actuals``/``waiting``/``not_due``).
+        Also returns ``origin_writeback``, ``models`` ``{row_id: (model_name,
+        horizon_days)}`` and ``bars_loaded``. Raises only on a DB error
+        (``update_actuals`` catches it).
+        """
+        empty: Dict[str, object] = {
+            "score": {}, "unscorable": {}, "unscorable_actuals": {}, "origin_writeback": {},
+            "waiting": [], "not_due": 0, "scale_mismatch": [], "origin_unknown": [],
+            "models": {}, "bars_loaded": False,
+        }
+        if isinstance(horizon_days, Iterable):
+            horizons = sorted({int(h) for h in horizon_days})
+        else:
+            horizons = [int(horizon_days)]
+        if not horizons:
+            return empty
+        as_of_ts = pd.Timestamp(as_of)
+        if as_of_ts.tzinfo is None:
+            as_of_ts = as_of_ts.tz_localize("UTC")
+        as_of_day = eastern_trading_day(as_of_ts)
+        if as_of_day is None:
+            return empty
+        today_et = pd.Timestamp(as_of_day)
+
+        # Only "?" placeholders and fixed column text are interpolated below.
+        placeholders = ",".join("?" for _ in horizons)
+        with self._lock:
+            conn = self._get_conn()
+            cols = ledger_columns(conn)
+            origin_expr = "origin_price" if "origin_price" in cols else "NULL"
+            day_expr = "forecast_day" if "forecast_day" in cols else "NULL"
+            reason_expr = "unscorable_reason" if "unscorable_reason" in cols else "NULL"
+            # Rows already marked unscorable are candidates too: when they
+            # mature they still get their realized close (never an error).
+            candidates = conn.execute(
+                f"""SELECT id, model_name, forecast_ts, {day_expr}, horizon_days,
+                           {origin_expr}, {reason_expr}
+                    FROM forecast_errors
+                    WHERE symbol       = ?
+                      AND horizon_days IN ({placeholders})
+                      AND forecast_ts  <= ?
+                      AND actual_price IS NULL""",  # nosec B608
+                [symbol.upper(), *horizons, as_of_ts.isoformat()],
+            ).fetchall()
+            need_naive = any(_positive_or_none(r[5]) is None for r in candidates)
+            naive_rows = conn.execute(
+                f"""SELECT forecast_ts, {day_expr}, forecast_price FROM forecast_errors
+                   WHERE symbol = ? AND model_name = ? ORDER BY forecast_ts, id""",  # nosec B608
+                (symbol.upper(), MODEL_NAIVE),
+            ).fetchall() if (candidates and need_naive) else []
+
+        if not candidates:
+            return empty
+        by_ts, by_day = _naive_origin_maps(naive_rows)
+
+        models: Dict[int, Tuple[str, int]] = {}
+        rows = []  # (row_id, forecast_ts, day, origin_col, reason, due_or_None)
+        for row_id, model, forecast_ts, forecast_day, h, origin_col, reason in candidates:
+            models[row_id] = (model, int(h))
+            day = forecast_day or _et_day_of_ts_str(str(forecast_ts))
+            due = _due_of_ts_str(str(forecast_ts), int(h))
+            rows.append((row_id, forecast_ts, day, origin_col, reason,
+                         due if (due is not None and due < today_et) else None))
+
+        from settings import settings as _settings
+        lookup = bars is not None or getattr(_settings, "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED", True)
+        due_rows = [r for r in rows if r[5] is not None]
+        closes = None
+        if lookup and (due_rows or check_scale):
+            # Loaded OUTSIDE the lock -- it may hit HistoricalStore's own
+            # DB/network path, which must never hold this tracker's lock.
+            oldest = min((r[5] for r in due_rows), default=today_et)
+            for r in rows:
+                if r[2]:
+                    oldest = min(oldest, pd.Timestamp(r[2]))
+            closes = self._load_closes(symbol, oldest - pd.Timedelta(days=ORIGIN_PROXY_MAX_AGE_DAYS), bars)
+
+        unscorable: Dict[int, Tuple[float, str]] = {}
+        origin_writeback: Dict[int, float] = {}
+        scale_mismatch: list = []
+        origin_unknown: list = []
+        due_scorable: list = []
+        due_unscorable: list = []
+        not_due = 0
+        for row_id, forecast_ts, day, origin_col, reason, due in rows:
+            origin, source = _resolve_origin(origin_col, forecast_ts, day, by_ts, by_day, closes)
+            if check_scale:
+                if source is None:
+                    origin_unknown.append(row_id)
+                    continue
+                if source in _EXACT_ORIGIN_SOURCES and _scale_agrees(origin, day, closes) is False:
+                    scale_mismatch.append(row_id)
+                    continue
+            newly = reason is None and _origin_is_unscorable(origin)
+            if newly:
+                unscorable[row_id] = (float(origin), str(source))
+            if source == "naive_same_cycle":
+                origin_writeback[row_id] = float(origin)
+            if due is None:
+                if not newly:
+                    not_due += 1
+            elif reason is not None or newly:
+                due_unscorable.append((row_id, due))
+            else:
+                due_scorable.append((row_id, due))
+
+        if lookup:
+            prices = (
+                self._resolve_due_date_prices(symbol, due_scorable + due_unscorable, closes=closes)
+                if closes is not None else {}
+            )
+        else:
+            fallback = _positive_or_none(actual_price)
+            prices = (
+                {rid: fallback for rid, _ in due_scorable + due_unscorable}
+                if fallback is not None else {}
+            )
+        score = {rid: prices[rid] for rid, _ in due_scorable if rid in prices}
+        unsc_actuals = {rid: prices[rid] for rid, _ in due_unscorable if rid in prices}
+        waiting = [rid for rid, _ in due_scorable if rid not in prices]
+        return {
+            "score": score,
+            "unscorable": unscorable,
+            "unscorable_actuals": unsc_actuals,
+            "origin_writeback": {
+                rid: o for rid, o in origin_writeback.items() if rid in score or rid in unsc_actuals
+            },
+            "waiting": waiting,
+            "not_due": not_due,
+            "scale_mismatch": scale_mismatch,
+            "origin_unknown": origin_unknown,
+            "models": models,
+            "bars_loaded": closes is not None,
+        }
+
+    def _load_closes(
+        self,
+        symbol: str,
+        oldest_day: pd.Timestamp,
+        bars: "Optional[pd.DataFrame | pd.Series]" = None,
+    ) -> "Optional[pd.Series]":
+        """Positive, date-normalized, de-duplicated closes for ``symbol``:
+        from ``bars`` when given, else ``HistoricalStore().get_bars`` over a
+        lookback reaching ``oldest_day``. ``None`` when unavailable. Never
+        raises."""
+        try:
+            if bars is None:
+                span_days = max(0, (pd.Timestamp.now().normalize() - pd.Timestamp(oldest_day)).days)
+                # Generous enough to cover a long-stalled backlog without an
+                # unbounded fetch -- a due date older than ~10 years is simply
+                # not covered and that row stays pending.
+                lookback_days = int(min(max(504, span_days + 30), 3650))
+                from data.historical_store import HistoricalStore
+                bars = HistoricalStore().get_bars(symbol, lookback_days=lookback_days)
+            closes = closes_from_bars(bars)
+        except Exception as exc:
+            logger.debug("ForecastTracker: due-date close lookup failed for %s: %s", symbol, exc)
+            return None
+        return closes if closes is not None and not closes.empty else None
 
     def _resolve_due_date_prices(
         self,
         symbol: str,
         pending: "list",
+        closes: "Optional[pd.Series]" = None,
     ) -> Dict[int, float]:
         """Look up each pending row's own due-date close.
 
@@ -1216,6 +1724,8 @@ class ForecastTracker:
             ``(row_id, due_date)`` pairs (US/Eastern due dates, all strictly
             before today's ET day), possibly across several horizons. The
             symbol's bars are read ONCE for all of them.
+        closes : pd.Series, optional
+            Already-loaded closes (``_load_closes``); read here when absent.
 
         Returns
         -------
@@ -1226,23 +1736,8 @@ class ForecastTracker:
         """
         if not pending:
             return {}
-        closes = None
-        try:
-            oldest_due = min(due for _, due in pending)
-            span_days = max(0, (pd.Timestamp.now().normalize() - oldest_due).days)
-            # Generous enough to cover a long-stalled backlog without an
-            # unbounded fetch -- a due date older than ~10 years is simply
-            # not covered and that row stays pending.
-            lookback_days = int(min(max(504, span_days + 30), 3650))
-            from data.historical_store import HistoricalStore
-            bars_df = HistoricalStore().get_bars(symbol, lookback_days=lookback_days)
-            if bars_df is not None and not bars_df.empty and "Close" in bars_df.columns:
-                closes = bars_df["Close"].copy()
-                closes.index = pd.to_datetime(closes.index).normalize()
-                closes = closes[~closes.index.duplicated(keep="last")].sort_index()
-                closes = closes[closes.notna() & (closes > 0)]
-        except Exception as exc:
-            logger.debug("ForecastTracker: due-date close lookup failed for %s: %s", symbol, exc)
+        if closes is None:
+            closes = self._load_closes(symbol, min(due for _, due in pending))
         if closes is None or closes.empty:
             return {}
 
@@ -1263,6 +1758,81 @@ class ForecastTracker:
             except Exception:
                 continue
         return result
+
+    def plan_unscorable_scored(
+        self,
+        symbol: str,
+        *,
+        bars: "Optional[pd.DataFrame | pd.Series]" = None,
+    ) -> Dict[int, Tuple[str, int, float, str]]:
+        """READ-ONLY: ALREADY-SCORED rows of ``symbol`` (``actual_price``
+        set, not yet marked) whose origin price is below
+        ``MIN_SCORABLE_ORIGIN_PRICE`` -- rows scored before the rule existed.
+
+        Origin resolution as in :meth:`plan_actuals` (``origin_price``, the
+        same-cycle / same-day ``naive`` row, else the last close in ``bars``
+        on or before the forecast day). Returns ``{row_id: (model_name,
+        horizon_days, origin, source)}``. On a ledger that predates the
+        ``unscorable_reason`` column every scored row is a candidate (the
+        read-only dry run can then report what a migrated ledger would
+        mark). Raises only on a DB error.
+        """
+        with self._lock:
+            conn = self._get_conn()
+            cols = ledger_columns(conn)
+            origin_expr = "origin_price" if "origin_price" in cols else "NULL"
+            day_expr = "forecast_day" if "forecast_day" in cols else "NULL"
+            reason_clause = " AND unscorable_reason IS NULL" if "unscorable_reason" in cols else ""
+            rows = conn.execute(
+                f"""SELECT id, model_name, horizon_days, forecast_ts, {day_expr}, {origin_expr}
+                    FROM forecast_errors
+                    WHERE symbol = ?
+                      AND actual_price IS NOT NULL{reason_clause}""",  # nosec B608 -- fixed column text only
+                (symbol.upper(),),
+            ).fetchall()
+            naive_rows = conn.execute(
+                f"""SELECT forecast_ts, {day_expr}, forecast_price FROM forecast_errors
+                   WHERE symbol = ? AND model_name = ? ORDER BY forecast_ts, id""",  # nosec B608
+                (symbol.upper(), MODEL_NAIVE),
+            ).fetchall() if rows else []
+        if not rows:
+            return {}
+        by_ts, by_day = _naive_origin_maps(naive_rows)
+        closes = closes_from_bars(bars) if bars is not None else None
+        out: Dict[int, Tuple[str, int, float, str]] = {}
+        for row_id, model, h, forecast_ts, forecast_day, origin_col in rows:
+            day = forecast_day or _et_day_of_ts_str(str(forecast_ts))
+            origin, source = _resolve_origin(origin_col, forecast_ts, day, by_ts, by_day, closes)
+            if _origin_is_unscorable(origin):
+                out[row_id] = (str(model), int(h), float(origin), str(source))
+        return out
+
+    def mark_unscorable(self, row_ids: Iterable[int]) -> int:
+        """Mark ALREADY-SCORED rows unscorable (origin price below
+        ``MIN_SCORABLE_ORIGIN_PRICE``): sets ``unscorable_reason`` and NULLs
+        ``squared_error`` (an unscorable row has no error -- never 0.0).
+        ``actual_price`` is kept (it is a real observed close) and the row is
+        never deleted. Only rows not yet marked are touched. Returns the
+        number of rows changed; 0 on any DB error (never raises)."""
+        ids = [int(r) for r in row_ids]
+        if not ids:
+            return 0
+        try:
+            with self._lock:
+                conn = self._get_conn()
+                before = conn.total_changes
+                conn.executemany(
+                    """UPDATE forecast_errors
+                       SET unscorable_reason = ?, squared_error = NULL
+                       WHERE id = ? AND unscorable_reason IS NULL""",
+                    [(UNSCORABLE_ORIGIN_BELOW_MIN, rid) for rid in ids],
+                )
+                conn.commit()
+                return int(conn.total_changes - before)
+        except Exception as exc:
+            self._safe_rollback()
+            logger.warning("ForecastTracker.mark_unscorable failed: %s", exc)
+            return 0
 
     def get_skill_weights(
         self,
@@ -1298,7 +1868,11 @@ class ForecastTracker:
 
         Returns an empty dict ``{}`` when no completed rows exist in the window.
         Callers interpret ``{}`` as "use equal weights" or "fall back to hardcoded
-        blending" — never fabricate skill from missing data.
+        blending" — never fabricate skill from missing data. Unscorable rows
+        (origin price below ``MIN_SCORABLE_ORIGIN_PRICE``) are deliberately
+        KEPT here, with their squared error recomputed from the stored
+        prices, so the published blend is unchanged by the unscorable rule;
+        only the reporting aggregates exclude them.
 
         Parameters
         ----------
@@ -1323,15 +1897,28 @@ class ForecastTracker:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=lookback)).isoformat()
             with self._lock:
                 conn = self._get_conn()
+                # Published-value invariance (2026-11 review): this read feeds
+                # the live blend, so unscorable (sub-$1-origin) rows are NOT
+                # excluded here -- per-symbol weights compare models on one
+                # symbol's own price scale, and excluding them would only
+                # switch sub-$1 symbols to cold-start weights. An unscorable
+                # row has squared_error NULL; its squared error is recomputed
+                # from the kept prices with the exact expression
+                # update_actuals stores, so the weights are unchanged.
+                keep_unscorable = (
+                    " OR unscorable_reason IS NOT NULL"
+                    if "unscorable_reason" in ledger_columns(conn) else ""
+                )
                 rows = conn.execute(
-                    """SELECT id, symbol, model_name, forecast_ts, forecast_day,
-                              squared_error
+                    f"""SELECT id, symbol, model_name, forecast_ts, forecast_day,
+                              COALESCE(squared_error,
+                                       (actual_price - forecast_price) * (actual_price - forecast_price))
                        FROM forecast_errors
                        WHERE symbol        = ?
                          AND horizon_days  = ?
                          AND actual_price  IS NOT NULL
-                         AND squared_error IS NOT NULL
-                         AND forecast_ts   >= ?""",
+                         AND (squared_error IS NOT NULL{keep_unscorable})
+                         AND forecast_ts   >= ?""",  # nosec B608 -- fixed SQL text only
                     (symbol.upper(), horizon_days, since_iso),
                 ).fetchall()
 
@@ -1372,7 +1959,8 @@ class ForecastTracker:
         ``squared_error``), just with ``AVG(ABS(...))`` alongside it.
 
         Same completed-rows-in-``window_days`` query shape as
-        ``get_skill_weights``, but with no cold-start/min_obs behavior — a
+        ``get_skill_weights`` (unscorable sub-$1-origin rows excluded the same
+        way), but with no cold-start/min_obs behavior — a
         raw error figure is meaningful even from a single observation
         (unlike an ensemble weight, which cold-starts to avoid overfitting a
         blend to noise).
@@ -1399,8 +1987,9 @@ class ForecastTracker:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
             with self._lock:
                 conn = self._get_conn()
+                scorable = scorable_rows_sql(ledger_columns(conn))
                 cursor = conn.execute(
-                    """SELECT model_name,
+                    f"""SELECT model_name,
                               COUNT(*)                                    AS n,
                               AVG(squared_error)                          AS mse,
                               AVG(ABS(actual_price - forecast_price))     AS mae
@@ -1408,8 +1997,8 @@ class ForecastTracker:
                        WHERE symbol        = ?
                          AND horizon_days  = ?
                          AND actual_price  IS NOT NULL
-                         AND forecast_ts   >= ?
-                       GROUP BY model_name""",
+                         AND forecast_ts   >= ?{scorable}
+                       GROUP BY model_name""",  # nosec B608 -- fixed SQL text only
                     (symbol.upper(), horizon_days, since_iso),
                 )
                 rows = cursor.fetchall()
@@ -1510,11 +2099,12 @@ class ForecastTracker:
         try:
             with self._lock:
                 conn = self._get_conn()
+                scorable = scorable_rows_sql(ledger_columns(conn))
                 cursor = conn.execute(
-                    """SELECT COUNT(*) FROM forecast_errors
+                    f"""SELECT COUNT(*) FROM forecast_errors
                        WHERE symbol       = ?
                          AND horizon_days = ?
-                         AND actual_price IS NULL""",
+                         AND actual_price IS NULL{scorable}""",  # nosec B608 -- fixed SQL text only
                     (symbol.upper(), horizon_days),
                 )
                 row = cursor.fetchone()
@@ -1533,12 +2123,13 @@ class ForecastTracker:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
             with self._lock:
                 conn = self._get_conn()
+                scorable = scorable_rows_sql(ledger_columns(conn))
                 cursor = conn.execute(
-                    """SELECT COUNT(*) FROM forecast_errors
+                    f"""SELECT COUNT(*) FROM forecast_errors
                        WHERE symbol       = ?
                          AND horizon_days = ?
                          AND actual_price IS NOT NULL
-                         AND forecast_ts  >= ?""",
+                         AND forecast_ts  >= ?{scorable}""",  # nosec B608 -- fixed SQL text only
                     (symbol.upper(), horizon_days, since_iso),
                 )
                 row = cursor.fetchone()
@@ -1602,6 +2193,7 @@ class ForecastTracker:
 
             with self._lock:
                 conn = self._get_conn()
+                query += scorable_rows_sql(ledger_columns(conn))
                 rows = conn.execute(query, params).fetchall()
 
             if not rows:
@@ -1720,8 +2312,9 @@ class ForecastTracker:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
             with self._lock:
                 conn = self._get_conn()
+                scorable = scorable_rows_sql(ledger_columns(conn))
                 rows = conn.execute(
-                    """SELECT actual_price, forecast_lower, forecast_upper
+                    f"""SELECT actual_price, forecast_lower, forecast_upper
                        FROM forecast_errors
                        WHERE symbol        = ?
                          AND horizon_days  = ?
@@ -1729,7 +2322,7 @@ class ForecastTracker:
                          AND actual_price  IS NOT NULL
                          AND forecast_lower IS NOT NULL
                          AND forecast_upper IS NOT NULL
-                         AND forecast_ts   >= ?""",
+                         AND forecast_ts   >= ?{scorable}""",  # nosec B608 -- fixed SQL text only
                     (symbol.upper(), horizon_days, model_name, since_iso),
                 ).fetchall()
 
@@ -1805,8 +2398,9 @@ class ForecastTracker:
             since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
             with self._lock:
                 conn = self._get_conn()
+                scorable = scorable_rows_sql(ledger_columns(conn))
                 rows = conn.execute(
-                    """SELECT actual_price, forecast_lower, forecast_upper
+                    f"""SELECT actual_price, forecast_lower, forecast_upper
                        FROM forecast_errors
                        WHERE symbol        = ?
                          AND horizon_days  = ?
@@ -1814,7 +2408,7 @@ class ForecastTracker:
                          AND actual_price  IS NOT NULL
                          AND forecast_lower IS NOT NULL
                          AND forecast_upper IS NOT NULL
-                         AND forecast_ts   >= ?""",
+                         AND forecast_ts   >= ?{scorable}""",  # nosec B608 -- fixed SQL text only
                     (symbol.upper(), horizon_days, model_name, since_iso),
                 ).fetchall()
 
@@ -1884,6 +2478,7 @@ class ForecastTracker:
                 params.append(symbol.upper())
             with self._lock:
                 conn = self._get_conn()
+                query += scorable_rows_sql(ledger_columns(conn))
                 rows = conn.execute(query, params).fetchall()
 
             if not rows:
@@ -1911,6 +2506,125 @@ class ForecastTracker:
             logger.warning(
                 "ForecastTracker.skill_vs_naive(h=%s) failed: %s", horizon_days, exc
             )
+            result["reason"] = "error"
+            return result
+
+    def matched_skill_vs_naive(
+        self,
+        horizon_days: int,
+        window_days: int,
+        models: Optional[Sequence[str]] = None,
+        min_price: float = MIN_SCORABLE_ORIGIN_PRICE,
+        symbol: Optional[str] = None,
+        min_coverage: float = 0.5,
+    ) -> Dict[str, object]:
+        """Per-model log-error skill vs naive on ONE MATCHED SUBSET of rows.
+
+        :meth:`skill_vs_naive` pairs each model with naive on THAT model's
+        own matured days, so two models' medians come from different
+        (symbol, day) rows and cannot be compared with each other -- that
+        mismatch is what made "blends are worse than their components"
+        look true (2026-11, forecast-ledger honesty). Here every model is
+        scored, through the same :func:`compute_skill_vs_naive`, only on the
+        (symbol, US/Eastern day) pairs where ALL the compared models and
+        naive matured (:func:`_restrict_to_common_days`, shared with
+        :meth:`gate_side_by_side`).
+
+        ``models``: the models to compare. Default: every non-naive model
+        with matured rows in the window, minus any whose matured-day count
+        is below ``min_coverage`` x the best-covered model's (a model that
+        started recording recently, e.g. ``monte_carlo_median``, would
+        otherwise shrink the subset to its few days); each one left out is
+        listed in ``excluded_models`` with the reason. An explicitly named
+        model is never dropped: if it has no matured rows the result is
+        empty with a reason.
+
+        Returns ``{"horizon_days", "window_days", "min_price",
+        "models_compared": [...], "excluded_models": {model: reason},
+        "matured_days_by_model": {model: days}, "n_common_days", "models":
+        {model: stats}, "reason"}``. Never raises (CONSTRAINT #6).
+        """
+        result: Dict[str, object] = {
+            "horizon_days": int(horizon_days),
+            "window_days": int(window_days),
+            "min_price": float(min_price),
+            "models_compared": [],
+            "excluded_models": {},
+            "matured_days_by_model": {},
+            "n_common_days": 0,
+            "models": {},
+            "reason": None,
+        }
+        try:
+            since_iso = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
+            query = """SELECT id, symbol, model_name, forecast_ts, forecast_day,
+                              forecast_price, actual_price
+                       FROM forecast_errors
+                       WHERE horizon_days = ?
+                         AND actual_price IS NOT NULL
+                         AND forecast_ts  >= ?"""
+            params: list = [int(horizon_days), since_iso]
+            if symbol is not None:
+                query += " AND symbol = ?"
+                params.append(symbol.upper())
+            with self._lock:
+                conn = self._get_conn()
+                query += scorable_rows_sql(ledger_columns(conn))
+                rows = conn.execute(query, params).fetchall()
+            if not rows:
+                result["reason"] = "no completed forecasts in window"
+                return result
+
+            df = _latest_row_per_day(pd.DataFrame(
+                rows,
+                columns=["id", "symbol", "model_name", "forecast_ts", "forecast_day",
+                         "forecast_price", "actual_price"],
+            ))
+            naive_days = df[df["model_name"] == MODEL_NAIVE][["symbol", "day"]].drop_duplicates()
+            if naive_days.empty:
+                result["reason"] = "no completed naive rows to pair with"
+                return result
+            # Matured days per model that also have a naive row.
+            paired = df[df["model_name"] != MODEL_NAIVE].merge(naive_days, on=["symbol", "day"])
+            days = {str(m): int(n) for m, n in paired.groupby("model_name").size().items()}
+            result["matured_days_by_model"] = dict(sorted(days.items()))
+
+            excluded: Dict[str, str] = {}
+            if models is not None:
+                required = [str(m) for m in models if str(m) != MODEL_NAIVE]
+                missing = [m for m in required if days.get(m, 0) == 0]
+                if missing:
+                    result["models_compared"] = required
+                    result["reason"] = "no matured rows paired with naive for: " + ", ".join(missing)
+                    return result
+            else:
+                best = max(days.values(), default=0)
+                required = []
+                for m in sorted(days):
+                    if days[m] < float(min_coverage) * best:
+                        excluded[m] = (
+                            f"only {days[m]} matured days vs {best} for the best-covered model "
+                            f"(< {float(min_coverage):.0%}); compare it explicitly with models=[...]"
+                        )
+                    else:
+                        required.append(m)
+            result["models_compared"] = required
+            result["excluded_models"] = excluded
+            if not required:
+                result["reason"] = "no model has matured rows paired with naive"
+                return result
+
+            done = _restrict_to_common_days(df, set(required) | {MODEL_NAIVE})
+            if done.empty:
+                result["reason"] = "n=0: no (symbol, day) where every compared model and naive matured"
+                return result
+            result["n_common_days"] = int(len(done[["symbol", "day"]].drop_duplicates()))
+            result["models"] = compute_skill_vs_naive(_pairs_with_naive(done), min_price=min_price)
+            if not result["models"]:
+                result["reason"] = "no scorable pairs on the matched days (price filter)"
+            return result
+        except Exception as exc:
+            logger.warning("ForecastTracker.matched_skill_vs_naive(h=%s) failed: %s", horizon_days, exc)
             result["reason"] = "error"
             return result
 
@@ -1970,6 +2684,10 @@ class ForecastTracker:
             placeholders = ",".join("?" for _ in horizons)
             with self._lock:
                 conn = self._get_conn()
+                # No scorable_rows_sql here (2026-11 review): this read
+                # drives the F3 gate (CNN-LSTM admission, gated_blend), so it
+                # keeps exactly its pre-rule input; compute_skill_vs_naive's
+                # min_price already drops sub-$1 pairs.
                 rows = conn.execute(
                     f"""SELECT id, symbol, model_name, horizon_days, forecast_ts,
                                forecast_day, forecast_price, actual_price
@@ -2116,12 +2834,12 @@ class ForecastTracker:
                     result["reason"] = "ledger predates F3 (no gated_blend rows yet)"
                     return result
                 rows = conn.execute(
-                    """SELECT id, symbol, model_name, forecast_ts, forecast_day,
+                    f"""SELECT id, symbol, model_name, forecast_ts, forecast_day,
                               forecast_price, actual_price, gate_fallback, gate_admitted
                        FROM forecast_errors
                        WHERE horizon_days = ?
                          AND forecast_ts  >= ?
-                         AND model_name IN (?, ?, ?)""",
+                         AND model_name IN (?, ?, ?){scorable_rows_sql(cols)}""",  # nosec B608
                     (int(horizon_days), since_iso, MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND),
                 ).fetchall()
             df = pd.DataFrame(
@@ -2156,15 +2874,13 @@ class ForecastTracker:
                 result["reason"] = "no gated_blend rows in window"
                 return result
 
-            done = df[df["actual_price"].notna()]
-            per_day = done.groupby(["symbol", "day"])["model_name"].agg(set)
-            need = {MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND}
-            common = per_day[per_day.apply(lambda s: need <= s)].index
-            result["n_common_days"] = int(len(common))
-            if len(common) == 0:
+            done = _restrict_to_common_days(
+                df[df["actual_price"].notna()], {MODEL_NAIVE, MODEL_BLEND, MODEL_GATED_BLEND},
+            )
+            result["n_common_days"] = int(len(done[["symbol", "day"]].drop_duplicates())) if not done.empty else 0
+            if done.empty:
                 result["reason"] = "n=0, not yet scorable (no matured day has blend, gated_blend and naive)"
                 return result
-            done = done.set_index(["symbol", "day"]).loc[common].reset_index()
             result["models"] = compute_skill_vs_naive(_pairs_with_naive(done), min_price=min_price)
 
             blend = done[done["model_name"] == MODEL_BLEND][

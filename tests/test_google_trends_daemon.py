@@ -31,6 +31,12 @@ def trends_settings(monkeypatch):
     monkeypatch.setattr(settings, "GOOGLE_TRENDS_OVERLAP_DAYS", 30)
     monkeypatch.setattr(settings, "GOOGLE_TRENDS_MAX_TERMS_PER_PASS", 10)
     monkeypatch.setattr(settings, "GOOGLE_TRENDS_RAW_RETENTION_BATCHES", 14)
+    # The client's 429 cooldown is process-wide module state. A test that
+    # leaves it open (any earlier test on the same xdist worker) would make a
+    # test that does not stub is_in_cooldown skip its fetch, so start every
+    # test with it closed.
+    monkeypatch.setattr("data.google_trends_client._consecutive_failures", 0)
+    monkeypatch.setattr("data.google_trends_client._cooldown_until", 0.0)
 
 
 @pytest.fixture

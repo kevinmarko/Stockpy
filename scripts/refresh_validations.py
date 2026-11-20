@@ -2701,8 +2701,10 @@ def _build_signal_replay_adapter(
 #
 # Nine PRE-REGISTERED variants (VARIANTS: V0, V0X, V1, V2, V3, V3R, V3RX, N,
 # NONE) are one family. V0X / V3RX (V0 / V3R + a 20-day run-up ceiling of
-# 0.10, a round convention declared before any result existed, not fitted to
-# the 23 live trades) were added 2026-11-20, still before any run. Each is
+# 0.10, a round convention fixed in the plan before the first family result
+# was seen, not fitted to the 23 live trades) were added 2026-11-20 AFTER the
+# 7-variant result (#1233), so they are not strictly pre-registered and the
+# 7-trial PASS stays the published verdict. Each is
 # registered on its own (per-variant Sharpe / MaxDD; its own DSR is
 # single-trial) AND as one combined entry, paper_rules_family, whose
 # strategy_fn returns all nine as trials: the harness then counts n_trials=9,

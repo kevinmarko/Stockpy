@@ -115,7 +115,7 @@ SECTOR_FORECAST_CONFIGS_FROZEN: Dict[str, Dict[str, Any]] = {
 
 
 # Forecasting rebuild F3: the shadow naive-gated forecast's ledger name.
-from forecasting.forecast_tracker import MODEL_CNN_LSTM, MODEL_GATED_BLEND  # noqa: E402
+from forecasting.forecast_tracker import MODEL_CNN_LSTM, MODEL_GATED_BLEND, MODEL_MONTE_CARLO_MEDIAN  # noqa: E402
 
 # Drop reasons reported by apply_forecast_guards (forecasting rebuild F2).
 GUARD_REASON_INPUT_PRICE = "input_price"
@@ -480,9 +480,16 @@ class ForecastingEngine:
             return 0.0
         return mu_f * (1.0 - 1.0 / t2)
 
-    def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None):
+    def run_monte_carlo(self, start_price: float, mu: float, sigma: float, days_forward: int, simulations: int = 4000, seed: Optional[int] = None, return_median: bool = False):
         """
         Runs Geometric Brownian Motion simulations.
+
+        Returns ``(mean, p5, p95)`` of the simulated terminal prices. With
+        ``return_median=True`` it returns ``(mean, p5, p95, median)`` from the
+        SAME simulation -- the median is recorded to the forecast ledger as
+        the measurement-only ``monte_carlo_median`` row (2026-11); the
+        published Monte Carlo forecast stays the mean. Every early return
+        carries the same fourth element (NaN on a failure).
 
         F-05 FIX: Explicit daily-units contract enforced.
         IMPORTANT: mu and sigma MUST be expressed as DAILY values (i.e. daily log-return
@@ -500,11 +507,11 @@ class ForecastingEngine:
         consequence of this formula (lognormal mean), not something to
         subtract out of the simulated path.
         """
-        nan_triplet = (float('nan'), float('nan'), float('nan'))
+        nan_triplet = (float('nan'),) * (4 if return_median else 3)
         try:
             from settings import settings as _settings
             if days_forward <= 0 or simulations <= 0:
-                return start_price, start_price, start_price
+                return (start_price,) * (4 if return_median else 3)
 
             # No measured drift/vol (no price history) -> no Monte Carlo
             # forecast. NaN, never an invented mu/sigma: generate_forecast's
@@ -551,11 +558,14 @@ class ForecastingEngine:
             total_log_return = (daily_drift * days_forward) + np.sum(daily_diffusion, axis=1)
             terminal_prices  = start_price * np.exp(total_log_return)
 
-            return (
+            stats = (
                 float(np.mean(terminal_prices)),
                 float(np.percentile(terminal_prices, 5)),
                 float(np.percentile(terminal_prices, 95)),
             )
+            if return_median:
+                return stats + (float(np.median(terminal_prices)),)
+            return stats
         except Exception as e:
             # NaN, not start_price x3: a flat 0% "forecast" here would be
             # read downstream as genuine model output (CONSTRAINT #4/#6).
@@ -2133,7 +2143,13 @@ class ForecastingEngine:
                     a_res = self.forecast_from_arima_fit(arima_fit, h)
                     h_res = self.forecast_from_hw_fit(hw_fit, h, close_prices)
 
-                m_res, mc_lo, mc_hi = self.run_monte_carlo(current_price, mu, mc_sigma_by_horizon[h], days_forward=h)
+                _mc = self.run_monte_carlo(
+                    current_price, mu, mc_sigma_by_horizon[h], days_forward=h, return_median=True,
+                )
+                m_res, mc_lo, mc_hi = _mc[0], _mc[1], _mc[2]
+                # The median (4th element) feeds only the measurement-only
+                # monte_carlo_median ledger row below; None if absent.
+                mc_median = _mc[3] if len(_mc) > 3 else None
 
                 # Collect per-model prices for skill tracking and skill-weighted blend.
                 # Only include models that produced a positive price (CONSTRAINT #4).
@@ -2291,6 +2307,14 @@ class ForecastingEngine:
                 # untrusted decision is not scored). Same COPY-only rule:
                 # gated_blend is in NON_BLEND_MODEL_NAMES and
                 # _SKILL_ARITHMETIC_EXCLUDED.
+                # The MEDIAN of the same Monte Carlo simulation, as its own
+                # measurement-only row (2026-11): recorded exactly when the
+                # MC mean's own raw row is (same inputs, same guards), never
+                # published, never blended (MODEL_MONTE_CARLO_MEDIAN is in
+                # NON_BLEND_MODEL_NAMES and _SKILL_ARITHMETIC_EXCLUDED).
+                if ("monte_carlo" in recordable_forecasts and mc_median is not None
+                        and math.isfinite(mc_median) and mc_median > 0):
+                    recordable_forecasts[MODEL_MONTE_CARLO_MEDIAN] = float(mc_median)
                 gate_meta = None
                 if (gate_decision is not None and gate_trusted and gated_price is not None
                         and math.isfinite(gated_price) and gated_price > 0):

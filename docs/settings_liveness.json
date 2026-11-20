@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 395,
+  "files_scanned": 396,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -479,7 +479,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 883,
+    "attr": 884,
     "factory_param": 4,
     "getattr_const": 320,
     "os_environ": 2
@@ -680,7 +680,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "forecasting/forecast_tracker.py:797",
+        "site": "forecasting/forecast_tracker.py:1052",
         "via": []
       },
       {
@@ -1779,7 +1779,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "forecasting/forecast_tracker.py:801",
+        "site": "forecasting/forecast_tracker.py:1056",
         "via": []
       },
       {

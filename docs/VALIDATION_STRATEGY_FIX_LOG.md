@@ -3238,11 +3238,7 @@ Exact JSON: `{"sortino_drawdown": {"deployable": true, "pbo": 0.0666666666666666
 "sharpe": 0.662083310586276, "max_drawdown": 0.1709900801237862, "universe_coverage_pct": 1.0,
 "universe_coverage_ok": true}}`. No verdict flip.
 
-## 2026-11-20 — `paper_rules_*`: point-in-time validation of the `main_pipeline` paper rules and the HMM regime gate (PENDING real runs)
-
-> **TODO: no numbers yet.** PR C adds the replay and registers the variants; the real runs are
-> scheduled by the operator (`.claude/regime_adaptive_pr_c_pit_validation_task.md`). Fill this
-> entry and the Backtest Validation section of `docs/signals/regime_multiplier.md` together.
+## 2026-11-20 — `paper_rules_*`: point-in-time validation of the `main_pipeline` paper rules and the HMM regime gate (family PASS)
 
 **What was added.** There was no backtest of the `main_pipeline` paper rules, and the HMM regime gate
 had never been validated (`_reconstruct_macro_regime_series` skips the HMM). PR C adds a
@@ -3270,20 +3266,53 @@ back to 2005, long-only, inflates absolute results (NONE most). Thresholds uncha
 2023-01..2025-11 ran end to end through `run_validations`. Its numbers are not recorded here on
 purpose.
 
-**Pre-registration addendum (2026-11-20, still no results).** Two variants were added before any
-`paper_rules_*` run existed: `paper_rules_v0x_hmm_raw_runup` (V0X = V0 + a 20-day run-up filter)
-and `paper_rules_v3rx_raw_caps_stop_runup` (V3RX = V3R + the same filter). They replay the live
-`PAPER_PIPELINE_MAX_RUNUP_20D` flag (default off). A BUY is skipped when the dashboard's `ROC_20`
-on the decision row is above 0.10. That value uses closes up to the day before, so it is causal. An
-equal value passes, and a NaN or infinite run-up skips the BUY as unavailable. 0.10 is a round
-convention fixed in advance. It was NOT fitted to the 23 live trades in
-`docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md`. The family is now nine
-variants (`n_trials = 9`). `effective_trials` is 14 (nine variants plus the five unused calibration
-cells), so every variant's DSR deflates for the two extra trials. The 12-trial figures above are
-superseded. The paper path's earnings blackout is not replayed: there is no point-in-time source
-of scheduled earnings dates back to 2005, so it is unvalidated and will be measured forward on
-the paper ledger.
+**Real run (2026-11-20, 12:35-12:50 ET):** main @ `9976bc5e8` plus the cold-refit fix to
+`validation/pit_hmm_regime.py` (`3fbfc632a`), real FMP/FRED data, `--start 2005-01-01 --workers 1`,
+exit 0, no errors, coverage 101/101 for every entry; replay 2007-01-04..2026-11-20 (5,003 sessions).
 
-TODO after the real runs: the per-variant and family PBO / DSR / Sharpe / MaxDD table, the
-calibration grid, the deltas against V0, V0X vs V0 and V3RX vs V3R, the window results, and the
-verdict (HMM vs N; honest FAIL if every variant fails).
+**An earlier run the same day is void.** Its PIT HMM ran one warm-started EM chain through 1,032
+refits and locked into a degenerate fit (raw "bear", P(bull) = 0 on every date 2006-2026): V0/V3R
+never traded and the family failed on PBO 0.511. Cold fits on 40 sampled dates disagree with it and
+match live; live fits are cold or short warm chains because the daemon restarts often. Fixed in the
+same PR (`PitHmmConfig.warm_start_refits=False`, regression test); none of its numbers are used.
+
+| Entry | Sharpe | PBO | DSR | MaxDD | Full-sample Sharpe | 12-trial DSR | `deployable` |
+|---|---|---|---|---|---|---|---|
+| **`paper_rules_family` (7 trials; selected V3)** | **0.858** | **0.111** | **1.000** | **11.0%** | — | — | **True** |
+| `paper_rules_v0_hmm_raw` | 0.754 | 0.000* | 1.000* | 12.6% | 0.761 | 0.998 | True* |
+| `paper_rules_v1_hmm_calibrated` | 0.766 | 0.000* | 1.000* | 14.9% | 0.769 | 0.998 | True* |
+| `paper_rules_v2_caps` | 0.821 | 0.000* | 1.000* | 11.5% | 0.811 | 0.999 | True* |
+| `paper_rules_v3_caps_stop` | 0.858 | 0.000* | 1.000* | 11.0% | 0.856 | 1.000 | True* |
+| `paper_rules_v3r_raw_caps_stop` | 0.692 | 0.000* | 0.999* | 10.4% | 0.695 | 0.996 | True* |
+| `paper_rules_naive_sma200_vix` | 0.668 | 0.000* | 0.998* | 16.7% | 0.677 | 0.995 | True* |
+| `paper_rules_no_regime` | 0.787 | 0.000* | 1.000* | 16.8% | 0.777 | 0.999 | True* |
+
+\* Single-trial entries: degenerate PBO, undeflated DSR, `deployable` not authoritative. The family's
+numbers and the 12-trial DSRs are the verdict.
+
+Calibration test passed (T = 1, k = 1, the shipped default; three populated buckets, forward
+20-session SPY drawdown 3.0% / 4.1% / 5.1%; 88% of readings in the two end buckets, so the score is
+still mostly binary). From 2025-01-01 (out of sample for that choice) Sharpe: V0 0.954, V1 0.388,
+V2 0.345, V3 0.588, V3R 1.009, N 0.354, NONE 0.488. FRED-lag sensitivity: V0 0.891 / 0.761 / 0.794
+and N 0.753 / 0.677 / 0.726 at lag 0 / 1 / 2.
+
+**Verdict (relative comparisons, survivorship-inflated absolutes; no profitability claim):** family
+PASS. Every HMM variant beats the naive gate N. The raw HMM gate does not beat no regime input on
+Sharpe (0.761 vs 0.777; 18 points less exposure, about 1 point less drawdown; blocks 63% of days,
+34 gate flips a year). The calibration flag alone does not help (V1 vs V0: 0.769 vs 0.761, MaxDD 22.8%
+vs 17.6%, worse from 2025): never enable it without the caps. Calibration plus caps plus stop (V3)
+is the harness's selection and the best full period (0.856); the caps and stop on the raw HMM (V3R)
+have the shallowest drawdowns in every stress window and the best 2025+ Sharpe. The full-period
+ranking does not hold out of sample, and the FRED-timing swing (up to 0.13 Sharpe) exceeds most
+differences between variants. Replay BUY rate 38.5/day vs about 15-29 per live cycle; ledger credits
+no dividends. Full tables, windows and deltas: `docs/signals/regime_multiplier.md` -> Backtest
+Validation. Thresholds unchanged.
+
+**Post-result addendum (2026-11-20): run-up variants V0X / V3RX, not yet run.** Added to the family
+after the 7-variant result above existed: `paper_rules_v0x_hmm_raw_runup` (V0 + skip BUYs whose
+`ROC_20` > 0.10) and `paper_rules_v3rx_raw_caps_stop_runup` (V3R + the same). The 0.10 ceiling was
+fixed in the plan before that result was seen and is not fitted to the 23 live trades, but the
+variants are not pre-registered in the strict sense. The 7-trial PASS above stays the published
+verdict; the next run reports the 9-variant family (`n_trials = 9`, `effective_trials = 14`) as a
+second, stricter test. The earnings blackout is not replayed (no point-in-time scheduled-earnings
+source) and will be measured forward on the paper ledger. Detail: `docs/signals/regime_multiplier.md`.

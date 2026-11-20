@@ -19,6 +19,19 @@ For each horizon it prints, per model:
 Symbols priced below ``--min-price`` (default $1) at forecast time are
 excluded. The math is ``forecasting.forecast_tracker.compute_skill_vs_naive``.
 
+That first table pairs each model with naive on ITS OWN matured days, so two
+models' rows are not comparable with each other (a model that only ran on
+calm days looks better than one that ran through a selloff). Each horizon
+therefore also prints a **matched** table (2026-11): every model scored, by
+the same ``compute_skill_vs_naive``, only on the (symbol, day) pairs where
+ALL compared models and naive matured
+(``ForecastTracker.matched_skill_vs_naive``). Rank models on the matched
+table. ``--models arima,blend,...`` picks the compared set; by default it is
+every model with matured rows, minus any with under half the best-covered
+model's days (listed as excluded, with the reason). Rows whose price at
+forecast origin was below $1 are unscorable and never counted
+(``MIN_SCORABLE_ORIGIN_PRICE``).
+
 ``--gate`` (forecasting rebuild F3) prints the shadow-period side-by-side
 instead: ``blend`` (the live blend) vs ``gated_blend`` (the naive-gated blend
 recorded in shadow) vs ``naive``, scored on the same matured days, plus how
@@ -30,6 +43,7 @@ Usage::
     python scripts/forecast_skill_report.py                      # all horizons
     python scripts/forecast_skill_report.py --horizon 10 --window-days 365
     python scripts/forecast_skill_report.py --json
+    python scripts/forecast_skill_report.py --models arima,monte_carlo,monte_carlo_median,blend
     python scripts/forecast_skill_report.py --gate               # F3 side-by-side
 """
 from __future__ import annotations
@@ -52,9 +66,12 @@ def build_report(
     window_days: Optional[int] = None,
     min_price: float = 1.0,
     db_path: Optional[str] = None,
+    models: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Return ``{"window_days", "min_price", "db_path", "horizons": [...]}``,
-    one ``ForecastTracker.skill_vs_naive`` result per horizon.
+    one ``ForecastTracker.skill_vs_naive`` result per horizon, each carrying
+    a ``"matched"`` key: ``ForecastTracker.matched_skill_vs_naive`` for the
+    same horizon/window (``models`` = the compared set, default automatic).
 
     ``window_days`` defaults to ``settings.FORECAST_SKILL_WINDOW_DAYS`` -- the
     same window the live skill-weighted blend uses.
@@ -64,13 +81,18 @@ def build_report(
 
     window = int(window_days) if window_days is not None else int(settings.FORECAST_SKILL_WINDOW_DAYS)
     tracker = ForecastTracker(db_path=db_path, readonly=True)
+    results = []
+    for h in horizons:
+        res = tracker.skill_vs_naive(int(h), window, min_price=min_price)
+        res["matched"] = tracker.matched_skill_vs_naive(
+            int(h), window, models=models, min_price=min_price,
+        )
+        results.append(res)
     return {
         "window_days": window,
         "min_price": float(min_price),
         "db_path": tracker._db_path,  # noqa: SLF001 -- report which ledger was read
-        "horizons": [
-            tracker.skill_vs_naive(int(h), window, min_price=min_price) for h in horizons
-        ],
+        "horizons": results,
     }
 
 
@@ -180,22 +202,48 @@ def render_text(report: Dict[str, Any]) -> str:
         models = res.get("models") or {}
         if not models:
             lines.append(f"  (no scored pairs: {res.get('reason')})")
-            continue
-        lines.append(
-            f"  {'model':<14}{'n':>7}{'med|lnE|':>10}{'naive':>9}{'%beat':>8}"
-            f"{'dir hit':>9}{'sign p':>10}"
-        )
-        for name in sorted(models, key=lambda m: models[m]["median_abs_log_error"]):
-            s = models[name]
-            pct = s["pct_beating_naive"] * 100.0
-            dir_hit = s["direction_hit_rate"] * 100.0 if s["direction_hit_rate"] is not None else None
-            lines.append(
-                f"  {name:<14}{s['n']:>7}{s['median_abs_log_error']:>10.4f}"
-                f"{s['naive_median_abs_log_error']:>9.4f}{pct:>7.1f}%"
-                f"{_fmt(dir_hit, '>8.1f')}{'%' if dir_hit is not None else ' '}"
-                f"{_fmt(s['sign_test_p'], '>10.2g')}"
-            )
+        else:
+            lines.append("  each model on its OWN days (not comparable across models):")
+            lines.extend(_model_table(models))
+        matched = res.get("matched")
+        if isinstance(matched, dict):
+            lines.extend(_matched_lines(matched))
     return "\n".join(lines)
+
+
+def _model_table(models: Dict[str, Any]) -> List[str]:
+    lines = [
+        f"  {'model':<20}{'n':>7}{'med|lnE|':>10}{'naive':>9}{'%beat':>8}"
+        f"{'dir hit':>9}{'sign p':>10}"
+    ]
+    for name in sorted(models, key=lambda m: models[m]["median_abs_log_error"]):
+        s = models[name]
+        pct = s["pct_beating_naive"] * 100.0
+        dir_hit = s["direction_hit_rate"] * 100.0 if s["direction_hit_rate"] is not None else None
+        lines.append(
+            f"  {name:<20}{s['n']:>7}{s['median_abs_log_error']:>10.4f}"
+            f"{s['naive_median_abs_log_error']:>9.4f}{pct:>7.1f}%"
+            f"{_fmt(dir_hit, '>8.1f')}{'%' if dir_hit is not None else ' '}"
+            f"{_fmt(s['sign_test_p'], '>10.2g')}"
+        )
+    return lines
+
+
+def _matched_lines(matched: Dict[str, Any]) -> List[str]:
+    """The matched-subset table: every model on the SAME (symbol, day) rows."""
+    compared = matched.get("models_compared") or []
+    lines = [
+        f"  MATCHED: {matched.get('n_common_days', 0)} (symbol, day) pairs where all of "
+        f"[{', '.join(compared) or '-'}] and naive matured:"
+    ]
+    models = matched.get("models") or {}
+    if models:
+        lines.extend(_model_table(models))
+    else:
+        lines.append(f"  (no matched pairs: {matched.get('reason')})")
+    for name, why in (matched.get("excluded_models") or {}).items():
+        lines.append(f"  excluded from the match: {name} -- {why}")
+    return lines
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -210,7 +258,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of a table.")
     parser.add_argument("--gate", action="store_true",
                         help="F3: blend vs gated_blend vs naive side-by-side, plus gate activity.")
+    parser.add_argument("--models", default=None,
+                        help="Comma-separated models for the matched table (default: automatic).")
     args = parser.parse_args(argv)
+    models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else None
 
     if args.gate:
         report = build_gate_report(
@@ -227,6 +278,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         window_days=args.window_days,
         min_price=args.min_price,
         db_path=args.db,
+        models=models,
     )
     if args.json:
         print(json.dumps(report, indent=2, default=str))

@@ -1265,6 +1265,24 @@ class HistoricalStore:
                 self._live_fetch(symbol, lookback_days, _provider), lookback_days
             )
 
+    def read_stored_bars(self, symbol: str, lookback_days: int = 3650) -> pd.DataFrame:
+        """The STORED ``price_bars`` rows for *symbol* within the trailing
+        *lookback_days* calendar days, and nothing else: no top-up, no
+        provider, no network call, no write -- unlike :meth:`get_bars`.
+
+        For offline readers that must not reach a vendor (e.g.
+        ``scripts/score_pending_forecasts.py`` scoring forecasts of symbols
+        that have left the universe from the bars already stored). Same
+        shape as :meth:`get_bars`. Empty frame when the symbol has no rows
+        or on any DB error (CONSTRAINT #4/#6: never fabricated, never
+        raises).
+        """
+        try:
+            return self._read_from_db(str(symbol).upper(), int(lookback_days))
+        except Exception as exc:  # noqa: BLE001 - dead-letter: an empty frame, never a crash
+            logger.warning("HistoricalStore.read_stored_bars(%s) failed: %s", symbol, exc)
+            return pd.DataFrame(columns=_DF_COLUMNS)
+
     def get_bars_bulk(
         self,
         symbols: List[str],

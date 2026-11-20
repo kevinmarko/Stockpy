@@ -62,6 +62,8 @@ transport error (timeout/DNS/reset)    no       yes             ``FMPUnavailable
 401                                    no       **no**          ``FMPUnavailable``; ERROR once per process
 403, or a 200 body that is an          no       **no**          ``FMPUnavailable``; endpoint marked dead
   entitlement/"ACCESS DENIED" error                             for the process; ERROR once per endpoint
+402/403/200 "Premium Query Parameter"  no       **no**          ``FMPUnavailable``; only that parameter
+  (one VALUE off-plan, e.g. ^VIX)                               value skipped, endpoint stays live
 404                                    no       no              ``FMPUnavailable``
 200, empty ``[]`` / ``{}``             no       no              returned as-is; callers decide
 breaker open / no API key /            —        —               ``FMPUnavailable``, ZERO network
@@ -148,6 +150,15 @@ _fmp_auth_error_logged: bool = False
 _fmp_dead_endpoints: set[str] = set()
 # Endpoint paths that already answered 404 in this process (log-once).
 _fmp_not_found_paths: set[str] = set()
+# Request keys ``path?<param>=<value>`` whose parameter VALUE FMP refused as
+# outside the plan while serving the endpoint itself. FMP words this refusal
+# "Premium Query Parameter: 'Special Endpoint : This value set for 'symbol' is
+# not available under your current subscription" (measured 2026-11-20: ``^VIX``
+# on ``historical-price-eod/dividend-adjusted``, which serves SPY/AAPL on the
+# same account). Only that value is skipped for the process; latching the whole
+# endpoint instead sent every later stock's bars to the fallback provider until
+# a restart. The endpoint-wide refusal reads "Restricted Endpoint" instead.
+_fmp_dead_param_values: set[str] = set()
 
 # Request parameters FMP is known to restrict per plan independently of the
 # path. Only these become part of the latch key; symbol/limit/date never do
@@ -305,6 +316,7 @@ def reset_fmp_rate_limiter() -> None:
         _fmp_auth_error_logged = False
         _fmp_dead_endpoints.clear()
         _fmp_not_found_paths.clear()
+        _fmp_dead_param_values.clear()
         _fmp_call_stats.clear()
 
 
@@ -461,6 +473,77 @@ def _is_access_denied(payload: Any) -> bool:
         return False
     lowered = text.lower()
     return any(marker in lowered for marker in _ACCESS_DENIED_MARKERS)
+
+
+_VALUE_REFUSAL_PARAM_RE = re.compile(r"value set for\s*'([A-Za-z_][A-Za-z0-9_]*)'", re.IGNORECASE)
+
+
+def _entitlement_text(source: Any) -> str:
+    """The refusal text of a response (``.text``) or a parsed 200 payload."""
+    try:
+        if isinstance(source, str):
+            text = source
+        elif isinstance(source, dict):
+            text = " ".join(str(v) for v in source.values())
+        else:
+            text = str(getattr(source, "text", "") or "")
+    except Exception:  # noqa: BLE001 -- a refusal we cannot read is not a value refusal
+        return ""
+    return text[:2000]
+
+
+def _param_value_keys(path: str, params: Optional[Dict[str, Any]]) -> List[str]:
+    """Every ``path?<param>=<value>`` key one request could be refused under."""
+    return [
+        f"{path}?{name}={value}"
+        for name, value in (params or {}).items()
+        if name != "apikey" and value not in (None, "")
+    ]
+
+
+def _refused_param_value(
+    path: str, params: Optional[Dict[str, Any]], source: Any
+) -> Optional[tuple[str, Optional[str]]]:
+    """``(name, key)`` when an entitlement refusal is about one parameter's
+    VALUE rather than the endpoint, else None.
+
+    ``key`` is ``path?<name>=<value>`` when the body names a parameter this
+    request carried, else None (still a value refusal: the endpoint is NOT
+    latched, the request just fails). A refusal naming no parameter and
+    lacking FMP's "Premium Query Parameter" wording stays an endpoint latch.
+    """
+    text = _entitlement_text(source)
+    lowered = text.lower()
+    match = _VALUE_REFUSAL_PARAM_RE.search(text)
+    if match is None and "premium query parameter" not in lowered:
+        return None
+    name = match.group(1) if match else ""
+    value = (params or {}).get(name) if name else None
+    if value in (None, ""):
+        return name, None
+    return name, f"{path}?{name}={value}"
+
+
+def _mark_param_value_dead(path: str, name: str, key: Optional[str]) -> None:
+    """Skip ``key`` for the rest of the process; INFO once per key. The value
+    (an index symbol such as ``^VIX``) is expected to be off-plan on Starter,
+    so this is not an ERROR, and it is never written to ``fmp_plan_skips.json``,
+    whose entries mean "endpoint out of plan"."""
+    if key is None:
+        logger.info(
+            "FMP refused a parameter value on '%s' as outside the plan (%s); "
+            "the endpoint stays live for other requests.", path, name or "unnamed",
+        )
+        return
+    with _fmp_state_lock:
+        if key in _fmp_dead_param_values:
+            return
+        _fmp_dead_param_values.add(key)
+    logger.info(
+        "FMP request '%s' is outside this account's plan (that %s value only); "
+        "it is skipped for the rest of this process and '%s' stays live for "
+        "every other value.", key, name, path,
+    )
 
 
 def _is_plan_restriction_402(resp: Any) -> bool:
@@ -648,6 +731,15 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
     if dead_key is not None:
         _bump(path, "skipped")
         raise FMPUnavailable(f"FMP endpoint '{dead_key}' is out of plan; request skipped.")
+    with _fmp_state_lock:
+        dead_value = next(
+            (k for k in _param_value_keys(path, params) if k in _fmp_dead_param_values), None
+        )
+    if dead_value is not None:
+        _bump(path, "skipped")
+        raise FMPUnavailable(
+            f"FMP request '{dead_value}' is outside the plan (that value only); request skipped."
+        )
 
     if _fmp_in_cooldown():
         _bump(path, "skipped")
@@ -748,7 +840,16 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # (plain text, e.g. /batch-quote on Starter) as well as 403. Both are
             # plan entitlements, not host health: latch the endpoint, skip JSON.
             # (A 402 reaching here passed _is_plan_restriction_402 above.)
+            # A "Premium Query Parameter" refusal is about one VALUE (e.g. an
+            # index symbol): skip that value, never the endpoint.
             _bump(path, "failures")
+            refused = _refused_param_value(path, params, resp)
+            if refused is not None:
+                _mark_param_value_dead(path, *refused)
+                raise FMPUnavailable(
+                    f"FMP refused {refused[0] or 'a parameter'} value on '{path}' "
+                    f"(HTTP {status}); the endpoint stays live."
+                )
             _mark_endpoint_dead(latch, f"HTTP {status}")
             raise FMPUnavailable(f"FMP endpoint '{latch}' returned HTTP {status}.")
 
@@ -777,6 +878,13 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # least as often as with a 403. Same treatment as the 403 above,
             # for the same reason.
             _bump(path, "failures")
+            refused = _refused_param_value(path, params, payload)
+            if refused is not None:
+                _mark_param_value_dead(path, *refused)
+                raise FMPUnavailable(
+                    f"FMP refused {refused[0] or 'a parameter'} value on '{path}' "
+                    "(HTTP 200 entitlement body); the endpoint stays live."
+                )
             _mark_endpoint_dead(latch, "HTTP 200 with an entitlement error body")
             raise FMPUnavailable(
                 f"FMP endpoint '{latch}' returned an entitlement error body."
