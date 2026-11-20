@@ -513,17 +513,36 @@ class TestDiagnostics:
         assert diag["entries_total"] == 1 and diag["top_day_entry_share"] == 1.0
         assert diag["entries_per_day_max"] == 1
 
-    def test_family_selection_uses_eleven_trials(self):
+    def test_failed_calibration_falls_back_to_the_shipped_default(self):
+        res = prr.resolve_calibration_cell({"selected": None, "reason": "no_monotone_cell"}, (1.0, 1))
+        assert res["cell"] == (1.0, 1)
+        t = res["calibration_test"]
+        assert t["passed"] is False and t["cell_used"] == "shipped_default"
+        assert t["reason"] == "no_monotone_cell" and "NOT shown to be monotone" in t["statement"]
+        ok = prr.resolve_calibration_cell({"selected": {"T": 5.0, "k": 1}, "reason": None}, (1.0, 1))
+        assert ok["cell"] == (5.0, 1)
+        assert ok["calibration_test"] == {"passed": True, "reason": None, "cell_used": "grid_selected",
+                                          "cell": {"T": 5.0, "k": 1}}
+
+    def test_shipped_default_is_the_settings_field_default(self):
+        from settings import Settings
+
+        f = Settings.model_fields
+        assert (f["HMM_CALIBRATION_TEMPERATURE"].default, f["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default,
+                f["HMM_SIDEWAYS_RISK_WEIGHT"].default) == (1.0, 1, 0.5)
+
+    def test_family_selection_uses_twelve_trials(self):
         idx = pd.bdate_range("2020-01-01", periods=600)
         rets = {k: pd.Series(np.random.RandomState(i).normal(0.0003 * (i + 1), 0.01, len(idx)), index=idx)
                 for i, k in enumerate(prr.VARIANTS)}
         out = prr.family_selection_and_dsr(rets)
-        assert out["effective_trials"] == prr.EFFECTIVE_TRIALS == 11
+        assert out["effective_trials"] == prr.EFFECTIVE_TRIALS == 12
+        assert out["trial_breakdown"] == {"variants": 7, "unused_calibration_cells": 5}
         best = max(rets, key=lambda k: rets[k].mean() / rets[k].std())
         assert out["harness_selected_variant"] == best
-        six = prr.family_selection_and_dsr(rets, n_trials=6)
+        seven = prr.family_selection_and_dsr(rets, n_trials=7)
         for k in rets:
-            assert out["per_variant"][k]["dsr_family_trials"] <= six["per_variant"][k]["dsr_family_trials"]
+            assert out["per_variant"][k]["dsr_family_trials"] <= seven["per_variant"][k]["dsr_family_trials"]
 
     def test_headline_metrics_split_at_2025(self):
         idx = pd.bdate_range("2024-12-20", periods=20)
@@ -559,8 +578,8 @@ class TestRegistry:
         ids = [s.strategy_id for s in prr.VARIANTS.values()] + [prr.FAMILY_STRATEGY_ID]
         assert ids == [
             "paper_rules_v0_hmm_raw", "paper_rules_v1_hmm_calibrated", "paper_rules_v2_caps",
-            "paper_rules_v3_caps_stop", "paper_rules_naive_sma200_vix", "paper_rules_no_regime",
-            "paper_rules_family",
+            "paper_rules_v3_caps_stop", "paper_rules_v3r_raw_caps_stop", "paper_rules_naive_sma200_vix",
+            "paper_rules_no_regime", "paper_rules_family",
         ]
         blend_universe = rv.STRATEGY_REGISTRY["signal_replay_balanced_blend"][2]
         for sid in ids:
@@ -583,7 +602,15 @@ class TestRegistry:
                                                 for k in prr.VARIANTS}},
         }
 
-    def test_family_adapter_returns_six_trials_with_zero_turnover(self):
+    def test_v3r_is_the_raw_hmm_with_pr_bs_caps_and_stop(self):
+        v3r, v3, v0 = prr.VARIANTS["V3R"], prr.VARIANTS["V3"], prr.VARIANTS["V0"]
+        assert v3r.regime == v0.regime == "raw"
+        assert (v3r.entry_cap, v3r.sector_cap, v3r.atr_stop_multiple, v3r.cooldown_days) == \
+            (v3.entry_cap, v3.sector_cap, v3.atr_stop_multiple, v3.cooldown_days) == (3, 2, 2.5, 5)
+        assert len(prr.VARIANTS) == prr.N_VARIANTS == 7
+        assert prr.EFFECTIVE_TRIALS == 12
+
+    def test_family_adapter_returns_seven_trials_with_zero_turnover(self):
         import scripts.refresh_validations as rv
 
         bundle = self._bundle()
@@ -591,7 +618,7 @@ class TestRegistry:
             X, y, fn = rv.STRATEGY_REGISTRY["paper_rules_family"][0](pd.DataFrame(), {})
         assert callable(fn)
         trials = fn(X, y, X, y)
-        assert len(trials) == 6
+        assert len(trials) == 7
         assert {t["params"] for t in trials} == {s.strategy_id for s in prr.VARIANTS.values()}
         assert all(t["turnover"] == 0.0 for t in trials)
         assert set(fn.diagnostics["variants"]) == set(prr.VARIANTS)

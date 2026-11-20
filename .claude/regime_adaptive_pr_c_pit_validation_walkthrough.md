@@ -185,3 +185,28 @@ meaningless). V1-V3: no cell passed (only the two end buckets populated; reason
 `fewer_than_3_populated_buckets`). Lag sensitivity on 2025 only: V0 Sharpe 1.84 (lag 0) / 1.57
 (lag 1) / 1.60 (lag 2); N -0.21 at lag 0 and 2 (15 entries, 68% exposure). Family selection not
 computed (family incomplete), as designed.
+
+## Follow-up commit: V1 measures the shipped flag; V3R added
+
+- **V1 = the flag as it would ship.** If a grid cell passes the strengthened calibration test, V1
+  uses it. If none passes, V1 (and V2/V3) use the flag's SHIPPED defaults, read from the `Settings`
+  field defaults (not this machine's `.env`): `HMM_CALIBRATION_TEMPERATURE = 1.0`,
+  `HMM_CALIBRATION_SMOOTHING_SESSIONS = 1`, `HMM_SIDEWAYS_RISK_WEIGHT = 0.5`
+  (`resolve_calibration_cell`). `calibration_test: {passed, reason, cell_used, cell, statement}` is in
+  `family_diagnostics` and in each calibrated variant's diagnostics; a failed test states that the
+  calibrated risk score was not shown to be monotone with forward SPY drawdowns. The family now always
+  completes. The shipped cell is added to the PIT cells if the grid lacks it; a shipped `w` different
+  from the replay's pre-registered 0.5 raises (the series would need rebuilding).
+- **V3R** (`paper_rules_v3r_raw_caps_stop`) = V0's raw HMM + 3 entries/day + 2/sector + 2.5 x ATR14
+  stop with the 5-day cooldown: PR B's controls isolated from the calibration flag. Registered and in
+  `paper_rules_family` (7 trials). `effective_trials = 7 + 5 = 12` (the five searched-but-unused
+  cells still count, also when V1 falls back to the shipped default).
+- Command manifest regenerated.
+
+**Smoke run (V0, V1, V3R; plumbing only, NOT evidence; same tiny setup, 34.1 s).** No grid cell
+passed, so V1 built on the shipped default (T 1, k 1, w 0.5) with `calibration_test.passed = false`;
+the family completed (`errors` empty). V0: Sharpe 1.57, MaxDD 2.0%, 3 entries, gate blocked 93.6%.
+V1: Sharpe 1.30, MaxDD 2.2%, 3 entries, 120 cash rejections, gate blocked 65.9%, ambiguous 2.3%,
+relabel rate 0. V3R: Sharpe 1.59, MaxDD 2.1%, 2 entries, no stop fired. 12-trial diagnostic DSRs:
+V0 0.64, V1/V2/V3 0.54, V3R 0.64, N 0.09, NONE 0.12; harness-selected variant V3R. Five names and
+under a year: these numbers say nothing about the strategy.

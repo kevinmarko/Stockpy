@@ -111,14 +111,18 @@ agreement input:
 | V1 | `paper_rules_v1_hmm_calibrated` | calibrated measure, (T, k) chosen on pre-2025 calibration |
 | V2 | `paper_rules_v2_caps` | V1 + 3 entries/day + 2 positions/sector |
 | V3 | `paper_rules_v3_caps_stop` | V2 + 2.5 x ATR14 stop, 5-day cooldown |
+| V3R | `paper_rules_v3r_raw_caps_stop` | V0 (raw HMM) + the same caps and stop: PR B's controls without the calibration flag |
 | N | `paper_rules_naive_sma200_vix` | SPY > SMA200 and VIX < 25, multiplier 1.0 |
 | NONE | `paper_rules_no_regime` | no regime input |
-| family | `paper_rules_family` | all six as trials (n_trials = 6) |
+| family | `paper_rules_family` | all seven as trials (n_trials = 7) |
 
 Read before citing any number:
-- **Authority.** Cite `paper_rules_family` (PBO/DSR across the six, n_trials = 6) and the
-  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 11`: six variants
-  plus V1's five unpicked calibration cells). A single-variant entry's `deployable` is NOT
+- **Authority.** Cite `paper_rules_family` (PBO/DSR across the seven, n_trials = 7) and the
+  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 12`: seven variants
+  plus the five calibration cells searched but not used).
+- **Calibration test.** Read `calibration_test` first. If `passed` is false, V1/V2/V3 ran with the
+  flag's shipped defaults (T = 1, k = 1, w = 0.5) and this section must say plainly that the
+  calibrated risk score was NOT shown to be monotone with forward SPY drawdowns. A single-variant entry's `deployable` is NOT
   authoritative: its own DSR is single-trial.
 - **Survivorship.** Today's capped S&P 500 slice replayed from 2005, long-only: absolute results
   are inflated, NONE the most; comparisons between variants are less affected.
@@ -132,8 +136,9 @@ TODO after the real runs:
 - V1-V3 headline numbers from 2025-01-01 (out of sample for the calibration choice) next to the
   full period.
 - The FRED-lag sensitivity (V0 and N at lag 0 / 1 / 2).
-- V1's whole calibration grid and the cell chosen (>= 3 buckets of >= 30 readings, tau >= 0.8; or
-  "no cell passed", in which case V1/V2/V3 and the family were not built).
+- V1's whole calibration grid and `calibration_test` (passed, or failed with V1/V2/V3 on the shipped
+  defaults T = 1, k = 1, w = 0.5).
+- V3R vs V0 (PR B's caps and stop alone) and V3 vs V2 (the stop on top of the calibrated caps).
 - Deltas against V0: exposure, entries per day, regime flips per year, relabel rate, labels_ambiguous
   rate; and the 2018Q4, 2020-02..06, 2022 and 2025 windows (state coverage).
 - Verdict: if the HMM variants do not beat N, say so and recommend N or no veto. If every variant

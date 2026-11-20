@@ -2699,7 +2699,7 @@ def _build_signal_replay_adapter(
 # (_signal_replay_panel, memoized per run) and, for the HMM variants, by the
 # point-in-time HMM series (validation/pit_hmm_regime.py).
 #
-# Six PRE-REGISTERED variants (VARIANTS: V0, V1, V2, V3, N, NONE) are one
+# Seven PRE-REGISTERED variants (VARIANTS: V0, V1, V2, V3, V3R, N, NONE) are one
 # family. Each is registered on its own (per-variant Sharpe / MaxDD; its own
 # DSR is single-trial) AND as one combined entry, paper_rules_family, whose
 # strategy_fn returns all six as trials: the harness then counts n_trials=6,
@@ -2737,10 +2737,11 @@ def _json_safe(value: Any) -> Any:
 
 
 def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional[Dict[str, Any]]:
-    """Replay all six variants on one panel. Returns None when the window is
-    too short for the score panel. A variant that cannot be built (e.g. no
-    monotone calibration cell for V1/V2/V3) gets an entry in ``errors``
-    instead of a fabricated fallback. ``cache=False`` keeps the PIT HMM
+    """Replay all seven variants on one panel. Returns None when the window
+    is too short for the score panel. When no grid cell passes the calibration
+    test, V1/V2/V3 use the flag's shipped defaults and ``calibration_test``
+    records the failure (never a hand-picked cell). A variant that raises gets
+    an entry in ``errors``. ``cache=False`` keeps the PIT HMM
     series out of the on-disk cache (a synthetic-data replay must pass it)."""
     from dataclasses import replace as _dc_replace
 
@@ -2772,14 +2773,30 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
         sectors=dict(panel.sectors),
     )
 
+    from settings import Settings as _Settings
+    from validation.pit_hmm_regime import PRE_REGISTERED_SIDEWAYS_WEIGHT
+
     config = PitHmmConfig.from_settings()
     macro = load_macro_from_store(config)
     spy = closes["SPY"].dropna()
-    pit = build_pit_hmm_series(spy, macro, cells=DEFAULT_CALIBRATION_GRID, config=config, cache=cache)
+    # The flag's SHIPPED defaults (field defaults, not this machine's .env):
+    # V1's fallback when no grid cell passes the calibration test.
+    _fields = _Settings.model_fields
+    shipped_cell = (float(_fields["HMM_CALIBRATION_TEMPERATURE"].default),
+                    int(_fields["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default))
+    shipped_w = float(_fields["HMM_SIDEWAYS_RISK_WEIGHT"].default)
+    if abs(shipped_w - PRE_REGISTERED_SIDEWAYS_WEIGHT) > 1e-12:
+        raise RuntimeError(
+            f"HMM_SIDEWAYS_RISK_WEIGHT's shipped default ({shipped_w}) differs from the replay's "
+            f"pre-registered w ({PRE_REGISTERED_SIDEWAYS_WEIGHT}); the PIT series must be rebuilt "
+            "for it before V1 can stand for the shipped flag."
+        )
+    cells = tuple(dict.fromkeys(tuple(DEFAULT_CALIBRATION_GRID) + (shipped_cell,)))
+    pit = build_pit_hmm_series(spy, macro, cells=cells, config=config, cache=cache)
     calibration = prr.select_calibration_cell(pit, spy, DEFAULT_CALIBRATION_GRID)
-    cell = None
-    if calibration["selected"] is not None:
-        cell = (float(calibration["selected"]["T"]), int(calibration["selected"]["k"]))
+    resolved = prr.resolve_calibration_cell(calibration, shipped_cell)
+    cell = resolved["cell"]
+    calibration_test = resolved["calibration_test"]
 
     block_threshold = float(settings.HMM_RISK_OFF_BLOCK_THRESHOLD)
     sim_kwargs = dict(
@@ -2803,13 +2820,6 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
     regimes: Dict[str, Any] = {}
     errors: Dict[str, str] = {}
     for key, spec in prr.VARIANTS.items():
-        if spec.regime == "calibrated" and cell is None:
-            errors[key] = (
-                f"{spec.strategy_id}: no (T, k) cell passed the pre-registered pre-2025 "
-                f"calibration test ({calibration['reason']}); the calibrated variant is not "
-                f"built (fail closed)."
-            )
-            continue
         try:
             regime = _regime(spec, pit, config.macro_lag_sessions)
             sims[key] = prr.simulate_paper_rules(market, regime, spec, **sim_kwargs)
@@ -2855,6 +2865,7 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
                                "paper_rules_family's PBO/DSR and selection_and_dsr below."),
             "calibration_cell": ({"T": cell[0], "k": cell[1], "w": 0.5}
                                  if spec.regime == "calibrated" else None),
+            "calibration_test": calibration_test if spec.regime == "calibrated" else None,
             "headline": {
                 "full": prr.headline_metrics(sim.returns),
                 "from_2025": prr.headline_metrics(sim.returns, start=prr.OOS_START),
@@ -2886,6 +2897,7 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
         "errors": errors,
         "y": universe_rets,
         "family_diagnostics": {
+            "calibration_test": calibration_test,
             "calibration": calibration,
             "pit_hmm": {
                 "config": config.__dict__,
@@ -2938,7 +2950,7 @@ def _paper_rules_strategy_fn(returns: Dict[str, pd.Series], diagnostics: Dict[st
 
 def _build_paper_rules_adapter(variant_key: Optional[str]) -> Callable:
     """Adapter for one variant (``variant_key`` in VARIANTS) or, with None, the
-    whole pre-registered family (all six variants as trials)."""
+    whole pre-registered family (all seven variants as trials)."""
     from validation import paper_rules_replay as prr
 
     def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None):
@@ -2948,7 +2960,7 @@ def _build_paper_rules_adapter(variant_key: Optional[str]) -> Callable:
         keys = [variant_key] if variant_key is not None else list(prr.VARIANTS)
         missing = [bundle["errors"].get(k, f"{k}: not simulated") for k in keys if k not in bundle["sims"]]
         if missing:
-            # Never a partial family: its n_trials is pre-registered as six.
+            # Never a partial family: its n_trials is pre-registered as seven.
             raise RuntimeError("; ".join(missing))
         returns = {prr.VARIANTS[k].strategy_id: bundle["sims"][k].returns for k in keys}
         idx = next(iter(returns.values())).index

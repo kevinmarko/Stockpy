@@ -73,7 +73,9 @@ VARIANTS (pre-registered; one family -- see ``VARIANTS``)
 ---------------------------------------------------------
 V0 raw HMM P(bull) multiplier + gate (today's live rules); V1 calibrated
 measure; V2 = V1 + at most 3 new entries per day + at most 2 open positions
-per sector (unknown sector is its own capped bucket); V3 = V2 + 2.5 x ATR14
+per sector (unknown sector is its own capped bucket); V3R = V0's raw HMM +
+the same caps and stop as V3 (PR B's controls without the calibration flag,
+which the operator can enable separately); V3 = V2 + 2.5 x ATR14
 stop (entry ATR, current ATR as fallback; skipped when price/entry is outside
 0.5-2.0) with a 5-calendar-day re-entry cooldown after a stop; N = naive gate
 (SPY > SMA200 and VIX < 25, multiplier 1.0); NONE = no regime input at all.
@@ -138,11 +140,13 @@ CALIBRATION_BUCKET_EDGES: Tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 CALIBRATION_MIN_BUCKET_OBS = 30
 CALIBRATION_MIN_POPULATED_BUCKETS = 3
 CALIBRATION_MIN_KENDALL_TAU = 0.8
-# Trials behind the family's selection: six variants plus the five grid cells
-# V1's calibration did not pick (a researcher degree of freedom, counted even
-# though the choice used no returns).
+# Trials behind the family's selection: the seven variants plus the five grid
+# cells V1's calibration searched but did not use (a researcher degree of
+# freedom, counted even though the search used no returns and even when V1
+# falls back to the shipped default).
 GRID_EXTRA_TRIALS = 5
-EFFECTIVE_TRIALS = 6 + GRID_EXTRA_TRIALS
+N_VARIANTS = 7
+EFFECTIVE_TRIALS = N_VARIANTS + GRID_EXTRA_TRIALS
 OOS_START = CALIBRATION_CUTOFF  # V1-V3 out-of-sample relative to the (T, k) choice
 
 
@@ -170,6 +174,10 @@ VARIANTS: Dict[str, VariantSpec] = {
                       entry_cap=MAX_NEW_ENTRIES_PER_DAY, sector_cap=MAX_POSITIONS_PER_SECTOR,
                       atr_stop_multiple=ATR_STOP_MULTIPLE, cooldown_days=STOP_REENTRY_COOLDOWN_DAYS,
                       description="V2 + 2.5x ATR14 stop, 5-day re-entry cooldown"),
+    "V3R": VariantSpec("V3R", "paper_rules_v3r_raw_caps_stop", "raw",
+                       entry_cap=MAX_NEW_ENTRIES_PER_DAY, sector_cap=MAX_POSITIONS_PER_SECTOR,
+                       atr_stop_multiple=ATR_STOP_MULTIPLE, cooldown_days=STOP_REENTRY_COOLDOWN_DAYS,
+                       description="V0 (raw HMM) + 3 entries/day + 2/sector + 2.5x ATR14 stop, 5-day cooldown"),
     "N": VariantSpec("N", "paper_rules_naive_sma200_vix", "naive",
                      description="Naive gate: SPY > SMA200 and VIX < 25; multiplier 1.0"),
     "NONE": VariantSpec("NONE", "paper_rules_no_regime", "none",
@@ -311,6 +319,29 @@ def _asof(series: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
 # V1 calibration choice (data before CALIBRATION_CUTOFF only)
 # ---------------------------------------------------------------------------
 
+def resolve_calibration_cell(calibration: Mapping[str, Any],
+                             shipped: Tuple[float, int]) -> Dict[str, Any]:
+    """V1's cell: the grid cell that passed :func:`select_calibration_cell`, or,
+    when none passed, the flag's SHIPPED defaults (``HMM_CALIBRATION_TEMPERATURE``,
+    ``HMM_CALIBRATION_SMOOTHING_SESSIONS``), so V1 measures the flag as it would
+    actually be turned on. The returned ``calibration_test`` record says which
+    happened; a failed test means the calibrated risk score was NOT shown to be
+    monotone with forward SPY drawdowns, and the docs must say so."""
+    sel = calibration.get("selected")
+    if sel is not None:
+        cell = (float(sel["T"]), int(sel["k"]))
+        return {"cell": cell, "calibration_test": {
+            "passed": True, "reason": None, "cell_used": "grid_selected",
+            "cell": {"T": cell[0], "k": cell[1]}}}
+    cell = (float(shipped[0]), int(shipped[1]))
+    return {"cell": cell, "calibration_test": {
+        "passed": False, "reason": calibration.get("reason"), "cell_used": "shipped_default",
+        "cell": {"T": cell[0], "k": cell[1]},
+        "statement": ("No grid cell passed the pre-registered calibration test, so V1/V2/V3 use the "
+                      "flag's shipped defaults. The calibrated risk score was NOT shown to be "
+                      "monotone with forward 20-session SPY drawdowns on pre-2025 data.")}}
+
+
 def forward_max_drawdown(close: pd.Series, horizon: int = CALIBRATION_HORIZON_SESSIONS) -> pd.Series:
     """Max drawdown (positive magnitude) of the path close[t] .. close[t+h],
     with the running peak starting at close[t]. NaN where the path is
@@ -369,8 +400,9 @@ def select_calibration_cell(
     ``min_tau`` (0.8). Two populated buckets are not enough: with saturated
     posteriors (only the end buckets populated) any 2-point comparison would
     pass. The choice is the monotone cell with the highest tau, ties to
-    the smallest T then k. No monotone cell -> ``selected`` None (V1/V2/V3
-    are then not built: fail closed, never a fallback cell).
+    the smallest T then k. No monotone cell -> ``selected`` None; then
+    :func:`resolve_calibration_cell` makes V1/V2/V3 use the flag's SHIPPED
+    defaults (never a hand-picked grid cell) and records the failed test.
     """
     from validation.pit_hmm_regime import cal_column
 
@@ -877,12 +909,12 @@ def family_selection_and_dsr(returns_by_variant: Mapping[str, pd.Series],
     in-sample Sharpe; with ``turnover=0.0`` and the same full-sample returns
     that is the argmax of each variant's full-sample Sharpe here (the
     annualization factor does not change the argmax). The DSR below uses
-    ``validation.metrics.deflated_sharpe_ratio`` with ``n_trials`` (6 variants
-    + 5 unpicked calibration cells = 11), the variance of the six variants'
+    ``validation.metrics.deflated_sharpe_ratio`` with ``n_trials`` (7 variants
+    + 5 unused calibration cells = 12), the variance of the variants'
     annualized Sharpes (the five grid cells were never simulated, so they add
     trials but no Sharpes), each variant's own skew / non-excess kurtosis and
     sample length. It is a full-sample diagnostic: the harness's own
-    ``paper_rules_family`` DSR is a CPCV statistic with n_trials = 6.
+    ``paper_rules_family`` DSR is a CPCV statistic with n_trials = 7.
     """
     from validation.metrics import deflated_sharpe_ratio, sharpe_ratio
 
@@ -906,12 +938,13 @@ def family_selection_and_dsr(returns_by_variant: Mapping[str, pd.Series],
     selected = max(finite, key=lambda k: finite[k]) if finite else None
     return {
         "effective_trials": int(n_trials),
-        "trial_breakdown": {"variants": 6, "unpicked_calibration_cells": GRID_EXTRA_TRIALS},
+        "trial_breakdown": {"variants": len(returns_by_variant),
+                            "unused_calibration_cells": GRID_EXTRA_TRIALS},
         "sharpe_variance_across_variants": var,
         "harness_selected_variant": selected,
         "per_variant": per,
-        "note": ("Full-sample diagnostic DSR with the family's 11 trials. The harness's "
-                 "paper_rules_family DSR/PBO (CPCV, n_trials=6) is the gate number; a "
+        "note": (f"Full-sample diagnostic DSR with the family's {int(n_trials)} trials. The harness's "
+                 f"paper_rules_family DSR/PBO (CPCV, n_trials={len(returns_by_variant)}) is the gate number; a "
                  "single-variant entry's own DSR is single-trial and its deployable flag is "
                  "NOT authoritative: cite the family's numbers."),
     }

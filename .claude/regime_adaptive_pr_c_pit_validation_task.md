@@ -16,7 +16,7 @@ see the FMP rate-limit memory).
 ```bash
 cd /Users/kevinlee/Stockpy-live
 caffeinate -i .venv/bin/python -m scripts.refresh_validations \
-  --strategies signal_replay_balanced_blend,paper_rules_family,paper_rules_v0_hmm_raw,paper_rules_v1_hmm_calibrated,paper_rules_v2_caps,paper_rules_v3_caps_stop,paper_rules_naive_sma200_vix,paper_rules_no_regime \
+  --strategies signal_replay_balanced_blend,paper_rules_family,paper_rules_v0_hmm_raw,paper_rules_v1_hmm_calibrated,paper_rules_v2_caps,paper_rules_v3_caps_stop,paper_rules_v3r_raw_caps_stop,paper_rules_naive_sma200_vix,paper_rules_no_regime \
   --start 2005-01-01 --workers 1 --json 2>&1 | tee ~/.stockpy_local/logs/pr_c_paper_rules_$(date +%Y%m%d).log
 ```
 
@@ -31,10 +31,11 @@ RAM should stay well under 2 GB.
 - [ ] Every entry's `universe_coverage.coverage_pct` is ~1.0 (else re-run alone).
 - [ ] `reports/paper_rules_family_paper_rules_diagnostics.json`: `pit_hmm.readings_ok`,
       `first_reading` (~mid-2005), `replay_span` (~2007..today), `errors` empty or explained.
-- [ ] V1 calibration: record the whole grid; note the chosen cell, or "no cell passed" (>= 3
-      buckets of >= 30 readings, tau >= 0.8; then V1/V2/V3 and the family error out by design:
-      record that as the honest result; do not pick a cell by hand).
-- [ ] Cite `paper_rules_family` and `selection_and_dsr` (11-trial DSRs, harness-selected variant);
+- [ ] V1 calibration: record the whole grid and `calibration_test`. If `passed` is false, V1/V2/V3
+      ran on the shipped defaults (T = 1, k = 1, w = 0.5): write plainly that the calibrated risk
+      score was NOT shown to be monotone with forward SPY drawdowns. Never pick a cell by hand.
+- [ ] Record V3R vs V0 (PR B's caps + stop alone, no calibration flag) and V3 vs V2.
+- [ ] Cite `paper_rules_family` and `selection_and_dsr` (12-trial DSRs, harness-selected variant);
       a single-variant entry's `deployable` is NOT authoritative.
 - [ ] Record V1-V3 from 2025-01-01 (out of sample for the calibration) next to the full period.
 - [ ] Record the FRED-lag sensitivity (`macro_lag_sensitivity`: V0 and N at lag 0 / 2 vs 1).
