@@ -1,6 +1,6 @@
 # Google Trends: rate-limited terms starved every day, and stale ASVI shown as current (2026-11)
 
-**Status:** Fixed in code (2026-11-20), on branch `google-trends-rate-limit-retry-and-asvi-age`. The live DB needs no
+**Status:** Fixed in code (2026-11-20), on branch `claude/google-trends-svi-live-drw74r`. The live DB needs no
 cleanup: on the first wake after a daemon restart, every term whose last attempt was rate-limited is
 retried first.
 
