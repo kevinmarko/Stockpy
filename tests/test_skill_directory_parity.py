@@ -21,27 +21,19 @@ CLAUDE.md/AGENTS.md) that keeps `.agents/skills/<name>/SKILL.md` and
 `.claude/skills/<name>/SKILL.md` in sync for a skill that exists in both
 trees under the same name.
 
-Scope note -- this does NOT enforce parity for every skill present in both
-trees. A repo-wide sweep while writing this test found 8 other skills
-(`agentic-discovery`, `jules-delegation`, `mcp-widget-builder`,
-`new-pwa-screen`, `new-signal-module`, `pilots-endpoint`,
-`robinhood-execution`, `strategy-validation`) that already differ between
-the two trees by a consistent 8-line HTML-comment preamble in the `.agents/`
-copy (e.g. "Ported from this repo's Claude Code sibling skill... to
-Antigravity's skill format... no restructuring was required for this port
-beyond this note."). That looks like a deliberate porting convention, not
-drift, but it was never verified content-for-content beyond the preamble
-itself, and auditing all 8 is a separate, larger task outside the scope of
-the PR #970 fix this test guards -- see
-docs/known_issues/skill_directory_manual_copy_drift.md's "What's not fixed"
-section. Only skills confirmed to be intended as true exact mirrors (no
-porting-note preamble, explicitly described as "mirrored"/"exact mirror" in
-their introducing PR) are enforced here.
+Scope: EVERY skill present in both trees is checked. The `.agents/` copies of
+many skills carry a deliberate port header -- one HTML comment block ("Ported
+from this repo's Claude Code sibling skill ... no restructuring was required")
+-- which is stripped (with its trailing blank line) before comparing. Anything
+else that differs is real drift and fails the test. (An earlier version
+enforced only two skills and let `agentic-discovery` silently miss its
+"Never run inside the unattended /rh-agentic-cycle" block.)
 """
 
 from __future__ import annotations
 
 import difflib
+import re
 from pathlib import Path
 
 import pytest
@@ -50,16 +42,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 AGENTS_SKILLS_DIR = REPO_ROOT / ".agents" / "skills"
 CLAUDE_SKILLS_DIR = REPO_ROOT / ".claude" / "skills"
 
-# Skills confirmed to be intended as exact, byte-identical mirrors across
-# `.agents/skills/<name>/SKILL.md` and `.claude/skills/<name>/SKILL.md` --
-# add a new name here only after confirming (like these two) that neither
-# copy carries a deliberate per-platform porting preamble or other
-# intentional divergence; otherwise this test will fail on a legitimate
-# difference instead of a real bug.
-EXACT_MIRROR_SKILLS: tuple[str, ...] = (
-    "stockpy-master-prompt",
-    "stockpy-quant-integrity",
-)
+# A port header is exactly one HTML comment block, placed after the frontmatter,
+# followed by one blank line. Only the first such block is stripped.
+_PORT_HEADER_RE = re.compile(r"<!--.*?-->[ \t]*\n(?:[ \t]*\n)?", re.DOTALL)
+
+
+def _normalize(text: str) -> str:
+    """Drop the `.agents/` port header (first HTML comment block) if present."""
+    return _PORT_HEADER_RE.sub("", text, count=1)
 
 
 def _skill_names(skills_dir: Path) -> set[str]:
@@ -73,31 +63,28 @@ def _skill_names(skills_dir: Path) -> set[str]:
 
 
 def _mirrored_skill_names() -> list[str]:
-    present_in_both = _skill_names(AGENTS_SKILLS_DIR) & _skill_names(CLAUDE_SKILLS_DIR)
-    return sorted(present_in_both & set(EXACT_MIRROR_SKILLS))
+    return sorted(_skill_names(AGENTS_SKILLS_DIR) & _skill_names(CLAUDE_SKILLS_DIR))
 
 
 class TestSkillDirectoryParity:
-    """Every skill in `EXACT_MIRROR_SKILLS` must be a byte-identical copy in
-    both `.agents/skills/` and `.claude/skills/`."""
+    """Every skill present in both `.agents/skills/` and `.claude/skills/` must
+    have the same SKILL.md once the `.agents/` port header is stripped."""
 
     @pytest.mark.parametrize("skill_name", _mirrored_skill_names())
-    def test_skill_md_is_byte_identical_across_trees(self, skill_name: str) -> None:
+    def test_skill_md_matches_across_trees(self, skill_name: str) -> None:
         agents_path = AGENTS_SKILLS_DIR / skill_name / "SKILL.md"
         claude_path = CLAUDE_SKILLS_DIR / skill_name / "SKILL.md"
 
-        agents_content = agents_path.read_text(encoding="utf-8")
-        claude_content = claude_path.read_text(encoding="utf-8")
+        agents_content = _normalize(agents_path.read_text(encoding="utf-8"))
+        claude_content = _normalize(claude_path.read_text(encoding="utf-8"))
 
         if agents_content == claude_content:
             return
 
-        agents_lines = agents_content.splitlines()
-        claude_lines = claude_content.splitlines()
         diff_lines = list(
             difflib.unified_diff(
-                agents_lines,
-                claude_lines,
+                agents_content.splitlines(),
+                claude_content.splitlines(),
                 fromfile=f".agents/skills/{skill_name}/SKILL.md",
                 tofile=f".claude/skills/{skill_name}/SKILL.md",
                 lineterm="",
@@ -106,27 +93,15 @@ class TestSkillDirectoryParity:
 
         pytest.fail(
             f"'{skill_name}' has drifted between .agents/skills/ and "
-            f".claude/skills/ -- these are meant to be exact mirrors.\n"
+            f".claude/skills/ (port header already ignored).\n"
             + "\n".join(diff_lines)
-            + "\n"
-            f"Either sync the two copies to match, or -- if the divergence is "
-            f"deliberate -- remove '{skill_name}' from EXACT_MIRROR_SKILLS in "
-            f"tests/test_skill_directory_parity.py with a comment explaining why."
+            + "\nSync the two copies so they match."
         )
 
     def test_mirrored_skill_set_is_non_empty(self) -> None:
-        """Sanity check that this test is actually exercising every skill in
-        EXACT_MIRROR_SKILLS -- checking only that _mirrored_skill_names() is
-        non-empty would let one mirrored skill silently drop out of coverage
-        (e.g. its directory renamed/removed from one tree) while the other
-        keeps the parametrize list non-empty; the parity test above would
-        then simply stop generating a case for the missing one instead of
-        failing or even being visibly reported as skipped."""
-        missing = set(EXACT_MIRROR_SKILLS) - set(_mirrored_skill_names())
-        assert not missing, (
-            "Expected every name in EXACT_MIRROR_SKILLS to be present in "
-            f"both .agents/skills/ and .claude/skills/; missing from one or "
-            f"both trees: {sorted(missing)}. Did the skills directories "
-            "move, or did one of the mirrored skills get renamed or "
-            "removed from one tree?"
+        """Guard against the parametrize list silently going empty (e.g. a
+        directory move), which would make the parity test vacuous."""
+        assert len(_mirrored_skill_names()) >= 2, (
+            "Expected several skills present in both .agents/skills/ and "
+            ".claude/skills/; did a skills directory move?"
         )

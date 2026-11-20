@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "07ef59f7350d81ccb62b05ff86ad6e55e39feaaf",
+    "git_commit": "3a8e39841a5151992a238716ccf7c8687d7ff6b9",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3900,7 +3900,7 @@
       {
         "field": "PROMPT_REGISTRY_REFRESH_SECONDS",
         "name_literal_sites": [
-          "Gravity AI Review Suite.py:10539"
+          "Gravity AI Review Suite.py:10538"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true
