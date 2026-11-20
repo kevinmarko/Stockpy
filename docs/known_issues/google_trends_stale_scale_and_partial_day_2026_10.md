@@ -56,7 +56,8 @@ why.
 - The schedule is per term and comes from the batch table (`TrendsStore.last_attempts()`),
   so it survives restarts. A term waits the full refresh interval after any attempt, including
   a failed one, and an exception is recorded as a `failed` batch, so a dead or erroring term is
-  never retried on every wake.
+  never retried on every wake. (Since 2026-11 a *rate-limited* attempt is the exception: that
+  term is retried first on the next wake. See the 2026-11 write-up linked under "Still open".)
 - Window settings are passed through. The universe is `compute_tracked_universe()` (cached
   broker snapshot only), capped by `GOOGLE_TRENDS_MAX_TERMS_PER_PASS` (default 10) per pass,
   oldest attempt first (round-robin).
@@ -94,8 +95,9 @@ SELECT query_term, MAX(date), COUNT(*) FROM stitched_google_trends GROUP BY 1;
 
 ## Still open
 
-- No maximum-age check on the dashboard ASVI. If downloads keep failing, the last stored
-  value is shown as current. The planned viewer (Phase B/C) will show batch age.
+- ~~No maximum-age check on the dashboard ASVI.~~ Fixed 2026-11, together with a scheduling
+  bug where rate-limited terms failed every day:
+  [`google_trends_rate_limit_phase_lock_2026_11.md`](google_trends_rate_limit_phase_lock_2026_11.md).
 
 ## Tests
 

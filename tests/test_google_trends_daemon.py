@@ -133,10 +133,13 @@ def test_cooldown_stops_the_pass_and_leaves_the_rest_due(trends_settings, store)
     assert failed["reason"] == "rate-limit cooldown"
     assert store.latest_batch("ABR", complete_only=False) is None
 
-    # Next wake: AAL was just attempted, ABR was never reached and is still due.
+    # Next wake: AAL was blocked by Google, not by anything about AAL, so it
+    # goes first instead of waiting a full interval. ABR was never reached
+    # and is still due.
     with patch("data.google_trends_client.fetch_overlapping_windows", side_effect=_complete_fetch) as fetch:
         _daemon(["AAL", "ABR"]).maybe_refresh_google_trends()
-    assert [c.args[0] for c in fetch.call_args_list] == ["ABR"]
+    assert [c.args[0] for c in fetch.call_args_list] == ["AAL", "ABR"]
+    assert store.latest_batch("AAL", complete_only=False)["status"] == BATCH_COMPLETE
 
 
 def test_partial_batch_is_recorded_but_not_stitched(trends_settings, store):
@@ -227,6 +230,53 @@ def test_due_terms_waits_the_interval_after_a_failed_attempt():
     assert _google_trends_due_terms(["DEAD"], last, NOW, interval_hours=24, max_terms=10) == []
     last = {"DEAD": {"attempt": NOW - timedelta(hours=25), "complete": None}}
     assert _google_trends_due_terms(["DEAD"], last, NOW, interval_hours=24, max_terms=10) == ["DEAD"]
+
+
+def test_due_terms_retries_a_rate_limited_term_first_without_waiting():
+    """A rate-limited attempt says nothing about the term, so it is due at
+    once and ahead of never-attempted and old terms. A term Google has no
+    data for still waits (test above)."""
+    last = {
+        "ARR": {"attempt": NOW - timedelta(hours=1), "complete": NOW - timedelta(days=13), "rate_limited": True},
+        "OLD": {"attempt": NOW - timedelta(days=2), "complete": NOW - timedelta(days=2), "rate_limited": False},
+        "DEAD": {"attempt": NOW - timedelta(hours=1), "complete": None, "rate_limited": False},
+    }
+    got = _google_trends_due_terms(["OLD", "NEW", "DEAD", "ARR"], last, NOW, interval_hours=24, max_terms=10)
+    assert got == ["ARR", "NEW", "OLD"]
+    assert _google_trends_due_terms(["OLD", "NEW", "DEAD", "ARR"], last, NOW, interval_hours=24, max_terms=1) == ["ARR"]
+
+
+def test_rate_limit_no_longer_phase_locks_the_same_terms_every_day():
+    """Regression for the live 2026-11 pattern: Google allowed about 6 terms
+    per hourly wake, then blocked the next request. Under the old rule the
+    blocked term waited exactly one interval, the order repeated, and the
+    same terms failed every day. Simulate 3 days of hourly wakes against a
+    fake Google that blocks after 3 terms and stays blocked for 2 wakes:
+    every term must complete every day."""
+    universe = [f"T{i:02d}" for i in range(12)]
+    last: dict = {}
+    completes: dict = {t: set() for t in universe}
+    start = datetime(2026, 11, 17, 0, 0)
+    blocked_wakes = 0
+    for hour in range(72):
+        now = start + timedelta(hours=hour)
+        due = _google_trends_due_terms(universe, last, now, interval_hours=24, max_terms=5)
+        served = 0
+        for term in due:
+            if blocked_wakes > 0 or served == 3:
+                # The request that hits the block is recorded as rate-limited
+                # and the pass stops, like maybe_refresh_google_trends.
+                last[term] = {**last.get(term, {}), "attempt": now, "rate_limited": True}
+                blocked_wakes = blocked_wakes or 2
+                break
+            last[term] = {"attempt": now, "complete": now, "rate_limited": False}
+            completes[term].add(now.date())
+            served += 1
+        if blocked_wakes and served == 0:
+            blocked_wakes -= 1
+    days = {start.date() + timedelta(days=d) for d in range(3)}
+    starved = {t: sorted(days - got) for t, got in completes.items() if days - got}
+    assert starved == {}, starved
 
 
 def test_due_terms_cap_is_at_least_one():
