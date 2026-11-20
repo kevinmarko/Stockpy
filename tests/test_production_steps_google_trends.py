@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 import pandas as pd
 import pytest
 
 from pipeline.production_steps import _apply_google_trends_asvi
 from settings import settings
+
+#: A fixed "now" (naive UTC) and a stitch time one hour before it, so the
+#: stored series is fresh under any refresh interval.
+NOW = datetime(2026, 11, 20, 12, 0)
+FRESH = NOW - timedelta(hours=1)
 
 def test_disabled_gate_leaves_nan(monkeypatch):
     monkeypatch.setattr(settings, "GOOGLE_TRENDS_ENABLED", False)
@@ -47,6 +54,8 @@ def test_normal_success_writes_values(monkeypatch):
     
     class MockTrendsStore:
         def __init__(self, *args, **kwargs): pass
+        def stitched_summary(self):
+            return {"AAPL": {"stitched_at": FRESH}}
         def get_stitched_series(self, sym):
             if sym == "AAPL":
                 return [{"date": "2026-01-01", "value": 10}, {"date": "2026-01-02", "value": 20}]
@@ -66,16 +75,21 @@ def test_normal_success_writes_values(monkeypatch):
     monkeypatch.setattr("data.trends_store.TrendsStore", MockTrendsStore)
     monkeypatch.setattr("data.trends_stitcher.ASVICalculator", MockASVICalculator)
     
-    _apply_google_trends_asvi(df)
+    _apply_google_trends_asvi(df, now=NOW)
     
     assert df.loc[df["Symbol"] == "AAPL", "Google_Trends_ASVI"].iloc[0] == 1.5
     assert pd.isna(df.loc[df["Symbol"] == "TSLA", "Google_Trends_ASVI"].iloc[0])
 
 
-def _store_returning(rows_by_sym):
+def _store_returning(rows_by_sym, stitched_at=None):
+    stamps = stitched_at if stitched_at is not None else {sym: FRESH for sym in rows_by_sym}
+
     class _Store:
         def __init__(self, *args, **kwargs):
             pass
+
+        def stitched_summary(self):
+            return {sym: {"stitched_at": at} for sym, at in stamps.items()}
 
         def get_stitched_series(self, sym):
             return rows_by_sym.get(sym, [])
@@ -96,7 +110,7 @@ def test_dashboard_value_is_last_row_of_real_asvi(monkeypatch):
     monkeypatch.setattr("data.trends_store.TrendsStore", _store_returning({"AAL": rows}))
 
     df = pd.DataFrame({"Symbol": ["AAL"]})
-    _apply_google_trends_asvi(df)
+    _apply_google_trends_asvi(df, now=NOW)
 
     expected = ASVICalculator.compute_asvi(pd.Series(values, index=[r["date"] for r in rows])).iloc[-1]
     assert df["Google_Trends_ASVI"].iloc[0] == pytest.approx(expected, abs=0)
@@ -110,5 +124,49 @@ def test_series_shorter_than_warmup_yields_nan_not_a_made_up_value(monkeypatch):
     monkeypatch.setattr("data.trends_store.TrendsStore", _store_returning({"AAL": rows}))
 
     df = pd.DataFrame({"Symbol": ["AAL"]})
-    _apply_google_trends_asvi(df)
+    _apply_google_trends_asvi(df, now=NOW)
+    assert pd.isna(df["Google_Trends_ASVI"].iloc[0])
+
+
+def _rows(n=120):
+    dates = pd.date_range("2026-07-01", periods=n, freq="D")
+    return [{"date": d.date(), "value": 40.0 + (i % 9)} for i, d in enumerate(dates)]
+
+
+def test_stale_series_yields_nan_not_its_old_value(monkeypatch):
+    """A term whose downloads kept failing is frozen at its last good stitch
+    (ARR sat 13 days old in the live DB, 2026-11). Its old ASVI must not be
+    shown as today's. Same threshold as the Search Attention screen."""
+    from data.trends_view import stale_after_hours
+
+    monkeypatch.setattr(settings, "GOOGLE_TRENDS_ENABLED", True)
+    monkeypatch.setattr(settings, "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS", 24.0)
+    limit = timedelta(hours=stale_after_hours())
+    stamps = {
+        "FRESH": NOW - timedelta(hours=1),
+        "EDGE": NOW - limit,
+        "STALE": NOW - limit - timedelta(minutes=1),
+        "ARR": NOW - timedelta(days=13),
+    }
+    rows = {sym: _rows() for sym in stamps}
+    monkeypatch.setattr("data.trends_store.TrendsStore", _store_returning(rows, stamps))
+
+    df = pd.DataFrame({"Symbol": list(stamps)})
+    _apply_google_trends_asvi(df, now=NOW)
+    got = dict(zip(df["Symbol"], df["Google_Trends_ASVI"]))
+    assert not pd.isna(got["FRESH"])
+    assert not pd.isna(got["EDGE"])
+    assert pd.isna(got["STALE"])
+    assert pd.isna(got["ARR"])
+
+
+def test_unknown_age_yields_nan(monkeypatch):
+    """No summary row (or a summary read that failed and returned {}) means
+    the age is unknown, so the value is not shown."""
+    monkeypatch.setattr(settings, "GOOGLE_TRENDS_ENABLED", True)
+    monkeypatch.setattr(
+        "data.trends_store.TrendsStore", _store_returning({"AAL": _rows()}, stitched_at={})
+    )
+    df = pd.DataFrame({"Symbol": ["AAL"]})
+    _apply_google_trends_asvi(df, now=NOW)
     assert pd.isna(df["Google_Trends_ASVI"].iloc[0])

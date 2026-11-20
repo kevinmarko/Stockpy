@@ -17,7 +17,7 @@ throttle, retry budget, cooldown breaker and plan-entitlement latch apply):
 
 * ``/earnings``           — per symbol; rows are historical AND future-dated.
 * ``/dividends``          — per symbol; ``date`` is the ex-dividend date.
-* ``/economics-calendar`` — once per run, market-wide.
+* ``/economic-calendar`` — once per run, market-wide.
 
 Honesty rules (CONSTRAINT #4 / #6)
 ----------------------------------
@@ -80,7 +80,7 @@ REASON_IMPACT_MISSING = "impact_not_in_payload"
 # FMP endpoint paths (the keys fmp_client latches out-of-plan endpoints under).
 _EP_EARNINGS = "earnings"
 _EP_DIVIDENDS = "dividends"
-_EP_ECON = "economics-calendar"
+_EP_ECON = "economic-calendar"
 
 
 # ---------------------------------------------------------------------------
@@ -544,7 +544,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--rh-earnings", help='saved Robinhood earnings.json ({"SYM": "YYYY-MM-DD" | null}) to cross-check')
     ap.add_argument("--macro-countries", default=",".join(DEFAULT_MACRO_COUNTRIES),
                     help='comma-separated country codes for macro events, or "ALL" (default US)')
-    ap.add_argument("--no-macro", action="store_true", help="skip the economics-calendar call")
+    ap.add_argument("--no-macro", action="store_true", help="skip the economic-calendar call")
     ap.add_argument("--queue", help="queue path when --symbols is omitted (default $OUTPUT_DIR/execution_queue.json)")
     ap.add_argument("--json", action="store_true", help="emit JSON (default: text)")
     args = ap.parse_args(argv)

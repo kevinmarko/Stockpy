@@ -44,6 +44,19 @@ BATCH_COMPLETE = "complete"
 BATCH_PARTIAL = "partial"
 BATCH_FAILED = "failed"
 
+#: The text a batch ``reason`` carries when Google's rate limit cut the
+#: download short: ``"rate-limit cooldown"`` for a failed batch, and
+#: ``"...; rate-limit cooldown opened"`` for a partial one. The daemon writes
+#: these strings, and ``last_attempts`` reads them back to tell a term that
+#: was merely in line when Google said "slow down" from one Google has no
+#: data for.
+RATE_LIMIT_REASON = "rate-limit cooldown"
+
+
+def is_rate_limited_reason(reason: Optional[str]) -> bool:
+    """True when a batch ``reason`` says Google's rate limit stopped it."""
+    return bool(reason) and RATE_LIMIT_REASON in reason
+
 
 class TrendsDownloadBatch(Base):
     """One download pass for one query term: the set of overlapping windows
@@ -373,9 +386,11 @@ class TrendsStore:
             logger.warning("TrendsStore.load_batch_windows: %s", exc)
             return []
 
-    def last_attempts(self) -> dict[str, dict[str, Optional[datetime]]]:
+    def last_attempts(self) -> dict[str, dict[str, Any]]:
         """Per term, the start time of its latest batch of any status
-        (``"attempt"``) and of its latest complete batch (``"complete"``).
+        (``"attempt"``) and of its latest complete batch (``"complete"``),
+        plus ``"rate_limited"``: whether that latest attempt was cut short
+        by Google's rate limit (see ``RATE_LIMIT_REASON``).
 
         The daemon derives its refresh schedule from this, so the schedule
         survives a restart (the old in-memory throttle refetched everything
@@ -384,20 +399,40 @@ class TrendsStore:
         try:
             session = self.Session()
             try:
-                out: dict[str, dict[str, Optional[datetime]]] = {}
-                for term, ts in (
-                    session.query(TrendsDownloadBatch.query_term, func.max(TrendsDownloadBatch.started_at))
+                out: dict[str, dict[str, Any]] = {}
+                latest = (
+                    session.query(
+                        TrendsDownloadBatch.query_term.label("term"),
+                        func.max(TrendsDownloadBatch.started_at).label("ts"),
+                    )
                     .group_by(TrendsDownloadBatch.query_term)
+                    .subquery()
+                )
+                for term, ts, reason in (
+                    session.query(
+                        TrendsDownloadBatch.query_term,
+                        TrendsDownloadBatch.started_at,
+                        TrendsDownloadBatch.reason,
+                    )
+                    .join(
+                        latest,
+                        (TrendsDownloadBatch.query_term == latest.c.term)
+                        & (TrendsDownloadBatch.started_at == latest.c.ts),
+                    )
                     .all()
                 ):
-                    out[term] = {"attempt": ts, "complete": None}
+                    # Two batches with the same start time are not written by
+                    # the daemon; if one appears, a rate-limited one wins.
+                    prev = out.get(term)
+                    limited = is_rate_limited_reason(reason) or bool(prev and prev["rate_limited"])
+                    out[term] = {"attempt": ts, "complete": None, "rate_limited": limited}
                 for term, ts in (
                     session.query(TrendsDownloadBatch.query_term, func.max(TrendsDownloadBatch.started_at))
                     .filter(TrendsDownloadBatch.status == BATCH_COMPLETE)
                     .group_by(TrendsDownloadBatch.query_term)
                     .all()
                 ):
-                    out.setdefault(term, {"attempt": ts, "complete": None})["complete"] = ts
+                    out.setdefault(term, {"attempt": ts, "complete": None, "rate_limited": False})["complete"] = ts
                 return out
             finally:
                 session.close()
