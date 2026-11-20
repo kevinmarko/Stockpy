@@ -154,7 +154,9 @@ describe("SettingsManager screen", () => {
     await userEvent.click(screen.getByRole("button", { name: /Save/ }));
     expect(await screen.findByTestId("rejected-Kelly Fraction")).toHaveTextContent(/out_of_range/);
     // The key stays dirty -> Save remains enabled to fix and re-submit.
-    expect(screen.getByRole("button", { name: /Save/ })).toBeEnabled();
+    // The Save button re-enables after the rejected response settles; assert it
+    // inside waitFor, not synchronously (raced under load: 1-in-11 standalone flake).
+    await waitFor(() => expect(screen.getByRole("button", { name: /Save/ })).toBeEnabled());
   });
 
   it("surfaces written keys and resets the dirty baseline for them", async () => {
