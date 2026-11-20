@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `acab42bc8f0d9d78c5485305ae56bf919ab0f4a6`
+- Measured at commit: `a67e2f659cdbbaf4e939037f7e62d4095d6ce233`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -259,7 +259,7 @@ referenced by name somewhere and is probably read dynamically.
 | `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5041` | likely read dynamically |
 | `FMP_ECON_INDICATORS` | `api/pilots_api.py:5162` | likely read dynamically |
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
-| `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10539` | likely read dynamically |
+| `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10538` | likely read dynamically |
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1638`, `pilots/feature_flags.py:49` | likely read dynamically |
 

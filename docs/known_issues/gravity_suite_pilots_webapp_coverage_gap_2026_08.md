@@ -12,4 +12,4 @@ This gap is being addressed in the upcoming scheduled audit pass (Gaps 1-3).
 - **Gap 2**: LLM-audit MCP-tool gap and `pilots/webapp` coverage for the real LLM auditor.
 - **Gap 3**: Cadence-verification for data-pipeline and math/validation cron jobs.
 
-Note: The root-level `Gravity_Verification_Report.json` (an old grader-shape fossil from 2026-06) is a known candidate for deletion, as its format is mismatched with the current 90-step suite.
+Note: The root-level `Gravity_Verification_Report.json` (an old grader-shape fossil from 2026-06) was a known candidate for deletion, as its format is mismatched with the current 90-step suite. Deleted 2026-11-20, together with its two fallback readers (`diagnostics_and_visuals.py::generate_html_report` and `scripts/bug_hunter.py::run_gravity_audit`); nothing wrote it.

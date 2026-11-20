@@ -106,6 +106,7 @@ force-fitting that seam — `build_universe_fn`/`watchlist_file` remain
 present on `RunContext` but `build_universe_fn` is still an unused stub on
 the `main_orchestrator.py` construction sites; wiring it up (or removing it)
 is optional follow-up cleanup, not required for this fix.
+(Update 2026-11-20: the unused `build_universe_fn` field and its stubs were removed from `RunContext` and every construction site.)
 
 ### Disclosed side effect
 
@@ -184,7 +185,7 @@ the rating auto-drop and `DEFAULT_TICKERS` through
 
 What did not change:
 
-- `RunContext.build_universe_fn` is still an unused stub in the daemon. The
+- `RunContext.build_universe_fn` was still an unused stub in the daemon at the time (removed 2026-11-20). The
   builder needs the watchlist file and returns per-source sets for the
   funnel, which that seam can't carry.
 - MockDataEngine cycles (no live data configured) still use `AAPL` plus

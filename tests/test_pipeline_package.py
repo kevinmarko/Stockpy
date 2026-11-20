@@ -41,7 +41,6 @@ def _make_ctx(**overrides: Any) -> RunContext:
         started_at=datetime.now(timezone.utc),
         watchlist_file="watchlist.txt",
         fetch_account_snapshot_fn=_noop,
-        build_universe_fn=lambda snapshot: [],
         build_macro_dto_fn=_noop,
         get_provider_fn=_noop,
         fetch_bars_fn=lambda symbols, market: {},
