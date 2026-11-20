@@ -1,6 +1,6 @@
 # FRED macro snapshot read each series' oldest observation (2026-11)
 
-**Status:** Fixed in code (2026-11-18, PR #1185). Needs a daemon restart. Expect the macro kill switch
+**Status:** Fixed and live (PR #1185, review follow-up #1186, merged 2026-11-18; running since the 2026-11-19 13:21 ET daemon restart). Expect the macro kill switch
 and regime to change on the first cycle after deploy, because they now see real current readings.
 
 ## Symptom

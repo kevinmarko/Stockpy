@@ -1,6 +1,7 @@
 # FMP quote frozen for one symbol: paper position could not be closed (2026-11-16)
 
-**Status:** Fixed behind an opt-in flag (`PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED`, default off).
+**Status:** Fixed (PR #1174, merged 2026-11-16) behind an opt-in flag (`PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED`, code default off). The runtime-flags store has it `true`
+since 2026-11-16 20:14Z ("operator approved 2026-11-16: 'turn both on'"), and the daemon has run on the code since the 2026-11-19 13:21 ET restart.
 The paper-marking gap below is disclosed, not fixed.
 
 ## What happened
