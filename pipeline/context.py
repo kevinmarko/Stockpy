@@ -79,3 +79,10 @@ class RunContext:
     # every read of this field elsewhere is guarded by `if ctx.progress is
     # not None`.
     progress: Optional["ProgressReporter"] = None
+
+    # ── Per-step timing (observability only) ─────────────────────────────────
+    # step name -> wall-clock seconds, written by PipelineRunner /
+    # AsyncPipelineRunner for every step that actually ran (skipped steps have
+    # no entry; a step that raised still gets its elapsed time). Nothing reads
+    # this to make a decision.
+    step_elapsed_seconds: Dict[str, float] = field(default_factory=dict)

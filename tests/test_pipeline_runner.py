@@ -273,3 +273,39 @@ class TestAsyncPipelineRunnerStepTimeout:
         so a future, unintentional edit to settings.py can't silently
         shrink the production timeout without a test noticing."""
         assert settings.PIPELINE_STEP_TIMEOUT_SECONDS == 1800.0
+
+
+class TestPerStepElapsedRecording:
+    """2026-11-20: per-step wall-clock timing (observability only)."""
+
+    def test_sync_runner_records_elapsed_for_each_step(self, caplog):
+        import logging
+        from pipeline.runner import PipelineRunner
+
+        class _Step(PipelineStep):
+            def __init__(self, name):
+                self.name = name
+
+            def run(self, ctx):
+                time.sleep(0.01)
+
+        ctx = _make_ctx()
+        with caplog.at_level(logging.INFO, logger="pipeline.runner"):
+            PipelineRunner([_Step("alpha"), _Step("beta")]).run(ctx)
+
+        assert set(ctx.step_elapsed_seconds) == {"alpha", "beta"}
+        assert all(v >= 0 for v in ctx.step_elapsed_seconds.values())
+        assert "alpha" in caplog.text and "beta" in caplog.text
+
+    def test_async_runner_records_elapsed_for_each_step(self):
+        class _Step(PipelineStep):
+            def __init__(self, name):
+                self.name = name
+
+            def run(self, ctx):
+                return None
+
+        ctx = _make_ctx()
+        asyncio.run(AsyncPipelineRunner([_Step("one"), _Step("two")]).run(ctx))
+        assert set(ctx.step_elapsed_seconds) == {"one", "two"}
+        assert all(v >= 0 for v in ctx.step_elapsed_seconds.values())

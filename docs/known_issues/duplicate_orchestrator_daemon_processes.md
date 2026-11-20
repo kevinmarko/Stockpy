@@ -178,3 +178,16 @@ remains undone. Nor does it change anything about `desktop/daemon_runtime.py`
 or `desktop/orchestrator_daemon.py` themselves; a daemon started by some
 other means entirely (not via `launch_webapp.command`) is not protected by
 this fix.
+
+## Fixed 2026-11-20: preflight now counts daemon processes
+
+The "count `orchestrator_daemon` processes and warn above one" follow-up is
+done: `scripts/preflight_check.py::check_single_daemon_process`
+(`single_daemon_process`, WARN-level, after `daemon_pid_alive`) lists running
+`python -m desktop.orchestrator_daemon` processes with `psutil` (argv match,
+not a substring match). Exactly 1 passes; 0 is an informational pass (same
+convention as a missing `daemon.json`); 2 or more is a warning naming the
+PIDs; a failed process listing is a warning "could not determine", never a
+clean pass. Processes whose cmdline cannot be read (access denied) are
+skipped, so a daemon owned by another user can be missed. Tests:
+`tests/test_preflight_daemon_process_count.py`.

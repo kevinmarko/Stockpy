@@ -87,6 +87,14 @@ def _check_ws_token(
 # (webapp/src/hooks/wsReconnect.ts) treat it as terminal and stop retrying.
 WS_AUTH_REJECTED_CODE = 4003
 
+# Idle bound for /ws/chat/live: the longest the handler waits for the next
+# client frame (audio chunk, text, context or ping) before closing the socket
+# with a normal 1000 close. No existing setting fits (AI_CHAT_TIMEOUT_SECONDS
+# bounds the Gemini HTTP client, not client idleness), and five minutes of
+# silence is not something an operator needs to tune, so this is a module
+# constant. The browser's keep-alive pings count as activity.
+WS_LIVE_CHAT_IDLE_TIMEOUT_SECONDS = 300.0
+
 
 async def _reject_ws(websocket: WebSocket) -> None:
     """Close an unauthenticated WebSocket so the browser can SEE why.
@@ -349,9 +357,8 @@ async def ws_live_chat_endpoint(
         # doesn't accept a per-call http_options override (confirmed against
         # the SDK source), so this bounds only what the client-level default
         # covers for the Live/WS handshake -- a separate, disclosed gap
-        # (client_to_gemini()'s receive_text() has no idle timeout, so an
-        # idle browser client can leak this session indefinitely) is a
-        # deliberately deferred follow-up; see
+        # (client_to_gemini()'s receive_text() had no idle timeout) was fixed
+        # 2026-11-20 via WS_LIVE_CHAT_IDLE_TIMEOUT_SECONDS; see
         # docs/known_issues/data_pipeline_fred_unbounded_timeout_stall.md.
         client = genai.Client(
             api_key=gemini_key,
@@ -408,7 +415,24 @@ async def ws_live_chat_endpoint(
             async def client_to_gemini():
                 try:
                     while True:
-                        msg_text = await websocket.receive_text()
+                        try:
+                            msg_text = await asyncio.wait_for(
+                                websocket.receive_text(),
+                                timeout=WS_LIVE_CHAT_IDLE_TIMEOUT_SECONDS,
+                            )
+                        except asyncio.TimeoutError:
+                            logger.info(
+                                "ws_live_chat_endpoint: closing idle client after %.1fs",
+                                WS_LIVE_CHAT_IDLE_TIMEOUT_SECONDS,
+                            )
+                            try:
+                                async with send_lock:
+                                    await websocket.close(
+                                        code=1000, reason="idle timeout"
+                                    )
+                            except Exception:
+                                pass
+                            return
                         try:
                             data = json.loads(msg_text)
                             msg_type = data.get("type")
