@@ -21,7 +21,7 @@ Public API
 :class:`DeadLetterEntry`   — one failed-ticker record (frozen dataclass).
 :class:`DeadLetterReport`  — full report for one pipeline run.
 :func:`read_dead_letter`   — parse ``output/dead_letter.json`` → report or None.
-:data:`DEAD_LETTER_PATH`   — canonical JSON path (``output/dead_letter.json``).
+:data:`DEAD_LETTER_PATH`   — canonical JSON path (``settings.OUTPUT_DIR/dead_letter.json``).
 
 Constraints honoured
 --------------------
@@ -42,11 +42,31 @@ from typing import List, Optional
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Resolve the output directory without importing the full settings object so
-# this module can be imported in test environments without FRED_API_KEY etc.
+# The pipeline writes dead_letter.json to ``settings.OUTPUT_DIR``
+# (pipeline/production_steps.py), which lives under ``LOCAL_DATA_ROOT``, not
+# the repo. Resolve the default the same way, at call time, so a reader never
+# looks at a repo-relative ``output/`` the writer never touches (the
+# execution_queue_panel_repo_relative_path.md bug class). ``settings`` is
+# imported lazily to keep this module import-light; if it cannot be imported
+# the fallback is CWD-relative ``./output`` (matching
+# shared/robinhood_execution_panel.py::_resolve_output_dir). Never raises.
 # ---------------------------------------------------------------------------
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-DEAD_LETTER_PATH: Path = _REPO_ROOT / "output" / "dead_letter.json"
+
+
+def _resolve_dead_letter_path() -> Path:
+    """Return ``settings.OUTPUT_DIR / "dead_letter.json"`` (the writer's path)."""
+    try:
+        from settings import settings  # local import -- keep this module light
+
+        return Path(settings.OUTPUT_DIR) / "dead_letter.json"
+    except Exception as exc:
+        logger.debug("dead_letter: settings.OUTPUT_DIR unavailable (%s); using ./output", exc)
+        return Path("./output") / "dead_letter.json"
+
+
+#: The canonical path as resolved at import time (kept for callers that read
+#: the constant). ``read_dead_letter()`` resolves afresh on every call.
+DEAD_LETTER_PATH: Path = _resolve_dead_letter_path()
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +129,7 @@ class DeadLetterReport:
 # I/O
 # ---------------------------------------------------------------------------
 
-def read_dead_letter(path: Path = DEAD_LETTER_PATH) -> Optional[DeadLetterReport]:
+def read_dead_letter(path: Optional[Path] = None) -> Optional[DeadLetterReport]:
     """Parse ``output/dead_letter.json`` into a :class:`DeadLetterReport`.
 
     Returns ``None`` when the file is absent or corrupt — callers must handle
@@ -118,8 +138,11 @@ def read_dead_letter(path: Path = DEAD_LETTER_PATH) -> Optional[DeadLetterReport
     Parameters
     ----------
     path:
-        Override for testing; defaults to :data:`DEAD_LETTER_PATH`.
+        Override for testing; defaults to ``settings.OUTPUT_DIR /
+        "dead_letter.json"``, the file the pipeline writes, resolved now.
     """
+    if path is None:
+        path = _resolve_dead_letter_path()
     if not path.exists():
         return None
     try:

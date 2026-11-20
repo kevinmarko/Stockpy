@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "cd1e6956d8e77b96b4375c8a57f3296a96374791",
+    "git_commit": "84ff784faa0e454de1009326bd283bf7a8ca34b0",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2996,10 +2996,10 @@
     ],
     "distinct_settings_alias_count": 23,
     "form_a_attribute": {
-      "total_reads": 790,
+      "total_reads": 791,
       "distinct_fields": 259,
       "counts": {
-        "OUTPUT_DIR": 116,
+        "OUTPUT_DIR": 117,
         "LOCAL_DATA_ROOT": 30,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
