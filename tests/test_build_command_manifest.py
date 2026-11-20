@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+import textwrap
+from pathlib import Path
 from unittest import mock
 
+from cli_introspect.targets import Target
 from scripts import build_command_manifest
 from scripts.build_command_manifest import _fetch_strategy_registry
 
@@ -106,3 +109,80 @@ def test_fetch_strategy_registry_wrong_shape_dict_returns_empty_list():
 def test_options_registry_fetchers_removed():
     assert not hasattr(build_command_manifest, "_fetch_options_strategy_registry")
     assert not hasattr(build_command_manifest, "_fetch_paper_broker_options_strategy_registry")
+
+
+# --------------------------------------------------------------------------- #
+# Machine-independent path defaults (cli_introspect/path_tokens.py)
+# --------------------------------------------------------------------------- #
+
+def _toy_cli(tmp_path: Path) -> Path:
+    """An entry point with the two default shapes that leak machine paths: one
+    anchored to the repo root, one read from ``settings.OUTPUT_DIR``."""
+    script = tmp_path / "toy_paths_cli.py"
+    repo_root = str(build_command_manifest._REPO_ROOT)
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import argparse
+            from pathlib import Path
+            from settings import settings
+            p = argparse.ArgumentParser(description="toy")
+            p.add_argument("--repo-out", default=str(Path({repo_root!r}) / "output"))
+            p.add_argument("--settings-out", default=str(settings.OUTPUT_DIR))
+            p.add_argument("--data", default=str(settings.LOCAL_DATA_ROOT / "models"))
+            p.add_argument("--rel", default="reports")
+            p.parse_args()
+            raise SystemExit("body must not run")
+            """
+        ),
+        encoding="utf-8",
+    )
+    return script
+
+
+def test_build_manifest_tokenises_repo_and_settings_path_defaults(tmp_path, monkeypatch):
+    """End to end through the real subprocess capture: every absolute default is
+    written as a token, and a settings-derived default is named by its setting
+    (the child runs against sentinel OUTPUT_DIR/LOCAL_DATA_ROOT directories)."""
+    script = _toy_cli(tmp_path)
+    monkeypatch.setattr(build_command_manifest, "TARGETS", [Target("path", str(script), "toy", "python toy")])
+    monkeypatch.setattr(build_command_manifest, "_fetch_strategy_registry", lambda **_: [])
+
+    manifest = build_command_manifest.build_manifest()
+
+    assert manifest["dead_letters"] == []
+    defaults = {o["name"]: o["default"] for o in manifest["commands"][0]["options"]}
+    assert defaults == {
+        "--repo-out": "<REPO_ROOT>/output",
+        "--settings-out": "<OUTPUT_DIR>",
+        "--data": "<LOCAL_DATA_ROOT>/models",
+        "--rel": "reports",
+    }
+
+
+def test_settings_default_is_tokenised_even_when_output_dir_is_inside_the_repo(tmp_path, monkeypatch):
+    """The ambiguous configuration: a machine whose real OUTPUT_DIR is
+    ``<repo>/output``. A by-value match against the real setting could not tell
+    a repo-anchored default from a settings-derived one; the sentinel child env
+    keeps both stable."""
+    script = _toy_cli(tmp_path)
+    monkeypatch.setenv("OUTPUT_DIR", str(build_command_manifest._REPO_ROOT / "output"))
+    monkeypatch.setattr(build_command_manifest, "TARGETS", [Target("path", str(script), "toy", "python toy")])
+    monkeypatch.setattr(build_command_manifest, "_fetch_strategy_registry", lambda **_: [])
+
+    defaults = {o["name"]: o["default"] for o in build_command_manifest.build_manifest()["commands"][0]["options"]}
+
+    assert defaults["--repo-out"] == "<REPO_ROOT>/output"
+    assert defaults["--settings-out"] == "<OUTPUT_DIR>"
+
+
+def test_path_roots_include_resolved_variants(tmp_path):
+    link = tmp_path / "link"
+    real = tmp_path / "real"
+    real.mkdir()
+    link.symlink_to(real)
+    roots = build_command_manifest._path_roots(link, link / "output")
+    tokens_by_path = {str(p): t for p, t in roots}
+    assert tokens_by_path[str(link)] == "<LOCAL_DATA_ROOT>"
+    assert tokens_by_path[str(real)] == "<LOCAL_DATA_ROOT>"
+    assert tokens_by_path[str(build_command_manifest._REPO_ROOT)] == "<REPO_ROOT>"

@@ -28,11 +28,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import runpy
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -102,8 +103,15 @@ def capture_command(
     invocation: str,
     *,
     timeout: int = _DEFAULT_TIMEOUT,
+    env_overrides: Optional[Mapping[str, str]] = None,
 ) -> Optional[dict]:
-    """Introspect one entry point in a subprocess. ``None`` on any failure."""
+    """Introspect one entry point in a subprocess. ``None`` on any failure.
+
+    ``env_overrides`` are layered over this process's environment for the
+    child only (the build uses it to point ``OUTPUT_DIR``/``LOCAL_DATA_ROOT`` at
+    sentinel directories, see ``scripts/build_command_manifest.py``).
+    """
+    env = {**os.environ, **env_overrides} if env_overrides else None
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "cli_introspect.capture", kind, target, name, invocation],
@@ -111,6 +119,7 @@ def capture_command(
             text=True,
             cwd=str(_REPO_ROOT),
             timeout=timeout,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         logger.warning("cli_introspect: %s timed out after %ss — skipped", name, timeout)

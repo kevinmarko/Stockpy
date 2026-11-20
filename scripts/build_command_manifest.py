@@ -19,6 +19,7 @@ import json
 import logging
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +33,13 @@ from scripts._bootstrap import bootstrap  # noqa: E402
 bootstrap()
 
 from cli_introspect.capture import capture_command
+from cli_introspect.path_tokens import (
+    TOKEN_HOME,
+    TOKEN_LOCAL_DATA_ROOT,
+    TOKEN_OUTPUT_DIR,
+    TOKEN_REPO_ROOT,
+    tokenize_manifest,
+)
 from cli_introspect.targets import TARGETS
 
 logger = logging.getLogger("build_command_manifest")
@@ -109,16 +117,64 @@ def _fetch_strategy_registry(*, timeout: int = _STRATEGY_REGISTRY_TIMEOUT) -> li
     return _fetch_registry_via_subprocess(label="strategy_registry", child_code=child_code, timeout=timeout)
 
 
+#: Name prefix of the per-build temp directory holding the sentinel roots. It is
+#: random per build, so any trace of it in the written manifest would break the
+#: "byte-identical on every machine" property; tests/test_command_manifest_freshness.py
+#: scans the committed file for it.
+SENTINEL_DIR_PREFIX = "command_manifest_"
+
+
+def _sentinel_data_roots(base: Path) -> tuple[Path, Path]:
+    """``(LOCAL_DATA_ROOT, OUTPUT_DIR)`` sentinel directories under ``base``.
+
+    Every introspection child runs with these two settings pointed here (real
+    shell env beats ``.env`` and the runtime-flags store, so they always win).
+    A parser default derived from ``settings.OUTPUT_DIR``/``LOCAL_DATA_ROOT``
+    then lands under a directory that cannot also be the repo or ``$HOME``, so
+    it is tokenised as ``<OUTPUT_DIR>``/``<LOCAL_DATA_ROOT>`` on every machine --
+    including one whose real ``OUTPUT_DIR`` happens to be ``<repo>/output``,
+    where a by-value match against the real setting would be ambiguous. It
+    also keeps the children's import-time directory creation out of the
+    operator's real data root. ``OUTPUT_DIR`` mirrors the settings default
+    layout (``<LOCAL_DATA_ROOT>/output``).
+    """
+    local_data_root = base.resolve() / "LOCAL_DATA_ROOT"
+    return local_data_root, local_data_root / "output"
+
+
+def _path_roots(local_data_root: Path, output_dir: Path) -> list[tuple[Path, str]]:
+    """``(path, token)`` pairs for :func:`tokenize_manifest`. Both the raw and the
+    symlink-resolved form of each machine root are listed (macOS ``/var`` vs
+    ``/private/var``, a symlinked home); longest match wins inside the tokenizer."""
+    roots: list[tuple[Path, str]] = []
+    for path, token in (
+        (output_dir, TOKEN_OUTPUT_DIR),
+        (local_data_root, TOKEN_LOCAL_DATA_ROOT),
+        (_REPO_ROOT, TOKEN_REPO_ROOT),
+        (Path.home(), TOKEN_HOME),
+    ):
+        for variant in {path, path.resolve()}:
+            roots.append((variant, token))
+    return roots
+
+
 def build_manifest() -> dict:
     commands: list[dict] = []
     dead_letters: list[str] = []
-    for t in TARGETS:
-        spec = capture_command(t.kind, t.target, t.name, t.invocation)
-        if spec is None:
-            dead_letters.append(t.name)
-        else:
-            commands.append(spec)
-            logger.info("introspected %s (%d option(s))", t.name, len(spec.get("options", [])))
+    with tempfile.TemporaryDirectory(prefix=SENTINEL_DIR_PREFIX) as tmp:
+        local_data_root, output_dir = _sentinel_data_roots(Path(tmp))
+        child_env = {"LOCAL_DATA_ROOT": str(local_data_root), "OUTPUT_DIR": str(output_dir)}
+        for t in TARGETS:
+            spec = capture_command(t.kind, t.target, t.name, t.invocation, env_overrides=child_env)
+            if spec is None:
+                dead_letters.append(t.name)
+            else:
+                commands.append(spec)
+                logger.info("introspected %s (%d option(s))", t.name, len(spec.get("options", [])))
+        # Machine-independent manifest: no absolute build-machine path is
+        # committed (see cli_introspect/path_tokens.py; pilots/commands.py
+        # expands the tokens back for GET /commands).
+        commands = tokenize_manifest(commands, _path_roots(local_data_root, output_dir))
     strategy_registry = _fetch_strategy_registry()
     logger.info("strategy_registry: %d strategy name(s)", len(strategy_registry))
     return {
