@@ -228,6 +228,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -1180,6 +1181,83 @@ def check_daemon_pid_alive() -> CheckResult:
     )
 
 
+def _list_daemon_pids() -> list:
+    """PIDs of running ``python -m desktop.orchestrator_daemon`` processes.
+
+    Matches on argv shape (``-m desktop.orchestrator_daemon`` or a script path
+    ending in ``orchestrator_daemon.py``), never on a bare substring, so a
+    pytest/editor/grep command line that merely mentions the module is not
+    counted. Processes whose cmdline cannot be read (access denied, exited
+    mid-scan) are skipped. Raises if the process listing itself fails -- the
+    caller turns that into a "could not determine" warning.
+    """
+    import psutil
+
+    own = os.getpid()
+    pids = []
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        info = proc.info
+        argv = info.get("cmdline") or []
+        pid = info.get("pid")
+        if pid is None or pid == own or not argv:
+            continue
+        is_module = any(
+            argv[i] == "-m" and argv[i + 1] == "desktop.orchestrator_daemon"
+            for i in range(len(argv) - 1)
+        )
+        is_script = os.path.basename(argv[1]) == "orchestrator_daemon.py" if len(argv) > 1 and "python" in os.path.basename(argv[0]).lower() else False
+        if is_module or is_script:
+            pids.append(int(pid))
+    return pids
+
+
+def check_single_daemon_process() -> CheckResult:
+    """WARNING-ONLY: is exactly one ``desktop.orchestrator_daemon`` running?
+
+    Two daemons against one database mean overlapping SQLite writers and
+    duplicate order-sizing passes (docs/known_issues/
+    duplicate_orchestrator_daemon_processes.md, incidents 2026-08-19 and
+    2026-08-24). ``daemon_pid_alive`` only probes the single pid recorded in
+    daemon.json, so it cannot see a second, unrecorded daemon -- this counts
+    the processes themselves.
+
+    1 -> PASS. 0 -> informational PASS (same convention as a missing
+    daemon.json: a deployment may legitimately run main_orchestrator.py
+    directly). 2+ -> WARN naming the PIDs. Listing failure -> WARN "could not
+    determine", never a clean PASS (CONSTRAINT #4). Never raises (#6).
+    """
+    name = "single_daemon_process"
+    try:
+        pids = sorted(_list_daemon_pids())
+    except Exception as exc:  # noqa: BLE001 - diagnostic must never fail the gate
+        return CheckResult(
+            name, True,
+            f"⚠️  Could not determine how many orchestrator daemon processes are "
+            f"running ({type(exc).__name__}: {exc}). Not a failure; informational only.",
+            warning=True,
+        )
+    if len(pids) == 1:
+        return CheckResult(
+            name, True,
+            f"Exactly one desktop.orchestrator_daemon process is running (pid {pids[0]}).",
+        )
+    if not pids:
+        return CheckResult(
+            name, True,
+            "No desktop.orchestrator_daemon process is running on this host. Not a "
+            "failure; informational only (start it with: python -m "
+            "desktop.orchestrator_daemon).",
+        )
+    return CheckResult(
+        name, True,
+        f"⚠️  {len(pids)} desktop.orchestrator_daemon processes are running at "
+        f"once (pids {', '.join(str(p) for p in pids)}). Two daemons write the same "
+        "database and can double-submit orders; stop all but one. See "
+        "docs/known_issues/duplicate_orchestrator_daemon_processes.md.",
+        warning=True,
+    )
+
+
 def check_db_exists() -> CheckResult:
     """Verify that the local SQLite database exists and is non-empty.
 
@@ -2087,6 +2165,7 @@ ALL_CHECKS = [
     check_state_snapshot_fresh,
     check_heartbeat_fresh,
     check_daemon_pid_alive,
+    check_single_daemon_process,
     check_db_exists,
     check_no_stray_database_files,
     check_output_dir_matches_local_data_root,
