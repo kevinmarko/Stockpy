@@ -454,7 +454,7 @@ follow-up, not attempted here.
 
 *Note: The 2026-08-17 run verifies stability following a systemic parser fix. The `Deployable: False` outcome and its underlying causal reasoning remain exactly as previously documented.*
 
-### 2026-11-18: the EDGAR inputs mixed reporting periods — every number above is stale (PENDING re-run)
+### 2026-11-18: the EDGAR inputs mixed reporting periods — every number above is stale (re-run 2026-11-20, below)
 
 `data/sneqr_quality_facts.py` read each fact's latest FILED point regardless of
 its period. A 10-Q tags net income per quarter but operating cash flow only
@@ -469,7 +469,46 @@ followed a 10-Q, so the validation results recorded above (and the Forecast
 Backfill meta-labeler, which reads the same module) were measured on the
 mixed-period inputs. The verdict has to be re-measured (needs network for
 EDGAR): `python -m scripts.refresh_validations --strategies sector_quality_rank`.
-Status: **PENDING** until that run is recorded here.
+Status: re-measured 2026-11-20 (next entry).
+
+### 2026-11-20: re-run on the twelve-month-period inputs — still `deployable=True`
+
+Command (same settings as the 2026-08-22 coverage-verified run, live SEC EDGAR + FMP
+prices, run from the main checkout at `0c839fe03`):
+`python -m scripts.refresh_validations --strategies sector_quality_rank --start 2005-01-01
+--n-cpcv-splits 15 --n-test-splits 4 --workers 1 --json`. Backtest window 2005-01-03 →
+2026-11-20, one book variant (`n_trials=1`).
+
+| Metric | 2026-08-22 (mixed-period inputs) | 2026-11-20 (twelve-month inputs) | Gate |
+|---|---|---|---|
+| Sharpe (net) | 0.969 | **0.884** | > 0.50 ✅ |
+| PBO | 0.000 | **0.000** | < 0.50 ✅ |
+| DSR | 1.000 | **1.000** (0.99998) | > 0.95 ✅ |
+| MaxDD | 21.9% | **23.0%** | < 30% ✅ |
+| Price coverage | 100/100 | **100/100** | ≥ 90% ✅ |
+| `deployable` | True | **True** | |
+
+Fixing the period mix-up cost some Sharpe (0.969 → 0.884) and added about a point of
+drawdown, but every gate still passes with room. PBO 0.000 / DSR 1.000 mean the same as
+before: one candidate, so there is no selection to overfit (see the 2026-08-08 entry).
+
+**EDGAR input coverage, measured separately** (the harness's coverage gate counts price
+data only). All 100 tickers returned SEC facts. 62 have both ratios on at least one
+filing date; 36 never have `gross_profitability` (no `GrossProfit` tag), 1 never has
+`accrual_ratio`, and 1 has both but never on the same date. By sector, names with both
+ratios: Financial Services 3/24, Utilities 2/7, Communication Services 1/3, Energy 1/2,
+Industrials 6/9, Healthcare 10/12, Consumer Cyclical 10/12, Technology 15/16, Real
+Estate 4/5, Consumer Defensive 6/6, Basic Materials 3/3. The composite averages the two
+within-sector z-scores with `skipna`, so a bank or utility is still ranked, but on
+accrual quality alone: in Financial Services and Utilities this book is mostly an
+accrual-only ranking, not the two-factor quality signal.
+
+**What this does and does not cover:** it re-measures the backtest path
+(`fetch_sneqr_quality_facts`, the same `sneqr_quality_ratios_asof` per-date logic the
+live path uses). The live path's 548-day fact-age cap
+(`data/sneqr_live_quality_facts.py::LIVE_MAX_FACT_AGE_DAYS`) is not applied in the
+backtest, so a company that stopped filing keeps its last ratios here but gets NaN live.
+Turning on `SNEQR_LIVE_QUALITY_FACTS_ENABLED` stays the operator's call.
 
 ## Backfill-Screen Live Meta-Labeler Bridge
 

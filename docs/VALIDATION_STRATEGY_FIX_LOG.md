@@ -3083,7 +3083,7 @@ python -m scripts.refresh_validations --workers 4
 
 Per-strategy write-up: `docs/signals/lgbm_ranker.md` (Backtest Validation, 2026-11-18 entry).
 
-## 2026-11-18 — `sector_quality_rank`: EDGAR inputs read over one twelve-month period (PENDING re-run)
+## 2026-11-18 — `sector_quality_rank`: EDGAR inputs read over one twelve-month period (re-run 2026-11-20: still `deployable=True`)
 
 `data/sneqr_quality_facts.py` took each EDGAR fact's latest filed point whatever
 its period, so a 10-Q's 3-month net income was netted against its 9-month
@@ -3307,3 +3307,24 @@ ranking does not hold out of sample, and the FRED-timing swing (up to 0.13 Sharp
 differences between variants. Replay BUY rate 38.5/day vs about 15-29 per live cycle; ledger credits
 no dividends. Full tables, windows and deltas: `docs/signals/regime_multiplier.md` -> Backtest
 Validation. Thresholds unchanged.
+
+## 2026-11-20 — Re-run after the twelve-month EDGAR period fix: `sector_quality_rank` still `deployable=True`
+
+Closes the 2026-11-18 PENDING entry. Same settings as the 2026-08-22 coverage-verified
+run (`--start 2005-01-01 --n-cpcv-splits 15 --n-test-splits 4 --workers 1`, live SEC
+EDGAR + FMP prices, main at `0c839fe03`):
+
+| Metric | 2026-08-22 | 2026-11-20 | Gate |
+|---|---|---|---|
+| Sharpe (net) | 0.969 | 0.884 | > 0.50 ✅ |
+| PBO | 0.000 | 0.000 | < 0.50 ✅ |
+| DSR | 1.000 | 1.000 | > 0.95 ✅ |
+| MaxDD | 21.9% | 23.0% | < 30% ✅ |
+| Price coverage | 100/100 | 100/100 | ≥ 90% ✅ |
+
+(The 2026-11-18 entry above calls the last recorded verdict `Deployable: False`; the last
+coverage-verified verdict was in fact `True`, 2026-08-22.) Measured separately: all 100
+tickers returned SEC facts, but only 62 ever have both ratios; 36 never report gross
+profit, mostly Financial Services (3/24 with both) and Utilities (2/7), which are
+therefore ranked on accrual quality alone. The backtest does not apply the live path's
+548-day fact-age cap. Write-up: `docs/signals/sector_quality_rank.md` (2026-11-20 entry).
