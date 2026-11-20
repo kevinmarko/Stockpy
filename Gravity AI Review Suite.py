@@ -4680,10 +4680,11 @@ class GravityAIAuditor:
               (FULL/STALE/QUOTES_ONLY/EQUITY_ONLY/UNCOVERED/UNKNOWN).
           (c) SymbolStatus + SyncReport are frozen dataclasses.
           (d) Discovery helpers exist on data.robinhood_client
-              (discover_watchlists, discover_universe, _file_tickers,
-              _watchlist_files_from_env).
-          (e) discover_universe deduplicates a holdings + watchlist + file
-              union into one sorted, case-normalised list.
+              (discover_watchlists, _file_tickers, _watchlist_files_from_env).
+          (e) discover_watchlists returns every list's tickers sorted,
+              deduped and upper-cased. (discover_universe and its
+              fabricated-zero fetch_positions holdings path were removed in
+              2026-11; holdings come from fetch_account_snapshot.)
           (f) build_sync_report's "held but uncovered" path upgrades to
               EQUITY_ONLY (NEVER drops the symbol — CONSTRAINT for the equity
               view stays accurate even when market data is missing).
@@ -4737,7 +4738,6 @@ class GravityAIAuditor:
             import data.robinhood_client as rc
             has_helpers = all(hasattr(rc, name) for name in (
                 "discover_watchlists",
-                "discover_universe",
                 "_file_tickers",
                 "_watchlist_files_from_env",
             ))
@@ -4745,31 +4745,26 @@ class GravityAIAuditor:
                 "status": "PASSED" if has_helpers else "FAILED",
             }
 
-            # ── (e) Dedup + sort across sources ──────────────────────────
+            # ── (e) Per-list sanitising in discover_watchlists ───────────
             from unittest.mock import patch
 
             class _FakeClient:
                 is_authenticated = True
-                def __init__(self): self._wl = {"L1": ["msft", "AAPL"], "L2": ["aapl", "nvda"]}
-                def fetch_positions(self): return {"AAPL": object()}
+                def __init__(self): self._wl = {"L1": ["msft", "AAPL", "aapl"], "L2": [" nvda "]}
                 def list_watchlist_names(self): return list(self._wl)
 
             fc = _FakeClient()
-            # NOTE: must also neutralize Source C (SYNC_WATCHLIST_FILES /
-            # _watchlist_files_from_env) -- otherwise a real operator .env
-            # setting for that var leaks a genuine watchlist file into this
-            # hermetic fixture and the assertion below fails on unrelated
-            # real tickers, not a discover_universe bug.
-            with (
-                patch.object(rc, "_watchlist_tickers",
-                             side_effect=lambda n: fc._wl.get(n, [])),
-                patch.object(rc, "_watchlist_files_from_env", return_value=[]),
+            # Stub only the robin_stocks read, so the real _watchlist_tickers
+            # parsing and _sanitize_tickers run.
+            with patch.object(
+                rc.r, "get_watchlist_by_name",
+                side_effect=lambda n: [{"symbol": t} for t in fc._wl.get(n, [])],
             ):
-                uni = rc.discover_universe(fc)
-            dedup_ok = uni == ["AAPL", "MSFT", "NVDA"]
-            audit["checks"]["discover_universe_dedup_sort"] = {
+                wls = rc.discover_watchlists(fc)
+            dedup_ok = wls == {"L1": ["AAPL", "MSFT"], "L2": ["NVDA"]}
+            audit["checks"]["discover_watchlists_dedup_sort"] = {
                 "status": "PASSED" if dedup_ok else "FAILED",
-                "got": uni,
+                "got": wls,
             }
 
             # ── (f) Held-but-uncovered → EQUITY_ONLY (never dropped) ─────

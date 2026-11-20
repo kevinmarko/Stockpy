@@ -69,9 +69,6 @@ class _FakeRobinhoodClient:
         self._watchlists = watchlists
         self.is_authenticated = True
 
-    def fetch_positions(self):
-        return self._holdings
-
     # Methods used by data.robinhood_client.discover_watchlists():
     def list_watchlist_names(self):
         return list(self._watchlists.keys())
@@ -761,32 +758,8 @@ def test_sanitize_and_file_tickers(tmp_path):
     assert out == ["AAPL", "GOOG", "MSFT"]
 
 
-def test_discover_universe_dedupes_across_sources(monkeypatch, tmp_path):
-    """``discover_universe`` returns one sorted universe across all sources."""
-    from data import robinhood_client as rc
-    from dto_models import RobinhoodPositionDTO
-
-    client = _FakeRobinhoodClient(
-        holdings={"AAPL": RobinhoodPositionDTO("AAPL", 1, 100.0, 0.0)},
-        watchlists={"L1": ["MSFT", "AAPL"], "L2": ["NVDA"]},
-    )
-
-    # Monkey-patch the per-list reader and the holdings call:
-    monkeypatch.setattr(rc, "_watchlist_tickers",
-                        lambda name: client._watchlists.get(name, []))
-
-    # Inject a file-backed list via settings.SYNC_WATCHLIST_FILES (read via
-    # the `settings` singleton, not os.environ, since 2026-08).
-    wl_file = tmp_path / "extra.txt"
-    wl_file.write_text("TSLA\nAAPL\n")  # AAPL duplicates again
-    monkeypatch.setattr(rc.settings, "SYNC_WATCHLIST_FILES", str(wl_file))
-
-    out = rc.discover_universe(client)
-    assert out == ["AAPL", "MSFT", "NVDA", "TSLA"]
-
-
 def test_unauthenticated_client_returns_empty(monkeypatch):
-    """Discovery against a non-authenticated client returns empty containers."""
+    """Watchlist discovery against a non-authenticated client returns ``{}``."""
     from data import robinhood_client as rc
 
     # See test_build_sync_report_happy_path (tests/test_portfolio_sync.py)'s
@@ -798,7 +771,6 @@ def test_unauthenticated_client_returns_empty(monkeypatch):
     client = rc.RobinhoodClient()
     client.is_authenticated = False
     assert rc.discover_watchlists(client) == {}
-    assert rc.discover_universe(client) == []
 
 
 # ---------------------------------------------------------------------------

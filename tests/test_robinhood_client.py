@@ -1,9 +1,9 @@
 """
 tests/test_robinhood_client.py
 ================================
-Unit tests for ``data/robinhood_client.py`` — the legacy
-holdings+dividends fetcher plus the Task 1.4 automated ticker-discovery
-API (``discover_watchlists``/``discover_universe``). This module had no
+Unit tests for ``data/robinhood_client.py`` — the worker-only login and
+the Task 1.4 watchlist-discovery helpers (``discover_watchlists``,
+``_file_tickers``, ...) that ``data/portfolio_sync.py`` uses. This module had no
 owning test file at all before this suite (flagged in the original
 test-coverage audit and carried forward into Phase 5); it was previously
 exercised only indirectly through ``tests/test_portfolio_sync.py``'s
@@ -20,11 +20,6 @@ Coverage
   calling ``r.login``; a successful login sets ``is_authenticated``; a
   response without ``access_token`` is treated as a failed login; an
   exception from ``r.login`` is caught and degrades to ``False``.
-* ``RobinhoodClient.fetch_positions``: unauthenticated short-circuits to
-  ``{}``; holdings + matching paid/reinvested dividends merge correctly by
-  instrument id; pending/scheduled dividend states are excluded; a
-  malformed instrument URL is skipped, not fatal; any exception degrades
-  to ``{}`` rather than raising.
 * ``RobinhoodClient.list_watchlist_names``: unauthenticated short-circuits
   to ``[]``; both the ``{"results": [...]}`` and bare-list response shapes
   are accepted; non-dict entries and entries without a name are skipped;
@@ -48,11 +43,9 @@ Coverage
   ``[]``.
 * ``_watchlist_files_from_env``: parses the colon-separated
   ``SYNC_WATCHLIST_FILES`` env var; empty/unset env returns ``[]``.
-* ``discover_universe``: unions holdings ∪ every watchlist ∪ file-backed
-  tickers (both ``extra_files`` argument and the env var) into one sorted,
-  deduped list; unauthenticated client contributes no holdings but file
-  sources still work; a holdings-fetch exception doesn't abort the other
-  sources (dead-letter per source, not per call).
+* The removed holdings path stays removed: ``RobinhoodClient.fetch_positions``
+  and ``discover_universe`` (no production caller; they turned an unknown
+  average cost or a failed dividends read into 0.0) must not come back.
 """
 
 from __future__ import annotations
@@ -72,7 +65,6 @@ from data.robinhood_client import (
     _suppress_rs_output,
     _watchlist_files_from_env,
     _watchlist_tickers,
-    discover_universe,
     discover_watchlists,
 )
 
@@ -196,73 +188,6 @@ class TestLogin:
 
         assert ok is False
         assert client.is_authenticated is False
-
-
-# ---------------------------------------------------------------------------
-# RobinhoodClient.fetch_positions
-# ---------------------------------------------------------------------------
-
-
-class TestFetchPositions:
-    def test_unauthenticated_short_circuits_to_empty(self, monkeypatch):
-        client = _make_client(monkeypatch, authenticated=False)
-        assert client.fetch_positions() == {}
-
-    def test_holdings_and_dividends_merge_by_instrument_id(self, monkeypatch):
-        client = _make_client(monkeypatch)
-        monkeypatch.setattr(
-            robinhood_client.r,
-            "build_holdings",
-            lambda: {
-                "AAPL": {"quantity": "10", "average_buy_price": "150.0", "id": "inst-aapl"},
-                "MSFT": {"quantity": "5", "average_buy_price": "300.0", "id": "inst-msft"},
-            },
-        )
-        monkeypatch.setattr(
-            robinhood_client.r,
-            "get_dividends",
-            lambda: [
-                {"instrument": "https://api.robinhood.com/instruments/inst-aapl/", "amount": "1.50", "state": "paid"},
-                {"instrument": "https://api.robinhood.com/instruments/inst-aapl/", "amount": "1.50", "state": "reinvested"},
-                {"instrument": "https://api.robinhood.com/instruments/inst-msft/", "amount": "99.0", "state": "pending"},
-            ],
-        )
-
-        positions = client.fetch_positions()
-
-        assert set(positions.keys()) == {"AAPL", "MSFT"}
-        assert positions["AAPL"].shares == 10.0
-        assert positions["AAPL"].average_cost == 150.0
-        assert positions["AAPL"].total_dividends == pytest.approx(3.0)
-        # MSFT's only dividend record is "pending" -> excluded.
-        assert positions["MSFT"].total_dividends == 0.0
-
-    def test_malformed_instrument_url_is_skipped_not_fatal(self, monkeypatch):
-        client = _make_client(monkeypatch)
-        monkeypatch.setattr(
-            robinhood_client.r,
-            "build_holdings",
-            lambda: {"AAPL": {"quantity": "1", "average_buy_price": "1.0", "id": "inst-aapl"}},
-        )
-        monkeypatch.setattr(
-            robinhood_client.r,
-            "get_dividends",
-            lambda: [{"instrument": None, "amount": "1.0", "state": "paid"}],
-        )
-
-        positions = client.fetch_positions()
-
-        assert positions["AAPL"].total_dividends == 0.0
-
-    def test_exception_degrades_to_empty_dict(self, monkeypatch):
-        client = _make_client(monkeypatch)
-
-        def _raise():
-            raise RuntimeError("robinhood API down")
-
-        monkeypatch.setattr(robinhood_client.r, "build_holdings", _raise)
-
-        assert client.fetch_positions() == {}
 
 
 # ---------------------------------------------------------------------------
@@ -513,79 +438,23 @@ class TestWatchlistFilesFromEnv:
 
 
 # ---------------------------------------------------------------------------
-# discover_universe
+# Removed holdings path
 # ---------------------------------------------------------------------------
 
 
-class TestDiscoverUniverse:
-    def test_unions_holdings_watchlists_and_files(self, monkeypatch, tmp_path):
-        client = _make_client(monkeypatch)
-        # Isolate from a real operator .env's SYNC_WATCHLIST_FILES (e.g.
-        # "watchlist.txt") -- discover_universe() unions in every file that
-        # setting names via _watchlist_files_from_env(), and this test only
-        # wants extra_files=[f] to matter. See
-        # test_env_var_files_are_included_alongside_extra_files_argument for
-        # the sibling test that exercises SYNC_WATCHLIST_FILES on purpose.
-        monkeypatch.setattr(robinhood_client.settings, "SYNC_WATCHLIST_FILES", None)
-        monkeypatch.setattr(
-            robinhood_client.r,
-            "build_holdings",
-            lambda: {"AAPL": {"quantity": "1", "average_buy_price": "1.0", "id": "i1"}},
-        )
-        monkeypatch.setattr(robinhood_client.r, "get_dividends", lambda: [])
-        monkeypatch.setattr(
-            robinhood_client.r,
-            "get_all_watchlists",
-            lambda: {"results": [{"display_name": "Tech"}]},
-        )
-        monkeypatch.setattr(
-            robinhood_client.r, "get_watchlist_by_name", lambda name: [{"symbol": "MSFT"}]
-        )
-        f = tmp_path / "extra.txt"
-        f.write_text("ko\n", encoding="utf-8")
+class TestRemovedHoldingsPath:
+    """``fetch_positions`` read ``float(average_buy_price or 0.0)`` and
+    ``r.get_dividends() or []``, so an unknown cost or a failed dividends read
+    became 0.0. Holdings come from
+    ``data.robinhood_portfolio.fetch_account_snapshot`` (unknown is ``None``)."""
 
-        universe = discover_universe(client, extra_files=[f])
+    def test_fetch_positions_is_gone(self):
+        assert not hasattr(RobinhoodClient, "fetch_positions")
 
-        assert universe == ["AAPL", "KO", "MSFT"]
+    def test_discover_universe_is_gone(self):
+        assert not hasattr(robinhood_client, "discover_universe")
 
-    def test_unauthenticated_client_still_uses_file_sources(self, monkeypatch, tmp_path):
-        client = _make_client(monkeypatch, authenticated=False)
-        # Isolate from a real operator .env's SYNC_WATCHLIST_FILES -- see
-        # test_unions_holdings_watchlists_and_files.
-        monkeypatch.setattr(robinhood_client.settings, "SYNC_WATCHLIST_FILES", None)
-        f = tmp_path / "extra.txt"
-        f.write_text("pg\n", encoding="utf-8")
-
-        universe = discover_universe(client, extra_files=[f])
-
-        assert universe == ["PG"]
-
-    def test_holdings_fetch_exception_does_not_abort_other_sources(self, monkeypatch, tmp_path):
-        client = _make_client(monkeypatch)
-        # Isolate from a real operator .env's SYNC_WATCHLIST_FILES -- see
-        # test_unions_holdings_watchlists_and_files.
-        monkeypatch.setattr(robinhood_client.settings, "SYNC_WATCHLIST_FILES", None)
-
-        def _raise():
-            raise RuntimeError("holdings API down")
-
-        monkeypatch.setattr(robinhood_client.r, "build_holdings", _raise)
-        monkeypatch.setattr(robinhood_client.r, "get_all_watchlists", lambda: {"results": []})
-        f = tmp_path / "extra.txt"
-        f.write_text("pg\n", encoding="utf-8")
-
-        universe = discover_universe(client, extra_files=[f])
-
-        assert universe == ["PG"]
-
-    def test_env_var_files_are_included_alongside_extra_files_argument(self, monkeypatch, tmp_path):
-        client = _make_client(monkeypatch, authenticated=False)
-        env_file = tmp_path / "env_list.txt"
-        env_file.write_text("aapl\n", encoding="utf-8")
-        arg_file = tmp_path / "arg_list.txt"
-        arg_file.write_text("msft\n", encoding="utf-8")
-        monkeypatch.setattr(robinhood_client.settings, "SYNC_WATCHLIST_FILES", str(env_file))
-
-        universe = discover_universe(client, extra_files=[arg_file])
-
-        assert universe == ["AAPL", "MSFT"]
+    def test_module_never_calls_get_dividends_or_build_holdings(self):
+        src = Path(robinhood_client.__file__).read_text(encoding="utf-8")
+        assert "get_dividends" not in src
+        assert "build_holdings" not in src

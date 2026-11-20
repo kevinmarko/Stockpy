@@ -2069,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6649",
+        "site": "investyo_mcp_server.py:6666",
         "via": []
       }
     ],
@@ -2089,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6594",
+        "site": "investyo_mcp_server.py:6611",
         "via": []
       }
     ],
@@ -2129,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6602",
+        "site": "investyo_mcp_server.py:6619",
         "via": []
       }
     ],
@@ -2368,7 +2368,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "Gravity AI Review Suite.py:10639",
+        "site": "Gravity AI Review Suite.py:10634",
         "via": []
       }
     ],
@@ -2445,7 +2445,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/robinhood_client.py:104",
+        "site": "data/robinhood_client.py:98",
         "via": []
       }
     ],
@@ -2456,7 +2456,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/robinhood_client.py:103",
+        "site": "data/robinhood_client.py:97",
         "via": []
       }
     ],
