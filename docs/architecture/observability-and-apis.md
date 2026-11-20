@@ -161,3 +161,4 @@ These reads pass a gap through as `None`/null with a reason, never as 0.0 (CONST
     overlap the portfolio window. In that case `benchmark_return_pct` is null,
     `benchmark_unavailable_reason` says why, and the text reads "SPY Benchmark: unavailable". It used
     to `fillna(0.0)` and draw a flat $100k line.
+- **`/ws/chat/live` idle bound (`api/ws_api.py`, 2026-11-20)** — `client_to_gemini()` waits for each client frame under `WS_LIVE_CHAT_IDLE_TIMEOUT_SECONDS` (module constant, 300 s, not a setting). An idle client is closed with code 1000 / reason "idle timeout" and the handler exits, tearing down the Gemini Live session. Pings reset the clock.

@@ -429,3 +429,25 @@ consistent with this doc's own pattern of incremental rounds.
 
 Tests: `tests/test_processing_engine.py::TestCalculateFundamentalMetrics`
 (new deadline-bound tests, proven against a real `time.sleep()`-based fake).
+
+## Fixed 2026-11-20: WS idle timeout and inner-runner per-step timing
+
+Both items above that were "deliberately deferred" are now closed (the
+inner-runner item as observability, not as a bound):
+
+- **`api/ws_api.py` `/ws/chat/live` idle timeout.** `client_to_gemini()` now
+  awaits `websocket.receive_text()` under `asyncio.wait_for(...,
+  timeout=WS_LIVE_CHAT_IDLE_TIMEOUT_SECONDS)` (module constant, 300 s; no
+  existing setting fits, and the feature freeze rules out a new one). On
+  timeout the socket is closed with code 1000 and reason `"idle timeout"` and
+  the handler returns, which cancels the Gemini-side task and closes the Live
+  session. Client pings count as activity. Test:
+  `tests/test_ws_api_live_chat_idle_timeout.py` (hung on the old code, passes
+  now).
+- **Per-step timing for the inner pipeline runner.** `PipelineRunner` (and
+  `AsyncPipelineRunner`) now log `Pipeline step '<name>' finished in <s>s` at
+  INFO and record seconds in the new `RunContext.step_elapsed_seconds` dict
+  (recorded even when a step raises). This is observability only: still no
+  per-substep timeout, so a stalled inner step is now *identifiable* but still
+  only bounded by the outer ceiling. Tests:
+  `tests/test_pipeline_runner.py::TestPerStepElapsedRecording`.
