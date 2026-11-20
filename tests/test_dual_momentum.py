@@ -9,7 +9,7 @@ Scenarios covered
 2. International equity wins (VEU >> SPY > BIL) -> allocate to VEU
 3. Absolute momentum is negative (BIL wins)    -> allocate to BIL (safe)
 4. US equity ties safe (boundary condition)    -> allocate to BIL (safe)
-5. Missing data for one risky asset            -> graceful fallback
+5. Missing data for one risky asset            -> UNAVAILABLE (no partial decision)
 6. Insufficient history                        -> UNAVAILABLE (empty), never BIL
 7. Lookahead-leakage test: perturbing future data must NOT change current decision
 9. Proxies absent from price_data are fetched through the provider;
@@ -165,8 +165,9 @@ def test_boundary_tie_goes_to_safe(allocator):
 # ---------------------------------------------------------------------------
 
 def test_missing_risky_asset(monkeypatch):
-    """Allocator should survive when one risky asset has no data (absent from
-    price_data AND the provider fetch for it fails)."""
+    """One risky asset with no data (absent from price_data AND its provider
+    fetch fails) makes the decision UNAVAILABLE: a decision over the risky
+    assets it has could still pick the safe asset and zero Kelly for both."""
     def _fail(ticker, start, end):
         raise RuntimeError(f"provider down for {ticker}")
 
@@ -190,13 +191,53 @@ def test_missing_risky_asset(monkeypatch):
 
     data = {"SPY": _df(100, 130), "BIL": _df(100, 102)}
     as_of = (dates[-1] + pd.Timedelta(days=1)).date()
-    alloc = alloc_obj.decide(as_of, price_data=data)
-    # Should still make a valid decision (SPY or BIL), weights sum to 1.0
-    assert math.isclose(sum(alloc.values()), 1.0, abs_tol=1e-9)
-    assert all(w >= 0.0 for w in alloc.values())
+    assert alloc_obj.decide(as_of, price_data=data) == {}
     decision = alloc_obj.decide_detailed(as_of, price_data=data)
-    assert decision.available
+    assert decision.available is False
     assert decision.missing_tickers == ("VEU",)
+    assert "risky asset(s) VEU" in decision.reason
+
+
+def test_missing_risky_asset_with_negative_momentum_is_not_the_safe_asset(monkeypatch):
+    """SPY falls, BIL rises, VEU has no data: comparing SPY alone would pick BIL
+    (absolute momentum negative) and zero Kelly for SPY AND VEU on data that
+    never looked at VEU. It must be unavailable."""
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _provider_from({}, []))
+    data = {}
+    data.update(_make_prices(300, 100.0, 85.0, "SPY"))
+    data.update(_make_prices(300, 100.0, 104.0, "BIL"))
+
+    decision = DualMomentumAllocator(min_history_days=252).decide_detailed(
+        _as_of(data), price_data=data
+    )
+    assert decision.available is False
+    assert decision.allocation == {}
+    assert decision.missing_tickers == ("VEU",)
+
+
+def test_missing_risky_asset_too_short_is_unavailable(monkeypatch):
+    """VEU present in price_data but shorter than min_history_days."""
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _provider_from({}, []))
+    data = {}
+    data.update(_make_prices(300, 100.0, 130.0, "SPY"))
+    data.update(_make_prices(100, 100.0, 105.0, "VEU"))
+    data.update(_make_prices(300, 100.0, 101.0, "BIL"))
+    decision = DualMomentumAllocator(min_history_days=252).decide_detailed(
+        _as_of(data), price_data=data
+    )
+    assert decision.available is False
+    assert decision.missing_tickers == ("VEU",)
+
+
+def test_backtest_with_a_missing_risky_asset_makes_no_decisions(monkeypatch):
+    """The walk-forward never trades on a decision that ignored a risky asset."""
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _provider_from({}, []))
+    data = _build_price_data(n_days=400, spy_end=85.0, veu_end=90.0, bil_end=104.0)
+    data.pop("VEU")
+    result = DualMomentumAllocator(min_history_days=252).backtest(
+        data["SPY"].index[0].date(), _as_of(data), price_data=data
+    )
+    assert result.empty
 
 
 # ---------------------------------------------------------------------------

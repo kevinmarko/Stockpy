@@ -39,8 +39,8 @@ UNAVAILABLE IS NOT "SAFE ASSET"
 -------------------------------
 A proxy that ``price_data`` lacks (the pipeline's bars hold the universe plus
 SPY only, so VEU and BIL are usually absent) is fetched through
-``_provider_daily_bars``. When the safe asset's 12-month return, or every
-risky asset's, still can't be computed, ``decide_detailed()`` returns
+``_provider_daily_bars``. When the 12-month return of the safe asset or of
+ANY risky asset still can't be computed, ``decide_detailed()`` returns
 ``available=False`` with a reason naming the missing tickers and an empty
 allocation. Until 2026-11 this case returned ``{BIL: 1.0}``, a fabricated
 "go defensive" decision indistinguishable from the real one (and the rule
@@ -85,8 +85,8 @@ class DualMomentumDecision:
     It is never the safe asset. ``reason`` explains the outcome
     (``"absolute_momentum_negative"``, ``"relative_momentum_winner"``, or why
     it is unavailable). ``missing_tickers`` lists proxies with no usable
-    12-month return; it can be non-empty on an available decision when one
-    risky asset is missing (the rule then compares the risky assets it has).
+    12-month return. An available decision always has every proxy's return,
+    so it is empty then.
     """
 
     allocation: Dict[str, float]
@@ -195,10 +195,13 @@ class DualMomentumAllocator:
             )
             return DualMomentumDecision({}, False, reason, missing)
 
-        risky_rets = {t: returns_12m[t] for t in self.risky_assets if t in returns_12m}
-        if not risky_rets:
+        missing_risky = [t for t in self.risky_assets if t not in returns_12m]
+        if missing_risky:
+            # Every risky return is required: deciding on a subset could pick
+            # the safe asset (and zero Kelly for ALL risky assets) only because
+            # the missing one was never compared.
             reason = (
-                f"no 12-month return for any risky asset "
+                f"no 12-month return for risky asset(s) {', '.join(missing_risky)} "
                 f"(missing or insufficient history: {', '.join(missing)})"
             )
             logger.warning(
@@ -207,12 +210,6 @@ class DualMomentumAllocator:
             )
             return DualMomentumDecision({}, False, reason, missing)
 
-        if missing:
-            logger.warning(
-                "DualMomentumAllocator: %s has no 12-month return for %s; comparing "
-                "only the risky assets it has (%s).",
-                as_of_date, ", ".join(missing), ", ".join(sorted(risky_rets)),
-            )
         allocation, reason = self._apply_dual_momentum_rule(returns_12m)
         return DualMomentumDecision(allocation, True, reason, missing)
 

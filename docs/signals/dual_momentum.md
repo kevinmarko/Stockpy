@@ -28,12 +28,13 @@ Each ticker's fetch is isolated.
 | Relative winner | True | `{winner: 1.0}` | `relative_momentum_winner` | `DualMomentum_Signal = winner` |
 | Absolute momentum negative | True | `{safe: 1.0}` | `absolute_momentum_negative` | Risky assets' `Kelly Target` set to 0.0; `DualMomentum_Signal = safe` |
 | Safe asset's 12M return missing | False | `{}` | names the missing tickers | No Kelly zeroing; `DualMomentum_Signal = "unavailable"`; `context_extras["dual_momentum_unavailable"]` |
-| No risky asset's 12M return | False | `{}` | names the missing tickers | Same as above |
+| Any risky asset's 12M return missing | False | `{}` | names the missing tickers | Same as above |
 | Overlay raised | n/a | n/a | n/a | `DualMomentum_Signal = "N/A"` |
 
-`decide()` returns the allocation alone (an empty dict when unavailable). One missing risky asset with the
-other present still decides between what it has (graduated degrade), and lists the missing one in
-`missing_tickers` with a WARNING.
+`decide()` returns the allocation alone (an empty dict when unavailable). Every proxy's return is required:
+this is a deliberate all-or-nothing gate, not a graduated degrade, because the rule is a comparison. With one
+risky asset missing, comparing the other alone could choose the safe asset and zero the Kelly Target of BOTH
+risky assets on data that never looked at the missing one.
 
 `main_orchestrator._probe_weight_for_row` withholds the cold-start probe from risky assets only on the real
 safe-asset signal, never on `"unavailable"`.

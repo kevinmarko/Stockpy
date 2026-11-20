@@ -2131,6 +2131,12 @@ class CompositeProvider(MarketDataProvider):
                         p_source, p_last.date(),
                     )
                     continue
+                # NOTE: no same-instrument overlap check is made here (does
+                # yfinance's frame agree with FMP's on the dates both cover?).
+                # The substitute is served for this call only and never
+                # stored, so a mismatch cannot reach price_bars; that check is
+                # deferred to the PR that persists substitutes (after the
+                # 30/30 feature-freeze gate).
                 from data.historical_store import SUBSTITUTED_BARS_ATTR
 
                 _bump_provider_serve_count("bars", source)

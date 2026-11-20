@@ -68,7 +68,8 @@ missing safe-asset return as `0.0` (`returns_12m.get(self.safe_asset, 0.0)`).
 - `_get_close_series` fetches every proxy missing from `price_data` through `_provider_daily_bars` (the
   `CompositeProvider`, never a vendor directly), isolated per ticker.
 - New `decide_detailed()` returns a `DualMomentumDecision(allocation, available, reason, missing_tickers)`.
-  A missing safe-asset 12-month return, or no risky one, is `available=False` with an empty allocation and a
+  A missing 12-month return for the safe asset or for ANY risky asset (review round: a decision over a
+  subset of the risky assets could pick the safe asset and zero both risky assets' Kelly Target) is `available=False` with an empty allocation and a
   reason naming the missing tickers. `decide()` returns that empty dict. The rule indexes the safe return
   directly (no `0.0` default).
 - The real outcome, absolute momentum at or below the safe asset's return, still yields the safe asset.
