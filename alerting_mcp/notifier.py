@@ -17,6 +17,7 @@ Configuration lives in .env:
 
 import os
 from settings import settings
+from alerting import ntfy_header_value
 import json
 import logging
 import smtplib
@@ -40,7 +41,7 @@ def _send_ntfy(title: str, message: str, priority: str = "default") -> bool:
 
     try:
         req = Request(url, data=message.encode("utf-8"), method="POST")
-        req.add_header("Title", title)
+        req.add_header("Title", ntfy_header_value(title))
         req.add_header("Priority", ntfy_priority)
         req.add_header("Tags", "chart_with_upwards_trend")
         # Bandit B310: `url` has a hardcoded "https://ntfy.sh/" scheme+host;
@@ -53,6 +54,11 @@ def _send_ntfy(title: str, message: str, priority: str = "default") -> bool:
             return False
     except (URLError, OSError) as exc:
         logger.error("Ntfy send failed: %s", exc)
+        return False
+    except Exception as exc:
+        # Never let a failed push escape to the caller (a bad header value used
+        # to raise UnicodeEncodeError here, which is neither URLError nor OSError).
+        logger.error("Ntfy send failed (unexpected): %s", exc)
         return False
 
 
