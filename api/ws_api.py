@@ -90,9 +90,9 @@ WS_AUTH_REJECTED_CODE = 4003
 # Idle bound for /ws/chat/live: the longest the handler waits for the next
 # client frame (audio chunk, text, context or ping) before closing the socket
 # with a normal 1000 close. No existing setting fits (AI_CHAT_TIMEOUT_SECONDS
-# bounds the Gemini HTTP client, not client idleness), and the freeze forbids a
-# new settings field, so this is a module constant. The browser's keep-alive
-# pings count as activity.
+# bounds the Gemini HTTP client, not client idleness), and five minutes of
+# silence is not something an operator needs to tune, so this is a module
+# constant. The browser's keep-alive pings count as activity.
 WS_LIVE_CHAT_IDLE_TIMEOUT_SECONDS = 300.0
 
 
