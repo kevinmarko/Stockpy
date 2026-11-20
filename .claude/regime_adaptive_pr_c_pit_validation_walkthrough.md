@@ -24,8 +24,9 @@ Plan: `/Users/kevinlee/.claude/plans/swift-purring-bubble.md`, section "PR C". B
   the 20-day vol warm-up inside each window, as live. N = `settings.BARS_BACKFILL_DAYS`; the live
   `.env` sets 400 (the field default is 504).
 - **Refits.** One long-lived detector gets each date's window in order. `fit()`'s own gate refits
-  every `HMM_RETRAIN_FREQ_DAYS` calendar days, warm-started, as the warm daemon does. Settings
-  come from `settings.HMM_*`, seed 42.
+  every `HMM_RETRAIN_FREQ_DAYS` calendar days. Each refit starts EM cold
+  (`PitHmmConfig.warm_start_refits=False`, added after the first real run on 2026-11-20 showed a
+  single 20-year warm chain stuck in a degenerate fit). Settings come from `settings.HMM_*`, seed 42.
 - **Read-outs.** Raw = `predict_proba(window)["risk_on_probability"]` (today's live value with the
   calibration flag off). Calibrated = production's `calibrated_regime(window, T, k, w)` per cell.
   Also recorded: fit id/date, the refit flag, the outgoing fit's label on refit dates (for the
