@@ -189,10 +189,17 @@ class TestRefitCadence:
         assert len(refit_dates) > 5
         for t in list(refit_dates[1:4]) + [refit_dates[-1]]:
             feats = self._window_features(spy, macro, cfg, t)
-            det = HMMRegimeDetector(n_states=3, retrain_freq_days=7, covariance_type="diag",
-                                    n_iter=cfg.n_iter, tol=cfg.tol, n_inits=1)
+            det = HMMRegimeDetector(n_states=cfg.n_states, retrain_freq_days=cfg.retrain_freq_days,
+                                    random_state=cfg.random_state, covariance_type=cfg.covariance_type,
+                                    n_iter=cfg.n_iter, tol=cfg.tol, n_inits=cfg.n_inits)
             det.fit(feats)
             assert f.loc[t, "raw_risk_on"] == det.predict_proba(feats)["risk_on_probability"]
+            assert f.loc[t, "fit_id"] == det.fit_id()
+            for t_, k_ in CELLS:
+                cal = det.calibrated_regime(feats, temperature=t_, smoothing_sessions=k_, sideways_weight=0.5)
+                got = f.loc[t, pit.cal_column(t_, k_, "risk_on")]
+                want = cal["calibrated_risk_on_probability"]
+                assert (np.isnan(got) if want is None else got == want)
 
     def test_warm_start_refits_flag_keeps_the_single_warm_chain(self):
         spy, macro = _data(n=300)

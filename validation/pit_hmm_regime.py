@@ -24,14 +24,16 @@ WHAT IT MIRRORS (and how)
   each window exactly as it is live). ``N`` defaults to
   ``settings.BARS_BACKFILL_DAYS`` (the live ``.env`` sets 400 at the time of
   writing; the field default is 504).
-* **Same refit cadence, cold refits.** One ``HMMRegimeDetector`` is handed
+* **Refit cadence, cold refits.** One ``HMMRegimeDetector`` is handed
   each date's window in date order; ``fit()``'s own gate refits only when
   ``retrain_freq_days`` calendar days have passed since the last fit, so each
   fit sees only rows <= the refit date. Each refit starts EM COLD (default
   ``warm_start_refits=False``): live, ``fit()`` warm-starts from the previous
-  fit only within one daemon process, and the daemon restarts (deploys,
-  kickstarts) far more often than every 7 days, so live fits are cold or
-  short warm chains. A single warm chain over 20 years is NOT what live runs:
+  fit only within one daemon process, and each process starts with a fresh
+  detector (``macro_engine``). Restart frequency is not measured anywhere; on
+  2026-11-20 alone the daemon restarted at 09:23, 09:57, 10:57 and 12:10 ET,
+  so live fits are assumed to be cold or short warm chains. A single warm
+  chain over 20 years is NOT what live runs:
   measured on the 2026-11-20 run it locked into one degenerate solution from
   2005-06 on (raw label "bear", P(bull) = 0 on every date 2006-2026), while
   cold fits on 40 sampled dates read bull/sideways/bear 13/11/16 with
@@ -54,7 +56,10 @@ DISCLOSED DIFFERENCES FROM LIVE
 * One reading per completed session (the daemon runs hourly and, with the
   calibration flag off, its raw path can include today's partial bar).
 * Every refit is cold; live, refits inside one long-running daemon process
-  warm-start from the previous fit (rare: the daemon restarts often).
+  warm-start from the previous fit.
+* Fit dates sit on a fixed 7-day grid from the first reading; live, each
+  daemon start fits immediately, so live fit dates are off that grid and a
+  live fit's window can differ from the replay's by up to 6 days.
 * **FRED publication lag.** FRED posts its daily series (VIXCLS, T10Y2Y,
   BAMLH0A0HYM2) one to two business days behind (``data_engine.py``'s
   staleness notes), and ``build_feature_matrix`` drops SPY rows with no VIX,
