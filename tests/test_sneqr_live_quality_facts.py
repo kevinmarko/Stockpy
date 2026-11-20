@@ -389,6 +389,29 @@ def test_corrupt_or_malformed_cache_refetches_and_heals(edgar, content):
     assert src == "cache"
 
 
+def test_fresh_entry_from_the_previous_schema_is_a_miss(edgar):
+    """A version-1 entry was trimmed before the ASC 606 revenue tag was kept,
+    so it must be re-fetched even while it is younger than the TTL; serving it
+    would leave revenue-minus-cost NaN for up to 24 h."""
+    assert live.CACHE_SCHEMA_VERSION >= 2
+    edgar["payloads"]["AAA"] = _payload()
+    clock = _Clock()
+    path = live._cache_path("AAA")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": 1, "fetched_at_epoch": clock(),
+                                "companyfacts": {"facts": {"us-gaap": {}}}}))
+    _, src = live.load_companyfacts("AAA", now_fn=clock)
+    assert src == "edgar"
+
+
+def test_trimmed_payload_keeps_the_asc606_revenue_tag():
+    tag = "RevenueFromContractWithCustomerExcludingAssessedTax"
+    full = {"facts": {"us-gaap": {tag: {"units": {"USD": []}},
+                                  "CostsAndExpenses": {"units": {"USD": []}}}}}
+    kept = live.trim_companyfacts(full)["facts"]["us-gaap"]
+    assert tag in kept and "CostsAndExpenses" not in kept
+
+
 def test_future_dated_cache_entry_is_not_trusted(edgar):
     edgar["payloads"]["AAA"] = _payload()
     clock = _Clock()

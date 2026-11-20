@@ -61,7 +61,13 @@ _OPERATING_CASH_FLOW = (
     "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
 )
 _GROSS_PROFIT = ("GrossProfit",)
-_REVENUE = ("Revenues", "SalesRevenueNet")
+# ``Revenues`` (total revenue, the Novy-Marx / Compustat REVT convention) is
+# preferred on a tie; since ASC 606 (2018) many filers tag revenue only as
+# ``RevenueFromContractWithCustomerExcludingAssessedTax`` (e.g. MPC, PBF), so
+# without it their revenue-minus-cost fallback was NaN. A filer with no
+# cost-of-revenue line (only ``CostsAndExpenses``, i.e. total costs) still
+# gets NaN: revenue minus total costs is operating profit, not gross profit.
+_REVENUE = ("Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet")
 _COST_OF_REVENUE = ("CostOfRevenue", "CostOfGoodsAndServicesSold")
 
 # Every us-gaap concept the two ratios read, and nothing else. The live
@@ -188,9 +194,10 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
     gross_profitability = GrossProfit / Assets -- Novy-Marx (2013). Prefers
     the filer's own ``GrossProfit`` tag; when absent, derives it as
     ``Revenues - CostOfRevenue`` (both with their own documented fallback
-    tags) rather than leaving it NaN outright, since Revenue and Cost-of-
-    Revenue are near-universally reported even by filers that don't tag
-    ``GrossProfit`` itself.
+    tags: revenue also from the ASC 606 tag
+    ``RevenueFromContractWithCustomerExcludingAssessedTax``, cost also from
+    ``CostOfGoodsAndServicesSold``) rather than leaving it NaN outright.
+    A filer with no cost-of-revenue line stays NaN (CONSTRAINT #4).
 
     Each ratio is computed independently per SEC ``filed`` date (the SEC's
     own point-in-time availability timestamp -- the same PIT convention

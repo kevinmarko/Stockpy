@@ -73,9 +73,11 @@ CACHE_TTL_SECONDS: float = 24 * 3600.0
 #: harness keep no cap (they reconstruct history filing by filing).
 LIVE_MAX_FACT_AGE_DAYS: int = 548
 
-#: Bumped if the cache file layout changes; an entry with another version is
-#: treated as a miss and re-fetched.
-CACHE_SCHEMA_VERSION = 1
+#: Bumped if the cache file layout or the kept tag set
+#: (``SNEQR_US_GAAP_CONCEPTS``) changes; an entry with another version is
+#: treated as a miss and re-fetched. 2 (2026-11-20): the ASC 606 revenue tag
+#: was added, which version-1 trimmed payloads lack.
+CACHE_SCHEMA_VERSION = 2
 
 ACCRUAL_RATIO_COL = "accrual_ratio"
 GROSS_PROFITABILITY_COL = "gross_profitability"
