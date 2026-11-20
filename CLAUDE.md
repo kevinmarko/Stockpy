@@ -204,9 +204,19 @@ is the operator's call once the count is reached.
   of existing behavior; removing or archiving code; and the already-approved plans — shrink steps
   5.4–5.6 (`.claude/shrink_step5_retire_main_py_implementation_plan.md`) and the forecasting
   rebuild (`.claude/forecasting_rebuild_implementation_plan.md`).
-- **Needs the operator's explicit OK first:** new signal modules, strategies, Pilots, webapp
-  screens, data sources, ML models, or new settings flags for new capabilities.
-- If a request looks like new-feature work, say that the freeze is on and ask before building.
+- **Also allowed (operator, 2026-11-20): enhancements to existing features** — changes that make
+  something the platform already has work better: more accurate, more robust, better inputs,
+  wider coverage, faster, clearer to use (e.g. improving an existing signal module's inputs or
+  logic, adding a panel or control to an existing webapp screen, adding a variant to an existing
+  strategy, improving an existing forecaster or sizing rule). A new settings flag that switches
+  such an enhancement on is fine without asking. The default-value policy still applies: an
+  enhancement that changes trading behavior (signals, sizing, data sources, forecasting,
+  execution) ships default-off/opt-in, and anything touching the "Everything else" tier still
+  needs a plan and a PR.
+- **Needs the operator's explicit OK first:** wholly new capabilities that don't extend something
+  already there — a new signal module, strategy, Pilot, webapp screen, data source or ML model.
+- If a request looks like a wholly new capability, say that the freeze is on and ask before
+  building. If it's unclear whether something is an enhancement or a new capability, ask.
 
 ## Frontend strategy: web app only
 
