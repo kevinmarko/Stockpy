@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-20T18:29:05.139652+00:00",
+  "generated_at": "2026-11-20T19:43:35.811811+00:00",
   "command_count": 16,
   "dead_letters": [],
   "commands": [
@@ -638,7 +638,7 @@
             "--output-dir"
           ],
           "description": "Directory containing state_snapshot.json, dead_letter.json, history/. Default: ./output",
-          "default": "/Users/kevinlee/Stockpy-live/.claude/worktrees/agent-af2363feaa6d7e652/output",
+          "default": "<REPO_ROOT>/output",
           "choices": null,
           "required": false,
           "arg_kind": "optional",
@@ -674,7 +674,7 @@
             "--output-dir"
           ],
           "description": "Directory containing decision_log.jsonl, heartbeat.txt, state_snapshot.json. Default: ./output",
-          "default": "/Users/kevinlee/Stockpy-live/.claude/worktrees/agent-af2363feaa6d7e652/output",
+          "default": "<REPO_ROOT>/output",
           "choices": null,
           "required": false,
           "arg_kind": "optional",

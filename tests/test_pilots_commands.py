@@ -293,3 +293,70 @@ def test_resolve_command_is_case_insensitive(tmp_path: Path):
     resolved = commands_reader.resolve_command("execution.kill_switch", "STATUS", path=manifest)
     assert resolved is not None
     assert resolved["name"] == "Status"
+
+
+# --------------------------------------------------------------------------- #
+# Path-token expansion (the committed manifest is machine-independent; the
+# reader serves this machine's real paths so the webapp Commands form pre-fills
+# a usable --output-dir instead of a literal "<REPO_ROOT>/output").
+# --------------------------------------------------------------------------- #
+def _tokenised_manifest(tmp_path: Path) -> Path:
+    manifest = tmp_path / "m.json"
+    _write(
+        manifest,
+        {
+            "generated_at": "2026-11-20T00:00:00+00:00",
+            "commands": [
+                {
+                    "name": "daily_briefing.py",
+                    "invocation": "python scripts/daily_briefing.py",
+                    "aliases": [],
+                    "options": [
+                        {"name": "--output-dir", "default": "<REPO_ROOT>/output", "takes_value": True},
+                        {"name": "--cache", "default": "<OUTPUT_DIR>/cache", "takes_value": True},
+                        {"name": "--print", "default": False, "takes_value": False},
+                        {"name": "--fmt", "default": "md", "takes_value": True},
+                    ],
+                    "positionals": [],
+                    "subcommands": [],
+                }
+            ],
+        },
+    )
+    return manifest
+
+
+def _defaults(result: dict) -> dict:
+    return {o["name"]: o["default"] for o in result["commands"][0]["options"]}
+
+
+def test_reader_expands_path_tokens_to_this_machines_paths(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path / "out", raising=False)
+    defaults = _defaults(commands_reader.command_manifest(_tokenised_manifest(tmp_path)))
+    assert defaults["--output-dir"] == str(commands_reader._REPO_ROOT / "output")
+    assert defaults["--cache"] == str(tmp_path / "out" / "cache")
+    assert defaults["--print"] is False and defaults["--fmt"] == "md"
+
+
+def test_reader_unresolvable_token_becomes_none_not_a_literal(tmp_path: Path):
+    roots = {"<OUTPUT_DIR>": None, "<LOCAL_DATA_ROOT>": None, "<REPO_ROOT>": Path("/srv/x"), "~": None}
+    with mock.patch.object(commands_reader, "_server_path_roots", return_value=roots):
+        defaults = _defaults(commands_reader.command_manifest(_tokenised_manifest(tmp_path)))
+    assert defaults["--output-dir"] == str(Path("/srv/x/output"))
+    assert defaults["--cache"] is None
+
+
+def test_resolve_command_serves_expanded_defaults(tmp_path: Path):
+    cmd = commands_reader.resolve_command("daily_briefing.py", path=_tokenised_manifest(tmp_path))
+    assert cmd is not None
+    assert cmd["options"][0]["default"] == str(commands_reader._REPO_ROOT / "output")
+
+
+def test_committed_manifest_output_dir_defaults_are_served_as_real_paths():
+    """The two --output-dir defaults that motivated tokenising come back from
+    the real committed manifest as this checkout's own output/ directory."""
+    result = commands_reader.command_manifest()
+    by_name = {c["name"]: c for c in result["commands"]}
+    for name in ("daily_briefing.py", "track_record_status.py"):
+        opt = next(o for o in by_name[name]["options"] if o["name"] == "--output-dir")
+        assert opt["default"] == str(commands_reader._REPO_ROOT / "output")
