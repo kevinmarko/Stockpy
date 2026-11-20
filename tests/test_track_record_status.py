@@ -195,3 +195,50 @@ class TestCLI:
         )
         assert result.returncode == 0, result.stderr
         assert "90-Day Go-Live Gate" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Default output dir follows settings.OUTPUT_DIR (not the repo's output/)
+# ---------------------------------------------------------------------------
+
+class TestDefaultOutputDir:
+    """The daemon writes decision_log.jsonl / heartbeat.txt / state_snapshot.json
+    to ``settings.OUTPUT_DIR`` (``<LOCAL_DATA_ROOT>/output`` by default). The
+    script used to default to the repo's ``output/``, which a LOCAL_DATA_ROOT
+    install never writes; these tests fail on that old default."""
+
+    def test_default_is_settings_output_dir_not_repo_output(self):
+        from settings import settings
+
+        resolved = trs._resolve_default_output_dir()
+        assert resolved == Path(settings.OUTPUT_DIR)
+        assert resolved != _REPO_ROOT / "output"
+
+    def test_build_status_without_a_path_reads_output_dir(self, tmp_path: Path, monkeypatch):
+        from settings import settings
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        monkeypatch.setattr(trs, "_read_paper_trading_start_date", lambda: None)
+        (tmp_path / "decision_log.jsonl").write_text('{"x":1}\n{"x":2}\n', encoding="utf-8")
+        (tmp_path / "heartbeat.txt").write_text("ts", encoding="utf-8")
+
+        status = trs.build_status(today=date(2026, 7, 5))
+        assert status["calibration_history_rows"] == 2
+        assert status["staleness"]["heartbeat_age_hours"] is not None
+
+    def test_cli_without_output_dir_reads_output_dir(self, tmp_path: Path, monkeypatch, capsys):
+        from settings import settings
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        monkeypatch.setattr(trs, "_read_paper_trading_start_date", lambda: None)
+        (tmp_path / "decision_log.jsonl").write_text('{"x":1}\n{"x":2}\n{"x":3}\n', encoding="utf-8")
+
+        assert trs.main(["--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["calibration_history_rows"] == 3
+
+    def test_falls_back_to_repo_output_when_settings_cannot_import(self, monkeypatch, caplog):
+        monkeypatch.setitem(sys.modules, "settings", None)
+        with caplog.at_level("WARNING"):
+            assert trs._resolve_default_output_dir() == _REPO_ROOT / "output"
+        # The fallback is loud: a broken settings import must not pass silently.
+        assert any(r.levelname == "WARNING" and str(_REPO_ROOT / "output") in r.getMessage() for r in caplog.records)

@@ -1288,7 +1288,7 @@ rm ~/Library/LaunchAgents/com.investyo.nightly-local-ci.plist
 to the 90-day go-live gate and whether the calibration history is filling:
 
 * days elapsed since `PAPER_TRADING_START_DATE` vs the 90-day gate + days remaining;
-* `output/decision_log.jsonl` row count (calibration-history depth);
+* `decision_log.jsonl` row count (calibration-history depth);
 * 30-day conviction-calibration MAE (reused from `scripts/daily_briefing`);
 * last-run staleness from `heartbeat.txt` / `state_snapshot.json` mtimes.
 
@@ -1296,6 +1296,9 @@ to the 90-day go-live gate and whether the calibration history is filling:
 python scripts/track_record_status.py          # human-readable
 python scripts/track_record_status.py --json   # machine-readable
 ```
+
+It reads `settings.OUTPUT_DIR` (`~/.stockpy_local/output` by default, the
+directory the daemon writes); pass `--output-dir DIR` to read somewhere else.
 
 ### 5.3 Enabling Sentiment Comment-Channel Ingestion (StockTwits)
 

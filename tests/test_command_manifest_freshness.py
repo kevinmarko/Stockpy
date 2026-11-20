@@ -182,5 +182,7 @@ def test_manifest_path_tokens_are_ones_the_reader_can_expand():
     ]
     assert not bad, f"unknown path tokens in the manifest: {bad}"
     # The two --output-dir defaults that motivated this check are tokenised.
-    assert ("daily_briefing.py --output-dir", "<REPO_ROOT>/output") in tokenised
-    assert ("track_record_status.py --output-dir", "<REPO_ROOT>/output") in tokenised
+    # Both scripts default to settings.OUTPUT_DIR (#1240), so they record
+    # <OUTPUT_DIR>, not the old <REPO_ROOT>/output.
+    assert ("daily_briefing.py --output-dir", "<OUTPUT_DIR>") in tokenised
+    assert ("track_record_status.py --output-dir", "<OUTPUT_DIR>") in tokenised

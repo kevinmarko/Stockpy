@@ -13,12 +13,12 @@ It reports four things, all from local files (no network calls):
    (from ``.env`` / settings) versus the 90-day go-live gate, and days
    remaining.
 2. **Calibration history depth** — row count of
-   ``output/decision_log.jsonl`` (the per-decision calibration log that must
+   ``<OUTPUT_DIR>/decision_log.jsonl`` (the per-decision calibration log that must
    fill to be useful).
 3. **Calibration coverage** — the 30-day conviction-calibration MAE, REUSING
    ``scripts.daily_briefing._section_calibration`` (no duplicated SQL/logic).
-4. **Last-run staleness** — age of ``output/heartbeat.txt`` and
-   ``output/state_snapshot.json`` (so a silently-stopped scheduler is visible).
+4. **Last-run staleness** — age of ``<OUTPUT_DIR>/heartbeat.txt`` and
+   ``<OUTPUT_DIR>/state_snapshot.json`` (so a silently-stopped scheduler is visible).
 
 Design
 ------
@@ -36,6 +36,10 @@ Usage
     python scripts/track_record_status.py            # human-readable report
     python scripts/track_record_status.py --json     # machine-readable JSON
     python scripts/track_record_status.py --output-dir /tmp/out
+
+``<OUTPUT_DIR>`` is ``settings.OUTPUT_DIR`` (``<LOCAL_DATA_ROOT>/output`` by
+default) -- the directory the daemon writes -- and is the ``--output-dir``
+default.
 
 Wired into the unattended scheduler indirectly: the launchd job runs
 the daemon (com.investyo.stack); run this report by hand (or from a cron/launchd job of your own)
@@ -69,7 +73,33 @@ if str(_REPO_ROOT) not in sys.path:
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_OUTPUT_DIR = _REPO_ROOT / "output"
+
+# ---------------------------------------------------------------------------
+# Default output directory -- the platform's real one, ``settings.OUTPUT_DIR``
+# (``<LOCAL_DATA_ROOT>/output`` by default), where the daemon writes
+# ``decision_log.jsonl``, ``heartbeat.txt`` and
+# ``state_snapshot.json``. Resolved at call time, never
+# the repo's ``output/`` (which a LOCAL_DATA_ROOT install never writes -- the
+# shared/dead_letter.py bug class, fixed there in #1231). ``settings`` is
+# imported lazily so this module stays import-light; if it cannot be imported
+# the fallback is ``<repo>/output`` (this script's old default; anchored to the
+# repo, never CWD-relative, since cron's CWD is not guaranteed). Never raises.
+# ---------------------------------------------------------------------------
+def _resolve_default_output_dir() -> Path:
+    """Return ``settings.OUTPUT_DIR`` (the directory the pipeline writes)."""
+    try:
+        from settings import settings  # local import -- keep this module light
+
+        return Path(settings.OUTPUT_DIR)
+    except Exception as exc:
+        # WARNING, not debug (shared/dead_letter.py uses debug because it resolves at
+        # import time): an operator CLI that silently swaps in <repo>/output would hide a
+        # broken settings/.env behind an empty report.
+        logger.warning(
+            "track_record_status: settings.OUTPUT_DIR unavailable (%s: %s); falling back to %s -- "
+            "pass --output-dir or fix settings", type(exc).__name__, exc, _REPO_ROOT / "output",
+        )
+        return _REPO_ROOT / "output"
 
 # The go-live gate — must match scripts/preflight_check.check_paper_trading_duration.
 GO_LIVE_GATE_DAYS = 90
@@ -267,13 +297,16 @@ def compute_staleness(output_dir: Path, *, now: Optional[datetime] = None) -> Di
 # ===========================================================================
 
 def build_status(
-    output_dir: Path = _DEFAULT_OUTPUT_DIR,
+    output_dir: Optional[Path] = None,
     *,
     today: Optional[date] = None,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Assemble the full track-record status dict.  Never raises (CONSTRAINT #6)."""
-    output_dir = Path(output_dir)
+    """Assemble the full track-record status dict.  Never raises (CONSTRAINT #6).
+
+    ``output_dir`` defaults to ``settings.OUTPUT_DIR``, resolved now.
+    """
+    output_dir = Path(output_dir) if output_dir is not None else _resolve_default_output_dir()
     start_str = _read_paper_trading_start_date()
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -362,9 +395,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--output-dir",
-        default=str(_DEFAULT_OUTPUT_DIR),
+        default=str(_resolve_default_output_dir()),
         help="Directory containing decision_log.jsonl, heartbeat.txt, "
-             "state_snapshot.json. Default: ./output",
+             "state_snapshot.json. Default: settings.OUTPUT_DIR "
+             "(<LOCAL_DATA_ROOT>/output unless overridden).",
     )
     parser.add_argument(
         "--json",

@@ -354,9 +354,11 @@ def test_resolve_command_serves_expanded_defaults(tmp_path: Path):
 
 def test_committed_manifest_output_dir_defaults_are_served_as_real_paths():
     """The two --output-dir defaults that motivated tokenising come back from
-    the real committed manifest as this checkout's own output/ directory."""
+    the real committed manifest as this server's settings.OUTPUT_DIR (both
+    scripts default to it since #1240; the manifest records <OUTPUT_DIR>)."""
     result = commands_reader.command_manifest()
     by_name = {c["name"]: c for c in result["commands"]}
     for name in ("daily_briefing.py", "track_record_status.py"):
         opt = next(o for o in by_name[name]["options"] if o["name"] == "--output-dir")
-        assert opt["default"] == str(commands_reader._REPO_ROOT / "output")
+        assert opt["default"] == str(Path(settings.OUTPUT_DIR))
+        assert opt["default"] != str(commands_reader._REPO_ROOT / "output")

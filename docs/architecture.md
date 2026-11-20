@@ -150,7 +150,7 @@ flowchart TD
     %% ── Diff / Briefing ───────────────────────────────────────────────────
     subgraph DIFF["Δ Diff & Briefing"]
         SD["scripts/snapshot_diff.py\nΔ Since Last Run computation\nRotation + pruning"]
-        DB["scripts/daily_briefing.py\nMarkdown briefing → stdout\n+ output/briefing_YYYY-MM-DD.md"]
+        DB["scripts/daily_briefing.py\nMarkdown briefing → stdout\n+ OUTPUT_DIR/briefing_YYYY-MM-DD.md"]
     end
 
     SS --> SD --> HTML

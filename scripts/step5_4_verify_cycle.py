@@ -336,7 +336,7 @@ def _cycle_not_refreshed_reason(check: SnapshotCheck, obs: _Observation) -> str:
 
 
 def _print_briefing(output_dir: Any) -> None:
-    """Print ``scripts.daily_briefing`` for ``OUTPUT_DIR`` (its default dir is the repo's)."""
+    """Print ``scripts.daily_briefing`` for ``output_dir`` (the cycle's ``OUTPUT_DIR``)."""
     try:
         from scripts.daily_briefing import generate_briefing
 
