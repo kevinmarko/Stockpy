@@ -187,6 +187,23 @@ class TestRegistryStructure:
         ):
             assert name in STRATEGY_REGISTRY, f"{name} missing from STRATEGY_REGISTRY"
 
+    def test_paper_rules_runup_variants_registered(self) -> None:
+        """V0X / V3RX (V0 / V3R + the pre-registered 0.10 20-day run-up
+        ceiling) are registered on their own and counted in the family."""
+        import scripts.refresh_validations as rv
+        from validation import paper_rules_replay as prr
+
+        for key, sid in (("V0X", "paper_rules_v0x_hmm_raw_runup"),
+                         ("V3RX", "paper_rules_v3rx_raw_caps_stop_runup")):
+            assert prr.VARIANTS[key].strategy_id == sid
+            assert prr.VARIANTS[key].max_runup_20d == 0.10
+            fn, turnover, universe = rv.STRATEGY_REGISTRY[sid]
+            assert fn.__name__ == f"_paper_rules_adapter_{key}"
+            assert universe == rv.STRATEGY_REGISTRY["paper_rules_v0_hmm_raw"][2]
+        paper = sorted(n for n in rv.STRATEGY_REGISTRY if n.startswith("paper_rules_"))
+        assert len(paper) == prr.N_VARIANTS + 1 == 10  # nine variants + paper_rules_family
+        assert prr.EFFECTIVE_TRIALS == 14
+
     def test_options_strategies_removed(self) -> None:
         """The options, copula, earnings-crush, dispersion, 0DTE and gamma
         entries were removed with the options desk (2026-09, step 4a)."""

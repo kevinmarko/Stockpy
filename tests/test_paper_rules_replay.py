@@ -11,7 +11,9 @@ scripts/refresh_validations.py:
   multiplier;
 * regime inputs per variant (raw, calibrated, naive, none);
 * the pre-registered V1 calibration choice;
-* registry entries and the family adapter (n_trials = 6, turnover 0.0);
+* the V0X / V3RX 20-day run-up filter (pre-registered 2026-11-20): causal
+  ROC_20 alignment (future-perturbation test), off == V0, the skip counters;
+* registry entries and the family adapter (n_trials = 9, turnover 0.0);
 * signal_replay_balanced_blend byte-identity against a verbatim copy of the
   pre-PR-C adapter, and the run-scoped panel memo.
 """
@@ -323,6 +325,163 @@ class TestAtrStop:
         assert sim.counters["skipped_cooldown"] > 0
 
 
+class TestRunupFilter:
+    """V0X / V3RX (pre-registered 2026-11-20): skip a BUY whose 20-day run-up
+    (the live dashboard's ROC_20 on the decision row) is above the ceiling."""
+
+    @staticmethod
+    def _slice(m, k):
+        """The market's first ``k`` dates, keeping the run-up frame that was
+        computed on the FULL close history (so a future close could only
+        reach the past through it)."""
+        return prr.ReplayMarket(
+            scores=m.scores.iloc[:k], open=m.open.iloc[:k], close=m.close.iloc[:k],
+            vol=m.vol.iloc[:k], atr=m.atr.iloc[:k], sectors=dict(m.sectors),
+            runup_20d=m.runup_20d.iloc[:k],
+        )
+
+    @staticmethod
+    def _random_market(seed=7, n=70, tickers=("A", "B", "C", "D", "E", "F")):
+        rng = np.random.RandomState(seed)
+        closes = {t: list(100.0 * np.exp(np.cumsum(rng.normal(0.004, 0.03, n)))) for t in tickers}
+        scores = {t: list(rng.uniform(40.0, 80.0, n)) for t in tickers}
+        sectors = {t: ("Tech" if k % 2 else "Energy") for k, t in enumerate(tickers)}
+        return _market(scores, n, closes=closes, opens=closes, sectors=sectors)
+
+    def test_runup_is_the_live_roc20_on_the_decision_row(self):
+        n = 30
+        c = pd.Series(100.0 * np.exp(np.cumsum(np.random.RandomState(1).normal(0, 0.02, n))),
+                      index=pd.bdate_range("2024-01-01", periods=n))
+        r = prr.compute_runup_20d(pd.DataFrame({"A": c}))["A"]
+        live = c.shift(1) / c.shift(21) - 1.0  # processing_engine.py's ROC_20, verbatim
+        pd.testing.assert_series_equal(r, live, check_names=False, check_exact=True)
+        assert r.iloc[:21].isna().all() and r.iloc[21:].notna().all()
+        assert r.iloc[25] == c.iloc[24] / c.iloc[4] - 1.0
+
+    def test_runup_uses_each_tickers_own_rows(self):
+        idx = pd.bdate_range("2024-01-01", periods=30)
+        c = pd.Series(np.arange(100.0, 130.0), index=idx)
+        gapped = c.copy()
+        gapped.iloc[10] = np.nan  # a missing bar: live has no row for it
+        r = prr.compute_runup_20d(pd.DataFrame({"A": gapped}))["A"]
+        own = gapped.dropna()
+        expect = (own.shift(1) / own.shift(21) - 1.0).reindex(idx)
+        pd.testing.assert_series_equal(r, expect, check_names=False, check_exact=True)
+        assert np.isnan(r.iloc[10])
+
+    def test_future_closes_cannot_change_day_i_runup_decisions_or_skips(self):
+        base = self._random_market()
+        dates = base.scores.index
+        i = 45
+        mutated_close = base.close.copy()
+        rng = np.random.RandomState(99)
+        tail = mutated_close.iloc[i + 1:]
+        mutated_close.iloc[i + 1:] = tail * rng.uniform(0.5, 1.8, tail.shape)
+        pert = prr.ReplayMarket(scores=base.scores, open=base.open, close=mutated_close, vol=base.vol,
+                                atr=base.atr, sectors=dict(base.sectors))
+        # The run-up through day i is bit-identical; after it, it moved.
+        pd.testing.assert_frame_equal(base.runup_20d.iloc[: i + 1], pert.runup_20d.iloc[: i + 1],
+                                      check_exact=True)
+        assert not base.runup_20d.iloc[i + 2:].equals(pert.runup_20d.iloc[i + 2:])
+        # Decisions taken at day i's close fill at day i+1's open (opens are
+        # untouched): the replay through day i, the day-i decisions (the
+        # fills on i+1) and every skip counter are identical. Only day i+1's
+        # close mark may differ, since that close was perturbed.
+        spec = prr.VARIANTS["V0X"]
+        a = _sim(self._slice(base, i + 2), spec=spec)
+        b = _sim(self._slice(pert, i + 2), spec=spec)
+        pd.testing.assert_frame_equal(a.daily.iloc[: i + 1], b.daily.iloc[: i + 1], check_exact=True)
+        pd.testing.assert_series_equal(a.daily["entries"], b.daily["entries"], check_exact=True)
+        assert a.counters == b.counters and a.trades == b.trades
+        assert a.counters["skipped_runup"] > 0 and a.counters["entries"] > 0  # the filter binds
+        # The full-length runs agree on every row through day i and on the
+        # entries filled at i+1's open.
+        fa, fb = _sim(base, spec=spec), _sim(pert, spec=spec)
+        pd.testing.assert_frame_equal(fa.daily.loc[: dates[i]], fb.daily.loc[: dates[i]], check_exact=True)
+        assert fa.daily["entries"].iloc[i + 1] == fb.daily["entries"].iloc[i + 1]
+
+    def test_off_is_identical_to_v0_and_never_reads_the_runup(self):
+        from dataclasses import replace
+
+        m = self._random_market(seed=3)
+        assert prr.VARIANTS["V0"].max_runup_20d == 0.0
+        v0 = _sim(m, spec=prr.VARIANTS["V0"])
+        off = _sim(m, spec=replace(prr.VARIANTS["V0X"], key="V0OFF", max_runup_20d=0.0))
+        blind = prr.ReplayMarket(scores=m.scores, open=m.open, close=m.close, vol=m.vol, atr=m.atr,
+                                 sectors=dict(m.sectors), runup_20d=m.runup_20d * np.nan)
+        v0_blind = _sim(blind, spec=prr.VARIANTS["V0"])
+        for other in (off, v0_blind):
+            pd.testing.assert_series_equal(v0.returns, other.returns, check_exact=True)
+            pd.testing.assert_frame_equal(v0.daily, other.daily, check_exact=True)
+            assert v0.trades == other.trades and v0.counters == other.counters
+        assert v0.counters["skipped_runup"] == v0.counters["skipped_runup_unavailable"] == 0
+        on = _sim(m, spec=prr.VARIANTS["V0X"])
+        assert on.counters["skipped_runup"] > 0
+        assert not on.returns.equals(v0.returns)
+
+    def _counter_market(self):
+        n = 24
+        closes = {"A": [100.0] * n,                    # run-up 0 -> passes
+                  "B": [100.0] * 20 + [200.0] * 4,     # run-up 1.0 -> skipped
+                  "C": [100.0] * 20 + [125.0] * 4}     # run-up exactly 0.25 -> passes (equal)
+        return _market({t: [60.0] * n for t in closes}, n, closes=closes, opens=closes)
+
+    def test_counters_above_equal_and_unavailable(self):
+        from dataclasses import replace
+
+        m = self._counter_market()
+        # Rows 0..20 have fewer than 21 earlier closes: NaN, never read as 0.
+        assert m.runup_20d.iloc[:21].isna().all().all()
+        assert m.runup_20d.iloc[21].tolist() == [0.0, 1.0, 0.25]
+        spec = replace(prr.VARIANTS["V0X"], max_runup_20d=0.25)
+        sim = _sim(m, spec=spec)
+        assert sim.counters["skipped_runup_unavailable"] == 3 * 21
+        assert sim.counters["skipped_runup"] == 2  # B at rows 21 and 22
+        assert sim.counters["entries"] == 2  # A and C (C at exactly the ceiling)
+        assert sim.daily["entries"].iloc[22] == 2
+        off = _sim(m, spec=prr.VARIANTS["V0"])
+        assert off.counters["skipped_runup"] == off.counters["skipped_runup_unavailable"] == 0
+        assert off.counters["entries"] == 3 and off.daily["entries"].iloc[1] == 3
+
+    def test_a_filtered_buy_takes_no_entry_cap_slot(self):
+        from dataclasses import replace
+
+        m = self._counter_market()
+        spec = replace(prr.VARIANTS["V3RX"], max_runup_20d=0.25, entry_cap=1, sector_cap=0,
+                       atr_stop_multiple=0.0, cooldown_days=0)
+        sim = _sim(m, spec=spec)
+        # B never reaches the cap queue: only one of A / C is turned away.
+        assert sim.daily["entries"].iloc[22] == 1
+        assert sim.counters["skipped_entry_cap"] == 1
+        assert sim.counters["skipped_runup"] == 2
+
+    def test_infinite_runup_is_unavailable_and_bad_ceilings_raise(self):
+        from dataclasses import replace
+
+        m = self._counter_market()
+        r = m.runup_20d.copy()
+        r["A"] = np.inf
+        m_inf = prr.ReplayMarket(scores=m.scores, open=m.open, close=m.close, vol=m.vol, atr=m.atr,
+                                 sectors=dict(m.sectors), runup_20d=r)
+        sim = _sim(m_inf, spec=replace(prr.VARIANTS["V0X"], max_runup_20d=0.25))
+        assert sim.counters["entries"] == 1  # only C; A's infinite run-up is unmeasured
+        assert sim.counters["skipped_runup_unavailable"] == 3 * 21 + 2
+        for bad in (-0.1, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="max_runup_20d"):
+                _sim(m, spec=replace(prr.VARIANTS["V0X"], max_runup_20d=bad))
+
+    def test_v0x_and_v3rx_are_v0_and_v3r_plus_the_pre_declared_ceiling(self):
+        from dataclasses import replace
+
+        assert prr.MAX_RUNUP_20D == 0.10
+        for new, old in (("V0X", "V0"), ("V3RX", "V3R")):
+            spec = prr.VARIANTS[new]
+            assert spec.max_runup_20d == 0.10
+            assert replace(spec, key=old, strategy_id=prr.VARIANTS[old].strategy_id, max_runup_20d=0.0,
+                           description=prr.VARIANTS[old].description) == prr.VARIANTS[old]
+        assert all(prr.VARIANTS[k].max_runup_20d == 0.0 for k in prr.VARIANTS if k not in ("V0X", "V3RX"))
+
+
 class TestRegimeInputs:
     def _dtos(self, idx, **kw):
         from dto_models import MacroEconomicDTO
@@ -531,13 +690,13 @@ class TestDiagnostics:
         assert (f["HMM_CALIBRATION_TEMPERATURE"].default, f["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default,
                 f["HMM_SIDEWAYS_RISK_WEIGHT"].default) == (1.0, 1, 0.5)
 
-    def test_family_selection_uses_twelve_trials(self):
+    def test_family_selection_uses_fourteen_trials(self):
         idx = pd.bdate_range("2020-01-01", periods=600)
         rets = {k: pd.Series(np.random.RandomState(i).normal(0.0003 * (i + 1), 0.01, len(idx)), index=idx)
                 for i, k in enumerate(prr.VARIANTS)}
         out = prr.family_selection_and_dsr(rets)
-        assert out["effective_trials"] == prr.EFFECTIVE_TRIALS == 12
-        assert out["trial_breakdown"] == {"variants": 7, "unused_calibration_cells": 5}
+        assert out["effective_trials"] == prr.EFFECTIVE_TRIALS == 14
+        assert out["trial_breakdown"] == {"variants": 9, "unused_calibration_cells": 5}
         best = max(rets, key=lambda k: rets[k].mean() / rets[k].std())
         assert out["harness_selected_variant"] == best
         seven = prr.family_selection_and_dsr(rets, n_trials=7)
@@ -572,13 +731,14 @@ class TestDiagnostics:
 # ---------------------------------------------------------------------------
 
 class TestRegistry:
-    def test_six_variants_and_the_family_are_registered_on_the_blend_universe(self):
+    def test_nine_variants_and_the_family_are_registered_on_the_blend_universe(self):
         import scripts.refresh_validations as rv
 
         ids = [s.strategy_id for s in prr.VARIANTS.values()] + [prr.FAMILY_STRATEGY_ID]
         assert ids == [
-            "paper_rules_v0_hmm_raw", "paper_rules_v1_hmm_calibrated", "paper_rules_v2_caps",
-            "paper_rules_v3_caps_stop", "paper_rules_v3r_raw_caps_stop", "paper_rules_naive_sma200_vix",
+            "paper_rules_v0_hmm_raw", "paper_rules_v0x_hmm_raw_runup", "paper_rules_v1_hmm_calibrated",
+            "paper_rules_v2_caps", "paper_rules_v3_caps_stop", "paper_rules_v3r_raw_caps_stop",
+            "paper_rules_v3rx_raw_caps_stop_runup", "paper_rules_naive_sma200_vix",
             "paper_rules_no_regime", "paper_rules_family",
         ]
         blend_universe = rv.STRATEGY_REGISTRY["signal_replay_balanced_blend"][2]
@@ -607,10 +767,10 @@ class TestRegistry:
         assert v3r.regime == v0.regime == "raw"
         assert (v3r.entry_cap, v3r.sector_cap, v3r.atr_stop_multiple, v3r.cooldown_days) == \
             (v3.entry_cap, v3.sector_cap, v3.atr_stop_multiple, v3.cooldown_days) == (3, 2, 2.5, 5)
-        assert len(prr.VARIANTS) == prr.N_VARIANTS == 7
-        assert prr.EFFECTIVE_TRIALS == 12
+        assert len(prr.VARIANTS) == prr.N_VARIANTS == 9
+        assert prr.EFFECTIVE_TRIALS == 14
 
-    def test_family_adapter_returns_seven_trials_with_zero_turnover(self):
+    def test_family_adapter_returns_nine_trials_with_zero_turnover(self):
         import scripts.refresh_validations as rv
 
         bundle = self._bundle()
@@ -618,7 +778,7 @@ class TestRegistry:
             X, y, fn = rv.STRATEGY_REGISTRY["paper_rules_family"][0](pd.DataFrame(), {})
         assert callable(fn)
         trials = fn(X, y, X, y)
-        assert len(trials) == 7
+        assert len(trials) == 9
         assert {t["params"] for t in trials} == {s.strategy_id for s in prr.VARIANTS.values()}
         assert all(t["turnover"] == 0.0 for t in trials)
         assert set(fn.diagnostics["variants"]) == set(prr.VARIANTS)
@@ -633,6 +793,55 @@ class TestRegistry:
         assert [t["params"] for t in trials] == ["paper_rules_v1_hmm_calibrated"]
         pd.testing.assert_series_equal(trials[0]["test_returns"], bundle["sims"]["V1"].returns)
         assert list(fn.diagnostics["variants"]) == ["V1"]
+
+    def test_family_builder_measures_the_runup_on_the_full_close_history(self):
+        """_compute_paper_rules_family hands every variant a market whose
+        run-up is the live ROC_20 on the FULL closes (so the first decision
+        dates after the score panel's warm-up trim are measured), aligned to
+        the decision dates."""
+        import types
+
+        import scripts.refresh_validations as rv
+        import validation.pit_hmm_regime as pit_mod
+
+        full = pd.bdate_range("2023-01-02", periods=60)
+        rng = np.random.RandomState(5)
+        closes = pd.DataFrame({t: 100.0 * np.exp(np.cumsum(rng.normal(0, 0.02, len(full))))
+                               for t in ("SPY", "AAA", "BBB")}, index=full)
+        dates = full[30:]  # the panel's post-warm-up index
+        tickers = ["AAA", "BBB"]
+        panel = types.SimpleNamespace(
+            raw_scores=pd.DataFrame(60.0, index=dates, columns=tickers),
+            tickers=tickers,
+            ohlcv={t: pd.DataFrame({"Open": closes[t], "High": closes[t], "Low": closes[t],
+                                    "Close": closes[t]}) for t in tickers},
+            vol_proxy={t: pd.Series(0.3, index=full) for t in tickers},
+            sectors={t: "Tech" for t in tickers},
+            macro_dtos={}, common_index=full,
+            returns={t: closes[t].pct_change() for t in tickers},
+        )
+        seen = []
+
+        def _capture(market, regime, spec, **kw):
+            seen.append(market)
+            raise RuntimeError("captured")
+
+        empty_pit = pd.DataFrame({"status": pd.Series(dtype=object)})
+        with patch.object(rv, "_signal_replay_panel", return_value=panel), \
+                patch.object(pit_mod, "load_macro_from_store", return_value={}), \
+                patch.object(pit_mod, "build_pit_hmm_series", return_value=empty_pit), \
+                patch.object(prr, "select_calibration_cell",
+                             return_value={"selected": None, "reason": "no_monotone_cell"}), \
+                patch.object(prr, "regime_inputs", return_value=_regime(dates)), \
+                patch.object(prr, "simulate_paper_rules", side_effect=_capture):
+            out = rv._compute_paper_rules_family(closes, cache=False)
+        assert set(out["errors"]) == set(prr.VARIANTS)  # each variant dead-lettered, none skipped
+        market = seen[0]
+        expect = prr.compute_runup_20d(closes[tickers]).reindex(dates)
+        pd.testing.assert_frame_equal(market.runup_20d, expect, check_exact=True)
+        assert market.runup_20d.iloc[0].notna().all()  # measured from the first decision date
+        # Derived from the warm-up-trimmed close instead, the first 21 rows would be NaN.
+        assert prr.compute_runup_20d(market.close).iloc[0].isna().all()
 
     def test_unbuilt_variant_raises_and_the_family_is_never_partial(self):
         import scripts.refresh_validations as rv
