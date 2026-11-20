@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-18T15:06:09.633377+00:00",
+  "generated_at": "2026-11-20T15:07:05.575097+00:00",
   "command_count": 16,
   "dead_letters": [],
   "commands": [
@@ -522,7 +522,7 @@
           "aliases": [
             "--strategies"
           ],
-          "description": "Comma-separated strategy names to validate. Default: all (aroon_trend, coppock_momentum, cross_sectional_momentum, deep_value_edgar_pit, dividend_yield_edgar_pit, forecast_direction_arima_hw, garch_vol_target, lgbm_ranker, macd_trend, macro_regime_pit, multifactor_lowvol_size, pairs_trading, relative_strength_xsec, rsi14_extremes, rsi2_mean_reversion, sector_quality_rank, signal_replay_balanced_blend, sortino_drawdown, timeseries_momentum, value_quality_edgar_pit).",
+          "description": "Comma-separated strategy names to validate. Default: all (aroon_trend, coppock_momentum, cross_sectional_momentum, deep_value_edgar_pit, dividend_yield_edgar_pit, forecast_direction_arima_hw, garch_vol_target, lgbm_ranker, macd_trend, macro_regime_pit, multifactor_lowvol_size, pairs_trading, paper_rules_family, paper_rules_naive_sma200_vix, paper_rules_no_regime, paper_rules_v0_hmm_raw, paper_rules_v1_hmm_calibrated, paper_rules_v2_caps, paper_rules_v3_caps_stop, paper_rules_v3r_raw_caps_stop, relative_strength_xsec, rsi14_extremes, rsi2_mean_reversion, sector_quality_rank, signal_replay_balanced_blend, sortino_drawdown, timeseries_momentum, value_quality_edgar_pit).",
           "default": null,
           "choices": null,
           "required": false,
@@ -638,7 +638,7 @@
             "--output-dir"
           ],
           "description": "Directory containing state_snapshot.json, dead_letter.json, history/. Default: ./output",
-          "default": "/Users/kevinlee/Stockpy-live/.claude/worktrees/agent-a9c0f85f6c8f8a1d3/output",
+          "default": "/Users/kevinlee/Stockpy-live/.claude/worktrees/agent-af2363feaa6d7e652/output",
           "choices": null,
           "required": false,
           "arg_kind": "optional",
@@ -674,7 +674,7 @@
             "--output-dir"
           ],
           "description": "Directory containing decision_log.jsonl, heartbeat.txt, state_snapshot.json. Default: ./output",
-          "default": "/Users/kevinlee/Stockpy-live/.claude/worktrees/agent-a9c0f85f6c8f8a1d3/output",
+          "default": "/Users/kevinlee/Stockpy-live/.claude/worktrees/agent-af2363feaa6d7e652/output",
           "choices": null,
           "required": false,
           "arg_kind": "optional",
@@ -711,7 +711,7 @@
       "name": "repair_price_bars_adjustment.py",
       "invocation": "python scripts/repair_price_bars_adjustment.py",
       "aliases": [],
-      "description": "CLI remediation script for a bars-adjustment-convention mismatch already persisted into\n`price_bars` (e.g. FMP_BARS_ADJUSTMENT was set to 'full'/'light' \u2014 split-only \u2014 instead of the\ncorrect 'dividend-adjusted' convention for a period of time, or any future provider/config\nchange that similarly splices two adjustment conventions into one (symbol, date) series).\n\nWhere to add symbols for this process: the --tickers argument below. This is the durable,\ndiscoverable home for that \u2014 not a hardcoded list in this script, and not a one-off inline\ncommand. See --help for the three ways to specify a ticker set.\n\nWhat it does per symbol\n------------------------\n1. Finds the earliest date in `price_bars` written under --source (default 'fmp') --\n   i.e. the first date that could have been fetched under the bad adjustment convention.\n2. Deletes ALL rows for that symbol from that date forward (any source, not just --source) --\n   the safe choice, because price_bars is keyed by (symbol, date) and a stale row from another\n   source sitting inside the affected window would leave the same adjustment-convention splice\n   the cleanup is meant to remove. Rows strictly BEFORE the first affected date are left alone\n   (genuinely unaffected history is not thrown away just because the symbol also has some FMP\n   rows).\n3. Calls HistoricalStore.get_bars(symbol), which re-fetches from whatever provider chain is\n   CURRENTLY configured (settings.MARKET_DATA_PROVIDER / FMP_BARS_ADJUSTMENT) via its existing\n   incremental-top-up logic -- filling exactly the gap just opened, no bespoke date-range-fetch\n   code needed.\n\nIf a symbol has no rows from --source at all, it's skipped (nothing to repair) and reported\nseparately -- never silently treated as \"processed\".\n\nWhich --source value to pass\n----------------------------\n`price_bars.source` names the bars backend that actually served the row: 'fmp'\n(FMPProvider.SOURCE, the default here) or 'yfinance' (the fallback). That holds only for rows\nwritten since the 2026-11-18 provenance fix (data-pipeline review). Rows written BEFORE it carry\nthe label of the active FUNDAMENTALS provider instead -- 'fmpprovider' while FMP served\nfundamentals, else e.g. 'yahoo_computed' -- whichever backend served the bars, so\nthat label does not say whether FMP served a row. To repair pre-fix rows pass that old label\nexplicitly (e.g. --source fmpprovider) and read it as \"rows written while that fundamentals\nconfig was active\", not \"rows FMP served\".\n\nNever raises out of the per-symbol loop (dead-letter resilience, matching every other backfill\nscript in scripts/) -- one bad symbol does not abort the batch.\n",
+      "description": "CLI remediation script for a bars-adjustment-convention mismatch already persisted into\n`price_bars` (e.g. FMP_BARS_ADJUSTMENT was set to 'full'/'light' \u2014 split-only \u2014 instead of the\ncorrect 'dividend-adjusted' convention for a period of time, or any future provider/config\nchange that similarly splices two adjustment conventions into one (symbol, date) series).\n\nAutomatic repair: `HistoricalStore` now finds and repairs an old splice by itself. Each symbol's\nfirst write-mode top-up after that check shipped is a one-time deep scale check (once per\n`data.historical_store._SCALE_CHECK_VERSION`, recorded in `price_bars_scale_check`): the fetch\ncovers the symbol's whole stored history, and a Close mismatch anywhere in it replaces the\nsymbol's rows with that fetch. This script remains for forcing a repair immediately (before the\nnext cycle) or for a ticker set you choose.\n\nWhere to add symbols for this process: the --tickers argument below. This is the durable,\ndiscoverable home for that \u2014 not a hardcoded list in this script, and not a one-off inline\ncommand. See --help for the three ways to specify a ticker set.\n\nWhat it does per symbol\n------------------------\n1. Finds the earliest date in `price_bars` written under --source (default 'fmp') --\n   i.e. the first date that could have been fetched under the bad adjustment convention.\n2. Deletes ALL rows for that symbol from that date forward (any source, not just --source) --\n   the safe choice, because price_bars is keyed by (symbol, date) and a stale row from another\n   source sitting inside the affected window would leave the same adjustment-convention splice\n   the cleanup is meant to remove. Rows strictly BEFORE the first affected date are left alone\n   (genuinely unaffected history is not thrown away just because the symbol also has some FMP\n   rows).\n3. Calls HistoricalStore.get_bars(symbol), which re-fetches from whatever provider chain is\n   CURRENTLY configured (settings.MARKET_DATA_PROVIDER / FMP_BARS_ADJUSTMENT) via its existing\n   incremental-top-up logic -- filling exactly the gap just opened, no bespoke date-range-fetch\n   code needed.\n\nIf a symbol has no rows from --source at all, it's skipped (nothing to repair) and reported\nseparately -- never silently treated as \"processed\".\n\nWhich --source value to pass\n----------------------------\n`price_bars.source` names the bars backend that actually served the row: 'fmp'\n(FMPProvider.SOURCE, the default here) or 'yfinance' (the fallback). That holds only for rows\nwritten since the 2026-11-18 provenance fix (data-pipeline review). Rows written BEFORE it carry\nthe label of the active FUNDAMENTALS provider instead -- 'fmpprovider' while FMP served\nfundamentals, else e.g. 'yahoo_computed' -- whichever backend served the bars, so\nthat label does not say whether FMP served a row. To repair pre-fix rows pass that old label\nexplicitly (e.g. --source fmpprovider) and read it as \"rows written while that fundamentals\nconfig was active\", not \"rows FMP served\".\n\nNever raises out of the per-symbol loop (dead-letter resilience, matching every other backfill\nscript in scripts/) -- one bad symbol does not abort the batch.\n",
       "options": [
         {
           "name": "--tickers",
@@ -1021,6 +1021,14 @@
     "macro_regime_pit",
     "multifactor_lowvol_size",
     "pairs_trading",
+    "paper_rules_family",
+    "paper_rules_naive_sma200_vix",
+    "paper_rules_no_regime",
+    "paper_rules_v0_hmm_raw",
+    "paper_rules_v1_hmm_calibrated",
+    "paper_rules_v2_caps",
+    "paper_rules_v3_caps_stop",
+    "paper_rules_v3r_raw_caps_stop",
     "relative_strength_xsec",
     "rsi14_extremes",
     "rsi2_mean_reversion",
