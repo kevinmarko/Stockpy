@@ -1035,13 +1035,13 @@ class TestF1BlendRecordingNeverLeaksIntoBlend:
         from forecasting.forecast_tracker import ForecastTracker
 
         seen_inputs = []
-        original = ForecastingEngine._blend_with_skill
+        original = ForecastingEngine._blend_with_skill_detail
 
         def _spy(model_forecasts, skill_weights, preferred_model, current_price):
             seen_inputs.append((set(model_forecasts), set(skill_weights)))
             return original(model_forecasts, skill_weights, preferred_model, current_price)
 
-        monkeypatch.setattr(ForecastingEngine, "_blend_with_skill", staticmethod(_spy))
+        monkeypatch.setattr(ForecastingEngine, "_blend_with_skill_detail", staticmethod(_spy))
         db = str(tmp_path / "t.db")
         tracker = ForecastTracker(db_path=db)
         _f1_seed_completed_rows(db, "AAPL", {"naive": (80, 0.01), "blend": (80, 0.01)})
@@ -1263,13 +1263,13 @@ class TestProphetFailureExcluded:
         eng = ForecastingEngine()
         eng._tracker = tracker
         blended_inputs = []
-        real_blend = ForecastingEngine._blend_with_skill
+        real_blend = ForecastingEngine._blend_with_skill_detail
 
         def _spy(model_forecasts, *a, **k):
             blended_inputs.append(dict(model_forecasts))
             return real_blend(model_forecasts, *a, **k)
 
-        monkeypatch.setattr(eng, "_blend_with_skill", _spy)
+        monkeypatch.setattr(eng, "_blend_with_skill_detail", _spy)
         history = _price_series(90, seed=6)
         out = eng.generate_forecast(
             pd.Series({"sector": "Technology", "Symbol": "AAPL"}),
