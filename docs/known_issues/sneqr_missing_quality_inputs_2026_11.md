@@ -71,7 +71,16 @@ failure isolation, time budget, end to end into `pre_compute`), plus the extende
 - The flag ships off. The 2026-11-18 entry in `docs/signals/sector_quality_rank.md`
   (Backtest Validation) says the stored validation numbers predate the period fix and
   are pending a re-run; the deployability gate was not re-run here.
-- No maximum age on a ticker's latest filing (same as the backfill's `merge_asof`); a
-  ticker that stopped filing keeps its last ratios.
+- ~~No maximum age on a ticker's latest filing~~ **Fixed 2026-11-20 (follow-up PR,
+  branch `sneqr-facts-staleness-cap`):** the live path now treats an `Assets` instant or
+  twelve-month flow period that ended more than `LIVE_MAX_FACT_AGE_DAYS` (548 days,
+  ~18 months) before the cycle date as missing, so a ticker that stopped filing gets
+  NaN. 548 days leaves a quarter of slack over the ~15-month age a current filer's
+  cash-flow TTM (its last 10-K) can reach just before the next 10-K. The cap is an
+  optional keyword on the shared `sneqr_quality_ratios_asof` (default no cap), so the
+  backfill and validation harness are unchanged.
+- `Assets` is the latest balance-sheet instant while the flows may be an older
+  twelve-month period (often the last 10-K), so the numerator and denominator can be up
+  to a few quarters apart. Unchanged; the backfill has the same convention.
 - A failed EDGAR fetch gives NaN for that cycle; an expired cache entry is not used as a
   fallback.

@@ -26,6 +26,9 @@ What it does
 * Fetches go through ``data/edgar_fundamentals.py`` (``get_cik``,
   ``fetch_companyfacts``), i.e. the one shared EDGAR throttle, breaker and
   10 s request timeout. No second client.
+* Facts older than :data:`LIVE_MAX_FACT_AGE_DAYS` (period end vs the cycle
+  date) count as missing, so a company that stopped filing gets NaN, not
+  stale ratios.
 * Failure is per ticker and honest: a missing CIK, a failed fetch, a corrupt
   cache file or an exception in the math gives NaN for that ticker (logged),
   never a fabricated value (CONSTRAINT #4), and never stops the other tickers
@@ -59,6 +62,16 @@ logger = logging.getLogger(__name__)
 #: refresh a day is ample. A module constant, not a setting: no other EDGAR
 #: cache in the repo exposes its TTL as a setting.
 CACHE_TTL_SECONDS: float = 24 * 3600.0
+
+#: Live-only staleness cap (days) on the SEC facts behind each ratio: an
+#: ``Assets`` instant or twelve-month flow period that ended more than this
+#: long before the cycle date counts as missing (NaN). ~18 months: a current
+#: filer's cash-flow TTM is often its last 10-K, whose period can be ~15
+#: months old just before the next 10-K is filed, so 548 days leaves a
+#: quarter of slack; a company that stopped filing drops out instead of
+#: being ranked on years-old numbers. The offline backfill and validation
+#: harness keep no cap (they reconstruct history filing by filing).
+LIVE_MAX_FACT_AGE_DAYS: int = 548
 
 #: Bumped if the cache file layout changes; an entry with another version is
 #: treated as a miss and re-fetched.
@@ -239,7 +252,9 @@ def live_sneqr_quality_inputs(
                 logger.info("SNEQR live inputs: %s -> NaN (%s).", ticker, source)
                 out[ticker] = _nan_pair()
                 continue
-            ratios = sneqr_quality_ratios_asof(facts, as_of)
+            ratios = sneqr_quality_ratios_asof(
+                facts, as_of, max_period_age_days=LIVE_MAX_FACT_AGE_DAYS
+            )
             out[ticker] = {
                 ACCRUAL_RATIO_COL: float(ratios[ACCRUAL_RATIO_COL]),
                 GROSS_PROFITABILITY_COL: float(ratios[GROSS_PROFITABILITY_COL]),
