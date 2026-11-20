@@ -15,6 +15,7 @@ it (see legacy/pipeline/steps.py, the original run_once() steps).
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING, Any, List, Optional
 
 if TYPE_CHECKING:
@@ -23,6 +24,16 @@ if TYPE_CHECKING:
     from reporting.progress import ProgressReporter
 
 logger = logging.getLogger(__name__)
+
+
+def _record_step_elapsed(ctx: "RunContext", name: str, started: float) -> None:
+    """Record + log one step's wall-clock seconds. Observability only; never raises."""
+    try:
+        elapsed = max(0.0, time.perf_counter() - started)
+        ctx.step_elapsed_seconds[name] = elapsed
+        logger.info("Pipeline step '%s' finished in %.2fs", name, elapsed)
+    except Exception:  # noqa: BLE001 - timing must never affect the cycle
+        pass
 
 
 class PipelineRunner:
@@ -65,7 +76,11 @@ class PipelineRunner:
                 continue
             if progress is not None:
                 progress.start_stage(step.name, symbols_total=len(ctx.symbols))
-            step.run(ctx)
+            started = time.perf_counter()
+            try:
+                step.run(ctx)
+            finally:
+                _record_step_elapsed(ctx, step.name, started)
 
 
 class AsyncPipelineRunner:
@@ -88,20 +103,23 @@ class AsyncPipelineRunner:
             if progress is not None:
                 progress.start_stage(step.name, symbols_total=len(ctx.symbols))
 
-            if asyncio.iscoroutinefunction(step.run):
-                await step.run(ctx)
-            else:
-                # 2026-08 fix: this dispatch was named in the FRED-timeout
-                # incident as one of two independently-unbounded call paths
-                # reaching that bug, but the landed fix bounded FRED itself
-                # (data_engine.py), not this generic dispatcher -- a future
-                # step making an unbounded call would reproduce the same
-                # symptom with nothing to catch it. A TimeoutError here
-                # propagates exactly like any other step exception already
-                # does (this runner deliberately never wraps steps in a
-                # blanket try/except -- see this module's own docstring).
-                await asyncio.wait_for(
-                    asyncio.to_thread(step.run, ctx),
-                    timeout=settings.PIPELINE_STEP_TIMEOUT_SECONDS,
-                )
-
+            started = time.perf_counter()
+            try:
+                if asyncio.iscoroutinefunction(step.run):
+                    await step.run(ctx)
+                else:
+                    # 2026-08 fix: this dispatch was named in the FRED-timeout
+                    # incident as one of two independently-unbounded call paths
+                    # reaching that bug, but the landed fix bounded FRED itself
+                    # (data_engine.py), not this generic dispatcher -- a future
+                    # step making an unbounded call would reproduce the same
+                    # symptom with nothing to catch it. A TimeoutError here
+                    # propagates exactly like any other step exception already
+                    # does (this runner deliberately never wraps steps in a
+                    # blanket try/except -- see this module's own docstring).
+                    await asyncio.wait_for(
+                        asyncio.to_thread(step.run, ctx),
+                        timeout=settings.PIPELINE_STEP_TIMEOUT_SECONDS,
+                    )
+            finally:
+                _record_step_elapsed(ctx, step.name, started)
