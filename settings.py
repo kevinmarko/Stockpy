@@ -2732,12 +2732,12 @@ class Settings(BaseSettings):
             # gross profitability, ranked within sector) — 15.0 matches the
             # magnitude convention used by the other multi-input
             # cross-sectional modules (cross_sectional_momentum, multifactor).
-            # NOTE: as of introduction, its raw inputs (accrual_ratio,
-            # gross_profitability) are not yet populated anywhere in the live
-            # per-cycle data path, so this module contributes 0.0 (neutral,
-            # via its own WARNING-logged missing-column guard) until a
-            # follow-up data-plumbing task wires them in — see
-            # docs/signals/sector_quality_rank.md's Data Availability Gap.
+            # NOTE: its raw inputs (accrual_ratio, gross_profitability)
+            # reach the live per-cycle universe only when
+            # SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (default False). With
+            # the flag off this module contributes 0.0 (neutral, via its own
+            # WARNING-logged missing-column guard) -- see
+            # docs/signals/sector_quality_rank.md's Live Inputs section.
             "sector_quality_rank": 15.0,
             # vrp_premium_selling / options_flow_sentiment were retired from
             # live scoring with the options desk (2026-09, step 3d'); a stale
@@ -4805,6 +4805,26 @@ class Settings(BaseSettings):
             "which is why it is opt-in rather than the default even though the underlying fetch "
             "itself never raises and degrades a ticker to NaN inputs on any failure "
             "(CONSTRAINT #6)."
+        ),
+    )
+    SNEQR_LIVE_QUALITY_FACTS_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "Opt-in. When True, ProcessingEngine.calculate_fundamental_metrics() adds the "
+            "two raw inputs signals/sector_quality_rank.py (SNEQR, SIGNAL_WEIGHTS weight "
+            "15.0) needs -- accrual_ratio and gross_profitability -- to every ticker of the "
+            "LIVE cycle universe, computed from SEC EDGAR XBRL company facts by "
+            "data/sneqr_live_quality_facts.py (the same math as data/sneqr_quality_facts.py). "
+            "Strictly point-in-time: only facts whose SEC 'filed' date is on or before the "
+            "cycle's US/Eastern session date are read. NaN where EDGAR has no usable facts "
+            "(never fabricated). Company facts are cached per ticker for 24 h under "
+            "LOCAL_DATA_ROOT/edgar_companyfacts_cache (atomic writes; the shared EDGAR "
+            "throttle and timeouts apply); cache misses are fetched within the "
+            "PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE ceiling (own clock) and the rest "
+            "stay NaN that cycle. TRADING BEHAVIOR: turning this on makes SNEQR score "
+            "tickers (+/-15 points each) instead of contributing a neutral 0, so it changes "
+            "advisory scores, the execution queue and paper orders. Default False keeps "
+            "today's exact behavior: no EDGAR call, no new columns, SNEQR stays inert."
         ),
     )
 

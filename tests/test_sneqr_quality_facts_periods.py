@@ -136,3 +136,31 @@ def test_no_lookahead_into_later_filings():
                     Assets=ASSETS)
     after = _run(facts2).loc["2023-07-25"]
     assert before.equals(after)
+
+
+def test_every_frame_row_equals_the_single_date_function():
+    """fetch_sneqr_quality_facts is sneqr_quality_ratios_asof evaluated at
+    each filed date -- the one function the live per-cycle path
+    (data/sneqr_live_quality_facts.py) also calls."""
+    from datetime import date
+
+    facts = _facts(NetIncomeLoss=NET_INCOME,
+                   NetCashProvidedByUsedInOperatingActivities=CASH_FLOW,
+                   GrossProfit=GROSS_PROFIT, Assets=ASSETS)
+    out = _run(facts)
+    assert len(out) > 3
+    for ts in out.index:
+        single = sq.sneqr_quality_ratios_asof(facts, date(ts.year, ts.month, ts.day))
+        for col in ("accrual_ratio", "gross_profitability"):
+            a, b = out.loc[ts, col], single[col]
+            assert (math.isnan(a) and math.isnan(b)) or a == b
+
+
+def test_concept_tuple_covers_every_tag_the_ratios_read():
+    assert set(sq.SNEQR_US_GAAP_CONCEPTS) == {
+        "Assets", "NetIncomeLoss",
+        "NetCashProvidedByUsedInOperatingActivities",
+        "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+        "GrossProfit", "Revenues", "SalesRevenueNet",
+        "CostOfRevenue", "CostOfGoodsAndServicesSold",
+    }

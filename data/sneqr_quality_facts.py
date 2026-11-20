@@ -27,7 +27,7 @@ in the validation harness), not duplicated here.
 import logging
 import math
 from datetime import date
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pandas as pd
 
@@ -63,6 +63,16 @@ _OPERATING_CASH_FLOW = (
 _GROSS_PROFIT = ("GrossProfit",)
 _REVENUE = ("Revenues", "SalesRevenueNet")
 _COST_OF_REVENUE = ("CostOfRevenue", "CostOfGoodsAndServicesSold")
+
+# Every us-gaap concept the two ratios read, and nothing else. The live
+# per-cycle cache (data/sneqr_live_quality_facts.py) keeps only these tags of
+# a companyfacts payload, so this tuple is also that cache's contract: a
+# trimmed payload must give the same ratios as the full one
+# (tests/test_sneqr_live_quality_facts.py pins it).
+SNEQR_US_GAAP_CONCEPTS: Tuple[str, ...] = tuple(dict.fromkeys(
+    ("Assets",) + _NET_INCOME + _OPERATING_CASH_FLOW + _GROSS_PROFIT
+    + _REVENUE + _COST_OF_REVENUE
+))
 
 
 def _best_flow(facts: Mapping[str, Any], concepts: Sequence[str], as_of: date,
@@ -101,6 +111,46 @@ def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]]
         if all(v is not None for v in vals) and len({v.period_end for v in vals}) == 1:
             return [float(v.value) for v in vals]
     return None
+
+
+def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date) -> Dict[str, float]:
+    """``accrual_ratio`` / ``gross_profitability`` as they stood on ``as_of``.
+
+    Point-in-time by the SEC ``filed`` date: every helper below reads only
+    XBRL points with ``filed <= as_of``, so a later filing (a new quarter or
+    a restatement) never changes the result. Formulas and period rules are
+    documented on :func:`fetch_sneqr_quality_facts`, which calls this once
+    per filed date; the live per-cycle path
+    (``data/sneqr_live_quality_facts.py``) calls it once, with the cycle's
+    session date. NaN where a ratio's facts are missing (CONSTRAINT #4).
+    """
+    assets_v = edgar_latest_instant(facts, "Assets", as_of)
+    assets = assets_v.value if assets_v is not None else None
+    has_assets = assets is not None and math.isfinite(assets) and assets != 0.0
+
+    accrual_ratio = float("nan")
+    flows = _same_period_flows(facts, [_NET_INCOME, _OPERATING_CASH_FLOW], as_of)
+    if flows is not None and has_assets:
+        net_income, cfo = flows
+        accrual_ratio = -((net_income - cfo) / assets)
+
+    gross_profit = None
+    gp = _same_period_flows(facts, [_GROSS_PROFIT], as_of)
+    if gp is not None:
+        gross_profit = gp[0]
+    else:
+        rev_cost = _same_period_flows(facts, [_REVENUE, _COST_OF_REVENUE], as_of)
+        if rev_cost is not None:
+            gross_profit = rev_cost[0] - rev_cost[1]
+
+    gross_profitability = float("nan")
+    if gross_profit is not None and has_assets:
+        gross_profitability = gross_profit / assets
+
+    return {
+        "accrual_ratio": accrual_ratio,
+        "gross_profitability": gross_profitability,
+    }
 
 
 def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) -> pd.DataFrame:
@@ -150,18 +200,8 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
         logger.warning("fetch_sneqr_quality_facts: no us-gaap facts for %s", ticker)
         return pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])
 
-    accrual_tags = [
-        "NetIncomeLoss",
-        "NetCashProvidedByUsedInOperatingActivities",
-        "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
-        "Assets",
-    ]
-    gp_tags = [
-        "GrossProfit", "Revenues", "SalesRevenueNet",
-        "CostOfRevenue", "CostOfGoodsAndServicesSold",
-    ]
     filed_dates: set = set()
-    for tag in set(accrual_tags + gp_tags):
+    for tag in SNEQR_US_GAAP_CONCEPTS:
         fact = us_gaap.get(tag)
         if not fact:
             continue
@@ -174,33 +214,7 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
     rows: Dict[str, Dict[str, float]] = {}
     for filed in sorted(filed_dates):
         as_of = date.fromisoformat(str(filed)[:10])
-        assets_v = edgar_latest_instant(facts, "Assets", as_of)
-        assets = assets_v.value if assets_v is not None else None
-        has_assets = assets is not None and math.isfinite(assets) and assets != 0.0
-
-        accrual_ratio = float("nan")
-        flows = _same_period_flows(facts, [_NET_INCOME, _OPERATING_CASH_FLOW], as_of)
-        if flows is not None and has_assets:
-            net_income, cfo = flows
-            accrual_ratio = -((net_income - cfo) / assets)
-
-        gross_profit = None
-        gp = _same_period_flows(facts, [_GROSS_PROFIT], as_of)
-        if gp is not None:
-            gross_profit = gp[0]
-        else:
-            rev_cost = _same_period_flows(facts, [_REVENUE, _COST_OF_REVENUE], as_of)
-            if rev_cost is not None:
-                gross_profit = rev_cost[0] - rev_cost[1]
-
-        gross_profitability = float("nan")
-        if gross_profit is not None and has_assets:
-            gross_profitability = gross_profit / assets
-
-        rows[filed] = {
-            "accrual_ratio": accrual_ratio,
-            "gross_profitability": gross_profitability,
-        }
+        rows[filed] = sneqr_quality_ratios_asof(facts, as_of)
 
     if not rows:
         return pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])

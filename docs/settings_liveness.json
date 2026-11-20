@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 313,
+    "live_safe": 314,
     "no_op": 2,
     "restart_required": 78,
-    "total": 393
+    "total": 394
   },
   "dynamic_sites": [
     {
@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 392,
+  "files_scanned": 393,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -446,6 +446,7 @@
     "SLACK_WEBHOOK_URL",
     "SNAPSHOT_CONVICTION_DELTA_THRESHOLD",
     "SNAPSHOT_HISTORY_DAYS",
+    "SNEQR_LIVE_QUALITY_FACTS_ENABLED",
     "STOCKTWITS_ENABLED",
     "STRATEGY_WRITES_ENABLED",
     "SYMBOL_RATING_BAD_SCORE_THRESHOLD",
@@ -468,15 +469,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 850,
+    "attr": 853,
     "factory_param": 4,
-    "getattr_const": 310,
+    "getattr_const": 311,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 259,
+    "attr": 260,
     "factory_param": 4,
-    "getattr_const": 174,
+    "getattr_const": 175,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2069,7 +2070,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6649",
+        "site": "investyo_mcp_server.py:6666",
         "via": []
       }
     ],
@@ -2089,7 +2090,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6594",
+        "site": "investyo_mcp_server.py:6611",
         "via": []
       }
     ],
@@ -2129,7 +2130,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6602",
+        "site": "investyo_mcp_server.py:6619",
         "via": []
       }
     ],
