@@ -611,6 +611,21 @@ describe("client.ts — live client (mocked fetch)", () => {
     expect(fetchMock.mock.calls[3][0]).toBe("http://localhost:8602/agentic/holdings");
   });
 
+  it("getPitAudit sends the audit mode (default latest)", async () => {
+    const mod = await importLiveClient();
+    const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+    fetchMock.mockResolvedValueOnce(jsonResponse({ verdict: "PASS" }));
+    await mod.api.getPitAudit("AAPL", "2025-09-01");
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "http://localhost:8602/validation/pit-audit?symbol=AAPL&date=2025-09-01&mode=latest"
+    );
+    fetchMock.mockResolvedValueOnce(jsonResponse({ verdict: "PASS" }));
+    await mod.api.getPitAudit("BRK.B", "2025-09-01", "as_of");
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "http://localhost:8602/validation/pit-audit?symbol=BRK.B&date=2025-09-01&mode=as_of"
+    );
+  });
+
   it("a structured or FastAPI-validation 422 detail surfaces as readable text, not [object Object]", async () => {
     const mod = await importLiveClient();
     const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;

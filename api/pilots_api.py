@@ -2741,12 +2741,15 @@ def get_validation_pit_coverage() -> Dict[str, Any]:
 def get_validation_pit_audit(
     symbol: str = Query(..., min_length=1, max_length=10),
     date: str = Query(..., min_length=10, max_length=10),
+    mode: str = Query("latest", max_length=10),
 ) -> Dict[str, Any]:
-    """PASS / FAIL / UNVERIFIABLE point-in-time audit of the newest cached
+    """PASS / FAIL / UNVERIFIABLE point-in-time audit of one cached
     fundamentals row for ``symbol`` at decision ``date`` (YYYY-MM-DD) — READ
     ONLY, offline (the MCP tool ``run_pit_audit``, on a read-only store).
+    ``mode=latest`` (default) checks the newest row; ``mode=as_of`` checks the
+    row that was current on ``date`` (newest row cached on or before it).
 
-    422 on a malformed symbol or date. A failure is ``UNVERIFIABLE`` with
+    422 on a malformed symbol, date or mode. A failure is ``UNVERIFIABLE`` with
     ``error`` set, never a PASS; never 500s (CONSTRAINT #6)."""
     sym = symbol.strip().upper()
     if not _PIT_SYMBOL_RE.match(sym):
@@ -2764,24 +2767,34 @@ def get_validation_pit_audit(
             status_code=422,
             detail={"error": "invalid_date", "message": "date must be YYYY-MM-DD"},
         ) from None
+    audit_mode = mode.strip().lower()
+    if audit_mode not in ("latest", "as_of"):
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "invalid_mode", "message": "mode must be latest or as_of"},
+        )
     try:
         from pilots import pit_validation
 
-        return pit_validation.pit_audit(sym, decision.isoformat())
+        return pit_validation.pit_audit(sym, decision.isoformat(), mode=audit_mode)
     except Exception as exc:  # noqa: BLE001
         logger.warning("GET /validation/pit-audit failed: %s", exc)
         return {
             "symbol": sym,
             "decision_date": decision.isoformat(),
+            "mode": audit_mode,
             "verdict": "UNVERIFIABLE",
             "passed": False,
             "report_date": None,
             "report_date_source_key": None,
+            "row_as_of": None,
             "fields_checked": [],
             "reason": f"audit could not run ({type(exc).__name__})",
             "error": str(exc),
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "source": "newest cached fundamentals_history row (offline)",
+            "source": ("fundamentals_history row current on the decision date (offline)"
+                       if audit_mode == "as_of"
+                       else "newest cached fundamentals_history row (offline)"),
         }
 
 

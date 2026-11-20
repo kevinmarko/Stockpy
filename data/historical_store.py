@@ -2204,6 +2204,36 @@ class HistoricalStore:
             )
             return None
 
+    def read_fundamentals_row_as_of(
+        self, symbol: str, decision_date: str
+    ) -> Optional[Tuple[str, Optional[str], Optional[str]]]:
+        """``(as_of, report_date, raw_json)`` of the row that was current on
+        *decision_date* (``YYYY-MM-DD``): the newest ``fundamentals_history``
+        row whose ``as_of`` day is on or before it. ``None`` when no row was
+        cached by then.
+
+        Used by the point-in-time audit's ``as_of`` mode
+        (``validation/pit_fundamentals.py``). Compares the first 10 characters
+        of ``as_of`` so a timestamp-format row is judged by its day, the same
+        granularity as the decision date. Read-only; a DB error propagates so
+        the caller can report the audit as unverifiable rather than "no row".
+        """
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute(
+                """
+                SELECT as_of, report_date, raw_json
+                FROM fundamentals_history
+                WHERE symbol = ? AND substr(as_of, 1, 10) <= ?
+                ORDER BY as_of DESC
+                LIMIT 1
+                """,
+                (symbol.upper(), str(decision_date)[:10]),
+            ).fetchone()
+        if row is None:
+            return None
+        return row[0], (row[1] or None), (row[2] or None)
+
     def get_pit_report_dates(
         self, symbol: str, *, source: str = "edgar", since: Optional[str] = None
     ) -> set:

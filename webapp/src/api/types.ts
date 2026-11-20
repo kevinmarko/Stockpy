@@ -3530,18 +3530,26 @@ export interface PitCoverageResponse {
 
 export type PitAuditVerdict = "PASS" | "FAIL" | "UNVERIFIABLE";
 
-/** GET /validation/pit-audit?symbol=&date= — offline audit of the newest
+/** Which cached row the audit checks: the newest one, or the one that was
+ *  current on the decision date (newest row cached on or before it). */
+export type PitAuditMode = "latest" | "as_of";
+
+/** GET /validation/pit-audit?symbol=&date=&mode= — offline audit of one
  *  cached fundamentals row. A failure to run is UNVERIFIABLE with `error`,
- *  never a PASS. 422 on a malformed symbol or date. */
+ *  never a PASS. 422 on a malformed symbol, date or mode. */
 export interface PitAuditResponse {
   symbol: string;
   decision_date: string;
+  /** Normally a PitAuditMode; typed as string like `verdict`. */
+  mode: PitAuditMode | string;
   /** Normally a PitAuditVerdict; typed as string so a new backend value
    *  renders as-is instead of being coerced. */
   verdict: PitAuditVerdict | string;
   passed: boolean;
   report_date: string | null;
   report_date_source_key: string | null;
+  /** Cache day (YYYY-MM-DD) of the row that was checked; null when none was. */
+  row_as_of: string | null;
   fields_checked: string[];
   reason: string;
   error: string | null;
