@@ -45,6 +45,8 @@ distributional fingerprint within the same retrain cycle.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 from typing import Any, Dict, List, Optional
@@ -512,6 +514,231 @@ class HMMRegimeDetector:
         )
         result["risk_on_probability"] = float(risk_on_prob)
         result["regime_state_label"] = self.state_labels[result["dominant_state"]]
+        return result
+
+    # ------------------------------------------------------------------
+    # Calibrated regime measure (opt-in: settings.HMM_REGIME_CALIBRATION_ENABLED,
+    # wired in macro_engine.py). Nothing above this line calls these
+    # methods, so the raw predict_proba() path stays byte-identical.
+    # ------------------------------------------------------------------
+
+    def state_means_raw(self) -> Optional[np.ndarray]:
+        """Fitted per-state emission means in the feature matrix's own units.
+
+        fit() z-scores every column with ``(X - feature_means_) /
+        feature_stds_``, so the model's ``means_`` live in that scaled space;
+        this undoes that per-column affine map. Note that when
+        ``build_feature_matrix(standardize_features=True)`` was used, "raw"
+        means the trailing-z-scored columns that function returned (a level
+        relative to trailing history), not an absolute level.
+
+        Returns None when the model or the fit-time scaling is unavailable.
+        """
+        if self.model is None or self.feature_means_ is None or self.feature_stds_ is None:
+            return None
+        means_scaled = np.asarray(self.model.means_, dtype=float)
+        return means_scaled * self.feature_stds_ + self.feature_means_
+
+    def identify_states_by_mean_risk(self) -> Optional[Dict[int, str]]:
+        """Labels states by WHERE they sit (fitted means), not how spread they are.
+
+        identify_states_by_vol() ranks states by summed emission variance, so
+        a calm, tightly-clustered "sideways" state can rank as the riskiest
+        and read as fully risk-off. This ranks states by their fitted means
+        of ``realized_vol_20d`` and ``vix_level`` in raw units (the same
+        "higher mean = riskier" contract _tied_covariance_risk_proxy() uses
+        for tied covariance): lowest -> "bull", highest -> "bear", the rest
+        "sideways" (n_states == 3) or "state_<rank>" (n_states >= 4). For
+        n_states == 2 the labels are "bull" / "bear".
+
+        Returns None (labels ambiguous -- never a guessed ordering) when
+        either feature column is absent, a mean is not finite, the two
+        features rank the states differently, or two states tie on either
+        feature (within 1e-12). Does NOT modify ``self.state_labels``.
+        """
+        if self.model is None:
+            raise RuntimeError("HMMRegimeDetector.identify_states_by_mean_risk: model not fit yet.")
+        names = self.feature_names_ or []
+        if "realized_vol_20d" not in names or "vix_level" not in names:
+            return None
+        raw_means = self.state_means_raw()
+        if raw_means is None or raw_means.shape[0] != self.n_states:
+            return None
+        vol = raw_means[:, names.index("realized_vol_20d")]
+        vix = raw_means[:, names.index("vix_level")]
+        if not (np.all(np.isfinite(vol)) and np.all(np.isfinite(vix))):
+            return None
+        order_vol = np.argsort(vol, kind="stable")
+        order_vix = np.argsort(vix, kind="stable")
+        if not np.array_equal(order_vol, order_vix):
+            return None
+        if np.any(np.diff(vol[order_vol]) < 1e-12) or np.any(np.diff(vix[order_vix]) < 1e-12):
+            return None
+
+        if self.n_states == 2:
+            labels = ["bull", "bear"]
+        elif self.n_states == 3:
+            labels = DEFAULT_STATE_LABELS_3
+        else:
+            labels = ["bull"] + [f"state_{i}" for i in range(1, self.n_states - 1)] + ["bear"]
+        return {int(state_idx): labels[rank] for rank, state_idx in enumerate(order_vol)}
+
+    def filtered_posteriors(self, features_df: pd.DataFrame, temperature: float = 1.0) -> np.ndarray:
+        """Forward-only (filtering) state posteriors for EVERY row, in log space.
+
+        Row t is P(state_t | rows 0..t) under the fitted model, with each
+        row's emission log-likelihood divided by ``temperature`` (T > 1
+        flattens over-confident posteriors; T == 1 is the plain filter). No
+        backward pass, so row t never depends on any row after t -- unlike
+        hmmlearn's ``predict_proba``, whose interior rows are SMOOTHED
+        (forward-backward). Its LAST row equals this filter's last row at
+        T == 1 (see the module docstring). Deterministic: no randomness.
+
+        Returns
+        -------
+        np.ndarray
+            Shape (n_rows, n_states); each row sums to 1.
+        """
+        if self.model is None:
+            raise RuntimeError("HMMRegimeDetector.filtered_posteriors: model not fit yet. Call fit() first.")
+        if features_df is None or features_df.empty:
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df is empty.")
+        if features_df.isna().any().any():
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df contains NaN values.")
+        temperature = float(temperature)
+        if not math.isfinite(temperature) or temperature <= 0.0:
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: temperature must be finite and > 0.")
+
+        from scipy.special import logsumexp
+
+        X = features_df.to_numpy(dtype=float)
+        X_scaled = (X - self.feature_means_) / self.feature_stds_
+        log_lik = np.asarray(self.model._compute_log_likelihood(X_scaled), dtype=float) / temperature
+        with np.errstate(divide="ignore"):
+            log_start = np.log(np.asarray(self.model.startprob_, dtype=float))
+            log_trans = np.log(np.asarray(self.model.transmat_, dtype=float))
+
+        n_rows = log_lik.shape[0]
+        log_post = np.empty_like(log_lik)
+        log_alpha = log_start + log_lik[0]
+        log_alpha = log_alpha - logsumexp(log_alpha)
+        log_post[0] = log_alpha
+        # The forward recursion is inherently sequential (row t needs row
+        # t-1's filtered state), so this loops over rows; each step is a
+        # vectorized (n_states x n_states) logsumexp.
+        for t in range(1, n_rows):
+            log_alpha = logsumexp(log_alpha[:, None] + log_trans, axis=0) + log_lik[t]
+            log_alpha = log_alpha - logsumexp(log_alpha)
+            log_post[t] = log_alpha
+        post = np.exp(log_post)
+        return post / post.sum(axis=1, keepdims=True)
+
+    def fit_id(self) -> Optional[str]:
+        """Identifies the current fit: last fit date (ISO) + a short sha1 of
+        the rounded fitted means, so two processes can tell whether their
+        state labels come from the same fit. None before the first fit."""
+        if self.model is None or self.last_fit_date is None:
+            return None
+        rounded = np.round(np.asarray(self.model.means_, dtype=float), 6) + 0.0  # +0.0 folds -0.0
+        digest = hashlib.sha1(json.dumps(rounded.tolist()).encode("utf-8")).hexdigest()[:10]
+        return f"{pd.Timestamp(self.last_fit_date).date().isoformat()}-{digest}"
+
+    def calibrated_regime(
+        self,
+        features_df: pd.DataFrame,
+        temperature: float = 1.0,
+        smoothing_sessions: int = 1,
+        sideways_weight: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Calibrated regime measure at the LAST row of ``features_df``.
+
+        Mean-labelled states (identify_states_by_mean_risk), tempered
+        filtered posteriors (filtered_posteriors), averaged over the last
+        ``smoothing_sessions`` rows (all dated <= ``as_of``), then
+            risk_score = clip(sideways_weight * P(sideways) + P(bear), 0, 1)
+            calibrated_risk_on_probability = 1 - risk_score
+        For n_states >= 4 every middle state's mass counts as "sideways";
+        for n_states == 2 P(sideways) is 0.
+
+        The caller must slice ``features_df`` to end at the last COMPLETED
+        session it wants a reading for (macro_engine drops today's partial
+        bar). When the labels are ambiguous every calibrated value is None
+        and ``labels_ambiguous`` is True (fail closed: never a guessed label).
+        """
+        if self.model is None:
+            raise RuntimeError("HMMRegimeDetector.calibrated_regime: model not fit yet. Call fit() first.")
+        if features_df is None or features_df.empty:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: features_df is empty.")
+        k = int(smoothing_sessions)
+        if k < 1:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: smoothing_sessions must be >= 1.")
+        w = float(sideways_weight)
+        if not math.isfinite(w) or not 0.0 <= w <= 1.0:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: sideways_weight must be in [0, 1].")
+
+        raw_means = self.state_means_raw()
+        names = self.feature_names_ or []
+        means_by_feature: Dict[str, List[Optional[float]]] = {}
+        if raw_means is not None:
+            for col in ("realized_vol_20d", "vix_level"):
+                if col in names:
+                    means_by_feature[col] = [
+                        float(v) if math.isfinite(float(v)) else None
+                        for v in raw_means[:, names.index(col)]
+                    ]
+
+        result: Dict[str, Any] = {
+            "temperature": float(temperature),
+            "smoothing_sessions": k,
+            "sideways_weight": w,
+            "fit_id": self.fit_id(),
+            "as_of": pd.Timestamp(features_df.index[-1]).date().isoformat(),
+            "state_means_raw": means_by_feature,
+            "labels_ambiguous": False,
+            "state_labels": None,
+            "sessions_used": None,
+            "p_bull": None,
+            "p_sideways": None,
+            "p_bear": None,
+            "risk_score": None,
+            "calibrated_risk_on_probability": None,
+            "calibrated_bear_probability": None,
+            "dominant_state": None,
+            "regime_state_label": None,
+        }
+
+        labels = self.identify_states_by_mean_risk()
+        if labels is None:
+            result["labels_ambiguous"] = True
+            result["reason"] = (
+                "state labels ambiguous: realized_vol_20d / vix_level missing, non-finite, "
+                "tied, or ranking the states differently"
+            )
+            return result
+
+        posteriors = self.filtered_posteriors(features_df, temperature=temperature)
+        window = posteriors[-k:]  # the last k rows, all dated <= as_of
+        mean_post = window.mean(axis=0)
+        mean_post = mean_post / mean_post.sum()
+
+        p_bull = float(sum(mean_post[s] for s, lab in labels.items() if lab == "bull"))
+        p_bear = float(sum(mean_post[s] for s, lab in labels.items() if lab == "bear"))
+        p_sideways = float(sum(mean_post[s] for s, lab in labels.items() if lab not in ("bull", "bear")))
+        risk_score = float(min(1.0, max(0.0, w * p_sideways + p_bear)))
+        dominant = int(np.argmax(mean_post))
+
+        result.update({
+            "state_labels": {str(s): lab for s, lab in sorted(labels.items())},
+            "sessions_used": int(window.shape[0]),
+            "p_bull": p_bull,
+            "p_sideways": p_sideways,
+            "p_bear": p_bear,
+            "risk_score": risk_score,
+            "calibrated_risk_on_probability": float(1.0 - risk_score),
+            "calibrated_bear_probability": p_bear,
+            "dominant_state": dominant,
+            "regime_state_label": labels[dominant],
+        })
         return result
 
     def compute_diagnostics(self, features_df: pd.DataFrame) -> Dict[str, Any]:

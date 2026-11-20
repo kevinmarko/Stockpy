@@ -1,0 +1,103 @@
+# Regime-adaptive PR A: calibrated HMM regime measure (walkthrough)
+
+Plan: `/Users/kevinlee/.claude/plans/swift-purring-bubble.md`, section "PR A". Branch
+`regime-calibrated-hmm-measure`.
+
+## What
+
+An opt-in calibrated HMM regime measure, behind `HMM_REGIME_CALIBRATION_ENABLED` (default `False`,
+`DANGEROUS_KEYS`). It is computed once, in `macro_engine.py::compute_hmm_risk_on_probability`.
+That function's `risk_on_probability` is what both DTO builders (`pipeline/production_steps.py`,
+`pipeline/advisory_inputs.py`, neither edited) pass into `MacroEconomicDTO.hmm_risk_on_probability`.
+So the four consumers switch together:
+
+| Consumer | Reads | Raw (flag off) | Calibrated (flag on) |
+|---|---|---|---|
+| `signals/regime_multiplier.py` -> sizing | p | Kelly x P(bull) | Kelly x (1 - risk_score) |
+| `dto_models.py` RISK ON->NEUTRAL | p < 0.30 | P(bull) < 0.30 | 1 - risk_score < 0.30 |
+| `dto_models.py` RECESSION kill-switch agreement | 1 - p > 0.70 | 1 - P(bull) | risk_score |
+| `execution/risk_gate.py::hmm_regime_check` | 1 - p > 0.80 | 1 - P(bull) | risk_score |
+
+Here `risk_score = clip(HMM_SIDEWAYS_RISK_WEIGHT * P(sideways) + P(bear), 0, 1)`.
+
+## Files
+
+- `regime/hmm_regime.py` adds `state_means_raw`, `identify_states_by_mean_risk`,
+  `filtered_posteriors`, `fit_id` and `calibrated_regime`. Nothing existing calls them, so the raw
+  `predict_proba` path is unchanged.
+- `macro_engine.py` adds `drop_partial_session_row`, `_utc_now` (a seam for tests), `_json_safe`
+  and `MacroEngine._apply_hmm_calibration`. `compute_hmm_risk_on_probability` returns the
+  untouched `predict_proba` dict when the flag is off.
+- `shared/market_hours.py` adds `has_regular_session_closed`: the ET clock is at or past 16:00 on
+  that ET date. It is purely additive and covered in `tests/test_shared_market_hours.py`.
+- `settings.py` adds the four settings and their validators. `settings_keysets.py` adds the
+  safety-critical reason for the flag. `shared/env_io.py` adds the four keys to `ALLOWED_KEYS`.
+- Tests: `tests/test_hmm_regime_calibration.py` (new), `tests/test_shared_market_hours.py`
+  (extended).
+- Docs: `docs/regime_model_tuning_guide.md` (new section), `docs/signals/regime_multiplier.md`
+  (flag effect, and the stale "None -> 1.0" text fixed to NaN -> size 0),
+  `docs/architecture/signal-engines.md`, `docs/RUNBOOK.md` §3.6,
+  `docs/AGENTIC_TRADING_SAFETY_FRAMEWORK.md`. The generated `docs/settings_liveness.json` and
+  `docs/settings_field_census.*` were regenerated.
+
+## Why
+
+- **Saturation.** Persistent level features make the posteriors overconfident (live 4.8e-21 ...
+  1.0). Temperature `T` divides each row's emission log-likelihood. The k-session mean of
+  *filtered* rows limits a one-day flip to 1/k of the reading.
+- **Labels by variance.** A calm, tight "sideways" state ranks as the riskiest and reads as fully
+  risk-off. The new labels use the fitted means of `realized_vol_20d` and `vix_level` in raw units.
+  If the two orderings disagree, the result is None (fail closed).
+- **Smoothed interior rows.** hmmlearn's `predict_proba` is forward-backward, so averaging its
+  interior rows would look ahead. `filtered_posteriors` is an explicit forward-only pass.
+- **Partial bar.** On the calibrated path, today's still-forming SPY bar is dropped before 16:00
+  ET. A future-dated or undatable last row is also dropped (fail closed).
+
+## Tests (`tests/test_hmm_regime_calibration.py`, 58 tests)
+
+- Mean labels vs variance labels on a hand-set model where they differ. Ambiguous cases (orderings
+  disagree, ties, missing column) give None. 2-state and 4-state labelling.
+- Filtering. Rows are probabilities. At T = 1 the last row matches `model.predict_proba(X)[-1]` to
+  1e-9 (full and truncated frames). T = 1, k = 1 with variance labels reproduces today's
+  `risk_on_probability` to 1e-9.
+- Perturbation at t in {120, 250, 401, 600}. Every row after t is mutated. Row t (and every row
+  <= t) of the forward pass on `features[:t+1]` is bit-identical to the full mutated frame
+  (`np.array_equal`).
+- T > 1 reduces saturation. Results are deterministic. Bad T, k or w raise.
+- `calibrated_regime`: sideways reads about 0.5 at w = 0.5; bull reads about 1 and bear about 0;
+  w = 0 is bear-only. The k-session mean uses only rows <= `as_of` and is unchanged when later rows
+  are mutated. k smooths a one-day flip. Ambiguous labels give all-None. `fit_id` and the echoed
+  T/k/w are checked.
+- Partial-session drop: before close, after close, the previous day, future-dated, undatable.
+- `macro_engine` with the flag off: two fresh engines give identical dicts with exactly the old
+  keys. The return value *is* the detector's `predict_proba` object. No sidecar is written even
+  with `persist=True`.
+- `macro_engine` with the flag on: the raw value is kept, `risk_on_probability` equals the
+  calibrated value, and the sidecar is written and JSON-safe. `persist=False` writes nothing.
+  Today's partial bar is dropped. Ambiguous labels give None. A calibration exception gives None
+  with the error recorded; there is no crash.
+- Consumer coherence (bull, sideways, bear). DTO, regime multiplier, risk gate and RISK ON
+  downgrade all read the same calibrated value. In the sideways case the BUY is not vetoed, where
+  raw 1 - P(bull) would veto it.
+- Settings defaults are today's behavior. Validators reject out-of-range values. The flag is in
+  `DANGEROUS_KEYS` and all four keys are in `ALLOWED_KEYS`.
+
+## Disclosed limits
+
+- With the flag on, the snapshot's `hmm_risk_on_probability` is the calibrated value. The raw value
+  is only in `OUTPUT_DIR/hmm_regime_calibration.json` and the INFO log. A raw pass-through needs
+  `pipeline/production_steps.py`, which is a no-touch file this week, so it is a follow-up.
+- Ambiguous labels give None: sizing is 0 (NaN multiplier), but the risk gate's `hmm_regime`
+  check *passes* on None (existing "unavailable - skipping" behavior), and the downgrade and
+  kill-switch agreement don't fire.
+- T and k defaults (1.0, 1) are placeholders until PR C's point-in-time validation chooses them.
+- The fit itself (expanding window, `HMM_N_INITS=1`, refit cadence, cold fits in separate
+  processes) is unchanged. Label instability *between* fits is visible through `fit_id` but is not
+  fixed here.
+- Half days are treated as closing at 16:00, so the partial bar is dropped for longer than
+  needed (the conservative direction).
+
+## Rollback
+
+`HMM_REGIME_CALIBRATION_ENABLED=False` (Settings -> Feature Flags / runtime flags store; typed
+confirmation). The next cycle returns the raw P(bull). A leftover sidecar is inert.

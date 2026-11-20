@@ -18,6 +18,103 @@ The regime model is based on the Hamilton (1989) Gaussian Hidden Markov Model (H
 - **Walk-Forward Backtesting:** The model's performance is evaluated using a walk-forward approach, where the model is trained on a rolling window and its out-of-sample predictions are used to form a trading strategy.
 - **Volatility Monotonicity Gate:** A rule to ensure that higher volatility states correspond to higher risk or specific regime classifications.
 
+## Calibrated regime measure (opt-in)
+
+**Flag:** `HMM_REGIME_CALIBRATION_ENABLED` (default `False`; a `DANGEROUS_KEYS` member, so a GUI
+write needs typed confirmation). With the flag off, `MacroEngine.compute_hmm_risk_on_probability`
+returns exactly what it returned before and writes no file.
+
+**Why.** Today one number, `risk_on_probability = P(bull)`, reaches four consumers through
+`MacroEconomicDTO.hmm_risk_on_probability`: the regime sizing multiplier (Kelly x P(bull)), the
+RISK ON->NEUTRAL downgrade (P(bull) < `HMM_RISK_ON_DOWNGRADE_THRESHOLD`), the RECESSION kill-switch
+agreement (1-P(bull) > `HMM_RISK_OFF_AGREEMENT_THRESHOLD`) and the risk gate's `hmm_regime` BUY
+veto (1-P(bull) > `HMM_RISK_OFF_BLOCK_THRESHOLD`). Two problems:
+
+- **Saturation.** Three of the four features (VIX, 20d realized vol, 10y-2y) are persistent levels
+  fed to a Gaussian HMM as if each day were fresh evidence, so the posteriors are overconfident.
+  Live readings swing between values like 4.8e-21 and 1.0 from one day to the next.
+- **Labels by spread, not location.** `identify_states_by_vol` ranks states by summed emission
+  *variance*. A calm, tightly clustered "sideways" state can rank as the riskiest, so a calm market
+  reads as fully risk-off.
+
+**What the flag changes.** The calibrated value is computed once, in
+`macro_engine.py::compute_hmm_risk_on_probability`, so all four consumers switch together. Nothing
+downstream (`pipeline/production_steps.py`, `pipeline/advisory_inputs.py`) needed an edit. The
+regime explainer and the agentic preflight regime re-check also read it, through
+`build_macro_dto`.
+
+1. **Mean-based labels** (`HMMRegimeDetector.identify_states_by_mean_risk`). The fitted means are
+   un-scaled back to the feature matrix's units. States are ranked by their mean
+   `realized_vol_20d` and by their mean `vix_level`: lowest = `bull`, highest = `bear`, the rest
+   `sideways` (or `state_<rank>` for 4+ states; 2 states = `bull`/`bear`). If the two rankings
+   disagree, a feature is missing, or two states tie, the labels are **ambiguous** (`None`).
+2. **Filtered, tempered posteriors** (`filtered_posteriors`). An explicit forward-only pass in log
+   space: `log a_t = logsumexp(log a_{t-1} + log A) + l_t / T`, normalized each row, where `l_t` is
+   `model._compute_log_likelihood` and `T = HMM_CALIBRATION_TEMPERATURE` (>= 1). hmmlearn's
+   `predict_proba` interior rows are smoothed (they use later rows), so they can't be averaged.
+   At T = 1 the last filtered row equals `predict_proba(X)[-1]` (tested to 1e-9).
+3. **Smoothing and score** (`calibrated_regime`). The mean of the last
+   `k = HMM_CALIBRATION_SMOOTHING_SESSIONS` filtered rows (all dated <= `as_of`), then
+   `risk_score = clip(w * P(sideways) + P(bear), 0, 1)` with `w = HMM_SIDEWAYS_RISK_WEIGHT`, and
+   `calibrated_risk_on_probability = 1 - risk_score`. `w = 0` is bear-only, the measure PR #1178
+   proposed for the gate alone. `w = 1` treats sideways like bear, the shape of today's
+   1 - P(bull).
+4. **Completed sessions only.** The daemon runs hourly, so the SPY frame's last row can be today's
+   partial bar. On the calibrated path, the last row is dropped when it is dated today (ET) and
+   the 16:00 ET close hasn't passed (`shared.market_hours.has_regular_session_closed`), or when it
+   is dated after today. If the date can't be read, the row is dropped (fail closed). Half days are
+   treated as closing at 16:00, which drops the bar for longer than needed. The raw path is
+   unchanged.
+
+**Settings.**
+
+| Setting | Default | Range | Meaning |
+|---|---|---|---|
+| `HMM_REGIME_CALIBRATION_ENABLED` | `False` | bool | master switch (typed confirmation) |
+| `HMM_CALIBRATION_TEMPERATURE` | `1.0` | >= 1.0 | divides each row's emission log-likelihood; 1 = no tempering |
+| `HMM_CALIBRATION_SMOOTHING_SESSIONS` | `1` | 1..20 | sessions averaged; a one-day flip moves the reading by at most 1/k |
+| `HMM_SIDEWAYS_RISK_WEIGHT` | `0.5` | 0..1 | weight of P(sideways) in the risk score |
+
+The defaults for T and k are placeholders. They will be chosen by the point-in-time validation
+(PR C of the regime-adaptive plan), not fitted to the 26 closed paper trades.
+
+**Result and sidecar.** With the flag on, the result dict gains `raw_risk_on_probability`,
+`raw_regime_state_label` and a `calibration` sub-dict (`p_bull`, `p_sideways`, `p_bear`,
+`risk_score`, `calibrated_risk_on_probability`, `calibrated_bear_probability`, `labels_ambiguous`,
+`state_labels`, `state_means_raw`, `sessions_used`, `as_of`, `partial_session_row_dropped`, T, k,
+w, `fit_id` = last fit date + a short hash of the fitted means, `error`).
+`regime_state_label` becomes the mean-based label of the dominant smoothed state when the labels
+are not ambiguous. One INFO log line per cycle compares raw and calibrated values. When
+`persist=True` (a real-data cycle), `OUTPUT_DIR/hmm_regime_calibration.json` is written
+atomically (temp file + `os.replace`, NaN -> `null`). A synthetic cycle (`persist=False`) writes
+nothing.
+
+**Limits (disclosed).**
+
+- With the flag on, `state_snapshot.json`'s `hmm_risk_on_probability` shows the **calibrated**
+  value. The raw value is only in the sidecar and the log. A snapshot field for the raw value
+  needs `pipeline/production_steps.py` and is a follow-up.
+- **Ambiguous labels -> `None`.** The sizing multiplier becomes NaN, so new entries are sized at 0
+  (fail closed). The RISK ON downgrade and the kill-switch agreement don't fire on `None`. **The
+  risk gate's `hmm_regime` check passes on `None`** (its existing "HMM unavailable - skipping"
+  behavior). Sizing is still 0, so no BUY gets size from it, but the gate itself does not veto.
+- A failure inside the calibrated path also gives `risk_on_probability=None`, with the raw value
+  kept and the error recorded. It never raises into the cycle.
+- If `HMM_STANDARDIZE_FEATURES_ENABLED` is on, the "raw" means are trailing z-scores (relative
+  levels), not absolute VIX/vol levels.
+- The HMM fit itself is unchanged: it still uses every row passed to it (an expanding window),
+  with the same `HMM_N_INITS` and refit cadence. Only the labelling and the read-out are
+  calibrated. The filter is causal given a fit (the perturbation test proves row t is
+  bit-identical when rows after t change).
+
+**Rollback.** Set `HMM_REGIME_CALIBRATION_ENABLED=False` (Settings -> Feature Flags, or the runtime
+flags store). The daemon re-reads the store each wake when `RUNTIME_FLAGS_REFRESH_ENABLED`.
+Otherwise, restart it. The next cycle returns the raw P(bull) and stops updating the sidecar. A
+leftover sidecar file is inert.
+
+Tests: `tests/test_hmm_regime_calibration.py`. Walkthrough:
+`.claude/regime_adaptive_pr_a_calibrated_hmm_walkthrough.md`.
+
 ## CLI Usage
 To audit the regime model, use the following CLI command:
 ```bash

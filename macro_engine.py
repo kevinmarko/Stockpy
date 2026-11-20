@@ -11,6 +11,7 @@ import copy
 import logging
 import datetime
 import math
+from pathlib import Path
 from typing import Dict, Any, FrozenSet, Optional, List, Tuple
 import numpy as np
 import pandas as pd
@@ -263,6 +264,60 @@ def _finite_or_placeholder(value: Any, placeholder: float) -> float:
 
 
 # ==============================================================================
+# 1b. CALIBRATED HMM REGIME HELPERS (settings.HMM_REGIME_CALIBRATION_ENABLED)
+# ==============================================================================
+HMM_CALIBRATION_SIDECAR_NAME = "hmm_regime_calibration.json"
+
+
+def _utc_now() -> datetime.datetime:
+    """Current UTC time (a seam for tests)."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def drop_partial_session_row(
+    features: pd.DataFrame, now_utc: datetime.datetime,
+) -> Tuple[pd.DataFrame, bool]:
+    """Drops the last feature row when it may be a still-forming session.
+
+    The daemon runs hourly, so the SPY frame's last bar can be today's
+    partial intraday bar. The row is dropped when its date is today's ET
+    session date and the 16:00 ET regular close has not passed
+    (``shared.market_hours.has_regular_session_closed``), or when it is
+    dated after today. Fail closed: if the date cannot be read, the row is
+    dropped. Only the calibrated path uses this; the raw path is unchanged.
+
+    Returns (frame, dropped).
+    """
+    if features is None or features.empty:
+        return features, False
+    try:
+        from shared.market_hours import et_session_date, has_regular_session_closed
+
+        last_day = pd.Timestamp(features.index[-1]).date()
+        today_et = et_session_date(now_utc)
+        if last_day < today_et:
+            return features, False
+        if last_day == today_et and has_regular_session_closed(now_utc):
+            return features, False
+    except Exception as exc:  # noqa: BLE001 -- unsure: drop it (fail closed)
+        logger.warning("HMM regime calibration: could not date the last feature row (%s); dropping it.", exc)
+    return features.iloc[:-1], True
+
+
+def _json_safe(value: Any) -> Any:
+    """NaN/inf -> None, numpy scalars -> Python, recursively (sidecar JSON)."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+# ==============================================================================
 # 2. MAIN MACRO ENGINE IMPLEMENTATION
 # ==============================================================================
 class MacroEngine:
@@ -431,10 +486,108 @@ class MacroEngine:
             detector = self._hmm_detector if persist else copy.deepcopy(self._hmm_detector)
             detector.fit(features)
             result = detector.predict_proba(features)
-            return result
         except Exception as e:
             logger.error(f"HMM regime: fit/predict failed: {e}. Falling back to None (rules-based stays primary).")
             return None
+
+        from settings import settings as _s
+        if not _s.HMM_REGIME_CALIBRATION_ENABLED:
+            return result
+        return self._apply_hmm_calibration(detector, features, result, persist=persist)
+
+    def _apply_hmm_calibration(
+        self,
+        detector: HMMRegimeDetector,
+        features: pd.DataFrame,
+        result: Dict[str, Any],
+        *,
+        persist: bool,
+    ) -> Dict[str, Any]:
+        """Swaps the raw P(bull) for the calibrated measure (flag-on path only).
+
+        ``result["risk_on_probability"]`` -- the one value all four consumers
+        read through ``MacroEconomicDTO.hmm_risk_on_probability`` (regime sizing
+        multiplier, RISK ON downgrade, RECESSION kill-switch agreement, risk
+        gate's hmm_regime BUY veto) -- becomes
+        ``calibration["calibrated_risk_on_probability"]``; the raw value is
+        kept as ``raw_risk_on_probability``. Today's still-forming SPY bar is
+        dropped first (``drop_partial_session_row``). Any failure here is
+        logged and fails closed (``risk_on_probability=None``, sizing 0) while
+        the raw reading stays visible -- it never raises into the cycle.
+        ``persist=True`` writes ``OUTPUT_DIR/hmm_regime_calibration.json``
+        atomically; ``persist=False`` (a synthetic cycle) writes nothing.
+        """
+        from settings import settings as _s
+
+        out = dict(result)
+        raw = result.get("risk_on_probability")
+        out["raw_risk_on_probability"] = raw
+        out["raw_regime_state_label"] = result.get("regime_state_label")
+        try:
+            cal_features, dropped = drop_partial_session_row(features, _utc_now())
+            if cal_features.empty:
+                raise ValueError("no completed-session feature rows left after dropping the partial bar")
+            calibration = detector.calibrated_regime(
+                cal_features,
+                temperature=_s.HMM_CALIBRATION_TEMPERATURE,
+                smoothing_sessions=_s.HMM_CALIBRATION_SMOOTHING_SESSIONS,
+                sideways_weight=_s.HMM_SIDEWAYS_RISK_WEIGHT,
+            )
+            calibration["partial_session_row_dropped"] = bool(dropped)
+            calibration["error"] = None
+        except Exception as exc:  # noqa: BLE001 -- fail closed, never crash the cycle
+            logger.error(
+                "HMM regime calibration failed (%s); risk_on_probability=None "
+                "(fail closed: new entries sized at 0). Raw P(bull)=%s kept as "
+                "raw_risk_on_probability.", exc, raw,
+            )
+            calibration = {
+                "error": f"{type(exc).__name__}: {exc}",
+                "labels_ambiguous": None,
+                "calibrated_risk_on_probability": None,
+                "calibrated_bear_probability": None,
+                "regime_state_label": None,
+                "temperature": _s.HMM_CALIBRATION_TEMPERATURE,
+                "smoothing_sessions": _s.HMM_CALIBRATION_SMOOTHING_SESSIONS,
+                "sideways_weight": _s.HMM_SIDEWAYS_RISK_WEIGHT,
+                "fit_id": None,
+            }
+            try:
+                calibration["fit_id"] = detector.fit_id()
+            except Exception:  # noqa: BLE001
+                pass
+
+        out["risk_on_probability"] = calibration.get("calibrated_risk_on_probability")
+        if calibration.get("regime_state_label") is not None:
+            out["regime_state_label"] = calibration["regime_state_label"]
+        out["calibration"] = calibration
+
+        logger.info(
+            "HMM regime calibration: raw P(bull)=%s -> calibrated risk_on=%s (label=%s, "
+            "ambiguous=%s, T=%s, k=%s, w=%s, as_of=%s, partial_bar_dropped=%s, fit_id=%s)",
+            raw, out["risk_on_probability"], calibration.get("regime_state_label"),
+            calibration.get("labels_ambiguous"), calibration.get("temperature"),
+            calibration.get("smoothing_sessions"), calibration.get("sideways_weight"),
+            calibration.get("as_of"), calibration.get("partial_session_row_dropped"),
+            calibration.get("fit_id"),
+        )
+
+        if persist:
+            try:
+                from reporting.atomic_write import atomic_write_json
+
+                payload = _json_safe({
+                    "written_at_utc": _utc_now().isoformat(),
+                    "raw_risk_on_probability": raw,
+                    "raw_regime_state_label": out["raw_regime_state_label"],
+                    "risk_on_probability": out["risk_on_probability"],
+                    "regime_state_label": out.get("regime_state_label"),
+                    "calibration": calibration,
+                })
+                atomic_write_json(Path(_s.OUTPUT_DIR) / HMM_CALIBRATION_SIDECAR_NAME, payload)
+            except Exception as exc:  # noqa: BLE001 -- observability only
+                logger.warning("HMM regime calibration: sidecar write failed: %s", exc)
+        return out
 
     def calculate_sahm_rule(self, fallback_val: float = 0.0) -> float:
         """
