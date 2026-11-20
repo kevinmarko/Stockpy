@@ -1,6 +1,18 @@
 # Pipeline paper losses: regime-flip batch entries that buy the most-extended names (2026-11)
 
 **Status: diagnosed, not fixed (2026-11-16).** Read-only analysis; no code or settings changed.
+
+**Update 2026-11-20:** opt-in mitigations for root cause 1 and the exit gap are built, default off
+(branch `paper-entry-discipline-atr-stop`, regime-adaptive plan PR B): a daily entry cap and a
+sector cap ranked by Kelly Target (not score), and a protective ATR stop. See
+`docs/RUNBOOK.md` §3.19. Not yet enabled or validated. The regime calibration (PR A) and the
+point-in-time replay (PR C) are separate.
+
+**Update (2026-11-20, PR C):** a point-in-time replay of the paper rules and the HMM gate now exists
+(`paper_rules_*` in `scripts/refresh_validations.py`; `validation/pit_hmm_regime.py`,
+`validation/paper_rules_replay.py`). Results are pending the real runs
+(`.claude/regime_adaptive_pr_c_pit_validation_task.md`); no live behavior changed.
+
 Any fix changes trading behavior (entry gating, scoring or exits), so it is feature-freeze work that
 needs the operator's explicit OK and an Implementation Plan first (`CLAUDE.md`, "Feature freeze").
 
@@ -144,7 +156,13 @@ sits idle; commissions ignored.
 
 Measuring before changing is allowed under the freeze: for example, adding the pre-entry run-up and
 entry score to `scripts/feature_freeze_status.py`'s quality report so the pattern is tracked as
-trades accumulate.
+trades accumulate. **That measurement now exists** (2026-11-20): `python scripts/feature_freeze_status.py`
+(text) and `--json` (`quality.entry_runup`) report, for every counted `main_pipeline` trade (closed +
+open), the entry score, 20d/60d run-up from `price_bars` closes strictly before the entry date, and the
+result (realized, or unrealized for open), plus the result-vs-score/run-up correlations (None below
+n=5), the score >= 90 vs < 90 mean result, entry-date clustering and the exit mix by `close_reason`
+(a future `stop_atr` appears automatically). Plan/walkthrough:
+`.claude/regime_adaptive_freeze_status_runup_walkthrough.md`.
 
 ## How to reproduce
 

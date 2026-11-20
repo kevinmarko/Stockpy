@@ -333,3 +333,119 @@ def test_live_quotes_opt_in_missing_symbol_is_none_not_cost_basis(monkeypatch, t
     assert q["mark_source"] == "live_quote"
     assert q["open_positions"][0]["unrealized_pnl"] is None
     assert q["open_summary"]["total_unrealized_pnl"] is None
+
+
+# --- entry score / pre-entry run-up report ---------------------------------
+
+def _runup_db(tmp_path, *, n_pre=61, post_close=500.0):
+    """Tmp DB: AAA closed trade (entry 2026-10-09 ET) with n_pre pre-entry bars."""
+    from datetime import date, timedelta
+    from sqlalchemy import create_engine
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    db = tmp_path / "ru.db"
+    _make_db(str(db), 0)
+    c = sqlite3.connect(db)
+    c.execute("DELETE FROM paper_positions")
+    c.executescript("CREATE TABLE paper_entry_snapshots (snapshot_id TEXT PRIMARY KEY, signal_score REAL);")
+    end = date(2026, 10, 8)  # last pre-entry bar; close = 100 + i, oldest first
+    for i in range(n_pre):
+        d = end - timedelta(days=n_pre - 1 - i)
+        c.execute("INSERT INTO price_bars VALUES ('AAA', ?, ?)", (d.isoformat(), 100.0 + i))
+    c.execute("INSERT INTO price_bars VALUES ('AAA','2026-10-09',?)", (post_close,))
+    c.execute("INSERT INTO price_bars VALUES ('AAA','2026-10-12',?)", (post_close,))
+    c.execute("INSERT INTO paper_entry_snapshots VALUES ('s1', 95.0)")
+    c.execute("ALTER TABLE paper_closed_trades ADD COLUMN exit_context_json TEXT")
+    c.execute("INSERT INTO paper_closed_trades (strategy_id,symbol,side,qty,entry_ts,entry_price,exit_ts,"
+              "exit_price,commission,realized_pnl,holding_period_days,close_reason,entry_snapshot_id,"
+              "bridge_status) VALUES ('main_pipeline','AAA','long',1,'2026-10-09 14:00:00',100,"
+              "'2026-10-12 14:00:00',90,0,-10,3,'stop_atr','s1','not_attempted')")
+    c.commit()
+    c.close()
+    return create_engine(f"sqlite:///{db}")
+
+
+def test_runup_uses_only_pre_entry_bars_and_post_bar_perturbation_is_invisible(tmp_path):
+    a = ffs._read_pre_entry_runups(_runup_db(tmp_path / "a"), "AAA", "2026-10-09")
+    # newest pre-entry close 160 (i=60); 20 bars earlier 140; 60 earlier 100
+    assert a[20] == pytest.approx(160 / 140 - 1)
+    assert a[60] == pytest.approx(160 / 100 - 1)
+    b = ffs._read_pre_entry_runups(_runup_db(tmp_path / "b", post_close=9999.0), "AAA", "2026-10-09")
+    assert b == a  # future bar mutated, past run-up bit-identical
+
+
+def test_missing_or_short_bars_give_none_not_zero(tmp_path):
+    eng = _runup_db(tmp_path, n_pre=30)
+    r = ffs._read_pre_entry_runups(eng, "AAA", "2026-10-09")
+    assert r[20] is not None and r[60] is None
+    assert ffs._read_pre_entry_runups(eng, "CCC", "2026-10-09") == {20: None, 60: None}
+    assert ffs._read_pre_entry_runups(eng, "AAA", None) == {20: None, 60: None}
+
+
+def test_correlation_requires_five_pairs():
+    assert ffs._pearson([1, 2, 3, 4], [1, 2, 3, 4]) == {
+        "n": 4, "correlation": None, "reason": "n=4 < 5 paired observations"}
+    ok = ffs._pearson([1, 2, 3, 4, 5], [2, 4, 6, 8, 10])
+    assert ok["correlation"] == pytest.approx(1.0) and ok["n"] == 5
+    assert ffs._pearson([1, 1, 1, 1, 1], [1, 2, 3, 4, 5])["correlation"] is None
+
+
+def _synthetic_entry_report(n=6):
+    closed, scores = [], {}
+    for i in range(n):  # higher score -> worse result, all entered on the same ET day
+        closed.append({"symbol": f"S{i}", "side": "LONG", "entry_ts": "2026-10-09T14:00:00+00:00",
+                       "entry_price": 100.0, "exit_price": 100.0 - 5 * i, "entry_snapshot_id": f"s{i}",
+                       "close_reason": "stop_atr" if i % 2 else "signal_risk_reduce"})
+        scores[f"s{i}"] = 70.0 + 6 * i  # 70, 76, 82, 88, 94, 100
+    return ffs.build_entry_runup(closed, [], [], scores,
+                                 lambda sym, d: {20: 0.01 * int(sym[1:]), 60: None})
+
+
+def test_entry_report_correlations_split_clustering_and_exit_mix():
+    e = _synthetic_entry_report()
+    assert e["correlation_result_vs_score"]["correlation"] == pytest.approx(-1.0)
+    assert e["correlation_result_vs_runup_20d"]["n"] == 6
+    c60 = e["correlation_result_vs_runup_60d"]
+    assert c60["correlation"] is None and c60["n"] == 0  # unmeasured run-up: unavailable, not 0
+    hi, lo = e["mean_result_score_ge_cutoff"], e["mean_result_score_lt_cutoff"]
+    assert (hi["n"], lo["n"]) == (2, 4)
+    assert hi["mean"] == pytest.approx(-0.225)  # i=4,5 -> -20%, -25%
+    assert lo["mean"] == pytest.approx(-0.075)  # i=0..3 -> 0, -5, -10, -15%
+    cl = e["entry_clustering"]
+    assert cl["distinct_entry_dates"] == 1 and cl["max_entries_single_date"] == 6
+    assert cl["max_single_date_share"] == 1.0
+    assert e["exit_mix"] == {"signal_risk_reduce": 3, "stop_atr": 3}
+    assert all(t["result_basis"] == "realized" for t in e["trades"])
+
+
+def test_open_positions_use_unrealized_and_missing_stays_none():
+    open_rows = [{"symbol": "O1", "entry_ts": "2026-10-09T14:00:00+00:00", "entry_snapshot_id": "o1"},
+                 {"symbol": "O2", "entry_ts": "2026-10-10T14:00:00+00:00", "entry_snapshot_id": None}]
+    marked = [{"unrealized_pnl_pct": -0.1}, {"unrealized_pnl_pct": None}]
+    e = ffs.build_entry_runup([], open_rows, marked, {"o1": 95.0}, lambda s, d: {20: None, 60: None})
+    t1, t2 = e["trades"]
+    assert t1["result_basis"] == "unrealized" and t1["result_pct"] == -0.1 and t1["entry_score"] == 95.0
+    assert t2["result_pct"] is None and t2["entry_score"] is None
+    assert e["entry_clustering"]["distinct_entry_dates"] == 2
+    assert e["exit_mix"] == {}
+
+
+def test_main_json_and_text_include_entry_runup_from_real_db(monkeypatch, tmp_path, capsys):
+    import data.paper_account_store as pas
+    _runup_db(tmp_path)
+    db = tmp_path / "ru.db"
+    real_init = pas.PaperAccountStore.__init__
+    monkeypatch.setattr(
+        pas.PaperAccountStore, "__init__",
+        lambda self, db_url=None, *, readonly=False: real_init(self, f"sqlite:///{db}", readonly=True))
+    ffs.main(["--json"])
+    out = json.loads(capsys.readouterr().out)
+    e = out["quality"]["entry_runup"]
+    assert e["n_trades"] == 1 and e["trades"][0]["symbol"] == "AAA"
+    assert e["trades"][0]["entry_score"] == 95.0
+    assert e["trades"][0]["runup_20d"] == pytest.approx(160 / 140 - 1)
+    assert e["trades"][0]["result_pct"] == pytest.approx(-0.10)
+    assert e["exit_mix"] == {"stop_atr": 1}
+    assert e["correlation_result_vs_score"]["correlation"] is None  # n=1 < 5
+    assert "close_reasons" in out["quality"]  # existing keys untouched
+    ffs.main([])
+    assert "Entry score and pre-entry run-up" in capsys.readouterr().out

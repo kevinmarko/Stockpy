@@ -1,0 +1,258 @@
+"""
+tests/test_pit_hmm_regime.py
+
+validation/pit_hmm_regime.py: the point-in-time HMM regime series PR C's
+paper-rules replay reads. Offline, synthetic data, small detector settings so
+the suite stays fast.
+
+The perturbation test is the core guarantee: mutating SPY and VIX after a date
+t leaves every reading dated <= t bit-identical.
+"""
+from __future__ import annotations
+
+import logging
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from regime.hmm_regime import HMMRegimeDetector, build_feature_matrix
+from validation import pit_hmm_regime as pit
+
+CELLS = ((1.0, 1), (5.0, 2))
+
+
+def _config(**kw) -> pit.PitHmmConfig:
+    base = dict(n_states=3, covariance_type="diag", n_iter=25, tol=1e-3, n_inits=1,
+                retrain_freq_days=7, window_calendar_days=200)
+    base.update(kw)
+    return pit.PitHmmConfig(**base)
+
+
+def _data(n: int = 260, seed: int = 0):
+    rng = np.random.RandomState(seed)
+    idx = pd.bdate_range("2019-01-01", periods=n)
+    vol = np.where((np.arange(n) // 60) % 2 == 0, 0.007, 0.022)
+    spy = pd.Series(300 * np.cumprod(1 + rng.normal(0.0004, vol)), index=idx)
+    vix = pd.Series(np.where(vol > 0.01, 30.0, 14.0) + rng.normal(0, 1, n), index=idx)
+    yc = pd.Series(1.0 + np.cumsum(rng.normal(0, 0.01, n)), index=idx)
+    return spy, {"VIXCLS": vix, "T10Y2Y": yc}
+
+
+@pytest.fixture(autouse=True)
+def _quiet_hmm_logs():
+    logging.getLogger("hmmlearn").setLevel(logging.ERROR)
+    yield
+
+
+def _build(spy, macro, **kw):
+    kw.setdefault("cells", CELLS)
+    kw.setdefault("config", _config())
+    kw.setdefault("cache", False)
+    return pit.build_pit_hmm_series(spy, macro, **kw)
+
+
+class TestPointInTime:
+    def test_mutating_after_t_leaves_readings_up_to_t_bit_identical(self):
+        spy, macro = _data()
+        start = spy.index[180]
+        t = spy.index[215]
+        base = _build(spy, macro, start=start)
+
+        spy2 = spy.copy()
+        vix2 = macro["VIXCLS"].copy()
+        after = spy2.index > t
+        spy2[after] = spy2[after] * np.linspace(0.5, 1.7, after.sum())
+        vix2[vix2.index > t] = 80.0
+        mutated = _build(spy2, {"VIXCLS": vix2, "T10Y2Y": macro["T10Y2Y"]}, start=start)
+
+        a = base.loc[:t]
+        b = mutated.loc[:t]
+        assert len(a) == len(b) > 20
+        assert (a["status"] == "ok").all()
+        pd.testing.assert_frame_equal(a, b, check_exact=True)
+        num_cols = [c for c in a.columns if a[c].dtype.kind == "f"]
+        for c in num_cols:
+            assert np.array_equal(a[c].to_numpy(), b[c].to_numpy(), equal_nan=True), c
+        # The mutation was real: something after t changed.
+        assert not base.loc[base.index > t, "raw_risk_on"].equals(mutated.loc[mutated.index > t, "raw_risk_on"])
+
+    def test_truncated_input_reproduces_the_prefix(self):
+        spy, macro = _data()
+        start, t = spy.index[180], spy.index[210]
+        full = _build(spy, macro, start=start)
+        cut = _build(spy[spy.index <= t], {k: v[v.index <= t] for k, v in macro.items()}, start=start)
+        pd.testing.assert_frame_equal(full.loc[:t], cut, check_exact=True)
+
+    def test_start_does_not_change_the_fit_chain(self):
+        spy, macro = _data()
+        start = spy.index[200]
+        unbounded = _build(spy, macro)
+        bounded = _build(spy, macro, start=start)
+        pd.testing.assert_frame_equal(unbounded.loc[start:], bounded, check_exact=True)
+
+
+class TestMacroLag:
+    def test_default_lag_is_one_session_and_todays_vix_is_not_used(self):
+        spy, macro = _data()
+        assert _config().macro_lag_sessions == pit.DEFAULT_MACRO_LAG_SESSIONS == 1
+        start, t = spy.index[180], spy.index[200]
+        vix2 = macro["VIXCLS"].copy()
+        vix2[t] = 90.0  # only t's own VIX changes
+        base = _build(spy, macro, start=start, end=t)
+        hit = _build(spy, {"VIXCLS": vix2, "T10Y2Y": macro["T10Y2Y"]}, start=start, end=t)
+        pd.testing.assert_frame_equal(base, hit, check_exact=True)  # lag 1: t's VIX unseen
+        assert (pd.to_datetime(base["features_as_of"]) < base.index).all()
+        cfg0 = _config(macro_lag_sessions=0)
+        base0 = _build(spy, macro, start=start, end=t, config=cfg0)
+        hit0 = _build(spy, {"VIXCLS": vix2, "T10Y2Y": macro["T10Y2Y"]}, start=start, end=t, config=cfg0)
+        assert pd.Timestamp(base0.loc[t, "features_as_of"]) == t
+        assert not base0.loc[t].equals(hit0.loc[t])
+
+    def test_lag_two_uses_macro_two_sessions_back(self):
+        spy, macro = _data()
+        f = _build(spy, macro, start=spy.index[200], end=spy.index[205], config=_config(macro_lag_sessions=2))
+        for t, row in f.iterrows():
+            assert pd.Timestamp(row["features_as_of"]) == spy.index[spy.index.get_loc(t) - 2]
+
+    def test_negative_lag_raises(self):
+        spy, macro = _data(n=130)
+        with pytest.raises(ValueError):
+            _build(spy, macro, config=_config(macro_lag_sessions=-1))
+
+
+class TestRefitCadence:
+    def test_refits_only_after_retrain_freq_days_and_never_on_future_rows(self):
+        spy, macro = _data()
+        f = _build(spy, macro)
+        ok = f[f["status"] == "ok"]
+        fit_dates = pd.to_datetime(ok["fit_date"])
+        assert (fit_dates <= ok.index).all()
+        changes = fit_dates[fit_dates != fit_dates.shift()]
+        gaps = changes.diff().dropna().dt.days
+        assert len(gaps) > 5
+        assert (gaps >= 7).all()
+        # refit flag is True exactly where the fit date changes.
+        refit_expected = (fit_dates != fit_dates.shift()).to_numpy()
+        assert np.array_equal(ok["refit"].astype(bool).to_numpy(), refit_expected)
+        # relabel bookkeeping only on refits after the first fit
+        pre = ok["raw_label_pre_refit"]
+        assert pre[~ok["refit"].astype(bool)].isna().all()
+        assert pre[ok["refit"].astype(bool)].iloc[1:].notna().all()
+
+    def test_retrain_freq_comes_from_config(self):
+        spy, macro = _data()
+        f = _build(spy, macro, config=_config(retrain_freq_days=30))
+        ok = f[f["status"] == "ok"]
+        fit_dates = pd.to_datetime(ok["fit_date"]).drop_duplicates()
+        assert (fit_dates.diff().dropna().dt.days >= 30).all()
+
+    def test_first_reading_matches_a_fresh_production_detector(self):
+        spy, macro = _data()
+        cfg = _config()
+        f = _build(spy, macro, config=cfg)
+        first = f.index[f["status"] == "ok"][0]
+        win = spy[(spy.index >= first - pd.Timedelta(days=cfg.window_calendar_days)) & (spy.index <= first)]
+        # Default FRED lag: macro dated <= the previous SPY session.
+        prev = spy.index[spy.index.get_loc(first) - cfg.macro_lag_sessions]
+        feats = build_feature_matrix(win.to_frame("Close"), macro["VIXCLS"][:prev], macro["T10Y2Y"][:prev])
+        assert pd.Timestamp(f.loc[first, "features_as_of"]) == prev
+        det = HMMRegimeDetector(n_states=3, retrain_freq_days=7, covariance_type="diag",
+                                n_iter=cfg.n_iter, tol=cfg.tol, n_inits=1)
+        det.fit(feats)
+        assert f.loc[first, "raw_risk_on"] == det.predict_proba(feats)["risk_on_probability"]
+        cal = det.calibrated_regime(feats, temperature=5.0, smoothing_sessions=2, sideways_weight=0.5)
+        got = f.loc[first, pit.cal_column(5.0, 2, "risk_on")]
+        if cal["calibrated_risk_on_probability"] is None:
+            assert np.isnan(got)
+        else:
+            assert got == cal["calibrated_risk_on_probability"]
+
+    def test_too_few_rows_is_no_reading(self):
+        spy, macro = _data(n=110)
+        f = _build(spy, macro)
+        assert (f["status"] == "insufficient_feature_rows").all()
+        assert f["raw_risk_on"].isna().all()
+
+    def test_standardized_features_refuse_the_calibrated_reading(self):
+        spy, macro = _data(n=240)
+        f = _build(spy, macro, config=_config(standardize_features=True, window_calendar_days=300),
+                   start=spy.index[230])
+        ok = f[f["status"] == "ok"]
+        assert len(ok) > 0
+        assert ok[pit.cal_column(1.0, 1, "risk_on")].isna().all()
+
+
+class TestCache:
+    def test_key_changes_with_settings_cells_weight_window_and_data(self):
+        spy, macro = _data(n=150)
+        cfg = _config()
+        k0 = pit.cache_key(spy, macro, config=cfg, cells=CELLS, sideways_weight=0.5, start=None, end=None)
+        assert k0 == pit.cache_key(spy, macro, config=cfg, cells=CELLS, sideways_weight=0.5, start=None, end=None)
+        variants = [
+            pit.cache_key(spy, macro, config=_config(n_iter=26), cells=CELLS, sideways_weight=0.5, start=None, end=None),
+            pit.cache_key(spy, macro, config=_config(retrain_freq_days=5), cells=CELLS, sideways_weight=0.5, start=None, end=None),
+            pit.cache_key(spy, macro, config=_config(window_calendar_days=400), cells=CELLS, sideways_weight=0.5, start=None, end=None),
+            pit.cache_key(spy, macro, config=_config(n_states=2), cells=CELLS, sideways_weight=0.5, start=None, end=None),
+            pit.cache_key(spy, macro, config=_config(macro_lag_sessions=2), cells=CELLS, sideways_weight=0.5,
+                          start=None, end=None),
+            pit.cache_key(spy, macro, config=cfg, cells=((1.0, 1),), sideways_weight=0.5, start=None, end=None),
+            pit.cache_key(spy, macro, config=cfg, cells=CELLS, sideways_weight=0.4, start=None, end=None),
+            pit.cache_key(spy * 1.0001, macro, config=cfg, cells=CELLS, sideways_weight=0.5, start=None, end=None),
+            pit.cache_key(spy, {**macro, "VIXCLS": macro["VIXCLS"] + 1}, config=cfg, cells=CELLS,
+                          sideways_weight=0.5, start=None, end=None),
+            pit.cache_key(spy, macro, config=cfg, cells=CELLS, sideways_weight=0.5,
+                          start=spy.index[50], end=None),
+        ]
+        assert len(set(variants)) == len(variants)
+        assert k0 not in variants
+
+    def test_key_changes_with_detector_source_or_hmmlearn_version(self):
+        spy, macro = _data(n=150)
+        args = dict(config=_config(), cells=CELLS, sideways_weight=0.5, start=None, end=None)
+        k0 = pit.cache_key(spy, macro, **args)
+        real = pit._detector_code_fingerprint()
+        assert len(real) == 64
+        with patch.object(pit, "_detector_code_fingerprint", return_value="different"):
+            assert pit.cache_key(spy, macro, **args) != k0
+        import hmmlearn
+
+        with patch.object(hmmlearn, "__version__", "0.0.0-test"):
+            assert pit._detector_code_fingerprint() != real
+
+    def test_from_settings_reads_production_settings(self):
+        from settings import settings
+
+        cfg = pit.PitHmmConfig.from_settings()
+        assert cfg.n_states == settings.HMM_N_STATES
+        assert cfg.retrain_freq_days == settings.HMM_RETRAIN_FREQ_DAYS
+        assert cfg.window_calendar_days == settings.BARS_BACKFILL_DAYS
+        assert cfg.n_inits == settings.HMM_N_INITS
+        with patch.object(settings, "HMM_RETRAIN_FREQ_DAYS", 3):
+            assert pit.PitHmmConfig.from_settings().retrain_freq_days == 3
+
+    def test_round_trip_and_atomic_files(self, tmp_path):
+        spy, macro = _data(n=200)
+        cfg = _config()
+        first = pit.build_pit_hmm_series(spy, macro, cells=CELLS, config=cfg, cache=True,
+                                         cache_dir=tmp_path, start=spy.index[150])
+        files = sorted(p.name for p in tmp_path.iterdir())
+        assert any(n.endswith(".parquet") for n in files) and any(n.endswith(".json") for n in files)
+        assert not any(n.endswith(".tmp") for n in files)
+        with patch("regime.hmm_regime.HMMRegimeDetector", side_effect=AssertionError("must hit cache")):
+            second = pit.build_pit_hmm_series(spy, macro, cells=CELLS, config=cfg, cache=True,
+                                              cache_dir=tmp_path, start=spy.index[150])
+        pd.testing.assert_frame_equal(first, second, check_dtype=False)
+
+    def test_default_cache_dir_is_under_local_data_root(self):
+        from pathlib import Path
+
+        from settings import settings
+
+        assert pit.default_cache_dir() == Path(settings.LOCAL_DATA_ROOT) / "cache" / "pit_hmm"
+
+    def test_cell_key_names(self):
+        assert pit.cell_key(5.0, 1) == "T5_k1"
+        assert pit.cell_key(2.5, 3) == "T2.5_k3"
+        assert pit.cal_column(20.0, 5, "risk_on") == "cal_T20_k5_risk_on"

@@ -11,7 +11,9 @@ Read helpers for the Pilots API's point-in-time (PIT) fundamentals routes:
   unavailable instead of as "0 rows".
 * ``GET /validation/pit-audit`` -> :func:`pit_audit` -- the MCP tool
   ``run_pit_audit``: ``validation.pit_fundamentals.audit_from_historical_store``
-  on the newest cached fundamentals row of one symbol versus a decision date.
+  on one cached fundamentals row of one symbol versus a decision date. Mode
+  ``latest`` (default) checks the newest row; ``as_of`` checks the row that
+  was current on the decision date (newest row cached on or before it).
   Offline, a single-row read; the verdict is ``PASS``/``FAIL``/
   ``UNVERIFIABLE`` (missing data is ``UNVERIFIABLE``, never ``PASS``).
 
@@ -28,9 +30,15 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["pit_coverage", "pit_audit", "COVERAGE_SOURCE"]
+__all__ = ["pit_coverage", "pit_audit", "COVERAGE_SOURCE", "PIT_AUDIT_MODES"]
 
 COVERAGE_SOURCE = "fundamentals_history (rows with a report_date)"
+
+# Audit modes -> the ``source`` text a response carries.
+PIT_AUDIT_MODES: Dict[str, str] = {
+    "latest": "newest cached fundamentals_history row (offline)",
+    "as_of": "fundamentals_history row current on the decision date (offline)",
+}
 
 
 def _now_iso() -> str:
@@ -136,10 +144,12 @@ def pit_coverage(*, db_path: Optional[str] = None) -> Dict[str, Any]:
     return out
 
 
-def pit_audit(symbol: str, decision_date: str, *, db_path: Optional[str] = None) -> Dict[str, Any]:
-    """``{symbol, decision_date, verdict, passed, report_date,
-    report_date_source_key, fields_checked, reason, error, generated_at,
-    source}`` for one symbol/date. The caller validates the inputs.
+def pit_audit(symbol: str, decision_date: str, *, mode: str = "latest",
+              db_path: Optional[str] = None) -> Dict[str, Any]:
+    """``{symbol, decision_date, mode, verdict, passed, report_date,
+    report_date_source_key, row_as_of, fields_checked, reason, error,
+    generated_at, source}`` for one symbol/date. The caller validates the
+    inputs; an unknown *mode* is UNVERIFIABLE with ``error`` set.
 
     Any failure is ``verdict: "UNVERIFIABLE"`` with ``error`` set, never a
     PASS. Never raises."""
@@ -147,21 +157,27 @@ def pit_audit(symbol: str, decision_date: str, *, db_path: Optional[str] = None)
     base: Dict[str, Any] = {
         "symbol": sym,
         "decision_date": str(decision_date),
+        "mode": mode,
         "verdict": "UNVERIFIABLE",
         "passed": False,
         "report_date": None,
         "report_date_source_key": None,
+        "row_as_of": None,
         "fields_checked": [],
         "reason": "",
         "error": None,
         "generated_at": _now_iso(),
-        "source": "newest cached fundamentals_history row (offline)",
+        "source": PIT_AUDIT_MODES.get(mode, PIT_AUDIT_MODES["latest"]),
     }
+    if mode not in PIT_AUDIT_MODES:
+        base["reason"] = f"unknown audit mode {mode!r} (expected latest or as_of)"
+        base["error"] = base["reason"]
+        return base
     try:
         from validation.pit_fundamentals import audit_from_historical_store
 
         store = _open_store(db_path)
-        result = audit_from_historical_store(store, sym, decision_date)
+        result = audit_from_historical_store(store, sym, decision_date, as_of=(mode == "as_of"))
     except Exception as exc:  # noqa: BLE001
         logger.warning("pit_audit(%s, %s) failed: %s", sym, decision_date, exc)
         base["reason"] = f"audit could not run ({type(exc).__name__}: {exc})"
@@ -183,6 +199,7 @@ def pit_audit(symbol: str, decision_date: str, *, db_path: Optional[str] = None)
         "passed": verdict == "PASS",
         "report_date": _str_or_none(getattr(result, "report_date", None)),
         "report_date_source_key": _str_or_none(getattr(result, "report_date_source_key", None)),
+        "row_as_of": _str_or_none(getattr(result, "row_as_of", None)),
         "fields_checked": [str(f) for f in (getattr(result, "fields_checked", None) or [])],
         "reason": str(getattr(result, "reason", "") or ""),
         "error": error,

@@ -302,6 +302,16 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "BLOCKING pre-live failure when PAPER_TRADING=False, which is the "
         "repo's own statement that this is not a routine toggle."
     ),
+    "HMM_REGIME_CALIBRATION_ENABLED": (
+        "Replaces the HMM risk-on probability that four consumers read at "
+        "once: the regime sizing multiplier, the RISK ON downgrade, the "
+        "RECESSION kill-switch agreement and the risk gate's hmm_regime BUY "
+        "veto. True switches all four to the calibrated measure (mean-labelled "
+        "states, tempered filtered posteriors, sideways weighted by "
+        "HMM_SIDEWAYS_RISK_WEIGHT), which can loosen the BUY veto and raise "
+        "position size on real-money orders, so it needs the same typed "
+        "confirmation as MACRO_REGIME_GATE_ENABLED."
+    ),
     "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED": (
         "A BUY veto in the agentic Robinhood preflight: re-reads the live HMM "
         "risk-on probability and macro regime and vetoes BUYs on risk-off, a "
@@ -410,6 +420,27 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "transactions_store 'trades' ledger that production Kelly reads "
         "unfiltered, so changing it changes what live sizing learns from -- "
         "same blast radius as PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED."
+    ),
+    "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": (
+        "Changes which automated main_pipeline paper BUYs are placed each day "
+        "(and in what order). Those trades' closes are bridged into the "
+        "transactions_store 'trades' ledger that production Kelly reads, and "
+        "they are the measured sample the feature freeze waits on."
+    ),
+    "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": (
+        "Changes which automated main_pipeline paper BUYs are placed (a sector "
+        "concentration cap). Same blast radius as "
+        "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
+    ),
+    "PAPER_PIPELINE_ATR_STOP_MULTIPLE": (
+        "Adds automated closes of main_pipeline paper positions on a price "
+        "stop. Those closes feed the 'trades' ledger production Kelly reads "
+        "and the feature-freeze trade count."
+    ),
+    "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": (
+        "Withholds automated main_pipeline paper BUYs of a symbol recently "
+        "closed by the ATR stop. Same blast radius as "
+        "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
     ),
     "DEAD_LETTER_RETRY_ENABLED": (
         "Gates POST /dead-letter/retry, which triggers a full "

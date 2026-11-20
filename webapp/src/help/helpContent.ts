@@ -240,7 +240,7 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
   "expected shortfall":
     "Expected Shortfall (ES), also called CVaR, is the average loss on the days that went past VaR — the 'how bad do the bad days get' number VaR leaves out. It is always at least as large as VaR at the same confidence. A position without enough stored history is left out and listed as not measured, never counted as a zero loss.",
   "point-in-time audit":
-    "A check that a fundamentals row (revenue, EPS, ...) was public by the decision date. PASS: the report date is on or before that day. FAIL: the report came out later, so using it would be lookahead. Can't verify (UNVERIFIABLE): there is no cached row or no report date to compare — that is not a pass.",
+    "A check that a fundamentals row (revenue, EPS, ...) was public by the decision date. PASS: the report date is on or before that day. FAIL: the report came out later, so using it would be lookahead. Can't verify (UNVERIFIABLE): there is no cached row or no report date to compare — that is not a pass. \"Newest row\" checks the latest cached row, so a past date can FAIL simply because newer reports exist; \"Row on that date\" checks the row the platform held on that day, so a FAIL there means data the platform already had was dated later.",
   "agentic holdings":
     "The Agentic account's positions as the rh-* agents last saved them. The daemon folds them into the tracked universe while the file is younger than the age limit shown, and skips any row without a positive quantity, cost basis and price. Older files are still shown here, marked stale.",
 };

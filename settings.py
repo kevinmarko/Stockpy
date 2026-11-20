@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Literal, Optional
@@ -285,6 +286,67 @@ class Settings(BaseSettings):
             "closed paper trades than Kelly needs to scale in; withheld when Dual "
             "Momentum, the regime multiplier or the meta-label composite says no; "
             "scaled by the regime multiplier; capped by MAX_PORTFOLIO_GROSS."
+        ),
+    )
+    # 2026-11-20 (regime-adaptive plan, PR B): entry discipline + protective
+    # stop for the pipeline's own paper orders. All three default to today's
+    # exact behavior. execution/paper_entry_rules.py holds the logic; they
+    # change WHICH orders go, never their size.
+    PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description=(
+            "Paper ledger only: at most this many new main_pipeline BUY fills per "
+            "US/Eastern calendar day, counting the ones already filled today. When "
+            "the cap (or the sector cap) is on, BUY candidates are tried by Kelly "
+            "Target descending, then a neutral daily hash -- never by signal score. If today's "
+            "count can't be read from the paper ledger, no new entries that cycle "
+            "(fail closed). A BUY the risk gate or broker rejects does not use up "
+            "the allowance. 0 (default) = unlimited, today's behavior. Never "
+            "applies to the Robinhood queue."
+        ),
+    )
+    PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description=(
+            "Paper ledger only: at most this many open main_pipeline positions per "
+            "dashboard sector after a new BUY (BUYs accepted earlier in the same "
+            "cycle count). A missing or blank sector is its own 'UNKNOWN' bucket "
+            "and is capped like any sector, never exempt. Open positions with no "
+            "dashboard row this cycle count as UNKNOWN. 0 (default) = off, today's "
+            "behavior. Never applies to the Robinhood queue."
+        ),
+    )
+    PAPER_PIPELINE_ATR_STOP_MULTIPLE: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=10.0,
+        description=(
+            "Paper ledger only: protective stop for main_pipeline positions. When "
+            "> 0, a held position is fully closed (close_reason 'stop_atr') once "
+            "the dashboard Price is at or below avg entry price - this multiple x "
+            "ATR(14). ATR is the value recorded at entry when present, else the "
+            "current dashboard ATR. No usable ATR or price -> no stop for that "
+            "symbol (a warning is logged; signal exits such as RISK REDUCE still "
+            "apply, and win when both fire). Runs only in regular US hours, like "
+            "every pipeline paper order. 0 (default) = off, today's behavior."
+        ),
+    )
+    PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS: int = Field(
+        default=5,
+        ge=0,
+        le=30,
+        description=(
+            "Paper ledger only, and consulted ONLY while PAPER_PIPELINE_ATR_STOP_MULTIPLE "
+            "> 0 (so the default changes nothing until the stop is turned on): after a "
+            "main_pipeline position is closed by the ATR stop (close_reason 'stop_atr') on "
+            "US/Eastern day D, new BUYs of that symbol are withheld through day D + this "
+            "many days, so a name whose row still says BUY is not re-bought the next "
+            "cycle. If the stop history can't be read, no new BUYs that cycle (fail "
+            "closed). 0 = no cooldown."
         ),
     )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
@@ -1610,6 +1672,62 @@ class Settings(BaseSettings):
         default=1,
         description="Number of random-restart EM fits per HMM refit; the best-scoring fit (by in-sample log-likelihood) is kept. Higher values reduce sensitivity to poor EM local optima at the cost of proportionally more compute per refit.",
     )
+    # Calibrated HMM regime measure (regime/hmm_regime.py::calibrated_regime,
+    # wired in macro_engine.py::compute_hmm_risk_on_probability; plan
+    # .claude/regime_adaptive_pr_a_calibrated_hmm_walkthrough.md). Computed
+    # once at the source, so all four consumers of hmm_risk_on_probability
+    # (the regime sizing multiplier, the RISK ON downgrade, the RECESSION
+    # kill-switch agreement and the risk gate's hmm_regime BUY veto) switch
+    # together. Off by default (default-value policy: a new trading-behavior
+    # setting keeps today's exact behavior until the operator turns it on).
+    # The master flag is a DANGEROUS_KEYS member (settings_keysets.py).
+    HMM_REGIME_CALIBRATION_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "When True, the HMM risk-on probability every consumer reads "
+            "(MacroEconomicDTO.hmm_risk_on_probability: the regime sizing multiplier, the "
+            "RISK ON->NEUTRAL downgrade, the RECESSION kill-switch agreement and the risk "
+            "gate's hmm_regime BUY veto) becomes the calibrated measure: states labelled by "
+            "the fitted MEANS of realized_vol_20d and vix_level (not by variance), a "
+            "forward-only (filtered) pass tempered by HMM_CALIBRATION_TEMPERATURE, averaged "
+            "over the last HMM_CALIBRATION_SMOOTHING_SESSIONS completed sessions (today's "
+            "partial bar is dropped before the 16:00 ET close), and "
+            "risk_on = 1 - (HMM_SIDEWAYS_RISK_WEIGHT * P(sideways) + P(bear)). Ambiguous "
+            "labels (vol and VIX orderings disagree) give None: sizing goes to 0. The raw "
+            "P(bull) is kept as raw_risk_on_probability and in "
+            "OUTPUT_DIR/hmm_regime_calibration.json. When False (default), today's raw "
+            "P(bull) is used unchanged and no file is written."
+        ),
+    )
+    HMM_CALIBRATION_TEMPERATURE: float = Field(
+        default=1.0,
+        description=(
+            "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission "
+            "log-likelihood is divided by T before the forward pass, which softens the "
+            "saturated (1e-20 .. 1.0) posteriors that persistent level features (VIX, "
+            "20d vol, yield curve) produce. 1.0 = no tempering. Used only when "
+            "HMM_REGIME_CALIBRATION_ENABLED is True."
+        ),
+    )
+    HMM_CALIBRATION_SMOOTHING_SESSIONS: int = Field(
+        default=1,
+        description=(
+            "Number k (1..20) of most recent completed sessions whose FILTERED (forward-only, "
+            "no lookahead) HMM posteriors are averaged for the calibrated measure, so a "
+            "one-day flip moves the reading by at most 1/k. 1 = the last session only. Used "
+            "only when HMM_REGIME_CALIBRATION_ENABLED is True."
+        ),
+    )
+    HMM_SIDEWAYS_RISK_WEIGHT: float = Field(
+        default=0.5,
+        description=(
+            "Weight w (0..1) of the 'sideways' state in the calibrated HMM risk score: "
+            "risk = w * P(sideways) + P(bear), risk_on = 1 - risk. 0 makes the measure "
+            "bear-only (a calm sideways market is fully risk-on); 1 treats sideways like "
+            "bear (today's 1 - P(bull) shape). Used only when HMM_REGIME_CALIBRATION_ENABLED "
+            "is True."
+        ),
+    )
     KILLSWITCH_VIX_THRESHOLD_AGREED: float = Field(
         default=25.0,
         description="Lowered VIX threshold for kill switch activation when rules-based regime is RECESSION and HMM confirms risk-off.",
@@ -2733,12 +2851,12 @@ class Settings(BaseSettings):
             # gross profitability, ranked within sector) — 15.0 matches the
             # magnitude convention used by the other multi-input
             # cross-sectional modules (cross_sectional_momentum, multifactor).
-            # NOTE: as of introduction, its raw inputs (accrual_ratio,
-            # gross_profitability) are not yet populated anywhere in the live
-            # per-cycle data path, so this module contributes 0.0 (neutral,
-            # via its own WARNING-logged missing-column guard) until a
-            # follow-up data-plumbing task wires them in — see
-            # docs/signals/sector_quality_rank.md's Data Availability Gap.
+            # NOTE: its raw inputs (accrual_ratio, gross_profitability)
+            # reach the live per-cycle universe only when
+            # SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (default False). With
+            # the flag off this module contributes 0.0 (neutral, via its own
+            # WARNING-logged missing-column guard) -- see
+            # docs/signals/sector_quality_rank.md's Live Inputs section.
             "sector_quality_rank": 15.0,
             # vrp_premium_selling / options_flow_sentiment were retired from
             # live scoring with the options desk (2026-09, step 3d'); a stale
@@ -4808,6 +4926,26 @@ class Settings(BaseSettings):
             "(CONSTRAINT #6)."
         ),
     )
+    SNEQR_LIVE_QUALITY_FACTS_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "Opt-in. When True, ProcessingEngine.calculate_fundamental_metrics() adds the "
+            "two raw inputs signals/sector_quality_rank.py (SNEQR, SIGNAL_WEIGHTS weight "
+            "15.0) needs -- accrual_ratio and gross_profitability -- to every ticker of the "
+            "LIVE cycle universe, computed from SEC EDGAR XBRL company facts by "
+            "data/sneqr_live_quality_facts.py (the same math as data/sneqr_quality_facts.py). "
+            "Strictly point-in-time: only facts whose SEC 'filed' date is on or before the "
+            "cycle's US/Eastern session date are read. NaN where EDGAR has no usable facts "
+            "(never fabricated). Company facts are cached per ticker for 24 h under "
+            "LOCAL_DATA_ROOT/edgar_companyfacts_cache (atomic writes; the shared EDGAR "
+            "throttle and timeouts apply); cache misses are fetched within the "
+            "PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE ceiling (own clock) and the rest "
+            "stay NaN that cycle. TRADING BEHAVIOR: turning this on makes SNEQR score "
+            "tickers (+/-15 points each) instead of contributing a neutral 0, so it changes "
+            "advisory scores, the execution queue and paper orders. Default False keeps "
+            "today's exact behavior: no EDGAR call, no new columns, SNEQR stays inert."
+        ),
+    )
 
     @field_validator("OUTPUT_DIR")
     @classmethod
@@ -4902,6 +5040,27 @@ class Settings(BaseSettings):
         if value <= 0:
             raise ValueError("HMM_N_INITS must be greater than 0")
         return value
+
+    @field_validator("HMM_CALIBRATION_TEMPERATURE")
+    @classmethod
+    def _validate_hmm_calibration_temperature(cls, value: float) -> float:
+        if not math.isfinite(float(value)) or value < 1.0:
+            raise ValueError("HMM_CALIBRATION_TEMPERATURE must be a finite number >= 1.0")
+        return float(value)
+
+    @field_validator("HMM_CALIBRATION_SMOOTHING_SESSIONS")
+    @classmethod
+    def _validate_hmm_calibration_smoothing_sessions(cls, value: int) -> int:
+        if not 1 <= int(value) <= 20:
+            raise ValueError("HMM_CALIBRATION_SMOOTHING_SESSIONS must be between 1 and 20")
+        return int(value)
+
+    @field_validator("HMM_SIDEWAYS_RISK_WEIGHT")
+    @classmethod
+    def _validate_hmm_sideways_risk_weight(cls, value: float) -> float:
+        if not math.isfinite(float(value)) or not 0.0 <= value <= 1.0:
+            raise ValueError("HMM_SIDEWAYS_RISK_WEIGHT must be between 0.0 and 1.0")
+        return float(value)
 
     @field_validator("HMM_RISK_ON_DOWNGRADE_THRESHOLD", "HMM_RISK_OFF_AGREEMENT_THRESHOLD")
     @classmethod

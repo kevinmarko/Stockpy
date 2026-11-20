@@ -45,6 +45,8 @@ distributional fingerprint within the same retrain cycle.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 from typing import Any, Dict, List, Optional
@@ -57,6 +59,18 @@ logger = logging.getLogger(__name__)
 
 FEATURE_COLUMNS = ["spy_return", "realized_vol_20d", "vix_level", "yield_curve_spread"]
 DEFAULT_STATE_LABELS_3 = ["bull", "sideways", "bear"]
+
+# Calibrated-measure tiering (identify_states_by_mean_risk / mean_risk_tiering).
+# Two fitted states are the SAME risk tier when their raw mean 20d realized vol
+# differs by less than this RELATIVE amount |a-b|/max(a,b) AND their mean VIX
+# differs by less than MEAN_RISK_TIE_VIX_POINTS. Both are set a priori, not
+# fitted to any outcome: 10% of a 20d vol level (e.g. 0.104 vs 0.114) is well
+# inside the day-to-day noise of a 20-session window, and 1.5 VIX points is
+# about one ordinary daily VIX move. States closer than that are one regime the
+# EM split in two (e.g. 2026-11-18 live fit: vol 0.104064 vs 0.104069, VIX
+# 16.29 vs 16.04), so ordering them against each other would be noise.
+MEAN_RISK_TIE_VOL_REL = 0.10
+MEAN_RISK_TIE_VIX_POINTS = 1.5
 
 
 def build_feature_matrix(
@@ -512,6 +526,325 @@ class HMMRegimeDetector:
         )
         result["risk_on_probability"] = float(risk_on_prob)
         result["regime_state_label"] = self.state_labels[result["dominant_state"]]
+        return result
+
+    # ------------------------------------------------------------------
+    # Calibrated regime measure (opt-in: settings.HMM_REGIME_CALIBRATION_ENABLED,
+    # wired in macro_engine.py). Nothing above this line calls these
+    # methods, so the raw predict_proba() path stays byte-identical.
+    # ------------------------------------------------------------------
+
+    def state_means_raw(self) -> Optional[np.ndarray]:
+        """Fitted per-state emission means in the feature matrix's own units.
+
+        fit() z-scores every column with ``(X - feature_means_) /
+        feature_stds_``, so the model's ``means_`` live in that scaled space;
+        this undoes that per-column affine map. Note that when
+        ``build_feature_matrix(standardize_features=True)`` was used, "raw"
+        means the trailing-z-scored columns that function returned (a level
+        relative to trailing history), not an absolute level.
+
+        Returns None when the model or the fit-time scaling is unavailable.
+        """
+        if self.model is None or self.feature_means_ is None or self.feature_stds_ is None:
+            return None
+        means_scaled = np.asarray(self.model.means_, dtype=float)
+        return means_scaled * self.feature_stds_ + self.feature_means_
+
+    def mean_risk_tiering(self) -> Dict[str, Any]:
+        """Groups states into risk tiers by WHERE they sit (fitted means).
+
+        identify_states_by_vol() ranks states by summed emission variance, so
+        a calm, tightly-clustered "sideways" state can rank as the riskiest
+        and read as fully risk-off. This uses the fitted means of
+        ``realized_vol_20d`` and ``vix_level`` in raw units instead ("higher
+        mean = riskier", the contract _tied_covariance_risk_proxy() uses).
+
+        1. Near-ties merge: two states whose mean vol differs by less than
+           MEAN_RISK_TIE_VOL_REL (relative) AND whose mean VIX differs by less
+           than MEAN_RISK_TIE_VIX_POINTS are one tier; merging is transitive
+           (union-find).
+        2. Tiers are ordered by their mean vol (the simple mean of the member
+           states' means). The ordering is ambiguous -- labels None, fail
+           closed -- if the tiers' mean VIX does not rise in the same order, or
+           two tiers tie on either feature (within 1e-12). Order disagreement
+           INSIDE a merged tier is ignored by construction.
+        3. Labels: lowest tier "bull", highest "bear", any tier between
+           "sideways" (2 tiers: no sideways). One tier (everything merged)
+           means the model cannot separate risk at all: ambiguous.
+
+        Returns a dict: ``labels`` (state -> label, or None), ``tiers`` (list,
+        low to high risk, of {"label", "states", "mean_vol", "mean_vix"}; None
+        when not computable), ``merged_states`` (member lists of every tier
+        with more than one state) and ``ambiguity_reason`` (None, or one of
+        ``missing_feature``, ``non_finite_means``, ``single_tier``,
+        ``tied_tiers``, ``order_disagreement``). Does NOT modify
+        ``self.state_labels``.
+        """
+        if self.model is None:
+            raise RuntimeError("HMMRegimeDetector.mean_risk_tiering: model not fit yet.")
+        out: Dict[str, Any] = {
+            "labels": None, "tiers": None, "merged_states": [], "ambiguity_reason": None,
+            "tie_vol_rel": MEAN_RISK_TIE_VOL_REL, "tie_vix_points": MEAN_RISK_TIE_VIX_POINTS,
+        }
+        names = self.feature_names_ or []
+        raw_means = self.state_means_raw()
+        if ("realized_vol_20d" not in names or "vix_level" not in names
+                or raw_means is None or raw_means.shape[0] != self.n_states):
+            out["ambiguity_reason"] = "missing_feature"
+            return out
+        vol = raw_means[:, names.index("realized_vol_20d")]
+        vix = raw_means[:, names.index("vix_level")]
+        if not (np.all(np.isfinite(vol)) and np.all(np.isfinite(vix))):
+            out["ambiguity_reason"] = "non_finite_means"
+            return out
+
+        # Union-find over near-tied pairs.
+        parent = list(range(self.n_states))
+
+        def _find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(self.n_states):
+            for j in range(i + 1, self.n_states):
+                denom = max(abs(vol[i]), abs(vol[j]))
+                rel = abs(vol[i] - vol[j]) / denom if denom >= 1e-12 else 0.0
+                if rel < MEAN_RISK_TIE_VOL_REL and abs(vix[i] - vix[j]) < MEAN_RISK_TIE_VIX_POINTS:
+                    parent[_find(j)] = _find(i)
+
+        groups: Dict[int, List[int]] = {}
+        for i in range(self.n_states):
+            groups.setdefault(_find(i), []).append(i)
+        tiers = [
+            {"states": sorted(members),
+             "mean_vol": float(np.mean(vol[members])),
+             "mean_vix": float(np.mean(vix[members]))}
+            for members in groups.values()
+        ]
+        tiers.sort(key=lambda t: (t["mean_vol"], t["states"][0]))
+        out["tiers"] = tiers
+        out["merged_states"] = [t["states"] for t in tiers if len(t["states"]) > 1]
+
+        if len(tiers) < 2:
+            out["ambiguity_reason"] = "single_tier"
+            return out
+        tier_vol = np.array([t["mean_vol"] for t in tiers])
+        tier_vix = np.array([t["mean_vix"] for t in tiers])
+        if np.any(np.diff(tier_vol) < 1e-12) or np.any(np.abs(np.diff(tier_vix)) < 1e-12):
+            out["ambiguity_reason"] = "tied_tiers"
+            return out
+        if np.any(np.diff(tier_vix) < 0.0):
+            out["ambiguity_reason"] = "order_disagreement"
+            return out
+
+        labels: Dict[int, str] = {}
+        last = len(tiers) - 1
+        for rank, tier in enumerate(tiers):
+            tier["label"] = "bull" if rank == 0 else ("bear" if rank == last else "sideways")
+            for state in tier["states"]:
+                labels[int(state)] = tier["label"]
+        out["labels"] = labels
+        return out
+
+    def identify_states_by_mean_risk(self) -> Optional[Dict[int, str]]:
+        """State -> "bull"/"sideways"/"bear" from :meth:`mean_risk_tiering`
+        (near-tied states share a tier and a label), or None when the tiering
+        is ambiguous (fail closed: never a guessed ordering)."""
+        return self.mean_risk_tiering()["labels"]
+
+    def filtered_posteriors(self, features_df: pd.DataFrame, temperature: float = 1.0) -> np.ndarray:
+        """Forward-only (filtering) state posteriors for EVERY row, in log space.
+
+        Row t is P(state_t | rows 0..t) under the fitted model, with each
+        row's emission log-likelihood divided by ``temperature`` (T > 1
+        flattens over-confident posteriors; T == 1 is the plain filter). No
+        backward pass, so row t never depends on any row after t -- unlike
+        hmmlearn's ``predict_proba``, whose interior rows are SMOOTHED
+        (forward-backward). Its LAST row equals this filter's last row at
+        T == 1 (see the module docstring). Deterministic: no randomness.
+
+        Returns
+        -------
+        np.ndarray
+            Shape (n_rows, n_states); each row sums to 1.
+        """
+        if self.model is None:
+            raise RuntimeError("HMMRegimeDetector.filtered_posteriors: model not fit yet. Call fit() first.")
+        if features_df is None or features_df.empty:
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df is empty.")
+        if features_df.isna().any().any():
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df contains NaN values.")
+        if not np.isfinite(features_df.to_numpy(dtype=float)).all():
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df contains non-finite values.")
+        temperature = float(temperature)
+        if not math.isfinite(temperature) or temperature <= 0.0:
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: temperature must be finite and > 0.")
+
+        from scipy.special import logsumexp
+
+        X = features_df.to_numpy(dtype=float)
+        X_scaled = (X - self.feature_means_) / self.feature_stds_
+        log_lik = np.asarray(self.model._compute_log_likelihood(X_scaled), dtype=float) / temperature
+        with np.errstate(divide="ignore"):
+            log_start = np.log(np.asarray(self.model.startprob_, dtype=float))
+            log_trans = np.log(np.asarray(self.model.transmat_, dtype=float))
+
+        n_rows = log_lik.shape[0]
+        log_post = np.empty_like(log_lik)
+        log_alpha = log_start + log_lik[0]
+        log_alpha = log_alpha - logsumexp(log_alpha)
+        log_post[0] = log_alpha
+        # The forward recursion is inherently sequential (row t needs row
+        # t-1's filtered state), so this loops over rows; each step is a
+        # vectorized (n_states x n_states) logsumexp.
+        for t in range(1, n_rows):
+            log_alpha = logsumexp(log_alpha[:, None] + log_trans, axis=0) + log_lik[t]
+            log_alpha = log_alpha - logsumexp(log_alpha)
+            log_post[t] = log_alpha
+        post = np.exp(log_post)
+        post = post / post.sum(axis=1, keepdims=True)
+        if not np.isfinite(post).all():
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: non-finite posterior (degenerate likelihood).")
+        return post
+
+    def fit_id(self) -> Optional[str]:
+        """Identifies the current fit: last fit date (ISO) + a short sha1 of
+        the rounded fitted means, so two processes can tell whether their
+        state labels come from the same fit. None before the first fit."""
+        if self.model is None or self.last_fit_date is None:
+            return None
+        rounded = np.round(np.asarray(self.model.means_, dtype=float), 6) + 0.0  # +0.0 folds -0.0
+        digest = hashlib.sha1(
+            json.dumps(rounded.tolist()).encode("utf-8"), usedforsecurity=False,
+        ).hexdigest()[:10]  # an identifier, not a security hash
+        return f"{pd.Timestamp(self.last_fit_date).date().isoformat()}-{digest}"
+
+    def calibrated_regime(
+        self,
+        features_df: pd.DataFrame,
+        temperature: float = 1.0,
+        smoothing_sessions: int = 1,
+        sideways_weight: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Calibrated regime measure at the LAST row of ``features_df``.
+
+        Mean-labelled states (identify_states_by_mean_risk), tempered
+        filtered posteriors (filtered_posteriors), averaged over the last
+        ``smoothing_sessions`` rows (all dated <= ``as_of``), then
+            risk_score = clip(sideways_weight * P(sideways) + P(bear), 0, 1)
+            calibrated_risk_on_probability = 1 - risk_score
+        Near-tied states share a tier and a label (mean_risk_tiering); every
+        tier between the lowest and the highest counts as "sideways", and with
+        only two tiers P(sideways) is 0.
+
+        The caller must slice ``features_df`` to end at the last COMPLETED
+        session it wants a reading for (macro_engine drops today's partial
+        bar). When the labels are ambiguous every calibrated value is None
+        and ``labels_ambiguous`` is True (fail closed: never a guessed label).
+        """
+        if self.model is None:
+            raise RuntimeError("HMMRegimeDetector.calibrated_regime: model not fit yet. Call fit() first.")
+        if features_df is None or features_df.empty:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: features_df is empty.")
+        if not np.isfinite(features_df.to_numpy(dtype=float)).all():
+            # NaN/inf must never reach the clip below: min(1, max(0, nan)) is 0,
+            # i.e. a fabricated risk_on of 1.0 (full size). Raise; the caller
+            # (macro_engine) turns it into None.
+            raise ValueError("HMMRegimeDetector.calibrated_regime: features_df contains non-finite values.")
+        k = int(smoothing_sessions)
+        if k < 1:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: smoothing_sessions must be >= 1.")
+        w = float(sideways_weight)
+        if not math.isfinite(w) or not 0.0 <= w <= 1.0:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: sideways_weight must be in [0, 1].")
+
+        raw_means = self.state_means_raw()
+        names = self.feature_names_ or []
+        means_by_feature: Dict[str, List[Optional[float]]] = {}
+        if raw_means is not None:
+            for col in ("realized_vol_20d", "vix_level"):
+                if col in names:
+                    means_by_feature[col] = [
+                        float(v) if math.isfinite(float(v)) else None
+                        for v in raw_means[:, names.index(col)]
+                    ]
+
+        result: Dict[str, Any] = {
+            "temperature": float(temperature),
+            "smoothing_sessions": k,
+            "sideways_weight": w,
+            "fit_id": self.fit_id(),
+            "as_of": pd.Timestamp(features_df.index[-1]).date().isoformat(),
+            "state_means_raw": means_by_feature,
+            "labels_ambiguous": False,
+            "ambiguity_reason": None,
+            "tiers": None,
+            "merged_states": [],
+            "state_labels": None,
+            "sessions_used": None,
+            "p_bull": None,
+            "p_sideways": None,
+            "p_bear": None,
+            "risk_score": None,
+            "calibrated_risk_on_probability": None,
+            "calibrated_bear_probability": None,
+            "dominant_state": None,
+            "regime_state_label": None,
+        }
+
+        tiering = self.mean_risk_tiering()
+        labels = tiering["labels"]
+        result["tiers"] = tiering["tiers"]
+        result["merged_states"] = tiering["merged_states"]
+        result["ambiguity_reason"] = tiering["ambiguity_reason"]
+        result["tie_tolerances"] = {"vol_rel": tiering["tie_vol_rel"],
+                                    "vix_points": tiering["tie_vix_points"]}
+        if labels is None:
+            result["labels_ambiguous"] = True
+            result["reason"] = f"state labels ambiguous: {tiering['ambiguity_reason']}"
+            return result
+
+        posteriors = np.asarray(self.filtered_posteriors(features_df, temperature=temperature), dtype=float)
+        window = posteriors[-k:]  # the last k rows, all dated <= as_of
+        if not np.isfinite(window).all():
+            raise ValueError("HMMRegimeDetector.calibrated_regime: non-finite filtered posteriors.")
+        mean_post = window.mean(axis=0)
+        total = float(mean_post.sum())
+        if not math.isfinite(total) or total < 1e-12:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: degenerate posterior mass.")
+        mean_post = mean_post / total
+        if not np.isfinite(mean_post).all():
+            raise ValueError("HMMRegimeDetector.calibrated_regime: non-finite mean posterior.")
+
+        p_bull = float(sum(mean_post[s] for s, lab in labels.items() if lab == "bull"))
+        p_bear = float(sum(mean_post[s] for s, lab in labels.items() if lab == "bear"))
+        p_sideways = float(sum(mean_post[s] for s, lab in labels.items() if lab not in ("bull", "bear")))
+        raw_score = w * p_sideways + p_bear
+        if not math.isfinite(raw_score):
+            raise ValueError("HMMRegimeDetector.calibrated_regime: non-finite risk score.")
+        risk_score = float(np.clip(raw_score, 0.0, 1.0))  # only after the finiteness checks
+        dominant = int(np.argmax(mean_post))
+        # Label = the label with the most smoothed mass (two merged "bull"
+        # states split their mass, so the single argmax state can mislead);
+        # an exact tie goes to the riskier label.
+        label_mass = [("bear", p_bear), ("sideways", p_sideways), ("bull", p_bull)]
+        dominant_label = max(label_mass, key=lambda kv: kv[1])[0]
+
+        result.update({
+            "state_labels": {str(s): lab for s, lab in sorted(labels.items())},
+            "sessions_used": int(window.shape[0]),
+            "p_bull": p_bull,
+            "p_sideways": p_sideways,
+            "p_bear": p_bear,
+            "risk_score": risk_score,
+            "calibrated_risk_on_probability": float(1.0 - risk_score),
+            "calibrated_bear_probability": p_bear,
+            "dominant_state": dominant,
+            "regime_state_label": dominant_label,
+        })
         return result
 
     def compute_diagnostics(self, features_df: pd.DataFrame) -> Dict[str, Any]:

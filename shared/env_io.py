@@ -152,6 +152,12 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # gross_profitability/sector) inside step 2 -- no credential, no
     # dangerous write; a GUI bug here can only make a training run slower.
     "FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED",
+    # Opt-in live counterpart: feeds SNEQR's two raw inputs from SEC EDGAR
+    # into the live cycle universe. A signal-input switch like
+    # SIGNAL_WEIGHTS / DISABLED_SIGNAL_MODULES / FINBERT_ENABLED (all
+    # GUI-writable, none in settings_keysets.DANGEROUS_KEYS): it changes
+    # scores, not an execution or write gate.
+    "SNEQR_LIVE_QUALITY_FACTS_ENABLED",
     # Wall-clock deadline for the async forecast-backfill job's worker
     # subprocess (ml/forecast_backfill_job.py) -- a timeout tunable, same
     # treatment as RH_LOGIN_DEADLINE_SECONDS below.
@@ -579,6 +585,10 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "HMM_VOL_TERM_SPREAD_FEATURE_ENABLED",
     "HMM_STANDARDIZE_FEATURES_ENABLED",
     "HMM_N_INITS",
+    "HMM_REGIME_CALIBRATION_ENABLED",  # bool — calibrated HMM risk-on measure for all four consumers; DANGEROUS_KEYS member (settings_keysets.py)
+    "HMM_CALIBRATION_TEMPERATURE",
+    "HMM_CALIBRATION_SMOOTHING_SESSIONS",
+    "HMM_SIDEWAYS_RISK_WEIGHT",
     "KILLSWITCH_VIX_THRESHOLD_AGREED",
     "KILLSWITCH_SAHM_THRESHOLD_AGREED",
     "LLM_COMMENTARY_TIMEOUT_SECONDS",
@@ -663,6 +673,10 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
     "PAPER_PIPELINE_PROBE_WEIGHT",
+    "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",  # int — daily main_pipeline paper entry cap, 0 = off (2026-11-20)
+    "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",  # int — per-sector main_pipeline paper position cap, 0 = off
+    "PAPER_PIPELINE_ATR_STOP_MULTIPLE",  # float — protective ATR stop multiple for main_pipeline paper positions, 0 = off
+    "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",  # int — re-entry cooldown after an ATR stop, read only while the stop is on
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
     "PAPER_OPTION_MARK_CACHE_SECONDS",

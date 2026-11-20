@@ -1,0 +1,77 @@
+# SNEQR never received its raw inputs in the live pipeline (2026-11)
+
+**Status:** Fixed on branch `sneqr-live-quality-facts` (2026-11-20) behind an opt-in
+flag, `settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`, which **ships OFF**. With the flag
+off the live pipeline behaves exactly as before. Turning it on is the operator's call
+(it changes scores; approved as a new flag under the feature freeze).
+
+## Symptom
+
+Every daemon cycle logged:
+
+> SectorNeutralQualitySignal.pre_compute: missing raw input columns
+> ['accrual_ratio', 'gross_profitability'] ...
+
+with text claiming the pipeline "does not yet compute" the ratios and that a
+"follow-up task" would wire them. `sector_quality_rank` (SNEQR, `SIGNAL_WEIGHTS`
+weight 15.0) therefore scored a neutral 0 for every ticker, every cycle.
+
+## Root cause
+
+`processing_engine.calculate_fundamental_metrics()` never wrote `accrual_ratio` or
+`gross_profitability`. The real point-in-time computation already existed
+(`data/sneqr_quality_facts.py`, SEC EDGAR XBRL via `data/edgar_fundamentals.py`) but was
+wired only into the offline Forecast Backfill (`ml/forecast_backfill.py`, behind
+`FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED`) and the validation harness. The live
+path was left out on purpose in 2026-09 because `fetch_companyfacts` has no cache: a
+live call would hit EDGAR once per ticker per cycle. FMP's `income-statement` endpoint
+is 403 on this plan, so EDGAR is the only source.
+
+The warning text was also stale: an upstream computation existed, just not live.
+
+## Fix
+
+- New setting `SNEQR_LIVE_QUALITY_FACTS_ENABLED: bool = False` (GUI-writable via
+  `shared/env_io.py::ALLOWED_KEYS`; not a `DANGEROUS_KEYS` member, matching the other
+  signal-input switches `SIGNAL_WEIGHTS`, `DISABLED_SIGNAL_MODULES`, `FINBERT_ENABLED`).
+- `data/sneqr_quality_facts.py`: the per-filed-date body was extracted, unchanged, into
+  `sneqr_quality_ratios_asof(facts, as_of)`; `fetch_sneqr_quality_facts` calls it per
+  date, so the backfill keeps its exact output (pinned by
+  `tests/test_sneqr_quality_facts_periods.py::test_every_frame_row_equals_the_single_date_function`).
+- `data/sneqr_live_quality_facts.py` (new): computes both ratios for the cycle universe
+  at the cycle's America/New_York date, reading only points **filed** on or before it.
+  Per-ticker disk cache of the companyfacts JSON (24 h, nine tags only, atomic writes)
+  under `settings.LOCAL_DATA_ROOT/edgar_companyfacts_cache`; fetches go through the
+  shared EDGAR throttle. Per-ticker failure → NaN, logged.
+- `processing_engine.calculate_fundamental_metrics(..., as_of=None)` calls it when the
+  flag is on (`_attach_live_sneqr_quality_inputs`); cache misses are fetched within
+  `PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE`.
+- `signals/sector_quality_rank.py`: the warning now says the inputs are not wired
+  because the flag is off; with the flag on it names the real cause (columns absent
+  from a frame not built by `calculate_fundamental_metrics`, or present but NaN for
+  every ticker).
+- Root `conftest.py`: `_isolate_sneqr_companyfacts_cache_in_tests` redirects the cache.
+
+## EDGAR request volume
+
+- Warm cache (every ticker fetched in the last 24 h): **0 requests per cycle.**
+- Cold cache: 1 `company_tickers.json` request per process (in-memory CIK map) plus 1
+  companyfacts request per ticker; failed fetches are retried next cycle (not cached).
+- So roughly one request per ticker per day.
+
+## Verification
+
+`tests/test_sneqr_live_quality_facts.py` (flag off byte-identical, flag on values,
+lookahead perturbation with non-vacuity checks, cache hit / TTL / corrupt / atomic,
+failure isolation, time budget, end to end into `pre_compute`), plus the extended
+`tests/test_sector_quality_rank.py` and `tests/test_sneqr_quality_facts_periods.py`.
+
+## Not done / open
+
+- The flag ships off. The 2026-11-18 entry in `docs/signals/sector_quality_rank.md`
+  (Backtest Validation) says the stored validation numbers predate the period fix and
+  are pending a re-run; the deployability gate was not re-run here.
+- No maximum age on a ticker's latest filing (same as the backfill's `merge_asof`); a
+  ticker that stopped filing keeps its last ratios.
+- A failed EDGAR fetch gives NaN for that cycle; an expired cache entry is not used as a
+  fallback.

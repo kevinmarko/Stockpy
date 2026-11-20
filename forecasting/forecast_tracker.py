@@ -763,7 +763,8 @@ class ForecastTracker:
         recorded_at    TEXT    NOT NULL,
         forecast_day   TEXT,
         gate_fallback  INTEGER,
-        gate_admitted  TEXT
+        gate_admitted  TEXT,
+        blend_models   TEXT
     )
     """
 
@@ -933,6 +934,13 @@ class ForecastTracker:
             conn.execute("ALTER TABLE forecast_errors ADD COLUMN gate_fallback INTEGER")
         if "gate_admitted" not in cols:
             conn.execute("ALTER TABLE forecast_errors ADD COLUMN gate_admitted TEXT")
+        # Published-blend composition (2026-11, CNN-LSTM kept out of the
+        # blend until F3-admitted): set ONLY on `blend` rows, the sorted
+        # comma-separated models that carried weight. NULL on every other
+        # model and on every row written before the column existed (never
+        # backfilled: their composition was not recorded).
+        if "blend_models" not in cols:
+            conn.execute("ALTER TABLE forecast_errors ADD COLUMN blend_models TEXT")
 
     # -------------------------------------------------------------------------
     # Public API
@@ -945,6 +953,7 @@ class ForecastTracker:
         forecast_ts: datetime,
         model_bounds: Optional[Dict[str, Tuple[float, float]]] = None,
         gate_meta: Optional[Dict[str, Tuple[bool, Sequence[str]]]] = None,
+        blend_meta: Optional[Dict[str, Sequence[str]]] = None,
     ) -> None:
         """Record per-model forecast prices for future validation.
 
@@ -992,9 +1001,15 @@ class ForecastTracker:
             ``gated_blend``). Every other row gets ``NULL``/``NULL``. The
             upsert overwrites both along with the price, so a day's row
             always carries the gate decision that produced its price.
+        blend_meta : dict[str, Sequence[str]], optional
+            Model name -> the models that carried weight in it, written
+            sorted and comma-separated to ``blend_models`` (in practice only
+            on the published ``blend`` row). Every other row gets ``NULL``;
+            the upsert overwrites it with the price.
         """
         model_bounds = model_bounds or {}
         gate_meta = gate_meta or {}
+        blend_meta = blend_meta or {}
         try:
             now_iso = datetime.now(timezone.utc).isoformat()
             ts_iso = forecast_ts.isoformat() if isinstance(forecast_ts, datetime) else str(forecast_ts)
@@ -1020,13 +1035,17 @@ class ForecastTracker:
                     fell_back, admitted = meta
                     g_fallback = 1 if fell_back else 0
                     g_admitted = ",".join(sorted(str(m) for m in (admitted or ())))
+                b_models: Optional[str] = None
+                composition = blend_meta.get(name)
+                if composition is not None:
+                    b_models = ",".join(sorted({str(m) for m in composition}))
                 rows.append((symbol.upper(), name, horizon_days, ts_iso, price, lower, upper,
-                             now_iso, g_fallback, g_admitted))
+                             now_iso, g_fallback, g_admitted, b_models))
             if not rows:
                 return
             with self._lock:
                 conn = self._get_conn()
-                for sym, name, h, ts, price, lower, upper, rec, g_fb, g_adm in rows:
+                for sym, name, h, ts, price, lower, upper, rec, g_fb, g_adm, b_mod in rows:
                     updated = 0
                     if day is not None:
                         cur = conn.execute(
@@ -1037,13 +1056,14 @@ class ForecastTracker:
                                    forecast_ts    = ?,
                                    recorded_at    = ?,
                                    gate_fallback  = ?,
-                                   gate_admitted  = ?
+                                   gate_admitted  = ?,
+                                   blend_models   = ?
                                WHERE symbol       = ?
                                  AND model_name   = ?
                                  AND horizon_days = ?
                                  AND forecast_day = ?
                                  AND actual_price IS NULL""",
-                            (price, lower, upper, ts, rec, g_fb, g_adm, sym, name, h, day),
+                            (price, lower, upper, ts, rec, g_fb, g_adm, b_mod, sym, name, h, day),
                         )
                         updated = cur.rowcount or 0
                     if updated == 0:
@@ -1051,9 +1071,10 @@ class ForecastTracker:
                             """INSERT INTO forecast_errors
                                (symbol, model_name, horizon_days, forecast_ts,
                                 forecast_price, forecast_lower, forecast_upper,
-                                recorded_at, forecast_day, gate_fallback, gate_admitted)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                            (sym, name, h, ts, price, lower, upper, rec, day, g_fb, g_adm),
+                                recorded_at, forecast_day, gate_fallback, gate_admitted,
+                                blend_models)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (sym, name, h, ts, price, lower, upper, rec, day, g_fb, g_adm, b_mod),
                         )
                 conn.commit()
         except Exception as exc:

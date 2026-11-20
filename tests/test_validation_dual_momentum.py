@@ -238,3 +238,41 @@ def test_determinism():
     alloc_a = alloc_obj.decide(as_of, price_data=data)
     alloc_b = alloc_obj.decide(as_of, price_data=data)
     assert alloc_a == alloc_b, "Non-deterministic allocation detected"
+
+
+# ---------------------------------------------------------------------------
+# 7. Missing safe-asset history: no fabricated BIL months (2026-11 fix)
+# ---------------------------------------------------------------------------
+
+def test_backtest_without_safe_asset_data_makes_no_decisions(monkeypatch):
+    """A bear regime with NO BIL history anywhere (absent from price_data and
+    the provider fails) used to read BIL's 12M return as 0.0% and allocate
+    to BIL every month. Every decision is now unavailable, so the walk-forward
+    has no positions and no returns -- never a fabricated BIL record."""
+    import allocators.dual_momentum as dm_mod
+
+    def _fail(ticker, start, end):
+        raise RuntimeError(f"provider down for {ticker}")
+
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _fail)
+    data = _build_regime_data(n_days=500, spy_growth=-0.30, veu_growth=-0.25, bil_growth=0.03)
+    data.pop("BIL")
+    alloc_obj = DualMomentumAllocator(min_history_days=252)
+
+    result = alloc_obj.backtest(date(2000, 4, 1), _as_of_last(data), price_data=data)
+    assert result.empty, f"Expected no positions without safe-asset data, got:\n{result}"
+    decision = alloc_obj.decide_detailed(_as_of_last(data), price_data=data)
+    assert decision.available is False
+    assert decision.missing_tickers == ("BIL",)
+
+
+def test_bear_market_with_safe_asset_data_still_goes_defensive_in_backtest():
+    """The legitimate defensive outcome survives the fix: with real BIL data
+    the bear-regime walk-forward ends in BIL."""
+    data = _build_regime_data(n_days=500, spy_growth=-0.30, veu_growth=-0.25, bil_growth=0.03)
+    result = DualMomentumAllocator(min_history_days=252).backtest(
+        date(2000, 4, 1), _as_of_last(data), price_data=data
+    )
+    assert not result.empty
+    assert result["allocation"].iloc[-1] == "BIL(100%)"
+    assert result["cumulative_return"].notna().all()

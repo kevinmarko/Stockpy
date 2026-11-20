@@ -733,6 +733,16 @@ STALE_BARS_ATTR = "stale_last_bar_date"
 # synthetic gate. The pipeline reads this exact key -- do not rename it.
 PARTIAL_BAR_ATTR = "partial_last_bar_date"
 
+# ``DataFrame.attrs`` key ``data/market_data.py``'s FMP bars chain sets when it
+# replaced a FROZEN FMP daily frame (more than two completed NYSE sessions
+# behind) with a strictly fresher yfinance frame, WHOLE, for that one call.
+# The value is a dict: ``primary_source``, ``primary_last_bar_date``,
+# ``served_last_bar_date``. Such a frame is SERVED but NEVER written to
+# ``price_bars`` (keyed on (symbol, date)): it is on yfinance's adjustment
+# scale, so storing it next to FMP-scale rows would recreate the
+# old-scale/new-scale splice PR #1185 removed. ``_write_bars`` refuses it.
+SUBSTITUTED_BARS_ATTR = "stale_primary_substitute"
+
 # ``DataFrame.attrs`` key a bars provider sets to name the backend that actually
 # served the frame (``data/market_data.py`` sets ``FMPProvider.SOURCE`` /
 # ``YFinanceProvider.SOURCE``). Stored as ``price_bars.source``.
@@ -1207,6 +1217,17 @@ class HistoricalStore:
         WARNING is logged. A readonly store whose live fetch fails serves its
         stored rows under the same rule (never an empty frame while it holds
         history). A failed refresh of an in-progress bar alone is not stale.
+
+        Substituted frames
+        ------------------
+        When the provider's FMP bars chain found FMP's daily frame frozen and
+        served a strictly fresher yfinance frame whole instead
+        (``df.attrs[SUBSTITUTED_BARS_ATTR]``, see ``data/market_data.py``), the
+        store serves that one vendor's frame for the caller's whole window
+        (re-requested when the store's own request was a small top-up) and
+        writes NOTHING: no upsert, no drift/deep-scale-check repair, no
+        scale-check record. ``_write_bars`` refuses such a frame outright.
+        The stored FMP rows stay as they are until FMP serves fresh bars.
 
         Partial last bar
         ----------------
@@ -2203,6 +2224,36 @@ class HistoricalStore:
                 "_read_fundamentals_report_date(%s) failed: %s", symbol, exc,
             )
             return None
+
+    def read_fundamentals_row_as_of(
+        self, symbol: str, decision_date: str
+    ) -> Optional[Tuple[str, Optional[str], Optional[str]]]:
+        """``(as_of, report_date, raw_json)`` of the row that was current on
+        *decision_date* (``YYYY-MM-DD``): the newest ``fundamentals_history``
+        row whose ``as_of`` day is on or before it. ``None`` when no row was
+        cached by then.
+
+        Used by the point-in-time audit's ``as_of`` mode
+        (``validation/pit_fundamentals.py``). Compares the first 10 characters
+        of ``as_of`` so a timestamp-format row is judged by its day, the same
+        granularity as the decision date. Read-only; a DB error propagates so
+        the caller can report the audit as unverifiable rather than "no row".
+        """
+        with self._lock:
+            conn = self._get_conn()
+            row = conn.execute(
+                """
+                SELECT as_of, report_date, raw_json
+                FROM fundamentals_history
+                WHERE symbol = ? AND substr(as_of, 1, 10) <= ?
+                ORDER BY as_of DESC
+                LIMIT 1
+                """,
+                (symbol.upper(), str(decision_date)[:10]),
+            ).fetchone()
+        if row is None:
+            return None
+        return row[0], (row[1] or None), (row[2] or None)
 
     def get_pit_report_dates(
         self, symbol: str, *, source: str = "edgar", since: Optional[str] = None
@@ -4126,6 +4177,16 @@ class HistoricalStore:
                 symbol, lookback_days, now_et,
                 behind=topup_due, reason="the bars provider failed or returned no bars",
             )
+        if _is_substituted(raw_df):
+            # The primary vendor's frame is frozen and the chain substituted a
+            # fresher fallback frame whole. Serve it for this call, never
+            # store it, and skip the drift / deep scale checks (they compare
+            # against FMP-scale rows and would "repair" them onto the
+            # fallback's scale). No scale-check row is recorded.
+            return self._serve_substituted_bars(
+                symbol, raw_df, fetch_days, lookback_days, provider, now_et,
+                topup_due=topup_due,
+            )
 
         if max_date is not None:
             drift = self._adjustment_drift(symbol, raw_df)
@@ -4267,6 +4328,55 @@ class HistoricalStore:
         except Exception as exc:  # noqa: BLE001 - disclosure must never break a read
             logger.debug("_mark_if_partial(%s) failed: %s", symbol, exc)
         return df
+
+    def _serve_substituted_bars(
+        self,
+        symbol: str,
+        raw_df: pd.DataFrame,
+        fetch_days: int,
+        lookback_days: int,
+        provider,
+        now_et: datetime,
+        *,
+        topup_due: bool,
+    ) -> pd.DataFrame:
+        """Serve a substituted (``SUBSTITUTED_BARS_ATTR``) frame WITHOUT
+        writing it.
+
+        *raw_df* answered the store's own request (``fetch_days`` bars: a
+        small top-up window, or a cold-start backfill). When that is smaller
+        than the caller's window, the window is re-requested from the
+        provider (``lookback_days`` bars, trimmed to the calendar window, the
+        same fetch the readonly path makes) so the caller gets one vendor's
+        whole history, never a fallback tail on top of stored FMP rows. The
+        served frame is marked stale under the usual rule if it too leaves a
+        completed session missing. When the re-request fails or is no longer
+        a substitute, the stored rows are served under the normal stale rule.
+        """
+        info = raw_df.attrs.get(SUBSTITUTED_BARS_ATTR)
+        logger.info(
+            "HistoricalStore: %s served a substituted bars frame (%s); serving it "
+            "for this call only, NOT writing it to price_bars.",
+            symbol, info,
+        )
+        if int(fetch_days) >= int(lookback_days):
+            frame = raw_df
+        else:
+            frame = self._live_fetch(symbol, lookback_days, provider)
+        frame = _trim_to_lookback(frame, lookback_days)
+        if frame.empty or not _is_substituted(frame):
+            return self._serve_db_bars(
+                symbol, lookback_days, now_et,
+                behind=topup_due,
+                reason=(
+                    "the primary bars vendor's frame is frozen and the "
+                    "substitute frame could not be re-fetched for the full window"
+                ),
+            )
+        return self._mark_if_behind(
+            frame, symbol, now_et, behind=True,
+            reason="the substituted bars frame is also missing completed session(s)",
+        )
 
     def _mark_if_behind(
         self,
@@ -4507,6 +4617,14 @@ class HistoricalStore:
                 symbol,
             )
             return False
+        if _is_substituted(fresh):
+            logger.warning(
+                "HistoricalStore: adjustment re-backfill for %s was answered by a "
+                "substituted fallback frame (%s); it is never stored, so the "
+                "stored rows are kept.",
+                symbol, fresh.attrs.get(SUBSTITUTED_BARS_ATTR),
+            )
+            return False
         try:
             self._replace_all_bars(symbol, fresh, source=_bars_source_label(fresh, provider))
         except Exception as exc:  # noqa: BLE001 - dead-letter: keep the old rows
@@ -4542,9 +4660,12 @@ class HistoricalStore:
             if df is None or df.empty:
                 return pd.DataFrame(columns=_DF_COLUMNS)
             source = _attrs_source(df)
+            substituted = (getattr(df, "attrs", None) or {}).get(SUBSTITUTED_BARS_ATTR)
             out = self._normalize_shape(df)
             if source:
                 out.attrs[_BARS_SOURCE_ATTR] = source
+            if substituted:
+                out.attrs[SUBSTITUTED_BARS_ATTR] = substituted
             return out
         except Exception as exc:
             logger.warning(
@@ -4564,6 +4685,14 @@ class HistoricalStore:
     def _write_bars(
         self, symbol: str, df: pd.DataFrame, source: str, *, replace_all: bool
     ) -> None:
+        # The one write path for price_bars: a substituted fallback frame
+        # (SUBSTITUTED_BARS_ATTR) is on a different vendor's adjustment scale
+        # and must never be stored next to the primary's rows.
+        if _is_substituted(df):
+            raise ValueError(
+                f"refusing to store a substituted bars frame for {symbol} "
+                f"({df.attrs.get(SUBSTITUTED_BARS_ATTR)}) in price_bars"
+            )
         # fetched_at comes from the module clock seam (same instant as
         # datetime.now(timezone.utc) in production) so a test pinning
         # _now_et() also pins the stored fetch time the finality check reads.
@@ -4738,6 +4867,12 @@ def _trim_to_lookback(df: pd.DataFrame, lookback_days: int) -> pd.DataFrame:
     except (TypeError, ValueError) as exc:
         logger.debug("_trim_to_lookback: index not date-like (%s); returning untrimmed.", exc)
         return df
+
+
+def _is_substituted(df) -> bool:
+    """True when *df* is a substituted fallback frame (``SUBSTITUTED_BARS_ATTR``)."""
+    attrs = getattr(df, "attrs", None) or {}
+    return bool(isinstance(attrs, dict) and attrs.get(SUBSTITUTED_BARS_ATTR))
 
 
 def _attrs_source(df) -> Optional[str]:

@@ -3237,3 +3237,39 @@ parameter changed.
 Exact JSON: `{"sortino_drawdown": {"deployable": true, "pbo": 0.06666666666666667, "dsr": 0.9737454929513651,
 "sharpe": 0.662083310586276, "max_drawdown": 0.1709900801237862, "universe_coverage_pct": 1.0,
 "universe_coverage_ok": true}}`. No verdict flip.
+
+## 2026-11-20 — `paper_rules_*`: point-in-time validation of the `main_pipeline` paper rules and the HMM regime gate (PENDING real runs)
+
+> **TODO: no numbers yet.** PR C adds the replay and registers the variants; the real runs are
+> scheduled by the operator (`.claude/regime_adaptive_pr_c_pit_validation_task.md`). Fill this
+> entry and the Backtest Validation section of `docs/signals/regime_multiplier.md` together.
+
+**What was added.** There was no backtest of the `main_pipeline` paper rules, and the HMM regime gate
+had never been validated (`_reconstruct_macro_regime_series` skips the HMM). PR C adds a
+point-in-time HMM series (`validation/pit_hmm_regime.py`) and a position-level replay of
+`_execute_broker_orders` (`validation/paper_rules_replay.py`) on the real `SignalAggregator` score
+panel `signal_replay_balanced_blend` already replays (now computed once per run). Six
+pre-registered variants, one family:
+`paper_rules_v0_hmm_raw`, `paper_rules_v1_hmm_calibrated`, `paper_rules_v2_caps`,
+`paper_rules_v3_caps_stop`, `paper_rules_v3r_raw_caps_stop` (V0's raw HMM + PR B's caps and stop,
+which the operator can enable without the calibration flag), `paper_rules_naive_sma200_vix`,
+`paper_rules_no_regime`, and `paper_rules_family` (all seven as trials, `n_trials = 7`: its PBO/DSR
+is the multiple-testing-honest verdict; each variant's own DSR is single-trial). Costs: `TieredCostModel` per fill inside the
+replay; trials declare `turnover = 0.0` so the harness adds no second cost. V1's (T, k) is chosen
+before any return is seen, by the monotonicity of the forward 20-session SPY max drawdown across
+risk-score buckets on pre-2025 data (>= 3 buckets of >= 30 readings, Kendall tau >= 0.8). If no
+cell passes, V1/V2/V3 run with the flag's shipped defaults (T = 1, k = 1, w = 0.5) and
+`calibration_test.passed = false` is recorded: the family still completes, and the write-up must say
+the calibrated score was not shown to be monotone with forward drawdowns. The diagnostics count the
+five searched-but-unused cells as trials too (`effective_trials = 12`) and report every variant's
+12-trial DSR; a single-variant entry's `deployable` is not authoritative. FRED inputs are
+lagged one session (lag 0 / 2 sensitivity reported). Survivorship: today's capped S&P 500 slice
+back to 2005, long-only, inflates absolute results (NONE most). Thresholds unchanged.
+
+**Smoke run only (2026-11-20, plumbing, not evidence):** V0 and V1 on 5 tickers + SPY over
+2023-01..2025-11 ran end to end through `run_validations`. Its numbers are not recorded here on
+purpose.
+
+TODO after the real runs: the per-variant and family PBO / DSR / Sharpe / MaxDD table, the
+calibration grid, the deltas against V0, the window results, and the verdict (HMM vs N; honest
+FAIL if every variant fails).

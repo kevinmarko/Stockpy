@@ -741,6 +741,23 @@ def _isolate_pit_feature_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_pat
     monkeypatch.setattr(_pit_store, "_CACHE_DIR", tmp_path / "isolated_pit_feature_cache")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_sneqr_companyfacts_cache_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Point the live SNEQR EDGAR companyfacts cache
+    (``data/sneqr_live_quality_facts.py``, default
+    ``settings.LOCAL_DATA_ROOT / "edgar_companyfacts_cache"``) at a per-test
+    temp dir. ``ProcessingEngine.calculate_fundamental_metrics`` reaches it
+    whenever a test turns ``SNEQR_LIVE_QUALITY_FACTS_ENABLED`` on; without
+    this a test could read a stale real entry (or a previous test's fake one)
+    instead of its own mocked EDGAR facts, or write fixture facts into the
+    operator's cache. A test that sets its own override still wins (its
+    monkeypatch runs after this one).
+    """
+    import data.sneqr_live_quality_facts as _sneqr_live
+
+    monkeypatch.setattr(_sneqr_live, "_cache_dir_override", tmp_path / "isolated_sneqr_companyfacts_cache")
+
+
 def _redirect_default_db_url(module, isolated_url: str):
     """A ``resolve_database_url`` replacement for ``module`` that returns
     ``isolated_url`` only while the configured URL is still the real default.

@@ -6,10 +6,11 @@
 **Regime gate:** Always active (no `is_active_in_regime` override — accrual quality and
 gross profitability are not regime-conditional the way e.g. `rsi2_mean_reversion`'s
 short-term mean reversion edge is)
-**Pilot:** — (no Pilot yet; the module is currently **dormant** — see "Data Availability
-Gap" below — a Pilot entry is deferred to the follow-up task that wires real
-accrual/gross-profitability inputs into the live pipeline, matching `lgbm_ranker`'s
-"dormant, no Pilot yet" convention)
+**Live inputs:** opt-in, default **off** — `settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`
+(see "Live Inputs" below). With the flag off (the default) the module is dormant and
+scores a neutral 0.
+**Pilot:** — (no Pilot yet; dormant while the live-input flag is off, matching
+`lgbm_ranker`'s "dormant, no Pilot yet" convention)
 
 ---
 
@@ -71,8 +72,12 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
      present; missing → log a `WARNING`, leave `context.sector_quality_ranks` empty,
      never raise.
    - Guards on the two raw input columns, `accrual_ratio` and `gross_profitability`,
-     being present in `universe_df` (see "Data Availability Gap" below — as of this
-     module's introduction, neither is populated anywhere upstream).
+     being present in `universe_df` (written live only when
+     `SNEQR_LIVE_QUALITY_FACTS_ENABLED` is on — see "Live Inputs" below). The
+     `WARNING` says which case applies: flag off → "not wired"; flag on but columns
+     absent → the frame was not built by `calculate_fundamental_metrics()`; columns
+     present but NaN for every ticker → "NaN for all N tickers" (a `DEBUG` line instead
+     when the flag is off, because the offline replays call this once per date).
    - **Thin-sector exclusion**: any sector with fewer than `MIN_SECTOR_SIZE` (5) names
      this cycle is excluded from ranking entirely — its tickers never receive a rank.
    - For the remaining eligible tickers, both raw inputs are z-scored **within sector**
@@ -112,16 +117,55 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
 |---|---|
 | `Symbol` column missing from `universe_df` | `pre_compute` logs a `WARNING`, leaves `context.sector_quality_ranks` empty, returns. Never raises. |
 | No sector column (`sector` or `Sector`) present | Same — `WARNING`, empty ranks, no raise. |
-| `accrual_ratio` / `gross_profitability` columns missing from `universe_df` | Same — `WARNING`, empty ranks. **This is the current, verified state of the live pipeline** — see "Data Availability Gap" below. |
+| `accrual_ratio` / `gross_profitability` columns missing from `universe_df` | Same — `WARNING`, empty ranks. The live pipeline's state while `SNEQR_LIVE_QUALITY_FACTS_ENABLED` is off (the default); the warning says so. |
+| Flag on, EDGAR has no usable facts for a ticker (no CIK, fetch failed, no common twelve-month period, no `Assets`) | That ticker's inputs are NaN and it is excluded from the rank (never fabricated). All tickers NaN → a `WARNING` saying so, empty ranks. |
 | Thin sector (< `MIN_SECTOR_SIZE` = 5 names this cycle) | That sector's tickers are excluded from ranking entirely — never force-ranked against too small a peer group. Documented, tested failure mode (`tests/test_sector_quality_rank.py::test_thin_sector_excluded_from_ranking`). |
 | A ticker's both raw inputs are `NaN` (present column, missing value) | Its composite z-score is `NaN` (skipna mean over an all-NaN row is `NaN`, not a fabricated 0); excluded from the rank by `unit_rank`'s NaN handling (and not counted in the sector's N). |
 | Ticker not present in `context.sector_quality_ranks` at `compute()` time | Neutral score (0.0), zero confidence, `WARNING:`-prefixed explanation — never a `KeyError`. |
-| Fundamentals staleness | `accrual_ratio`/`gross_profitability` would, once wired, be as fresh as `settings.FUNDAMENTALS_REFRESH_DAYS` (default 1 day) allows via `HistoricalStore.get_fundamentals()`'s caching — this module does not itself refresh data, it only consumes whatever is already in `universe_df` for the cycle. |
+| Fundamentals staleness | With the flag on, the inputs are as fresh as the 24 h companyfacts cache (`data/sneqr_live_quality_facts.py::CACHE_TTL_SECONDS`) and the latest SEC filing allow; there is no maximum age on the latest filing itself (same as the backfill's `merge_asof`). This module does not refresh data, it only consumes `universe_df`. |
 | Sector misclassification | The sector field is whatever `FundamentalDataDTO.sector` (sourced from the fundamentals provider, e.g. yfinance's `info["sector"]`) reports; a misclassified ticker is ranked against the wrong peer group. No independent sector-taxonomy validation is performed here — this is an inherited data-quality risk shared with every other sector-aware module in this codebase (e.g. `sector_heat_factor`, `sector_selection`). |
 
 ---
 
-## Data Availability Gap (read before enabling in production)
+## Live Inputs (opt-in, default off — 2026-11)
+
+`settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED` (bool, default `False`, GUI-writable like
+`SIGNAL_WEIGHTS`, not a `DANGEROUS_KEYS` member) wires both raw inputs into the live
+cycle universe:
+
+- **Where:** `processing_engine.ProcessingEngine.calculate_fundamental_metrics()` →
+  `_attach_live_sneqr_quality_inputs()` → `data/sneqr_live_quality_facts.py::live_sneqr_quality_inputs()`.
+  This method is where both live callers (`ProcessingStep` and
+  `pipeline/advisory_inputs.py`) build the per-ticker fundamentals that feed
+  `global_registry.run_pre_compute()`, next to the multifactor inputs.
+- **Math:** `data/sneqr_quality_facts.py::sneqr_quality_ratios_asof()` — the same function
+  the Forecast Backfill and the validation harness use (one implementation).
+- **Point-in-time rule:** only XBRL points whose SEC **`filed`** date is on or before the
+  cycle's as-of date (today's America/New_York date, `live_as_of_date()`) are read —
+  the filing date, never the period end. A cached payload that already holds a later
+  filing cannot leak it. Pinned by the perturbation test
+  `tests/test_sneqr_live_quality_facts.py::test_perturbing_facts_filed_after_as_of_is_bit_identical`
+  (with two non-vacuity checks).
+- **Cache:** one `<TICKER>.json` per ticker under
+  `settings.LOCAL_DATA_ROOT/edgar_companyfacts_cache`, reused for 24 h, holding only the
+  nine us-gaap tags the ratios read (`SNEQR_US_GAAP_CONCEPTS`; kilobytes, not the
+  multi-MB payload). Atomic writes (temp file + `os.replace`). A corrupt, malformed or
+  future-dated file is a miss (re-fetched); a failed fetch is not cached.
+- **EDGAR traffic:** through `data/edgar_fundamentals.py` only (the shared throttle,
+  breaker and 10 s timeout). A warm cache makes **zero** requests per cycle (keyed by
+  ticker, so no CIK lookup either). A cold cache makes one `company_tickers.json` request
+  per process plus one companyfacts request per ticker, so about one request per
+  ticker per day. Cache misses are fetched only within
+  `PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE` (its own clock); the rest stay NaN that
+  cycle and are fetched later.
+- **Failures:** per ticker (no CIK, failed fetch, bad cache, an exception in the math) →
+  NaN for that ticker, logged; the others and the cycle continue.
+- **Trading behavior:** with the flag on, SNEQR scores ranked tickers in [−1, +1] ×
+  weight 15 instead of a neutral 0, so advisory scores, the execution queue and paper
+  orders change. With the flag off nothing changes (no EDGAR call, no new columns —
+  `tests/test_sneqr_live_quality_facts.py::test_flag_off_output_unchanged_and_no_edgar_call`).
+
+## Data Availability Gap (history; still the state with the flag off)
 
 As of this module's introduction, **neither raw input (`accrual_ratio`,
 `gross_profitability`) is populated anywhere in this codebase's live per-cycle data
@@ -204,9 +248,9 @@ minutes) that was out of scope for this pass. See
   quality dimension — SNEQR can validate or contradict a Graham "cheap" signal by
   showing whether the cheapness is backed by genuine earnings quality or is a value
   trap (low accrual quality / weak gross profitability).
-- Until the Data Availability Gap above is closed, this module contributes `0.0` to
-  every cycle, so no live interaction with any other module actually occurs today —
-  this section describes the intended interaction once real data is wired in.
+- While `SNEQR_LIVE_QUALITY_FACTS_ENABLED` is off (the default), this module
+  contributes `0.0` to every cycle, so no live interaction with any other module
+  occurs — this section describes the interaction once the flag is on.
 
 ---
 

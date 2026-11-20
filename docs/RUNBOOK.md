@@ -613,6 +613,19 @@ advisory mode this is surfaced as a macro-regime indicator only.
 SELL signals are never blocked by the HMM gate. Do not override unless you have high
 conviction the HMM is wrong AND documented reasoning.
 
+**Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default off).** When on, the HMM value
+behind this gate, the sizing multiplier, the RISK ON downgrade and the RECESSION kill-switch
+agreement is the calibrated measure, not the raw P(bull): mean-labelled states, tempered and
+k-session-averaged filtered posteriors, and `risk_on = 1 - (HMM_SIDEWAYS_RISK_WEIGHT*P(sideways) +
+P(bear))`, with today's partial bar dropped. To compare it with the raw value, read
+`OUTPUT_DIR/hmm_regime_calibration.json` (`raw_risk_on_probability` vs `risk_on_probability`,
+`labels_ambiguous`, `fit_id`) or the daemon log line `HMM regime calibration: raw P(bull)=...`.
+`state_snapshot.json`'s `hmm_risk_on_probability` shows the calibrated value while the flag is on.
+`risk_on_probability: null` with `labels_ambiguous: true` means new entries are sized at 0 while
+the gate itself passes. **Rollback:** set `HMM_REGIME_CALIBRATION_ENABLED=False` (Settings ->
+Feature Flags; typed confirmation). The next cycle reads the raw value again. The rest of the
+detail is in `docs/regime_model_tuning_guide.md` ("Calibrated regime measure (opt-in)").
+
 ---
 
 ### 3.7 "GJR-GARCH failed to converge" Warning
@@ -1020,6 +1033,61 @@ regression (`docs/known_issues/fred_macro_snapshot_oldest_observation_2026_11.md
 the HMM-agreement levels are settings (`KILLSWITCH_VIX_THRESHOLD_AGREED`,
 `KILLSWITCH_SAHM_THRESHOLD_AGREED`), and the base VIX > 30 / Sahm ≥ 0.5 levels are in
 `dto_models.MacroEconomicDTO.killSwitch`.
+
+### 3.19 Paper entry discipline and the ATR stop (main_pipeline only)
+
+Three paper-ledger settings (2026-11-20, `execution/paper_entry_rules.py`, detail in
+`docs/architecture/execution.md`). All three default to 0 = off, which is the behavior before
+they existed. They change which `main_pipeline` paper orders go, never their size, and never touch
+the Robinhood queue. Each is a `DANGEROUS_KEYS` member (typed confirmation in the Feature Flags
+screen).
+
+| Setting | Off | Recommended start | What it does |
+|---|---|---|---|
+| `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` | 0 | 3 | At most N `main_pipeline` BUY fills per US/Eastern day, best `Kelly Target` first |
+| `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` | 0 | 2 | At most N open `main_pipeline` positions per dashboard sector (unknown sector = one capped `UNKNOWN` bucket) |
+| `PAPER_PIPELINE_ATR_STOP_MULTIPLE` | 0.0 | 2.5 | Full close when price ≤ entry − m × ATR(14), `close_reason=stop_atr` |
+| `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` | 5 (read only while the stop is on) | 5 | No new BUY of a symbol for N ET days after its ATR-stop close |
+
+The recommended values were chosen up front as conventional choices, **not** fitted to the 26
+closed trades and **not yet validated**. The point-in-time replay (plan PR C, variants V2/V3)
+is what should confirm or replace them. Report measured outcomes only.
+
+**Turn on** (paper only): set each value in the Feature Flags screen (or the runtime flags
+store), then restart the daemon or wait for the next wake if `RUNTIME_FLAGS_REFRESH_ENABLED`.
+If a value is set in both `.env` and the runtime flags store, the store wins, so change it there
+(or clear the override) when rolling back.
+
+Ties in `Kelly Target` (always the case at cold start, when the probe sizes every BUY) are
+broken by a daily hash of the ET date and symbol, not alphabetically and never by score.
+
+**What to look for in the daemon log each market-hours cycle:**
+- `Entry discipline on: daily cap=3 (filled today=…, remaining=…), sector cap=2.`
+- `Entry discipline withheld BUYs this cycle: daily_entry_cap=…, sector_cap=…` when something was
+  skipped. `entry_count_unavailable=…` means the paper ledger count could not be read and **no**
+  BUYs went out that cycle (fail closed). Exits still run. Check the DB (`§3.11`) if it repeats.
+  `stop_cooldown_unavailable=…` is the same for the stop history read. `entry_rules_error=…`
+  means a rule raised (see the WARNING above it): no BUYs, exits still run.
+  `stop_reentry_cooldown=…` counts BUYs withheld because the symbol was stopped out recently.
+- `ATR stop: SYM price … <= stop … (entry … - 2.50 x ATR … [entry_snapshot|dashboard]), closing.`
+- `ATR stop not evaluated for SYM: atr_unavailable|price_unavailable|not_in_dashboard|entry_price_unavailable|implausible_price_ratio`
+  is a WARNING that the symbol has no stop this cycle. RISK REDUCE still closes it.
+  `implausible_price_ratio` means price / entry is below 0.5 or above 2.0, most likely an
+  unadjusted split or a bad quote: check the symbol before trusting either number.
+- `ATR stop could not be evaluated (…). No stops this cycle.` means the stop code itself failed.
+
+**Notes:** a BUY the risk gate or broker rejects does not use up a daily slot. Positions opened
+before 2026-11-20 have no entry-time ATR recorded, so their stop uses the current ATR, which moves
+with volatility. Stops fire only during regular US hours, like every pipeline paper order, so a
+gap below the stop overnight is closed at the next open-hours cycle at the market price. The
+trigger reads the dashboard `Price`, while the fill uses a fresh FMP quote, so the exit price
+can differ from the price that tripped the stop.
+
+**Rollback:** set the value back to 0 (or delete the runtime flags override). Turning the
+stop off also turns the re-entry cooldown off. That restores the
+old behavior on the next cycle that reads settings. No data migration is involved. The only
+persistent trace is the extra `atr_at_entry` key in new entry snapshots and `stop_atr` close
+reasons in `paper_closed_trades`, both harmless when the rules are off.
 
 ---
 

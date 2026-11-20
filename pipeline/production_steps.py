@@ -1466,17 +1466,27 @@ class ForecastingStep(PipelineStep):
         if callable(_pop_guard_stats):
             try:
                 _guard_stats = _pop_guard_stats()
-                if any(not k.startswith("gate_") and v for k, v in _guard_stats.items()):
+                if any(not k.startswith(("gate_", "blend_excluded_")) and v
+                       for k, v in _guard_stats.items()):
                     telemetry.info(
                         "Forecast guards this cycle: %d clamped, %d input-price drops, "
-                        "%d symbol-horizons with every model dropped, %d symbols with no "
-                        "GARCH sigma (clamp skipped), %d symbols with no price history "
+                        "%d symbol-horizons with every model dropped, %d symbols clamped "
+                        "on realized sigma (no GARCH sigma), %d symbols with no sigma at "
+                        "all (clamp skipped), %d symbols with no price history "
                         "(input check skipped).",
                         _guard_stats.get("dropped_clamp", 0),
                         _guard_stats.get("dropped_input_price", 0),
                         _guard_stats.get("all_dropped_horizons", 0),
+                        _guard_stats.get("sigma_realized_fallback", 0),
                         _guard_stats.get("sigma_unavailable", 0),
                         _guard_stats.get("no_reference_close", 0),
+                    )
+                if _guard_stats.get("blend_excluded_cnn_lstm", 0):
+                    telemetry.info(
+                        "Forecast blend this cycle: CNN-LSTM kept out of the published "
+                        "blend for %d symbol-horizons (not admitted by the F3 naive gate; "
+                        "its raw forecasts are still recorded for scoring).",
+                        _guard_stats.get("blend_excluded_cnn_lstm", 0),
                     )
                 _gate_total = (_guard_stats.get("gate_naive_horizons", 0)
                                + _guard_stats.get("gate_admitted_horizons", 0))
@@ -3465,21 +3475,41 @@ class StrategyEvalStep(PipelineStep):
                     risky_assets=list(settings.DUAL_MOMENTUM_RISKY_ASSETS),
                     safe_asset=settings.DUAL_MOMENTUM_SAFE_ASSET,
                 )
-                dm_alloc = dm.decide(
+                # ctx.tech_raw holds the universe plus SPY; the allocator
+                # fetches the proxies it lacks (VEU, the safe asset) through
+                # the provider. "Unavailable" (missing data) is NOT the
+                # safe-asset decision: no Kelly zeroing, and the signal
+                # column says "unavailable", never the safe asset's ticker.
+                dm_decision = dm.decide_detailed(
                     as_of_date=datetime.now(timezone.utc).date(),
                     price_data=ctx.tech_raw,
                 )
-                dm_winner = next(iter(dm_alloc))
-                telemetry.info(f"Dual Momentum decision: {dm_winner} ({dm_alloc})")
-                if dm_winner == settings.DUAL_MOMENTUM_SAFE_ASSET:
-                    risky_set = set(settings.DUAL_MOMENTUM_RISKY_ASSETS)
-                    mask = ctx.dashboard_df["Symbol"].isin(risky_set)
-                    ctx.dashboard_df.loc[mask, "Kelly Target"] = 0.0
-                    telemetry.info(
-                        f"Dual Momentum: safe-asset regime. Kelly Target zeroed for "
-                        f"{list(risky_set & set(ctx.dashboard_df['Symbol'].tolist()))}"
+                if not dm_decision.available or not dm_decision.allocation:
+                    telemetry.warning(
+                        f"Dual Momentum unavailable: {dm_decision.reason}. Overlay "
+                        f"skipped (no Kelly Target zeroing)."
                     )
-                ctx.dashboard_df["DualMomentum_Signal"] = dm_winner
+                    ctx.context_extras["dual_momentum_unavailable"] = {
+                        "reason": dm_decision.reason,
+                        "missing_tickers": list(dm_decision.missing_tickers),
+                    }
+                    ctx.dashboard_df["DualMomentum_Signal"] = "unavailable"
+                else:
+                    dm_alloc = dm_decision.allocation
+                    dm_winner = next(iter(dm_alloc))
+                    telemetry.info(
+                        f"Dual Momentum decision: {dm_winner} ({dm_alloc}; "
+                        f"{dm_decision.reason})"
+                    )
+                    if dm_winner == settings.DUAL_MOMENTUM_SAFE_ASSET:
+                        risky_set = set(settings.DUAL_MOMENTUM_RISKY_ASSETS)
+                        mask = ctx.dashboard_df["Symbol"].isin(risky_set)
+                        ctx.dashboard_df.loc[mask, "Kelly Target"] = 0.0
+                        telemetry.info(
+                            f"Dual Momentum: safe-asset regime. Kelly Target zeroed for "
+                            f"{list(risky_set & set(ctx.dashboard_df['Symbol'].tolist()))}"
+                        )
+                    ctx.dashboard_df["DualMomentum_Signal"] = dm_winner
             except Exception as dm_err:
                 telemetry.warning(f"Dual Momentum Overlay failed (non-critical): {dm_err}")
                 ctx.dashboard_df["DualMomentum_Signal"] = "N/A"

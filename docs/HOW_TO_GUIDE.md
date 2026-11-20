@@ -774,14 +774,24 @@ A backtest is honest only if it used fundamentals the market could already see o
 **Data integrity** card on Mission Control counts the cached fundamentals rows per symbol. Rows with
 a report date can be checked; undated rows cannot.
 
-To audit one symbol, enter it with a decision date (YYYY-MM-DD) and press **Check**:
+To audit one symbol, pick which cached row to check, enter the symbol with a decision date
+(YYYY-MM-DD) and press **Check**:
 
-- **PASS**: the newest cached row's report date is on or before that day.
+- **Newest row** (the default) checks the latest cached row. For a past decision date that row
+  usually carries a later report, so it can FAIL even when the data held back then was fine.
+- **Row on that date** checks the row that was current on the decision date: the newest row cached
+  on or before it. Rows cached later never affect this answer. A FAIL here means a row the
+  platform already held on that day carried a report dated after it, which is a real data problem.
+
+The result names the row it checked ("checked the row cached on …"). Verdicts:
+
+- **PASS**: that row's report date is on or before the decision date.
 - **FAIL — lookahead**: the report came out after that day, so using it then would be lookahead.
-- **Can't verify** (UNVERIFIABLE): there is no cached row or no report date to compare. This is
-  not a pass.
+- **Can't verify** (UNVERIFIABLE): there is no cached row (in "Row on that date": none cached on
+  or before that day) or no report date to compare. This is not a pass.
 
-The audit is offline: it reads only what is already cached and fetches nothing.
+The audit is offline: it reads only what is already cached and fetches nothing. The MCP tool
+`run_pit_audit` takes the same choice (`mode="latest"` or `mode="as_of"`).
 
 ### Agentic holdings (Agent tab)
 

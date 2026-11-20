@@ -60,6 +60,7 @@ One forecasting service that:
 - `forecast_alignment`: a missing or fallback forecast scores **0 (neutral)**, not −10. This is the one intentional score change here. Before merging, I diff one cycle's actions to show which symbols move.
 
 ### F3: Naive gate in the blend (shadow first, then switch)
+*(Status, 2026-11-20: CNN-LSTM is gated out of the PUBLISHED blend until F3 admits it for that symbol and horizon, in both flag states (branch `forecast-cnn-blend-exclusion`; `.claude/forecast_cnn_blend_exclusion_2026_11_walkthrough.md`). It still trains and is still scored. The F2 clamp also falls back to realized σ when no GARCH σ exists, and `blend` rows record `blend_models`. The flag itself is still off, pending the shadow review.)*
 - **Gate rule:** a model enters the blend for a horizon only if it beats naive on rolling horizon-matched median |log error| by ≥ 0.5% relative, with n ≥ 60 daily scored observations (after F1's dedup). Weights among admitted models are inverse log-error.
 - If the gate admits nothing, **publish naive (the last close)** and say so in the column/metadata, instead of a blend of losers.
 - **Shadow mode:** for 2 weeks the gated blend is recorded as `gated_blend` next to the live `blend`, without driving decisions. Then I show you the side-by-side skill and flip `FORECAST_NAIVE_GATE_ENABLED` on. Default off → on only after your review of the shadow numbers.
