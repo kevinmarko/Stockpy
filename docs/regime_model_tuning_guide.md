@@ -121,8 +121,11 @@ cycle also writes an `unavailable` record, so the file is never silently stale. 
 **Limits (disclosed).**
 
 - With the flag on, `state_snapshot.json`'s `hmm_risk_on_probability` shows the **calibrated**
-  value. The raw value is only in the sidecar and the log. A snapshot field for the raw value
-  needs `pipeline/production_steps.py` and is a follow-up.
+  value, and the snapshot also carries `hmm_raw_risk_on_probability` (the raw P(bull), `null` when
+  the HMM gave no reading, never 0.0) and `hmm_data_as_of` (the calibrated session date). Both
+  keys are written only with the flag on, so a flag-off snapshot is unchanged. The DTO carries
+  them as `hmm_calibration_enabled` / `hmm_raw_risk_on_probability` / `hmm_data_as_of`
+  (`macro_engine.hmm_calibration_dto_kwargs`, used by both DTO builders).
 - **Ambiguous labels -> `None`.** The sizing multiplier becomes NaN, so new entries are sized at 0
   (fail closed). The RISK ON downgrade and the kill-switch agreement don't fire on `None`. **The
   risk gate's `hmm_regime` check passes on `None`** (its existing "HMM unavailable - skipping"
@@ -136,10 +139,11 @@ cycle also writes an `unavailable` record, so the file is never silently stale. 
 - **Non-finite inputs never read as full size.** A NaN or ±inf feature, posterior or score raises
   inside the detector, and macro_engine turns that into `None`. Without this check,
   `clip(nan, 0, 1)` reads as risk 0, which is risk-on 1.0.
-- **`hmm_data_as_of` still reports the SPY bar.** It is the field
-  `pipeline/advisory_inputs.py` puts on the DTO (used by the agentic preflight staleness check).
-  The calibrated value's own date is `calibrated_as_of` (result and sidecar). Switching
-  `hmm_data_as_of` to it is a follow-up.
+- **`hmm_data_as_of` follows the calibrated session.** With the flag on, the DTO's
+  `hmm_data_as_of` (read by the regime explainer and the agentic preflight staleness check) is
+  `calibrated_as_of`, which can be a day older than the last SPY bar because FRED VIX lags. When the
+  calibrated path produced no date (no reading, or an error) it is `None` (unknown), never the SPY
+  bar date. With the flag off it is still the SPY last-bar date.
 - **Transitive merging can collapse a gradient.** States A~B and B~C merge even when A and C are
   more than a tolerance apart. A smooth run of near-tied calm-to-stress states can therefore
   become one tier, which gives `single_tier` (`None`, size 0) rather than a split.

@@ -1565,6 +1565,9 @@ def _write_state_snapshot(
     macro_fabricated_keys: Optional[Any] = None,
     macro_data_unavailable: Optional[bool] = None,
     input_coverage: Optional[dict] = None,
+    hmm_calibration_enabled: bool = False,
+    hmm_raw_risk_on_probability: Optional[float] = None,
+    hmm_data_as_of: Optional[str] = None,
 ) -> None:
     """Persist a JSON state snapshot to OUTPUT_DIR/state_snapshot.json.
 
@@ -1597,6 +1600,14 @@ def _write_state_snapshot(
     consulted (it is only ever present in tests), then ``None`` / ``"UNKNOWN"``.
     ``sahm_rule`` is ``None`` (never the 0.0 fallback) when the caller knows the
     Sahm reading fell back.
+
+    ``hmm_calibration_enabled`` / ``hmm_raw_risk_on_probability`` /
+    ``hmm_data_as_of`` come from the live DTO when
+    ``HMM_REGIME_CALIBRATION_ENABLED`` was on for the cycle
+    (``macro_engine.hmm_calibration_dto_kwargs``): ``hmm_risk_on_probability``
+    is then the calibrated measure, and the snapshot adds the raw P(bull) and
+    the calibrated session date beside it. When ``hmm_calibration_enabled`` is
+    not True neither key is written (flag-off snapshot unchanged).
 
     ``macro_fabricated_keys`` is ``DataEngine.last_macro_raw_fabricated_keys``:
     a ``VIXCLS``/``T10Y2Y``/``BAMLH0A0HYM2`` value the data engine substituted
@@ -1943,6 +1954,18 @@ def _write_state_snapshot(
             "input_coverage": input_coverage if isinstance(input_coverage, dict) else None,
             "signals": signals,
         }
+        # HMM_REGIME_CALIBRATION_ENABLED (passed by the caller from the live
+        # DTO): hmm_risk_on_probability above is the calibrated measure, so
+        # the raw P(bull) and the calibrated session date are published beside
+        # it (null when unavailable, never 0.0 / a guessed date). With the flag
+        # off neither key is written: the snapshot is exactly as before.
+        if hmm_calibration_enabled is True:
+            snapshot["hmm_raw_risk_on_probability"] = _safe_float_or_none(
+                hmm_raw_risk_on_probability
+            )
+            snapshot["hmm_data_as_of"] = (
+                str(hmm_data_as_of) if hmm_data_as_of else None
+            )
         # Atomic write-then-rename (2026-07 fix; mirrors execution/kill_switch.py's
         # activate() and desktop/orchestrator_daemon.py's _write_daemon_file):
         # a bare write_text() truncates on open, so a process killed mid-write

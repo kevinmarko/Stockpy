@@ -602,7 +602,9 @@ class MacroEconomicDTO(BaseDTO):
                  data_unavailable: bool = False,
                  sahm_used_fallback: Optional[bool] = None,
                  hmm_data_as_of: Optional[str] = None,
-                 macro_data_as_of: Optional[Dict[str, Optional[str]]] = None):
+                 macro_data_as_of: Optional[Dict[str, Optional[str]]] = None,
+                 hmm_raw_risk_on_probability: Optional[float] = None,
+                 hmm_calibration_enabled: bool = False):
         self.date = date if date is not None else datetime.now()
         self.sahm_rule_indicator = sahm_rule_indicator
         self.yield_curve: float = self._to_float(yield_curve_10y_2y) # Yield spread (Negative = Inverted)
@@ -646,7 +648,9 @@ class MacroEconomicDTO(BaseDTO):
         # hmm_risk_on_probability -- the reading's DATA as-of, as opposed to
         # ``date`` (when this DTO was built). None when no SPY history was
         # available or the caller did not say (never a guessed "today"). Set
-        # by pipeline/advisory_inputs.py::build_macro_dto; read by the regime
+        # by pipeline/advisory_inputs.py::build_macro_dto (with
+        # HMM_REGIME_CALIBRATION_ENABLED: the calibrated session date instead,
+        # see hmm_calibration_enabled below); read by the regime
         # explainer and the agentic preflight's staleness veto. Not read by
         # killSwitch/market_regime.
         self.hmm_data_as_of: Optional[str] = (
@@ -659,6 +663,18 @@ class MacroEconomicDTO(BaseDTO):
         self.macro_data_as_of: Optional[Dict[str, Optional[str]]] = (
             {str(k): (str(v) if v else None) for k, v in macro_data_as_of.items()}
             if isinstance(macro_data_as_of, dict) else None
+        )
+        # Reporting-only (HMM_REGIME_CALIBRATION_ENABLED): True when
+        # hmm_risk_on_probability is the calibrated measure rather than the
+        # raw P(bull); hmm_raw_risk_on_probability then keeps the raw value
+        # (None when there was none -- never 0.0) and hmm_data_as_of is the
+        # calibrated session date. Set via
+        # macro_engine.hmm_calibration_dto_kwargs; read by the state snapshot
+        # writer. Not read by killSwitch/market_regime or any sizing/gate code.
+        self.hmm_calibration_enabled: bool = bool(hmm_calibration_enabled)
+        self.hmm_raw_risk_on_probability: Optional[float] = (
+            self._to_float(hmm_raw_risk_on_probability, None)
+            if hmm_raw_risk_on_probability is not None else None
         )
 
     @property

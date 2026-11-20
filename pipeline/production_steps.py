@@ -1047,7 +1047,7 @@ class MacroStep(PipelineStep):
     def run(self, ctx: RunContext) -> None:
         """Compute the macro regime DTO onto ``ctx.macro_dto``."""
         from main_orchestrator import MacroEngine, MacroEconomicDTO
-        from macro_engine import macro_killswitch_data_unavailable
+        from macro_engine import hmm_calibration_dto_kwargs, macro_killswitch_data_unavailable
 
         if ctx.progress is not None:
             ctx.progress.start_stage("macro_volatility", symbols_total=len(ctx.symbols))
@@ -1087,6 +1087,10 @@ class MacroStep(PipelineStep):
 
         # Synthetic-data cycle: same computation, but no macro_history upsert
         # and no change to the warm detector's fit (pipeline/synthetic_gate.py).
+        # The calibration flag as compute_hmm_risk_on_probability reads it
+        # (runtime flags refresh between cycles, never inside one). Off: no
+        # extra DTO kwargs, the DTO and snapshot are exactly as before.
+        hmm_calibration_enabled = bool(settings.HMM_REGIME_CALIBRATION_ENABLED)
         hmm_result = me.compute_hmm_risk_on_probability(
             ctx.tech_raw.get('SPY'), persist=not is_cycle_synthetic(ctx),
         )
@@ -1121,6 +1125,11 @@ class MacroStep(PipelineStep):
             # Read by StateSnapshotStep so the snapshot's sahm_rule is null,
             # never the 0.0 fallback, when no real Sahm reading was available.
             sahm_used_fallback=bool(sahm_used_fallback),
+            # Flag on: the raw P(bull) kept beside the calibrated value, plus
+            # the calibrated session date as hmm_data_as_of. Flag off: {}.
+            **hmm_calibration_dto_kwargs(
+                hmm_result, calibration_enabled=hmm_calibration_enabled,
+            ),
         )
 
 
@@ -4438,6 +4447,16 @@ class StateSnapshotStep(PipelineStep):
             # the step did not run this cycle.
             input_coverage=ctx.context_extras.get(_INPUT_COVERAGE_KEY),
         )
+        # HMM_REGIME_CALIBRATION_ENABLED: the snapshot's hmm_risk_on_probability
+        # is the calibrated value, so the raw P(bull) and the calibrated
+        # session date are published beside it. Flag off: kwargs not passed,
+        # snapshot unchanged.
+        if macro_dto is not None and getattr(macro_dto, "hmm_calibration_enabled", False) is True:
+            snapshot_kwargs["hmm_calibration_enabled"] = True
+            snapshot_kwargs["hmm_raw_risk_on_probability"] = getattr(
+                macro_dto, "hmm_raw_risk_on_probability", None
+            )
+            snapshot_kwargs["hmm_data_as_of"] = getattr(macro_dto, "hmm_data_as_of", None)
         # Step 5.3: once the daemon is the primary agentic writer, main.py
         # stopped writing its advisory snapshot, so this writer adds the two
         # per-signal fields only that writer had (garch_vol,

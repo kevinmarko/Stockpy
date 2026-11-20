@@ -68,9 +68,12 @@ failure isolation, time budget, end to end into `pre_compute`), plus the extende
 
 ## Not done / open
 
-- The flag ships off. The 2026-11-18 entry in `docs/signals/sector_quality_rank.md`
-  (Backtest Validation) says the stored validation numbers predate the period fix and
-  are pending a re-run; the deployability gate was not re-run here.
+- The flag ships off. ~~The deployability gate was not re-run here~~ **Re-run
+  2026-11-20:** still `deployable=True` on the twelve-month inputs (Sharpe 0.884, PBO
+  0.000, DSR 1.000, MaxDD 23.0%, price coverage 100/100). Only 62 of the 100 backtest
+  tickers ever have both ratios; most banks and utilities never report gross profit, so
+  they are ranked on accrual quality alone. See the 2026-11-20 entry in
+  `docs/signals/sector_quality_rank.md`.
 - ~~No maximum age on a ticker's latest filing~~ **Fixed 2026-11-20 (follow-up PR,
   branch `sneqr-facts-staleness-cap`):** the live path now treats an `Assets` instant or
   twelve-month flow period that ended more than `LIVE_MAX_FACT_AGE_DAYS` (548 days,
