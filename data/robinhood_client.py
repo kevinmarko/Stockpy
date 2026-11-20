@@ -1,4 +1,4 @@
-"""RobinhoodClient API wrapper around robin_stocks: logs in (falling back to interactive MFA input when required), fetches positions with average costs and shares, and exposes watchlist/universe discovery helpers (discover_watchlists / discover_universe) with stdout-noise suppression."""
+"""RobinhoodClient API wrapper around robin_stocks: a worker-only login() and the watchlist discovery helpers (discover_watchlists, _file_tickers, ...) that data/portfolio_sync.py uses, with stdout-noise suppression."""
 
 # =============================================================================
 # MODULE: ROBINHOOD CLIENT
@@ -6,30 +6,25 @@
 #
 # Description
 # -----------
-# Connects to Robinhood to fetch:
-#   1. User holdings, cost basis, and accumulated dividends, mapped to
-#      RobinhoodPositionDTOs (legacy "build_holdings + get_dividends" path).
-#   2. (Task 1.4) Automated ticker discovery across all active holdings AND
-#      every user-defined Robinhood "Lists" (watchlist), deduplicated to a
-#      single sorted universe so the analytical pipeline never silently misses
-#      an idiosyncratic position the operator is tracking.
-#
-# Discovery API
-# -------------
-# Two new public functions support Task 1.4 (Portfolio & Watchlist Sync Engine):
+# Robinhood watchlist discovery for data/portfolio_sync.py:
 #
 #   - ``discover_watchlists(client)`` returns ``{watchlist_name: [tickers]}``.
 #     Reads every watchlist via robin_stocks' ``get_all_watchlists()`` and
 #     ``get_watchlist_by_name()``; never raises on per-watchlist parse errors —
 #     a single bad list is logged and skipped (dead-letter resilience).
 #
-#   - ``discover_universe(client, extra_files=None)`` returns a sorted, deduped
-#     list of symbols from holdings ∪ all RH watchlists ∪ any plain-text
-#     file paths in ``extra_files`` (one ticker/line, ``#`` = comment).  The
-#     file path list is also derivable from the ``SYNC_WATCHLIST_FILES`` env
-#     var (colon-separated) for headless CI use.
+#   - ``_file_tickers`` / ``_watchlist_files_from_env`` read plain-text
+#     watchlist files (one ticker/line, ``#`` = comment), including the
+#     colon-separated ``SYNC_WATCHLIST_FILES`` setting.
 #
-# Both functions short-circuit cleanly when the client is not authenticated,
+# Holdings are NOT read here. The account (positions, cost basis, dividends)
+# comes from data/robinhood_portfolio.py::fetch_account_snapshot. The old
+# ``RobinhoodClient.fetch_positions`` and ``discover_universe`` were removed in
+# 2026-11: nothing in production called them, ``login()`` only succeeds inside
+# the isolated login worker, and fetch_positions turned an unknown average
+# cost or a failed dividends read into 0.0 (CONSTRAINT #4).
+#
+# Discovery short-circuits cleanly when the client is not authenticated,
 # returning empty containers instead of raising — they must never crash the
 # orchestrator or the GUI.
 # =============================================================================
@@ -57,7 +52,6 @@ try:  # pragma: no cover — import is best-effort; downgrade to no-op on failur
 except Exception:  # noqa: BLE001
     _rs_helper = None  # type: ignore[assignment]
 
-from dto_models import RobinhoodPositionDTO
 from settings import settings
 
 logger = logging.getLogger("RobinhoodClient")
@@ -90,7 +84,7 @@ def _suppress_rs_output() -> Iterator[io.StringIO]:
 
 
 class RobinhoodClient:
-    """Encapsulates Robinhood API interactions and DTO mapping.
+    """Encapsulates Robinhood login and watchlist reads.
 
     Authentication falls back to interactive MFA prompting (no ``mfa_code``
     supplied). ``robin-stocks`` >= 3.4 removed the legacy ``by_sms=`` kwarg —
@@ -135,58 +129,6 @@ class RobinhoodClient:
         except Exception as exc:  # noqa: BLE001 - login network errors are non-fatal upstream
             logger.error("Robinhood login error: %s", exc)
             return False
-
-    # ------------------------------------------------------------------
-    # Holdings + dividends (legacy path; unchanged behaviour)
-    # ------------------------------------------------------------------
-
-    def fetch_positions(self) -> Dict[str, RobinhoodPositionDTO]:
-        """Fetch active holdings and associated historical dividends."""
-        if not self.is_authenticated:
-            return {}
-
-        try:
-            holdings = r.build_holdings() or {}
-            dividends_raw = r.get_dividends() or []
-
-            positions_dtos: Dict[str, RobinhoodPositionDTO] = {}
-            instrument_urls: Dict[str, str] = {}
-
-            for ticker, data in holdings.items():
-                shares = float(data.get("quantity", 0.0) or 0.0)
-                avg_cost = float(data.get("average_buy_price", 0.0) or 0.0)
-                positions_dtos[ticker] = RobinhoodPositionDTO(
-                    ticker=ticker,
-                    shares=shares,
-                    average_cost=avg_cost,
-                    total_dividends=0.0,
-                )
-                inst_id = data.get("id")
-                if inst_id:
-                    instrument_urls[inst_id] = ticker
-
-            for d in dividends_raw:
-                if d.get("state") not in ("paid", "reinvested"):
-                    continue
-                inst_field = d.get("instrument") or ""
-                try:
-                    inst_id = inst_field.rstrip("/").rsplit("/", 1)[-1]
-                except Exception:  # noqa: BLE001 - skip malformed records, never abort
-                    continue
-                if inst_id in instrument_urls:
-                    ticker = instrument_urls[inst_id]
-                    positions_dtos[ticker].total_dividends += float(
-                        d.get("amount", 0.0) or 0.0
-                    )
-
-            logger.info(
-                "Successfully fetched %d positions from Robinhood.", len(positions_dtos)
-            )
-            return positions_dtos
-
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Error fetching Robinhood positions: %s", exc)
-            return {}
 
     # ------------------------------------------------------------------
     # Task 1.4 — Automated ticker discovery
@@ -321,44 +263,3 @@ def _watchlist_files_from_env() -> List[Path]:
     if not raw:
         return []
     return [Path(p.strip()).expanduser() for p in raw.split(":") if p.strip()]
-
-
-def discover_universe(
-    client: RobinhoodClient,
-    extra_files: Optional[Iterable[Path]] = None,
-) -> List[str]:
-    """Return a sorted, deduped universe of every symbol the operator tracks.
-
-    Sources combined (union):
-      - Robinhood holdings (via ``client.fetch_positions()``) — always included
-        when the client is authenticated.
-      - Every Robinhood "Lists" entry (via :func:`discover_watchlists`).
-      - Plain-text watchlist files: ``extra_files`` argument plus the
-        ``SYNC_WATCHLIST_FILES`` env var (colon-separated paths).
-
-    Per-source failures are logged and skipped — the function never raises on
-    a discovery error.  An empty list means nothing was discoverable from any
-    source (callers can then fall back to ``settings.DEFAULT_TICKERS``).
-    """
-    universe: set[str] = set()
-
-    # Source A — holdings (the source of truth for owned shares).
-    if client.is_authenticated:
-        try:
-            positions = client.fetch_positions()
-            universe.update(positions.keys())
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not include holdings in discovery: %s", exc)
-
-    # Source B — every RH watchlist.
-    for tickers in discover_watchlists(client).values():
-        universe.update(tickers)
-
-    # Source C — file-backed watchlists (CLI/CI convenience).
-    file_paths: List[Path] = list(_watchlist_files_from_env())
-    if extra_files:
-        file_paths.extend(Path(p) for p in extra_files)
-    for path in file_paths:
-        universe.update(_file_tickers(path))
-
-    return _sanitize_tickers(universe)

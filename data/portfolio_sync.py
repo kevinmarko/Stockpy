@@ -511,8 +511,8 @@ def build_sync_report(
         universe; otherwise only holdings + file-backed lists contribute.
     watchlist_files:
         Iterable of plain-text watchlist file paths (one ticker per line).
-        Combined with the ``SYNC_WATCHLIST_FILES`` env var that is read by
-        :func:`data.robinhood_client.discover_universe`.
+        Combined with the ``SYNC_WATCHLIST_FILES`` setting (read via
+        :func:`data.robinhood_client._watchlist_files_from_env`).
     forecast_symbols:
         Iterable of symbols for which a forecast (``Forecast_30`` or
         equivalent) is known to exist in the latest pipeline run.  The GUI
@@ -981,9 +981,8 @@ def resolve_universe(
     * It reads the Robinhood account via
       :func:`data.robinhood_portfolio.fetch_account_snapshot` (TOTP-based,
       three-tier DB→JSON→live cache) — NOT
-      :func:`data.robinhood_client.discover_universe`, whose holdings path
-      requires an interactive ``login()`` that prompts for MFA on stdin and
-      would hang a cron job forever.
+      the old ``data.robinhood_client.discover_universe`` (removed 2026-11),
+      whose holdings path needed an interactive ``login()``.
     * The snapshot fetch is wrapped in try/except → ``None`` on any failure.
     * :func:`build_sync_report` is called with ``probe_market=False`` so it does
       zero per-symbol market I/O (a market probe inside a universe-resolve is

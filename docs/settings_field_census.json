@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "63452e6101241d2b7a8aa8e1c83595a7363de41a",
+    "git_commit": "a9c7cd2dc2498b4e0339fd4d3e12e6999a4527b5",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -1443,7 +1443,7 @@
         "field": "SYNC_WATCHLIST_FILES",
         "in_excluded_from_gui": true,
         "settings_py_line": 1926,
-        "description": "Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.robinhood_client.discover_universe(). Missing files are ..."
+        "description": "Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to..."
       },
       {
         "field": "WATCH_RULES_FILE",
@@ -3849,7 +3849,7 @@
       {
         "field": "PROMPT_REGISTRY_REFRESH_SECONDS",
         "name_literal_sites": [
-          "Gravity AI Review Suite.py:10639"
+          "Gravity AI Review Suite.py:10634"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true

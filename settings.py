@@ -1928,7 +1928,7 @@ class Settings(BaseSettings):
         description=(
             "Colon-separated paths (shell PATH convention) to additional "
             "plain-text watchlist files (one ticker per line, '#' = comment) "
-            "consumed by data.robinhood_client.discover_universe(). Missing "
+            "consumed by data.portfolio_sync.build_sync_report(). Missing "
             "files are tolerated silently. See data/portfolio_sync.py's "
             "Portfolio & Watchlist Synchronization docs for the full union."
         ),
