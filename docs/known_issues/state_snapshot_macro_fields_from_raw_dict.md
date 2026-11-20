@@ -1,7 +1,6 @@
 # `state_snapshot.json` hid the HMM probability (macro fields read from the raw FRED dict)
 
-**Status:** Fixed on branch `fix-snapshot-hmm-and-gate-digest` (2026-11-16); takes effect on the
-next daemon restart after merge. Observability only — risk-gate verdicts, sizing and the execution
+**Status:** Fixed and live (PR #1167, merged 2026-11-16; running since the 2026-11-19 13:21 ET daemon restart). Observability only — risk-gate verdicts, sizing and the execution
 queue are unchanged (one risk-gate *reason string* changed wording; see the follow-up below).
 
 ## Symptom

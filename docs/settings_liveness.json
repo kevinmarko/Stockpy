@@ -14,8 +14,8 @@
   "counts": {
     "live_safe": 313,
     "no_op": 2,
-    "restart_required": 78,
-    "total": 393
+    "restart_required": 76,
+    "total": 391
   },
   "dynamic_sites": [
     {
@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 392,
+  "files_scanned": 391,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -468,13 +468,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 850,
+    "attr": 848,
     "factory_param": 4,
     "getattr_const": 310,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 259,
+    "attr": 257,
     "factory_param": 4,
     "getattr_const": 174,
     "os_environ": 2
@@ -1732,7 +1732,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "data/portfolio_sync.py:88",
+        "site": "data/portfolio_sync.py:94",
         "via": []
       },
       {
@@ -2069,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6649",
+        "site": "investyo_mcp_server.py:6666",
         "via": []
       }
     ],
@@ -2089,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6594",
+        "site": "investyo_mcp_server.py:6611",
         "via": []
       }
     ],
@@ -2129,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6602",
+        "site": "investyo_mcp_server.py:6619",
         "via": []
       }
     ],
@@ -2368,7 +2368,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "Gravity AI Review Suite.py:10639",
+        "site": "Gravity AI Review Suite.py:10539",
         "via": []
       }
     ],
@@ -2435,28 +2435,6 @@
           "cross_module_init_helper"
         ],
         "site": "ml/forecast_backfill.py:135",
-        "via": []
-      }
-    ],
-    "ROBINHOOD_PASSWORD": [
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "init_self_assign"
-        ],
-        "site": "data/robinhood_client.py:104",
-        "via": []
-      }
-    ],
-    "ROBINHOOD_USERNAME": [
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "init_self_assign"
-        ],
-        "site": "data/robinhood_client.py:103",
         "via": []
       }
     ],
@@ -2581,7 +2559,7 @@
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,
-    "init_self_assign": 43,
+    "init_self_assign": 41,
     "method_self_assign": 7,
     "module_level": 47,
     "os_environ": 2

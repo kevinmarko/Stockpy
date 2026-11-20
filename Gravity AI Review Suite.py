@@ -3566,7 +3566,6 @@ class GravityAIAuditor:
                     "from strategy_engine import StrategyEngine",
                     "from technical_options_engine import TechnicalOptionsEngine",
                     "from evaluation_engine import EvaluationEngine",
-                    "from data.robinhood_client import RobinhoodClient",
                 ]
                 for bad in forbidden:
                     if bad in top_level_lines:
@@ -4330,7 +4329,6 @@ class GravityAIAuditor:
         self.run_safety_analytics_control_audit()
         self.run_zero_position_size_crashfix_audit()
         self.run_enhanced_observability_audit()
-        self.run_robinhood_watchlist_noise_audit()
         # GUI Operational Improvements Plan — steps 47-50
         self.run_launcher_safety_bundle_audit()
         self.run_preflight_runner_audit()
@@ -4679,11 +4677,11 @@ class GravityAIAuditor:
           (b) CoverageStatus carries the six mandated values
               (FULL/STALE/QUOTES_ONLY/EQUITY_ONLY/UNCOVERED/UNKNOWN).
           (c) SymbolStatus + SyncReport are frozen dataclasses.
-          (d) Discovery helpers exist on data.robinhood_client
-              (discover_watchlists, discover_universe, _file_tickers,
-              _watchlist_files_from_env).
-          (e) discover_universe deduplicates a holdings + watchlist + file
-              union into one sorted, case-normalised list.
+          (d) The plain-text watchlist helpers exist on data.portfolio_sync
+              (_sanitize_tickers, _file_tickers, _watchlist_files_from_env).
+              data/robinhood_client.py was removed in 2026-11.
+          (e) _file_tickers returns a file's tickers sorted, deduped and
+              upper-cased, with comment and blank lines dropped.
           (f) build_sync_report's "held but uncovered" path upgrades to
               EQUITY_ONLY (NEVER drops the symbol — CONSTRAINT for the equity
               view stays accurate even when market data is missing).
@@ -4733,43 +4731,30 @@ class GravityAIAuditor:
                 "sync_report_frozen": sr_frozen,
             }
 
-            # ── (d) Discovery helpers on robinhood_client ────────────────
-            import data.robinhood_client as rc
-            has_helpers = all(hasattr(rc, name) for name in (
-                "discover_watchlists",
-                "discover_universe",
+            # ── (d) Watchlist helpers on portfolio_sync ──────────────────
+            import data.portfolio_sync as ps_mod
+            has_helpers = all(hasattr(ps_mod, name) for name in (
+                "_sanitize_tickers",
                 "_file_tickers",
                 "_watchlist_files_from_env",
             ))
-            audit["checks"]["discovery_helpers_present"] = {
+            audit["checks"]["watchlist_helpers_present"] = {
                 "status": "PASSED" if has_helpers else "FAILED",
             }
 
-            # ── (e) Dedup + sort across sources ──────────────────────────
+            # ── (e) File watchlist sanitising ────────────────────────────
+            import tempfile
+            from pathlib import Path as _P35
             from unittest.mock import patch
 
-            class _FakeClient:
-                is_authenticated = True
-                def __init__(self): self._wl = {"L1": ["msft", "AAPL"], "L2": ["aapl", "nvda"]}
-                def fetch_positions(self): return {"AAPL": object()}
-                def list_watchlist_names(self): return list(self._wl)
-
-            fc = _FakeClient()
-            # NOTE: must also neutralize Source C (SYNC_WATCHLIST_FILES /
-            # _watchlist_files_from_env) -- otherwise a real operator .env
-            # setting for that var leaks a genuine watchlist file into this
-            # hermetic fixture and the assertion below fails on unrelated
-            # real tickers, not a discover_universe bug.
-            with (
-                patch.object(rc, "_watchlist_tickers",
-                             side_effect=lambda n: fc._wl.get(n, [])),
-                patch.object(rc, "_watchlist_files_from_env", return_value=[]),
-            ):
-                uni = rc.discover_universe(fc)
-            dedup_ok = uni == ["AAPL", "MSFT", "NVDA"]
-            audit["checks"]["discover_universe_dedup_sort"] = {
+            with tempfile.TemporaryDirectory() as _tmp35:
+                _wl35 = _P35(_tmp35) / "wl.txt"
+                _wl35.write_text("msft\n# comment\n\nAAPL\naapl\n nvda \n", encoding="utf-8")
+                got35 = ps_mod._file_tickers(_wl35)
+            dedup_ok = got35 == ["AAPL", "MSFT", "NVDA"]
+            audit["checks"]["file_watchlist_dedup_sort"] = {
                 "status": "PASSED" if dedup_ok else "FAILED",
-                "got": uni,
+                "got": got35,
             }
 
             # ── (f) Held-but-uncovered → EQUITY_ONLY (never dropped) ─────
@@ -4784,7 +4769,7 @@ class GravityAIAuditor:
                 def get_fundamentals(self, s): return {}
             import data.market_data as md
             with patch.object(md, "get_provider", lambda: _FakeProv()):
-                rpt = build_sync_report(_FakeSnap(), client=None)
+                rpt = build_sync_report(_FakeSnap())
             sym = rpt.symbols.get("OBSC")
             held_upgrade = (
                 sym is not None
@@ -4840,7 +4825,7 @@ class GravityAIAuditor:
                  patch.object(env_io, "write_setting",
                               side_effect=lambda k, v: write_calls.append(k)):
                 asyncio.run(async_sync_now(
-                    _FakeSnap2(), client=None, persist_default_tickers=False,
+                    _FakeSnap2(), persist_default_tickers=False,
                 ))
             audit["checks"]["dry_run_skips_env_write"] = {
                 "status": "PASSED" if write_calls == [] else "FAILED",
@@ -8578,91 +8563,6 @@ class GravityAIAuditor:
                 pass
 
         self.report["step_57_rationale_verbosity_audit"] = audit
-
-    def run_robinhood_watchlist_noise_audit(self) -> None:
-        """Step 39 — Robinhood watchlist 400-noise suppression audit.
-
-        Background
-        ----------
-        Robinhood's ``midlands/lists/items/?list_id=<UUID>`` endpoint returns
-        400 for certain system-curated watchlists (e.g. "100 Most Popular").
-        The ``robin_stocks`` library prints the HTTPError via
-        ``print(message, file=helper.get_output())`` rather than raising, so
-        for every Robinhood watchlist sync we were getting a flood of
-        unactionable lines on stdout for every account.
-
-        Fix
-        ---
-        ``data/robinhood_client.py`` redirects ``robin_stocks.helper``'s output
-        sink to an in-memory buffer during ``get_all_watchlists`` and
-        ``get_watchlist_by_name`` calls.  Captured text is forwarded to the
-        module logger at DEBUG so it remains diagnosable without polluting
-        stdout.
-
-        Checks
-        ------
-        1.  ``_suppress_rs_output`` context manager exists and is callable.
-        2.  Inside the context, a ``print`` to robin_stocks' output sink lands
-            in the captured buffer (NOT stdout).
-        3.  After the context exits, the prior output sink is restored.
-        """
-        audit: dict = {"step": "step_39_robinhood_watchlist_noise_audit",
-                       "checks": [], "status": "PENDING"}
-        all_pass = True
-        try:
-            from data.robinhood_client import _suppress_rs_output
-
-            # 1. Importable & callable
-            audit["checks"].append({
-                "check": "_suppress_rs_output is importable from data.robinhood_client",
-                "passed": callable(_suppress_rs_output),
-            })
-
-            try:
-                from robin_stocks.robinhood import helper as _rs_helper
-            except Exception as exc:  # pragma: no cover
-                audit["checks"].append({
-                    "check": "robin_stocks.robinhood.helper importable",
-                    "passed": False,
-                    "detail": f"ImportError: {exc}",
-                })
-                audit["status"] = "SKIPPED"
-                self.report["step_39_robinhood_watchlist_noise_audit"] = audit
-                return
-
-            # 2. Output redirection captures into the buffer
-            sentinel = "400 Client Error: Bad Request for url: <test sentinel>"
-            with _suppress_rs_output() as buf:
-                print(sentinel, file=_rs_helper.get_output())
-            capture_ok = sentinel in buf.getvalue()
-            audit["checks"].append({
-                "check": "robin_stocks stdout error is captured into the in-memory buffer",
-                "passed": capture_ok,
-                "detail": f"buffer_len={len(buf.getvalue())}",
-            })
-            all_pass = all_pass and capture_ok
-
-            # 3. Prior output sink restored
-            original = _rs_helper.get_output()
-            with _suppress_rs_output():
-                inside = _rs_helper.get_output()
-            restored = _rs_helper.get_output() is original
-            redirect_inside = inside is not original
-            audit["checks"].append({
-                "check": "robin_stocks output sink is swapped inside and restored after",
-                "passed": redirect_inside and restored,
-                "detail": f"redirect_inside={redirect_inside}, restored={restored}",
-            })
-            all_pass = all_pass and redirect_inside and restored
-
-            audit["overall_pass"] = all_pass
-            audit["status"] = "PASSED" if all_pass else "FAILED"
-        except Exception as exc:
-            audit["status"] = f"Execution Error: {exc}"
-            audit["error"] = str(exc)
-            audit["overall_pass"] = False
-
-        self.report["step_39_robinhood_watchlist_noise_audit"] = audit
 
     def run_regime_weights_audit(self) -> None:
         """Step 58 — Tier 2.1 Regime-conditional signal weights audit.

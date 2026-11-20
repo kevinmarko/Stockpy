@@ -1651,17 +1651,13 @@ async def post_data_sync() -> Dict[str, Any]:
     universe to ``DEFAULT_TICKERS`` — the HTTP port of the Streamlit Live
     Inventory tab's "Sync Now" button (``gui/panels/live_inventory.py``).
 
-    Deliberately does NOT pass ``client=`` (a ``data.robinhood_client.
-    RobinhoodClient``): the Streamlit panel's best-effort
-    ``RobinhoodClient().login()`` call is a live broker auth flow that can
-    block on interactive MFA input — unsafe for a headless HTTP request
-    handler backed by a bounded thread pool (a hung request would tie up a
-    worker indefinitely). This endpoint folds in held positions
-    (``fetch_account_snapshot(force=False)`` — NEVER ``force=True``, same
-    reasoning) and file-backed watchlists (``SYNC_WATCHLIST_FILES`` /
-    ``watchlist.txt``) only; Robinhood-hosted watchlists are not discovered
-    here. ``GET /data/sync-report`` has the identical limitation already (it
-    also never passes ``client=``).
+    This endpoint folds in held positions (``fetch_account_snapshot(
+    force=False)`` — NEVER ``force=True``: a live broker login can block on
+    device approval, unsafe for a headless HTTP handler on a bounded thread
+    pool) and file-backed watchlists (``SYNC_WATCHLIST_FILES`` /
+    ``watchlist.txt``). Robinhood-hosted watchlists are not read anywhere: the
+    legacy ``data.robinhood_client`` that could read them was removed
+    (2026-11), and ``build_sync_report`` no longer takes a ``client``.
 
     Fail-closed ``require_write_token`` (``STATE_API_TOKEN``) STACKED with the
     dedicated ``UNIVERSE_SYNC_ENABLED`` master flag — a real broker-adjacent

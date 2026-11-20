@@ -921,42 +921,6 @@ class TestCompositeProviderFundamentalsCache:
 
 
 # ---------------------------------------------------------------------------
-# 10. Robin_stocks output suppression (2026-06 Robinhood 400 noise mitigation)
-# ---------------------------------------------------------------------------
-
-class TestRobinhoodOutputSuppression:
-    """Verify _suppress_rs_output redirects robin_stocks' stdout-style prints."""
-
-    def test_suppress_swallows_print_to_helper_output(self):
-        """robin_stocks prints HTTP errors via `print(msg, file=helper.get_output())`.
-
-        With suppression active, that text must land in our buffer, not stdout.
-        """
-        from data.robinhood_client import _suppress_rs_output
-        try:
-            from robin_stocks.robinhood import helper as _rs_helper
-        except Exception:  # pragma: no cover
-            pytest.skip("robin_stocks not installed")
-
-        with _suppress_rs_output() as buf:
-            print("400 Client Error: Bad Request", file=_rs_helper.get_output())
-        assert "400 Client Error" in buf.getvalue()
-
-    def test_output_restored_after_context(self):
-        """Ensure the prior output handle is restored even after suppression."""
-        from data.robinhood_client import _suppress_rs_output
-        try:
-            from robin_stocks.robinhood import helper as _rs_helper
-        except Exception:  # pragma: no cover
-            pytest.skip("robin_stocks not installed")
-
-        original = _rs_helper.get_output()
-        with _suppress_rs_output():
-            assert _rs_helper.get_output() is not original
-        assert _rs_helper.get_output() is original
-
-
-# ---------------------------------------------------------------------------
 # 11. CompositeProvider config sourced from settings.settings, not os.environ
 #     (2026-07 fix -- mirrors the settings-not-os.environ convention
 #     and prompt_registry/registry.py's precedent: pydantic-settings'
