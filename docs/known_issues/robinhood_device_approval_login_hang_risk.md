@@ -51,7 +51,7 @@ request handler will raise a plain `RuntimeError`, not silently reproduce the ha
 the frozen `gui/panels/live_inventory.py` for watchlist discovery — is likewise gated behind
 the same marker and now always returns `False` outside the worker, since nothing routes it
 through the isolated flow. That degrades watchlist discovery to unavailable rather than
-hanging the Streamlit process.
+hanging the Streamlit process. (That client was removed entirely in 2026-11.)
 
 ## Update 2026-11-20: verified against the real account (from `~/.stockpy_local/logs/investyo.log*`)
 - The scheduled 08:40 ET login (`ROBINHOOD_SCHEDULED_LOGIN_ENABLED`) has logged "Scheduled Robinhood login ... succeeded" at least 15 times

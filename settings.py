@@ -160,7 +160,7 @@ class Settings(BaseSettings):
     # -------------------------------------------------------------------------
     #   1.  Secrets / credentials .............. FRED, FMP, State API token
     #   2.  Market-data layer .................. provider, cache TTLs
-    #   3.  Robinhood — legacy SMS login ....... ROBINHOOD_USERNAME/PASSWORD
+    #   3.  (retired 2026-11: legacy ROBINHOOD_USERNAME/PASSWORD client)
     #   4.  Robinhood — portfolio login ........ RH_USERNAME/PASSWORD, device-approval login timeouts
     #   5.  Order management / broker .......... DRY_RUN, ADVISORY_ONLY, webhook
     #   6.  Pre-trade risk gate ................ correlation, loss limit, HMM
@@ -1159,9 +1159,6 @@ class Settings(BaseSettings):
         ),
     )
 
-    # --- Robinhood Integration (legacy data/robinhood_client.py — SMS login) ---
-    ROBINHOOD_USERNAME: Optional[str] = Field(default=None, description="Robinhood username (email).")
-    ROBINHOOD_PASSWORD: Optional[str] = Field(default=None, description="Robinhood password.")
     # --- Robinhood portfolio snapshot (data/robinhood_portfolio.py — TOTP login) ---
     # Read-only; used for account state only. No order functions anywhere in that
     # module. data/robinhood_portfolio.py reads these directly from os.environ so

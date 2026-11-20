@@ -2,8 +2,8 @@
 tests/test_portfolio_sync.py
 ============================
 Offline tests for Task 1.4 — Portfolio & Watchlist Synchronization Engine
-(``data/portfolio_sync.py`` + the discovery helpers in
-``data/robinhood_client.py``).
+(``data/portfolio_sync.py``, including the plain-text watchlist helpers that
+moved here from the removed ``data/robinhood_client.py``).
 
 All Robinhood and market-data calls are monkey-patched.  The tests cover:
 
@@ -25,13 +25,14 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import pytest
 
 # ---------------------------------------------------------------------------
-# Test doubles — minimal stand-ins for AccountSnapshot, RobinhoodClient,
+# Test doubles — minimal stand-ins for AccountSnapshot,
 # CompositeProvider, and the shared.env_io.write_setting side-effect.
 # ---------------------------------------------------------------------------
 
@@ -57,21 +58,6 @@ class _FakeSnapshot:
     total_equity: float = 10_000.0
     total_dividends: float = 0.0
     fetched_at: datetime = datetime.now(timezone.utc)
-
-
-class _FakeRobinhoodClient:
-    """Has the same surface as ``data.robinhood_client.RobinhoodClient`` —
-    only the bits :mod:`data.portfolio_sync` actually touches.
-    """
-
-    def __init__(self, holdings: dict[str, Any], watchlists: dict[str, list]):
-        self._holdings = holdings
-        self._watchlists = watchlists
-        self.is_authenticated = True
-
-    # Methods used by data.robinhood_client.discover_watchlists():
-    def list_watchlist_names(self):
-        return list(self._watchlists.keys())
 
 
 @dataclass
@@ -144,14 +130,13 @@ def _reset_market_provider(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_build_sync_report_happy_path(monkeypatch):
-    """Held + watchlist + file inputs produce one deduped, classified report."""
+def test_build_sync_report_happy_path(monkeypatch, tmp_path):
+    """Held + watchlist-file inputs produce one deduped, classified report."""
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
     from settings import settings
 
     # This test's expected universe is a closed, hand-enumerated set (holdings
-    # + the one fake RH watchlist below) -- it must NOT also pick up whatever
+    # + the one watchlist file below) -- it must NOT also pick up whatever
     # real file(s) an operator's own .env happens to point SYNC_WATCHLIST_FILES
     # at (e.g. a real, populated `watchlist.txt` sitting at the repo root when
     # pytest is invoked from there). Neither a bool nor a `shared.env_io.
@@ -166,16 +151,8 @@ def test_build_sync_report_happy_path(monkeypatch):
     }
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(
-        holdings=held,
-        watchlists={"Mega Tech": ["NVDA", "GOOG", "AAPL"]},  # AAPL overlaps holdings
-    )
-
-    # Mock the per-list ticker fetch used inside discover_watchlists():
-    def _fake_watchlist_tickers(name: str):
-        return client._watchlists.get(name, [])
-
-    monkeypatch.setattr(rc, "_watchlist_tickers", _fake_watchlist_tickers)
+    mega_tech = tmp_path / "mega_tech.txt"
+    mega_tech.write_text("NVDA\nGOOG\nAAPL\n", encoding="utf-8")  # AAPL overlaps holdings
 
     # Force build_sync_report to use our fake provider.
     provider = _FakeProvider(
@@ -187,7 +164,7 @@ def test_build_sync_report_happy_path(monkeypatch):
 
     monkeypatch.setattr(md, "get_provider", lambda: provider)
 
-    report = ps.build_sync_report(snap, client=client)
+    report = ps.build_sync_report(snap, watchlist_files=[mega_tech])
 
     # Universe = holdings ∪ watchlist, deduped.
     assert sorted(report.symbols.keys()) == ["AAPL", "GOOG", "MSFT", "NVDA"]
@@ -196,7 +173,7 @@ def test_build_sync_report_happy_path(monkeypatch):
     aapl = report.symbols["AAPL"]
     assert aapl.held is True
     assert aapl.coverage is ps.CoverageStatus.FULL
-    assert aapl.watchlists == ("Mega Tech",)
+    assert aapl.watchlists == ("file:mega_tech.txt",)
     # Delta uses live quote (100 + len("AAPL")=4 → 104) − avg cost 150 = -46
     assert aapl.cost_basis_delta_per_share == pytest.approx(104.0 - 150.0)
 
@@ -223,20 +200,17 @@ def test_stale_quote_produces_stale_status_not_full(monkeypatch):
     rather than being silently folded into FULL."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {"AAPL": _FakePosition("AAPL", 10, 150.0, 175.0, 1_750.0)}
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
 
     provider = _FakeProvider(
         covered={"AAPL"}, has_funds={"AAPL"}, stale={"AAPL"},
     )
     monkeypatch.setattr(md, "get_provider", lambda: provider)
 
-    report = ps.build_sync_report(snap, client=client)
+    report = ps.build_sync_report(snap)
 
     aapl = report.symbols["AAPL"]
     assert aapl.is_stale_quote is True
@@ -252,18 +226,15 @@ def test_fresh_quote_still_classifies_full(monkeypatch):
     existing happy path."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {"AAPL": _FakePosition("AAPL", 10, 150.0, 175.0, 1_750.0)}
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
 
     provider = _FakeProvider(covered={"AAPL"}, has_funds={"AAPL"}, stale=set())
     monkeypatch.setattr(md, "get_provider", lambda: provider)
 
-    report = ps.build_sync_report(snap, client=client)
+    report = ps.build_sync_report(snap)
 
     aapl = report.symbols["AAPL"]
     assert aapl.is_stale_quote is False
@@ -289,7 +260,6 @@ def test_forecast_symbols_marks_covered_symbol_available(monkeypatch):
     """A symbol present in forecast_symbols must report forecast_available=True."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {
         "AAPL": _FakePosition("AAPL", 10, 150.0, 175.0, 1_750.0),
@@ -297,13 +267,11 @@ def test_forecast_symbols_marks_covered_symbol_available(monkeypatch):
     }
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
 
     provider = _FakeProvider(covered={"AAPL", "MSFT"}, has_funds={"AAPL", "MSFT"})
     monkeypatch.setattr(md, "get_provider", lambda: provider)
 
-    report = ps.build_sync_report(snap, client=client, forecast_symbols=["AAPL"])
+    report = ps.build_sync_report(snap, forecast_symbols=["AAPL"])
 
     assert report.symbols["AAPL"].forecast_available is True
     # MSFT is held and fully covered by market data, but has NO forecast --
@@ -316,18 +284,15 @@ def test_forecast_symbols_lookup_is_case_insensitive(monkeypatch):
     source -- build_sync_report must uppercase both sides before comparing."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {"AAPL": _FakePosition("AAPL", 10, 150.0, 175.0, 1_750.0)}
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
 
     provider = _FakeProvider(covered={"AAPL"}, has_funds={"AAPL"})
     monkeypatch.setattr(md, "get_provider", lambda: provider)
 
-    report = ps.build_sync_report(snap, client=client, forecast_symbols=["aapl"])
+    report = ps.build_sync_report(snap, forecast_symbols=["aapl"])
 
     assert report.symbols["AAPL"].forecast_available is True
 
@@ -341,20 +306,17 @@ def test_no_forecast_symbols_arg_defaults_every_symbol_to_unavailable(monkeypatc
     to forecast_available=False (never raises, never fabricates True)."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {"AAPL": _FakePosition("AAPL", 10, 150.0, 175.0, 1_750.0)}
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
 
     provider = _FakeProvider(covered={"AAPL"}, has_funds={"AAPL"})
     monkeypatch.setattr(md, "get_provider", lambda: provider)
 
     # No forecast_symbols kwarg at all -- must not raise (TypeError or
     # otherwise) and must not fabricate forecast_available=True.
-    report = ps.build_sync_report(snap, client=client)
+    report = ps.build_sync_report(snap)
 
     assert report.symbols["AAPL"].forecast_available is False
 
@@ -365,18 +327,15 @@ def test_empty_forecast_symbols_list_marks_all_unavailable(monkeypatch):
     kwarg -- every symbol forecast_available=False, never raises."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {"AAPL": _FakePosition("AAPL", 10, 150.0, 175.0, 1_750.0)}
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
 
     provider = _FakeProvider(covered={"AAPL"}, has_funds={"AAPL"})
     monkeypatch.setattr(md, "get_provider", lambda: provider)
 
-    report = ps.build_sync_report(snap, client=client, forecast_symbols=[])
+    report = ps.build_sync_report(snap, forecast_symbols=[])
 
     assert report.symbols["AAPL"].forecast_available is False
 
@@ -390,20 +349,17 @@ def test_held_uncovered_classified_equity_only(monkeypatch):
     """A held symbol with no market-data coverage must surface as EQUITY_ONLY."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {
         "OBSCURE": _FakePosition("OBSCURE", 100, 5.0, 0.0, 0.0),
     }
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
 
     provider = _FakeProvider(covered=set(), has_funds=set())
     monkeypatch.setattr(md, "get_provider", lambda: provider)
 
-    report = ps.build_sync_report(snap, client=client)
+    report = ps.build_sync_report(snap)
 
     sym = report.symbols["OBSCURE"]
     assert sym.held is True
@@ -422,15 +378,12 @@ def test_held_unpriced_robinhood_position_with_none_market_value(monkeypatch):
     the sync report must treat it as unknown, not crash on float(None)."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {"UNPX": _FakePosition("UNPX", 100, 5.0, None, None, None)}
     snap = _FakeSnapshot(positions=held)
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
     monkeypatch.setattr(md, "get_provider", lambda: _FakeProvider(covered=set()))
 
-    report = ps.build_sync_report(snap, client=client)
+    report = ps.build_sync_report(snap)
 
     sym = report.symbols["UNPX"]
     assert sym.held is True
@@ -447,18 +400,15 @@ def test_held_position_with_unknown_average_cost_does_not_crash(monkeypatch):
     contributes nothing to held equity rather than a made-up number."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
 
     held = {
         "NOCOST": _FakePosition("NOCOST", 10, None, None, None, None),
         "OK": _FakePosition("OK", 2, 50.0, 60.0, 120.0, 20.0),
     }
     snap = _FakeSnapshot(positions=held)
-    client = _FakeRobinhoodClient(holdings=held, watchlists={})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: [])
     monkeypatch.setattr(md, "get_provider", lambda: _FakeProvider(covered=set()))
 
-    report = ps.build_sync_report(snap, client=client)
+    report = ps.build_sync_report(snap)
 
     nocost = report.symbols["NOCOST"]
     assert nocost.held is True
@@ -472,11 +422,10 @@ def test_held_position_with_unknown_average_cost_does_not_crash(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_universe_dedup_and_sort(monkeypatch):
+def test_universe_dedup_and_sort(monkeypatch, tmp_path):
     """Overlapping sources collapse to one alphabetised universe."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
     from settings import settings
 
     # See test_build_sync_report_happy_path's identical comment above --
@@ -487,40 +436,31 @@ def test_universe_dedup_and_sort(monkeypatch):
     held = {"AAPL": _FakePosition("AAPL", 1, 100.0, 100.0, 100.0)}
     snap = _FakeSnapshot(positions=held)
 
-    client = _FakeRobinhoodClient(
-        holdings=held,
-        watchlists={
-            "List A": ["MSFT", "AAPL"],
-            "List B": ["AAPL", "NVDA"],
-        },
-    )
-
-    def _fake_watchlist_tickers(name: str):
-        return client._watchlists.get(name, [])
-
-    monkeypatch.setattr(rc, "_watchlist_tickers", _fake_watchlist_tickers)
+    list_a = tmp_path / "list_a.txt"
+    list_a.write_text("MSFT\nAAPL\n", encoding="utf-8")
+    list_b = tmp_path / "list_b.txt"
+    list_b.write_text("aapl\nNVDA\n", encoding="utf-8")
     monkeypatch.setattr(md, "get_provider", lambda: _FakeProvider(
         covered={"AAPL", "MSFT", "NVDA"}, has_funds=set()
     ))
 
-    report = ps.build_sync_report(snap, client=client)
+    report = ps.build_sync_report(snap, watchlist_files=[list_a, list_b])
     assert sorted(report.symbols.keys()) == ["AAPL", "MSFT", "NVDA"]
     # AAPL appears in both watchlists.
-    assert set(report.symbols["AAPL"].watchlists) == {"List A", "List B"}
+    assert set(report.symbols["AAPL"].watchlists) == {"file:list_a.txt", "file:list_b.txt"}
 
 
-def test_probe_crash_for_one_symbol_does_not_abort_the_others(monkeypatch):
+def test_probe_crash_for_one_symbol_does_not_abort_the_others(monkeypatch, tmp_path):
     """Probes run in a thread pool; one that raises is dead-lettered as
     UNKNOWN for that symbol only, and the rest still classify."""
     import data.market_data as md
     from data import portfolio_sync as ps
-    from data import robinhood_client as rc
     from settings import settings
 
     monkeypatch.setattr(settings, "SYNC_WATCHLIST_FILES", None)
     held = {"AAPL": _FakePosition("AAPL", 1, 100.0, 100.0, 100.0)}
-    client = _FakeRobinhoodClient(holdings=held, watchlists={"L": ["MSFT", "NVDA"]})
-    monkeypatch.setattr(rc, "_watchlist_tickers", lambda name: client._watchlists.get(name, []))
+    wl = tmp_path / "l.txt"
+    wl.write_text("MSFT\nNVDA\n", encoding="utf-8")
     monkeypatch.setattr(md, "get_provider", lambda: _FakeProvider(
         covered={"AAPL", "MSFT", "NVDA"}, has_funds={"AAPL", "MSFT", "NVDA"}
     ))
@@ -532,7 +472,7 @@ def test_probe_crash_for_one_symbol_does_not_abort_the_others(monkeypatch):
         return real_probe(sym, provider, **kw)
 
     monkeypatch.setattr(ps, "_probe_symbol_coverage", _probe)
-    report = ps.build_sync_report(_FakeSnapshot(positions=held), client=client)
+    report = ps.build_sync_report(_FakeSnapshot(positions=held), watchlist_files=[wl])
     assert list(report.symbols) == ["AAPL", "MSFT", "NVDA"]
     assert report.symbols["MSFT"].coverage is ps.CoverageStatus.UNKNOWN
     assert report.symbols["AAPL"].coverage is ps.CoverageStatus.FULL
@@ -696,7 +636,7 @@ def test_async_sync_now_dry_run_skips_env_write(monkeypatch, tmp_path):
     monkeypatch.setattr(env_io, "write_setting", _spy_write)
 
     report = asyncio.run(ps.async_sync_now(
-        snap, client=None, persist_default_tickers=False,
+        snap, persist_default_tickers=False,
     ))
 
     assert report.n_total == 1
@@ -730,20 +670,20 @@ def test_async_sync_now_persist_swallows_env_io_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(env_io, "write_setting", _boom)
 
     # Must not raise — the GUI refresh handler must complete.
-    report = asyncio.run(ps.async_sync_now(snap, client=None))
+    report = asyncio.run(ps.async_sync_now(snap))
     assert report.n_total == 1
     # Cache still persisted.
     assert (tmp_path / "sync_report.json").exists()
 
 
 # ---------------------------------------------------------------------------
-# Discovery helpers in robinhood_client
+# Plain-text watchlist helpers (moved from data/robinhood_client.py, 2026-11)
 # ---------------------------------------------------------------------------
 
 
 def test_sanitize_and_file_tickers(tmp_path):
     """File-backed watchlists honour the '# comment' + dedupe convention."""
-    from data import robinhood_client as rc
+    from data import portfolio_sync as ps
 
     wl = tmp_path / "wl.txt"
     wl.write_text(
@@ -754,23 +694,72 @@ def test_sanitize_and_file_tickers(tmp_path):
         "AAPL\n"  # duplicate
         "  goog  \n"
     )
-    out = rc._file_tickers(wl)
-    assert out == ["AAPL", "GOOG", "MSFT"]
+    assert ps._file_tickers(wl) == ["AAPL", "GOOG", "MSFT"]
 
 
-def test_unauthenticated_client_returns_empty(monkeypatch):
-    """Watchlist discovery against a non-authenticated client returns ``{}``."""
-    from data import robinhood_client as rc
+class TestSanitizeTickers:
+    def test_uppercases_strips_dedupes_sorts(self):
+        from data.portfolio_sync import _sanitize_tickers
+        assert _sanitize_tickers([" aapl ", "MSFT", "aapl"]) == ["AAPL", "MSFT"]
 
-    # See test_build_sync_report_happy_path (tests/test_portfolio_sync.py)'s
-    # comment for the full rationale -- an unauthenticated client must
-    # discover a genuinely empty universe, not whatever real file an
-    # operator's own .env happens to point SYNC_WATCHLIST_FILES at.
-    monkeypatch.setattr(rc.settings, "SYNC_WATCHLIST_FILES", None)
+    def test_non_string_entries_dropped(self):
+        from data.portfolio_sync import _sanitize_tickers
+        assert _sanitize_tickers(["AAPL", 123, None, {"x": 1}]) == ["AAPL"]
 
-    client = rc.RobinhoodClient()
-    client.is_authenticated = False
-    assert rc.discover_watchlists(client) == {}
+    def test_comment_prefixed_entries_dropped(self):
+        from data.portfolio_sync import _sanitize_tickers
+        assert _sanitize_tickers(["AAPL", "# a comment", ""]) == ["AAPL"]
+
+
+class TestFileTickers:
+    def test_missing_file_returns_empty(self, tmp_path):
+        from data.portfolio_sync import _file_tickers
+        assert _file_tickers(tmp_path / "does_not_exist.txt") == []
+
+    def test_read_exception_degrades_to_empty(self, monkeypatch, tmp_path):
+        from data.portfolio_sync import _file_tickers
+        f = tmp_path / "watchlist.txt"
+        f.write_text("aapl\n", encoding="utf-8")
+
+        def _raise(*a, **k):
+            raise OSError("permission denied")
+
+        monkeypatch.setattr(Path, "read_text", _raise)
+        assert _file_tickers(f) == []
+
+
+class TestWatchlistFilesFromEnv:
+    """Reads settings.SYNC_WATCHLIST_FILES via the `settings` singleton, not
+    os.environ -- pydantic-settings loads .env into Settings only."""
+
+    def test_unset_returns_empty(self, monkeypatch):
+        from data.portfolio_sync import _watchlist_files_from_env
+        from settings import settings
+        monkeypatch.setattr(settings, "SYNC_WATCHLIST_FILES", None)
+        assert _watchlist_files_from_env() == []
+
+    def test_parses_colon_separated_paths(self, monkeypatch):
+        from data.portfolio_sync import _watchlist_files_from_env
+        from settings import settings
+        monkeypatch.setattr(settings, "SYNC_WATCHLIST_FILES", "/a/b.txt: /c/d.txt :")
+        assert [str(p) for p in _watchlist_files_from_env()] == ["/a/b.txt", "/c/d.txt"]
+
+
+class TestRobinhoodClientRemoved:
+    """``data/robinhood_client.py`` is gone (2026-11): its login only worked
+    inside the isolated login worker and nothing in production passed a
+    client, so Robinhood "Lists" never reached the universe."""
+
+    def test_module_is_gone(self):
+        import importlib.util
+        assert importlib.util.find_spec("data.robinhood_client") is None
+
+    def test_build_sync_report_takes_no_client(self):
+        import inspect
+
+        from data import portfolio_sync as ps
+        assert "client" not in inspect.signature(ps.build_sync_report).parameters
+        assert "client" not in inspect.signature(ps.async_sync_now).parameters
 
 
 # ---------------------------------------------------------------------------
@@ -851,22 +840,24 @@ class TestResolveUniverse:
         assert seen.get("probe_market") is False
 
     def test_all_never_calls_interactive_login(self, monkeypatch):
-        """The 'all' path must use the non-interactive TOTP snapshot, never the
-        stdin-prompting RobinhoodClient.login() (which would hang a cron job)."""
+        """The 'all' path must use the cached account snapshot, never a
+        robin_stocks login (which can block on a device-approval prompt)."""
+        import robin_stocks.robinhood as r
+
         import data.robinhood_portfolio as rp
         from data import portfolio_sync as ps
-        from data import robinhood_client as rc
+        from settings import settings
 
-        def _no_login(self, *a, **k):  # pragma: no cover - must never run
-            raise AssertionError("resolve_universe must not call interactive login")
+        def _no_login(*a, **k):  # pragma: no cover - must never run
+            raise AssertionError("resolve_universe must not call robin_stocks login")
 
-        monkeypatch.setattr(rc.RobinhoodClient, "login", _no_login)
+        monkeypatch.setattr(r, "login", _no_login)
         monkeypatch.setattr(
             rp, "fetch_account_snapshot",
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no creds")),
         )
         # Read via the `settings` singleton, not os.environ (fixed 2026-08).
-        monkeypatch.setattr(rc.settings, "SYNC_WATCHLIST_FILES", None)
+        monkeypatch.setattr(settings, "SYNC_WATCHLIST_FILES", None)
         # Completes (returns DEFAULT_TICKERS) without ever hitting login().
         assert ps.resolve_universe("all")
 
