@@ -18,7 +18,7 @@ import json
 import math
 import struct
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest import mock
 
 import pandas as pd
@@ -462,10 +462,10 @@ def test_one_ticker_raising_does_not_abort_the_others(edgar, monkeypatch):
     # An exception inside the ratio math is contained the same way.
     real = live.sneqr_quality_ratios_asof
 
-    def _flaky(facts, as_of):
+    def _flaky(facts, as_of, **kwargs):
         if facts.get("entityName") == "Broken":
             raise ZeroDivisionError("bad facts")
-        return real(facts, as_of)
+        return real(facts, as_of, **kwargs)
 
     monkeypatch.setattr(live, "sneqr_quality_ratios_asof", _flaky)
     broken = _payload()
@@ -534,3 +534,61 @@ def test_end_to_end_flag_on_sneqr_ranks_the_universe(engine, edgar, monkeypatch)
     assert set(ranks) == set(tickers)
     ordered = [ranks[t] for t in tickers]
     assert ordered == sorted(ordered) and ordered[0] == 0.0 and ordered[-1] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Live staleness cap (LIVE_MAX_FACT_AGE_DAYS)
+# ---------------------------------------------------------------------------
+# In _payload() the newest facts any later as-of date can see are the FY2023
+# 10-K (filed 2024-02-20): flows ending 2023-12-31 and Assets at 2023-12-31.
+
+_LAST_PERIOD_END = date(2023, 12, 31)
+
+
+def test_live_cap_constant_is_about_eighteen_months():
+    assert live.LIVE_MAX_FACT_AGE_DAYS == 548
+
+
+def test_stale_facts_give_nan_live_but_uncapped_math_is_unchanged(edgar):
+    """A filer silent for ~20 months: the live path reports NaN (no stale
+    ranking), while the shared math with no cap (backfill/harness) still
+    returns the FY2023 ratios, so the offline paths are untouched."""
+    edgar["payloads"]["AAA"] = _payload()
+    as_of = date(2025, 9, 1)  # 610 days after the last period end
+    row = live.live_sneqr_quality_inputs(["AAA"], as_of)["AAA"]
+    assert math.isnan(row["accrual_ratio"])
+    assert math.isnan(row["gross_profitability"])
+
+    uncapped = sq.sneqr_quality_ratios_asof(_payload(), as_of)
+    # FY2023 annual: NI 150, CFO 95, GP 500, Assets 1500.
+    assert uncapped["accrual_ratio"] == pytest.approx(-(150 - 95) / 1500)
+    assert uncapped["gross_profitability"] == pytest.approx(500 / 1500)
+
+
+def test_cap_boundary_is_inclusive_of_the_last_allowed_day():
+    payload = _payload()
+    cap = live.LIVE_MAX_FACT_AGE_DAYS
+    on_edge = _LAST_PERIOD_END + timedelta(days=cap)
+    past_edge = on_edge + timedelta(days=1)
+    inside = sq.sneqr_quality_ratios_asof(payload, on_edge, max_period_age_days=cap)
+    outside = sq.sneqr_quality_ratios_asof(payload, past_edge, max_period_age_days=cap)
+    assert inside["accrual_ratio"] == pytest.approx(-(150 - 95) / 1500)
+    assert inside["gross_profitability"] == pytest.approx(500 / 1500)
+    assert math.isnan(outside["accrual_ratio"])
+    assert math.isnan(outside["gross_profitability"])
+
+
+def test_stale_assets_alone_blank_both_ratios():
+    """Fresh flows but an Assets instant past the cap: both ratios divide by
+    Assets, so both are NaN rather than scaled by an old balance sheet."""
+    payload = _payload()
+    as_of = date(2024, 3, 1)
+    # Keep only the oldest Assets point (2022-12-31, 426 days before as_of).
+    payload["facts"]["us-gaap"]["Assets"]["units"]["USD"] = [
+        _pt(None, "2022-12-31", 1000.0, "2023-02-15", "10-K")]
+    capped = sq.sneqr_quality_ratios_asof(payload, as_of, max_period_age_days=365)
+    assert math.isnan(capped["accrual_ratio"])
+    assert math.isnan(capped["gross_profitability"])
+    uncapped = sq.sneqr_quality_ratios_asof(payload, as_of)
+    assert math.isfinite(uncapped["accrual_ratio"])
+    assert math.isfinite(uncapped["gross_profitability"])
