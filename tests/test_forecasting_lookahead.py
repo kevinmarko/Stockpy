@@ -818,3 +818,68 @@ class TestWalkforwardInferenceConvention:
             pert.iloc[:origin], engine.LSTM_FEATURE_COLS, engine.LSTM_LOOKBACK)
         np.testing.assert_array_equal(a[0], b[0])
         assert a[1:] == b[1:]
+
+
+class TestRealizedSigmaClampFallbackLookahead:
+    """The F2 clamp's realized-sigma fallback (used when no GARCH sigma
+    exists) must be computed only from bars up to the forecast origin:
+    mutating every bar after the origin leaves the sigma, the guard decisions
+    and the published forecast bit-identical."""
+
+    @staticmethod
+    def _closes(n=320, seed=5):
+        rng = np.random.RandomState(seed)
+        idx = pd.bdate_range("2024-01-01", periods=n)
+        return pd.Series(40.0 * np.exp(np.cumsum(rng.normal(0.0002, 0.018, n))), index=idx)
+
+    def test_expanding_origin_sigma_ignores_future_bars(self):
+        base = self._closes()
+        for origin in (60, 150, 250):
+            pert = base.copy()
+            pert.iloc[origin + 1:] = pert.iloc[origin + 1:] * np.linspace(0.2, 9.0, len(base) - origin - 1)
+            for t in range(30, origin + 1, 17):
+                a = forecasting_engine.realized_daily_log_sigma(base.iloc[:t + 1].to_numpy())
+                b = forecasting_engine.realized_daily_log_sigma(pert.iloc[:t + 1].to_numpy())
+                assert a == b  # bit-identical
+
+    def test_perturbation_is_not_vacuous(self):
+        base = self._closes()
+        pert = base.copy()
+        pert.iloc[200:] = pert.iloc[200:] * np.linspace(1.0, 3.0, len(base) - 200)
+        assert (forecasting_engine.realized_daily_log_sigma(base.to_numpy())
+                != forecasting_engine.realized_daily_log_sigma(pert.to_numpy()))
+
+    def test_guard_decisions_and_forecast_ignore_bars_after_origin(self, monkeypatch):
+        from settings import settings as _s
+        monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
+        monkeypatch.setattr(forecasting_engine, "PROPHET_AVAILABLE", False)
+        monkeypatch.setattr(_s, "FORECAST_USE_GARCH_SIGMA", False)  # force the fallback
+        monkeypatch.setattr(_s, "FORECAST_CLAMP_SIGMA_K", 4.0)
+        monkeypatch.setattr(_s, "FORECAST_MC_RANDOM_SEED", 42)
+        monkeypatch.setattr(_s, "FORECAST_SKILL_WEIGHTING_ENABLED", False)
+        base = self._closes()
+        origin = 260
+        pert = base.copy()
+        pert.iloc[origin + 1:] = pert.iloc[origin + 1:] * 7.0
+        row = pd.Series({"Symbol": "TST", "sector": "Unknown"})
+
+        def _run(series):
+            hist = series.iloc[:origin + 1]
+            eng = ForecastingEngine()
+            # A blown-up ARIMA the realized-sigma clamp must drop at every horizon.
+            monkeypatch.setattr(eng, "forecast_from_arima_fit",
+                                lambda fit, h: float(hist.iloc[-1]) * 1e9)
+            out = eng.generate_forecast(row, float(hist.iloc[-1]), history_series=hist)
+            return out, eng.pop_guard_stats()
+
+        out_a, stats_a = _run(base)
+        out_b, stats_b = _run(pert)
+        assert stats_a == stats_b
+        assert stats_a["sigma_realized_fallback"] == 1 and stats_a["dropped_clamp"] == 4
+        assert set(out_a) == set(out_b)
+        for k, v in out_a.items():
+            w = out_b[k]
+            if isinstance(v, float) and np.isnan(v):
+                assert np.isnan(w)
+            else:
+                assert v == w, k
