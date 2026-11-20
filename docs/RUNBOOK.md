@@ -613,6 +613,19 @@ advisory mode this is surfaced as a macro-regime indicator only.
 SELL signals are never blocked by the HMM gate. Do not override unless you have high
 conviction the HMM is wrong AND documented reasoning.
 
+**Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default off).** When on, the HMM value
+behind this gate, the sizing multiplier, the RISK ON downgrade and the RECESSION kill-switch
+agreement is the calibrated measure, not the raw P(bull): mean-labelled states, tempered and
+k-session-averaged filtered posteriors, and `risk_on = 1 - (HMM_SIDEWAYS_RISK_WEIGHT*P(sideways) +
+P(bear))`, with today's partial bar dropped. To compare it with the raw value, read
+`OUTPUT_DIR/hmm_regime_calibration.json` (`raw_risk_on_probability` vs `risk_on_probability`,
+`labels_ambiguous`, `fit_id`) or the daemon log line `HMM regime calibration: raw P(bull)=...`.
+`state_snapshot.json`'s `hmm_risk_on_probability` shows the calibrated value while the flag is on.
+`risk_on_probability: null` with `labels_ambiguous: true` means new entries are sized at 0 while
+the gate itself passes. **Rollback:** set `HMM_REGIME_CALIBRATION_ENABLED=False` (Settings ->
+Feature Flags; typed confirmation). The next cycle reads the raw value again. The rest of the
+detail is in `docs/regime_model_tuning_guide.md` ("Calibrated regime measure (opt-in)").
+
 ---
 
 ### 3.7 "GJR-GARCH failed to converge" Warning
