@@ -1,4 +1,4 @@
 # allocators package – portfolio-level allocation overlays
-from allocators.dual_momentum import DualMomentumAllocator
+from allocators.dual_momentum import DualMomentumAllocator, DualMomentumDecision
 
-__all__ = ["DualMomentumAllocator"]
+__all__ = ["DualMomentumAllocator", "DualMomentumDecision"]
