@@ -165,7 +165,9 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
     }
 
 
-def fetch_earnings_rows(symbol: str, *, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+def fetch_earnings_rows(
+    symbol: str, *, limit: Optional[int] = None, strict: bool = False,
+) -> Optional[List[Dict[str, Any]]]:
     """Fetch the earnings calendar for one symbol via ``fmp_client.earnings``,
     shaped as a list of dicts matching
     ``HistoricalStore.upsert_earnings_events``'s row schema — ``symbol``,
@@ -187,18 +189,30 @@ def fetch_earnings_rows(symbol: str, *, limit: Optional[int] = None) -> List[Dic
     A row missing its ``date`` field is skipped (no anchor to key it on).
     ``[]`` on ANY failure, including a payload that isn't the expected list
     shape (CONSTRAINT #6: never raises).
+
+    ``strict=True`` returns ``None`` instead of ``[]`` on a failure, so a
+    caller can tell "the fetch failed" from "FMP lists no earnings" (an
+    empty list from a successful call). The pipeline's earnings feed needs
+    that: it records a "checked, none listed" sentinel for the second case
+    only, never for a failed fetch (the paper path's earnings blackout reads
+    that sentinel as "allowed"). Default ``False`` keeps every other caller's
+    ``[]`` contract.
     """
+    failed: Optional[List[Dict[str, Any]]] = None if strict else []
     try:
         payload = fmp_client.earnings(symbol, limit=limit)
     except FMPUnavailable as exc:
         logger.info("FMP earnings unavailable for %s: %s", symbol, exc)
-        return []
+        return failed
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("FMP earnings fetch failed for %s: %s", symbol, exc)
-        return []
+        return failed
 
     if not isinstance(payload, list):
-        return []
+        logger.warning(
+            "FMP earnings for %s: unexpected payload type %s", symbol, type(payload).__name__,
+        )
+        return failed
 
     sym_upper = str(symbol).strip().upper()
     rows: List[Dict[str, Any]] = []

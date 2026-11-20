@@ -242,6 +242,25 @@ class TestFetchEarningsRows:
             fetch_earnings_rows("AAPL", limit=4)
         assert captured["params"]["limit"] == 4
 
+    # strict=True: a failed fetch is None, a successful empty answer is [].
+    # The pipeline's earnings feed writes its "checked, none listed" sentinel
+    # only for [] (the paper earnings blackout reads that sentinel as
+    # "allowed"), so the two must never collapse into one value.
+
+    def test_strict_failure_no_api_key_is_none(self, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_API_KEY", None)
+        assert fetch_earnings_rows("AAPL", strict=True) is None
+
+    def test_strict_failure_non_list_payload_is_none(self, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_API_KEY", "test-key")
+        with patch("data.fmp_client.requests.get", return_value=_resp({"Error Message": "bad symbol"})):
+            assert fetch_earnings_rows("ZZZZ", strict=True) is None
+
+    def test_strict_genuine_empty_answer_is_empty_list(self, monkeypatch):
+        monkeypatch.setattr(settings, "FMP_API_KEY", "test-key")
+        with patch("data.fmp_client.requests.get", return_value=_resp([])):
+            assert fetch_earnings_rows("SPY", strict=True) == []
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # _apply_fmp_analyst / _apply_fmp_earnings integration (real temp-file store)
@@ -384,6 +403,32 @@ class TestApplyFmpEarningsIntegration:
         # Next date resolves to (i), the correctly null-actual future row.
         assert df.loc[0, "Earnings_Date"] == near_future
         assert df.loc[0, "Days_To_Earnings"] == pytest.approx(5.0)
+
+    def test_failed_fetch_writes_no_sentinel(self, monkeypatch, real_store):
+        """A failed fetch (strict -> None) must not record "checked, none
+        listed": that sentinel would let the paper earnings blackout pass a
+        symbol nobody checked (CONSTRAINT #4 / #6). Nothing is written, the
+        symbol stays stale, and the next cycle retries."""
+        monkeypatch.setattr(settings, "FMP_EARNINGS_ENABLED", True)
+        df = pd.DataFrame([{"Symbol": "AAPL", "Price": 200.0, "Earnings_Date": ""}])
+        with patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=None) as mock_fetch:
+            _apply_fmp_earnings(df)
+        mock_fetch.assert_called_once()
+        assert mock_fetch.call_args.kwargs.get("strict") is True
+        assert real_store.latest_earnings_fetched_at("AAPL") is None
+        assert real_store.next_earnings_by_symbol(["AAPL"], "2000-01-01") == {}
+
+    def test_genuine_empty_answer_writes_the_sentinel(self, monkeypatch, real_store):
+        """FMP answered with no earnings (e.g. an ETF): the sentinel is
+        written, so the next cycle does not re-fetch and the blackout reads
+        "checked, none listed"."""
+        monkeypatch.setattr(settings, "FMP_EARNINGS_ENABLED", True)
+        df = pd.DataFrame([{"Symbol": "SPY", "Price": 500.0, "Earnings_Date": ""}])
+        with patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=[]):
+            _apply_fmp_earnings(df)
+        assert real_store.latest_earnings_fetched_at("SPY") is not None
+        info = real_store.next_earnings_by_symbol(["SPY"], "2000-01-01")
+        assert info["SPY"]["next_date"] is None
 
     def test_earnings_date_preserved_when_fmp_has_no_coverage(self, monkeypatch, real_store):
         """A symbol with an existing Finnhub-sourced date and zero FMP

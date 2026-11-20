@@ -1117,13 +1117,15 @@ Raising `FMP_EARNINGS_REFRESH_HOURS` above 72 has the same effect. A fresh fetch
 upcoming report (ETFs, or only past dates) is **allowed**. A `fetched_at` more than 1 h in the
 future is treated as unknown (withheld).
 
-**Known gap (disclosed, not fixed here):** the FMP earnings feed writes the same
-`1900-01-01` "no data" sentinel when the fetch *failed* (`fetch_earnings_rows` returns `[]` on an
-FMP error) as when FMP genuinely lists nothing. For a symbol that has never had a real earnings
-row, a failed fetch therefore reads as "fresh, none listed" and the BUY is **allowed**, for up to
-`FMP_EARNINGS_REFRESH_HOURS` (default 12) until the next re-fetch. A symbol with stored real rows
-keeps its stored upcoming date either way. Closing this needs the feed to tell the two cases apart
-(`pipeline/production_steps.py::_apply_fmp_earnings`), which changes default-path writes.
+**Failed fetches write nothing (fixed 2026-11-20, same PR):** the FMP earnings feed used to write
+the same `1900-01-01` "no data" sentinel when the fetch *failed* as when FMP genuinely listed
+nothing, so a never-covered symbol read as "fresh, none listed" and passed the blackout for up to
+`FMP_EARNINGS_REFRESH_HOURS`. `_apply_fmp_earnings` now calls `fetch_earnings_rows(sym,
+strict=True)`, which returns `None` on a failure and `[]` only for a real empty answer; the sentinel
+is written only for `[]`. After a failed fetch the symbol stays stale, its BUY is withheld as
+`earnings_date_unavailable`, and the next cycle retries (one INFO line: `fetch failed for <SYM>; no
+sentinel written`). With the blackout off this only means a failed symbol is re-fetched next cycle
+instead of after `FMP_EARNINGS_REFRESH_HOURS`.
 
 **What to look for in the daemon log:**
 - `Earnings blackout on: 3 days from 2026-11-20; earnings rows found for X of Y BUY candidates.`
