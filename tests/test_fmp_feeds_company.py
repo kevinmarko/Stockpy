@@ -256,6 +256,15 @@ class TestFetchEarningsRows:
         with patch("data.fmp_client.requests.get", return_value=_resp({"Error Message": "bad symbol"})):
             assert fetch_earnings_rows("ZZZZ", strict=True) is None
 
+    def test_strict_unusable_nonempty_payload_is_none(self, monkeypatch):
+        """Items came back but none has a usable date (a schema change):
+        that is a failure, never "FMP lists no earnings"."""
+        monkeypatch.setattr(settings, "FMP_API_KEY", "test-key")
+        payload = [{"reportDate": "2026-05-01", "epsActual": 1.0}, "not-a-dict"]
+        with patch("data.fmp_client.requests.get", return_value=_resp(payload)):
+            assert fetch_earnings_rows("AAPL", strict=True) is None
+            assert fetch_earnings_rows("AAPL") == []
+
     def test_strict_genuine_empty_answer_is_empty_list(self, monkeypatch):
         monkeypatch.setattr(settings, "FMP_API_KEY", "test-key")
         with patch("data.fmp_client.requests.get", return_value=_resp([])):

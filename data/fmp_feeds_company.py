@@ -235,6 +235,16 @@ def fetch_earnings_rows(
                 "source": "fmp",
             }
         )
+    if payload and not rows:
+        # FMP answered with items, but none was usable (not a dict, or no
+        # ``date``): a schema change, not "no earnings listed". In strict
+        # mode that is a failure, so the feed never records a "checked, none
+        # listed" sentinel from a payload it could not read.
+        logger.warning(
+            "FMP earnings for %s: %d item(s) returned, none usable (no 'date' field?)",
+            symbol, len(payload),
+        )
+        return failed
     return rows
 
 

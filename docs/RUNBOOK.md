@@ -1125,7 +1125,16 @@ strict=True)`, which returns `None` on a failure and `[]` only for a real empty 
 is written only for `[]`. After a failed fetch the symbol stays stale, its BUY is withheld as
 `earnings_date_unavailable`, and the next cycle retries (one INFO line: `fetch failed for <SYM>; no
 sentinel written`). With the blackout off this only means a failed symbol is re-fetched next cycle
-instead of after `FMP_EARNINGS_REFRESH_HOURS`.
+instead of after `FMP_EARNINGS_REFRESH_HOURS`. A non-empty FMP answer with no usable row (no `date`
+field: a schema change) also counts as a failure.
+
+**Before turning the blackout on after upgrading,** let the daemon run one earnings refresh
+(`FMP_EARNINGS_REFRESH_HOURS`, default 12 h) with `FMP_EARNINGS_ENABLED=true`: a sentinel written
+by an older build after a *failed* fetch still reads as "fresh, none listed" until it is refreshed.
+
+**What the blackout cannot see:** an equity whose next report FMP has not published (or does not
+cover) looks exactly like an ETF, "fresh, none listed", and is allowed. Its symbol appears in the
+`earnings_none_listed` INFO line; check that line for names you expect to report soon.
 
 **What to look for in the daemon log:**
 - `Earnings blackout on: 3 days from 2026-11-20; earnings rows found for X of Y BUY candidates.`
