@@ -145,9 +145,17 @@ class TestDaemonShadowMatchesGolden:
     derived numbers differed here (garch_vol / Kelly weights, e.g. JNJ
     garch_vol 0.1127 -> 0.1048 on a flat likelihood surface; the
     GARCH-scaled timeseries_momentum contribution in the queue files). No
-    action, conviction, size or intent changed. The queue files are now
-    compared as JSON with the GARCH tolerance on those keys
-    (``_assert_queue_file_matches``).
+    action, conviction, size or intent changed. The queue files were then
+    compared with a 1% GARCH tolerance on those keys.
+    Regenerated again 2026-11-20 with the GARCH parameters frozen
+    (``tests/advisory_frozen_inputs.py::_frozen_arch_model``): the 1% tolerance
+    was not enough, because JNJ's fit on the frozen i.i.d. bars is
+    unidentified (alpha = gamma = 0) and arch's optimizer stopped 7.5% apart on
+    Linux and the Mac, so the test was red wherever the goldens were not made.
+    garch_vol, the Kelly weights and the timeseries_momentum contribution
+    moved; JNJ 52 -> 53, KO 29 -> 28 and MSFT 57 -> 58 moved one point through
+    that contribution. No action, conviction, size or intent changed.
+    Comparison is byte for byte again (no tolerance).
     ``REGEN_ADVISORY_GOLDEN=1`` rewrites them after a reviewed change."""
 
     def test_shadow_queue_and_recommendations_match_golden(self, tmp_path, monkeypatch):
@@ -191,8 +199,8 @@ class TestDaemonShadowMatchesGolden:
             _QUEUE_GOLDEN.write_bytes((shadow / "execution_queue.json").read_bytes())
             pytest.skip("advisory goldens regenerated (REGEN_ADVISORY_GOLDEN=1)")
         # Per-symbol Recommendation fields (action, conviction, sizing, exit,
-        # rationale, the full key_indicators dict) against the committed golden
-        # (GJR-GARCH-derived keys get the cross-platform tolerance).
+        # rationale, the full key_indicators dict) against the committed golden,
+        # byte for byte (the GARCH parameters are frozen).
         _assert_recommendations_match(
             _recommendation_bytes(ctx.recommendations), _REC_GOLDEN.read_bytes(),
         )

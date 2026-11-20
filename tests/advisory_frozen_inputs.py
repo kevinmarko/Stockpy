@@ -32,6 +32,9 @@ cross-sectional/multifactor pre-compute, CoVaR, excursion), and so does
                           them lazily), so the real ``build_macro_dto`` runs
   * forecast           -- a fake ForecastingEngine returning a fixed 30-day
                           multiple per symbol
+  * GARCH parameters   -- GJR-GARCH evaluated at fixed parameters
+                          (``_frozen_arch_model``); the real estimator code runs,
+                          only arch's platform-dependent optimizer is skipped
   * models             -- no LGBM ranker, no meta-labelers
   * trade history      -- a tmp-file TransactionsStore holding one closed MSFT trade
   * ``now``            -- fixed for the queue writers; bars carry fixed dates
@@ -45,10 +48,11 @@ same bytes, so they now pin the daemon path directly.
 from __future__ import annotations
 
 import json
+import math
 import socket
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -215,6 +219,38 @@ def _snapshot():
     )
 
 
+# GJR-GARCH(1,1)-t evaluated at FIXED parameters instead of fitted ones.
+#
+# The fit was the one unfrozen input. The bars are seeded i.i.d. returns with
+# no volatility clustering, so the likelihood is nearly flat: JNJ fit
+# alpha = gamma = 0, beta = 0.9955, where omega and beta trade off along a
+# ridge, and arch's optimizer stopped at a different point on each platform.
+# JNJ garch_vol was 0.1127 on Linux and 0.1048 on the operator's Mac (7.5%,
+# beyond any honest tolerance), so the golden failed wherever it was not
+# regenerated. Every symbol fit "successfully" (convergence_flag 0); the data
+# simply cannot identify the parameters.
+#
+# Freezing the parameters keeps the real estimator code: sanitizing, the x100
+# scaling, the variance recursion, the multi-horizon forecast, the
+# term-structure sum and the [2%, 300%] bounds all still run. Only the optimizer
+# is skipped. omega is set so the unconditional variance equals the sample
+# variance, so each symbol's long-run vol is its own realized vol. The fit
+# itself is tested in tests/test_volatility_garch.py.
+_FROZEN_GARCH_SHAPE = {"alpha[1]": 0.05, "gamma[1]": 0.10, "beta[1]": 0.85, "nu": 8.0}
+
+
+def _frozen_arch_model(y, *args, **kwargs):
+    from arch import arch_model as _real_arch_model
+
+    model = _real_arch_model(y, *args, **kwargs)
+    shape = _FROZEN_GARCH_SHAPE
+    persistence = shape["alpha[1]"] + shape["beta[1]"] + 0.5 * shape["gamma[1]"]
+    params = [float(y.mean()), float(y.var()) * (1.0 - persistence),
+              shape["alpha[1]"], shape["gamma[1]"], shape["beta[1]"], shape["nu"]]
+    model.fit = lambda *a, **kw: model.fix(params)
+    return model
+
+
 def _install_frozen_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Freeze every input source (see the module docstring) and return the
     tmp ``OUTPUT_DIR``. The account snapshot is NOT patched here: the daemon
@@ -276,10 +312,21 @@ def _install_frozen_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     market = _FakeMarket()
     monkeypatch.setattr(ai, "get_provider", lambda: market)
     monkeypatch.setattr(md, "get_provider", lambda: market)
+    # Import the modules that copy these names (``from macro_engine import
+    # MacroEngine`` at their top) BEFORE patching. Imported for the first time
+    # inside the patched window, they kept the fake for the rest of the
+    # process: monkeypatch restores ``macro_engine.MacroEngine``, not a copy
+    # bound elsewhere, so a later test's EngineContext.build got a
+    # _FakeMacroEngine (no _hmm_detector).
+    import desktop.daemon_runtime  # noqa: F401
+    import main_orchestrator  # noqa: F401
     monkeypatch.setattr("data_engine.DataEngine", _FakeDataEngine)
     monkeypatch.setattr("macro_engine.MacroEngine", _FakeMacroEngine)
-    ai.reset_macro_engine_cache()
+    # A per-test cache, restored by monkeypatch, so the _FakeMacroEngine this
+    # test caches never outlives it.
+    monkeypatch.setattr(ai, "_MACRO_ENGINE_CACHE", {})
     monkeypatch.setattr(adv, "_get_forecasting_engine", lambda: _FakeForecastingEngine())
+    monkeypatch.setattr("volatility.garch.arch_model", _frozen_arch_model)
     # A tmp FILE database, not ``sqlite:///:memory:``: SQLAlchemy gives each
     # thread its own connection to an in-memory SQLite DB, so a daemon step
     # run through AsyncPipelineRunner's to_thread would see an empty store.
@@ -325,71 +372,59 @@ def _recommendation_bytes(recommendations) -> bytes:
     return (json.dumps(recs, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-# The GJR-GARCH fit (arch's optimizer) lands ~0.2% apart across platforms
-# (macOS vs the Linux CI runner), same as tests/test_volatility_garch.py's
-# _GARCH_REL_TOL. Only the GARCH vol and the values computed from it get a
-# tolerance; every other field (actions, conviction, sizing, rationale, the
-# pre-compute outputs) stays exact.
-_GARCH_DERIVED_KEYS = frozenset({
-    "garch_vol", "kelly_raw", "kelly_target_pre_regime", "kelly_target_post_regime",
-})
-_GARCH_DERIVED_REL_TOL = 1e-2
-
-# The queue/advisory-source files used to be GARCH-free (sizing is capped at
-# 5% per name) and were compared byte-for-byte. Since the per-module score
-# breakdown went into each intent's context (2026-11-17, #1183) they carry the
-# timeseries_momentum contribution, which is vol-scaled by GARCH_Vol
-# (signals/timeseries_momentum.py: min(1, 0.10 / GARCH_Vol)). A golden written
-# on one platform then failed byte-for-byte on another although no action,
-# size or intent changed (2026-11-19). Those keys get the GARCH tolerance;
-# everything else in the files stays exact.
-_GARCH_DERIVED_QUEUE_KEYS = _GARCH_DERIVED_KEYS | frozenset({"timeseries_momentum"})
+# Exact comparison. Until 2026-11-20 the GARCH vol and the values computed
+# from it (Kelly weights, the vol-scaled timeseries_momentum contribution) got
+# a 1% relative tolerance, because arch's optimizer landed on different points
+# per platform. That was not enough: on the flat JNJ likelihood the platforms
+# disagreed by 7.5%. The GARCH parameters are now frozen (_frozen_arch_model),
+# so every value is plain arithmetic on the frozen bars and the files must
+# match byte for byte, as they did before GARCH reached the queue context.
 
 
-def _assert_json_match_with_garch_tolerance(got: Any, want: Any, path: str = "$") -> None:
+def _first_json_difference(got: Any, want: Any, path: str = "$") -> Optional[str]:
+    """Path and values of the first difference, or None (NaN equals NaN)."""
     if isinstance(want, dict):
-        assert isinstance(got, dict) and list(got) == list(want), (path, sorted(got), sorted(want))
-        for key, w in want.items():
-            g = got[key]
-            sub = f"{path}.{key}"
-            if (key in _GARCH_DERIVED_QUEUE_KEYS and isinstance(w, (int, float))
-                    and not isinstance(w, bool) and isinstance(g, (int, float))):
-                assert g == pytest.approx(w, rel=_GARCH_DERIVED_REL_TOL), sub
-            else:
-                _assert_json_match_with_garch_tolerance(g, w, sub)
-    elif isinstance(want, list):
-        assert isinstance(got, list) and len(got) == len(want), path
+        if not isinstance(got, dict) or list(got) != list(want):
+            return f"{path}: keys {list(got) if isinstance(got, dict) else got!r} != {list(want)}"
+        for key in want:
+            found = _first_json_difference(got[key], want[key], f"{path}.{key}")
+            if found:
+                return found
+        return None
+    if isinstance(want, list):
+        if not isinstance(got, list) or len(got) != len(want):
+            return f"{path}: {got!r} != {want!r}"
         for i, (g, w) in enumerate(zip(got, want)):
-            _assert_json_match_with_garch_tolerance(g, w, f"{path}[{i}]")
-    else:
-        assert got == want, (path, got, want)
+            found = _first_json_difference(g, w, f"{path}[{i}]")
+            if found:
+                return found
+        return None
+    if (isinstance(got, float) and isinstance(want, float)
+            and math.isnan(got) and math.isnan(want)):
+        return None
+    return None if got == want else f"{path}: got {got!r}, golden {want!r}"
+
+
+def _assert_bytes_match(actual: bytes, expected: bytes, what: str) -> None:
+    if actual == expected:
+        return
+    try:
+        detail = _first_json_difference(json.loads(actual), json.loads(expected))
+    except ValueError:
+        detail = None
+    raise AssertionError(
+        f"{what} differs from the committed golden: "
+        f"{detail or 'same JSON, different bytes (formatting or key order)'}. "
+        "REGEN_ADVISORY_GOLDEN=1 rewrites the goldens after a reviewed change.")
 
 
 def _assert_queue_file_matches(actual: bytes, expected: bytes) -> None:
-    """Byte-equal, or equal as JSON (same key order, same list order)
-    except GARCH-derived numbers within ``_GARCH_DERIVED_REL_TOL``."""
-    if actual == expected:
-        return
-    _assert_json_match_with_garch_tolerance(json.loads(actual), json.loads(expected))
+    """Byte-equal to the golden (see the comment above)."""
+    _assert_bytes_match(actual, expected, "queue file")
 
 
 def _assert_recommendations_match(actual: bytes, expected: bytes) -> None:
-    if actual == expected:
-        return
-    got = json.loads(actual)
-    want = json.loads(expected)
-    assert [r["symbol"] for r in got] == [r["symbol"] for r in want]
-    for g, w in zip(got, want):
-        g_ki, w_ki = g["key_indicators"], w["key_indicators"]
-        assert sorted(g_ki) == sorted(w_ki), g["symbol"]
-        for key in _GARCH_DERIVED_KEYS & set(w_ki):
-            assert g_ki[key] == pytest.approx(w_ki[key], rel=_GARCH_DERIVED_REL_TOL), (
-                g["symbol"], key)
-        exact_g = {**g, "key_indicators": {k: v for k, v in g_ki.items()
-                                           if k not in _GARCH_DERIVED_KEYS}}
-        exact_w = {**w, "key_indicators": {k: v for k, v in w_ki.items()
-                                           if k not in _GARCH_DERIVED_KEYS}}
-        assert json.dumps(exact_g, sort_keys=True) == json.dumps(exact_w, sort_keys=True), (
-            g["symbol"])
+    """Byte-equal to the golden (see the comment above)."""
+    _assert_bytes_match(actual, expected, "recommendations")
 
 
