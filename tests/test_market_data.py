@@ -55,8 +55,13 @@ def _make_fake_quote(symbol: str, source: str):
 
 def _make_fake_bars_df() -> pd.DataFrame:
     """A minimal, valid OHLCV bars DataFrame (already in the ABC's bar-shape
-    contract) for stubbing a chain member's return value."""
-    idx = pd.date_range("2026-01-01", periods=5, freq="B")
+    contract) for stubbing a chain member's return value.
+
+    Ends on the latest business day up to today (wall clock): a frame ending
+    on a fixed past date would read as a FROZEN FMP frame to the bars chain's
+    staleness check (more than two completed NYSE sessions behind) and make
+    it try the real yfinance fallback."""
+    idx = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=5)
     return pd.DataFrame(
         {
             "Open": [100.0] * 5, "High": [101.0] * 5, "Low": [99.0] * 5,
@@ -1804,6 +1809,14 @@ class TestCompositeProviderGenuineDefaultRouting:
         )
 
         monkeypatch.setattr(_settings, "FMP_API_KEY", "a-real-looking-key")
+        # Pin the bar store's clock seam to the day after the fixture's last
+        # bar, so the FMP chain's frozen-frame check sees a FRESH frame and
+        # never reaches the real yfinance fallback.
+        import data.historical_store as _hs
+        from datetime import datetime as _dt
+        monkeypatch.setattr(
+            _hs, "_now_et", lambda: _dt(2026, 8, 6, 17, 0, tzinfo=_hs._SENTIMENT_ET)
+        )
         cp = CompositeProvider()
         assert isinstance(cp._quote_provider, FMPProvider)  # bars share quote selection
 
@@ -2318,3 +2331,175 @@ class TestCompositeProviderGetQuotesBatch:
         with self._patched():
             cp = CompositeProvider()
         assert cp.get_quotes_batch([]) == {}
+
+
+# ---------------------------------------------------------------------------
+# Frozen FMP daily frame -> strictly fresher yfinance frame, WHOLE (2026-11)
+# ---------------------------------------------------------------------------
+
+class TestFMPBarsFrozenPrimary:
+    """FMP answered ET with a NON-EMPTY daily frame frozen at 2026-11-11; the
+    chain only fell back on a raise / empty frame, so yfinance was never
+    tried. An FMP daily frame more than two completed NYSE sessions behind
+    (the bar store's calendar and clock seam) is now treated as failed; a
+    fallback frame replaces it WHOLE only when its last bar is strictly
+    later. Store-side behavior (never persisted):
+    tests/test_historical_store_stale_primary_substitution.py."""
+
+    NOW = (2026, 11, 19, 17, 0)  # Thu after the close
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, monkeypatch):
+        import data.historical_store as hs
+        import data.market_data as md
+
+        md.reset_provider_serve_counts()
+        md._SUBSTITUTION_REPORTS.clear()
+        moment = datetime(*self.NOW, tzinfo=hs._SENTIMENT_ET)
+        monkeypatch.setattr(hs, "_now_et", lambda: moment)
+        yield
+        md.reset_provider_serve_counts()
+        md._SUBSTITUTION_REPORTS.clear()
+
+    @staticmethod
+    def _bars(end: str, n: int = 30, scale: float = 1.0, tz=None) -> pd.DataFrame:
+        idx = pd.bdate_range(end=end, periods=n)
+        if tz:
+            idx = idx.tz_localize(tz)
+        close = [100.0 * scale + i * 0.1 for i in range(n)]
+        return pd.DataFrame(
+            {"Open": close, "High": close, "Low": close, "Close": close,
+             "Volume": [1000] * n},
+            index=idx,
+        )
+
+    @staticmethod
+    def _patched(**overrides):
+        base = dict(
+            MARKET_DATA_PROVIDER="fmp", FMP_API_KEY="a-real-looking-key",
+            FUNDAMENTALS_SOURCE="yahoo", FMP_FALLBACK_ENABLED=True,
+            FMP_QUOTES_ENABLED=True, FMP_BARS_ENABLED=True,
+        )
+        base.update(overrides)
+        return patch.multiple("settings.settings", **base)
+
+    def _fetch(self, fmp_bars, yf, *, interval="1d", **settings_overrides):
+        from data.market_data import CompositeProvider, FMPProvider, YFinanceProvider
+
+        yf_kwargs = {"side_effect": yf} if isinstance(yf, BaseException) else {"return_value": yf}
+        with self._patched(**settings_overrides):
+            cp = CompositeProvider()
+            with patch.object(FMPProvider, "get_intraday_bars", return_value=fmp_bars), \
+                 patch.object(YFinanceProvider, "get_intraday_bars", **yf_kwargs) as yf_mock:
+                out = cp.get_intraday_bars("ET", lookback_days=30, interval=interval)
+        return out, yf_mock
+
+    def test_frozen_fmp_and_fresher_yfinance_serves_yfinance_whole(self, caplog):
+        import logging
+        from data.historical_store import SUBSTITUTED_BARS_ATTR
+        from data.market_data import get_provider_serve_counts
+
+        fmp = self._bars("2026-11-11")
+        yf = self._bars("2026-11-19", scale=0.97)
+        with caplog.at_level(logging.WARNING, logger="data.market_data"):
+            out, yf_mock = self._fetch(fmp, yf)
+
+        yf_mock.assert_called_once()
+        pd.testing.assert_frame_equal(out, yf)  # whole frame, no FMP rows spliced in
+        assert out.attrs["source"] == "yfinance"
+        assert out.attrs[SUBSTITUTED_BARS_ATTR] == {
+            "primary_source": "fmp",
+            "primary_last_bar_date": "2026-11-11",
+            "served_last_bar_date": "2026-11-19",
+        }
+        counts = get_provider_serve_counts()
+        assert counts[("bars", "yfinance")] == 1
+        assert ("bars", "fmp") not in counts
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "ET" in warnings[0] and "2026-11-11" in warnings[0] and "2026-11-19" in warnings[0]
+
+    def test_tz_aware_yfinance_index_is_compared_by_et_date(self):
+        from data.historical_store import SUBSTITUTED_BARS_ATTR
+
+        yf = self._bars("2026-11-19", scale=0.97, tz="America/New_York")
+        out, _ = self._fetch(self._bars("2026-11-11"), yf)
+        assert out.attrs[SUBSTITUTED_BARS_ATTR]["served_last_bar_date"] == "2026-11-19"
+
+    def test_frozen_fmp_and_equally_stale_yfinance_keeps_fmp(self, caplog):
+        import logging
+        from data.historical_store import SUBSTITUTED_BARS_ATTR
+        from data.market_data import get_provider_serve_counts
+
+        fmp = self._bars("2026-11-11")
+        with caplog.at_level(logging.WARNING, logger="data.market_data"):
+            out, yf_mock = self._fetch(fmp, self._bars("2026-11-11", scale=0.97))
+
+        yf_mock.assert_called_once()
+        pd.testing.assert_frame_equal(out, fmp)
+        assert out.attrs["source"] == "fmp"
+        assert SUBSTITUTED_BARS_ATTR not in out.attrs
+        assert get_provider_serve_counts()[("bars", "fmp")] == 1
+        assert "no fallback provider served a fresher frame" in caplog.text
+
+    def test_frozen_fmp_and_older_yfinance_keeps_fmp(self):
+        fmp = self._bars("2026-11-11")
+        out, _ = self._fetch(fmp, self._bars("2026-11-05"))
+        pd.testing.assert_frame_equal(out, fmp)
+
+    def test_frozen_fmp_and_failing_yfinance_keeps_fmp(self):
+        from data.market_data import MarketDataError
+
+        fmp = self._bars("2026-11-11")
+        out, yf_mock = self._fetch(fmp, MarketDataError("yahoo down"))
+        yf_mock.assert_called_once()
+        pd.testing.assert_frame_equal(out, fmp)
+        assert out.attrs["source"] == "fmp"
+
+    def test_fresh_fmp_never_tries_yfinance(self):
+        fmp = self._bars("2026-11-18")  # 1 completed session missing (11-19)
+        out, yf_mock = self._fetch(fmp, self._bars("2026-11-19"))
+        yf_mock.assert_not_called()
+        pd.testing.assert_frame_equal(out, fmp)
+
+    def test_two_sessions_behind_is_still_fresh(self):
+        """The threshold is MORE than two completed sessions."""
+        fmp = self._bars("2026-11-17")  # 11-18 and 11-19 missing
+        out, yf_mock = self._fetch(fmp, self._bars("2026-11-19"))
+        yf_mock.assert_not_called()
+        pd.testing.assert_frame_equal(out, fmp)
+
+    def test_three_sessions_behind_is_frozen(self):
+        from data.historical_store import SUBSTITUTED_BARS_ATTR
+
+        out, yf_mock = self._fetch(self._bars("2026-11-14"), self._bars("2026-11-19"))
+        yf_mock.assert_called_once()
+        assert SUBSTITUTED_BARS_ATTR in out.attrs
+
+    def test_fallback_disabled_is_unchanged(self):
+        from data.historical_store import SUBSTITUTED_BARS_ATTR
+
+        fmp = self._bars("2026-11-11")
+        out, yf_mock = self._fetch(fmp, self._bars("2026-11-19"), FMP_FALLBACK_ENABLED=False)
+        yf_mock.assert_not_called()
+        pd.testing.assert_frame_equal(out, fmp)
+        assert SUBSTITUTED_BARS_ATTR not in out.attrs
+
+    def test_intraday_interval_is_never_judged(self):
+        fmp = self._bars("2026-11-11")
+        out, yf_mock = self._fetch(fmp, self._bars("2026-11-19"), interval="1h")
+        yf_mock.assert_not_called()
+        pd.testing.assert_frame_equal(out, fmp)
+
+    def test_repeat_substitution_warns_once(self, caplog):
+        import logging
+        from data.market_data import CompositeProvider, FMPProvider, YFinanceProvider
+
+        with self._patched():
+            with patch.object(FMPProvider, "get_intraday_bars", return_value=self._bars("2026-11-11")), \
+                 patch.object(YFinanceProvider, "get_intraday_bars", return_value=self._bars("2026-11-19")), \
+                 caplog.at_level(logging.INFO, logger="data.market_data"):
+                CompositeProvider().get_intraday_bars("ET", lookback_days=30)
+                CompositeProvider().get_intraday_bars("ET", lookback_days=60)  # new cache key
+        subs = [r for r in caplog.records if "serving the WHOLE" in r.getMessage()]
+        assert [r.levelno for r in subs] == [logging.WARNING, logging.INFO]
