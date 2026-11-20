@@ -10,7 +10,10 @@ to measure it: ``paper_closed_trades`` rows with
 Manual Quick Trade, delta-hedge and untagged rows never count.
 
 A "quality" block (hold times, close reasons, entry clumping, open P&L, sector
-concentration) is reported alongside but never affects the gate or exit code.
+concentration, and ``entry_runup``: entry score, 20d/60d pre-entry run-up from
+``price_bars`` closes strictly before the entry date, result, correlations,
+score>=90 split, entry clustering and exit mix; see
+docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md) is reported alongside but never affects the gate or exit code.
 Open positions are marked from stored ``price_bars`` closes (no network);
 ``--live-quotes`` opts in to live quotes. Unmeasurable values are None.
 
@@ -276,10 +279,16 @@ def sector_concentration(open_marked: List[Dict[str, Any]], own_closed: List[Dic
 
 def build_quality(own_closed: List[Dict[str, Any]], open_rows: List[Dict[str, Any]],
                   marks: Dict[str, Dict[str, Any]], sectors: Dict[str, str],
-                  *, now: datetime, is_option: Callable[[str], bool], source: str) -> Dict[str, Any]:
+                  *, now: datetime, is_option: Callable[[str], bool], source: str,
+                  scores: Optional[Dict[str, Optional[float]]] = None,
+                  runup_fn: Optional[Callable[[str, Optional[str]], Dict[int, Optional[float]]]] = None,
+                  ) -> Dict[str, Any]:
     marked = mark_open_positions(open_rows, marks, now=now, is_option=is_option,
                                  sectors=sectors, source=source)
+    if runup_fn is None:  # no price history supplied: every run-up is unavailable
+        runup_fn = lambda _s, _d: {n: None for n in RUNUP_WINDOWS}  # noqa: E731
     return {
+        "entry_runup": build_entry_runup(own_closed, open_rows, marked, scores or {}, runup_fn),
         "holding_period": holding_period_stats(own_closed),
         "close_reasons": close_reason_counts(own_closed),
         "entries": entry_date_stats(own_closed, open_rows),
@@ -290,6 +299,189 @@ def build_quality(own_closed: List[Dict[str, Any]], open_rows: List[Dict[str, An
                            "open_pipeline_positions": len(open_rows)},
         "mark_source": source,
     }
+
+
+# --------------------------------------------------------------------------
+# Entry score / pre-entry run-up report (observability only)
+#
+# Tracks the pattern in docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md
+# ("Root cause 1": entries clump on a few regime-flip days; "Root cause 2": the
+# score ranks the most-extended names highest). Run-up uses ``price_bars``
+# closes strictly BEFORE the entry date (ET), so it is lookahead-free.
+# --------------------------------------------------------------------------
+
+RUNUP_WINDOWS = (20, 60)
+HIGH_SCORE_CUTOFF = 90.0
+MIN_CORRELATION_N = 5
+
+
+def _entry_et_date(entry_ts: Any) -> Optional[str]:
+    ts = _parse_ts(entry_ts)
+    return None if ts is None else ts.astimezone(_ET).date().isoformat()
+
+
+def _runups_from_closes(closes_desc: List[float]) -> Dict[int, Optional[float]]:
+    """``closes_desc``: pre-entry closes, newest first. An N-day return needs N+1 closes."""
+    out: Dict[int, Optional[float]] = {}
+    for n in RUNUP_WINDOWS:
+        if len(closes_desc) < n + 1 or closes_desc[n] <= 0:
+            out[n] = None
+        else:
+            out[n] = closes_desc[0] / closes_desc[n] - 1.0
+    return out
+
+
+def _read_pre_entry_runups(engine: Any, symbol: str, entry_date: Optional[str]) -> Dict[int, Optional[float]]:
+    """Trailing 20/60-trading-day returns from closes strictly before ``entry_date``."""
+    none = {n: None for n in RUNUP_WINDOWS}
+    if entry_date is None or not _has_table(engine, "price_bars"):
+        return none
+    from sqlalchemy import text
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT close FROM price_bars WHERE symbol = :s AND date < :d AND close IS NOT NULL "
+                "ORDER BY date DESC LIMIT :n"),
+                {"s": symbol, "d": entry_date, "n": max(RUNUP_WINDOWS) + 1}).fetchall()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("pre-entry bars read failed: %s", exc)
+        return none
+    closes = [c for c in (_finite(r[0]) for r in rows) if c is not None]
+    return _runups_from_closes(closes)
+
+
+def _read_snapshot_scores(engine: Any, snapshot_ids: List[Any]) -> Dict[str, Optional[float]]:
+    """``paper_entry_snapshots.signal_score`` by snapshot_id (read-only; missing -> absent)."""
+    ids = sorted({str(i) for i in snapshot_ids if i})
+    if not ids or not _has_table(engine, "paper_entry_snapshots"):
+        return {}
+    from sqlalchemy import text
+    out: Dict[str, Optional[float]] = {}
+    try:
+        with engine.connect() as conn:
+            for sid in ids:
+                row = conn.execute(text(
+                    "SELECT signal_score FROM paper_entry_snapshots WHERE snapshot_id = :i"),
+                    {"i": sid}).fetchone()
+                if row is not None:
+                    out[sid] = _finite(row[0])
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("snapshot score read failed: %s", exc)
+        return {}
+    return out
+
+
+def _pearson(xs: List[float], ys: List[float]) -> Dict[str, Any]:
+    n = len(xs)
+    if n < MIN_CORRELATION_N:
+        return {"n": n, "correlation": None,
+                "reason": f"n={n} < {MIN_CORRELATION_N} paired observations"}
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx < 1e-12 or syy < 1e-12:
+        return {"n": n, "correlation": None, "reason": "zero variance in one series"}
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    return {"n": n, "correlation": sxy / (sxx * syy) ** 0.5, "reason": None}
+
+
+def _trade_result_closed(t: Dict[str, Any]) -> Optional[float]:
+    entry, exit_ = _finite(t.get("entry_price")), _finite(t.get("exit_price"))
+    if entry is None or exit_ is None or entry <= 0:
+        return None
+    sign = -1.0 if str(t.get("side") or "").upper() == "SHORT" else 1.0
+    return sign * (exit_ - entry) / entry
+
+
+def build_entry_runup(own_closed: List[Dict[str, Any]], open_rows: List[Dict[str, Any]],
+                      open_marked: List[Dict[str, Any]], scores: Dict[str, Optional[float]],
+                      runup_fn: Callable[[str, Optional[str]], Dict[int, Optional[float]]]) -> Dict[str, Any]:
+    """Per-trade entry score, pre-entry run-up and result, plus the summary statistics.
+
+    ``open_marked`` is ``mark_open_positions`` output, aligned with ``open_rows``.
+    Anything unmeasurable is None (never 0): the correlations only use rows where
+    both values exist and report n.
+    """
+    trades: List[Dict[str, Any]] = []
+    for t in own_closed:
+        trades.append({"row": t, "status": "closed", "result": _trade_result_closed(t)})
+    for r, m in zip(open_rows, open_marked):
+        trades.append({"row": r, "status": "open", "result": m.get("unrealized_pnl_pct")})
+    detail: List[Dict[str, Any]] = []
+    for item in trades:
+        row = item["row"]
+        sym = str(row.get("symbol") or "").upper()
+        edate = _entry_et_date(row.get("entry_ts"))
+        ru = runup_fn(sym, edate) if sym else {n: None for n in RUNUP_WINDOWS}
+        closed = item["status"] == "closed"
+        detail.append({
+            "symbol": sym, "status": item["status"], "entry_date": edate,
+            "entry_score": scores.get(str(row.get("entry_snapshot_id") or "")),
+            "runup_20d": ru.get(20), "runup_60d": ru.get(60),
+            "result_pct": item["result"],
+            "result_basis": "realized" if closed else "unrealized",
+            "close_reason": (str(row.get("close_reason") or "").strip() or _UNAVAILABLE) if closed else None,
+        })
+
+    def _corr(key: str) -> Dict[str, Any]:
+        pairs = [(d[key], d["result_pct"]) for d in detail
+                 if d[key] is not None and d["result_pct"] is not None]
+        return _pearson([p[0] for p in pairs], [p[1] for p in pairs])
+
+    scored = [d for d in detail if d["entry_score"] is not None and d["result_pct"] is not None]
+    hi = [d["result_pct"] for d in scored if d["entry_score"] >= HIGH_SCORE_CUTOFF]
+    lo = [d["result_pct"] for d in scored if d["entry_score"] < HIGH_SCORE_CUTOFF]
+    return {
+        "basis": "result = realized return (closed) or latest stored close vs entry (open, unrealized)",
+        "n_trades": len(detail),
+        "n_with_score": sum(1 for d in detail if d["entry_score"] is not None),
+        "n_with_runup_20d": sum(1 for d in detail if d["runup_20d"] is not None),
+        "n_with_runup_60d": sum(1 for d in detail if d["runup_60d"] is not None),
+        "n_with_result": sum(1 for d in detail if d["result_pct"] is not None),
+        "trades": detail,
+        "correlation_result_vs_score": _corr("entry_score"),
+        "correlation_result_vs_runup_20d": _corr("runup_20d"),
+        "correlation_result_vs_runup_60d": _corr("runup_60d"),
+        "score_cutoff": HIGH_SCORE_CUTOFF,
+        "mean_result_score_ge_cutoff": {"n": len(hi), "mean": (sum(hi) / len(hi)) if hi else None},
+        "mean_result_score_lt_cutoff": {"n": len(lo), "mean": (sum(lo) / len(lo)) if lo else None},
+        "entry_clustering": entry_date_stats(own_closed, open_rows),
+        "exit_mix": close_reason_counts(own_closed),
+    }
+
+
+def _fmt_corr(c: Dict[str, Any]) -> str:
+    return (f"{c['correlation']:+.2f} (n={c['n']})" if c["correlation"] is not None
+            else f"n/a (n={c['n']}; {c['reason']})")
+
+
+def format_entry_runup(e: Optional[Dict[str, Any]]) -> List[str]:
+    if not e or "error" in e:
+        return ["  Entry score / run-up: unavailable" + (f" ({e['error']})" if e else "")]
+    cl = e["entry_clustering"]
+    hi, lo = e["mean_result_score_ge_cutoff"], e["mean_result_score_lt_cutoff"]
+    lines = [
+        "",
+        f"Entry score and pre-entry run-up ({e['n_trades']} counted trades, closed + open; "
+        "open = unrealized)",
+        f"  Coverage: score {e['n_with_score']}, 20d run-up {e['n_with_runup_20d']}, "
+        f"60d run-up {e['n_with_runup_60d']}, result {e['n_with_result']}",
+        f"  Correlation of result with entry score: {_fmt_corr(e['correlation_result_vs_score'])}",
+        f"  Correlation of result with 20d run-up: {_fmt_corr(e['correlation_result_vs_runup_20d'])}",
+        f"  Correlation of result with 60d run-up: {_fmt_corr(e['correlation_result_vs_runup_60d'])}",
+        f"  Mean result, score >= {e['score_cutoff']:.0f}: {_fmt(hi['mean'], '+.1%')} (n={hi['n']}); "
+        f"score < {e['score_cutoff']:.0f}: {_fmt(lo['mean'], '+.1%')} (n={lo['n']})",
+        f"  Entry clustering: {_fmt(cl['distinct_entry_dates'], 'd')} distinct ET entry dates, "
+        f"largest day {_fmt(cl['max_entries_single_date'], 'd')} "
+        f"({_fmt(cl['max_single_date_share'], '.0%')} of entries)",
+        "  Exit mix (closed): " + (", ".join(f"{k}={v}" for k, v in e["exit_mix"].items()) or "none"),
+    ]
+    for d in e["trades"]:
+        lines.append(
+            f"    {d['symbol']:<6} {d['status']:<6} {d['entry_date'] or 'n/a'}  "
+            f"score {_fmt(d['entry_score'], '.0f')}  20d {_fmt(d['runup_20d'], '+.1%')}  "
+            f"60d {_fmt(d['runup_60d'], '+.1%')}  result {_fmt(d['result_pct'], '+.1%')} ({d['result_basis']})")
+    return lines
 
 
 def _has_table(engine: Any, name: str) -> bool:
@@ -311,7 +503,8 @@ def _read_open_pipeline_rows(store: Any) -> List[Dict[str, Any]]:
                 .filter(PaperPosition.qty != 0, PaperPosition.strategy_id == PIPELINE_STRATEGY_ID)
                 .all())
         return [{"symbol": p.symbol, "qty": float(p.qty),
-                 "avg_entry_price": float(p.avg_entry_price), "entry_ts": p.entry_ts}
+                 "avg_entry_price": float(p.avg_entry_price), "entry_ts": p.entry_ts,
+                 "entry_snapshot_id": getattr(p, "entry_snapshot_id", None)}
                 for p in rows]
     finally:
         session.close()
@@ -387,8 +580,11 @@ def collect_quality(store: Any, own_closed: List[Dict[str, Any]], *, live_quotes
         marks, source = _read_stored_closes(store.engine, stock_syms), "stored_close"
     all_syms = sorted((set(open_syms) | {str(t.get("symbol", "")).upper() for t in own_closed}) - {""})
     sectors = _read_sectors(store.engine, all_syms)
+    scores = _read_snapshot_scores(
+        store.engine, [r.get("entry_snapshot_id") for r in [*own_closed, *open_rows]])
     return build_quality(own_closed, open_rows, marks, sectors, now=now,
-                         is_option=_is_option_symbol, source=source)
+                         is_option=_is_option_symbol, source=source, scores=scores,
+                         runup_fn=lambda sym, d: _read_pre_entry_runups(store.engine, sym, d))
 
 
 def _fmt(v: Optional[float], spec: str, na: str = "n/a") -> str:
@@ -437,6 +633,7 @@ def format_quality(q: Dict[str, Any]) -> List[str]:
             + (f"; {sc['n_unknown_sector']} unknown" if sc["n_unknown_sector"] else ""))
     else:
         lines.append("  Sector concentration: unavailable")
+    lines.extend(format_entry_runup(q.get("entry_runup")))
     return lines
 
 

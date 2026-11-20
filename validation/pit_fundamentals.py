@@ -107,6 +107,9 @@ class PITAuditResult:
         Human-readable explanation of the verdict.
     error : Optional[str]
         Exception message if the check failed closed due to an exception.
+    row_as_of : Optional[str]
+        ``as_of`` (cache day) of the ``fundamentals_history`` row that was
+        audited, when the audit read one from the store; ``None`` otherwise.
     """
     symbol: str
     decision_date: str
@@ -116,6 +119,7 @@ class PITAuditResult:
     fields_checked: List[str] = field(default_factory=list)
     reason: str = ""
     error: Optional[str] = None
+    row_as_of: Optional[str] = None
 
     @property
     def passed(self) -> bool:
@@ -305,10 +309,19 @@ def audit_from_historical_store(
     decision_date,
     *,
     fields_checked: Optional[List[str]] = None,
+    as_of: bool = False,
 ) -> PITAuditResult:
-    """Convenience wrapper: pull the newest cached raw payload for *symbol*
-    out of a ``data.historical_store.HistoricalStore`` instance and audit it
-    against *decision_date*.
+    """Convenience wrapper: pull a cached raw payload for *symbol* out of a
+    ``data.historical_store.HistoricalStore`` instance and audit it against
+    *decision_date*.
+
+    ``as_of=False`` (default) audits the NEWEST cached row. For a past
+    decision date that row usually carries a later report, so it can FAIL
+    although the data held back then was fine. ``as_of=True`` audits the row
+    that was current on the decision date (newest ``as_of`` day on or before
+    it, ``HistoricalStore.read_fundamentals_row_as_of``); there a FAIL means a
+    row the platform already held carried a report dated after the decision.
+    Rows cached after the decision date never affect an ``as_of`` result.
 
     Uses the store's private ``_read_fundamentals_row`` helper (returns
     ``(as_of_str, typed_dict, raw_json_str)``) rather than the public
@@ -318,6 +331,9 @@ def audit_from_historical_store(
     corrupt JSON, DB error) degrades to an UNVERIFIABLE/FAILED result rather
     than raising.
     """
+    if as_of:
+        return _audit_row_current_on(store, symbol, decision_date, fields_checked)
+
     try:
         row = store._read_fundamentals_row(symbol.upper())
     except Exception as exc:
@@ -342,7 +358,7 @@ def audit_from_historical_store(
             reason=f"No cached fundamentals_history row found for {symbol.upper()}.",
         )
 
-    _as_of_str, _typed_dict, raw_json_str = row
+    row_as_of_str, _typed_dict, raw_json_str = row
 
     # Prefer the dedicated report_date column (persisted by
     # HistoricalStore._upsert_fundamentals) when available — avoids
@@ -372,9 +388,71 @@ def audit_from_historical_store(
                 )
                 raw_payload = {}
 
-    return audit_fundamentals_snapshot(
+    result = audit_fundamentals_snapshot(
         symbol, decision_date, raw_payload, fields_checked=fields_checked,
     )
+    result.row_as_of = _str_day(row_as_of_str)
+    return result
+
+
+def _str_day(value: Any) -> Optional[str]:
+    return str(value)[:10] if value else None
+
+
+def _payload_from_row(symbol: str, report_date: Optional[str],
+                      raw_json_str: Optional[str]) -> Dict[str, Any]:
+    """The payload to audit for one stored row: its ``report_date`` column
+    when set, else its decoded ``raw_json`` (rows written before the column
+    existed), else ``{}`` (UNVERIFIABLE downstream)."""
+    if report_date:
+        return {"report_date": report_date}
+    if raw_json_str:
+        try:
+            import json
+            decoded = json.loads(raw_json_str)
+            return decoded if isinstance(decoded, dict) else {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("PIT audit(%s): raw_json decode failed: %s", symbol, exc)
+    return {}
+
+
+def _audit_row_current_on(store, symbol: str, decision_date,
+                          fields_checked: Optional[List[str]]) -> PITAuditResult:
+    """``audit_from_historical_store(..., as_of=True)``. Never raises."""
+    checked = list(fields_checked) if fields_checked else []
+    try:
+        decision_d = _coerce_decision_date(decision_date)
+    except Exception as exc:  # noqa: BLE001 - fail closed, same as the snapshot audit
+        return PITAuditResult(
+            symbol=symbol, decision_date=str(decision_date), verdict="FAIL",
+            fields_checked=checked,
+            reason=f"decision_date could not be parsed: {exc}", error=str(exc),
+        )
+    day = decision_d.isoformat()
+    try:
+        row = store.read_fundamentals_row_as_of(symbol.upper(), day)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("PIT as-of audit(%s, %s): DB read failed: %s", symbol, day, exc)
+        return PITAuditResult(
+            symbol=symbol, decision_date=day, verdict="UNVERIFIABLE",
+            fields_checked=checked,
+            reason=f"Could not read the fundamentals row current on {day}: {exc}",
+            error=str(exc),
+        )
+    if row is None:
+        return PITAuditResult(
+            symbol=symbol, decision_date=day, verdict="UNVERIFIABLE",
+            fields_checked=checked,
+            reason=(f"No fundamentals_history row for {symbol.upper()} was cached on "
+                    f"or before {day}, so there is nothing that was current then to check."),
+        )
+    row_as_of, report_date, raw_json_str = row
+    result = audit_fundamentals_snapshot(
+        symbol, day, _payload_from_row(symbol, report_date, raw_json_str),
+        fields_checked=fields_checked,
+    )
+    result.row_as_of = _str_day(row_as_of)
+    return result
 
 
 def format_pit_audit_summary(results: List[PITAuditResult]) -> str:

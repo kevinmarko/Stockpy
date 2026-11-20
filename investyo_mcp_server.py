@@ -3331,7 +3331,7 @@ def run_validation_harness(
 
 
 @mcp.tool()
-def run_pit_audit(symbol: str, decision_date: str) -> str:
+def run_pit_audit(symbol: str, decision_date: str, mode: str = "latest") -> str:
     """
     Runs a Point-in-Time audit for a symbol at a given decision date.
     Returns PASS, FAIL, or UNVERIFIABLE with full reasoning.
@@ -3339,16 +3339,27 @@ def run_pit_audit(symbol: str, decision_date: str) -> str:
     Args:
         symbol: Stock ticker (e.g., AAPL).
         decision_date: The date the investment decision was made (YYYY-MM-DD).
+        mode: "latest" (default) checks the newest cached fundamentals row;
+            "as_of" checks the row that was current on decision_date (the
+            newest row cached on or before it), so a past date is judged on
+            the data the platform held then.
     """
+    audit_mode = str(mode or "latest").strip().lower()
+    if audit_mode not in ("latest", "as_of"):
+        return f"PIT audit failed: mode must be latest or as_of (got {mode!r})"
     try:
         from data.historical_store import HistoricalStore
         from validation.pit_fundamentals import audit_from_historical_store
 
         store = HistoricalStore()
-        result = audit_from_historical_store(store, symbol, decision_date)
+        result = audit_from_historical_store(
+            store, symbol, decision_date, as_of=(audit_mode == "as_of"),
+        )
         return (
             f"# PIT Audit: {symbol} @ {decision_date}\n\n"
             f"- **Verdict**: {result.verdict}\n"
+            f"- **Mode**: {audit_mode}\n"
+            f"- **Row checked (cached on)**: {result.row_as_of or 'N/A'}\n"
             f"- **Report Date**: {result.report_date or 'N/A'}\n"
             f"- **Fields Checked**: {', '.join(result.fields_checked) if result.fields_checked else 'default'}\n"
             f"- **Reason**: {result.reason or 'N/A'}\n"

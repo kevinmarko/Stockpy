@@ -49,28 +49,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3314,
+      "line": 3327,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4548,
+      "line": 4561,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4653,
+      "line": 4666,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5463,
+      "line": 5476,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -500,7 +500,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5078",
+        "site": "api/pilots_api.py:5091",
         "via": []
       },
       {
@@ -520,7 +520,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4308",
+        "site": "api/pilots_api.py:4321",
         "via": []
       }
     ],
@@ -1272,7 +1272,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5029",
+        "site": "api/pilots_api.py:5042",
         "via": []
       }
     ],
@@ -1283,7 +1283,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5028",
+        "site": "api/pilots_api.py:5041",
         "via": []
       }
     ],
@@ -1329,7 +1329,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5149",
+        "site": "api/pilots_api.py:5162",
         "via": []
       }
     ],
@@ -1724,7 +1724,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "alerting.py:75",
+        "site": "alerting.py:76",
         "via": []
       },
       {
@@ -2070,7 +2070,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6666",
+        "site": "investyo_mcp_server.py:6677",
         "via": []
       }
     ],
@@ -2090,7 +2090,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6611",
+        "site": "investyo_mcp_server.py:6622",
         "via": []
       }
     ],
@@ -2130,7 +2130,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6619",
+        "site": "investyo_mcp_server.py:6630",
         "via": []
       }
     ],

@@ -144,7 +144,13 @@ sits idle; commissions ignored.
 
 Measuring before changing is allowed under the freeze: for example, adding the pre-entry run-up and
 entry score to `scripts/feature_freeze_status.py`'s quality report so the pattern is tracked as
-trades accumulate.
+trades accumulate. **That measurement now exists** (2026-11-20): `python scripts/feature_freeze_status.py`
+(text) and `--json` (`quality.entry_runup`) report, for every counted `main_pipeline` trade (closed +
+open), the entry score, 20d/60d run-up from `price_bars` closes strictly before the entry date, and the
+result (realized, or unrealized for open), plus the result-vs-score/run-up correlations (None below
+n=5), the score >= 90 vs < 90 mean result, entry-date clustering and the exit mix by `close_reason`
+(a future `stop_atr` appears automatically). Plan/walkthrough:
+`.claude/regime_adaptive_freeze_status_runup_walkthrough.md`.
 
 ## How to reproduce
 
