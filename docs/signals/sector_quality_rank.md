@@ -510,6 +510,31 @@ live path uses). The live path's 548-day fact-age cap
 backtest, so a company that stopped filing keeps its last ratios here but gets NaN live.
 Turning on `SNEQR_LIVE_QUALITY_FACTS_ENABLED` stays the operator's call.
 
+### 2026-11-20 (later): gross-profit fallback reads ASC 606 revenue — still `deployable=True`
+
+When a filer doesn't tag `GrossProfit`, gross profit is revenue minus cost of revenue. Revenue
+was read only from `Revenues` / `SalesRevenueNet`, but since ASC 606 (2018) many filers tag it
+only as `RevenueFromContractWithCustomerExcludingAssessedTax`. Those filers got NaN even with a
+cost-of-revenue line (live examples: MPC, PBF). The tag is now read too (`Revenues` still wins a
+tie). Filers with only `CostsAndExpenses` (total costs, e.g. XOM) or no cost line at all (V,
+AAL) stay NaN: revenue minus total costs is operating profit, not gross profit.
+
+Re-run with the same settings as the entry above:
+
+| Metric | Before (earlier 2026-11-20) | After | Gate |
+|---|---|---|---|
+| Sharpe (net) | 0.884 | **0.874** | > 0.50 ✅ |
+| PBO | 0.000 | **0.000** | < 0.50 ✅ |
+| DSR | 1.000 | **1.000** | > 0.95 ✅ |
+| MaxDD | 23.0% | **23.1%** | < 30% ✅ |
+| Price coverage | 100/100 | **100/100** | ≥ 90% ✅ |
+| Tickers with both ratios | 62/100 | **66/100** | (not gated) |
+| Tickers never with gross profit | 36 | **33** | |
+
+Gains: Healthcare 10→11/12, Consumer Cyclical 10→11/12, Industrials 6→8/9. Financial
+Services (3/24) and Utilities (2/7) are unchanged: they have no gross profit, so they are
+still ranked on accrual quality alone. Live, MPC now reads 0.271 and PBF 0.201.
+
 ## Backfill-Screen Live Meta-Labeler Bridge
 
 This signal is eligible for the `ml/forecast_backfill.py` meta-labeler bridge.
