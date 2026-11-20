@@ -717,7 +717,9 @@ class HMMRegimeDetector:
         if self.model is None or self.last_fit_date is None:
             return None
         rounded = np.round(np.asarray(self.model.means_, dtype=float), 6) + 0.0  # +0.0 folds -0.0
-        digest = hashlib.sha1(json.dumps(rounded.tolist()).encode("utf-8")).hexdigest()[:10]
+        digest = hashlib.sha1(
+            json.dumps(rounded.tolist()).encode("utf-8"), usedforsecurity=False,
+        ).hexdigest()[:10]  # an identifier, not a security hash
         return f"{pd.Timestamp(self.last_fit_date).date().isoformat()}-{digest}"
 
     def calibrated_regime(
