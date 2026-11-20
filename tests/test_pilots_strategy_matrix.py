@@ -600,7 +600,11 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # (NOT the AST-forbidden forecasting_engine) + stdlib re/datetime.
         allowed = allowed | {"forecasting", "re", "datetime"}
     if module_name == "price_provider":
-        allowed = allowed | {"data"}
+        # stdlib datetime/time/threading back the frozen-quote cutoff and its
+        # per-symbol fallback cache (2026-11-20); `shared` is the lazy,
+        # function-local shared.market_hours read (stdlib + zoneinfo at top,
+        # holidays lazily -- dependency-light by inspection).
+        allowed = allowed | {"data", "datetime", "time", "threading", "shared"}
     if module_name == "realized":
         allowed = allowed | {"data", "pilots"}
     if module_name == "trade_history":

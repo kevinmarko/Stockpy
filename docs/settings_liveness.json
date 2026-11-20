@@ -481,13 +481,13 @@
   "read_forms": {
     "attr": 886,
     "factory_param": 4,
-    "getattr_const": 320,
+    "getattr_const": 324,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 262,
     "factory_param": 4,
-    "getattr_const": 182,
+    "getattr_const": 183,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",

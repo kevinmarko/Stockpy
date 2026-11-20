@@ -183,7 +183,9 @@ class ProcessingEngine:
                     inflation_rate=macro_dto.get('CPIAUCSL_YoY', float('nan')),
                     nominal_10y=macro_dto.get('DGS10', float('nan')),
                     vix_value=macro_dto.get('VIXCLS', 15.0),
-                    sahm_rule_indicator=macro_dto.get('SAHMREALTIME', 0.0),
+                    # Missing Sahm is NaN (the DTO then sets
+                    # data_unavailable), never a benign 0.0.
+                    sahm_rule_indicator=macro_dto.get('SAHMREALTIME', float('nan')),
                     data_unavailable=macro_killswitch_data_unavailable(macro_dto),
                 )
             self.research_engine.real_yield = macro_dto.real_yield

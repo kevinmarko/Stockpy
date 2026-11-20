@@ -8,8 +8,11 @@ on its own, per CLAUDE.md's "all quote fetches MUST go through
 CompositeProvider" data-layer convention.
 """
 
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from data.market_data import MarketDataError, Quote
 from pilots.price_provider import get_current_price, get_latest_prices, get_stock_quote
@@ -133,3 +136,125 @@ class TestGetLatestPrices:
         mock_get_provider.return_value.get_quotes_batch.return_value = {"AAPL": self._q("AAPL", 100.0)}
         assert get_latest_prices([" aapl ", ""]) == {"AAPL": 100.0}
         mock_get_provider.return_value.get_quotes_batch.assert_called_once_with(["AAPL"])
+
+
+class TestGetLatestPricesDropsFrozenQuotes:
+    """A frozen FMP quote must not be returned as the current price.
+
+    FMP's /quote for ET stopped updating on 2026-10-16 and kept serving that
+    price for a month, so paper marking valued the position at it
+    (docs/known_issues/fmp_quote_frozen_paper_close_rejected_2026_11_16.md).
+    A quote stamped before the most recent completed regular session (less
+    FMPPaperBroker's PAPER_FILL_MAX_QUOTE_AGE_SECONDS) is dropped: replaced by
+    a fresh yfinance trade when PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED, else
+    left out (unknown), never the frozen price.
+    """
+
+    @staticmethod
+    def _q(sym, price, ts):
+        return Quote(symbol=sym, price=price, bid=None, ask=None,
+                     timestamp=ts, source="fmp", is_stale=False)
+
+    @pytest.fixture(autouse=True)
+    def _clean(self, monkeypatch):
+        import pilots.price_provider as pp
+        from settings import settings as live_settings
+
+        monkeypatch.setattr(live_settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900.0)
+        monkeypatch.setattr(live_settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", False)
+        reset = getattr(pp, "_reset_stale_quote_fallback_cache", None)
+        if reset is not None:
+            reset()
+        yield
+        if reset is not None:
+            reset()
+
+    @patch("data.market_data.get_provider")
+    def test_thirty_day_old_quote_is_not_returned(self, mock_get_provider, caplog):
+        now = datetime.now(timezone.utc)
+        mock_get_provider.return_value.get_quotes_batch.return_value = {
+            "ET": self._q("ET", 20.245, now - timedelta(days=30)),
+            "AAPL": self._q("AAPL", 220.5, now),
+        }
+        with caplog.at_level(logging.WARNING, logger="pilots.price_provider"):
+            prices = get_latest_prices(["ET", "AAPL"])
+        assert "ET" not in prices
+        assert prices["AAPL"] == 220.5
+        assert "ET" in caplog.text
+
+    @patch("data.market_data.YFinanceProvider.get_latest_trade")
+    @patch("data.market_data.get_provider")
+    def test_fresh_yfinance_trade_replaces_frozen_quote_when_flag_on(
+        self, mock_get_provider, mock_trade, monkeypatch
+    ):
+        from settings import settings as live_settings
+
+        monkeypatch.setattr(live_settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", True)
+        now = datetime.now(timezone.utc)
+        mock_get_provider.return_value.get_quotes_batch.return_value = {
+            "ET": self._q("ET", 20.245, now - timedelta(days=30)),
+        }
+        mock_trade.return_value = (19.21, now - timedelta(seconds=60))
+        assert get_latest_prices(["ET"]) == {"ET": 19.21}
+
+    @patch("data.market_data.YFinanceProvider.get_latest_trade")
+    @patch("data.market_data.get_provider")
+    def test_stale_yfinance_trade_is_not_used_either(
+        self, mock_get_provider, mock_trade, monkeypatch
+    ):
+        from settings import settings as live_settings
+
+        monkeypatch.setattr(live_settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", True)
+        now = datetime.now(timezone.utc)
+        mock_get_provider.return_value.get_quotes_batch.return_value = {
+            "ET": self._q("ET", 20.245, now - timedelta(days=30)),
+        }
+        mock_trade.return_value = (19.21, now - timedelta(hours=2))
+        assert get_latest_prices(["ET"]) == {}
+
+    @patch("data.market_data.YFinanceProvider.get_latest_trade")
+    @patch("data.market_data.get_provider")
+    def test_fallback_is_off_by_default(self, mock_get_provider, mock_trade):
+        now = datetime.now(timezone.utc)
+        mock_get_provider.return_value.get_quotes_batch.return_value = {
+            "ET": self._q("ET", 20.245, now - timedelta(days=30)),
+        }
+        assert get_latest_prices(["ET"]) == {}
+        mock_trade.assert_not_called()
+
+    @pytest.mark.parametrize("now_utc,quote_utc", [
+        # Saturday afternoon: Friday's 15:59 ET last trade is current.
+        (datetime(2026, 11, 21, 20, 0, tzinfo=timezone.utc),
+         datetime(2026, 11, 20, 20, 59, tzinfo=timezone.utc)),
+        # Thanksgiving (NYSE closed): Wednesday's close is current.
+        (datetime(2026, 11, 26, 17, 0, tzinfo=timezone.utc),
+         datetime(2026, 11, 25, 20, 59, tzinfo=timezone.utc)),
+        # Saturday after the 13:00 ET half day: Friday's 13:00 trade is current.
+        (datetime(2026, 11, 28, 15, 0, tzinfo=timezone.utc),
+         datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)),
+        # Mid-session before today's first trade: yesterday's close is current.
+        (datetime(2026, 11, 20, 14, 35, tzinfo=timezone.utc),
+         datetime(2026, 11, 19, 20, 59, tzinfo=timezone.utc)),
+    ])
+    @patch("data.market_data.get_provider")
+    def test_last_session_quote_is_kept(self, mock_get_provider, monkeypatch, now_utc, quote_utc):
+        import pilots.price_provider as pp
+
+        monkeypatch.setattr(pp, "_now_utc", lambda: now_utc, raising=False)
+        mock_get_provider.return_value.get_quotes_batch.return_value = {
+            "AAPL": self._q("AAPL", 220.5, quote_utc),
+        }
+        assert get_latest_prices(["AAPL"]) == {"AAPL": 220.5}
+
+    @patch("data.market_data.get_provider")
+    def test_quote_two_sessions_old_is_dropped(self, mock_get_provider, monkeypatch):
+        import pilots.price_provider as pp
+
+        # Friday 2026-11-20 15:00 ET: the last completed session is Thursday,
+        # so Wednesday's close is stale.
+        monkeypatch.setattr(pp, "_now_utc",
+                            lambda: datetime(2026, 11, 20, 20, 0, tzinfo=timezone.utc), raising=False)
+        mock_get_provider.return_value.get_quotes_batch.return_value = {
+            "AAPL": self._q("AAPL", 220.5, datetime(2026, 11, 18, 20, 59, tzinfo=timezone.utc)),
+        }
+        assert get_latest_prices(["AAPL"]) == {}

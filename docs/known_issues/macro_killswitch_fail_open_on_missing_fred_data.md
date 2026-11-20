@@ -1,6 +1,7 @@
 # Known issue (2026-08-22): macro kill switch silently read fabricated FRED defaults as "risk on"
 
-**Status: fixed.** Branch `fix-macro-killswitch-fail-open`.
+**Status: fixed.** Branch `fix-macro-killswitch-fail-open`. The pinned
+`sahm_rule_indicator=None` crash was fixed 2026-11-20 (see "What is still open").
 
 ## What happened
 
@@ -197,12 +198,30 @@ Tests: `tests/test_fmp_macro.py::TestFetchMacroRawFabricatedKeys`,
 
 ## What is still open
 
-- `dto_models.py`'s existing, separately-pinned gap
-  (`tests/test_gravity_mirrored_invariants.py::test_sahm_rule_indicator_none_is_not_coerced_and_crashes_downstream`)
-  — `sahm_rule_indicator=None` is not coerced through `_to_float()` like its
-  sibling fields and crashes on first `killSwitch`/`market_regime` access —
-  is unrelated to and untouched by either fix (neither pass ever passes
-  `None` for that field).
+- ~~`dto_models.py`'s existing, separately-pinned gap — `sahm_rule_indicator=None`
+  is not coerced through `_to_float()` like its sibling fields and crashes on
+  first `killSwitch`/`market_regime` access.~~ **Fixed 2026-11-20.**
+  `MacroEconomicDTO.__init__` now coerces `sahm_rule_indicator` through
+  `_to_float(value, NaN)`. A `None`, NaN, inf or unparseable reading becomes
+  NaN and sets `data_unavailable=True`, so the gate fails closed
+  (`killSwitch` True, regime RECESSION) instead of raising `TypeError`. A NaN
+  Sahm used to fail open (`nan >= 0.5` is False); it now fails closed too.
+  `processing_engine.py::process_macro_regime`'s defensive dict branch read a
+  missing `SAHMREALTIME` as a benign `0.0`; it is now NaN, so a dict with no
+  Sahm also fails closed. Every production construction site passes a finite
+  Sahm or sets `data_unavailable` already (checked: `pipeline/advisory_inputs.py`,
+  `pipeline/production_steps.py`, `execution/macro_snapshot.py`,
+  `investyo_mcp_server.py`, `scripts/refresh_validations.py`, which skips NaN
+  rows before building the DTO), so a healthy cycle is unchanged. The pinned
+  crash test was inverted:
+  `tests/test_gravity_mirrored_invariants.py::test_missing_sahm_rule_indicator_fails_closed_without_raising`,
+  plus `tests/test_processing_engine.py::TestProcessMacroRegime::test_dict_input_missing_sahm_fails_closed_not_zero`.
+- Still open (same class, not changed here): the four sibling fields
+  (`yield_curve`, `credit_spread`, `inflation`, `vix`) still coerce `None` to
+  `0.0` (pinned by `test_none_input_is_safely_coerced_never_propagates`), and
+  a NaN VIX or yield curve still compares as "not stressed". No production
+  site passes `None`/NaN for them without also setting `data_unavailable`,
+  and the constructor's `sahm_rule_indicator=0.0` default is unchanged.
 
 ## Related
 
