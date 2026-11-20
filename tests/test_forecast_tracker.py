@@ -1940,15 +1940,16 @@ class TestMinScorableOriginPrice:
             ).fetchall()
         assert {r[0] for r in rows} == {MODEL_ARIMA, MODEL_NAIVE}
         assert all(r[1] == pytest.approx(0.5) and r[2] == UNSCORABLE_ORIGIN_BELOW_MIN for r in rows)
-        # Not scored (never a zero error), not pending, absent from every aggregate, not deleted.
+        # Matured: the realized close is kept but there is no error (never
+        # 0.0), the rows are not deleted, not pending, and absent from the
+        # reporting aggregates.
         assert t.update_actuals("PENY", 30, 0.55, datetime.now(timezone.utc)) == 0
         with _closing(_sqlite3.connect(t._db_path)) as conn:
-            assert conn.execute(
-                "SELECT COUNT(*) FROM forecast_errors WHERE actual_price IS NOT NULL "
-                "OR squared_error IS NOT NULL").fetchone()[0] == 0
-            assert conn.execute("SELECT COUNT(*) FROM forecast_errors").fetchone()[0] == 2
+            got = conn.execute(
+                "SELECT actual_price, squared_error FROM forecast_errors").fetchall()
+        assert got == [(0.55, None), (0.55, None)]
         assert t.pending_count("PENY", 30) == 0
-        assert t.get_skill_weights("PENY", 30, min_obs=1) == {}
+        assert t.completed_count("PENY", 30, window_days=365) == 0
         assert t.get_error_by_model("PENY", 30, window_days=365) == []
 
     def test_exactly_one_dollar_is_scorable(self, tmp_path):
@@ -1984,13 +1985,13 @@ class TestMinScorableOriginPrice:
         assert t.update_actuals("OLDP", 30, 0.5, datetime.now(timezone.utc)) == 0
         for r in (rid, nid):
             assert _col(t._db_path, r, "unscorable_reason") == UNSCORABLE_ORIGIN_BELOW_MIN
-            assert _col(t._db_path, r, "actual_price") is None
-            assert _col(t._db_path, r, "squared_error") is None
+            assert _col(t._db_path, r, "actual_price") == pytest.approx(0.5)  # realized close kept
+            assert _col(t._db_path, r, "squared_error") is None  # never an error
 
     def test_legacy_pending_row_classified_from_stored_bar_when_no_naive(self, tmp_path):
-        """Rows predating naive recording: the last stored close on or before
-        the forecast day stands in for the origin price (classification only,
-        never written back)."""
+        """Rows predating naive recording: the last stored close STRICTLY
+        BEFORE the forecast day (here 07-31, not 08-03's own close) stands in
+        for the origin price (classification only, never written back)."""
         t = _make_tracker(tmp_path)
         made = datetime(2026, 8, 3, 15, 0, tzinfo=timezone.utc)
         rid = _raw_row(t._db_path, "OTC", MODEL_ARIMA, 10, made.isoformat(), 0.05)
@@ -2000,7 +2001,8 @@ class TestMinScorableOriginPrice:
         assert t.update_actuals("OTC", 10, None, as_of, bars=bars) == 0
         assert _col(t._db_path, rid, "unscorable_reason") == UNSCORABLE_ORIGIN_BELOW_MIN
         assert _col(t._db_path, rid, "origin_price") is None
-        assert _col(t._db_path, rid, "actual_price") is None
+        assert _col(t._db_path, rid, "actual_price") == pytest.approx(0.06)
+        assert _col(t._db_path, rid, "squared_error") is None
 
     def test_scored_rows_get_same_cycle_origin_written_back(self, tmp_path):
         t = _make_tracker(tmp_path)
@@ -2022,6 +2024,8 @@ class TestMinScorableOriginPrice:
                for m, p in ((MODEL_ARIMA, 0.9), (MODEL_MONTE_CARLO, 0.8))]
         bad.append(_raw_row(db, "SUB", MODEL_NAIVE, 30, ts, 0.5, actual=0.3))
         assert t.get_error_by_model("SUB", 30, window_days=365) != []
+        weights_before = t.get_skill_weights("SUB", 30, min_obs=1)
+        assert weights_before
 
         plan = t.plan_unscorable_scored("SUB")
         assert set(plan) == set(bad)
@@ -2035,7 +2039,8 @@ class TestMinScorableOriginPrice:
         with _closing(_sqlite3.connect(db)) as conn:
             assert conn.execute("SELECT COUNT(*) FROM forecast_errors").fetchone()[0] == 3
         assert t.get_error_by_model("SUB", 30, window_days=365) == []
-        assert t.get_skill_weights("SUB", 30, min_obs=1) == {}
+        # The blend-weight read is deliberately unchanged (published values).
+        assert t.get_skill_weights("SUB", 30, min_obs=1) == weights_before
         assert t.completed_count("SUB", 30, window_days=365) == 0
         assert t.get_forecast_reliability_curve(symbol="SUB").empty
         assert t.skill_vs_naive(30, 365, symbol="SUB")["models"] == {}
@@ -2206,3 +2211,108 @@ class TestMatchedSkillVsNaive:
         t._db_path = "/nonexistent/path/db.sqlite"
         t._conn = None
         assert t.matched_skill_vs_naive(10, 365)["reason"] == "error"
+
+
+class TestPublishedValuesUnchangedByUnscorableRule:
+    """2026-11 review: the unscorable rule is for REPORTING. The two reads
+    that feed published values -- get_skill_weights (blend weights) and
+    naive_gate_stats (F3 gate) -- must give exactly what they gave before the
+    rule, also for a sub-$1 symbol."""
+
+    def _ledger(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        for i in range(6):
+            ts = _days_ago(40 + 31 * i)
+            t.record_forecasts("PENY", 30, {MODEL_ARIMA: 0.6 + 0.01 * i, MODEL_MONTE_CARLO: 0.45,
+                                            MODEL_NAIVE: 0.5}, ts)
+        t.update_actuals("PENY", 30, 0.52, datetime.now(timezone.utc))
+        return t
+
+    def _strip_rule(self, db):
+        """The same ledger as it would be without the rule: every matured row
+        carries its squared error and no reason."""
+        with _closing(_sqlite3.connect(db)) as conn, conn:
+            conn.execute(
+                "UPDATE forecast_errors SET squared_error = "
+                "(actual_price - forecast_price) * (actual_price - forecast_price), "
+                "unscorable_reason = NULL, origin_price = NULL WHERE actual_price IS NOT NULL")
+
+    def test_get_skill_weights_pinned_for_a_sub_dollar_symbol(self, tmp_path):
+        t = self._ledger(tmp_path)
+        with _closing(_sqlite3.connect(t._db_path)) as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM forecast_errors WHERE squared_error IS NOT NULL").fetchone()[0] == 0
+        with_rule = t.get_skill_weights("PENY", 30, window_days=400, min_obs=2)
+        assert set(with_rule) == {MODEL_ARIMA, MODEL_MONTE_CARLO, MODEL_NAIVE}
+        assert len(set(with_rule.values())) > 1  # warm path, not equal weights
+        self._strip_rule(t._db_path)
+        assert t.get_skill_weights("PENY", 30, window_days=400, min_obs=2) == with_rule
+
+    def test_naive_gate_stats_pinned_for_a_sub_dollar_symbol(self, tmp_path):
+        t = self._ledger(tmp_path)
+        now = datetime.now(timezone.utc)
+        with_rule = t.naive_gate_stats("PENY", [30], window_days=400, as_of=now, min_obs=1)
+        self._strip_rule(t._db_path)
+        assert t.naive_gate_stats("PENY", [30], window_days=400, as_of=now, min_obs=1) == with_rule
+
+
+class TestOriginProxyAndScaleCheck:
+    """2026-11 review: the stored-close stand-in is the close STRICTLY before
+    the forecast day and at most ORIGIN_PROXY_MAX_AGE_DAYS old; backlog
+    scoring (check_scale=True) leaves rows pending when an exact origin price
+    and the stored bars disagree (a vendor re-adjustment) or the origin is
+    unknown."""
+
+    MADE = datetime(2026, 10, 1, 15, 0, tzinfo=timezone.utc)  # h=10 -> due 10-15
+    AS_OF = datetime(2026, 11, 2, 15, 0, tzinfo=timezone.utc)
+
+    def test_same_day_close_is_not_a_proxy_and_old_bars_are_too_old(self, tmp_path):
+        from forecasting.forecast_tracker import ORIGIN_PROXY_MAX_AGE_DAYS, _prior_close
+
+        closes = pd.Series([0.5, 2.0], index=pd.to_datetime(["2026-09-20", "2026-10-01"]))
+        assert ORIGIN_PROXY_MAX_AGE_DAYS == 7
+        assert _prior_close(closes, "2026-10-01") is None  # 09-20 is 11 days older
+        assert _prior_close(closes, "2026-09-27") == 0.5   # 7 days: allowed
+        assert _prior_close(closes, "2026-09-20") is None  # same day: never
+
+    def test_split_readjusted_bars_leave_the_row_pending_as_scale_mismatch(self, tmp_path):
+        """Forecast made at $80; the vendor later applied a 10:1 split to the
+        whole stored history (so the forecast day reads ~$8): the row is left
+        pending -- never scored against a rescaled close, never marked."""
+        from forecasting.forecast_tracker import ORIGIN_BAR_SCALE_TOLERANCE
+
+        assert ORIGIN_BAR_SCALE_TOLERANCE == 0.05
+        t = _make_tracker(tmp_path)
+        t.record_forecasts("SPLT", 10, {MODEL_ARIMA: 82.0, MODEL_NAIVE: 80.0}, self.MADE)
+        rescaled = pd.DataFrame({"Close": [7.9, 8.0, 8.4]},
+                                index=pd.to_datetime(["2026-09-30", "2026-10-01", "2026-10-15"]))
+        plan = t.plan_actuals("SPLT", 10, self.AS_OF, bars=rescaled, check_scale=True)
+        assert len(plan["scale_mismatch"]) == 2
+        assert plan["score"] == {} and plan["unscorable"] == {}
+        assert t.update_actuals("SPLT", 10, None, self.AS_OF, bars=rescaled, check_scale=True) == 0
+        with _closing(_sqlite3.connect(t._db_path)) as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM forecast_errors WHERE actual_price IS NULL "
+                "AND unscorable_reason IS NULL").fetchone()[0] == 2
+        # Unscaled bars agree (within 5%) -> scored normally.
+        same = pd.DataFrame({"Close": [79.0, 80.5, 84.0]},
+                            index=pd.to_datetime(["2026-09-30", "2026-10-01", "2026-10-15"]))
+        assert t.update_actuals("SPLT", 10, None, self.AS_OF, bars=same, check_scale=True) == 2
+
+    def test_unknown_origin_stays_pending_only_in_check_scale_mode(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        t.record_forecasts("NOORG", 10, {MODEL_ARIMA: 50.0}, self.MADE)  # no naive
+        bars = pd.DataFrame({"Close": [51.0]}, index=pd.to_datetime(["2026-10-15"]))  # no prior bar
+        plan = t.plan_actuals("NOORG", 10, self.AS_OF, bars=bars, check_scale=True)
+        assert len(plan["origin_unknown"]) == 1 and plan["score"] == {}
+        # The live path keeps today's treatment for an unknown origin.
+        assert t.update_actuals("NOORG", 10, None, self.AS_OF, bars=bars) == 1
+
+    def test_write_detail_reports_planned_and_written_counts(self, tmp_path):
+        t = _make_tracker(tmp_path)
+        t.record_forecasts("OK", 10, {MODEL_ARIMA: 50.0, MODEL_NAIVE: 48.0}, self.MADE)
+        bars = pd.DataFrame({"Close": [48.0, 52.0]}, index=pd.to_datetime(["2026-10-01", "2026-10-15"]))
+        d = t.update_actuals_detail("OK", 10, None, self.AS_OF, bars=bars, check_scale=True)
+        assert d["scored"] == d["planned_scored"] == 2 and d["error"] is None
+        again = t.update_actuals_detail("OK", 10, None, self.AS_OF, bars=bars, check_scale=True)
+        assert again["planned_scored"] == 0 and again["scored"] == 0

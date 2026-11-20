@@ -31,7 +31,9 @@ changes (inverse-error weights, shrinkage) wait for 30 closed paper trades.
    - `plan_unscorable_scored` and `mark_unscorable` handle rows scored before
      the rule existed. They set error = NULL, keep `actual_price`, and never
      delete.
-   - The `scorable_rows_sql` predicate is appended to every aggregate reader.
+   - The `scorable_rows_sql` predicate is appended to every reporting
+     aggregate reader. Review fix: not to `get_skill_weights` or
+     `naive_gate_stats`, which feed published values.
      It returns `""` on a ledger that has not been migrated.
    - New `matched_skill_vs_naive`. It reuses `compute_skill_vs_naive`, plus a
      `_restrict_to_common_days` helper now shared with `gate_side_by_side`.

@@ -81,13 +81,44 @@ write-up: `docs/known_issues/forecast_ledger_unscored_and_subpenny_2026_11.md`.
     `docs/settings_liveness.json`. The new script changes the scanned file
     count; no setting changed.
 
+## Review fixes (2026-11-20, additive commits)
+1. **Scale check for backlog scoring.**
+   - `plan_actuals` / `update_actuals(check_scale=True)` leave a row
+     pending as `scale_mismatch` when its exact origin price and the stored
+     bars around its forecast day disagree by more than
+     `ORIGIN_BAR_SCALE_TOLERANCE` (5%), i.e. a vendor split or dividend
+     re-adjustment.
+   - A row with an unknown origin is left pending as `origin_unknown`.
+   - The script uses this mode and counts both per model. The live path
+     does not use it.
+2. **`get_skill_weights` no longer filters unscorable rows.**
+   - Unscorable rows keep their realized close. `get_skill_weights`
+     recomputes their squared error with the stored expression, so the
+     published weights are unchanged.
+   - `naive_gate_stats` also drops the filter.
+   - Pinned by tests.
+3. **`bar_close` proxy tightened.** It is now the last close strictly
+   before the forecast day, and at most 7 calendar days older.
+4. **`--write` reports shortfalls.**
+   - `update_actuals_detail` returns planned and written counts, plus the
+     error text.
+   - A shortfall goes into `errors` with a rerun-is-safe hint, and the exit
+     code is 1.
+5. **Synthetic gate fails closed.** `MOCK_CLOSE` is imported at module
+   level, and a symbol whose check raises is skipped.
+6. **Doc note added.** `mark_unscorable` keeps both prices, so marking is
+   recomputable and reversible.
+
 ## Behavior notes
-- **Only sub-$1 symbols change in the live pipeline.**
-  - Their rows stop being scored and drop out of `get_skill_weights`, so
-    they cold-start.
-  - The F3 gate stats were already sub-$1-free (`compute_skill_vs_naive`'s
-    `min_price`), so gate decisions do not move.
-  - Rows with an unknown origin keep today's treatment.
+- **Published values do not change.**
+  - Sub-$1-origin rows still get their realized close but no error.
+  - `get_skill_weights` keeps them and recomputes their squared error, so
+    the blend weights are byte-identical.
+  - `naive_gate_stats` reads exactly what it read before.
+  - Only the reporting aggregates (`get_error_by_model`, counts,
+    reliability, coverage, skill_vs_naive, matched, observability) exclude
+    them.
+  - Rows with an unknown origin keep today's treatment in the live pipeline.
 - **`pending_count` and the observability "pending" now exclude unscorable
   rows.** They will never be scored, so counting them as pending was wrong.
 - **The engine edit touches `run_monte_carlo`'s signature.** The task asked

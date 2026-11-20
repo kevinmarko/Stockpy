@@ -8,9 +8,10 @@ SymbolDetail screen (``GET /symbols/{ticker}/forecast``): a reliability curve
 weights and pending/completed counts, and (2026-11) ``matched_skill``: every
 model's median |log error| vs naive on ONE matched set of (symbol, day) rows
 (``ForecastTracker.matched_skill_vs_naive``), the only fair way to rank models
-against each other. Rows whose price at forecast origin was below $1 are
-unscorable and excluded from every number here (the tracker's
-``MIN_SCORABLE_ORIGIN_PRICE``).
+against each other. Rows whose price at forecast origin was below $1
+(the tracker's ``MIN_SCORABLE_ORIGIN_PRICE``) are unscorable and excluded
+from the reporting numbers here, but NOT from ``skill_weights``: those are
+the live blend weights, which the rule leaves unchanged.
 
 Design invariants (identical to the rest of the Pilots read layer):
 

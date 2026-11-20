@@ -309,7 +309,9 @@ class TestMatchedSkill:
         _point_at(monkeypatch, db)
         result = forecast_skill.forecast_skill_view("PENY", horizon_days=30)
         assert result["error_by_model"] == []
-        assert result["skill_weights"] == {}
+        # The LIVE blend weights are deliberately unchanged by the rule
+        # (cold start here: equal weights over the matured models).
+        assert result["skill_weights"] == {MODEL_ARIMA: 0.5, "naive": 0.5}
         assert result["pending"] == 0 and result["completed"] == 0
         assert result["matched_skill"]["models"] == []
         assert result["reliability_curve"] == []

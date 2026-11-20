@@ -45,33 +45,54 @@ misleading.
     never be scored.
 
   How each kind of row is handled:
-  * A new row whose origin is below $1 is marked when it is recorded. It is
-    never scored.
+  * A new row whose origin is below $1 is marked when it is recorded.
   * A legacy pending row is classified in `update_actuals` before scoring.
     The origin price is looked up in this order:
     1. its own `origin_price`;
     2. the naive row from the same cycle (same `forecast_ts`);
     3. the naive row from the same US/Eastern day;
-    4. otherwise the last stored close on or before the forecast day. This
-       is a classification proxy only and is never written back.
+    4. otherwise the last stored close STRICTLY BEFORE the forecast day, and
+       only if that bar is at most `ORIGIN_PROXY_MAX_AGE_DAYS` (7) calendar
+       days older. The forecast day's own close is never used, because it
+       happened after an intraday forecast. This is a classification proxy
+       only and is never written back.
 
-    A row whose origin is unknown keeps today's treatment.
-  * Unscorable rows keep `actual_price` and `squared_error` NULL. They are
-    never deleted and never given a 0.0 error.
+    A row whose origin is unknown keeps today's treatment in the live
+    pipeline. The backlog script leaves it pending instead (see below).
+  * An unscorable row never gets an error: `squared_error` stays NULL, never
+    0.0, and the row is never deleted. When it matures it still gets its real
+    due-date close in `actual_price`.
   * Already-scored sub-$1 rows are marked by `ForecastTracker.mark_unscorable`
-    (via the script). It sets the reason and NULLs `squared_error`, and keeps
-    the observed `actual_price`.
-* **Aggregates exclude unscorable rows.**
-  `forecast_tracker.scorable_rows_sql(columns)` returns the shared predicate
+    (via the script). It sets the reason and NULLs `squared_error`. It keeps
+    `actual_price` and `forecast_price`, so the error can be recomputed and
+    the marking reversed:
+    `UPDATE forecast_errors SET squared_error = (actual_price - forecast_price) * (actual_price - forecast_price), unscorable_reason = NULL WHERE unscorable_reason IS NOT NULL AND actual_price IS NOT NULL`.
+* **Reporting aggregates exclude unscorable rows; published values do not
+  change.** `forecast_tracker.scorable_rows_sql(columns)` returns the shared
+  predicate
   (`unscorable_reason IS NULL AND (origin_price IS NULL OR origin_price >= 1)`).
   It returns `""` on a ledger that has not been migrated yet.
-  * Tracker readers that use it: `get_skill_weights`, `get_error_by_model`,
-    `pending_count`, `completed_count`, the reliability curve,
-    `coverage_report`, `interval_score_stats`, `skill_vs_naive`,
-    `naive_gate_stats`, `gate_side_by_side` and the new
+  * Readers that use it: `get_error_by_model`, `pending_count`,
+    `completed_count`, the reliability curve, `coverage_report`,
+    `interval_score_stats`, `skill_vs_naive`, `gate_side_by_side` and the new
     `matched_skill_vs_naive`.
-  * `pilots/observability.py` sections that use it, through `_scorable_expr`:
-    portfolio skill, by-symbol skill, decay and coverage.
+  * `pilots/observability.py` uses it through `_scorable_expr` in the
+    portfolio skill, by-symbol skill, decay and coverage sections. Those are
+    display only.
+  * **Not** used by the two reads that feed published values (2026-11
+    review):
+    * `get_skill_weights` (the live blend weights). Per-symbol weights
+      compare models on one symbol's own price scale, so excluding a sub-$1
+      symbol's rows would only switch it to cold-start equal weights and
+      change its published blend. It keeps unscorable rows. Their
+      `squared_error` is NULL, so it is recomputed from the kept prices with
+      the exact expression `update_actuals` stores, and the weights come out
+      byte-identical.
+    * `naive_gate_stats` (the F3 gate). `compute_skill_vs_naive`'s
+      `min_price` already drops sub-$1 pairs.
+
+    Tests pin both reads for a sub-$1 symbol
+    (`TestPublishedValuesUnchangedByUnscorableRule`).
 * **Score any symbol from stored bars.**
   * `update_actuals` was split into a read-only `plan_actuals` (same rules)
     plus the write. It takes `bars=`: when bars are given, it scores from
@@ -83,8 +104,30 @@ misleading.
     marks already-scored sub-$1 rows.
   * It is a dry run by default (read-only tracker). `--write` applies it.
   * A row whose due-date bar is not stored stays pending, never fabricated.
+  * **Scale check (vendor re-adjustment).** `HistoricalStore` rescales
+    `price_bars` in place when the vendor re-adjusts a symbol (split or
+    dividend). A ledger row's prices stay in the forecast day's scale.
+    * The script scores with `check_scale=True`. When a row's exact origin
+      price (its own column or naive) and a stored close around the forecast
+      day both exist, they must agree within `ORIGIN_BAR_SCALE_TOLERANCE`
+      (5%, relative). The stored close is the recent prior close or the
+      day's own close.
+    * Otherwise the row stays PENDING (`scale_mismatch`, counted per model):
+      never scored, never marked.
+    * A row whose origin is unknown also stays pending (`origin_unknown`).
+      That means no naive row and no stored close in the 7 days before the
+      forecast day.
+    * Remaining gap: a row whose origin comes from the stored-close proxy
+      cannot be scale-checked, since both prices come from the same rescaled
+      series. The 7-day recency limit is its only guard.
+  * **Write shortfalls are not hidden.** With `--write`, a symbol whose
+    writes changed fewer rows than its plan is listed under `errors` and the
+    exit code is 1. That covers a lock timeout, or the daemon scoring the
+    same rows in the meantime. Every write is conditional on the row's
+    current state, so rerunning is safe.
   * Synthetic-data gate: a symbol whose stored closes are all exactly the
-    `MockDataEngine` $10.00 is skipped. A merely flat series is not skipped,
+    `MockDataEngine` $10.00 is skipped. If the check itself fails, the symbol
+    is skipped too (fail closed). A merely flat series is not skipped,
     because real sub-penny names print flat.
 * **Matched-subset comparison.**
   * `ForecastTracker.matched_skill_vs_naive` scores every compared model,
