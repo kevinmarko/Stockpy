@@ -99,7 +99,7 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -3050,6 +3050,57 @@ class HistoricalStore:
             (symbol or "").strip().upper(),
             label="latest_earnings_fetched_at",
         )
+
+    def next_earnings_by_symbol(
+        self, symbols: Iterable[str], on_or_after: str
+    ) -> Dict[str, Dict[str, Optional[str]]]:
+        """Next scheduled earnings date and last fetch time per symbol (strict).
+
+        For every requested symbol that has ANY ``earnings_events`` row
+        (including the ``1900-01-01`` "fetched, no data" sentinel) returns
+        ``{"next_date": <min event_date >= on_or_after, sentinel excluded, or
+        None>, "fetched_at": <max fetched_at>}``. A symbol with no rows at all
+        is ABSENT from the result: "never checked" is a different fact from
+        "checked, none listed", and the paper earnings blackout treats the two
+        differently.
+
+        ``on_or_after`` is inclusive (an ISO date), so a report due today is
+        visible -- unlike the ``Days_To_Earnings`` column, which uses
+        ``event_date > as_of``. A scheduled date is public, so this is not
+        lookahead.
+
+        Unlike :meth:`get_earnings_events`, a DB error RAISES instead of
+        reading as "no rows": the caller fails closed on it. Symbols are
+        upper-cased; the read runs in chunks of 500 to stay under SQLite's
+        bound-parameter limit (one statement per chunk).
+        """
+        syms = sorted({str(s or "").strip().upper() for s in symbols} - {""})
+        if not syms:
+            return {}
+        from db_config import session_scope, get_dbapi_connection
+
+        out: Dict[str, Dict[str, Optional[str]]] = {}
+        with self._lock:
+            with session_scope(self.Session) as session:
+                raw_conn = session.connection().connection
+                conn = get_dbapi_connection(raw_conn)
+                for i in range(0, len(syms), 500):
+                    chunk = syms[i:i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    db_rows = conn.execute(
+                        "SELECT symbol, "
+                        "MIN(CASE WHEN event_date != '1900-01-01' AND event_date >= ? "
+                        "THEN event_date END), MAX(fetched_at) "
+                        f"FROM earnings_events WHERE symbol IN ({placeholders}) "  # nosec B608
+                        "GROUP BY symbol",
+                        (str(on_or_after), *chunk),
+                    ).fetchall()
+                    for sym, next_date, fetched_at in db_rows:
+                        out[str(sym).upper()] = {
+                            "next_date": str(next_date) if next_date is not None else None,
+                            "fetched_at": str(fetched_at) if fetched_at is not None else None,
+                        }
+        return out
 
     def mark_earnings_fetched(self, symbol: str) -> None:
         """Record that *symbol* was fetched but FMP returned no earnings data.

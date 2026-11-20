@@ -1039,8 +1039,9 @@ async def _execute_broker_orders(
         now = datetime.now(timezone.utc)
         records = final_df.to_dict("records")
 
-        # Entry discipline + ATR stop (execution/paper_entry_rules.py). All
-        # rules default to off, and then entry_budget is None, atr_stops is
+        # Entry discipline + ATR stop + earnings blackout + run-up filter
+        # (execution/paper_entry_rules.py). All rules default to off, and then
+        # entry_budget is None, atr_stops is
         # empty, nothing new is imported or read and the loop below is exactly
         # the old one. Each block is wrapped on its own: a rule failure must
         # never skip this cycle's exits. A broken entry rule withholds every
@@ -1052,11 +1053,20 @@ async def _execute_broker_orders(
             int(getattr(settings, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", 0) or 0)
             if atr_multiple > 0 else 0
         )
+        # Options 5 and 3 of the paper-losses write-up (both 0 = off).
+        earnings_blackout_days = int(getattr(settings, "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", 0) or 0)
+        max_runup_20d = float(getattr(settings, "PAPER_PIPELINE_MAX_RUNUP_20D", 0.0) or 0.0)
         entry_budget: Optional[Any] = None
         entry_skips: Dict[str, int] = {}
         # Set when a rule could not be evaluated: every new BUY is withheld.
         buys_blocked_reason: Optional[str] = None
         cooldown_symbols: set = set()
+        # Earnings blackout inputs: {SYM: {"next_date", "fetched_at"}} for BUY
+        # candidates, the ET date the window counts from, and the symbols
+        # allowed with no upcoming date listed (logged, not a skip).
+        earnings_info: Dict[str, Dict[str, Any]] = {}
+        earnings_today_et: Optional[Any] = None
+        earnings_none_listed: set = set()
         atr_stops: Dict[str, Any] = {}
         entry_gate_on = False
         _entry_rules: Any = None
@@ -1064,7 +1074,10 @@ async def _execute_broker_orders(
         for _r in records:
             rows_by_symbol.setdefault(str(_r.get("Symbol", "")).upper(), _r)
 
-        if max_entries > 0 or max_per_sector > 0 or atr_multiple > 0:
+        if (
+            max_entries > 0 or max_per_sector > 0 or atr_multiple > 0
+            or earnings_blackout_days > 0 or max_runup_20d > 0
+        ):
             entry_gate_on = True
             try:
                 # Imported only when a rule is on.
@@ -1136,6 +1149,44 @@ async def _execute_broker_orders(
                 cooldown_symbols = set()
                 buys_blocked_reason = buys_blocked_reason or "stop_cooldown_unavailable"
 
+        if _entry_rules is not None and earnings_blackout_days > 0:
+            # Earnings blackout: one read of the earnings_events table (refreshed
+            # earlier this cycle by _apply_fmp_earnings) for the BUY candidates
+            # only. A read failure withholds every new BUY; exits still run.
+            if not bool(getattr(settings, "FMP_EARNINGS_ENABLED", False)):
+                telemetry.warning(
+                    "Earnings blackout is on (%d days) but FMP_EARNINGS_ENABLED is False: the "
+                    "earnings table is not refreshed, so BUYs whose earnings rows are older than "
+                    "%d h are withheld as %s.",
+                    earnings_blackout_days, _entry_rules.EARNINGS_MAX_FETCH_AGE_HOURS,
+                    _entry_rules.SKIP_EARNINGS_DATE_UNAVAILABLE,
+                )
+            try:
+                from data.historical_store import HistoricalStore
+                earnings_today_et = now.astimezone(_entry_rules.ET).date()
+                _buy_syms = sorted({
+                    str(r.get("Symbol", "")).upper() for r in records
+                    if _entry_rules.is_buy_candidate(r, open_symbols)
+                })
+                if _buy_syms:
+                    earnings_info = HistoricalStore(readonly=True).next_earnings_by_symbol(
+                        _buy_syms, on_or_after=earnings_today_et.isoformat(),
+                    )
+                telemetry.info(
+                    "Earnings blackout on: %d days from %s; earnings rows found for %d of %d BUY "
+                    "candidates.", earnings_blackout_days, earnings_today_et.isoformat(),
+                    len(earnings_info), len(_buy_syms),
+                )
+            except Exception as exc:  # noqa: BLE001 -- unknown earnings dates: fail closed
+                telemetry.warning(
+                    "Earnings blackout: the earnings calendar is unavailable (%s). "
+                    "No new paper entries this cycle.", exc,
+                )
+                earnings_info = dict()
+                buys_blocked_reason = (
+                    buys_blocked_reason or _entry_rules.SKIP_EARNINGS_DATE_UNAVAILABLE
+                )
+
         if _entry_rules is not None and atr_multiple > 0 and own_pos:
             try:
                 try:
@@ -1184,15 +1235,25 @@ async def _execute_broker_orders(
                 and (kelly > 0 or probe_weight > 0)
             ):
                 try:
+                    _why_cap = None
                     if buys_blocked_reason is not None:
                         _why_cap = buys_blocked_reason
                     elif symbol in cooldown_symbols:
                         _why_cap = "stop_reentry_cooldown"
-                    elif entry_budget is not None:
+                    # Earnings blackout and run-up filter: hard skips before the
+                    # cap check, so a filtered BUY never spends a cap slot.
+                    if _why_cap is None and earnings_blackout_days > 0:
+                        _info = earnings_info.get(symbol)
+                        _why_cap = _entry_rules.earnings_blackout_reason(
+                            _info, earnings_today_et, earnings_blackout_days, now,
+                        )
+                        if _why_cap is None and _info is not None and _info.get("next_date") is None:
+                            earnings_none_listed.add(symbol)
+                    if _why_cap is None and max_runup_20d > 0:
+                        _why_cap = _entry_rules.runup_reason(row, max_runup_20d)
+                    if _why_cap is None and entry_budget is not None:
                         entry_sector = _entry_rules.row_sector(row)
                         _why_cap = entry_budget.check(entry_sector)
-                    else:
-                        _why_cap = None
                 except Exception as exc:  # noqa: BLE001 -- fail closed for this BUY
                     telemetry.warning("Entry rules failed for %s (%s). BUY withheld.", symbol, exc)
                     _why_cap = "entry_rules_error"
@@ -1406,6 +1467,15 @@ async def _execute_broker_orders(
             telemetry.info(
                 "Entry discipline withheld BUYs this cycle: %s",
                 ", ".join(f"{k}={v}" for k, v in sorted(entry_skips.items())),
+            )
+        if earnings_none_listed:
+            # Not a skip: these BUYs passed the earnings blackout because a
+            # fresh fetch lists no upcoming report (ETFs land here). A later
+            # rule (run-up, caps) may still have withheld some of them.
+            telemetry.info(
+                "Earnings blackout: %s=%d (passed the earnings check, no upcoming date listed): %s",
+                _entry_rules.EARNINGS_NONE_LISTED, len(earnings_none_listed),
+                ", ".join(sorted(earnings_none_listed)),
             )
 
     except Exception as exc:

@@ -1089,6 +1089,65 @@ old behavior on the next cycle that reads settings. No data migration is involve
 persistent trace is the extra `atr_at_entry` key in new entry snapshots and `stop_atr` close
 reasons in `paper_closed_trades`, both harmless when the rules are off.
 
+#### Earnings blackout and 20-day run-up filter (Options 5 and 3)
+
+Two more paper-ledger BUY filters (2026-11-20, same module, same rules as above: default 0 = off,
+`main_pipeline` only, `DANGEROUS_KEYS`, never a size change, never an exit, never the Robinhood
+queue). A filtered BUY is skipped before the daily/sector cap check, so it never uses a slot.
+
+| Setting | Off | What it does | Withheld reason |
+|---|---|---|---|
+| `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` | 0 | Withhold a BUY when the next scheduled earnings date is 0..N US/Eastern calendar days away (the Agentic preflight's window test) | `earnings_within_blackout` |
+| | | No earnings rows for the symbol, rows fetched more than 72 h ago (`EARNINGS_MAX_FETCH_AGE_HOURS`), or the earnings table unreadable (then **every** BUY that cycle) | `earnings_date_unavailable` |
+| `PAPER_PIPELINE_MAX_RUNUP_20D` | 0.0 | Withhold a BUY whose dashboard `ROC_20` (`Close[t-1]/Close[t-21] − 1`) is above the value (0.10 = +10%); equal passes | `runup_20d_above_max` |
+| | | `ROC_20` missing, NaN, infinite or not a number | `runup_20d_unavailable` |
+
+**Validation status.** The run-up filter is replayed as the pre-registered variants V0X / V3RX
+(run-up ≤ 0.10) in the paper-rules replay; no result exists until the operator's run. The
+earnings blackout is **not validated by any replay**: there is no point-in-time source of
+*scheduled* earnings dates back to 2005, so it can only be measured forward on the paper ledger.
+Report measured outcomes only.
+
+**Earnings data dependency.** The blackout reads the `earnings_events` table through
+`HistoricalStore.next_earnings_by_symbol`, refreshed earlier in the same cycle by the FMP earnings
+feed. It needs `FMP_EARNINGS_ENABLED=true` (the default). With the feed off, the daemon logs one
+WARNING per cycle (`Earnings blackout is on (N days) but FMP_EARNINGS_ENABLED is False …`) and,
+once the stored rows are older than 72 h, every BUY is withheld as `earnings_date_unavailable`.
+Raising `FMP_EARNINGS_REFRESH_HOURS` above 72 has the same effect. A fresh fetch that lists no
+upcoming report (ETFs, or only past dates) is **allowed**. A `fetched_at` more than 1 h in the
+future is treated as unknown (withheld).
+
+**Failed fetches write nothing (fixed 2026-11-20, same PR):** the FMP earnings feed used to write
+the same `1900-01-01` "no data" sentinel when the fetch *failed* as when FMP genuinely listed
+nothing, so a never-covered symbol read as "fresh, none listed" and passed the blackout for up to
+`FMP_EARNINGS_REFRESH_HOURS`. `_apply_fmp_earnings` now calls `fetch_earnings_rows(sym,
+strict=True)`, which returns `None` on a failure and `[]` only for a real empty answer; the sentinel
+is written only for `[]`. After a failed fetch the symbol stays stale, its BUY is withheld as
+`earnings_date_unavailable`, and the next cycle retries (one INFO line: `fetch failed for <SYM>; no
+sentinel written`). With the blackout off this only means a failed symbol is re-fetched next cycle
+instead of after `FMP_EARNINGS_REFRESH_HOURS`. A non-empty FMP answer with no usable row (no `date`
+field: a schema change) also counts as a failure.
+
+**Before turning the blackout on after upgrading,** let the daemon run one earnings refresh
+(`FMP_EARNINGS_REFRESH_HOURS`, default 12 h) with `FMP_EARNINGS_ENABLED=true`: a sentinel written
+by an older build after a *failed* fetch still reads as "fresh, none listed" until it is refreshed.
+
+**What the blackout cannot see:** an equity whose next report FMP has not published (or does not
+cover) looks exactly like an ETF, "fresh, none listed", and is allowed. Its symbol appears in the
+`earnings_none_listed` INFO line; check that line for names you expect to report soon.
+
+**What to look for in the daemon log:**
+- `Earnings blackout on: 3 days from 2026-11-20; earnings rows found for X of Y BUY candidates.`
+- `Entry discipline withheld BUYs this cycle: earnings_within_blackout=…, earnings_date_unavailable=…, runup_20d_above_max=…, runup_20d_unavailable=…`
+- `Earnings blackout: earnings_none_listed=N (passed the earnings check, no upcoming date listed): SYM, …`
+  — not a skip; these BUYs passed the blackout (the run-up filter or a cap may still withhold them,
+  counted on the line above).
+- `Earnings blackout: the earnings calendar is unavailable (…). No new paper entries this cycle.`
+  — the table read failed; exits still ran. Check the DB (`§3.11`) if it repeats.
+
+**Rollback:** set the value back to 0 (or delete the runtime flags override). Nothing is
+persisted by either filter, so there is nothing to clean up.
+
 ---
 
 ## 4. Contacts

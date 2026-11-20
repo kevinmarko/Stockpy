@@ -39,7 +39,23 @@ withholds BUYs for a symbol stopped out (``close_reason='stop_atr'``) on ET day
 D through D + N, so a name whose row still says BUY is not re-bought the next
 cycle.
 
-Stdlib only, plus ``execution.agentic_preflight.UNKNOWN_SECTOR_NAMES`` (a light
+Two more opt-in BUY filters (Options 5 and 3 of the paper-losses write-up),
+each 0 = off:
+
+* ``PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`` -- withhold a BUY when the next
+  scheduled earnings date is ``0 <= (event - today_ET).days <= N`` (the
+  Agentic preflight's window test, and its reason strings). The date comes
+  from ``HistoricalStore.next_earnings_by_symbol``. Missing data fails closed:
+  a symbol with no stored rows, or rows last fetched more than
+  ``EARNINGS_MAX_FETCH_AGE_HOURS`` ago, is ``earnings_date_unavailable``. A
+  fresh fetch with no upcoming date (the sentinel row, or past dates only) is
+  allowed; the caller logs it as ``earnings_none_listed``.
+* ``PAPER_PIPELINE_MAX_RUNUP_20D`` -- withhold a BUY whose dashboard
+  ``ROC_20`` (``Close[t-1] / Close[t-21] - 1``, causal) is above the
+  threshold; equal passes. A missing, NaN, non-numeric or infinite value is
+  ``runup_20d_unavailable``, never read as 0.
+
+Stdlib only, plus three constants from ``execution.agentic_preflight`` (a light
 module: stdlib + ``execution.receipts_store``), so it is cheap to import and test.
 """
 
@@ -49,11 +65,15 @@ import hashlib
 import logging
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-from execution.agentic_preflight import UNKNOWN_SECTOR_NAMES
+from execution.agentic_preflight import (
+    EARNINGS_DATE_UNAVAILABLE,
+    EARNINGS_WITHIN_BLACKOUT,
+    UNKNOWN_SECTOR_NAMES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +87,30 @@ SKIP_SECTOR_CAP = "sector_cap"
 SKIP_STOP_REENTRY_COOLDOWN = "stop_reentry_cooldown"
 SKIP_STOP_COOLDOWN_UNAVAILABLE = "stop_cooldown_unavailable"
 SKIP_ENTRY_RULES_ERROR = "entry_rules_error"
+# Earnings blackout: the Agentic preflight's own reason strings, so the two
+# paths log the same words for the same veto.
+SKIP_EARNINGS_WITHIN_BLACKOUT = EARNINGS_WITHIN_BLACKOUT
+SKIP_EARNINGS_DATE_UNAVAILABLE = EARNINGS_DATE_UNAVAILABLE
+SKIP_RUNUP_ABOVE_MAX = "runup_20d_above_max"
+SKIP_RUNUP_UNAVAILABLE = "runup_20d_unavailable"
+# Not a skip: a fresh earnings fetch with no upcoming date (ETFs land here).
+# The BUY is allowed; the orchestrator logs these symbols on a line of their own.
+EARNINGS_NONE_LISTED = "earnings_none_listed"
+
+# Earnings rows last fetched longer ago than this are treated as unknown (the
+# BUY is withheld). With FMP_EARNINGS_REFRESH_HOURS at its default 12, a
+# symbol in the universe is re-fetched at least every 12 h, so 72 h means the
+# feed is off (FMP_EARNINGS_ENABLED=False) or failing and the stored date can
+# no longer be trusted. An operator who raises FMP_EARNINGS_REFRESH_HOURS
+# above 72 makes every row look stale (RUNBOOK §3.19).
+EARNINGS_MAX_FETCH_AGE_HOURS = 72
+# A fetched_at more than this far in the FUTURE is corrupt (or a broken
+# clock), not "very fresh": treated as unknown too. The slack covers ordinary
+# clock skew between the writer and this process.
+EARNINGS_MAX_FETCH_FUTURE_SKEW_HOURS = 1.0
+
+# The dashboard column the run-up filter reads (processing_engine.py).
+RUNUP_COLUMN = "ROC_20"
 
 STOP_SKIP_NOT_TRIGGERED = "not_triggered"
 STOP_SKIP_NOT_IN_DASHBOARD = "not_in_dashboard"
@@ -193,6 +237,94 @@ def cooldown_since_utc(now: datetime, days: int) -> datetime:
         now = now.replace(tzinfo=timezone.utc)
     et_date = now.astimezone(ET).date() - timedelta(days=int(days))
     return datetime.combine(et_date, time(0, 0), tzinfo=ET).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+# ---------------------------------------------------------------------------
+# Earnings blackout and run-up filter
+# ---------------------------------------------------------------------------
+
+def _parse_utc(value: Any) -> Optional[datetime]:
+    """ISO timestamp -> aware UTC datetime (naive = UTC), or None if unparseable."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def earnings_blackout_reason(
+    info: Optional[Mapping[str, Any]],
+    today_et: date,
+    days: int,
+    now_utc: datetime,
+) -> Optional[str]:
+    """Why the earnings blackout withholds this BUY, or None to allow it.
+
+    ``info`` is one value of ``HistoricalStore.next_earnings_by_symbol``
+    (``{"next_date", "fetched_at"}``), or None when the symbol has no stored
+    earnings rows at all. ``days`` <= 0 means the rule is off.
+
+    * no info, or ``fetched_at`` missing, unparseable, older than
+      ``EARNINGS_MAX_FETCH_AGE_HOURS`` or more than
+      ``EARNINGS_MAX_FETCH_FUTURE_SKEW_HOURS`` in the future ->
+      ``earnings_date_unavailable``;
+    * ``next_date`` None (a fresh fetch, nothing upcoming) -> None, allowed
+      (the caller logs it as ``earnings_none_listed``);
+    * ``next_date`` unparseable -> ``earnings_date_unavailable``;
+    * ``0 <= (next_date - today_et).days <= days`` -> ``earnings_within_blackout``.
+    """
+    if int(days) <= 0:
+        return None
+    if not isinstance(info, Mapping):
+        return SKIP_EARNINGS_DATE_UNAVAILABLE
+    fetched = _parse_utc(info.get("fetched_at"))
+    if fetched is None:
+        return SKIP_EARNINGS_DATE_UNAVAILABLE
+    now = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+    age_hours = (now - fetched).total_seconds() / 3600.0
+    if age_hours > EARNINGS_MAX_FETCH_AGE_HOURS or age_hours < -EARNINGS_MAX_FETCH_FUTURE_SKEW_HOURS:
+        return SKIP_EARNINGS_DATE_UNAVAILABLE
+    next_date = info.get("next_date")
+    if next_date is None:
+        return None
+    try:
+        event = date.fromisoformat(str(next_date).strip()[:10])
+    except (TypeError, ValueError):
+        return SKIP_EARNINGS_DATE_UNAVAILABLE
+    if 0 <= (event - today_et).days <= int(days):
+        return SKIP_EARNINGS_WITHIN_BLACKOUT
+    return None
+
+
+def runup_reason(row: Mapping[str, Any], max_runup: float) -> Optional[str]:
+    """Why the run-up filter withholds this BUY, or None to allow it.
+
+    Reads ``row["ROC_20"]``. Above ``max_runup`` -> ``runup_20d_above_max``;
+    an equal value passes. A missing key, None, NaN, infinity, a bool or any
+    string (the column is numeric; a string cell was not measured) ->
+    ``runup_20d_unavailable``, never treated as 0. ``max_runup`` <= 0 means
+    the rule is off.
+    """
+    if not (float(max_runup) > 0.0):
+        return None
+    raw = row.get(RUNUP_COLUMN) if isinstance(row, Mapping) else None
+    # The type-name check catches numpy's bool ("bool_" in numpy 1, "bool" in
+    # numpy 2) without importing numpy here.
+    if raw is None or isinstance(raw, (bool, str, bytes)) or type(raw).__name__ in ("bool", "bool_"):
+        return SKIP_RUNUP_UNAVAILABLE
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return SKIP_RUNUP_UNAVAILABLE
+    if not math.isfinite(value):
+        return SKIP_RUNUP_UNAVAILABLE
+    if value > float(max_runup):
+        return SKIP_RUNUP_ABOVE_MAX
+    return None
 
 
 # ---------------------------------------------------------------------------
