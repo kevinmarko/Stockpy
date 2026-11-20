@@ -181,3 +181,26 @@ class TestHasRegularSessionClosed:
         assert has_regular_session_closed(datetime(2026, 7, 15, 20, 0, tzinfo=timezone.utc))
         # Just after ET midnight the new ET date's close has not happened yet.
         assert not has_regular_session_closed(_et(2026, 11, 21, 0, 30))
+
+
+class TestLastCompletedSessionOpen:
+    """``last_completed_session_open``: the 09:30 ET open of the latest NYSE
+    session whose 16:00 close has passed (the frozen-quote cutoff for
+    ``pilots/price_provider.get_latest_prices``)."""
+
+    def test_mid_session_points_at_previous_session(self):
+        from shared.market_hours import last_completed_session_open
+        assert last_completed_session_open(_et(2026, 11, 20, 11, 0)) == _et(2026, 11, 19, 9, 30)
+
+    def test_after_close_points_at_today(self):
+        from shared.market_hours import last_completed_session_open
+        assert last_completed_session_open(_et(2026, 11, 20, 16, 0)) == _et(2026, 11, 20, 9, 30)
+
+    def test_weekend_and_holiday_are_skipped(self):
+        from shared.market_hours import last_completed_session_open
+        # Saturday and Sunday -> Friday.
+        assert last_completed_session_open(_et(2026, 11, 22, 12, 0)) == _et(2026, 11, 20, 9, 30)
+        # Thanksgiving 2026-11-26 (NYSE closed) -> Wednesday.
+        assert last_completed_session_open(_et(2026, 11, 26, 18, 0)) == _et(2026, 11, 25, 9, 30)
+        # Monday before the open -> the previous Friday.
+        assert last_completed_session_open(_et(2026, 11, 23, 8, 0)) == _et(2026, 11, 20, 9, 30)

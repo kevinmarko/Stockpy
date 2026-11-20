@@ -215,6 +215,15 @@ class TestProcessMacroRegime:
         result = engine.process_macro_regime(raw)
         assert result["Regime"] == "RECESSION"
 
+    def test_dict_input_missing_sahm_fails_closed_not_zero(self, engine):
+        """A dict with no SAHMREALTIME used to get a fabricated benign Sahm
+        of 0.0 (`.get('SAHMREALTIME', 0.0)`), so with every other key present
+        it read RISK ON. A missing Sahm is NaN, which makes the DTO
+        data_unavailable: the regime fails closed (2026-11-20)."""
+        raw = {"T10Y2Y": 1.0, "BAMLH0A0HYM2": 2.0, "CPIAUCSL_YoY": 3.0, "VIXCLS": 15.0}
+        result = engine.process_macro_regime(raw)
+        assert result["Regime"] == "RECESSION"
+
     def test_dict_input_with_all_keys_present_is_not_forced(self, engine):
         raw = {
             "T10Y2Y": 1.0, "BAMLH0A0HYM2": 2.0, "CPIAUCSL_YoY": 3.0,

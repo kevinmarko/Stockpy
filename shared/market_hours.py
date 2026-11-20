@@ -167,3 +167,38 @@ def has_regular_session_closed(now_utc: datetime) -> bool:
         hour=_RTH_CLOSE_HM[0], minute=_RTH_CLOSE_HM[1], second=0, microsecond=0,
     )
     return now_et >= close_t
+
+
+def last_completed_session_open(now_utc: datetime) -> Optional[datetime]:
+    """The 09:30 ET open (as UTC) of the most recent NYSE regular session whose
+    16:00 ET close is at or before ``now_utc`` (a naive datetime is read as
+    UTC). Weekends and ``holidays.NYSE`` holidays are skipped. On an early-close
+    day the 16:00 close is still used, so that day only counts as completed
+    from 16:00 (the conservative direction for a staleness cutoff: the previous
+    session stays the reference a little longer). Without the holiday calendar
+    every weekday counts as a session, so on a holiday the holiday itself is
+    taken as the last session and older quotes read as stale (fails closed).
+    Returns ``None`` only if no session is found in the last 15 days.
+    No network. Used by ``pilots/price_provider.py`` to tell a frozen quote
+    from the last trade of the latest session."""
+    from datetime import time as _time, timedelta
+
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    now_et = now_utc.astimezone(_ET)
+    try:
+        import holidays
+
+        calendar = holidays.NYSE()
+    except Exception as exc:  # noqa: BLE001 -- no calendar: every weekday is a session
+        logger.debug("NYSE holiday calendar unavailable (%s).", exc)
+        calendar = None
+    for back in range(15):
+        day = now_et.date() - timedelta(days=back)
+        if day.weekday() >= 5 or (calendar is not None and day in calendar):
+            continue
+        close_et = datetime.combine(day, _time(*_RTH_CLOSE_HM), tzinfo=_ET)
+        if close_et <= now_et:
+            open_et = datetime.combine(day, _time(*_RTH_OPEN_HM), tzinfo=_ET)
+            return open_et.astimezone(timezone.utc)
+    return None

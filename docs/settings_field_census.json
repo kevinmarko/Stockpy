@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "e7f51ee00f15e2f34158e3973a9e7cd73d1875c9",
+    "git_commit": "acab42bc8f0d9d78c5485305ae56bf919ab0f4a6",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2972,7 +2972,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 396,
+    "files_scanned": 397,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3002,11 +3002,11 @@
     ],
     "distinct_settings_alias_count": 23,
     "form_a_attribute": {
-      "total_reads": 796,
+      "total_reads": 800,
       "distinct_fields": 259,
       "counts": {
-        "OUTPUT_DIR": 119,
-        "LOCAL_DATA_ROOT": 30,
+        "OUTPUT_DIR": 121,
+        "LOCAL_DATA_ROOT": 32,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
         "DISABLED_SIGNAL_MODULES": 12,
@@ -3267,8 +3267,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 320,
-      "distinct_fields": 182,
+      "total_reads": 324,
+      "distinct_fields": 183,
       "counts": {
         "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
@@ -3300,6 +3300,7 @@
         "HMM_INFLATION_FEATURE_ENABLED": 3,
         "MCP_DATABASE_URL_RO": 3,
         "OUTPUT_DIR": 3,
+        "PAPER_FILL_MAX_QUOTE_AGE_SECONDS": 3,
         "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": 3,
         "RAG_PORTFOLIO_CONTEXT_ENABLED": 3,
         "AI_CHAT_DEFAULT_PROVIDER": 2,
@@ -3322,6 +3323,7 @@
         "META_LABEL_MIN_CONFIDENCE": 2,
         "OPAL_RESEARCH_PROVIDER": 2,
         "OPTIONS_RISK_FREE_RATE": 2,
+        "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED": 2,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 2,
         "SENTIMENT_LLM_VERIFICATION_ENABLED": 2,
         "SNAPSHOT_CONVICTION_DELTA_THRESHOLD": 2,
@@ -3416,6 +3418,7 @@
         "LOCAL_DATA_ROOT": 1,
         "LOCAL_LLM_API_KEY": 1,
         "MARKET_DATA_LATENCY_TRACKING_ENABLED": 1,
+        "MARKET_DATA_QUOTE_TTL_SECONDS": 1,
         "MAX_PORTFOLIO_GROSS": 1,
         "META_LABELING_BACKFILL_DEFAULT_HORIZON_DAYS": 1,
         "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS": 1,
@@ -3424,8 +3427,6 @@
         "OPAL_RESEARCH_MODEL": 1,
         "OPAL_RESEARCH_TIMEOUT_SECONDS": 1,
         "ORCHESTRATOR_API_PORT": 1,
-        "PAPER_FILL_MAX_QUOTE_AGE_SECONDS": 1,
-        "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED": 1,
         "PAPER_OPTION_MARK_CACHE_SECONDS": 1,
         "PAPER_PIPELINE_ATR_STOP_MULTIPLE": 1,
         "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": 1,

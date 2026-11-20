@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-20T19:38:33.750019+00:00",
+  "generated_at": "2026-11-20T19:57:03.537682+00:00",
   "command_count": 16,
   "dead_letters": [],
   "commands": [
@@ -638,7 +638,7 @@
             "--output-dir"
           ],
           "description": "Directory containing state_snapshot.json, dead_letter.json, history/. Default: settings.OUTPUT_DIR (<LOCAL_DATA_ROOT>/output unless overridden).",
-          "default": "/root/.stockpy_local/output",
+          "default": "<OUTPUT_DIR>",
           "choices": null,
           "required": false,
           "arg_kind": "optional",
@@ -674,7 +674,7 @@
             "--output-dir"
           ],
           "description": "Directory containing decision_log.jsonl, heartbeat.txt, state_snapshot.json. Default: settings.OUTPUT_DIR (<LOCAL_DATA_ROOT>/output unless overridden).",
-          "default": "/root/.stockpy_local/output",
+          "default": "<OUTPUT_DIR>",
           "choices": null,
           "required": false,
           "arg_kind": "optional",

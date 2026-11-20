@@ -501,6 +501,15 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # so the cache lives at module scope, guarded by a lock, rather than
         # on the instance).
         allowed = allowed | {"datetime", "copy", "threading"}
+    if module_name == "commands":
+        # pilots.commands expands the committed manifest's path tokens
+        # (<REPO_ROOT>/output, <OUTPUT_DIR>, ~) via cli_introspect.path_tokens.
+        # Importing it loads the cli_introspect package (__init__, schema,
+        # introspect, path_tokens): argparse/dataclasses/copy/ntpath/posixpath
+        # only, never capture.py's subprocess harness or a target script.
+        # Enforced mechanically, not by inspection:
+        # test_cli_introspect_package_stays_stdlib_only below.
+        allowed = allowed | {"cli_introspect"}
     if module_name == "watchlist_writer":
         # Stdlib-only append helper for watchlist.txt (no settings, no engines):
         # os (WATCHLIST env precedence check, mirroring main._load_watchlist),
@@ -600,7 +609,11 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # (NOT the AST-forbidden forecasting_engine) + stdlib re/datetime.
         allowed = allowed | {"forecasting", "re", "datetime"}
     if module_name == "price_provider":
-        allowed = allowed | {"data"}
+        # stdlib datetime/time/threading back the frozen-quote cutoff and its
+        # per-symbol fallback cache (2026-11-20); `shared` is the lazy,
+        # function-local shared.market_hours read (stdlib + zoneinfo at top,
+        # holidays lazily -- dependency-light by inspection).
+        allowed = allowed | {"data", "datetime", "time", "threading", "shared"}
     if module_name == "realized":
         allowed = allowed | {"data", "pilots"}
     if module_name == "trade_history":
@@ -690,3 +703,17 @@ def test_numeric_utils_stays_a_stdlib_only_leaf():
     stdlib-only leaf; if it ever imports more, that allowance is a hole."""
     src = (_PILOTS_DIR.parent / "numeric_utils.py").read_text(encoding="utf-8")
     assert _import_roots(src) <= {"__future__", "math", "typing"}
+
+
+def test_cli_introspect_package_stays_stdlib_only():
+    """Backs the ``cli_introspect`` allowance for pilots/commands.py above:
+    everything ``import cli_introspect.path_tokens`` loads (the package
+    __init__ and the modules it imports) must stay stdlib-only, or the Pilots
+    API would pick up a heavy import through the command reader."""
+    import sys
+
+    pkg = pathlib.Path(__file__).resolve().parent.parent / "cli_introspect"
+    stdlib = set(sys.stdlib_module_names) | {"__future__"}
+    for name in ("__init__", "schema", "introspect", "path_tokens"):
+        roots = _import_roots((pkg / f"{name}.py").read_text(encoding="utf-8"))
+        assert roots <= stdlib, f"cli_introspect/{name}.py imports non-stdlib roots: {roots - stdlib}"
