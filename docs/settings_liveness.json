@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 318,
+    "live_safe": 322,
     "no_op": 2,
     "restart_required": 76,
-    "total": 396
+    "total": 400
   },
   "dynamic_sites": [
     {
@@ -295,10 +295,14 @@
     "GRAVITY_AI_RUNNER_OUTPUT_PATH",
     "GRAVITY_REQUIRE_NATIVE",
     "HISTORICAL_STORE_ENABLED",
+    "HMM_CALIBRATION_SMOOTHING_SESSIONS",
+    "HMM_CALIBRATION_TEMPERATURE",
     "HMM_CREDIT_SPREAD_FEATURE_ENABLED",
     "HMM_INFLATION_FEATURE_ENABLED",
+    "HMM_REGIME_CALIBRATION_ENABLED",
     "HMM_RISK_OFF_AGREEMENT_THRESHOLD",
     "HMM_RISK_ON_DOWNGRADE_THRESHOLD",
+    "HMM_SIDEWAYS_RISK_WEIGHT",
     "HMM_STANDARDIZE_FEATURES_ENABLED",
     "HMM_VOL_TERM_SPREAD_FEATURE_ENABLED",
     "JOBS_API_ENABLED",
@@ -473,13 +477,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 851,
+    "attr": 864,
     "factory_param": 4,
     "getattr_const": 315,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 258,
+    "attr": 262,
     "factory_param": 4,
     "getattr_const": 179,
     "os_environ": 2
@@ -513,7 +517,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "settings_keysets.py:312",
+        "site": "settings_keysets.py:322",
         "via": []
       }
     ],
@@ -1651,7 +1655,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:297",
+        "site": "macro_engine.py:353",
         "via": []
       }
     ],
@@ -1662,7 +1666,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:300",
+        "site": "macro_engine.py:356",
         "via": []
       }
     ],
@@ -1673,7 +1677,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:298",
+        "site": "macro_engine.py:354",
         "via": []
       }
     ],
@@ -1684,7 +1688,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:295",
+        "site": "macro_engine.py:351",
         "via": []
       }
     ],
@@ -1695,7 +1699,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:296",
+        "site": "macro_engine.py:352",
         "via": []
       }
     ],
@@ -1717,7 +1721,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:299",
+        "site": "macro_engine.py:355",
         "via": []
       }
     ],

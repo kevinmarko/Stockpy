@@ -63,7 +63,7 @@ def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
     # Always returns 0.0 — this module ONLY carries the HMM multiplier
     hmm_proba = (context.macro.hmm_risk_on_probability
                  if context.macro.hmm_risk_on_probability is not None
-                 else 1.0)   # 1.0 = neutral / HMM unavailable
+                 else float("nan"))   # NaN = unmeasured -> new entries sized at 0 (2026-11)
     return SignalOutput(
         score=0.0,           # NEVER contributes to final_score
         confidence=hmm_proba,# This is what StrategyEngine reads
@@ -72,9 +72,25 @@ def compute(self, row: pd.Series, context: SignalContext) -> SignalOutput:
 ```
 
 The `confidence` field is repurposed as the Kelly scaling factor. Its value:
-- **1.0:** HMM unavailable, or HMM strongly agrees with RISK ON.
+- **NaN:** HMM unavailable (or calibrated labels ambiguous): new entries are sized at 0 (`sizing/position_sizer.py`; operator decision 2026-11, a missing HMM opinion is not a "yes").
+- **1.0:** HMM strongly agrees with RISK ON.
 - **0.30–0.99:** HMM partially agrees; position sizes scaled proportionally.
 - **< 0.30:** HMM strongly disagrees with RISK ON; rules-based regime may be downgraded.
+
+---
+
+## Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default off)
+
+The module itself is unchanged. It still passes through whatever
+`MacroEconomicDTO.hmm_risk_on_probability` holds. With the flag on, that value is the calibrated
+measure computed in `macro_engine.py`:
+`1 - (HMM_SIDEWAYS_RISK_WEIGHT * P(sideways) + P(bear))`, from mean-labelled states and tempered,
+k-session-averaged filtered posteriors. The multiplier then reads about **1.0 in a bull state**,
+about **1 - w in a sideways state** (0.5 at the default `w = 0.5`) and about **0 in a bear state**,
+instead of the raw P(bull), which reads about 0 in a calm sideways market. Ambiguous labels give
+`None`, so the multiplier is NaN and new entries are sized at 0. The same value drives the risk
+gate, the RISK ON downgrade and the kill-switch agreement. Details:
+`docs/regime_model_tuning_guide.md` ("Calibrated regime measure (opt-in)").
 
 ---
 
@@ -82,7 +98,7 @@ The `confidence` field is repurposed as the Kelly scaling factor. Its value:
 
 | Failure | Behaviour |
 |---------|-----------|
-| HMM fails to fit (insufficient SPY history) | `hmm_risk_on_probability = None`; module sets `confidence = 1.0` (neutral). No position size reduction. |
+| HMM fails to fit (insufficient SPY history) | `hmm_risk_on_probability = None`; module sets `confidence = NaN` (unmeasured). New entries are sized at 0; exits/holds are unaffected. |
 | `hmm_risk_on_probability = 0.0` (extreme risk-off) | Kelly Target multiplied by 0 → zero position size for this ticker in this cycle. The advisory signal (BUY/HOLD) is unchanged — only sizing is affected. |
 | Weight accidentally set to non-zero | If `settings.SIGNAL_WEIGHTS["regime_multiplier"]` is accidentally set to a positive value, the module would contribute up to `0.0 × weight = 0.0` pts (since `score` is always 0.0) — the zero score structurally prevents any contribution regardless of weight. The `tests/test_regime_multiplier.py` test confirms `score=0.0` even with an artificially large weight. |
 
