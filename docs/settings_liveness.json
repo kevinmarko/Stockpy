@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 316,
+    "live_safe": 317,
     "no_op": 2,
     "restart_required": 76,
-    "total": 394
+    "total": 395
   },
   "dynamic_sites": [
     {
@@ -360,6 +360,7 @@
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
     "PAPER_PIPELINE_PROBE_WEIGHT",
+    "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
     "PAPER_TRADING",
     "PAPER_TRADING_START_DATE",
@@ -473,13 +474,13 @@
   "read_forms": {
     "attr": 848,
     "factory_param": 4,
-    "getattr_const": 313,
+    "getattr_const": 314,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 257,
     "factory_param": 4,
-    "getattr_const": 177,
+    "getattr_const": 178,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",

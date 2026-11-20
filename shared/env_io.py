@@ -666,6 +666,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",  # int — daily main_pipeline paper entry cap, 0 = off (2026-11-20)
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",  # int — per-sector main_pipeline paper position cap, 0 = off
     "PAPER_PIPELINE_ATR_STOP_MULTIPLE",  # float — protective ATR stop multiple for main_pipeline paper positions, 0 = off
+    "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",  # int — re-entry cooldown after an ATR stop, read only while the stop is on
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)
     "PAPER_OPTION_MARK_CACHE_SECONDS",

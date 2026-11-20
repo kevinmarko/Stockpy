@@ -427,6 +427,11 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "stop. Those closes feed the 'trades' ledger production Kelly reads "
         "and the feature-freeze trade count."
     ),
+    "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": (
+        "Withholds automated main_pipeline paper BUYs of a symbol recently "
+        "closed by the ATR stop. Same blast radius as "
+        "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
+    ),
     "DEAD_LETTER_RETRY_ENABLED": (
         "Gates POST /dead-letter/retry, which triggers a full "
         "orchestrator-daemon cycle (network calls, a fresh data fetch, a "

@@ -1034,6 +1034,7 @@ screen).
 | `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` | 0 | 3 | At most N `main_pipeline` BUY fills per US/Eastern day, best `Kelly Target` first |
 | `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` | 0 | 2 | At most N open `main_pipeline` positions per dashboard sector (unknown sector = one capped `UNKNOWN` bucket) |
 | `PAPER_PIPELINE_ATR_STOP_MULTIPLE` | 0.0 | 2.5 | Full close when price ≤ entry − m × ATR(14), `close_reason=stop_atr` |
+| `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` | 5 (read only while the stop is on) | 5 | No new BUY of a symbol for N ET days after its ATR-stop close |
 
 The recommended values were chosen up front as conventional choices, **not** fitted to the 26
 closed trades and **not yet validated**. The point-in-time replay (plan PR C, variants V2/V3)
@@ -1044,21 +1045,33 @@ store), then restart the daemon or wait for the next wake if `RUNTIME_FLAGS_REFR
 If a value is set in both `.env` and the runtime flags store, the store wins, so change it there
 (or clear the override) when rolling back.
 
+Ties in `Kelly Target` (always the case at cold start, when the probe sizes every BUY) are
+broken by a daily hash of the ET date and symbol, not alphabetically and never by score.
+
 **What to look for in the daemon log each market-hours cycle:**
 - `Entry discipline on: daily cap=3 (filled today=…, remaining=…), sector cap=2.`
 - `Entry discipline withheld BUYs this cycle: daily_entry_cap=…, sector_cap=…` when something was
   skipped. `entry_count_unavailable=…` means the paper ledger count could not be read and **no**
   BUYs went out that cycle (fail closed). Exits still run. Check the DB (`§3.11`) if it repeats.
+  `stop_cooldown_unavailable=…` is the same for the stop history read. `entry_rules_error=…`
+  means a rule raised (see the WARNING above it): no BUYs, exits still run.
+  `stop_reentry_cooldown=…` counts BUYs withheld because the symbol was stopped out recently.
 - `ATR stop: SYM price … <= stop … (entry … - 2.50 x ATR … [entry_snapshot|dashboard]), closing.`
-- `ATR stop not evaluated for SYM: atr_unavailable|price_unavailable|not_in_dashboard|entry_price_unavailable`
+- `ATR stop not evaluated for SYM: atr_unavailable|price_unavailable|not_in_dashboard|entry_price_unavailable|implausible_price_ratio`
   is a WARNING that the symbol has no stop this cycle. RISK REDUCE still closes it.
+  `implausible_price_ratio` means price / entry is below 0.5 or above 2.0, most likely an
+  unadjusted split or a bad quote: check the symbol before trusting either number.
+- `ATR stop could not be evaluated (…). No stops this cycle.` means the stop code itself failed.
 
 **Notes:** a BUY the risk gate or broker rejects does not use up a daily slot. Positions opened
 before 2026-11-20 have no entry-time ATR recorded, so their stop uses the current ATR, which moves
 with volatility. Stops fire only during regular US hours, like every pipeline paper order, so a
-gap below the stop overnight is closed at the next open-hours cycle at the market price.
+gap below the stop overnight is closed at the next open-hours cycle at the market price. The
+trigger reads the dashboard `Price`, while the fill uses a fresh FMP quote, so the exit price
+can differ from the price that tripped the stop.
 
-**Rollback:** set the value back to 0 (or delete the runtime flags override). That restores the
+**Rollback:** set the value back to 0 (or delete the runtime flags override). Turning the
+stop off also turns the re-entry cooldown off. That restores the
 old behavior on the next cycle that reads settings. No data migration is involved. The only
 persistent trace is the extra `atr_at_entry` key in new entry snapshots and `stop_atr` close
 reasons in `paper_closed_trades`, both harmless when the rules are off.

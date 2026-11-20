@@ -42,8 +42,9 @@ PIPE = main_orchestrator.PIPELINE_STRATEGY_ID
 # helpers
 # ---------------------------------------------------------------------------
 
-def _flags(monkeypatch, *, entries=0, sector=0, atr=0.0, queue=False):
+def _flags(monkeypatch, *, entries=0, sector=0, atr=0.0, queue=False, cooldown=0):
     s = main_orchestrator.settings
+    monkeypatch.setattr(s, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", cooldown, raising=False)
     monkeypatch.setattr(s, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", entries, raising=False)
     monkeypatch.setattr(s, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", sector, raising=False)
     monkeypatch.setattr(s, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", atr, raising=False)
@@ -74,6 +75,19 @@ def _entry_indicators(monkeypatch, mapping):
         return dict(mapping)
 
     monkeypatch.setattr(pas.PaperAccountStore, "open_position_entry_indicators", _read)
+
+
+def _stop_history(monkeypatch, symbols, calls=None):
+    import data.paper_account_store as pas
+
+    def _read(self, sid, reason, since):
+        if calls is not None:
+            calls.append((sid, reason, since))
+        if isinstance(symbols, Exception):
+            raise symbols
+        return set(symbols)
+
+    monkeypatch.setattr(pas.PaperAccountStore, "symbols_closed_with_reason_since", _read)
 
 
 def _run(df, dry_run=False):
@@ -126,7 +140,7 @@ _GOLDEN_ROWS = [
     _row("HELD1", "RISK REDUCE", 0.0, 50.0, "Energy", 2.0),
     _row("AAA", "STRONG BUY", 0.05, 20.0, "Tech"),
     _row("HOLDX", "HOLD", 0.04, 30.0, "Tech"),
-    _row("MMM", "BUY", 0.05, 40.0, None),
+    _row("MMM", "BUY", 0.045, 40.0, None),
     _row("HELD2", "HOLD", 0.0, 10.0, "Energy", 50.0),
     _row("BBB", "BUY", 0.01, 5.0, "Health"),
 ]
@@ -140,16 +154,31 @@ def _golden_positions():
 # flags at default -> identical orders to before this change
 # ---------------------------------------------------------------------------
 
+def _probe_on(monkeypatch, weight=0.01):
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_WEIGHT", weight, raising=False)
+    import data.paper_account_store as pas
+    monkeypatch.setattr(pas.PaperAccountStore, "count_closed_trades", lambda self, sid: 0)
+
+
+_PROBE_EXTRA = dict(Regime_Multiplier=1.0, GARCH_Vol=0.25, Meta_Label_Composite=1.0,
+                    DualMomentum_Signal="disabled")
+
+
 @pytest.mark.parametrize("queue", [False, True])
 def test_defaults_submit_exactly_the_old_order_list(monkeypatch, queue):
     _flags(monkeypatch, queue=queue)
+    _probe_on(monkeypatch)
+    rows = list(_GOLDEN_ROWS)
+    # A zero-Kelly BUY sized by the cold-start probe (1% of $100k at $10).
+    rows.insert(3, _row("PRB", "BUY", 0.0, 10.0, "Tech", 1.0, **_PROBE_EXTRA))
     broker, _ = _stack(monkeypatch, positions=_golden_positions())
-    _run(pd.DataFrame(_GOLDEN_ROWS))
+    _run(pd.DataFrame(rows))
     # Inline: dashboard row order. Queue: the URGENT sell first, then BUYs in row order.
     buys = [
         ("ZZZ", OrderSide.BUY, 200.0),
         ("AAA", OrderSide.BUY, 250.0),
-        ("MMM", OrderSide.BUY, 125.0),
+        ("PRB", OrderSide.BUY, 100.0),
+        ("MMM", OrderSide.BUY, 112.5),
         ("BBB", OrderSide.BUY, 200.0),
     ]
     sell = ("HELD1", OrderSide.SELL, 10.0)
@@ -172,17 +201,17 @@ def test_defaults_never_read_the_ledger_for_entry_rules(monkeypatch):
 # daily entry cap
 # ---------------------------------------------------------------------------
 
-def test_entry_cap_orders_by_kelly_desc_then_symbol(monkeypatch):
+def test_entry_cap_orders_by_kelly_desc(monkeypatch):
     _flags(monkeypatch, entries=3)
     _entries_today(monkeypatch, 0)
     broker, _ = _stack(monkeypatch, positions=_golden_positions())
     _run(pd.DataFrame(_GOLDEN_ROWS))
-    # Exits first, in original order. Then AAA and MMM (0.05, symbol asc), then
-    # ZZZ (0.02). BBB (0.01) is over the cap. Score is never consulted.
+    # Exits first, in original order. Then AAA (0.05), MMM (0.045), ZZZ (0.02).
+    # BBB (0.01) is over the cap. Score is never consulted.
     assert [o.symbol for o in broker.submitted] == ["HELD1", "AAA", "MMM", "ZZZ"]
     # Sizes are untouched: same quantities as the uncapped cycle.
     assert _orders(broker)[1:] == [
-        ("AAA", OrderSide.BUY, 250.0), ("MMM", OrderSide.BUY, 125.0), ("ZZZ", OrderSide.BUY, 200.0),
+        ("AAA", OrderSide.BUY, 250.0), ("MMM", OrderSide.BUY, 112.5), ("ZZZ", OrderSide.BUY, 200.0),
     ]
 
 
@@ -261,17 +290,30 @@ def test_entry_cap_is_deterministic_under_row_shuffles(monkeypatch):
     assert seen == set([("AAA", "MMM")])
 
 
+def _neutral_first(symbols):
+    """Which of equal-Kelly symbols the neutral tie-break puts first today."""
+    now = datetime.now(timezone.utc)
+    return min(symbols, key=lambda s: (rules.neutral_tiebreak(s, now), s))
+
+
 def test_entry_cap_applies_to_probe_sized_buys_too(monkeypatch):
     _flags(monkeypatch, entries=1)
     _entries_today(monkeypatch, 0)
-    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_WEIGHT", 0.01, raising=False)
-    import data.paper_account_store as pas
-    monkeypatch.setattr(pas.PaperAccountStore, "count_closed_trades", lambda self, sid: 0)
-    extra = dict(Regime_Multiplier=1.0, GARCH_Vol=0.25, Meta_Label_Composite=1.0)
-    rows = [_row("P2", "BUY", 0.0, 10.0, **extra), _row("P1", "BUY", 0.0, 10.0, **extra)]
+    _probe_on(monkeypatch)
+    syms = ["P2", "P1", "P3"]
+    rows = [_row(s, "BUY", 0.0, 10.0, **_PROBE_EXTRA) for s in syms]
     broker, _ = _stack(monkeypatch)
     _run(pd.DataFrame(rows))
-    assert [o.symbol for o in broker.submitted] == ["P1"]
+    assert [o.symbol for o in broker.submitted] == [_neutral_first(syms)]
+
+
+def test_duplicate_buy_rows_spend_at_most_one_slot(monkeypatch):
+    _flags(monkeypatch, entries=2)
+    _entries_today(monkeypatch, 0)
+    rows = [_row("DUP", "BUY", 0.05, 10.0), _row("DUP", "BUY", 0.05, 10.0), _row("TWO", "BUY", 0.01, 10.0)]
+    broker, _ = _stack(monkeypatch)
+    _run(pd.DataFrame(rows))
+    assert [o.symbol for o in broker.submitted] == ["DUP", "TWO"]
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +456,7 @@ def test_atr_stop_missing_atr_means_no_stop_and_a_warning(monkeypatch, atr):
     _flags(monkeypatch, atr=2.5)
     _entry_indicators(monkeypatch, dict())
     broker, tel = _stack(monkeypatch, positions=_held())
-    _run(_stop_rows(10.0, atr=atr))
+    _run(_stop_rows(85.0, atr=atr))
     assert broker.submitted == []
     assert ("ATR stop not evaluated for %s: %s", "STP", "atr_unavailable") in _warning_args(tel)
 
@@ -533,8 +575,30 @@ def test_order_rows_puts_non_candidates_first_and_sorts_by_kelly():
         _row("A", "BUY", 0.1, 1.0),
         _row("H", "BUY", 0.9, 1.0),
     ]
-    out = rules.order_rows_for_entry_caps(recs, set(["H"]))
-    assert [r["Symbol"] for r in out] == ["X", "H", "A", "C", "B"]
+    now = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
+    out = rules.order_rows_for_entry_caps(recs, set(["H"]), now=now)
+    tie = sorted(["A", "C"], key=lambda s: rules.neutral_tiebreak(s, now))
+    assert [r["Symbol"] for r in out] == ["X", "H"] + tie + ["B"]
+
+
+def test_neutral_tiebreak_is_not_alphabetical_and_reshuffles_daily():
+    syms = ["S%02d" % i for i in range(40)]
+    rows = [_row(s, "BUY", 0.0, 1.0) for s in syms]
+    orders = []
+    for day in (18, 19, 20):
+        now = datetime(2026, 11, day, 15, 0, tzinfo=timezone.utc)
+        out = [r["Symbol"] for r in rules.order_rows_for_entry_caps(rows, set(), now=now)]
+        again = [r["Symbol"] for r in rules.order_rows_for_entry_caps(list(reversed(rows)), set(), now=now)]
+        assert out == again  # deterministic within a day, independent of row order
+        orders.append(out)
+    assert all(o != sorted(syms) for o in orders)
+    assert len(set(tuple(o) for o in orders)) == 3
+
+
+def test_order_rows_keeps_the_best_ranked_duplicate():
+    recs = [_row("D", "BUY", 0.01, 1.0, "Low"), _row("D", "BUY", 0.09, 1.0, "High")]
+    out = rules.order_rows_for_entry_caps(recs, set(), now=datetime(2026, 11, 20, tzinfo=timezone.utc))
+    assert [(r["Symbol"], r["sector"]) for r in out] == [("D", "High")]
 
 
 def test_build_entry_budget_fails_closed_when_count_unknown():
@@ -685,3 +749,220 @@ def test_new_settings_default_to_today_and_need_typed_confirmation():
                 "PAPER_PIPELINE_ATR_STOP_MULTIPLE"):
         assert key in DANGEROUS_KEYS
         assert key in ALLOWED_KEYS
+
+
+# ---------------------------------------------------------------------------
+# review fixes (2026-11-20): rule failures never cancel exits
+# ---------------------------------------------------------------------------
+
+def _boom(*_a, **_k):
+    raise RuntimeError("rule exploded")
+
+
+def _exit_and_buy_rows():
+    return pd.DataFrame([
+        _row("NEW", "BUY", 0.05, 10.0),
+        _row("STP", "RISK REDUCE", 0.0, 95.0, "Tech", 4.0),
+    ])
+
+
+@pytest.mark.parametrize("helper", ["build_entry_budget", "order_rows_for_entry_caps", "row_sector"])
+@pytest.mark.parametrize("queue", [False, True])
+def test_broken_entry_rule_withholds_buys_but_exits_still_sell(monkeypatch, helper, queue):
+    _flags(monkeypatch, entries=3, sector=2, queue=queue)
+    _entries_today(monkeypatch, 0)
+    monkeypatch.setattr(rules, helper, _boom)
+    broker, tel = _stack(monkeypatch, positions=_held())
+    _run(_exit_and_buy_rows())
+    assert _orders(broker) == [("STP", OrderSide.SELL, 12.0)]
+    assert broker.submitted[0].decision_context["close_reason"] == "signal_risk_reduce"
+    assert "entry_rules_error=1" in _info_text(tel)
+    assert tel.warning.called
+
+
+@pytest.mark.parametrize("queue", [False, True])
+def test_broken_stop_evaluation_means_no_stops_but_exits_still_sell(monkeypatch, queue):
+    _flags(monkeypatch, atr=2.5, queue=queue)
+    _entry_indicators(monkeypatch, dict())
+    _stop_history(monkeypatch, set())
+    monkeypatch.setattr(rules, "evaluate_atr_stops", _boom)
+    other = _tagged_pos("LOW", 5.0, PIPE)  # far below any stop, but stops are off this cycle
+    broker, tel = _stack(monkeypatch, positions=_held() + [other])
+    df = pd.concat([_exit_and_buy_rows(), pd.DataFrame([_row("LOW", "HOLD", 0.0, 60.0, "Tech", 4.0)])],
+                   ignore_index=True)
+    _run(df)
+    assert sorted(o.symbol for o in broker.submitted) == ["NEW", "STP"]
+    warned = " ".join(str(a[0]) for a in _warning_args(tel))
+    assert "No stops this cycle" in warned
+
+
+def test_entry_rules_import_failure_fails_closed_for_buys_only(monkeypatch):
+    import builtins
+    real_import = builtins.__import__
+
+    def _imp(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "execution" and fromlist and "paper_entry_rules" in fromlist:
+            raise ImportError("simulated")
+        return real_import(name, globals, locals, fromlist, level)
+
+    _flags(monkeypatch, entries=3)
+    monkeypatch.setattr(builtins, "__import__", _imp)
+    broker, tel = _stack(monkeypatch, positions=_held())
+    _run(_exit_and_buy_rows())
+    assert _orders(broker) == [("STP", OrderSide.SELL, 12.0)]
+    assert "entry_rules_error=1" in _info_text(tel)
+
+
+# ---------------------------------------------------------------------------
+# review fixes: store reads fail closed on a DB error
+# ---------------------------------------------------------------------------
+
+def _broken_inspect(_engine):
+    raise RuntimeError("database is locked")
+
+
+@pytest.mark.parametrize("call", [
+    lambda st: st.count_filled_buys_between(PIPE, datetime(2026, 1, 1), datetime(2026, 1, 2)),
+    lambda st: st.open_position_entry_indicators(PIPE),
+    lambda st: st.symbols_closed_with_reason_since(PIPE, "stop_atr", datetime(2026, 1, 1)),
+])
+def test_readonly_store_helpers_raise_on_db_error_instead_of_reporting_empty(tmp_path, monkeypatch, call):
+    import data.paper_account_store as pas
+    _store(tmp_path)  # create the schema
+    ro = pas.PaperAccountStore(db_url="sqlite:///" + str(tmp_path / "store.db"), readonly=True)
+    monkeypatch.setattr(pas, "inspect", _broken_inspect)
+    with pytest.raises(RuntimeError):
+        call(ro)
+
+
+def test_readonly_store_helpers_report_empty_only_when_table_is_missing(tmp_path):
+    import sqlite3
+    from data.paper_account_store import PaperAccountStore
+    db = tmp_path / "empty.db"
+    sqlite3.connect(str(db)).close()
+    ro = PaperAccountStore(db_url="sqlite:///" + str(db), readonly=True)
+    assert ro.count_filled_buys_between(PIPE, datetime(2026, 1, 1), datetime(2026, 1, 2)) == 0
+    assert ro.open_position_entry_indicators(PIPE) == dict()
+    assert ro.symbols_closed_with_reason_since(PIPE, "stop_atr", datetime(2026, 1, 1)) == set()
+
+
+def test_daily_count_db_error_through_the_real_store_blocks_buys(monkeypatch):
+    import data.paper_account_store as pas
+    _flags(monkeypatch, entries=3)
+    monkeypatch.setattr(pas, "inspect", _broken_inspect)
+    broker, tel = _stack(monkeypatch, positions=_held())
+    _run(_exit_and_buy_rows())
+    assert _orders(broker) == [("STP", OrderSide.SELL, 12.0)]
+    assert "entry_count_unavailable=1" in _info_text(tel)
+
+
+# ---------------------------------------------------------------------------
+# review fixes: re-entry cooldown after an ATR stop
+# ---------------------------------------------------------------------------
+
+def _cooldown_rows():
+    return pd.DataFrame([_row("WAS", "BUY", 0.05, 10.0), _row("OK", "BUY", 0.04, 10.0)])
+
+
+@pytest.mark.parametrize("queue", [False, True])
+def test_cooldown_withholds_a_recently_stopped_symbol(monkeypatch, queue):
+    calls = []
+    _flags(monkeypatch, atr=2.5, cooldown=5, queue=queue)
+    _stop_history(monkeypatch, set(["WAS"]), calls)
+    broker, tel = _stack(monkeypatch)
+    _run(_cooldown_rows())
+    assert [o.symbol for o in broker.submitted] == ["OK"]
+    assert "stop_reentry_cooldown=1" in _info_text(tel)
+    sid, reason, since = calls[0]
+    assert (sid, reason) == (PIPE, "stop_atr")
+    assert since == rules.cooldown_since_utc(datetime.now(timezone.utc), 5)
+
+
+def test_cooldown_read_failure_withholds_all_buys_but_exits_run(monkeypatch):
+    _flags(monkeypatch, atr=2.5, cooldown=5)
+    _stop_history(monkeypatch, RuntimeError("db locked"))
+    _entry_indicators(monkeypatch, dict())
+    broker, tel = _stack(monkeypatch, positions=_held())
+    _run(_exit_and_buy_rows())
+    assert _orders(broker) == [("STP", OrderSide.SELL, 12.0)]
+    assert "stop_cooldown_unavailable=1" in _info_text(tel)
+
+
+def test_cooldown_not_consulted_while_the_stop_is_off(monkeypatch):
+    _flags(monkeypatch, atr=0.0, cooldown=5)
+    _stop_history(monkeypatch, RuntimeError("must not be called"))
+    broker, _ = _stack(monkeypatch)
+    _run(_cooldown_rows())
+    assert [o.symbol for o in broker.submitted] == ["WAS", "OK"]
+
+
+def test_cooldown_zero_disables_it(monkeypatch):
+    _flags(monkeypatch, atr=2.5, cooldown=0)
+    _stop_history(monkeypatch, RuntimeError("must not be called"))
+    broker, _ = _stack(monkeypatch)
+    _run(_cooldown_rows())
+    assert [o.symbol for o in broker.submitted] == ["WAS", "OK"]
+
+
+def test_cooldown_since_covers_stop_day_plus_n():
+    now = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)  # Fri 10:00 ET
+    # 5 days -> stops from ET Sun 2026-11-15 00:00 (= 05:00 UTC) onwards still block.
+    assert rules.cooldown_since_utc(now, 5) == datetime(2026, 11, 15, 5, 0)
+
+
+def test_symbols_closed_with_reason_since_reads_only_matching_stops(tmp_path):
+    from data.paper_account_store import PaperClosedTrade
+    from db_config import session_scope
+    store = _store(tmp_path)
+    now = datetime(2026, 11, 20, 15, 0)
+    with session_scope(store.Session) as s:
+        for sym, reason, sid, ts in [
+            ("A", "stop_atr", PIPE, now),
+            ("B", "signal_risk_reduce", PIPE, now),
+            ("C", "stop_atr", "Manual Trade", now),
+            ("D", "stop_atr", PIPE, now - timedelta(days=30)),
+        ]:
+            s.add(PaperClosedTrade(strategy_id=sid, symbol=sym, side="sell", qty=1.0, entry_price=10.0,
+                                   exit_ts=ts, exit_price=9.0, realized_pnl=-1.0, close_reason=reason))
+    got = store.symbols_closed_with_reason_since(PIPE, "stop_atr", now - timedelta(days=5))
+    assert got == set(["A"])
+
+
+def test_cooldown_default_is_five_and_is_registered():
+    from settings import Settings
+    from settings_keysets import DANGEROUS_KEYS
+    from shared.env_io import ALLOWED_KEYS
+    key = "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS"
+    assert Settings.model_fields[key].default == 5
+    assert key in DANGEROUS_KEYS
+    assert key in ALLOWED_KEYS
+
+
+# ---------------------------------------------------------------------------
+# review fixes: implausible price ratio guard
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("price", [49.0, 201.0])
+def test_atr_stop_skips_implausible_price_ratio(monkeypatch, price):
+    _flags(monkeypatch, atr=2.5)
+    _entry_indicators(monkeypatch, dict())
+    broker, tel = _stack(monkeypatch, positions=_held())
+    _run(_stop_rows(price, atr=4.0))
+    assert broker.submitted == []
+    assert ("ATR stop not evaluated for %s: %s", "STP", "implausible_price_ratio") in _warning_args(tel)
+
+
+def test_atr_stop_implausible_price_still_lets_risk_reduce_close(monkeypatch):
+    _flags(monkeypatch, atr=2.5)
+    _entry_indicators(monkeypatch, dict())
+    broker, _ = _stack(monkeypatch, positions=_held())
+    _run(_stop_rows(30.0, signal="RISK REDUCE"))
+    assert broker.submitted[0].decision_context["close_reason"] == "signal_risk_reduce"
+
+
+def test_atr_stop_fires_at_the_low_edge_of_the_plausible_band(monkeypatch):
+    _flags(monkeypatch, atr=2.5)
+    _entry_indicators(monkeypatch, dict())
+    broker, _ = _stack(monkeypatch, positions=_held())
+    _run(_stop_rows(50.0, atr=4.0))  # ratio exactly 0.5 is plausible
+    assert broker.submitted[0].decision_context["close_reason"] == "stop_atr"

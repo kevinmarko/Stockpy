@@ -24,15 +24,28 @@ Three operator settings, each defaulting to today's behavior (off):
   that symbol (the signal exits still apply).
 
 When either cap is on, BUY candidates are tried in a deterministic order:
-``Kelly Target`` descending, then symbol ascending. They are deliberately NOT
+``Kelly Target`` descending, ties broken by a NEUTRAL key,
+``sha256(f"{ET date}|{symbol}")``, then by symbol. They are deliberately NOT
 ranked by signal score (it correlated -0.61 with outcome on the first 26
-closed trades; see ``docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md``).
+closed trades, see ``docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md``).
+The hash tie-break matters at cold start, when the probe sizes every BUY and
+every Kelly Target is 0: a plain symbol tie-break would always favour the
+start of the alphabet. The hash is fixed within an ET day (reproducible) and
+reshuffles daily. Duplicate dashboard rows for one BUY symbol keep only the
+best-ranked row, so one symbol can never spend two slots.
 
-Stdlib only, so it is cheap to import and to test.
+While the stop is on, ``PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS`` (default 5)
+withholds BUYs for a symbol stopped out (``close_reason='stop_atr'``) on ET day
+D through D + N, so a name whose row still says BUY is not re-bought the next
+cycle.
+
+Stdlib only, plus ``execution.agentic_preflight.UNKNOWN_SECTOR_NAMES`` (a light
+module: stdlib + ``execution.receipts_store``), so it is cheap to import and test.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 from dataclasses import dataclass, field
@@ -51,12 +64,21 @@ ET = ZoneInfo("America/New_York")
 SKIP_ENTRY_COUNT_UNAVAILABLE = "entry_count_unavailable"
 SKIP_DAILY_ENTRY_CAP = "daily_entry_cap"
 SKIP_SECTOR_CAP = "sector_cap"
+SKIP_STOP_REENTRY_COOLDOWN = "stop_reentry_cooldown"
+SKIP_STOP_COOLDOWN_UNAVAILABLE = "stop_cooldown_unavailable"
+SKIP_ENTRY_RULES_ERROR = "entry_rules_error"
 
 STOP_SKIP_NOT_TRIGGERED = "not_triggered"
 STOP_SKIP_NOT_IN_DASHBOARD = "not_in_dashboard"
 STOP_SKIP_PRICE_UNAVAILABLE = "price_unavailable"
 STOP_SKIP_ATR_UNAVAILABLE = "atr_unavailable"
 STOP_SKIP_ENTRY_PRICE_UNAVAILABLE = "entry_price_unavailable"
+STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO = "implausible_price_ratio"
+
+# price / avg_entry_price outside this band is more likely an unadjusted split
+# or a bad quote than a real move, so the stop does not act on it.
+STOP_MIN_PRICE_RATIO = 0.5
+STOP_MAX_PRICE_RATIO = 2.0
 
 ATR_SOURCE_ENTRY = "entry_snapshot"
 ATR_SOURCE_DASHBOARD = "dashboard"
@@ -120,20 +142,57 @@ def _kelly_sort_value(row: Mapping[str, Any]) -> float:
     return v if math.isfinite(v) else float("-inf")
 
 
+def et_date_str(now: datetime) -> str:
+    """ISO US/Eastern calendar date of ``now`` (naive = UTC)."""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(ET).date().isoformat()
+
+
+def neutral_tiebreak(symbol: str, now: datetime) -> str:
+    """Deterministic, symbol-neutral tie-break: sha256 of ``"<ET date>|<SYMBOL>"``."""
+    key = f"{et_date_str(now)}|{str(symbol).upper()}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
 def order_rows_for_entry_caps(
-    records: Sequence[Mapping[str, Any]], open_symbols: Iterable[str]
+    records: Sequence[Mapping[str, Any]], open_symbols: Iterable[str], *, now: datetime
 ) -> List[Mapping[str, Any]]:
     """Deterministic row order for a capped cycle.
 
     Every non-candidate row (exits, holds, held symbols) keeps its original
-    order and comes first; then the BUY candidates by ``Kelly Target``
-    descending (non-finite last), symbol ascending. Signal score is NOT used.
+    order and comes first. Then the BUY candidates, by ``Kelly Target``
+    descending (non-finite last), then :func:`neutral_tiebreak`, then symbol.
+    A symbol with several BUY rows keeps only its best-ranked one. Signal
+    score is NOT used.
     """
     held = set(open_symbols)
     others = [r for r in records if not is_buy_candidate(r, held)]
     candidates = [r for r in records if is_buy_candidate(r, held)]
-    candidates.sort(key=lambda r: (-_kelly_sort_value(r), str(r.get("Symbol", "")).upper()))
-    return others + candidates
+
+    def _key(r: Mapping[str, Any]) -> Tuple[float, str, str]:
+        sym = str(r.get("Symbol", "")).upper()
+        return (-_kelly_sort_value(r), neutral_tiebreak(sym, now), sym)
+
+    candidates.sort(key=_key)
+    seen: set = set()
+    unique: List[Mapping[str, Any]] = []
+    for r in candidates:
+        sym = str(r.get("Symbol", "")).upper()
+        if sym in seen:
+            continue
+        seen.add(sym)
+        unique.append(r)
+    return others + unique
+
+
+def cooldown_since_utc(now: datetime, days: int) -> datetime:
+    """Naive-UTC start of the ET day ``days`` before today: a stop on ET day D
+    blocks re-entry through D + ``days``."""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    et_date = now.astimezone(ET).date() - timedelta(days=int(days))
+    return datetime.combine(et_date, time(0, 0), tzinfo=ET).astimezone(timezone.utc).replace(tzinfo=None)
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +320,9 @@ def evaluate_atr_stop(
     px = _positive_finite(price)
     if px is None:
         return None, STOP_SKIP_PRICE_UNAVAILABLE
+    ratio = px / entry
+    if ratio < STOP_MIN_PRICE_RATIO or ratio > STOP_MAX_PRICE_RATIO:
+        return None, STOP_SKIP_IMPLAUSIBLE_PRICE_RATIO
     atr = _positive_finite(entry_atr)
     source = ATR_SOURCE_ENTRY
     if atr is None:

@@ -299,7 +299,7 @@ class Settings(BaseSettings):
             "Paper ledger only: at most this many new main_pipeline BUY fills per "
             "US/Eastern calendar day, counting the ones already filled today. When "
             "the cap (or the sector cap) is on, BUY candidates are tried by Kelly "
-            "Target descending, then symbol -- never by signal score. If today's "
+            "Target descending, then a neutral daily hash -- never by signal score. If today's "
             "count can't be read from the paper ledger, no new entries that cycle "
             "(fail closed). A BUY the risk gate or broker rejects does not use up "
             "the allowance. 0 (default) = unlimited, today's behavior. Never "
@@ -332,6 +332,20 @@ class Settings(BaseSettings):
             "symbol (a warning is logged; signal exits such as RISK REDUCE still "
             "apply, and win when both fire). Runs only in regular US hours, like "
             "every pipeline paper order. 0 (default) = off, today's behavior."
+        ),
+    )
+    PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS: int = Field(
+        default=5,
+        ge=0,
+        le=30,
+        description=(
+            "Paper ledger only, and consulted ONLY while PAPER_PIPELINE_ATR_STOP_MULTIPLE "
+            "> 0 (so the default changes nothing until the stop is turned on): after a "
+            "main_pipeline position is closed by the ATR stop (close_reason 'stop_atr') on "
+            "US/Eastern day D, new BUYs of that symbol are withheld through day D + this "
+            "many days, so a name whose row still says BUY is not re-bought the next "
+            "cycle. If the stop history can't be read, no new BUYs that cycle (fail "
+            "closed). 0 = no cooldown."
         ),
     )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(

@@ -930,14 +930,12 @@ class PaperAccountStore:
         ``start_utc <= timestamp < end_utc`` (naive UTC, like the column).
 
         Database only. Rejected/errored orders never count: they opened nothing.
-        Raises on a database error so the caller can fail closed.
+        Raises on a database error, including one while checking for the
+        table, so the caller can fail closed. Only a table that genuinely does
+        not exist (read-only store on a fresh DB) means 0.
         """
-        if self._readonly:
-            try:
-                if not inspect(self.engine).has_table("paper_orders"):
-                    return 0
-            except Exception:
-                return 0
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return 0
         with session_scope(self.Session) as session:
             return int(
                 session.query(PaperOrder.client_order_id)
@@ -958,12 +956,8 @@ class PaperAccountStore:
         Database only. A position with no snapshot, or unparseable JSON, maps to
         None (never a reconstructed value). Raises on a database error.
         """
-        if self._readonly:
-            try:
-                if not inspect(self.engine).has_table("paper_positions"):
-                    return {}
-            except Exception:
-                return {}
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return {}
         out: Dict[str, Optional[Dict[str, Any]]] = {}
         with session_scope(self.Session) as session:
             rows = (
@@ -987,6 +981,30 @@ class PaperAccountStore:
                     parsed = None
             out[str(symbol).upper()] = parsed
         return out
+
+    def symbols_closed_with_reason_since(
+        self, strategy_id: str, close_reason: str, since_utc: datetime
+    ) -> set:
+        """Upper-cased symbols of ``paper_closed_trades`` rows tagged
+        ``strategy_id`` with ``close_reason`` and ``exit_ts >= since_utc``
+        (naive UTC, like the column).
+
+        Database only. Raises on a database error (callers fail closed); only a
+        table that genuinely does not exist means the empty set.
+        """
+        if self._readonly and not inspect(self.engine).has_table("paper_closed_trades"):
+            return set()
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperClosedTrade.symbol)
+                .filter(
+                    PaperClosedTrade.strategy_id == strategy_id,
+                    PaperClosedTrade.close_reason == close_reason,
+                    PaperClosedTrade.exit_ts >= since_utc,
+                )
+                .all()
+            )
+        return {str(r[0]).upper() for r in rows if r[0]}
 
     def get_open_positions(self) -> List[PositionSnapshot]:
         if self._readonly:

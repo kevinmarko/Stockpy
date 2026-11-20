@@ -848,7 +848,7 @@ async def _execute_broker_orders(
     * Entry discipline and the ATR stop (execution/paper_entry_rules.py, all
       off by default): PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY and
       PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR choose WHICH BUYs go (Kelly
-      Target descending, then symbol), and PAPER_PIPELINE_ATR_STOP_MULTIPLE
+      Target descending, then a neutral daily hash), and PAPER_PIPELINE_ATR_STOP_MULTIPLE
       closes a held position below entry - m x ATR. None changes a size.
     * Kill-switch active → ``KillSwitchActiveError`` is raised inside
       ``submit_order_with_idempotency``; caught here and logged as CRITICAL.
@@ -1040,78 +1040,131 @@ async def _execute_broker_orders(
         records = final_df.to_dict("records")
 
         # Entry discipline + ATR stop (execution/paper_entry_rules.py). All
-        # three settings default to 0 = off, and then entry_budget is None,
-        # atr_stops is empty and the loop below is exactly the old one.
+        # rules default to off, and then entry_budget is None, atr_stops is
+        # empty, nothing new is imported or read and the loop below is exactly
+        # the old one. Each block is wrapped on its own: a rule failure must
+        # never skip this cycle's exits. A broken entry rule withholds every
+        # new BUY (fail closed), a broken stop means no stops this cycle.
         max_entries = int(getattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0) or 0)
         max_per_sector = int(getattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0) or 0)
         atr_multiple = float(getattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 0.0) or 0.0)
-        if max_entries > 0 or max_per_sector > 0 or atr_multiple > 0:
-            # Imported only when a rule is on, so the default path imports nothing new.
-            from execution import paper_entry_rules as _entry_rules
+        cooldown_days = (
+            int(getattr(settings, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", 0) or 0)
+            if atr_multiple > 0 else 0
+        )
+        entry_budget: Optional[Any] = None
+        entry_skips: Dict[str, int] = {}
+        # Set when a rule could not be evaluated: every new BUY is withheld.
+        buys_blocked_reason: Optional[str] = None
+        cooldown_symbols: set = set()
+        atr_stops: Dict[str, Any] = {}
+        entry_gate_on = False
+        _entry_rules: Any = None
         rows_by_symbol: Dict[str, dict] = {}
         for _r in records:
             rows_by_symbol.setdefault(str(_r.get("Symbol", "")).upper(), _r)
-        entry_budget: Optional[Any] = None
-        entry_skips: Dict[str, int] = {}
-        if max_entries > 0 or max_per_sector > 0:
-            entries_today: Optional[int] = None
-            if max_entries > 0:
-                try:
-                    from data.paper_account_store import PaperAccountStore
-                    day_start, day_end = _entry_rules.et_day_bounds_utc(now)
-                    entries_today = PaperAccountStore(readonly=True).count_filled_buys_between(
-                        PIPELINE_STRATEGY_ID, day_start, day_end,
-                    )
-                except Exception as exc:  # noqa: BLE001 -- unknown count: fail closed
-                    telemetry.warning(
-                        "Daily entry cap: the count of main_pipeline BUYs filled today is "
-                        "unavailable (%s). No new paper entries this cycle.", exc,
-                    )
-                    entries_today = None
-            entry_budget = _entry_rules.build_entry_budget(
-                max_new_entries_per_day=max_entries,
-                max_positions_per_sector=max_per_sector,
-                entries_today=entries_today,
-                open_symbols=open_symbols,
-                sector_by_symbol={
-                    sym: _entry_rules.row_sector(r) for sym, r in rows_by_symbol.items() if sym
-                },
-            )
-            telemetry.info(
-                "Entry discipline on: daily cap=%s (filled today=%s, remaining=%s), sector cap=%s.",
-                max_entries or "off", entries_today, entry_budget.remaining_entries,
-                max_per_sector or "off",
-            )
-            # Deterministic order: exits/holds first (original order), then BUY
-            # candidates by Kelly Target desc, symbol asc. Never by score.
-            records = _entry_rules.order_rows_for_entry_caps(records, open_symbols)
 
-        atr_stops: Dict[str, Any] = {}
-        if atr_multiple > 0 and own_pos:
+        if max_entries > 0 or max_per_sector > 0 or atr_multiple > 0:
+            entry_gate_on = True
+            try:
+                # Imported only when a rule is on.
+                from execution import paper_entry_rules as _entry_rules
+            except Exception as exc:  # noqa: BLE001 -- fail closed for BUYs, exits still run
+                telemetry.warning(
+                    "Paper entry rules unavailable (%s). No new paper entries and no ATR stops "
+                    "this cycle.", exc,
+                )
+                buys_blocked_reason = "entry_rules_error"
+                _entry_rules = None
+
+        if _entry_rules is not None and (max_entries > 0 or max_per_sector > 0):
+            try:
+                entries_today: Optional[int] = None
+                if max_entries > 0:
+                    try:
+                        from data.paper_account_store import PaperAccountStore
+                        day_start, day_end = _entry_rules.et_day_bounds_utc(now)
+                        entries_today = PaperAccountStore(readonly=True).count_filled_buys_between(
+                            PIPELINE_STRATEGY_ID, day_start, day_end,
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- unknown count: fail closed
+                        telemetry.warning(
+                            "Daily entry cap: the count of main_pipeline BUYs filled today is "
+                            "unavailable (%s). No new paper entries this cycle.", exc,
+                        )
+                        entries_today = None
+                budget = _entry_rules.build_entry_budget(
+                    max_new_entries_per_day=max_entries,
+                    max_positions_per_sector=max_per_sector,
+                    entries_today=entries_today,
+                    open_symbols=open_symbols,
+                    sector_by_symbol={
+                        sym: _entry_rules.row_sector(r) for sym, r in rows_by_symbol.items() if sym
+                    },
+                )
+                # Deterministic order: exits/holds first (original order), then
+                # BUY candidates by Kelly Target desc, a neutral daily hash, then
+                # symbol, one row per symbol. Never by score.
+                ordered = _entry_rules.order_rows_for_entry_caps(records, open_symbols, now=now)
+                entry_budget = budget
+                records = ordered
+                telemetry.info(
+                    "Entry discipline on: daily cap=%s (filled today=%s, remaining=%s), sector cap=%s.",
+                    max_entries or "off", entries_today, entry_budget.remaining_entries,
+                    max_per_sector or "off",
+                )
+            except Exception as exc:  # noqa: BLE001 -- fail closed for BUYs, exits still run
+                telemetry.warning(
+                    "Entry caps could not be evaluated (%s). No new paper entries this cycle.", exc,
+                )
+                entry_budget = None
+                buys_blocked_reason = "entry_rules_error"
+
+        if _entry_rules is not None and cooldown_days > 0:
             try:
                 from data.paper_account_store import PaperAccountStore
-                entry_indicators = PaperAccountStore(readonly=True).open_position_entry_indicators(
-                    PIPELINE_STRATEGY_ID
+                from execution.trade_context import STOP_ATR_CLOSE_REASON
+                cooldown_symbols = PaperAccountStore(readonly=True).symbols_closed_with_reason_since(
+                    PIPELINE_STRATEGY_ID, STOP_ATR_CLOSE_REASON,
+                    _entry_rules.cooldown_since_utc(now, cooldown_days),
                 )
-            except Exception as exc:  # noqa: BLE001 -- fall back to the current ATR
+            except Exception as exc:  # noqa: BLE001 -- unknown stop history: fail closed
                 telemetry.warning(
-                    "ATR stop: entry snapshots unavailable (%s). Using the current dashboard ATR.", exc,
+                    "Stop re-entry cooldown: the ATR-stop history is unavailable (%s). "
+                    "No new paper entries this cycle.", exc,
                 )
-                entry_indicators = {}
-            signal_exit_symbols = {
-                str(r.get("Symbol", "")).upper() for r in records
-                if str(r.get("Action Signal", "")).upper() in EXIT_SIGNALS
-            }
-            atr_stops, stop_skips = _entry_rules.evaluate_atr_stops(
-                positions=own_pos,
-                rows_by_symbol=rows_by_symbol,
-                entry_indicators_by_symbol=entry_indicators,
-                multiple=atr_multiple,
-                signal_exit_symbols=signal_exit_symbols,
-            )
-            for _sym, _why in sorted(stop_skips.items()):
-                if _why != _entry_rules.STOP_SKIP_NOT_TRIGGERED:
-                    telemetry.warning("ATR stop not evaluated for %s: %s", _sym, _why)
+                cooldown_symbols = set()
+                buys_blocked_reason = buys_blocked_reason or "stop_cooldown_unavailable"
+
+        if _entry_rules is not None and atr_multiple > 0 and own_pos:
+            try:
+                try:
+                    from data.paper_account_store import PaperAccountStore
+                    entry_indicators = PaperAccountStore(readonly=True).open_position_entry_indicators(
+                        PIPELINE_STRATEGY_ID
+                    )
+                except Exception as exc:  # noqa: BLE001 -- fall back to the current ATR
+                    telemetry.warning(
+                        "ATR stop: entry snapshots unavailable (%s). Using the current dashboard ATR.", exc,
+                    )
+                    entry_indicators = dict()
+                signal_exit_symbols = set(
+                    str(r.get("Symbol", "")).upper() for r in records
+                    if str(r.get("Action Signal", "")).upper() in EXIT_SIGNALS
+                )
+                atr_stops, stop_skips = _entry_rules.evaluate_atr_stops(
+                    positions=own_pos,
+                    rows_by_symbol=rows_by_symbol,
+                    entry_indicators_by_symbol=entry_indicators,
+                    multiple=atr_multiple,
+                    signal_exit_symbols=signal_exit_symbols,
+                )
+                for _sym, _why in sorted(stop_skips.items()):
+                    if _why != _entry_rules.STOP_SKIP_NOT_TRIGGERED:
+                        telemetry.warning("ATR stop not evaluated for %s: %s", _sym, _why)
+            except Exception as exc:  # noqa: BLE001 -- no stops this cycle, exits still run
+                telemetry.warning("ATR stop could not be evaluated (%s). No stops this cycle.", exc)
+                atr_stops = dict()
         stops_sent: set = set()
 
         for row in records:
@@ -1122,16 +1175,27 @@ async def _execute_broker_orders(
             if not symbol:
                 continue
 
-            # Entry caps: a BUY the budget can no longer admit is skipped here,
-            # before it can spend probe gross. The binding check is repeated at
-            # submission (_submit_and_log), where the budget is also spent.
+            # Entry rules: a BUY that a rule withholds is skipped here, before it
+            # can spend probe gross. The cap check is repeated at submission
+            # (_submit_and_log), where the budget is also spent.
             entry_sector: Optional[str] = None
             if (
-                entry_budget is not None and "BUY" in signal and symbol not in open_symbols
+                entry_gate_on and "BUY" in signal and symbol not in open_symbols
                 and (kelly > 0 or probe_weight > 0)
             ):
-                entry_sector = _entry_rules.row_sector(row)
-                _why_cap = entry_budget.check(entry_sector)
+                try:
+                    if buys_blocked_reason is not None:
+                        _why_cap = buys_blocked_reason
+                    elif symbol in cooldown_symbols:
+                        _why_cap = "stop_reentry_cooldown"
+                    elif entry_budget is not None:
+                        entry_sector = _entry_rules.row_sector(row)
+                        _why_cap = entry_budget.check(entry_sector)
+                    else:
+                        _why_cap = None
+                except Exception as exc:  # noqa: BLE001 -- fail closed for this BUY
+                    telemetry.warning("Entry rules failed for %s (%s). BUY withheld.", symbol, exc)
+                    _why_cap = "entry_rules_error"
                 if _why_cap is not None:
                     entry_skips[_why_cap] = entry_skips.get(_why_cap, 0) + 1
                     continue

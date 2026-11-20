@@ -26,7 +26,8 @@ burst entries and missing stop, behind default-off flags (the plan was operator-
    test pins the submitted order list for a shuffled dashboard on both the inline and queue paths.
 3. **Ordering only when a cap is on.** Either cap makes the order matter, so both trigger the
    deterministic order: non-candidates first (original order), then BUY candidates by
-   Kelly Target desc, symbol asc. Not by score (−0.61 correlation with outcome).
+   Kelly Target desc, then a neutral daily hash, then symbol (see review fix 3). Not by score
+   (−0.61 correlation with outcome).
 4. **Budget accounting (the priority queue).** The binding check, and the only spend, happens
    in `_submit_and_log` right before `OrderManager.submit_order_with_idempotency`, and the budget
    is spent only on `accepted/filled/partially_filled/pending`. On the inline path that is the
@@ -73,3 +74,40 @@ burst entries and missing stop, behind default-off flags (the plan was operator-
 - `make local-ci` and the webapp typecheck must run before merge.
 - Values 3 / 2 / 2.5 are a-priori recommendations pending PR C replay validation.
 - The run-up and score measurement belongs to the separate `feature_freeze_status.py` work.
+
+## Review fixes (second commit)
+
+An independent review of the first commit found no blockers and asked for these before merge:
+
+1. **Rule failures never cancel exits.** The rule import, the cap block, the cooldown read and
+   the stop evaluation are each wrapped separately. A raise in an entry rule withholds every new
+   BUY that cycle (`entry_rules_error`, WARNING, fail closed). A raise in the stop evaluation
+   means no stops that cycle. RISK REDUCE and other signal exits run either way (tested for each
+   helper, inline and queue paths).
+2. **Daily count fails closed on a DB error.** The read-only store helpers no longer swallow an
+   error from the table check. They return empty only when the table genuinely does not exist.
+3. **Neutral tie-break.** Equal Kelly Targets (every BUY at cold start) are broken by
+   `sha256("<ET date>|<SYMBOL>")`, then symbol. Reproducible within an ET day, reshuffled daily,
+   never alphabetical and never the score. Duplicate BUY rows for one symbol keep only the
+   best-ranked row, so they spend at most one slot.
+4. **Re-entry cooldown.** New `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` (int 0..30, default
+   5, `ALLOWED_KEYS` + `DANGEROUS_KEYS`, webapp mock). Read only while the ATR stop is on, so the
+   default changes nothing until then. A symbol stopped on ET day D is not re-bought through
+   D + N. Unreadable stop history → no new BUYs that cycle.
+5. **Implausible price guard.** No stop when price / avg entry is below 0.5 or above 2.0
+   (`implausible_price_ratio`, WARNING). RISK REDUCE still applies. Disclosed limit: the trigger
+   reads the dashboard `Price`, the fill uses a fresh FMP quote.
+
+**The only default-path change** in this PR is the additive `atr_at_entry` key in new entry
+snapshots (`key_indicators_json`). It is telemetry: nothing reads it while the stop is off, and
+it never changes an order or its id.
+
+Tests after the fixes (serial, `-p no:xdist -p no:cacheprovider`): `test_paper_entry_rules.py`
+92 passed, `test_execute_broker_orders.py` 41, `test_paper_trade_entry_exit_context.py` 71,
+`test_measure_settings_census.py` 4, `test_settings_keysets.py` 23, `test_settings_liveness.py`
+53, `test_feature_flags_registry.py` 6, `test_gui_env_io.py` 50, `test_gui_env_io_new_keys.py`
+34, `test_pilots_api_tunables.py` 88 (+1 skipped), `test_help_content.py` 43,
+`test_runtime_flags.py` 48, `test_paper_account_store.py` 57, `test_fmp_paper_broker.py` 27,
+`test_strategy_eval_display_honesty.py` 14, `test_pipeline_honest_inputs_phase2.py` 47,
+`test_no_missing_call_timeouts.py` 1. `make local-ci` and the webapp typecheck still need to run
+before merge.

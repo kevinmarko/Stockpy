@@ -4472,6 +4472,18 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
   },
   {
     group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
+    type: "number",
+    value: 5,
+    default: 5,
+    min: 0,
+    max: 30,
+    step: 1,
+    description:
+      "Paper ledger only, read only while the ATR stop is on: withhold BUYs of a symbol for this many US/Eastern days after an ATR-stop close. Fails closed if the stop history is unreadable. 0 = no cooldown.",
+  },
+  {
+    group: "Write & Execution Gates",
     key: "META_LABELING_BACKFILL_BRIDGE_ENABLED",
     type: "boolean",
     value: false,
