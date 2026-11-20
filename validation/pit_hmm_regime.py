@@ -24,13 +24,21 @@ WHAT IT MIRRORS (and how)
   each window exactly as it is live). ``N`` defaults to
   ``settings.BARS_BACKFILL_DAYS`` (the live ``.env`` sets 400 at the time of
   writing; the field default is 504).
-* **Same refit cadence.** ONE long-lived ``HMMRegimeDetector`` (the daemon
-  keeps its ``MacroEngine`` warm across cycles) is handed each date's window in
-  date order; ``fit()``'s own gate refits only when ``retrain_freq_days``
-  calendar days have passed since the last fit, warm-starting EM from the
-  previous fit as it does live. Each fit therefore sees only rows <= the refit
-  date. Detector settings come from ``settings.HMM_*`` with the class's default
-  seed (``random_state=42``), so the series is deterministic.
+* **Same refit cadence, cold refits.** One ``HMMRegimeDetector`` is handed
+  each date's window in date order; ``fit()``'s own gate refits only when
+  ``retrain_freq_days`` calendar days have passed since the last fit, so each
+  fit sees only rows <= the refit date. Each refit starts EM COLD (default
+  ``warm_start_refits=False``): live, ``fit()`` warm-starts from the previous
+  fit only within one daemon process, and the daemon restarts (deploys,
+  kickstarts) far more often than every 7 days, so live fits are cold or
+  short warm chains. A single warm chain over 20 years is NOT what live runs:
+  measured on the 2026-11-20 run it locked into one degenerate solution from
+  2005-06 on (raw label "bear", P(bull) = 0 on every date 2006-2026), while
+  cold fits on 40 sampled dates read bull/sideways/bear 13/11/16 with
+  P(bull) >= 0.2 on 35% of them. ``warm_start_refits=True`` keeps the old
+  single-chain behavior for comparison. Detector settings come from
+  ``settings.HMM_*`` with the class's default seed (``random_state=42``), so
+  the series is deterministic.
 * **Same read-outs.** The raw value is ``predict_proba(window)``'s
   ``risk_on_probability`` (variance labels, last row) -- today's live measure
   with ``HMM_REGIME_CALIBRATION_ENABLED`` off. The calibrated value is
@@ -45,7 +53,8 @@ DISCLOSED DIFFERENCES FROM LIVE
 -------------------------------
 * One reading per completed session (the daemon runs hourly and, with the
   calibration flag off, its raw path can include today's partial bar).
-* One warm detector chain from the first date: daemon restarts cold-fit live.
+* Every refit is cold; live, refits inside one long-running daemon process
+  warm-start from the previous fit (rare: the daemon restarts often).
 * **FRED publication lag.** FRED posts its daily series (VIXCLS, T10Y2Y,
   BAMLH0A0HYM2) one to two business days behind (``data_engine.py``'s
   staleness notes), and ``build_feature_matrix`` drops SPY rows with no VIX,
@@ -83,7 +92,7 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 # Bump when the series' construction changes, so old cache files are ignored.
-PIT_HMM_CACHE_VERSION = 1
+PIT_HMM_CACHE_VERSION = 2  # 2: cold refits (warm_start_refits)
 
 # Mirrors macro_engine.MacroEngine.HMM_MIN_FIT_ROWS (a class attribute there;
 # copied here so this module does not import macro_engine and its data stack).
@@ -132,6 +141,9 @@ class PitHmmConfig:
     window_calendar_days: int = 504
     min_fit_rows: int = HMM_MIN_FIT_ROWS
     macro_lag_sessions: int = DEFAULT_MACRO_LAG_SESSIONS
+    # False: every refit starts EM cold (the live daemon's usual case, see the
+    # module docstring). True: one warm-started chain from the first date.
+    warm_start_refits: bool = False
 
     @classmethod
     def from_settings(cls, **overrides: Any) -> "PitHmmConfig":
@@ -482,6 +494,9 @@ def build_pit_hmm_series(
 
         prev_fit_date = detector.last_fit_date
         memo.reset()  # the fit may change below
+        if will_refit and not config.warm_start_refits:
+            # Cold refit: fit() warm-starts EM from self.model when one exists.
+            detector.model = None
         try:
             detector.fit(features)
             raw = detector.predict_proba(features)

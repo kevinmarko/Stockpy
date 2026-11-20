@@ -169,6 +169,53 @@ class TestRefitCadence:
         else:
             assert got == cal["calibrated_risk_on_probability"]
 
+    @staticmethod
+    def _window_features(spy, macro, cfg, t):
+        win = spy[(spy.index >= t - pd.Timedelta(days=cfg.window_calendar_days)) & (spy.index <= t)]
+        prev = spy.index[spy.index.get_loc(t) - cfg.macro_lag_sessions]
+        return build_feature_matrix(win.to_frame("Close"), macro["VIXCLS"][:prev], macro["T10Y2Y"][:prev])
+
+    def test_every_refit_is_cold_and_matches_a_fresh_detector(self):
+        # Regression (2026-11-20 real run): one warm-started chain over 20 years
+        # locked into a degenerate fit (raw "bear", P(bull)=0 on every date).
+        # Live fits are cold after each daemon restart, so by default each
+        # refit must equal a fresh detector fitted on that date's window alone.
+        spy, macro = _data(n=300)
+        cfg = _config()
+        assert cfg.warm_start_refits is False
+        f = _build(spy, macro, config=cfg)
+        ok = f[f["status"] == "ok"]
+        refit_dates = ok.index[ok["refit"].astype(bool)]
+        assert len(refit_dates) > 5
+        for t in list(refit_dates[1:4]) + [refit_dates[-1]]:
+            feats = self._window_features(spy, macro, cfg, t)
+            det = HMMRegimeDetector(n_states=3, retrain_freq_days=7, covariance_type="diag",
+                                    n_iter=cfg.n_iter, tol=cfg.tol, n_inits=1)
+            det.fit(feats)
+            assert f.loc[t, "raw_risk_on"] == det.predict_proba(feats)["risk_on_probability"]
+
+    def test_warm_start_refits_flag_keeps_the_single_warm_chain(self):
+        spy, macro = _data(n=300)
+        seen = []
+        orig = HMMRegimeDetector.fit
+
+        def spy_fit(self, features_df):
+            seen.append(self.model is not None)
+            return orig(self, features_df)
+
+        with patch.object(HMMRegimeDetector, "fit", spy_fit):
+            _build(spy, macro, config=_config(warm_start_refits=True))
+        warm_calls, warm_total = sum(seen), len(seen)
+        seen.clear()
+        with patch.object(HMMRegimeDetector, "fit", spy_fit):
+            f = _build(spy, macro, config=_config())
+        n_refits = int(f["refit"].astype(bool).sum())
+        # Cold: fit() only sees an existing model on the non-refit calls it skips.
+        assert len(seen) - sum(seen) == n_refits
+        # Warm: every refit after the first is handed the previous model.
+        assert warm_total > n_refits
+        assert warm_calls == warm_total - 1
+
     def test_too_few_rows_is_no_reading(self):
         spy, macro = _data(n=110)
         f = _build(spy, macro)
@@ -196,6 +243,8 @@ class TestCache:
             pit.cache_key(spy, macro, config=_config(window_calendar_days=400), cells=CELLS, sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=_config(n_states=2), cells=CELLS, sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=_config(macro_lag_sessions=2), cells=CELLS, sideways_weight=0.5,
+                          start=None, end=None),
+            pit.cache_key(spy, macro, config=_config(warm_start_refits=True), cells=CELLS, sideways_weight=0.5,
                           start=None, end=None),
             pit.cache_key(spy, macro, config=cfg, cells=((1.0, 1),), sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=cfg, cells=CELLS, sideways_weight=0.4, start=None, end=None),
