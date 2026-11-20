@@ -11,4 +11,6 @@
 - [x] Tests (freshness gate fails on the old manifest, passes on the new)
 - [x] Live `GET /commands` check via uvicorn
 - [x] Docs (`webapp-and-gui.md`, `testing.md`)
-- [ ] `make local-ci` green → PR
+- [x] PR opened ([kevinmarko/Stockpy#1239](https://github.com/kevinmarko/Stockpy/pull/1239))
+- [x] First `make local-ci`: 4 offline failures (pilots import allowlist; settings census/liveness artifacts) → fixed
+- [x] Second `make local-ci`: all 11 steps green
