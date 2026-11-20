@@ -89,23 +89,38 @@ def _google_trends_due_terms(
     """The terms to download this pass, at most ``max_terms``.
 
     ``last_attempts`` is ``TrendsStore.last_attempts()``. A term is due when
-    it has never been attempted or its last attempt, of any status, is at
-    least ``interval_hours`` old. Keying on attempts rather than complete
-    downloads keeps a term Google has no data for (or one that keeps failing)
-    from being retried on every wake and crowding out the rest. Due terms are
-    taken never-attempted first, then oldest attempt first, then by name, so
-    a universe larger than the cap is covered round-robin. ``max_terms < 1``
-    is treated as 1.
+    it has never been attempted, its last attempt, of any status, is at
+    least ``interval_hours`` old, or its last attempt was cut short by
+    Google's rate limit (``"rate_limited"``).
+
+    Keying on attempts rather than complete downloads keeps a term Google has
+    no data for (or one that keeps failing) from being retried on every wake
+    and crowding out the rest. A rate-limited attempt is the exception: it
+    says nothing about the term, only that it was next in line when Google
+    started blocking. Making it wait the full interval phase-locked the
+    schedule. Every term's next try landed one interval after its last, so
+    the same terms hit the block every day and never updated (ARR, CGBD, GS
+    and NTDOY failed 7 days out of 7 in the live DB, 2026-11). A
+    rate-limited term is therefore due at once and goes first.
+
+    Order: rate-limited terms first, then never-attempted, then oldest
+    attempt; ties by name. A universe larger than the cap is covered
+    round-robin. ``max_terms < 1`` is treated as 1.
     """
     interval = timedelta(hours=max(0.0, interval_hours))
-    due: list[tuple[datetime, str]] = []
+    due: list[tuple[int, datetime, str]] = []
     for term in universe:
-        attempt = (last_attempts.get(term) or {}).get("attempt")
+        info = last_attempts.get(term) or {}
+        attempt = info.get("attempt")
+        rate_limited = bool(info.get("rate_limited")) and attempt is not None
+        if rate_limited:
+            due.append((0, attempt, term))
+            continue
         if attempt is not None and now - attempt < interval:
             continue
-        due.append((attempt or datetime.min, term))
+        due.append((1, attempt or datetime.min, term))
     due.sort()
-    return [term for _, term in due[: max(1, int(max_terms))]]
+    return [term for _, _, term in due[: max(1, int(max_terms))]]
 
 #: US/Eastern -- the scheduled Robinhood login's wall-clock zone (same zone
 #: shared.market_hours' gates use; no holiday calendar).
@@ -1005,6 +1020,7 @@ class OrchestratorDaemon:
                 BATCH_COMPLETE,
                 BATCH_FAILED,
                 BATCH_PARTIAL,
+                RATE_LIMIT_REASON,
                 TrendsStore,
                 batch_window_id,
             )
@@ -1102,7 +1118,7 @@ class OrchestratorDaemon:
                         status = BATCH_PARTIAL
                         reason = f"{len(windows)} of {windows_expected} windows returned"
                         if cooling_down:
-                            reason += "; rate-limit cooldown opened"
+                            reason += f"; {RATE_LIMIT_REASON} opened"
                     elif not windows_expected:
                         status = BATCH_FAILED
                         reason = (
@@ -1112,7 +1128,7 @@ class OrchestratorDaemon:
                     else:
                         status = BATCH_FAILED
                         reason = (
-                            "rate-limit cooldown" if cooling_down
+                            RATE_LIMIT_REASON if cooling_down
                             else "no data returned (or pytrends unavailable; see log)"
                         )
 

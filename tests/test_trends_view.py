@@ -353,7 +353,7 @@ def test_asvi_latest_equals_production_step_value_exactly(monkeypatch):
     monkeypatch.setattr("data.trends_store.TrendsStore", lambda *a, **k: store)
 
     df = pd.DataFrame({"Symbol": ["AAL"]})
-    _apply_google_trends_asvi(df)
+    _apply_google_trends_asvi(df, now=NOW)
     production = float(df["Google_Trends_ASVI"].iloc[0])
     assert not math.isnan(production)
 
