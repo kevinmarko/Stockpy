@@ -1,6 +1,6 @@
 # Known issue (2026-08-24): Robinhood live snapshot fabricated $0 equity/buying-power on a swallowed robin_stocks API failure
 
-**Status: fixed.** Branch `fix-rh-snapshot-fabrication`; residual paths closed 2026-11-19 (see "Follow-up" at the end).
+**Status: fixed.** Branch `fix-rh-snapshot-fabrication`; residual paths closed 2026-11-19 (see "Follow-up" at the end); Scenario B closed 2026-11-20 ("Follow-up 5").
 
 ## What happened
 
@@ -170,7 +170,7 @@ test.
 
 ## What's still open
 
-- Scenario B's internally-inconsistent-looking `positions={}` +
+- (Fixed 2026-11-20, see "Follow-up 5".) Scenario B's internally-inconsistent-looking `positions={}` +
   real-nonzero-equity outcome is not fully closed — see "Why
   `build_holdings()` returning `{}` is deliberately not guarded the same
   way" above. A future fix disambiguating this would need a different
@@ -337,3 +337,34 @@ Update (2026-11-20): the rest of `data/robinhood_client.py` was removed as well 
 worker-only login and the Robinhood "Lists" discovery, which never ran because no production
 caller passed a client). The plain-text watchlist helpers moved to `data/portfolio_sync.py`, and
 the guard tests now live in `tests/test_portfolio_sync.py::TestRobinhoodClientRemoved`.
+
+## Follow-up 5 (2026-11-20): Scenario B closed
+
+The signal "emptiness alone" lacked is in the portfolio profile:
+`load_portfolio_profile()`'s `market_value` (robin_stocks' documented keys
+include `market_value` and `extended_hours_market_value`) is the value of the
+securities held, with cash excluded. A cash-only account reports `0.0000`; an
+account that holds stock reports more than 0. So in `_fetch_live_snapshot()`:
+
+- the two profile calls (and their empty-response raises) now run **before**
+  `build_holdings()` (they are independent reads; the order change has no
+  other effect);
+- when `build_holdings()` returns `{}` and `market_value` (else
+  `extended_hours_market_value`) is above 0, it is retried once; if it is
+  still `{}`, `RuntimeError` is raised, which `fetch_account_snapshot()`'s DB
+  -> JSON-cache fallback handles exactly as for Scenario A. No empty book is
+  persisted.
+- `market_value` of 0 (cash-only account) keeps `{}` as a real empty book,
+  with no retry. A profile with no usable `market_value` keeps the old
+  behavior (an empty book is accepted), since nothing then tells the two
+  cases apart.
+
+Effect: every reader of the snapshot (the tracked universe, advisory, the
+queue builder) now gets the last real snapshot, flagged stale, instead of a
+fabricated empty book that could untrack held symbols or read as closes.
+
+Tests: `tests/test_robinhood_portfolio.py::TestFetchLiveSnapshotEmptyHoldingsWithMarketValue`
+(retry then raise, the extended-hours field, a retry that succeeds, a cash-only
+account, and the public `fetch_account_snapshot(force=True)` falling back to
+the cache). `TestFetchLiveSnapshotHoldingsAmbiguity` still pins the no-
+`market_value` case.

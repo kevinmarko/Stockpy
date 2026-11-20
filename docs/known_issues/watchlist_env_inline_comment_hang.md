@@ -9,6 +9,8 @@ hard-blocked from writing it, `.claude/hooks/block_env_write.sh`), and the
 same root-cause class (python-dotenv silently folding a trailing inline
 comment into an otherwise-blank value) affects at least 9 *other* settings in
 this repo's live `.env` — see "Wider blast radius, not fixed" below.
+**Update 2026-11-20:** the wider blast radius is fixed for every `Settings`
+field — see "Fixed 2026-11-20" at the end.
 
 ## Symptom
 Operator reported: "it looks like the pipeline isn't working... I wasn't able
@@ -142,3 +144,33 @@ pydantic-settings config and every `load_dotenv()` call site) touches every
 setting read from `.env`, not just the one causing today's incident, and
 needs its own scoped implementation plan and testing pass rather than being
 folded into a pipeline-hang bugfix. Filed as a follow-up.
+
+## Fixed 2026-11-20: the systemic `Settings` guard
+
+The wider blast radius above is closed for every `Settings` field.
+`settings.py::Settings._env_inline_comment_is_unset` is a
+`field_validator("*", mode="before")`: a string value that, after stripping,
+is a run of `#` followed by whitespace or the end of the string (what
+python-dotenv 1.2 makes of `KEY=   # note`) is treated as unset, so the field
+default applies. A WARNING names the key, never the value (it may sit on a
+secret's line). It covers `.env`, the real environment, init kwargs and the
+runtime-flags overlay (which goes through `validate_assignment`, where field
+validators run too).
+
+Before the fix a numeric key written this way (e.g. `RISK_FREE_RATE=   # note`)
+made `Settings()` raise a `ValidationError` at import; it now gets the default.
+
+Deliberately left alone, so real values are never dropped:
+- `#` later in a value (`https://hooks.example.com/x#frag`, `ntfy,slack # note`,
+  where dotenv already strips the comment);
+- a value that starts with `#` but has no whitespace after it
+  (`#tok3n`): a password or token may start with `#`. So a comment written
+  `KEY=   #note` (no space) is still read as a value; write `# note`.
+
+Not covered: `WATCHLIST` is not a `Settings` field (read through
+`os.environ`); `data/portfolio_sync.py::load_env_watchlist()`'s ticker
+filter above stays its guard. The operator should still move the comments in
+the live `.env` onto their own lines; the guard only makes the old shape
+harmless.
+
+Tests: `tests/test_settings.py::TestEnvInlineCommentIsNotAValue`.

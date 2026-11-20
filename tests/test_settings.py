@@ -638,3 +638,61 @@ class TestDashboardRefreshSecondsRemovedIsHarmless:
         from shared import env_io
 
         assert self._KEY not in env_io.ALLOWED_KEYS
+
+
+class TestEnvInlineCommentIsNotAValue:
+    """python-dotenv turns ``KEY=   # note`` into the value ``'# note'``.
+
+    A value that is only a ``#`` comment after stripping must be treated as
+    unset (the field default), never as the comment text. A ``#`` later in a
+    real value (a URL fragment, a token containing ``#``) is left alone.
+    See docs/known_issues/watchlist_env_inline_comment_hang.md.
+    """
+
+    _KEYS = ("ALERT_CHANNELS", "ALERT_NTFY_TOPIC", "LOG_LEVEL", "RISK_FREE_RATE",
+             "ALERT_SLACK_WEBHOOK_URL", "STATE_API_TOKEN")
+
+    def _settings(self, tmp_path, monkeypatch, body):
+        for key in self._KEYS:
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "out"))
+        env_file = tmp_path / ".env"
+        env_file.write_text(body, encoding="utf-8")
+        return Settings(_env_file=str(env_file))
+
+    def test_comment_only_value_falls_back_to_default(self, tmp_path, monkeypatch, caplog):
+        body = (
+            "ALERT_CHANNELS=                  # Comma-separated active channels\n"
+            "ALERT_NTFY_TOPIC=   # ntfy topic\n"
+            "LOG_LEVEL=   # verbosity\n"
+            "RISK_FREE_RATE=   # annual risk-free rate\n"
+        )
+        with caplog.at_level(logging.WARNING, logger="settings"):
+            s = self._settings(tmp_path, monkeypatch, body)
+        assert s.ALERT_CHANNELS is None
+        assert s.ALERT_NTFY_TOPIC is None
+        assert s.LOG_LEVEL == "INFO"
+        assert s.RISK_FREE_RATE == pytest.approx(0.045)
+        # The warning names the key, never the comment text.
+        text = caplog.text
+        assert "ALERT_CHANNELS" in text
+        assert "Comma-separated active channels" not in text
+
+    def test_hash_later_in_value_is_kept(self, tmp_path, monkeypatch):
+        body = (
+            "ALERT_SLACK_WEBHOOK_URL=https://hooks.example.com/x#frag\n"
+            "ALERT_CHANNELS=ntfy,slack # trailing comment\n"
+            "STATE_API_TOKEN=#tok3n-without-space\n"
+        )
+        s = self._settings(tmp_path, monkeypatch, body)
+        assert s.ALERT_SLACK_WEBHOOK_URL == "https://hooks.example.com/x#frag"
+        assert s.ALERT_CHANNELS == "ntfy,slack"
+        # A secret that merely starts with '#' (no whitespace after it) is a
+        # value, not a comment.
+        assert s.STATE_API_TOKEN == "#tok3n-without-space"
+
+    def test_real_environment_comment_value_also_falls_back(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "out"))
+        monkeypatch.setenv("ALERT_CHANNELS", "   # note")
+        s = Settings(_env_file=None)
+        assert s.ALERT_CHANNELS is None
