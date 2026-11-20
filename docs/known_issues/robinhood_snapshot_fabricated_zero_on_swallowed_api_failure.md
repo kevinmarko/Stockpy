@@ -267,9 +267,9 @@ risk context. That is harmless: `PreTradeRiskGate` never reads
 account-level checks (`QUEUE_DEFERRED_CHECKS = ACCOUNT_LEVEL_CHECKS`), which
 the Agentic preflight runs against the live Agentic account.
 
-Still open: `data/robinhood_client.py::fetch_positions` (`float(... or 0.0)`),
-which has no production caller. (`r.get_dividends() or []` is fixed in
-follow-up 3 below.)
+`data/robinhood_client.py::fetch_positions` (`float(... or 0.0)`) had no
+production caller and was removed in follow-up 4 below. (`r.get_dividends() or
+[]` is fixed in follow-up 3 below.)
 
 ## Follow-up 3 (2026-11-19): a failed dividends read is unknown, not $0
 
@@ -310,3 +310,30 @@ stubs in `tests/test_robinhood_portfolio.py` and
 `tests/test_account_snapshot_null_fields.py` now stub
 `_fetch_dividend_records` instead of `r.get_dividends`.
 
+## Follow-up 4 (2026-11-20): the unused `fetch_positions` path is removed
+
+`data/robinhood_client.py::RobinhoodClient.fetch_positions` repeated both
+patterns this doc fixes: `float(average_buy_price or 0.0)` (an unknown cost
+became $0) and `r.get_dividends() or []` (a failed read became $0 of
+dividends). Its only caller was `discover_universe`, and nothing in production
+called either one: `main_orchestrator.py` moved to `fetch_account_snapshot` in
+2026-07, the Streamlit panel that used the class was deleted in 2026-09, and
+`RobinhoodClient.login()` only succeeds inside the isolated login worker, so
+`is_authenticated` is never true in a normal process. Both are deleted rather
+than fixed (code removal is allowed during the feature freeze, and git history
+keeps them). The watchlist helpers `data/portfolio_sync.py` uses
+(`discover_watchlists`, `_file_tickers`, `_watchlist_files_from_env`,
+`_sanitize_tickers`) are unchanged.
+
+- `tests/test_robinhood_client.py::TestRemovedHoldingsPath` fails if
+  `fetch_positions` or `discover_universe` comes back, or if the module calls
+  `get_dividends`/`build_holdings` again.
+- The Gravity portfolio-sync audit's check (e) now runs `discover_watchlists`
+  through the real `_watchlist_tickers` parsing (`discover_watchlists_dedup_sort`).
+
+Status: every item in this write-up is closed.
+
+Update (2026-11-20): the rest of `data/robinhood_client.py` was removed as well (the class, its
+worker-only login and the Robinhood "Lists" discovery, which never ran because no production
+caller passed a client). The plain-text watchlist helpers moved to `data/portfolio_sync.py`, and
+the guard tests now live in `tests/test_portfolio_sync.py::TestRobinhoodClientRemoved`.

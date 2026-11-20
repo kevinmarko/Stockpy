@@ -6,7 +6,7 @@ Why a local CLI, not an HTTP endpoint
 ---------------------------------------
 Every credential-provisioning action in this codebase today is hand-run,
 operator-local (``.env`` edits for ``MCP_OAUTH_PASSWORD``,
-``ROBINHOOD_USERNAME``/``PASSWORD``). There is no precedent for an HTTP
+``RH_USERNAME``/``RH_PASSWORD``). There is no precedent for an HTTP
 endpoint that creates login credentials for other humans -- that would be
 new, unreviewed attack surface for something a local CLI does more simply
 and with zero network exposure. See ``oauth_multi_user_plan.md`` §2.

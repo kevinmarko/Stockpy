@@ -1,8 +1,9 @@
 # Google Trends store: stacked downloads, stale-scale tail and partial current day (2026-10)
 
-**Status:** Fixed in code (branch `claude/google-trends-svi-live-drw74r`, Phase A of
-`.claude/google_trends_svi_live_implementation_plan.md`). The live DB cleans itself on the
-first complete download per term after the daemon restarts on the new code (see "Rollout").
+**Status:** Fixed and live (PR #1114, merged 2026-10-11, Phase A of
+`.claude/google_trends_svi_live_implementation_plan.md`; running since the 2026-11-19 13:21 ET daemon restart). Checked 2026-11-20 (read-only): the live DB has
+`trends_download_batches` rows with complete batches per term, the newest started 2026-11-20 10:33 local, so the batch rollout described in "Rollout" has run. Whether every
+old orphan day was pruned was not re-measured (unverified).
 
 ## Symptom
 

@@ -1,7 +1,8 @@
 # symbol_rating_events: test-suite rows leaked into the live DB
 
-**Status**: Isolation fixed (this PR). Cleanup of existing live rows is a separate, operator-approved step
-(`scripts/cleanup_symbol_rating_test_rows.py`, dry-run by default; not run by the PR).
+**Status**: Isolation fixed (PR #1109, merged 2026-10-05). Cleanup of the live rows was a separate, operator-approved step
+(`scripts/cleanup_symbol_rating_test_rows.py`, dry-run by default; not run by the PR). It has since been applied: `~/.stockpy_local/backups/quant_platform_pre_symbol_rating_cleanup_20261005T175318855353Z.db`
+is the pre-cleanup backup, and the dry run on 2026-11-20 reports `matched test cycles: 0 rows: 0` (2,549 rows remain, all genuine or newer than the bound).
 **Date found**: 2026-10-05. **Severity**: Medium (real auto-drop decisions were delayed; no proven wrong drop).
 
 ## What happened

@@ -1,7 +1,8 @@
 # Synthetic-data gate missed keyless and injected-Mock cycles (2026-10)
 
-**Status: fixed in code (2026-11-13, PR `synthetic-data-gate-keyless`, and the inner-writer
-follow-up, branch `synthetic-data-gate-inner-writers`); not confirmed against the live daemon.** Found 2026-10-12 during step 5.4 (noted in `docs/FEATURE_TIER_HISTORY.md`, "Callers
+**Status: fixed and live (PR #1142 `synthetic-data-gate-keyless` and the inner-writer follow-up PR #1149, both merged 2026-11-13; running since the 2026-11-19 13:21 ET daemon restart).
+Checked 2026-11-20: `FRED_API_KEY` is set, and both daemon starts on 2026-11-19 log `data_engine=DataEngine`, so the keyless path was not live. The empty-fetch fallback did fire
+on 2026-11-16 13:32 ET (CRITICAL `SYNTHETIC DATA` line in `investyo.log`) and the cycle wrote nothing, as designed.** Found 2026-10-12 during step 5.4 (noted in `docs/FEATURE_TIER_HISTORY.md`, "Callers
 switched off `main.py`"), planned 2026-10-29
 (`.claude/synthetic_data_gate_keyless_implementation_plan.md`), approved 2026-11-13.
 

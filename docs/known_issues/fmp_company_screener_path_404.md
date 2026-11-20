@@ -1,6 +1,6 @@
 # FMP company screener called a path that returns 404
 
-**Status:** Fixed in code (2026-11-16; found 2026-10-05, fix sat uncommitted in a worktree until then).
+**Status:** Fixed and live (PR #1175, merged 2026-11-16; running since the 2026-11-19 13:21 ET daemon restart). Found 2026-10-05; the fix sat uncommitted in a worktree until then.
 
 ## Problem
 `data/fmp_client.py::company_screener` requested FMP stable `search-company-screener`. That path

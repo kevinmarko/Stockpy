@@ -25,7 +25,7 @@ flowchart TD
         DE["DataEngine / IDataProvider\ndata_engine.py\ndata/market_data.py"]
         HS["HistoricalStore\ndata/historical_store.py\n(SQLite WAL — bars, snapshots,\nfundamentals, macro series)"]
         RHP["robinhood_portfolio.py\nRead-only account snapshot\n(3-tier: DB → JSON cache → live)"]
-        PS["portfolio_sync.py\nTask 1.4 — holdings ∪ RH watchlists ∪\nfile watchlists, CoverageStatus"]
+        PS["portfolio_sync.py\nTask 1.4 — holdings ∪\nfile watchlists, CoverageStatus"]
         RHO["robinhood_orders.py\nTier 7 — FIFO realized P&L\n(ADVISORY ONLY, no order code)"]
     end
 
