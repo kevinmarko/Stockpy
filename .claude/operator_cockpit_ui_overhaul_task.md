@@ -45,8 +45,10 @@ Plan: `.claude/operator_cockpit_ui_overhaul_implementation_plan.md`. Walkthrough
 - ~~`pilots/scoring.py::pilot_trades` turns any read error into `[]` (debug log only).~~ **Resolved
   2026-11-19:** `pilot_trades_status()` reports why a trail is empty (`recent_trades_reason` on
   `GET /pilots/{id}`), and `GET /pilots/{id}/trades` answers 503 on a read error.
-- The PIT audit checks only the newest cached fundamentals row against the decision date. An as-of
-  audit (the row that was current on the decision date) would be new capability.
+- ~~The PIT audit checks only the newest cached fundamentals row against the decision date. An as-of
+  audit (the row that was current on the decision date) would be new capability.~~ **Resolved
+  2026-11-20** (operator-approved): `mode=as_of` on `GET /validation/pit-audit`, the MCP
+  `run_pit_audit` and the Data integrity card; see `.claude/pit_audit_as_of_mode_walkthrough.md`.
 - Mock mode serves only the populated fixtures for the D routes; the degraded states are covered by
   unit tests, not reachable in `npm run dev`.
 - `compute_gate_status` uses the server's local date (`date.today()`), so the day count can be

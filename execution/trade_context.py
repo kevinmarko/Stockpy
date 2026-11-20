@@ -212,6 +212,11 @@ def build_entry_context(
             "hmm_risk_on_probability": _finite_or_none(_get(row, "HMM_Risk_On_Probability")),
             "dual_momentum_signal": _str_or_none(_get(row, "DualMomentum_Signal"), 30),
             "garch_vol": _finite_or_none(_get(row, "GARCH_Vol")),
+            # Entry-time ATR(14): the protective ATR stop
+            # (execution/paper_entry_rules.py, PAPER_PIPELINE_ATR_STOP_MULTIPLE)
+            # measures from this, not from a later ATR. Non-positive -> None
+            # (processing_engine fills a missing ATR with 0).
+            "atr_at_entry": _positive_or_none(_get(row, "ATR")),
             "forecast_30_pct": _finite_or_none(_get(row, "Forecast_30_Pct")),
             "forecast_30_is_fallback": _bool_or_none(_get(row, "Forecast_30_Is_Fallback")),
             "advisory_action": _str_or_none(_get(row, "Advisory_Action"), 50),
@@ -293,6 +298,68 @@ def build_exit_context(row: Any, *, signal: Any, held_qty: Any) -> Dict[str, Any
             "kind": "exit",
             "context_schema_version": CONTEXT_SCHEMA_VERSION,
             "close_reason": exit_close_reason(signal),
+            "exit_context_json": None,
+        }
+
+
+# close_reason for a protective ATR stop (execution/paper_entry_rules.py).
+# Not an EXIT_SIGNALS member: it closes on price, not on an Action Signal.
+STOP_ATR_CLOSE_REASON = "stop_atr"
+
+
+def build_stop_exit_context(
+    row: Any,
+    *,
+    held_qty: Any,
+    entry_price: Any,
+    atr: Any,
+    atr_source: Any,
+    multiple: Any,
+    stop_level: Any,
+    price_at_decision: Any,
+) -> Dict[str, Any]:
+    """Exit context for a pipeline SELL triggered by the ATR stop. Never raises.
+
+    ``close_reason`` is always ``stop_atr`` (fits String(20)); the payload
+    records the stop arithmetic so the close can be audited later.
+    """
+    try:
+        core = {
+            "exit_trigger": "atr_stop",
+            "price_at_decision": _positive_or_none(price_at_decision),
+            "stop_level": _finite_or_none(stop_level),
+            "atr": _positive_or_none(atr),
+            "atr_multiple": _positive_or_none(multiple),
+            "entry_price": _positive_or_none(entry_price),
+        }
+        payload: Dict[str, Any] = dict(core)
+        payload.update({
+            "context_schema_version": CONTEXT_SCHEMA_VERSION,
+            "context_status": _status(core),
+            "atr_source": _str_or_none(atr_source, 30),
+            "exit_signal": _str_or_none(_get(row, "Action Signal"), 30),
+            "held_qty": _finite_or_none(held_qty),
+            "score": _finite_or_none(_get(row, "Score")),
+            "macro_status": _str_or_none(_get(row, "Macro Status"), 50),
+            "kelly_target_row": _finite_or_none(_get(row, "Kelly Target")),
+            "hmm_risk_on_probability": _finite_or_none(_get(row, "HMM_Risk_On_Probability")),
+            "regime_multiplier": _finite_or_none(_get(row, "Regime_Multiplier")),
+            "advisory_action": _str_or_none(_get(row, "Advisory_Action"), 50),
+        })
+        return {
+            "kind": "exit",
+            "context_schema_version": CONTEXT_SCHEMA_VERSION,
+            "close_reason": STOP_ATR_CLOSE_REASON,
+            "exit_context_json": _dumps_within_budget(
+                payload, _EXIT_JSON_BUDGET, drop_order=("advisory_action",),
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order
+        logger.warning("build_stop_exit_context failed: %s", exc)
+        return {
+            "kind": "exit",
+            "context_schema_version": CONTEXT_SCHEMA_VERSION,
+            "close_reason": STOP_ATR_CLOSE_REASON,
             "exit_context_json": None,
         }
 

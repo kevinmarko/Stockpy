@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api } from "../api/client";
-import type { PitAuditResponse, PitCoverageResponse } from "../api/types";
+import type { PitAuditMode, PitAuditResponse, PitCoverageResponse } from "../api/types";
 import { useApi } from "../hooks/useApi";
 import { useMutation } from "../hooks/useMutation";
 import { glossaryDef } from "../help/helpContent";
@@ -50,9 +50,9 @@ export function DataIntegrityCard() {
       </h2>
       <p style={{ color: theme.textMuted, fontSize: "var(--t-footnote)", margin: "0 0 var(--s-3)", lineHeight: 1.5 }}>
         A backtest is only honest if it used fundamentals the market could already see on each day. Rows that carry a
-        report date can be checked; rows without one cannot. The audit below checks only the newest cached
-        fundamentals row's report date against the decision date, so a past decision date can FAIL even when older
-        rows were fine.
+        report date can be checked; rows without one cannot. The audit below compares a cached row's report date with
+        the decision date. "Newest row" checks the latest cached row, so a past date can FAIL even when the data held
+        back then was fine; "Row on that date" checks the row that was current on the decision date instead.
       </p>
 
       {cov.stale && <StaleDataNotice cachedAt={cov.cachedAt} onRetry={cov.reload} />}
@@ -125,22 +125,42 @@ export function CoverageSummary({ d }: { d: PitCoverageResponse }) {
   );
 }
 
+const PIT_MODES: { mode: PitAuditMode; label: string }[] = [
+  { mode: "latest", label: "Newest row" },
+  { mode: "as_of", label: "Row on that date" },
+];
+
 function PitAuditForm() {
   const [symbol, setSymbol] = useState("");
   const [date, setDate] = useState("");
-  const audit = useMutation((s: string, dt: string) => api.getPitAudit(s, dt));
+  const [mode, setMode] = useState<PitAuditMode>("latest");
+  const audit = useMutation((s: string, dt: string, m: PitAuditMode) => api.getPitAudit(s, dt, m));
   const [result, setResult] = useState<PitAuditResponse | null>(null);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
     setResult(null);
-    const r = await audit.run(symbol, date);
+    const r = await audit.run(symbol, date, mode);
     if (r) setResult(r);
   }
 
   return (
     <form onSubmit={submit} style={{ marginTop: "var(--s-4)" }} data-testid="pit-audit-form">
       <div style={{ fontSize: "var(--t-label)", fontWeight: 700, marginBottom: "var(--s-2)" }}>Audit one symbol</div>
+      <div className="segmented" role="tablist" aria-label="Row to check" style={{ marginBottom: "var(--s-2)" }} data-testid="pit-audit-mode">
+        {PIT_MODES.map((m) => (
+          <button
+            key={m.mode}
+            type="button"
+            role="tab"
+            aria-selected={m.mode === mode}
+            className={m.mode === mode ? "on" : ""}
+            onClick={() => setMode(m.mode)}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
       <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--s-2)", alignItems: "flex-end" }}>
         <div style={{ flex: "1 1 120px", minWidth: 0 }}>
           <Input label="Symbol" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} placeholder="AAPL" />
@@ -173,6 +193,12 @@ export function PitAuditResult({ r }: { r: PitAuditResponse }) {
         <span style={{ fontWeight: 700 }}>{r.symbol}</span>
         <span style={{ color: theme.textMuted }}>on {r.decision_date}</span>
       </div>
+      <Caption>
+        <span data-testid="pit-audit-row">
+          {r.mode === "as_of" ? "Row current on that date" : "Newest cached row"}
+          {r.row_as_of ? `: checked the row cached on ${r.row_as_of}` : ": no cached row was checked"}
+        </span>
+      </Caption>
       <p style={{ margin: "var(--s-2) 0 0", fontSize: "var(--t-body)" }}>{r.reason}</p>
       {r.error && (
         <p style={{ margin: "var(--s-1) 0 0", color: theme.textMuted, fontSize: "var(--t-caption)" }}>Error: {r.error}</p>
