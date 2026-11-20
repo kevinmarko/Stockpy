@@ -966,3 +966,461 @@ def test_atr_stop_fires_at_the_low_edge_of_the_plausible_band(monkeypatch):
     broker, _ = _stack(monkeypatch, positions=_held())
     _run(_stop_rows(50.0, atr=4.0))  # ratio exactly 0.5 is plausible
     assert broker.submitted[0].decision_context["close_reason"] == "stop_atr"
+
+
+# ===========================================================================
+# Earnings blackout (PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS) and run-up filter
+# (PAPER_PIPELINE_MAX_RUNUP_20D) -- Options 5 and 3 of
+# docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md
+# ===========================================================================
+
+from datetime import date as date_  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from execution import agentic_preflight  # noqa: E402
+
+_ET = ZoneInfo("America/New_York")
+
+
+def _filters(monkeypatch, *, blackout=0, runup=0.0, fmp=True):
+    """Set the two new settings. ``raising=True`` (the default): this fails on
+    a tree where the fields don't exist."""
+    s = main_orchestrator.settings
+    monkeypatch.setattr(s, "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", blackout)
+    monkeypatch.setattr(s, "PAPER_PIPELINE_MAX_RUNUP_20D", runup)
+    monkeypatch.setattr(s, "FMP_EARNINGS_ENABLED", fmp)
+
+
+def _earnings(monkeypatch, mapping, calls=None):
+    """Stub ``HistoricalStore.next_earnings_by_symbol`` (and a no-op ctor).
+
+    ``mapping`` is ``{SYM: info}`` (only requested symbols come back, like the
+    real reader) or an Exception to raise.
+    """
+    import data.historical_store as hs
+
+    def _read(self, symbols, on_or_after):
+        syms = sorted(symbols)
+        if calls is not None:
+            calls.append((syms, on_or_after))
+        if isinstance(mapping, Exception):
+            raise mapping
+        return {k: v for k, v in mapping.items() if k in set(syms)}
+
+    monkeypatch.setattr(hs.HistoricalStore, "__init__", lambda self, *a, **k: None)
+    monkeypatch.setattr(hs.HistoricalStore, "next_earnings_by_symbol", _read)
+
+
+def _today_et():
+    return datetime.now(timezone.utc).astimezone(_ET).date()
+
+
+def _fresh(next_date, hours_ago=1.0):
+    fetched = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+    nd = None if next_date is None else (
+        next_date if isinstance(next_date, str) else next_date.isoformat()
+    )
+    return {"next_date": nd, "fetched_at": fetched.isoformat()}
+
+
+def _in_days(n):
+    return _today_et() + timedelta(days=n)
+
+
+# ---------------------------------------------------------------------------
+# 1. both at 0 -> exactly today's orders, and the earnings store is never read
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("queue", [False, True])
+def test_new_filters_off_submit_exactly_the_old_order_list(monkeypatch, queue):
+    _flags(monkeypatch, queue=queue)
+    _filters(monkeypatch, blackout=0, runup=0.0)
+    _probe_on(monkeypatch)
+    import data.historical_store as hs
+
+    def _must_not_read(*_a, **_k):
+        raise AssertionError("the earnings store must not be read while the blackout is off")
+
+    monkeypatch.setattr(hs.HistoricalStore, "__init__", _must_not_read)
+    monkeypatch.setattr(hs.HistoricalStore, "next_earnings_by_symbol", _must_not_read)
+    # Run-ups that the filter WOULD withhold (huge, NaN, string) if it were on.
+    rows = [dict(r, ROC_20=v) for r, v in zip(_GOLDEN_ROWS, [5.0, 1.0, float("nan"), "x", 9.9, 0.0, 3.0])]
+    rows.insert(3, _row("PRB", "BUY", 0.0, 10.0, "Tech", 1.0, ROC_20=7.0, **_PROBE_EXTRA))
+    broker, tel = _stack(monkeypatch, positions=_golden_positions())
+    _run(pd.DataFrame(rows))
+    buys = [
+        ("ZZZ", OrderSide.BUY, 200.0),
+        ("AAA", OrderSide.BUY, 250.0),
+        ("PRB", OrderSide.BUY, 100.0),
+        ("MMM", OrderSide.BUY, 112.5),
+        ("BBB", OrderSide.BUY, 200.0),
+    ]
+    sell = ("HELD1", OrderSide.SELL, 10.0)
+    expected = [sell] + buys if queue else [buys[0], sell] + buys[1:]
+    assert _orders(broker) == expected
+    assert "Earnings blackout" not in _info_text(tel)
+    assert "Entry discipline" not in _info_text(tel)
+    assert not tel.warning.called
+
+
+# ---------------------------------------------------------------------------
+# 2. defaults, bounds and registration
+# ---------------------------------------------------------------------------
+
+def test_filter_settings_default_off_bounded_and_need_typed_confirmation():
+    from pydantic import ValidationError
+
+    from settings import Settings
+    from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
+    from shared.env_io import ALLOWED_KEYS
+    fields = Settings.model_fields
+    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 0
+    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.0
+    for key in ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D"):
+        assert key in DANGEROUS_KEYS
+        assert SAFETY_CRITICAL_KEY_REASONS[key]
+        assert key in ALLOWED_KEYS
+    for bad in ({"PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": 31},
+                {"PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": -1},
+                {"PAPER_PIPELINE_MAX_RUNUP_20D": -0.01},
+                {"PAPER_PIPELINE_MAX_RUNUP_20D": 2.01},
+                {"PAPER_PIPELINE_MAX_RUNUP_20D": float("inf")},
+                {"PAPER_PIPELINE_MAX_RUNUP_20D": float("nan")}):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **bad)
+
+
+def test_reason_strings_are_the_agentic_preflights():
+    assert rules.SKIP_EARNINGS_WITHIN_BLACKOUT == agentic_preflight.EARNINGS_WITHIN_BLACKOUT
+    assert rules.SKIP_EARNINGS_DATE_UNAVAILABLE == agentic_preflight.EARNINGS_DATE_UNAVAILABLE
+    assert rules.SKIP_EARNINGS_WITHIN_BLACKOUT == "earnings_within_blackout"
+    assert rules.SKIP_EARNINGS_DATE_UNAVAILABLE == "earnings_date_unavailable"
+    assert rules.SKIP_RUNUP_ABOVE_MAX == "runup_20d_above_max"
+    assert rules.SKIP_RUNUP_UNAVAILABLE == "runup_20d_unavailable"
+    assert rules.EARNINGS_NONE_LISTED == "earnings_none_listed"
+    assert rules.EARNINGS_MAX_FETCH_AGE_HOURS == 72
+
+
+# ---------------------------------------------------------------------------
+# 3. earnings window boundaries (calendar days, US/Eastern)
+# ---------------------------------------------------------------------------
+
+_N = 3
+
+
+@pytest.mark.parametrize("offset,withheld", [(-1, False), (0, True), (_N, True), (_N + 1, False)])
+def test_earnings_window_boundaries_helper(offset, withheld):
+    today = date_(2026, 11, 20)
+    now = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
+    info = {"next_date": (today + timedelta(days=offset)).isoformat(),
+            "fetched_at": (now - timedelta(hours=2)).isoformat()}
+    why = rules.earnings_blackout_reason(info, today, _N, now)
+    assert why == (rules.SKIP_EARNINGS_WITHIN_BLACKOUT if withheld else None)
+
+
+@pytest.mark.parametrize("offset,withheld", [(-1, False), (0, True), (_N, True), (_N + 1, False)])
+@pytest.mark.parametrize("queue", [False, True])
+def test_earnings_window_boundaries_in_the_orchestrator(monkeypatch, offset, withheld, queue):
+    _flags(monkeypatch, queue=queue)
+    _filters(monkeypatch, blackout=_N)
+    calls = []
+    _earnings(monkeypatch, {"ERN": _fresh(_in_days(offset)), "OK": _fresh(_in_days(30))}, calls)
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("ERN", "BUY", 0.05, 10.0), _row("OK", "BUY", 0.04, 10.0)]))
+    bought = [o.symbol for o in broker.submitted]
+    assert bought == (["OK"] if withheld else ["ERN", "OK"])
+    assert calls == [(["ERN", "OK"], _today_et().isoformat())]
+    if withheld:
+        assert "earnings_within_blackout=1" in _info_text(tel)
+
+
+def test_earnings_window_counts_from_the_eastern_date_not_utc():
+    # 02:00 UTC on Nov 21 is still Nov 20 in New York.
+    now = datetime(2026, 11, 21, 2, 0, tzinfo=timezone.utc)
+    today_et = now.astimezone(_ET).date()
+    assert today_et == date_(2026, 11, 20)
+    info = {"next_date": "2026-11-23", "fetched_at": now.isoformat()}
+    assert rules.earnings_blackout_reason(info, today_et, 3, now) == rules.SKIP_EARNINGS_WITHIN_BLACKOUT
+    assert rules.earnings_blackout_reason(info, today_et, 2, now) is None
+
+
+def test_earnings_blackout_helper_off_when_days_is_zero():
+    now = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
+    assert rules.earnings_blackout_reason(None, now.date(), 0, now) is None
+
+
+# ---------------------------------------------------------------------------
+# 4. missing / stale data fails closed; a store failure blocks BUYs, not exits
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("info", [
+    None,                                                   # never checked
+    {"next_date": None, "fetched_at": None},
+    {"next_date": "2027-01-01", "fetched_at": "not-a-time"},
+    {"next_date": "garbage", "fetched_at": "2026-11-20T14:00:00+00:00"},
+])
+def test_earnings_unknown_is_unavailable(info):
+    now = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
+    why = rules.earnings_blackout_reason(info, date_(2026, 11, 20), 3, now)
+    assert why == rules.SKIP_EARNINGS_DATE_UNAVAILABLE
+
+
+def test_earnings_staleness_boundary_is_72_hours():
+    now = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
+    today = date_(2026, 11, 20)
+
+    def _info(age):
+        return {"next_date": None, "fetched_at": (now - age).isoformat()}
+
+    assert rules.earnings_blackout_reason(_info(timedelta(hours=72)), today, 3, now) is None
+    assert rules.earnings_blackout_reason(
+        _info(timedelta(hours=72, seconds=1)), today, 3, now) == rules.SKIP_EARNINGS_DATE_UNAVAILABLE
+    # A fetched_at in the future is corrupt, not "very fresh" (1 h of clock skew allowed).
+    assert rules.earnings_blackout_reason(_info(-timedelta(minutes=30)), today, 3, now) is None
+    assert rules.earnings_blackout_reason(
+        _info(-timedelta(hours=1, seconds=1)), today, 3, now) == rules.SKIP_EARNINGS_DATE_UNAVAILABLE
+    assert rules.earnings_blackout_reason(
+        _info(-timedelta(days=400)), today, 3, now) == rules.SKIP_EARNINGS_DATE_UNAVAILABLE
+    # A naive fetched_at is read as UTC.
+    naive = {"next_date": None, "fetched_at": (now - timedelta(hours=1)).replace(tzinfo=None).isoformat()}
+    assert rules.earnings_blackout_reason(naive, today, 3, now) is None
+
+
+@pytest.mark.parametrize("queue", [False, True])
+def test_earnings_absent_or_stale_symbol_is_withheld(monkeypatch, queue):
+    _flags(monkeypatch, queue=queue)
+    _filters(monkeypatch, blackout=_N)
+    _earnings(monkeypatch, {"OLD": _fresh(_in_days(40), hours_ago=73), "OK": _fresh(_in_days(40))})
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("GONE", "BUY", 0.06, 10.0), _row("OLD", "BUY", 0.05, 10.0),
+                       _row("OK", "BUY", 0.04, 10.0)]))
+    assert [o.symbol for o in broker.submitted] == ["OK"]
+    assert "earnings_date_unavailable=2" in _info_text(tel)
+
+
+@pytest.mark.parametrize("queue", [False, True])
+def test_earnings_store_failure_withholds_every_buy_but_risk_reduce_sells(monkeypatch, queue):
+    _flags(monkeypatch, queue=queue)
+    _filters(monkeypatch, blackout=_N)
+    _earnings(monkeypatch, RuntimeError("database is locked"))
+    broker, tel = _stack(monkeypatch, positions=_held())
+    df = pd.concat([_exit_and_buy_rows(), pd.DataFrame([_row("TWO", "BUY", 0.04, 10.0)])],
+                   ignore_index=True)
+    _run(df)
+    assert _orders(broker) == [("STP", OrderSide.SELL, 12.0)]
+    assert broker.submitted[0].decision_context["close_reason"] == "signal_risk_reduce"
+    assert "earnings_date_unavailable=2" in _info_text(tel)
+    warned = " ".join(str(a[0]) % a[1:] for a in _warning_args(tel))
+    assert "earnings calendar is unavailable" in warned and "database is locked" in warned
+
+
+def test_earnings_store_construction_failure_also_fails_closed(monkeypatch):
+    _flags(monkeypatch)
+    _filters(monkeypatch, blackout=_N)
+    import data.historical_store as hs
+
+    def _ctor_boom(self, *a, **k):
+        raise RuntimeError("unable to open database file")
+
+    monkeypatch.setattr(hs.HistoricalStore, "__init__", _ctor_boom)
+    broker, tel = _stack(monkeypatch, positions=_held())
+    _run(_exit_and_buy_rows())
+    assert _orders(broker) == [("STP", OrderSide.SELL, 12.0)]
+    assert "earnings_date_unavailable=1" in _info_text(tel)
+
+
+def test_fmp_earnings_disabled_logs_one_warning_and_stale_rows_withhold(monkeypatch):
+    _flags(monkeypatch)
+    _filters(monkeypatch, blackout=_N, fmp=False)
+    _earnings(monkeypatch, {"OLD": _fresh(None, hours_ago=200)})
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("OLD", "BUY", 0.05, 10.0)]))
+    assert broker.submitted == []
+    fmp_warnings = [a for a in _warning_args(tel) if "FMP_EARNINGS_ENABLED" in str(a[0])]
+    assert len(fmp_warnings) == 1
+    assert "earnings_date_unavailable=1" in _info_text(tel)
+
+
+def test_fmp_earnings_enabled_logs_no_cause_warning(monkeypatch):
+    _flags(monkeypatch)
+    _filters(monkeypatch, blackout=_N, fmp=True)
+    _earnings(monkeypatch, {"OK": _fresh(_in_days(40))})
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("OK", "BUY", 0.05, 10.0)]))
+    assert [o.symbol for o in broker.submitted] == ["OK"]
+    assert not tel.warning.called
+
+
+def test_earnings_store_read_only_for_buy_candidates(monkeypatch):
+    _flags(monkeypatch)
+    _filters(monkeypatch, blackout=_N)
+    calls = []
+    _earnings(monkeypatch, {"NEW": _fresh(_in_days(40))}, calls)
+    broker, _ = _stack(monkeypatch, positions=_held())
+    df = pd.concat([_exit_and_buy_rows(), pd.DataFrame([_row("STP", "BUY", 0.05, 95.0),
+                                                        _row("HLD", "HOLD", 0.05, 10.0)])],
+                   ignore_index=True)
+    _run(df)
+    assert calls == [(["NEW"], _today_et().isoformat())]  # not the held STP, not the HOLD row
+    assert sorted(o.symbol for o in broker.submitted) == ["NEW", "STP"]
+
+
+def test_earnings_store_not_read_when_only_the_runup_filter_is_on(monkeypatch):
+    _flags(monkeypatch)
+    _filters(monkeypatch, runup=0.10)
+    _earnings(monkeypatch, AssertionError("must not be read"))
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("OK", "BUY", 0.05, 10.0, ROC_20=0.05)]))
+    assert [o.symbol for o in broker.submitted] == ["OK"]
+    assert not tel.warning.called
+
+
+# ---------------------------------------------------------------------------
+# 5. a fresh fetch with no upcoming date (sentinel / past only) is allowed
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("queue", [False, True])
+def test_earnings_none_listed_is_allowed_and_logged(monkeypatch, queue):
+    _flags(monkeypatch, queue=queue)
+    _filters(monkeypatch, blackout=_N)
+    _earnings(monkeypatch, {"ETF": _fresh(None), "PST": _fresh(None, hours_ago=30)})
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("ETF", "BUY", 0.05, 10.0), _row("PST", "BUY", 0.04, 10.0)]))
+    assert [o.symbol for o in broker.submitted] == ["ETF", "PST"]
+    text = _info_text(tel)
+    assert "earnings_none_listed=2" in text and "ETF, PST" in text
+    assert "withheld" not in text
+
+
+def test_earnings_none_listed_through_the_real_reader(tmp_path, monkeypatch):
+    """Sentinel-only and past-only symbols, read by the real
+    next_earnings_by_symbol from a tmp DB, are allowed; a near date is not."""
+    import data.historical_store as hs
+    db = str(tmp_path / "earn.db")
+    store = hs.HistoricalStore(db_path=db)
+    store.upsert_earnings_events([
+        {"symbol": "PST", "event_date": (_today_et() - timedelta(days=40)).isoformat()},
+        {"symbol": "NEAR", "event_date": _in_days(1).isoformat()},
+    ])
+    store.mark_earnings_fetched("ETF")
+    real_init = hs.HistoricalStore.__init__
+    monkeypatch.setattr(hs.HistoricalStore, "__init__",
+                        lambda self, *a, **k: real_init(self, db_path=db, readonly=True))
+    _flags(monkeypatch)
+    _filters(monkeypatch, blackout=_N)
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("ETF", "BUY", 0.05, 10.0), _row("PST", "BUY", 0.04, 10.0),
+                       _row("NEAR", "BUY", 0.03, 10.0), _row("NEVER", "BUY", 0.02, 10.0)]))
+    assert [o.symbol for o in broker.submitted] == ["ETF", "PST"]
+    text = _info_text(tel)
+    assert "earnings_within_blackout=1" in text and "earnings_date_unavailable=1" in text
+    assert "earnings_none_listed=2" in text
+
+
+# ---------------------------------------------------------------------------
+# 6. run-up filter
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value,expected", [
+    (0.1001, "runup_20d_above_max"),
+    (0.10, None),
+    (0.0999, None),
+    (-0.25, None),
+    (float("nan"), "runup_20d_unavailable"),
+    (float("inf"), "runup_20d_unavailable"),
+    (float("-inf"), "runup_20d_unavailable"),
+    (None, "runup_20d_unavailable"),
+    ("abc", "runup_20d_unavailable"),
+    ("0.05", "runup_20d_unavailable"),
+    (True, "runup_20d_unavailable"),
+])
+def test_runup_reason_values(value, expected):
+    assert rules.runup_reason({"ROC_20": value}, 0.10) == expected
+
+
+def test_runup_reason_missing_column_and_off():
+    assert rules.runup_reason({"Symbol": "X"}, 0.10) == rules.SKIP_RUNUP_UNAVAILABLE
+    assert rules.runup_reason({"ROC_20": 5.0}, 0.0) is None  # 0 = off
+    import numpy as np
+    assert rules.runup_reason({"ROC_20": np.float64(0.2)}, 0.10) == rules.SKIP_RUNUP_ABOVE_MAX
+    assert rules.runup_reason({"ROC_20": np.bool_(True)}, 0.10) == rules.SKIP_RUNUP_UNAVAILABLE
+
+
+@pytest.mark.parametrize("queue", [False, True])
+def test_runup_filter_in_the_orchestrator(monkeypatch, queue):
+    _flags(monkeypatch, queue=queue)
+    _filters(monkeypatch, runup=0.10)
+    broker, tel = _stack(monkeypatch, positions=_held())
+    rows = [
+        _row("HOT", "BUY", 0.05, 10.0, ROC_20=0.15),
+        _row("EQ", "BUY", 0.05, 10.0, ROC_20=0.10),
+        _row("NAN", "BUY", 0.05, 10.0, ROC_20=float("nan")),
+        _row("STR", "BUY", 0.05, 10.0, ROC_20="n/a"),
+        _row("INF", "BUY", 0.05, 10.0, ROC_20=float("inf")),
+        _row("STP", "RISK REDUCE", 0.0, 95.0, "Tech", 4.0, ROC_20=0.9),
+    ]
+    _run(pd.DataFrame(rows))
+    assert sorted(_orders(broker)) == sorted([("EQ", OrderSide.BUY, 500.0), ("STP", OrderSide.SELL, 12.0)])
+    text = _info_text(tel)
+    assert "runup_20d_above_max=1" in text and "runup_20d_unavailable=3" in text
+
+
+def test_runup_filter_missing_column_withholds_every_buy(monkeypatch):
+    _flags(monkeypatch)
+    _filters(monkeypatch, runup=0.10)
+    broker, tel = _stack(monkeypatch, positions=_held())
+    _run(_exit_and_buy_rows())  # no ROC_20 column at all
+    assert _orders(broker) == [("STP", OrderSide.SELL, 12.0)]
+    assert "runup_20d_unavailable=1" in _info_text(tel)
+
+
+# ---------------------------------------------------------------------------
+# 7. a filtered BUY never spends a daily-cap or sector slot
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("queue", [False, True])
+@pytest.mark.parametrize("caps", [dict(entries=1), dict(sector=1)])
+def test_runup_filtered_buy_frees_the_cap_slot(monkeypatch, queue, caps):
+    _flags(monkeypatch, queue=queue, **caps)
+    _filters(monkeypatch, runup=0.10)
+    _entries_today(monkeypatch, 0)
+    broker, tel = _stack(monkeypatch)
+    # HOT ranks first by Kelly Target but is filtered; OK takes the one slot.
+    _run(pd.DataFrame([_row("OK", "BUY", 0.04, 10.0, ROC_20=0.02),
+                       _row("HOT", "BUY", 0.05, 10.0, ROC_20=0.40),
+                       _row("LATE", "BUY", 0.03, 10.0, ROC_20=0.01)]))
+    assert [o.symbol for o in broker.submitted] == ["OK"]
+    text = _info_text(tel)
+    assert "runup_20d_above_max=1" in text
+    assert ("daily_entry_cap=1" in text) if "entries" in caps else ("sector_cap=1" in text)
+
+
+@pytest.mark.parametrize("queue", [False, True])
+@pytest.mark.parametrize("caps", [dict(entries=1), dict(sector=1)])
+def test_earnings_filtered_buy_frees_the_cap_slot(monkeypatch, queue, caps):
+    _flags(monkeypatch, queue=queue, **caps)
+    _filters(monkeypatch, blackout=_N)
+    _entries_today(monkeypatch, 0)
+    _earnings(monkeypatch, {"ERN": _fresh(_in_days(1)), "OK": _fresh(_in_days(60)),
+                            "LATE": _fresh(_in_days(60))})
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("OK", "BUY", 0.04, 10.0), _row("ERN", "BUY", 0.05, 10.0),
+                       _row("LATE", "BUY", 0.03, 10.0)]))
+    assert [o.symbol for o in broker.submitted] == ["OK"]
+    text = _info_text(tel)
+    assert "earnings_within_blackout=1" in text
+    assert ("daily_entry_cap=1" in text) if "entries" in caps else ("sector_cap=1" in text)
+
+
+def test_both_filters_on_together(monkeypatch):
+    _flags(monkeypatch)
+    _filters(monkeypatch, blackout=_N, runup=0.10)
+    _earnings(monkeypatch, {"ERN": _fresh(_in_days(2)), "HOT": _fresh(_in_days(60)),
+                            "OK": _fresh(_in_days(60))})
+    broker, tel = _stack(monkeypatch)
+    _run(pd.DataFrame([_row("ERN", "BUY", 0.05, 10.0, ROC_20=0.0),
+                       _row("HOT", "BUY", 0.05, 10.0, ROC_20=0.5),
+                       _row("OK", "BUY", 0.05, 10.0, ROC_20=0.0)]))
+    assert [o.symbol for o in broker.submitted] == ["OK"]
+    text = _info_text(tel)
+    assert "earnings_within_blackout=1" in text and "runup_20d_above_max=1" in text
