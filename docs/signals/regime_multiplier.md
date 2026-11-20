@@ -92,6 +92,38 @@ instead of the raw P(bull), which reads about 0 in a calm sideways market. Ambig
 gate, the RISK ON downgrade and the kill-switch agreement. Details:
 `docs/regime_model_tuning_guide.md` ("Calibrated regime measure (opt-in)").
 
+## Backtest Validation
+
+> **TODO (PR C, 2026-11-20): numbers pending the real runs.** Nothing below is a result yet.
+> Fill this in from the `paper_rules_*` runs listed in
+> `.claude/regime_adaptive_pr_c_pit_validation_task.md`, and mirror it in
+> `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+
+This module has no backtest of its own (it carries a probability, it is not an alpha signal). It is
+validated through the `main_pipeline` paper-rules replay (`validation/paper_rules_replay.py`,
+`docs/architecture/validation-and-signals.md`), which uses the point-in-time HMM series
+(`validation/pit_hmm_regime.py`) as the multiplier, the risk-gate input and the kill-switch
+agreement input:
+
+| Variant | Registry id | Rules |
+|---|---|---|
+| V0 | `paper_rules_v0_hmm_raw` | raw P(bull) multiplier + gate (today) |
+| V1 | `paper_rules_v1_hmm_calibrated` | calibrated measure, (T, k) chosen on pre-2025 calibration |
+| V2 | `paper_rules_v2_caps` | V1 + 3 entries/day + 2 positions/sector |
+| V3 | `paper_rules_v3_caps_stop` | V2 + 2.5 x ATR14 stop, 5-day cooldown |
+| N | `paper_rules_naive_sma200_vix` | SPY > SMA200 and VIX < 25, multiplier 1.0 |
+| NONE | `paper_rules_no_regime` | no regime input |
+| family | `paper_rules_family` | all six as trials (n_trials = 6) |
+
+TODO after the real runs:
+- PBO, DSR, net Sharpe and MaxDD per variant, plus the family entry's PBO/DSR.
+- V1's whole calibration grid and the cell chosen (or "no monotone cell", in which case
+  V1/V2/V3 were not built).
+- Deltas against V0: exposure, entries per day, regime flips per year, relabel rate, labels_ambiguous
+  rate; and the 2018Q4, 2020-02..06, 2022 and 2025 windows (state coverage).
+- Verdict: if the HMM variants do not beat N, say so and recommend N or no veto. If every variant
+  fails the gate, record an honest FAIL.
+
 ---
 
 ## Failure Modes

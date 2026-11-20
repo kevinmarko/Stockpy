@@ -128,11 +128,15 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import logging
 import math
 import sys
+import threading
 import warnings
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date
 from functools import partial
 from pathlib import Path
@@ -2237,53 +2241,87 @@ def _build_replay_macro_dtos(
     return macro_dtos
 
 
-def _build_signal_replay_adapter(
-    closes: pd.DataFrame,
-    shares: Optional[Dict[str, float]] = None,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
-    """Real ``SignalAggregator``/``SignalRegistry`` replay across history —
-    the honest backtest for the ``balanced-blend`` Pilot.
+@dataclass
+class SignalReplayPanel:
+    """The real ``SignalAggregator`` score panel and its inputs, computed once
+    by :func:`_compute_signal_replay_panel` and shared by
+    ``signal_replay_balanced_blend`` and the ``paper_rules_*`` replays.
 
-    This is genuinely new infrastructure: every other adapter in this module
-    hand-writes a standalone formula that approximates a live signal. This
-    one instead constructs REAL per-(ticker, date) ``SignalContext``/row
-    objects from persisted historical data and calls the REAL
-    ``SignalAggregator.aggregate()`` weighted-sum code path — the same
-    method ``StrategyEngine.evaluate_security()`` calls live.
-
-    NOT a literal reconstruction of ``settings.SIGNAL_WEIGHTS``'s full
-    18-module blend — 4 modules are excluded for the whole window (see
-    ``_REPLAY_EXCLUDED_MODULES``), and 2 of the 14 survivors
-    (``graham_value``, ``dividend_quality``) genuinely degrade to their own
-    "no data" branches because EDGAR PIT fundamentals don't safely carry the
-    inputs they need (see ``_pit_row_to_fundamentals_dto``'s docstring).
-    Weights of the 14 surviving modules are renormalized proportionally back
-    to the original total weight mass, so the score scale still spans the
-    live aggregate's ~50±X range rather than collapsing toward neutral.
-
-    Cost: ~14 modules x ~N dates x up to 100 tickers (``_XSEC_UNIVERSE_CAPPED``
-    — see that constant's own comment for why this adapter stays on the
-    capped tier rather than the ~500-name ``_XSEC_UNIVERSE_WIDE`` the SPY-
-    benchmark cross-sectional adapters use) via per-ticker ``aggregate()``
-    (not ``aggregate_vectorized()`` — 4 of the 14 survivors, including
-    ``multifactor``/``cross_sectional_momentum``/``macro_regime``, don't
-    implement ``compute_vectorized()``, and ``SignalRegistry.
-    compute_all_vectorized()`` has no per-module fallback). One-time cost
-    that now scales with the capped universe's own size (was ~30 tickers,
-    "a few minutes"; capping at 100 rather than following the full roster is
-    precisely what keeps this in the same order of magnitude as
-    ``forecast_direction_arima_hw``'s accepted cost, not a claim that the
-    cost is unchanged.
-
-    Requires ``"SPY"`` present in ``closes.columns`` (relative_strength and
-    cross_sectional_momentum both need it as benchmark) — raises cleanly,
-    never fabricates a benchmark, if missing (CONSTRAINT #4).
-
-    MARKET-TREND OVERLAY (Faber SMA-200): see the comment at the
-    ``portfolio_returns.where(trend_gate, 0.0)`` line below for the full
-    rationale (41.8% MaxDD without it, failing the harness's <30% gate) —
-    same fixed, precedented convention as ``_build_lowvol_size_adapter``.
+    ``raw_scores`` is the aggregator's 0-100 ``final_score`` per (date in the
+    post-warm-up index, ticker); NaN where the close is missing, 50.0 where
+    ``aggregate()`` raised (the replay's existing per-(ticker, date)
+    dead-letter). ``returns``/``vol_proxy`` span ``common_index``.
     """
+
+    common_index: pd.DatetimeIndex
+    tickers: List[str]
+    spy_close: pd.Series
+    raw_scores: pd.DataFrame
+    returns: Dict[str, pd.Series]
+    vol_proxy: Dict[str, pd.Series]
+    macro_dtos: Dict[pd.Timestamp, Any]
+    ohlcv: Dict[str, pd.DataFrame]
+    sectors: Dict[str, str]
+
+
+# In-process memo for the score panel, active only inside
+# signal_replay_panel_memo() (run_validations opens one), so the expensive
+# per-(date, ticker) aggregate() pass runs once per run however many
+# registry entries read it. Outside that scope every call computes fresh
+# (tests patch the inputs between calls on identical closes).
+_SIGNAL_REPLAY_PANEL_MEMO: Optional[Dict[str, Optional["SignalReplayPanel"]]] = None
+_SIGNAL_REPLAY_PANEL_DEPTH = 0
+_SIGNAL_REPLAY_PANEL_LOCK = threading.RLock()
+
+
+@contextmanager
+def signal_replay_panel_memo():
+    """Memoize :func:`_compute_signal_replay_panel` by closes fingerprint for
+    the duration of the block (re-entrant; cleared when the outermost exits)."""
+    global _SIGNAL_REPLAY_PANEL_MEMO, _SIGNAL_REPLAY_PANEL_DEPTH
+    with _SIGNAL_REPLAY_PANEL_LOCK:
+        if _SIGNAL_REPLAY_PANEL_DEPTH == 0:
+            _SIGNAL_REPLAY_PANEL_MEMO = {}
+        _SIGNAL_REPLAY_PANEL_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _SIGNAL_REPLAY_PANEL_LOCK:
+            _SIGNAL_REPLAY_PANEL_DEPTH -= 1
+            if _SIGNAL_REPLAY_PANEL_DEPTH == 0:
+                _SIGNAL_REPLAY_PANEL_MEMO = None
+
+
+def _closes_fingerprint(closes: pd.DataFrame) -> str:
+    h = hashlib.sha256()
+    h.update(json.dumps([str(c) for c in closes.columns]).encode("utf-8"))
+    h.update(np.asarray(pd.DatetimeIndex(closes.index).asi8, dtype=np.int64).tobytes())
+    h.update(np.ascontiguousarray(closes.to_numpy(dtype=float)).tobytes())
+    return h.hexdigest()
+
+
+def _signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplayPanel"]:
+    """:func:`_compute_signal_replay_panel`, memoized inside
+    :func:`signal_replay_panel_memo` (computed fresh outside it). Holding the
+    lock while computing serializes concurrent ``--workers`` threads asking
+    for the same panel, so it is built once."""
+    if _SIGNAL_REPLAY_PANEL_MEMO is None:
+        return _compute_signal_replay_panel(closes)
+    with _SIGNAL_REPLAY_PANEL_LOCK:
+        memo = _SIGNAL_REPLAY_PANEL_MEMO
+        if memo is None:  # the scope closed meanwhile
+            return _compute_signal_replay_panel(closes)
+        key = _closes_fingerprint(closes)
+        if key not in memo:
+            memo[key] = _compute_signal_replay_panel(closes)
+        return memo[key]
+
+
+def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplayPanel"]:
+    """The real per-(date, ticker) ``SignalAggregator.aggregate()`` replay
+    (see :func:`_build_signal_replay_adapter`'s docstring for the honesty
+    contract). Returns None when the window is shorter than the 504-row
+    warm-up plus one row; raises when SPY is missing."""
     from data.historical_store import HistoricalStore
     from dto_models import MarketBarDTO
     from settings import settings
@@ -2302,7 +2340,7 @@ def _build_signal_replay_adapter(
     # row left over) -- guarding here avoids wasted macro/OHLCV/PIT fetches
     # on a window that will unconditionally degrade to empty anyway.
     if len(common_index) < 505:
-        return pd.DataFrame(), pd.Series(dtype=float), {}
+        return None
 
     tickers = [c for c in closes.columns if c != "SPY"]
     spy_close = closes["SPY"].reindex(common_index)
@@ -2441,7 +2479,7 @@ def _build_signal_replay_adapter(
     xsec_module = CrossSectionalMomentumSignal() if "cross_sectional_momentum" in surviving_names else None
     multifactor_module = MultifactorSignal() if "multifactor" in surviving_names else None
 
-    score_series: Dict[str, list] = {t: [] for t in tickers}
+    raw_score_series: Dict[str, list] = {t: [] for t in tickers}
     valid_dates: list = []
 
     # Trim the longest technical warm-up (504d Sortino) so the replay isn't
@@ -2481,7 +2519,7 @@ def _build_signal_replay_adapter(
             f = features[ticker]
             close_val = f.at[dt, "Close"]
             if pd.isna(close_val):
-                score_series[ticker].append(np.nan)
+                raw_score_series[ticker].append(np.nan)
                 continue
 
             row = pd.Series({
@@ -2547,10 +2585,80 @@ def _build_signal_replay_adapter(
             except Exception as exc:  # noqa: BLE001 -- per-(ticker,date) dead-letter
                 logger.debug("signal_replay: aggregate failed for %s@%s: %s", ticker, dt, exc)
                 final_score = 50.0
-            score_series[ticker].append((final_score - 50.0) / 50.0)
+            raw_score_series[ticker].append(final_score)
         valid_dates.append(dt)
 
-    score_df = pd.DataFrame(score_series, index=pd.DatetimeIndex(valid_dates))
+    raw_scores = pd.DataFrame(raw_score_series, index=pd.DatetimeIndex(valid_dates))
+    return SignalReplayPanel(
+        common_index=common_index,
+        tickers=tickers,
+        spy_close=spy_close,
+        raw_scores=raw_scores,
+        returns=ret_cols,
+        vol_proxy={t: features[t]["garch_vol"] for t in tickers},
+        macro_dtos=macro_dtos,
+        ohlcv=ohlcv,
+        sectors=sectors,
+    )
+
+
+def _build_signal_replay_adapter(
+    closes: pd.DataFrame,
+    shares: Optional[Dict[str, float]] = None,
+) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    """Real ``SignalAggregator``/``SignalRegistry`` replay across history —
+    the honest backtest for the ``balanced-blend`` Pilot.
+
+    This is genuinely new infrastructure: every other adapter in this module
+    hand-writes a standalone formula that approximates a live signal. This
+    one instead constructs REAL per-(ticker, date) ``SignalContext``/row
+    objects from persisted historical data and calls the REAL
+    ``SignalAggregator.aggregate()`` weighted-sum code path — the same
+    method ``StrategyEngine.evaluate_security()`` calls live.
+
+    NOT a literal reconstruction of ``settings.SIGNAL_WEIGHTS``'s full
+    18-module blend — 4 modules are excluded for the whole window (see
+    ``_REPLAY_EXCLUDED_MODULES``), and 2 of the 14 survivors
+    (``graham_value``, ``dividend_quality``) genuinely degrade to their own
+    "no data" branches because EDGAR PIT fundamentals don't safely carry the
+    inputs they need (see ``_pit_row_to_fundamentals_dto``'s docstring).
+    Weights of the 14 surviving modules are renormalized proportionally back
+    to the original total weight mass, so the score scale still spans the
+    live aggregate's ~50±X range rather than collapsing toward neutral.
+
+    Cost: ~14 modules x ~N dates x up to 100 tickers (``_XSEC_UNIVERSE_CAPPED``
+    — see that constant's own comment for why this adapter stays on the
+    capped tier rather than the ~500-name ``_XSEC_UNIVERSE_WIDE`` the SPY-
+    benchmark cross-sectional adapters use) via per-ticker ``aggregate()``
+    (not ``aggregate_vectorized()`` — 4 of the 14 survivors, including
+    ``multifactor``/``cross_sectional_momentum``/``macro_regime``, don't
+    implement ``compute_vectorized()``, and ``SignalRegistry.
+    compute_all_vectorized()`` has no per-module fallback). One-time cost
+    that now scales with the capped universe's own size (was ~30 tickers,
+    "a few minutes"; capping at 100 rather than following the full roster is
+    precisely what keeps this in the same order of magnitude as
+    ``forecast_direction_arima_hw``'s accepted cost, not a claim that the
+    cost is unchanged.
+
+    Requires ``"SPY"`` present in ``closes.columns`` (relative_strength and
+    cross_sectional_momentum both need it as benchmark) — raises cleanly,
+    never fabricates a benchmark, if missing (CONSTRAINT #4).
+
+    MARKET-TREND OVERLAY (Faber SMA-200): see the comment at the
+    ``portfolio_returns.where(trend_gate, 0.0)`` line below for the full
+    rationale (41.8% MaxDD without it, failing the harness's <30% gate) —
+    same fixed, precedented convention as ``_build_lowvol_size_adapter``.
+    """
+    panel = _signal_replay_panel(closes)
+    if panel is None:
+        return pd.DataFrame(), pd.Series(dtype=float), {}
+    tickers = panel.tickers
+    ret_cols = panel.returns
+    spy_close = panel.spy_close
+
+    # Same values as the old in-loop (final_score - 50.0) / 50.0: one IEEE
+    # double subtract and divide per element either way.
+    score_df = (panel.raw_scores - 50.0) / 50.0
     rets_df = pd.DataFrame({t: ret_cols[t].reindex(score_df.index) for t in tickers})
 
     weights = score_df.rank(axis=1, pct=True).ge(0.5).astype(float)
@@ -2578,6 +2686,242 @@ def _build_signal_replay_adapter(
 
     precomputed = {"SignalReplay_TopHalf": portfolio_returns}
     return X, y, precomputed
+
+
+# ---------------------------------------------------------------------------
+# main_pipeline paper-rules replay (paper_rules_*) -- PR C point-in-time study
+# ---------------------------------------------------------------------------
+#
+# A position-level replay of main_orchestrator._execute_broker_orders for
+# main_pipeline on the paper ledger (validation/paper_rules_replay.py has the
+# full rule list and every disclosed approximation), driven by the SAME real
+# SignalAggregator score panel as signal_replay_balanced_blend
+# (_signal_replay_panel, memoized per run) and, for the HMM variants, by the
+# point-in-time HMM series (validation/pit_hmm_regime.py).
+#
+# Six PRE-REGISTERED variants (VARIANTS: V0, V1, V2, V3, N, NONE) are one
+# family. Each is registered on its own (per-variant Sharpe / MaxDD; its own
+# DSR is single-trial) AND as one combined entry, paper_rules_family, whose
+# strategy_fn returns all six as trials: the harness then counts n_trials=6,
+# measures the Sharpe variance across them for the DSR and computes PBO
+# across them. The family entry's DSR/PBO is the multiple-testing-honest
+# verdict; a variant's own DSR is not.
+#
+# Costs are charged per fill inside the simulator (TieredCostModel, as the
+# FMP paper broker charges the ledger), so every trial declares turnover=0.0
+# and the harness's flat turnover cost adds nothing. The registry turnover
+# below (0.02) is unused for these callable adapters (shape 2, like
+# lgbm_ranker); the measured mean daily turnover is in each run's
+# <strategy>_paper_rules_diagnostics.json side report.
+
+PAPER_RULES_UNIVERSE: List[str] = ["SPY", *_XSEC_UNIVERSE_CAPPED]
+PAPER_RULES_REGISTRY_TURNOVER = 0.02  # documentary only (shape-2 adapter)
+
+
+def _json_safe(value: Any) -> Any:
+    """NaN/inf -> None, numpy/pandas scalars -> Python, Timestamps -> ISO."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _compute_paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
+    """Replay all six variants on one panel. Returns None when the window is
+    too short for the score panel. A variant that cannot be built (e.g. no
+    monotone calibration cell for V1/V2/V3) gets an entry in ``errors``
+    instead of a fabricated fallback."""
+    from settings import settings
+    from validation import paper_rules_replay as prr
+    from validation.pit_hmm_regime import (
+        DEFAULT_CALIBRATION_GRID,
+        PitHmmConfig,
+        build_pit_hmm_series,
+        load_macro_from_store,
+    )
+
+    panel = _signal_replay_panel(closes)
+    if panel is None:
+        return None
+    dates = pd.DatetimeIndex(panel.raw_scores.index)
+    tickers = list(panel.tickers)
+    opens = {}
+    for t in tickers:
+        bars = panel.ohlcv.get(t)
+        opens[t] = (bars["Open"].reindex(dates) if bars is not None and "Open" in bars.columns
+                    else pd.Series(np.nan, index=dates))
+    market = prr.ReplayMarket(
+        scores=panel.raw_scores,
+        open=pd.DataFrame(opens, index=dates),
+        close=closes[tickers].reindex(dates),
+        vol=pd.DataFrame(panel.vol_proxy).reindex(dates),
+        atr=prr.compute_atr(panel.ohlcv, dates, tickers),
+        sectors=dict(panel.sectors),
+    )
+
+    config = PitHmmConfig.from_settings()
+    macro = load_macro_from_store(config)
+    spy = closes["SPY"].dropna()
+    pit = build_pit_hmm_series(spy, macro, cells=DEFAULT_CALIBRATION_GRID, config=config)
+    calibration = prr.select_calibration_cell(pit, spy, DEFAULT_CALIBRATION_GRID)
+    cell = None
+    if calibration["selected"] is not None:
+        cell = (float(calibration["selected"]["T"]), int(calibration["selected"]["k"]))
+
+    sims: Dict[str, Any] = {}
+    regimes: Dict[str, Any] = {}
+    errors: Dict[str, str] = {}
+    for key, spec in prr.VARIANTS.items():
+        if spec.regime == "calibrated" and cell is None:
+            errors[key] = (
+                f"{spec.strategy_id}: no (T, k) cell gave a monotone pre-2025 calibration "
+                f"({calibration['reason']}); the calibrated variant is not built (fail closed)."
+            )
+            continue
+        try:
+            regime = prr.regime_inputs(
+                spec, dates, macro_dtos=panel.macro_dtos,
+                block_threshold=float(settings.HMM_RISK_OFF_BLOCK_THRESHOLD),
+                pit=pit, cell=cell, spy_close=spy, vix=macro.get("VIXCLS"),
+            )
+            sims[key] = prr.simulate_paper_rules(
+                market, regime, spec,
+                vol_target=float(settings.VOL_TARGET),
+                max_leverage=float(settings.MAX_LEVERAGE),
+                max_position_weight=float(settings.MAX_POSITION_WEIGHT),
+                max_portfolio_gross=float(settings.MAX_PORTFOLIO_GROSS),
+                starting_equity=float(getattr(settings, "FMP_PAPER_STARTING_CASH", 100_000.0) or 100_000.0),
+            )
+            regimes[key] = regime
+        except Exception as exc:  # noqa: BLE001 -- per-variant dead-letter
+            logger.error("paper_rules %s failed: %s", key, exc, exc_info=True)
+            errors[key] = f"{spec.strategy_id}: {type(exc).__name__}: {exc}"
+
+    diagnostics: Dict[str, Any] = {}
+    for key, sim in sims.items():
+        spec = prr.VARIANTS[key]
+        diagnostics[key] = {
+            "strategy_id": spec.strategy_id,
+            "description": spec.description,
+            "calibration_cell": ({"T": cell[0], "k": cell[1], "w": 0.5}
+                                 if spec.regime == "calibrated" else None),
+            "trading": prr.trading_diagnostics(sim),
+            "regime": prr.regime_diagnostics(regimes[key], pit, spec, cell),
+            "windows": prr.window_results(sim),
+        }
+    if "V0" in diagnostics:
+        base = diagnostics["V0"]
+        for key, d in diagnostics.items():
+            d["delta_vs_V0"] = {
+                "exposure_pct_mean": _delta(d["trading"]["exposure_pct_mean"], base["trading"]["exposure_pct_mean"]),
+                "entries_per_day_mean": _delta(d["trading"]["entries_per_day_mean"], base["trading"]["entries_per_day_mean"]),
+                "label_flips_per_year": _delta(d["regime"].get("label_flips_per_year"), base["regime"].get("label_flips_per_year")),
+                "relabel_rate": _delta(d["regime"].get("relabel_rate"), base["regime"].get("relabel_rate")),
+            }
+    ok = pit["status"] == "ok" if len(pit) else pd.Series(dtype=bool)
+    universe_rets = pd.DataFrame({t: panel.returns[t].reindex(dates) for t in tickers}).mean(axis=1).fillna(0.0)
+    return {
+        "dates": dates,
+        "sims": sims,
+        "errors": errors,
+        "y": universe_rets,
+        "family_diagnostics": {
+            "calibration": calibration,
+            "pit_hmm": {
+                "config": config.__dict__,
+                "rows": int(len(pit)),
+                "readings_ok": int(ok.sum()) if len(ok) else 0,
+                "first_reading": str(pit.index[ok.to_numpy()][0].date()) if len(ok) and ok.any() else None,
+                "last_reading": str(pit.index[ok.to_numpy()][-1].date()) if len(ok) and ok.any() else None,
+            },
+            "replay_span": [str(dates[0].date()), str(dates[-1].date())] if len(dates) else None,
+            "errors": errors,
+            "variants": diagnostics,
+        },
+    }
+
+
+def _delta(a: Any, b: Any) -> Optional[float]:
+    try:
+        if a is None or b is None:
+            return None
+        return float(a) - float(b)
+    except (TypeError, ValueError):
+        return None
+
+
+def _paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
+    """:func:`_compute_paper_rules_family`, memoized in the same run scope as
+    the score panel (so seven registry entries simulate once)."""
+    if _SIGNAL_REPLAY_PANEL_MEMO is None:
+        return _compute_paper_rules_family(closes)
+    with _SIGNAL_REPLAY_PANEL_LOCK:
+        memo = _SIGNAL_REPLAY_PANEL_MEMO
+        if memo is None:  # the scope closed meanwhile
+            return _compute_paper_rules_family(closes)
+        key = "paper_rules|" + _closes_fingerprint(closes)
+        if key not in memo:
+            memo[key] = _compute_paper_rules_family(closes)
+        return memo[key]
+
+
+def _paper_rules_strategy_fn(returns: Dict[str, pd.Series], diagnostics: Dict[str, Any]) -> Callable:
+    """Shape-2 strategy_fn (costs already in ``returns``: turnover=0.0)."""
+    fn = _make_strategy_fn(returns, turnover=0.0)
+    fn.diagnostics = _json_safe(diagnostics)
+    return fn
+
+
+def _build_paper_rules_adapter(variant_key: Optional[str]) -> Callable:
+    """Adapter for one variant (``variant_key`` in VARIANTS) or, with None, the
+    whole pre-registered family (all six variants as trials)."""
+    from validation import paper_rules_replay as prr
+
+    def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None):
+        bundle = _paper_rules_family(closes)
+        if bundle is None:
+            return pd.DataFrame(), pd.Series(dtype=float), {}
+        keys = [variant_key] if variant_key is not None else list(prr.VARIANTS)
+        missing = [bundle["errors"].get(k, f"{k}: not simulated") for k in keys if k not in bundle["sims"]]
+        if missing:
+            # Never a partial family: its n_trials is pre-registered as six.
+            raise RuntimeError("; ".join(missing))
+        returns = {prr.VARIANTS[k].strategy_id: bundle["sims"][k].returns for k in keys}
+        idx = next(iter(returns.values())).index
+        X = pd.DataFrame(
+            {f"exposure_{prr.VARIANTS[k].key}": bundle["sims"][k].daily["exposure"] for k in keys},
+            index=idx,
+        ).fillna(0.0)
+        y = bundle["y"].reindex(idx).fillna(0.0)
+        fam = bundle["family_diagnostics"]
+        diag = dict(fam) if variant_key is None else {
+            **{k: v for k, v in fam.items() if k != "variants"},
+            "variants": {variant_key: fam["variants"][variant_key]},
+        }
+        return X, y, _paper_rules_strategy_fn(returns, diag)
+
+    adapter.__name__ = f"_paper_rules_adapter_{variant_key or 'family'}"
+    return adapter
+
+
+def _paper_rules_registry_entries() -> Dict[str, Tuple[Callable, float, List[str]]]:
+    from validation import paper_rules_replay as prr
+
+    entries = {
+        spec.strategy_id: (_build_paper_rules_adapter(key), PAPER_RULES_REGISTRY_TURNOVER, PAPER_RULES_UNIVERSE)
+        for key, spec in prr.VARIANTS.items()
+    }
+    entries[prr.FAMILY_STRATEGY_ID] = (
+        _build_paper_rules_adapter(None), PAPER_RULES_REGISTRY_TURNOVER, PAPER_RULES_UNIVERSE,
+    )
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -3587,6 +3931,12 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     "lgbm_ranker": (_build_lgbm_ranker_adapter, 0.03, _XSEC_UNIVERSE_CAPPED),
     "pairs_trading": (_build_pairs_trading_adapter, 0.04, ["SPY", "XOM", "CVX"]),
     "aroon_trend": (_build_aroon_trend_adapter, 0.02, ["SPY"]),
+    # main_pipeline paper-rules replay (PR C): six pre-registered variants
+    # plus their combined family entry (paper_rules_family, n_trials=6). See
+    # the "main_pipeline paper-rules replay" block above and
+    # validation/paper_rules_replay.py. Same universe as
+    # signal_replay_balanced_blend; the score panel is computed once per run.
+    **_paper_rules_registry_entries(),
 
     # news_catalyst / regime_multiplier / forecast_alignment were briefly added
     # here as permanently-erroring "ungateable" stubs and removed again in the same
@@ -3912,6 +4262,19 @@ def _validate_single_strategy(
         )
 
         summary = report.to_summary_dict()
+        # paper_rules_* adapters attach their replay diagnostics (exposure,
+        # entries per day, regime flips, relabel rate, window results, the V1
+        # calibration grid) to the strategy_fn; they go into this run's
+        # summary and a side report next to the harness's JSON summary.
+        diagnostics = getattr(strategy_fn, "diagnostics", None)
+        if diagnostics:
+            summary["paper_rules_diagnostics"] = diagnostics
+            try:
+                from reporting.atomic_write import atomic_write_json
+
+                atomic_write_json(output_dir / f"{name}_paper_rules_diagnostics.json", diagnostics)
+            except Exception as exc:  # noqa: BLE001 -- side report only
+                logger.warning("paper_rules diagnostics write failed for %s: %s", name, exc)
         logger.info(
             "  %-32s deployable=%-5s  Sharpe=%s  PBO=%s  DSR=%s  MaxDD=%s",
             name,
@@ -4082,6 +4445,16 @@ def run_validations(
     )
 
     workers = int(max_workers) if max_workers is not None else 1
+    # One score panel (and one paper-rules simulation) per run, however many
+    # registry entries read it (signal_replay_balanced_blend +
+    # the seven paper_rules_* entries).
+    with signal_replay_panel_memo():
+        _run_strategy_workers(worker, strategies, workers, results)
+    return results
+
+
+def _run_strategy_workers(worker, strategies, workers, results) -> None:
+    """run_validations' sequential / thread-pool dispatch (unchanged logic)."""
     if workers > 1 and len(strategies) > 1:
         pool_size = min(workers, len(strategies))
         logger.info("Running parallel validation for %d strategies across %d workers …", len(strategies), pool_size)
@@ -4098,8 +4471,6 @@ def run_validations(
         for name in strategies:
             st_name, summary = worker(name)
             results[st_name] = summary
-
-    return results
 
 
 # =============================================================================

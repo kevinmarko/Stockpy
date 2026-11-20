@@ -7,6 +7,12 @@
 sector cap ranked by Kelly Target (not score), and a protective ATR stop. See
 `docs/RUNBOOK.md` §3.19. Not yet enabled or validated. The regime calibration (PR A) and the
 point-in-time replay (PR C) are separate.
+
+**Update (2026-11-20, PR C):** a point-in-time replay of the paper rules and the HMM gate now exists
+(`paper_rules_*` in `scripts/refresh_validations.py`; `validation/pit_hmm_regime.py`,
+`validation/paper_rules_replay.py`). Results are pending the real runs
+(`.claude/regime_adaptive_pr_c_pit_validation_task.md`); no live behavior changed.
+
 Any fix changes trading behavior (entry gating, scoring or exits), so it is feature-freeze work that
 needs the operator's explicit OK and an Implementation Plan first (`CLAUDE.md`, "Feature freeze").
 
