@@ -57,6 +57,7 @@ for its own side of this cross-reference.
 
 from __future__ import annotations
 
+import base64
 import logging
 import logging.handlers
 import os
@@ -156,6 +157,25 @@ def setup_logging(log_level: str = "INFO") -> None:
     )
 
 
+def ntfy_header_value(text: str) -> str:
+    """Make *text* safe to send as an ntfy HTTP header value (e.g. ``Title``).
+
+    ``http.client`` encodes every header value as Latin-1, so a title holding an
+    emoji or a character such as an em dash raised ``UnicodeEncodeError`` before
+    the request was sent, and the whole push was lost (2026-11-18: 56 dropped
+    alerts since 2026-11-16). Plain ASCII passes through unchanged. Anything
+    else is sent as an RFC 2047 encoded word (``=?UTF-8?B?<base64>?=``), which
+    ntfy decodes back to the original text (https://docs.ntfy.sh/publish/,
+    "Message title"). CR/LF become spaces: a header cannot span lines, and
+    ``http.client`` rejects one that tries.
+    """
+    flat = " ".join(str(text).splitlines()).strip()
+    if flat.isascii():
+        return flat
+    encoded = base64.b64encode(flat.encode("utf-8")).decode("ascii")
+    return f"=?UTF-8?B?{encoded}?="
+
+
 # ---------------------------------------------------------------------------
 # notify
 # ---------------------------------------------------------------------------
@@ -215,7 +235,7 @@ def notify(
         data=body,
         method="POST",
         headers={
-            "Title": title,
+            "Title": ntfy_header_value(title),
             "Priority": priority,
             "Content-Type": "text/plain; charset=utf-8",
         },

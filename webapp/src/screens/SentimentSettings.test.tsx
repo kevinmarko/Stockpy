@@ -149,7 +149,9 @@ describe("SentimentSettings screen", () => {
     await userEvent.type(input, "5");
     await userEvent.click(screen.getByRole("button", { name: /Save/ }));
     expect(await screen.findByTestId("rejected-Sentiment Ingestion Lookback Days")).toHaveTextContent(/out_of_range/);
-    expect(screen.getByRole("button", { name: /Save/ })).toBeEnabled();
+    // The Save button re-enables after the rejected response settles; assert it
+    // inside waitFor, not synchronously (raced under load: 1-in-11 standalone flake).
+    await waitFor(() => expect(screen.getByRole("button", { name: /Save/ })).toBeEnabled());
   });
 
   it("env_drift.detected renders a pending-write notice with the differing keys", async () => {

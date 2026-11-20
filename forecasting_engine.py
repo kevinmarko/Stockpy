@@ -48,7 +48,7 @@ import pandas as pd
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from sklearn.preprocessing import MinMaxScaler
-from typing import Dict, Any, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import Dict, Any, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 # No module-level warnings.filterwarnings("ignore") / logging.basicConfig():
 # importing this module used to silence EVERY warning process-wide and
@@ -115,11 +115,82 @@ SECTOR_FORECAST_CONFIGS_FROZEN: Dict[str, Dict[str, Any]] = {
 
 
 # Forecasting rebuild F3: the shadow naive-gated forecast's ledger name.
-from forecasting.forecast_tracker import MODEL_GATED_BLEND  # noqa: E402
+from forecasting.forecast_tracker import MODEL_CNN_LSTM, MODEL_GATED_BLEND  # noqa: E402
 
 # Drop reasons reported by apply_forecast_guards (forecasting rebuild F2).
 GUARD_REASON_INPUT_PRICE = "input_price"
 GUARD_REASON_CLAMP = "clamp"
+
+# Models kept out of the PUBLISHED blend (Forecast_{h}, the `blend` ledger
+# row) until the F3 naive gate admits them for that symbol and horizon --
+# regardless of FORECAST_NAIVE_GATE_ENABLED, which only decides whether the
+# gated forecast REPLACES the blend. CNN-LSTM is an unbounded MinMax-scaled
+# level model with no skill record: once #1210 let it train on live symbols it
+# produced e.g. PBF 60d $156 against a $61.58 close (2026-11-19), inside the
+# F2 clamp band, and moved Forecast_30 by ~3% -- the advisory's own trigger
+# size. It still trains and its raw rows are still recorded, so F3 can score
+# it and admit it once it beats naive. See
+# docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md.
+BLEND_REQUIRES_GATE_ADMISSION = frozenset({MODEL_CNN_LSTM})
+
+# Minimum number of daily log returns for the realized-sigma fallback of the
+# F2 clamp (realized_daily_log_sigma). Same order as the 20-day window the
+# GARCH estimator itself falls back to.
+REALIZED_SIGMA_MIN_RETURNS = 20
+
+
+def realized_daily_log_sigma(
+    closes: Optional[Union[pd.Series, np.ndarray, Sequence[float]]],
+    min_returns: int = REALIZED_SIGMA_MIN_RETURNS,
+    *,
+    origin: Optional[Union[int, pd.Timestamp]] = None,
+) -> Optional[float]:
+    """Sample standard deviation of daily log returns over ``closes`` up to
+    and including the forecast ``origin``.
+
+    The F2 clamp's fallback scale when no GARCH sigma exists (forecasting
+    rebuild F2 guard hole, 2026-11). ``origin`` is the last bar that may be
+    used: an integer position, or a timestamp label when ``closes`` is a
+    ``pd.Series`` (``closes.loc[:origin]``). Every bar after it is ignored,
+    so the result is lookahead-free even when later bars are passed
+    (``tests/test_forecasting_lookahead.py`` perturbs exactly those).
+    ``origin=None`` means the last bar of ``closes`` is the origin, which is
+    how ``generate_forecast`` calls it (its fit history ends at the origin by
+    definition). Non-finite and non-positive
+    closes are DROPPED (one bad bar must not switch the clamp off -- that
+    would fail open); the bars either side of a dropped one then form a
+    single multi-day return, which slightly overstates that one return's
+    daily variance (a wider, i.e. more permissive, clamp band for it), never
+    a fabricated value. Returns ``None`` -- never an invented sigma
+    (CONSTRAINT #4) -- only when fewer than ``min_returns`` valid log
+    returns remain or the std is degenerate (``< 1e-12``, the repo's
+    degenerate-std guard). Pure function, never raises.
+    """
+    try:
+        if closes is None:
+            return None
+        if origin is not None:
+            if isinstance(closes, pd.Series) and not isinstance(origin, (int, np.integer)):
+                closes = closes.loc[:origin]
+            else:
+                values = closes.to_numpy() if isinstance(closes, pd.Series) else closes
+                closes = np.asarray(values, dtype=float)[: int(origin) + 1]
+        arr = np.asarray(closes, dtype=float)
+        if arr.ndim != 1 or arr.size < 2:
+            return None
+        arr = arr[np.isfinite(arr) & (arr > 0)]
+        if arr.size < 2:
+            return None
+        rets = np.diff(np.log(arr))
+        rets = rets[np.isfinite(rets)]
+        if rets.size < max(int(min_returns), 2):
+            return None
+        sd = float(np.std(rets, ddof=1))
+        if not math.isfinite(sd) or sd < 1e-12:
+            return None
+        return sd
+    except Exception:  # pragma: no cover - defensive, pure math
+        return None
 
 
 def apply_forecast_guards(
@@ -146,8 +217,11 @@ def apply_forecast_guards(
        log-return vol (the caller converts the annualized GARCH vol with
        ``/ sqrt(252)``), so ``daily_sigma * sqrt(h)`` is the h-trading-day
        log-return standard deviation. Skipped when ``clamp_k <= 0`` or when
-       ``daily_sigma`` / ``last_close`` is missing; the caller passes
-       ``daily_sigma=None`` when no GARCH sigma exists, so a sigma is never
+       ``daily_sigma`` / ``last_close`` is missing. ``generate_forecast``
+       passes the GARCH daily sigma for the horizon, or -- when no GARCH
+       sigma exists -- the realized daily log-return sigma of the fit history
+       (:func:`realized_daily_log_sigma`, so the clamp fails closed), or
+       ``None`` only when even that is unmeasurable. A sigma is never
        invented here.
 
     A dropped model is removed, never replaced with a made-up value. The
@@ -262,9 +336,14 @@ class ForecastingEngine:
         pop. Keys: ``dropped_clamp``, ``dropped_input_price`` (model drops,
         counted per symbol x horizon x model), ``all_dropped_horizons``
         (symbol x horizon with no surviving model), ``sigma_unavailable``
-        (symbols the clamp was skipped for, no GARCH sigma),
-        ``no_reference_close`` (symbols with no price history to check
-        against). F3 naive gate: ``gate_admitted_horizons`` /
+        (symbols the clamp was skipped for: no GARCH sigma and no
+        measurable realized sigma), ``sigma_realized_fallback`` (symbols
+        clamped against the realized daily sigma because no GARCH sigma
+        existed), ``no_reference_close`` (symbols with no price history to
+        check against), ``blend_excluded_cnn_lstm`` (symbol x horizon where
+        CNN-LSTM produced a forecast but was kept out of the published blend
+        because the F3 gate had not admitted it). F3 naive gate:
+        ``gate_admitted_horizons`` /
         ``gate_naive_horizons`` (symbol x horizon where the gate admitted a
         model / fell back to naive; counted in shadow mode too) and
         ``gate_stats_unavailable`` (the ledger read failed)."""
@@ -1524,10 +1603,29 @@ class ForecastingEngine:
         Returns
         -------
         float
-            Blended forecast price.
+            Blended forecast price. :meth:`_blend_with_skill_detail` returns
+            the same price plus the models that carried weight.
+        """
+        return ForecastingEngine._blend_with_skill_detail(
+            model_forecasts, skill_weights, preferred_model, current_price,
+        )[0]
+
+    @staticmethod
+    def _blend_with_skill_detail(
+        model_forecasts: Dict[str, float],
+        skill_weights: Dict[str, float],
+        preferred_model: str,
+        current_price: float,
+    ) -> Tuple[float, Tuple[str, ...]]:
+        """:meth:`_blend_with_skill` plus the blend's composition: the sorted
+        names of the models that carried a non-zero weight in the returned
+        price (``()`` when the price is the ``current_price`` fallback). The
+        arithmetic is exactly ``_blend_with_skill``'s. The composition is
+        recorded on the ``blend`` ledger row (``blend_models``) so F3
+        statistics can tell blends of different model sets apart.
         """
         if not model_forecasts:
-            return current_price  # no models produced output; never return float('nan')
+            return current_price, ()  # no models produced output; never return float('nan')
 
         # Skill-weighted blend: restrict to models in both dicts
         if skill_weights:
@@ -1539,7 +1637,8 @@ class ForecastingEngine:
             if active:
                 total = sum(active.values())
                 if total > 0:
-                    return sum(model_forecasts[name] * (w / total) for name, w in active.items())
+                    price = sum(model_forecasts[name] * (w / total) for name, w in active.items())
+                    return price, tuple(sorted(n for n, w in active.items() if w > 0))
                 # Degenerate: all weights zero → fall through to static logic
 
         # Static sector-preference fallback (original logic)
@@ -1553,8 +1652,10 @@ class ForecastingEngine:
         # Compute the original static blend result into `base` (unchanged weights).
         if preferred_model == "HW" and hw_price > 0:
             base = hw_price
+            used = ["holt_winters"]
         elif preferred_model == "ARIMA" and arima_price > 0:
             base = arima_price
+            used = ["arima"]
         # General static blend (mirrors original hardcoded weights)
         elif lstm_price > 0.0:
             # Forecasting rebuild F2: Monte Carlo can now be missing here (the
@@ -1566,26 +1667,39 @@ class ForecastingEngine:
             if arima_price > 0:
                 if mc_price > 0:
                     base = lstm_price * 0.4 + arima_price * 0.2 + mc_price * 0.4
+                    used = ["cnn_lstm", "arima", "monte_carlo"]
                 else:
                     base = (lstm_price * 0.4 + arima_price * 0.2) / 0.6
+                    used = ["cnn_lstm", "arima"]
             else:
                 if mc_price > 0:
                     base = lstm_price * 0.5 + mc_price * 0.5
+                    used = ["cnn_lstm", "monte_carlo"]
                 else:
                     base = lstm_price
+                    used = ["cnn_lstm"]
         elif arima_price > 0 and mc_price > 0:
+            # Also the static blend whenever CNN-LSTM is absent, including when
+            # generate_forecast keeps it out because the F3 naive gate has not
+            # admitted it (BLEND_REQUIRES_GATE_ADMISSION): exactly what was
+            # published before #1210 let CNN-LSTM train on live symbols.
             base = arima_price * 0.4 + mc_price * 0.6
+            used = ["arima", "monte_carlo"]
         elif arima_price > 0 or mc_price > 0:
             base = arima_price if arima_price > 0 else mc_price
+            used = ["arima" if arima_price > 0 else "monte_carlo"]
         elif hw_price > 0:
             # F2: ARIMA and MC both dropped; Holt-Winters is the survivor.
             # Pre-F2 this branch was unreachable (MC always produced output).
             base = hw_price
+            used = ["holt_winters"]
         elif model_forecasts.get("prophet", 0.0) > 0:
             # F2: only Prophet survived; the overlay below then returns it.
             base = model_forecasts["prophet"]
+            used = ["prophet"]
         else:
             base = current_price
+            used = []
 
         # Prophet overlay: fold the Prophet 30-day forecast into the static blend.
         # When prophet is absent (0/missing), `base` is byte-identical to the
@@ -1595,7 +1709,11 @@ class ForecastingEngine:
             w = float(getattr(_settings, "FORECAST_PROPHET_WEIGHT", 0.25))
             w = min(max(w, 0.0), 1.0)
             base = base * (1.0 - w) + prophet_price * w
-        return base
+            if w >= 1.0:
+                used = ["prophet"]
+            elif w > 0:
+                used.append("prophet")
+        return base, tuple(sorted(set(used)))
 
     def _estimate_daily_sigma(self, history_df, fallback_daily_sigma: float,
                               precomputed_garch_annual_vol: Optional[float] = None) -> float:
@@ -1871,8 +1989,8 @@ class ForecastingEngine:
             # from current_price (the row's price), which is the one anchor
             # that can disagree with the history -- the 2026-08-14 class of
             # bug. The clamp's sigma is the GARCH daily sigma for the horizon,
-            # or None (clamp skipped) when only the historical-stdev fallback
-            # exists.
+            # or the realized daily sigma of the fit history when no GARCH
+            # sigma exists (clamp_sigma_by_horizon below).
             last_close: Optional[float] = None
             if len(close_prices) > 0:
                 last_close = float(close_prices[-1])
@@ -1893,8 +2011,35 @@ class ForecastingEngine:
             from settings import settings as _guard_settings
             clamp_k = float(getattr(_guard_settings, "FORECAST_CLAMP_SIGMA_K", 4.0) or 0.0)
             input_tol = float(getattr(_guard_settings, "FORECAST_INPUT_PRICE_TOLERANCE", 0.05) or 0.0)
-            if clamp_k > 0 and not sigma_from_garch:
-                self._bump_guard_stat("sigma_unavailable")
+            # The clamp's daily sigma per horizon. GARCH when it exists. When
+            # it does not (FORECAST_USE_GARCH_SIGMA off, < 22 bars, a failed
+            # fit), the clamp used to be SKIPPED, so an exploding model went
+            # straight into the blend. It now falls back to the realized
+            # daily log-return sigma of the same fit history (bars up to the
+            # origin only: lookahead-free), so the guard fails closed. Only
+            # when even that is unmeasurable (< 20 returns, degenerate) is
+            # the clamp skipped -- a sigma is never invented.
+            clamp_sigma_by_horizon: Optional[Dict[int, float]] = None
+            if sigma_from_garch:
+                clamp_sigma_by_horizon = mc_sigma_by_horizon
+            elif clamp_k > 0:
+                if len(close_prices) > 0:
+                    _sigma_closes = close_prices
+                elif history_df is not None and 'Close' in history_df:
+                    _sigma_closes = history_df['Close'].to_numpy(dtype=float)
+                else:
+                    _sigma_closes = None
+                # origin = the last bar of the fit history (explicit, so the
+                # lookahead contract is visible at the call site).
+                realized_sigma = realized_daily_log_sigma(
+                    _sigma_closes,
+                    origin=(len(_sigma_closes) - 1) if _sigma_closes is not None else None,
+                )
+                if realized_sigma is not None:
+                    clamp_sigma_by_horizon = {h: realized_sigma for h in needed_horizons}
+                    self._bump_guard_stat("sigma_realized_fallback")
+                else:
+                    self._bump_guard_stat("sigma_unavailable")
             if input_tol > 0 and last_close is None:
                 self._bump_guard_stat("no_reference_close")
 
@@ -2021,7 +2166,7 @@ class ForecastingEngine:
                     raw_model_forecasts,
                     guard_anchors,
                     last_close,
-                    mc_sigma_by_horizon[h] if sigma_from_garch else None,
+                    clamp_sigma_by_horizon[h] if clamp_sigma_by_horizon is not None else None,
                     h,
                     clamp_k,
                     input_tol,
@@ -2063,15 +2208,38 @@ class ForecastingEngine:
                     except Exception as _exc:
                         logger.debug("ForecastTracker.get_skill_weights skipped for %s h=%d: %s", symbol, h, _exc)
 
-                # Blend using skill weights (falls back to static blend when skill_weights={})
-                blended = self._blend_with_skill(model_forecasts, skill_weights, preferred_model, current_price)
-
                 # Forecasting rebuild F3: the naive-gated forecast, computed
-                # next to the live blend from the SAME guarded model outputs.
+                # from the SAME guarded model outputs as the live blend below.
                 # gated_price stays None when the gate is not evaluated (no
                 # tracker). See _naive_gated_forecast.
                 gated_price, gate_decision, gate_trusted = self._naive_gated_forecast(
                     gate_stats, h, model_forecasts, current_price, gate,
+                )
+
+                # Published-blend inputs: the guarded models minus any model
+                # that must earn its place first (BLEND_REQUIRES_GATE_ADMISSION,
+                # i.e. CNN-LSTM) and that the F3 gate did not admit for this
+                # symbol and horizon. Applied in BOTH flag states: the flag only
+                # decides whether the gated forecast replaces the blend. No
+                # gate evaluation (no tracker), an untrusted stats read, or a
+                # rejection all mean "not admitted" (fail closed). The blend
+                # then renormalizes over the survivors (skill path) or takes
+                # its defined no-CNN static weights; raw rows are still
+                # recorded below so F3 keeps scoring the excluded model.
+                admitted_now = (
+                    set(gate_decision.get("admitted", ()))
+                    if gate_decision is not None and gate_trusted else set()
+                )
+                blend_inputs: Dict[str, float] = {
+                    n: v for n, v in model_forecasts.items()
+                    if n not in BLEND_REQUIRES_GATE_ADMISSION or n in admitted_now
+                }
+                for _excluded in set(model_forecasts) - set(blend_inputs):
+                    self._bump_guard_stat(f"blend_excluded_{_excluded}")
+
+                # Blend using skill weights (falls back to static blend when skill_weights={})
+                blended, blend_composition = self._blend_with_skill_detail(
+                    blend_inputs, skill_weights, preferred_model, current_price,
                 )
                 published = blended
                 gate_fell_back = False
@@ -2100,14 +2268,20 @@ class ForecastingEngine:
                     recordable_forecasts["naive"] = current_price
                 # The PUBLISHED blend (Forecast_{h}) rides along the same way
                 # (forecasting rebuild F1) so the number decisions actually use
-                # is scored. Only a REAL blend: when model_forecasts is empty,
+                # is scored. Only a REAL blend: when blend_inputs is empty,
                 # `blended` is just current_price (the Is_Fallback case) and
                 # recording it would score naive under another name. Same
                 # COPY-only rule as naive: "blend" never enters model_forecasts,
                 # and ForecastTracker.compute_skill_weights_from_stats drops it
                 # (NON_BLEND_MODEL_NAMES) so it can never become a blend input.
-                if model_forecasts and blended is not None and math.isfinite(blended) and blended > 0:
+                # Its row carries `blend_models`, the models that carried
+                # weight, so F3 statistics can split blends of different
+                # model sets (e.g. the 2026-11-19..20 rows that included the
+                # unadmitted CNN-LSTM; older rows stay NULL).
+                blend_meta = None
+                if blend_inputs and blended is not None and math.isfinite(blended) and blended > 0:
                     recordable_forecasts["blend"] = float(blended)
+                    blend_meta = {"blend": blend_composition}
                 # F3 shadow row. `blend` above stays the UNGATED blend in both
                 # flag states (so the side-by-side keeps comparing the same two
                 # things after the flip); `gated_blend` is the gated forecast,
@@ -2127,6 +2301,8 @@ class ForecastingEngine:
                         record_kwargs: Dict[str, Any] = {}
                         if gate_meta is not None:
                             record_kwargs["gate_meta"] = gate_meta
+                        if blend_meta is not None:
+                            record_kwargs["blend_meta"] = blend_meta
                         self._tracker.record_forecasts(
                             symbol, h, recordable_forecasts, now_utc,
                             model_bounds={"monte_carlo": (mc_lo, mc_hi)} if "monte_carlo" in recordable_forecasts else None,
@@ -2140,7 +2316,7 @@ class ForecastingEngine:
                 # which case it is the gated forecast (F3).
                 results[f'Forecast_{h}'] = published
 
-                # Disclosure flag (CONSTRAINT #4): when model_forecasts is
+                # Disclosure flag (CONSTRAINT #4): when blend_inputs is
                 # empty, _blend_with_skill's ONLY remaining option is to hand
                 # back current_price verbatim -- a real, observed number
                 # (deliberately NOT NaN; see _blend_with_skill's docstring
@@ -2158,7 +2334,10 @@ class ForecastingEngine:
                 # (True/False), never conditionally omitted, matching this
                 # repo's other *_is_fallback disclosure fields (e.g.
                 # api/data_api.py's default_tickers_is_fallback).
-                results[f'Forecast_{h}_Is_Fallback'] = not bool(model_forecasts)
+                # blend_inputs, not model_forecasts: when the only survivor
+                # is a model kept out of the blend (an unadmitted CNN-LSTM),
+                # the published value is current_price too.
+                results[f'Forecast_{h}_Is_Fallback'] = not bool(blend_inputs)
                 # F3, flag ON only (so flag-off output keeps exactly its
                 # pre-F3 key set): when the gate admitted nothing, the
                 # published value is naive (the price at forecast time). That
@@ -2206,7 +2385,7 @@ class ForecastingEngine:
                     t_raw["monte_carlo"] = t_mc
                 t_guarded, _t_drops = apply_forecast_guards(
                     t_raw, guard_anchors, last_close,
-                    mc_sigma_by_horizon[target_days] if sigma_from_garch else None,
+                    clamp_sigma_by_horizon[target_days] if clamp_sigma_by_horizon is not None else None,
                     target_days, clamp_k, input_tol,
                 )
                 _publish_primary(t_guarded, t_lo, t_hi)
