@@ -118,6 +118,13 @@ def client_settings(monkeypatch, api_key, tmp_path):
         "data.fmp_client._fmp_throttle_state_path_override",
         tmp_path / "fmp.state",
     )
+    # The plan-skip record now also feeds a log level (ERROR first time, INFO
+    # when already recorded), so a record left by an earlier test in the
+    # session-wide OUTPUT_DIR must not leak into this one.
+    monkeypatch.setattr(
+        "data.fmp_client._fmp_plan_skips_path_override",
+        tmp_path / "fmp_plan_skips.json",
+    )
     return settings
 
 
@@ -377,6 +384,33 @@ class TestRetryAndBackoff:
                 with pytest.raises(FMPUnavailable):
                     _fmp_get("quote", {"symbol": "NOTATICKER"})
         assert get.call_count == 4  # every one actually issued, nothing skipped
+
+    def test_404_marks_only_repeats_for_the_log_once_contract(self, clock, client_settings):
+        """First 404 on an endpoint is `repeat=False`; later ones `repeat=True`
+        so a caller can log them at DEBUG. Still an FMPUnavailable, still
+        issued every time (no latch)."""
+        from data.fmp_client import FMPNotFound
+
+        with patch("data.fmp_client.requests.get", return_value=_resp(404)) as get:
+            with pytest.raises(FMPNotFound) as first:
+                _fmp_get("peers", {"symbol": "AAA"})
+            with pytest.raises(FMPNotFound) as second:
+                _fmp_get("peers", {"symbol": "BBB"})
+            with pytest.raises(FMPNotFound) as other:
+                _fmp_get("economic-calendar-x", {})
+        assert first.value.repeat is False
+        assert second.value.repeat is True
+        assert other.value.repeat is False  # per ENDPOINT
+        assert isinstance(first.value, FMPUnavailable)
+        assert get.call_count == 3
+
+    def test_economic_calendar_wrapper_uses_the_working_stable_path(self, clock, client_settings):
+        from data.fmp_client import economics_calendar
+
+        with patch("data.fmp_client.requests.get", return_value=_resp(200)) as get:
+            economics_calendar("2026-11-20", "2026-11-27")
+        called = get.call_args.args[0] if get.call_args.args else get.call_args.kwargs["url"]
+        assert called.rstrip("/").endswith("/economic-calendar")
 
     def test_transport_error_is_not_retried(self, clock, client_settings):
         """An immediate retry of a read timeout just times out again at full
@@ -770,6 +804,32 @@ class TestPlanSkipPersistence:
         assert latch["first_latched_at"] == latch["last_latched_at"]
         # no temp files left behind
         assert [p.name for p in skips_file.parent.iterdir()] == ["fmp_plan_skips.json"]
+
+    def test_first_latch_logs_error_later_process_logs_info(self, clock, client_settings,
+                                                            skips_file, caplog):
+        """The record only picks the log LEVEL: a restart that finds the endpoint
+        already recorded logs INFO, yet still latches and still skips the call."""
+        import logging
+        from data import fmp_client
+
+        with caplog.at_level(logging.INFO, logger="data.fmp_client"):
+            with patch("data.fmp_client.requests.get", return_value=self._restricted_402()):
+                with pytest.raises(FMPUnavailable):
+                    _fmp_get("batch-quote", {"symbols": "AAPL"})
+        recs = [r for r in caplog.records if "not available on this account" in r.getMessage()]
+        assert [r.levelno for r in recs] == [logging.ERROR]
+
+        # "New process": in-memory latch cleared, record file kept.
+        fmp_client._fmp_dead_endpoints.clear()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="data.fmp_client"):
+            with patch("data.fmp_client.requests.get", return_value=self._restricted_402()) as get:
+                with pytest.raises(FMPUnavailable):
+                    _fmp_get("batch-quote", {"symbols": "AAPL"})
+            assert get.call_count == 1  # the file did NOT skip the request
+            assert fmp_client.is_endpoint_out_of_plan("batch-quote")
+        recs = [r for r in caplog.records if "not available on this account" in r.getMessage()]
+        assert [r.levelno for r in recs] == [logging.INFO]
 
     def test_another_process_latch_is_kept_not_overwritten(self, clock, client_settings,
                                                            skips_file):

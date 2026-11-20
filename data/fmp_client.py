@@ -146,6 +146,8 @@ _fmp_auth_error_logged: bool = False
 # while serving the annual statements), and one refused variant must not
 # latch the others. A bare-path key still covers every variant.
 _fmp_dead_endpoints: set[str] = set()
+# Endpoint paths that already answered 404 in this process (log-once).
+_fmp_not_found_paths: set[str] = set()
 
 # Request parameters FMP is known to restrict per plan independently of the
 # path. Only these become part of the latch key; symbol/limit/date never do
@@ -212,6 +214,20 @@ class FMPUnavailable(Exception):
     CONSTRAINT #6: callers convert this to ``{}`` / ``[]`` / ``NaN``. It never
     escapes into the pipeline.
     """
+
+
+class FMPNotFound(FMPUnavailable):
+    """HTTP 404 from FMP (bad symbol / bad query / wrong path).
+
+    ``repeat`` is True from the second 404 on the same endpoint in this
+    process, so a caller that logs the failure can drop it to DEBUG instead of
+    repeating the same line every cycle. Still an ``FMPUnavailable``: every
+    existing handler degrades exactly as before.
+    """
+
+    def __init__(self, message: str, repeat: bool = False) -> None:
+        super().__init__(message)
+        self.repeat = repeat
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +304,7 @@ def reset_fmp_rate_limiter() -> None:
     with _fmp_state_lock:
         _fmp_auth_error_logged = False
         _fmp_dead_endpoints.clear()
+        _fmp_not_found_paths.clear()
         _fmp_call_stats.clear()
 
 
@@ -548,9 +565,28 @@ def _persist_plan_skip(path: str, reason: str) -> None:
         logger.debug("FMP plan-skip record not written (non-critical): %s", exc)
 
 
+def _plan_skip_already_recorded(path: str) -> bool:
+    """True when ``fmp_plan_skips.json`` already records ``path``.
+
+    Log-level input ONLY: the record never skips a request (a plan can change
+    between restarts, so each process still learns the answer itself). Never
+    raises; an unreadable or absent file is simply "not recorded".
+    """
+    try:
+        target = _fmp_plan_skips_path()
+        if target is None:
+            return False
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        endpoints = loaded.get("endpoints") if isinstance(loaded, dict) else None
+        return isinstance(endpoints, dict) and path in endpoints
+    except Exception:  # noqa: BLE001 -- observability only
+        return False
+
+
 def _mark_endpoint_dead(path: str, reason: str) -> None:
     """Latch ``path`` as unavailable for the remainder of the process, logging
-    an ERROR exactly once for it, and record it in ``fmp_plan_skips.json``.
+    an ERROR exactly once for it (INFO when `fmp_plan_skips.json` already records
+    it from an earlier process; the file never skips a request), and record it in ``fmp_plan_skips.json``.
 
     Per ENDPOINT, not globally: Starter serves ``/quote`` perfectly well while
     refusing Form 13F, and one refusal must not disable the feeds that work.
@@ -559,8 +595,11 @@ def _mark_endpoint_dead(path: str, reason: str) -> None:
         if path in _fmp_dead_endpoints:
             return
         _fmp_dead_endpoints.add(path)
+    # Read BEFORE persisting, or this process's own write would always match.
+    known = _plan_skip_already_recorded(path)
     _persist_plan_skip(path, reason)
-    logger.error(
+    logger.log(
+        logging.INFO if known else logging.ERROR,
         "FMP endpoint '%s' is not available on this account's plan (%s). "
         "It is now skipped for the rest of this process — a plan entitlement "
         "does not change mid-run. Every consumer of it degrades to NaN/empty "
@@ -717,7 +756,10 @@ def _fmp_get(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
             # A bad symbol / bad query, not an unhealthy host. No retry, no
             # breaker, no endpoint latch — the NEXT symbol may be fine.
             _bump(path, "failures")
-            raise FMPUnavailable(f"FMP returned HTTP 404 for '{path}'.")
+            with _fmp_state_lock:
+                repeat = path in _fmp_not_found_paths
+                _fmp_not_found_paths.add(path)
+            raise FMPNotFound(f"FMP returned HTTP 404 for '{path}'.", repeat=repeat)
 
         try:
             payload = resp.json()
@@ -1258,13 +1300,13 @@ def financial_scores(symbol: str) -> Any:
 
 
 def economics_calendar(from_date: Optional[str] = None, to_date: Optional[str] = None) -> Any:
-    """Macroeconomic events calendar (``/economics-calendar``)."""
+    """Macroeconomic events calendar (``/economic-calendar``)."""
     params: Dict[str, Any] = {}
     if from_date:
         params["from"] = from_date
     if to_date:
         params["to"] = to_date
-    return _fmp_get("economics-calendar", params)
+    return _fmp_get("economic-calendar", params)
 
 
 

@@ -71,6 +71,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -887,9 +888,16 @@ def load_env_watchlist(watchlist_file: str) -> List[str]:
     rejected: List[str] = []
 
     env_val = settings.WATCHLIST.strip()
+    # python-dotenv keeps an inline comment: ``WATCHLIST=   # note`` arrives as
+    # the literal "# note". A value that starts with "#" is a blank list (no
+    # warning -- it is the documented placeholder, not a bad ticker). A token
+    # with a trailing " # note" loses the note below; a bare "#..." token
+    # elsewhere in the list is still rejected loudly by _is_plausible_ticker.
+    if env_val.startswith("#"):
+        env_val = ""
     if env_val:
         for t in env_val.split(","):
-            t = t.strip().upper()
+            t = re.split(r"\s#", t, maxsplit=1)[0].strip().upper()
             if not t:
                 continue
             if _is_plausible_ticker(t):

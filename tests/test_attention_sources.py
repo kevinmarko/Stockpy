@@ -21,6 +21,7 @@ from data.attention_sources import (
     compute_attention_score,
     compute_attention_scores_for_universe,
     resolve_article_title,
+    _strip_legal_suffix,
 )
 from settings import settings
 
@@ -442,3 +443,75 @@ def test_module_cites_da_engelberg_gao():
     assert "2011" in mod.__doc__
     assert "pytrends" in mod.__doc__.lower()
     assert "archived" in mod.__doc__.lower()
+
+
+# ---------------------------------------------------------------------------
+# Legal-suffix candidate + 429 throttle/backoff
+# ---------------------------------------------------------------------------
+
+class TestLegalSuffixCandidate:
+    def test_medallion_financial_corp_gets_a_stripped_fallback(self):
+        assert resolve_article_title("MFIN", "Medallion Financial Corp.") == [
+            "MFIN", "Medallion Financial Corp.", "Medallion Financial",
+        ]
+
+    def test_stripped_candidate_is_last_never_before_the_full_name(self):
+        got = resolve_article_title("X", "Walt Disney Co")
+        assert got.index("Walt Disney Co") < got.index("Walt Disney")
+
+    def test_single_word_remainder_is_not_added(self):
+        # "Apple" is the fruit: a wrong article would be a fabricated signal.
+        assert resolve_article_title("AAPL", "Apple Inc.") == ["AAPL", "Apple Inc."]
+
+    def test_multiple_suffixes_and_no_suffix(self):
+        assert _strip_legal_suffix("Foo Bar Co., Ltd.") == "Foo Bar"
+        assert _strip_legal_suffix("Berkshire Hathaway") == "Berkshire Hathaway"
+        assert resolve_article_title("B", "Berkshire Hathaway") == ["B", "Berkshire Hathaway"]
+
+
+class TestWikipedia429Backoff:
+    @staticmethod
+    def _resp(status, headers=None, payload=None):
+        r = MagicMock()
+        r.status_code = status
+        r.headers = headers or {}
+        if status >= 400:
+            r.raise_for_status.side_effect = RuntimeError(f"HTTP {status}")
+        else:
+            r.raise_for_status = MagicMock()
+        r.json.return_value = payload or {"items": [{"timestamp": "2026070100", "views": 10}]}
+        return r
+
+    def test_429_then_success_honors_retry_after_and_uses_timeout(self):
+        seq = [self._resp(429, {"Retry-After": "7"}), self._resp(200)]
+        with patch("data.attention_sources.requests.get", side_effect=seq) as get, \
+             patch("data.attention_sources.time.sleep") as sleep:
+            series = WikipediaPageviewsSource().fetch_daily_series("Medallion Financial", 30)
+        assert series == {"2026-07-01": 10.0}
+        assert get.call_count == 2
+        assert all(c.kwargs.get("timeout") for c in get.call_args_list)
+        assert 7.0 in [c.args[0] for c in sleep.call_args_list]
+
+    def test_persistent_429_is_bounded_and_degrades_to_none(self):
+        from data import attention_sources as a
+
+        with patch("data.attention_sources.requests.get",
+                   return_value=self._resp(429, {"Retry-After": "9999"})) as get, \
+             patch("data.attention_sources.time.sleep") as sleep:
+            assert WikipediaPageviewsSource().fetch_daily_series("AAPL", 30) is None
+        assert get.call_count == a._WIKI_MAX_429_RETRIES + 1
+        waits = [c.args[0] for c in sleep.call_args_list]
+        assert max(waits) <= a._WIKI_MAX_RETRY_WAIT_SECONDS
+
+    def test_unparseable_retry_after_falls_back_to_backoff(self):
+        from data import attention_sources as a
+
+        assert a._wiki_retry_wait(self._resp(429, {"Retry-After": "soon"}), 1) == \
+            a._WIKI_DEFAULT_429_BACKOFF_SECONDS * 2
+
+    def test_non_429_error_is_not_retried(self):
+        with patch("data.attention_sources.requests.get",
+                   return_value=self._resp(404)) as get, \
+             patch("data.attention_sources.time.sleep"):
+            assert WikipediaPageviewsSource().fetch_daily_series("NOPE", 30) is None
+        assert get.call_count == 1

@@ -643,7 +643,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:80",
+        "site": "data/trends_store.py:93",
         "via": []
       },
       {
@@ -843,7 +843,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:84",
+        "site": "data/trends_store.py:97",
         "via": []
       },
       {
@@ -852,7 +852,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:86",
+        "site": "data/trends_store.py:99",
         "via": []
       },
       {
@@ -1106,7 +1106,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:84",
+        "site": "data/trends_store.py:97",
         "via": []
       },
       {
@@ -1115,7 +1115,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:86",
+        "site": "data/trends_store.py:99",
         "via": []
       },
       {
@@ -1733,7 +1733,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "data/portfolio_sync.py:94",
+        "site": "data/portfolio_sync.py:95",
         "via": []
       },
       {
@@ -1996,7 +1996,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:84",
+        "site": "data/trends_store.py:97",
         "via": []
       },
       {
@@ -2446,7 +2446,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:1750",
+        "site": "data/sentiment_sources.py:1761",
         "via": []
       }
     ],
@@ -2457,9 +2457,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1720",
+        "site": "data/sentiment_sources.py:1731",
         "via": [
-          1709
+          1720
         ]
       }
     ],
