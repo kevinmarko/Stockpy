@@ -69,7 +69,6 @@ def _make_daemon_ctx():
         started_at=datetime.now(),
         watchlist_file="watchlist.txt",
         fetch_account_snapshot_fn=lambda *a, **kw: None,
-        build_universe_fn=lambda *a: [],
         build_macro_dto_fn=lambda: None,
         get_provider_fn=lambda: None,
         fetch_bars_fn=lambda *a: {},
