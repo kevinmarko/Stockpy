@@ -18,6 +18,7 @@ loader or a temp ``price_bars`` table.
 from __future__ import annotations
 
 import hashlib
+import gc
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -68,6 +69,16 @@ def _digest(db) -> str:
     return hashlib.sha256(Path(db).read_bytes()).hexdigest()
 
 
+def _settle(db) -> None:
+    """Fold any pending WAL pages into the main file before the "before"
+    digest. Otherwise a tracker connection closed later by the garbage
+    collector checkpoints them mid-test and changes the file's bytes with no
+    logical write (a flake seen under xdist)."""
+    gc.collect()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
 class TestDepartedSymbolScoring:
     def test_departed_symbol_scored_from_stored_bars_on_write(self, tmp_path):
         db = _ledger(tmp_path)
@@ -111,6 +122,7 @@ class TestDryRunWritesNothing:
         db = _ledger(tmp_path)
         ForecastTracker(db_path=db).record_forecasts("GONE", 10, {MODEL_ARIMA: 0.5, MODEL_NAIVE: 0.4}, MADE)
         ForecastTracker(db_path=db).record_forecasts("OK", 10, {MODEL_ARIMA: 50.0, MODEL_NAIVE: 50.0}, MADE)
+        _settle(db)
         before = _digest(db)
         rep = spf.run(db, as_of=AS_OF, bars_loader=_loader({
             "OK": _bars([("2026-10-01", 50.0), ("2026-10-15", 51.0)]),
