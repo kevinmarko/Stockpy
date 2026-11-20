@@ -604,7 +604,15 @@ class MacroEconomicDTO(BaseDTO):
                  hmm_data_as_of: Optional[str] = None,
                  macro_data_as_of: Optional[Dict[str, Optional[str]]] = None):
         self.date = date if date is not None else datetime.now()
-        self.sahm_rule_indicator = sahm_rule_indicator
+        # Coerced like its siblings (it used to be assigned raw, so None made
+        # killSwitch/market_regime raise TypeError). A missing or non-finite
+        # Sahm is NaN, never a benign 0.0, and forces data_unavailable below
+        # so the macro gate fails CLOSED (a NaN would otherwise compare as
+        # "below every threshold" -- fail open).
+        self.sahm_rule_indicator: float = self._to_float(sahm_rule_indicator, float("nan"))
+        if not math.isfinite(self.sahm_rule_indicator):
+            self.sahm_rule_indicator = float("nan")
+            data_unavailable = True
         self.yield_curve: float = self._to_float(yield_curve_10y_2y) # Yield spread (Negative = Inverted)
         self.credit_spread: float = self._to_float(high_yield_oas)   # High-Yield OAS (Risk Indicator)
         self.inflation: float = self._to_float(inflation_rate)

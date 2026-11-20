@@ -5243,6 +5243,41 @@ class Settings(BaseSettings):
         )
     )
 
+    @field_validator("*", mode="before")
+    @classmethod
+    def _env_inline_comment_is_unset(cls, value, info: ValidationInfo):
+        """Treat a value that is only a ``#`` comment as unset (field default).
+
+        python-dotenv parses ``KEY=      # description`` as the value
+        ``'# description'`` (the whitespace before ``#`` is eaten by the ``=``
+        rule, so its inline-comment strip never fires). Without this guard
+        that comment text became the setting -- a garbage alert channel or
+        API id, or a ValidationError for a numeric key that crashed
+        ``Settings()`` at import. See
+        docs/known_issues/watchlist_env_inline_comment_hang.md.
+
+        A comment here is a stripped string that starts with a run of ``#``
+        followed by whitespace or the end of the string. ``#`` later in a
+        value (a URL fragment) is a value, and so is a token that merely
+        starts with ``#`` with no whitespace after it (a secret may), so
+        neither is touched. Declared after every other field validator so,
+        as a ``before`` validator, it runs first. The WARNING names the key
+        only, never the value (it may sit on a secret's line).
+        """
+        if not isinstance(value, str) or not re.match(r"#+(?:\s|$)", value.strip()):
+            return value
+        field_name = info.field_name or "?"
+        field = cls.model_fields.get(field_name)
+        if field is None or field.is_required():
+            return value
+        logger.warning(
+            "Setting %s holds only an inline '#' comment (a `KEY=   # note` line in "
+            ".env or the environment); treating it as unset and using the field "
+            "default. Put the comment on its own line above the key.",
+            field_name,
+        )
+        return field.get_default(call_default_factory=True)
+
     @model_validator(mode="after")
     def _derive_local_data_root_paths(self) -> "Settings":
         """Fill in OUTPUT_DIR and OUTPUT_DIR-relative cache paths from

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "84ff784faa0e454de1009326bd283bf7a8ca34b0",
+    "git_commit": "b788214acb737dae94b4a30ce31d03ed432e3cec",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3261,8 +3261,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 317,
-      "distinct_fields": 180,
+      "total_reads": 321,
+      "distinct_fields": 181,
       "counts": {
         "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
@@ -3294,6 +3294,7 @@
         "HMM_INFLATION_FEATURE_ENABLED": 3,
         "MCP_DATABASE_URL_RO": 3,
         "OUTPUT_DIR": 3,
+        "PAPER_FILL_MAX_QUOTE_AGE_SECONDS": 3,
         "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": 3,
         "RAG_PORTFOLIO_CONTEXT_ENABLED": 3,
         "AI_CHAT_DEFAULT_PROVIDER": 2,
@@ -3315,6 +3316,7 @@
         "META_LABEL_MIN_CONFIDENCE": 2,
         "OPAL_RESEARCH_PROVIDER": 2,
         "OPTIONS_RISK_FREE_RATE": 2,
+        "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED": 2,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 2,
         "SENTIMENT_LLM_VERIFICATION_ENABLED": 2,
         "SNAPSHOT_CONVICTION_DELTA_THRESHOLD": 2,
@@ -3410,6 +3412,7 @@
         "LOCAL_DATA_ROOT": 1,
         "LOCAL_LLM_API_KEY": 1,
         "MARKET_DATA_LATENCY_TRACKING_ENABLED": 1,
+        "MARKET_DATA_QUOTE_TTL_SECONDS": 1,
         "MAX_PORTFOLIO_GROSS": 1,
         "META_LABELING_BACKFILL_DEFAULT_HORIZON_DAYS": 1,
         "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS": 1,
@@ -3418,8 +3421,6 @@
         "OPAL_RESEARCH_MODEL": 1,
         "OPAL_RESEARCH_TIMEOUT_SECONDS": 1,
         "ORCHESTRATOR_API_PORT": 1,
-        "PAPER_FILL_MAX_QUOTE_AGE_SECONDS": 1,
-        "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED": 1,
         "PAPER_OPTION_MARK_CACHE_SECONDS": 1,
         "PAPER_PIPELINE_ATR_STOP_MULTIPLE": 1,
         "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 1,

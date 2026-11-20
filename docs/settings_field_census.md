@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `84ff784faa0e454de1009326bd283bf7a8ca34b0`
+- Measured at commit: `b788214acb737dae94b4a30ce31d03ed432e3cec`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -238,7 +238,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 791 | 259 |
-| (b) `getattr(settings, "KEY", default)` | 317 | 180 |
+| (b) `getattr(settings, "KEY", default)` | 321 | 181 |
 | (c) `getattr(settings, <var>)` (dynamic) | 18 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
@@ -380,8 +380,8 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `OPAL_RESEARCH_PROVIDER` | b | 2 | 0 |
 | `OPAL_RESEARCH_TIMEOUT_SECONDS` | b | 1 | 0 |
 | `OPTIONS_RISK_FREE_RATE` | b | 2 | 0 |
-| `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` | b | 1 | 0 |
-| `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED` | b | 1 | 0 |
+| `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` | b | 3 | 0 |
+| `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED` | b | 2 | 0 |
 | `PAPER_OPTION_MARK_CACHE_SECONDS` | b | 1 | 0 |
 | `PAPER_PIPELINE_ATR_STOP_MULTIPLE` | b | 1 | 0 |
 | `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` | b | 1 | 0 |
