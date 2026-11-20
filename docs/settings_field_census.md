@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `3c15375c6f8e792e3a8cb08f300f395d622101f9`
+- Measured at commit: `cd1e6956d8e77b96b4375c8a57f3296a96374791`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -224,21 +224,21 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **393** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **395** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
-The singleton is bound under **22** distinct local names
+The singleton is bound under **23** distinct local names
 across the tree, which is why this is an AST pass and not a grep:
 
 ```
-_S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _oos_gate_settings, _rh_settings, _s, _s2, _s_cal, _sett, _settings, _settings.settings, _settings93, _settings93_ro, _settings_local, _settings_mod.settings, _settings_singleton, _wf_settings, platform_settings, settings, settings_module.settings
+_S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _oos_gate_settings, _rh_settings, _s, _s2, _s_cal, _sett, _settings, _settings.settings, _settings93, _settings93_ro, _settings_local, _settings_mod.settings, _settings_singleton, _wf_settings, platform_settings, s, settings, settings_module.settings
 ```
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 772 | 259 |
-| (b) `getattr(settings, "KEY", default)` | 315 | 179 |
+| (a) `settings.KEY` | 790 | 259 |
+| (b) `getattr(settings, "KEY", default)` | 317 | 180 |
 | (c) `getattr(settings, <var>)` (dynamic) | 18 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
@@ -359,7 +359,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `GEMINI_LIVE_CHAT_MODEL` | b | 1 | 0 |
 | `GEMINI_LIVE_VOICE_NAME` | b | 1 | 0 |
 | `GRAVITY_AI_RUNNER_ENABLED` | b | 4 | 0 |
-| `HMM_INFLATION_FEATURE_ENABLED` | b | 2 | 0 |
+| `HMM_INFLATION_FEATURE_ENABLED` | b | 3 | 0 |
 | `JULES_APPROVAL_TTL_SECONDS` | b | 1 | 0 |
 | `JULES_DISPATCH_COOLDOWN_SECONDS` | b | 1 | 0 |
 | `KILLSWITCH_SAHM_THRESHOLD_AGREED` | b | 1 | 0 |
