@@ -26,7 +26,7 @@ each request; `reset_fmp_rate_limiter` clears it. Endpoint refusals are unchange
 - Live on the Mac, patched module loaded from `/tmp` (checkout untouched): `^VIX` refused once
   and then skipped with zero network; SPY and AAPL served by FMP in the same process; endpoint
   not out of plan; stats calls 3 / successes 2 / failures 1 / skipped 1.
-- `make local-ci`: see the PR.
+- `make local-ci`: lint, offline (15314 passed), coverage, slow, webapp typecheck/test/build, bandit, pip-audit PASS; ml-audit and ml-lookahead SKIPPED (no watched path changed).
 
 ## Not done / disclosed
 - The repeated `news/stock` latches in `fmp_plan_skips.json` are plausibly the same bug

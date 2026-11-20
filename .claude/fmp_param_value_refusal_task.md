@@ -5,6 +5,6 @@
 - [x] Tests: `tests/test_fmp_client_param_value_refusal.py` (11) + existing FMP client tests
 - [x] Docs: FMP_INTEGRATION, data-layer, testing index, known issue + README
 - [x] `/verify` green (ruff clean; make ci 15314 passed, 29 skipped)
-- [ ] `make local-ci` green
-- [ ] Live check on the Mac with the patched module
+- [x] `make local-ci` green (9 PASS, 2 SKIPPED: no ML path changed)
+- [x] Live check on the Mac with the patched module
 - [ ] PR → merge → daemon restart is the operator's
