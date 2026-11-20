@@ -411,6 +411,27 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "unfiltered, so changing it changes what live sizing learns from -- "
         "same blast radius as PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED."
     ),
+    "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": (
+        "Changes which automated main_pipeline paper BUYs are placed each day "
+        "(and in what order). Those trades' closes are bridged into the "
+        "transactions_store 'trades' ledger that production Kelly reads, and "
+        "they are the measured sample the feature freeze waits on."
+    ),
+    "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": (
+        "Changes which automated main_pipeline paper BUYs are placed (a sector "
+        "concentration cap). Same blast radius as "
+        "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
+    ),
+    "PAPER_PIPELINE_ATR_STOP_MULTIPLE": (
+        "Adds automated closes of main_pipeline paper positions on a price "
+        "stop. Those closes feed the 'trades' ledger production Kelly reads "
+        "and the feature-freeze trade count."
+    ),
+    "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": (
+        "Withholds automated main_pipeline paper BUYs of a symbol recently "
+        "closed by the ATR stop. Same blast radius as "
+        "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
+    ),
     "DEAD_LETTER_RETRY_ENABLED": (
         "Gates POST /dead-letter/retry, which triggers a full "
         "orchestrator-daemon cycle (network calls, a fresh data fetch, a "

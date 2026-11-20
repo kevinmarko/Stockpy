@@ -925,6 +925,87 @@ class PaperAccountStore:
                 .count()
             )
 
+    def count_filled_buys_between(self, strategy_id: str, start_utc: datetime, end_utc: datetime) -> int:
+        """Filled (or partially filled) BUY orders tagged ``strategy_id`` with
+        ``start_utc <= timestamp < end_utc`` (naive UTC, like the column).
+
+        Database only. Rejected/errored orders never count: they opened nothing.
+        Raises on a database error, including one while checking for the
+        table, so the caller can fail closed. Only a table that genuinely does
+        not exist (read-only store on a fresh DB) means 0.
+        """
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return 0
+        with session_scope(self.Session) as session:
+            return int(
+                session.query(PaperOrder.client_order_id)
+                .filter(
+                    PaperOrder.strategy_id == strategy_id,
+                    func.lower(PaperOrder.side) == "buy",
+                    func.lower(PaperOrder.status).in_(("filled", "partially_filled")),
+                    PaperOrder.timestamp >= start_utc,
+                    PaperOrder.timestamp < end_utc,
+                )
+                .count()
+            )
+
+    def open_position_entry_indicators(self, strategy_id: str) -> Dict[str, Optional[Dict[str, Any]]]:
+        """``{SYMBOL: key_indicators dict or None}`` for open positions tagged
+        ``strategy_id``, from each position's entry snapshot.
+
+        Database only. A position with no snapshot, or unparseable JSON, maps to
+        None (never a reconstructed value). Raises on a database error.
+        """
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return {}
+        out: Dict[str, Optional[Dict[str, Any]]] = {}
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperPosition.symbol, PaperEntrySnapshot.key_indicators_json)
+                .outerjoin(
+                    PaperEntrySnapshot,
+                    PaperEntrySnapshot.snapshot_id == PaperPosition.entry_snapshot_id,
+                )
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id == strategy_id)
+                .all()
+            )
+        for symbol, raw in rows:
+            if not symbol:
+                continue
+            parsed: Optional[Dict[str, Any]] = None
+            if raw:
+                try:
+                    value = json.loads(raw)
+                    parsed = value if isinstance(value, dict) else None
+                except (TypeError, ValueError):
+                    parsed = None
+            out[str(symbol).upper()] = parsed
+        return out
+
+    def symbols_closed_with_reason_since(
+        self, strategy_id: str, close_reason: str, since_utc: datetime
+    ) -> set:
+        """Upper-cased symbols of ``paper_closed_trades`` rows tagged
+        ``strategy_id`` with ``close_reason`` and ``exit_ts >= since_utc``
+        (naive UTC, like the column).
+
+        Database only. Raises on a database error (callers fail closed); only a
+        table that genuinely does not exist means the empty set.
+        """
+        if self._readonly and not inspect(self.engine).has_table("paper_closed_trades"):
+            return set()
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperClosedTrade.symbol)
+                .filter(
+                    PaperClosedTrade.strategy_id == strategy_id,
+                    PaperClosedTrade.close_reason == close_reason,
+                    PaperClosedTrade.exit_ts >= since_utc,
+                )
+                .all()
+            )
+        return {str(r[0]).upper() for r in rows if r[0]}
+
     def get_open_positions(self) -> List[PositionSnapshot]:
         if self._readonly:
             try:

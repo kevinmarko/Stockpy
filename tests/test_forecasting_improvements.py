@@ -243,10 +243,12 @@ class TestProphetEnsemble:
 
         def _spy_blend(model_forecasts, skill_weights, preferred_model, current_price):
             recorded.append(dict(model_forecasts))
-            return current_price
+            return current_price, ()
 
+        # generate_forecast calls the composition-returning variant
+        # (_blend_with_skill is a thin wrapper over it).
         monkeypatch.setattr(
-            forecasting_engine.ForecastingEngine, "_blend_with_skill", staticmethod(_spy_blend)
+            forecasting_engine.ForecastingEngine, "_blend_with_skill_detail", staticmethod(_spy_blend)
         )
 
         history = _price_series(90, seed=21)
