@@ -1466,17 +1466,27 @@ class ForecastingStep(PipelineStep):
         if callable(_pop_guard_stats):
             try:
                 _guard_stats = _pop_guard_stats()
-                if any(not k.startswith("gate_") and v for k, v in _guard_stats.items()):
+                if any(not k.startswith(("gate_", "blend_excluded_")) and v
+                       for k, v in _guard_stats.items()):
                     telemetry.info(
                         "Forecast guards this cycle: %d clamped, %d input-price drops, "
-                        "%d symbol-horizons with every model dropped, %d symbols with no "
-                        "GARCH sigma (clamp skipped), %d symbols with no price history "
+                        "%d symbol-horizons with every model dropped, %d symbols clamped "
+                        "on realized sigma (no GARCH sigma), %d symbols with no sigma at "
+                        "all (clamp skipped), %d symbols with no price history "
                         "(input check skipped).",
                         _guard_stats.get("dropped_clamp", 0),
                         _guard_stats.get("dropped_input_price", 0),
                         _guard_stats.get("all_dropped_horizons", 0),
+                        _guard_stats.get("sigma_realized_fallback", 0),
                         _guard_stats.get("sigma_unavailable", 0),
                         _guard_stats.get("no_reference_close", 0),
+                    )
+                if _guard_stats.get("blend_excluded_cnn_lstm", 0):
+                    telemetry.info(
+                        "Forecast blend this cycle: CNN-LSTM kept out of the published "
+                        "blend for %d symbol-horizons (not admitted by the F3 naive gate; "
+                        "its raw forecasts are still recorded for scoring).",
+                        _guard_stats.get("blend_excluded_cnn_lstm", 0),
                     )
                 _gate_total = (_guard_stats.get("gate_naive_horizons", 0)
                                + _guard_stats.get("gate_admitted_horizons", 0))

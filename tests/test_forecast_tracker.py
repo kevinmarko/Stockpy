@@ -882,6 +882,8 @@ class TestGetErrorByModel:
             "forecast_day",
             # forecasting rebuild F3: naive-gate metadata (gated_blend rows).
             "gate_fallback", "gate_admitted",
+            # 2026-11: published-blend composition (blend rows only).
+            "blend_models",
         }
 
         rows = tracker.get_error_by_model("AAPL", 30, window_days=180)
@@ -1481,6 +1483,8 @@ class TestSchemaMigration:
         "forecast_price", "actual_price", "squared_error",
         "forecast_lower", "forecast_upper", "recorded_at",
         "forecast_day", "gate_fallback", "gate_admitted",
+        # 2026-11: published-blend composition (blend rows only).
+        "blend_models",
     }
 
     def test_migrates_old_schema_preserving_data(self, tmp_path):

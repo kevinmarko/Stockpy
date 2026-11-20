@@ -795,3 +795,262 @@ class TestGateReport:
         assert main(["--gate", "--db", t._db_path, "--horizon", "10", "--window-days", "365"]) == 0
         out = capsys.readouterr().out
         assert "gated_blend" in out and "gate: OFF (shadow only)" in out
+
+
+# ============================================================================
+# CNN-LSTM stays out of the PUBLISHED blend until the F3 gate admits it
+# (2026-11, docs/known_issues/cnn_lstm_unvalidated_in_published_blend_2026_11.md)
+# ============================================================================
+
+CNN_RATIO = 1.15
+
+
+def _cnn_engine(monkeypatch, tracker=None, ratio: float = CNN_RATIO) -> ForecastingEngine:
+    """An engine whose CNN-LSTM 'trains' instantly and forecasts ``ratio`` x
+    the last close at every horizon: inside the F2 clamp band for the
+    TERM_STRUCTURE sigma at h >= 10 (|ln 1.15| = 0.140 < 4 * 0.0189 * sqrt(10)
+    = 0.239), so only the gate decides whether it reaches the blend."""
+    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", True)
+    engine = ForecastingEngine(tracker=tracker)
+
+    def _fake_cnn(df, horizons, ticker=None, **_kw):
+        last = float(df["Close"].iloc[-1])
+        return {h: last * ratio for h in horizons}
+
+    monkeypatch.setattr(engine, "run_cnn_lstm_forecast", _fake_cnn)
+    return engine
+
+
+def _no_cnn_engine(monkeypatch, tracker=None) -> ForecastingEngine:
+    monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", True)
+    engine = ForecastingEngine(tracker=tracker)
+    monkeypatch.setattr(engine, "run_cnn_lstm_forecast",
+                        lambda df, horizons, ticker=None, **_kw: {h: float("nan") for h in horizons})
+    return engine
+
+
+def _blend_models_on(db: str, day: str) -> Dict[tuple, Optional[str]]:
+    with closing(sqlite3.connect(db)) as conn, conn:
+        return {(m, h): bm for m, h, bm in conn.execute(
+            "SELECT model_name, horizon_days, blend_models FROM forecast_errors WHERE forecast_day = ?",
+            (day,),
+        ).fetchall()}
+
+
+def _seed_admits_cnn_at_h10(db: str, symbol: str = "AAPL") -> None:
+    """64 matured non-overlapping h=10 outcomes where CNN-LSTM beats naive by
+    far (0.005 vs 0.02); nothing else is scored."""
+    today = pd.Timestamp(_today_et())
+    days = pd.bdate_range(end=today - pd.offsets.BDay(15), periods=64, freq=pd.offsets.BDay(10))
+    _seed_ledger(db, symbol, 10, days, {forecasting_engine.MODEL_CNN_LSTM: 0.005})
+
+
+class TestCnnLstmNeedsGateAdmission:
+    @pytest.mark.parametrize("skill_weighting", [False, True])
+    def test_not_admitted_cnn_is_excluded_but_still_recorded(self, tmp_path, monkeypatch, skill_weighting):
+        monkeypatch.setattr(settings, "FORECAST_SKILL_WEIGHTING_ENABLED", skill_weighting)
+        history = _price_series(seed=8)
+        t_cnn = _tracker(tmp_path, "cnn.db")
+        engine = _cnn_engine(monkeypatch, t_cnn)
+        out = _run_engine(engine, history)
+        # Reference: the same engine where CNN-LSTM produced nothing.
+        ref = _run_engine(_no_cnn_engine(monkeypatch, _tracker(tmp_path, "ref.db")), history)
+        last = float(history.iloc[-1])
+        today = _today_et()
+        rows = {(r[1], r[2]): r for r in _rows_on(t_cnn._db_path, today)}
+        comp = _blend_models_on(t_cnn._db_path, today)
+        for h in HORIZONS:
+            assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
+            assert out[f"Forecast_{h}_Is_Fallback"] is False
+            # The raw CNN row is still written, so F3 can score it.
+            assert rows[(forecasting_engine.MODEL_CNN_LSTM, h)][3] == pytest.approx(last * CNN_RATIO)
+            assert rows[(MODEL_BLEND, h)][3] == out[f"Forecast_{h}"]
+            assert "cnn_lstm" not in comp[(MODEL_BLEND, h)].split(",")
+        assert engine.pop_guard_stats()["blend_excluded_cnn_lstm"] == len(HORIZONS)
+
+    def test_exclusion_is_not_vacuous_without_it_cnn_would_move_the_blend(self, monkeypatch):
+        history = _price_series(seed=8)
+        last = float(history.iloc[-1])
+        survivors = {MODEL_ARIMA: last * 1.01, MODEL_MONTE_CARLO: last * 1.02}
+        with_cnn = dict(survivors, cnn_lstm=last * CNN_RATIO)
+        assert (ForecastingEngine._blend_with_skill(with_cnn, {}, "MC", last)
+                != ForecastingEngine._blend_with_skill(survivors, {}, "MC", last))
+
+    def test_admitted_cnn_enters_the_blend_at_that_horizon_only(self, tmp_path, monkeypatch):
+        history = _price_series(seed=9)
+        last = float(history.iloc[-1])
+        t = _tracker(tmp_path)
+        _seed_admits_cnn_at_h10(t._db_path)
+        engine = _cnn_engine(monkeypatch, t)
+        out = _run_engine(engine, history)
+        ref = _run_engine(_no_cnn_engine(monkeypatch), history)
+        comp = _blend_models_on(t._db_path, _today_et())
+        # h=10: admitted -> part of the published blend (static path: the
+        # sector-Unknown CNN-LSTM weights).
+        assert out["Forecast_10"] != ref["Forecast_10"]
+        assert "cnn_lstm" in comp[(MODEL_BLEND, 10)].split(",")
+        rows = {(r[1], r[2]): r for r in _rows_on(t._db_path, _today_et())}
+        a, m = rows[(MODEL_ARIMA, 10)][3], rows[(MODEL_MONTE_CARLO, 10)][3]
+        assert out["Forecast_10"] == pytest.approx(last * CNN_RATIO * 0.4 + a * 0.2 + m * 0.4)
+        # Other horizons: not admitted -> excluded.
+        for h in (30, 60, 90):
+            assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
+            assert "cnn_lstm" not in comp[(MODEL_BLEND, h)].split(",")
+        assert engine.pop_guard_stats()["blend_excluded_cnn_lstm"] == 3
+
+    def test_no_tracker_means_no_admission(self, monkeypatch):
+        history = _price_series(seed=10)
+        out = _run_engine(_cnn_engine(monkeypatch), history)
+        ref = _run_engine(_no_cnn_engine(monkeypatch), history)
+        for h in HORIZONS:
+            assert out[f"Forecast_{h}"] == ref[f"Forecast_{h}"]
+
+    def test_untrusted_gate_stats_mean_no_admission(self, tmp_path, monkeypatch):
+        t = _tracker(tmp_path)
+        _seed_admits_cnn_at_h10(t._db_path)
+        monkeypatch.setattr(ForecastTracker, "naive_gate_stats",
+                            lambda *a, **k: {"by_horizon": {}, "reason": "error"})
+        history = _price_series(seed=11)
+        out = _run_engine(_cnn_engine(monkeypatch, t), history)
+        ref = _run_engine(_no_cnn_engine(monkeypatch), history)
+        assert out["Forecast_10"] == ref["Forecast_10"]
+
+    def test_cnn_as_only_survivor_is_a_disclosed_fallback(self, tmp_path, monkeypatch):
+        """Thin history (no ARIMA/HW) and Monte Carlo gone: the unadmitted
+        CNN-LSTM is the only model left, so the published value is the
+        current price, flagged, and no `blend` row is scored."""
+        history = _price_series(n=25, seed=12)
+        t = _tracker(tmp_path)
+        engine = _cnn_engine(monkeypatch, t)
+        monkeypatch.setattr(engine, "run_monte_carlo", lambda *a, **k: (float("nan"), float("nan"), float("nan")))
+        row = pd.Series({"Symbol": "AAPL", "sector": "Unknown"})
+        df = pd.DataFrame({c: history for c in ("Open", "High", "Low", "Close")})
+        df["Volume"] = 1e4
+        # history_df long enough for the CNN path (>= 70 rows) but the Close
+        # series passed to the statistical models is too short for them.
+        long_df = pd.concat([df] * 3)
+        long_df.index = pd.bdate_range("2024-01-01", periods=len(long_df))
+        out = engine.generate_forecast(row, float(history.iloc[-1]), history_series=history,
+                                       history_df=long_df, precomputed_garch_term_structure=TERM_STRUCTURE)
+        rows = {(r[1], r[2]) for r in _rows_on(t._db_path, _today_et())}
+        for h in HORIZONS:
+            assert out[f"Forecast_{h}"] == float(history.iloc[-1])
+            assert out[f"Forecast_{h}_Is_Fallback"] is True
+            assert (MODEL_BLEND, h) not in rows
+            assert (forecasting_engine.MODEL_CNN_LSTM, h) in rows
+
+
+class TestRenormalizedBlendWeights:
+    """With every survivor at the same price p, a blend equals p exactly only
+    if its weights sum to 1 -- checked with and without CNN-LSTM, on the
+    skill and the static path."""
+
+    P = 50.0
+
+    @pytest.mark.parametrize("weights", [
+        {},  # static path
+        {"arima": 0.25, "monte_carlo": 0.25, "holt_winters": 0.25, "cnn_lstm": 0.25},
+        {"arima": 0.1, "monte_carlo": 0.2, "holt_winters": 0.3, "cnn_lstm": 0.4},
+        {"arima": 0.2, "monte_carlo": 0.2, "holt_winters": 0.2, "cnn_lstm": 0.2, "naive": 0.2},
+    ])
+    @pytest.mark.parametrize("models", [
+        ("arima", "monte_carlo", "holt_winters"),
+        ("arima", "monte_carlo"),
+        ("monte_carlo", "holt_winters"),
+        ("holt_winters",),
+    ])
+    def test_blend_of_equal_prices_is_that_price(self, weights, models):
+        price, comp = ForecastingEngine._blend_with_skill_detail(
+            {m: self.P for m in models}, weights, "MC", 99.0,
+        )
+        assert price == pytest.approx(self.P, rel=1e-12)
+        assert comp and set(comp) <= set(models)
+        assert "cnn_lstm" not in comp
+
+    def test_skill_weights_renormalize_over_survivors_without_cnn(self):
+        weights = {"arima": 0.1, "monte_carlo": 0.2, "holt_winters": 0.3, "cnn_lstm": 0.4}
+        inputs = {"arima": 10.0, "monte_carlo": 20.0, "holt_winters": 30.0}
+        price, comp = ForecastingEngine._blend_with_skill_detail(inputs, weights, "MC", 99.0)
+        assert price == pytest.approx((10.0 * 0.1 + 20.0 * 0.2 + 30.0 * 0.3) / 0.6)
+        assert comp == ("arima", "holt_winters", "monte_carlo")
+
+    def test_static_without_cnn_is_the_pre_1210_blend(self):
+        price, comp = ForecastingEngine._blend_with_skill_detail(
+            {"arima": 10.0, "monte_carlo": 20.0, "holt_winters": 30.0}, {}, "MC", 99.0,
+        )
+        assert price == 10.0 * 0.4 + 20.0 * 0.6
+        assert comp == ("arima", "monte_carlo")
+
+    def test_composition_reports_static_branches(self):
+        f = ForecastingEngine._blend_with_skill_detail
+        assert f({"holt_winters": 30.0, "arima": 10.0}, {}, "HW", 99.0)[1] == ("holt_winters",)
+        assert f({"holt_winters": 30.0, "arima": 10.0}, {}, "ARIMA", 99.0)[1] == ("arima",)
+        assert f({"cnn_lstm": 5.0, "arima": 10.0, "monte_carlo": 20.0}, {}, "MC", 99.0)[1] == (
+            "arima", "cnn_lstm", "monte_carlo")
+        assert f({}, {}, "MC", 99.0) == (99.0, ())
+
+    def test_composition_with_prophet_overlay(self, monkeypatch):
+        f = ForecastingEngine._blend_with_skill_detail
+        monkeypatch.setattr(settings, "FORECAST_PROPHET_WEIGHT", 0.25)
+        assert f({"arima": 10.0, "monte_carlo": 20.0, "prophet": 30.0}, {}, "MC", 99.0)[1] == (
+            "arima", "monte_carlo", "prophet")
+        monkeypatch.setattr(settings, "FORECAST_PROPHET_WEIGHT", 0.0)
+        assert f({"arima": 10.0, "monte_carlo": 20.0, "prophet": 30.0}, {}, "MC", 99.0)[1] == (
+            "arima", "monte_carlo")
+
+    def test_wrapper_returns_the_detail_price(self):
+        inputs = {"arima": 10.0, "monte_carlo": 20.0, "cnn_lstm": 7.0}
+        for w in ({}, {"arima": 0.5, "cnn_lstm": 0.5}):
+            assert ForecastingEngine._blend_with_skill(inputs, w, "MC", 99.0) == \
+                ForecastingEngine._blend_with_skill_detail(inputs, w, "MC", 99.0)[0]
+
+
+class TestBlendCompositionColumn:
+    def test_engine_writes_composition_on_blend_rows_only(self, tmp_path, monkeypatch):
+        t = _tracker(tmp_path)
+        _run_engine(_cnn_engine(monkeypatch, t), _price_series(seed=13))
+        comp = _blend_models_on(t._db_path, _today_et())
+        for (model, h), bm in comp.items():
+            if model == MODEL_BLEND:
+                # sector Unknown, cold start, CNN excluded -> static ARIMA/MC.
+                assert bm == "arima,monte_carlo"
+            else:
+                assert bm is None
+
+    def test_record_and_upsert_overwrite(self, tmp_path):
+        t = _tracker(tmp_path)
+        ts = datetime.now(timezone.utc)
+        t.record_forecasts("AAPL", 10, {MODEL_BLEND: 101.0, MODEL_ARIMA: 100.0}, ts,
+                           blend_meta={MODEL_BLEND: ("monte_carlo", "arima", "cnn_lstm")})
+        day = _today_et()
+        assert _blend_models_on(t._db_path, day)[(MODEL_BLEND, 10)] == "arima,cnn_lstm,monte_carlo"
+        assert _blend_models_on(t._db_path, day)[(MODEL_ARIMA, 10)] is None
+        t.record_forecasts("AAPL", 10, {MODEL_BLEND: 102.0}, ts,
+                           blend_meta={MODEL_BLEND: ("arima", "monte_carlo")})
+        assert _blend_models_on(t._db_path, day)[(MODEL_BLEND, 10)] == "arima,monte_carlo"
+        # A call without blend_meta leaves NULL (never a guessed composition).
+        t.record_forecasts("AAPL", 30, {MODEL_BLEND: 103.0}, ts)
+        assert _blend_models_on(t._db_path, day)[(MODEL_BLEND, 30)] is None
+
+    def test_migration_adds_nullable_column_and_keeps_old_rows_null(self, tmp_path):
+        db = str(tmp_path / "old.db")
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute(
+                """CREATE TABLE forecast_errors (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL,
+                       model_name TEXT NOT NULL, horizon_days INTEGER NOT NULL,
+                       forecast_ts TEXT NOT NULL, forecast_price REAL NOT NULL,
+                       actual_price REAL, squared_error REAL, recorded_at TEXT NOT NULL)"""
+            )
+            conn.execute(
+                """INSERT INTO forecast_errors (symbol, model_name, horizon_days, forecast_ts,
+                       forecast_price, recorded_at)
+                   VALUES ('AAPL', 'blend', 10, '2026-11-19T15:00:00+00:00', 100.0,
+                           '2026-11-19T15:00:00+00:00')"""
+            )
+        ForecastTracker(db_path=db)
+        ForecastTracker(db_path=db)  # idempotent
+        with closing(sqlite3.connect(db)) as conn, conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(forecast_errors)")}
+            assert "blend_models" in cols
+            assert conn.execute("SELECT blend_models FROM forecast_errors").fetchall() == [(None,)]

@@ -75,6 +75,7 @@ class _CapturingTracker(ForecastTracker):
     def __init__(self):  # noqa: D401 - deliberately skip the DB setup
         self.recorded: Dict[int, Dict[str, float]] = {}
         self.bounds: Dict[int, object] = {}
+        self.blend_meta: Dict[int, object] = {}
 
     def update_actuals(self, *a, **k):
         return 0
@@ -82,9 +83,11 @@ class _CapturingTracker(ForecastTracker):
     def get_skill_weights(self, *a, **k):
         return {}
 
-    def record_forecasts(self, symbol, horizon_days, model_forecasts, forecast_ts, model_bounds=None):
+    def record_forecasts(self, symbol, horizon_days, model_forecasts, forecast_ts, model_bounds=None,
+                         gate_meta=None, blend_meta=None):
         self.recorded.setdefault(int(horizon_days), {}).update(model_forecasts)
         self.bounds[int(horizon_days)] = model_bounds
+        self.blend_meta[int(horizon_days)] = blend_meta
 
 
 def _run(engine, history, current_price=None, **kw):
@@ -269,19 +272,39 @@ class TestGenerateForecastGuards:
             assert f"Forecast_{h}_Lower" not in out and f"Forecast_{h}_Upper" not in out
         assert engine.pop_guard_stats()["all_dropped_horizons"] == len(HORIZONS)
 
-    def test_missing_garch_sigma_skips_clamp(self, monkeypatch):
+    def test_missing_garch_sigma_clamps_on_realized_sigma(self, monkeypatch):
+        """No GARCH sigma used to SKIP the clamp, so a blown-up model went
+        straight into the blend. The clamp now falls back to the realized
+        daily log-return sigma of the fit history (fails closed)."""
         history = _price_series()
         monkeypatch.setattr(settings, "FORECAST_USE_GARCH_SIGMA", False)
         engine = ForecastingEngine()
         blown = float(history.iloc[-1]) * 1.3e15
         monkeypatch.setattr(engine, "forecast_from_arima_fit", lambda fit, h: blown)
         out = _run(engine, history)
-        # No GARCH sigma -> clamp skipped -> the blown-up ARIMA reaches the blend
-        # (unchanged pre-F2 behavior; the sigma is never invented).
-        assert out["Forecast_30"] > 1e12
+
+        engine_absent = ForecastingEngine()
+        monkeypatch.setattr(engine_absent, "forecast_from_arima_fit", lambda fit, h: float("nan"))
+        absent = _run(engine_absent, history)
+        for h in HORIZONS:
+            assert out[f"Forecast_{h}"] == absent[f"Forecast_{h}"]
+            assert out[f"Forecast_{h}"] < float(history.iloc[-1]) * 2
         stats = engine.pop_guard_stats()
-        assert stats.get("dropped_clamp", 0) == 0
+        assert stats["dropped_clamp"] == len(HORIZONS)
+        assert stats["sigma_realized_fallback"] == 1
+        assert "sigma_unavailable" not in stats
+
+    def test_unmeasurable_sigma_still_skips_clamp(self, monkeypatch):
+        """With neither a GARCH nor a measurable realized sigma (too few
+        returns) the clamp is skipped and counted -- a sigma is never
+        invented."""
+        history = _price_series(n=15)  # 14 returns < REALIZED_SIGMA_MIN_RETURNS
+        monkeypatch.setattr(settings, "FORECAST_USE_GARCH_SIGMA", False)
+        engine = ForecastingEngine()
+        _run(engine, history)
+        stats = engine.pop_guard_stats()
         assert stats["sigma_unavailable"] == 1
+        assert "sigma_realized_fallback" not in stats
 
     def test_wrong_mc_anchor_dropped_with_its_band(self):
         history = _price_series(start=20.0)
@@ -386,6 +409,61 @@ class TestNoGuardTripIsByteIdentical:
         monkeypatch.setattr(settings, "FORECAST_INPUT_PRICE_TOLERANCE", 0.0)
         off = ForecastingEngine().generate_forecast(row, price, history_series=history)
         assert _equal_results(on, off)
+
+
+class TestRealizedSigmaFallback:
+    """The F2 clamp's fallback scale when no GARCH sigma exists (2026-11):
+    realized daily log-return sigma of the fit history, so the guard fails
+    closed instead of being skipped."""
+
+    def test_matches_sample_std_of_log_returns(self):
+        closes = _price_series(n=120).to_numpy()
+        expected = float(np.std(np.diff(np.log(closes)), ddof=1))
+        assert forecasting_engine.realized_daily_log_sigma(closes) == pytest.approx(expected, rel=1e-12)
+
+    @pytest.mark.parametrize("closes", [
+        None, [], [10.0], [10.0] * 30,                      # nothing / degenerate (flat)
+        list(np.linspace(10, 11, 20)),                       # 19 returns < 20
+        [10.0, -1.0, 0.0, float("nan")] + list(np.linspace(10, 11, 18)),  # 17 valid returns left
+    ])
+    def test_unmeasurable_is_none_never_invented(self, closes):
+        assert forecasting_engine.realized_daily_log_sigma(closes) is None
+
+    def test_bad_bars_are_dropped_not_fail_open(self):
+        """One non-positive / non-finite close no longer switches the clamp
+        off: it is dropped and its neighbours form one multi-day return."""
+        closes = _price_series(n=120).to_numpy()
+        dirty = closes.copy()
+        dirty[50], dirty[80] = -1.0, float("nan")
+        clean = np.delete(closes, [50, 80])
+        expected = float(np.std(np.diff(np.log(clean)), ddof=1))
+        assert forecasting_engine.realized_daily_log_sigma(dirty) == pytest.approx(expected, rel=1e-12)
+
+    def test_rejects_an_outlier_when_garch_sigma_is_none(self):
+        """apply_forecast_guards with the realized sigma drops a blown-up
+        model that the old sigma=None call let straight through."""
+        history = _price_series(n=200)
+        last = float(history.iloc[-1])
+        sigma = forecasting_engine.realized_daily_log_sigma(history.to_numpy())
+        forecasts = {"arima": last * 1.3e15, "monte_carlo": last * 1.01}
+        anchors = {"arima": last, "monte_carlo": last}
+        kept_none, drops_none = apply_forecast_guards(forecasts, anchors, last, None, 30, 4.0, 0.05)
+        assert set(kept_none) == {"arima", "monte_carlo"} and drops_none == []
+        kept, drops = apply_forecast_guards(forecasts, anchors, last, sigma, 30, 4.0, 0.05)
+        assert set(kept) == {"monte_carlo"}
+        assert drops[0][0] == "arima" and drops[0][1] == GUARD_REASON_CLAMP
+
+    def test_garch_path_is_unchanged_when_garch_sigma_exists(self, monkeypatch):
+        """The realized fallback is never consulted when a GARCH sigma exists."""
+        history = _price_series(seed=4)
+        calls = []
+        real = forecasting_engine.realized_daily_log_sigma
+        monkeypatch.setattr(forecasting_engine, "realized_daily_log_sigma",
+                            lambda *a, **k: calls.append(1) or real(*a, **k))
+        engine = ForecastingEngine()
+        _run(engine, history)
+        assert calls == []
+        assert "sigma_realized_fallback" not in engine.pop_guard_stats()
 
 
 class TestSigmaSourceFlag:
