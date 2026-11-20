@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 321,
+    "live_safe": 322,
     "no_op": 2,
     "restart_required": 76,
-    "total": 399
+    "total": 400
   },
   "dynamic_sites": [
     {
@@ -145,7 +145,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 392,
+  "files_scanned": 393,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -454,6 +454,7 @@
     "SLACK_WEBHOOK_URL",
     "SNAPSHOT_CONVICTION_DELTA_THRESHOLD",
     "SNAPSHOT_HISTORY_DAYS",
+    "SNEQR_LIVE_QUALITY_FACTS_ENABLED",
     "STOCKTWITS_ENABLED",
     "STRATEGY_WRITES_ENABLED",
     "SYMBOL_RATING_BAD_SCORE_THRESHOLD",
@@ -476,15 +477,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 861,
+    "attr": 864,
     "factory_param": 4,
-    "getattr_const": 314,
+    "getattr_const": 315,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 261,
+    "attr": 262,
     "factory_param": 4,
-    "getattr_const": 178,
+    "getattr_const": 179,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",

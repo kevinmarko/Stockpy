@@ -234,10 +234,10 @@ def test_missing_sector_column_yields_empty_ranks_no_raise():
 
 
 def test_missing_raw_input_columns_yields_empty_ranks_not_fabricated():
-    """This is the CURRENT, verified state of the live pipeline: neither
-    accrual_ratio nor gross_profitability is populated in universe_df yet
-    (see the module's Data Availability Gap docstring section). The module
-    must degrade honestly rather than fabricate a score from unrelated data.
+    """The live pipeline's state while SNEQR_LIVE_QUALITY_FACTS_ENABLED is off
+    (the default): neither accrual_ratio nor gross_profitability is in
+    universe_df. The module must degrade honestly rather than fabricate a
+    score from unrelated data.
     """
     df = pd.DataFrame({
         SYMBOL_COL: [f"T{i}" for i in range(10)],
@@ -410,3 +410,64 @@ def test_sector_mean_score_is_zero_for_every_sector():
         vals = [2.0 * (v - 0.5) for t, v in ctx.sector_quality_ranks.items() if t.startswith(prefix)]
         assert vals, prefix
         assert sum(vals) / len(vals) == pytest.approx(0.0, abs=1e-12)
+
+
+# =============================================================================
+# Honest log text for the live-input flag (SNEQR_LIVE_QUALITY_FACTS_ENABLED)
+# =============================================================================
+
+def _no_input_universe() -> pd.DataFrame:
+    return pd.DataFrame({
+        SYMBOL_COL: [f"T{i}" for i in range(6)],
+        "sector": ["Technology"] * 6,
+    })
+
+
+def test_missing_inputs_warning_says_flag_is_off(monkeypatch, caplog):
+    from settings import settings as live_settings
+    monkeypatch.setattr(live_settings, "SNEQR_LIVE_QUALITY_FACTS_ENABLED", False)
+    ctx = _make_context()
+    with caplog.at_level("WARNING", logger="signals.sector_quality_rank"):
+        SectorNeutralQualitySignal().pre_compute(_no_input_universe(), ctx)
+    text = caplog.text
+    assert "SNEQR_LIVE_QUALITY_FACTS_ENABLED is off" in text
+    assert "not wired" in text
+    # The stale "no upstream computation / follow-up task" wording is gone.
+    assert "does not yet compute" not in text and "follow-up task" not in text
+    assert not ctx.sector_quality_ranks
+
+
+def test_missing_inputs_warning_when_flag_on_names_the_real_cause(monkeypatch, caplog):
+    from settings import settings as live_settings
+    monkeypatch.setattr(live_settings, "SNEQR_LIVE_QUALITY_FACTS_ENABLED", True)
+    ctx = _make_context()
+    with caplog.at_level("WARNING", logger="signals.sector_quality_rank"):
+        SectorNeutralQualitySignal().pre_compute(_no_input_universe(), ctx)
+    assert "although SNEQR_LIVE_QUALITY_FACTS_ENABLED is on" in caplog.text
+    assert not ctx.sector_quality_ranks
+
+
+def test_all_nan_inputs_with_flag_on_are_reported_as_nan(monkeypatch, caplog):
+    from settings import settings as live_settings
+    monkeypatch.setattr(live_settings, "SNEQR_LIVE_QUALITY_FACTS_ENABLED", True)
+    df = _no_input_universe()
+    df[ACCRUAL_RATIO_COL] = np.nan
+    df[GROSS_PROFITABILITY_COL] = np.nan
+    ctx = _make_context()
+    with caplog.at_level("WARNING", logger="signals.sector_quality_rank"):
+        SectorNeutralQualitySignal().pre_compute(df, ctx)
+    assert "NaN for all 6 tickers" in caplog.text
+    assert ctx.sector_quality_ranks == {}
+
+
+def test_all_nan_inputs_with_flag_off_stay_quiet(monkeypatch, caplog):
+    """The offline replays call pre_compute once per date and their early
+    dates are legitimately all-NaN: no WARNING per date there."""
+    from settings import settings as live_settings
+    monkeypatch.setattr(live_settings, "SNEQR_LIVE_QUALITY_FACTS_ENABLED", False)
+    df = _no_input_universe()
+    df[ACCRUAL_RATIO_COL] = np.nan
+    df[GROSS_PROFITABILITY_COL] = np.nan
+    with caplog.at_level("WARNING", logger="signals.sector_quality_rank"):
+        SectorNeutralQualitySignal().pre_compute(df, _make_context())
+    assert "NaN for all" not in caplog.text

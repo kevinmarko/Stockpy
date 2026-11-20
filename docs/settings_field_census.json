@@ -1,10 +1,10 @@
 {
   "meta": {
-    "git_commit": "06b6e768e122be2f1efbe16f2c1a5fd07bd9e91d",
+    "git_commit": "3c15375c6f8e792e3a8cb08f300f395d622101f9",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
-    "total_fields": 399,
+    "total_fields": 400,
     "label_by_field": {
       "FRED_API_KEY": "str",
       "FRED_REQUEST_TIMEOUT_SECONDS": "float",
@@ -387,6 +387,7 @@
       "FORECAST_BACKFILL_ENABLED": "bool",
       "FORECAST_BACKFILL_DEADLINE_SECONDS": "int",
       "FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED": "bool",
+      "SNEQR_LIVE_QUALITY_FACTS_ENABLED": "bool",
       "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": "float",
       "GOOGLE_TRENDS_ENABLED": "bool",
       "GOOGLE_TRENDS_WINDOW_DAYS": "int",
@@ -407,7 +408,7 @@
       "WEEKLY_DIGEST_INTERVAL_HOURS": "float"
     },
     "counts_by_label": {
-      "bool": 115,
+      "bool": 116,
       "int": 105,
       "float": 80,
       "str": 43,
@@ -528,6 +529,7 @@
       "SIZING_CAP_ALERT_ENABLED",
       "SIZING_CAP_AUDIT_ENABLED",
       "SIZING_CAP_ESCALATION_ENABLED",
+      "SNEQR_LIVE_QUALITY_FACTS_ENABLED",
       "STOCKTWITS_ENABLED",
       "STRATEGY_WRITES_ENABLED",
       "SYMBOL_RATING_AUTO_DROP_ENABLED",
@@ -538,7 +540,7 @@
       "WEEKLY_DIGEST_ENABLED",
       "WIKIPEDIA_ATTENTION_ENABLED"
     ],
-    "enabled_suffix_count": 101
+    "enabled_suffix_count": 102
   },
   "settings_source": {
     "fields_without_source_line": [],
@@ -924,29 +926,30 @@
       "FORECAST_BACKFILL_ENABLED": 4872,
       "FORECAST_BACKFILL_DEADLINE_SECONDS": 4887,
       "FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED": 4910,
-      "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": 5061,
-      "GOOGLE_TRENDS_ENABLED": 5065,
-      "GOOGLE_TRENDS_WINDOW_DAYS": 5069,
-      "GOOGLE_TRENDS_OVERLAP_DAYS": 5073,
-      "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 5077,
-      "GOOGLE_TRENDS_MAX_RETRIES": 5081,
-      "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 5085,
-      "GOOGLE_TRENDS_COOLDOWN_SECONDS": 5089,
-      "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 5093,
-      "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 5107,
-      "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 5118,
-      "WATCHLIST": 5167,
-      "GCLOUD_BIN": 5171,
-      "GRAVITY_REQUIRE_NATIVE": 5187,
-      "QDRANT_COLLECTION": 5191,
-      "QDRANT_URL": 5195,
-      "WEEKLY_DIGEST_ENABLED": 5200,
-      "WEEKLY_DIGEST_INTERVAL_HOURS": 5210
+      "SNEQR_LIVE_QUALITY_FACTS_ENABLED": 4929,
+      "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": 5081,
+      "GOOGLE_TRENDS_ENABLED": 5085,
+      "GOOGLE_TRENDS_WINDOW_DAYS": 5089,
+      "GOOGLE_TRENDS_OVERLAP_DAYS": 5093,
+      "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 5097,
+      "GOOGLE_TRENDS_MAX_RETRIES": 5101,
+      "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 5105,
+      "GOOGLE_TRENDS_COOLDOWN_SECONDS": 5109,
+      "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 5113,
+      "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 5127,
+      "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 5138,
+      "WATCHLIST": 5187,
+      "GCLOUD_BIN": 5191,
+      "GRAVITY_REQUIRE_NATIVE": 5207,
+      "QDRANT_COLLECTION": 5211,
+      "QDRANT_URL": 5215,
+      "WEEKLY_DIGEST_ENABLED": 5220,
+      "WEEKLY_DIGEST_INTERVAL_HOURS": 5230
     }
   },
   "env_io_lists": {
-    "allowed_keys_len": 356,
-    "allowed_keys_unique_len": 356,
+    "allowed_keys_len": 357,
+    "allowed_keys_unique_len": 357,
     "allowed_keys_duplicates": {},
     "allowed_keys_duplicate_total_extra": 0,
     "secret_keys_len": 42,
@@ -1007,7 +1010,7 @@
   "partition": {
     "counts": {
       "SECRET": 34,
-      "IN_ALLOWED_KEYS": 356,
+      "IN_ALLOWED_KEYS": 357,
       "UNCLASSIFIED": 9
     },
     "secret": [
@@ -1387,6 +1390,7 @@
       "SIZING_CAP_ESCALATION_THRESHOLD_CYCLES",
       "SNAPSHOT_CONVICTION_DELTA_THRESHOLD",
       "SNAPSHOT_HISTORY_DAYS",
+      "SNEQR_LIVE_QUALITY_FACTS_ENABLED",
       "STOCKTWITS_ENABLED",
       "STRATEGY_WRITES_ENABLED",
       "SYMBOL_RATING_AUTO_DROP_ENABLED",
@@ -1425,7 +1429,7 @@
       {
         "field": "GCLOUD_BIN",
         "in_excluded_from_gui": true,
-        "settings_py_line": 5171,
+        "settings_py_line": 5191,
         "description": "Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')..."
       },
       {
@@ -2962,7 +2966,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 392,
+    "files_scanned": 393,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -2991,11 +2995,11 @@
     ],
     "distinct_settings_alias_count": 22,
     "form_a_attribute": {
-      "total_reads": 769,
-      "distinct_fields": 258,
+      "total_reads": 772,
+      "distinct_fields": 259,
       "counts": {
         "OUTPUT_DIR": 116,
-        "LOCAL_DATA_ROOT": 28,
+        "LOCAL_DATA_ROOT": 29,
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
         "DISABLED_SIGNAL_MODULES": 12,
@@ -3064,6 +3068,7 @@
         "MACRO_REGIME_GATE_ENABLED": 3,
         "MCP_OAUTH_ISSUER_URL": 3,
         "NEWS_EARNINGS_DAMPEN_DAYS": 3,
+        "PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE": 3,
         "RISK_FREE_RATE": 3,
         "ROBINHOOD_AUTO_REFRESH_ENABLED": 3,
         "ROBINHOOD_EXECUTION_MODE": 3,
@@ -3130,7 +3135,6 @@
         "ORCHESTRATOR_INTERVAL_SECONDS": 2,
         "PILOTS_API_PORT": 2,
         "PIT_CAPTURE_ENABLED": 2,
-        "PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE": 2,
         "PROMPT_REGISTRY_BACKEND": 2,
         "PROMPT_REGISTRY_PINS": 2,
         "PROMPT_REGISTRY_URL": 2,
@@ -3246,6 +3250,7 @@
         "SENTIMENT_SOCIAL_BLEND_WEIGHT": 1,
         "SIZING_CAP_ALERT_ENABLED": 1,
         "SNAPSHOT_HISTORY_DAYS": 1,
+        "SNEQR_LIVE_QUALITY_FACTS_ENABLED": 1,
         "STOCKTWITS_ENABLED": 1,
         "SYMBOL_RATING_BAD_SCORE_THRESHOLD": 1,
         "SYNC_WATCHLIST_FILES": 1,
@@ -3255,8 +3260,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 314,
-      "distinct_fields": 178,
+      "total_reads": 315,
+      "distinct_fields": 179,
       "counts": {
         "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
@@ -3432,6 +3437,7 @@
         "SECTOR_SIMILARITY_EMBEDDER": 1,
         "SENTIMENT_LLM_VERIFICATION_PROVIDER": 1,
         "SNAPSHOT_HISTORY_DAYS": 1,
+        "SNEQR_LIVE_QUALITY_FACTS_ENABLED": 1,
         "STATE_API_TOKEN": 1,
         "SYMBOL_RATING_DROP_THRESHOLD_CYCLES": 1,
         "VALIDATION_HARNESS_OOS_GATE_ENABLED": 1,
@@ -3544,7 +3550,7 @@
         "os.environ.get()": 2
       }
     },
-    "fields_reached_by_any_form": 390,
+    "fields_reached_by_any_form": 391,
     "fields_only_via_b_or_d": [
       "ADVISORY_MAX_CONCURRENCY",
       "AI_CHAT_DEFAULT_MODEL",
