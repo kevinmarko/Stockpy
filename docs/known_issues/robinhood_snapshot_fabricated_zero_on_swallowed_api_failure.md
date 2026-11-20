@@ -332,3 +332,8 @@ keeps them). The watchlist helpers `data/portfolio_sync.py` uses
   through the real `_watchlist_tickers` parsing (`discover_watchlists_dedup_sort`).
 
 Status: every item in this write-up is closed.
+
+Update (2026-11-20): the rest of `data/robinhood_client.py` was removed as well (the class, its
+worker-only login and the Robinhood "Lists" discovery, which never ran because no production
+caller passed a client). The plain-text watchlist helpers moved to `data/portfolio_sync.py`, and
+the guard tests now live in `tests/test_portfolio_sync.py::TestRobinhoodClientRemoved`.
