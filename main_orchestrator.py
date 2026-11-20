@@ -759,6 +759,11 @@ PIPELINE_STRATEGY_ID = "main_pipeline"
 # immediate-exit instruction); it never emits SELL or TRIM, so before
 # RISK REDUCE was added here the SELL branch could not fire on this pipeline.
 EXIT_SIGNALS = frozenset({"SELL", "TRIM", "RISK REDUCE", "AVOID"})
+# OrderResult statuses that mean a BUY actually went out (spends the paper
+# entry budget). ERROR (risk gate / broker failure), REJECTED and CANCELED do
+# not. Strings, compared against OrderStatus (a str Enum), so this module needs
+# no execution import at load time.
+_ENTRY_OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pending"})
 
 
 def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
@@ -840,6 +845,11 @@ async def _execute_broker_orders(
     * Only BUY signals with Kelly Target > 0 generate new orders (on the paper
       ledger, PAPER_PIPELINE_PROBE_WEIGHT stands in for a zero Kelly Target);
       EXIT_SIGNALS (SELL/TRIM/RISK REDUCE/AVOID) close existing positions.
+    * Entry discipline and the ATR stop (execution/paper_entry_rules.py, all
+      off by default): PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY and
+      PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR choose WHICH BUYs go (Kelly
+      Target descending, then symbol), and PAPER_PIPELINE_ATR_STOP_MULTIPLE
+      closes a held position below entry - m x ATR. None changes a size.
     * Kill-switch active → ``KillSwitchActiveError`` is raised inside
       ``submit_order_with_idempotency``; caught here and logged as CRITICAL.
     * ``dry_run=True`` logs intent but never reaches the broker network.
@@ -967,14 +977,32 @@ async def _execute_broker_orders(
             LeakyBucketPriorityQueue(leak_rate_per_sec=leak_rate) if priority_queue_enabled else None
         )
 
-        async def _submit_and_log(intent: "OrderIntent", log_fn) -> None:
+        async def _submit_and_log(intent: "OrderIntent", log_fn, entry_sector: Optional[str] = None) -> None:
             """Shared submit+log+error-handling for both the inline (disabled)
             and drained (enabled) paths -- keeps the KillSwitchActiveError /
-            generic-Exception handling identical either way."""
+            generic-Exception handling identical either way.
+
+            ``entry_sector`` is set only for a BUY while an entry cap is on
+            (``entry_budget``). The budget is checked HERE, at the moment of
+            submission, and spent only when the order is accepted or filled.
+            So an order the risk gate or broker rejects never uses up the
+            daily allowance, and on the deferred priority-queue path each BUY
+            is gated on what actually went out before it, not on what was
+            queued."""
+            if entry_sector is not None and entry_budget is not None:
+                why = entry_budget.check(entry_sector)
+                if why is not None:
+                    entry_skips[why] = entry_skips.get(why, 0) + 1
+                    return
             result = await om.submit_order_with_idempotency(
                 intent, timestamp=now, risk_context=risk_ctx
             )
             log_fn(result)
+            if (
+                entry_sector is not None and entry_budget is not None
+                and result.status in _ENTRY_OK_STATUSES
+            ):
+                entry_budget.record(entry_sector)
 
         # Paper cold-start probe (settings.PAPER_PIPELINE_PROBE_WEIGHT). Active
         # only while the pipeline has fewer closed paper trades than Kelly
@@ -1009,13 +1037,104 @@ async def _execute_broker_orders(
                 probe_gross_left = max(0.0, gross_cap - existing / equity_now)
 
         now = datetime.now(timezone.utc)
-        for row in final_df.to_dict("records"):
+        records = final_df.to_dict("records")
+
+        # Entry discipline + ATR stop (execution/paper_entry_rules.py). All
+        # three settings default to 0 = off, and then entry_budget is None,
+        # atr_stops is empty and the loop below is exactly the old one.
+        max_entries = int(getattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0) or 0)
+        max_per_sector = int(getattr(settings, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0) or 0)
+        atr_multiple = float(getattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 0.0) or 0.0)
+        if max_entries > 0 or max_per_sector > 0 or atr_multiple > 0:
+            # Imported only when a rule is on, so the default path imports nothing new.
+            from execution import paper_entry_rules as _entry_rules
+        rows_by_symbol: Dict[str, dict] = {}
+        for _r in records:
+            rows_by_symbol.setdefault(str(_r.get("Symbol", "")).upper(), _r)
+        entry_budget: Optional[Any] = None
+        entry_skips: Dict[str, int] = {}
+        if max_entries > 0 or max_per_sector > 0:
+            entries_today: Optional[int] = None
+            if max_entries > 0:
+                try:
+                    from data.paper_account_store import PaperAccountStore
+                    day_start, day_end = _entry_rules.et_day_bounds_utc(now)
+                    entries_today = PaperAccountStore(readonly=True).count_filled_buys_between(
+                        PIPELINE_STRATEGY_ID, day_start, day_end,
+                    )
+                except Exception as exc:  # noqa: BLE001 -- unknown count: fail closed
+                    telemetry.warning(
+                        "Daily entry cap: the count of main_pipeline BUYs filled today is "
+                        "unavailable (%s). No new paper entries this cycle.", exc,
+                    )
+                    entries_today = None
+            entry_budget = _entry_rules.build_entry_budget(
+                max_new_entries_per_day=max_entries,
+                max_positions_per_sector=max_per_sector,
+                entries_today=entries_today,
+                open_symbols=open_symbols,
+                sector_by_symbol={
+                    sym: _entry_rules.row_sector(r) for sym, r in rows_by_symbol.items() if sym
+                },
+            )
+            telemetry.info(
+                "Entry discipline on: daily cap=%s (filled today=%s, remaining=%s), sector cap=%s.",
+                max_entries or "off", entries_today, entry_budget.remaining_entries,
+                max_per_sector or "off",
+            )
+            # Deterministic order: exits/holds first (original order), then BUY
+            # candidates by Kelly Target desc, symbol asc. Never by score.
+            records = _entry_rules.order_rows_for_entry_caps(records, open_symbols)
+
+        atr_stops: Dict[str, Any] = {}
+        if atr_multiple > 0 and own_pos:
+            try:
+                from data.paper_account_store import PaperAccountStore
+                entry_indicators = PaperAccountStore(readonly=True).open_position_entry_indicators(
+                    PIPELINE_STRATEGY_ID
+                )
+            except Exception as exc:  # noqa: BLE001 -- fall back to the current ATR
+                telemetry.warning(
+                    "ATR stop: entry snapshots unavailable (%s). Using the current dashboard ATR.", exc,
+                )
+                entry_indicators = {}
+            signal_exit_symbols = {
+                str(r.get("Symbol", "")).upper() for r in records
+                if str(r.get("Action Signal", "")).upper() in EXIT_SIGNALS
+            }
+            atr_stops, stop_skips = _entry_rules.evaluate_atr_stops(
+                positions=own_pos,
+                rows_by_symbol=rows_by_symbol,
+                entry_indicators_by_symbol=entry_indicators,
+                multiple=atr_multiple,
+                signal_exit_symbols=signal_exit_symbols,
+            )
+            for _sym, _why in sorted(stop_skips.items()):
+                if _why != _entry_rules.STOP_SKIP_NOT_TRIGGERED:
+                    telemetry.warning("ATR stop not evaluated for %s: %s", _sym, _why)
+        stops_sent: set = set()
+
+        for row in records:
             symbol = str(row.get("Symbol", "")).upper()
             signal = str(row.get("Action Signal", "")).upper()
             kelly = float(row.get("Kelly Target", 0.0) or 0.0)
 
             if not symbol:
                 continue
+
+            # Entry caps: a BUY the budget can no longer admit is skipped here,
+            # before it can spend probe gross. The binding check is repeated at
+            # submission (_submit_and_log), where the budget is also spent.
+            entry_sector: Optional[str] = None
+            if (
+                entry_budget is not None and "BUY" in signal and symbol not in open_symbols
+                and (kelly > 0 or probe_weight > 0)
+            ):
+                entry_sector = _entry_rules.row_sector(row)
+                _why_cap = entry_budget.check(entry_sector)
+                if _why_cap is not None:
+                    entry_skips[_why_cap] = entry_skips.get(_why_cap, 0) + 1
+                    continue
 
             # Records whether the probe sized this BUY (decision context only).
             used_probe = False
@@ -1103,9 +1222,9 @@ async def _execute_broker_orders(
                         )
 
                     if pending_queue is not None:
-                        pending_queue.push((intent, _log_buy), OrderPriority.NORMAL)
+                        pending_queue.push((intent, _log_buy, entry_sector), OrderPriority.NORMAL)
                     else:
-                        await _submit_and_log(intent, _log_buy)
+                        await _submit_and_log(intent, _log_buy, entry_sector)
 
                 elif signal in EXIT_SIGNALS and symbol in open_symbols:
                     sell_qty = abs(open_symbols[symbol])
@@ -1136,9 +1255,53 @@ async def _execute_broker_orders(
                         )
 
                     if pending_queue is not None:
-                        pending_queue.push((intent, _log_sell), OrderPriority.URGENT)
+                        pending_queue.push((intent, _log_sell, None), OrderPriority.URGENT)
                     else:
                         await _submit_and_log(intent, _log_sell)
+
+                elif symbol in atr_stops and symbol in open_symbols and symbol not in stops_sent:
+                    # Protective ATR stop: a full close, routed exactly like a
+                    # signal exit (URGENT, same OrderManager, risk gate and kill
+                    # switch). A symbol with an exit signal never gets here: the
+                    # branch above wins, and evaluate_atr_stops skips it anyway.
+                    stop = atr_stops[symbol]
+                    stops_sent.add(symbol)
+                    sell_qty = abs(open_symbols[symbol])
+                    intent = OrderIntent(
+                        strategy_id=PIPELINE_STRATEGY_ID,
+                        symbol=symbol,
+                        side=OrderSide.SELL,
+                        qty=sell_qty,
+                        order_type=OrderType.MARKET,
+                        priority=OrderPriority.URGENT,
+                        target_qty=sell_qty,
+                    )
+                    intent.decision_context = _safe_decision_context(
+                        "build_stop_exit_context", symbol, row,
+                        held_qty=sell_qty,
+                        entry_price=stop.entry_price,
+                        atr=stop.atr,
+                        atr_source=stop.atr_source,
+                        multiple=stop.multiple,
+                        stop_level=stop.stop_level,
+                        price_at_decision=stop.price_at_decision,
+                    )
+                    telemetry.info(
+                        "ATR stop: %s price %.4f <= stop %.4f (entry %.4f - %.2f x ATR %.4f [%s]), closing.",
+                        symbol, stop.price_at_decision, stop.stop_level, stop.entry_price,
+                        stop.multiple, stop.atr, stop.atr_source,
+                    )
+
+                    def _log_stop(result, symbol=symbol, sell_qty=sell_qty):
+                        telemetry.info(
+                            "Order submitted: SELL (ATR stop) %s x %.4f -> status=%s broker_id=%s",
+                            symbol, sell_qty, result.status.value, result.broker_order_id,
+                        )
+
+                    if pending_queue is not None:
+                        pending_queue.push((intent, _log_stop, None), OrderPriority.URGENT)
+                    else:
+                        await _submit_and_log(intent, _log_stop)
 
             except KillSwitchActiveError as ks_err:
                 telemetry.critical(
@@ -1162,9 +1325,9 @@ async def _execute_broker_orders(
 
         if pending_queue is not None:
             while len(pending_queue) > 0:
-                intent, log_fn = await pending_queue.drain_one()
+                intent, log_fn, entry_sector = await pending_queue.drain_one()
                 try:
-                    await _submit_and_log(intent, log_fn)
+                    await _submit_and_log(intent, log_fn, entry_sector)
                 except KillSwitchActiveError as ks_err:
                     telemetry.critical(
                         "Kill switch is ACTIVE — aborting all remaining order submission. %s", ks_err
@@ -1174,6 +1337,12 @@ async def _execute_broker_orders(
                     telemetry.error(
                         "Order submission failed for %s: %s", intent.symbol, order_err, exc_info=True
                     )
+
+        if entry_skips:
+            telemetry.info(
+                "Entry discipline withheld BUYs this cycle: %s",
+                ", ".join(f"{k}={v}" for k, v in sorted(entry_skips.items())),
+            )
 
     except Exception as exc:
         telemetry.error(

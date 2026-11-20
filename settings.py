@@ -287,6 +287,53 @@ class Settings(BaseSettings):
             "scaled by the regime multiplier; capped by MAX_PORTFOLIO_GROSS."
         ),
     )
+    # 2026-11-20 (regime-adaptive plan, PR B): entry discipline + protective
+    # stop for the pipeline's own paper orders. All three default to today's
+    # exact behavior. execution/paper_entry_rules.py holds the logic; they
+    # change WHICH orders go, never their size.
+    PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description=(
+            "Paper ledger only: at most this many new main_pipeline BUY fills per "
+            "US/Eastern calendar day, counting the ones already filled today. When "
+            "the cap (or the sector cap) is on, BUY candidates are tried by Kelly "
+            "Target descending, then symbol -- never by signal score. If today's "
+            "count can't be read from the paper ledger, no new entries that cycle "
+            "(fail closed). A BUY the risk gate or broker rejects does not use up "
+            "the allowance. 0 (default) = unlimited, today's behavior. Never "
+            "applies to the Robinhood queue."
+        ),
+    )
+    PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description=(
+            "Paper ledger only: at most this many open main_pipeline positions per "
+            "dashboard sector after a new BUY (BUYs accepted earlier in the same "
+            "cycle count). A missing or blank sector is its own 'UNKNOWN' bucket "
+            "and is capped like any sector, never exempt. Open positions with no "
+            "dashboard row this cycle count as UNKNOWN. 0 (default) = off, today's "
+            "behavior. Never applies to the Robinhood queue."
+        ),
+    )
+    PAPER_PIPELINE_ATR_STOP_MULTIPLE: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=10.0,
+        description=(
+            "Paper ledger only: protective stop for main_pipeline positions. When "
+            "> 0, a held position is fully closed (close_reason 'stop_atr') once "
+            "the dashboard Price is at or below avg entry price - this multiple x "
+            "ATR(14). ATR is the value recorded at entry when present, else the "
+            "current dashboard ATR. No usable ATR or price -> no stop for that "
+            "symbol (a warning is logged; signal exits such as RISK REDUCE still "
+            "apply, and win when both fire). Runs only in regular US hours, like "
+            "every pipeline paper order. 0 (default) = off, today's behavior."
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,

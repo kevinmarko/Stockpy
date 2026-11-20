@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `2a59a487b811b8d4bf0a4959c603ba8904a50d4f`
+- Measured at commit: `2ae02df8752908a3a432cbaa91c6670dc891bc9d`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -14,13 +14,13 @@ a key-partition design) can build on measured numbers instead of re-deriving the
 
 ## 1. Field-type breakdown
 
-`len(Settings.model_fields)` = **391**
+`len(Settings.model_fields)` = **394**
 
 | Annotation | Count |
 |---|---|
 | `bool` | 114 |
-| `int` | 101 |
-| `float` | 77 |
+| `int` | 103 |
+| `float` | 78 |
 | `str` | 43 |
 | `Optional[str]` | 41 |
 | `list[str]` | 6 |
@@ -59,7 +59,7 @@ A future kind-derivation switch needs an explicit branch for each of these:
 
 | Name | len() | len(set()) | Note |
 |---|---|---|---|
-| `ALLOWED_KEYS` | 348 | 348 | 0 duplicate entries (clean) |
+| `ALLOWED_KEYS` | 351 | 351 | 0 duplicate entries (clean) |
 | `SECRET_KEYS` | 42 | 41 | 1 duplicate entries |
 | `_JSON_KEYS` | 11 | 11 | frozenset |
 | `EXCLUDED_FROM_GUI` | 9 | 9 | frozenset; third classification bucket |
@@ -73,7 +73,7 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 | Bucket | Count | Definition |
 |---|---|---|
 | `SECRET` | 34 | in `env_io.SECRET_KEYS` |
-| `IN_ALLOWED_KEYS` | 348 | in `env_io.ALLOWED_KEYS` |
+| `IN_ALLOWED_KEYS` | 351 | in `env_io.ALLOWED_KEYS` |
 | `UNCLASSIFIED` | 9 | in neither |
 
 Of the 9 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
@@ -82,15 +82,15 @@ Of the 9 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_F
 
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
-| `ALERT_FILE_PATH` | L1639 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `GCLOUD_BIN` | L5032 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
-| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L4344 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
-| `LLM_COMMENTARY_CACHE_PATH` | L4145 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
-| `LOCAL_DATA_ROOT` | L1884 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
-| `OUTPUT_DIR` | L1901 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
-| `PROMPT_CACHE_DIR` | L4496 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
-| `SYNC_WATCHLIST_FILES` | L1927 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
-| `WATCH_RULES_FILE` | L4031 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
+| `ALERT_FILE_PATH` | L1686 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
+| `GCLOUD_BIN` | L5079 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
+| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L4391 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
+| `LLM_COMMENTARY_CACHE_PATH` | L4192 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
+| `LOCAL_DATA_ROOT` | L1931 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
+| `OUTPUT_DIR` | L1948 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
+| `PROMPT_CACHE_DIR` | L4543 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
+| `SYNC_WATCHLIST_FILES` | L1974 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
+| `WATCH_RULES_FILE` | L4078 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
 
 ## 4. `SECRET_KEYS` sanity check
 
@@ -137,17 +137,17 @@ deliberately never GUI-writable, cross-referenced against **actual** current
 
 | Field | Marker site(s) | In `ALLOWED_KEYS` now | In `SECRET_KEYS` | Claim holds |
 |---|---|---|---|---|
-| `FMP_API_KEY` | `settings.py:743` | no | yes | yes |
-| `FOLLOW_API_TOKEN` | `settings.py:392` | no | yes | yes |
-| `JULES_API_KEY` | `settings.py:549` | no | yes | yes |
-| `MCP_HTTP_BEARER_TOKEN` | `settings.py:406` | no | yes | yes |
-| `MCP_OAUTH_PASSWORD` | `settings.py:454` | no | yes | yes |
-| `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:373` | no | yes | yes |
-| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:4461` | no | yes | yes |
-| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:4469` | no | yes | yes |
-| `PROMPT_REGISTRY_TOKEN` | `settings.py:4453` | no | yes | yes |
-| `PROMPT_REGISTRY_URL` | `settings.py:4445` | no | yes | yes |
-| `STATE_API_TOKEN` | `settings.py:365` | no | yes | yes |
+| `FMP_API_KEY` | `settings.py:790` | no | yes | yes |
+| `FOLLOW_API_TOKEN` | `settings.py:439` | no | yes | yes |
+| `JULES_API_KEY` | `settings.py:596` | no | yes | yes |
+| `MCP_HTTP_BEARER_TOKEN` | `settings.py:453` | no | yes | yes |
+| `MCP_OAUTH_PASSWORD` | `settings.py:501` | no | yes | yes |
+| `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:420` | no | yes | yes |
+| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:4508` | no | yes | yes |
+| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:4516` | no | yes | yes |
+| `PROMPT_REGISTRY_TOKEN` | `settings.py:4500` | no | yes | yes |
+| `PROMPT_REGISTRY_URL` | `settings.py:4492` | no | yes | yes |
+| `STATE_API_TOKEN` | `settings.py:412` | no | yes | yes |
 
 ## 6. Live-write endpoint inventory — `api/pilots_api.py`
 
@@ -224,7 +224,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **391** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **392** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -238,11 +238,11 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 756 | 254 |
-| (b) `getattr(settings, "KEY", default)` | 310 | 174 |
+| (b) `getattr(settings, "KEY", default)` | 313 | 177 |
 | (c) `getattr(settings, <var>)` (dynamic) | 18 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
-Fields reached by at least one form: **382** of 391.
+Fields reached by at least one form: **385** of 394.
 
 ### Fields with NO statically-attributable read — **9**
 
@@ -263,7 +263,7 @@ referenced by name somewhere and is probably read dynamically.
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1638`, `pilots/feature_flags.py:49` | likely read dynamically |
 
-### Fields reachable ONLY via form (b) or (d), never via (a) — **128**
+### Fields reachable ONLY via form (b) or (d), never via (a) — **131**
 
 These are exactly the keys an attribute-only static analysis would miss entirely.
 
@@ -383,6 +383,9 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` | b | 1 | 0 |
 | `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED` | b | 1 | 0 |
 | `PAPER_OPTION_MARK_CACHE_SECONDS` | b | 1 | 0 |
+| `PAPER_PIPELINE_ATR_STOP_MULTIPLE` | b | 1 | 0 |
+| `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` | b | 1 | 0 |
+| `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` | b | 1 | 0 |
 | `PAPER_PIPELINE_PROBE_WEIGHT` | b | 1 | 0 |
 | `PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES` | b | 1 | 0 |
 | `PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED` | b | 3 | 0 |

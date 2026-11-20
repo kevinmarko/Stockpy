@@ -1021,6 +1021,48 @@ the HMM-agreement levels are settings (`KILLSWITCH_VIX_THRESHOLD_AGREED`,
 `KILLSWITCH_SAHM_THRESHOLD_AGREED`), and the base VIX > 30 / Sahm ≥ 0.5 levels are in
 `dto_models.MacroEconomicDTO.killSwitch`.
 
+### 3.19 Paper entry discipline and the ATR stop (main_pipeline only)
+
+Three paper-ledger settings (2026-11-20, `execution/paper_entry_rules.py`, detail in
+`docs/architecture/execution.md`). All three default to 0 = off, which is the behavior before
+they existed. They change which `main_pipeline` paper orders go, never their size, and never touch
+the Robinhood queue. Each is a `DANGEROUS_KEYS` member (typed confirmation in the Feature Flags
+screen).
+
+| Setting | Off | Recommended start | What it does |
+|---|---|---|---|
+| `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` | 0 | 3 | At most N `main_pipeline` BUY fills per US/Eastern day, best `Kelly Target` first |
+| `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` | 0 | 2 | At most N open `main_pipeline` positions per dashboard sector (unknown sector = one capped `UNKNOWN` bucket) |
+| `PAPER_PIPELINE_ATR_STOP_MULTIPLE` | 0.0 | 2.5 | Full close when price ≤ entry − m × ATR(14), `close_reason=stop_atr` |
+
+The recommended values were chosen up front as conventional choices, **not** fitted to the 26
+closed trades and **not yet validated**. The point-in-time replay (plan PR C, variants V2/V3)
+is what should confirm or replace them. Report measured outcomes only.
+
+**Turn on** (paper only): set each value in the Feature Flags screen (or the runtime flags
+store), then restart the daemon or wait for the next wake if `RUNTIME_FLAGS_REFRESH_ENABLED`.
+If a value is set in both `.env` and the runtime flags store, the store wins, so change it there
+(or clear the override) when rolling back.
+
+**What to look for in the daemon log each market-hours cycle:**
+- `Entry discipline on: daily cap=3 (filled today=…, remaining=…), sector cap=2.`
+- `Entry discipline withheld BUYs this cycle: daily_entry_cap=…, sector_cap=…` when something was
+  skipped. `entry_count_unavailable=…` means the paper ledger count could not be read and **no**
+  BUYs went out that cycle (fail closed). Exits still run. Check the DB (`§3.11`) if it repeats.
+- `ATR stop: SYM price … <= stop … (entry … - 2.50 x ATR … [entry_snapshot|dashboard]), closing.`
+- `ATR stop not evaluated for SYM: atr_unavailable|price_unavailable|not_in_dashboard|entry_price_unavailable`
+  is a WARNING that the symbol has no stop this cycle. RISK REDUCE still closes it.
+
+**Notes:** a BUY the risk gate or broker rejects does not use up a daily slot. Positions opened
+before 2026-11-20 have no entry-time ATR recorded, so their stop uses the current ATR, which moves
+with volatility. Stops fire only during regular US hours, like every pipeline paper order, so a
+gap below the stop overnight is closed at the next open-hours cycle at the market price.
+
+**Rollback:** set the value back to 0 (or delete the runtime flags override). That restores the
+old behavior on the next cycle that reads settings. No data migration is involved. The only
+persistent trace is the extra `atr_at_entry` key in new entry snapshots and `stop_atr` close
+reasons in `paper_closed_trades`, both harmless when the rules are off.
+
 ---
 
 ## 4. Contacts
