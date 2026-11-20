@@ -688,8 +688,11 @@ class TestBarsProvenance:
 
 class TestCompositeProviderStampsBarsSource:
     @pytest.fixture(autouse=True)
-    def _reset_serve_counts(self):
+    def _reset_serve_counts(self, monkeypatch):
         from data.market_data import reset_provider_serve_counts
+        # The bars ending 2026-11-18 must read as FRESH to the FMP chain's
+        # frozen-frame check, whatever the wall clock says.
+        _pin(monkeypatch, "2026-11-18", 17)
         reset_provider_serve_counts()
         yield
         reset_provider_serve_counts()

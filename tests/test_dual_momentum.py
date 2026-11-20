@@ -10,8 +10,12 @@ Scenarios covered
 3. Absolute momentum is negative (BIL wins)    -> allocate to BIL (safe)
 4. US equity ties safe (boundary condition)    -> allocate to BIL (safe)
 5. Missing data for one risky asset            -> graceful fallback
-6. Insufficient history                        -> default to safe asset
+6. Insufficient history                        -> UNAVAILABLE (empty), never BIL
 7. Lookahead-leakage test: perturbing future data must NOT change current decision
+9. Proxies absent from price_data are fetched through the provider;
+   unavailable (no fabricated BIL) when the provider fails too; a missing
+   safe-asset return is unavailable, never read as 0.0%; the pipeline overlay
+   skips Kelly zeroing on unavailable.
 """
 
 import math
@@ -22,7 +26,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from allocators.dual_momentum import DualMomentumAllocator
+import allocators.dual_momentum as dm_mod
+from allocators.dual_momentum import DualMomentumAllocator, DualMomentumDecision
 
 
 # ---------------------------------------------------------------------------
@@ -159,8 +164,13 @@ def test_boundary_tie_goes_to_safe(allocator):
 # 5. Missing data for one risky asset -> graceful degradation
 # ---------------------------------------------------------------------------
 
-def test_missing_risky_asset():
-    """Allocator should survive when one risky asset has no data."""
+def test_missing_risky_asset(monkeypatch):
+    """Allocator should survive when one risky asset has no data (absent from
+    price_data AND the provider fetch for it fails)."""
+    def _fail(ticker, start, end):
+        raise RuntimeError(f"provider down for {ticker}")
+
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _fail)
     alloc_obj = DualMomentumAllocator(
         risky_assets=["SPY", "VEU"],
         safe_asset="BIL",
@@ -184,6 +194,9 @@ def test_missing_risky_asset():
     # Should still make a valid decision (SPY or BIL), weights sum to 1.0
     assert math.isclose(sum(alloc.values()), 1.0, abs_tol=1e-9)
     assert all(w >= 0.0 for w in alloc.values())
+    decision = alloc_obj.decide_detailed(as_of, price_data=data)
+    assert decision.available
+    assert decision.missing_tickers == ("VEU",)
 
 
 # ---------------------------------------------------------------------------
@@ -191,12 +204,16 @@ def test_missing_risky_asset():
 # ---------------------------------------------------------------------------
 
 def test_insufficient_history(allocator):
-    """Allocator defaults to safe when history is shorter than min_history_days."""
+    """Too little history is UNAVAILABLE (empty allocation), not a fabricated
+    safe-asset decision (it returned {"BIL": 1.0} before 2026-11)."""
     # Only 100 days – well below the 252 minimum
     data = _build_price_data(n_days=100, spy_end=130.0, veu_end=105.0, bil_end=102.0)
     as_of = _as_of(data)
     alloc = allocator.decide(as_of, price_data=data)
-    assert alloc == {"BIL": 1.0}, f"Expected BIL due to insufficient history, got {alloc}"
+    assert alloc == {}, f"Expected unavailable (empty) on insufficient history, got {alloc}"
+    decision = allocator.decide_detailed(as_of, price_data=data)
+    assert decision.available is False
+    assert set(decision.missing_tickers) == {"SPY", "VEU", "BIL"}
 
 
 # ---------------------------------------------------------------------------
@@ -266,3 +283,206 @@ def test_weights_sum_to_one(spy_end, veu_end, bil_end):
     alloc = alloc_obj.decide(as_of, price_data=data)
     assert math.isclose(sum(alloc.values()), 1.0, abs_tol=1e-9)
     assert all(w >= 0.0 for w in alloc.values())
+
+
+# ---------------------------------------------------------------------------
+# 9. Proxy fetch and honest "unavailable" (2026-11 fix)
+# ---------------------------------------------------------------------------
+
+def _spy_only_pipeline_data(n: int = 300, spy_end: float = 130.0) -> Dict[str, pd.DataFrame]:
+    """What the pipeline passes: ctx.tech_raw holds the universe + SPY only."""
+    data = _make_prices(n, 100.0, spy_end, "SPY")
+    data.update(_make_prices(n, 10.0, 11.0, "AAPL"))
+    return data
+
+
+def _provider_from(frames: Dict[str, pd.DataFrame], calls: list):
+    def _fetch(ticker, start, end):
+        calls.append(ticker)
+        if ticker not in frames:
+            raise RuntimeError(f"no data for {ticker}")
+        return frames[ticker]
+    return _fetch
+
+
+def test_absent_proxies_are_fetched_through_the_provider(monkeypatch):
+    data = _spy_only_pipeline_data(spy_end=130.0)
+    extra = {}
+    extra.update(_make_prices(300, 100.0, 105.0, "VEU"))
+    extra.update(_make_prices(300, 100.0, 101.0, "BIL"))
+    calls: list = []
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _provider_from(extra, calls))
+
+    decision = DualMomentumAllocator(min_history_days=252).decide_detailed(
+        _as_of(data), price_data=data
+    )
+
+    assert sorted(calls) == ["BIL", "VEU"]  # SPY came from price_data
+    assert decision.available
+    assert decision.allocation == {"SPY": 1.0}
+    assert decision.reason == "relative_momentum_winner"
+    assert decision.missing_tickers == ()
+
+
+def test_unavailable_when_the_provider_also_fails(monkeypatch, caplog):
+    data = _spy_only_pipeline_data()
+    calls: list = []
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _provider_from({}, calls))
+    allocator = DualMomentumAllocator(min_history_days=252)
+
+    with caplog.at_level("WARNING", logger="allocators.dual_momentum"):
+        decision = allocator.decide_detailed(_as_of(data), price_data=data)
+
+    assert decision.available is False
+    assert decision.allocation == {}
+    assert "BIL" not in decision.allocation
+    assert set(decision.missing_tickers) == {"BIL", "VEU"}
+    assert "BIL" in decision.reason and "VEU" in decision.reason
+    assert allocator.decide(_as_of(data), price_data=data) == {}
+    assert "defaulting to safe asset" not in caplog.text
+
+
+def test_missing_safe_asset_return_is_unavailable_not_zero(monkeypatch):
+    """SPY and VEU both fall (negative 12M return). With BIL's return read as
+    0.0% the old rule picked BIL; with no BIL data that is a fabricated
+    decision. It must be unavailable."""
+    data = {}
+    data.update(_make_prices(300, 100.0, 85.0, "SPY"))
+    data.update(_make_prices(300, 100.0, 90.0, "VEU"))
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _provider_from({}, []))
+
+    decision = DualMomentumAllocator(min_history_days=252).decide_detailed(
+        _as_of(data), price_data=data
+    )
+    assert decision.available is False
+    assert decision.missing_tickers == ("BIL",)
+    assert "safe asset BIL" in decision.reason
+
+
+def test_safe_asset_present_but_too_short_is_unavailable(monkeypatch):
+    data = {}
+    data.update(_make_prices(300, 100.0, 130.0, "SPY"))
+    data.update(_make_prices(300, 100.0, 105.0, "VEU"))
+    data.update(_make_prices(120, 100.0, 101.0, "BIL"))  # present, too short
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _provider_from({}, []))
+
+    decision = DualMomentumAllocator(min_history_days=252).decide_detailed(
+        _as_of(data), price_data=data
+    )
+    assert decision.available is False
+    assert decision.missing_tickers == ("BIL",)
+
+
+def test_negative_absolute_momentum_still_yields_the_safe_asset(monkeypatch):
+    """The legitimate safe-asset outcome is unchanged and marked available."""
+    data = _build_price_data(spy_end=85.0, veu_end=90.0, bil_end=104.0)
+    monkeypatch.setattr(dm_mod, "_provider_daily_bars", _provider_from({}, []))
+    decision = DualMomentumAllocator(min_history_days=252).decide_detailed(
+        _as_of(data), price_data=data
+    )
+    assert decision == DualMomentumDecision(
+        {"BIL": 1.0}, True, "absolute_momentum_negative", ()
+    )
+
+
+def test_rule_never_reads_a_missing_safe_return_as_zero():
+    with pytest.raises(KeyError):
+        DualMomentumAllocator()._apply_dual_momentum_rule({"SPY": 0.10, "VEU": 0.05})
+
+
+def test_backtest_holds_no_position_before_the_first_real_decision():
+    """Months the allocator can't decide are not months in BIL: no record
+    until the first available decision."""
+    data = _build_price_data(n_days=400, spy_end=140.0, veu_end=110.0, bil_end=103.0)
+    start = data["SPY"].index[0].date()
+    end = _as_of(data)
+    result = DualMomentumAllocator(min_history_days=252).backtest(start, end, price_data=data)
+    assert not result.empty
+    assert not result["allocation"].str.contains("BIL").any()
+    assert result["return"].notna().all()
+
+
+# ---------------------------------------------------------------------------
+# 10. Pipeline overlay consumer (pipeline/production_steps.py)
+# ---------------------------------------------------------------------------
+
+def _overlay_dashboard() -> pd.DataFrame:
+    return pd.DataFrame({
+        "Symbol": ["SPY", "VEU", "AAPL"],
+        "Kelly Target": [0.05, 0.04, 0.03],
+    })
+
+
+def _run_overlay_snippet(decision: DualMomentumDecision, monkeypatch) -> tuple:
+    """Run the real overlay block of StrategyEvalStep against a stubbed
+    allocator. The block is extracted from the module source so the test
+    exercises the production code, not a copy."""
+    import ast
+    import inspect
+    import textwrap
+    from types import SimpleNamespace
+
+    import pipeline.production_steps as ps
+
+    src = inspect.getsource(ps)
+    start = src.index("        # Dual Momentum Overlay\n")
+    end = src.index("        # PORTFOLIO-LEVEL GROSS EXPOSURE CAP")
+    block = textwrap.dedent(src[start:end])
+    ast.parse(block)  # still valid Python on its own
+
+    class _Alloc:
+        def __init__(self, *a, **k):
+            pass
+
+        def decide_detailed(self, **kwargs):
+            return decision
+
+    settings = SimpleNamespace(
+        USE_DUAL_MOMENTUM_OVERLAY=True,
+        DUAL_MOMENTUM_RISKY_ASSETS=["SPY", "VEU"],
+        DUAL_MOMENTUM_SAFE_ASSET="BIL",
+    )
+    ctx = SimpleNamespace(dashboard_df=_overlay_dashboard(), tech_raw={}, context_extras={})
+    messages: list = []
+    telemetry = SimpleNamespace(info=messages.append, warning=messages.append)
+    from datetime import datetime, timezone
+
+    ns = {
+        "settings": settings, "ctx": ctx, "telemetry": telemetry,
+        "DualMomentumAllocator": _Alloc, "datetime": datetime, "timezone": timezone,
+    }
+    exec(compile(block, "<overlay>", "exec"), ns)  # noqa: S102 - test-only, module source
+    return ctx, messages
+
+
+def test_overlay_unavailable_skips_kelly_zeroing(monkeypatch):
+    decision = DualMomentumDecision({}, False, "no 12-month return for the safe asset BIL", ("BIL", "VEU"))
+    ctx, messages = _run_overlay_snippet(decision, monkeypatch)
+    assert ctx.dashboard_df["Kelly Target"].tolist() == [0.05, 0.04, 0.03]
+    assert set(ctx.dashboard_df["DualMomentum_Signal"]) == {"unavailable"}
+    assert ctx.context_extras["dual_momentum_unavailable"]["missing_tickers"] == ["BIL", "VEU"]
+    assert any("unavailable" in str(m) for m in messages)
+
+
+def test_overlay_real_safe_asset_decision_still_zeroes_risky_kelly(monkeypatch):
+    decision = DualMomentumDecision({"BIL": 1.0}, True, "absolute_momentum_negative", ())
+    ctx, _ = _run_overlay_snippet(decision, monkeypatch)
+    assert ctx.dashboard_df["Kelly Target"].tolist() == [0.0, 0.0, 0.03]
+    assert set(ctx.dashboard_df["DualMomentum_Signal"]) == {"BIL"}
+    assert "dual_momentum_unavailable" not in ctx.context_extras
+
+
+def test_probe_does_not_treat_unavailable_as_the_safe_asset(monkeypatch):
+    """main_orchestrator's cold-start probe withholds risky assets only on the
+    real safe-asset signal, not on "unavailable"."""
+    import main_orchestrator
+
+    monkeypatch.setattr(main_orchestrator.settings, "DUAL_MOMENTUM_SAFE_ASSET", "BIL", raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "DUAL_MOMENTUM_RISKY_ASSETS", ["SPY", "VEU"], raising=False)
+    fn = main_orchestrator._probe_weight_for_row
+    base = {"Symbol": "SPY", "Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0, "GARCH_Vol": 0.2}
+    _w, reason_safe = fn({**base, "DualMomentum_Signal": "BIL"}, 0.01)
+    _w2, reason_unavail = fn({**base, "DualMomentum_Signal": "unavailable"}, 0.01)
+    assert reason_safe == "dual_momentum_safe_asset"
+    assert reason_unavail is None
+

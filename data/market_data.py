@@ -2056,11 +2056,37 @@ class CompositeProvider(MarketDataProvider):
         ``price_bars.source``), alongside
         ``_PROVIDER_SERVE_COUNTS[("bars", source)]`` and the WARNING logged on
         every fallback step. ``_BarsCache`` copies keep ``attrs``.
+
+        **Frozen primary (daily bars only).** FMP can answer with a NON-EMPTY
+        frame that stopped updating (a symbol-level vendor freeze: ET's
+        frame ended on 2026-11-11 for days). When the chain has a fallback
+        tail (``FMP_FALLBACK_ENABLED``) and FMP's daily frame leaves MORE
+        than ``_PRIMARY_BARS_STALE_SESSIONS`` completed NYSE sessions missing
+        (``data.historical_store._completed_sessions_after``, the store's own
+        NYSE calendar and clock seam), it is treated as a failed fetch and
+        the next provider is tried. A fallback frame is used only when its
+        last bar is STRICTLY later than FMP's; it then replaces FMP's frame
+        WHOLE for this call (never a yfinance tail spliced onto FMP history:
+        each vendor back-adjusts from its own last bar, so a distribution in
+        the gap would put a fake return step at the seam). It is stamped
+        ``attrs["source"] = "yfinance"`` plus
+        ``attrs[SUBSTITUTED_BARS_ATTR]`` (the frozen primary and both last-bar
+        dates), which makes ``HistoricalStore`` serve it without persisting
+        it. One WARNING names the symbol and both last bars. When no
+        fallback is fresher (or every fallback fails), FMP's own frame is
+        returned unchanged -- the store keeps reporting it as stale, since
+        a frozen frame can also be a genuine halt. With the fallback tail
+        disabled, or for intraday intervals, nothing here changes.
         """
         chain: List[MarketDataProvider] = [self._quote_provider]
-        chain.extend(self._build_fmp_fallback_tail())
+        tail = self._build_fmp_fallback_tail()
+        chain.extend(tail)
+        check_primary_staleness = bool(tail) and interval == "1d"
 
         last_exc: Optional[BaseException] = None
+        # (bars, provider, source, last bar day) of a primary frame judged
+        # frozen, kept so it can still be served when no fallback is fresher.
+        stale_primary: Optional[Tuple[pd.DataFrame, Any, str, pd.Timestamp]] = None
         for provider in chain:
             source = str(getattr(provider, "SOURCE", type(provider).__name__.lower()))
             try:
@@ -2075,6 +2101,79 @@ class CompositeProvider(MarketDataProvider):
                     source, sym, exc,
                 )
                 continue
+
+            if check_primary_staleness and provider is self._quote_provider:
+                last_day, missing = _primary_bars_staleness(bars)
+                if (
+                    last_day is not None and missing is not None
+                    and missing > _PRIMARY_BARS_STALE_SESSIONS
+                ):
+                    logger.info(
+                        "CompositeProvider: bars provider %s answered %s with a "
+                        "frame whose last bar (%s) leaves %d completed NYSE "
+                        "session(s) missing (> %d); trying next in chain for a "
+                        "fresher whole frame.",
+                        source, sym, last_day.date(), missing,
+                        _PRIMARY_BARS_STALE_SESSIONS,
+                    )
+                    stale_primary = (bars, provider, source, last_day)
+                    continue
+
+            if stale_primary is not None:
+                _p_bars, _p_provider, p_source, p_last = stale_primary
+                cand_last = _last_bar_day(bars)
+                if cand_last is None or cand_last <= p_last:
+                    logger.info(
+                        "CompositeProvider: bars provider %s's frame for %s ends "
+                        "%s, not later than %s's %s; not substituting.",
+                        source, sym,
+                        cand_last.date() if cand_last is not None else "n/a",
+                        p_source, p_last.date(),
+                    )
+                    continue
+                from data.historical_store import SUBSTITUTED_BARS_ATTR
+
+                _bump_provider_serve_count("bars", source)
+                _stamp_bars_source(bars, provider)
+                bars.attrs[SUBSTITUTED_BARS_ATTR] = {
+                    "primary_source": p_source,
+                    "primary_last_bar_date": p_last.strftime("%Y-%m-%d"),
+                    "served_last_bar_date": cand_last.strftime("%Y-%m-%d"),
+                }
+                # One WARNING per (symbol, both last bars) per process: the
+                # bar store re-requests the full window after a small top-up,
+                # and a freeze lasts days, so repeats of the same substitution
+                # log at INFO.
+                level = (
+                    logging.WARNING
+                    if _first_substitution_report(sym, p_last, cand_last)
+                    else logging.INFO
+                )
+                logger.log(
+                    level,
+                    "CompositeProvider: %s bars for %s are frozen (last bar %s); "
+                    "serving the WHOLE %s frame instead (last bar %s) for this "
+                    "call -- not spliced onto %s history and not persisted to "
+                    "price_bars.",
+                    p_source, sym, p_last.date(), source, cand_last.date(), p_source,
+                )
+                return bars
+
+            _bump_provider_serve_count("bars", source)
+            _stamp_bars_source(bars, provider)
+            return bars
+
+        if stale_primary is not None:
+            bars, provider, source, last_day = stale_primary
+            logger.warning(
+                "CompositeProvider: %s bars for %s are frozen (last bar %s) and "
+                "no fallback provider served a fresher frame (%s); keeping the "
+                "%s frame, which the bar store reports as stale (it may be a "
+                "genuine trading halt).",
+                source, sym, last_day.date(),
+                f"last error: {last_exc}" if last_exc is not None else "none fresher",
+                source,
+            )
             _bump_provider_serve_count("bars", source)
             _stamp_bars_source(bars, provider)
             return bars
@@ -2474,6 +2573,80 @@ def _stamp_bars_source(bars: Any, provider: Any) -> None:
     except Exception as exc:  # noqa: BLE001 - provenance is best-effort
         logger.debug("_stamp_bars_source: could not stamp attrs (%s).", exc)
 
+
+
+# A primary (FMP) DAILY bars frame whose last bar leaves MORE than this many
+# COMPLETED NYSE sessions missing is treated as a failed fetch inside the
+# FMP_FALLBACK_ENABLED bars chain (``CompositeProvider._get_bars_via_fmp_chain``).
+# Two sessions of slack absorb an EOD feed that lags a day or two, which the
+# bar store already reports as stale on its own. A fixed algorithm constant,
+# not a setting (no new flag for a bug fix).
+_PRIMARY_BARS_STALE_SESSIONS = 2
+
+
+_substitution_reports_lock = threading.Lock()
+_SUBSTITUTION_REPORTS: set = set()
+_SUBSTITUTION_REPORTS_MAX = 4096
+
+
+def _first_substitution_report(
+    sym: str, primary_last: pd.Timestamp, served_last: pd.Timestamp
+) -> bool:
+    """True the first time this process substitutes *sym*'s frozen frame with
+    this pair of last bars (so the WARNING fires once per freeze state, not
+    on every chain call). Bounded: cleared when it grows past
+    ``_SUBSTITUTION_REPORTS_MAX`` entries. Never raises."""
+    key = (sym, str(primary_last), str(served_last))
+    try:
+        with _substitution_reports_lock:
+            if key in _SUBSTITUTION_REPORTS:
+                return False
+            if len(_SUBSTITUTION_REPORTS) >= _SUBSTITUTION_REPORTS_MAX:
+                _SUBSTITUTION_REPORTS.clear()
+            _SUBSTITUTION_REPORTS.add(key)
+            return True
+    except Exception:  # noqa: BLE001 - logging dedupe must never break a fetch
+        return True
+
+
+def _last_bar_day(bars: Any) -> Optional[pd.Timestamp]:
+    """The ET trading date (tz-naive midnight) of *bars*' last row, or
+    ``None`` for a non-DataFrame, an empty frame or a non-date index.
+    A tz-aware index (yfinance) is converted to America/New_York first.
+    Never raises."""
+    try:
+        if not isinstance(bars, pd.DataFrame) or bars.empty:
+            return None
+        if not isinstance(bars.index, pd.DatetimeIndex):
+            return None
+        last = pd.Timestamp(bars.index.max())
+        if pd.isna(last):
+            return None
+        if last.tzinfo is not None:
+            last = last.tz_convert("America/New_York").tz_localize(None)
+        return last.normalize()
+    except Exception as exc:  # noqa: BLE001 - freshness probe must never break a fetch
+        logger.debug("_last_bar_day: unreadable bars index (%s).", exc)
+        return None
+
+
+def _primary_bars_staleness(bars: Any) -> Tuple[Optional[pd.Timestamp], Optional[int]]:
+    """``(last bar day, completed NYSE sessions missing after it)`` for a
+    daily *bars* frame, using the bar store's NYSE calendar and clock seam
+    (``data.historical_store._completed_sessions_after`` / ``_now_et``) so
+    there is one calendar. ``(None, None)`` when it can't be judged (the
+    frame is then treated as fresh: the pre-existing behavior). Never
+    raises."""
+    last_day = _last_bar_day(bars)
+    if last_day is None:
+        return None, None
+    try:
+        from data import historical_store as _hs
+
+        return last_day, int(_hs._completed_sessions_after(last_day, _hs._now_et()))
+    except Exception as exc:  # noqa: BLE001 - never block a fetch on a calendar error
+        logger.debug("_primary_bars_staleness: calendar check failed (%s).", exc)
+        return last_day, None
 
 def get_provider_serve_counts() -> Dict[Tuple[str, str], int]:
     """Snapshot copy of every ``(kind, source) -> count`` serve counter.
