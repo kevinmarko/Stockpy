@@ -442,6 +442,16 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "closed by the ATR stop. Same blast radius as "
         "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
     ),
+    "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": (
+        "Withholds automated main_pipeline paper BUYs near a scheduled earnings "
+        "date, and every BUY when the earnings table is unreadable or stale. "
+        "Same blast radius as PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
+    ),
+    "PAPER_PIPELINE_MAX_RUNUP_20D": (
+        "Withholds automated main_pipeline paper BUYs whose 20-day run-up is "
+        "above the threshold or unmeasured. Same blast radius as "
+        "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
+    ),
     "DEAD_LETTER_RETRY_ENABLED": (
         "Gates POST /dead-letter/retry, which triggers a full "
         "orchestrator-daemon cycle (network calls, a fresh data fetch, a "

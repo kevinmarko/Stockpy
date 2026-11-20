@@ -13,6 +13,15 @@ point-in-time replay (PR C) are separate.
 `validation/paper_rules_replay.py`). Results are pending the real runs
 (`.claude/regime_adaptive_pr_c_pit_validation_task.md`); no live behavior changed.
 
+**Update (2026-11-20, Options 3 and 5):** both are built as opt-in paper-path BUY filters, default
+off (operator-approved under the freeze): `PAPER_PIPELINE_MAX_RUNUP_20D` withholds a BUY whose
+dashboard `ROC_20` is above the threshold (missing/NaN withheld too), and
+`PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` withholds a BUY within 0..N ET days of a scheduled earnings
+date (unknown or stale dates withheld). See `docs/RUNBOOK.md` §3.19. The run-up filter is replayed
+as the pre-registered variants V0X / V3RX (run-up ≤ 0.10), with results pending the operator's run.
+The earnings blackout is **unvalidated**: no point-in-time source of scheduled earnings dates
+exists for a replay, so it can only be measured forward on the paper ledger. Neither is enabled.
+
 Any fix changes trading behavior (entry gating, scoring or exits), so it is feature-freeze work that
 needs the operator's explicit OK and an Implementation Plan first (`CLAUDE.md`, "Feature freeze").
 

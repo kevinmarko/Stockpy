@@ -349,6 +349,42 @@ class Settings(BaseSettings):
             "closed). 0 = no cooldown."
         ),
     )
+    # 2026-11-20 (paper-losses write-up, Options 5 and 3): two more opt-in
+    # entry filters for the pipeline's own paper BUYs. Both default to today's
+    # exact behavior (off). execution/paper_entry_rules.py holds the logic;
+    # they change WHICH BUYs go, never a size, and never touch an exit.
+    PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS: int = Field(
+        default=0,
+        ge=0,
+        le=30,
+        description=(
+            "Paper ledger only, main_pipeline only: withhold a new BUY when the "
+            "symbol's next scheduled earnings date (earnings_events table, FMP) is "
+            "0..this many US/Eastern calendar days away -- the same window test as "
+            "the Agentic preflight. Fails closed: if the earnings table can't be "
+            "read, no new BUYs that cycle; a symbol with no stored earnings rows, "
+            "or rows fetched more than 72 h ago, is withheld "
+            "(earnings_date_unavailable). A fresh fetch with no upcoming date (ETFs) "
+            "is allowed. Needs FMP_EARNINGS_ENABLED (otherwise the table goes stale "
+            "and every BUY is withheld). Exits always run. Not validated by any "
+            "replay; measured forward on the paper ledger. 0 (default) = off, "
+            "today's behavior. Never applies to the Robinhood queue."
+        ),
+    )
+    PAPER_PIPELINE_MAX_RUNUP_20D: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        description=(
+            "Paper ledger only, main_pipeline only: withhold a new BUY when the "
+            "dashboard's 20-day run-up ROC_20 (Close[t-1] / Close[t-21] - 1) is "
+            "above this fraction (0.10 = +10%); a value equal to it passes. A "
+            "missing, NaN, non-numeric or infinite ROC_20 withholds the BUY "
+            "(runup_20d_unavailable), never read as 0. Exits always run. 0 "
+            "(default) = off, today's behavior. Never applies to the Robinhood queue."
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,

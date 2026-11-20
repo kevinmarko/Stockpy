@@ -2270,3 +2270,72 @@ class TestLatestAccountSnapshotRaiseOnError:
         assert store.latest_account_snapshot() is None
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             store.latest_account_snapshot(raise_on_error=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# next_earnings_by_symbol — the paper earnings blackout's strict reader
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestNextEarningsBySymbol:
+    """``HistoricalStore.next_earnings_by_symbol`` (PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS).
+
+    Absent = never checked; the 1900-01-01 sentinel = checked, none listed;
+    ``on_or_after`` is inclusive; a DB error raises instead of reading empty.
+    """
+
+    @staticmethod
+    def _clock(monkeypatch, ts):
+        monkeypatch.setattr(HistoricalStore, "_now_utc_iso", staticmethod(lambda: ts))
+
+    def test_next_date_inclusive_sentinel_and_absent(self, tmp_path, monkeypatch):
+        store = HistoricalStore(db_path=str(tmp_path / "e.db"))
+        self._clock(monkeypatch, "2026-11-20T10:00:00+00:00")
+        assert store.upsert_earnings_events([
+            {"symbol": "aaa", "event_date": "2026-11-10"},   # past
+            {"symbol": "AAA", "event_date": "2026-11-20"},   # today: inclusive
+            {"symbol": "AAA", "event_date": "2027-02-01"},
+            {"symbol": "PST", "event_date": "2026-08-01"},   # past only
+        ]) == 4
+        self._clock(monkeypatch, "2026-11-20T11:00:00+00:00")
+        store.mark_earnings_fetched("etf")  # the no-data sentinel only
+
+        out = store.next_earnings_by_symbol(["aaa", "PST", "ETF", "NONE", ""], on_or_after="2026-11-20")
+
+        assert out["AAA"] == {"next_date": "2026-11-20", "fetched_at": "2026-11-20T10:00:00+00:00"}
+        assert out["PST"] == {"next_date": None, "fetched_at": "2026-11-20T10:00:00+00:00"}
+        assert out["ETF"] == {"next_date": None, "fetched_at": "2026-11-20T11:00:00+00:00"}
+        assert "NONE" not in out  # never checked: absent, not "none listed"
+        assert set(out) == {"AAA", "PST", "ETF"}
+
+    def test_sentinel_never_counts_as_a_date_and_fetched_at_is_the_max(self, tmp_path, monkeypatch):
+        store = HistoricalStore(db_path=str(tmp_path / "e.db"))
+        self._clock(monkeypatch, "2026-11-01T00:00:00+00:00")
+        store.upsert_earnings_events([{"symbol": "MIX", "event_date": "2027-01-15"}])
+        self._clock(monkeypatch, "2026-11-19T00:00:00+00:00")
+        store.mark_earnings_fetched("MIX")
+        # Even with the lower bound before 1900, the sentinel is not a date.
+        out = store.next_earnings_by_symbol(["MIX"], on_or_after="1800-01-01")
+        assert out["MIX"] == {"next_date": "2027-01-15", "fetched_at": "2026-11-19T00:00:00+00:00"}
+
+    def test_empty_symbol_list_reads_nothing(self, tmp_path):
+        store = HistoricalStore(db_path=str(tmp_path / "e.db"))
+        assert store.next_earnings_by_symbol([], on_or_after="2026-11-20") == {}
+
+    def test_many_symbols_are_chunked(self, tmp_path, monkeypatch):
+        store = HistoricalStore(db_path=str(tmp_path / "e.db"))
+        self._clock(monkeypatch, "2026-11-20T00:00:00+00:00")
+        syms = [f"S{i:04d}" for i in range(1200)]
+        assert store.upsert_earnings_events([{"symbol": s, "event_date": "2026-12-01"} for s in syms]) == 1200
+        out = store.next_earnings_by_symbol(syms, on_or_after="2026-11-20")
+        assert len(out) == 1200 and out["S1199"]["next_date"] == "2026-12-01"
+
+    def test_db_error_raises_instead_of_reading_empty(self, tmp_path):
+        db = tmp_path / "no_table.db"
+        sqlite3.connect(str(db)).close()
+        ro = HistoricalStore(db_path=str(db), readonly=True)
+        # The lenient reader hides the failure as "no rows" ...
+        assert ro.get_earnings_events("AAA") == []
+        # ... the strict one must not: the blackout fails closed on it.
+        with pytest.raises(Exception, match="earnings_events"):
+            ro.next_earnings_by_symbol(["AAA"], on_or_after="2026-11-20")

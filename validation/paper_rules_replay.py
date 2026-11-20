@@ -79,6 +79,17 @@ which the operator can enable separately); V3 = V2 + 2.5 x ATR14
 stop (entry ATR, current ATR as fallback; skipped when price/entry is outside
 0.5-2.0) with a 5-calendar-day re-entry cooldown after a stop; N = naive gate
 (SPY > SMA200 and VIX < 25, multiplier 1.0); NONE = no regime input at all.
+V0X = V0 + the 20-day run-up filter and V3RX = V3R + the same filter (added
+2026-11-20, after the first 7-variant result (#1233) was published, so NOT
+pre-registered in the strict sense; the 0.10 ceiling was fixed in the plan before
+that result was seen, and the 7-trial PASS stays the published verdict):
+a BUY is skipped when its 20-trading-day run-up (``RUNUP_LOOKBACK_SESSIONS``,
+the live dashboard's ``ROC_20``; ``compute_runup_20d``) is above
+``MAX_RUNUP_20D`` = 0.10; an equal value passes; a NaN / infinite run-up skips
+the BUY as unavailable (never read as 0). 0.10 is a round convention declared
+up front, NOT fitted to the 23 live trades the known-issue write-up studied
+(``docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md``);
+the live flag is ``PAPER_PIPELINE_MAX_RUNUP_20D`` (default 0 = off).
 The entry-cap, sector-cap and stop mechanics mirror PR B (#1224,
 ``execution/paper_entry_rules.py``): the sector buckets and the stop's
 price-ratio guard are imported from it; the cap sizes (3, 2), the 2.5 multiple
@@ -118,6 +129,12 @@ ATR_STOP_MULTIPLE = 2.5
 STOP_REENTRY_COOLDOWN_DAYS = 5
 MAX_NEW_ENTRIES_PER_DAY = 3
 MAX_POSITIONS_PER_SECTOR = 2
+# V0X / V3RX: the 20-day run-up ceiling. A pre-declared round convention
+# (2026-11-20, fixed in the plan before the first family result was seen,
+# but added to the family after it), NOT fitted to the 23 live
+# trades whose run-up correlated -0.66 with their result.
+MAX_RUNUP_20D = 0.10
+RUNUP_LOOKBACK_SESSIONS = 20
 
 # Naive reference gate (variant N): Faber (2007) SMA-200 plus a VIX ceiling.
 NAIVE_SMA_WINDOW = 200
@@ -140,12 +157,14 @@ CALIBRATION_BUCKET_EDGES: Tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 CALIBRATION_MIN_BUCKET_OBS = 30
 CALIBRATION_MIN_POPULATED_BUCKETS = 3
 CALIBRATION_MIN_KENDALL_TAU = 0.8
-# Trials behind the family's selection: the seven variants plus the five grid
+# Trials behind the family's selection: the nine variants plus the five grid
 # cells V1's calibration searched but did not use (a researcher degree of
 # freedom, counted even though the search used no returns and even when V1
-# falls back to the shipped default).
+# falls back to the shipped default). V0X and V3RX (the run-up filter, added
+# 2026-11-20, after the 7-variant result) took the variants from 7 to 9 and the
+# effective trials from 12 to 14, so every variant's DSR deflates for them.
 GRID_EXTRA_TRIALS = 5
-N_VARIANTS = 7
+N_VARIANTS = 9
 EFFECTIVE_TRIALS = N_VARIANTS + GRID_EXTRA_TRIALS
 OOS_START = CALIBRATION_CUTOFF  # V1-V3 out-of-sample relative to the (T, k) choice
 
@@ -159,12 +178,17 @@ class VariantSpec:
     sector_cap: int = 0
     atr_stop_multiple: float = 0.0
     cooldown_days: int = 0
+    # 20-day run-up ceiling for new BUYs (0 = off). See ``compute_runup_20d``.
+    max_runup_20d: float = 0.0
     description: str = ""
 
 
 VARIANTS: Dict[str, VariantSpec] = {
     "V0": VariantSpec("V0", "paper_rules_v0_hmm_raw", "raw",
                       description="Raw HMM P(bull) multiplier + gate (today's live rules)"),
+    "V0X": VariantSpec("V0X", "paper_rules_v0x_hmm_raw_runup", "raw",
+                       max_runup_20d=MAX_RUNUP_20D,
+                       description="V0 + skip BUYs whose 20-day run-up (ROC_20) is above 0.10"),
     "V1": VariantSpec("V1", "paper_rules_v1_hmm_calibrated", "calibrated",
                       description="Calibrated HMM measure (T, k chosen on pre-2025 calibration)"),
     "V2": VariantSpec("V2", "paper_rules_v2_caps", "calibrated",
@@ -178,6 +202,11 @@ VARIANTS: Dict[str, VariantSpec] = {
                        entry_cap=MAX_NEW_ENTRIES_PER_DAY, sector_cap=MAX_POSITIONS_PER_SECTOR,
                        atr_stop_multiple=ATR_STOP_MULTIPLE, cooldown_days=STOP_REENTRY_COOLDOWN_DAYS,
                        description="V0 (raw HMM) + 3 entries/day + 2/sector + 2.5x ATR14 stop, 5-day cooldown"),
+    "V3RX": VariantSpec("V3RX", "paper_rules_v3rx_raw_caps_stop_runup", "raw",
+                        entry_cap=MAX_NEW_ENTRIES_PER_DAY, sector_cap=MAX_POSITIONS_PER_SECTOR,
+                        atr_stop_multiple=ATR_STOP_MULTIPLE, cooldown_days=STOP_REENTRY_COOLDOWN_DAYS,
+                        max_runup_20d=MAX_RUNUP_20D,
+                        description="V3R + skip BUYs whose 20-day run-up (ROC_20) is above 0.10"),
     "N": VariantSpec("N", "paper_rules_naive_sma200_vix", "naive",
                      description="Naive gate: SPY > SMA200 and VIX < 25; multiplier 1.0"),
     "NONE": VariantSpec("NONE", "paper_rules_no_regime", "none",
@@ -486,6 +515,47 @@ class ReplayMarket:
     vol: pd.DataFrame
     atr: pd.DataFrame
     sectors: Dict[str, str] = field(default_factory=dict)
+    # 20-day run-up per (decision date, ticker); ``compute_runup_20d``. None
+    # derives it from ``close`` (callers whose ``close`` starts after a
+    # warm-up should pass it computed on the full history, as
+    # scripts/refresh_validations.py does, or the first 21 rows are NaN and
+    # those BUYs are skipped as unavailable).
+    runup_20d: Optional[pd.DataFrame] = None
+
+    def __post_init__(self) -> None:
+        if self.runup_20d is None:
+            self.runup_20d = compute_runup_20d(self.close)
+
+
+def compute_runup_20d(close: pd.DataFrame, index: Optional[pd.DatetimeIndex] = None,
+                      lookback: int = RUNUP_LOOKBACK_SESSIONS) -> pd.DataFrame:
+    """The live dashboard's ``ROC_20`` (``processing_engine.py``:
+    ``Close.shift(1) / Close.shift(21) - 1``) per ticker, computed on each
+    ticker's own non-missing close rows (live computes it on the symbol's own
+    bars), then aligned to ``index`` (default: ``close``'s index).
+
+    Alignment: the replay's decision row is day i (the score panel's row i
+    uses data through the close of day i; the fill is at the open of i+1),
+    and the live filter reads ``ROC_20`` from the SAME dashboard row as the
+    score. So the value at row i is that formula on row i,
+    ``C[i-1] / C[i-21] - 1``: closes up to day i-1 only, exactly what live
+    reads beside the score, and therefore causal (a close after day i can
+    never change it; ``tests/test_paper_rules_replay.py`` perturbs the future
+    to prove it). The un-shifted ``C[i] / C[i-20] - 1`` would also be causal
+    but would NOT equal the live dashboard's number on that row.
+
+    Fewer than 21 earlier rows, or a non-positive / missing close, gives NaN
+    (the BUY is then skipped as unavailable, never treated as 0).
+    """
+    close = pd.DataFrame(close)
+    idx = pd.DatetimeIndex(close.index if index is None else index)
+    out: Dict[Any, pd.Series] = {}
+    for t in close.columns:
+        c = pd.to_numeric(close[t], errors="coerce").astype(float)
+        c = c[np.isfinite(c.to_numpy()) & (c.to_numpy() > 0)].sort_index()
+        roc = c.shift(1) / c.shift(lookback + 1) - 1.0
+        out[t] = roc.reindex(idx)
+    return pd.DataFrame(out, index=idx, columns=list(close.columns))
 
 
 def compute_atr(ohlcv: Mapping[str, pd.DataFrame], index: pd.DatetimeIndex, tickers: Sequence[str],
@@ -570,6 +640,15 @@ def simulate_paper_rules(
     C = market.close.reindex(index=dates, columns=tickers).to_numpy(dtype=float)
     V = market.vol.reindex(index=dates, columns=tickers).to_numpy(dtype=float)
     A = market.atr.reindex(index=dates, columns=tickers).to_numpy(dtype=float)
+    max_runup = float(spec.max_runup_20d)
+    if not (math.isfinite(max_runup) and max_runup >= 0.0):
+        raise ValueError(f"max_runup_20d must be finite and >= 0 (0 = off), got {spec.max_runup_20d!r}")
+    if max_runup > 0.0:
+        if market.runup_20d is None:  # pragma: no cover - __post_init__ always sets it
+            raise ValueError("max_runup_20d is set but the market has no runup_20d frame")
+        R = market.runup_20d.reindex(index=dates, columns=tickers).to_numpy(dtype=float)
+    else:
+        R = None  # filter off: the run-up is never read (V0 stays byte-identical)
     mult = regime.multiplier.reindex(dates).to_numpy(dtype=float)
     block = regime.block.reindex(dates).fillna(True).to_numpy(dtype=bool)
     kill = regime.kill.reindex(dates).fillna(True).to_numpy(dtype=bool)
@@ -589,6 +668,7 @@ def simulate_paper_rules(
                                "missed_open_sell", "skipped_cooldown", "blocked_regime_days",
                                "blocked_kill_days", "blocked_heat_days", "blocked_daily_loss_days",
                                "stop_skipped_price_ratio", "stop_skipped_no_atr",
+                               "skipped_runup", "skipped_runup_unavailable",
                                "held_score_missing_position_days", "held_at_end_score_missing")}
     trades: List[Dict[str, Any]] = []
     rec: List[Dict[str, Any]] = []
@@ -756,6 +836,18 @@ def simulate_paper_rules(
             if until is not None and next_day <= until:
                 counters["skipped_cooldown"] += 1
                 continue
+            if R is not None:
+                # V0X / V3RX: a hard skip before the ranking (it never takes a
+                # cap slot). Above the ceiling -> skipped; equal passes; a
+                # NaN / infinite run-up is unmeasured -> skipped as
+                # unavailable, never read as 0 (the live rule's semantics).
+                ru = R[i, j]
+                if not _fin(ru):
+                    counters["skipped_runup_unavailable"] += 1
+                    continue
+                if ru > max_runup:
+                    counters["skipped_runup"] += 1
+                    continue
             cands.append((j, float(w), float(A[i, j]) if _fin(A[i, j]) else float("nan")))
         if spec.entry_cap or spec.sector_cap:
             cands.sort(key=lambda c: (-c[1], neutral_tiebreak(next_day, tickers[c[0]]), tickers[c[0]]))
@@ -909,12 +1001,12 @@ def family_selection_and_dsr(returns_by_variant: Mapping[str, pd.Series],
     in-sample Sharpe; with ``turnover=0.0`` and the same full-sample returns
     that is the argmax of each variant's full-sample Sharpe here (the
     annualization factor does not change the argmax). The DSR below uses
-    ``validation.metrics.deflated_sharpe_ratio`` with ``n_trials`` (7 variants
-    + 5 unused calibration cells = 12), the variance of the variants'
+    ``validation.metrics.deflated_sharpe_ratio`` with ``n_trials`` (9 variants
+    + 5 unused calibration cells = 14), the variance of the variants'
     annualized Sharpes (the five grid cells were never simulated, so they add
     trials but no Sharpes), each variant's own skew / non-excess kurtosis and
     sample length. It is a full-sample diagnostic: the harness's own
-    ``paper_rules_family`` DSR is a CPCV statistic with n_trials = 7.
+    ``paper_rules_family`` DSR is a CPCV statistic with n_trials = 9.
     """
     from validation.metrics import deflated_sharpe_ratio, sharpe_ratio
 
@@ -980,4 +1072,9 @@ FIDELITY_NOTES: Tuple[str, ...] = (
     "(live checks hourly, on quotes).",
     "Harness 'turnover' reads 0.0 for every paper_rules_* entry: costs are charged per fill "
     "inside the replay. The measured turnover is trading.mean_daily_turnover here.",
+    "V0X / V3RX run-up filter: ROC_20 (Close.shift(1)/Close.shift(21) - 1) on the decision "
+    "row, from each ticker's own closes; ceiling 0.10 pre-declared, not fitted. The live "
+    "earnings blackout (PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS) is NOT replayed: no "
+    "point-in-time source of scheduled earnings dates back to 2005 exists, so it is "
+    "unvalidated here and is to be measured forward on the paper ledger.",
 )

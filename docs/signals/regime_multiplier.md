@@ -110,13 +110,26 @@ agreement input:
 | V2 | `paper_rules_v2_caps` | V1 + 3 entries/day + 2 positions/sector |
 | V3 | `paper_rules_v3_caps_stop` | V2 + 2.5 x ATR14 stop, 5-day cooldown |
 | V3R | `paper_rules_v3r_raw_caps_stop` | V0 (raw HMM) + the same caps and stop: PR B's controls without the calibration flag |
+| V0X | `paper_rules_v0x_hmm_raw_runup` | V0 + skip a BUY whose 20-day run-up is above 0.10 (added 2026-11-20, after the 7-variant result) |
+| V3RX | `paper_rules_v3rx_raw_caps_stop_runup` | V3R + the same run-up filter (added 2026-11-20, after the 7-variant result) |
 | N | `paper_rules_naive_sma200_vix` | SPY > SMA200 and VIX < 25, multiplier 1.0 |
 | NONE | `paper_rules_no_regime` | no regime input |
-| family | `paper_rules_family` | all seven as trials (n_trials = 7) |
+| family | `paper_rules_family` | all nine as trials (n_trials = 9; the published 2026-11-20 run had seven) |
+
+V0X and V3RX were added on 2026-11-20, after the 7-variant result below was published, so they are
+not strictly pre-registered (see the post-result addendum under Results). They replay the live `PAPER_PIPELINE_MAX_RUNUP_20D` filter (default 0, off). The
+run-up is the dashboard's `ROC_20` (`Close.shift(1) / Close.shift(21) - 1`) on the decision row,
+from closes up to the day before. An equal value passes. A NaN or infinite run-up skips the BUY as
+unavailable; it is never read as 0. The skips are counted as `skipped_runup` and
+`skipped_runup_unavailable`. The ceiling 0.10 is a round convention fixed in advance. It was NOT
+fitted to the 23 live trades in
+`docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md`. The live earnings
+blackout (`PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`) is not replayed: there is no point-in-time
+source of scheduled earnings dates back to 2005, so it stays unvalidated here.
 
 Read before citing any number:
-- **Authority.** Cite `paper_rules_family` (PBO/DSR across the seven, n_trials = 7) and the
-  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 12`: seven variants
+- **Authority.** Cite `paper_rules_family` (PBO/DSR across the nine, n_trials = 9) and the
+  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 14`: nine variants
   plus the five calibration cells searched but not used).
 - **Calibration test.** Read `calibration_test` first. If `passed` is false, V1/V2/V3 ran with the
   flag's shipped defaults (T = 1, k = 1, w = 0.5) and this section must say plainly that the
@@ -239,6 +252,32 @@ returns, Sharpe and drawdowns are inflated, most for NONE. The replay's raw BUY 
 Prices are dividend-adjusted but the paper ledger credits no dividends. No Kelly path, no n/30
 scale-in, daily-close stops (live checks hourly), 14 of 18 live modules scored. Full list:
 `FIDELITY_NOTES` in `validation/paper_rules_replay.py`.
+
+#### Post-result addendum: run-up variants V0X / V3RX (added 2026-11-20, not yet run)
+
+Two variants were added to the family **after** the 7-variant results above were published (#1233):
+V0X (`paper_rules_v0x_hmm_raw_runup`, V0 + a 20-day run-up filter) and V3RX
+(`paper_rules_v3rx_raw_caps_stop_runup`, V3R + the same filter). They replay the live
+`PAPER_PIPELINE_MAX_RUNUP_20D` flag (default off): a BUY is skipped when the dashboard's `ROC_20` on
+the decision row (`Close.shift(1)/Close.shift(21) - 1`, closes up to the day before, so causal) is
+above 0.10; an equal value passes; a NaN / infinite run-up skips the BUY as unavailable, never read
+as 0.
+
+Honest status:
+- The 0.10 ceiling and both variants were fixed in the implementation plan before the results above
+  were seen, and 0.10 is a round convention, not fitted to the 23 live trades in
+  `docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md`. But they joined the family
+  after a family result existed, so they are **not** pre-registered in the strict sense.
+- **The 7-trial PASS above remains the published verdict.** The next run reports the 9-variant
+  family (`n_trials = 9`; `effective_trials = 14`, the nine variants plus the five unused calibration
+  cells) as a second, stricter test. More trials deflate every variant's DSR, so this direction can
+  only make the verdict harder to pass, never easier.
+- TODO after that run: V0X vs V0 and V3RX vs V3R (the filter alone, and on top of the caps and
+  stop), each variant's `skipped_runup` / `skipped_runup_unavailable` counts, the 9-trial family
+  PBO / DSR and the 14-trial DSRs.
+- The paper path's earnings blackout (`PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`) is not replayed: no
+  point-in-time source of scheduled earnings dates back to 2005 exists, so it is unvalidated and will
+  be measured forward on the paper ledger.
 
 ---
 

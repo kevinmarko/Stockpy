@@ -16,14 +16,15 @@ see the FMP rate-limit memory).
 ```bash
 cd /Users/kevinlee/Stockpy-live
 caffeinate -i .venv/bin/python -m scripts.refresh_validations \
-  --strategies signal_replay_balanced_blend,paper_rules_family,paper_rules_v0_hmm_raw,paper_rules_v1_hmm_calibrated,paper_rules_v2_caps,paper_rules_v3_caps_stop,paper_rules_v3r_raw_caps_stop,paper_rules_naive_sma200_vix,paper_rules_no_regime \
+  --strategies signal_replay_balanced_blend,paper_rules_family,paper_rules_v0_hmm_raw,paper_rules_v1_hmm_calibrated,paper_rules_v2_caps,paper_rules_v3_caps_stop,paper_rules_v3r_raw_caps_stop,paper_rules_v0x_hmm_raw_runup,paper_rules_v3rx_raw_caps_stop_runup,paper_rules_naive_sma200_vix,paper_rules_no_regime \
   --start 2005-01-01 --workers 1 --json 2>&1 | tee ~/.stockpy_local/logs/pr_c_paper_rules_$(date +%Y%m%d).log
 ```
 
 `signal_replay_balanced_blend` is included only because it shares the panel (a free refresh).
 Estimated cost (not measured at full size): the 100-name x ~5,000-date aggregate replay dominates,
 roughly 20-60 min; the point-in-time HMM about 5-10 min on first run (cached after under
-`~/.stockpy_local/cache/pit_hmm/`); the six simulations and seven harness runs a few minutes. Peak
+`~/.stockpy_local/cache/pit_hmm/`); the nine simulations and ten harness runs a few minutes
+(V0X and V3RX, the run-up filter, were added 2026-11-20 after the 7-variant result: not strictly pre-registered). Peak
 RAM should stay well under 2 GB.
 
 ## After: check before trusting
@@ -36,6 +37,11 @@ RAM should stay well under 2 GB.
       score was NOT shown to be monotone with forward SPY drawdowns. Never pick a cell by hand.
 - [x] Record V3R vs V0 (PR B's caps + stop alone, no calibration flag) and V3 vs V2.
 - [x] Cite `paper_rules_family` and `selection_and_dsr` (12-trial DSRs, harness-selected variant);
+- [ ] Next run (post-result addendum, 2026-11-20): record V0X vs V0 and V3RX vs V3R (the 20-day
+      run-up filter, ROC_20 > 0.10 skipped, fixed in the plan before the 7-variant result was seen but
+      added after it), with each variant's `skipped_runup` / `skipped_runup_unavailable` counters,
+      and cite the 9-trial `paper_rules_family` and 14-trial DSRs as a second, stricter test. The
+      7-trial PASS stays the published verdict. The earnings blackout is not replayed: say so.
       a single-variant entry's `deployable` is NOT authoritative.
 - [x] Record V1-V3 from 2025-01-01 (out of sample for the calibration) next to the full period.
 - [x] Record the FRED-lag sensitivity (`macro_lag_sensitivity`: V0 and N at lag 0 / 2 vs 1).
@@ -64,3 +70,4 @@ RAM should stay well under 2 GB.
 - Family PASS (PBO 0.111, DSR 1.000, Sharpe 0.858, MaxDD 11.0%; selected V3). Calibration test
   passed at T=1, k=1. Replay BUY rate 38.5/day vs ~15-29 per live cycle (disclosed).
 - Results documented in both places; verdict and flip guidance in the docs and the operator note.
+- [ ] After the 9-variant run, the operator decides on `PAPER_PIPELINE_MAX_RUNUP_20D`.
