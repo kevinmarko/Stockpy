@@ -302,6 +302,16 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "BLOCKING pre-live failure when PAPER_TRADING=False, which is the "
         "repo's own statement that this is not a routine toggle."
     ),
+    "HMM_REGIME_CALIBRATION_ENABLED": (
+        "Replaces the HMM risk-on probability that four consumers read at "
+        "once: the regime sizing multiplier, the RISK ON downgrade, the "
+        "RECESSION kill-switch agreement and the risk gate's hmm_regime BUY "
+        "veto. True switches all four to the calibrated measure (mean-labelled "
+        "states, tempered filtered posteriors, sideways weighted by "
+        "HMM_SIDEWAYS_RISK_WEIGHT), which can loosen the BUY veto and raise "
+        "position size on real-money orders, so it needs the same typed "
+        "confirmation as MACRO_REGIME_GATE_ENABLED."
+    ),
     "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED": (
         "A BUY veto in the agentic Robinhood preflight: re-reads the live HMM "
         "risk-on probability and macro regime and vetoes BUYs on risk-off, a "

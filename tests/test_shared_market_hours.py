@@ -160,3 +160,24 @@ class TestIsUsMarketOpenNow:
         monkeypatch.setattr("data.fmp_client.exchange_market_hours",
                             lambda exchange="NASDAQ": [{"exchange": "NASDAQ"}])
         assert aa._fmp_market_is_open() is None
+
+
+class TestHasRegularSessionClosed:
+    """``has_regular_session_closed``: ET clock at/after 16:00 on that ET date
+    (used by macro_engine to drop today's partial SPY bar from the calibrated
+    HMM reading)."""
+
+    def test_before_and_at_close(self):
+        from shared.market_hours import has_regular_session_closed
+        assert not has_regular_session_closed(_et(2026, 11, 20, 9, 0))
+        assert not has_regular_session_closed(_et(2026, 11, 20, 15, 59))
+        assert has_regular_session_closed(_et(2026, 11, 20, 16, 0))
+        assert has_regular_session_closed(_et(2026, 11, 20, 23, 0))
+
+    def test_dst_and_naive_utc(self):
+        from shared.market_hours import has_regular_session_closed
+        # July (EDT, UTC-4): 16:00 ET == 20:00 UTC.
+        assert not has_regular_session_closed(datetime(2026, 7, 15, 19, 59))
+        assert has_regular_session_closed(datetime(2026, 7, 15, 20, 0, tzinfo=timezone.utc))
+        # Just after ET midnight the new ET date's close has not happened yet.
+        assert not has_regular_session_closed(_et(2026, 11, 21, 0, 30))

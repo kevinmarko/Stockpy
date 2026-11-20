@@ -2169,6 +2169,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "MACRO_REGIME_GATE_ENABLED",
   // 2026-11-16: opt-in agentic preflight HMM/regime BUY veto (#1170).
   "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",
+  // 2026-11-20: opt-in calibrated HMM regime measure (regime-adaptive PR A).
+  "HMM_REGIME_CALIBRATION_ENABLED",
   "AI_GENERATION_API_ENABLED",
   "AUTOMATION_WRITES_ENABLED",
   "BROKERAGE_REFRESH_ENABLED",
@@ -4238,6 +4240,15 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     default: false,
     description:
       "Opt-in agentic preflight regime re-check: re-reads the live HMM risk-on probability and macro regime at preflight time and vetoes BUYs that are now risk-off or whose regime flipped toward risk-off since queueing (fails closed when unavailable). SELLs are never vetoed.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "HMM_REGIME_CALIBRATION_ENABLED",
+    type: "boolean",
+    value: false,
+    default: false,
+    description:
+      "Opt-in calibrated HMM regime measure: states labelled by fitted vol/VIX means, tempered filtered posteriors averaged over the last k completed sessions, risk-on = 1 - (w * P(sideways) + P(bear)). Replaces the raw P(bull) for the sizing multiplier, the RISK ON downgrade, the kill-switch agreement and the hmm_regime BUY veto at once. Ambiguous labels read as unavailable (new entries sized at 0).",
   },
   {
     group: "Write & Execution Gates",

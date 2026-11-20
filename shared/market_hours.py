@@ -150,3 +150,20 @@ def is_automatic_run_gated(now_utc: datetime, *, extended_hours_only: bool) -> b
     expression. Never gates manual/API-triggered runs -- those call sites simply
     never call this function."""
     return bool(extended_hours_only) and not is_extended_hours(now_utc)
+
+
+def has_regular_session_closed(now_utc: datetime) -> bool:
+    """True iff the America/New_York clock at ``now_utc`` is at or past the
+    16:00 regular close on that ET calendar date (a naive datetime is read as
+    UTC). No holiday or early-close data: on a half day this reports "not
+    closed" until 16:00, so a caller dropping a still-forming bar drops it
+    for longer than needed (the conservative direction). Used by
+    ``macro_engine.py`` to keep today's partial SPY bar out of the
+    calibrated HMM regime reading."""
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    now_et = now_utc.astimezone(_ET)
+    close_t = now_et.replace(
+        hour=_RTH_CLOSE_HM[0], minute=_RTH_CLOSE_HM[1], second=0, microsecond=0,
+    )
+    return now_et >= close_t
