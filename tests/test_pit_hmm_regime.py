@@ -93,6 +93,35 @@ class TestPointInTime:
         pd.testing.assert_frame_equal(unbounded.loc[start:], bounded, check_exact=True)
 
 
+class TestMacroLag:
+    def test_default_lag_is_one_session_and_todays_vix_is_not_used(self):
+        spy, macro = _data()
+        assert _config().macro_lag_sessions == pit.DEFAULT_MACRO_LAG_SESSIONS == 1
+        start, t = spy.index[180], spy.index[200]
+        vix2 = macro["VIXCLS"].copy()
+        vix2[t] = 90.0  # only t's own VIX changes
+        base = _build(spy, macro, start=start, end=t)
+        hit = _build(spy, {"VIXCLS": vix2, "T10Y2Y": macro["T10Y2Y"]}, start=start, end=t)
+        pd.testing.assert_frame_equal(base, hit, check_exact=True)  # lag 1: t's VIX unseen
+        assert (pd.to_datetime(base["features_as_of"]) < base.index).all()
+        cfg0 = _config(macro_lag_sessions=0)
+        base0 = _build(spy, macro, start=start, end=t, config=cfg0)
+        hit0 = _build(spy, {"VIXCLS": vix2, "T10Y2Y": macro["T10Y2Y"]}, start=start, end=t, config=cfg0)
+        assert pd.Timestamp(base0.loc[t, "features_as_of"]) == t
+        assert not base0.loc[t].equals(hit0.loc[t])
+
+    def test_lag_two_uses_macro_two_sessions_back(self):
+        spy, macro = _data()
+        f = _build(spy, macro, start=spy.index[200], end=spy.index[205], config=_config(macro_lag_sessions=2))
+        for t, row in f.iterrows():
+            assert pd.Timestamp(row["features_as_of"]) == spy.index[spy.index.get_loc(t) - 2]
+
+    def test_negative_lag_raises(self):
+        spy, macro = _data(n=130)
+        with pytest.raises(ValueError):
+            _build(spy, macro, config=_config(macro_lag_sessions=-1))
+
+
 class TestRefitCadence:
     def test_refits_only_after_retrain_freq_days_and_never_on_future_rows(self):
         spy, macro = _data()
@@ -125,7 +154,10 @@ class TestRefitCadence:
         f = _build(spy, macro, config=cfg)
         first = f.index[f["status"] == "ok"][0]
         win = spy[(spy.index >= first - pd.Timedelta(days=cfg.window_calendar_days)) & (spy.index <= first)]
-        feats = build_feature_matrix(win.to_frame("Close"), macro["VIXCLS"][:first], macro["T10Y2Y"][:first])
+        # Default FRED lag: macro dated <= the previous SPY session.
+        prev = spy.index[spy.index.get_loc(first) - cfg.macro_lag_sessions]
+        feats = build_feature_matrix(win.to_frame("Close"), macro["VIXCLS"][:prev], macro["T10Y2Y"][:prev])
+        assert pd.Timestamp(f.loc[first, "features_as_of"]) == prev
         det = HMMRegimeDetector(n_states=3, retrain_freq_days=7, covariance_type="diag",
                                 n_iter=cfg.n_iter, tol=cfg.tol, n_inits=1)
         det.fit(feats)
@@ -163,6 +195,8 @@ class TestCache:
             pit.cache_key(spy, macro, config=_config(retrain_freq_days=5), cells=CELLS, sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=_config(window_calendar_days=400), cells=CELLS, sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=_config(n_states=2), cells=CELLS, sideways_weight=0.5, start=None, end=None),
+            pit.cache_key(spy, macro, config=_config(macro_lag_sessions=2), cells=CELLS, sideways_weight=0.5,
+                          start=None, end=None),
             pit.cache_key(spy, macro, config=cfg, cells=((1.0, 1),), sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=cfg, cells=CELLS, sideways_weight=0.4, start=None, end=None),
             pit.cache_key(spy * 1.0001, macro, config=cfg, cells=CELLS, sideways_weight=0.5, start=None, end=None),
@@ -173,6 +207,19 @@ class TestCache:
         ]
         assert len(set(variants)) == len(variants)
         assert k0 not in variants
+
+    def test_key_changes_with_detector_source_or_hmmlearn_version(self):
+        spy, macro = _data(n=150)
+        args = dict(config=_config(), cells=CELLS, sideways_weight=0.5, start=None, end=None)
+        k0 = pit.cache_key(spy, macro, **args)
+        real = pit._detector_code_fingerprint()
+        assert len(real) == 64
+        with patch.object(pit, "_detector_code_fingerprint", return_value="different"):
+            assert pit.cache_key(spy, macro, **args) != k0
+        import hmmlearn
+
+        with patch.object(hmmlearn, "__version__", "0.0.0-test"):
+            assert pit._detector_code_fingerprint() != real
 
     def test_from_settings_reads_production_settings(self):
         from settings import settings

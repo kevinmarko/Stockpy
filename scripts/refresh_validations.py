@@ -2705,7 +2705,10 @@ def _build_signal_replay_adapter(
 # strategy_fn returns all six as trials: the harness then counts n_trials=6,
 # measures the Sharpe variance across them for the DSR and computes PBO
 # across them. The family entry's DSR/PBO is the multiple-testing-honest
-# verdict; a variant's own DSR is not.
+# verdict; a variant's own DSR is single-trial and its deployable flag is NOT
+# authoritative. The diagnostics also count V1's five unpicked calibration
+# cells as trials (effective_trials = 11) and report every variant's DSR
+# deflated for 11, plus which variant the harness selects for the family.
 #
 # Costs are charged per fill inside the simulator (TieredCostModel, as the
 # FMP paper broker charges the ledger), so every trial declares turnover=0.0
@@ -2733,11 +2736,14 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _compute_paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
+def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional[Dict[str, Any]]:
     """Replay all six variants on one panel. Returns None when the window is
     too short for the score panel. A variant that cannot be built (e.g. no
     monotone calibration cell for V1/V2/V3) gets an entry in ``errors``
-    instead of a fabricated fallback."""
+    instead of a fabricated fallback. ``cache=False`` keeps the PIT HMM
+    series out of the on-disk cache (a synthetic-data replay must pass it)."""
+    from dataclasses import replace as _dc_replace
+
     from settings import settings
     from validation import paper_rules_replay as prr
     from validation.pit_hmm_regime import (
@@ -2769,11 +2775,29 @@ def _compute_paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]
     config = PitHmmConfig.from_settings()
     macro = load_macro_from_store(config)
     spy = closes["SPY"].dropna()
-    pit = build_pit_hmm_series(spy, macro, cells=DEFAULT_CALIBRATION_GRID, config=config)
+    pit = build_pit_hmm_series(spy, macro, cells=DEFAULT_CALIBRATION_GRID, config=config, cache=cache)
     calibration = prr.select_calibration_cell(pit, spy, DEFAULT_CALIBRATION_GRID)
     cell = None
     if calibration["selected"] is not None:
         cell = (float(calibration["selected"]["T"]), int(calibration["selected"]["k"]))
+
+    block_threshold = float(settings.HMM_RISK_OFF_BLOCK_THRESHOLD)
+    sim_kwargs = dict(
+        vol_target=float(settings.VOL_TARGET),
+        max_leverage=float(settings.MAX_LEVERAGE),
+        max_position_weight=float(settings.MAX_POSITION_WEIGHT),
+        max_portfolio_gross=float(settings.MAX_PORTFOLIO_GROSS),
+        starting_equity=float(getattr(settings, "FMP_PAPER_STARTING_CASH", 100_000.0) or 100_000.0),
+        max_portfolio_heat=float(settings.MAX_PORTFOLIO_HEAT),
+        daily_loss_limit_pct=float(settings.DAILY_LOSS_LIMIT_PCT),
+    )
+
+    def _regime(spec, pit_frame, lag):
+        return prr.regime_inputs(
+            spec, dates, macro_dtos=panel.macro_dtos, block_threshold=block_threshold,
+            pit=pit_frame, cell=cell, spy_close=spy, vix=macro.get("VIXCLS"),
+            macro_lag_sessions=lag, calendar=panel.common_index,
+        )
 
     sims: Dict[str, Any] = {}
     regimes: Dict[str, Any] = {}
@@ -2781,28 +2805,43 @@ def _compute_paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]
     for key, spec in prr.VARIANTS.items():
         if spec.regime == "calibrated" and cell is None:
             errors[key] = (
-                f"{spec.strategy_id}: no (T, k) cell gave a monotone pre-2025 calibration "
-                f"({calibration['reason']}); the calibrated variant is not built (fail closed)."
+                f"{spec.strategy_id}: no (T, k) cell passed the pre-registered pre-2025 "
+                f"calibration test ({calibration['reason']}); the calibrated variant is not "
+                f"built (fail closed)."
             )
             continue
         try:
-            regime = prr.regime_inputs(
-                spec, dates, macro_dtos=panel.macro_dtos,
-                block_threshold=float(settings.HMM_RISK_OFF_BLOCK_THRESHOLD),
-                pit=pit, cell=cell, spy_close=spy, vix=macro.get("VIXCLS"),
-            )
-            sims[key] = prr.simulate_paper_rules(
-                market, regime, spec,
-                vol_target=float(settings.VOL_TARGET),
-                max_leverage=float(settings.MAX_LEVERAGE),
-                max_position_weight=float(settings.MAX_POSITION_WEIGHT),
-                max_portfolio_gross=float(settings.MAX_PORTFOLIO_GROSS),
-                starting_equity=float(getattr(settings, "FMP_PAPER_STARTING_CASH", 100_000.0) or 100_000.0),
-            )
+            regime = _regime(spec, pit, config.macro_lag_sessions)
+            sims[key] = prr.simulate_paper_rules(market, regime, spec, **sim_kwargs)
             regimes[key] = regime
         except Exception as exc:  # noqa: BLE001 -- per-variant dead-letter
             logger.error("paper_rules %s failed: %s", key, exc, exc_info=True)
             errors[key] = f"{spec.strategy_id}: {type(exc).__name__}: {exc}"
+
+    # FRED-lag sensitivity: V0 and N re-run with the macro lag at 0 and 2
+    # sessions (the raw HMM needs no calibrated cells, so these PIT series are
+    # cheap: fit + predict_proba only).
+    sensitivity: Dict[str, Any] = {"base_lag_sessions": config.macro_lag_sessions}
+    for lag in (0, 2):
+        if lag == config.macro_lag_sessions:
+            continue
+        row: Dict[str, Any] = {}
+        try:
+            pit_lag = build_pit_hmm_series(spy, macro, cells=(), config=_dc_replace(config, macro_lag_sessions=lag),
+                                           cache=cache)
+            for key in ("V0", "N"):
+                spec = prr.VARIANTS[key]
+                sim = prr.simulate_paper_rules(market, _regime(spec, pit_lag, lag), spec, **sim_kwargs)
+                tr = prr.trading_diagnostics(sim)
+                row[key] = {
+                    "full": prr.headline_metrics(sim.returns),
+                    "exposure_pct_mean": tr["exposure_pct_mean"],
+                    "entries_total": tr["entries_total"],
+                }
+        except Exception as exc:  # noqa: BLE001 -- diagnostic only
+            logger.error("paper_rules lag-%d sensitivity failed: %s", lag, exc, exc_info=True)
+            row["error"] = f"{type(exc).__name__}: {exc}"
+        sensitivity[f"lag_{lag}"] = row
 
     diagnostics: Dict[str, Any] = {}
     for key, sim in sims.items():
@@ -2810,8 +2849,19 @@ def _compute_paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]
         diagnostics[key] = {
             "strategy_id": spec.strategy_id,
             "description": spec.description,
+            "deployable_authoritative": False,
+            "authority_note": ("This variant's own harness run has one trial: its DSR is not "
+                               "deflated and its deployable flag is NOT authoritative. Cite "
+                               "paper_rules_family's PBO/DSR and selection_and_dsr below."),
             "calibration_cell": ({"T": cell[0], "k": cell[1], "w": 0.5}
                                  if spec.regime == "calibrated" else None),
+            "headline": {
+                "full": prr.headline_metrics(sim.returns),
+                "from_2025": prr.headline_metrics(sim.returns, start=prr.OOS_START),
+                "from_2025_note": ("Out of sample relative to V1's (T, k) choice (calibration "
+                                   "used data before 2025-01-01)" if spec.regime == "calibrated"
+                                   else "Same period, for comparison"),
+            },
             "trading": prr.trading_diagnostics(sim),
             "regime": prr.regime_diagnostics(regimes[key], pit, spec, cell),
             "windows": prr.window_results(sim),
@@ -2825,6 +2875,9 @@ def _compute_paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]
                 "label_flips_per_year": _delta(d["regime"].get("label_flips_per_year"), base["regime"].get("label_flips_per_year")),
                 "relabel_rate": _delta(d["regime"].get("relabel_rate"), base["regime"].get("relabel_rate")),
             }
+    selection = (prr.family_selection_and_dsr({k: s.returns for k, s in sims.items()})
+                 if len(sims) == len(prr.VARIANTS) else
+                 {"note": "not computed: the family is incomplete (see errors)"})
     ok = pit["status"] == "ok" if len(pit) else pd.Series(dtype=bool)
     universe_rets = pd.DataFrame({t: panel.returns[t].reindex(dates) for t in tickers}).mean(axis=1).fillna(0.0)
     return {
@@ -2843,6 +2896,10 @@ def _compute_paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]
             },
             "replay_span": [str(dates[0].date()), str(dates[-1].date())] if len(dates) else None,
             "errors": errors,
+            "selection_and_dsr": selection,
+            "macro_lag_sensitivity": sensitivity,
+            "survivorship": prr.SURVIVORSHIP_NOTE,
+            "fidelity_notes": list(prr.FIDELITY_NOTES),
             "variants": diagnostics,
         },
     }
@@ -2857,18 +2914,18 @@ def _delta(a: Any, b: Any) -> Optional[float]:
         return None
 
 
-def _paper_rules_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
+def _paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional[Dict[str, Any]]:
     """:func:`_compute_paper_rules_family`, memoized in the same run scope as
     the score panel (so seven registry entries simulate once)."""
     if _SIGNAL_REPLAY_PANEL_MEMO is None:
-        return _compute_paper_rules_family(closes)
+        return _compute_paper_rules_family(closes, cache=cache)
     with _SIGNAL_REPLAY_PANEL_LOCK:
         memo = _SIGNAL_REPLAY_PANEL_MEMO
         if memo is None:  # the scope closed meanwhile
-            return _compute_paper_rules_family(closes)
-        key = "paper_rules|" + _closes_fingerprint(closes)
+            return _compute_paper_rules_family(closes, cache=cache)
+        key = f"paper_rules|cache={bool(cache)}|" + _closes_fingerprint(closes)
         if key not in memo:
-            memo[key] = _compute_paper_rules_family(closes)
+            memo[key] = _compute_paper_rules_family(closes, cache=cache)
         return memo[key]
 
 

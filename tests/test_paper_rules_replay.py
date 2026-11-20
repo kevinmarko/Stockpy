@@ -67,7 +67,7 @@ def _sim(market, spec=None, regime=None, **kw):
 class TestEntryExit:
     def test_buy_threshold_is_55_and_fills_at_next_open(self):
         n = 6
-        m = _market({"A": [54.99] * n, "B": [50, 55.0, 50, 50, 50, 50]}, n,
+        m = _market({"A": [54.49] * n, "B": [50, 55.0, 50, 50, 50, 50]}, n,
                     opens={"B": [100, 100, 101, 102, 103, 104]})
         sim = _sim(m)
         assert sim.counters["entries"] == 1
@@ -97,12 +97,66 @@ class TestEntryExit:
 
     def test_risk_reduce_below_35_exits_next_open_and_35_holds(self):
         n = 8
-        m = _market({"A": [60, 50, 35.0, 50, 34.99, 50, 50, 50]}, n)
+        m = _market({"A": [60, 50, 35.0, 50, 34.49, 50, 50, 50]}, n)
         sim = _sim(m)
         assert sim.counters["exits_risk_reduce"] == 1
         assert sim.trades[0]["exit_date"] == m.scores.index[5]
         assert sim.trades[0]["entry_date"] == m.scores.index[1]
         assert sim.daily["n_positions"].tolist() == [0, 1, 1, 1, 1, 0, 0, 0]
+
+    def test_scores_are_rounded_like_live_before_the_thresholds(self):
+        # strategy_engine: final_score = int(round(raw)); 54.5 -> 54 (half to
+        # even), 54.51 -> 55 (BUY), 34.99 -> 35 (HOLD), 34.5 -> 34 (RISK REDUCE).
+        assert prr.rounded_scores(np.array([54.5, 54.51, 34.99, 34.5, 55.5, np.nan])).tolist()[:5] == \
+            [54.0, 55.0, 35.0, 34.0, 56.0]
+        for x in (54.5, 54.51, 34.99, 34.5, 55.5, 0.5, 1.5, 74.5):
+            assert prr.rounded_scores(np.array([x]))[0] == int(round(x))
+        n = 5
+        no = _sim(_market({"A": [54.5] * n}, n))
+        yes = _sim(_market({"A": [50, 54.51, 50, 50, 50]}, n))
+        assert no.counters["entries"] == 0 and yes.counters["entries"] == 1
+        hold = _sim(_market({"A": [60, 34.99, 34.99, 50, 50]}, n))
+        cut = _sim(_market({"A": [60, 34.5, 50, 50, 50]}, n))
+        assert hold.counters["exits_risk_reduce"] == 0 and cut.counters["exits_risk_reduce"] == 1
+
+    def test_portfolio_heat_blocks_new_entries(self):
+        n = 6
+        closes = {"A": [100, 100, 100, 80, 80, 80], "B": [100] * n}
+        m = _market({"A": [60, 50, 50, 50, 50, 50], "B": [50, 50, 50, 60, 50, 50]}, n,
+                    closes=closes, opens=closes, vol=0.2)  # weight 0.5; A -20% -> heat 10k/90k
+        blocked = _sim(m, max_portfolio_heat=0.06)
+        allowed = _sim(m, max_portfolio_heat=0.50)
+        assert blocked.counters["blocked_heat_days"] > 0
+        assert blocked.counters["entries"] == 1 and allowed.counters["entries"] == 2
+        assert blocked.daily["heat"].iloc[3] == pytest.approx(10_000 / 90_000, rel=1e-9)
+
+    def test_daily_loss_limit_blocks_entries_decided_that_day(self):
+        n = 5
+        closes = {"A": [100, 100, 100, 95, 95], "B": [100] * n}
+        opens = {"A": [100, 100, 100, 100, 95], "B": [100] * n}
+        m = _market({"A": [60, 50, 50, 50, 50], "B": [50, 50, 50, 60, 50]}, n,
+                    closes=closes, opens=opens, vol=0.2)
+        blocked = _sim(m, daily_loss_limit_pct=0.02)  # day 3: half the book -5% -> -2.5%
+        assert blocked.counters["blocked_daily_loss_days"] == 1
+        assert blocked.counters["entries"] == 1
+        assert _sim(m, daily_loss_limit_pct=0.10).counters["entries"] == 2
+
+    def test_held_names_whose_data_ends_are_counted(self):
+        n = 5
+        m = _market({"A": [60, 50, np.nan, np.nan, np.nan]}, n)
+        sim = _sim(m)
+        assert sim.counters["held_score_missing_position_days"] == 2
+        assert sim.counters["held_at_end_score_missing"] == 1
+        assert sim.daily["n_positions"].iloc[-1] == 1
+
+    def test_buy_signal_rate_is_reported(self):
+        n = 3
+        m = _market({"A": [60, 60, 60], "B": [50, 56, 54.4], "C": [np.nan, 55, 70]}, n)
+        sim = _sim(m)
+        assert sim.daily["buy_signals"].tolist() == [1, 3, 2]
+        assert sim.daily["scored"].tolist() == [2, 3, 3]
+        d = prr.trading_diagnostics(sim)
+        assert d["buy_signals_per_day_max"] == 3
 
     def test_held_symbol_is_not_bought_again(self):
         n = 6
@@ -177,6 +231,18 @@ class TestCaps:
         # highest weights = lowest vol: E (0.25), C (0.3), B (0.4)
         exposure = sim.daily["exposure"].iloc[1]
         assert exposure == pytest.approx(0.10 / 0.25 + 0.10 / 0.3 + 0.10 / 0.4, rel=1e-9)
+
+    def test_sector_cap_counts_positions_whose_exit_is_queued_this_cycle(self):
+        # Live builds the sector counts from open positions at cycle start, so
+        # a Tech name exiting this cycle still occupies its slot.
+        n = 5
+        m = _market({"A": [60, 50, 30, 50, 50], "B": [60, 50, 50, 50, 50], "C": [50, 50, 60, 50, 50]}, n,
+                    vol=2.0, sectors={"A": "Tech", "B": "Tech", "C": "Tech"})
+        spec = prr.VariantSpec("X", "x", "none", sector_cap=2)
+        sim = _sim(m, spec=spec)
+        assert sim.counters["exits_risk_reduce"] == 1
+        assert sim.counters["skipped_sector_cap"] == 1  # C, on the day A exits
+        assert sim.daily["entries"].iloc[3] == 0
 
     def test_sector_cap_two_with_unknown_as_capped_bucket(self):
         n = 3
@@ -280,7 +346,7 @@ class TestRegimeInputs:
         idx = pd.bdate_range("2024-01-01", periods=4)
         pit = self._pit(idx, [0.9, 0.21, 0.19, np.nan], [0.1, 0.1, 0.1, 0.1])
         r = prr.regime_inputs(prr.VARIANTS["V0"], idx, macro_dtos=self._dtos(idx),
-                              block_threshold=0.8, pit=pit)
+                              block_threshold=0.8, pit=pit, macro_lag_sessions=0)
         assert r.block.tolist() == [False, False, True, False]  # NaN reading: gate passes
         assert np.isnan(r.multiplier.iloc[3])
         assert r.multiplier.iloc[0] == 0.9
@@ -289,7 +355,7 @@ class TestRegimeInputs:
         idx = pd.bdate_range("2024-01-01", periods=3)
         pit = self._pit(idx, [0.0, 0.0, 0.0], [0.5, 0.85, None])
         r = prr.regime_inputs(prr.VARIANTS["V1"], idx, macro_dtos=self._dtos(idx),
-                              block_threshold=0.8, pit=pit, cell=(5.0, 1))
+                              block_threshold=0.8, pit=pit, cell=(5.0, 1), macro_lag_sessions=0)
         assert r.block.tolist() == [False, True, False]
         assert r.multiplier.iloc[0] == 0.5 and np.isnan(r.multiplier.iloc[2])
         with pytest.raises(ValueError):
@@ -302,9 +368,11 @@ class TestRegimeInputs:
         dtos = self._dtos(idx, yield_curve_10y_2y=-0.5, high_yield_oas=7.0, sahm_rule_indicator=0.35,
                           vix_value=27.0)
         pit = self._pit(idx, [0.9, 0.1], [0.1, 0.1])
-        r = prr.regime_inputs(prr.VARIANTS["V0"], idx, macro_dtos=dtos, block_threshold=0.99, pit=pit)
+        r = prr.regime_inputs(prr.VARIANTS["V0"], idx, macro_dtos=dtos, block_threshold=0.99, pit=pit,
+                              macro_lag_sessions=0)
         assert r.kill.tolist() == [False, True]  # agreement fires only at risk-off 0.9
-        none = prr.regime_inputs(prr.VARIANTS["NONE"], idx, macro_dtos=dtos, block_threshold=0.8)
+        none = prr.regime_inputs(prr.VARIANTS["NONE"], idx, macro_dtos=dtos, block_threshold=0.8,
+                                 macro_lag_sessions=0)
         assert none.kill.tolist() == [False, False]
 
     def test_missing_dto_kills(self):
@@ -318,7 +386,7 @@ class TestRegimeInputs:
         vix = pd.Series(20.0, index=idx)
         vix.iloc[-3] = 26.0
         r = prr.regime_inputs(prr.VARIANTS["N"], idx, macro_dtos=self._dtos(idx), block_threshold=0.8,
-                              spy_close=spy, vix=vix)
+                              spy_close=spy, vix=vix, macro_lag_sessions=0)
         assert r.block.iloc[:199].all()  # no SMA200 yet: blocked (fail closed)
         assert not r.block.iloc[205]
         assert r.block.iloc[-3] and not r.block.iloc[-1]
@@ -326,6 +394,35 @@ class TestRegimeInputs:
         no_vix = prr.regime_inputs(prr.VARIANTS["N"], idx, macro_dtos=self._dtos(idx), block_threshold=0.8,
                                    spy_close=spy, vix=pd.Series(dtype=float))
         assert no_vix.block.all()
+
+    def test_macro_lag_shifts_the_kill_switch_dto_and_the_naive_vix(self):
+        from dto_models import MacroEconomicDTO
+
+        idx = pd.bdate_range("2023-01-02", periods=230)
+        calm = dict(yield_curve_10y_2y=1.0, high_yield_oas=3.0, inflation_rate=2.0,
+                    sahm_rule_indicator=0.0, vix_value=15.0)
+        dtos = {d: MacroEconomicDTO(**calm) for d in idx}
+        dtos[idx[-2]] = MacroEconomicDTO(**{**calm, "vix_value": 40.0})  # kill on that date
+        lag0 = prr.regime_inputs(prr.VARIANTS["NONE"], idx, macro_dtos=dtos, block_threshold=0.8,
+                                 macro_lag_sessions=0)
+        lag1 = prr.regime_inputs(prr.VARIANTS["NONE"], idx, macro_dtos=dtos, block_threshold=0.8)
+        assert lag0.kill.iloc[-2] and not lag0.kill.iloc[-1]
+        assert not lag1.kill.iloc[-2] and lag1.kill.iloc[-1]  # default lag: one session
+        assert lag1.kill.iloc[0]  # no DTO one session before the first date: fail closed
+
+        spy = pd.Series(np.linspace(100, 200, 230), index=idx)
+        vix = pd.Series(20.0, index=idx)
+        vix.iloc[-1] = 30.0  # only today's VIX is high
+        n0 = prr.regime_inputs(prr.VARIANTS["N"], idx, macro_dtos=dtos, block_threshold=0.8,
+                               spy_close=spy, vix=vix, macro_lag_sessions=0)
+        n1 = prr.regime_inputs(prr.VARIANTS["N"], idx, macro_dtos=dtos, block_threshold=0.8,
+                               spy_close=spy, vix=vix, macro_lag_sessions=1)
+        assert n0.block.iloc[-1] and not n1.block.iloc[-1]
+
+    def test_lagged_sessions(self):
+        cal = pd.bdate_range("2024-01-01", periods=5)
+        out = prr.lagged_sessions(pd.DatetimeIndex([cal[0], cal[3], cal[4] + pd.Timedelta(days=1)]), cal, 1)
+        assert pd.isna(out[0]) and out[1] == cal[2] and out[2] == cal[3]
 
 
 class TestCalibrationChoice:
@@ -368,6 +465,29 @@ class TestCalibrationChoice:
         pit3.loc[late_end, cal_column(5.0, 1, "risk_score")] = 0.99
         assert prr.select_calibration_cell(pit3, spy, [(5.0, 1)]) == res
 
+    def test_two_saturated_buckets_are_not_enough(self):
+        # Saturated readings populate only the end buckets: a two-point
+        # comparison is not a calibration (>= 3 buckets of >= 30 required).
+        spy, pit = self._setup()
+        good = pit[cal_column(5.0, 1, "risk_score")]
+        pit[cal_column(5.0, 1, "risk_score")] = (good > 0.5).astype(float)
+        res = prr.select_calibration_cell(pit, spy, [(5.0, 1)])
+        g = res["grid"][0]
+        assert g["populated_buckets"] == 2 and not g["monotone"]
+        assert g["reason"] == "fewer_than_3_populated_buckets"
+        assert res["selected"] is None
+
+    def test_thin_buckets_do_not_count(self):
+        spy, pit = self._setup()
+        res = prr.select_calibration_cell(pit, spy, [(5.0, 1)], min_bucket_obs=10_000)
+        assert res["selected"] is None and res["grid"][0]["populated_buckets"] == 0
+
+    def test_tau_floor(self):
+        spy, pit = self._setup()
+        res = prr.select_calibration_cell(pit, spy, [(5.0, 1)], min_tau=1.01)
+        assert res["selected"] is None
+        assert res["grid"][0]["reason"].startswith("kendall_tau_below")
+
     def test_no_monotone_cell_fails_closed(self):
         spy, pit = self._setup()
         res = prr.select_calibration_cell(pit, spy, [(1.0, 1)])
@@ -392,6 +512,26 @@ class TestDiagnostics:
         diag = prr.trading_diagnostics(sim)
         assert diag["entries_total"] == 1 and diag["top_day_entry_share"] == 1.0
         assert diag["entries_per_day_max"] == 1
+
+    def test_family_selection_uses_eleven_trials(self):
+        idx = pd.bdate_range("2020-01-01", periods=600)
+        rets = {k: pd.Series(np.random.RandomState(i).normal(0.0003 * (i + 1), 0.01, len(idx)), index=idx)
+                for i, k in enumerate(prr.VARIANTS)}
+        out = prr.family_selection_and_dsr(rets)
+        assert out["effective_trials"] == prr.EFFECTIVE_TRIALS == 11
+        best = max(rets, key=lambda k: rets[k].mean() / rets[k].std())
+        assert out["harness_selected_variant"] == best
+        six = prr.family_selection_and_dsr(rets, n_trials=6)
+        for k in rets:
+            assert out["per_variant"][k]["dsr_family_trials"] <= six["per_variant"][k]["dsr_family_trials"]
+
+    def test_headline_metrics_split_at_2025(self):
+        idx = pd.bdate_range("2024-12-20", periods=20)
+        r = pd.Series(0.001, index=idx)
+        full = prr.headline_metrics(r)
+        oos = prr.headline_metrics(r, start="2025-01-01")
+        assert full["n_days"] == 20 and oos["n_days"] < 20 and oos["span"][0] >= "2025-01-01"
+        assert prr.headline_metrics(r, start="2030-01-01")["sharpe"] is None
 
     def test_regime_diagnostics_relabel_and_ambiguous_rate(self):
         idx = pd.bdate_range("2024-01-01", periods=6)

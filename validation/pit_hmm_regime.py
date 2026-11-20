@@ -46,9 +46,16 @@ DISCLOSED DIFFERENCES FROM LIVE
 * One reading per completed session (the daemon runs hourly and, with the
   calibration flag off, its raw path can include today's partial bar).
 * One warm detector chain from the first date: daemon restarts cold-fit live.
-* FRED VIXCLS for date ``t`` is used at ``t``'s close. FRED posts it the next
-  morning, before the replay's next-open fills, so the information is
-  available before any trade it drives.
+* **FRED publication lag.** FRED posts its daily series (VIXCLS, T10Y2Y,
+  BAMLH0A0HYM2) one to two business days behind (``data_engine.py``'s
+  staleness notes), and ``build_feature_matrix`` drops SPY rows with no VIX,
+  so live the HMM's last feature row is t-1 or t-2. The replay therefore only
+  uses macro observations dated <= the SPY session ``macro_lag_sessions``
+  sessions before t (default ``DEFAULT_MACRO_LAG_SESSIONS`` = 1); the SPY rows
+  after that date then drop out of the features exactly as they do live.
+  ``macro_lag_sessions=0`` would use VIX for t at t's close, which live never
+  sees before the next session's open; the replay reports a lag-0 / lag-2
+  sensitivity for V0 and N.
 
 CACHE
 -----
@@ -81,6 +88,10 @@ PIT_HMM_CACHE_VERSION = 1
 # Mirrors macro_engine.MacroEngine.HMM_MIN_FIT_ROWS (a class attribute there;
 # copied here so this module does not import macro_engine and its data stack).
 HMM_MIN_FIT_ROWS = 100
+
+# FRED daily series post 1-2 business days behind; 1 session is the
+# conservative-but-typical default (a lag-0/lag-2 sensitivity is reported).
+DEFAULT_MACRO_LAG_SESSIONS = 1
 
 # PR C's pre-registered calibration grid: T in {1, 5, 20} x k in {1, 5}, w = 0.5.
 DEFAULT_CALIBRATION_GRID: Tuple[Tuple[float, int], ...] = (
@@ -120,6 +131,7 @@ class PitHmmConfig:
     standardize_features: bool = False
     window_calendar_days: int = 504
     min_fit_rows: int = HMM_MIN_FIT_ROWS
+    macro_lag_sessions: int = DEFAULT_MACRO_LAG_SESSIONS
 
     @classmethod
     def from_settings(cls, **overrides: Any) -> "PitHmmConfig":
@@ -187,13 +199,15 @@ def cache_key(
     start: Optional[pd.Timestamp],
     end: Optional[pd.Timestamp],
 ) -> str:
-    """sha256 over everything the series depends on (data, settings, cells,
-    w, window, date range and the module version)."""
+    """sha256 over everything the series depends on (data, settings incl. the
+    macro lag, cells, w, window, date range, this module's version, the
+    ``regime/hmm_regime.py`` source and the hmmlearn version)."""
     data = {"SPY": _normalize_series(spy_close)}
     for sid in required_macro_series(config):
         data[sid] = _normalize_series(macro.get(sid))
     payload = {
         "version": PIT_HMM_CACHE_VERSION,
+        "detector_code": _detector_code_fingerprint(),
         "data": _fingerprint(data),
         "config": asdict(config),
         "cells": [[float(t), int(k)] for t, k in cells],
@@ -202,6 +216,22 @@ def cache_key(
         "end": None if end is None else pd.Timestamp(end).date().isoformat(),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _detector_code_fingerprint() -> str:
+    """sha256 of ``regime/hmm_regime.py``'s source + the hmmlearn version, so
+    a change to the detector code or the library invalidates the cache."""
+    import hmmlearn
+
+    import regime.hmm_regime as hr
+
+    h = hashlib.sha256()
+    try:
+        h.update(Path(hr.__file__).read_bytes())
+    except OSError:  # unreadable source: never reuse a cache we cannot tie to it
+        h.update(os.urandom(16))
+    h.update(str(getattr(hmmlearn, "__version__", "unknown")).encode("utf-8"))
+    return h.hexdigest()
 
 
 def default_cache_dir() -> Path:
@@ -384,6 +414,9 @@ def build_pit_hmm_series(
     )
     memo = _FilterMemo(detector)
     window = pd.Timedelta(days=int(config.window_calendar_days))
+    lag = int(config.macro_lag_sessions)
+    if lag < 0:
+        raise ValueError("macro_lag_sessions must be >= 0")
 
     dates = spy.index if end_ts is None else spy.index[spy.index <= end_ts]
     spy_dates = spy.index
@@ -395,9 +428,14 @@ def build_pit_hmm_series(
         lo = spy_dates.searchsorted(t - window, side="left")
         hi = spy_dates.searchsorted(t, side="right")
         spy_win = spy.iloc[lo:hi]
-        m_lo = macro_dates.searchsorted(t - window, side="left")
-        m_hi = macro_dates.searchsorted(t, side="right")
-        mac = macro_df.iloc[m_lo:m_hi]
+        # FRED publication lag: macro dated <= the session `lag` sessions back.
+        cut_pos = hi - 1 - lag
+        if cut_pos < 0:
+            mac = macro_df.iloc[0:0]
+        else:
+            m_lo = macro_dates.searchsorted(t - window, side="left")
+            m_hi = macro_dates.searchsorted(spy_dates[cut_pos], side="right")
+            mac = macro_df.iloc[m_lo:m_hi]
         try:
             features = build_feature_matrix(
                 spy_win.to_frame("Close"),

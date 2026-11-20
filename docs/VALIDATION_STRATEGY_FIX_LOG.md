@@ -3256,7 +3256,11 @@ pre-registered variants, one family:
 verdict; each variant's own DSR is single-trial). Costs: `TieredCostModel` per fill inside the
 replay; trials declare `turnover = 0.0` so the harness adds no second cost. V1's (T, k) is chosen
 before any return is seen, by the monotonicity of the forward 20-session SPY max drawdown across
-risk-score buckets on pre-2025 data. Thresholds unchanged.
+risk-score buckets on pre-2025 data (>= 3 buckets of >= 30 readings, Kendall tau >= 0.8). The
+diagnostics count those five unpicked cells as trials too (`effective_trials = 11`) and report every
+variant's 11-trial DSR; a single-variant entry's `deployable` is not authoritative. FRED inputs are
+lagged one session (lag 0 / 2 sensitivity reported). Survivorship: today's capped S&P 500 slice
+back to 2005, long-only, inflates absolute results (NONE most). Thresholds unchanged.
 
 **Smoke run only (2026-11-20, plumbing, not evidence):** V0 and V1 on 5 tickers + SPY over
 2023-01..2025-11 ran end to end through `run_validations`. Its numbers are not recorded here on

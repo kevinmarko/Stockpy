@@ -14,6 +14,8 @@ THE RULES (what is mirrored, and from where)
   >= 55 is BUY (>= 75 STRONG BUY; both enter), 35 <= score < 55 HOLD, score
   < 35 RISK REDUCE. A kill switch (``MacroEconomicDTO.killSwitch``) turns a
   BUY into HOLD. Constants: ``BUY_SCORE_THRESHOLD``, ``RISK_REDUCE_THRESHOLD``.
+  Scores are rounded first, as live does (``int(round(raw))``;
+  ``rounded_scores``), so 54.51 is a BUY and 34.99 a HOLD.
 * **Entries** (``_execute_broker_orders``): BUY, not already held, final
   weight > 0. Fill quantity = weight x account equity / price. The paper
   ledger (``data/paper_account_store.py::apply_fill``) rejects a buy whose cost
@@ -35,14 +37,27 @@ THE RULES (what is mirrored, and from where)
   ``sizing/position_sizer.py`` does); the risk gate's ``hmm_regime`` check
   blocks new entries when risk-off > ``HMM_RISK_OFF_BLOCK_THRESHOLD`` (a None
   reading passes the gate, as live); the kill switch uses the same reading for
-  its RECESSION agreement. NOT MODELLED: the RISK ON -> NEUTRAL downgrade
+  its RECESSION agreement. The macro DTO behind the kill switch and N's VIX
+  are taken one session back (``macro_lag_sessions``, FRED publication lag,
+  the same lag the PIT HMM series applies). The risk gate's
+  ``portfolio_heat`` (adverse unrealized P&L / equity > MAX_PORTFOLIO_HEAT)
+  and ``daily_loss_limit`` (day's P&L < -DAILY_LOSS_LIMIT_PCT) BUY blocks are
+  modelled at the daily decision; the correlation check is inert live (no
+  returns frame) and is skipped. NOT MODELLED: the RISK ON -> NEUTRAL downgrade
   changes ``market_regime`` and hence ``macro_regime``'s score; the panel is
   scored once with ``hmm_risk_on_probability=None``, so the replay's scores are
   the rules-only scores for every variant (live V0/V1 would score some RISK ON
   days a little lower).
 * **Timing**: decisions use data <= close of day t and fill at the OPEN of the
   next session (t+1); a position is marked at each close. No same-bar
-  lookahead.
+  lookahead. RISK REDUCE and the stop are checked on daily closes (live: hourly
+  cycles on quotes).
+* **Sector cap counting** follows live: positions open at cycle start count,
+  including one whose exit is queued that cycle.
+* **Dividends**: prices are dividend-adjusted, but the paper ledger credits no
+  dividends (``PaperAccountStore`` / ``FMPPaperBroker`` have no dividend
+  handling), so the replay overstates ledger returns by about the dividend
+  yield. Survivorship: ``SURVIVORSHIP_NOTE``. Full list: ``FIDELITY_NOTES``.
 * **Costs**: ``execution.cost_model.TieredCostModel.calculate_cost`` per fill,
   deducted from cash, exactly as ``execution/fmp_paper_broker.py`` charges the
   paper ledger (market orders; ``market_cap=None``, i.e. the large-cap tier:
@@ -120,7 +135,15 @@ DIAGNOSTIC_WINDOWS: Tuple[Tuple[str, str, str], ...] = (
 CALIBRATION_CUTOFF = "2025-01-01"
 CALIBRATION_HORIZON_SESSIONS = 20
 CALIBRATION_BUCKET_EDGES: Tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
-CALIBRATION_MIN_BUCKET_OBS = 20
+CALIBRATION_MIN_BUCKET_OBS = 30
+CALIBRATION_MIN_POPULATED_BUCKETS = 3
+CALIBRATION_MIN_KENDALL_TAU = 0.8
+# Trials behind the family's selection: six variants plus the five grid cells
+# V1's calibration did not pick (a researcher degree of freedom, counted even
+# though the choice used no returns).
+GRID_EXTRA_TRIALS = 5
+EFFECTIVE_TRIALS = 6 + GRID_EXTRA_TRIALS
+OOS_START = CALIBRATION_CUTOFF  # V1-V3 out-of-sample relative to the (T, k) choice
 
 
 @dataclass(frozen=True)
@@ -196,6 +219,8 @@ def regime_inputs(
     cell: Optional[Tuple[float, int]] = None,
     spy_close: Optional[pd.Series] = None,
     vix: Optional[pd.Series] = None,
+    macro_lag_sessions: Optional[int] = None,
+    calendar: Optional[pd.DatetimeIndex] = None,
 ) -> RegimeInputs:
     """Build the variant's regime inputs on ``dates`` (decision dates).
 
@@ -207,11 +232,21 @@ def regime_inputs(
     ``hmm_risk_on_probability``. ``naive``/``none``: multiplier 1.0 and the
     rules-only kill switch; ``naive`` blocks unless SPY > SMA200 and VIX < 25
     (missing data blocks).
+
+    FRED publication lag: the macro DTO behind the kill switch and N's VIX are
+    taken as of the session ``macro_lag_sessions`` sessions before each date
+    on ``calendar`` (default: the DTO dates), the same lag the PIT HMM series
+    applies (``pit_hmm_regime.DEFAULT_MACRO_LAG_SESSIONS`` when None). SPY's
+    own close (the SMA200 test) is known at t's close and is not lagged.
     """
-    from validation.pit_hmm_regime import cal_column
+    from validation.pit_hmm_regime import DEFAULT_MACRO_LAG_SESSIONS, cal_column
 
     dates = pd.DatetimeIndex(dates)
-    kill_rules = pd.Series([_kill_with_hmm(macro_dtos.get(d), None) for d in dates], index=dates)
+    lag = DEFAULT_MACRO_LAG_SESSIONS if macro_lag_sessions is None else int(macro_lag_sessions)
+    cal = pd.DatetimeIndex(sorted(macro_dtos)) if calendar is None else pd.DatetimeIndex(calendar)
+    macro_asof = lagged_sessions(dates, cal, lag)
+    dto_at = {d: (macro_dtos.get(m) if not pd.isna(m) else None) for d, m in zip(dates, macro_asof)}
+    kill_rules = pd.Series([_kill_with_hmm(dto_at[d], None) for d in dates], index=dates)
     if spec.regime in ("raw", "calibrated"):
         if pit is None:
             raise ValueError(f"{spec.key}: an HMM variant needs the point-in-time HMM series")
@@ -229,20 +264,34 @@ def regime_inputs(
             label = pit_al[cal_column(t, k, "label")]
         p = p.astype(float)
         block = (risk_off > float(block_threshold)).fillna(False).astype(bool)
-        kill = pd.Series([_kill_with_hmm(macro_dtos.get(d), p.get(d)) for d in dates], index=dates)
+        kill = pd.Series([_kill_with_hmm(dto_at[d], p.get(d)) for d in dates], index=dates)
         return RegimeInputs(multiplier=p, block=block, kill=kill, reading=p, label=label)
     if spec.regime == "naive":
         if spy_close is None or vix is None:
             raise ValueError("N: the naive gate needs SPY closes and VIX")
         spy = pd.Series(spy_close).astype(float)
         sma = spy.rolling(NAIVE_SMA_WINDOW).mean()
-        ok = (spy > sma) & (_asof(vix, spy.index) < NAIVE_VIX_MAX)
-        ok = ok.reindex(dates).fillna(False).astype(bool)
+        trend = (spy > sma).reindex(dates).fillna(False).astype(bool)
+        vix_lagged = _asof(vix, pd.DatetimeIndex(macro_asof))
+        vix_ok = pd.Series((vix_lagged < NAIVE_VIX_MAX).to_numpy(), index=dates)
+        ok = (trend & vix_ok).astype(bool)
         return RegimeInputs(multiplier=pd.Series(1.0, index=dates), block=~ok, kill=kill_rules)
     if spec.regime == "none":
         return RegimeInputs(multiplier=pd.Series(1.0, index=dates),
                             block=pd.Series(False, index=dates), kill=kill_rules)
     raise ValueError(f"unknown regime kind {spec.regime!r}")
+
+
+def lagged_sessions(dates: pd.DatetimeIndex, calendar: pd.DatetimeIndex, lag: int) -> pd.DatetimeIndex:
+    """For each date, the ``calendar`` session ``lag`` sessions before the last
+    calendar session <= that date (NaT when the calendar does not reach back
+    that far)."""
+    if lag < 0:
+        raise ValueError("lag must be >= 0")
+    cal = pd.DatetimeIndex(calendar).sort_values()
+    pos = cal.searchsorted(pd.DatetimeIndex(dates), side="right") - 1 - int(lag)
+    vals = [cal[p] if p >= 0 else pd.NaT for p in pos]
+    return pd.DatetimeIndex(vals)
 
 
 def _asof(series: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
@@ -251,8 +300,10 @@ def _asof(series: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
     s = pd.Series(series).dropna().sort_index()
     if s.empty:
         return pd.Series(np.nan, index=index)
+    index = pd.DatetimeIndex(index)
     pos = s.index.searchsorted(index, side="right") - 1
     vals = np.where(pos >= 0, s.to_numpy(dtype=float)[np.clip(pos, 0, None)], np.nan)
+    vals = np.where(pd.isna(index), np.nan, vals)
     return pd.Series(vals, index=index)
 
 
@@ -302,6 +353,8 @@ def select_calibration_cell(
     horizon: int = CALIBRATION_HORIZON_SESSIONS,
     edges: Sequence[float] = CALIBRATION_BUCKET_EDGES,
     min_bucket_obs: int = CALIBRATION_MIN_BUCKET_OBS,
+    min_populated_buckets: int = CALIBRATION_MIN_POPULATED_BUCKETS,
+    min_tau: float = CALIBRATION_MIN_KENDALL_TAU,
 ) -> Dict[str, Any]:
     """Pre-registered (T, k) choice for V1.
 
@@ -311,8 +364,11 @@ def select_calibration_cell(
     max drawdown per bucket with at least ``min_bucket_obs`` readings, and
     score monotonicity as Kendall's tau between bucket order and that mean
     (1.0 = strictly rising risk -> rising drawdown). A cell is ``monotone``
-    when the populated buckets' means never fall and at least two buckets are
-    populated. The choice is the monotone cell with the highest tau, ties to
+    only when at least ``min_populated_buckets`` (3) buckets each hold
+    ``min_bucket_obs`` (30) readings, their means never fall, AND tau >=
+    ``min_tau`` (0.8). Two populated buckets are not enough: with saturated
+    posteriors (only the end buckets populated) any 2-point comparison would
+    pass. The choice is the monotone cell with the highest tau, ties to
     the smallest T then k. No monotone cell -> ``selected`` None (V1/V2/V3
     are then not built: fail closed, never a fallback cell).
     """
@@ -357,11 +413,17 @@ def select_calibration_cell(
             if n_b >= min_bucket_obs:
                 means.append(mean_b)
                 orders.append(b)
+        stats["populated_buckets"] = len(means)
         if len(means) >= 2:
             stats["kendall_tau"] = _kendall_tau(orders, means)
-            stats["monotone"] = bool(all(np.diff(means) >= 0.0))
+        if len(means) < min_populated_buckets:
+            stats["reason"] = f"fewer_than_{min_populated_buckets}_populated_buckets"
+        elif not all(np.diff(means) >= 0.0):
+            stats["reason"] = "bucket_means_fall"
+        elif stats["kendall_tau"] < min_tau:
+            stats["reason"] = f"kendall_tau_below_{min_tau}"
         else:
-            stats["reason"] = "fewer_than_two_populated_buckets"
+            stats["monotone"] = True
         grid.append(stats)
     eligible = [g for g in grid if g["monotone"] and g["kendall_tau"] is not None]
     selected = None
@@ -371,7 +433,8 @@ def select_calibration_cell(
         selected = (winners[0]["T"], winners[0]["k"])
     return {
         "cutoff": cutoff, "horizon_sessions": horizon, "bucket_edges": edges,
-        "min_bucket_obs": min_bucket_obs, "n_usable_dates": int(len(usable_dates)),
+        "min_bucket_obs": min_bucket_obs, "min_populated_buckets": min_populated_buckets,
+        "min_kendall_tau": min_tau, "n_usable_dates": int(len(usable_dates)),
         "grid": grid, "selected": None if selected is None else {"T": selected[0], "k": selected[1]},
         "reason": None if selected is not None else "no_monotone_cell",
     }
@@ -415,6 +478,14 @@ def compute_atr(ohlcv: Mapping[str, pd.DataFrame], index: pd.DatetimeIndex, tick
     return pd.DataFrame(out, index=index)
 
 
+def rounded_scores(scores: np.ndarray) -> np.ndarray:
+    """Live rounding (``final_score = int(round(final_score_raw))``): Python's
+    ``round`` and ``np.rint`` both round half to even on the exact double, so
+    they agree; NaN stays NaN (no score)."""
+    a = np.asarray(scores, dtype=float)
+    return np.where(np.isfinite(a), np.rint(a), np.nan)
+
+
 @dataclass
 class SimResult:
     returns: pd.Series
@@ -434,17 +505,35 @@ def simulate_paper_rules(
     max_portfolio_gross: float,
     starting_equity: float = 100_000.0,
     cost_model: Any = None,
+    max_portfolio_heat: Optional[float] = None,
+    daily_loss_limit_pct: Optional[float] = None,
 ) -> SimResult:
     """Day-by-day replay. Decisions at close of day i fill at the open of day
     i+1; equity is marked at each close; ``returns`` is close-to-close equity
-    return net of TieredCostModel fill costs (0.0 on the first date)."""
+    return net of TieredCostModel fill costs (0.0 on the first date).
+
+    Scores are rounded like live (``int(round(score))``,
+    ``strategy_engine.py``) before the 55 / 35 comparisons.
+
+    Risk-gate BUY blocks that bind for main_pipeline (``execution/risk_gate.py``),
+    evaluated with the decision (close of day i) marks:
+    * ``max_portfolio_heat`` -- sum of open positions' adverse unrealized P&L
+      / equity above it blocks new entries (``portfolio_heat_check``);
+    * ``daily_loss_limit_pct`` -- equity at day i's close vs. its start-of-day
+      equity (marked at day i's open, before that day's fills) below
+      ``-limit`` blocks new entries (``daily_loss_limit_check``). Live checks
+      both hourly, so a loss blocks that day's later cycles; here it blocks the
+      entries decided at that day's close.
+    None turns a check off (tests). The correlation check is inert live (no
+    returns frame is passed) and is not modelled.
+    """
     from execution.cost_model import TieredCostModel
     from sizing.vol_target import volatility_target_weight
 
     cm = cost_model or TieredCostModel()
     dates = pd.DatetimeIndex(market.scores.index)
     tickers = list(market.scores.columns)
-    S = market.scores.reindex(index=dates, columns=tickers).to_numpy(dtype=float)
+    S = rounded_scores(market.scores.reindex(index=dates, columns=tickers).to_numpy(dtype=float))
     O = market.open.reindex(index=dates, columns=tickers).to_numpy(dtype=float)
     C = market.close.reindex(index=dates, columns=tickers).to_numpy(dtype=float)
     V = market.vol.reindex(index=dates, columns=tickers).to_numpy(dtype=float)
@@ -466,16 +555,29 @@ def simulate_paper_rules(
     counters = {k: 0 for k in ("entries", "exits_risk_reduce", "exits_stop_atr", "rejected_cash",
                                "skipped_entry_cap", "skipped_sector_cap", "missed_open_buy",
                                "missed_open_sell", "skipped_cooldown", "blocked_regime_days",
-                               "blocked_kill_days", "stop_skipped_price_ratio", "stop_skipped_no_atr")}
+                               "blocked_kill_days", "blocked_heat_days", "blocked_daily_loss_days",
+                               "stop_skipped_price_ratio", "stop_skipped_no_atr",
+                               "held_score_missing_position_days", "held_at_end_score_missing")}
     trades: List[Dict[str, Any]] = []
     rec: List[Dict[str, Any]] = []
     equity_prev = cash
 
+    sod_equity = cash
     for i, d in enumerate(dates):
         entries_today = 0
         exits_today = 0
         traded_notional = 0.0
         if i > 0:
+            # Start-of-day equity: today's open marks, before today's fills.
+            sod_equity = cash + sum(
+                p["shares"] * (O[i, j] if _fin(O[i, j]) and O[i, j] > 0 else last_close.get(j, p["entry_price"]))
+                for j, p in pos.items()
+            )
+            # Sector counts as live builds them: open positions at cycle start,
+            # INCLUDING ones whose exit is queued this cycle.
+            sector_count: Dict[str, int] = {}
+            for j in pos:
+                sector_count[sector_of[tickers[j]]] = sector_count.get(sector_of[tickers[j]], 0) + 1
             # ---- fills at today's open: sells (URGENT) first, then buys ----
             for j, reason in list(pending_sells.items()):
                 o = O[i, j]
@@ -501,9 +603,6 @@ def simulate_paper_rules(
                 px = O[i, j] if _fin(O[i, j]) and O[i, j] > 0 else last_close.get(j, p["entry_price"])
                 mark += p["shares"] * px
             equity_open = mark
-            sector_count: Dict[str, int] = {}
-            for j in pos:
-                sector_count[sector_of[tickers[j]]] = sector_count.get(sector_of[tickers[j]], 0) + 1
             for j, w, atr_entry in pending_buys:
                 if j in pos:
                     continue
@@ -540,14 +639,23 @@ def simulate_paper_rules(
                 last_close[j] = C[i, j]
         invested = sum(p["shares"] * last_close.get(j, p["entry_price"]) for j, p in pos.items())
         equity = cash + invested
+        adverse = sum(max(0.0, p["shares"] * (p["entry_price"] - last_close.get(j, p["entry_price"])))
+                      for j, p in pos.items())
+        heat = adverse / equity if equity > 0 else float("nan")
+        day_pnl = equity / sod_equity - 1.0 if sod_equity > 0 else float("nan")
+        finite_scores = S[i][np.isfinite(S[i])]
+        buy_signals = int((finite_scores >= BUY_SCORE_THRESHOLD).sum())
         ret = 0.0 if i == 0 else (equity / equity_prev - 1.0 if equity_prev > 0 else float("nan"))
         rec.append({"date": d, "equity": equity, "cash": cash, "invested": invested,
                     "exposure": invested / equity if equity > 0 else float("nan"),
                     "n_positions": len(pos), "entries": entries_today, "exits": exits_today,
                     "turnover": traded_notional / equity_prev if equity_prev > 0 else float("nan"),
-                    "return": ret, "blocked": bool(block[i]), "kill": bool(kill[i])})
+                    "return": ret, "blocked": bool(block[i]), "kill": bool(kill[i]),
+                    "heat": heat, "day_pnl": day_pnl, "buy_signals": buy_signals,
+                    "scored": int(len(finite_scores))})
         equity_prev = equity
         if i == len(dates) - 1:
+            counters["held_at_end_score_missing"] = int(sum(1 for j in pos if not _fin(S[i, j])))
             break
 
         # ---- decisions at today's close, for tomorrow's open ----
@@ -555,6 +663,9 @@ def simulate_paper_rules(
             if j in pending_sells:
                 continue
             s = S[i, j]
+            if not _fin(s):
+                # Data ended (or a gap): no score, so no RISK REDUCE exit fires.
+                counters["held_score_missing_position_days"] += 1
             if _fin(s) and s < RISK_REDUCE_THRESHOLD:
                 pending_sells[j] = "risk_reduce"
                 continue
@@ -592,7 +703,13 @@ def simulate_paper_rules(
         gross = float(np.nansum(np.abs(raw_w)))
         scale = min(1.0, max_portfolio_gross / gross) if gross >= 1e-12 else 1.0
         weights = raw_w * scale
-        if block[i] or kill[i]:
+        heat_block = max_portfolio_heat is not None and _fin(heat) and heat > max_portfolio_heat
+        loss_block = daily_loss_limit_pct is not None and (not _fin(day_pnl) or day_pnl < -daily_loss_limit_pct)
+        if heat_block:
+            counters["blocked_heat_days"] += 1
+        if loss_block:
+            counters["blocked_daily_loss_days"] += 1
+        if block[i] or kill[i] or heat_block or loss_block:
             continue
         next_day = dates[i + 1]
         cands = []
@@ -673,6 +790,17 @@ def trading_diagnostics(sim: SimResult) -> Dict[str, Any]:
         "entries_per_day_max": int(entries.max()) if len(entries) else None,
         "top_day_entry_share": float(entries.max() / total) if total else None,
         "mean_daily_turnover": float(daily["turnover"].mean()) if len(daily) else None,
+        # Raw BUY-signal rate (rounded score >= 55, before the kill switch and
+        # the gates), to compare with live dashboards (~15-29 BUYs per cycle
+        # on the 2026-11 live universe; the replay scores 14 of 18 modules on
+        # a different universe, so the scale can differ).
+        "buy_signals_per_day_mean": float(daily["buy_signals"].mean()) if len(daily) else None,
+        "buy_signals_per_day_median": float(daily["buy_signals"].median()) if len(daily) else None,
+        "buy_signals_per_day_max": int(daily["buy_signals"].max()) if len(daily) else None,
+        "buy_signal_share_of_scored_mean": (
+            float((daily["buy_signals"] / daily["scored"].where(daily["scored"] > 0)).mean())
+            if len(daily) else None
+        ),
         "closed_trades": len(sim.trades),
         "closed_trade_win_rate": float(np.mean([p > 0 for p in pnl])) if pnl else None,
         "counters": dict(sim.counters),
@@ -713,3 +841,110 @@ def regime_diagnostics(regime: RegimeInputs, pit: Optional[pd.DataFrame], spec: 
         out["refits"] = int(len(refits))
         out["relabel_rate"] = float((pre[both] != post[both]).mean()) if both.any() else None
     return out
+
+
+# ---------------------------------------------------------------------------
+# Headline metrics and the family's selection / trial count
+# ---------------------------------------------------------------------------
+
+def headline_metrics(returns: pd.Series, start: Optional[str] = None) -> Dict[str, Any]:
+    """Annualized Sharpe (``validation.metrics.sharpe_ratio``, freq 252), max
+    drawdown and total return of a NET daily return series, optionally from
+    ``start``. A diagnostic, not the harness's gate numbers."""
+    from validation.metrics import sharpe_ratio
+
+    r = pd.Series(returns).astype(float)
+    if start is not None:
+        r = r[r.index >= pd.Timestamp(start)]
+    if r.empty:
+        return {"n_days": 0, "sharpe": None, "max_drawdown": None, "total_return": None,
+                "span": None}
+    return {
+        "n_days": int(len(r)),
+        "span": [str(r.index[0].date()), str(r.index[-1].date())],
+        "sharpe": float(sharpe_ratio(r, freq=252)),
+        "max_drawdown": _max_drawdown(r),
+        "total_return": float((1.0 + r.fillna(0.0)).prod() - 1.0),
+    }
+
+
+def family_selection_and_dsr(returns_by_variant: Mapping[str, pd.Series],
+                             n_trials: int = EFFECTIVE_TRIALS) -> Dict[str, Any]:
+    """Which variant the harness picks for ``paper_rules_family`` and every
+    variant's DSR deflated for the whole family.
+
+    The harness's full-sample selection is ``nanargmax`` of each trial's
+    in-sample Sharpe; with ``turnover=0.0`` and the same full-sample returns
+    that is the argmax of each variant's full-sample Sharpe here (the
+    annualization factor does not change the argmax). The DSR below uses
+    ``validation.metrics.deflated_sharpe_ratio`` with ``n_trials`` (6 variants
+    + 5 unpicked calibration cells = 11), the variance of the six variants'
+    annualized Sharpes (the five grid cells were never simulated, so they add
+    trials but no Sharpes), each variant's own skew / non-excess kurtosis and
+    sample length. It is a full-sample diagnostic: the harness's own
+    ``paper_rules_family`` DSR is a CPCV statistic with n_trials = 6.
+    """
+    from validation.metrics import deflated_sharpe_ratio, sharpe_ratio
+
+    sharpes = {k: float(sharpe_ratio(pd.Series(r).astype(float), freq=252))
+               for k, r in returns_by_variant.items()}
+    finite = {k: v for k, v in sharpes.items() if math.isfinite(v)}
+    var = float(np.var(list(finite.values()))) if finite else float("nan")
+    if not math.isfinite(var) or var < 1e-12:
+        var = 1e-6  # the same floor run_cpcv_evaluation applies
+    per: Dict[str, Any] = {}
+    for k, r in returns_by_variant.items():
+        r = pd.Series(r).astype(float).dropna()
+        skew = float(r.skew()) if len(r) > 2 else float("nan")
+        kurt = float(r.kurtosis()) + 3.0 if len(r) > 3 else float("nan")
+        sr = sharpes[k]
+        ok = math.isfinite(sr) and math.isfinite(skew) and math.isfinite(kurt)
+        dsr = (deflated_sharpe_ratio(sr_observed=sr, n_trials=int(n_trials), sr_variance=var,
+                                     skew=skew, kurtosis=kurt, n_observations=int(len(r)), freq=252)
+               if ok else float("nan"))
+        per[k] = {"sharpe_full": sr, "dsr_family_trials": dsr}
+    selected = max(finite, key=lambda k: finite[k]) if finite else None
+    return {
+        "effective_trials": int(n_trials),
+        "trial_breakdown": {"variants": 6, "unpicked_calibration_cells": GRID_EXTRA_TRIALS},
+        "sharpe_variance_across_variants": var,
+        "harness_selected_variant": selected,
+        "per_variant": per,
+        "note": ("Full-sample diagnostic DSR with the family's 11 trials. The harness's "
+                 "paper_rules_family DSR/PBO (CPCV, n_trials=6) is the gate number; a "
+                 "single-variant entry's own DSR is single-trial and its deployable flag is "
+                 "NOT authoritative: cite the family's numbers."),
+    }
+
+
+SURVIVORSHIP_NOTE = (
+    "Survivorship bias: the universe is TODAY's capped S&P 500 slice (_XSEC_UNIVERSE_CAPPED), "
+    "replayed back to 2005, long-only. Names that were delisted, acquired or dropped from the "
+    "index are absent, so absolute returns, Sharpe and drawdowns are inflated, most for NONE "
+    "(always invested when it can be) and least for the most-gated variants. Comparisons between "
+    "variants on the same universe are less affected than any absolute number."
+)
+
+FIDELITY_NOTES: Tuple[str, ...] = (
+    "Scores: 14 of the 18 live modules (4 excluded for the whole replay; graham_value and "
+    "dividend_quality degrade to no-data), weights renormalized; compare the replay's "
+    "buy_signals_per_day with live dashboards before trusting the entry rate.",
+    "Scores rounded like live (int(round(score))) before the 55 / 35 thresholds.",
+    "Sizing: vol-target on an EWMA vol proxy (GARCH approximated); the live Kelly path "
+    "(after MIN_TRADES_REQUIRED closed trades), the vol-target x n/30 scale-in and the "
+    "cold-start probe weight are NOT modelled.",
+    "Risk gate: kill switch, hmm_regime, portfolio heat and daily loss limit are modelled at "
+    "the decision (daily close); the correlation check is inert live (no returns frame) and "
+    "is not modelled; the RISK ON to NEUTRAL downgrade's effect on macro_regime's score is "
+    "not modelled (panel scored once).",
+    "Macro inputs to the kill switch, the HMM and N's VIX gate are lagged one session (FRED "
+    "publication lag); the score panel's own macro inputs (macro_regime module) stay as of t, "
+    "unchanged from signal_replay_balanced_blend.",
+    "Prices are FMP dividend-adjusted; the paper ledger (data/paper_account_store.py, "
+    "execution/fmp_paper_broker.py) does NOT credit dividends, so the replay overstates the "
+    "ledger's returns by roughly the held names' dividend yield.",
+    "Fills at the next session's open; stops and RISK REDUCE are checked on daily closes "
+    "(live checks hourly, on quotes).",
+    "Harness 'turnover' reads 0.0 for every paper_rules_* entry: costs are charged per fill "
+    "inside the replay. The measured turnover is trading.mean_daily_turnover here.",
+)

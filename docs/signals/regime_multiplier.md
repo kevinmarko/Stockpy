@@ -115,10 +115,25 @@ agreement input:
 | NONE | `paper_rules_no_regime` | no regime input |
 | family | `paper_rules_family` | all six as trials (n_trials = 6) |
 
+Read before citing any number:
+- **Authority.** Cite `paper_rules_family` (PBO/DSR across the six, n_trials = 6) and the
+  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 11`: six variants
+  plus V1's five unpicked calibration cells). A single-variant entry's `deployable` is NOT
+  authoritative: its own DSR is single-trial.
+- **Survivorship.** Today's capped S&P 500 slice replayed from 2005, long-only: absolute results
+  are inflated, NONE the most; comparisons between variants are less affected.
+- **Fidelity.** FRED inputs lagged one session (lag 0 / 2 sensitivity reported); scores rounded like
+  live; heat and daily-loss blocks modelled; no Kelly path, no n/30 scale-in, no dividends on the
+  ledger (prices are dividend-adjusted), daily-close stops. Full list: `FIDELITY_NOTES` in
+  `validation/paper_rules_replay.py`. Harness `turnover` reads 0.0 (costs are per fill).
+
 TODO after the real runs:
-- PBO, DSR, net Sharpe and MaxDD per variant, plus the family entry's PBO/DSR.
-- V1's whole calibration grid and the cell chosen (or "no monotone cell", in which case
-  V1/V2/V3 were not built).
+- PBO, DSR, net Sharpe and MaxDD per variant, plus the family entry's PBO/DSR and the 11-trial DSRs.
+- V1-V3 headline numbers from 2025-01-01 (out of sample for the calibration choice) next to the
+  full period.
+- The FRED-lag sensitivity (V0 and N at lag 0 / 1 / 2).
+- V1's whole calibration grid and the cell chosen (>= 3 buckets of >= 30 readings, tau >= 0.8; or
+  "no cell passed", in which case V1/V2/V3 and the family were not built).
 - Deltas against V0: exposure, entries per day, regime flips per year, relabel rate, labels_ambiguous
   rate; and the 2018Q4, 2020-02..06, 2022 and 2025 windows (state coverage).
 - Verdict: if the HMM variants do not beat N, say so and recommend N or no veto. If every variant

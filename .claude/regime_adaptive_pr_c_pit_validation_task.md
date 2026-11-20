@@ -31,9 +31,18 @@ RAM should stay well under 2 GB.
 - [ ] Every entry's `universe_coverage.coverage_pct` is ~1.0 (else re-run alone).
 - [ ] `reports/paper_rules_family_paper_rules_diagnostics.json`: `pit_hmm.readings_ok`,
       `first_reading` (~mid-2005), `replay_span` (~2007..today), `errors` empty or explained.
-- [ ] V1 calibration: record the whole grid; note the chosen cell, or "no monotone cell" (then
-      V1/V2/V3 and the family error out by design: record that as the honest result; do not pick a
-      cell by hand).
+- [ ] V1 calibration: record the whole grid; note the chosen cell, or "no cell passed" (>= 3
+      buckets of >= 30 readings, tau >= 0.8; then V1/V2/V3 and the family error out by design:
+      record that as the honest result; do not pick a cell by hand).
+- [ ] Cite `paper_rules_family` and `selection_and_dsr` (11-trial DSRs, harness-selected variant);
+      a single-variant entry's `deployable` is NOT authoritative.
+- [ ] Record V1-V3 from 2025-01-01 (out of sample for the calibration) next to the full period.
+- [ ] Record the FRED-lag sensitivity (`macro_lag_sensitivity`: V0 and N at lag 0 / 2 vs 1).
+- [ ] Compare `buy_signals_per_day_mean` with live dashboards (~15-29 BUYs/cycle) before trusting
+      the entry rate.
+- [ ] Survivorship: today's capped S&P 500 slice back to 2005, long-only, inflates absolute results
+      (NONE most); write the verdict on relative comparisons. The ledger credits no dividends
+      while replay prices are dividend-adjusted (returns overstated by about the yield).
 
 ## After: document (both places, same numbers)
 

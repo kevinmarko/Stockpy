@@ -136,3 +136,52 @@ no FMP key), reports and PIT cache in the scratchpad, `record_to_history_db=Fals
 
 Nothing live reads these modules. Reverting the PR removes the seven registry entries (regenerate
 the command manifest) and restores the in-function score loop.
+
+## Follow-up commit: independent-review fixes (B1, I1-I5, nits)
+
+- **B1 FRED lag.** `PitHmmConfig.macro_lag_sessions` (default `DEFAULT_MACRO_LAG_SESSIONS = 1`, in
+  the cache key): the HMM uses macro observations dated <= the SPY session one session before t, so
+  the features end at t-1 as live (FRED posts daily series 1-2 business days behind;
+  `build_feature_matrix` drops SPY rows without VIX). The same lag moves the replay's kill-switch /
+  regime DTO (`regime_inputs(..., macro_lag_sessions, calendar)`) and N's VIX gate. The score
+  panel's own macro inputs (the `macro_regime` module) are NOT lagged: they are shared with
+  `signal_replay_balanced_blend`, which must stay byte-identical; disclosed. Sensitivity: V0 and N
+  re-run at lag 0 and lag 2 (`macro_lag_sensitivity`; raw-only PIT series, so cheap). Docstring fixed.
+- **I1 calibration.** A cell now needs >= 3 populated buckets of >= 30 readings, non-falling means
+  AND Kendall tau >= 0.8; otherwise V1-V3 fail closed. `effective_trials = 11` (six variants plus the
+  five unpicked cells); `selection_and_dsr` recomputes every variant's full-sample DSR with 11 trials
+  (`validation.metrics.deflated_sharpe_ratio`, cross-variant Sharpe variance; the harness is
+  unchanged and its own family DSR stays CPCV with n_trials = 6). V1-V3 headline numbers are also
+  reported from 2025-01-01 (out of sample for the calibration choice).
+- **I2 authority.** `selection_and_dsr.harness_selected_variant` = the argmax of full-sample Sharpe,
+  which is the harness's own full-sample pick (turnover 0.0, same returns). Every variant's
+  diagnostics carry `deployable_authoritative: false` with "cite the family".
+- **I3 survivorship.** `SURVIVORSHIP_NOTE` in `family_diagnostics`, here, in the task file and in
+  both doc placeholders.
+- **I4 fidelity.** (a) Scores rounded like live (`rounded_scores`, equal to `int(round(x))`;
+  tested at the .5 boundaries). (b) The risk gate's portfolio-heat and daily-loss BUY blocks are
+  modelled at the daily decision (`MAX_PORTFOLIO_HEAT`, `DAILY_LOSS_LIMIT_PCT`); correlation is
+  inert live and skipped. (c) `FIDELITY_NOTES` lists: the 14/18-module score scale with the replay's
+  BUY-signal rate per day (`buy_signals_per_day_*`, to compare with the ~15-29 live BUYs/cycle);
+  the vol-target x n/30 scale-in and Kelly switch not modelled; **the paper ledger credits no
+  dividends** (no dividend handling in `data/paper_account_store.py` or
+  `execution/fmp_paper_broker.py`), while replay prices are dividend-adjusted, so replay returns
+  are overstated by about the dividend yield; stops and exits checked on daily closes.
+- **I5 cache.** The PIT cache key includes a sha256 of `regime/hmm_regime.py` and the hmmlearn
+  version.
+- **Nits.** Sector caps count positions open at cycle start, including ones exiting that cycle (as
+  live `build_entry_budget` does); counters `held_score_missing_position_days` and
+  `held_at_end_score_missing`; harness `turnover` = 0.0 disclosed; `_compute_paper_rules_family(...,
+  cache=False)` for synthetic replays; daily-close stop noted.
+- **Merge.** `origin/main` (#1220) merged, not rebased (merge commit `2ce3adec3`; no conflicts).
+
+**Tests after these fixes (real output, one file at a time):** see the commit report.
+
+**Smoke re-run (V0 only, plumbing, NOT evidence; same setup as above, 34.0 s).** V0: 3 entries,
+1 RISK REDUCE exit, 23 cash rejections, gate blocked 93.6% of days at lag 1 (it was 71.8% with VIX
+used at t), kill switch 12 days, heat/daily-loss 0 days, 45 refits, relabel rate 8.9%, label flips
+about 4.6/yr, BUY signals about 2.7/day of 5 names. Sharpe 1.57, MaxDD 2.0% (n_trials 1, 3 trades:
+meaningless). V1-V3: no cell passed (only the two end buckets populated; reason
+`fewer_than_3_populated_buckets`). Lag sensitivity on 2025 only: V0 Sharpe 1.84 (lag 0) / 1.57
+(lag 1) / 1.60 (lag 2); N -0.21 at lag 0 and 2 (15 entries, 68% exposure). Family selection not
+computed (family incomplete), as designed.
