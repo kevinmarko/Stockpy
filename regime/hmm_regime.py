@@ -677,6 +677,8 @@ class HMMRegimeDetector:
             raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df is empty.")
         if features_df.isna().any().any():
             raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df contains NaN values.")
+        if not np.isfinite(features_df.to_numpy(dtype=float)).all():
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df contains non-finite values.")
         temperature = float(temperature)
         if not math.isfinite(temperature) or temperature <= 0.0:
             raise ValueError("HMMRegimeDetector.filtered_posteriors: temperature must be finite and > 0.")
@@ -703,7 +705,10 @@ class HMMRegimeDetector:
             log_alpha = log_alpha - logsumexp(log_alpha)
             log_post[t] = log_alpha
         post = np.exp(log_post)
-        return post / post.sum(axis=1, keepdims=True)
+        post = post / post.sum(axis=1, keepdims=True)
+        if not np.isfinite(post).all():
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: non-finite posterior (degenerate likelihood).")
+        return post
 
     def fit_id(self) -> Optional[str]:
         """Identifies the current fit: last fit date (ISO) + a short sha1 of
@@ -742,6 +747,11 @@ class HMMRegimeDetector:
             raise RuntimeError("HMMRegimeDetector.calibrated_regime: model not fit yet. Call fit() first.")
         if features_df is None or features_df.empty:
             raise ValueError("HMMRegimeDetector.calibrated_regime: features_df is empty.")
+        if not np.isfinite(features_df.to_numpy(dtype=float)).all():
+            # NaN/inf must never reach the clip below: min(1, max(0, nan)) is 0,
+            # i.e. a fabricated risk_on of 1.0 (full size). Raise; the caller
+            # (macro_engine) turns it into None.
+            raise ValueError("HMMRegimeDetector.calibrated_regime: features_df contains non-finite values.")
         k = int(smoothing_sessions)
         if k < 1:
             raise ValueError("HMMRegimeDetector.calibrated_regime: smoothing_sessions must be >= 1.")
@@ -795,15 +805,25 @@ class HMMRegimeDetector:
             result["reason"] = f"state labels ambiguous: {tiering['ambiguity_reason']}"
             return result
 
-        posteriors = self.filtered_posteriors(features_df, temperature=temperature)
+        posteriors = np.asarray(self.filtered_posteriors(features_df, temperature=temperature), dtype=float)
         window = posteriors[-k:]  # the last k rows, all dated <= as_of
+        if not np.isfinite(window).all():
+            raise ValueError("HMMRegimeDetector.calibrated_regime: non-finite filtered posteriors.")
         mean_post = window.mean(axis=0)
-        mean_post = mean_post / mean_post.sum()
+        total = float(mean_post.sum())
+        if not math.isfinite(total) or total < 1e-12:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: degenerate posterior mass.")
+        mean_post = mean_post / total
+        if not np.isfinite(mean_post).all():
+            raise ValueError("HMMRegimeDetector.calibrated_regime: non-finite mean posterior.")
 
         p_bull = float(sum(mean_post[s] for s, lab in labels.items() if lab == "bull"))
         p_bear = float(sum(mean_post[s] for s, lab in labels.items() if lab == "bear"))
         p_sideways = float(sum(mean_post[s] for s, lab in labels.items() if lab not in ("bull", "bear")))
-        risk_score = float(min(1.0, max(0.0, w * p_sideways + p_bear)))
+        raw_score = w * p_sideways + p_bear
+        if not math.isfinite(raw_score):
+            raise ValueError("HMMRegimeDetector.calibrated_regime: non-finite risk score.")
+        risk_score = float(np.clip(raw_score, 0.0, 1.0))  # only after the finiteness checks
         dominant = int(np.argmax(mean_post))
         # Label = the label with the most smoothed mass (two merged "bull"
         # states split their mass, so the single argmax state can mislead);

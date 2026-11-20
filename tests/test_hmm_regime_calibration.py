@@ -162,7 +162,7 @@ class TestMeanRiskLabels:
         det = _manual_detector(_MEANS_RAW[1:], _VARIANCES[1:])
         assert det.identify_states_by_mean_risk() == {0: "bull", 1: "bear"}
 
-    def test_four_states_generic_middle(self):
+    def test_four_states_middle_tiers_are_sideways(self):
         means = _MEANS_RAW[:2] + [[0.0, 0.25, 25.0, 0.3]] + _MEANS_RAW[2:]
         variances = _VARIANCES[:2] + [[0.3] * 4] + _VARIANCES[2:]
         labels = _manual_detector(means, variances).identify_states_by_mean_risk()
@@ -315,6 +315,13 @@ class TestFilteredPosteriors:
         with pytest.raises(RuntimeError):
             HMMRegimeDetector().filtered_posteriors(_rows_at([_MEANS_RAW[0]]))
 
+    @pytest.mark.parametrize("bad", [float("inf"), float("-inf")])
+    def test_infinite_feature_raises(self, bad):
+        frame = _rows_at([_MEANS_RAW[1]] * 5)
+        frame.iloc[2, 2] = bad
+        with pytest.raises(ValueError):
+            _manual().filtered_posteriors(frame)
+
 
 # ---------------------------------------------------------------------------
 # 3. calibrated_regime
@@ -389,6 +396,20 @@ class TestCalibratedRegime:
         assert cal["fit_id"].startswith("2026-11-19-")
         assert len(cal["fit_id"]) == len("2026-11-19-") + 10
         assert det.fit_id() == _manual().fit_id()  # stable for identical means
+
+    @pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+    def test_non_finite_feature_raises_never_full_size(self, bad):
+        frame = _rows_at([_MEANS_RAW[2]] * 5)
+        frame.iloc[-1, 1] = bad
+        with pytest.raises(ValueError):
+            _manual().calibrated_regime(frame)
+
+    def test_nan_posterior_raises_never_full_size(self, monkeypatch):
+        det = _manual()
+        monkeypatch.setattr(det, "filtered_posteriors",
+                            lambda f, temperature=1.0: np.full((len(f), 3), np.nan))
+        with pytest.raises(ValueError):
+            det.calibrated_regime(_rows_at([_MEANS_RAW[2]] * 5))
 
     @pytest.mark.parametrize("kwargs", [{"smoothing_sessions": 0}, {"sideways_weight": 1.5},
                                         {"sideways_weight": float("nan")}])
@@ -491,9 +512,11 @@ class TestMacroEngineWiring:
         assert cal["temperature"] == 5.0 and cal["smoothing_sessions"] == 3
         assert cal["partial_session_row_dropped"] is False
         assert cal["error"] is None
+        assert result["calibrated_as_of"] == cal["as_of"]
+        assert result["raw_computed_on_dropped_frame"] is True
         if cal["labels_ambiguous"]:
             assert result["risk_on_probability"] is None
-            assert result["regime_state_label"] == raw_result["regime_state_label"]
+            assert result["regime_state_label"] is None  # never the raw variance label
         else:
             assert 0.0 <= result["risk_on_probability"] <= 1.0
             assert result["regime_state_label"] == cal["regime_state_label"]
@@ -502,6 +525,10 @@ class TestMacroEngineWiring:
         assert payload["raw_risk_on_probability"] == raw_result["risk_on_probability"]
         assert payload["risk_on_probability"] == result["risk_on_probability"]
         assert payload["calibration"]["fit_id"] == cal["fit_id"]
+        assert payload["raw_computed_on_dropped_frame"] is True
+        assert payload["calibrated_as_of"] == cal["as_of"]
+        assert payload["status"] in ("computed", "unavailable")
+        assert payload["written_at_utc"]
         for key in ("tiers", "merged_states", "ambiguity_reason"):
             assert key in payload["calibration"]
 
@@ -536,6 +563,7 @@ class TestMacroEngineWiring:
         assert result["risk_on_probability"] is None
         assert result["calibration"]["labels_ambiguous"] is True
         assert result["calibration"]["ambiguity_reason"] == "single_tier"
+        assert result["regime_state_label"] is None
         assert result["raw_risk_on_probability"] is not None
 
     def test_flag_on_calibration_error_fails_closed(self, macro_inputs, monkeypatch):
@@ -551,8 +579,73 @@ class TestMacroEngineWiring:
         assert result["risk_on_probability"] is None
         assert result["raw_risk_on_probability"] is not None
         assert "synthetic failure" in result["calibration"]["error"]
+        assert result["regime_state_label"] is None
         payload = json.loads((out_dir / SIDECAR).read_text())
         assert payload["risk_on_probability"] is None
+        assert payload["status"] == "unavailable"
+
+    def test_flag_on_nan_posterior_gives_none_never_full_size(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs
+        _with_flag(monkeypatch, True)
+        monkeypatch.setattr(HMMRegimeDetector, "mean_risk_tiering", lambda self: {
+            "labels": {0: "bull", 1: "sideways", 2: "bear"}, "tiers": [], "merged_states": [],
+            "ambiguity_reason": None, "tie_vol_rel": 0.10, "tie_vix_points": 1.5})
+        monkeypatch.setattr(HMMRegimeDetector, "filtered_posteriors",
+                            lambda self, f, temperature=1.0: np.full((len(f), 3), np.nan))
+        result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)
+        assert result["risk_on_probability"] is None
+        assert "non-finite" in result["calibration"]["error"]
+
+    def test_standardized_features_fail_closed(self, macro_inputs, monkeypatch):
+        mde, spy_df, out_dir = macro_inputs
+        _with_flag(monkeypatch, True)
+        monkeypatch.setattr(settings, "HMM_STANDARDIZE_FEATURES_ENABLED", True)
+        result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df)
+        assert result is not None
+        assert result["risk_on_probability"] is None
+        assert result["regime_state_label"] is None
+        assert result["calibration"]["ambiguity_reason"] == "standardized_features_unsupported"
+        assert result["raw_risk_on_probability"] is not None
+        payload = json.loads((out_dir / SIDECAR).read_text())
+        assert payload["status"] == "unavailable"
+        assert payload["reason"] == "standardized_features_unsupported"
+
+    def test_flag_on_fit_excludes_partial_bar_flag_off_does_not(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs
+        last_day = pd.Timestamp(spy_df.index[-1]).normalize()
+        monkeypatch.setattr(macro_engine, "_utc_now",
+                            lambda: _et(last_day.year, last_day.month, last_day.day, 11, 0))
+        _with_flag(monkeypatch, False)
+        me_off = MacroEngine(data_engine=mde)
+        me_off.compute_hmm_risk_on_probability(spy_df)
+        assert me_off._hmm_detector.last_fit_date.normalize() == last_day  # unchanged raw path
+        _with_flag(monkeypatch, True)
+        me_on = MacroEngine(data_engine=mde)
+        result = me_on.compute_hmm_risk_on_probability(spy_df)
+        assert me_on._hmm_detector.last_fit_date.normalize() < last_day
+        assert result["calibration"]["partial_session_row_dropped"] is True
+        assert result["raw_computed_on_dropped_frame"] is True
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_early_return_writes_unavailable_sidecar_only_when_flag_on(self, macro_inputs, monkeypatch,
+                                                                       enabled):
+        mde, _, out_dir = macro_inputs
+        _with_flag(monkeypatch, enabled)
+        assert MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(None) is None
+        if enabled:
+            payload = json.loads((out_dir / SIDECAR).read_text())
+            assert payload["status"] == "unavailable"
+            assert payload["reason"] == "no_spy_history"
+            assert payload["risk_on_probability"] is None
+            assert payload["written_at_utc"]
+        else:
+            assert not (out_dir / SIDECAR).exists()
+
+    def test_early_return_persist_false_writes_nothing(self, macro_inputs, monkeypatch):
+        mde, _, out_dir = macro_inputs
+        _with_flag(monkeypatch, True)
+        assert MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(None, persist=False) is None
+        assert not (out_dir / SIDECAR).exists()
 
 
 # ---------------------------------------------------------------------------

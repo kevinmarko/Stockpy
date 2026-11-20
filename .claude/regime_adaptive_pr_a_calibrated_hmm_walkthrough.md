@@ -145,3 +145,45 @@ indefinitely.
   (0.9965 / 0.00042). It would remove the calm-market lock-out, but it would not give partial size
   or stop full→zero flips. Choosing T and k is PR C's job.
 
+## Follow-up commit: independent-review fixes
+
+1. **NaN/inf can't read as full size.** `min(1, max(0, nan))` is 0, which would have turned a NaN
+   into risk-on 1.0. Two changes close that:
+   - `filtered_posteriors` rejects ±inf features as well as NaN, and raises on a non-finite
+     posterior.
+   - `calibrated_regime` raises on non-finite features, posteriors, mean posterior or score. It
+     clips with `np.clip` only after those checks.
+   macro_engine's except turns any of these into `None`. Tests cover an inf/-inf/NaN feature and
+   a monkeypatched NaN posterior, both at the detector level and through macro_engine.
+2. **Standardized features are refused.** With `HMM_STANDARDIZE_FEATURES_ENABLED` on, the
+   tolerances are meaningless. The calibrated path returns `None` with
+   `ambiguity_reason="standardized_features_unsupported"`.
+3. **Partial bar is dropped before the fit (decision).** With the flag on, the partial row is
+   dropped before `detector.fit`. The fit, the raw read-out and the filter now see the same frame.
+   The result and sidecar say `raw_computed_on_dropped_frame: true`, and the flag-off path is
+   byte-identical. Why this option rather than "keep the raw fit, disclose only":
+   - With the flag on, the raw value feeds no consumer. It is a comparison figure, and comparing
+     on the same frame is the honest comparison.
+   - A still-forming intraday bar inside the fit shifts the fitted means. That moves the tier
+     tolerances' inputs and the labels, so leaving it in would defeat the purpose of dropping it.
+   - The warm detector (`persist=True`) is fit on the completed frame. A later flag-off refit
+     simply refits on the full frame after `retrain_freq_days`.
+   Test: with the clock before the close, flag off fits through the last bar (unchanged) and
+   flag on fits through the previous session.
+4. **`calibrated_as_of`** is in the result and the sidecar. `hmm_data_as_of`
+   (`pipeline/advisory_inputs.py`, not edited) still reports the last SPY bar; switching it is a
+   follow-up.
+
+Nits:
+- `regime_state_label=None` whenever the calibrated value is `None`.
+- Every early `None` return writes an `unavailable` sidecar record (status, reason,
+  `written_at_utc`), but only when the flag is on and `persist=True`.
+- The transitive single-tier limit and the "tiers ordered on a VIX gap just over 1.5 points"
+  limit are documented in the tuning guide.
+- `test_four_states_generic_middle` is renamed `test_four_states_middle_tiers_are_sideways`.
+- **mock.ts parity checked, nothing to add.** Live `/settings` (`api/pilots_api.py`
+  `_TUNABLE_GROUPS`, "Regime Model") exposes only `HMM_N_STATES`, `HMM_RETRAIN_FREQ_DAYS` and
+  `HMM_RISK_OFF_BLOCK_THRESHOLD`; `HMM_N_INITS` and the other HMM settings aren't tunables either.
+  The three new numeric settings therefore need no mock.ts entry. The master flag is already in
+  the mock Feature Flags list.
+

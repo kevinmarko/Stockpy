@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `604fd0307bc180546f2cb7271b4fa3358004fa6d`
+- Measured at commit: `a652f21d848b25109f7c2e1cc25892b638f3930e`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -228,16 +228,16 @@ Scope: **392** production `.py` files (excludes `tests/`, `test_*.py`, `conftest
 
 Files that could not be parsed: **0**
 
-The singleton is bound under **21** distinct local names
+The singleton is bound under **22** distinct local names
 across the tree, which is why this is an AST pass and not a grep:
 
 ```
-_S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _oos_gate_settings, _rh_settings, _s, _s2, _sett, _settings, _settings.settings, _settings93, _settings93_ro, _settings_local, _settings_mod.settings, _settings_singleton, _wf_settings, platform_settings, settings, settings_module.settings
+_S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _oos_gate_settings, _rh_settings, _s, _s2, _s_cal, _sett, _settings, _settings.settings, _settings93, _settings93_ro, _settings_local, _settings_mod.settings, _settings_singleton, _wf_settings, platform_settings, settings, settings_module.settings
 ```
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 764 | 258 |
+| (a) `settings.KEY` | 769 | 258 |
 | (b) `getattr(settings, "KEY", default)` | 314 | 178 |
 | (c) `getattr(settings, <var>)` (dynamic) | 18 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |

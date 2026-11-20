@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "604fd0307bc180546f2cb7271b4fa3358004fa6d",
+    "git_commit": "a652f21d848b25109f7c2e1cc25892b638f3930e",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2975,6 +2975,7 @@
       "_rh_settings",
       "_s",
       "_s2",
+      "_s_cal",
       "_sett",
       "_settings",
       "_settings.settings",
@@ -2988,9 +2989,9 @@
       "settings",
       "settings_module.settings"
     ],
-    "distinct_settings_alias_count": 21,
+    "distinct_settings_alias_count": 22,
     "form_a_attribute": {
-      "total_reads": 764,
+      "total_reads": 769,
       "distinct_fields": 258,
       "counts": {
         "OUTPUT_DIR": 116,
@@ -3055,7 +3056,10 @@
         "GEMINI_API_KEY": 3,
         "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 3,
         "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": 3,
+        "HMM_CALIBRATION_SMOOTHING_SESSIONS": 3,
+        "HMM_CALIBRATION_TEMPERATURE": 3,
         "HMM_CREDIT_SPREAD_FEATURE_ENABLED": 3,
+        "HMM_SIDEWAYS_RISK_WEIGHT": 3,
         "HMM_TOL": 3,
         "MACRO_REGIME_GATE_ENABLED": 3,
         "MCP_OAUTH_ISSUER_URL": 3,
@@ -3096,11 +3100,10 @@
         "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 2,
         "GOOGLE_TRENDS_WINDOW_DAYS": 2,
         "GRAVITY_AI_RUNNER_OUTPUT_PATH": 2,
-        "HMM_CALIBRATION_SMOOTHING_SESSIONS": 2,
-        "HMM_CALIBRATION_TEMPERATURE": 2,
         "HMM_COVARIANCE_TYPE": 2,
         "HMM_N_STATES": 2,
-        "HMM_SIDEWAYS_RISK_WEIGHT": 2,
+        "HMM_REGIME_CALIBRATION_ENABLED": 2,
+        "HMM_STANDARDIZE_FEATURES_ENABLED": 2,
         "HMM_VOL_TERM_SPREAD_FEATURE_ENABLED": 2,
         "JULES_ENABLED": 2,
         "JULES_REQUEST_TIMEOUT_SECONDS": 2,
@@ -3179,11 +3182,9 @@
         "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 1,
         "GRAVITY_REQUIRE_NATIVE": 1,
         "HMM_N_INITS": 1,
-        "HMM_REGIME_CALIBRATION_ENABLED": 1,
         "HMM_RISK_OFF_AGREEMENT_THRESHOLD": 1,
         "HMM_RISK_OFF_BLOCK_THRESHOLD": 1,
         "HMM_RISK_ON_DOWNGRADE_THRESHOLD": 1,
-        "HMM_STANDARDIZE_FEATURES_ENABLED": 1,
         "JOBS_API_ENABLED": 1,
         "LIVE_TRADE_APPROVAL_ENABLED": 1,
         "LOG_LEVEL": 1,

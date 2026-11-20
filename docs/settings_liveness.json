@@ -476,7 +476,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 856,
+    "attr": 861,
     "factory_param": 4,
     "getattr_const": 314,
     "os_environ": 2
@@ -1654,7 +1654,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:352",
+        "site": "macro_engine.py:353",
         "via": []
       }
     ],
@@ -1665,7 +1665,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:355",
+        "site": "macro_engine.py:356",
         "via": []
       }
     ],
@@ -1676,7 +1676,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:353",
+        "site": "macro_engine.py:354",
         "via": []
       }
     ],
@@ -1687,7 +1687,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:350",
+        "site": "macro_engine.py:351",
         "via": []
       }
     ],
@@ -1698,7 +1698,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:351",
+        "site": "macro_engine.py:352",
         "via": []
       }
     ],
@@ -1720,7 +1720,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "macro_engine.py:354",
+        "site": "macro_engine.py:355",
         "via": []
       }
     ],

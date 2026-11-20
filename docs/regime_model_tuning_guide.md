@@ -82,8 +82,11 @@ regime explainer and the agentic preflight regime re-check also read it, through
    partial bar. On the calibrated path, the last row is dropped when it is dated today (ET) and
    the 16:00 ET close hasn't passed (`shared.market_hours.has_regular_session_closed`), or when it
    is dated after today. If the date can't be read, the row is dropped (fail closed). Half days are
-   treated as closing at 16:00, which drops the bar for longer than needed. The raw path is
-   unchanged.
+   treated as closing at 16:00, which drops the bar for longer than needed. With the flag on, the
+   row is dropped **before the HMM fit**, so the fit, the raw read-out and the calibrated filter
+   all see the same frame. The raw value kept alongside is therefore computed on the dropped
+   frame (`raw_computed_on_dropped_frame: true`). With the flag off, nothing is dropped and the
+   raw path is byte-identical.
 
 **Settings.**
 
@@ -103,10 +106,17 @@ The defaults for T and k are placeholders. They will be chosen by the point-in-t
 `state_labels`, `state_means_raw`, `sessions_used`, `as_of`, `partial_session_row_dropped`, T, k,
 w, `fit_id` = last fit date + a short hash of the fitted means, `error`).
 `regime_state_label` becomes the label with the most smoothed probability mass (bull, sideways or
-bear; an exact tie goes to the riskier label) when the labels are not ambiguous. One INFO log line per cycle compares raw and calibrated values. When
+bear; an exact tie goes to the riskier label). When the calibrated value is `None` (ambiguous,
+refused or errored), the label is `None` too, never the raw variance label beside a null
+probability. `calibrated_as_of` is the date of the last session the calibrated value used. FRED
+VIX lags by a day, so it can be older than the last SPY bar. One INFO log line per cycle compares raw and calibrated values. When
 `persist=True` (a real-data cycle), `OUTPUT_DIR/hmm_regime_calibration.json` is written
-atomically (temp file + `os.replace`, NaN -> `null`). A synthetic cycle (`persist=False`) writes
-nothing.
+atomically (temp file + `os.replace`, NaN -> `null`), with `written_at_utc`, `status`
+(`computed` / `unavailable`) and a `reason`. With the flag on, every early `None` return on a real
+cycle also writes an `unavailable` record, so the file is never silently stale. Those returns are
+`no_spy_history`, `macro_history_fetch_failed`, `no_macro_history`, `feature_matrix_failed`,
+`insufficient_feature_rows`, `insufficient_feature_rows_after_partial_drop` and
+`fit_predict_failed`. A synthetic cycle (`persist=False`) writes nothing.
 
 **Limits (disclosed).**
 
@@ -119,8 +129,24 @@ nothing.
   behavior). Sizing is still 0, so no BUY gets size from it, but the gate itself does not veto.
 - A failure inside the calibrated path also gives `risk_on_probability=None`, with the raw value
   kept and the error recorded. It never raises into the cycle.
-- If `HMM_STANDARDIZE_FEATURES_ENABLED` is on, the "raw" means are trailing z-scores (relative
-  levels), not absolute VIX/vol levels.
+- **Standardized features are refused.** With `HMM_STANDARDIZE_FEATURES_ENABLED` on, the means
+  are trailing z-scores, so the 10%-vol / 1.5-VIX-point tie rules have no meaning. The calibrated
+  path fails closed (`risk_on_probability=None`,
+  `ambiguity_reason="standardized_features_unsupported"`) while the raw value stays visible.
+- **Non-finite inputs never read as full size.** A NaN or ±inf feature, posterior or score raises
+  inside the detector, and macro_engine turns that into `None`. Without this check,
+  `clip(nan, 0, 1)` reads as risk 0, which is risk-on 1.0.
+- **`hmm_data_as_of` still reports the SPY bar.** It is the field
+  `pipeline/advisory_inputs.py` puts on the DTO (used by the agentic preflight staleness check).
+  The calibrated value's own date is `calibrated_as_of` (result and sidecar). Switching
+  `hmm_data_as_of` to it is a follow-up.
+- **Transitive merging can collapse a gradient.** States A~B and B~C merge even when A and C are
+  more than a tolerance apart. A smooth run of near-tied calm-to-stress states can therefore
+  become one tier, which gives `single_tier` (`None`, size 0) rather than a split.
+- **Tiers just outside the tolerance.** Two tiers whose VIX means differ by only slightly more
+  than 1.5 points are ordered on that small gap. They become bull and bear even if the
+  difference is noise. The tolerances are a priori and not validated; PR C should report how
+  often the live fit sits near them.
 - The HMM fit itself is unchanged: it still uses every row passed to it (an expanding window),
   with the same `HMM_N_INITS` and refit cadence. Only the labelling and the read-out are
   calibrated. The filter is causal given a fit (the perturbation test proves row t is
