@@ -81,6 +81,14 @@ from numeric_utils import safe_float as _safe_float
 
 logger = logging.getLogger(__name__)
 
+
+def _warn_feed_failure(fmt: str, *args: Any, exc: BaseException) -> None:
+    """Log a feed failure at WARNING, except a REPEATED 404 on an endpoint
+    (``FMPNotFound.repeat``), which drops to DEBUG: the first one already told
+    the operator, and re-warning every cycle only buries real problems."""
+    level = logging.DEBUG if getattr(exc, "repeat", False) else logging.WARNING
+    logger.log(level, fmt, *args, exc)
+
 # Preference-ordered candidate keys for the sector-performance-snapshot's
 # change figure. `averageChange` is FMP's documented stable-API field name
 # for this endpoint; the rest are defensive fallbacks in case the live shape
@@ -213,7 +221,7 @@ def fetch_insider_stats(symbol: str) -> List[Dict[str, Any]]:
         try:
             raw = insider_trade_statistics(sym)
         except FMPUnavailable as exc:
-            logger.warning("FMP insider stats unavailable for %s: %s", sym, exc)
+            _warn_feed_failure("FMP insider stats unavailable for %s: %s", sym, exc=exc)
             return []
 
         rows_out: List[Dict[str, Any]] = []
@@ -359,7 +367,7 @@ def fetch_sector_snapshot(
             for sector in sectors
         ]
     except Exception as exc:
-        logger.warning("fetch_sector_snapshot(%s) failed: %s", date_str, exc)
+        _warn_feed_failure("fetch_sector_snapshot(%s) failed: %s", date_str, exc=exc)
         return []
 
 
@@ -421,7 +429,7 @@ def reset_econ_calendar_cache() -> None:
 
 
 def fetch_economics_calendar(from_date: Optional[str] = None, to_date: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Fetch macroeconomic events (CPI, PPI, NFP, FOMC rate decisions) (``/economics-calendar``).
+    """Fetch macroeconomic events (CPI, PPI, NFP, FOMC rate decisions) (``/economic-calendar``).
 
     CONSTRAINT #6: Never raises.
     """
@@ -449,7 +457,7 @@ def fetch_economics_calendar(from_date: Optional[str] = None, to_date: Optional[
             _ECON_CALENDAR_CACHE[cache_key] = events
         return events
     except Exception as exc:
-        logger.warning("fetch_economics_calendar failed: %s", exc)
+        _warn_feed_failure("fetch_economics_calendar failed: %s", exc=exc)
         return []
 
 
@@ -470,6 +478,6 @@ def fetch_peer_group(symbol: str) -> List[str]:
             return [str(p).strip().upper() for p in payload if isinstance(p, str)]
         return []
     except Exception as exc:
-        logger.warning("fetch_peer_group(%s) failed: %s", symbol, exc)
+        _warn_feed_failure("fetch_peer_group(%s) failed: %s", symbol, exc=exc)
         return []
 

@@ -516,6 +516,13 @@ class GDELTUnavailable(Exception):
     ``[]``/``{}`` (CONSTRAINT #6) -- it never escapes this module."""
 
 
+class GDELTCooldownOpen(GDELTUnavailable):
+    """The request was skipped because the cooldown breaker is open. The one
+    "cooldown active" WARNING already told the operator; the per-ticker
+    consequence of it is logged at INFO so a cooldown does not emit one
+    WARNING per symbol."""
+
+
 def reset_gdelt_rate_limiter() -> None:
     """Clear the shared limiter's state (spacing clock, consecutive-429 count,
     cooldown). For tests and for a long-lived process that wants a fresh
@@ -654,7 +661,7 @@ def _gdelt_get(params: Dict[str, Any], *, timeout: float = 10.0) -> Any:
     cooldown = float(getattr(_settings, "GDELT_COOLDOWN_SECONDS", 300.0))
 
     if _gdelt_in_cooldown():
-        raise GDELTUnavailable("GDELT cooldown is open; request skipped")
+        raise GDELTCooldownOpen("GDELT cooldown is open; request skipped")
 
     last_exc: Optional[Exception] = None
     for attempt in range(max(0, max_retries) + 1):
@@ -756,7 +763,8 @@ class GDELTSource(SentimentSource):
             try:
                 docs.extend(self._fetch_window(symbol, window_start, window_end))
             except GDELTUnavailable as exc:
-                logger.warning(
+                logger.log(
+                    logging.INFO if isinstance(exc, GDELTCooldownOpen) else logging.WARNING,
                     "GDELTSource.fetch(%s): abandoning the remaining windows "
                     "after %d of them -- %s. %d document(s) collected from the "
                     "windows that completed.",
@@ -915,7 +923,10 @@ class GDELTVolumeSource:
             )
             payload = resp.json()
         except Exception as exc:
-            logger.warning("GDELTVolumeSource.fetch_daily_counts(%r) failed: %s", query, exc)
+            logger.log(
+                logging.INFO if isinstance(exc, GDELTCooldownOpen) else logging.WARNING,
+                "GDELTVolumeSource.fetch_daily_counts(%r) failed: %s", query, exc,
+            )
             return {}
 
         try:

@@ -23,7 +23,7 @@ import asyncio
 import logging
 import math
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -1818,11 +1818,18 @@ def _apply_sector_heat_factor(dashboard_df: pd.DataFrame) -> None:
         dashboard_df['Sector_Heat_Factor'] = float('nan')
 
 
-def _apply_google_trends_asvi(dashboard_df: pd.DataFrame) -> None:
+def _apply_google_trends_asvi(dashboard_df: pd.DataFrame, *, now: Optional[datetime] = None) -> None:
     """Compute Google Trends Abnormal Search Volume Index (ASVI) for each ticker.
     
     NaN-fills the column FIRST so every exit path leaves genuinely-missing
     cells NaN rather than a fabricated default. Never raises.
+
+    A term whose stored series is stale (last stitched more than
+    ``data.trends_view.stale_after_hours()`` ago, the viewer's own rule) gets
+    NaN, not its old value. Downloads that kept failing left some terms
+    frozen for 13+ days while the dashboard showed their ASVI as if it were
+    current. A term whose age cannot be read is NaN too. ``now`` is naive
+    UTC (default: the current time).
     """
     dashboard_df['Google_Trends_ASVI'] = float('nan')
     if not getattr(settings, "GOOGLE_TRENDS_ENABLED", False):
@@ -1830,6 +1837,7 @@ def _apply_google_trends_asvi(dashboard_df: pd.DataFrame) -> None:
     try:
         from data.trends_store import TrendsStore
         from data.trends_stitcher import ASVICalculator
+        from data.trends_view import stale_after_hours
         import time as _time
 
         if 'Symbol' not in dashboard_df.columns:
@@ -1843,6 +1851,11 @@ def _apply_google_trends_asvi(dashboard_df: pd.DataFrame) -> None:
 
         store = TrendsStore(readonly=True)
         asvi_map = {}
+        if now is None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+        stale_after = timedelta(hours=stale_after_hours())
+        summary = store.stitched_summary()
+        stale_skipped: list[str] = []
 
         max_seconds = max(0.0, float(settings.GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE))
         deadline = _time.monotonic() + max_seconds
@@ -1861,6 +1874,12 @@ def _apply_google_trends_asvi(dashboard_df: pd.DataFrame) -> None:
                 continue
 
             try:
+                stitched_at = (summary.get(sym) or {}).get("stitched_at")
+                if stitched_at is None:
+                    continue
+                if now - stitched_at > stale_after:
+                    stale_skipped.append(sym)
+                    continue
                 stitched_data = store.get_stitched_series(sym)
                 if stitched_data:
                     dates = [d["date"] for d in stitched_data]
@@ -1875,6 +1894,13 @@ def _apply_google_trends_asvi(dashboard_df: pd.DataFrame) -> None:
             except Exception as e:
                 logger.warning("Google Trends ASVI failed for %s: %s", sym, e)
 
+        if stale_skipped:
+            logger.info(
+                "Google Trends ASVI: %d term(s) left NaN because their stored series is "
+                "older than %.0fh: %s",
+                len(stale_skipped), stale_after.total_seconds() / 3600.0,
+                ", ".join(stale_skipped),
+            )
         if asvi_map:
             dashboard_df['Google_Trends_ASVI'] = dashboard_df['Symbol'].str.upper().map(asvi_map)
     except Exception as exc:
@@ -2588,7 +2614,7 @@ def _apply_fmp_sector(dashboard_df: pd.DataFrame) -> None:
 def _apply_fmp_econ_calendar(dashboard_df: pd.DataFrame) -> None:
     """Populate ``Next_Macro_Event`` and ``Next_Macro_Event_Date`` from FMP economics calendar.
 
-    Source: ``/economics-calendar`` via :func:`data.fmp_feeds_market.fetch_economics_calendar`.
+    Source: ``/economic-calendar`` via :func:`data.fmp_feeds_market.fetch_economics_calendar`.
     1 request per CYCLE total (broadcast to all tickers). Diagnostic only,
     never a SignalModule.
 

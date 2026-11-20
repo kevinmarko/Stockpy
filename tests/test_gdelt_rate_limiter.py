@@ -518,3 +518,42 @@ class TestSharedBudgetAcrossBothConsumers:
                 "technology", datetime.now(timezone.utc) - timedelta(days=30),
             )
         assert counts == {}
+
+
+class TestCooldownLogLevels:
+    """While the breaker is open the single "cooldown active" line stays
+    WARNING; the per-ticker consequence is INFO (no WARNING per symbol)."""
+
+    def test_per_ticker_cooldown_skip_is_info_cooldown_line_is_warning(
+        self, clock, limiter_settings, caplog
+    ):
+        import logging
+
+        with patch("data.sentiment_sources.requests.get", return_value=_resp(429)):
+            with pytest.raises(GDELTUnavailable):
+                _gdelt_get({"query": "AAPL"})  # opens the cooldown
+
+        since = datetime.now(timezone.utc) - timedelta(days=30)
+        with caplog.at_level(logging.INFO, logger="data.sentiment_sources"):
+            caplog.clear()
+            for q in ("technology", "energy", "utilities"):
+                with patch("data.sentiment_sources.requests.get") as get:
+                    assert GDELTVolumeSource().fetch_daily_counts(q, since) == {}
+                assert get.call_count == 0
+
+        skips = [r for r in caplog.records if "fetch_daily_counts" in r.getMessage()]
+        assert len(skips) == 3
+        assert {r.levelno for r in skips} == {logging.INFO}
+        active = [r for r in caplog.records if "cooldown active" in r.getMessage()]
+        assert [r.levelno for r in active] == [logging.WARNING]  # logged once
+
+    def test_real_failure_still_warns(self, clock, limiter_settings, caplog):
+        import logging
+
+        with caplog.at_level(logging.INFO, logger="data.sentiment_sources"):
+            with patch("data.sentiment_sources.requests.get", return_value=_resp(429)):
+                GDELTVolumeSource().fetch_daily_counts(
+                    "technology", datetime.now(timezone.utc) - timedelta(days=30),
+                )
+        failed = [r for r in caplog.records if "fetch_daily_counts" in r.getMessage()]
+        assert failed and failed[0].levelno == logging.WARNING

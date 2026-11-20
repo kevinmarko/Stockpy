@@ -753,6 +753,22 @@ class TestApplyFmpSectorUnknownSector:
 
 
 class TestFetchEconomicsCalendar:
+    def test_repeated_404_logs_warning_once_then_debug(self, caplog):
+        import logging
+
+        from data.fmp_client import FMPNotFound
+        from data.fmp_feeds_market import reset_econ_calendar_cache
+
+        reset_econ_calendar_cache()
+        errs = [FMPNotFound("FMP returned HTTP 404 for 'x'.", repeat=False),
+                FMPNotFound("FMP returned HTTP 404 for 'x'.", repeat=True)]
+        with caplog.at_level(logging.DEBUG, logger="data.fmp_feeds_market"):
+            for e in errs:
+                with patch("data.fmp_client.economics_calendar", side_effect=e):
+                    assert fetch_economics_calendar(from_date="2026-08-01") == []
+        recs = [r for r in caplog.records if "fetch_economics_calendar" in r.getMessage()]
+        assert [r.levelno for r in recs] == [logging.WARNING, logging.DEBUG]
+
     def test_fetch_economics_calendar_happy_path(self):
         raw_payload = [
             {

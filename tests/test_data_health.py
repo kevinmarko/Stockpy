@@ -44,7 +44,7 @@ CYCLE = [
     _line("2026-11-16 17:29:31", "INFO", "data.sentiment_sources",
           "FMPNewsSource.fetch(WFC) unavailable: FMP endpoint 'news/stock' is out of plan; request skipped."),
     _line("2026-11-16 17:30:00", "WARNING", "data.fmp_feeds_market",
-          "fetch_economics_calendar failed: FMP returned HTTP 404 for 'economics-calendar'."),
+          "fetch_economics_calendar failed: FMP returned HTTP 404 for 'economic-calendar'."),
     _line("2026-11-16 17:30:01", "WARNING", "FMPPaperBroker", "FMPPaperBroker: rejecting ET: quote is 2671118s old (max 900s)"),
     _line("2026-11-16 17:30:02", "ERROR", "Data_Engine", "Error fetching economic data from FRED: syntax error"),
     _line("2026-11-16 17:30:03", "WARNING", "data.edgar_fundamentals",
@@ -112,7 +112,7 @@ def test_degraded_cycle_reports_each_feed(tmp_path):
     f = r["feeds"]
     fmp = f["fmp"]["events_latest_cycle"]
     assert fmp["plan_skip_call"]["count"] == 2 and fmp["plan_skip_call"]["keys"] == ["news/stock"]
-    assert fmp["http_404"]["keys"] == ["economics-calendar"]
+    assert fmp["http_404"]["keys"] == ["economic-calendar"]
     assert fmp["stale_quote_rejected"]["keys"] == ["ET"]
     assert f["fred_macro"]["status"] == "degraded"
     assert f["edgar"]["events_latest_cycle"]["cooldown"]["count"] == 1  # post-cycle line not counted

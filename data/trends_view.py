@@ -118,7 +118,10 @@ def _points(series: pd.Series) -> list:
     return [[_epoch_ms(idx), _num(v)] for idx, v in series.items()]
 
 
-def _stale_after_hours() -> float:
+def stale_after_hours() -> float:
+    """Hours after which a term's data counts as stale. The viewer and the
+    dashboard ASVI (``pipeline.production_steps._apply_google_trends_asvi``)
+    both use this, so "stale" means the same thing on both."""
     return STALE_INTERVALS * float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS)
 
 
@@ -126,7 +129,7 @@ def _age_and_stale(ref: Optional[datetime], now: datetime) -> tuple:
     if ref is None:
         return None, None
     age = round((now - ref).total_seconds() / 3600.0, 3)
-    return age, age > _stale_after_hours()
+    return age, age > stale_after_hours()
 
 
 def config_echo() -> dict:
@@ -138,7 +141,7 @@ def config_echo() -> dict:
         "refresh_interval_hours": float(settings.GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS),
         "max_terms_per_pass": int(settings.GOOGLE_TRENDS_MAX_TERMS_PER_PASS),
         "retention_batches": int(settings.GOOGLE_TRENDS_RAW_RETENTION_BATCHES),
-        "stale_after_hours": _stale_after_hours(),
+        "stale_after_hours": stale_after_hours(),
         "asvi_lookback_days": ASVI_LOOKBACK_DAYS,
     }
 

@@ -193,7 +193,9 @@ def test_asvi_latest_equals_production_value(store):
 
     _fill(store, "AAL")
     df = pd.DataFrame({"Symbol": ["AAL"]})
-    _apply_google_trends_asvi(df)
+    # The fixture's batch finished at FINISHED; read it an hour later so the
+    # series counts as fresh (the endpoint's ASVI ignores age).
+    _apply_google_trends_asvi(df, now=FINISHED + timedelta(hours=1))
     production = float(df["Google_Trends_ASVI"].iloc[0])
     assert not math.isnan(production)
     assert client.get("/data/trends/svi?term=AAL").json()["asvi"]["latest"] == production
