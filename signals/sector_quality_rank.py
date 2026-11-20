@@ -53,8 +53,23 @@ which is the Asness-Frazzini-Pedersen (2019) "Quality Minus Junk" construction
 choice. The two modules are complementary, not redundant, and both may be
 active in the aggregate score simultaneously.
 
-DATA AVAILABILITY GAP (read before enabling in production)
-------------------------------------------------------------
+LIVE INPUTS (2026-11): opt-in, default OFF
+--------------------------------------------
+``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` (default ``False``) makes
+``processing_engine.calculate_fundamental_metrics()`` add both raw inputs to
+the live cycle universe, computed from SEC EDGAR XBRL company facts by
+``data/sneqr_live_quality_facts.py`` (same math as the backfill:
+``data/sneqr_quality_facts.py::sneqr_quality_ratios_asof``). Point-in-time by
+the SEC ``filed`` date (<= the cycle's US/Eastern session date), NaN where
+facts are missing, cached per ticker for 24 h. With the flag off nothing
+changed: the columns are absent, ``pre_compute`` logs that the inputs are not
+wired, and this module scores a neutral 0. With it on, a ticker whose inputs
+are NaN is excluded from ranking (never fabricated). The history below is
+kept for context; its "not populated" statements describe the flag-off
+state.
+
+DATA AVAILABILITY GAP (history; still true with the flag off)
+--------------------------------------------------------------
 As of this module's introduction, **neither raw input is populated anywhere
 in this codebase's live per-cycle data path**. This was verified by tracing
 every fundamentals source reachable from ``universe_df``:
@@ -154,10 +169,9 @@ LOOKAHEAD PREVENTION
   keeps no cross-call cache, so a later cycle's data can never leak into an
   earlier cycle's computed ranks (see
   tests/test_sector_quality_rank.py::test_no_cross_cycle_state_leakage).
-- Once real accrual_ratio/gross_profitability inputs are wired upstream,
-  their own temporal lookahead-safety is that upstream computation's
-  responsibility -- exactly the same delegation multifactor.py's module
-  docstring already documents for its own raw inputs.
+- The live upstream inputs (``data/sneqr_live_quality_facts.py``) read only
+  SEC facts filed on or before the cycle's as-of date; that rule is pinned by
+  the perturbation test in tests/test_sneqr_live_quality_facts.py.
 
 LONG/SHORT SCOPE
 ------------------
@@ -189,9 +203,11 @@ SYMBOL_COL = "Symbol"
 SECTOR_COL = "sector"
 SECTOR_COL_FALLBACK = "Sector"
 
-# Raw factor-input columns this module needs from universe_df. NOT populated
-# anywhere in this codebase's live per-cycle path as of this module's
-# introduction -- see the module docstring's "DATA AVAILABILITY GAP" section.
+# Raw factor-input columns this module needs from universe_df. In the live
+# per-cycle path they are written by
+# processing_engine.calculate_fundamental_metrics() only when
+# settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED is True (default False) -- see the
+# module docstring's "LIVE INPUTS" section.
 # Names are chosen to match this codebase's existing convention (semantic,
 # already-transformed ratio columns written by processing_engine.py --
 # e.g. book_to_market/quality_factor_score -- rather than raw dollar
@@ -274,19 +290,43 @@ class SectorNeutralQualitySignal(SignalModule):
             )
             return
 
+        live_inputs_on = bool(getattr(settings, "SNEQR_LIVE_QUALITY_FACTS_ENABLED", False))
         missing_inputs = [c for c in RAW_INPUT_COLS if c not in universe_df.columns]
         if missing_inputs:
-            logger.warning(
-                "SectorNeutralQualitySignal.pre_compute: missing raw input "
-                "columns %s. This pipeline does not yet compute point-in-time "
-                "accrual/gross-profitability ratios upstream of universe_df "
-                "(see docs/signals/sector_quality_rank.md's Data Availability "
-                "Gap section) -- module is inert until a follow-up task wires "
-                "them into processing_engine.calculate_fundamental_metrics(). "
-                "Scores will be empty.",
-                missing_inputs,
-            )
+            if live_inputs_on:
+                logger.warning(
+                    "SectorNeutralQualitySignal.pre_compute: missing raw input "
+                    "columns %s although SNEQR_LIVE_QUALITY_FACTS_ENABLED is on "
+                    "-- this universe_df was not built by "
+                    "processing_engine.calculate_fundamental_metrics(), which "
+                    "adds them. Scores will be empty (neutral).",
+                    missing_inputs,
+                )
+            else:
+                logger.warning(
+                    "SectorNeutralQualitySignal.pre_compute: missing raw input "
+                    "columns %s -- the live SEC EDGAR inputs are not wired "
+                    "because SNEQR_LIVE_QUALITY_FACTS_ENABLED is off (default). "
+                    "Module is inert; scores will be empty (neutral). See "
+                    "docs/signals/sector_quality_rank.md's Live Inputs section.",
+                    missing_inputs,
+                )
             return
+
+        n_with_input = int(universe_df[RAW_INPUT_COLS].notna().any(axis=1).sum())
+        if n_with_input == 0:
+            # Present but all NaN: EDGAR had no usable facts for any ticker
+            # (or the fetch failed). Said plainly rather than as "ranked 0".
+            # DEBUG when the live flag is off: the offline replays (forecast
+            # backfill, validation harness) call this once per date, and
+            # their pre-2010 dates are legitimately all-NaN.
+            logger.log(
+                logging.WARNING if live_inputs_on else logging.DEBUG,
+                "SectorNeutralQualitySignal.pre_compute: accrual_ratio and "
+                "gross_profitability are NaN for all %d tickers (no usable SEC "
+                "EDGAR facts this cycle). Scores will be empty (neutral).",
+                len(universe_df),
+            )
 
         df = universe_df.set_index(SYMBOL_COL)
         sector = df[sector_col].astype(str)

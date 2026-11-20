@@ -152,6 +152,12 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # gross_profitability/sector) inside step 2 -- no credential, no
     # dangerous write; a GUI bug here can only make a training run slower.
     "FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED",
+    # Opt-in live counterpart: feeds SNEQR's two raw inputs from SEC EDGAR
+    # into the live cycle universe. A signal-input switch like
+    # SIGNAL_WEIGHTS / DISABLED_SIGNAL_MODULES / FINBERT_ENABLED (all
+    # GUI-writable, none in settings_keysets.DANGEROUS_KEYS): it changes
+    # scores, not an execution or write gate.
+    "SNEQR_LIVE_QUALITY_FACTS_ENABLED",
     # Wall-clock deadline for the async forecast-backfill job's worker
     # subprocess (ml/forecast_backfill_job.py) -- a timeout tunable, same
     # treatment as RH_LOGIN_DEADLINE_SECONDS below.

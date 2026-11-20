@@ -17,7 +17,7 @@ except ImportError:
 import logging
 import math
 import time
-from datetime import datetime
+from datetime import date, datetime
 from typing import Dict, Optional
 
 from dto_models import FundamentalDataDTO, MacroEconomicDTO
@@ -476,11 +476,17 @@ class ProcessingEngine:
         self,
         fund_dtos,
         realized_vol_60d_map: Optional[Dict[str, float]] = None,
+        as_of: Optional[date] = None,
     ):
         """
         Parameters
         ----------
         fund_dtos : dict[str, FundamentalDataDTO]
+        as_of : datetime.date, optional
+            The cycle's as-of date for the opt-in live SNEQR inputs (see
+            ``_attach_live_sneqr_quality_inputs``); defaults to today's
+            America/New_York date. Unused while
+            ``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` is False.
         realized_vol_60d_map : dict[str, float], optional
             Per-ticker 60-day annualized realized volatility, sourced from
             calculate_technical_metrics()'s 'Realized_Vol_60D' (itself from
@@ -774,7 +780,47 @@ class ProcessingEngine:
             except Exception as e:
                 logging.error(f"Error calculating fundamentals for {ticker}: {e}")
                 continue
+
+        # Opt-in (default off): SNEQR's raw inputs from SEC EDGAR. With the
+        # flag off no key is added, so the output is byte-identical to before.
+        if settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED and results:
+            self._attach_live_sneqr_quality_inputs(results, as_of)
         return results
+
+    @staticmethod
+    def _attach_live_sneqr_quality_inputs(results: Dict[str, dict], as_of: Optional[date]) -> None:
+        """Add ``accrual_ratio`` / ``gross_profitability`` to every row of
+        ``results`` (signals/sector_quality_rank.py's raw inputs).
+
+        Lives here, not in a separate pipeline step, because this method is
+        the one place both live callers (``ProcessingStep`` and
+        ``pipeline/advisory_inputs.py``) build the per-ticker fundamentals
+        that feed ``global_registry.run_pre_compute()``, and where the
+        sibling multifactor inputs (``book_to_market``, ...) are written.
+
+        Point-in-time by SEC ``filed`` date <= ``as_of``; NaN where EDGAR has
+        no usable facts; per-ticker failures are contained in
+        ``data/sneqr_live_quality_facts.py``. Cache misses are fetched within
+        ``PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE`` (its own clock, not
+        the HistoricalStore loop's). Any failure of the whole call leaves
+        every row NaN, never a fabricated value, and never raises.
+        """
+        nan = float('nan')
+        inputs: Dict[str, Dict[str, float]] = {}
+        try:
+            from data.sneqr_live_quality_facts import live_as_of_date, live_sneqr_quality_inputs
+            cycle_as_of = as_of or live_as_of_date()
+            deadline = time.monotonic() + float(settings.PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE)
+            inputs = live_sneqr_quality_inputs(list(results), cycle_as_of, deadline=deadline)
+        except Exception as exc:
+            logging.warning(
+                "ProcessingEngine: live SNEQR inputs unavailable this cycle (%s); "
+                "accrual_ratio/gross_profitability left NaN.", exc,
+            )
+        for ticker, row in results.items():
+            vals = inputs.get(ticker) or {}
+            row['accrual_ratio'] = _finite_or_nan(vals.get('accrual_ratio'))
+            row['gross_profitability'] = _finite_or_nan(vals.get('gross_profitability'))
 
 
     # ==========================================================================

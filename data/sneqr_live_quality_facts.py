@@ -1,0 +1,265 @@
+"""Live per-cycle SNEQR raw inputs (``accrual_ratio``, ``gross_profitability``).
+
+``signals/sector_quality_rank.py`` (SNEQR) ranks tickers within their sector
+on two raw inputs. Until 2026-11 they were computed only for the offline
+Forecast Backfill (``ml/forecast_backfill.py``) and the validation harness, so
+the live module was inert. This module computes them for the LIVE cycle
+universe, opt-in behind ``settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`` (default
+False), and is called once per cycle by
+``processing_engine.ProcessingEngine.calculate_fundamental_metrics()``.
+
+What it does
+------------
+* The math is ``data/sneqr_quality_facts.py::sneqr_quality_ratios_asof``, the
+  single implementation the backfill and the validation harness also use.
+* Point-in-time by the SEC ``filed`` date (not the period end): only XBRL
+  points filed on or before the cycle's America/New_York session date are
+  read, so a cached payload that already holds a later filing cannot leak it
+  into an earlier as-of date.
+* EDGAR ``companyfacts`` JSON is cached per ticker under
+  ``settings.LOCAL_DATA_ROOT / "edgar_companyfacts_cache"`` for
+  :data:`CACHE_TTL_SECONDS` (24 h). Only the us-gaap tags the ratios read are
+  kept (``SNEQR_US_GAAP_CONCEPTS``), so an entry is kilobytes, not the
+  multi-megabyte payload. Writes are atomic (temp file + ``os.replace``).
+  Keying by ticker means a warm cache needs no CIK lookup either: a cycle whose
+  tickers are all cached makes zero EDGAR requests.
+* Fetches go through ``data/edgar_fundamentals.py`` (``get_cik``,
+  ``fetch_companyfacts``), i.e. the one shared EDGAR throttle, breaker and
+  10 s request timeout. No second client.
+* Failure is per ticker and honest: a missing CIK, a failed fetch, a corrupt
+  cache file or an exception in the math gives NaN for that ticker (logged),
+  never a fabricated value (CONSTRAINT #4), and never stops the other tickers
+  or the cycle (CONSTRAINT #6). A failed fetch is not cached, so the next
+  cycle retries it.
+
+The cache holds real SEC data that does not depend on the cycle's own
+inputs, so it is written on a synthetic (MockDataEngine) cycle too -- the
+"archives of real vendor data" category ``pipeline/synthetic_gate.py`` keeps.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import threading
+import time
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
+
+from data.sneqr_quality_facts import SNEQR_US_GAAP_CONCEPTS, sneqr_quality_ratios_asof
+
+logger = logging.getLogger(__name__)
+
+#: How long a cached companyfacts payload is reused before EDGAR is asked
+#: again. Quarterly filings change these facts a few times a year, so one
+#: refresh a day is ample. A module constant, not a setting: no other EDGAR
+#: cache in the repo exposes its TTL as a setting.
+CACHE_TTL_SECONDS: float = 24 * 3600.0
+
+#: Bumped if the cache file layout changes; an entry with another version is
+#: treated as a miss and re-fetched.
+CACHE_SCHEMA_VERSION = 1
+
+ACCRUAL_RATIO_COL = "accrual_ratio"
+GROSS_PROFITABILITY_COL = "gross_profitability"
+
+# Monkeypatchable cache-directory override. ``None`` (the default) resolves
+# from settings at call time; the root conftest.py points it at a per-test
+# temp dir (``_isolate_sneqr_companyfacts_cache_in_tests``) so no test reads
+# or writes the operator's real cache.
+_cache_dir_override: Optional[Path] = None
+
+_SAFE_NAME = re.compile(r"[^A-Z0-9._-]")
+
+
+def _nan_pair() -> Dict[str, float]:
+    return {ACCRUAL_RATIO_COL: float("nan"), GROSS_PROFITABILITY_COL: float("nan")}
+
+
+def cache_dir() -> Path:
+    """Directory holding one ``<TICKER>.json`` per cached ticker."""
+    if _cache_dir_override is not None:
+        return Path(_cache_dir_override)
+    from settings import settings as _settings
+    return Path(_settings.LOCAL_DATA_ROOT) / "edgar_companyfacts_cache"
+
+
+def _cache_path(ticker: str) -> Path:
+    return cache_dir() / f"{_SAFE_NAME.sub('_', ticker.upper())}.json"
+
+
+def live_as_of_date(now_utc: Optional[datetime] = None) -> date:
+    """The cycle's as-of date: today's America/New_York calendar date, the
+    calendar SEC ``filed`` dates are stamped in."""
+    from shared.market_hours import et_session_date
+    return et_session_date(now_utc or datetime.now(timezone.utc))
+
+
+def trim_companyfacts(facts: Mapping[str, Any]) -> Dict[str, Any]:
+    """Keep only the us-gaap concepts the SNEQR ratios read."""
+    us_gaap = (facts.get("facts") or {}).get("us-gaap") or {}
+    kept = {c: us_gaap[c] for c in SNEQR_US_GAAP_CONCEPTS if c in us_gaap}
+    return {
+        "cik": facts.get("cik"),
+        "entityName": facts.get("entityName"),
+        "facts": {"us-gaap": kept},
+    }
+
+
+def _read_cache(path: Path, now: float) -> Optional[Dict[str, Any]]:
+    """The cached payload when present, well-formed and younger than the TTL;
+    otherwise None (a miss). Never raises."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # noqa: BLE001 -- corrupt/unreadable: re-fetch
+        logger.warning("SNEQR companyfacts cache %s unreadable (%s); re-fetching.", path.name, exc)
+        return None
+    try:
+        if not isinstance(raw, dict) or raw.get("schema") != CACHE_SCHEMA_VERSION:
+            raise ValueError("unexpected schema")
+        fetched_at = float(raw["fetched_at_epoch"])
+        payload = raw["companyfacts"]
+        if not math.isfinite(fetched_at) or not isinstance(payload, dict) \
+                or not isinstance(payload.get("facts"), dict):
+            raise ValueError("malformed entry")
+    except Exception as exc:  # noqa: BLE001 -- malformed: re-fetch
+        logger.warning("SNEQR companyfacts cache %s malformed (%s); re-fetching.", path.name, exc)
+        return None
+    age = now - fetched_at
+    # A negative age (clock moved back, or a file from the future) is not
+    # trusted as fresh.
+    if age < 0 or age > CACHE_TTL_SECONDS:
+        return None
+    return payload
+
+
+def _write_cache(path: Path, ticker: str, cik: str, payload: Mapping[str, Any], now: float) -> None:
+    """Atomic write (temp file in the same directory + ``os.replace``). A
+    failure is logged and ignored: the value is still used this cycle."""
+    tmp: Optional[Path] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        body = {
+            "schema": CACHE_SCHEMA_VERSION,
+            "ticker": ticker.upper(),
+            "cik": cik,
+            "fetched_at_epoch": now,
+            "companyfacts": payload,
+        }
+        tmp.write_text(json.dumps(body, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, path)
+        tmp = None
+    except Exception as exc:  # noqa: BLE001 -- cache is an optimization only
+        logger.warning("SNEQR companyfacts cache write failed for %s: %s", ticker, exc)
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def load_companyfacts(
+    ticker: str,
+    *,
+    allow_network: bool = True,
+    now_fn: Callable[[], float] = time.time,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """``(trimmed companyfacts, source)`` for ``ticker``.
+
+    ``source`` is ``"cache"``, ``"edgar"`` or ``"unavailable: <reason>"``
+    (payload None). A fresh cache entry is used without any request; on a miss
+    EDGAR is asked through ``data/edgar_fundamentals.py`` (shared throttle and
+    timeout) unless ``allow_network`` is False (the per-cycle time budget ran
+    out). A failed fetch is not cached.
+    """
+    from data import edgar_fundamentals as ef
+
+    path = _cache_path(ticker)
+    now = now_fn()
+    cached = _read_cache(path, now)
+    if cached is not None:
+        return cached, "cache"
+    if not allow_network:
+        return None, "unavailable: cache miss after the per-cycle time budget"
+
+    cik = ef.get_cik(ticker)
+    if not cik:
+        return None, "unavailable: no SEC CIK"
+    facts = ef.fetch_companyfacts(cik)
+    if not isinstance(facts, dict) or not facts:
+        # fetch_companyfacts returns {} on ANY failure (timeout, 404, 5xx,
+        # breaker open); nothing is cached so the next cycle retries.
+        return None, "unavailable: EDGAR companyfacts fetch failed"
+    trimmed = trim_companyfacts(facts)
+    # A real answer, even one with no us-gaap facts (a fund that files only
+    # dei facts), is cached so it is not re-requested every cycle.
+    _write_cache(path, ticker, cik, trimmed, now_fn())
+    return trimmed, "edgar"
+
+
+def live_sneqr_quality_inputs(
+    tickers: Iterable[str],
+    as_of: date,
+    *,
+    deadline: Optional[float] = None,
+    now_fn: Callable[[], float] = time.time,
+) -> Dict[str, Dict[str, float]]:
+    """``{ticker: {"accrual_ratio": x, "gross_profitability": y}}`` as of
+    ``as_of`` for every ticker (NaN where unavailable).
+
+    ``deadline`` is a ``time.monotonic()`` instant after which cache misses
+    are no longer fetched (cache hits are still served); those tickers stay
+    NaN this cycle and are fetched on a later one.
+    """
+    out: Dict[str, Dict[str, float]] = {}
+    sources: Dict[str, int] = {}
+    budget_logged = False
+    for ticker in tickers:
+        try:
+            allow_network = deadline is None or time.monotonic() < deadline
+            if not allow_network and not budget_logged:
+                logger.warning(
+                    "SNEQR live inputs: per-cycle time budget spent at %s; remaining "
+                    "cache misses stay NaN this cycle and are fetched next cycle.",
+                    ticker,
+                )
+                budget_logged = True
+            facts, source = load_companyfacts(ticker, allow_network=allow_network, now_fn=now_fn)
+            key = source.split(":", 1)[0]
+            sources[key] = sources.get(key, 0) + 1
+            if facts is None:
+                logger.info("SNEQR live inputs: %s -> NaN (%s).", ticker, source)
+                out[ticker] = _nan_pair()
+                continue
+            ratios = sneqr_quality_ratios_asof(facts, as_of)
+            out[ticker] = {
+                ACCRUAL_RATIO_COL: float(ratios[ACCRUAL_RATIO_COL]),
+                GROSS_PROFITABILITY_COL: float(ratios[GROSS_PROFITABILITY_COL]),
+            }
+        except Exception as exc:  # noqa: BLE001 -- per-ticker dead-letter (CONSTRAINT #6)
+            logger.warning("SNEQR live inputs failed for %s: %s -- NaN this cycle.", ticker, exc)
+            sources["error"] = sources.get("error", 0) + 1
+            out[ticker] = _nan_pair()
+
+    both = sum(
+        1 for v in out.values()
+        if math.isfinite(v[ACCRUAL_RATIO_COL]) and math.isfinite(v[GROSS_PROFITABILITY_COL])
+    )
+    either = sum(
+        1 for v in out.values()
+        if math.isfinite(v[ACCRUAL_RATIO_COL]) or math.isfinite(v[GROSS_PROFITABILITY_COL])
+    )
+    logger.info(
+        "SNEQR live inputs as of %s: %d/%d tickers with both ratios, %d with at least "
+        "one (sources: %s).",
+        as_of.isoformat(), both, len(out), either, sources,
+    )
+    return out
