@@ -151,29 +151,54 @@ Not done here, on purpose: any change to the skill weights themselves
 (inverse-error weights, shrinkage). That waits for 30 closed paper trades
 (feature freeze).
 
-## Live numbers (read-only dry run, 2026-11-20 ~15:40 UTC)
+## Live numbers (read-only dry run, 2026-11-20, after the review fixes)
 
 `python scripts/score_pending_forecasts.py --db ~/.stockpy_local/quant_platform.db`
 gave these results over 989 symbols (39 forecast in the last week, 950
-departed), with 0 skipped as synthetic and 0 errors:
+departed), with 0 skipped as synthetic and 0 errors. The categories are
+exclusive per pending row, except that "already scored, marked" counts
+matured rows.
 
 | outcome | rows |
 |---|---|
 | would be scored from stored bars | 17,750 |
-| pending, marked unscorable (sub-$1 origin) | 30,688 |
-| already scored, marked unscorable (error -> NULL) | 12,356 |
-| past due, due-date bar not stored, stay pending | 782,884 |
-| not yet due | 567,723 |
+| pending, marked unscorable (sub-$1 origin) | 30,067 |
+| already scored, marked unscorable (error -> NULL) | 12,166 |
+| scale mismatch: origin vs stored bars off by > 5%, stay pending | 5,913 |
+| origin unknown (no naive, no stored close in the prior 7 days), stay pending | 29,235 |
+| past due, due-date bar not stored, stay pending | 762,478 |
+| not yet due | 544,799 |
 
-* The sub-$1 rows come from 33 symbols.
-  * All 43,044 were classified from the stored-close proxy. None of these
+Per model:
+
+| model | score | unscorable (pending) | unscorable (scored) | scale mismatch | origin unknown | no bar |
+|---|---|---|---|---|---|---|
+| arima | 4,785 | 5,190 | 2,933 | 1,505 | 8,433 | 177,213 |
+| holt_winters | 4,743 | 8,367 | 3,464 | 1,517 | 8,683 | 177,542 |
+| monte_carlo | 4,512 | 8,807 | 3,465 | 1,504 | 9,696 | 177,820 |
+| cnn_lstm | 2,554 | 5,340 | 1,982 | 1,095 | 0 | 141,057 |
+| prophet | 520 | 2,363 | 322 | 2 | 2,423 | 73,281 |
+| naive | 388 | 0 | 0 | 250 | 0 | 14,147 |
+| blend | 124 | 0 | 0 | 20 | 0 | 709 |
+| gated_blend | 124 | 0 | 0 | 20 | 0 | 709 |
+
+The run before the review fixes counted 30,688 and 12,356 unscorable rows,
+782,884 with no bar and 567,723 not yet due. That run used the same-day close
+as the proxy and had no scale or unknown-origin categories.
+
+* The sub-$1 rows come from 32 symbols.
+  * All 42,233 were classified from the stored-close proxy. None of these
     symbols has a naive row: they were forecast before naive recording
     began.
-  * The count of 33 is wider than the "11 sub-penny / OTC" names noted
-    earlier. It is every symbol whose stored close on the forecast day was
-    under $1. That includes exchange-listed names such as HAIN ($0.49-0.87
-    in stored bars since 2026-07) and NFE ($0.27-0.39), not only OTC
-    sub-pennies.
+  * The count of 32 is wider than the "11 sub-penny / OTC" names noted
+    earlier. It is every symbol whose recent stored close before the
+    forecast day was under $1. That includes exchange-listed names such as
+    HAIN ($0.49-0.87 in stored bars since 2026-07) and NFE ($0.27-0.39), not
+    only OTC sub-pennies.
+* `scale_mismatch` rows are left for review. A naive price can differ by more
+  than 5% from both the prior and the same-day close for two reasons: a
+  re-adjusted series, or a large intraday move. The check cannot tell them
+  apart, so both stay pending.
 * Departed symbols hold almost all of the backlog. Their stored bars stop
   around the day they left the universe, so most of their due dates have no
   stored bar.

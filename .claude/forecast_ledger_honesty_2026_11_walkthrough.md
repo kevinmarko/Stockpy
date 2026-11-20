@@ -151,10 +151,13 @@ write-up: `docs/known_issues/forecast_ledger_unscored_and_subpenny_2026_11.md`.
   coordinator runs the full gate).
 
 ## Live dry run (read-only, 2026-11-20)
-See the known-issue doc for the table. The short version:
+See the known-issue doc for the per-model table. Totals after the review
+fixes:
 - 17,750 rows would be scored from stored bars.
-- 30,688 pending and 12,356 already-scored rows would be marked unscorable,
-  across 33 sub-$1 symbols.
-- 782,884 past-due rows have no stored due-date bar and stay pending (almost
+- 30,067 pending and 12,166 already-scored rows would be marked unscorable,
+  across 32 sub-$1 symbols.
+- 5,913 are `scale_mismatch` and 29,235 are `origin_unknown`. Both stay
+  pending.
+- 762,478 past-due rows have no stored due-date bar and stay pending (almost
   all from departed symbols).
-- 567,723 rows are not yet due.
+- 544,799 rows are not yet due.
