@@ -693,6 +693,9 @@ SECRET_KEYS: tuple[str, ...] = (
     # OPTIONS_ALERT_WEBHOOK_URL below) instead of being shown in cleartext.
     "ALPACA_API_KEY",
     "ALPACA_SECRET_KEY",
+    # Retired legacy Robinhood client credentials (data/robinhood_client.py was
+    # removed 2026-11, and its Settings fields with it). Kept for the same
+    # reason as the Alpaca keys: a value left in an old .env stays masked.
     "ROBINHOOD_USERNAME",
     "ROBINHOOD_PASSWORD",
     "RH_USERNAME",

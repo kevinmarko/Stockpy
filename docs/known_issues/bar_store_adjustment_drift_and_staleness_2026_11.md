@@ -1,6 +1,6 @@
 # Bar store: adjustment drift, frozen partial bars, federal calendar, silent staleness (2026-11)
 
-**Status:** Fixed in code (2026-11-18, PR #1185). Needs a daemon restart. Rows already in `price_bars`
+**Status:** Fixed and live (PR #1185, follow-ups #1187 and #1189, all merged 2026-11-18; running since the 2026-11-19 13:21 ET daemon restart). Rows already in `price_bars`
 are repaired as each symbol's next top-up runs. A symbol whose stored history disagrees with the
 vendor's on overlapping dates gets one full re-backfill.
 
