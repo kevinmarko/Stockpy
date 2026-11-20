@@ -906,10 +906,14 @@ class Settings(BaseSettings):
             "operator decision. When True AND FMP_API_KEY is set, FMP becomes "
             "the PRIMARY provider for company headlines (signals/news_catalyst.py::"
             "fetch_company_headlines is FMP-only; Finnhub was removed 2026-09) "
-            "and 'fmp_news' becomes eligible for SENTIMENT_SOURCES. Verified live 2026-08 against a real FMP "
-            "key: /news/stock returns >=6 months of real history with working from/to date-"
-            "window + page/limit pagination -- the one FMP data-fetch flag "
-            "with genuine live verification behind it, not just a probe. "
+            "and 'fmp_news' becomes eligible for SENTIMENT_SOURCES. NOTE (2026-11): "
+            "/news/stock is OUT OF PLAN on this deployment's FMP account (the "
+            "client latches it as not-in-plan: HTTP 402/403, logged once per "
+            "process, see data/fmp_client.py and output/fmp_plan_skips.json), so "
+            "here the feed yields nothing and consumers degrade to the other "
+            "news sources. An earlier 2026-08 live check saw >=6 months of "
+            "history with from/to + page/limit pagination on a different plan "
+            "tier; do not read the default True as 'verified on this plan'. "
             "Deliberately does NOT touch /news/press-releases -- that "
             "endpoint returned a plan-entitlement rejection ('Restricted "
             "Endpoint') against the account this integration was verified "
@@ -930,7 +934,7 @@ class Settings(BaseSettings):
     FMP_ECON_CALENDAR_ENABLED: bool = Field(
         default=True,
         description=(
-            "Master switch for the FMP economics calendar feed (/economics-calendar) "
+            "Master switch for the FMP economics calendar feed (/economic-calendar) "
             "as DIAGNOSTIC dashboard columns (Next_Macro_Event, Next_Macro_Event_Date). "
             "Defaults True by explicit operator decision. Broadcasts market-wide upcoming "
             "macro events (CPI, FOMC, NFP) to all rows. Single gate, one request per cycle. "

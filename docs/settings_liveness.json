@@ -1732,7 +1732,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "data/portfolio_sync.py:88",
+        "site": "data/portfolio_sync.py:89",
         "via": []
       },
       {
@@ -2069,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6649",
+        "site": "investyo_mcp_server.py:6666",
         "via": []
       }
     ],
@@ -2089,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6594",
+        "site": "investyo_mcp_server.py:6611",
         "via": []
       }
     ],
@@ -2129,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6602",
+        "site": "investyo_mcp_server.py:6619",
         "via": []
       }
     ],
@@ -2467,7 +2467,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:1750",
+        "site": "data/sentiment_sources.py:1761",
         "via": []
       }
     ],
@@ -2478,9 +2478,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1720",
+        "site": "data/sentiment_sources.py:1731",
         "via": [
-          1709
+          1720
         ]
       }
     ],
