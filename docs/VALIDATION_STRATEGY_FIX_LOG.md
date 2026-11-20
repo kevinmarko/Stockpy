@@ -3337,3 +3337,13 @@ tickers returned SEC facts, but only 62 ever have both ratios; 36 never report g
 profit, mostly Financial Services (3/24 with both) and Utilities (2/7), which are
 therefore ranked on accrual quality alone. The backtest does not apply the live path's
 548-day fact-age cap. Write-up: `docs/signals/sector_quality_rank.md` (2026-11-20 entry).
+
+## 2026-11-20 — `sector_quality_rank`: gross-profit fallback reads ASC 606 revenue (still `deployable=True`)
+
+`data/sneqr_quality_facts.py::_REVENUE` now includes
+`RevenueFromContractWithCustomerExcludingAssessedTax`, so filers that tag revenue only under
+the ASC 606 concept get revenue minus cost of revenue instead of NaN. Same re-run settings as
+the entry above: Sharpe 0.884 → 0.874, PBO 0.000, DSR 1.000, MaxDD 23.0% → 23.1%, price
+coverage 100/100. Tickers with both ratios 62 → 66 of 100. Total costs are never used as
+cost of revenue. Write-up: `docs/signals/sector_quality_rank.md`.
+

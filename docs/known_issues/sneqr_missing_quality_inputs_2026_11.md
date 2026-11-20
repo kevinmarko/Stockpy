@@ -82,6 +82,13 @@ failure isolation, time budget, end to end into `pre_compute`), plus the extende
   cash-flow TTM (its last 10-K) can reach just before the next 10-K. The cap is an
   optional keyword on the shared `sneqr_quality_ratios_asof` (default no cap), so the
   backfill and validation harness are unchanged.
+- **Live coverage (first cycle with the flag on, 2026-11-20 14:11 ET):** 5 of 36 tickers
+  had both ratios, 27 at least one. Most of the universe is banks, mortgage REITs, BDCs and
+  energy names. Banks and REITs have no gross profit, and are ranked on accrual quality
+  alone. The gross-profit fallback also missed filers that tag revenue only under the
+  ASC 606 concept (MPC, PBF). **Fixed 2026-11-20** (branch `sneqr-asc606-revenue-fallback`;
+  live cache schema bumped to 2 so old trimmed entries re-fetch). XOM, V and AAL stay NaN
+  (no cost-of-revenue line).
 - `Assets` is the latest balance-sheet instant while the flows may be an older
   twelve-month period (often the last 10-K), so the numerator and denominator can be up
   to a few quarters apart. Unchanged; the backfill has the same convention.
