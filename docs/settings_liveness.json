@@ -1732,7 +1732,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "data/portfolio_sync.py:94",
+        "site": "data/portfolio_sync.py:95",
         "via": []
       },
       {
@@ -2445,7 +2445,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:1750",
+        "site": "data/sentiment_sources.py:1761",
         "via": []
       }
     ],
@@ -2456,9 +2456,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1720",
+        "site": "data/sentiment_sources.py:1731",
         "via": [
-          1709
+          1720
         ]
       }
     ],

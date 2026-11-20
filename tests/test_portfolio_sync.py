@@ -1068,6 +1068,56 @@ class TestComputeTrackedUniverse:
 
 
 class TestLoadEnvWatchlist:
+    def test_value_that_is_only_an_inline_comment_is_blank_without_warning(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """python-dotenv keeps ``WATCHLIST=   # note`` as the literal comment."""
+        import logging
+
+        from data import portfolio_sync as ps
+
+        monkeypatch.setattr(
+            ps.settings, "WATCHLIST", "# Plain text comma-separated fallback ticker list"
+        )
+        with caplog.at_level(logging.WARNING, logger="data.portfolio_sync"):
+            got = ps.load_env_watchlist(str(tmp_path / "does_not_exist.txt"))
+        assert got == []
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_inline_comment_suffix_is_stripped_before_the_comma_split(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        import logging
+
+        from data import portfolio_sync as ps
+
+        monkeypatch.setattr(ps.settings, "WATCHLIST", "aapl # core, msft  # second")
+        with caplog.at_level(logging.WARNING, logger="data.portfolio_sync"):
+            got = ps.load_env_watchlist(str(tmp_path / "does_not_exist.txt"))
+        assert got == ["AAPL", "MSFT"]
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_comment_value_still_merges_with_file_tickers(self, monkeypatch, tmp_path):
+        from data import portfolio_sync as ps
+
+        monkeypatch.setattr(ps.settings, "WATCHLIST", "# nothing here")
+        wl = tmp_path / "watchlist.txt"
+        wl.write_text("nvda\n")
+        assert ps.load_env_watchlist(str(wl)) == ["NVDA"]
+
+    def test_a_genuinely_bad_token_is_still_rejected_with_a_warning(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        import logging
+
+        from data import portfolio_sync as ps
+
+        monkeypatch.setattr(ps.settings, "WATCHLIST", "AAPL,THIS_IS_FAR_TOO_LONG_TO_BE_A_TICKER")
+        with caplog.at_level(logging.WARNING, logger="data.portfolio_sync"):
+            got = ps.load_env_watchlist(str(tmp_path / "does_not_exist.txt"))
+        assert got == ["AAPL"]
+        assert any("rejected" in r.getMessage() for r in caplog.records)
+
     def test_env_var_only(self, monkeypatch, tmp_path):
         from data import portfolio_sync as ps
 
@@ -1111,9 +1161,8 @@ class TestLoadEnvWatchlist:
         monkeypatch.setattr(ps.settings, "WATCHLIST", "# Plain text comma-separated fallback ticker list")
         with caplog.at_level("WARNING"):
             got = ps.load_env_watchlist(str(tmp_path / "does_not_exist.txt"))
-        assert got == []
-        assert "rejected" in caplog.text
-        assert "PLAIN TEXT COMMA-SEPARATED FALLBACK TICKER LIST" in caplog.text
+        assert got == []  # never fetched; since 2026-11 also not a WARNING (see below)
+        assert "rejected" not in caplog.text
 
     def test_env_var_mixed_valid_and_garbage_keeps_only_valid(self, monkeypatch, tmp_path):
         from data import portfolio_sync as ps

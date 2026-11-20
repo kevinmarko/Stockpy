@@ -2614,7 +2614,7 @@ def _apply_fmp_sector(dashboard_df: pd.DataFrame) -> None:
 def _apply_fmp_econ_calendar(dashboard_df: pd.DataFrame) -> None:
     """Populate ``Next_Macro_Event`` and ``Next_Macro_Event_Date`` from FMP economics calendar.
 
-    Source: ``/economics-calendar`` via :func:`data.fmp_feeds_market.fetch_economics_calendar`.
+    Source: ``/economic-calendar`` via :func:`data.fmp_feeds_market.fetch_economics_calendar`.
     1 request per CYCLE total (broadcast to all tickers). Diagnostic only,
     never a SignalModule.
 
