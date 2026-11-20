@@ -1,6 +1,6 @@
 # Agentic agents blocked from Robinhood under the headless CLI (2026-11)
 
-**Status:** Fixed in config (2026-11-13).
+**Status:** Fixed in config (PR #1153, merged 2026-11-13). Agent files are read on each `claude -p` run, so no daemon restart is involved.
 
 ## Symptom
 On the burn-in's first day the headless Reviewer (`claude -p /rh-agentic-review`, from the
