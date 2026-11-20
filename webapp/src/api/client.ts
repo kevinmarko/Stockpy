@@ -20,6 +20,7 @@ import type { StrategyReportCardSnapshot,
   ReadinessResponse,
   VarEsResponse,
   PitCoverageResponse,
+  PitAuditMode,
   PitAuditResponse,
   AgenticHoldingsResponse,
   DataAccountSnapshot,
@@ -893,10 +894,12 @@ const liveApi = {
     http<VarEsResponse>(`/risk/var-es?confidence=${confidence}&lookback=${lookback}`),
   /** GET /validation/pit-coverage — point-in-time fundamentals coverage. */
   getPitCoverage: () => http<PitCoverageResponse>("/validation/pit-coverage"),
-  /** GET /validation/pit-audit — offline PASS / FAIL / UNVERIFIABLE audit. */
-  getPitAudit: (symbol: string, date: string) =>
+  /** GET /validation/pit-audit — offline PASS / FAIL / UNVERIFIABLE audit.
+   *  `mode` "latest" checks the newest cached row, "as_of" the row current on
+   *  the decision date. */
+  getPitAudit: (symbol: string, date: string, mode: PitAuditMode = "latest") =>
     http<PitAuditResponse>(
-      `/validation/pit-audit?symbol=${encodeURIComponent(symbol)}&date=${encodeURIComponent(date)}`
+      `/validation/pit-audit?symbol=${encodeURIComponent(symbol)}&date=${encodeURIComponent(date)}&mode=${encodeURIComponent(mode)}`
     ),
   /** GET /agentic/holdings — the Agentic account's saved holdings file. */
   getAgenticHoldings: () => http<AgenticHoldingsResponse>("/agentic/holdings"),

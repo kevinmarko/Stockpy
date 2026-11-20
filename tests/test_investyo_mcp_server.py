@@ -3600,14 +3600,47 @@ class TestPitTools:
         import validation.pit_fundamentals as pf_mod
 
         fake_result = SimpleNamespace(
-            verdict="PASS", report_date="2026-01-01", fields_checked=["eps"], reason="ok", error=None
+            verdict="PASS", report_date="2026-01-01", fields_checked=["eps"], reason="ok",
+            error=None, row_as_of="2026-01-02",
         )
+        calls = []
         monkeypatch.setattr(hs_mod, "HistoricalStore", lambda: MagicMock())
-        monkeypatch.setattr(pf_mod, "audit_from_historical_store", lambda store, symbol, date: fake_result)
+        monkeypatch.setattr(pf_mod, "audit_from_historical_store",
+                            lambda store, symbol, date, **kw: calls.append(kw) or fake_result)
 
         result = srv.run_pit_audit("AAPL", "2026-01-01")
         assert "**Verdict**: PASS" in result
         assert "eps" in result
+        assert "**Mode**: latest" in result
+        assert calls == [{"as_of": False}]
+
+    def test_run_pit_audit_as_of_mode(self, monkeypatch):
+        import data.historical_store as hs_mod
+        import validation.pit_fundamentals as pf_mod
+
+        fake_result = SimpleNamespace(
+            verdict="PASS", report_date="2025-06-30", fields_checked=[], reason="ok",
+            error=None, row_as_of="2025-08-01",
+        )
+        calls = []
+        monkeypatch.setattr(hs_mod, "HistoricalStore", lambda: MagicMock())
+        monkeypatch.setattr(pf_mod, "audit_from_historical_store",
+                            lambda store, symbol, date, **kw: calls.append(kw) or fake_result)
+
+        result = srv.run_pit_audit("AAPL", "2025-08-15", mode="as_of")
+        assert calls == [{"as_of": True}]
+        assert "**Mode**: as_of" in result
+        assert "**Row checked (cached on)**: 2025-08-01" in result
+
+    def test_run_pit_audit_rejects_unknown_mode(self, monkeypatch):
+        import validation.pit_fundamentals as pf_mod
+
+        def _never(*a, **k):  # pragma: no cover - must not run
+            raise AssertionError("audit must not run for an unknown mode")
+
+        monkeypatch.setattr(pf_mod, "audit_from_historical_store", _never)
+        out = srv.run_pit_audit("AAPL", "2025-08-15", mode="yesterday")
+        assert out.startswith("PIT audit failed") and "latest or as_of" in out
 
     def test_run_lookahead_check_isolated(self, monkeypatch):
         import data.historical_store as hs_mod

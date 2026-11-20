@@ -17,6 +17,7 @@ import type { StrategyReportCardSnapshot,
   ReadinessResponse,
   VarEsResponse,
   PitCoverageResponse,
+  PitAuditMode,
   PitAuditResponse,
   AgenticHoldingsResponse,
   DataAccountSnapshot,
@@ -7788,46 +7789,99 @@ export const MOCK_PIT_COVERAGE_UNAVAILABLE: PitCoverageResponse = {
   rows: [],
 };
 
-/** The mock audits only symbols in MOCK_PIT_COVERAGE; anything else is
- *  UNVERIFIABLE with a reason, as the backend does with no cached row. */
-export function mockPitAudit(symbol: string, date: string): PitAuditResponse {
-  const sym = symbol.trim().toUpperCase();
-  const row = MOCK_PIT_COVERAGE.rows.find((r) => r.symbol === sym);
-  const base: PitAuditResponse = {
-    symbol: sym,
-    decision_date: date,
-    verdict: "UNVERIFIABLE",
-    passed: false,
-    report_date: null,
-    report_date_source_key: null,
-    fields_checked: [],
-    reason: `No cached fundamentals_history row found for ${sym}.`,
-    error: null,
-    generated_at: new Date().toISOString(),
-    source: "newest cached fundamentals_history row (offline)",
-  };
-  if (!row || !row.latest_report_date) return base;
-  // Live: audit_from_historical_store passes fields_checked=None (so []), and
-  // the stored report_date column is the source key.
-  if (row.latest_report_date <= date) {
+/** Dated cached rows per symbol for the "as_of" audit mode (the row that
+ *  was current on the decision date). Shapes:
+ *  - AAPL 2025-09-01: "latest" FAILs (newest report 2026-10-30), "as_of"
+ *    PASSes on the 2025-08-15 row (report 2025-06-30) — the motivating case;
+ *  - AAPL before 2023-08-01: no row yet → UNVERIFIABLE;
+ *  - NVDA 2025-11-20 row has no report date → UNVERIFIABLE;
+ *  - MSFT 2026-10-20 row already carries a 2026-10-28 report → a genuine FAIL. */
+export const MOCK_PIT_ROWS: Record<string, { as_of: string; report_date: string | null }[]> = {
+  AAPL: [
+    { as_of: "2023-08-01", report_date: "2023-07-01" },
+    { as_of: "2025-08-15", report_date: "2025-06-30" },
+    { as_of: "2026-11-03", report_date: "2026-10-30" },
+  ],
+  MSFT: [
+    { as_of: "2023-10-30", report_date: "2023-10-24" },
+    { as_of: "2026-10-20", report_date: "2026-10-28" },
+  ],
+  NVDA: [
+    { as_of: "2025-11-20", report_date: null },
+    { as_of: "2026-09-02", report_date: "2026-08-27" },
+  ],
+};
+
+const PIT_SOURCE: Record<PitAuditMode, string> = {
+  latest: "newest cached fundamentals_history row (offline)",
+  as_of: "fundamentals_history row current on the decision date (offline)",
+};
+
+function pitVerdict(base: PitAuditResponse, reportDate: string, date: string): PitAuditResponse {
+  if (reportDate <= date) {
     return {
       ...base,
       verdict: "PASS",
       passed: true,
-      report_date: row.latest_report_date,
+      report_date: reportDate,
       report_date_source_key: "report_date",
-      fields_checked: [],
-      reason: `Report date ${row.latest_report_date} (from report_date) is on/before decision date ${date} — no look-ahead detected.`,
+      reason: `Report date ${reportDate} (from report_date) is on/before decision date ${date} — no look-ahead detected.`,
     };
   }
   return {
     ...base,
     verdict: "FAIL",
-    report_date: row.latest_report_date,
+    report_date: reportDate,
     report_date_source_key: "report_date",
-    fields_checked: [],
-    reason: `Report date ${row.latest_report_date} (from report_date) is AFTER decision date ${date} — fundamentals were NOT public knowledge at the decision date (look-ahead bias).`,
+    reason: `Report date ${reportDate} (from report_date) is AFTER decision date ${date} — fundamentals were NOT public knowledge at the decision date (look-ahead bias).`,
   };
+}
+
+/** The mock audits only symbols in MOCK_PIT_COVERAGE (latest) / MOCK_PIT_ROWS
+ *  (as_of); anything else is UNVERIFIABLE with a reason, as the backend does
+ *  with no cached row. */
+export function mockPitAudit(symbol: string, date: string, mode: PitAuditMode = "latest"): PitAuditResponse {
+  const sym = symbol.trim().toUpperCase();
+  const row = MOCK_PIT_COVERAGE.rows.find((r) => r.symbol === sym);
+  const base: PitAuditResponse = {
+    symbol: sym,
+    decision_date: date,
+    mode,
+    verdict: "UNVERIFIABLE",
+    passed: false,
+    report_date: null,
+    report_date_source_key: null,
+    row_as_of: null,
+    fields_checked: [],
+    reason: `No cached fundamentals_history row found for ${sym}.`,
+    error: null,
+    generated_at: new Date().toISOString(),
+    source: PIT_SOURCE[mode],
+  };
+  if (mode === "as_of") {
+    const current = (MOCK_PIT_ROWS[sym] ?? []).filter((r) => r.as_of <= date).sort((a, b) => (a.as_of < b.as_of ? 1 : -1))[0];
+    if (!current) {
+      return {
+        ...base,
+        reason: `No fundamentals_history row for ${sym} was cached on or before ${date}, so there is nothing that was current then to check.`,
+      };
+    }
+    const withRow = { ...base, row_as_of: current.as_of };
+    if (!current.report_date) {
+      return {
+        ...withRow,
+        reason:
+          "No report/quarter-end date field found in the provider payload. Cannot verify the fundamentals were public knowledge as of the decision date — flagged unverifiable rather than assumed safe.",
+      };
+    }
+    return pitVerdict(withRow, current.report_date, date);
+  }
+  if (!row || !row.latest_report_date) return base;
+  // Live: audit_from_historical_store passes fields_checked=None (so []), and
+  // the stored report_date column is the source key. The newest cached row is
+  // the last MOCK_PIT_ROWS entry (its day is what row_as_of reports).
+  const newest = (MOCK_PIT_ROWS[sym] ?? []).map((r) => r.as_of).sort().pop() ?? null;
+  return pitVerdict({ ...base, row_as_of: newest }, row.latest_report_date, date);
 }
 
 export const MOCK_AGENTIC_HOLDINGS: AgenticHoldingsResponse = {
@@ -11742,7 +11796,7 @@ export const mockApi = {
     return delay({ ...MOCK_PIT_COVERAGE, generated_at: new Date().toISOString() });
   },
 
-  async getPitAudit(symbol: string, date: string): Promise<PitAuditResponse> {
+  async getPitAudit(symbol: string, date: string, mode: PitAuditMode = "latest"): Promise<PitAuditResponse> {
     // Same 422s as api/pilots_api.py::get_validation_pit_audit (whose
     // `{error, message}` detail client.ts surfaces by its message).
     if (!/^[A-Z][A-Z0-9.-]{0,9}$/.test(symbol.trim().toUpperCase())) {
@@ -11752,7 +11806,10 @@ export const mockApi = {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`))) {
       throw new ApiError("date must be YYYY-MM-DD", 422);
     }
-    return delay(mockPitAudit(symbol, d));
+    if (mode !== "latest" && mode !== "as_of") {
+      throw new ApiError("mode must be latest or as_of", 422);
+    }
+    return delay(mockPitAudit(symbol, d, mode));
   },
 
   async getAgenticHoldings(): Promise<AgenticHoldingsResponse> {
