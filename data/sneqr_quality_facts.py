@@ -26,7 +26,7 @@ in the validation harness), not duplicated here.
 
 import logging
 import math
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pandas as pd
@@ -94,7 +94,7 @@ def _best_flow(facts: Mapping[str, Any], concepts: Sequence[str], as_of: date,
 
 
 def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]],
-                       as_of: date) -> Optional[List[float]]:
+                       as_of: date, min_period_end: Optional[str] = None) -> Optional[List[float]]:
     """One value per concept group, all over the SAME twelve-month period, or
     None.
 
@@ -105,15 +105,23 @@ def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]]
     twelve months are tried first; when their period ends differ (cash flow
     usually has no discrete quarters, so its TTM is the last 10-K), every
     group falls back to its latest 10-K annual total, and the result is
-    used only if those end on the same date too."""
+    used only if those end on the same date too.
+
+    ``min_period_end`` (ISO date, optional): a period ending before it is
+    too old to stand for "today" and counts as missing. The annual fallback
+    never ends later than the TTM, so a stale TTM means no answer."""
     for annual_only in (False, True):
         vals = [_best_flow(facts, g, as_of, annual_only) for g in groups]
         if all(v is not None for v in vals) and len({v.period_end for v in vals}) == 1:
+            period_end = vals[0].period_end
+            if min_period_end is not None and (not period_end or period_end < min_period_end):
+                continue
             return [float(v.value) for v in vals]
     return None
 
 
-def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date) -> Dict[str, float]:
+def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date, *,
+                              max_period_age_days: Optional[int] = None) -> Dict[str, float]:
     """``accrual_ratio`` / ``gross_profitability`` as they stood on ``as_of``.
 
     Point-in-time by the SEC ``filed`` date: every helper below reads only
@@ -123,23 +131,36 @@ def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date) -> Dict[str
     per filed date; the live per-cycle path
     (``data/sneqr_live_quality_facts.py``) calls it once, with the cycle's
     session date. NaN where a ratio's facts are missing (CONSTRAINT #4).
+
+    ``max_period_age_days`` (default None = no cap, the backfill/harness
+    behavior): when set, an ``Assets`` instant or a flow period that ended
+    more than that many days before ``as_of`` is treated as missing, so a
+    company that stopped filing yields NaN instead of years-old ratios. The
+    live path sets it (:data:`data.sneqr_live_quality_facts.LIVE_MAX_FACT_AGE_DAYS`).
     """
+    min_period_end: Optional[str] = None
+    if max_period_age_days is not None:
+        min_period_end = (as_of - timedelta(days=int(max_period_age_days))).isoformat()
+
     assets_v = edgar_latest_instant(facts, "Assets", as_of)
     assets = assets_v.value if assets_v is not None else None
+    if min_period_end is not None and assets_v is not None and (
+            not assets_v.period_end or assets_v.period_end < min_period_end):
+        assets = None
     has_assets = assets is not None and math.isfinite(assets) and assets != 0.0
 
     accrual_ratio = float("nan")
-    flows = _same_period_flows(facts, [_NET_INCOME, _OPERATING_CASH_FLOW], as_of)
+    flows = _same_period_flows(facts, [_NET_INCOME, _OPERATING_CASH_FLOW], as_of, min_period_end)
     if flows is not None and has_assets:
         net_income, cfo = flows
         accrual_ratio = -((net_income - cfo) / assets)
 
     gross_profit = None
-    gp = _same_period_flows(facts, [_GROSS_PROFIT], as_of)
+    gp = _same_period_flows(facts, [_GROSS_PROFIT], as_of, min_period_end)
     if gp is not None:
         gross_profit = gp[0]
     else:
-        rev_cost = _same_period_flows(facts, [_REVENUE, _COST_OF_REVENUE], as_of)
+        rev_cost = _same_period_flows(facts, [_REVENUE, _COST_OF_REVENUE], as_of, min_period_end)
         if rev_cost is not None:
             gross_profit = rev_cost[0] - rev_cost[1]
 
