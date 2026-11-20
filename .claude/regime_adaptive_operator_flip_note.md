@@ -53,8 +53,9 @@ Reset each flag to its default (caps 0, stop 0.0, calibration false) in the sett
 the runtime-flags store. The daemon re-reads runtime flags on its next wake when
 `RUNTIME_FLAGS_REFRESH_ENABLED` is on; otherwise restart it.
 
-## Known follow-up
+## Snapshot with the calibration flag on
 
-The snapshot's `hmm_risk_on_probability` shows the calibrated value when the flag is on (the raw
-value is only in the sidecar), and `hmm_data_as_of` does not yet use `calibrated_as_of`. Both need
-`pipeline/production_steps.py`, which another session owned this week.
+The snapshot's `hmm_risk_on_probability` shows the calibrated value when the flag is on. The raw
+P(bull) is published beside it as `hmm_raw_risk_on_probability`, and `hmm_data_as_of` is the
+calibrated session date (`calibrated_as_of`). Both keys appear only with the flag on. (This was the
+follow-up of PR #1227, done in the `hmm-raw-pbull-snapshot` PR.)

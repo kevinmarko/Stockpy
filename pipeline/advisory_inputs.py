@@ -583,7 +583,11 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
 
     The DTO's ``hmm_data_as_of`` is the trading date of the last SPY bar handed
     to the HMM (None when there was none) -- the reading's data as-of, which a
-    stale bars cache can leave days behind the wall clock.
+    stale bars cache can leave days behind the wall clock. With
+    ``HMM_REGIME_CALIBRATION_ENABLED`` it is instead the calibrated session
+    date (``calibrated_as_of``; None when unknown), and the DTO also carries
+    the raw P(bull) as ``hmm_raw_risk_on_probability``
+    (``macro_engine.hmm_calibration_dto_kwargs``).
 
     data_unavailable is set True on every branch that returns a fully or
     partially fabricated DTO (no FRED_API_KEY, an exception mid-construction,
@@ -609,7 +613,7 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
         )
 
     try:
-        from macro_engine import macro_killswitch_data_unavailable
+        from macro_engine import hmm_calibration_dto_kwargs, macro_killswitch_data_unavailable
 
         # Reuse ONE MacroEngine (and therefore one HMMRegimeDetector) across
         # every run_once() cycle within this process -- see get_macro_engine()
@@ -666,6 +670,9 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
                 logger.debug("SPY history for HMM unavailable: %s", spy_exc)
 
         hmm_data_as_of = _last_bar_date(spy_df)
+        # Read as compute_hmm_risk_on_probability reads it. Off: no extra DTO
+        # kwargs (the DTO is exactly as before).
+        hmm_calibration_enabled = bool(settings.HMM_REGIME_CALIBRATION_ENABLED)
         if persist:
             # The daemon path: exactly the call made before ``persist`` existed.
             hmm_result = me.compute_hmm_risk_on_probability(spy_df)
@@ -673,6 +680,14 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
             hmm_result = me.compute_hmm_risk_on_probability(spy_df, persist=False)
         hmm_prob = hmm_result["risk_on_probability"] if hmm_result else None
         hmm_state = hmm_result["regime_state_label"] if hmm_result else None
+        # Flag on: hmm_prob is the calibrated measure; keep the raw P(bull)
+        # beside it and date the reading by the calibrated session
+        # (calibrated_as_of), not the SPY last bar. Flag off: {}.
+        hmm_cal_kwargs = hmm_calibration_dto_kwargs(
+            hmm_result, calibration_enabled=hmm_calibration_enabled,
+        )
+        if hmm_cal_kwargs:
+            hmm_data_as_of = hmm_cal_kwargs.pop("hmm_data_as_of")
 
         # NOTE: SAHMREALTIME is never a key in macro_raw -- de.fetch_macro_raw()
         # only ever populates T10Y2Y/BAMLH0A0HYM2/UNRATE/VIXCLS (see
@@ -705,6 +720,7 @@ def build_macro_dto(*, persist: bool = True) -> MacroEconomicDTO:
             sahm_used_fallback=bool(sahm_used_fallback),
             hmm_data_as_of=hmm_data_as_of,
             macro_data_as_of=macro_data_as_of,
+            **hmm_cal_kwargs,
         )
         logger.info(
             "Macro DTO built — regime=%s  VIX=%.1f  HMM=%.2f  data_unavailable=%s  "
