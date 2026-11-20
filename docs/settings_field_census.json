@@ -2966,7 +2966,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 395,
+    "files_scanned": 396,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3004,8 +3004,8 @@
         "SIGNAL_WEIGHTS": 18,
         "FRED_API_KEY": 13,
         "DISABLED_SIGNAL_MODULES": 12,
+        "FORECAST_SKILL_WINDOW_DAYS": 12,
         "DEFAULT_TICKERS": 11,
-        "FORECAST_SKILL_WINDOW_DAYS": 11,
         "BARS_BACKFILL_DAYS": 9,
         "REGIME_SIGNAL_WEIGHTS": 9,
         "FORECAST_SKILL_MIN_OBS": 8,

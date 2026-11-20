@@ -164,6 +164,88 @@ class TestRunMonteCarlo:
         assert math.isclose(mean, expected_mean, rel_tol=1e-2)
 
 
+class TestMonteCarloMedianLedgerRow:
+    """2026-11 forecast-ledger honesty: the MEDIAN of the same Monte Carlo
+    simulation is recorded as the measurement-only ``monte_carlo_median``
+    ledger row; the published Monte Carlo forecast stays the MEAN."""
+
+    def test_return_median_appends_the_same_simulations_median(self, engine):
+        triple = engine.run_monte_carlo(100.0, 0.0003, 0.015, 30, simulations=5000, seed=7)
+        quad = engine.run_monte_carlo(100.0, 0.0003, 0.015, 30, simulations=5000, seed=7,
+                                      return_median=True)
+        assert len(triple) == 3 and len(quad) == 4
+        assert quad[:3] == triple  # mean/p5/p95 unchanged by the flag
+        # Same simulation: the lognormal median S0*exp(mu*T) sits below the mean.
+        assert quad[3] == pytest.approx(100.0 * np.exp(0.0003 * 30), rel=5e-3)
+        assert quad[3] < quad[0]
+
+    def test_return_median_failure_paths_keep_four_elements(self, engine):
+        assert engine.run_monte_carlo(100.0, 0.0003, 0.015, 0, return_median=True) == (100.0,) * 4
+        nan4 = engine.run_monte_carlo(100.0, float("nan"), 0.015, 30, return_median=True)
+        assert len(nan4) == 4 and all(math.isnan(v) for v in nan4)
+
+    def test_median_row_recorded_with_the_mean_and_publish_unchanged(self, monkeypatch):
+        """Every horizon whose monte_carlo row is recorded also records
+        monte_carlo_median (a different value: the median); and the
+        published Forecast_* values are byte-identical to an engine whose
+        run_monte_carlo never yields a median (the row is measurement only)."""
+        from forecasting.forecast_tracker import MODEL_MONTE_CARLO_MEDIAN
+        from settings import settings as _settings
+        monkeypatch.setattr(_settings, "FORECAST_MC_RANDOM_SEED", 11)
+        row = pd.Series({"sector": "Technology", "Symbol": "AAPL"})
+        history = _price_series(90, seed=21)
+        price = float(history.iloc[-1])
+
+        eng = ForecastingEngine()
+        tracker = mock.MagicMock()
+        tracker.get_skill_weights.return_value = {}
+        tracker.naive_gate_stats.return_value = {"by_horizon": {}, "reason": None}
+        eng._tracker = tracker
+        out = eng.generate_forecast(row, current_price=price, history_series=history)
+
+        recorded = [c.args[2] for c in tracker.record_forecasts.call_args_list]
+        assert len(recorded) == 4
+        for prices in recorded:
+            assert "monte_carlo" in prices
+            assert MODEL_MONTE_CARLO_MEDIAN in prices
+            assert prices[MODEL_MONTE_CARLO_MEDIAN] > 0
+            assert prices[MODEL_MONTE_CARLO_MEDIAN] != prices["monte_carlo"]
+
+        # Same engine inputs, but run_monte_carlo returns only the triple:
+        # no median row, and identical published values.
+        eng2 = ForecastingEngine()
+        tracker2 = mock.MagicMock()
+        tracker2.get_skill_weights.return_value = {}
+        tracker2.naive_gate_stats.return_value = {"by_horizon": {}, "reason": None}
+        eng2._tracker = tracker2
+        real = eng2.run_monte_carlo
+
+        def _triple_only(*a, **k):
+            k.pop("return_median", None)
+            return real(*a, **k)
+
+        monkeypatch.setattr(eng2, "run_monte_carlo", _triple_only)
+        out2 = eng2.generate_forecast(row, current_price=price, history_series=history)
+        for c in tracker2.record_forecasts.call_args_list:
+            assert MODEL_MONTE_CARLO_MEDIAN not in c.args[2]
+        for h in (10, 30, 60, 90):
+            assert out[f"Forecast_{h}"] == out2[f"Forecast_{h}"]
+        assert out["MC_Target"] == out2["MC_Target"]
+
+    def test_no_median_row_when_monte_carlo_is_rejected(self, engine):
+        """Thin history: Monte Carlo's own mean is NaN and is not recorded,
+        so neither is its median."""
+        from forecasting.forecast_tracker import MODEL_MONTE_CARLO_MEDIAN
+        tracker = mock.MagicMock()
+        tracker.get_skill_weights.return_value = {}
+        engine._tracker = tracker
+        row = pd.Series({"sector": "Technology", "Symbol": "NEWIPO"})
+        history = pd.Series([42.0], index=pd.date_range("2026-01-01", periods=1, freq="B"))
+        engine.generate_forecast(row, current_price=42.0, history_series=history)
+        for c in tracker.record_forecasts.call_args_list:
+            assert MODEL_MONTE_CARLO_MEDIAN not in c.args[2]
+
+
 # ============================================================================
 # run_arima
 # ============================================================================

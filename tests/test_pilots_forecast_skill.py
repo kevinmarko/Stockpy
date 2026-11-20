@@ -265,3 +265,64 @@ class TestSkillWeightsUseLiveBlendWindow:
         monkeypatch.setattr("forecasting.forecast_tracker.ForecastTracker", _FakeTracker)
         forecast_skill.forecast_skill_view("AAPL", 30)
         assert seen == {"window_days": 222, "min_obs": 17}
+
+
+# ---------------------------------------------------------------------------
+# 2026-11 forecast-ledger honesty: matched-subset skill, sub-$1 origin rows
+# ---------------------------------------------------------------------------
+
+import math  # noqa: E402
+
+
+def _seed_day(db: str, symbol: str, days_back: int, prices: dict, actual: float) -> None:
+    """One cycle's rows (all models share forecast_ts) matured at ``actual``."""
+    writer = ForecastTracker(db_path=db)
+    ts = datetime.now(timezone.utc) - pd.offsets.BDay(days_back)
+    writer.record_forecasts(symbol, 30, dict(prices), ts)
+    writer.update_actuals(symbol, 30, actual, datetime.now(timezone.utc))
+
+
+class TestMatchedSkill:
+    def test_empty_view_has_an_empty_matched_block(self):
+        result = forecast_skill.forecast_skill_view("", horizon_days=30)
+        assert result["matched_skill"]["models"] == []
+        assert result["matched_skill"]["n_common_days"] == 0
+
+    def test_models_compared_on_the_same_days_best_first(self, tmp_path, monkeypatch):
+        db = str(tmp_path / "m.db")
+        for back in (40, 41, 42):
+            _seed_day(db, "AAPL", back, {MODEL_ARIMA: 104.0, MODEL_MONTE_CARLO: 101.0,
+                                         "naive": 110.0}, actual=100.0)
+        # an ARIMA-only day: present in ARIMA's own stats, not in the match
+        _seed_day(db, "AAPL", 43, {MODEL_ARIMA: 150.0, "naive": 110.0}, actual=100.0)
+        _point_at(monkeypatch, db)
+
+        m = forecast_skill.forecast_skill_view("AAPL", horizon_days=30)["matched_skill"]
+        assert m["n_common_days"] == 3
+        assert [r["model_name"] for r in m["models"]] == [MODEL_MONTE_CARLO, MODEL_ARIMA]
+        assert all(r["n"] == 3 for r in m["models"])
+        assert m["models"][0]["median_abs_log_error"] == pytest.approx(abs(math.log(1.01)))
+
+    def test_sub_dollar_origin_rows_excluded_from_every_number(self, tmp_path, monkeypatch):
+        db = str(tmp_path / "s.db")
+        _seed_day(db, "PENY", 40, {MODEL_ARIMA: 0.6, "naive": 0.5}, actual=0.2)
+        _point_at(monkeypatch, db)
+        result = forecast_skill.forecast_skill_view("PENY", horizon_days=30)
+        assert result["error_by_model"] == []
+        assert result["skill_weights"] == {}
+        assert result["pending"] == 0 and result["completed"] == 0
+        assert result["matched_skill"]["models"] == []
+        assert result["reliability_curve"] == []
+
+    def test_matched_failure_alone_degrades_honestly(self, tmp_path, monkeypatch):
+        db = str(tmp_path / "f.db")
+        _seed_completed(db, "AAPL", 30, MODEL_ARIMA, forecast_price=100.0, actual_price=110.0)
+        _point_at(monkeypatch, db)
+
+        def _boom(self, *a, **k):
+            raise RuntimeError("matched read failed")
+
+        monkeypatch.setattr(ForecastTracker, "matched_skill_vs_naive", _boom)
+        result = forecast_skill.forecast_skill_view("AAPL", horizon_days=30)
+        assert result["matched_skill"]["reason"] == "error"
+        assert result["error_by_model"]  # the rest of the view is unaffected

@@ -575,6 +575,17 @@ def _forecast_day_expr(conn) -> str:
     return "forecast_day" if "forecast_day" in cols else "NULL AS forecast_day"
 
 
+def _scorable_expr(conn) -> str:
+    """``forecasting.forecast_tracker.scorable_rows_sql`` for this ledger:
+    a ``" AND ..."`` predicate that drops rows marked ``unscorable_reason``
+    or with a sub-$1 ``origin_price`` (2026-11, forecast-ledger honesty), or
+    ``""`` on a ledger the tracker has not migrated yet. Fixed SQL text,
+    never user data."""
+    from forecasting.forecast_tracker import ledger_columns, scorable_rows_sql
+
+    return scorable_rows_sql(ledger_columns(conn))
+
+
 def _portfolio_forecast_stats(
     db_path: str, horizon_days: int, window_days: int, min_obs: int
 ) -> Dict[str, Any]:
@@ -609,23 +620,24 @@ def _portfolio_forecast_stats(
     ).isoformat()
     conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
     try:
+        scorable = _scorable_expr(conn)
         skill_rows = conn.execute(
             f"""SELECT id, symbol, model_name, forecast_ts, {_forecast_day_expr(conn)}, squared_error
                FROM forecast_errors
                WHERE horizon_days   = ?
                  AND actual_price   IS NOT NULL
                  AND squared_error  IS NOT NULL
-                 AND forecast_ts    >= ?""",  # nosec B608 -- only the fixed _forecast_day_expr column text is interpolated
+                 AND forecast_ts    >= ?{scorable}""",  # nosec B608 -- only fixed column/predicate text is interpolated
             (horizon_days, skill_since_iso),
         ).fetchall()
         pending_row = conn.execute(
-            """SELECT COUNT(*) FROM forecast_errors
-               WHERE horizon_days = ? AND actual_price IS NULL""",
+            f"""SELECT COUNT(*) FROM forecast_errors
+               WHERE horizon_days = ? AND actual_price IS NULL{scorable}""",  # nosec B608
             (horizon_days,),
         ).fetchone()
         completed_row = conn.execute(
-            """SELECT COUNT(*) FROM forecast_errors
-               WHERE horizon_days = ? AND actual_price IS NOT NULL AND forecast_ts >= ?""",
+            f"""SELECT COUNT(*) FROM forecast_errors
+               WHERE horizon_days = ? AND actual_price IS NOT NULL AND forecast_ts >= ?{scorable}""",  # nosec B608
             (horizon_days, since_iso),
         ).fetchone()
     finally:
@@ -798,6 +810,7 @@ def _forecast_stats_by_symbol(
             datetime.now(timezone.utc)
             - _timedelta(days=effective_lookback_days(window_days, horizon_days, min_obs))
         ).isoformat()
+        scorable = _scorable_expr(conn)
         skill_rows = conn.execute(
             f"""SELECT id, symbol, model_name, forecast_ts, {_forecast_day_expr(conn)}, squared_error
                 FROM forecast_errors
@@ -805,20 +818,20 @@ def _forecast_stats_by_symbol(
                   AND actual_price  IS NOT NULL
                   AND squared_error IS NOT NULL
                   AND forecast_ts   >= ?
-                  AND symbol IN ({placeholders})""",  # nosec B608
+                  AND symbol IN ({placeholders}){scorable}""",  # nosec B608
             (horizon_days, skill_since_iso, *symbols),
         ).fetchall()
         pending_rows = conn.execute(
             f"""SELECT symbol, COUNT(*) FROM forecast_errors
                 WHERE horizon_days = ? AND actual_price IS NULL
-                  AND symbol IN ({placeholders})
+                  AND symbol IN ({placeholders}){scorable}
                 GROUP BY symbol""",  # nosec B608
             (horizon_days, *symbols),
         ).fetchall()
         completed_rows = conn.execute(
             f"""SELECT symbol, COUNT(*) FROM forecast_errors
                 WHERE horizon_days = ? AND actual_price IS NOT NULL AND forecast_ts >= ?
-                  AND symbol IN ({placeholders})
+                  AND symbol IN ({placeholders}){scorable}
                 GROUP BY symbol""",  # nosec B608
             (horizon_days, since_iso, *symbols),
         ).fetchall()
@@ -957,7 +970,7 @@ def _forecast_decay_stats_by_symbol(
                     WHERE horizon_days = ?
                       AND actual_price IS NOT NULL
                       AND forecast_ts  >= ?
-                      AND symbol IN ({placeholders})
+                      AND symbol IN ({placeholders}){_scorable_expr(conn)}
                     GROUP BY symbol, half""",  # nosec B608
                 (mid_iso, horizon_days, since_iso, *symbols),
             ).fetchall()
@@ -1073,7 +1086,7 @@ def _forecast_coverage_stats_by_symbol(
                   AND forecast_lower  IS NOT NULL
                   AND forecast_upper  IS NOT NULL
                   AND forecast_ts     >= ?
-                  AND symbol IN ({placeholders})""",  # nosec B608
+                  AND symbol IN ({placeholders}){_scorable_expr(conn)}""",  # nosec B608
             (horizon_days, model_name, since_iso, *symbols),
         ).fetchall()
     finally:
