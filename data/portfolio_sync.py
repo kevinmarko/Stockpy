@@ -4,8 +4,7 @@ data/portfolio_sync.py
 Task 1.4 — Portfolio & Watchlist Synchronization Engine.
 
 Single-purpose module that takes the **union** of (a) every active Robinhood
-holding and (b) every user-defined Robinhood watchlist + plain-text watchlist
-files, and reconciles it against the platform's market-data feeds
+holding and (b) every plain-text watchlist file, and reconciles it against the platform's market-data feeds
 (``data.market_data`` → FMP/yfinance quotes/bars + Yahoo/FMP fundamentals).
 
 Why this exists
@@ -37,7 +36,7 @@ Public API
     ``symbols`` (dict[str, SymbolStatus]), ``generated_at`` UTC timestamp, and
     a ``to_dict()`` round-trip for JSON cache persistence.
 
-- :func:`build_sync_report(snapshot, *, client=None, watchlist_files=None,
+- :func:`build_sync_report(snapshot, *, watchlist_files=None,
   forecast_symbols=None, probe_market=True)` — compose a complete report.
   Market probing is delegated to ``data.market_data.get_provider()`` and is
   wrapped per-symbol so one bad symbol never aborts the run.
@@ -58,6 +57,13 @@ CONSTRAINTS honoured
 * Source-of-truth separation (CONSTRAINT #4): Robinhood is the source of truth
   for holdings & cost basis; market data is the source of truth for prices.
   Cost-basis deltas combine the two but never overwrite either.
+
+Robinhood "Lists" are not read. The old ``client`` argument folded them in
+through ``data.robinhood_client``, but nothing in production ever passed a
+client, and that module's login only worked inside the isolated login worker.
+The module was removed in 2026-11; the plain-text watchlist helpers it held
+(``_sanitize_tickers``, ``_file_tickers``, ``_watchlist_files_from_env``) live
+here now.
 """
 
 from __future__ import annotations
@@ -96,6 +102,54 @@ _CACHE_PATH: Path = settings.LOCAL_DATA_ROOT / "robinhood_cache" / "sync_report.
 # expires, so persisting a retained symbol there would silently convert a
 # bounded retention window into forever.
 CLOSED_RECENT_LIST_KEY = "closed:recent"
+
+
+# ---------------------------------------------------------------------------
+# Plain-text watchlist helpers (moved from data/robinhood_client.py, 2026-11)
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_tickers(raw: Iterable[object]) -> List[str]:
+    """Uppercase, strip, dedupe, sort an iterable of ticker-like values.
+
+    Non-string entries and ``#``-prefixed entries are dropped. Order is
+    deterministic (sorted) so callers can diff runs.
+    """
+    out: set = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        sym = item.strip().upper()
+        if sym and not sym.startswith("#"):
+            out.add(sym)
+    return sorted(out)
+
+
+def _file_tickers(path: Path) -> List[str]:
+    """Read tickers from a plain-text file (one per line, '#' = comment).
+
+    A missing or unreadable file yields ``[]`` (logged), never an exception.
+    """
+    if not path.exists():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not read watchlist file %s: %s", path, exc)
+        return []
+    return _sanitize_tickers(lines)
+
+
+def _watchlist_files_from_env() -> List[Path]:
+    """Parse ``settings.SYNC_WATCHLIST_FILES`` (colon-separated) into Paths.
+
+    Read via the ``settings`` singleton, not ``os.environ``: pydantic-settings
+    loads ``.env`` into Settings only. Missing files are not validated here.
+    """
+    raw = (settings.SYNC_WATCHLIST_FILES or "").strip()
+    if not raw:
+        return []
+    return [Path(p.strip()).expanduser() for p in raw.split(":") if p.strip()]
 
 
 # ---------------------------------------------------------------------------
@@ -489,7 +543,6 @@ def _watchlists_to_symbol_map(
 def build_sync_report(
     snapshot: Optional[Any],
     *,
-    client: Optional[Any] = None,
     watchlist_files: Optional[Iterable[Path]] = None,
     forecast_symbols: Optional[Iterable[str]] = None,
     probe_market: bool = True,
@@ -506,14 +559,10 @@ def build_sync_report(
         ``quantity``, ``average_cost``, ``current_price``, ``market_value``,
         ``unrealized_pl``).  ``None`` is tolerated — we proceed with an empty
         holdings set.
-    client:
-        Optional :class:`data.robinhood_client.RobinhoodClient` (authenticated).
-        When provided, every Robinhood watchlist is also folded into the
-        universe; otherwise only holdings + file-backed lists contribute.
     watchlist_files:
         Iterable of plain-text watchlist file paths (one ticker per line).
-        Combined with the ``SYNC_WATCHLIST_FILES`` env var that is read by
-        :func:`data.robinhood_client.discover_universe`.
+        Combined with the ``SYNC_WATCHLIST_FILES`` setting (read via
+        :func:`_watchlist_files_from_env`).
     forecast_symbols:
         Iterable of symbols for which a forecast (``Forecast_30`` or
         equivalent) is known to exist in the latest pipeline run.  The GUI
@@ -550,20 +599,10 @@ def build_sync_report(
     if snapshot is not None and hasattr(snapshot, "positions"):
         positions_map = dict(getattr(snapshot, "positions") or {})
 
-    # ----- watchlists (Robinhood + file) -----
+    # ----- watchlists (file-backed) -----
+    # Each file is folded in as a synthetic list named "file:<name>" so the GUI
+    # can attribute its entries to a source.
     watchlists: Dict[str, List[str]] = {}
-    if client is not None:
-        try:
-            from data.robinhood_client import discover_watchlists
-
-            watchlists = {k: list(v) for k, v in discover_watchlists(client).items()}
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("discover_watchlists failed: %s", exc)
-
-    # File-backed watchlists are folded in as a synthetic list named "file:<path>"
-    # so the GUI can attribute their entries to a source.
-    from data.robinhood_client import _file_tickers, _watchlist_files_from_env
-
     file_paths: List[Path] = list(_watchlist_files_from_env())
     if watchlist_files:
         file_paths.extend(Path(p) for p in watchlist_files)
@@ -987,11 +1026,8 @@ def resolve_universe(
     headless invocation (CONSTRAINT #6 — never raises, never blocks on stdin):
 
     * It reads the Robinhood account via
-      :func:`data.robinhood_portfolio.fetch_account_snapshot` (TOTP-based,
-      three-tier DB→JSON→live cache) — NOT
-      :func:`data.robinhood_client.discover_universe`, whose holdings path
-      requires an interactive ``login()`` that prompts for MFA on stdin and
-      would hang a cron job forever.
+      :func:`data.robinhood_portfolio.fetch_account_snapshot` (three-tier
+      DB→JSON→live cache), never an interactive login.
     * The snapshot fetch is wrapped in try/except → ``None`` on any failure.
     * :func:`build_sync_report` is called with ``probe_market=False`` so it does
       zero per-symbol market I/O (a market probe inside a universe-resolve is
@@ -1027,8 +1063,6 @@ def resolve_universe(
     subtracted, and the lookup fails OPEN: any exception leaves ``tracked``
     untouched and only logs a warning (CONSTRAINT #6).
     """
-    from data.robinhood_client import _sanitize_tickers
-
     normalized = (spec or "").strip().lower()
     if normalized not in ("", "all"):
         # Explicit list — no snapshot, no network, no DB.
@@ -1105,7 +1139,6 @@ def resolve_universe(
 async def async_sync_now(
     snapshot: Optional[Any],
     *,
-    client: Optional[Any] = None,
     watchlist_files: Optional[Iterable[Path]] = None,
     forecast_symbols: Optional[Iterable[str]] = None,
     persist_default_tickers: bool = True,
@@ -1129,7 +1162,6 @@ async def async_sync_now(
         None,
         lambda: build_sync_report(
             snapshot,
-            client=client,
             watchlist_files=watchlist_files,
             forecast_symbols=forecast_symbols,
             probe_market=probe_market,

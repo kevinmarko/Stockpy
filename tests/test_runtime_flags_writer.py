@@ -261,13 +261,14 @@ class TestSecretRefusal:
     def test_the_secret_gate_runs_before_the_field_existence_gate(
         self, store: Path, live: Settings
     ):
-        """38 of the 40 SECRET_KEYS are real ``Settings`` fields. If the field
-        check ran first this test would still pass by accident for a
-        non-field name, so it deliberately uses one that IS a field: the
-        refusal has to be attributable to secrecy."""
-        assert "ROBINHOOD_PASSWORD" in Settings.model_fields
+        """Most SECRET_KEYS are real ``Settings`` fields (the rest are retired
+        keys kept only so an old .env value stays masked). If the field check
+        ran first this test would still pass by accident for a non-field name,
+        so it deliberately uses one that IS a field: the refusal has to be
+        attributable to secrecy."""
+        assert "RH_PASSWORD" in Settings.model_fields
         result = writer.write_override(
-            "ROBINHOOD_PASSWORD", self.SENTINEL, path=store
+            "RH_PASSWORD", self.SENTINEL, path=store
         )
         assert "secret" in result.reason
         assert "not a Settings field" not in result.reason
@@ -278,7 +279,7 @@ class TestSecretRefusal:
     def test_every_secret_settings_field_is_refused(
         self, key: str, store: Path, live: Settings
     ):
-        """All 38, so a newly added credential is covered automatically."""
+        """Every one, so a newly added credential is covered automatically."""
         result = writer.write_override(key, "x", path=store)
         assert result.ok is False
         assert result.applies == writer.APPLIES_REFUSED
