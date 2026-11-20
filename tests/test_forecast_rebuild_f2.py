@@ -424,10 +424,20 @@ class TestRealizedSigmaFallback:
     @pytest.mark.parametrize("closes", [
         None, [], [10.0], [10.0] * 30,                      # nothing / degenerate (flat)
         list(np.linspace(10, 11, 20)),                       # 19 returns < 20
-        [10.0, -1.0] + list(np.linspace(10, 11, 40)),        # non-positive close
+        [10.0, -1.0, 0.0, float("nan")] + list(np.linspace(10, 11, 18)),  # 17 valid returns left
     ])
     def test_unmeasurable_is_none_never_invented(self, closes):
         assert forecasting_engine.realized_daily_log_sigma(closes) is None
+
+    def test_bad_bars_are_dropped_not_fail_open(self):
+        """One non-positive / non-finite close no longer switches the clamp
+        off: it is dropped and its neighbours form one multi-day return."""
+        closes = _price_series(n=120).to_numpy()
+        dirty = closes.copy()
+        dirty[50], dirty[80] = -1.0, float("nan")
+        clean = np.delete(closes, [50, 80])
+        expected = float(np.std(np.diff(np.log(clean)), ddof=1))
+        assert forecasting_engine.realized_daily_log_sigma(dirty) == pytest.approx(expected, rel=1e-12)
 
     def test_rejects_an_outlier_when_garch_sigma_is_none(self):
         """apply_forecast_guards with the realized sigma drops a blown-up

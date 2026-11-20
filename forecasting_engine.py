@@ -142,26 +142,44 @@ REALIZED_SIGMA_MIN_RETURNS = 20
 def realized_daily_log_sigma(
     closes: Optional[Union[pd.Series, np.ndarray, Sequence[float]]],
     min_returns: int = REALIZED_SIGMA_MIN_RETURNS,
+    *,
+    origin: Optional[Union[int, pd.Timestamp]] = None,
 ) -> Optional[float]:
-    """Sample standard deviation of daily log returns over ``closes``.
+    """Sample standard deviation of daily log returns over ``closes`` up to
+    and including the forecast ``origin``.
 
     The F2 clamp's fallback scale when no GARCH sigma exists (forecasting
-    rebuild F2 guard hole, 2026-11): the caller passes ONLY the bars the
-    models were fit on (everything up to and including the forecast origin),
-    so it is lookahead-free by construction. Returns ``None`` -- never an
-    invented sigma (CONSTRAINT #4) -- when there are fewer than
-    ``min_returns`` finite returns, a close is non-positive, or the std is
-    degenerate (``< 1e-12``, the repo's degenerate-std guard). Pure function,
-    never raises.
+    rebuild F2 guard hole, 2026-11). ``origin`` is the last bar that may be
+    used: an integer position, or a timestamp label when ``closes`` is a
+    ``pd.Series`` (``closes.loc[:origin]``). Every bar after it is ignored,
+    so the result is lookahead-free even when later bars are passed
+    (``tests/test_forecasting_lookahead.py`` perturbs exactly those).
+    ``origin=None`` means the last bar of ``closes`` is the origin, which is
+    how ``generate_forecast`` calls it (its fit history ends at the origin by
+    definition). Non-finite and non-positive
+    closes are DROPPED (one bad bar must not switch the clamp off -- that
+    would fail open); the bars either side of a dropped one then form a
+    single multi-day return, which slightly overstates that one return's
+    daily variance (a wider, i.e. more permissive, clamp band for it), never
+    a fabricated value. Returns ``None`` -- never an invented sigma
+    (CONSTRAINT #4) -- only when fewer than ``min_returns`` valid log
+    returns remain or the std is degenerate (``< 1e-12``, the repo's
+    degenerate-std guard). Pure function, never raises.
     """
     try:
         if closes is None:
             return None
+        if origin is not None:
+            if isinstance(closes, pd.Series) and not isinstance(origin, (int, np.integer)):
+                closes = closes.loc[:origin]
+            else:
+                values = closes.to_numpy() if isinstance(closes, pd.Series) else closes
+                closes = np.asarray(values, dtype=float)[: int(origin) + 1]
         arr = np.asarray(closes, dtype=float)
         if arr.ndim != 1 or arr.size < 2:
             return None
-        arr = arr[np.isfinite(arr)]
-        if arr.size < 2 or np.any(arr <= 0):
+        arr = arr[np.isfinite(arr) & (arr > 0)]
+        if arr.size < 2:
             return None
         rets = np.diff(np.log(arr))
         rets = rets[np.isfinite(rets)]
@@ -2011,7 +2029,12 @@ class ForecastingEngine:
                     _sigma_closes = history_df['Close'].to_numpy(dtype=float)
                 else:
                     _sigma_closes = None
-                realized_sigma = realized_daily_log_sigma(_sigma_closes)
+                # origin = the last bar of the fit history (explicit, so the
+                # lookahead contract is visible at the call site).
+                realized_sigma = realized_daily_log_sigma(
+                    _sigma_closes,
+                    origin=(len(_sigma_closes) - 1) if _sigma_closes is not None else None,
+                )
                 if realized_sigma is not None:
                     clamp_sigma_by_horizon = {h: realized_sigma for h in needed_horizons}
                     self._bump_guard_stat("sigma_realized_fallback")
