@@ -8,6 +8,6 @@
 - [x] Dashboard ASVI NaN for stale or unknown-age series
 - [x] Tests: store, scheduler (pure plus 3-day simulation, shown to fail under the old rule), daemon pass, dashboard ASVI
 - [x] Docs: new known-issue write-up, README index, 2026-10 write-up "Still open", signal doc
-- [ ] `make local-ci` green; table in the PR
+- [x] `make local-ci` run; table in the PR (1 failure also on main, documented)
 - [ ] Operator: restart daemon; optionally set `GOOGLE_TRENDS_MAX_TERMS_PER_PASS=5`
 - [ ] About 1 week later: re-run the verification query

@@ -642,7 +642,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:80",
+        "site": "data/trends_store.py:93",
         "via": []
       },
       {
@@ -842,7 +842,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:84",
+        "site": "data/trends_store.py:97",
         "via": []
       },
       {
@@ -851,7 +851,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:86",
+        "site": "data/trends_store.py:99",
         "via": []
       },
       {
@@ -1105,7 +1105,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:84",
+        "site": "data/trends_store.py:97",
         "via": []
       },
       {
@@ -1114,7 +1114,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:86",
+        "site": "data/trends_store.py:99",
         "via": []
       },
       {
@@ -1995,7 +1995,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/trends_store.py:84",
+        "site": "data/trends_store.py:97",
         "via": []
       },
       {
@@ -2069,7 +2069,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6649",
+        "site": "investyo_mcp_server.py:6666",
         "via": []
       }
     ],
@@ -2089,7 +2089,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6594",
+        "site": "investyo_mcp_server.py:6611",
         "via": []
       }
     ],
@@ -2129,7 +2129,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6602",
+        "site": "investyo_mcp_server.py:6619",
         "via": []
       }
     ],
