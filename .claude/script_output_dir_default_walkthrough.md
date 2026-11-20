@@ -34,16 +34,34 @@ Callers passing a path explicitly are unchanged. `scripts/step5_4_verify_cycle.p
 (`make verify`) passes `settings.OUTPUT_DIR` itself; only its stale docstring changed.
 
 ## Manifest
-`python scripts/build_command_manifest.py` was rerun. The diff is the two `--output-dir`
-help strings and defaults, plus `generated_at`. The default is still an absolute,
-machine-specific path (this time `/root/.stockpy_local/output` from the build container
-instead of `/Users/kevinlee/.../output`). The machine-independent path-token work
-(`cli_introspect/path_tokens.py`, branch `fix-command-manifest-machine-paths`) is not
-on `origin/main` and the branch is not on the remote. Neither
-`tests/test_command_manifest_freshness.py::test_manifest_path_tokens_are_ones_the_reader_can_expand`
-nor `tests/test_pilots_commands.py::test_committed_manifest_output_dir_defaults_are_served_as_real_paths`
-exists yet. Once that work lands, regenerating should turn these two defaults into
-`"<OUTPUT_DIR>"`; those tests' assertions need updating then.
+After #1239 (`cli_introspect/path_tokens.py`) merged, `main` was merged in and
+`python scripts/build_command_manifest.py` rerun. Both `--output-dir` defaults now record
+`"<OUTPUT_DIR>"`, not a machine path. The Pilots `GET /commands` reader expands that token
+to the server's own `settings.OUTPUT_DIR`. Two of #1239's assertions were updated to
+match:
+- `tests/test_command_manifest_freshness.py::test_manifest_path_tokens_are_ones_the_reader_can_expand`
+  now expects `<OUTPUT_DIR>` instead of `<REPO_ROOT>/output`;
+- `tests/test_pilots_commands.py::test_committed_manifest_output_dir_defaults_are_served_as_real_paths`
+  now expects `settings.OUTPUT_DIR` and explicitly not `<repo>/output`.
+
+Regenerated alongside: zsh completion (help strings), the settings census
+(`settings.KEY` reads 798 → 800) and liveness (`attr` 890 → 892), from the two new
+`settings.OUTPUT_DIR` reads.
+
+## Fallback
+If `settings` cannot be imported, both scripts log a WARNING and fall back to
+`<repo>/output`, their old default. That fallback is anchored to the repo, never
+CWD-relative, because cron's working directory isn't guaranteed. `shared/dead_letter.py` logs its
+fallback at debug because it resolves at import time; an operator CLI resolves once per run,
+and a silent fallback would hide a broken `.env` behind an empty report. Both points
+came from review.
+
+## Callers
+- `deploy/crontab.txt` runs `daily_briefing.py` with no args: it now reads `OUTPUT_DIR`.
+- The webapp Report Library "Generate today's briefing" button sends `args: []`: it now writes
+  where the list beside it reads, which is a third symptom fixed.
+- `pilots/readiness.py` uses only `compute_gate_status` and is unaffected.
+- `scripts/step5_4_verify_cycle.py` passes the path explicitly and is unaffected.
 
 ## Tests
 - `tests/test_daily_briefing.py` (new; the name the PostToolUse hook maps the script to).
