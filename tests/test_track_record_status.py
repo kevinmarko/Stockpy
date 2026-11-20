@@ -236,6 +236,9 @@ class TestDefaultOutputDir:
         assert trs.main(["--json"]) == 0
         assert json.loads(capsys.readouterr().out)["calibration_history_rows"] == 3
 
-    def test_falls_back_to_cwd_output_when_settings_cannot_import(self, monkeypatch):
+    def test_falls_back_to_cwd_output_when_settings_cannot_import(self, monkeypatch, caplog):
         monkeypatch.setitem(sys.modules, "settings", None)
-        assert trs._resolve_default_output_dir() == Path("./output")
+        with caplog.at_level("WARNING"):
+            assert trs._resolve_default_output_dir() == Path("./output")
+        # The fallback is loud: a broken settings import must not pass silently.
+        assert any(r.levelname == "WARNING" and "./output" in r.getMessage() for r in caplog.records)

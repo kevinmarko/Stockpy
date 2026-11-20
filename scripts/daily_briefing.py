@@ -76,7 +76,13 @@ def _resolve_default_output_dir() -> Path:
 
         return Path(settings.OUTPUT_DIR)
     except Exception as exc:
-        logger.debug("daily_briefing: settings.OUTPUT_DIR unavailable (%s); using ./output", exc)
+        # WARNING, not debug (shared/dead_letter.py uses debug because it resolves at
+        # import time): an operator CLI that silently swaps in ./output would hide a
+        # broken settings/.env behind an empty report.
+        logger.warning(
+            "daily_briefing: settings.OUTPUT_DIR unavailable (%s: %s); falling back to ./output -- "
+            "pass --output-dir or fix settings", type(exc).__name__, exc,
+        )
         return Path("./output")
 
 
