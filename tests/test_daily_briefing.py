@@ -45,13 +45,13 @@ class TestDefaultOutputDir:
         _patch_output_dir(monkeypatch, tmp_path)
         assert db._resolve_default_output_dir() == tmp_path
 
-    def test_falls_back_to_cwd_output_when_settings_cannot_import(self, monkeypatch, caplog):
+    def test_falls_back_to_repo_output_when_settings_cannot_import(self, monkeypatch, caplog):
         # ``sys.modules[name] = None`` makes ``import name`` raise ImportError.
         monkeypatch.setitem(sys.modules, "settings", None)
         with caplog.at_level("WARNING"):
-            assert db._resolve_default_output_dir() == Path("./output")
+            assert db._resolve_default_output_dir() == _REPO_OUTPUT
         # The fallback is loud: a broken settings import must not pass silently.
-        assert any(r.levelname == "WARNING" and "./output" in r.getMessage() for r in caplog.records)
+        assert any(r.levelname == "WARNING" and str(_REPO_OUTPUT) in r.getMessage() for r in caplog.records)
 
 
 class TestNoArgumentCallsUseOutputDir:

@@ -22,7 +22,8 @@ pattern:
 - it imports `settings` lazily, so the module stays import-light (`pilots/readiness.py`
   imports `track_record_status` inside the API process);
 - it returns `Path(settings.OUTPUT_DIR)`, resolved at call time;
-- if `settings` cannot be imported it falls back to CWD-relative `./output`;
+- if `settings` cannot be imported it falls back to `<repo>/output` (the old default;
+  repo-anchored, never CWD-relative) and logs a WARNING;
 - it never raises.
 
 Library functions take `output_dir: Optional[Path] = None` and resolve the default when

@@ -82,7 +82,8 @@ logger = logging.getLogger(__name__)
 # the repo's ``output/`` (which a LOCAL_DATA_ROOT install never writes -- the
 # shared/dead_letter.py bug class, fixed there in #1231). ``settings`` is
 # imported lazily so this module stays import-light; if it cannot be imported
-# the fallback is CWD-relative ``./output`` (shared/dead_letter.py's). Never raises.
+# the fallback is ``<repo>/output`` (this script's old default; anchored to the
+# repo, never CWD-relative, since cron's CWD is not guaranteed). Never raises.
 # ---------------------------------------------------------------------------
 def _resolve_default_output_dir() -> Path:
     """Return ``settings.OUTPUT_DIR`` (the directory the pipeline writes)."""
@@ -92,13 +93,13 @@ def _resolve_default_output_dir() -> Path:
         return Path(settings.OUTPUT_DIR)
     except Exception as exc:
         # WARNING, not debug (shared/dead_letter.py uses debug because it resolves at
-        # import time): an operator CLI that silently swaps in ./output would hide a
+        # import time): an operator CLI that silently swaps in <repo>/output would hide a
         # broken settings/.env behind an empty report.
         logger.warning(
-            "track_record_status: settings.OUTPUT_DIR unavailable (%s: %s); falling back to ./output -- "
-            "pass --output-dir or fix settings", type(exc).__name__, exc,
+            "track_record_status: settings.OUTPUT_DIR unavailable (%s: %s); falling back to %s -- "
+            "pass --output-dir or fix settings", type(exc).__name__, exc, _REPO_ROOT / "output",
         )
-        return Path("./output")
+        return _REPO_ROOT / "output"
 
 # The go-live gate — must match scripts/preflight_check.check_paper_trading_duration.
 GO_LIVE_GATE_DAYS = 90
