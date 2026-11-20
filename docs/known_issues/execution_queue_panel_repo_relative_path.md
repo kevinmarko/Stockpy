@@ -132,6 +132,18 @@ resolution) — same bug class, different artifact (the pipeline dead-letter
 report, not the execution queue), flagged separately rather than fixed
 inline here to keep this PR scoped to the reported issue.
 
+**Update 2026-11-20: fixed.** `shared/dead_letter.py` now resolves
+`settings.OUTPUT_DIR / "dead_letter.json"` (the file
+`pipeline/production_steps.py` writes) through `_resolve_dead_letter_path()`.
+`read_dead_letter()` with no argument resolves it at call time, so it follows
+`OUTPUT_DIR`. Its only production caller (`scripts/daily_briefing.py`) already
+passed an explicit `OUTPUT_DIR` path, so no live reader was wrong. The
+no-argument default (used by the Gravity suite's dead-letter check and any
+future caller) was. The old test pinned only the path's last two parts,
+`output/dead_letter.json`, which the buggy path also matched; the new tests in
+`tests/test_dead_letter.py` pin the full writer path and a no-argument read of
+a file in `OUTPUT_DIR`, and both fail on the old code.
+
 ## Related
 
 - CLAUDE.md's `settings.LOCAL_DATA_ROOT` bullet — the migration this

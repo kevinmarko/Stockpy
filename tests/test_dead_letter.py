@@ -154,10 +154,32 @@ class TestReadDeadLetter:
         assert report.run_id == "RUN-123"
         assert "2026" in report.generated_at
 
-    def test_default_path_constant(self) -> None:
-        """DEAD_LETTER_PATH should point to output/dead_letter.json under the repo root."""
-        assert DEAD_LETTER_PATH.name == "dead_letter.json"
-        assert DEAD_LETTER_PATH.parent.name == "output"
+    def test_default_path_is_the_writers_output_dir(self) -> None:
+        """The pipeline writes ``settings.OUTPUT_DIR / "dead_letter.json"``
+        (pipeline/production_steps.py); the default must be that file, never a
+        repo-relative ``output/`` the writer never touches."""
+        from settings import settings
+
+        assert DEAD_LETTER_PATH == Path(settings.OUTPUT_DIR) / "dead_letter.json"
+        repo_output = Path(__file__).resolve().parent.parent / "output"
+        assert DEAD_LETTER_PATH.parent != repo_output
+
+    def test_default_read_finds_the_file_in_output_dir(self, tmp_path: Path, monkeypatch) -> None:
+        """A no-argument read resolves OUTPUT_DIR at call time and finds the
+        file the writer put there."""
+        from settings import settings
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        _write_payload(tmp_path, {"run_id": "RUN-OD", "generated_at": "", "entries": [
+            {"symbol": "ZZZ", "stage": "fetch", "error": "boom", "timestamp": ""}]})
+        report = read_dead_letter()
+        assert report is not None and report.run_id == "RUN-OD" and report.symbols == ["ZZZ"]
+
+    def test_default_read_without_a_file_is_none(self, tmp_path: Path, monkeypatch) -> None:
+        from settings import settings
+
+        monkeypatch.setattr(settings, "OUTPUT_DIR", tmp_path)
+        assert read_dead_letter() is None
 
     def test_empty_file_returns_none(self, tmp_path: Path) -> None:
         p = tmp_path / "dead_letter.json"
