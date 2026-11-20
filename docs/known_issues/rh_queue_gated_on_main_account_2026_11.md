@@ -1,7 +1,6 @@
 # Robinhood queue gated on the main account, burn-in counted no days (2026-11)
 
-**Status: fixed on branch `rh-queue-agentic-account-heat` (2026-11-13); pending merge and a stack
-restart (the daemon does not hot-reload).** Found 2026-11-13, the day the Robinhood agentic burn-in
+**Status: fixed and live (PR #1148, merged 2026-11-13; running since the 2026-11-19 13:21 ET daemon restart).** Found 2026-11-13, the day the Robinhood agentic burn-in
 (review mode, $50 cap) started. Plan: `.claude/rh_queue_agentic_account_heat_implementation_plan.md`.
 
 ## Symptom
