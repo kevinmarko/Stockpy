@@ -922,6 +922,9 @@ ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS: set[str] = {
     # scoring_path ("vectorized" | "per_ticker_fallback"), scoring_path_error,
     # per_ticker_scored -- pipeline/production_steps.py::_compute_input_coverage.
     "input_coverage",
+    # Signal modules with live weight that are not deployable / unknown / never
+    # validated -- shared/live_weight_deployability.py (observability only).
+    "live_weight_deployability",
 }
 
 

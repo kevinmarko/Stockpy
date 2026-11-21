@@ -326,12 +326,15 @@ class TestGetLatestQuote:
         assert q.timestamp.tzinfo is not None
         assert q.timestamp == datetime.fromtimestamp(epoch, tz=timezone.utc)
 
-    def test_missing_timestamp_falls_back_to_now_utc_aware(self):
+    def test_missing_timestamp_is_unknown_age_not_fetch_time(self):
+        """A missing timestamp is ``None`` + a reason, never the fetch time
+        (tests/test_fmp_quote_missing_timestamp.py has the full matrix)."""
         provider = self._provider()
         payload = [{"symbol": "AAPL", "price": 100.0}]
         with patch("data.fmp_client.quote", return_value=payload):
             q = provider.get_latest_quote("AAPL")
-        assert q.timestamp.tzinfo is not None
+        assert q.timestamp is None
+        assert q.timestamp_unavailable_reason == "FMP quote has no timestamp field"
 
     def test_quote_payload_as_bare_dict_also_handled(self):
         """FMP responses are typically list-wrapped, but the reshape helper

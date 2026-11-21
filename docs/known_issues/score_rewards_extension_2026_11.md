@@ -159,6 +159,18 @@ contribution inside the composite, so neither verdict measures the composite dir
   (`processing_engine.py`), and the run-ups in this analysis use closes strictly before the entry
   or snapshot date.
 
+## Visibility added (2026-11-21)
+
+Nothing used to tell the operator that a module with live weight is non-deployable. The preflight
+now has a `live_weight_deployability` WARN (and `state_snapshot.json` a `live_weight_deployability`
+key) listing every live-weighted module that is `failed`, `unknown` or `never_validated`, with
+weight, PBO/DSR/Sharpe/MaxDD and run date (`shared/live_weight_deployability.py`). Observability
+only: no weight changed, no module disabled. On the 2026-11-15..19 reports it flags 8 of 17
+live-weighted modules: `failed` = `rsi_extremes` (DSR 0.929, Sharpe 0.42), `cross_sectional_momentum`
+(PBO 0.867), `graham_value` (Sharpe 0.49), `forecast_alignment` (DSR 0.598, Sharpe 0.11),
+`lgbm_ranker` (weight 0.1); `never_validated` = `macd_momentum`, `aroon_trend` (only validated inside
+the `macd-trend` blend), `news_catalyst`. So `cross_sectional_momentum` is not the only one.
+
 ## Options (the operator's call; none are enabled)
 
 1. **Do nothing yet** and re-run this analysis when the freeze reaches 30–50 closed trades from
@@ -189,3 +201,18 @@ contribution inside the composite, so neither verdict measures the composite dir
   `price_bars` closes after the snapshot date.
 - Statistics: per-date Spearman IC (≥ 8 symbols per day), date-demeaned Pearson for the trades,
   within-date permutation (5,000 shuffles, seed 0).
+
+## Follow-up: `Score_Uncapped` measurement (2026-11-21)
+
+Five of the seven ≥ 90 entries sat exactly on the 100 cap, so the snapshot, dashboard and queue could not tell them
+apart. The clamp is `max(0.0, min(100.0, score))` in `signals/aggregator.py::SignalAggregator.aggregate()`
+(and `.clip(0, 100)` in `aggregate_vectorized()`); `strategy_engine.py::evaluate_security()` then rounds it to the
+int `Score`. No uncapped value was kept anywhere except implicitly in `Score_Components` (`50 + Σ components`).
+
+`evaluate_security()` now also returns **`Score_Uncapped`** (float): `50 + Σ finite module contributions`, i.e. before
+the 0–100 clamp; NaN when no module contribution is measurable or when the coverage floor applied (the row is "HOLD (insufficient data)", so there is no uncapped decision score) (never the capped
+score or a bare 50). It is threaded into `dashboard_df` (`pipeline/production_steps.py`, default None → NaN) and into
+the paper entry snapshot's `key_indicators_json` as `score_uncapped` (null when NaN; `CONTEXT_SCHEMA_VERSION`
+unchanged). It is deliberately **not** added to `state_snapshot.json` (either writer), so parity is untouched.
+Nothing reads it: `Score`, `Action Signal`, ranking, sizing and caps are unchanged. Tests:
+`tests/test_score_uncapped_measurement.py`.

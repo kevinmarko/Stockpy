@@ -823,6 +823,33 @@ def _safe_decision_context(builder_name: str, symbol: str, *args: Any, **kwargs:
         return None
 
 
+def _pipeline_validation_reports() -> dict[str, bool]:
+    """``RiskContext.validation_reports`` for the pipeline's paper orders.
+
+    Empty (today's behavior: ``minimum_validation`` passes every order)
+    unless ``settings.RISK_GATE_VALIDATION_OWNER_ENABLED``. When on, the
+    live paper-rules config is resolved ONCE per cycle against its
+    validation (execution/validation_owner.py) and ``main_pipeline`` maps to
+    True only on an explicit pass; anything else (failed, stale, missing,
+    unmatched, resolver error) is False, so BUYs are withheld (fail closed).
+    The risk gate never blocks exits on this.
+    """
+    if not bool(getattr(settings, "RISK_GATE_VALIDATION_OWNER_ENABLED", False)):
+        return {}
+    try:
+        from execution.validation_owner import resolve_validation
+        verdict = resolve_validation(PIPELINE_STRATEGY_ID, settings_obj=settings)
+        deployable = verdict.deployable is True
+        reason = verdict.reason
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: fail closed, never crash the cycle
+        deployable, reason = False, f"validation resolver error: {type(exc).__name__}: {exc}"
+    if deployable:
+        telemetry.info("Validation owner: %s BUYs allowed -- %s", PIPELINE_STRATEGY_ID, reason)
+    else:
+        telemetry.warning("Validation owner: %s BUYs withheld this cycle -- %s", PIPELINE_STRATEGY_ID, reason)
+    return {PIPELINE_STRATEGY_ID: deployable}
+
+
 async def _execute_broker_orders(
     final_df: "pd.DataFrame",
     dry_run: bool,
@@ -957,6 +984,7 @@ async def _execute_broker_orders(
             current_prices=prices,
             start_of_day_equity=start_of_day_equity,
             is_premium_sell_strategy=False,
+            validation_reports=_pipeline_validation_reports(),
         )
 
         # Opt-in leaky-bucket priority queue (settings.EXECUTION_PRIORITY_QUEUE_
@@ -1552,6 +1580,22 @@ def _snapshot_regime_label(market_regime: Optional[str], macro_raw: dict) -> str
     return "UNKNOWN"
 
 
+def _live_weight_deployability_for_snapshot() -> Optional[dict]:
+    """``shared.live_weight_deployability`` verdict for the state snapshot.
+
+    ``None`` (never a fabricated all-clear) when it cannot be evaluated; never
+    raises, so it can never block the snapshot write.
+    """
+    try:
+        from shared.live_weight_deployability import live_weight_deployability
+
+        res = live_weight_deployability()
+        return None if res.get("status") == "unavailable" else res
+    except Exception as exc:  # CONSTRAINT #6
+        logger.debug("live_weight_deployability snapshot field skipped: %s", exc)
+        return None
+
+
 def _write_state_snapshot(
     macro_raw: dict,
     final_df: "pd.DataFrame",
@@ -1953,6 +1997,10 @@ def _write_state_snapshot(
             # StrategyEvalStep's per-cycle missing-input counts + scoring path
             # (see the docstring). null when not supplied.
             "input_coverage": input_coverage if isinstance(input_coverage, dict) else None,
+            # Signal modules with live weight whose latest validation is not
+            # deployable / unknown / never run (observability only; changes no
+            # weight). null when it could not be evaluated, never "all clear".
+            "live_weight_deployability": _live_weight_deployability_for_snapshot(),
             "signals": signals,
         }
         # HMM_REGIME_CALIBRATION_ENABLED (passed by the caller from the live

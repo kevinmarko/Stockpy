@@ -86,3 +86,15 @@ def test_strong_buy_advice_with_finite_graham_keeps_value():
     out = _run(_tuple(90.0, []))
     if out["Action Signal"] == "STRONG BUY":
         assert "Intrinsic value ($" in out["Advice"]
+
+
+def test_strong_buy_advice_never_calls_a_zero_graham_confirmation():
+    """graham_number 0.0 is a measured non-positive EPS/book value; the advice
+    must not say "Intrinsic value ($0.00) ... confirm accumulation"."""
+    neg_fund = _fund(eps=-1.5)
+    assert neg_fund.graham_number == 0.0
+    out = _run(_tuple(90.0, []), fund=neg_fund)
+    assert "$0.00" not in out["Advice"]
+    assert "confirm accumulation" not in out["Advice"]
+    if out["Action Signal"] == "STRONG BUY":
+        assert "no positive intrinsic value" in out["Advice"]

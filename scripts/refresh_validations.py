@@ -3195,7 +3195,7 @@ def _build_sector_quality_rank_adapter(
     ticker -- excluded from ranking at every date, never fabricated
     (CONSTRAINT #4), never raises (CONSTRAINT #6).
     """
-    from signals.sector_quality_rank import MIN_SECTOR_SIZE as SNEQR_MIN_SECTOR_SIZE
+    from signals.sector_quality_rank import sector_peer_groups as sneqr_peer_groups
 
     universe = [t for t in SNEQR_UNIVERSE if t in closes.columns]
     if len(universe) < len(SNEQR_UNIVERSE):
@@ -3214,15 +3214,10 @@ def _build_sector_quality_rank_adapter(
     # "enough peers in THIS cycle's cross-section", and this backtest's
     # cross-section IS the (up to) 100-ticker SNEQR_UNIVERSE
     # (``_XSEC_UNIVERSE_CAPPED``).
-    sector_counts: Dict[str, List[str]] = {}
-    for t in universe:
-        s = sector_of.get(t)
-        if s:
-            sector_counts.setdefault(s, []).append(t)
-    eligible_sectors = {
-        s: members for s, members in sector_counts.items()
-        if len(members) >= SNEQR_MIN_SECTOR_SIZE
-    }
+    # Same peer groups as pre_compute (signals.sector_quality_rank.
+    # sector_peer_groups): sectors with >= MIN_SECTOR_SIZE names, plus one
+    # pooled group of thin-sector names when it clears MIN_SECTOR_SIZE.
+    eligible_sectors = sneqr_peer_groups({t: sector_of.get(t) for t in universe})
 
     quality_facts = {t: _fetch_sneqr_quality_facts(t) for t in universe}
 

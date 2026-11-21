@@ -28,7 +28,8 @@ Checks (execution order)
 6.  hmm_regime              — HMM risk-off prob > HMM_RISK_OFF_BLOCK_THRESHOLD (0.80)
 7.  stress_scenario         — VIX > 30 AND premium-selling strategy
 8.  market_hours            — outside NYSE RTH 09:30–16:00 ET
-9.  minimum_validation      — strategy has deployable=False in registry
+9.  minimum_validation      — BUY from a strategy whose validation is deployable=False
+                              (RiskContext.validation_reports; exits always pass)
 10. max_order_rate           — > MAX_ORDER_RATE_PER_MIN orders in 60 s
 """
 
@@ -105,7 +106,10 @@ class RiskContext:
         check; ``execution/start_of_day_equity.py`` saves it for the paper
         path). Missing / non-finite / <= 0 blocks a BUY.
     validation_reports : dict[str, bool]
-        Maps strategy_id → deployable flag.  Missing key = pass.
+        Maps strategy_id → deployable flag.  Missing key = pass (unless
+        ``require_validation_report``).  Only BUYs are judged.  Production
+        fills it only for ``main_pipeline``, only when
+        ``settings.RISK_GATE_VALIDATION_OWNER_ENABLED`` (execution/validation_owner.py).
     is_premium_sell_strategy : bool
         When True, stress_scenario_check (VIX > 30) applies.
     current_prices : dict[str, float]
@@ -675,9 +679,16 @@ class PreTradeRiskGate:
     def minimum_validation_check(
         self, intent: OrderIntent, context: RiskContext
     ) -> RiskCheckResult:
-        """Block orders from strategies whose validation report marks deployable=False."""
+        """Block new entries from strategies whose validation marks deployable=False.
+
+        Exits (anything that is not a BUY) always pass: a failed or stale
+        validation is a reason to stop adding risk, never to stay trapped in
+        a position (signal exits, ATR stops and RISK REDUCE must still run).
+        """
         name = "minimum_validation"
         sid = intent.strategy_id
+        if intent.side != OrderSide.BUY:
+            return RiskCheckResult(name, True, "SELL — exits are never blocked by validation")
         if sid not in context.validation_reports:
             if self.require_validation_report:
                 return RiskCheckResult(
