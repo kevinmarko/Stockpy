@@ -1370,6 +1370,7 @@ async def _execute_broker_orders(
                     intent.decision_context = _safe_decision_context(
                         "build_exit_context", symbol, row,
                         signal=signal, held_qty=sell_qty,
+                        macro_dto=macro_dto,
                     )
 
                     def _log_sell(result, symbol=symbol, sell_qty=sell_qty):
@@ -1409,6 +1410,7 @@ async def _execute_broker_orders(
                         multiple=stop.multiple,
                         stop_level=stop.stop_level,
                         price_at_decision=stop.price_at_decision,
+                        macro_dto=macro_dto,
                     )
                     telemetry.info(
                         "ATR stop: %s price %.4f <= stop %.4f (entry %.4f - %.2f x ATR %.4f [%s]), closing.",

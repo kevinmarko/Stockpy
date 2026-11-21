@@ -230,10 +230,20 @@ SAHMCURRENT CSVs, found the following. All are fixed.
   SAHMREALTIME falls back to UNRATE; F5 cases), `tests/test_macro_engine.py` (F1 with real UNRATE
   slices, grid, perturbation, D3), `tests/test_data_engine_macro_history.py`.
 
-## Open
-- `pipeline/production_steps.py`, `main_orchestrator.py` and `investyo_mcp_server.py` still call
-  `fetch_macro_raw()` and then read the `last_macro_raw_*` attributes (through
-  `macro_fabricated_keys_from_engine` / `macro_as_of_from_engine`, on the fetching thread). They
-  could move to `fetch_macro_raw_snapshot()`.
-- Kill-switch and regime decisions made before this fix ran on the old values. Nothing in the paper
-  ledger records which macro inputs each decision used, so the effect cannot be replayed exactly.
+## Open (both items closed 2026-11-21)
+- ~~`pipeline/production_steps.py`, `main_orchestrator.py` and `investyo_mcp_server.py` still call
+  `fetch_macro_raw()` and the `last_macro_raw_*` attributes.~~ **Already closed in code**, and the
+  note was stale. The daemon path is `AsyncDataFetchStep` → `fetch_all_data_async(macro_report=...)`
+  → `_fetch_macro_with_report` → `pipeline/advisory_inputs.py::read_macro_snapshot`, which calls
+  `fetch_macro_raw_snapshot()` whenever the engine defines it, so values, fabricated keys and dates
+  come from one read. `investyo_mcp_server.py` calls the snapshot directly. `fetch_macro_raw()` plus
+  the attributes remains only as the fallback for test doubles without the snapshot method, and for
+  `fetch_all_data_async(macro_report=None)` callers.
+- ~~Nothing in the paper ledger records which macro inputs each decision used.~~ **Fixed
+  forward-only (branch `paper-decision-macro-inputs`, 2026-11-21).** Pipeline paper entries,
+  signal exits and ATR-stop exits now carry `macro_inputs` in `key_indicators_json` /
+  `exit_context_json` (`execution/trade_context.py::macro_inputs_snapshot`, context schema v2).
+  It holds the readings, per-key observation dates (`None` = placeholder), `data_unavailable`,
+  the HMM probability/state/as-of, and the DTO's own `kill_switch` / `market_regime`, all taken
+  from the same `MacroEconomicDTO` `PreTradeRiskGate`'s macro check sees. Decisions made before it
+  are not backfilled and still cannot be replayed exactly.

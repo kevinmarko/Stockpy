@@ -590,3 +590,15 @@ def test_trade_side_wrapper_uses_shared_vocabulary():
     assert tp._trade_side(None) is None
     assert tp._trade_side("") is None
     assert tp._trade_side("?") is None
+
+
+def test_entry_and_exit_records_surface_macro_inputs():
+    macro = {"vix": 16.5, "kill_switch": False, "macro_inputs_status": "ok"}
+    entry = tp.entry_record({"key_indicators_json": json.dumps({"score": 70, "macro_inputs": macro})}, "snap-1")
+    assert entry["macro_inputs"] == macro
+    exit_ = tp.exit_record({"exit_context_json": json.dumps({"exit_signal": "SELL", "macro_inputs": macro}),
+                            "exit_price": 10.0})
+    assert exit_["macro_inputs"] == macro
+    # Rows from before context schema v2 have no macro_inputs: None, not invented.
+    old = tp.exit_record({"exit_context_json": json.dumps({"exit_signal": "SELL"}), "exit_price": 10.0})
+    assert old["macro_inputs"] is None
