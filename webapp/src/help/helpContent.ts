@@ -86,6 +86,8 @@ export const GLOSSARY: Record<string, GlossaryValue> = {
     `The largest peak-to-trough drop in the equity curve, as a fraction of peak equity. Must be < ${fmtPct(t?.max_drawdown_max, 0, { fromFraction: true })} for standard strategies; options-selling strategies must also stay < ${fmtPct(t?.stress_max_drawdown, 0, { fromFraction: true })} in every dated shock window (2008, 2018, 2020, 2024).`,
   "signal weight":
     "How much each signal module contributes to the final composite score: total = sum of (module_score × weight) across active modules. Weights are tunable in the Strategy Matrix.",
+  "dynamic signal weights": (t) =>
+    `A read-only view of how the signal weights would adjust on their own. Each module's base weight is multiplied by a factor built from two kinds of evidence: its latest validation gate verdict (a weak prior, fading as live evidence builds) and its live information coefficient (IC: the rank correlation between its raw score and the return that followed, over a rolling window of ${fmtNum(t?.dynamic_weights_ic_window_days, 0)} days at a ${fmtNum(t?.dynamic_weights_ic_horizon_days, 0)}-day horizon). The multiplier never goes below ${fmtNum(t?.dynamic_weights_min_multiplier, 2)}, and exceeds 1 only when a module's live IC is both mature and positive. Mode 'shadow' computes and records proposed weights every cycle but scores still use the base weights; 'on' applies them; 'off' does nothing. The operator, not this screen, sets the mode. Values the engine could not measure show '—', never 0. The gate prior is not point-in-time, and the replay validation covers only part of the module list; the panel lists those limits.`,
   "signal driver weight":
     "The mean absolute contribution (score × weight) a signal module carries, averaged across every currently-tracked symbol — a quick 'which signals matter most right now' view. This is a linear, configured-weight breakdown, not SHAP or a machine-learned feature-importance measure: it uses the exact same fixed weights as 'signal weight' above, and captures no interaction effects between modules. A module with no data for a symbol this cycle is left out of that symbol's average entirely, never counted as a zero.",
   multifactor:
@@ -565,8 +567,8 @@ export const TAB_HELP: Record<string, TabHelp> = {
   "settings-strategy": {
     title: "Signal Modules (Strategy Matrix)",
     description:
-      "Per-module weights and enabled state for the signal aggregator that scores every symbol, plus the meta-label distribution. Advisory only: tuning changes what the platform recommends, never places an order. Saving writes to the host's configuration and does not reach the running process until it restarts, so the screen keeps showing the server's current values until then.",
-    keyConcepts: ["signal weight", "meta-label composite", "advisory only"],
+      "Per-module weights and enabled state for the signal aggregator that scores every symbol, plus the meta-label distribution. A read-only Dynamic weights panel at the top shows how the weights would adjust from validation evidence (tap the term below). Advisory only: tuning changes what the platform recommends, never places an order. Saving writes to the host's configuration and does not reach the running process until it restarts, so the screen keeps showing the server's current values until then.",
+    keyConcepts: ["signal weight", "dynamic signal weights", "meta-label composite", "advisory only"],
   },
   "settings-ai": {
     title: "AI Control Center",

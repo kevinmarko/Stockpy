@@ -1417,6 +1417,40 @@ Signal-module weights, enabled/disabled modules, and each module's version finge
 (sha256 prefix + file mtime) are on **Settings → Strategy**. If you redeployed a strategy
 file but the fingerprint and mtime haven't moved, the file did not actually change on disk.
 
+### Dynamic weights panel (Strategies → Matrix, and Settings → Strategy)
+
+The **Dynamic weights** panel at the top of the Strategy Matrix is read-only. It shows how
+the signal weights would adjust on their own from the validation evidence the platform
+already has, and why. It never changes a weight.
+
+- **Mode badge.** `off` = nothing is computed. `shadow` = proposed weights are computed and
+  recorded every cycle, but scores still use the base weights, so nothing changes. `on` = the
+  applied weights replace the base weights in every score. The mode is set on the server
+  (`DYNAMIC_SIGNAL_WEIGHTS_MODE`, a dangerous key that needs typed confirmation). Flipping it
+  from `shadow` to `on` is the operator's decision, made after the point-in-time replay
+  validation has passed; the panel does not offer a switch.
+- **Status.** `ok` = evidence is current for every module. `partial` = some modules have no
+  usable evidence yet and use the gate prior or stay at their base weight. `stale` = the
+  newest evidence could not be refreshed and the last good weights are held. `unavailable` =
+  nothing could be computed; every module stays at its base weight, and the panel states why.
+- **Per module.** Weights are shown as base (the configured, regime-resolved weight),
+  proposed (base x multiplier) and applied (equals base unless the mode is `on`), followed by
+  the multiplier. The **gate** line is the latest deployability verdict (with PBO, DSR, Sharpe,
+  MaxDD and run date) and is only a weak prior: a standalone verdict is not proof of a module's
+  value inside the blend. The **live IC** line is the module's measured predictive power: its
+  status (`ok`, `immature`, `undefined`), mean IC, the Newey-West t-statistic and `n_eff`
+  (effective independent observations). Immature or undefined IC is never used and never
+  shown as zero. The reasons list says in words what moved the multiplier.
+- **Unmeasured = a dash.** A value the engine could not measure shows "—", never 0. A pinned
+  module (for example `macro_regime`, whose score is the same for every symbol, so a
+  cross-sectional IC does not exist) has no gate or IC factor.
+- **Scope limits** are listed at the bottom of the panel: the gate prior cannot be rebuilt
+  point-in-time, and the replay validation covers only part of the module list.
+
+The data comes from `GET /strategy/dynamic-weights`, which reads the `dynamic_signal_weights`
+block the orchestrator writes into `output/state_snapshot.json` each cycle. Before the first
+cycle that writes it, the panel shows the "unavailable" state with that reason.
+
 ## Reports tab — Live vs Backtested provenance + drill-down
 
 The desktop app's Reports tab (and its live-vs-backtested banner and per-symbol drill-down)

@@ -592,6 +592,13 @@ export interface Thresholds {
   forecast_gate_min_improvement: number;
   /** Live settings.FORECAST_NAIVE_GATE_MIN_OBS — scored daily pairs a model needs before the gate can admit it. */
   forecast_gate_min_obs: number;
+  /**
+   * Dynamic signal weights (live settings). `null`/absent when the backend has
+   * no such setting yet — help text then shows "—", never a guessed value.
+   */
+  dynamic_weights_min_multiplier?: number | null;
+  dynamic_weights_ic_horizon_days?: number | null;
+  dynamic_weights_ic_window_days?: number | null;
 }
 
 /**
@@ -1642,6 +1649,70 @@ export interface StrategyMatrix {
   env_drift: { detected: boolean; keys: string[]; note: string };
   reason: string | null;
   meta_label: MetaLabelDistribution;
+}
+
+/**
+ * GET /strategy/dynamic-weights — the engine's per-cycle dynamic signal-weight
+ * decision block (`dynamic_signal_weights` in the state snapshot). Every number
+ * the engine could not measure is `null` (never 0): a pinned module has no gate
+ * or IC factor, an immature/undefined IC has no t-stat.
+ */
+export type DynamicWeightsMode = "off" | "shadow" | "on";
+export type DynamicWeightsStatus = "ok" | "partial" | "stale" | "unavailable";
+
+export interface DynamicWeightsGate {
+  /** deployable | failed | never_validated | unknown (free string — render as-is). */
+  verdict: string | null;
+  strategy_id: string | null;
+  /** True when the verdict is from a proxy strategy, not the module itself. */
+  proxy: boolean | null;
+  pbo: number | null;
+  dsr: number | null;
+  sharpe: number | null;
+  max_drawdown: number | null;
+  /** ISO date of the validation run. */
+  run_date: string | null;
+  /** The gate's contribution to the multiplier. */
+  factor: number | null;
+}
+
+export interface DynamicWeightsIc {
+  /** ok | immature | undefined | unavailable. */
+  status: string | null;
+  mean_ic: number | null;
+  /** Newey-West t-statistic of the mean IC. */
+  t_nw: number | null;
+  n_days: number | null;
+  /** Effective independent observations (n_days / horizon). */
+  n_eff: number | null;
+  horizon_days: number | null;
+  factor: number | null;
+}
+
+export interface DynamicWeightsModule {
+  module: string;
+  base_weight: number | null;
+  proposed_weight: number | null;
+  /** Equals base_weight unless mode is "on". */
+  applied_weight: number | null;
+  multiplier: number | null;
+  pinned: boolean | null;
+  gate: DynamicWeightsGate | null;
+  ic: DynamicWeightsIc | null;
+  /** Weight of the gate prior in the blend (fades as IC matures). */
+  lambda: number | null;
+  reasons: string[];
+}
+
+export interface DynamicWeights {
+  status: DynamicWeightsStatus;
+  /** Why the block is unavailable/degraded; null when ok. */
+  reason: string | null;
+  mode: DynamicWeightsMode | null;
+  computed_for: string | null;
+  computed_at: string | null;
+  scope_notes: string[];
+  modules: DynamicWeightsModule[];
 }
 
 /** Body for PUT /strategy/modules. `weights` must cover EVERY known module. */

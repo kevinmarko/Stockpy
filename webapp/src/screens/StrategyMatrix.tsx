@@ -25,6 +25,7 @@ import { chartAxisLine, chartAxisTick, chartGridProps, chartTooltipStyle } from 
 import { fmtNum, timeAgo } from "../format";
 import { theme } from "../theme";
 import { TabGuide } from "../components/TabGuide";
+import { DynamicWeightsPanel } from "../components/DynamicWeightsPanel";
 
 /**
  * Strategy Matrix — read + (behind STRATEGY_WRITES_ENABLED) edit signal-module
@@ -109,6 +110,9 @@ export function StrategyMatrix({ embedded = false }: { embedded?: boolean } = {}
       <TabGuide tabKey="settings-strategy" />
 
       <div style={{ flex: 1, minHeight: 0, marginTop: "var(--s-4)" }}>
+        <div style={{ marginBottom: "var(--s-4)" }}>
+          <DynamicWeightsPanel />
+        </div>
         {loading && !data && <Loading lines={4} />}
         {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
         {!loading && !error && data && (
