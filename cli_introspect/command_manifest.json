@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-21T12:38:03.145342+00:00",
+  "generated_at": "2026-11-21T16:55:51.510117+00:00",
   "command_count": 16,
   "dead_letters": [],
   "commands": [
@@ -522,7 +522,7 @@
           "aliases": [
             "--strategies"
           ],
-          "description": "Comma-separated strategy names to validate. Default: all (aroon_trend, coppock_momentum, cross_sectional_momentum, deep_value_edgar_pit, dividend_yield_edgar_pit, forecast_direction_arima_hw, garch_vol_target, lgbm_ranker, macd_trend, macro_regime_pit, multifactor_lowvol_size, pairs_trading, paper_rules_family, paper_rules_naive_sma200_vix, paper_rules_no_regime, paper_rules_v0_hmm_raw, paper_rules_v0x_hmm_raw_runup, paper_rules_v1_hmm_calibrated, paper_rules_v2_caps, paper_rules_v3_caps_stop, paper_rules_v3r_raw_caps_stop, paper_rules_v3rx_raw_caps_stop_runup, relative_strength_xsec, rsi14_extremes, rsi2_mean_reversion, sector_quality_rank, signal_replay_balanced_blend, sortino_drawdown, timeseries_momentum, value_quality_edgar_pit).",
+          "description": "Comma-separated strategy names to validate. Default: all (aroon_trend, coppock_momentum, cross_sectional_momentum, deep_value_edgar_pit, dividend_yield_edgar_pit, forecast_direction_arima_hw, garch_vol_target, lgbm_ranker, macd_trend, macro_regime_pit, multifactor_lowvol_size, pairs_trading, paper_rules_family, paper_rules_naive_sma200_vix, paper_rules_no_regime, paper_rules_v0_hmm_raw, paper_rules_v0x_hmm_raw_runup, paper_rules_v1_hmm_calibrated, paper_rules_v2_caps, paper_rules_v3_caps_stop, paper_rules_v3r_raw_caps_stop, paper_rules_v3rx_raw_caps_stop_runup, relative_strength_xsec, rsi14_extremes, rsi2_mean_reversion, sector_quality_rank, signal_replay_balanced_blend, signal_replay_weighting_dynamic_ic, signal_replay_weighting_family, signal_replay_weighting_static, sortino_drawdown, timeseries_momentum, value_quality_edgar_pit).",
           "default": null,
           "choices": null,
           "required": false,
@@ -1036,6 +1036,9 @@
     "rsi2_mean_reversion",
     "sector_quality_rank",
     "signal_replay_balanced_blend",
+    "signal_replay_weighting_dynamic_ic",
+    "signal_replay_weighting_family",
+    "signal_replay_weighting_static",
     "sortino_drawdown",
     "timeseries_momentum",
     "value_quality_edgar_pit"
