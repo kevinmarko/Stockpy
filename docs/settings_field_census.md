@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `d98ce6ca768517b49196e0cd14976cfda5345fc0`
+- Measured at commit: `f7d1087e99ae2611d49e2f5f1f558851f4d98c06`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -14,14 +14,14 @@ a key-partition design) can build on measured numbers instead of re-deriving the
 
 ## 1. Field-type breakdown
 
-`len(Settings.model_fields)` = **402**
+`len(Settings.model_fields)` = **406**
 
 | Annotation | Count |
 |---|---|
 | `bool` | 116 |
-| `int` | 106 |
-| `float` | 81 |
-| `str` | 43 |
+| `int` | 108 |
+| `float` | 82 |
+| `str` | 44 |
 | `Optional[str]` | 41 |
 | `list[str]` | 6 |
 | `Literal[fmp_paper]` | 1 |
@@ -59,7 +59,7 @@ A future kind-derivation switch needs an explicit branch for each of these:
 
 | Name | len() | len(set()) | Note |
 |---|---|---|---|
-| `ALLOWED_KEYS` | 359 | 359 | 0 duplicate entries (clean) |
+| `ALLOWED_KEYS` | 363 | 363 | 0 duplicate entries (clean) |
 | `SECRET_KEYS` | 42 | 41 | 1 duplicate entries |
 | `_JSON_KEYS` | 11 | 11 | frozenset |
 | `EXCLUDED_FROM_GUI` | 9 | 9 | frozenset; third classification bucket |
@@ -73,7 +73,7 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 | Bucket | Count | Definition |
 |---|---|---|
 | `SECRET` | 34 | in `env_io.SECRET_KEYS` |
-| `IN_ALLOWED_KEYS` | 359 | in `env_io.ALLOWED_KEYS` |
+| `IN_ALLOWED_KEYS` | 363 | in `env_io.ALLOWED_KEYS` |
 | `UNCLASSIFIED` | 9 | in neither |
 
 Of the 9 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
@@ -83,14 +83,14 @@ Of the 9 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_F
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
 | `ALERT_FILE_PATH` | L1792 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `GCLOUD_BIN` | L5226 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
-| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L4497 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
-| `LLM_COMMENTARY_CACHE_PATH` | L4298 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
+| `GCLOUD_BIN` | L5289 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
+| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L4550 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
+| `LLM_COMMENTARY_CACHE_PATH` | L4351 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
 | `LOCAL_DATA_ROOT` | L2037 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
 | `OUTPUT_DIR` | L2054 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
-| `PROMPT_CACHE_DIR` | L4649 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
+| `PROMPT_CACHE_DIR` | L4702 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
 | `SYNC_WATCHLIST_FILES` | L2080 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
-| `WATCH_RULES_FILE` | L4184 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
+| `WATCH_RULES_FILE` | L4237 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
 
 ## 4. `SECRET_KEYS` sanity check
 
@@ -143,10 +143,10 @@ deliberately never GUI-writable, cross-referenced against **actual** current
 | `MCP_HTTP_BEARER_TOKEN` | `settings.py:504` | no | yes | yes |
 | `MCP_OAUTH_PASSWORD` | `settings.py:552` | no | yes | yes |
 | `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:471` | no | yes | yes |
-| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:4614` | no | yes | yes |
-| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:4622` | no | yes | yes |
-| `PROMPT_REGISTRY_TOKEN` | `settings.py:4606` | no | yes | yes |
-| `PROMPT_REGISTRY_URL` | `settings.py:4598` | no | yes | yes |
+| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:4667` | no | yes | yes |
+| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:4675` | no | yes | yes |
+| `PROMPT_REGISTRY_TOKEN` | `settings.py:4659` | no | yes | yes |
+| `PROMPT_REGISTRY_URL` | `settings.py:4651` | no | yes | yes |
 | `STATE_API_TOKEN` | `settings.py:463` | no | yes | yes |
 
 ## 6. Live-write endpoint inventory — `api/pilots_api.py`
@@ -224,7 +224,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **397** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **401** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -237,12 +237,12 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 800 | 259 |
-| (b) `getattr(settings, "KEY", default)` | 324 | 183 |
+| (a) `settings.KEY` | 812 | 262 |
+| (b) `getattr(settings, "KEY", default)` | 326 | 185 |
 | (c) `getattr(settings, <var>)` (dynamic) | 18 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
-Fields reached by at least one form: **393** of 402.
+Fields reached by at least one form: **397** of 406.
 
 ### Fields with NO statically-attributable read — **9**
 
@@ -253,7 +253,7 @@ referenced by name somewhere and is probably read dynamically.
 
 | Field | Name-literal sites | Verdict |
 |---|---|---|
-| `BROKER_BACKEND` | `api/pilots_api.py:5099`, `settings_keysets.py:322` | likely read dynamically |
+| `BROKER_BACKEND` | `api/pilots_api.py:5099`, `settings_keysets.py:329` | likely read dynamically |
 | `CORRELATION_CLUSTER_LOOKBACK_DAYS` | `api/pilots_api.py:4321` | likely read dynamically |
 | `EDGAR_FULLTEXT_CHUNK_TOKENS` | `api/pilots_api.py:5050` | likely read dynamically |
 | `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5049` | likely read dynamically |
@@ -263,7 +263,7 @@ referenced by name somewhere and is probably read dynamically.
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1638`, `pilots/feature_flags.py:49` | likely read dynamically |
 
-### Fields reachable ONLY via form (b) or (d), never via (a) — **134**
+### Fields reachable ONLY via form (b) or (d), never via (a) — **135**
 
 These are exactly the keys an attribute-only static analysis would miss entirely.
 
@@ -284,6 +284,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `DATA_FETCH_PARTIAL_MIN_COVERAGE` | b | 1 | 0 |
 | `DB_MAX_OVERFLOW` | b | 2 | 0 |
 | `DB_POOL_SIZE` | b | 2 | 0 |
+| `DYNAMIC_SIGNAL_WEIGHTS_MODE` | b | 1 | 0 |
 | `EDGAR_COOLDOWN_SECONDS` | b | 1 | 0 |
 | `EDGAR_COOLDOWN_THRESHOLD` | b | 1 | 0 |
 | `EDGAR_MAX_CONCURRENCY` | b | 1 | 0 |

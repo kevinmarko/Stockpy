@@ -1585,6 +1585,8 @@ def _write_state_snapshot(
     hmm_calibration_enabled: bool = False,
     hmm_raw_risk_on_probability: Optional[float] = None,
     hmm_data_as_of: Optional[str] = None,
+    signal_weights_used: Optional[dict] = None,
+    dynamic_signal_weights: Optional[dict] = None,
 ) -> None:
     """Persist a JSON state snapshot to OUTPUT_DIR/state_snapshot.json.
 
@@ -1973,6 +1975,20 @@ def _write_state_snapshot(
             # deployable / unknown / never run (observability only; changes no
             # weight). null when it could not be evaluated, never "all clear".
             "live_weight_deployability": _live_weight_deployability_for_snapshot(),
+            # The regime-resolved signal weights this cycle's scores were
+            # ACTUALLY aggregated with (dynamic multipliers folded in only in
+            # DYNAMIC_SIGNAL_WEIGHTS_MODE=on). pilots/scoring.py backs raw
+            # module scores out of score_components with these. null when the
+            # caller did not supply them (never a settings re-read here).
+            "signal_weights_used": (
+                signal_weights_used if isinstance(signal_weights_used, dict) else None
+            ),
+            # The dynamic signal-weight decision block (signals/dynamic_weights.py;
+            # plan .claude/dynamic_signal_weights_implementation_plan.md §6).
+            # null in mode off or when the step did not run.
+            "dynamic_signal_weights": (
+                dynamic_signal_weights if isinstance(dynamic_signal_weights, dict) else None
+            ),
             "signals": signals,
         }
         # HMM_REGIME_CALIBRATION_ENABLED (passed by the caller from the live

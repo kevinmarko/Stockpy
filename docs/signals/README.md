@@ -83,6 +83,64 @@ contributions.
 | Tiebreaker | forecast_alignment, relative_strength, sortino_drawdown, rsi2_mean_reversion, news_catalyst | ±10 pts each |
 | Sizing-only | regime_multiplier | 0 pts (Kelly scalar) |
 
+These are the static weights. The dynamic weighting below can scale them per module.
+
+---
+
+## Dynamic signal weighting (`signals/dynamic_weights.py`)
+
+Every cycle the daemon works out a weight multiplier per module from two pieces of evidence and
+records it in the state snapshot (`dynamic_signal_weights`). Whether it is applied depends on
+`DYNAMIC_SIGNAL_WEIGHTS_MODE`:
+
+| Mode | What happens |
+|------|--------------|
+| `off` | Nothing is computed or recorded. |
+| `shadow` (default) | Computed, recorded and explained every cycle, **not applied**. Score, Action Signal and Score_Components are byte-identical to `off`. |
+| `on` | The smoothed multipliers scale the regime-resolved weights. The operator flips this (typed confirmation; see `docs/RUNBOOK.md` §3.20). |
+
+**Evidence.**
+1. *Gate prior*: the latest deployability verdict of the module's validated strategy
+   (`validation_runs`, `reports/` as fallback; mapping from `shared/live_weight_deployability.py`).
+   Factor: deployable 1.0, failed 0.5, never validated or unknown 0.75. A module validated only
+   inside a small blend Pilot (`macd_momentum`, `aroon_trend` via `macd_trend`) gets that verdict as
+   a *proxy*, halfway toward 0.75.
+2. *Live IC*: the daily cross-sectional Spearman correlation of the module's raw score with the
+   forward 10-day return (`DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS`), over the last 60 matured days
+   (`..._IC_WINDOW_DAYS`), with a Newey-West t-statistic and `n_eff = days / horizon`. Factor:
+   `1 + 0.5·clip(t/2, −1, 1)`. Used only once `n_eff ≥ 6`.
+
+**Combination.** `m = λ·gate + (1−λ)·ic`, `λ = 6 / (6 + n_eff)`: the gate verdict is a prior that
+fades as live evidence matures. Until then `m = gate`. Bounds `[0.25, 1.25]`
+(`DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER`); a multiplier above 1.0 needs a mature, positive IC.
+Smoothed with an EMA (alpha 0.3), updated at most once per ET trading day.
+
+**Pinned at 1.0:** `macro_regime` (the same score for every symbol, so it has no cross-sectional
+IC), `regime_multiplier` (weight 0, sizing only), disabled modules and weight-0 modules.
+
+**No rescaling.** Total weight is not preserved. A downweighted module pulls every score toward 50,
+so fewer names reach BUY (55) or STRONG BUY (75). This is the fail-closed direction, and the fixed
+cut-offs keep their meaning.
+
+**When evidence is missing.** If the validation DB or the score panel can't be read, the last good
+vector is kept for up to 3 trading days (`stale`), then every multiplier goes to 1.0
+(`unavailable`). A score is never computed from a fabricated multiplier.
+
+**Scope limits.**
+- The IC measures how well a module ranks names within the current universe. It does not measure
+  the module's marginal value inside the blend.
+- A standalone gate verdict is often driven by PBO. It is a weak prior, not proof of value in the
+  blend.
+- The point-in-time replay (`scripts/refresh_validations.py`, Workstream C) can test only the
+  IC-driven schedule. The gate prior can't be replayed point-in-time. The replay also excludes
+  `news_catalyst`, `lgbm_ranker`, `forecast_alignment` and `sector_quality_rank`.
+- The raw score panel (`signal_module_scores_daily`) starts filling when this ships.
+  `scripts/backfill_signal_score_panel.py` backs it out of the rotated snapshots (about 42 trading
+  days on 2026-11-21), so every module's IC stays `immature` (n_eff ≤ 3.4) for several more weeks,
+  and the decision is the gate prior alone until then.
+
+Code and contract: `docs/architecture/validation-and-signals.md` ("Dynamic signal weights").
+
 ---
 
 ## Related non-module docs

@@ -294,6 +294,13 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "from. Same risk class as ROBINHOOD_EXECUTION_MODE, hence typed "
         "confirmation."
     ),
+    "DYNAMIC_SIGNAL_WEIGHTS_MODE": (
+        "off | shadow | on. 'on' applies the dynamic per-module weight "
+        "multipliers (signals/dynamic_weights.py) to every live entry score, "
+        "so a silent flip changes which symbols score BUY/SELL and what the "
+        "pipeline trades. Shadow (the default) only records them. Typed "
+        "confirmation, same as the other trading-behavior mode switches."
+    ),
     "MACRO_REGIME_GATE_ENABLED": (
         "The recession/credit-event BUY veto. When True, "
         "MacroEconomicDTO.killSwitch (Sahm Rule >= 0.5, VIX > 30, or HY OAS "

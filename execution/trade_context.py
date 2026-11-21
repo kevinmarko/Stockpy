@@ -243,6 +243,17 @@ def macro_inputs_snapshot(macro_dto: Any) -> Optional[Dict[str, Any]]:
         return {"macro_inputs_status": "unavailable", "error": str(exc)[:200]}
 
 
+def _signal_weight_fields(macro_regime: Any) -> Dict[str, Any]:
+    """``signal_weights_mode`` + applied multiplier map. Never raises."""
+    try:
+        from signals.dynamic_weights import entry_context_fields  # noqa: PLC0415
+
+        return entry_context_fields(macro_regime or "")
+    except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order
+        logger.debug("signal weight entry fields unavailable: %s", exc)
+        return {"signal_weights_mode": None, "signal_weight_multipliers_applied": None}
+
+
 def build_entry_context(
     row: Any,
     *,
@@ -299,9 +310,14 @@ def build_entry_context(
             "score_components": _json_safe(_get(row, "Score_Components")),
             "macro_inputs": macro_inputs_snapshot(macro_dto),
         })
+        # Dynamic signal weights (signals/dynamic_weights.py): the mode and,
+        # in mode "on", the multipliers applied to this entry's score. None
+        # map in off/shadow (every applied multiplier is 1.0 there).
+        indicators.update(_signal_weight_fields(macro_regime))
         key_indicators_json = _dumps_within_budget(
             indicators, _ENTRY_JSON_BUDGET,
-            drop_order=("score_components", "advisory_rationale", "hmm_regime_state", "macro_inputs"),
+            drop_order=("score_components", "signal_weight_multipliers_applied", "advisory_rationale",
+                        "hmm_regime_state", "macro_inputs"),
         )
         return {
             "kind": "entry",

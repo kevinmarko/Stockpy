@@ -1151,6 +1151,54 @@ cover) looks exactly like an ETF, "fresh, none listed", and is allowed. Its symb
 **Rollback:** set the value back to 0 (or delete the runtime flags override). Nothing is
 persisted by either filter, so there is nothing to clean up.
 
+### 3.20 Dynamic signal weights: shadow → on, and rollback
+
+`DYNAMIC_SIGNAL_WEIGHTS_MODE` (`off` | `shadow` | `on`, default `shadow`, a `DANGEROUS_KEYS`
+member). Shadow computes and records the per-module weight multipliers every cycle without
+changing any score (`docs/signals/README.md`, "Dynamic signal weighting").
+
+**Read the shadow decision.** `state_snapshot.json` → `dynamic_signal_weights`: `status`
+(`ok` / `partial` / `stale` / `unavailable`), `computed_for`, and per module `base_weight`,
+`proposed_weight`, `multiplier`, `gate.verdict`, `ic.status` / `t_nw` / `n_eff`, `reasons`. The
+daily state is `OUTPUT_DIR/dynamic_signal_weights_state.json`.
+
+**One-time panel backfill** (optional; it gives the live IC a head start from the rotated
+snapshots):
+
+    python scripts/backfill_signal_score_panel.py          # dry run: counts only
+    python scripts/backfill_signal_score_panel.py --write  # writes signal_module_scores_daily
+
+The script never overwrites a row the daemon already wrote.
+
+**Before flipping to `on`:**
+1. The point-in-time replay (Workstream C, `scripts/refresh_validations.py`) shows no significant
+   underperformance of the dynamic schedule against static weights, and the dynamic trial passes
+   the gate.
+2. `dynamic_signal_weights.status` has been `ok` for the last few cycles, and the `reasons` read
+   sensibly.
+3. Expect lower scores. There is no rescaling, so downweighted modules pull every score toward 50
+   and fewer names reach BUY. The feature-freeze trade count will then grow more slowly.
+
+**Flip:** set `DYNAMIC_SIGNAL_WEIGHTS_MODE=on` through the settings editor (typed confirmation) or the
+runtime flags store. The daemon re-reads the store each wake when `RUNTIME_FLAGS_REFRESH_ENABLED`;
+otherwise restart it (`launchctl kickstart -k`). Then check:
+- the next snapshot's `dynamic_signal_weights.applied` is `true`, and `signal_weights_used` differs
+  from `SIGNAL_WEIGHTS` for the downweighted modules;
+- `python scripts/preflight_check.py` shows no `dynamic_signal_weights` WARN. That check WARNs only
+  when the mode is `on` and the state is `stale` or `unavailable`.
+- New paper entries carry `signal_weights_mode: "on"` and `signal_weight_multipliers_applied` in
+  `key_indicators_json`.
+
+**Rollback:** set the mode back to `shadow` (keeps recording) or `off`. If you used the runtime flags
+store, clear that override too, or the stored value wins over `.env` (§3.17). Scores return to the
+static weights on the next cycle. The state file and the panel table are observability only;
+leave them in place. Deleting the state file just restarts the smoothing (it re-seeds from the last
+snapshot).
+
+**If the evidence breaks while `on`:** the last good multipliers are held for up to 3 trading days
+(`status: stale`, preflight WARN), then every multiplier is 1.0 (`unavailable`), which is the same
+as static weights. Fix the cause (validation DB: §3.11) and the next cycle recomputes.
+
 ---
 
 ## 4. Contacts

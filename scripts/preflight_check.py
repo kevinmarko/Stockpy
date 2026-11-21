@@ -1853,6 +1853,53 @@ def check_live_weight_deployability(reports_dir: Optional[Path] = None) -> Check
     )
 
 
+def check_dynamic_signal_weights() -> CheckResult:
+    """WARN when DYNAMIC_SIGNAL_WEIGHTS_MODE is ``on`` but the dynamic weight
+    state is stale or unavailable.
+
+    In ``on`` mode the live score multiplies each module's weight by the
+    smoothed multiplier persisted in ``OUTPUT_DIR/dynamic_signal_weights_state.json``
+    (``signals/dynamic_weights.py``). When the evidence could not be read the
+    last good vector is held for up to 3 trading days (``stale``), then every
+    multiplier is 1.0 (``unavailable``): the platform still scores, but not
+    with the weights the operator switched on. ``off`` / ``shadow`` PASS
+    (shadow changes no score). Never a FAIL.
+    """
+    name = "dynamic_signal_weights"
+    try:
+        from signals.dynamic_weights import (  # noqa: PLC0415
+            MODE_ON, _et_date, _usable_multipliers, current_mode, load_state,
+        )
+
+        mode = current_mode()
+        if mode != MODE_ON:
+            return CheckResult(name, True, f"DYNAMIC_SIGNAL_WEIGHTS_MODE={mode}: no weight is changed")
+        state = load_state()
+        status = (state or {}).get("status")
+        usable = _usable_multipliers(state, _et_date(datetime.now(timezone.utc)))
+    except Exception as exc:
+        return CheckResult(name, True, f"could not evaluate dynamic signal weights: {exc}", warning=True)
+    if state is None or usable is None:
+        return CheckResult(
+            name, True,
+            "DYNAMIC_SIGNAL_WEIGHTS_MODE=on but no usable dynamic weight state "
+            f"(status {status or 'missing'}, last good {(state or {}).get('last_good_for') or 'never'}): "
+            "every multiplier is 1.0 (static weights) until the evidence is readable again",
+            warning=True,
+        )
+    if status == "stale":
+        return CheckResult(
+            name, True,
+            f"DYNAMIC_SIGNAL_WEIGHTS_MODE=on with STALE evidence (last good {state.get('last_good_for')}, "
+            f"error: {state.get('error') or 'n/a'}); holding the last good multipliers for up to 3 trading days",
+            warning=True,
+        )
+    return CheckResult(
+        name, True,
+        f"DYNAMIC_SIGNAL_WEIGHTS_MODE=on, status {status}, computed for {state.get('computed_for')}",
+    )
+
+
 def check_no_unexpected_risk_blocks(hours: float = 24.0) -> CheckResult:
     """Verify that no ``minimum_validation`` risk gate blocks occurred recently.
 
@@ -2223,6 +2270,7 @@ ALL_CHECKS = [
     check_paper_trading_duration,
     check_validation_reports,
     check_live_weight_deployability,
+    check_dynamic_signal_weights,
     check_no_unexpected_risk_blocks,
     check_calibration_drift,
     check_feature_drift,

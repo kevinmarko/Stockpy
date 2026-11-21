@@ -604,6 +604,12 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # Per-regime signal weight overrides merged onto SIGNAL_WEIGHTS (JSON dict;
     # see _JSON_KEYS).
     "REGIME_SIGNAL_WEIGHTS",
+    # Dynamic signal weights (signals/dynamic_weights.py). The mode is a
+    # DANGEROUS_KEYS member (typed confirmation; settings_keysets.py).
+    "DYNAMIC_SIGNAL_WEIGHTS_MODE",
+    "DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER",
+    "DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS",
+    "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS",
     "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
     "VALIDATION_HARNESS_OOS_GATE_ENABLED",
     # RLHF Calibration Review Queue operator tunables (rlhf_calibration_store.py).

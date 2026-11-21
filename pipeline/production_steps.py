@@ -118,6 +118,10 @@ SCORING_PATH_PER_TICKER_FALLBACK = "per_ticker_fallback"
 # ctx.context_extras / dashboard_df.attrs keys for the telemetry above.
 _INPUT_COVERAGE_KEY = "input_coverage"
 _SCORING_PATH_KEY = "scoring_path"
+# Dynamic signal weights (signals/dynamic_weights.py): the weights the cycle's
+# score was aggregated with, and the decision block. Same attrs lift as above.
+_SIGNAL_WEIGHTS_USED_KEY = "signal_weights_used"
+_DYNAMIC_SIGNAL_WEIGHTS_KEY = "dynamic_signal_weights"
 
 
 def _finite_number(value: Any) -> bool:
@@ -1027,7 +1031,8 @@ class RunPipelineStep(PipelineStep):
         # frame so later frame operations don't carry it around.
         attrs = getattr(final_df, "attrs", None)
         if isinstance(attrs, dict):
-            for key in (_INPUT_COVERAGE_KEY, _SCORING_PATH_KEY):
+            for key in (_INPUT_COVERAGE_KEY, _SCORING_PATH_KEY,
+                        _SIGNAL_WEIGHTS_USED_KEY, _DYNAMIC_SIGNAL_WEIGHTS_KEY):
                 if key in attrs:
                     ctx.context_extras[key] = attrs.pop(key)
         ctx.dashboard_df = final_df
@@ -2827,6 +2832,78 @@ def _compute_xsec_momentum(
     return returns, ranks
 
 
+def _refresh_dynamic_signal_weights(ctx: RunContext, *, persist: bool) -> Optional[dict]:
+    """This cycle's dynamic signal-weight decision block (None in ``off``).
+
+    Closes come from this cycle's own ``ctx.tech_raw`` (the bars scoring
+    used); the regime from ``ctx.macro_dto``. Never raises.
+    """
+    try:
+        from signals.dynamic_weights import closes_from_tech_raw, refresh_daily_decision
+
+        return refresh_daily_decision(
+            closes_from_tech_raw(getattr(ctx, "tech_raw", None)),
+            market_regime=getattr(ctx.macro_dto, "market_regime", ""),
+            persist=persist,
+        )
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        telemetry.warning("Dynamic signal weights unavailable this cycle (non-fatal): %s", exc)
+        return None
+
+
+def _publish_dynamic_signal_weights(
+    ctx: RunContext,
+    aggregator: Any,
+    decision: Optional[dict],
+    *,
+    vectorized_results: Optional[dict],
+    write_panel: bool,
+) -> None:
+    """Attach ``signal_weights_used`` / ``dynamic_signal_weights`` for the
+    snapshot and write today's raw score panel row. Never raises."""
+    try:
+        used = getattr(aggregator, "last_effective_weights", None)
+        if used is None:
+            from signals.dynamic_weights import resolve_effective_weights
+
+            used, _ = resolve_effective_weights(getattr(ctx.macro_dto, "market_regime", ""))
+        used = {str(k): float(v) for k, v in (used or {}).items() if _finite_number(v)}
+        ctx.context_extras[_SIGNAL_WEIGHTS_USED_KEY] = used
+        ctx.context_extras[_DYNAMIC_SIGNAL_WEIGHTS_KEY] = decision
+        try:
+            ctx.dashboard_df.attrs[_SIGNAL_WEIGHTS_USED_KEY] = used
+            ctx.dashboard_df.attrs[_DYNAMIC_SIGNAL_WEIGHTS_KEY] = decision
+        except Exception:  # noqa: BLE001 -- telemetry only
+            pass
+    except Exception as exc:  # noqa: BLE001
+        telemetry.warning("signal_weights_used not recorded (non-fatal): %s", exc)
+    if not write_panel or not vectorized_results:
+        return
+    try:
+        from shared.market_hours import et_session_date
+        from signals.dynamic_weights import is_trading_day
+
+        now = datetime.now(timezone.utc)
+        day = et_session_date(now)
+        if not is_trading_day(day):
+            return
+        rows = []
+        for ticker, result in vectorized_results.items():
+            outputs = result[4] if isinstance(result, tuple) and len(result) > 4 else {}
+            for module, out in (outputs or {}).items():
+                score = getattr(out, "score", None)
+                if _finite_number(score):
+                    rows.append((str(ticker), str(module), float(score)))
+        if not rows:
+            return
+        from data.signal_score_panel_store import SignalScorePanelStore
+
+        inserted = SignalScorePanelStore().write_day(day, rows, run_id=now.isoformat())
+        telemetry.info("Signal score panel: %d row(s) written for %s", inserted, day.isoformat())
+    except Exception as exc:  # noqa: BLE001 -- observability write never blocks a cycle
+        telemetry.warning("Signal score panel write failed (non-fatal): %s", exc)
+
+
 class StrategyEvalStep(PipelineStep):
     """Evaluates strategy and overlaying advisory logic."""
     name = "strategy"
@@ -3158,6 +3235,11 @@ class StrategyEvalStep(PipelineStep):
             bar=dummy_bar, fundamentals=dummy_fund, macro=ctx.macro_dto,
             **scoring_context_extras,
         )
+        # Dynamic signal weights: update the (once per ET trading day) decision
+        # BEFORE scoring, so in "on" mode the aggregator's resolver applies
+        # today's vector. Computed but not persisted on a synthetic cycle.
+        # off -> None. Never raises (signals/dynamic_weights.py).
+        dynamic_decision = _refresh_dynamic_signal_weights(ctx, persist=not synthetic)
         aggregator = SignalAggregator(global_registry)
         try:
             vectorized_results = aggregator.aggregate_vectorized(vec_df, sig_ctx)
@@ -3237,6 +3319,7 @@ class StrategyEvalStep(PipelineStep):
                     robinhood_position=rh_position,
                     precomputed_signal_tuple=vectorized_results.get(ticker),
                     context_extras=scoring_context_extras,
+                    signal_weights=aggregator.last_effective_weights if vectorized_results else None,
                 )
                 if vectorized_results.get(ticker) is None:
                     per_ticker_scored += 1
@@ -3684,6 +3767,15 @@ class StrategyEvalStep(PipelineStep):
         # context; RunPipelineStep lifts the attrs into the outer one for the
         # state snapshot). Observability only -- nothing reads it to decide.
         input_coverage["per_ticker_scored"] = per_ticker_scored
+        # Dynamic signal weights: the weights actually applied this cycle and
+        # the decision block (state snapshot, orchestrator-only fields), plus
+        # today's raw per-module score panel row -- vectorized real-data
+        # cycles only (synthetic and per-ticker-fallback cycles write nothing).
+        _publish_dynamic_signal_weights(
+            ctx, aggregator, dynamic_decision,
+            vectorized_results=vectorized_results,
+            write_panel=(not synthetic and input_coverage.get("scoring_path") == SCORING_PATH_VECTORIZED),
+        )
         ctx.context_extras[_INPUT_COVERAGE_KEY] = input_coverage
         ctx.context_extras[_SCORING_PATH_KEY] = input_coverage["scoring_path"]
         try:
@@ -4446,6 +4538,8 @@ class StateSnapshotStep(PipelineStep):
             # path (lifted from the inner run by RunPipelineStep). None when
             # the step did not run this cycle.
             input_coverage=ctx.context_extras.get(_INPUT_COVERAGE_KEY),
+            signal_weights_used=ctx.context_extras.get(_SIGNAL_WEIGHTS_USED_KEY),
+            dynamic_signal_weights=ctx.context_extras.get(_DYNAMIC_SIGNAL_WEIGHTS_KEY),
         )
         # HMM_REGIME_CALIBRATION_ENABLED: the snapshot's hmm_risk_on_probability
         # is the calibrated value, so the raw P(bull) and the calibrated

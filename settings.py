@@ -2928,6 +2928,59 @@ class Settings(BaseSettings):
         ),
     )
 
+    # --- Dynamic signal weights (signals/dynamic_weights.py) ---
+    # Plan: .claude/dynamic_signal_weights_implementation_plan.md. Each cycle
+    # the daemon computes a per-module weight multiplier from the module's
+    # latest deployability verdict (a decaying prior) and its live
+    # cross-sectional IC (signal_module_scores_daily panel), smooths it, and
+    # records the decision in the state snapshot ("dynamic_signal_weights").
+    #   off    = nothing is computed or recorded; weights exactly as before.
+    #   shadow = computed, recorded and explained every cycle, NOT applied:
+    #            Score / Action Signal / Score_Components are byte-identical
+    #            to off (default).
+    #   on     = the smoothed multipliers are applied to the regime-resolved
+    #            weights (no rescaling: downweighting shrinks scores toward 50).
+    # Unknown values collapse to "off" via the validator below.
+    DYNAMIC_SIGNAL_WEIGHTS_MODE: str = Field(
+        default="shadow",
+        description=(
+            "Dynamic signal-weight mode: off | shadow | on (default shadow). shadow "
+            "computes, records and explains per-module weight multipliers every cycle "
+            "(gate verdict prior + live cross-sectional IC) without applying them, so "
+            "scores are unchanged. on applies them to the regime-resolved "
+            "SIGNAL_WEIGHTS (bounded [MIN_MULTIPLIER, 1.25], no rescaling). off "
+            "computes nothing. Unknown values collapse to off."
+        ),
+    )
+    DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Lowest weight multiplier the dynamic signal-weight scheme may assign a "
+            "module (0.25 = a module keeps at least a quarter of its weight)."
+        ),
+    )
+    DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS: int = Field(
+        default=10,
+        ge=1,
+        le=60,
+        description=(
+            "Forward-return horizon (trading days) of the live per-module IC used by "
+            "the dynamic signal-weight scheme. A day counts only once its horizon "
+            "has matured."
+        ),
+    )
+    DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS: int = Field(
+        default=60,
+        ge=5,
+        le=750,
+        description=(
+            "Number of matured trading days of the live per-module IC window used by "
+            "the dynamic signal-weight scheme."
+        ),
+    )
+
     # --- Database Backend (db_config.py — dual-backend seam) ---
     # Full SQLAlchemy connection URL. When unset (None), the platform's
     # SQLAlchemy ORM stores (transactions_store, volatility/iv_engine) resolve
@@ -5030,6 +5083,16 @@ class Settings(BaseSettings):
         """
         v = str(value or "").strip().lower()
         return v if v in {"off", "shadow", "primary"} else "off"
+
+    @field_validator("DYNAMIC_SIGNAL_WEIGHTS_MODE")
+    @classmethod
+    def _coerce_dynamic_signal_weights_mode(cls, value: str) -> str:
+        """Fail-safe: any value outside {off, shadow, on} collapses to ``off``.
+
+        A typo can never make the dynamic multipliers start moving scores.
+        """
+        v = str(value or "").strip().lower()
+        return v if v in {"off", "shadow", "on"} else "off"
 
     @field_validator("ROBINHOOD_SCHEDULED_LOGIN_TIME_ET", "ROBINHOOD_SCHEDULED_LOGIN_CUTOFF_ET")
     @classmethod
