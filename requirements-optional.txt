@@ -101,5 +101,5 @@ sentence-transformers>=5.6.0  # floor raised past PYSEC-2026-4164 (pip-audit/Dep
 # CNN-LSTM/FinBERT/RAG/pytrends paths above without their own optional
 # dependency, and the three MCP tools above fall back to their existing
 # HTTP-reachability-only behavior. Also gated by settings.BROWSER_DIAGNOSTICS_ENABLED
-# (default False) -- installing the package alone does not turn this on.
+# (default True since 2026-11-21) -- installing the package alone does not turn this on.
 playwright>=1.40
