@@ -3,7 +3,8 @@
 **Status:** Fixed (merged to `main` 2026-11-20 as #1221, follow-up #1230) behind an opt-in
 flag, `settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`, which **ships OFF**. With the flag
 off the live pipeline behaves exactly as before. Turning it on is the operator's call
-(it changes scores; approved as a new flag under the feature freeze).
+(it changes scores; approved as a new flag under the feature freeze). **The operator
+turned it on in the live deployment on 2026-11-20.**
 
 ## Symptom
 
@@ -88,7 +89,28 @@ failure isolation, time budget, end to end into `pre_compute`), plus the extende
   alone. The gross-profit fallback also missed filers that tag revenue only under the
   ASC 606 concept (MPC, PBF). **Fixed 2026-11-20** (branch `sneqr-asc606-revenue-fallback`;
   live cache schema bumped to 2 so old trimmed entries re-fetch). XOM, V and AAL stay NaN
-  (no cost-of-revenue line).
+  (no cost-of-revenue line). The first cycle on that code (2026-11-20 18:03 ET) had **7/36**
+  with both ratios (MPC and PBF added) and 27 with at least one.
+- **Two more input bugs, fixed 2026-11-21** (branch `sneqr-profitloss-and-10q-annual-fix`;
+  live cache schema bumped to 3):
+  - **ABR** stopped tagging `NetIncomeLoss` in 2016 and tags consolidated `ProfitLoss`
+    instead, so its net income looked ten years stale. `ProfitLoss` is now the net-income
+    fallback (`NetIncomeLoss` wins a tie; both match operating cash flow's consolidated scope).
+  - **PSEC**'s Q1 10-Q tags a twelve-month net income for 2025-09-01..2026-08-31, against a
+    June fiscal year. `fundamentals_crosscheck.edgar_latest_annual` took any ~one-year span as
+    a fiscal-year total, so net income's "year" ended 08-31 while cash flow's ended 06-30 and
+    the same-period match gave NaN. A ~one-year point from a 10-Q is no longer a fiscal year
+    (`_is_fiscal_year_point`; it also feeds `edgar_flow_ttm`, used by the forecast backfill and
+    the validation harness).
+  - On branch code against live EDGAR, ABR's accrual ratio is 0.0151 and PSEC's 0.0601 (both
+    were NaN), so the expected live count is 29/36 with at least one ratio.
+  - An entry with an older integer cache schema now logs one INFO line and re-fetches, instead
+    of a "malformed" WARNING per ticker.
+- **The rest of the live gap is honest:** DIV, NTDOY, SDIV and SRET have no SEC CIK; CRAC is a
+  SPAC with no full fiscal year; AM, PK, XOM, V and AAL have no cost-of-revenue line; banks,
+  mortgage REITs and BDCs have no gross profit. SHEL and CMCL file IFRS (`ifrs-full`), which is
+  not read (deferred: CMCL's data is past the 548-day cap and SHEL would only gain an accrual
+  ratio).
 - `Assets` is the latest balance-sheet instant while the flows may be an older
   twelve-month period (often the last 10-K), so the numerator and denominator can be up
   to a few quarters apart. Unchanged; the backfill has the same convention.

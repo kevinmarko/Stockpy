@@ -3347,3 +3347,12 @@ the entry above: Sharpe 0.884 → 0.874, PBO 0.000, DSR 1.000, MaxDD 23.0% → 2
 coverage 100/100. Tickers with both ratios 62 → 66 of 100. Total costs are never used as
 cost of revenue. Write-up: `docs/signals/sector_quality_rank.md`.
 
+
+## 2026-11-21 — `sector_quality_rank`: `ProfitLoss` net-income fallback; 10-Q twelve-month points are not fiscal years (still `deployable=True`)
+
+`data/sneqr_quality_facts.py::_NET_INCOME` now falls back to `ProfitLoss` (ABR stopped tagging
+`NetIncomeLoss` after 2016). `data/fundamentals_crosscheck.py::_is_fiscal_year_point` stops
+`edgar_latest_annual` and `edgar_ttm` from treating a ~one-year span inside a 10-Q as a fiscal-year
+total (PSEC tagged a mis-dated twelve-month net income in its Q1 10-Q). Same re-run settings as
+the entry above: Sharpe 0.874 → 0.900, PBO 0.000, DSR 1.000, MaxDD 23.1% → 22.4%, price coverage
+100/100. Tickers with both ratios went from 66 to 67 of 100. Write-up: `docs/signals/sector_quality_rank.md`.
