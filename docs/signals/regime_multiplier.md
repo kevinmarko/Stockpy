@@ -109,15 +109,20 @@ agreement input:
 | V1 | `paper_rules_v1_hmm_calibrated` | calibrated measure, (T, k) chosen on pre-2025 calibration |
 | V2 | `paper_rules_v2_caps` | V1 + 3 entries/day + 2 positions/sector |
 | V3 | `paper_rules_v3_caps_stop` | V2 + 2.5 x ATR14 stop, 5-day cooldown |
+| V3X | `paper_rules_v3x_caps_stop_runup` | V3 + the same 0.10 run-up filter: **the live defaults since #1249** (added 2026-11-21, after every published result; not yet replayed — pending the Mac run) |
 | V3R | `paper_rules_v3r_raw_caps_stop` | V0 (raw HMM) + the same caps and stop: PR B's controls without the calibration flag |
 | V0X | `paper_rules_v0x_hmm_raw_runup` | V0 + skip a BUY whose 20-day run-up is above 0.10 (added 2026-11-20, after the 7-variant result) |
 | V3RX | `paper_rules_v3rx_raw_caps_stop_runup` | V3R + the same run-up filter (added 2026-11-20, after the 7-variant result) |
 | N | `paper_rules_naive_sma200_vix` | SPY > SMA200 and VIX < 25, multiplier 1.0 |
 | NONE | `paper_rules_no_regime` | no regime input |
-| family | `paper_rules_family` | all nine as trials (n_trials = 9; the published 2026-11-20 run had seven) |
+| family | `paper_rules_family` | all ten as trials (n_trials = 10; the published 2026-11-20 run had seven, the 2026-11-21 re-run nine) |
 
 V0X and V3RX were added on 2026-11-20, after the 7-variant result below was published, so they are
-not strictly pre-registered (see the post-result addendum under Results). They replay the live `PAPER_PIPELINE_MAX_RUNUP_20D` filter (default 0.10 since 2026-11-21). The
+not strictly pre-registered (see the post-result addendum under Results). V3X was added on 2026-11-21 for
+a different reason: since #1249 the live defaults (calibrated HMM + caps + stop + run-up filter)
+matched no variant, so preflight's validation owner had nothing to judge. It is V3 plus the same
+pre-declared 0.10 ceiling, chosen because it is what trades, not for how it performed; it is not
+pre-registered either, and it counts as one more trial. They replay the live `PAPER_PIPELINE_MAX_RUNUP_20D` filter (default 0.10 since 2026-11-21). The
 run-up is the dashboard's `ROC_20` (`Close.shift(1) / Close.shift(21) - 1`) on the decision row,
 from closes up to the day before. An equal value passes. A NaN or infinite run-up skips the BUY as
 unavailable; it is never read as 0. The skips are counted as `skipped_runup` and
@@ -128,9 +133,10 @@ blackout (`PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`) is not replayed: there is no 
 source of scheduled earnings dates back to 2005, so it stays unvalidated here.
 
 Read before citing any number:
-- **Authority.** Cite `paper_rules_family` (PBO/DSR across the nine, n_trials = 9) and the
-  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 14`: nine variants
-  plus the five calibration cells searched but not used).
+- **Authority.** Cite `paper_rules_family` (PBO/DSR across the ten, n_trials = 10) and the
+  diagnostics' `selection_and_dsr` (every variant's DSR with `effective_trials = 15`: ten variants
+  plus the five calibration cells searched but not used). Numbers published with 9 trials / 14
+  effective trials are superseded by the next family run.
 - **Calibration test.** Read `calibration_test` first. If `passed` is false, V1/V2/V3 ran with the
   flag's shipped defaults (T = 1, k = 1, w = 0.5) and this section must say plainly that the
   calibrated risk score was NOT shown to be monotone with forward SPY drawdowns. A single-variant entry's `deployable` is NOT

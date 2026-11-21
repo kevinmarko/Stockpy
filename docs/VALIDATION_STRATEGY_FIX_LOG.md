@@ -3533,3 +3533,26 @@ A filer with no `us-gaap` SNEQR facts is now read from `ifrs-full` (`ProfitLoss`
 never mixed with `us-gaap`. The backtest universe has only US GAAP filers. The re-run is bit-identical
 to the entry above (Sharpe 0.911, PBO 0.000, DSR 1.000, MaxDD 22.3%, coverage 100/100). Live it adds
 SHEL's accrual ratio. Write-up: `docs/signals/sector_quality_rank.md`.
+
+
+## 2026-11-21 — Paper-rules variant V3X registered: the live configuration gets a replay (not yet run)
+
+Since #1249 the paper pipeline's defaults are the calibrated HMM + 3 entries/day + 2 per sector +
+2.5× ATR stop with a 5-day cooldown + the 0.10 20-day run-up filter (+ the 5-day earnings
+blackout, which has no point-in-time source and is disclosed, never replayed). None of the nine
+replayed variants had that combination — V3 is calibrated without the run-up filter, V3RX has the
+filter on the raw HMM — so preflight's validation owner (#1254) honestly reported "matches no
+pre-registered variant" and `RISK_GATE_VALIDATION_OWNER_ENABLED` could not be turned on.
+
+**Change:** `validation/paper_rules_replay.VARIANTS` gains `V3X` →
+`paper_rules_v3x_caps_stop_runup` (V3 + the pre-declared 0.10 ceiling; no new mechanics, nothing
+re-tuned). `N_VARIANTS` 9 → 10, `EFFECTIVE_TRIALS` 14 → 15, the family's CPCV `n_trials` 9 → 10.
+V3X was added after results were seen, so it is **not pre-registered**; it was chosen because it is
+what trades, not for how it performed, and it is counted as a trial.
+
+**Status:** not run here (the replay needs the network and the full 2005+ history). The published
+9-trial family numbers are superseded at the next run. Until then preflight FAILs with
+`paper_rules_family: no diagnostics for variant V3X`. Re-run on the operator's machine:
+`python -m scripts.refresh_validations --strategies paper_rules_family,paper_rules_v3x_caps_stop_runup --start 2005-01-01 --workers 1 --json`.
+Write-ups: `docs/signals/regime_multiplier.md`,
+`docs/known_issues/validation_gate_wrong_population_2026_11.md`.

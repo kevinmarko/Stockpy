@@ -2987,21 +2987,23 @@ def _build_weighting_adapter(which: str) -> Callable:
 # (_signal_replay_panel, memoized per run) and, for the HMM variants, by the
 # point-in-time HMM series (validation/pit_hmm_regime.py).
 #
-# Nine PRE-REGISTERED variants (VARIANTS: V0, V0X, V1, V2, V3, V3R, V3RX, N,
-# NONE) are one family. V0X / V3RX (V0 / V3R + a 20-day run-up ceiling of
-# 0.10, a round convention fixed in the plan before the first family result
+# Ten variants (VARIANTS: V0, V0X, V1, V2, V3, V3X, V3R, V3RX, N, NONE) are
+# one family. V3X (V3 + the same run-up ceiling: the live defaults since #1249)
+# was added 2026-11-21 after the 9-variant result (#1251), for the same reason
+# and with the same caveat: it is what ships, every input fixed beforehand.
+# V0X / V3RX (V0 / V3R + a 20-day run-up ceiling of 0.10, a round convention fixed in the plan before the first family result
 # was seen, not fitted to the 23 live trades) were added 2026-11-20 AFTER the
 # 7-variant result (#1233), so they are not strictly pre-registered and the
 # 7-trial PASS stays the published verdict. Each is
 # registered on its own (per-variant Sharpe / MaxDD; its own DSR is
 # single-trial) AND as one combined entry, paper_rules_family, whose
-# strategy_fn returns all nine as trials: the harness then counts n_trials=9,
+# strategy_fn returns all ten as trials: the harness then counts n_trials=10,
 # measures the Sharpe variance across them for the DSR and computes PBO
 # across them. The family entry's DSR/PBO is the multiple-testing-honest
 # verdict; a variant's own DSR is single-trial and its deployable flag is NOT
 # authoritative. The diagnostics also count V1's five unpicked calibration
-# cells as trials (effective_trials = 14, prr.EFFECTIVE_TRIALS) and report
-# every variant's DSR deflated for 14, plus which variant the harness selects
+# cells as trials (effective_trials = 15, prr.EFFECTIVE_TRIALS) and report
+# every variant's DSR deflated for 15, plus which variant the harness selects
 # for the family.
 #
 # Costs are charged per fill inside the simulator (TieredCostModel, as the
@@ -3031,7 +3033,7 @@ def _json_safe(value: Any) -> Any:
 
 
 def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional[Dict[str, Any]]:
-    """Replay all nine variants on one panel. Returns None when the window
+    """Replay all ten variants on one panel. Returns None when the window
     is too short for the score panel. When no grid cell passes the calibration
     test, V1/V2/V3 use the flag's shipped defaults and ``calibration_test``
     records the failure (never a hand-picked cell). A variant that raises gets
@@ -3249,7 +3251,7 @@ def _paper_rules_strategy_fn(returns: Dict[str, pd.Series], diagnostics: Dict[st
 
 def _build_paper_rules_adapter(variant_key: Optional[str]) -> Callable:
     """Adapter for one variant (``variant_key`` in VARIANTS) or, with None, the
-    whole pre-registered family (all nine variants as trials)."""
+    whole family (all ten variants as trials)."""
     from validation import paper_rules_replay as prr
 
     def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None):
@@ -3259,7 +3261,7 @@ def _build_paper_rules_adapter(variant_key: Optional[str]) -> Callable:
         keys = [variant_key] if variant_key is not None else list(prr.VARIANTS)
         missing = [bundle["errors"].get(k, f"{k}: not simulated") for k in keys if k not in bundle["sims"]]
         if missing:
-            # Never a partial family: its n_trials is pre-registered as nine.
+            # Never a partial family: its n_trials is fixed at len(VARIANTS) (ten).
             raise RuntimeError("; ".join(missing))
         returns = {prr.VARIANTS[k].strategy_id: bundle["sims"][k].returns for k in keys}
         idx = next(iter(returns.values())).index
@@ -4294,8 +4296,8 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     "lgbm_ranker": (_build_lgbm_ranker_adapter, 0.03, _XSEC_UNIVERSE_CAPPED),
     "pairs_trading": (_build_pairs_trading_adapter, 0.04, ["SPY", "XOM", "CVX"]),
     "aroon_trend": (_build_aroon_trend_adapter, 0.02, ["SPY"]),
-    # main_pipeline paper-rules replay (PR C): nine pre-registered variants
-    # plus their combined family entry (paper_rules_family, n_trials=9). See
+    # main_pipeline paper-rules replay (PR C): ten variants plus their
+    # combined family entry (paper_rules_family, n_trials=10). See
     # the "main_pipeline paper-rules replay" block above and
     # validation/paper_rules_replay.py. Same universe as
     # signal_replay_balanced_blend; the score panel is computed once per run.
