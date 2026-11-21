@@ -3611,9 +3611,28 @@ no-regime baseline, but the pre-2024 history is unmeasured for this configuratio
 whether the live HMM config (features on) is what should be validated, and re-run with the features
 off to compare against the published family; neither is done. The flag decision stands: keep it off.
 
-## 2026-11-21 — `signal_replay_weighting_ablate_*`: momentum-module ablation trials (registered; real run pending)
+## 2026-11-21 — `signal_replay_weighting_ablate_*`: momentum-module ablation trials (result: removing either module makes the composite significantly worse; weights stay)
 
 These are three pre-registered trials in the weighting replay. They test whether the composite does better point in time with `cross_sectional_momentum` removed (`ablate_xsec`), with it and `relative_strength` removed (`ablate_xsec_rs`), or with it halved (`half_xsec`).
 - **Why:** these are the modules behind the live entry-score inversion (`docs/known_issues/score_rewards_extension_2026_11.md`).
 - **Criterion:** the paired block-bootstrap CI on each trial's net daily return difference vs static, plus each trial's own gate.
 - **Scope:** no gate, threshold, weight or flag changed. The decision rule and the command are in the known-issue doc. The results will be recorded here, whatever they are.
+
+**Result.** Run on 2026-11-21, 16:55–17:10 ET, on the operator's machine with real FMP bars. Coverage 100% on every entry; n = 5,003 days, 2007-01-04..2026-11-20; 100 names. It is the first run on the precomputed-IC schedule (#1271). It took 15 minutes, against more than an hour for the weighting entries before. `static` and `dynamic_ic` reproduce run 2 exactly (Sharpe 0.863 / 0.864; dynamic − static +0.06%/yr, CI [−0.41%, +0.54%]), which is the end-to-end check of that rewrite.
+
+| Trial (vs static) | Mean diff, net, /yr | 95% CI, /yr | Sharpe (net) | MaxDD | Own gate |
+|---|---|---|---|---|---|
+| `ablate_xsec` (`cross_sectional_momentum` 0) | −0.84% | [−1.62%, −0.04%] | 0.839 | 16.4% | pass |
+| `ablate_xsec_rs` (+ `relative_strength` 0) | −1.16% | [−2.30%, −0.07%] | 0.860 | 15.8% | pass |
+| `half_xsec` (`cross_sectional_momentum` × 0.5) | −0.35% | [−0.88%, +0.20%] | 0.860 | 16.0% | pass |
+| static (reference) | — | — | 0.863 | 15.9% | pass |
+
+**Decision (pre-registered rule).** A module is removed or halved only if its trial's CI lies entirely above zero, or its lower bound is above −0.2%/yr. None qualifies.
+- Removing `cross_sectional_momentum` makes the 20-year composite significantly worse: the whole CI is below zero.
+- Removing it together with `relative_strength` is worse still.
+- Halving `cross_sectional_momentum` cannot be told apart from static, but its lower bound (−0.88%/yr) fails the rule.
+
+So the live inversion over 2026-09..11 reads as a regime effect, not a broken signal. No weight or flag changes.
+
+The trials are standalone top-half books built on the composite score. They are not the live entry rules (BUY threshold, Kelly sizing, caps).
+

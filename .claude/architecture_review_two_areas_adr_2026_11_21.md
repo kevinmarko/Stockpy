@@ -115,6 +115,6 @@ Choose **A + C**:
 
 1. [ ] Mon 2026-11-23, after the first in-hours cycle: verify ATR stop evaluation and closes (Area 1, Phase 0)
 2. [ ] Area 2 PR: `SourceUnavailable` + 429 cooldown + `unavailable_sources` + tests + docs (branch `sentiment-source-failure-honesty`)
-3. [ ] Area 1 Phase 1 PR: module-ablation replay, then the decision rule (branch `score-module-ablation-replay`)
+3. [x] Area 1 Phase 1: module-ablation replay (#1270; run 2026-11-21 on #1271's fast schedule). Result: removing `cross_sectional_momentum` is significantly worse over 20 years (−0.84%/yr, CI [−1.62%, −0.04%]), so the weights stay and the Option A stopgap is not recommended
 4. [ ] Operator decision: Option A stopgap (disable `cross_sectional_momentum` / dynamic weights `on`), yes or no
 5. [ ] Area 1 Phase 2, only if needed after step 1: underwater time stop
