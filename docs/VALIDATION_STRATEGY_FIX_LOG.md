@@ -3525,3 +3525,11 @@ excludes `news_catalyst`, `lgbm_ranker`, `forecast_alignment` and `sector_qualit
 `DYNAMIC_SIGNAL_WEIGHTS_MODE=on` needs the dynamic trial to pass the gate AND the CI not to show
 significant underperformance; the flip itself stays the operator's. Docs:
 `docs/signals/README.md` ("Dynamic signal weighting", Backtest Validation).
+
+## 2026-11-21 — `sector_quality_rank`: IFRS (`ifrs-full`) filers are read (gate unchanged, `deployable=True`)
+
+A filer with no `us-gaap` SNEQR facts is now read from `ifrs-full` (`ProfitLoss`,
+`CashFlowsFromUsedInOperatingActivities`, `Assets`, `GrossProfit` / `Revenue` − `CostOfSales`), in USD,
+never mixed with `us-gaap`. The backtest universe has only US GAAP filers. The re-run is bit-identical
+to the entry above (Sharpe 0.911, PBO 0.000, DSR 1.000, MaxDD 22.3%, coverage 100/100). Live it adds
+SHEL's accrual ratio. Write-up: `docs/signals/sector_quality_rank.md`.

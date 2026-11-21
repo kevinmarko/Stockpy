@@ -595,6 +595,31 @@ against an energy name). This is a disclosed trade-off against leaving those nam
 Live, the pool is AAL, UPBD, NTDOY, KRO and CMCL. NTDOY and CMCL have no inputs, so live ranking
 should go from 26 to 29 names.
 
+### 2026-11-21 (later): IFRS filers are read — gate unchanged, still `deployable=True`
+
+SNEQR read only `us-gaap` facts, so a foreign private issuer filing a 20-F under IFRS
+(`ifrs-full` facts only, e.g. SHEL) had no inputs. Such a filer is now read with IFRS concept
+groups:
+
+- Net income: `ProfitLoss`
+- Operating cash flow: `CashFlowsFromUsedInOperatingActivities`
+- Assets: `Assets`
+- Gross profit: `GrossProfit`, or else `Revenue` minus `CostOfSales`
+
+Rules (`data/sneqr_quality_facts.py::sneqr_taxonomy`):
+
+- A filer is read in one taxonomy only: `us-gaap` when it tags any SNEQR concept there,
+  otherwise `ifrs-full`. The two are never mixed.
+- Only USD values are read. An IFRS filer reporting in another currency stays NaN.
+
+Live, SHEL's accrual ratio is 0.0668. It has no gross profitability because Shell presents
+costs by nature, with no `CostOfSales`. CMCL is read too, but its latest 20-F data (FY2024)
+is past the live 548-day cap, so it stays NaN live. Expected live ranking: 29 → 30.
+
+The 100-name backtest universe has only US GAAP filers. The re-run with the same settings is
+bit-identical to the entry above: Sharpe 0.911, PBO 0.000, DSR 1.000, MaxDD 22.3%,
+coverage 100/100.
+
 ## Backfill-Screen Live Meta-Labeler Bridge
 
 This signal is eligible for the `ml/forecast_backfill.py` meta-labeler bridge.
