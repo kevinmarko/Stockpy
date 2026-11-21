@@ -38,7 +38,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from ml.models.base import Model
+from ml.models.base import Model, latest_dated_pickle
 from settings import settings
 
 logger = logging.getLogger("ML.MetaLabeling")
@@ -322,11 +322,21 @@ class MetaLabeler(Model):
 
     @classmethod
     def load_latest(cls, signal_id: str, prefix: str = "meta") -> Optional["MetaLabeler"]:
-        """Load the most recently saved model for ``signal_id``, or None."""
-        pickles = sorted(_MODELS_DIR.glob(f"{prefix}_{signal_id}_*.pkl"))
-        if not pickles:
+        """Load the most recently saved model for ``signal_id``, or None.
+
+        Only date-stamped ``<prefix>_<signal_id>_<YYYYMMDD>[_<HHMMSS>].pkl``
+        files (plus the backfill bridge's ``<N>d_`` infix) are candidates, and
+        the newest is chosen by the parsed date. The models dir also holds
+        per-horizon ``meta_<signal_id>_<N>d.pkl`` pickles that unpickle to a bare
+        sklearn classifier; those sort after any date lexically and previously
+        made this raise "Loaded object is not MetaLabeler" every cycle.
+        """
+        path = latest_dated_pickle(
+            _MODELS_DIR, f"{prefix}_{signal_id}", allow_horizon_tag=True
+        )
+        if path is None:
             return None
-        return cls.load(pickles[-1])
+        return cls.load(path)
 
 
 # ---------------------------------------------------------------------------
