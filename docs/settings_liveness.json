@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 328,
+    "live_safe": 329,
     "no_op": 2,
     "restart_required": 76,
-    "total": 406
+    "total": 407
   },
   "dynamic_sites": [
     {
@@ -96,6 +96,13 @@
       "rules": []
     },
     {
+      "expr": "getattr(settings_obj, setting, None)",
+      "file": "execution/validation_owner.py",
+      "line": 188,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
       "expr": "getattr(settings, attr, None)",
       "file": "llm/status_store.py",
       "line": 212,
@@ -145,7 +152,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 401,
+  "files_scanned": 402,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -411,6 +418,7 @@
     "RH_ORDER_SYMBOL_RESOLVE_MAX",
     "RH_PASSWORD",
     "RH_USERNAME",
+    "RISK_GATE_VALIDATION_OWNER_ENABLED",
     "RLHF_CALIBRATION_AUTO_APPROVE_ENABLED",
     "RLHF_CALIBRATION_AUTO_EXPORT_SFT_ENABLED",
     "RLHF_CALIBRATION_CONFIDENCE_THRESHOLD",
@@ -485,13 +493,13 @@
   "read_forms": {
     "attr": 910,
     "factory_param": 4,
-    "getattr_const": 326,
+    "getattr_const": 335,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 265,
     "factory_param": 4,
-    "getattr_const": 185,
+    "getattr_const": 187,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -592,7 +600,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:196",
+        "site": "execution/risk_gate.py:200",
         "via": []
       }
     ],
@@ -1761,7 +1769,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:206",
+        "site": "execution/risk_gate.py:210",
         "via": []
       }
     ],
@@ -1957,7 +1965,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:191",
+        "site": "execution/risk_gate.py:195",
         "via": []
       }
     ],
@@ -1968,7 +1976,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:201",
+        "site": "execution/risk_gate.py:205",
         "via": []
       }
     ],
@@ -1979,7 +1987,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:188",
+        "site": "execution/risk_gate.py:192",
         "via": []
       }
     ],
@@ -1990,7 +1998,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:185",
+        "site": "execution/risk_gate.py:189",
         "via": []
       }
     ],
@@ -2492,7 +2500,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:211",
+        "site": "execution/risk_gate.py:215",
         "via": []
       }
     ],

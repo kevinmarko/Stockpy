@@ -459,6 +459,12 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "above the threshold or unmeasured. Same blast radius as "
         "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
     ),
+    "RISK_GATE_VALIDATION_OWNER_ENABLED": (
+        "Withholds EVERY automated main_pipeline paper BUY while the live "
+        "configuration's paper-rules validation fails, is stale or is missing "
+        "(fail closed), which stops new paper trades and so the feature-freeze "
+        "count. Exits always run."
+    ),
     "DEAD_LETTER_RETRY_ENABLED": (
         "Gates POST /dead-letter/retry, which triggers a full "
         "orchestrator-daemon cycle (network calls, a fresh data fetch, a "

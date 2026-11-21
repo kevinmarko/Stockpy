@@ -193,11 +193,12 @@ sitting in `webapp/dist`; rebuild.
 ## 1. ⚠ N/A in Advisory Mode — Paper → Live Switch
 
 > **This section is suppressed while `ADVISORY_ONLY=true`.**
-> The pre-launch readiness check (`scripts/preflight_check.py`) automatically skips six
+> The pre-launch readiness check (`scripts/preflight_check.py`) automatically skips seven
 > checks: three broker-readiness checks (`paper_trading_mode`,
-> `dry_run_disabled`, `paper_trading_duration`) and three
+> `dry_run_disabled`, `paper_trading_duration`), three
 > runtime-state checks that are false-positives in advisory mode (`heartbeat_fresh`,
-> `validation_reports`, `no_unexpected_risk_blocks`) — and instead passes a single
+> `validation_reports`, `no_unexpected_risk_blocks`) and the warning-only
+> `validation_reports_research` line — and instead passes a single
 > `advisory_only_active` check. `robinhood_execution_mode` and `state_snapshot_fresh` are
 > never auto-skipped (see the Robinhood Execution Bridge section below).
 
@@ -459,19 +460,51 @@ itself stopped running (crontab not installed on the host, `.venv` broken,
 network/yfinance outage, etc.) rather than someone simply forgetting to run
 it — check `logs/validations.log` on the host first.
 
-`check_validation_reports` judges only strategies in
-`scripts/refresh_validations.py::STRATEGY_REGISTRY` (the default, used by both
-the full preflight and `--validation-staleness-only`). Every registered
-strategy must have a `reports/<id>_validation_summary.json` that is
-`deployable=True` and dated within 30 days; a registered strategy with no
-summary file is a FAIL. Summary files left in `reports/` by strategies no
-longer in the registry (e.g. the retired options desk) are ignored, unreadable
-ones included, and the PASS line says how many registered reports were judged
-and how many unregistered files were ignored. If the registry cannot be
-imported, or is empty, the check FAILs with "strategy registry unavailable …;
-judged every summary file instead" and judges every file (fail closed) — fix
-the registry import first. A harness run for a strategy that is not in the
-registry (e.g. `main_pipeline`) does not satisfy the check.
+**What the check judges (since 2026-11-21).** `check_validation_reports`
+(blocking, same name as before) judges only the strategy that places orders:
+`main_pipeline`, through `execution/validation_owner.py::resolve_validation`.
+The live paper-rules settings (`HMM_REGIME_CALIBRATION_ENABLED` and the
+calibration T/k/w, `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY`,
+`PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR`, `PAPER_PIPELINE_ATR_STOP_MULTIPLE`
+with its cooldown, `PAPER_PIPELINE_MAX_RUNUP_20D`) are matched to one of the
+pre-registered `validation/paper_rules_replay.VARIANTS`, and it PASSes only when
+`reports/paper_rules_family_validation_summary.json` is `deployable=True`,
+dated within 30 days, **and** that variant passes on its own (family-deflated
+DSR > 0.95, Sharpe > 0.5, MaxDD < 30% — from the file's
+`paper_rules_diagnostics`, thresholds from `validation/thresholds.py`). The PASS
+line names the variant and its numbers. FAIL reasons are exact: file not found,
+stale, family not deployable, "live config = variant V0, which fails on its
+own: …", "matches no pre-registered variant (unvalidated)", or a calibration
+cell mismatch. The earnings blackout and the cold-start probe weight cannot be
+replayed; when on they are named after `| not replayed:` rather than treated as
+validated. A registry that won't import, or one without `paper_rules_family`,
+still FAILs (fail closed).
+
+Every other registered strategy is reported on a separate, **warning-only**
+line, `validation_reports_research`: research candidates that honestly FAIL,
+control variants, stale or missing reports — listed by name, never blocking
+the exit code. It also discloses the order sources with **no** validation
+owner (the Robinhood `advisory`/`composed` queue, `flatten_on_kill`, MCP
+agent orders): no backtest covers those, and the check says so instead of
+passing them. Before 2026-11-21 the single check required all ~30 registered
+strategies to be deployable, so one honest research FAIL kept it red forever
+(`docs/known_issues/validation_gate_wrong_population_2026_11.md`).
+
+**Order-time enforcement is opt-in.** `RISK_GATE_VALIDATION_OWNER_ENABLED`
+(default `false`, a `DANGEROUS_KEYS` member) makes the daemon resolve the same
+verdict once per cycle and pass it to the risk gate's `minimum_validation`
+check: a non-pass withholds every `main_pipeline` BUY that cycle (telemetry
+WARNING "Validation owner: main_pipeline BUYs withheld this cycle -- …");
+exits, ATR stops and RISK REDUCE always run (`minimum_validation` never blocks
+a SELL). Turning it on while the live variant fails stops new paper entries —
+and so the feature-freeze trade count — until the config or the result
+changes. Turn it on/off from the Feature Flags screen (typed confirmation);
+rollback is setting it back to `false` (takes effect next cycle). It ships off
+as an operator-approved exception to the features-ship-on policy: since #1249
+the live defaults (calibrated HMM + 3/day + 2/sector + 2.5× ATR stop + 0.10
+run-up filter) match none of the nine replayed variants, so today the check
+FAILs with "matches no pre-registered variant (unvalidated)" and the flag would
+withhold every BUY. Register and replay a matching variant before turning it on.
 
 **Immediate action**:
 
@@ -1402,17 +1435,21 @@ fresh and page you if it stops working:
   cadence happen instead of relying on someone remembering to run it.
 * **Daily staleness/deployability alert** (08:00 UTC) —
   `python scripts/preflight_check.py --validation-staleness-only` re-runs
-  just the `check_validation_reports` check (a registered strategy's report
-  that is missing, >30 days old or non-deployable → FAIL) and fires a
-  CRITICAL alert through whatever channel(s) are configured
-  (`ALERT_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`,
-  `SLACK_WEBHOOK_URL`, `NTFY_TOPIC` — see §1.1) if it fails. This flag
+  just the two validation checks. `check_validation_reports` (main_pipeline's
+  live variant: missing, >30 days old, non-deployable or unmatched → FAIL)
+  fires a CRITICAL alert (dedup key `validation_reports_missing`) through
+  whatever channel(s) are configured (`ALERT_WEBHOOK_URL`,
+  `DISCORD_WEBHOOK_URL`, `SLACK_WEBHOOK_URL`, `NTFY_TOPIC` — see §1.1) and
+  sets the exit code. `validation_reports_research` fires a WARNING (dedup key
+  `validation_reports_research_upkeep`) only for upkeep problems — a
+  registered strategy's report stale, missing or unreadable, i.e. the monthly
+  job stopped — never for an honest `deployable=False`, and never changes the
+  exit code. `--json` prints the scoped result with the research result
+  nested under `"research"`. This flag
   deliberately bypasses the full preflight gate's `ADVISORY_ONLY` auto-skip
-  (`check_validation_reports` is normally skipped there because it's framed
-  as a live-order-submission gate) — strategy health is worth monitoring
-  even while `ADVISORY_ONLY=true` (the default), since a stale or
-  now-non-deployable strategy is exactly the kind of thing that should
-  change how much weight you give its signal.
+  (both checks are normally skipped there because they're framed
+  as live-order-submission gates) — strategy health is worth monitoring
+  even while `ADVISORY_ONLY=true` (the default).
 
 **Where to see it**: the webapp Settings screen's "Automation" panel renders
 both jobs directly from `deploy/crontab.txt` (via `GET /automation/schedule`
