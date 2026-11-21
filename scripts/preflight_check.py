@@ -1723,10 +1723,12 @@ def check_validation_reports_research(
             logger.debug("check_validation_reports_research: send_alert failed (%s)", exc)
     if inner.passed:
         return CheckResult(inner.name, True, f"{inner.reason}. {_UNOWNED_ORDER_SOURCES_NOTE}")
-    n = inner.reason.count("; ") + 1
+    # No count: problems are only available joined into one reason string,
+    # and parse errors embed exception text, so counting separators could
+    # print a wrong number (CONSTRAINT #4). Every problem is listed by name.
     return CheckResult(
         inner.name, True,
-        f"{n} research/reference validation problem(s) (these strategies route no orders; "
+        f"research/reference validation problems (these strategies route no orders; "
         f"not blocking): {inner.reason}. {_UNOWNED_ORDER_SOURCES_NOTE}",
         warning=True,
     )

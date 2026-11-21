@@ -1053,6 +1053,19 @@ class TestValidationReportsTradingScope:
         assert r.passed and not r.warning, r.reason
         assert "no validation owner" in r.reason and "Robinhood" in r.reason
 
+    def test_research_reason_prints_no_derived_count(self, tmp_path):
+        """A parse error's text can contain '; ', so a count derived from the
+        joined reason would be wrong (CONSTRAINT #4): no number is printed,
+        every problem is still listed."""
+        from scripts.preflight_check import check_validation_reports_research
+        _write_family(tmp_path)
+        _write_research(tmp_path, "research_a", deployable=False)
+        (tmp_path / "reports" / "research_b_validation_summary.json").write_text("{bad; json; here", encoding="utf-8")
+        r = check_validation_reports_research()
+        assert r.warning
+        assert r.reason.startswith("research/reference validation problems (")
+        assert "research_a: deployable=False" in r.reason and "could not parse" in r.reason
+
     def test_research_never_blocks_exit_code(self, tmp_path):
         from scripts.preflight_check import check_validation_reports_research
         r = check_validation_reports_research()  # nothing on disk at all
