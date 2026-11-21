@@ -201,3 +201,18 @@ the `macd-trend` blend), `news_catalyst`. So `cross_sectional_momentum` is not t
   `price_bars` closes after the snapshot date.
 - Statistics: per-date Spearman IC (≥ 8 symbols per day), date-demeaned Pearson for the trades,
   within-date permutation (5,000 shuffles, seed 0).
+
+## Follow-up: `Score_Uncapped` measurement (2026-11-21)
+
+Five of the seven ≥ 90 entries sat exactly on the 100 cap, so the snapshot, dashboard and queue could not tell them
+apart. The clamp is `max(0.0, min(100.0, score))` in `signals/aggregator.py::SignalAggregator.aggregate()`
+(and `.clip(0, 100)` in `aggregate_vectorized()`); `strategy_engine.py::evaluate_security()` then rounds it to the
+int `Score`. No uncapped value was kept anywhere except implicitly in `Score_Components` (`50 + Σ components`).
+
+`evaluate_security()` now also returns **`Score_Uncapped`** (float): `50 + Σ finite module contributions`, i.e. before
+the 0–100 clamp; NaN when no module contribution is measurable or when the coverage floor applied (the row is "HOLD (insufficient data)", so there is no uncapped decision score) (never the capped
+score or a bare 50). It is threaded into `dashboard_df` (`pipeline/production_steps.py`, default None → NaN) and into
+the paper entry snapshot's `key_indicators_json` as `score_uncapped` (null when NaN; `CONTEXT_SCHEMA_VERSION`
+unchanged). It is deliberately **not** added to `state_snapshot.json` (either writer), so parity is untouched.
+Nothing reads it: `Score`, `Action Signal`, ranking, sizing and caps are unchanged. Tests:
+`tests/test_score_uncapped_measurement.py`.
