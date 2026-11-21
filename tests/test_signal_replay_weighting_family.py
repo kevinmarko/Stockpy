@@ -356,3 +356,176 @@ class TestModuleAblation:
             X, y, fam = rv.STRATEGY_REGISTRY[rv.WEIGHTING_FAMILY_ID][0](closes, {})
             assert [t["params"] for t in fam(X, y, X, y)] == [
                 "SignalReplay_Static_TopHalf", "SignalReplay_DynamicIC_TopHalf"]
+
+
+# ---------------------------------------------------------------------------
+# Fast schedule == the per-date recomputation it replaced
+# ---------------------------------------------------------------------------
+# _reference_schedule is build_dynamic_schedule as it was before the
+# precomputed-IC rewrite (2026-11-21), kept verbatim (names qualified) so the
+# rewrite stays provably equivalent: for every date it re-slices the long panel
+# and calls the live module_ic_stats.
+from typing import Dict, Iterable, Mapping, Optional  # noqa: E402
+
+from signals import dynamic_weights as dw  # noqa: E402
+
+
+def _reference_schedule(
+    module_raw: Mapping[str, pd.DataFrame],
+    closes: pd.DataFrame,
+    base_weights: Mapping[str, float],
+    *,
+    disabled: Iterable[str] = (),
+    horizon: int = 10,
+    window: int = 60,
+    min_multiplier: float = 0.25,
+    max_multiplier: float = dw.MAX_MULTIPLIER,
+    ema_alpha: float = dw.EMA_ALPHA,
+    dates: Optional[pd.DatetimeIndex] = None,
+) -> pd.DataFrame:
+    """Smoothed multiplier per module for every replay date (dates x modules).
+
+    Point-in-time: the row for date ``d`` is computed from panel rows dated
+    ``<= d`` and closes dated ``<= d`` only. The panel slice handed to
+    ``module_ic_stats`` is the last ``window + horizon + 5`` replay dates up to
+    ``d`` -- a superset of the matured window the stats use, so the result is
+    identical to passing the full history while staying linear in length.
+    """
+    modules = list(base_weights)
+    disabled = list(disabled or ())
+    first = next(iter(module_raw.values()))
+    all_dates = first.index
+    if dates is None:
+        dates = all_dates
+    pos = {d: i for i, d in enumerate(all_dates)}
+    span = int(window) + int(horizon) + dwr._SLICE_SLACK
+    mult_rows: Dict[pd.Timestamp, Dict[str, float]] = {}
+    prior: Dict[str, float] = {}
+    for d in dates:
+        i = pos[d]
+        lo = max(0, i + 1 - span)
+        panel = dwr._long_slice(module_raw, lo, i + 1)
+        c = closes.loc[all_dates[lo]:d]
+        ic = dw.module_ic_stats(panel, c, horizon, window, as_of=d, modules=modules)
+        evidence = {m: {"gate": dict(dwr.NEUTRAL_GATE), "ic": ic.get(m) or {}} for m in modules}
+        proposed = dw.compute_weight_multipliers(
+            evidence, base_weights, disabled=disabled,
+            min_multiplier=min_multiplier, max_multiplier=max_multiplier,
+        )
+        row: Dict[str, float] = {}
+        for m in modules:
+            rec = proposed[m]
+            raw = float(rec["multiplier"])
+            if rec["pinned"]:
+                sm = 1.0
+            else:
+                p = prior.get(m)
+                sm = raw if p is None else ema_alpha * raw + (1.0 - ema_alpha) * p
+                sm = max(min_multiplier, min(max_multiplier, sm))
+            row[m] = float(sm)
+        prior = row
+        mult_rows[d] = row
+    return pd.DataFrame.from_dict(mult_rows, orient="index", columns=modules).reindex(dates)
+
+
+def _assert_schedules_match(fast, ref):
+    assert list(fast.columns) == list(ref.columns) and fast.index.equals(ref.index)
+    a, b = fast.to_numpy(float), ref.to_numpy(float)
+    assert np.array_equal(np.isnan(a), np.isnan(b))
+    # Daily ICs are summed over a different column set (the reference pivots the
+    # module's symbols present in each slice), so allow float rounding only.
+    assert np.nanmax(np.abs(a - b)) < 1e-9
+
+
+def _messy_panel(seed=11):
+    """Synthetic panel with the edge cases the rewrite must reproduce: an
+    inactive stretch (unavailable), constant-score days (undefined), a thin
+    cross-section day, missing closes and a half-empty holiday-like row."""
+    module_raw, closes, base = _synthetic_module_panel(n_dates=260, n_tickers=24, seed=seed)
+    module_raw = {m: f.copy() for m, f in module_raw.items()}
+    closes = closes.copy()
+    module_raw["junk"].iloc[30:90] = np.nan            # inactive stretch
+    module_raw["bad"].iloc[100:112] = 0.25              # constant scores -> undefined days
+    module_raw["good"].iloc[120, 8:] = np.nan           # thin cross-section (8 names < 15)
+    closes.iloc[140, :20] = np.nan                       # half-empty row, dropped by _usable_closes
+    closes.iloc[150:160, 3] = np.nan                     # one name missing closes
+    closes.iloc[:40, :12] = np.nan                       # 12 < 15 names: no usable row -> thin_only
+    module_raw["flat"] = module_raw["good"] * 0.0 + 0.1  # every day constant -> status undefined
+    module_raw["extra_unweighted"] = module_raw["good"] * 0.5
+    base = dict(base, missing_module=10.0, flat=5.0)     # missing_module: weighted but never in the panel
+    return module_raw, closes, base
+
+
+class TestFastScheduleEquivalence:
+    @pytest.mark.parametrize("horizon,window", [(10, 60), (10, 120), (5, 30), (1, 20)])
+    def test_matches_reference_on_the_clean_panel(self, horizon, window):
+        module_raw, closes, base = _synthetic_module_panel(n_dates=240)
+        fast = dwr.build_dynamic_schedule(module_raw, closes, base, horizon=horizon, window=window)
+        ref = _reference_schedule(module_raw, closes, base, horizon=horizon, window=window)
+        _assert_schedules_match(fast, ref)
+        assert not (fast == 1.0).all().all()  # the comparison is not trivially all-neutral
+
+    @pytest.mark.parametrize("horizon,window", [(10, 60), (5, 30)])
+    def test_matches_reference_on_edge_cases(self, horizon, window):
+        module_raw, closes, base = _messy_panel()
+        kw = dict(horizon=horizon, window=window, disabled=["junk"])
+        _assert_schedules_match(dwr.build_dynamic_schedule(module_raw, closes, base, **kw),
+                                _reference_schedule(module_raw, closes, base, **kw))
+
+    def test_matches_reference_on_a_date_subset(self):
+        module_raw, closes, base = _messy_panel(seed=3)
+        dates = closes.index[40:200:3]
+        kw = dict(horizon=10, window=60, dates=dates)
+        _assert_schedules_match(dwr.build_dynamic_schedule(module_raw, closes, base, **kw),
+                                _reference_schedule(module_raw, closes, base, **kw))
+
+    def test_matches_reference_when_closes_start_later_than_the_panel(self):
+        module_raw, closes, base = _synthetic_module_panel(n_dates=200)
+        late = closes.iloc[25:]
+        _assert_schedules_match(dwr.build_dynamic_schedule(module_raw, late, base, horizon=10, window=60),
+                                _reference_schedule(module_raw, late, base, horizon=10, window=60))
+
+    def test_edge_panel_exercises_every_status(self):
+        module_raw, closes, base = _messy_panel()
+        seen = set()
+        for i in range(0, len(closes.index), 5):
+            lo = max(0, i + 1 - (60 + 10 + dwr._SLICE_SLACK))
+            d = closes.index[i]
+            st = dw.module_ic_stats(dwr._long_slice(module_raw, lo, i + 1), closes.loc[closes.index[lo]:d],
+                                    10, 60, as_of=d, modules=list(base))
+            seen |= {v["status"] for v in st.values()}
+        assert seen == {"unavailable", "immature", "undefined", "ok"}
+
+    def test_ic_records_match_module_ic_stats_on_the_last_date(self):
+        """The per-module record the fast path builds for date d equals the live
+        module_ic_stats on the reference slice (statuses and numbers)."""
+        module_raw, closes, base = _messy_panel(seed=5)
+        horizon, window = 10, 60
+        i = len(closes.index) - 1
+        span = window + horizon + dwr._SLICE_SLACK
+        lo = max(0, i + 1 - span)
+        d = closes.index[i]
+        ref = dw.module_ic_stats(dwr._long_slice(module_raw, lo, i + 1), closes.loc[closes.index[lo]:d],
+                                 horizon, window, as_of=d, modules=list(base))
+        usable = dw._usable_closes(closes, None, dw.MIN_CROSS_SECTION)
+        pre = dwr._precompute_daily_ic(module_raw, usable, horizon, dw.MIN_CROSS_SECTION)
+        assert ref["missing_module"]["status"] == "unavailable" and "missing_module" not in pre
+        assert ref["flat"]["status"] == "undefined"
+        for m in ("good", "bad", "junk", "flat"):
+            p = pre[m]
+            b = len(usable.index[usable.index <= d]) - 1
+            sel = np.flatnonzero((p["rp"] >= lo) & (p["rp"] <= i) & (p["upos"] <= b - horizon))
+            rec = dw._fill_ic_record(dw._base_ic_record(horizon, window),
+                                     pd.Series(p["ic"][sel], index=closes.index[p["rp"][sel]]), window, horizon)
+            assert rec["status"] == ref[m]["status"]
+            for k in ("n_days", "n_matured_days", "n_undefined_days"):
+                assert rec[k] == ref[m][k], (m, k)
+            for k in ("mean_ic", "t_nw", "t_naive"):
+                assert rec[k] == pytest.approx(ref[m][k], abs=1e-12), (m, k)
+
+
+def test_misaligned_module_frame_fails_closed():
+    module_raw, closes, base = _synthetic_module_panel(n_dates=120)
+    module_raw = dict(module_raw, junk=module_raw["junk"].iloc[:100])
+    with pytest.raises(ValueError, match="frame index differs"):
+        dwr.build_dynamic_schedule(module_raw, closes, base, horizon=10, window=60)

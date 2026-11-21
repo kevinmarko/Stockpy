@@ -14,9 +14,10 @@ Pure functions (no I/O, no network, no settings) used by
   core-input coverage floor and the per-(ticker, date) dead-letter) are carried
   as an explicit override frame.
 * :func:`build_dynamic_schedule` -- the point-in-time IC-driven multiplier
-  schedule. For each replay date ``d`` the evidence is
-  ``signals.dynamic_weights.module_ic_stats(panel, closes, as_of=d)`` ONLY
-  (panel rows and closes after ``d`` are never read), then the engine's own
+  schedule. For each replay date ``d`` the evidence is what
+  ``signals.dynamic_weights.module_ic_stats(panel, closes, as_of=d)`` returns
+  (panel rows and closes after ``d`` are never read; the daily ICs are computed
+  once with the engine's own arithmetic, not once per date), then the engine's own
   ``compute_weight_multipliers``, then the engine's EMA (``EMA_ALPHA``, seeded
   with the first proposal exactly as the engine seeds with no prior state).
   Nothing here reimplements the IC or the multiplier math.
@@ -43,8 +44,14 @@ import pandas as pd
 from signals.dynamic_weights import (
     EMA_ALPHA,
     MAX_MULTIPLIER,
+    MIN_CROSS_SECTION,
+    _base_ic_record,
+    _fill_ic_record,
+    _forward_returns,
+    _normalize_closes,
+    _rank_ic_rows,
+    _usable_closes,
     compute_weight_multipliers,
-    module_ic_stats,
 )
 
 logger = logging.getLogger(__name__)
@@ -118,6 +125,9 @@ def combine_scores(
 
 
 def _long_slice(module_raw: Mapping[str, pd.DataFrame], lo: int, hi: int) -> pd.DataFrame:
+    # No longer used by build_dynamic_schedule (precomputed ICs since
+    # 2026-11-21); kept because tests/test_signal_replay_weighting_family.py's
+    # _reference_schedule (the equivalence reference) slices the panel with it.
     parts: List[pd.DataFrame] = []
     for module, frame in module_raw.items():
         sub = frame.iloc[lo:hi]
@@ -136,6 +146,46 @@ def _long_slice(module_raw: Mapping[str, pd.DataFrame], lo: int, hi: int) -> pd.
     return pd.concat(parts, ignore_index=True)
 
 
+def _precompute_daily_ic(
+    module_raw: Mapping[str, pd.DataFrame],
+    usable: pd.DataFrame,
+    horizon: int,
+    min_cross_section: int,
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """Every module's daily rank IC, computed ONCE over the full history.
+
+    A panel day's IC depends only on that day's scores and its forward return
+    to the ``horizon``-th later usable close, so it is the same for every later
+    ``as_of``; only WHICH days have matured by ``as_of`` changes. Per module:
+    ``rp`` (replay positions of the days with a finite score that are also
+    usable-close days), ``upos`` (their usable-close row), ``ic``. Plus
+    ``has_rows``: replay positions with any finite score (``unavailable``).
+    Arithmetic is ``signals.dynamic_weights._rank_ic_rows``, the live path's.
+    """
+    fwd = _forward_returns(usable, horizon)
+    u_index = usable.index
+    out: Dict[str, Dict[str, np.ndarray]] = {}
+    for module, frame in module_raw.items():
+        S = frame.copy()
+        S.index = pd.DatetimeIndex(pd.to_datetime(S.index)).normalize()
+        S.columns = [str(c).upper() for c in S.columns]
+        S = S.astype(float)
+        S = S.where(np.isfinite(S))
+        has = S.notna().any(axis=1).to_numpy()
+        rp_all = np.flatnonzero(has)
+        upos_all = u_index.get_indexer(S.index[rp_all])
+        keep = upos_all >= 0
+        rp, upos = rp_all[keep], upos_all[keep]
+        if rp.size:
+            Sd = S.iloc[rp]
+            Fd = fwd.reindex(index=Sd.index, columns=Sd.columns)
+            ic = _rank_ic_rows(Sd, Fd, min_cross_section).to_numpy(dtype=float)
+        else:
+            ic = np.empty(0, dtype=float)
+        out[module] = {"rp": rp, "upos": upos, "ic": ic, "has_rows": np.cumsum(has)}
+    return out
+
+
 def build_dynamic_schedule(
     module_raw: Mapping[str, pd.DataFrame],
     closes: pd.DataFrame,
@@ -148,32 +198,81 @@ def build_dynamic_schedule(
     max_multiplier: float = MAX_MULTIPLIER,
     ema_alpha: float = EMA_ALPHA,
     dates: Optional[pd.DatetimeIndex] = None,
+    min_cross_section: int = MIN_CROSS_SECTION,
 ) -> pd.DataFrame:
     """Smoothed multiplier per module for every replay date (dates x modules).
 
-    Point-in-time: the row for date ``d`` is computed from panel rows dated
-    ``<= d`` and closes dated ``<= d`` only. The panel slice handed to
-    ``module_ic_stats`` is the last ``window + horizon + 5`` replay dates up to
-    ``d`` -- a superset of the matured window the stats use, so the result is
-    identical to passing the full history while staying linear in length.
+    Point-in-time: the row for date ``d`` uses panel days dated ``<= d`` whose
+    ``horizon``-th later usable close is dated ``<= d`` only. It reproduces, per
+    date, ``module_ic_stats`` on the last ``window + horizon + 5`` replay dates
+    up to ``d`` (panel slice and closes from that slice's first date), but the
+    daily ICs are computed once (:func:`_precompute_daily_ic`) instead of
+    ~``window`` times each; the record, the multipliers and the EMA are the
+    engine's own code. Equivalence with the per-date recomputation is pinned by
+    ``tests/test_signal_replay_weighting_family.py`` (``_reference_schedule``).
     """
+    horizon = int(horizon)
+    window = int(window)
     modules = list(base_weights)
     disabled = list(disabled or ())
     first = next(iter(module_raw.values()))
-    all_dates = first.index
+    all_dates = pd.DatetimeIndex(first.index)
+    # Replay positions (lo, i) index every module frame, so the frames must
+    # share one index; fail closed rather than read the wrong days.
+    for m, f in module_raw.items():
+        if not pd.DatetimeIndex(f.index).equals(all_dates):
+            raise ValueError(f"build_dynamic_schedule: module {m!r} frame index differs from the panel's")
+    all_norm = all_dates.normalize()
     if dates is None:
         dates = all_dates
     pos = {d: i for i, d in enumerate(all_dates)}
-    span = int(window) + int(horizon) + _SLICE_SLACK
+    span = window + horizon + _SLICE_SLACK
+
+    raw_norm = _normalize_closes(closes)
+    raw_idx = raw_norm.index
+    usable = _usable_closes(closes, None, min_cross_section)
+    u_idx = usable.index
+    pre = _precompute_daily_ic(
+        {m: f for m, f in module_raw.items() if m in base_weights}, usable, horizon, min_cross_section,
+    )
+
     mult_rows: Dict[pd.Timestamp, Dict[str, float]] = {}
     prior: Dict[str, float] = {}
     for d in dates:
         i = pos[d]
         lo = max(0, i + 1 - span)
-        panel = _long_slice(module_raw, lo, i + 1)
-        c = closes.loc[all_dates[lo]:d]
-        ic = module_ic_stats(panel, c, horizon, window, as_of=d, modules=modules)
-        evidence = {m: {"gate": dict(NEUTRAL_GATE), "ic": ic.get(m) or {}} for m in modules}
+        lo_day, d_day = all_norm[lo], pd.Timestamp(d).normalize()
+        # closes window [lo_day, d_day] (the reference's closes.loc[lo:d], cut to as_of)
+        raw_n = int(raw_idx.searchsorted(d_day, side="right") - raw_idx.searchsorted(lo_day, side="left"))
+        a = int(u_idx.searchsorted(lo_day, side="left"))
+        b = int(u_idx.searchsorted(d_day, side="right")) - 1
+        n_usable = max(0, b - a + 1)
+        thin_only = raw_n > 0 and n_usable == 0
+        ic_stats: Dict[str, Dict[str, object]] = {}
+        for m in modules:
+            rec = _base_ic_record(horizon, window)
+            p = pre.get(m)
+            has = p["has_rows"] if p is not None else None
+            n_rows = 0 if has is None else int(has[i] - (has[lo - 1] if lo > 0 else 0))
+            if n_rows == 0:
+                rec["status"] = "unavailable"
+                ic_stats[m] = rec
+                continue
+            sel = np.empty(0, dtype=int)
+            if n_usable > horizon:
+                rp, upos = p["rp"], p["upos"]
+                j0 = int(np.searchsorted(rp, lo, side="left"))
+                j1 = int(np.searchsorted(rp, i, side="right"))
+                sel = np.arange(j0, j1)
+                sel = sel[upos[sel] <= b - horizon]
+            if sel.size == 0:
+                rec.update(status="undefined" if thin_only else "immature",
+                           n_days=0, n_eff=0.0, n_matured_days=0, n_undefined_days=0)
+                ic_stats[m] = rec
+                continue
+            ic = pd.Series(p["ic"][sel], index=all_dates[p["rp"][sel]])
+            ic_stats[m] = _fill_ic_record(rec, ic, window, horizon)
+        evidence = {m: {"gate": dict(NEUTRAL_GATE), "ic": ic_stats.get(m) or {}} for m in modules}
         proposed = compute_weight_multipliers(
             evidence, base_weights, disabled=disabled,
             min_multiplier=min_multiplier, max_multiplier=max_multiplier,
@@ -185,8 +284,8 @@ def build_dynamic_schedule(
             if rec["pinned"]:
                 sm = 1.0
             else:
-                p = prior.get(m)
-                sm = raw if p is None else ema_alpha * raw + (1.0 - ema_alpha) * p
+                p_ = prior.get(m)
+                sm = raw if p_ is None else ema_alpha * raw + (1.0 - ema_alpha) * p_
                 sm = max(min_multiplier, min(max_multiplier, sm))
             row[m] = float(sm)
         prior = row
