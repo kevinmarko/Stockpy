@@ -159,6 +159,18 @@ contribution inside the composite, so neither verdict measures the composite dir
   (`processing_engine.py`), and the run-ups in this analysis use closes strictly before the entry
   or snapshot date.
 
+## Visibility added (2026-11-21)
+
+Nothing used to tell the operator that a module with live weight is non-deployable. The preflight
+now has a `live_weight_deployability` WARN (and `state_snapshot.json` a `live_weight_deployability`
+key) listing every live-weighted module that is `failed`, `unknown` or `never_validated`, with
+weight, PBO/DSR/Sharpe/MaxDD and run date (`shared/live_weight_deployability.py`). Observability
+only: no weight changed, no module disabled. On the 2026-11-15..19 reports it flags 8 of 17
+live-weighted modules: `failed` = `rsi_extremes` (DSR 0.929, Sharpe 0.42), `cross_sectional_momentum`
+(PBO 0.867), `graham_value` (Sharpe 0.49), `forecast_alignment` (DSR 0.598, Sharpe 0.11),
+`lgbm_ranker` (weight 0.1); `never_validated` = `macd_momentum`, `aroon_trend` (only validated inside
+the `macd-trend` blend), `news_catalyst`. So `cross_sectional_momentum` is not the only one.
+
 ## Options (the operator's call; none are enabled)
 
 1. **Do nothing yet** and re-run this analysis when the freeze reaches 30–50 closed trades from
