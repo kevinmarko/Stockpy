@@ -1094,6 +1094,41 @@ class TestBuildSectorQualityRankAdapter:
             trials_base[0]["test_returns"], trials_ext[0]["test_returns"]
         )
 
+    def test_pooled_thin_sector_names_are_ranked_in_the_book(self) -> None:
+        """Small-sector pool (2026-11-21): 3 Energy + 2 Utilities names form a
+        5-name pooled peer group, so -- unlike the lone-XOM case above -- a
+        pooled name's inputs DO move the book. Uses the same peer groups as
+        the live pre_compute (signals.sector_quality_rank.sector_peer_groups)."""
+        import scripts.refresh_validations as rv
+        from signals.sector_quality_rank import SMALL_SECTOR_POOL_LABEL, sector_peer_groups
+
+        tech = ["AAPL", "CSCO", "IBM", "INTC", "MSFT"]
+        pooled = ["XOM", "CVX", "COP", "DUK", "SO"]
+        sectors = {t: "Technology" for t in tech}
+        sectors.update({"XOM": "Energy", "CVX": "Energy", "COP": "Energy",
+                        "DUK": "Utilities", "SO": "Utilities"})
+        assert sorted(sector_peer_groups(sectors)[SMALL_SECTOR_POOL_LABEL]) == sorted(pooled)
+        universe = tech + pooled
+        closes = _synthetic_closes(universe, n=400)
+
+        def _xom_extreme(ticker: str) -> pd.DataFrame:
+            facts = _fake_sneqr_quality_facts(ticker)
+            if ticker == "XOM":
+                facts = facts.copy()
+                facts["accrual_ratio"] = -999.0
+                facts["gross_profitability"] = -999.0
+            return facts
+
+        def _run(fetch):
+            with patch.object(rv, "_fetch_sneqr_quality_facts", side_effect=fetch), \
+                 patch.object(rv, "SNEQR_UNIVERSE", universe), \
+                 patch.object(rv, "_load_ticker_sectors", return_value=sectors):
+                X, y, (fn, _) = rv._build_sector_quality_rank_adapter(closes, {})
+                return fn(X, y, X, y)[0]["test_returns"]
+
+        base, ext = _run(_fake_sneqr_quality_facts), _run(_xom_extreme)
+        assert not base.equals(ext), "a pooled name's inputs must affect the book"
+
     def test_no_lookahead_shift1_on_book_returns(self) -> None:
         """Perturbing PRICES strictly after date t must not change the
         precomputed book-return series' value AT date t (weights are
