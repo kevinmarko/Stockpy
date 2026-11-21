@@ -5279,6 +5279,9 @@ def put_settings_paper_broker(body: TunablesUpdateRequest) -> Dict[str, Any]:
 _FEATURE_FLAGS_NON_BOOL_SPECS: Dict[str, tuple] = {
     "ROBINHOOD_EXECUTION_MODE": ("enum", {"options": ["off", "review", "live"]}),
     "DAEMON_AGENTIC_QUEUE_MODE": ("enum", {"options": ["off", "shadow", "primary"]}),
+    # signals/dynamic_weights.py mode (a DANGEROUS_KEYS member, so it joins
+    # this registry automatically); a str field, never an on/off switch.
+    "DYNAMIC_SIGNAL_WEIGHTS_MODE": ("enum", {"options": ["off", "shadow", "on"]}),
     "FMP_BARS_ADJUSTMENT": (
         "enum",
         {"options": ["dividend-adjusted", "light", "full", "non-split-adjusted"]},

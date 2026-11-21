@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 325,
+    "live_safe": 329,
     "no_op": 2,
     "restart_required": 76,
-    "total": 403
+    "total": 407
   },
   "dynamic_sites": [
     {
@@ -70,7 +70,7 @@
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5526,
+      "line": 5529,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -152,7 +152,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 400,
+  "files_scanned": 403,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -210,6 +210,10 @@
     "DRY_RUN",
     "DUAL_MOMENTUM_RISKY_ASSETS",
     "DUAL_MOMENTUM_SAFE_ASSET",
+    "DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS",
+    "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS",
+    "DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER",
+    "DYNAMIC_SIGNAL_WEIGHTS_MODE",
     "EDGAR_COOLDOWN_SECONDS",
     "EDGAR_COOLDOWN_THRESHOLD",
     "EDGAR_FULLTEXT_ENABLED",
@@ -487,15 +491,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 896,
+    "attr": 914,
     "factory_param": 4,
-    "getattr_const": 334,
+    "getattr_const": 335,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 262,
+    "attr": 265,
     "factory_param": 4,
-    "getattr_const": 186,
+    "getattr_const": 187,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -527,7 +531,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "settings_keysets.py:322",
+        "site": "settings_keysets.py:329",
         "via": []
       }
     ],
@@ -644,6 +648,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/sector_correlation_store.py:64",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/signal_score_panel_store.py:91",
         "via": []
       },
       {
@@ -835,6 +848,24 @@
           "cross_module_init_helper"
         ],
         "site": "data/sector_correlation_store.py:70",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/signal_score_panel_store.py:96",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/signal_score_panel_store.py:98",
         "via": []
       },
       {
@@ -1098,6 +1129,24 @@
           "cross_module_init_helper"
         ],
         "site": "data/sector_correlation_store.py:70",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/signal_score_panel_store.py:96",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/signal_score_panel_store.py:98",
         "via": []
       },
       {
@@ -2005,6 +2054,15 @@
         "rules": [
           "cross_module_init_helper"
         ],
+        "site": "data/signal_score_panel_store.py:96",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
         "site": "data/symbol_view_store.py:93",
         "via": []
       },
@@ -2400,7 +2458,7 @@
         ],
         "site": "signals/aggregator.py:375",
         "via": [
-          534
+          544
         ]
       },
       {
@@ -2409,7 +2467,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "signals/aggregator.py:534",
+        "site": "signals/aggregator.py:544",
         "via": []
       }
     ],
@@ -2490,7 +2548,7 @@
         ],
         "site": "signals/aggregator.py:373",
         "via": [
-          534
+          544
         ]
       },
       {
@@ -2499,7 +2557,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "signals/aggregator.py:523",
+        "site": "signals/aggregator.py:529",
         "via": []
       }
     ],
@@ -2574,7 +2632,7 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 92,
+    "cross_module_init_helper": 98,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,

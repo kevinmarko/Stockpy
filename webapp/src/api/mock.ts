@@ -2159,6 +2159,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "DRY_RUN",
   "ROBINHOOD_EXECUTION_MODE",
   "DAEMON_AGENTIC_QUEUE_MODE",
+  // 2026-11-21: dynamic signal-weight mode (signals/dynamic_weights.py).
+  "DYNAMIC_SIGNAL_WEIGHTS_MODE",
   "CORS_ALLOWED_ORIGINS",
   "FMP_BARS_ENABLED",
   "FMP_BARS_ADJUSTMENT",
@@ -4262,6 +4264,16 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     options: ["off", "shadow", "primary"],
     description:
       "Which process writes the Robinhood execution queue. 'shadow' writes a comparison copy under OUTPUT_DIR/shadow/ only; 'primary' (step 5.3) hands the real queue to the daemon.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "DYNAMIC_SIGNAL_WEIGHTS_MODE",
+    type: "enum",
+    value: "shadow",
+    default: "shadow",
+    options: ["off", "shadow", "on"],
+    description:
+      "Dynamic signal weights. 'shadow' records per-module weight multipliers every cycle without changing any score; 'on' applies them to the live entry score.",
   },
   {
     group: "Write & Execution Gates",

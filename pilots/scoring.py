@@ -34,6 +34,12 @@ backed out by dividing::
 
     raw_score[module] = score_components[module] / effective_weight[module]
 
+Since the dynamic-signal-weights change the snapshot also records the weights
+the aggregator actually applied (top-level ``signal_weights_used``, which
+includes any dynamic multiplier in ``DYNAMIC_SIGNAL_WEIGHTS_MODE=on``);
+:func:`_snapshot_signal_weights` divides by those when present and falls back
+to the re-resolution above only for older snapshots.
+
 **Divide-by-zero guard** — ``regime_multiplier`` (and any future module) can carry
 an effective weight of ``0.0``; those are skipped entirely (their raw
 score is undefined, never fabricated). A module absent from a symbol's
@@ -167,6 +173,30 @@ def _effective_signal_weights(market_regime: str) -> Dict[str, float]:
     return {**default_weights, **regime_override}
 
 
+def _snapshot_signal_weights(snapshot: Dict[str, Any]) -> Dict[str, float]:
+    """The weights ``snapshot``'s ``score_components`` were built with.
+
+    Prefers the snapshot's own top-level ``signal_weights_used`` (written by
+    the orchestrator since the dynamic-signal-weights change: the weights the
+    aggregator actually applied, dynamic multipliers included in mode ``on``).
+    An older snapshot without it (or with an unusable value) falls back to
+    re-resolving today's settings for its ``market_regime`` -- exactly the
+    previous behaviour. Non-numeric entries are dropped (that module's raw
+    score is then not backed out, never fabricated).
+    """
+    used = snapshot.get("signal_weights_used") if isinstance(snapshot, dict) else None
+    if isinstance(used, dict) and used:
+        clean: Dict[str, float] = {}
+        for k, v in used.items():
+            f = _coerce_float(v)
+            if f is not None:
+                clean[str(k)] = f
+        if clean:
+            return clean
+    market_regime = str((snapshot or {}).get("market_regime") or "")
+    return _effective_signal_weights(market_regime)
+
+
 def _raw_score(components: Dict[str, Any], module: str, effective_weights: Dict[str, float]) -> float:
     """Back out a module's raw ``[-1, 1]`` score from its weighted contribution.
 
@@ -239,8 +269,7 @@ def pilot_holdings(
     # cycle-wide value, identical for every symbol computed in this snapshot,
     # so this exactly reproduces the effective weight strategy_engine.py used
     # to build every entry's score_components this cycle.
-    market_regime = str(snapshot.get("market_regime") or "")
-    effective_weights = _effective_signal_weights(market_regime)
+    effective_weights = _snapshot_signal_weights(snapshot)
 
     scored: List[dict] = []
     for sig in signals:

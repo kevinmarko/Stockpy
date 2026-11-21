@@ -763,6 +763,24 @@ def _isolate_cap_audit_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) ->
 
 
 @pytest.fixture(autouse=True)
+def _isolate_signal_score_panel_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Redirect every bare ``SignalScorePanelStore()`` (no explicit ``db_url``)
+    to a private per-test temp file instead of the operator's real
+    ``quant_platform.db``.
+
+    ``StrategyEvalStep`` writes the ``signal_module_scores_daily`` panel on
+    every real-data vectorized cycle (dynamic signal weights,
+    ``data/signal_score_panel_store.py``), and ``signals/dynamic_weights.py``
+    reads it -- the same risk class as ``_isolate_cap_audit_db_in_tests``. A
+    test passing an explicit ``db_url`` is unaffected.
+    """
+    import data.signal_score_panel_store as _ssp
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_signal_score_panel.db'}"
+    monkeypatch.setattr(_ssp, "resolve_database_url", lambda: isolated_url)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_pit_feature_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Point the default ``PITFeatureStore()`` cache directory at a per-test
     temp dir instead of ``settings.LOCAL_DATA_ROOT / "ml_feature_cache"``.
@@ -870,9 +888,12 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     import rlhf_calibration_store as _rlhf
     import runtime_flags as _rf
     import sizing.cap_audit_store as _cas
+    import data.signal_score_panel_store as _ssp
 
     base = tmp_path_factory.mktemp("session_store_isolation")
     mp = pytest.MonkeyPatch()
+    panel_url = f"sqlite:///{base / 'session_signal_score_panel.db'}"
+    mp.setattr(_ssp, "resolve_database_url", lambda: panel_url)
     cap_url = f"sqlite:///{base / 'session_cap_audit.db'}"
     rlhf_url = f"sqlite:///{base / 'session_rlhf.db'}"
     analyst_url = f"sqlite:///{base / 'session_analyst_revisions.db'}"
