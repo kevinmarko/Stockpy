@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "df09c29ea336d045fe09c895c4ee56e1b33a34ab",
+    "git_commit": "9573c050b9a102aad4effed09aa1e3abb192997b",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -2976,7 +2976,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 399,
+    "files_scanned": 400,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3007,14 +3007,14 @@
     ],
     "distinct_settings_alias_count": 24,
     "form_a_attribute": {
-      "total_reads": 801,
+      "total_reads": 803,
       "distinct_fields": 259,
       "counts": {
         "OUTPUT_DIR": 122,
         "LOCAL_DATA_ROOT": 32,
-        "SIGNAL_WEIGHTS": 18,
+        "SIGNAL_WEIGHTS": 19,
+        "DISABLED_SIGNAL_MODULES": 13,
         "FRED_API_KEY": 13,
-        "DISABLED_SIGNAL_MODULES": 12,
         "FORECAST_SKILL_WINDOW_DAYS": 12,
         "DEFAULT_TICKERS": 11,
         "BARS_BACKFILL_DAYS": 9,
@@ -3272,8 +3272,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 333,
-      "distinct_fields": 185,
+      "total_reads": 334,
+      "distinct_fields": 186,
       "counts": {
         "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
@@ -3449,6 +3449,7 @@
         "RAG_INDEX_MAX_DOCUMENTS": 1,
         "RAG_PORTFOLIO_CONTEXT_PROVIDER": 1,
         "RAG_RETRIEVAL_TOP_K": 1,
+        "REGIME_SIGNAL_WEIGHTS": 1,
         "RISK_GATE_VALIDATION_OWNER_ENABLED": 1,
         "ROBINHOOD_LIMIT_BUFFER_BPS": 1,
         "SECTOR_SELECTION_ENABLED": 1,
