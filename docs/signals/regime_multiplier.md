@@ -302,8 +302,11 @@ Honest status:
   date error; if a blackout is wanted later use 5 and shadow-log it first (log the shown next-earnings
   date, its `fetched_at`, days to earnings and would-block flags at 2/5/7/10 at every entry: the
   table overwrites past rows). Detecting a 5-point gap needs about 80 trades.
-  `PAPER_PIPELINE_PROBE_WEIGHT` stays 0 (Kelly sized all 31 entries; it only acts below 30 closed
-  trades).
+  `PAPER_PIPELINE_PROBE_WEIGHT` is left as the runtime flags store has it (0.01, operator
+  2026-09-29); it only acts below 30 closed trades and only when the Kelly target is 0. As of
+  2026-11-21 the store also holds the caps and ATR stop, `HMM_REGIME_CALIBRATION_ENABLED = True` and
+  `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED = True`: the effective paper rules are V3 (calibrated HMM +
+  caps + stop), the harness's selection, not V3R.
 - The paper path's earnings blackout (`PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`) is not replayed: no
   point-in-time source of scheduled earnings dates back to 2005 exists, so it is unvalidated and will
   be measured forward on the paper ledger.
