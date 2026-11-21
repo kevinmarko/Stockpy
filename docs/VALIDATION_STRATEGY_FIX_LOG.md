@@ -3671,3 +3671,8 @@ table and verdict: `docs/signals/regime_multiplier.md`, "New HMM inputs" section
 **Not a gate fix: no threshold, window or trial count was changed.** The live configuration (with
 the credit spread) remains unvalidated before 2024-04. No defaults were changed; whether to turn the
 inflation and vol-term inputs back off is the operator's decision.
+
+**Follow-up (same day, operator):** `HMM_INFLATION_FEATURE_ENABLED` and
+`HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` are back off, in the runtime-flags store and as code defaults.
+`HMM_CREDIT_SPREAD_FEATURE_ENABLED` stays on (unvalidated before 2024-04). The live model is now the
+features-off HMM of the published runs plus the credit spread, which no replay covers before 2024-04.

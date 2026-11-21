@@ -399,8 +399,10 @@ This structural guarantee is more robust than a documentation note.
 
 The published 2026-11-20 and first 2026-11-21 paper-rules runs had `HMM_CREDIT_SPREAD_FEATURE_ENABLED`,
 `HMM_INFLATION_FEATURE_ENABLED`, `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` and
-`HMM_STANDARDIZE_FEATURES_ENABLED` all OFF. The first three default on since 2026-11-21 (operator:
-features ship on; standardization stays off because calibration refuses it).
+`HMM_STANDARDIZE_FEATURES_ENABLED` all OFF. The first three were turned on by default on 2026-11-21
+(operator: features ship on); after this re-run the operator turned inflation and vol-term back off
+the same day, so only the credit spread defaults on (standardization stays off because calibration
+refuses it).
 
 **The credit-spread input cannot be validated before 2024.** FRED serves the ICE BofA high-yield
 spread (`BAMLH0A0HYM2`) only for about the last three years: the store's first point is 2023-09-30
@@ -454,6 +456,7 @@ beats the no-regime baseline NONE (0.777) over 2007-2026, the family's PBO rises
 0.400 (still below 0.5), and the harness selects NONE. The live rule set's closest measurable proxy
 (V3X with credit off; never run with the inputs off) earned about 0% from 2025 on, against +8.8% for NONE and +6.6% for V3 with the
 inputs off. This is evidence against the two inputs as configured, not a validation of the live
-configuration, which also includes the credit spread and cannot be replayed before 2024-04. No
-defaults or flags were changed; turning the inputs off is the operator's call (the default-value
-policy ships features on). Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-11-21 re-run entry.
+configuration, which also includes the credit spread and cannot be replayed before 2024-04. **Follow-up (same day):** the operator
+turned both inputs back off, in the runtime-flags store and as code defaults
+(`HMM_INFLATION_FEATURE_ENABLED` and `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` default False). The credit
+spread stays on and remains unvalidated before 2024-04. Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-11-21 re-run entry.

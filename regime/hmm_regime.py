@@ -242,7 +242,12 @@ class HMMRegimeDetector:
 
         last_date = pd.Timestamp(features_df.index[-1])
 
-        if self.model is not None and self.last_fit_date is not None:
+        # A change in the feature columns (e.g. an HMM_*_FEATURE_ENABLED flag
+        # flipped in the runtime-flags store while the daemon keeps this
+        # detector warm) forces a refit: the old fit's means/stds/model have
+        # a different width and cannot score the new matrix.
+        columns_unchanged = list(features_df.columns) == (self.feature_names_ or [])
+        if self.model is not None and self.last_fit_date is not None and columns_unchanged:
             days_since_last_fit = (last_date - self.last_fit_date).days
             if days_since_last_fit < self.retrain_freq_days:
                 logger.debug(
@@ -507,6 +512,11 @@ class HMMRegimeDetector:
             raise ValueError("HMMRegimeDetector.predict_proba: features_df is empty.")
         if features_df.isna().any().any():
             raise ValueError("HMMRegimeDetector.predict_proba: features_df contains NaN values.")
+        if list(features_df.columns) != (self.feature_names_ or []):
+            raise ValueError(
+                "HMMRegimeDetector.predict_proba: features_df columns %s differ from the fitted %s; call fit() first."
+                % (list(features_df.columns), self.feature_names_)
+            )
 
         X = features_df.to_numpy(dtype=float)
         X_scaled = (X - self.feature_means_) / self.feature_stds_
@@ -677,6 +687,11 @@ class HMMRegimeDetector:
             raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df is empty.")
         if features_df.isna().any().any():
             raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df contains NaN values.")
+        if list(features_df.columns) != (self.feature_names_ or []):
+            raise ValueError(
+                "HMMRegimeDetector.filtered_posteriors: features_df columns %s differ from the fitted %s; call fit() first."
+                % (list(features_df.columns), self.feature_names_)
+            )
         if not np.isfinite(features_df.to_numpy(dtype=float)).all():
             raise ValueError("HMMRegimeDetector.filtered_posteriors: features_df contains non-finite values.")
         temperature = float(temperature)
