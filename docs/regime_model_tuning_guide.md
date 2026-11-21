@@ -132,6 +132,15 @@ cycle also writes an `unavailable` record, so the file is never silently stale. 
   behavior). Sizing is still 0, so no BUY gets size from it, but the gate itself does not veto.
 - A failure inside the calibrated path also gives `risk_on_probability=None`, with the raw value
   kept and the error recorded. It never raises into the cycle.
+- **Feature flags default on since 2026-11-21 (operator: features ship on).**
+  `HMM_CREDIT_SPREAD_FEATURE_ENABLED` (BAMLH0A0HYM2), `HMM_INFLATION_FEATURE_ENABLED` (T10YIE),
+  and `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` are on by default. `HMM_STANDARDIZE_FEATURES_ENABLED`
+  stays **off** (the one exception): calibration, also on by default, refuses standardized features
+  (below), so turning it on makes the calibrated `risk_on_probability` `None` every cycle (sizing 0).
+  Live check 2026-11-21 (nothing written): calibrated risk-on 0.5 with the old inputs, 0.0 with the
+  three new ones, None with standardization too. BAMLH0A0HYM2 on FRED starts
+  2023-08-08, so credit-spread-on shortens the fit history to that date. A missing FRED series silently
+  drops that column (the feature count changes) rather than failing the fit.
 - **Standardized features are refused.** With `HMM_STANDARDIZE_FEATURES_ENABLED` on, the means
   are trailing z-scores, so the 10%-vol / 1.5-VIX-point tie rules have no meaning. The calibrated
   path fails closed (`risk_on_probability=None`,

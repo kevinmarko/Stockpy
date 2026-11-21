@@ -340,3 +340,10 @@ def test_zero_contribution_regardless_of_weight():
 ```
 
 This structural guarantee is more robust than a documentation note.
+
+## Disclosed caveat: validation ran with the new HMM features off
+
+The 2026-11-20 paper-rules validation ran with `HMM_CREDIT_SPREAD_FEATURE_ENABLED`,
+`HMM_INFLATION_FEATURE_ENABLED`, `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` and
+`HMM_STANDARDIZE_FEATURES_ENABLED` all OFF. The first three default on since 2026-11-21 (operator:
+features ship on; standardization stays off because calibration refuses it), so its numbers do not cover the new feature set until the validation is re-run.

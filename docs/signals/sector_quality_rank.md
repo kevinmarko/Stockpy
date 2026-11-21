@@ -219,7 +219,7 @@ correctness.
 unblocked; the live per-cycle path above is not.** `data/sneqr_quality_facts.py`
 (extracted from `scripts/refresh_validations.py`'s already-live-EDGAR-verified
 `_fetch_sneqr_quality_facts`) computes both raw inputs for real, gated behind
-`settings.FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED` (opt-in, default `False`),
+`settings.FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED` (default on since 2026-11-21 (operator: features ship on)),
 consumed by `ml/forecast_backfill.py::step_2_calculate_technical_features()`. Verified
 live: a 6-name real Technology-sector universe (`AAPL`/`MSFT`/`AMD`/`ADBE`/`ADI`/`AVGO`)
 genuinely trains this signal's meta-labeler across all 4 horizons — see
