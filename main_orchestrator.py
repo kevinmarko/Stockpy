@@ -1552,6 +1552,22 @@ def _snapshot_regime_label(market_regime: Optional[str], macro_raw: dict) -> str
     return "UNKNOWN"
 
 
+def _live_weight_deployability_for_snapshot() -> Optional[dict]:
+    """``shared.live_weight_deployability`` verdict for the state snapshot.
+
+    ``None`` (never a fabricated all-clear) when it cannot be evaluated; never
+    raises, so it can never block the snapshot write.
+    """
+    try:
+        from shared.live_weight_deployability import live_weight_deployability
+
+        res = live_weight_deployability()
+        return None if res.get("status") == "unavailable" else res
+    except Exception as exc:  # CONSTRAINT #6
+        logger.debug("live_weight_deployability snapshot field skipped: %s", exc)
+        return None
+
+
 def _write_state_snapshot(
     macro_raw: dict,
     final_df: "pd.DataFrame",
@@ -1953,6 +1969,10 @@ def _write_state_snapshot(
             # StrategyEvalStep's per-cycle missing-input counts + scoring path
             # (see the docstring). null when not supplied.
             "input_coverage": input_coverage if isinstance(input_coverage, dict) else None,
+            # Signal modules with live weight whose latest validation is not
+            # deployable / unknown / never run (observability only; changes no
+            # weight). null when it could not be evaluated, never "all clear".
+            "live_weight_deployability": _live_weight_deployability_for_snapshot(),
             "signals": signals,
         }
         # HMM_REGIME_CALIBRATION_ENABLED (passed by the caller from the live

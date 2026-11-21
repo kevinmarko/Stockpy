@@ -1802,6 +1802,57 @@ def _validation_reports_result(
     return CheckResult(name, passed, reason)
 
 
+def check_live_weight_deployability(reports_dir: Optional[Path] = None) -> CheckResult:
+    """WARN when a signal module with live weight is not deployable.
+
+    Lists every module with non-zero live weight (``settings.SIGNAL_WEIGHTS``
+    minus ``DISABLED_SIGNAL_MODULES``) whose latest validation is
+    ``deployable=False`` ("failed"), whose summary is missing/unreadable
+    ("unknown"), or that has no validated strategy in the Pilot catalog
+    ("never_validated"). Never a FAIL and never changes a weight: observability
+    only (``shared/live_weight_deployability.py``). Missing verdict data is
+    reported as unknown, never as deployable. Not auto-skipped in advisory
+    mode: the live score uses these weights regardless of broker mode.
+    """
+    name = "live_weight_deployability"
+    try:
+        from shared.live_weight_deployability import live_weight_deployability  # noqa: PLC0415
+        res = live_weight_deployability(
+            reports_dir if reports_dir is not None else _REPO_ROOT / "reports"
+        )
+    except Exception as exc:
+        return CheckResult(name, True, f"could not evaluate live-weight deployability: {exc}", warning=True)
+    if res["status"] == "unavailable":
+        return CheckResult(name, True, f"live-weight deployability unavailable: {res['reason']}", warning=True)
+    flagged = [r for r in res["modules"] if r["flagged"]]
+    if not flagged:
+        return CheckResult(
+            name, True,
+            f"All {res['n_live_weighted']} live-weighted signal module(s) have a deployable validation",
+        )
+
+    def _f(v, spec):
+        return "n/a" if v is None else format(v, spec)
+
+    parts = []
+    for r in flagged:
+        detail = r["note"] or ""
+        if r["verdict"] == "failed":
+            detail = (
+                f"PBO {_f(r['pbo'], '.3f')}, DSR {_f(r['dsr'], '.3f')}, "
+                f"Sharpe {_f(r['sharpe'], '.2f')}, MaxDD {_f(r['max_drawdown'], '.1%')}, "
+                f"run {r['report_date'] or 'n/a'}"
+            )
+        sid = f" [{r['strategy_id']}]" if r["strategy_id"] else ""
+        parts.append(f"{r['module']} (weight {r['weight']:g}): {r['verdict']}{sid} - {detail}")
+    return CheckResult(
+        name, True,
+        f"{len(flagged)}/{res['n_live_weighted']} live-weighted module(s) not confirmed deployable "
+        "(weights unchanged; informational): " + "; ".join(parts),
+        warning=True,
+    )
+
+
 def check_no_unexpected_risk_blocks(hours: float = 24.0) -> CheckResult:
     """Verify that no ``minimum_validation`` risk gate blocks occurred recently.
 
@@ -2171,6 +2222,7 @@ ALL_CHECKS = [
     check_output_dir_matches_local_data_root,
     check_paper_trading_duration,
     check_validation_reports,
+    check_live_weight_deployability,
     check_no_unexpected_risk_blocks,
     check_calibration_drift,
     check_feature_drift,
