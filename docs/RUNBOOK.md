@@ -498,7 +498,12 @@ exits, ATR stops and RISK REDUCE always run (`minimum_validation` never blocks
 a SELL). Turning it on while the live variant fails stops new paper entries —
 and so the feature-freeze trade count — until the config or the result
 changes. Turn it on/off from the Feature Flags screen (typed confirmation);
-rollback is setting it back to `false` (takes effect next cycle).
+rollback is setting it back to `false` (takes effect next cycle). It ships off
+as an operator-approved exception to the features-ship-on policy: since #1249
+the live defaults (calibrated HMM + 3/day + 2/sector + 2.5× ATR stop + 0.10
+run-up filter) match none of the nine replayed variants, so today the check
+FAILs with "matches no pre-registered variant (unvalidated)" and the flag would
+withhold every BUY. Register and replay a matching variant before turning it on.
 
 **Immediate action**:
 

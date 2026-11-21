@@ -35,7 +35,12 @@ B) [FAIL] validation_reports: main_pipeline (places the automated paper orders):
 - `npm run --prefix webapp typecheck` clean (mock.ts gained the flag's fixture).
 - `make local-ci ARGS="--profile pr"`: see the PR body.
 
-## Operator follow-up
-After the 9-variant replay finishes on the Mac, `python scripts/preflight_check.py` reports
-whether V0 passes on its own. Turning the flag on while it fails would stop new paper entries
-(and the freeze count at 26/30) — that is your decision; nothing was flipped.
+## After the rebase onto #1249 (features ship on)
+The live defaults became calibrated HMM + 3/day + 2/sector + 2.5× ATR stop (5-day cooldown) +
+0.10 run-up filter (+ 5-day earnings blackout, disclosed as not replayable). The resolver maps that
+to **no** registered variant (V3RX = run-up on raw HMM; V3 = calibrated, no run-up), so preflight
+`validation_reports` honestly FAILs today with "matches no pre-registered variant (unvalidated)".
+Operator decision (2026-11-21, asked in session): ship `RISK_GATE_VALIDATION_OWNER_ENABLED` **off**
+as a stated exception to features-ship-on (on, it would withhold every paper BUY), and register a
+matching calibrated + run-up variant ("V3X") in a follow-up so the Mac replay can validate the
+configuration that is actually running. Flip the flag on once that variant passes.

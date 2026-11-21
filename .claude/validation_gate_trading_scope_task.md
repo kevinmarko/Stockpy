@@ -15,4 +15,6 @@ Plan: `.claude/validation_gate_trading_scope_implementation_plan.md` (operator c
 - [x] Fixture demo of PASS / FAIL / research warning
 - [ ] `make local-ci ARGS="--profile pr"` → table in PR
 - [ ] Draft PR, self-review, merge, sync
-- [ ] Operator (Mac): after the 9-variant run, `python scripts/preflight_check.py` shows whether V0 passes on its own → input to the flag decision
+- [x] Rebased onto #1249 (features ship on): live config now matches no variant; operator chose flag off + follow-up variant
+- [ ] Follow-up PR: register V3X (calibrated + caps + stop + run-up) in `validation/paper_rules_replay.VARIANTS`
+- [ ] Operator (Mac): replay incl. V3X, then `python scripts/preflight_check.py` → flip the flag once the live variant passes

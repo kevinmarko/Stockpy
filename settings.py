@@ -397,7 +397,9 @@ class Settings(BaseSettings):
             "max drawdown clear the gate. A missing, stale or unreadable report, or a "
             "config that matches no variant, withholds BUYs (fail closed). Exits always "
             "run. Resolved once per cycle. False (default) = today's behavior (the check "
-            "receives no data and passes every order). Never applies to the Robinhood queue."
+            "receives no data and passes every order). Never applies to the Robinhood queue. "
+            "Ships off as an operator-approved exception to features-ship-on (2026-11-21): the "
+            "live defaults since #1249 match no replayed variant, so on it would withhold every BUY."
         ),
     )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
