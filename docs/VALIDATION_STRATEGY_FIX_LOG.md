@@ -3570,8 +3570,7 @@ universe coverage 101/101 for both entries).
 | `paper_rules_family` (10 trials) | 0.787 | 0.133 | 0.970 | 16.8% | PASS |
 
 **Not a gate fix: no threshold, window or trial count was changed to move V3X.** V3X has almost no
-drawdown (2.1%) and PBO 0.000 — the failure is too little return, not overfitting. The harness entry
-is the weak-return, fat-tailed one (skew -2.96, kurtosis 106, one trial, so the DSR is the
+drawdown (2.1%) and PBO 0.000 — the harness entry is the weak-return, fat-tailed one (skew -2.96, kurtosis 106, one trial, so the DSR is the
 single-variant figure; the Benjamini-Hochberg family test finds 0/2 significant). Family DSR across
 the two entries: V3X 0.918.
 
@@ -3587,8 +3586,27 @@ from the V3X checkout shows `validation_reports` FAIL (`paper_rules_family: pape
 missing`; the earnings blackout and 0.01 probe weight are not replayable), and no `live calibration
 differs` warning.
 
-**Not done / open:** the V3X variant's own diagnostics (full-sample and 2025+ Sharpe, exposure,
-entries, stress windows) were not read out of this run; they are the first thing to inspect before
-deciding whether to change the live defaults. No defaults were changed. Write-ups:
+**Not done / open:** see the correction below. No defaults were changed. Write-ups:
 `docs/signals/regime_multiplier.md`, `docs/known_issues/validation_gate_wrong_population_2026_11.md`,
 `docs/RUNBOOK.md` (validation owner).
+
+**Correction (same day, after reading the V3X diagnostics): the FAIL above is real but does not
+measure the strategy as the first write-up implied.** The run's PIT HMM had only **653 usable
+readings of 5,507 sessions, first reading 2024-04-17**, with the credit-spread, inflation and
+vol-term-spread features on (`HMM_*_FEATURE_ENABLED` overridden to true in the runtime flags store;
+the operator's `.env` says false). Those macro series only reach back about 2.5 years, so before
+2024-04 every regime variant has no reading and the replay is almost always flat: V3X exposure 4.3%
+(7.7% of days with positions), 216 entries in 20 years versus 2,206 for `NONE`. The earlier 2026-11-21
+runs had the three features off (5,387 readings from 2005-06-24, `calibration_test.passed` true), so
+**their numbers are not comparable with this run**, and the family's 0.858 → 0.787 move is mostly this
+configuration change, not the extra trial. Also: this run's `calibration_test.passed` is **false**
+(`no_monotone_cell`, shipped defaults used), and the family's harness-selected variant is `NONE` (no
+regime input), so the family PASS says nothing about the live regime configuration.
+
+V3X diagnostics (replay 2007-01-04..2026-11-20, full-sample, not the harness CPCV figure of Sharpe
+0.326): Sharpe 0.107, MaxDD 8.5%, total return +4.5%; 2025+ Sharpe 0.183, MaxDD 8.2%, +1.9%.
+For comparison, full-sample Sharpe: V0 0.071, V3 0.147, N 0.677, NONE 0.777; 2025+ NONE Sharpe 0.488
+(+8.8%), V3 0.359 (+4.5%). So over the span where the live HMM exists (2025+) V3X still trails the
+no-regime baseline, but the pre-2024 history is unmeasured for this configuration. **Open:** decide
+whether the live HMM config (features on) is what should be validated, and re-run with the features
+off to compare against the published family; neither is done. The flag decision stands: keep it off.
