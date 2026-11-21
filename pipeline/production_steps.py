@@ -3913,8 +3913,10 @@ class AdvisoryOverlayStep(PipelineStep):
         dashboard_df = ctx.dashboard_df
         for col in _ADVISORY_COLUMNS:
             dashboard_df[col] = ""
+        # NaN, not 0.0: a symbol whose evaluate() fails keeps this value, and
+        # a 0.0 would read as a measured zero conviction/position (CONSTRAINT #4).
         for col in _ADVISORY_NUMERIC_COLUMNS:
-            dashboard_df[col] = 0.0
+            dashboard_df[col] = float('nan')
 
         if ctx.snapshot is None:
             telemetry.warning(
@@ -4055,7 +4057,7 @@ class AdvisoryOverlayStep(PipelineStep):
         ctx.recommendations = recommendations
 
         for col in _ADVISORY_COLUMNS:
-            blank = 0.0 if col in _ADVISORY_NUMERIC_COLUMNS else ""
+            blank = float('nan') if col in _ADVISORY_NUMERIC_COLUMNS else ""
             dashboard_df[col] = dashboard_df['Symbol'].map(
                 lambda x, _c=col, _b=blank: column_values.get(str(x).upper(), {}).get(_c, _b)
             )
