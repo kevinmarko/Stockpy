@@ -3636,3 +3636,38 @@ So the live inversion over 2026-09..11 reads as a regime effect, not a broken si
 
 The trials are standalone top-half books built on the composite score. They are not the live entry rules (BUY threshold, Kelly sizing, caps).
 
+
+## 2026-11-21 — Paper-rules re-run with the new HMM inputs (inflation + vol-term on, credit off): every HMM variant worse; NONE selected
+
+**Why this run, and why credit is off.** The first three `HMM_*_FEATURE_ENABLED` inputs default on
+since 2026-11-21, but the published paper-rules numbers had them off. The credit-spread series
+(`BAMLH0A0HYM2`) is only on FRED for about the last three years (store's first point 2023-09-30), so
+with it on the point-in-time HMM starts on 2024-04-17 (the V3X FAIL run above). This run turns on
+the two inputs that do have history (`T10YIE` from 2003; vol-term from SPY) and sets
+`HMM_CREDIT_SPREAD_FEATURE_ENABLED=0` in the shell for this run only. The runtime-flags store was
+not changed. (A shell value equal to the `.env` value is treated as `.env`-loaded and loses to the
+store, so `false` did not take effect from the main checkout; `0` did, and the driver asserted the
+setting before running.)
+
+**Run.** Main checkout `442f48dec`, real FMP bars and FRED macro,
+`--strategies paper_rules_family,paper_rules_v3x_caps_stop_runup,paper_rules_v3_caps_stop,paper_rules_v0_hmm_raw --start 2005-01-01 --workers 1`,
+17:50-18:05 ET, exit 0, no errors, coverage 101/101. Reports to a scratch directory; **not recorded
+in the `validation_runs` DB** (the harness's DB write was disabled for this run), so preflight, the
+report cards and the validation trend still read the earlier runs. PIT HMM 5,347 readings (first
+2005-08-22); `calibration_test.passed` true. N and NONE reproduce their published figures exactly.
+
+| Strategy | Sharpe | PBO | DSR | MaxDD | Result |
+|---|---|---|---|---|---|
+| `paper_rules_family` (10 trials) | 0.787 | 0.400 | 0.999 | 16.8% | PASS — harness selects `NONE` |
+| `paper_rules_v3x_caps_stop_runup` (single trial) | 0.673 | 0.000 | 0.998 | 11.2% | PASS (not authoritative) |
+| `paper_rules_v3_caps_stop` (single trial) | 0.638 | 0.000 | 0.997 | 12.8% | PASS (not authoritative) |
+| `paper_rules_v0_hmm_raw` (single trial) | 0.688 | 0.000 | 0.999 | 12.3% | PASS (not authoritative) |
+
+**Result.** Full-sample Sharpe, inputs on vs off: V0 0.698 vs 0.761, V1 0.623 vs 0.769, V2 0.668 vs
+0.811, V3 0.631 vs 0.856, V3R 0.602 vs 0.695; every 2025+ Sharpe is lower as well. V3X (closest proxy
+to the live rules) full 0.669, 2025+ 0.039 (+0.0% return). NONE 0.777 beats every HMM variant. Full
+table and verdict: `docs/signals/regime_multiplier.md`, "New HMM inputs" section.
+
+**Not a gate fix: no threshold, window or trial count was changed.** The live configuration (with
+the credit spread) remains unvalidated before 2024-04. No defaults were changed; whether to turn the
+inflation and vol-term inputs back off is the operator's decision.
