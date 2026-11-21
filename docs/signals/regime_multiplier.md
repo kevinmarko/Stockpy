@@ -79,7 +79,7 @@ The `confidence` field is repurposed as the Kelly scaling factor. Its value:
 
 ---
 
-## Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default off)
+## Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default on since 2026-11-21)
 
 The module itself is unchanged. It still passes through whatever
 `MacroEconomicDTO.hmm_risk_on_probability` holds. With the flag on, that value is the calibrated
@@ -117,7 +117,7 @@ agreement input:
 | family | `paper_rules_family` | all nine as trials (n_trials = 9; the published 2026-11-20 run had seven) |
 
 V0X and V3RX were added on 2026-11-20, after the 7-variant result below was published, so they are
-not strictly pre-registered (see the post-result addendum under Results). They replay the live `PAPER_PIPELINE_MAX_RUNUP_20D` filter (default 0, off). The
+not strictly pre-registered (see the post-result addendum under Results). They replay the live `PAPER_PIPELINE_MAX_RUNUP_20D` filter (default 0.10 since 2026-11-21). The
 run-up is the dashboard's `ROC_20` (`Close.shift(1) / Close.shift(21) - 1`) on the decision row,
 from closes up to the day before. An equal value passes. A NaN or infinite run-up skips the BUY as
 unavailable; it is never read as 0. The skips are counted as `skipped_runup` and
@@ -258,7 +258,7 @@ scale-in, daily-close stops (live checks hourly), 14 of 18 live modules scored. 
 Two variants were added to the family **after** the 7-variant results above were published (#1233):
 V0X (`paper_rules_v0x_hmm_raw_runup`, V0 + a 20-day run-up filter) and V3RX
 (`paper_rules_v3rx_raw_caps_stop_runup`, V3R + the same filter). They replay the live
-`PAPER_PIPELINE_MAX_RUNUP_20D` flag (default off): a BUY is skipped when the dashboard's `ROC_20` on
+`PAPER_PIPELINE_MAX_RUNUP_20D` setting (default 0.10 since 2026-11-21): a BUY is skipped when the dashboard's `ROC_20` on
 the decision row (`Close.shift(1)/Close.shift(21) - 1`, closes up to the day before, so causal) is
 above 0.10; an equal value passes; a NaN / infinite run-up skips the BUY as unavailable, never read
 as 0.
@@ -289,7 +289,10 @@ Honest status:
   the sampling error of a 20-year Sharpe (about 0.25) and the FRED-lag swing (up to 0.13). A paired
   test is not possible (only 120-point equity curves are stored). Survivorship and the no-dividend
   ledger caveats above still apply.
-- **Decision (operator, 2026-11-21): `PAPER_PIPELINE_MAX_RUNUP_20D` stays 0 (off).** The only support
+- **Superseded the same day (operator, 2026-11-21: "features ship on"):** both filters below now
+  default ON (`PAPER_PIPELINE_MAX_RUNUP_20D` = 0.10, `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` = 5, the
+  values this analysis named if either were used). The evidence below is unchanged and still applies.
+- **Earlier decision (operator, 2026-11-21): `PAPER_PIPELINE_MAX_RUNUP_20D` stays 0 (off).** The only support
   for it is in-sample: the live Spearman -0.56 (n = 31) rests on one entry day (2026-10-09, 15
   trades) and one tech/semis cluster (dropping that day gives -0.20; about 11-20 effective trades).
   Allowing for a search across five ceilings the best effect has p = 0.11. If it is trialled later,

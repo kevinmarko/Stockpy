@@ -613,7 +613,7 @@ advisory mode this is surfaced as a macro-regime indicator only.
 SELL signals are never blocked by the HMM gate. Do not override unless you have high
 conviction the HMM is wrong AND documented reasoning.
 
-**Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default off).** When on, the HMM value
+**Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default on since 2026-11-21).** When on, the HMM value
 behind this gate, the sizing multiplier, the RISK ON downgrade and the RECESSION kill-switch
 agreement is the calibrated measure, not the raw P(bull): mean-labelled states, tempered and
 k-session-averaged filtered posteriors, and `risk_on = 1 - (HMM_SIDEWAYS_RISK_WEIGHT*P(sideways) +

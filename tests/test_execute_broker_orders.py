@@ -974,6 +974,10 @@ def _trading_fields(intents):
 def test_decision_context_never_changes_orders_or_client_order_ids(monkeypatch, priority_queue):
     with_ctx, _ = _run_context_cycle(monkeypatch, builders_raise=False, priority_queue=priority_queue)
     monkeypatch.undo()
+    # undo() also dropped conftest's features-off baseline; restore it.
+    from conftest import _FEATURES_OFF_BASELINE_FOR_TESTS
+    for key, value in _FEATURES_OFF_BASELINE_FOR_TESTS.items():
+        monkeypatch.setattr(main_orchestrator.settings, key, value)
     without_ctx, telemetry_mock = _run_context_cycle(monkeypatch, builders_raise=True, priority_queue=priority_queue)
 
     # Same orders, same submission order, same sizes, same ids.
