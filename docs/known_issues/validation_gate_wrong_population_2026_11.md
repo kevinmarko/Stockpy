@@ -1,8 +1,9 @@
 # Validation gate judged the wrong population (2026-11)
 
 **Status:** Fixed in code (2026-11-21, PR `validation-gate-trading-scope`). The preflight
-change is live as soon as it merges; the order-time half ships behind
-`RISK_GATE_VALIDATION_OWNER_ENABLED`, **default off** — turning it on is the operator's call.
+change is live as soon as it merges (and honestly FAILs today — see below); the order-time half
+ships behind `RISK_GATE_VALIDATION_OWNER_ENABLED`, **default off** as an operator-approved
+exception to the features-ship-on policy, until the live config has a replayed variant.
 
 ## Symptom
 
@@ -28,8 +29,9 @@ they passed — which is the overfitting the gate exists to prevent.
    never been judged against its validation, and `docs/HOW_TO_GUIDE.md` said the opposite.
 
 A subtler point: `paper_rules_family`'s `deployable=True` means *some* variant survives the
-multiple-testing correction. It does not mean the configuration that is live (V0, all rules
-off — the one losing money, `paper_pipeline_losses_regime_flip_entries_2026_11.md`) passes.
+multiple-testing correction. It does not mean the configuration that is live passes on its own
+(when this was diagnosed that was V0, all rules off — the one losing money,
+`paper_pipeline_losses_regime_flip_entries_2026_11.md`).
 
 ## Fix
 
@@ -59,11 +61,23 @@ off — the one losing money, `paper_pipeline_losses_regime_flip_entries_2026_11
   would stop the real-money path, so they are named on the research line instead of passed.
 - No strategy was re-tuned. Honest FAILs stay FAILs.
 
-## What turning the flag on would do today
+## What the check says today, and why the flag ships off
 
-If V0 fails on its own (the operator's 9-variant run decides this), every `main_pipeline` BUY is
-withheld, the paper ledger stops adding trades and the feature-freeze count (26/30) stalls until
-the config moves to a passing variant or the result changes. That trade-off is why it ships off.
+#1249 (merged the same day, ahead of this PR) turned the paper rules on by default: calibrated HMM,
+3 entries/day, 2 per sector, 2.5× ATR stop with 5-day cooldown, the 0.10 20-day run-up filter and a
+5-day earnings blackout. That combination is **not** one of the nine replayed variants — V3RX has the
+run-up filter on the raw HMM, V3 is calibrated without it — so the honest verdict is
+`live paper-rules config {...} matches no pre-registered variant (unvalidated)`, and preflight
+`validation_reports` FAILs with that reason until a matching variant is replayed and passes (or the
+config changes to one of the nine).
+
+The repo's default-value policy (2026-11-21) is that features ship on. This flag is a stated
+exception, chosen by the operator: on, it would withhold every `main_pipeline` paper BUY from the
+next cycle on (exits still run) because the live config is unvalidated by construction, stalling the
+feature-freeze count at 26/30. Follow-up: register a calibrated + caps + stop + run-up variant
+("V3X") in `validation/paper_rules_replay.VARIANTS` so the Mac replay validates the configuration
+actually running; turn the flag on once it passes. Adding a variant after the results counts as
+another trial, and the family DSR deflation must count it.
 
 ## Tests
 
