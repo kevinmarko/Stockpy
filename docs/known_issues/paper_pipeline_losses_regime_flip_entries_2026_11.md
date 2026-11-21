@@ -10,17 +10,28 @@ point-in-time replay (PR C) are separate.
 
 **Update (2026-11-20, PR C):** a point-in-time replay of the paper rules and the HMM gate now exists
 (`paper_rules_*` in `scripts/refresh_validations.py`; `validation/pit_hmm_regime.py`,
-`validation/paper_rules_replay.py`). Results are pending the real runs
-(`.claude/regime_adaptive_pr_c_pit_validation_task.md`); no live behavior changed.
+`validation/paper_rules_replay.py`). The 7-variant results are recorded (family PASS, 2026-11-20); no
+live behavior changed. The run-up variants V0X / V3RX were run 2026-11-21 (next update).
 
 **Update (2026-11-20, Options 3 and 5):** both are built as opt-in paper-path BUY filters, default
 off (operator-approved under the freeze): `PAPER_PIPELINE_MAX_RUNUP_20D` withholds a BUY whose
 dashboard `ROC_20` is above the threshold (missing/NaN withheld too), and
 `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS` withholds a BUY within 0..N ET days of a scheduled earnings
 date (unknown or stale dates withheld). See `docs/RUNBOOK.md` §3.19. The run-up filter is replayed
-as the pre-registered variants V0X / V3RX (run-up ≤ 0.10), with results pending the operator's run.
+as the variants V0X / V3RX (run-up ≤ 0.10); run 2026-11-21 (see the update below).
 The earnings blackout is **unvalidated**: no point-in-time source of scheduled earnings dates
 exists for a replay, so it can only be measured forward on the paper ledger. Neither is enabled.
+
+**Update (2026-11-21): V0X / V3RX replay run.** `paper_rules_family` (9 trials, selected V3): Sharpe
+0.858, PBO 0.111, DSR 0.9996, MaxDD 11.0%, coverage 101/101, `deployable=True`, the same gate numbers
+as the 7-trial run. V0X (V0 + run-up filter): full Sharpe 0.717 vs V0 0.761, MaxDD 17.7% vs 17.6%,
+2025+ return +7.9% vs +12.4%; V3RX (V3R + filter): Sharpe 0.714 vs V3R 0.695, MaxDD 14.1% vs 14.9%.
+The effect changes sign with the base rules and is 0.02-0.04 Sharpe against a FRED-timing swing of up
+to 0.13: no evidence for enabling `PAPER_PIPELINE_MAX_RUNUP_20D`. (The operator turned it on anyway the
+same day, at 0.10 with the earnings blackout at 5, under "features ship on"; see
+`docs/signals/regime_multiplier.md`.) The earnings blackout remains
+unvalidated. Detail: `docs/signals/regime_multiplier.md`, `docs/VALIDATION_STRATEGY_FIX_LOG.md`
+(2026-11-21 entry).
 
 Any fix changes trading behavior (entry gating, scoring or exits), so it is feature-freeze work that
 needs the operator's explicit OK and an Implementation Plan first (`CLAUDE.md`, "Feature freeze").
@@ -95,6 +106,9 @@ The 7 entries scored ≥ 90 averaged **−12.2%**; the 16 below 90 averaged −1
 | ASML | 2026-10-09 | 100 | +4.9% | −2.5% | −12.9% |
 | AMD | 2026-10-09 | 70 | +23.2% | +17.3% | −6.7% |
 | SHEL | 2026-11-02 | 100 | +12.9% | +22.4% | −6.7% (open) |
+
+Per-module follow-up (2026-11-21): [`score_rewards_extension_2026_11.md`](score_rewards_extension_2026_11.md)
+traces most of this to `cross_sectional_momentum` and `relative_strength`.
 
 The composite is trend/momentum-heavy (exit rationales cite Aroon and "No Uptrend"; entries cite
 "Trend: Uptrend"), so it scores the names that have already run up the most. Combined with root

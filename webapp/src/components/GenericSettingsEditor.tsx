@@ -514,7 +514,7 @@ function SettingsForm({
  * This dialog is an affordance, not the safety boundary — the identical gate is
  * enforced in `api/pilots_api.py`, so bypassing the UI gains nothing.
  */
-function DangerousConfirmDialog({
+export function DangerousConfirmDialog({
   keys,
   fields,
   edited,

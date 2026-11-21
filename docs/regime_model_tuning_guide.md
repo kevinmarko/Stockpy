@@ -97,6 +97,10 @@ regime explainer and the agentic preflight regime re-check also read it, through
 | `HMM_CALIBRATION_SMOOTHING_SESSIONS` | `1` | 1..20 | sessions averaged; a one-day flip moves the reading by at most 1/k |
 | `HMM_SIDEWAYS_RISK_WEIGHT` | `0.5` | 0..1 | weight of P(sideways) in the risk score |
 
+Where to edit (2026-11-21): the master switch is on the Feature Flags screen and on the Paper
+Broker screen's "Trade-quality controls" panel; T, k and w are in Settings → Tunables →
+"Regime Model" (`GET/PUT /settings/tunables`). Before that date no editor served T, k or w.
+
 The defaults for T and k are placeholders. They will be chosen by the point-in-time validation
 (PR C of the regime-adaptive plan), not fitted to the 26 closed paper trades.
 
