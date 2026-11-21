@@ -7,7 +7,7 @@
  * shows the "restart to apply" notice without reverting the form; env_drift
  * surfaces a pending-write notice.
  */
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -143,8 +143,54 @@ describe("StrategyMatrix screen", () => {
       ["macd_momentum", "macro_regime", "regime_multiplier"],
     );
     expect(body.weights.macro_regime).toBe(50);
-    // Restart notice; the edited value is NOT reverted.
+    // Restart notice; the edited value is NOT reverted. Re-query the row
+    // rather than reusing `row`: what this test asserts is the value the
+    // operator sees, not the identity of a DOM node captured before the
+    // post-save refetch (the next test pins that the card stays mounted).
     expect(await screen.findByTestId("saved-notice")).toBeInTheDocument();
+    const rowAfter = screen.getByText("macro_regime").closest("section")!;
+    expect((within(rowAfter).getByLabelText("Weight") as HTMLInputElement).value).toBe("50");
+  });
+
+  it("the post-save refetch keeps the cards and the restart notice on screen (no unmount while loading)", async () => {
+    // Regression for an intermittent CI failure: the screen gated its cards
+    // on `!loading`, so the reload() fired after Save unmounted every card
+    // (and the saved notice) until the refetch resolved, then remounted new
+    // nodes. An immediately-resolving mock usually hides that, because act()
+    // batches loading=true -> data -> loading=false into one commit; holding
+    // the refetch pending makes the in-flight state deterministic.
+    let releaseRefetch!: () => void;
+    const getSpy = vi
+      .spyOn(api, "getStrategyMatrix")
+      .mockResolvedValueOnce(baseMatrix())
+      .mockImplementationOnce(
+        () => new Promise<StrategyMatrixT>((resolve) => { releaseRefetch = () => resolve(baseMatrix()); }),
+      );
+    vi.spyOn(api, "setStrategyModules").mockResolvedValue({
+      written: ["SIGNAL_WEIGHTS", "DISABLED_SIGNAL_MODULES"],
+      configured_weights: { macro_regime: 50, macd_momentum: 20, regime_multiplier: 0 },
+      disabled: [],
+      applies: "next_daemon_restart",
+      note: "Written to .env.",
+    });
+    renderScreen();
+    await screen.findByText("macro_regime");
+    const row = screen.getByText("macro_regime").closest("section")!;
+    fireEvent.change(within(row).getByLabelText("Weight"), { target: { value: "50" } });
+    const saveButton = screen.getByRole("button", { name: /Save changes/ });
+    await waitFor(() => expect(saveButton).not.toBeDisabled());
+    await userEvent.click(saveButton);
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByRole("button", { name: /Write to \.env/ }));
+    // The post-save refetch is now in flight and held pending.
+    await waitFor(() => expect(getSpy).toHaveBeenCalledTimes(2));
+    expect(row.isConnected).toBe(true);
+    expect(screen.getByTestId("saved-notice")).toBeInTheDocument();
+    expect((within(row).getByLabelText("Weight") as HTMLInputElement).value).toBe("50");
+    // Once it resolves, the same card is still mounted and the edit is kept.
+    await act(async () => { releaseRefetch(); });
+    expect(row.isConnected).toBe(true);
+    expect(screen.getByTestId("saved-notice")).toBeInTheDocument();
     expect((within(row).getByLabelText("Weight") as HTMLInputElement).value).toBe("50");
   });
 
