@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
 
+import zlib
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -971,7 +973,9 @@ def _fake_sneqr_quality_facts(ticker: str, start: str = "2015-01-01", end: str =
     accrual_ratio/gross_profitability history -- stands in for a real EDGAR
     fetch in every hermetic test in this class."""
     dates = pd.date_range(start, end, freq="QS")
-    rng = np.random.RandomState(abs(hash(ticker)) % (2**31))
+    # zlib.crc32, not hash(): str hashes are salted per process (PYTHONHASHSEED),
+    # which made this "deterministic" fixture differ between runs.
+    rng = np.random.RandomState(zlib.crc32(ticker.encode()) % (2**31))
     return pd.DataFrame(
         {
             "accrual_ratio": rng.normal(0.0, 1.0, len(dates)),
@@ -1111,13 +1115,20 @@ class TestBuildSectorQualityRankAdapter:
         universe = tech + pooled
         closes = _synthetic_closes(universe, n=400)
 
-        def _xom_extreme(ticker: str) -> pd.DataFrame:
-            facts = _fake_sneqr_quality_facts(ticker)
-            if ticker == "XOM":
-                facts = facts.copy()
-                facts["accrual_ratio"] = -999.0
-                facts["gross_profitability"] = -999.0
-            return facts
+        # Both inputs are higher-is-better. Pin XOM to the top of the pool in one
+        # run and to the bottom in the other, so the comparison never depends on
+        # where XOM's synthetic inputs already put it (previously both inputs
+        # were set to -999, which pulled in opposite directions and left XOM's
+        # rank unchanged for some fixture seeds -- a flaky failure).
+        def _xom_pinned(value: float):
+            def _fetch(ticker: str) -> pd.DataFrame:
+                facts = _fake_sneqr_quality_facts(ticker)
+                if ticker == "XOM":
+                    facts = facts.copy()
+                    facts["accrual_ratio"] = value
+                    facts["gross_profitability"] = value
+                return facts
+            return _fetch
 
         def _run(fetch):
             with patch.object(rv, "_fetch_sneqr_quality_facts", side_effect=fetch), \
@@ -1126,8 +1137,8 @@ class TestBuildSectorQualityRankAdapter:
                 X, y, (fn, _) = rv._build_sector_quality_rank_adapter(closes, {})
                 return fn(X, y, X, y)[0]["test_returns"]
 
-        base, ext = _run(_fake_sneqr_quality_facts), _run(_xom_extreme)
-        assert not base.equals(ext), "a pooled name's inputs must affect the book"
+        best, worst = _run(_xom_pinned(999.0)), _run(_xom_pinned(-999.0))
+        assert not best.equals(worst), "a pooled name's inputs must affect the book"
 
     def test_no_lookahead_shift1_on_book_returns(self) -> None:
         """Perturbing PRICES strictly after date t must not change the
