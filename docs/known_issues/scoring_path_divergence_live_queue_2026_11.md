@@ -201,6 +201,6 @@ and gain measured relative strength, which is negative for both).
   cutover date is recorded so trades opened before and after it can be
   compared (`scripts/feature_freeze_status.py` docstring, `docs/RUNBOOK.md`).
 * `signal_replay_balanced_blend` replays graham_value / dividend_quality on
-  EDGAR fundamentals; its deployability result predates the "missing ≠
-  negative" change and needs a (network) re-run — PENDING, see
-  `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+  EDGAR fundamentals. Re-run after the "missing ≠ negative" change on
+  2026-11-18 and again 2026-11-21 (Sharpe 0.863, PBO 0.000, DSR 0.9999, MaxDD 15.9%, coverage
+  101/101): still `deployable=True`. See `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-21 entry).

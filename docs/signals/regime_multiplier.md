@@ -253,7 +253,7 @@ Prices are dividend-adjusted but the paper ledger credits no dividends. No Kelly
 scale-in, daily-close stops (live checks hourly), 14 of 18 live modules scored. Full list:
 `FIDELITY_NOTES` in `validation/paper_rules_replay.py`.
 
-#### Post-result addendum: run-up variants V0X / V3RX (added 2026-11-20, not yet run)
+#### Post-result addendum: run-up variants V0X / V3RX (added 2026-11-20, run 2026-11-21)
 
 Two variants were added to the family **after** the 7-variant results above were published (#1233):
 V0X (`paper_rules_v0x_hmm_raw_runup`, V0 + a 20-day run-up filter) and V3RX
@@ -268,16 +268,50 @@ Honest status:
   were seen, and 0.10 is a round convention, not fitted to the 23 live trades in
   `docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md`. But they joined the family
   after a family result existed, so they are **not** pre-registered in the strict sense.
-- **The 7-trial PASS above remains the published verdict.** The next run reports the 9-variant
+- **The 7-trial PASS above remains the published verdict.** The 2026-11-21 run (below) reports the 9-variant
   family (`n_trials = 9`; `effective_trials = 14`, the nine variants plus the five unused calibration
   cells) as a second, stricter test. More trials deflate every variant's DSR, so this direction can
   only make the verdict harder to pass, never easier.
-- TODO after that run: V0X vs V0 and V3RX vs V3R (the filter alone, and on top of the caps and
-  stop), each variant's `skipped_runup` / `skipped_runup_unavailable` counts, the 9-trial family
-  PBO / DSR and the 14-trial DSRs.
 - The paper path's earnings blackout (`PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`) is not replayed: no
   point-in-time source of scheduled earnings dates back to 2005 exists, so it is unvalidated and will
   be measured forward on the paper ledger.
+
+**Results (2026-11-21 real run, `origin/main` `c7b86de49`).** Real FMP bars and FRED macro,
+`python -m scripts.refresh_validations --strategies paper_rules_family,paper_rules_v0_hmm_raw,paper_rules_v3r_raw_caps_stop,paper_rules_v0x_hmm_raw_runup,paper_rules_v3rx_raw_caps_stop_runup --start 2005-01-01 --workers 1 --json`,
+07:30-07:50 ET, exit 0, `errors` empty, universe coverage 101/101 for every entry. PIT HMM 5,387
+readings of 5,507 sessions (first 2005-06-24); replay span 2007-01-04..2026-11-20 (5,003 sessions);
+`calibration_test.passed` true.
+
+**9-trial family (the stricter test): PASS.** `paper_rules_family` Sharpe 0.858, PBO 0.111 (< 0.5),
+DSR 0.9996 (> 0.95), MaxDD 11.0% (< 30%), `deployable=True`; the harness selects V3 again, with the
+same Sharpe, PBO and MaxDD as the 7-trial run, so adding V0X / V3RX did not weaken the gate. The
+diagnostics' 14-trial DSRs (nine variants plus five unused calibration cells) are all above 0.99:
+V0 0.9983, V0X 0.9968, V3R 0.9957, V3RX 0.9966, V3 0.9995, lowest N 0.9947. V0, V3 and V3R reproduce
+their 2026-11-20 Sharpe and MaxDD exactly.
+
+| Variant | Sharpe full | MaxDD full | Sharpe 2025+ | MaxDD 2025+ | Return 2025+ | Exposure | Entries | Win rate | `skipped_runup` | `skipped_runup_unavailable` | 14-trial DSR |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| V0 | 0.761 | 17.6% | 0.954 | 5.3% | +12.4% | 57.6% | 1,568 | 44.3% | 0 | 0 | 0.9983 |
+| **V0X** | **0.717** | **17.7%** | **0.741** | **4.0%** | **+7.9%** | 57.3% | 1,524 | 44.6% | 7,183 | 0 | 0.9968 |
+| V3R | 0.695 | 14.9% | 1.009 | 5.0% | +9.2% | 48.7% | 1,367 | 40.7% | 0 | 0 | 0.9957 |
+| **V3RX** | **0.714** | **14.1%** | **1.071** | **4.6%** | **+9.3%** | 48.6% | 1,331 | 41.2% | 9,472 | 0 | 0.9966 |
+
+Single-variant harness entries (not authoritative; one trial each): V0X Sharpe 0.705, PBO 0.000, DSR
+0.999, MaxDD 12.5%; V3RX Sharpe 0.715, PBO 0.000, DSR 0.999, MaxDD 9.9% (the harness's CPCV figures
+differ from the full-sample ones in the table above, as for every variant).
+
+Stress windows (total return / max drawdown, all covered): V0X 2018Q4 -8.8% / 10.1%, 2020-02..06
+-8.6% / 13.9%, 2022 -12.6% / 13.2%, 2025 +7.9% / 4.0%; V3RX -5.9% / 7.7%, -6.3% / 10.5%, -7.4% / 7.3%,
++9.3% / 4.6% (V0 and V3R above).
+
+**Verdict on the run-up filter (measured, relative; no profitability claim).** V0X vs V0: lower
+full-period Sharpe (0.717 vs 0.761), the same MaxDD, lower 2025+ return (+7.9% vs +12.4%) with a
+shallower 2025+ drawdown (4.0% vs 5.3%). V3RX vs V3R: slightly better on every headline (Sharpe 0.714
+vs 0.695, MaxDD 14.1% vs 14.9%, 2025+ Sharpe 1.071 vs 1.009). The effect changes sign with the base
+rules, is 0.02-0.04 Sharpe against a FRED-timing swing of up to 0.13, and the filter withholds many
+BUY candidate-days (counted per day and per name). This is not evidence for enabling
+`PAPER_PIPELINE_MAX_RUNUP_20D`; the earnings blackout remains unreplayed. Log:
+`docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-11-21 entry.
 
 ---
 

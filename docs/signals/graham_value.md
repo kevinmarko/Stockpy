@@ -199,6 +199,8 @@ entry in `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 **Re-run 2026-11-18 (resolves the PENDING notes above):** `signal_replay_balanced_blend` is still `deployable=True`, now Sharpe 0.871, PBO 0.000, DSR 0.9999, MaxDD 15.9%, universe coverage 101/101. That run covers this missing-data change, the coverage floor and the 2026-11-18 Sahm fix. See `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 re-run entry).
 
+**Re-run 2026-11-21 at `main` `c7b86de49`:** `signal_replay_balanced_blend` is still `deployable=True`: Sharpe 0.863, PBO 0.000, DSR 0.9999, MaxDD 15.9%, universe coverage 101/101, horizon 2007-01-04..2026-11-20. See `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-21 entry).
+
 ### 2026-11-15 re-run: `deep_value_edgar_pit` is now `deployable=False`
 
 Monthly refresh was overdue (last reports 2026-09-26), so `python -m scripts.refresh_validations --workers 4` was re-run against real FMP data for all 20 registered strategies (universe coverage 100% for every one, so this is not the concurrent-throttling artefact documented in `docs/VALIDATION_STRATEGY_FIX_LOG.md`). No threshold, filter or parameter was changed; this is a measured outcome of extending the sample to 2026-11-13.
