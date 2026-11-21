@@ -80,6 +80,7 @@ import type { StrategyReportCardSnapshot,
   TradeHistoryPage,
   SectorSelectionView,
   StrategyMatrix,
+  DynamicWeights,
   StrategyHealthRow,
   GravityAuditStatus,
   StrategyModulesUpdate,
@@ -502,6 +503,7 @@ const liveApi = {
   getObservabilityLogs: (limit = 300) =>
     http<LogAggregation>(`/observability/logs?limit=${limit}`),
   getStrategyMatrix: () => http<StrategyMatrix>("/strategy/matrix"),
+  getDynamicWeights: () => http<DynamicWeights>("/strategy/dynamic-weights"),
   getStrategyHealth: () => http<StrategyHealthRow[]>("/strategy/health"),
   getValidationTrend: () => http<ValidationTrendSnapshot>("/strategy/validation-trend"),
   // Read-only -- deliberately no trigger endpoint (see GravityAuditStatus's
