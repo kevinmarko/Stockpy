@@ -83,3 +83,26 @@ def test_state_labels_are_stable_across_predict_calls_without_refit():
     labels_after = dict(detector.state_labels)
 
     assert labels_before == labels_after
+
+
+def test_column_change_forces_refit_inside_retrain_window():
+    """A feature flag flipped while the detector is warm changes the matrix
+    width; fit() must refit (not skip) so predict scores the new columns,
+    and predict on mismatched columns raises a clear ValueError."""
+    import pytest
+
+    features = _regime_switching_features(n=300)
+    wide = features.assign(vol_term_spread=np.random.RandomState(5).normal(0.0, 0.05, len(features)))
+    detector = HMMRegimeDetector(n_states=3, retrain_freq_days=10_000, random_state=3)
+    detector.fit(wide.iloc[:200])
+    assert detector.feature_names_ == list(wide.columns)
+
+    with pytest.raises(ValueError, match="differ from the fitted"):
+        detector.predict_proba(features.iloc[:250])
+    with pytest.raises(ValueError, match="differ from the fitted"):
+        detector.filtered_posteriors(features.iloc[:250])
+
+    detector.fit(features.iloc[:201])  # one day later: inside the window, but columns changed
+    assert detector.feature_names_ == list(features.columns)
+    result = detector.predict_proba(features.iloc[:250])
+    assert 0.0 <= result["risk_on_probability"] <= 1.0

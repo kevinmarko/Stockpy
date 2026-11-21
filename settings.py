@@ -1710,12 +1710,12 @@ class Settings(BaseSettings):
         description="Whether to include High Yield OAS credit spread (BAMLH0A0HYM2) in the HMM feature matrix.",
     )
     HMM_INFLATION_FEATURE_ENABLED: bool = Field(
-        default=True,
-        description="Whether to include 10-Year Breakeven Inflation Rate (T10YIE) in the HMM feature matrix.",
+        default=False,
+        description="Whether to include 10-Year Breakeven Inflation Rate (T10YIE) in the HMM feature matrix. Default OFF (operator, 2026-11-21, an exception to features-ship-on): the paper-rules re-run with this input on scored every HMM variant lower and none beat no regime input (docs/signals/regime_multiplier.md).",
     )
     HMM_VOL_TERM_SPREAD_FEATURE_ENABLED: bool = Field(
-        default=True,
-        description="Whether to include 20D-60D volatility term structure spread in the HMM feature matrix.",
+        default=False,
+        description="Whether to include 20D-60D volatility term structure spread in the HMM feature matrix. Default OFF (operator, 2026-11-21, an exception to features-ship-on): the paper-rules re-run with this input on scored every HMM variant lower and none beat no regime input (docs/signals/regime_multiplier.md).",
     )
     HMM_STANDARDIZE_FEATURES_ENABLED: bool = Field(
         default=False,
