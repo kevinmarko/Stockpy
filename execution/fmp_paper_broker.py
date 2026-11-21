@@ -257,19 +257,24 @@ class FMPPaperBroker(BrokerBase):
             # A fill must be priced off a CURRENT quote. On a holiday, early
             # close or trading halt FMP keeps serving the last trade; filling
             # at that stale price is a fill no real market order would get.
-            # A missing timestamp is rejected too (fail closed).
+            # A quote of UNKNOWN age (no timestamp, or one that is not a
+            # finite, representable epoch -- e.g. NaN, which used to compare
+            # as fresh) is treated exactly like a too-old one (fail closed),
+            # including the yfinance fallback below. The parse is shared with
+            # FMPProvider (data/market_data.py::parse_fmp_quote_timestamp).
             max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
             if max_age > 0:
-                ts_raw = quote_data.get("timestamp")
-                try:
-                    quote_age = time.time() - float(ts_raw)
-                except (TypeError, ValueError):
-                    quote_age = None
+                from data.market_data import parse_fmp_quote_timestamp
+
+                quote_dt, ts_reason = parse_fmp_quote_timestamp(quote_data.get("timestamp"))
+                quote_age = None if quote_dt is None else time.time() - quote_dt.timestamp()
                 if quote_age is None or quote_age > max_age:
-                    reason = (
-                        "quote has no timestamp" if quote_age is None
-                        else f"quote is {quote_age:.0f}s old (max {max_age:.0f}s)"
-                    )
+                    if quote_age is not None:
+                        reason = f"quote is {quote_age:.0f}s old (max {max_age:.0f}s)"
+                    elif quote_data.get("timestamp") is None:
+                        reason = "quote has no timestamp"
+                    else:
+                        reason = f"quote age unknown: {ts_reason}"
                     # The yfinance fallback only ever prices a POSITION-
                     # REDUCING order (a SELL of a held long, a BUY covering a
                     # held short). An entry was sized and risk-gated on the

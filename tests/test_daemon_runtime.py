@@ -80,6 +80,15 @@ def _isolate_run_history_db():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _no_timer_anchor(monkeypatch):
+    """Pin the first interval wait to the full interval (no persisted anchor)
+    so these timer tests never depend on a progress.json some other test left
+    in the session's shared temp OUTPUT_DIR. The anchor itself is covered in
+    tests/test_daemon_timer_anchor_last_run.py."""
+    monkeypatch.setattr(daemon_runtime, "read_last_cycle_started_at", lambda *a, **k: None)
+
+
 def _fast_ok_main_body(monkeypatch):
     async def _fake(*_a, **_k):
         return None

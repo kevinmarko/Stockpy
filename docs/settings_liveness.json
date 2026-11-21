@@ -491,7 +491,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 917,
+    "attr": 918,
     "factory_param": 4,
     "getattr_const": 335,
     "os_environ": 2
@@ -1361,7 +1361,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1602",
+        "site": "data/market_data.py:1627",
         "via": []
       },
       {
@@ -1370,9 +1370,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1638",
+        "site": "data/market_data.py:1663",
         "via": [
-          1577
+          1602
         ]
       }
     ],
@@ -1383,9 +1383,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1649",
+        "site": "data/market_data.py:1674",
         "via": [
-          1577
+          1602
         ]
       }
     ],
@@ -1420,7 +1420,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:924",
+        "site": "data/market_data.py:945",
         "via": []
       }
     ],
@@ -1607,7 +1607,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1568",
+        "site": "data/market_data.py:1593",
         "via": []
       },
       {
@@ -1616,7 +1616,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1574",
+        "site": "data/market_data.py:1599",
         "via": []
       },
       {
@@ -1625,7 +1625,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2258",
+        "site": "data/market_data.py:2283",
         "via": []
       },
       {
@@ -1634,7 +1634,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2403",
+        "site": "data/market_data.py:2428",
         "via": []
       }
     ],
@@ -1645,7 +1645,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1401",
+        "site": "data/market_data.py:1426",
         "via": []
       },
       {
@@ -1654,7 +1654,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1569",
+        "site": "data/market_data.py:1594",
         "via": []
       },
       {
@@ -1663,7 +1663,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1575",
+        "site": "data/market_data.py:1600",
         "via": []
       },
       {
@@ -1672,7 +1672,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2259",
+        "site": "data/market_data.py:2284",
         "via": []
       },
       {
@@ -1681,7 +1681,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2404",
+        "site": "data/market_data.py:2429",
         "via": []
       }
     ],
@@ -1692,7 +1692,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1600",
+        "site": "data/market_data.py:1625",
         "via": []
       }
     ],
@@ -1910,7 +1910,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1563",
+        "site": "data/market_data.py:1588",
         "via": []
       },
       {
@@ -1919,7 +1919,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:1953",
+        "site": "data/market_data.py:1978",
         "via": []
       }
     ],
@@ -1930,9 +1930,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1630",
+        "site": "data/market_data.py:1655",
         "via": [
-          1577
+          1602
         ]
       }
     ],
@@ -1943,7 +1943,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1558",
+        "site": "data/market_data.py:1583",
         "via": []
       }
     ],
@@ -2146,7 +2146,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6677",
+        "site": "investyo_mcp_server.py:6681",
         "via": []
       }
     ],
@@ -2166,7 +2166,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6622",
+        "site": "investyo_mcp_server.py:6626",
         "via": []
       }
     ],
@@ -2206,7 +2206,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6630",
+        "site": "investyo_mcp_server.py:6634",
         "via": []
       }
     ],
