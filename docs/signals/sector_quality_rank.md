@@ -535,6 +535,36 @@ Gains: Healthcare 10→11/12, Consumer Cyclical 10→11/12, Industrials 6→8/9.
 Services (3/24) and Utilities (2/7) are unchanged: they have no gross profit, so they are
 still ranked on accrual quality alone. Live, MPC now reads 0.271 and PBF 0.201.
 
+### 2026-11-21: `ProfitLoss` net-income fallback; a 10-Q twelve-month point is never a fiscal year — still `deployable=True`
+
+Two input bugs found in the live universe:
+
+- **ABR** stopped tagging `NetIncomeLoss` after 2016 and tags consolidated `ProfitLoss`
+  instead, so its net income looked stale and the accrual ratio was NaN. `ProfitLoss` is now
+  the net-income fallback (`NetIncomeLoss` wins a tie). Both have the same consolidated scope
+  as operating cash flow.
+- **PSEC**'s Q1 10-Q tags a twelve-month net income for 2025-09-01..2026-08-31, against a June
+  fiscal year. `fundamentals_crosscheck.edgar_latest_annual` accepted any ~one-year span as a
+  fiscal-year total, so the net-income "year" (ending 08-31) didn't match the cash-flow year
+  (06-30), and the same-period match returned NaN. A ~one-year point from a 10-Q is no longer
+  treated as a fiscal year (`_is_fiscal_year_point`).
+
+Live, ABR's accrual ratio is 0.0151 and PSEC's 0.0601 (both were NaN). Re-run with the same
+settings as the entries above:
+
+| Metric | Before (2026-11-20, ASC 606) | After | Gate |
+|---|---|---|---|
+| Sharpe (net) | 0.874 | **0.900** | > 0.50 ✅ |
+| PBO | 0.000 | **0.000** | < 0.50 ✅ |
+| DSR | 1.000 | **1.000** | > 0.95 ✅ |
+| MaxDD | 23.1% | **22.4%** | < 30% ✅ |
+| Price coverage | 100/100 | **100/100** | ≥ 90% ✅ |
+| Tickers with both ratios | 66/100 | **67/100** | (not gated) |
+| Tickers never with gross profit | 33 | **33** | |
+
+The one added ticker is in Healthcare (11→12/12). Other ticker-dates also changed, because the
+10-Q exclusion shifts which period counts as a ticker's "fiscal year".
+
 ## Backfill-Screen Live Meta-Labeler Bridge
 
 This signal is eligible for the `ml/forecast_backfill.py` meta-labeler bridge.
