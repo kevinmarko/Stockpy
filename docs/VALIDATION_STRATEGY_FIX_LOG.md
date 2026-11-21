@@ -3434,3 +3434,12 @@ FRED-timing swing of up to 0.13, and the filter withholds a large number of BUY 
 still not replayed (no point-in-time source of scheduled earnings dates). Per-variant detail:
 `docs/signals/regime_multiplier.md` (Backtest Validation) and `docs/signals/macro_regime.md`.
 Survivorship and fidelity caveats are unchanged from the 2026-11-20 entry.
+
+## 2026-11-21 — `sector_quality_rank`: thin-sector names ranked as one pooled peer group (still `deployable=True`)
+
+`signals/sector_quality_rank.py::sector_peer_groups` puts the names of every sector with fewer
+than `MIN_SECTOR_SIZE` (5) names into one pooled peer group, ranked when the pool has at least 5
+names. The backtest adapter uses the same helper. In the 100-name universe, 8 names are pooled and
+the names eligible for a rank go from 91 to 99. Same re-run settings as the entry above: Sharpe 0.900 → 0.911,
+PBO 0.000, DSR 1.000, MaxDD 22.4% → 22.3%, price coverage 100/100. Write-up:
+`docs/signals/sector_quality_rank.md`.

@@ -26,6 +26,10 @@ vi.mock("../api/client", async (importOriginal) => {
       // SymbolInput's "not yet tracked" FMP section.
       getSymbolSearch: vi.fn(),
       triggerSymbolBackfill: vi.fn(),
+      // TradeQualityControlsPanel (its own tests are in
+      // components/TradeQualityControlsPanel.test.tsx).
+      getFeatureFlags: vi.fn(() => Promise.resolve({ applies: "mixed", groups: [] })),
+      updateFeatureFlags: vi.fn(),
     },
   };
 });

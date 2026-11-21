@@ -2171,6 +2171,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",
   // 2026-11-20: opt-in calibrated HMM regime measure (regime-adaptive PR A).
   "HMM_REGIME_CALIBRATION_ENABLED",
+  // 2026-11-21: opt-in order-time validation owner for main_pipeline BUYs.
+  "RISK_GATE_VALIDATION_OWNER_ENABLED",
   "AI_GENERATION_API_ENABLED",
   "AUTOMATION_WRITES_ENABLED",
   "BROKERAGE_REFRESH_ENABLED",
@@ -2611,6 +2613,44 @@ const TUNABLE_DEFS: MockTunableDef[] = [
     step: 1,
     description:
       "Minimum days between HMM refits; fit() calls within this window of the last real fit are no-ops. A lower number means the model adapts faster to sudden market shifts (like flash crashes), but increases computational overhead and may cause temporary over-sensitivity to noise.",
+  },
+  // 2026-11-21: the calibrated-measure parameters (#1227), served by the
+  // live /settings/tunables "Regime Model" group with the same bounds.
+  {
+    group: "Regime Model",
+    key: "HMM_CALIBRATION_TEMPERATURE",
+    type: "number",
+    value: 1.0,
+    default: 1.0,
+    min: 1,
+    max: 50,
+    step: 0.5,
+    description:
+      "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission log-likelihood is divided by T before the forward pass, softening saturated posteriors. 1.0 = no tempering. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+  },
+  {
+    group: "Regime Model",
+    key: "HMM_CALIBRATION_SMOOTHING_SESSIONS",
+    type: "number",
+    value: 1,
+    default: 1,
+    min: 1,
+    max: 20,
+    step: 1,
+    description:
+      "Number k (1..20) of most recent completed sessions whose filtered HMM posteriors are averaged for the calibrated measure. 1 = the last session only. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+  },
+  {
+    group: "Regime Model",
+    key: "HMM_SIDEWAYS_RISK_WEIGHT",
+    type: "number",
+    value: 0.5,
+    default: 0.5,
+    min: 0,
+    max: 1,
+    step: 0.05,
+    description:
+      "Weight w (0..1) of the 'sideways' state in the calibrated HMM risk score: risk_on = 1 - (w * P(sideways) + P(bear)). Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
   },
   {
     group: "Risk Gate",
@@ -4249,6 +4289,15 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     default: false,
     description:
       "Opt-in calibrated HMM regime measure: states labelled by fitted vol/VIX means, tempered filtered posteriors averaged over the last k completed sessions, risk-on = 1 - (w * P(sideways) + P(bear)). Replaces the raw P(bull) for the sizing multiplier, the RISK ON downgrade, the kill-switch agreement and the hmm_regime BUY veto at once. Ambiguous labels read as unavailable (new entries sized at 0).",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "RISK_GATE_VALIDATION_OWNER_ENABLED",
+    type: "boolean",
+    value: false,
+    default: false,
+    description:
+      "Opt-in order-time validation owner: each cycle the live paper-rules config is matched to its pre-registered replay variant and judged on its own (family verdict + the variant's own deflated DSR, Sharpe and drawdown). A non-pass withholds every main_pipeline BUY that cycle; exits and stops still run. Fails closed on a missing, stale or unmatched report.",
   },
   {
     group: "Write & Execution Gates",

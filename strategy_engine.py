@@ -521,8 +521,13 @@ class StrategyEngine:
                 advice = f"Favorable setup. Scale in on minor intraday pullbacks (Choppy Market filter active)."
             else:
                 signal = "STRONG BUY"
-                if graham_val is not None and math.isfinite(graham_val):
+                if graham_val is not None and math.isfinite(graham_val) and graham_val > 0:
                     advice = f"High-conviction entry. Intrinsic value (${graham_val:.2f}) and trend confirm accumulation."
+                elif graham_val is not None and math.isfinite(graham_val):
+                    # 0.0 = MEASURED non-positive EPS or book value
+                    # (FundamentalDTO.graham_number): negative evidence, so it
+                    # must never read as confirming the entry (CONSTRAINT #4).
+                    advice = "High-conviction entry on trend; no positive intrinsic value (non-positive EPS or book value)."
                 else:
                     # Graham number unmeasured (NaN EPS/book): never claim
                     # intrinsic value confirms anything (CONSTRAINT #4).

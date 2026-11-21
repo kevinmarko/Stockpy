@@ -1,0 +1,290 @@
+"""Which validation covers an order's strategy, and does it pass?
+
+One resolver for both consumers of the deployability verdict:
+
+* ``scripts/preflight_check.py::check_validation_reports`` (the go-live gate),
+  which judges the strategy that actually places orders instead of every
+  research entry in ``STRATEGY_REGISTRY``;
+* ``execution/risk_gate.py::minimum_validation_check`` through
+  ``RiskContext.validation_reports``, which ``main_orchestrator`` fills only
+  when ``settings.RISK_GATE_VALIDATION_OWNER_ENABLED`` (default off).
+
+``main_pipeline`` is covered by the paper-rules replay
+(``validation/paper_rules_replay.py``). The family entry's
+``deployable=True`` only says SOME of its nine variants survives the
+multiple-testing correction; it says nothing about the configuration that
+is live. So the live settings are matched to one pre-registered variant, and
+the verdict is True only when BOTH hold:
+
+1. ``reports/paper_rules_family_validation_summary.json`` is
+   ``deployable=True`` and at most ``max_age_days`` old (the family-level
+   PBO/DSR verdict); and
+2. the matched variant's own numbers in that file's
+   ``paper_rules_diagnostics`` clear the single-variant gates: its DSR
+   deflated for the family's effective trials
+   (``selection_and_dsr.per_variant[V].dsr_family_trials``) > DSR_MIN, and
+   its full-sample headline Sharpe > NET_SHARPE_MIN and max drawdown <
+   MAX_DRAWDOWN_MAX. PBO is a family statistic and is judged in (1).
+
+Everything fails closed (CONSTRAINT #6): a missing, stale or unparseable
+file, a missing field or a non-finite number is ``deployable=False`` with
+the exact reason. A live configuration that matches no variant is
+unvalidated, also False. Settings the replay cannot model (the earnings
+blackout: no point-in-time record of scheduled earnings dates exists; the
+cold-start probe weight) are left out of the match and named in the reason.
+
+Every other order source (the Robinhood ``advisory``/``composed`` queue,
+``flatten_on_kill``, ``mcp-agent``, ``agentic_dryrun``) has no validation
+owner: ``deployable=None``, an honest gap, never a pass.
+
+Stdlib + ``validation.thresholds`` only at import time; the variant table is
+imported lazily so the risk gate and preflight stay light.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from validation import thresholds as _thr
+
+#: The automated paper pipeline's strategy id (main_orchestrator.PIPELINE_STRATEGY_ID).
+MAIN_PIPELINE_STRATEGY_ID = "main_pipeline"
+#: Validation entry that owns main_pipeline (validation.paper_rules_replay.FAMILY_STRATEGY_ID).
+PAPER_RULES_FAMILY_ID = "paper_rules_family"
+#: Same staleness bound as the preflight check.
+DEFAULT_MAX_AGE_DAYS = 30
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_REPORTS_DIR = _REPO_ROOT / "reports"
+
+#: Order sources with no validation owner (disclosed, never passed).
+UNOWNED_ORDER_SOURCES: Tuple[str, ...] = ("advisory", "composed", "flatten_on_kill", "mcp-agent")
+
+NO_OWNER_REASON = "no validation owner (no backtest covers this order source)"
+
+
+@dataclass(frozen=True)
+class ValidationVerdict:
+    strategy_id: str
+    deployable: Optional[bool]
+    reason: str
+    validated_by: Optional[str] = None
+    matched_variant: Optional[str] = None
+    disclosures: Tuple[str, ...] = field(default_factory=tuple)
+    metrics: Mapping[str, Any] = field(default_factory=dict)
+
+
+def summary_path(strategy_id: str, reports_dir: Optional[Path] = None) -> Path:
+    return Path(reports_dir or DEFAULT_REPORTS_DIR) / f"{strategy_id}_validation_summary.json"
+
+
+def _finite(value: Any) -> Optional[float]:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _num(value: Any) -> float:
+    v = _finite(value)
+    return 0.0 if v is None else v
+
+
+def live_paper_rules_config(settings_obj: Any) -> Dict[str, Any]:
+    """The live settings the paper-rules replay models, normalized.
+
+    ``cooldown_days`` only acts after an ATR stop, so it is 0 whenever the
+    stop is off (the live default is 5 with the stop off, which is V0)."""
+    atr = _num(getattr(settings_obj, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 0.0))
+    cooldown = int(_num(getattr(settings_obj, "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", 0)))
+    return {
+        "regime": "calibrated" if bool(getattr(settings_obj, "HMM_REGIME_CALIBRATION_ENABLED", False)) else "raw",
+        "entry_cap": int(_num(getattr(settings_obj, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0))),
+        "sector_cap": int(_num(getattr(settings_obj, "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0))),
+        "atr_stop_multiple": atr,
+        "cooldown_days": cooldown if atr > 0 else 0,
+        "max_runup_20d": _num(getattr(settings_obj, "PAPER_PIPELINE_MAX_RUNUP_20D", 0.0)),
+    }
+
+
+def unreplayed_settings(settings_obj: Any) -> List[str]:
+    """Live settings that are on but that the replay cannot model."""
+    out: List[str] = []
+    blackout = int(_num(getattr(settings_obj, "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", 0)))
+    if blackout > 0:
+        out.append(f"PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS={blackout} is on but not replayable "
+                   "(no point-in-time record of scheduled earnings dates): unvalidated")
+    probe = _num(getattr(settings_obj, "PAPER_PIPELINE_PROBE_WEIGHT", 0.0))
+    if probe > 0:
+        out.append(f"PAPER_PIPELINE_PROBE_WEIGHT={probe:g} (cold-start probe sizing) is not modelled "
+                   "by the replay: unvalidated")
+    return out
+
+
+def match_variant(config: Mapping[str, Any]) -> Optional[str]:
+    """Key of the pre-registered variant whose rules equal ``config``, else None.
+
+    Only raw/calibrated variants can match: N and NONE are reference gates
+    the live pipeline cannot run."""
+    from validation.paper_rules_replay import VARIANTS  # noqa: PLC0415 -- lazy, keeps import light
+
+    for key, spec in VARIANTS.items():
+        if spec.regime != config["regime"]:
+            continue
+        spec_cooldown = spec.cooldown_days if spec.atr_stop_multiple > 0 else 0
+        if (spec.entry_cap == config["entry_cap"]
+                and spec.sector_cap == config["sector_cap"]
+                and math.isclose(spec.atr_stop_multiple, config["atr_stop_multiple"], abs_tol=1e-9)
+                and spec_cooldown == config["cooldown_days"]
+                and math.isclose(spec.max_runup_20d, config["max_runup_20d"], abs_tol=1e-9)):
+            return key
+    return None
+
+
+def _load_summary(path: Path) -> Tuple[Optional[dict], Optional[str]]:
+    if not path.exists():
+        return None, f"{path.name} not found (run the paper-rules validation)"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 -- fail closed with the reason
+        return None, f"{path.name} unreadable: {type(exc).__name__}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"{path.name} is not a JSON object"
+    return data, None
+
+
+def _stale_reason(data: Mapping[str, Any], today: date, max_age_days: int) -> Optional[str]:
+    report_date = data.get("report_date")
+    if not isinstance(report_date, str) or not report_date:
+        return "report_date missing"
+    try:
+        d = date.fromisoformat(report_date[:10])
+    except ValueError:
+        return f"report_date {report_date!r} unparseable"
+    if d < today - timedelta(days=max_age_days):
+        return f"report is {d.isoformat()} (older than {max_age_days}d)"
+    return None
+
+
+def _calibration_mismatch(variant_diag: Mapping[str, Any], settings_obj: Any) -> Optional[str]:
+    """A calibrated variant was validated at one (T, k) cell; the live
+    temperature / smoothing must be that cell."""
+    cell = variant_diag.get("calibration_cell")
+    if not isinstance(cell, Mapping):
+        return "calibration_cell missing for a calibrated variant"
+    pairs = (("T", "HMM_CALIBRATION_TEMPERATURE"), ("k", "HMM_CALIBRATION_SMOOTHING_SESSIONS"),
+             ("w", "HMM_SIDEWAYS_RISK_WEIGHT"))
+    diffs = []
+    for cell_key, setting in pairs:
+        if cell_key not in cell:
+            continue  # older diagnostics recorded only T and k
+        validated = _finite(cell.get(cell_key))
+        live = _finite(getattr(settings_obj, setting, None))
+        if validated is None or live is None:
+            return f"calibration cell {cell_key} or live {setting} unreadable"
+        if not math.isclose(validated, live, abs_tol=1e-9):
+            diffs.append(f"{setting}={live:g} (validated {cell_key}={validated:g})")
+    if diffs:
+        return "live calibration differs from the validated cell: " + ", ".join(diffs) + " (unvalidated)"
+    return None
+
+
+def resolve_validation(
+    strategy_id: str,
+    *,
+    settings_obj: Any = None,
+    reports_dir: Optional[Path] = None,
+    today: Optional[date] = None,
+    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+) -> ValidationVerdict:
+    """Verdict for ``strategy_id``. Never raises."""
+    try:
+        return _resolve(strategy_id, settings_obj=settings_obj, reports_dir=reports_dir,
+                        today=today, max_age_days=max_age_days)
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6: fail closed, never crash
+        if strategy_id != MAIN_PIPELINE_STRATEGY_ID:
+            return ValidationVerdict(strategy_id, None, NO_OWNER_REASON)
+        return ValidationVerdict(strategy_id, False,
+                                 f"validation resolver error: {type(exc).__name__}: {exc}",
+                                 validated_by=PAPER_RULES_FAMILY_ID)
+
+
+def _resolve(strategy_id, *, settings_obj, reports_dir, today, max_age_days) -> ValidationVerdict:
+    if strategy_id != MAIN_PIPELINE_STRATEGY_ID:
+        return ValidationVerdict(strategy_id, None, NO_OWNER_REASON)
+    if settings_obj is None:
+        from settings import settings as settings_obj  # noqa: PLC0415
+    today = today or date.today()
+    disclosures = tuple(unreplayed_settings(settings_obj))
+
+    def with_disclosures(reason: str) -> str:
+        return reason + ("" if not disclosures else " | not replayed: " + "; ".join(disclosures))
+
+    def fail(reason: str, variant: Optional[str] = None, metrics: Optional[dict] = None) -> ValidationVerdict:
+        return ValidationVerdict(strategy_id, False, with_disclosures(reason), PAPER_RULES_FAMILY_ID,
+                                 variant, disclosures, metrics or {})
+
+    config = live_paper_rules_config(settings_obj)
+    variant = match_variant(config)
+    if variant is None:
+        return fail(f"live paper-rules config {config} matches no pre-registered variant (unvalidated)")
+
+    data, err = _load_summary(summary_path(PAPER_RULES_FAMILY_ID, reports_dir))
+    if err:
+        return fail(err, variant)
+    stale = _stale_reason(data, today, max_age_days)
+    if stale:
+        return fail(f"{PAPER_RULES_FAMILY_ID}: {stale}", variant)
+    if data.get("deployable") is not True:
+        return fail(f"{PAPER_RULES_FAMILY_ID}: deployable={data.get('deployable')!r} "
+                    f"(PBO={data.get('pbo')}, DSR={data.get('dsr')})", variant)
+
+    diag = data.get("paper_rules_diagnostics")
+    if not isinstance(diag, Mapping):
+        return fail(f"{PAPER_RULES_FAMILY_ID}: paper_rules_diagnostics missing", variant)
+    variants = diag.get("variants") if isinstance(diag.get("variants"), Mapping) else {}
+    vdiag = variants.get(variant)
+    if not isinstance(vdiag, Mapping):
+        return fail(f"{PAPER_RULES_FAMILY_ID}: no diagnostics for variant {variant}", variant)
+    if config["regime"] == "calibrated":
+        mismatch = _calibration_mismatch(vdiag, settings_obj)
+        if mismatch:
+            return fail(mismatch, variant)
+
+    full = ((vdiag.get("headline") or {}).get("full") or {}) if isinstance(vdiag.get("headline"), Mapping) else {}
+    sel = diag.get("selection_and_dsr") if isinstance(diag.get("selection_and_dsr"), Mapping) else {}
+    per = (sel.get("per_variant") or {}).get(variant) if isinstance(sel.get("per_variant"), Mapping) else None
+    sharpe = _finite(full.get("sharpe")) if isinstance(full, Mapping) else None
+    max_dd = _finite(full.get("max_drawdown")) if isinstance(full, Mapping) else None
+    dsr = _finite(per.get("dsr_family_trials")) if isinstance(per, Mapping) else None
+    trials = sel.get("effective_trials")
+    metrics = {"sharpe": sharpe, "max_drawdown": max_dd, "dsr_family_trials": dsr, "effective_trials": trials,
+               "family_pbo": data.get("pbo"), "family_dsr": data.get("dsr"),
+               "report_date": data.get("report_date")}
+    missing = [n for n, v in (("sharpe", sharpe), ("max_drawdown", max_dd), ("dsr_family_trials", dsr)) if v is None]
+    if missing:
+        return fail(f"variant {variant}: {', '.join(missing)} missing or non-finite", variant, metrics)
+
+    failures = []
+    if not dsr > _thr.DSR_MIN:
+        failures.append(f"DSR({trials} trials)={dsr:.3f} <= {_thr.DSR_MIN}")
+    if not sharpe > _thr.NET_SHARPE_MIN:
+        failures.append(f"Sharpe={sharpe:.3f} <= {_thr.NET_SHARPE_MIN}")
+    if not max_dd < _thr.MAX_DRAWDOWN_MAX:
+        failures.append(f"MaxDD={max_dd:.1%} >= {_thr.MAX_DRAWDOWN_MAX:.0%}")
+    if failures:
+        return fail(f"live config = variant {variant}, which fails on its own: " + "; ".join(failures),
+                    variant, metrics)
+    return ValidationVerdict(
+        strategy_id, True,
+        with_disclosures(f"live config = variant {variant}: DSR({trials} trials)={dsr:.3f}, Sharpe={sharpe:.3f}, "
+         f"MaxDD={max_dd:.1%}; family deployable (PBO={data.get('pbo')}, DSR={data.get('dsr')}, "
+         f"{data.get('report_date')})"),
+        PAPER_RULES_FAMILY_ID, variant, disclosures, metrics,
+    )
