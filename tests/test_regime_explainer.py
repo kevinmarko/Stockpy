@@ -479,7 +479,11 @@ class TestReadOnly:
         live_reading = rex.read_live_regime()
         assert live_reading.error is None and live_reading.dto is not None
         assert writes == []
-        assert live_reading.data_as_of == bar_date()
+        # The fixture's SPY bars are business days ending on or before today, so on a
+        # weekend the last bar is Friday, not today.
+        import pandas as pd
+        last_bar = pd.bdate_range(end=pd.Timestamp(bar_date()), periods=1)[-1]
+        assert live_reading.data_as_of == last_bar.date().isoformat()
         assert live_reading.dto.hmm_risk_on_probability is not None   # the HMM really ran
         # the cached process-wide detector was not fitted (the read fit a copy)
         assert ai.get_macro_engine("dummy-readonly-test")._hmm_detector.model is None
