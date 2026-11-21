@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `61ad960c62d1777177bca7401a8c77dcff5751a3`
+- Measured at commit: `349cbf2a7ad3d1796bc802e0cbdeb8dfe5c9cdd4`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 

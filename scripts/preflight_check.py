@@ -2183,7 +2183,7 @@ def check_feature_drift() -> CheckResult:
     ``ta.rsi(df['Close'], length=2)`` computation) over a fixed reference
     symbol's price history.
 
-    Gated on ``settings.FEATURE_DRIFT_PSI_ENABLED`` (default ``False``) --
+    Gated on ``settings.FEATURE_DRIFT_PSI_ENABLED`` (default ``True`` since 2026-11-21) --
     when disabled this returns a plain PASS with no warning flag, so
     ``preflight_check.py``'s output is byte-identical to before this check
     existed, matching the disabled-branch precedent set by

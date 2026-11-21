@@ -1,4 +1,4 @@
-"""Agent 3 (Portfolio & Risk Manager) preflight for the Robinhood queue: a pure, veto-only check of every queued intent against the LIVE Agentic account (cumulative buying power, concentration, portfolio heat, notional cap, sellable shares, pending approvals, staleness, kill switch, and opt-in the live HMM regime). It never adds, enlarges or flips an order; it only removes them, with a stable reason code."""
+"""Agent 3 (Portfolio & Risk Manager) preflight for the Robinhood queue: a pure, veto-only check of every queued intent against the LIVE Agentic account (cumulative buying power, concentration, portfolio heat, notional cap, sellable shares, pending approvals, staleness, kill switch, and the live HMM regime). It never adds, enlarges or flips an order; it only removes them, with a stable reason code."""
 
 # =============================================================================
 # MODULE: AGENTIC PREFLIGHT  (four-agent Robinhood plan, Phase 2)
@@ -1654,7 +1654,7 @@ def preflight(
                 v.reasons.append(THESIS_MISSING)
             elif critical & {str(g) for g in (thesis.get("data_gaps") or [])}:
                 v.reasons.append(CRITICAL_DATA_GAP)
-        # R. (opt-in) the regime now, and since the intent was queued — BUYs only
+        # R. (on by default since 2026-11-21) the regime now, and since the intent was queued — BUYs only
         if regime_check and side == "buy":
             v.reasons.extend(regime_veto_reasons(ctx_raw, regime_now,
                                                  block_threshold=regime_block_thr,
@@ -1978,10 +1978,9 @@ def _market_open_now(now: datetime) -> bool:
 
 
 def _regime_check_enabled() -> bool:
-    """``settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED``; unreadable settings → False
-    (the default: the check is opt-in, so an unreadable flag keeps today's behaviour)."""
-    # Failing to OFF (not to "on, every BUY vetoed") is deliberate: this is an
-    # opt-in check whose default is off, and a settings object that cannot be
+    """``settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED`` (default on since 2026-11-21);
+    unreadable settings → False."""
+    # Failing to OFF (not to "on, every BUY vetoed") is deliberate: a settings object that cannot be
     # read also breaks the notional cap, the weight/gross/heat caps and the
     # kill-switch path this same run depends on — those already veto or block
     # with their own reasons, so this flag is not the run's last line of
