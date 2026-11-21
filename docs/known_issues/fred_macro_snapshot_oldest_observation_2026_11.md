@@ -52,9 +52,12 @@ fredapi source and the FRED API documentation.
     lag (about a month of lookahead); it has it now. PR #1186 (merged after) kept that helper name with
     a stricter body: `macro_engine.sahm_series_from_unrate` (rounded to FRED's 2 decimals, contiguous
     month grid) indexed by release date (month M visible from the last day of M+1), plus a BAA10Y
-    fallback and fail-closed DTOs in the signal replay. Both strategies' recorded validation numbers came
-    from the old formula and are **pending a harness re-run on the operator's machine**; the measured
-    input impact and the command are in `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 entry).
+    fallback and fail-closed DTOs in the signal replay. Both strategies' earlier validation numbers came
+    from the old formula; they were re-run on the operator's machine on 2026-11-18 and again on
+    2026-11-21 (`macro_regime_pit` Sharpe 0.739, PBO 0.000, DSR 0.9997, MaxDD 13.7%, coverage 504/504;
+    `signal_replay_balanced_blend` Sharpe 0.863, PBO 0.000, DSR 0.9999, MaxDD 15.9%, coverage 101/101):
+    both `deployable=True`, no verdict flip. See `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18
+    re-run and 2026-11-21 entries).
     Tests: `tests/test_refresh_validations_sahm_window_2026_11.py`.
 - `macro_killswitch_data_unavailable` treats a NaN or non-numeric value as unavailable, so the regime
   fails closed. Before, NaN compared False everywhere and fell through to "RISK ON".

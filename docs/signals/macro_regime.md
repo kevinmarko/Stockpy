@@ -293,3 +293,23 @@ Why the correct indicator scores lower: the input-impact table above shows the c
 the regime to RECESSION, or the kill switch on, on more days (2010-06, 2021-04, 2024-08/10). On net
 those extra defensive days cost return, so part of the earlier Sharpe came from the old formula's
 measurement error, not from the strategy. Which span contributed most was not measured.
+
+### 2026-11-21 re-run at `main` `c7b86de49`: `macro_regime_pit` and `signal_replay_balanced_blend` both `deployable=True`
+
+Fresh run on the operator's machine, real FMP + FRED data, one strategy at a time
+(`python -m scripts.refresh_validations --strategies <name> --workers 2 --json`, default window,
+prices from 2005-01-01 through 2026-11-20). It includes the corrected Sahm window and release-date lag,
+the "missing is not negative" scoring change, and everything merged since the 2026-11-18 run.
+
+| Strategy | Sharpe (net) | PBO | DSR | MaxDD | Horizon | Coverage | `deployable` |
+|---|---|---|---|---|---|---|---|
+| `macro_regime_pit` (2026-11-18) | 0.740 | 0.000 | 0.9997 | 13.7% | 2005-01-03..2026-11-18 | 504/504 | True |
+| **`macro_regime_pit` (2026-11-21)** | **0.739** | **0.000** | **0.9997** | **13.7%** | 2005-01-03..2026-11-20 | **504/504** | **True** |
+| `signal_replay_balanced_blend` (2026-11-18) | 0.871 | 0.000 | 0.9999 | 15.9% | 2007-01-04..2026-11-18 | 101/101 | True |
+| **`signal_replay_balanced_blend` (2026-11-21)** | **0.863** | **0.000** | **0.9999** | **15.9%** | 2007-01-04..2026-11-20 (5,003 sessions) | **101/101** | **True** |
+
+Exact values: `macro_regime_pit` sharpe 0.7391122, dsr 0.9996571, max_drawdown 0.1368198;
+`signal_replay_balanced_blend` sharpe 0.8629765, dsr 0.9999208, max_drawdown 0.1591541.
+`universe_coverage_pct` was 1.0 for both, so neither is a partial-universe run. No gate or threshold
+changed and no verdict flipped. This supersedes the earlier "STALE until re-run" and "PENDING" notes in
+this section. Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-21 entry).

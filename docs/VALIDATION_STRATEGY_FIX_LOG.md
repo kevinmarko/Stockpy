@@ -3318,7 +3318,7 @@ after the 7-variant result above existed: `paper_rules_v0x_hmm_raw_runup` (V0 + 
 `ROC_20` > 0.10) and `paper_rules_v3rx_raw_caps_stop_runup` (V3R + the same). The 0.10 ceiling was
 fixed in the plan before that result was seen and is not fitted to the 23 live trades, but the
 variants are not pre-registered in the strict sense. The 7-trial PASS above stays the published
-verdict; the next run reports the 9-variant family (`n_trials = 9`, `effective_trials = 14`) as a
+verdict; the 2026-11-21 run reports the 9-variant family (`n_trials = 9`, `effective_trials = 14`) as a
 second, stricter test. The earnings blackout is not replayed (no point-in-time scheduled-earnings
 source) and will be measured forward on the paper ledger. Detail: `docs/signals/regime_multiplier.md`.
 
@@ -3361,3 +3361,76 @@ cost of revenue. Write-up: `docs/signals/sector_quality_rank.md`.
 total (PSEC tagged a mis-dated twelve-month net income in its Q1 10-Q). Same re-run settings as
 the entry above: Sharpe 0.874 → 0.900, PBO 0.000, DSR 1.000, MaxDD 23.1% → 22.4%, price coverage
 100/100. Tickers with both ratios went from 66 to 67 of 100. Write-up: `docs/signals/sector_quality_rank.md`.
+
+
+## 2026-11-21 — Gate re-runs at current `main`: `signal_replay_balanced_blend`, `macro_regime_pit` and the run-up variants V0X / V3RX (all `deployable=True`; family PASS holds with 9 trials)
+
+Three known-issue write-ups still read "re-run pending on the operator's machine". Two of them were
+already closed by the 2026-11-18 re-run entry above (`macro_regime_pit` and `signal_replay_balanced_blend`
+at `9bc70c3b8`, with the Sahm window and the "missing is not negative" scoring change both in that
+code); the run-up variants V0X / V3RX had never been run. This entry is a fresh re-run of all of them
+at `origin/main` `c7b86de49`, which also contains everything merged since `9bc70c3b8` that touches
+the replays (#1221/#1230 SNEQR inputs, #1228/#1233 PIT HMM and paper-rules replay, #1236 run-up
+variants, #1241 missing-Sahm handling). No strategy code, gate or threshold changed; nothing in this
+pass edited `.env` or a flag.
+
+**Run:** 2026-11-21 07:03-07:50 ET (Saturday, so no mid-session bars), real FMP bars and FRED macro,
+one run at a time, one worker for the paper-rules run and two for the others, the live validation
+store recording each run. Commands:
+`python -m scripts.refresh_validations --strategies signal_replay_balanced_blend --workers 2 --json`,
+`... --strategies macro_regime_pit --workers 2 --json`, and
+`... --strategies paper_rules_family,paper_rules_v0_hmm_raw,paper_rules_v3r_raw_caps_stop,paper_rules_v0x_hmm_raw_runup,paper_rules_v3rx_raw_caps_stop_runup --start 2005-01-01 --workers 1 --json`
+(the family computes all nine variants in that one process). Every run exited 0 with no errors.
+
+| Strategy | Sharpe (net) | PBO | DSR | MaxDD | Horizon | Coverage | `deployable` |
+|---|---|---|---|---|---|---|---|
+| `signal_replay_balanced_blend` (2026-11-18, `9bc70c3b8`) | 0.871 | 0.000 | 0.9999 | 15.9% | 2007-01-04..2026-11-18 | 101/101 | True |
+| **`signal_replay_balanced_blend` (2026-11-21)** | **0.863** | **0.000** | **0.9999** | **15.9%** | 2007-01-04..2026-11-20 (5,003 sessions) | **101/101 (1.000)** | **True** |
+| `macro_regime_pit` (2026-11-18, `9bc70c3b8`) | 0.740 | 0.000 | 0.9997 | 13.7% | 2005-01-03..2026-11-18 | 504/504 | True |
+| **`macro_regime_pit` (2026-11-21)** | **0.739** | **0.000** | **0.9997** | **13.7%** | 2005-01-03..2026-11-20 (about 5,500 sessions) | **504/504 (1.000)** | **True** |
+| **`paper_rules_family` (9 trials; selected V3)** | **0.858** | **0.111** | **0.9996** | **11.0%** | 2007-01-04..2026-11-20 (5,003 sessions) | **101/101 (1.000)** | **True** |
+
+Exact values: `signal_replay_balanced_blend` sharpe 0.8629765, dsr 0.9999208, max_drawdown 0.1591541;
+`macro_regime_pit` sharpe 0.7391122, dsr 0.9996571, max_drawdown 0.1368198;
+`paper_rules_family` sharpe 0.8580807, pbo 0.1111111, dsr 0.9996280, max_drawdown 0.1104118.
+`universe_coverage_pct` was 1.0 and `universe_coverage_ok` true for every entry, so none of these is a
+partial-universe run. Diagnostics (`reports/paper_rules_family_paper_rules_diagnostics.json`): point-in-time
+HMM 5,387 readings of 5,507 sessions (first 2005-06-24), `errors` empty, `calibration_test.passed` true.
+The generated `reports/*.json` / `*.html` files are untracked and were not committed.
+
+**Reading:**
+- **No verdict flipped.** `signal_replay_balanced_blend` moved from 0.871 to 0.863 Sharpe with the same
+  MaxDD; the cause was not isolated (three more sessions of bars plus the merged changes listed above).
+  `macro_regime_pit` is within 0.002 Sharpe of 2026-11-18 with the same MaxDD (13.7%); the small
+  difference was not investigated.
+- **The 7-variant family result reproduces.** The 9-trial family selects V3 again with the same
+  Sharpe 0.858, PBO 0.111 and MaxDD 11.0% as the published 7-trial run, and DSR 0.9996, so adding V0X / V3RX did not weaken the family gate: PASS under the stricter
+  9-trial test. All nine variants' 14-trial diagnostic DSRs are above 0.99 (the lowest, N, is 0.9947).
+  V0, V3 and V3R reproduce their 2026-11-20 Sharpe and MaxDD to the printed digit.
+
+**Run-up variants (the pre-registered ceiling 0.10, `ROC_20`; when this ran neither flag was on; the operator turned both on later the same day, see `docs/signals/regime_multiplier.md`):**
+
+| Variant | Sharpe full | MaxDD full | Sharpe 2025+ | MaxDD 2025+ | Return 2025+ | Exposure | Entries | `skipped_runup` | `skipped_runup_unavailable` | 14-trial DSR |
+|---|---|---|---|---|---|---|---|---|---|---|
+| V0 raw HMM | 0.761 | 17.6% | 0.954 | 5.3% | +12.4% | 57.6% | 1,568 | 0 | 0 | 0.9983 |
+| **V0X** V0 + run-up filter | **0.717** | **17.7%** | **0.741** | **4.0%** | **+7.9%** | 57.3% | 1,524 | 7,183 | 0 | 0.9968 |
+| V3R raw HMM + caps + stop | 0.695 | 14.9% | 1.009 | 5.0% | +9.2% | 48.7% | 1,367 | 0 | 0 | 0.9957 |
+| **V3RX** V3R + run-up filter | **0.714** | **14.1%** | **1.071** | **4.6%** | **+9.3%** | 48.6% | 1,331 | 9,472 | 0 | 0.9966 |
+
+Stress windows, total return / max drawdown, all four covered: V0X 2018Q4 -8.8% / 10.1%,
+2020-02..06 -8.6% / 13.9%, 2022 -12.6% / 13.2%, 2025 +7.9% / 4.0% (V0: -9.3% / 10.4%, -8.8% / 13.4%,
+-12.6% / 14.1%, +12.4% / 5.3%); V3RX -5.9% / 7.7%, -6.3% / 10.5%, -7.4% / 7.3%, +9.3% / 4.6%
+(V3R: -5.9% / 7.7%, -7.1% / 11.4%, -7.4% / 7.3%, +9.2% / 5.0%).
+
+**Verdict on the run-up filter (measured, relative; not a profitability claim):** the filter does not
+help consistently. On the raw HMM alone (V0X vs V0) it lowers the full-period Sharpe (0.761 to 0.717),
+leaves MaxDD the same (17.6% vs 17.7%), and costs return from 2025 (+12.4% to +7.9%), while shaving the
+2025+ drawdown (5.3% to 4.0%). On top of the caps and stop (V3RX vs V3R) it helps a little: Sharpe 0.695
+to 0.714, MaxDD 14.9% to 14.1%, 2025+ Sharpe 1.009 to 1.071, and it trims the 2020 window's drawdown
+(11.4% to 10.5%). The sign flips between the two bases, the differences are 0.02-0.04 Sharpe against a
+FRED-timing swing of up to 0.13, and the filter withholds a large number of BUY candidate-days (7,183 and
+9,472, counted per day and per name, not per distinct trade), so there is no evidence here for turning
+`PAPER_PIPELINE_MAX_RUNUP_20D` on beyond the 23 live trades that motivated it. The earnings blackout is
+still not replayed (no point-in-time source of scheduled earnings dates). Per-variant detail:
+`docs/signals/regime_multiplier.md` (Backtest Validation) and `docs/signals/macro_regime.md`.
+Survivorship and fidelity caveats are unchanged from the 2026-11-20 entry.
