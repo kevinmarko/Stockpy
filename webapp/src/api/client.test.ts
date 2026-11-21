@@ -209,6 +209,7 @@ describe("client.ts — live client (mocked fetch)", () => {
       [() => mod.api.getForecast("aapl", 30), "http://example.test:9000/symbols/aapl/forecast?horizon=30"],
       [() => mod.api.getModels(), "http://example.test:9000/models"],
       [() => mod.api.getStrategyMatrix(), "http://example.test:9000/strategy/matrix"],
+      [() => mod.api.getDynamicWeights(), "http://example.test:9000/strategy/dynamic-weights"],
     ];
     for (const [call, expectedUrl] of cases) {
       fetchMock.mockResolvedValueOnce(jsonResponse({}));

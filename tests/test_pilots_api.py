@@ -675,6 +675,8 @@ def test_thresholds_shape_and_live_values(monkeypatch):
         "robinhood_max_notional_per_order",
         "agentic_max_candidates", "retrain_window_days",
         "forecast_gate_min_improvement", "forecast_gate_min_obs",
+        "dynamic_weights_min_multiplier", "dynamic_weights_ic_horizon_days",
+        "dynamic_weights_ic_window_days",
     }
     assert body["pbo_max"] == PBO_MAX
     assert body["dsr_min"] == DSR_MIN
@@ -689,6 +691,14 @@ def test_thresholds_shape_and_live_values(monkeypatch):
     assert body["retrain_window_days"] == float(MODEL_RETRAIN_WINDOW_DAYS)
     assert body["forecast_gate_min_improvement"] == settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT
     assert body["forecast_gate_min_obs"] == float(settings.FORECAST_NAIVE_GATE_MIN_OBS)
+    # Dynamic-weights keys mirror the engine's settings when present, else null (never a guess).
+    for key, field in (
+        ("dynamic_weights_min_multiplier", "DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER"),
+        ("dynamic_weights_ic_horizon_days", "DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS"),
+        ("dynamic_weights_ic_window_days", "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS"),
+    ):
+        live = getattr(settings, field, None)
+        assert body[key] == (float(live) if isinstance(live, (int, float)) else None)
 
 
 def test_thresholds_never_depends_on_snapshot(tmp_path, monkeypatch):

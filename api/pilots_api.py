@@ -183,6 +183,7 @@ from pilots import (
     scoring,
     sector_selection,
     simulation,
+    dynamic_weights as dynamic_weights_reader,
     strategy_health,
     strategy_matrix as strategy_matrix_reader,
     strategy_report_card,
@@ -2056,8 +2057,16 @@ def get_commands() -> Dict[str, Any]:
     return commands_reader.command_manifest()
 
 
+def _optional_float_setting(name: str) -> Optional[float]:
+    """``settings.<name>`` as a float, or None when the field is absent/unusable."""
+    v = getattr(settings, name, None)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+
 @app.get("/thresholds", dependencies=[Depends(require_read_token)])
-def get_thresholds() -> Dict[str, float]:
+def get_thresholds() -> Dict[str, Optional[float]]:
     """Live deployability-gate, position-sizing, and Agentic Trading
     thresholds, imported directly from ``validation.thresholds`` and
     ``settings`` — never re-typed as literals — so the PWA's "How this works"
@@ -2101,6 +2110,12 @@ def get_thresholds() -> Dict[str, float]:
         # Forecasts screen's help text quotes them instead of literals.
         "forecast_gate_min_improvement": float(settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT),
         "forecast_gate_min_obs": float(settings.FORECAST_NAIVE_GATE_MIN_OBS),
+        # Dynamic signal weights: the engine's live settings (so the panel's help
+        # text quotes them, never a literal). None until the engine's settings
+        # exist on this checkout - honest "unavailable", never a guessed default.
+        "dynamic_weights_min_multiplier": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER"),
+        "dynamic_weights_ic_horizon_days": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS"),
+        "dynamic_weights_ic_window_days": _optional_float_setting("DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS"),
     }
 
 
@@ -2279,6 +2294,21 @@ def _env_drift() -> Dict[str, Any]:
             else ""
         ),
     }
+
+
+@app.get("/strategy/dynamic-weights", dependencies=[Depends(require_read_token)])
+def get_dynamic_weights() -> Dict[str, Any]:
+    """The dynamic signal-weights decision block for the Strategy Matrix
+    screen's "Dynamic weights" panel: mode, status and, per module, the base /
+    proposed / applied weight, gate verdict, live IC and reasons.
+
+    Read-only, fail-open tier (``require_read_token`` alone, like ``GET
+    /strategy/matrix``): it only serves what the pipeline already persisted in
+    ``output/state_snapshot.json`` (``pilots/dynamic_weights.py``; never imports
+    ``signals`` or any heavy engine). A missing/corrupt snapshot or block returns
+    ``status: "unavailable"`` with a ``reason`` — never a 500, never a
+    fabricated number (unmeasured values stay ``null``)."""
+    return dynamic_weights_reader.dynamic_weights(snapshot_path=_snapshot_path())
 
 
 @app.get("/strategy/matrix", dependencies=[Depends(require_read_token)])

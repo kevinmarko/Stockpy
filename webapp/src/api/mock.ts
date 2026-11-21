@@ -127,6 +127,8 @@ import type { StrategyReportCardSnapshot,
   StrategyHealthTrendPoint,
   GravityAuditStatus,
   StrategyMatrix,
+  DynamicWeights,
+  DynamicWeightsModule,
   StrategyModulesUpdate,
   StrategyModulesUpdateResult,
   SystemTelemetry,
@@ -1890,6 +1892,97 @@ function mockLlmStatus(): LlmStatus {
 // write took effect live). ----
 const STRATEGY_KEY = "stockpy.mock.strategy_modules";
 const STRATEGY_DRIFT_KEY = "stockpy.mock.strategy_drift";
+
+// ---- Dynamic signal weights fixtures (GET /strategy/dynamic-weights) ----
+// Three honest shapes, picked in the browser with
+//   localStorage.setItem("stockpy.mock.dynamic_weights", "ok" | "partial" | "unavailable")
+// (default "partial": shadow mode, a pinned module, an immature IC, an undefined
+// IC, a never-validated gate and nulls -- every honesty branch the panel renders).
+export type DynamicWeightsVariant = "ok" | "partial" | "unavailable";
+const DYNAMIC_WEIGHTS_KEY = "stockpy.mock.dynamic_weights";
+
+function readDynamicWeightsVariant(): DynamicWeightsVariant {
+  try {
+    const v = localStorage.getItem(DYNAMIC_WEIGHTS_KEY);
+    if (v === "ok" || v === "partial" || v === "unavailable") return v;
+  } catch {
+    /* ignore */
+  }
+  return "partial";
+}
+
+export function mockDynamicWeights(variant: DynamicWeightsVariant = "partial"): DynamicWeights {
+  if (variant === "unavailable") {
+    return {
+      status: "unavailable",
+      reason:
+        "The latest snapshot has no dynamic_signal_weights block — the engine has not run since this feature shipped, or the snapshot predates it.",
+      mode: null,
+      computed_for: null,
+      computed_at: null,
+      scope_notes: [],
+      modules: [],
+    };
+  }
+  const scope = [
+    "The replay validation is IC-only: the gate prior cannot be reconstructed point-in-time.",
+    "The replay excludes news_catalyst, lgbm_ranker, forecast_alignment and sector_quality_rank.",
+  ];
+  const computedAt = new Date(Date.now() - 3 * 3_600_000).toISOString();
+  const computedFor = computedAt.slice(0, 10);
+  const momentum: DynamicWeightsModule = {
+    module: "cross_sectional_momentum", base_weight: 15, proposed_weight: 9.1, applied_weight: 15,
+    multiplier: 0.61, pinned: false,
+    gate: {
+      verdict: "failed", strategy_id: "cross_sectional_momentum", proxy: false,
+      pbo: 0.867, dsr: 1.0, sharpe: 0.986, max_drawdown: 0.164, run_date: "2026-11-15", factor: 0.5,
+    },
+    ic: { status: "ok", mean_ic: -0.18, t_nw: -2.4, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 0.75 },
+    lambda: 0.5,
+    reasons: ["gate failed (PBO 0.867 >= 0.50)", "live IC negative (t_NW -2.4, n_eff 6.1)"],
+  };
+  const trend: DynamicWeightsModule = {
+    module: "aroon_trend", base_weight: 15, proposed_weight: 11.3, applied_weight: 15,
+    multiplier: 0.75, pinned: false,
+    gate: { verdict: "never_validated", strategy_id: null, proxy: null, pbo: null, dsr: null, sharpe: null, max_drawdown: null, run_date: null, factor: 0.75 },
+    ic: { status: "immature", mean_ic: 0.02, t_nw: null, n_days: 22, n_eff: 2.2, horizon_days: 10, factor: null },
+    lambda: 1.0,
+    reasons: ["never validated alone: gate prior only", "IC immature (n_eff 2.2): not used yet"],
+  };
+  const value: DynamicWeightsModule = {
+    module: "graham_value", base_weight: 15, proposed_weight: 15, applied_weight: 15,
+    multiplier: 1.0, pinned: false,
+    gate: { verdict: "deployable", strategy_id: "graham_value", proxy: false, pbo: 0.31, dsr: 0.97, sharpe: 0.82, max_drawdown: 0.18, run_date: "2026-11-14", factor: 1.0 },
+    ic: { status: "ok", mean_ic: 0.01, t_nw: 0.3, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 1.0 },
+    lambda: 0.5,
+    reasons: ["gate deployable", "live IC indistinguishable from zero"],
+  };
+  const macro: DynamicWeightsModule = {
+    module: "macro_regime", base_weight: 45, proposed_weight: 45, applied_weight: 45,
+    multiplier: 1.0, pinned: true, gate: null,
+    ic: { status: "undefined", mean_ic: null, t_nw: null, n_days: null, n_eff: null, horizon_days: 10, factor: null },
+    lambda: null,
+    reasons: ["pinned at 1.0: cycle-wide score, cross-sectional IC undefined"],
+  };
+  const regimeMult: DynamicWeightsModule = {
+    module: "regime_multiplier", base_weight: 0, proposed_weight: 0, applied_weight: 0,
+    multiplier: null, pinned: true, gate: null, ic: null, lambda: null,
+    reasons: ["pinned: weight 0, carries information through confidence"],
+  };
+  if (variant === "ok") {
+    return {
+      status: "ok", reason: null, mode: "on", computed_for: computedFor, computed_at: computedAt,
+      scope_notes: scope,
+      modules: [{ ...momentum, applied_weight: 9.1 }, value, macro, regimeMult],
+    };
+  }
+  return {
+    status: "partial",
+    reason: "Live IC is immature or undefined for 2 of 5 modules; those use the gate prior or stay at 1.0.",
+    mode: "shadow", computed_for: computedFor, computed_at: computedAt, scope_notes: scope,
+    modules: [momentum, trend, value, macro, regimeMult],
+  };
+}
 
 // Base module table (a representative subset of the real 17). regime_multiplier
 // is pinned to weight 0 and cannot be edited.
@@ -10115,6 +10208,10 @@ export const mockApi = {
       // settings.FORECAST_NAIVE_GATE_MIN_IMPROVEMENT / _MIN_OBS field defaults.
       forecast_gate_min_improvement: 0.005,
       forecast_gate_min_obs: 60,
+      // Dynamic weights settings field defaults (plan 2026-11-21).
+      dynamic_weights_min_multiplier: 0.25,
+      dynamic_weights_ic_horizon_days: 10,
+      dynamic_weights_ic_window_days: 60,
     });
   },
 
@@ -10942,6 +11039,10 @@ export const mockApi = {
 
   async getStrategyMatrix(): Promise<StrategyMatrix> {
     return delay(mockStrategyMatrix());
+  },
+
+  async getDynamicWeights(): Promise<DynamicWeights> {
+    return delay(mockDynamicWeights(readDynamicWeightsVariant()));
   },
 
   async getStrategyHealth(): Promise<StrategyHealthRow[]> {
