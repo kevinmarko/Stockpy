@@ -1,0 +1,190 @@
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi, beforeEach } from "vitest";
+import { MemoryRouter } from "react-router";
+import { TradeQualityControlsPanel } from "./TradeQualityControlsPanel";
+import { api } from "../api/client";
+import type { TunableField, TunablesResponse } from "../api/types";
+
+vi.mock("../api/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/client")>();
+  return {
+    ApiError: actual.ApiError,
+    api: { getFeatureFlags: vi.fn(), updateFeatureFlags: vi.fn() },
+  };
+});
+
+const dangerous = {
+  applies: "immediately" as const,
+  restart_reason: null,
+  capture_sites: [],
+  env_pinned: false,
+  dangerous: true,
+  source: "runtime_store" as const,
+};
+
+function field(key: string, value: TunableField["value"], type: TunableField["type"] = "number"): TunableField {
+  return { key, value, type, default: type === "boolean" ? false : 0, description: null, liveness: dangerous };
+}
+
+function flags(overrides: Record<string, TunableField["value"]> = {}): TunablesResponse {
+  const base: Record<string, TunableField["value"]> = {
+    PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY: 3,
+    PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR: 0,
+    PAPER_PIPELINE_ATR_STOP_MULTIPLE: 0,
+    PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS: 5,
+    PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS: 0,
+    PAPER_PIPELINE_MAX_RUNUP_20D: 0.1,
+    HMM_REGIME_CALIBRATION_ENABLED: false,
+    ...overrides,
+  };
+  return {
+    applies: "immediately",
+    groups: [
+      {
+        name: "Write & Execution Gates",
+        fields: Object.entries(base).map(([k, v]) =>
+          field(k, v, k === "HMM_REGIME_CALIBRATION_ENABLED" ? "boolean" : "number"),
+        ),
+      },
+    ],
+  } as TunablesResponse;
+}
+
+function renderPanel() {
+  return render(
+    <MemoryRouter>
+      <TradeQualityControlsPanel />
+    </MemoryRouter>,
+  );
+}
+
+describe("TradeQualityControlsPanel", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("shows on/off status per control and the on count", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-on-count")).toHaveTextContent("2 of 6 on.");
+    expect(screen.getByTestId("trade-quality-status-PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY")).toHaveTextContent("3 per day");
+    expect(screen.getByTestId("trade-quality-status-PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR")).toHaveTextContent("Off");
+    expect(screen.getByTestId("trade-quality-status-PAPER_PIPELINE_MAX_RUNUP_20D")).toHaveTextContent("≤ +10%");
+    expect(screen.getByTestId("trade-quality-status-HMM_REGIME_CALIBRATION_ENABLED")).toHaveTextContent("Off");
+  });
+
+  it("marks the cooldown inactive while the ATR stop is off, with no action", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    const status = await screen.findByTestId("trade-quality-status-PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS");
+    expect(status).toHaveTextContent("inactive");
+    expect(screen.queryByTestId("trade-quality-action-PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS")).toBeNull();
+  });
+
+  it("offers the shipped default when the blackout or run-up filter is off", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ PAPER_PIPELINE_MAX_RUNUP_20D: 0 }));
+    renderPanel();
+    await screen.findByTestId("trade-quality-on-count");
+    expect(screen.getByTestId("trade-quality-action-PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS")).toHaveTextContent("Turn on at 5 days");
+    expect(screen.getByTestId("trade-quality-action-PAPER_PIPELINE_MAX_RUNUP_20D")).toHaveTextContent("Turn on at ≤ +10%");
+  });
+
+  it("still lets an on run-up filter be turned off", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-action-PAPER_PIPELINE_MAX_RUNUP_20D")).toHaveTextContent("Turn off");
+  });
+
+  it("reads a null value as unavailable, never as off, and offers no action", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ PAPER_PIPELINE_ATR_STOP_MULTIPLE: null }));
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-status-PAPER_PIPELINE_ATR_STOP_MULTIPLE")).toHaveTextContent("Unavailable");
+    expect(screen.queryByTestId("trade-quality-action-PAPER_PIPELINE_ATR_STOP_MULTIPLE")).toBeNull();
+  });
+
+  it("turns a control on at its proposed value only after the typed confirmation", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    vi.mocked(api.updateFeatureFlags).mockResolvedValue({
+      written: { PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5 },
+      rejected: {},
+      applies: "immediately",
+      per_key_applies: { PAPER_PIPELINE_ATR_STOP_MULTIPLE: "immediately" },
+      note: "Applied now.",
+    });
+    renderPanel();
+    const btn = await screen.findByTestId("trade-quality-action-PAPER_PIPELINE_ATR_STOP_MULTIPLE");
+    expect(btn).toHaveTextContent("Turn on at 2.5 × ATR");
+    fireEvent.click(btn);
+
+    const yes = await screen.findByTestId("dangerous-confirm-yes");
+    expect(yes).toBeDisabled();
+    expect(api.updateFeatureFlags).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('Type "PAPER_PIPELINE_ATR_STOP_MULTIPLE" to confirm'), {
+      target: { value: "PAPER_PIPELINE_ATR_STOP_MULTIPLE" },
+    });
+    fireEvent.click(yes);
+
+    await waitFor(() =>
+      expect(api.updateFeatureFlags).toHaveBeenCalledWith(
+        { PAPER_PIPELINE_ATR_STOP_MULTIPLE: 2.5 },
+        { PAPER_PIPELINE_ATR_STOP_MULTIPLE: "PAPER_PIPELINE_ATR_STOP_MULTIPLE" },
+      ),
+    );
+    expect(await screen.findByTestId("trade-quality-outcome")).toBeInTheDocument();
+    expect(api.getFeatureFlags).toHaveBeenCalledTimes(2);
+  });
+
+  it("turns an on control off with 0 (numeric) or false (boolean)", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ HMM_REGIME_CALIBRATION_ENABLED: true }));
+    vi.mocked(api.updateFeatureFlags).mockResolvedValue({
+      written: { HMM_REGIME_CALIBRATION_ENABLED: false },
+      rejected: {},
+      applies: "immediately",
+    });
+    renderPanel();
+    const btn = await screen.findByTestId("trade-quality-action-HMM_REGIME_CALIBRATION_ENABLED");
+    expect(btn).toHaveTextContent("Turn off");
+    fireEvent.click(btn);
+    fireEvent.change(await screen.findByLabelText('Type "HMM_REGIME_CALIBRATION_ENABLED" to confirm'), {
+      target: { value: "HMM_REGIME_CALIBRATION_ENABLED" },
+    });
+    fireEvent.click(screen.getByTestId("dangerous-confirm-yes"));
+    await waitFor(() =>
+      expect(api.updateFeatureFlags).toHaveBeenCalledWith(
+        { HMM_REGIME_CALIBRATION_ENABLED: false },
+        { HMM_REGIME_CALIBRATION_ENABLED: "HMM_REGIME_CALIBRATION_ENABLED" },
+      ),
+    );
+  });
+
+  it("shows a server rejection instead of a success message", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    vi.mocked(api.updateFeatureFlags).mockResolvedValue({
+      written: {},
+      rejected: { PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR: "confirmation_required" },
+      applies: "immediately",
+    });
+    renderPanel();
+    fireEvent.click(await screen.findByTestId("trade-quality-action-PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"));
+    fireEvent.change(await screen.findByLabelText('Type "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR" to confirm'), {
+      target: { value: "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR" },
+    });
+    fireEvent.click(screen.getByTestId("dangerous-confirm-yes"));
+    expect(await screen.findByTestId("trade-quality-outcome")).toHaveTextContent("not saved: confirmation_required");
+  });
+
+  it("disables the action for an env-pinned setting", async () => {
+    const resp = flags();
+    const f = resp.groups[0].fields.find((x) => x.key === "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR")!;
+    f.liveness = { ...dangerous, env_pinned: true, applies: "env_pinned" };
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(resp);
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-action-PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR")).toBeDisabled();
+  });
+
+  it("shows an honest error when the flags cannot be read", async () => {
+    vi.mocked(api.getFeatureFlags).mockRejectedValue(new Error("boom"));
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-error")).toHaveTextContent("boom");
+  });
+});

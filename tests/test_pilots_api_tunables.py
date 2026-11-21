@@ -396,6 +396,9 @@ class TestTunablesScopeInvariants:
                 "MARKET_DATA_BARS_TTL_SECONDS", "FUNDAMENTALS_SOURCE",
                 "LOG_LEVEL",
                 "ADVISORY_REUSE_PIPELINE_COMPUTE", "ADVISORY_ONLY",
+                # Regime Model: calibrated-regime parameters (#1236).
+                "HMM_CALIBRATION_TEMPERATURE", "HMM_CALIBRATION_SMOOTHING_SESSIONS",
+                "HMM_SIDEWAYS_RISK_WEIGHT",
             }
             | _NEW_ADVANCED_KEYS
             | _NEW_RLHF_KEYS
