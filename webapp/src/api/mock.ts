@@ -2612,6 +2612,44 @@ const TUNABLE_DEFS: MockTunableDef[] = [
     description:
       "Minimum days between HMM refits; fit() calls within this window of the last real fit are no-ops. A lower number means the model adapts faster to sudden market shifts (like flash crashes), but increases computational overhead and may cause temporary over-sensitivity to noise.",
   },
+  // 2026-11-21: the calibrated-measure parameters (#1227), served by the
+  // live /settings/tunables "Regime Model" group with the same bounds.
+  {
+    group: "Regime Model",
+    key: "HMM_CALIBRATION_TEMPERATURE",
+    type: "number",
+    value: 1.0,
+    default: 1.0,
+    min: 1,
+    max: 50,
+    step: 0.5,
+    description:
+      "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission log-likelihood is divided by T before the forward pass, softening saturated posteriors. 1.0 = no tempering. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+  },
+  {
+    group: "Regime Model",
+    key: "HMM_CALIBRATION_SMOOTHING_SESSIONS",
+    type: "number",
+    value: 1,
+    default: 1,
+    min: 1,
+    max: 20,
+    step: 1,
+    description:
+      "Number k (1..20) of most recent completed sessions whose filtered HMM posteriors are averaged for the calibrated measure. 1 = the last session only. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+  },
+  {
+    group: "Regime Model",
+    key: "HMM_SIDEWAYS_RISK_WEIGHT",
+    type: "number",
+    value: 0.5,
+    default: 0.5,
+    min: 0,
+    max: 1,
+    step: 0.05,
+    description:
+      "Weight w (0..1) of the 'sideways' state in the calibrated HMM risk score: risk_on = 1 - (w * P(sideways) + P(bear)). Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+  },
   {
     group: "Risk Gate",
     key: "RISK_GATE_ENFORCE_MARKET_HOURS",

@@ -401,11 +401,12 @@ _ENTRY_KEYS = ("action_signal", "score", "kelly_target_row", "kelly_target_pre_r
                "equity_at_decision", "macro_status", "hmm_regime_state",
                "hmm_risk_on_probability", "forecast_30", "forecast_30_is_fallback",
                "garch_vol", "dual_momentum_signal", "advisory_action",
-               "advisory_conviction_same_cycle", "context_status", "score_components")
+               "advisory_conviction_same_cycle", "context_status", "score_components",
+               "macro_inputs")
 _EXIT_KEYS = ("exit_signal", "score", "price_at_decision", "macro_status", "hmm_regime_state",
               "hmm_risk_on_probability", "regime_multiplier", "kelly_target_row",
               "dual_momentum_signal", "advisory_action", "held_qty", "context_status",
-              "actionable_advice")
+              "actionable_advice", "macro_inputs")
 
 
 def entry_record(snapshot: Optional[Dict[str, Any]], snapshot_id: Optional[str]) -> Dict[str, Any]:

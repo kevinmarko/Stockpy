@@ -52,9 +52,12 @@ fredapi source and the FRED API documentation.
     lag (about a month of lookahead); it has it now. PR #1186 (merged after) kept that helper name with
     a stricter body: `macro_engine.sahm_series_from_unrate` (rounded to FRED's 2 decimals, contiguous
     month grid) indexed by release date (month M visible from the last day of M+1), plus a BAA10Y
-    fallback and fail-closed DTOs in the signal replay. Both strategies' recorded validation numbers came
-    from the old formula and are **pending a harness re-run on the operator's machine**; the measured
-    input impact and the command are in `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18 entry).
+    fallback and fail-closed DTOs in the signal replay. Both strategies' earlier validation numbers came
+    from the old formula; they were re-run on the operator's machine on 2026-11-18 and again on
+    2026-11-21 (`macro_regime_pit` Sharpe 0.739, PBO 0.000, DSR 0.9997, MaxDD 13.7%, coverage 504/504;
+    `signal_replay_balanced_blend` Sharpe 0.863, PBO 0.000, DSR 0.9999, MaxDD 15.9%, coverage 101/101):
+    both `deployable=True`, no verdict flip. See `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-18
+    re-run and 2026-11-21 entries).
     Tests: `tests/test_refresh_validations_sahm_window_2026_11.py`.
 - `macro_killswitch_data_unavailable` treats a NaN or non-numeric value as unavailable, so the regime
   fails closed. Before, NaN compared False everywhere and fell through to "RISK ON".
@@ -227,10 +230,20 @@ SAHMCURRENT CSVs, found the following. All are fixed.
   SAHMREALTIME falls back to UNRATE; F5 cases), `tests/test_macro_engine.py` (F1 with real UNRATE
   slices, grid, perturbation, D3), `tests/test_data_engine_macro_history.py`.
 
-## Open
-- `pipeline/production_steps.py`, `main_orchestrator.py` and `investyo_mcp_server.py` still call
-  `fetch_macro_raw()` and then read the `last_macro_raw_*` attributes (through
-  `macro_fabricated_keys_from_engine` / `macro_as_of_from_engine`, on the fetching thread). They
-  could move to `fetch_macro_raw_snapshot()`.
-- Kill-switch and regime decisions made before this fix ran on the old values. Nothing in the paper
-  ledger records which macro inputs each decision used, so the effect cannot be replayed exactly.
+## Open (both items closed 2026-11-21)
+- ~~`pipeline/production_steps.py`, `main_orchestrator.py` and `investyo_mcp_server.py` still call
+  `fetch_macro_raw()` and the `last_macro_raw_*` attributes.~~ **Already closed in code**, and the
+  note was stale. The daemon path is `AsyncDataFetchStep` → `fetch_all_data_async(macro_report=...)`
+  → `_fetch_macro_with_report` → `pipeline/advisory_inputs.py::read_macro_snapshot`, which calls
+  `fetch_macro_raw_snapshot()` whenever the engine defines it, so values, fabricated keys and dates
+  come from one read. `investyo_mcp_server.py` calls the snapshot directly. `fetch_macro_raw()` plus
+  the attributes remains only as the fallback for test doubles without the snapshot method, and for
+  `fetch_all_data_async(macro_report=None)` callers.
+- ~~Nothing in the paper ledger records which macro inputs each decision used.~~ **Fixed
+  forward-only (branch `paper-decision-macro-inputs`, 2026-11-21).** Pipeline paper entries,
+  signal exits and ATR-stop exits now carry `macro_inputs` in `key_indicators_json` /
+  `exit_context_json` (`execution/trade_context.py::macro_inputs_snapshot`, context schema v2).
+  It holds the readings, per-key observation dates (`None` = placeholder), `data_unavailable`,
+  the HMM probability/state/as-of, and the DTO's own `kill_switch` / `market_regime`, all taken
+  from the same `MacroEconomicDTO` `PreTradeRiskGate`'s macro check sees. Decisions made before it
+  are not backfilled and still cannot be replayed exactly.

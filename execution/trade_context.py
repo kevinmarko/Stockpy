@@ -38,7 +38,8 @@ from typing import Any, Dict, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
-CONTEXT_SCHEMA_VERSION = 1
+# 2 (2026-11-21): entry/exit/stop payloads carry "macro_inputs".
+CONTEXT_SCHEMA_VERSION = 2
 
 # Must equal main_orchestrator.EXIT_SIGNALS (pinned by a test).
 EXIT_SIGNAL_CLOSE_REASONS: Dict[str, str] = {
@@ -169,6 +170,79 @@ def _status(values: Dict[str, Any]) -> str:
     return "ok" if all(v is not None for v in values.values()) else "partial"
 
 
+# MacroEconomicDTO attribute -> recorded key. Numeric readings only.
+_MACRO_VALUE_FIELDS = (
+    ("yield_curve", "yield_curve_10y2y"),
+    ("credit_spread", "high_yield_oas"),
+    ("vix", "vix"),
+    ("sahm_rule_indicator", "sahm_rule_indicator"),
+    ("inflation", "inflation"),
+    ("nominal_10y", "nominal_10y"),
+    ("hmm_risk_on_probability", "hmm_risk_on_probability"),
+    ("hmm_raw_risk_on_probability", "hmm_raw_risk_on_probability"),
+)
+# The readings the macro kill switch and rules-based regime are computed from;
+# macro_inputs_status is "partial" when any is unmeasured.
+_MACRO_CORE_KEYS = ("yield_curve_10y2y", "high_yield_oas", "vix", "sahm_rule_indicator")
+
+
+def _safe_attr(obj: Any, name: str) -> Any:
+    try:
+        return getattr(obj, name, None)
+    except Exception:  # noqa: BLE001 -- a raising property reads as unknown
+        return None
+
+
+def macro_inputs_snapshot(macro_dto: Any) -> Optional[Dict[str, Any]]:
+    """The macro inputs a paper decision used, for replaying it later.
+
+    ``macro_dto`` is the ``MacroEconomicDTO`` that ``_execute_broker_orders``
+    hands to ``PreTradeRiskGate`` (its macro kill-switch check) and to these
+    builders, so this records the same object the gate saw. ``None`` when no
+    DTO was given (never a reconstructed one). Non-finite readings become
+    ``None``, never ``0.0``; ``macro_data_as_of`` keeps ``None`` dates for
+    placeholder values; ``kill_switch``/``market_regime`` are the DTO's own
+    verdicts, each ``None`` if computing it raised. Never raises.
+    """
+    if macro_dto is None:
+        return None
+    try:
+        out: Dict[str, Any] = {
+            key: _finite_or_none(_safe_attr(macro_dto, attr)) for attr, key in _MACRO_VALUE_FIELDS
+        }
+        out["data_unavailable"] = _bool_or_none(_safe_attr(macro_dto, "data_unavailable"))
+        out["sahm_used_fallback"] = _bool_or_none(_safe_attr(macro_dto, "sahm_used_fallback"))
+        as_of = _safe_attr(macro_dto, "macro_data_as_of")
+        out["macro_data_as_of"] = _json_safe(as_of) if isinstance(as_of, Mapping) else None
+        out["hmm_regime_state"] = _str_or_none(_safe_attr(macro_dto, "hmm_regime_state"), 50)
+        out["hmm_data_as_of"] = _str_or_none(_safe_attr(macro_dto, "hmm_data_as_of"), 30)
+        out["hmm_calibration_enabled"] = _bool_or_none(_safe_attr(macro_dto, "hmm_calibration_enabled"))
+        built = _safe_attr(macro_dto, "date")
+        try:
+            out["dto_built_at"] = built.isoformat() if built is not None else None
+            # MacroEconomicDTO.date defaults to a naive datetime.now() (machine
+            # local time); say so rather than guess a zone.
+            out["dto_built_at_is_naive"] = (built.tzinfo is None) if built is not None else None
+        except Exception:  # noqa: BLE001
+            out["dto_built_at"] = None
+            out["dto_built_at_is_naive"] = None
+        out["kill_switch"] = _bool_or_none(_safe_attr(macro_dto, "killSwitch"))
+        out["market_regime"] = _str_or_none(_safe_attr(macro_dto, "market_regime"), 50)
+        # "ok" only when the core readings are measured: finite AND the DTO
+        # says no placeholder was substituted (a FRED-outage fallback is
+        # finite but fabricated; unknown provenance is not "ok" either).
+        complete = (
+            all(out[k] is not None for k in _MACRO_CORE_KEYS)
+            and out["kill_switch"] is not None
+            and out["data_unavailable"] is False
+        )
+        out["macro_inputs_status"] = "ok" if complete else "partial"
+        return out
+    except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order
+        logger.warning("macro_inputs_snapshot failed: %s", exc)
+        return {"macro_inputs_status": "unavailable", "error": str(exc)[:200]}
+
+
 def build_entry_context(
     row: Any,
     *,
@@ -223,10 +297,11 @@ def build_entry_context(
             "advisory_conviction_same_cycle": _advisory_conviction(row),
             "advisory_rationale": _str_or_none(_get(row, "Advisory_Rationale"), 500),
             "score_components": _json_safe(_get(row, "Score_Components")),
+            "macro_inputs": macro_inputs_snapshot(macro_dto),
         })
         key_indicators_json = _dumps_within_budget(
             indicators, _ENTRY_JSON_BUDGET,
-            drop_order=("score_components", "advisory_rationale", "hmm_regime_state"),
+            drop_order=("score_components", "advisory_rationale", "hmm_regime_state", "macro_inputs"),
         )
         return {
             "kind": "entry",
@@ -258,7 +333,7 @@ def build_entry_context(
         }
 
 
-def build_exit_context(row: Any, *, signal: Any, held_qty: Any) -> Dict[str, Any]:
+def build_exit_context(row: Any, *, signal: Any, held_qty: Any, macro_dto: Any = None) -> Dict[str, Any]:
     """Exit context for a pipeline SELL on an EXIT_SIGNALS row. Never raises."""
     try:
         exit_signal = _str_or_none(signal, 30)
@@ -282,6 +357,7 @@ def build_exit_context(row: Any, *, signal: Any, held_qty: Any) -> Dict[str, Any
             "actionable_advice": _str_or_none(_get(row, "Actionable Advice Signal"), 1000),
             "advisory_action": _str_or_none(_get(row, "Advisory_Action"), 50),
             "advisory_rationale": _str_or_none(_get(row, "Advisory_Rationale"), 500),
+            "macro_inputs": macro_inputs_snapshot(macro_dto),
         })
         return {
             "kind": "exit",
@@ -289,7 +365,7 @@ def build_exit_context(row: Any, *, signal: Any, held_qty: Any) -> Dict[str, Any
             "close_reason": exit_close_reason(signal),
             "exit_context_json": _dumps_within_budget(
                 payload, _EXIT_JSON_BUDGET,
-                drop_order=("advisory_rationale", "actionable_advice", "hmm_regime_state"),
+                drop_order=("advisory_rationale", "actionable_advice", "hmm_regime_state", "macro_inputs"),
             ),
         }
     except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order
@@ -317,6 +393,7 @@ def build_stop_exit_context(
     multiple: Any,
     stop_level: Any,
     price_at_decision: Any,
+    macro_dto: Any = None,
 ) -> Dict[str, Any]:
     """Exit context for a pipeline SELL triggered by the ATR stop. Never raises.
 
@@ -345,13 +422,14 @@ def build_stop_exit_context(
             "hmm_risk_on_probability": _finite_or_none(_get(row, "HMM_Risk_On_Probability")),
             "regime_multiplier": _finite_or_none(_get(row, "Regime_Multiplier")),
             "advisory_action": _str_or_none(_get(row, "Advisory_Action"), 50),
+            "macro_inputs": macro_inputs_snapshot(macro_dto),
         })
         return {
             "kind": "exit",
             "context_schema_version": CONTEXT_SCHEMA_VERSION,
             "close_reason": STOP_ATR_CLOSE_REASON,
             "exit_context_json": _dumps_within_budget(
-                payload, _EXIT_JSON_BUDGET, drop_order=("advisory_action",),
+                payload, _EXIT_JSON_BUDGET, drop_order=("advisory_action", "macro_inputs"),
             ),
         }
     except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order

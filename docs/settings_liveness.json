@@ -56,21 +56,21 @@
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4561,
+      "line": 4569,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4666,
+      "line": 4674,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5476,
+      "line": 5526,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -510,7 +510,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5091",
+        "site": "api/pilots_api.py:5099",
         "via": []
       },
       {
@@ -1282,7 +1282,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5042",
+        "site": "api/pilots_api.py:5050",
         "via": []
       }
     ],
@@ -1293,7 +1293,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5041",
+        "site": "api/pilots_api.py:5049",
         "via": []
       }
     ],
@@ -1339,7 +1339,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5162",
+        "site": "api/pilots_api.py:5170",
         "via": []
       }
     ],
