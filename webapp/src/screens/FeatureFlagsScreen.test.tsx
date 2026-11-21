@@ -40,6 +40,8 @@ describe("FeatureFlagsScreen", () => {
       expect(screen.getByText("Feature Flags")).toBeInTheDocument();
     });
     
-    expect(screen.getByText("DEAD_LETTER_RETRY_ENABLED")).toBeInTheDocument();
+    // findByText waits for the flag rows: the "Feature Flags" heading can render
+    // before getFeatureFlags resolves, so a synchronous getByText raced under load.
+    expect(await screen.findByText("DEAD_LETTER_RETRY_ENABLED")).toBeInTheDocument();
   });
 });
