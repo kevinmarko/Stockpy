@@ -51,6 +51,7 @@ _OVERRIDE_DOMAINS: Dict[str, str] = {
     "KILLSWITCH_VIX_THRESHOLD_AGREED": "Financial/Risk/Sizing",
     "KILLSWITCH_SAHM_THRESHOLD_AGREED": "Financial/Risk/Sizing",
     "MACRO_REGIME_GATE_ENABLED": "Financial/Risk/Sizing",
+    "RISK_GATE_VALIDATION_OWNER_ENABLED": "Financial/Risk/Sizing",
     "MACRO_GATE_WRITES_ENABLED": "Financial/Risk/Sizing",
     "MULTIFACTOR_MICROCAP_THRESHOLD": "Financial/Risk/Sizing",
     "BETA_LOOKBACK_DAYS": "Financial/Risk/Sizing",

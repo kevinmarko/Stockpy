@@ -847,8 +847,9 @@ Runs 27 checks total. Behaviour depends on `ADVISORY_ONLY`:
 | `heartbeat_fresh` | **Yes** | `output/heartbeat.txt` is < 2 hours old (written by `main_orchestrator.py` only) | Run `python3 main_orchestrator.py` to generate it |
 | `db_exists` | No | `quant_platform.db` exists and is non-empty | Run `python3 database_setup.py` |
 | `paper_trading_duration` | **Yes** | ≥ 90 days since `PAPER_TRADING_START_DATE` | Wait — this is intentional; set your start date when you begin |
-| `validation_reports` | **Yes** | Every strategy in `scripts/refresh_validations.py::STRATEGY_REGISTRY` has a `reports/<id>_validation_summary.json` that is deployable and dated within 30 days (a registered strategy with no report FAILs; summaries of strategies not in the registry are ignored; if the registry can't be imported or is empty the check FAILs and judges every file instead) | Run `python -m scripts.refresh_validations --strategies <name>` (no `--strategies` refreshes every registered strategy; `--workers 4` speeds it up). A harness run for a strategy that is not in the registry, such as `main_pipeline`, does not satisfy the check |
-| `no_unexpected_risk_blocks` | **Yes** | No `minimum_validation` blocks in last 24 h | Generate a validation report — the minimum_validation risk gate is blocking because no deployable reports exist |
+| `validation_reports` | **Yes** | The strategy that places orders, `main_pipeline`: the live paper-rules settings match a pre-registered replay variant, `reports/paper_rules_family_validation_summary.json` is deployable and dated within 30 days, **and** that variant passes on its own (family-deflated DSR, Sharpe, MaxDD). A missing/stale report, an unmatched config or a registry without `paper_rules_family` FAILs | Run `python -m scripts.refresh_validations --strategies paper_rules_family`. If the live variant honestly fails, the fix is a config/strategy decision, not a re-run — see RUNBOOK §3.4 |
+| `validation_reports_research` | No (warning) | Every other registered strategy's report (research candidates, control variants) is deployable and fresh, listed by name; also names the order sources with no validation owner (Robinhood queue, flatten, MCP) | Stale/missing → `python -m scripts.refresh_validations --strategies <name>`; an honest `deployable=False` needs no action |
+| `no_unexpected_risk_blocks` | **Yes** | No `minimum_validation` blocks in last 24 h | These only occur with `RISK_GATE_VALIDATION_OWNER_ENABLED=true` while `main_pipeline`'s live variant fails; `validation_reports` shows why |
 
 ### JSON output (for automation)
 
@@ -1292,7 +1293,7 @@ Each entry shows which check blocked the order and why. Common causes:
 - `market_hours` — order attempted outside 9:30–16:00 ET
 - `max_correlation` — new position too correlated with existing one
 - `daily_loss_limit` — account is down > 2% today
-- `minimum_validation` — no deployable validation report exists (run the validation harness)
+- `minimum_validation` — with `RISK_GATE_VALIDATION_OWNER_ENABLED` on, `main_pipeline`'s live paper-rules variant does not pass its validation (BUYs only; exits are never blocked)
 
 ### HMM probability is always None
 
@@ -1334,7 +1335,7 @@ Refresh the registered strategies' validations at least once:
 python -m scripts.refresh_validations --workers 4
 ```
 
-This writes `reports/<strategy>_validation_summary.json` for every strategy in `STRATEGY_REGISTRY`, which is what the preflight `validation_reports` check judges (a harness run for a strategy outside the registry, such as `main_pipeline`, does not satisfy it). The risk gate's `minimum_validation` check separately looks up the ordering strategy's own report and blocks one that is not deployable.
+This writes `reports/<strategy>_validation_summary.json` for every strategy in `STRATEGY_REGISTRY`. The preflight `validation_reports` check judges only `main_pipeline`, through the paper-rules family summary and the variant matching the live settings; every other registered strategy is reported on the warning-only `validation_reports_research` line. The risk gate's `minimum_validation` check receives data only when `RISK_GATE_VALIDATION_OWNER_ENABLED` is on (default off): then a failing live variant withholds `main_pipeline` BUYs; with it off, and for every other order source, the check has nothing to judge and passes.
 
 ---
 
@@ -2071,10 +2072,10 @@ per-pilot validation results, and the **Report Library** lists each strategy's v
 summary and HTML report. Each summary has a **deployable** verdict plus the four standard
 gate values — **PBO**, **DSR**, **Sharpe**, and **Max Drawdown** — judged against the
 thresholds in `validation.thresholds` (PBO below its cap, DSR and net Sharpe above their
-floors, Max Drawdown below its limit). The preflight `validation_reports` check judges only strategies
-registered in `STRATEGY_REGISTRY` (`scripts/refresh_validations.py`): every registered strategy must be
-deployable **and** have a report less than 30 days old, and a registered strategy with no report fails
-the check. Summaries left by strategies no longer in the registry are ignored.
+floors, Max Drawdown below its limit). The preflight `validation_reports` check judges only the strategy
+that places orders, `main_pipeline`: the variant of `paper_rules_family` matching today's settings must pass
+on its own, in a family report less than 30 days old. Every other registered strategy appears on the
+warning-only `validation_reports_research` line; summaries left by strategies no longer in the registry are ignored.
 
 ---
 

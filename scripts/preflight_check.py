@@ -1612,14 +1612,148 @@ def _summary_file_strategy_id(path: Path) -> str:
     return name
 
 
+#: Order sources with no backtest behind them, disclosed on every preflight
+#: (execution/validation_owner.py::UNOWNED_ORDER_SOURCES).
+_UNOWNED_ORDER_SOURCES_NOTE = (
+    "Order sources with no validation owner (disclosed, not judged): the Robinhood "
+    "queue (advisory/composed), flatten_on_kill, mcp-agent."
+)
+
+
 def check_validation_reports(
+    max_age_days: int = 30,
+    *,
+    fire_alert: bool = False,
+    send_alert_fn=None,
+) -> CheckResult:
+    """Verify that the strategy that places orders has a passing, current validation.
+
+    Only ``main_pipeline`` places orders automatically (paper orders on the
+    FMP paper ledger). Its validation is the paper-rules family replay, and
+    the family's ``deployable=True`` only says SOME of its variants survives
+    the multiple-testing correction, so ``execution/validation_owner.py``
+    matches the LIVE settings to one pre-registered variant and passes only
+    when the family is deployable and at most ``max_age_days`` old AND that
+    variant clears the single-variant gates on its own (family-deflated DSR,
+    Sharpe, MaxDD). Missing, stale, unreadable or unmatched -> FAIL (fail
+    closed); the reason names exactly which.
+
+    Before 2026-11-21 this check required EVERY ``STRATEGY_REGISTRY`` entry
+    to be deployable, which failed forever on research candidates, control
+    variants and non-authoritative per-variant entries that never route an
+    order (docs/known_issues/validation_gate_wrong_population_2026_11.md).
+    Those are still reported, as a non-blocking warning, by
+    ``check_validation_reports_research``.
+
+    The registry must still import and still register ``paper_rules_family``:
+    otherwise FAIL (the owning validation can no longer be refreshed).
+
+    Parameters
+    ----------
+    fire_alert:
+        When True AND the check fails, also dispatch a CRITICAL alert via
+        ``observability.alerts.send_alert`` (``dedup_key=
+        "validation_reports_missing"``). Off by default so an interactive
+        run never pages anyone; ``--fire-alerts`` and
+        ``--validation-staleness-only`` turn it on.
+    send_alert_fn:
+        Injectable for tests. Defaults to ``observability.alerts.send_alert``.
+    """
+    name = "validation_reports"
+    from execution import validation_owner as _vo  # noqa: PLC0415 -- lazy, stdlib-light
+
+    def fail(reason: str) -> CheckResult:
+        return _validation_reports_result(name, False, reason, fire_alert=fire_alert,
+                                          send_alert_fn=send_alert_fn)
+
+    try:
+        from scripts.refresh_validations import STRATEGY_REGISTRY  # noqa: PLC0415
+        registered = set(STRATEGY_REGISTRY)
+    except Exception as exc:
+        return fail(f"strategy registry unavailable ({str(exc) or type(exc).__name__}); "
+                    f"cannot confirm the validation that owns {_vo.MAIN_PIPELINE_STRATEGY_ID}")
+    if _vo.PAPER_RULES_FAMILY_ID not in registered:
+        return fail(f"{_vo.PAPER_RULES_FAMILY_ID} (the validation that owns "
+                    f"{_vo.MAIN_PIPELINE_STRATEGY_ID}) is not in STRATEGY_REGISTRY")
+    verdict = _vo.resolve_validation(
+        _vo.MAIN_PIPELINE_STRATEGY_ID,
+        settings_obj=settings,
+        reports_dir=_REPO_ROOT / "reports",
+        max_age_days=max_age_days,
+    )
+    if verdict.deployable is not True:
+        return fail(f"{_vo.MAIN_PIPELINE_STRATEGY_ID} (places the automated paper orders): {verdict.reason}")
+    return CheckResult(name, True, f"{_vo.MAIN_PIPELINE_STRATEGY_ID}: {verdict.reason}")
+
+
+def check_validation_reports_research(
     max_age_days: int = 30,
     *,
     fire_alert: bool = False,
     send_alert_fn=None,
     registered_only: bool = True,
 ) -> CheckResult:
-    """Verify that every registered strategy has a current, deployable validation report.
+    """WARNING-ONLY: every other registered validation, shown so nothing is hidden.
+
+    Judges every ``STRATEGY_REGISTRY`` summary exactly as the pre-2026-11-21
+    ``validation_reports`` check did (see ``_judge_validation_summaries_detail``),
+    but never blocks: research candidates that honestly FAIL, control
+    variants and per-variant replay entries do not route orders. Any problem
+    is a ⚠️ line listing each strategy; the reason always ends with the
+    order sources that have no validation owner.
+
+    ``fire_alert``: a WARNING alert (``dedup_key=
+    "validation_reports_research_upkeep"``) only for upkeep problems (stale,
+    missing, unparseable, registry unavailable), so a stopped monthly
+    refresh is still noticed; an honest ``deployable=False`` never alerts.
+    """
+    inner, upkeep = _judge_validation_summaries_detail(max_age_days, registered_only=registered_only)
+    if fire_alert and upkeep:
+        try:
+            if send_alert_fn is None:
+                from observability.alerts import send_alert as send_alert_fn  # noqa: PLC0415
+            joined = "; ".join(upkeep)
+            send_alert_fn(
+                "WARNING",
+                f"Preflight: research validations not kept up — {joined}",
+                extra={"type": "validation_reports_research_upkeep", "reason": joined},
+                dedup_key="validation_reports_research_upkeep",
+            )
+        except Exception as exc:
+            logger.debug("check_validation_reports_research: send_alert failed (%s)", exc)
+    if inner.passed:
+        return CheckResult(inner.name, True, f"{inner.reason}. {_UNOWNED_ORDER_SOURCES_NOTE}")
+    n = inner.reason.count("; ") + 1
+    return CheckResult(
+        inner.name, True,
+        f"{n} research/reference validation problem(s) (these strategies route no orders; "
+        f"not blocking): {inner.reason}. {_UNOWNED_ORDER_SOURCES_NOTE}",
+        warning=True,
+    )
+
+
+def _judge_validation_summaries(max_age_days: int = 30, *, registered_only: bool = True) -> CheckResult:
+    """``_judge_validation_summaries_detail`` without the upkeep list."""
+    return _judge_validation_summaries_detail(max_age_days, registered_only=registered_only)[0]
+
+
+def _judge_validation_summaries_detail(
+    max_age_days: int = 30,
+    *,
+    registered_only: bool = True,
+) -> tuple[CheckResult, list[str]]:
+    """Judge every registered strategy's validation summary (research view).
+
+    Returns ``(result, upkeep_problems)``: ``result.passed`` is False when any
+    problem was found (the semantics ``check_validation_reports`` had before
+    2026-11-21, kept so the registry rules below stay tested as they were);
+    ``upkeep_problems`` is the subset that means the validation job itself is
+    not being kept up (stale, missing, unparseable, registry unavailable), as
+    opposed to an honest ``deployable=False`` research result.
+
+    ``check_validation_reports_research`` presents this as a non-blocking
+    warning; the blocking go-live check is ``check_validation_reports``, which
+    judges only the strategy that places orders.
 
     Reads the ``*_validation_summary.json`` files in ``reports/``, written by
     ``validation.harness.StrategyValidationHarness._write_json_summary()``.
@@ -1640,22 +1774,6 @@ def check_validation_reports(
 
     Parameters
     ----------
-    fire_alert:
-        When True AND the check fails (missing/stale/non-deployable
-        report(s)), also dispatch a CRITICAL alert via
-        ``observability.alerts.send_alert``. Defaults to False so that an
-        ad-hoc, interactive ``python scripts/preflight_check.py`` run on a
-        developer's laptop does not spam the team's alert channels every
-        time it is invoked — this is gated to fire only from a scheduled/CI
-        invocation via ``--fire-alerts`` (see ``main()``/``run_checks()``).
-        Mirrors ``validation/drift.py::check_and_alert_recommendation_drift``'s
-        gating style (an on-demand preflight check is not automatically a
-        live pipeline hook).
-    send_alert_fn:
-        Injectable for tests. Defaults to ``observability.alerts.send_alert``
-        (lazy-imported to avoid a module-load-time dependency on
-        ``observability`` and to match this repo's existing lazy-import
-        convention for alert dispatch call sites).
     registered_only:
         When True (the default), only strategies in
         ``scripts.refresh_validations.STRATEGY_REGISTRY`` are judged, and a
@@ -1672,22 +1790,17 @@ def check_validation_reports(
         every summary file is judged instead. ``False`` judges every summary
         file and ignores the registry.
     """
-    name = "validation_reports"
+    name = "validation_reports_research"
+    upkeep: list[str] = []
     reports_dir = _REPO_ROOT / "reports"
     if not reports_dir.exists():
-        return _validation_reports_result(
-            name, False,
-            "reports/ directory not found. Run validation harness for all active strategies.",
-            fire_alert=fire_alert, send_alert_fn=send_alert_fn,
-        )
+        reason = "reports/ directory not found. Run validation harness for all active strategies."
+        return CheckResult(name, False, reason), [reason]
     summaries = list(reports_dir.glob("*_validation_summary.json"))
     if not summaries:
-        return _validation_reports_result(
-            name, False,
-            "No validation summary JSON files found in reports/. "
-            "Run: python -m validation.harness --strategy <name> --start ... --end ...",
-            fire_alert=fire_alert, send_alert_fn=send_alert_fn,
-        )
+        reason = ("No validation summary JSON files found in reports/. "
+                  "Run: python -m validation.harness --strategy <name> --start ... --end ...")
+        return CheckResult(name, False, reason), [reason]
     problems: list[str] = []
     registered: set[str] | None = None
     if registered_only:
@@ -1711,6 +1824,7 @@ def check_validation_reports(
                 f"strategy registry unavailable ({registry_problem}); "
                 "judged every summary file instead"
             )
+            upkeep.append(problems[-1])
     seen: set[str] = set()
     judged = 0
     ignored = 0
@@ -1735,13 +1849,16 @@ def check_validation_reports(
             report_date = data.get("report_date", "")
             if report_date < cutoff:
                 problems.append(f"{strat}: report is {report_date} (older than {max_age_days}d)")
+                upkeep.append(problems[-1])
             judged += 1
             seen.add(strat)
         except Exception as exc:
             if registered is None:
                 problems.append(f"{f.name}: could not parse — {exc}")
+                upkeep.append(problems[-1])
             elif file_id in registered:
                 problems.append(f"{file_id}: could not parse — {exc}")
+                upkeep.append(problems[-1])
                 seen.add(file_id)  # reported here, not also as "no validation report"
             else:
                 ignored += 1
@@ -1752,21 +1869,19 @@ def check_validation_reports(
     if registered is not None:
         for missing in sorted(registered - seen):
             problems.append(f"{missing}: no validation report")
+            upkeep.append(problems[-1])
     if problems:
-        return _validation_reports_result(
-            name, False, "; ".join(problems),
-            fire_alert=fire_alert, send_alert_fn=send_alert_fn,
-        )
+        return CheckResult(name, False, "; ".join(problems)), upkeep
     if registered is not None:
         return CheckResult(
             name, True,
             f"All {judged} registered strategy report(s) are deployable and recent "
             f"({ignored} unregistered summary file(s) ignored)",
-        )
+        ), upkeep
     return CheckResult(
         name, True,
         f"All {judged} strategy report(s) are deployable and recent",
-    )
+    ), upkeep
 
 
 def _validation_reports_result(
@@ -1780,10 +1895,9 @@ def _validation_reports_result(
     """Build the FAIL ``CheckResult`` for ``check_validation_reports`` and,
     when ``fire_alert`` is True, dispatch the matching CRITICAL alert.
 
-    Factored out of ``check_validation_reports`` because there are three
-    distinct FAIL sites (missing reports/ dir, no summary files, per-file
-    problems) that must all alert identically when gated on — duplicating
-    the dispatch block three times would risk the three call sites drifting.
+    Factored out of ``check_validation_reports`` because its FAIL sites
+    (registry unavailable, owner not registered, verdict not deployable)
+    must all alert identically when gated on.
     Dead-letter safe: an alert-dispatch failure never changes the returned
     ``CheckResult`` (CONSTRAINT #6).
     """
@@ -1806,11 +1920,13 @@ def check_no_unexpected_risk_blocks(hours: float = 24.0) -> CheckResult:
     """Verify that no ``minimum_validation`` risk gate blocks occurred recently.
 
     ``minimum_validation`` is check #9 in ``execution.risk_gate.PreTradeRiskGate``.
-    It fires when an order is submitted for a strategy whose validation report is
-    either missing or has ``deployable=False``.  Seeing this block in the log
-    means the risk gate is working but also that the preflight check should have
-    caught the stale/missing report earlier — so this check is a secondary
-    safety net.
+    It blocks a BUY only when ``RiskContext.validation_reports`` names the
+    order's strategy with ``False`` (a strategy absent from that dict passes;
+    exits are never blocked). Production fills that dict only for
+    ``main_pipeline`` and only when ``RISK_GATE_VALIDATION_OWNER_ENABLED`` is
+    on (``main_orchestrator._pipeline_validation_reports``), from the same
+    resolver the ``validation_reports`` check uses -- so a block here means
+    that check should already be FAILing, and this is a secondary safety net.
 
     We specifically filter for ``minimum_validation`` rather than ALL blocks
     because other block types (e.g. ``portfolio_heat``, ``hmm_regime``) are
@@ -2171,6 +2287,7 @@ ALL_CHECKS = [
     check_output_dir_matches_local_data_root,
     check_paper_trading_duration,
     check_validation_reports,
+    check_validation_reports_research,
     check_no_unexpected_risk_blocks,
     check_calibration_drift,
     check_feature_drift,
@@ -2218,6 +2335,10 @@ _ADVISORY_AUTO_SKIP: dict[str, str] = {
         "ADVISORY_ONLY=True — validation reports gate live order "
         "submission; advisory mode produces signals only "
         "(no orders submitted to brokers)"
+    ),
+    "validation_reports_research": (
+        "ADVISORY_ONLY=True — research validations are shown beside the "
+        "order-placing strategy's check, which is itself skipped in advisory mode"
     ),
     "no_unexpected_risk_blocks": (
         "ADVISORY_ONLY=True — risk-gate blocks occur only on order "
@@ -2270,8 +2391,8 @@ def run_checks(skip: list[str] | None = None, fire_alerts: bool = False) -> list
             ))
             continue
         try:
-            if check_name == "validation_reports":
-                results.append(fn(fire_alert=fire_alerts, registered_only=True))
+            if check_name in ("validation_reports", "validation_reports_research"):
+                results.append(fn(fire_alert=fire_alerts))
             else:
                 results.append(fn())
         except Exception as exc:
@@ -2344,10 +2465,12 @@ def main(argv: list[str] | None = None) -> int:
         "--validation-staleness-only",
         action="store_true",
         help=(
-            "Run ONLY the validation_reports check (strategy backtest staleness "
-            "and deployability), bypassing the ADVISORY_ONLY auto-skip that "
-            "applies to the full go-live gate, and always firing an alert on "
-            "FAIL (fire_alert=True). Intended for a daily scheduled cron "
+            "Run ONLY the validation_reports check (the order-placing "
+            "strategy's validation: staleness and deployability) plus the "
+            "warning-only validation_reports_research line, bypassing the "
+            "ADVISORY_ONLY auto-skip that applies to the full go-live gate, and "
+            "always firing an alert on FAIL (fire_alert=True). The exit code "
+            "follows validation_reports only. Intended for a daily scheduled cron "
             "invocation independent of the go-live gate below — strategy "
             "health is worth monitoring whether or not the platform is "
             "submitting live orders. Ignores --skip and --fire-alerts."
@@ -2356,16 +2479,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.validation_staleness_only:
-        result = check_validation_reports(fire_alert=True, registered_only=True)
+        result = check_validation_reports(fire_alert=True)
+        research = check_validation_reports_research(fire_alert=True)
         if args.json:
+            # Single object, the shape this mode has always printed; the
+            # research line rides along as a nested field.
             print(json.dumps({
                 "name": result.name,
                 "passed": result.passed,
                 "warning": result.warning,
                 "reason": result.reason,
+                "research": {"name": research.name, "passed": research.passed,
+                             "warning": research.warning, "reason": research.reason},
             }, indent=2))
         else:
-            _print_table([result])
+            _print_table([result, research])
+        # Only the order-placing strategy's check decides the exit code.
         return 0 if result.passed else 1
 
     results = run_checks(skip=args.skip, fire_alerts=args.fire_alerts)

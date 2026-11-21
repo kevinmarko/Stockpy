@@ -573,7 +573,14 @@ class TestPaperTradingDuration:
 class TestValidationReports:
     """All strategy validation summaries must be deployable and recent (< 30 d).
 
-    ``check_validation_reports`` now defaults to ``registered_only=True`` (judge
+    Since 2026-11-21 these registry rules belong to the research view
+    (``_judge_validation_summaries``, shown by the warning-only
+    ``check_validation_reports_research``); the blocking
+    ``check_validation_reports`` judges only main_pipeline
+    (``TestValidationReportsTradingScope``). The rules are unchanged, so the
+    tests import the judge under its old local name.
+
+    The judge defaults to ``registered_only=True`` (judge
     only ``STRATEGY_REGISTRY`` strategies). These tests are about the
     judge-every-file behavior (``registered_only=False``), so they pass it
     explicitly and never depend on the real registry; the registered-only
@@ -582,7 +589,7 @@ class TestValidationReports:
 
     def test_passes_with_fresh_deployable_report(self, tmp_path):
         """A single deployable, today-dated report → PASS."""
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports_dir = tmp_path / "reports"
         reports_dir.mkdir()
         summary = {
@@ -603,7 +610,7 @@ class TestValidationReports:
 
     def test_fails_not_deployable(self, tmp_path):
         """``deployable=False`` → FAIL with the strategy name and reason."""
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports_dir = tmp_path / "reports"
         reports_dir.mkdir()
         summary = {
@@ -626,7 +633,7 @@ class TestValidationReports:
         the staleness check uses string comparison instead of date parsing —
         this test confirms that assumption holds.
         """
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports_dir = tmp_path / "reports"
         reports_dir.mkdir()
         stale_date = (date.today() - timedelta(days=60)).isoformat()
@@ -645,7 +652,7 @@ class TestValidationReports:
 
     def test_fails_no_reports_dir(self, tmp_path):
         """Missing ``reports/`` directory → FAIL (no harness has been run)."""
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
             r = check_validation_reports(registered_only=False)
         assert not r.passed
@@ -683,13 +690,13 @@ class TestValidationReportsRegisteredOnly:
     @staticmethod
     def _run(tmp_path, registry, **kwargs):
         """Run the check against ``tmp_path`` with ``STRATEGY_REGISTRY`` patched."""
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
              patch("scripts.refresh_validations.STRATEGY_REGISTRY", registry):
             return check_validation_reports(**kwargs)
 
     def test_orphan_report_ignored_when_registered_only(self, tmp_path):
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports = tmp_path / "reports"
         self._write(reports, "live_strat")
         self._write(reports, "archived_strat", deployable=False, age_days=90)
@@ -710,7 +717,7 @@ class TestValidationReportsRegisteredOnly:
     def test_orphan_report_still_fails_when_not_registered_only(self, tmp_path):
         """``registered_only=False`` judges every file, orphan included, and
         never consults the registry."""
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports = tmp_path / "reports"
         self._write(reports, "live_strat")
         self._write(reports, "archived_strat", deployable=False)
@@ -720,7 +727,7 @@ class TestValidationReportsRegisteredOnly:
         assert "archived_strat" in r.reason
 
     def test_registered_strategy_failures_still_reported(self, tmp_path):
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports = tmp_path / "reports"
         self._write(reports, "live_strat", deployable=False, age_days=60)
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
@@ -731,7 +738,7 @@ class TestValidationReportsRegisteredOnly:
         assert "older than" in r.reason
 
     def test_registered_strategy_without_report_fails_closed(self, tmp_path):
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports = tmp_path / "reports"
         self._write(reports, "live_strat")
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
@@ -770,7 +777,7 @@ class TestValidationReportsRegisteredOnly:
     def test_registry_import_failure_fails_closed(self, tmp_path):
         """If ``scripts.refresh_validations`` cannot be imported, judge every
         file, say why, and still list the per-file problems."""
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports = tmp_path / "reports"
         self._write(reports, "live_strat")
         self._write(reports, "archived_strat", deployable=False, age_days=90)
@@ -788,7 +795,7 @@ class TestValidationReportsRegisteredOnly:
         assert "live_strat" not in r.reason.split(self._JUDGED_EVERY_FILE, 1)[1]
 
     def test_registry_import_failure_fails_even_when_every_file_is_fine(self, tmp_path):
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports = tmp_path / "reports"
         self._write(reports, "live_strat")
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path), \
@@ -891,7 +898,7 @@ class TestValidationReportsRegisteredOnly:
     def test_parse_failure_message_unchanged_outside_registered_mode(self, tmp_path):
         """``registered_only=False`` keeps the original ``<filename>: could not
         parse`` message."""
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports = tmp_path / "reports"
         self._write_raw(reports, "live_strat", "{not valid json")
         with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
@@ -928,7 +935,7 @@ class TestValidationReportsRegisteredOnly:
         assert "(0 unregistered summary file(s) ignored)" in r.reason
 
     def test_pass_reason_outside_registered_mode(self, tmp_path):
-        from scripts.preflight_check import check_validation_reports
+        from scripts.preflight_check import _judge_validation_summaries as check_validation_reports
         reports = tmp_path / "reports"
         self._write(reports, "strat_a")
         self._write(reports, "strat_b")
@@ -938,276 +945,331 @@ class TestValidationReportsRegisteredOnly:
         assert r.reason == "All 2 strategy report(s) are deployable and recent"
 
 
+def _pin_v0_settings(monkeypatch):
+    """Pin the live paper-rules settings to V0 (all rules off, raw HMM) so the
+    trading-scope check never depends on a machine's .env."""
+    from scripts import preflight_check as pc
+    for key, value in (
+        ("HMM_REGIME_CALIBRATION_ENABLED", False),
+        ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 0),
+        ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", 0),
+        ("PAPER_PIPELINE_ATR_STOP_MULTIPLE", 0.0),
+        ("PAPER_PIPELINE_MAX_RUNUP_20D", 0.0),
+        ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", 0),
+        ("PAPER_PIPELINE_PROBE_WEIGHT", 0.0),
+    ):
+        monkeypatch.setattr(pc.settings, key, value, raising=False)
+
+
+def _write_family(tmp_path, **kwargs):
+    """reports/paper_rules_family_validation_summary.json in the real shape
+    (tests/test_validation_owner.py::_write), dated today."""
+    from tests.test_validation_owner import _write
+    reports = tmp_path / "reports"
+    reports.mkdir(exist_ok=True)
+    kwargs.setdefault("report_date", date.today())
+    return _write(reports, **kwargs)
+
+
+def _write_research(tmp_path, sid, *, deployable=True, age_days=0):
+    reports = tmp_path / "reports"
+    reports.mkdir(exist_ok=True)
+    (reports / f"{sid}_validation_summary.json").write_text(json.dumps({
+        "strategy_id": sid, "deployable": deployable,
+        "report_date": (date.today() - timedelta(days=age_days)).isoformat(),
+    }), encoding="utf-8")
+
+
+class TestValidationReportsTradingScope:
+    """``validation_reports`` (blocking) judges only main_pipeline, the one
+    strategy that places orders, via execution/validation_owner.py; every other
+    registered validation is the warning-only ``validation_reports_research``.
+    Before 2026-11-21 one honest research FAIL kept the go-live gate red forever."""
+
+    REGISTRY = {"paper_rules_family": None, "research_a": None, "research_b": None}
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch, tmp_path):
+        _pin_v0_settings(monkeypatch)
+        monkeypatch.setattr("scripts.preflight_check._REPO_ROOT", tmp_path)
+        monkeypatch.setattr("scripts.refresh_validations.STRATEGY_REGISTRY", dict(self.REGISTRY))
+
+    def test_passes_when_live_variant_passes_despite_research_fails(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports, check_validation_reports_research
+        _write_family(tmp_path)
+        for i in range(20):
+            _write_research(tmp_path, f"research_{i}", deployable=False)
+        _write_research(tmp_path, "research_a", deployable=False)
+        _write_research(tmp_path, "research_b", age_days=90)
+        r = check_validation_reports()
+        assert r.passed, r.reason
+        assert "variant V0" in r.reason
+        research = check_validation_reports_research()
+        assert research.passed and research.warning
+        assert "research_a: deployable=False" in research.reason
+        assert "research_b: report is" in research.reason
+        assert "not blocking" in research.reason
+
+    def test_fails_when_family_passes_but_live_variant_fails(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        _write_family(tmp_path, overrides={"V0": {"dsr": 0.4}})
+        r = check_validation_reports()
+        assert not r.passed
+        assert r.reason.startswith("main_pipeline")
+        assert "fails on its own" in r.reason
+
+    def test_fails_closed_without_the_family_report(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        r = check_validation_reports()
+        assert not r.passed and "not found" in r.reason
+
+    def test_fails_on_unmatched_live_config(self, tmp_path, monkeypatch):
+        from scripts import preflight_check as pc
+        _write_family(tmp_path)
+        monkeypatch.setattr(pc.settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 7, raising=False)
+        r = pc.check_validation_reports()
+        assert not r.passed and "matches no pre-registered variant" in r.reason
+
+    def test_fails_closed_when_registry_unimportable(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports
+        _write_family(tmp_path)
+        with patch.dict("sys.modules", {"scripts.refresh_validations": None}):
+            r = check_validation_reports()
+        assert not r.passed and r.reason.startswith("strategy registry unavailable (")
+
+    def test_fails_when_owner_not_registered(self, tmp_path, monkeypatch):
+        from scripts.preflight_check import check_validation_reports
+        _write_family(tmp_path)
+        monkeypatch.setattr("scripts.refresh_validations.STRATEGY_REGISTRY", {"research_a": None})
+        r = check_validation_reports()
+        assert not r.passed and "not in STRATEGY_REGISTRY" in r.reason
+
+    def test_research_clean_has_no_warning_but_discloses_unowned_sources(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports_research
+        _write_family(tmp_path)
+        _write_research(tmp_path, "research_a")
+        _write_research(tmp_path, "research_b")
+        r = check_validation_reports_research()
+        assert r.passed and not r.warning, r.reason
+        assert "no validation owner" in r.reason and "Robinhood" in r.reason
+
+    def test_research_never_blocks_exit_code(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports_research
+        r = check_validation_reports_research()  # nothing on disk at all
+        assert r.passed and r.warning
+
+    def test_research_is_in_all_checks_and_advisory_skip(self):
+        from scripts.preflight_check import ALL_CHECKS, _ADVISORY_AUTO_SKIP
+        names = [fn.__name__.replace("check_", "") for fn in ALL_CHECKS]
+        assert names.index("validation_reports_research") == names.index("validation_reports") + 1
+        assert "validation_reports_research" in _ADVISORY_AUTO_SKIP
+
+
 class TestValidationReportsFireAlert:
-    """Phase O3: check_validation_reports(fire_alert=True) dispatches a
-    CRITICAL alert on FAIL via observability.alerts.send_alert (injectable
-    for tests, matching validation/drift.py's send_alert_fn pattern);
-    fire_alert=False (the default) never dispatches, even on FAIL.
+    """fire_alert=True: a FAIL of the trading-scope check sends one CRITICAL
+    alert (dedup_key validation_reports_missing); the research line sends a
+    WARNING (its own dedup_key) only for upkeep problems -- stale, missing,
+    unparseable -- never for an honest deployable=False. fire_alert=False
+    (the default) never dispatches."""
 
-    The direct-call tests are about alert dispatch, not strategy selection, so
-    they pass ``registered_only=False`` (judge every file) and never depend on
-    the real ``STRATEGY_REGISTRY``.
-    """
+    REGISTRY = {"paper_rules_family": None, "research_a": None}
 
-    def _bad_reports_dir(self, tmp_path):
-        reports_dir = tmp_path / "reports"
-        reports_dir.mkdir()
-        summary = {"strategy_id": "bad_strat", "deployable": False,
-                   "report_date": date.today().isoformat()}
-        (reports_dir / "bad_strat_validation_summary.json").write_text(
-            json.dumps(summary), encoding="utf-8"
-        )
-        return reports_dir
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch, tmp_path):
+        _pin_v0_settings(monkeypatch)
+        monkeypatch.setattr("scripts.preflight_check._REPO_ROOT", tmp_path)
+        monkeypatch.setattr("scripts.refresh_validations.STRATEGY_REGISTRY", dict(self.REGISTRY))
 
     def test_fire_alert_false_never_dispatches_even_on_fail(self, tmp_path):
         from scripts.preflight_check import check_validation_reports
-        self._bad_reports_dir(tmp_path)
         calls = []
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(
-                fire_alert=False, send_alert_fn=calls.append, registered_only=False,
-            )
+        r = check_validation_reports(fire_alert=False, send_alert_fn=calls.append)
         assert not r.passed
         assert calls == []
 
     def test_fire_alert_true_dispatches_critical_on_fail(self, tmp_path):
         from scripts.preflight_check import check_validation_reports
-        self._bad_reports_dir(tmp_path)
+        _write_family(tmp_path, deployable=False)
         calls = []
 
         def fake_send(level, message, **kwargs):
             calls.append((level, message, kwargs))
 
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(
-                fire_alert=True, send_alert_fn=fake_send, registered_only=False,
-            )
+        r = check_validation_reports(fire_alert=True, send_alert_fn=fake_send)
         assert not r.passed
         assert len(calls) == 1
         level, message, kwargs = calls[0]
         assert level == "CRITICAL"
-        assert "bad_strat" in message or "deployable" in kwargs.get("extra", {}).get("reason", "")
+        assert "main_pipeline" in message
         assert kwargs.get("dedup_key") == "validation_reports_missing"
 
     def test_fire_alert_true_does_not_dispatch_on_pass(self, tmp_path):
         from scripts.preflight_check import check_validation_reports
-        reports_dir = tmp_path / "reports"
-        reports_dir.mkdir()
-        summary = {"strategy_id": "good_strat", "deployable": True,
-                   "report_date": date.today().isoformat()}
-        (reports_dir / "good_strat_validation_summary.json").write_text(
-            json.dumps(summary), encoding="utf-8"
-        )
+        _write_family(tmp_path)
         calls = []
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(
-                fire_alert=True, send_alert_fn=calls.append, registered_only=False,
-            )
-        assert r.passed
+        r = check_validation_reports(fire_alert=True, send_alert_fn=calls.append)
+        assert r.passed, r.reason
         assert calls == []
 
     def test_raising_send_alert_fn_does_not_break_check_verdict(self, tmp_path):
-        """A broken alert dispatch must never change the check's own PASS/FAIL verdict."""
         from scripts.preflight_check import check_validation_reports
-        self._bad_reports_dir(tmp_path)
 
-        def raising_send(*a, **kw):
-            raise RuntimeError("webhook down")
+        def raising_send(*a, **k):
+            raise RuntimeError("alert channel down")
 
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            r = check_validation_reports(
-                fire_alert=True, send_alert_fn=raising_send, registered_only=False,
-            )
+        r = check_validation_reports(fire_alert=True, send_alert_fn=raising_send)
         assert not r.passed  # verdict unaffected by the alert failure
 
-    def test_run_checks_threads_fire_alerts_flag(self, tmp_path):
-        """run_checks(fire_alerts=True) must reach check_validation_reports as fire_alert=True.
+    def test_research_upkeep_problem_sends_one_warning(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports_research
+        _write_family(tmp_path)
+        _write_research(tmp_path, "research_a", age_days=90)
+        calls = []
 
-        The stub is named exactly ``check_validation_reports`` (not e.g.
-        ``fake_check_validation_reports``) because ``run_checks`` matches on
-        ``fn.__name__.replace("check_", "")`` — an unrelated name would not
-        be routed through the special-cased ``fire_alert=`` kwarg at all,
-        silently making this test pass for the wrong reason.
+        def fake_send(level, message, **kwargs):
+            calls.append((level, message, kwargs))
 
-        ``run_checks`` must also pass ``registered_only=True`` so the go-live
-        gate judges only registered strategies (the stub defaults it to False,
-        so a call that omits the kwarg is caught).
+        r = check_validation_reports_research(fire_alert=True, send_alert_fn=fake_send)
+        assert r.passed and r.warning
+        assert len(calls) == 1
+        assert calls[0][0] == "WARNING"
+        assert calls[0][2]["dedup_key"] == "validation_reports_research_upkeep"
+        assert "research_a: report is" in calls[0][1]
+
+    def test_research_honest_fail_never_alerts(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports_research
+        _write_family(tmp_path)
+        _write_research(tmp_path, "research_a", deployable=False)
+        calls = []
+        r = check_validation_reports_research(fire_alert=True, send_alert_fn=calls.append)
+        assert r.warning and "research_a: deployable=False" in r.reason
+        assert calls == []
+
+    @pytest.mark.parametrize("fire_alerts", [True, False])
+    def test_run_checks_threads_fire_alerts_flag(self, tmp_path, fire_alerts):
+        """run_checks(fire_alerts=...) must reach both validation checks.
+
+        The stubs are named exactly like the real checks because ``run_checks``
+        routes on ``fn.__name__.replace("check_", "")`` -- another name would
+        skip the ``fire_alert=`` kwarg and pass for the wrong reason.
         """
         from scripts.preflight_check import run_checks, CheckResult
         captured = {}
 
-        def check_validation_reports(fire_alert=False, registered_only=False):
-            captured["fire_alert"] = fire_alert
-            captured["registered_only"] = registered_only
+        def check_validation_reports(fire_alert=None):
+            captured["validation_reports"] = fire_alert
             return CheckResult("validation_reports", True, "stub")
 
-        # ADVISORY_ONLY defaults to True in this project, which would
-        # auto-skip "validation_reports" via _ADVISORY_AUTO_SKIP before the
-        # stub is ever called — force it False so the check actually runs.
+        def check_validation_reports_research(fire_alert=None):
+            captured["validation_reports_research"] = fire_alert
+            return CheckResult("validation_reports_research", True, "stub")
+
+        # ADVISORY_ONLY defaults to True, which would auto-skip both checks.
         s = _settings(tmp_path, ADVISORY_ONLY=False)
         with patch("scripts.preflight_check.settings", s):
-            with patch("scripts.preflight_check.ALL_CHECKS", [check_validation_reports]):
-                run_checks(fire_alerts=True)
-        assert captured["fire_alert"] is True
-        assert captured["registered_only"] is True
-
-    def test_run_checks_default_fire_alerts_false(self, tmp_path):
-        from scripts.preflight_check import run_checks, CheckResult
-        captured = {}
-
-        def check_validation_reports(fire_alert=False, registered_only=False):
-            captured["fire_alert"] = fire_alert
-            captured["registered_only"] = registered_only
-            return CheckResult("validation_reports", True, "stub")
-
-        s = _settings(tmp_path, ADVISORY_ONLY=False)
-        with patch("scripts.preflight_check.settings", s):
-            with patch("scripts.preflight_check.ALL_CHECKS", [check_validation_reports]):
-                run_checks()
-        assert captured["fire_alert"] is False
-        # Registered-only is independent of fire_alerts: always on from run_checks.
-        assert captured["registered_only"] is True
+            with patch("scripts.preflight_check.ALL_CHECKS",
+                       [check_validation_reports, check_validation_reports_research]):
+                run_checks(fire_alerts=fire_alerts) if fire_alerts else run_checks()
+        assert captured == {"validation_reports": fire_alerts,
+                            "validation_reports_research": fire_alerts}
 
 
 class TestValidationStalenessOnlyFlag:
-    """``main(["--validation-staleness-only"])`` runs check_validation_reports
-    directly — bypassing both ``run_checks``'s ADVISORY_ONLY auto-skip and the
-    rest of ``ALL_CHECKS`` — and always fires alerts on FAIL. This is the
-    wiring ``deploy/crontab.txt``'s daily cron job depends on to alert when a
-    strategy's validation report goes stale or non-deployable, independent of
-    the (advisory-only-by-default) go-live gate.
+    """``main(["--validation-staleness-only"])`` runs the two validation checks
+    directly -- bypassing both ``run_checks``'s ADVISORY_ONLY auto-skip and the
+    rest of ``ALL_CHECKS`` -- and always fires alerts. ``deploy/crontab.txt``'s
+    daily cron job depends on it. The exit code follows the trading-scope check
+    only; the research line is shown (and alerts on upkeep problems) but never
+    changes the exit code.
     """
 
     @pytest.fixture(autouse=True)
-    def _registry(self):
-        # The staleness-only path judges registered strategies only; the
-        # _*_reports_dir helpers register the strategy they write.
-        self.registry = {}
-        with patch("scripts.refresh_validations.STRATEGY_REGISTRY", self.registry):
-            yield
+    def _env(self, monkeypatch, tmp_path):
+        _pin_v0_settings(monkeypatch)
+        monkeypatch.setattr("scripts.preflight_check._REPO_ROOT", tmp_path)
+        monkeypatch.setattr("scripts.refresh_validations.STRATEGY_REGISTRY",
+                            {"paper_rules_family": None})
 
-    def _bad_reports_dir(self, tmp_path):
-        self.registry["bad_strat"] = None
-        reports_dir = tmp_path / "reports"
-        reports_dir.mkdir()
-        summary = {
-            "strategy_id": "bad_strat", "deployable": False,
-            "report_date": date.today().isoformat(),
-        }
-        (reports_dir / "bad_strat_validation_summary.json").write_text(
-            json.dumps(summary), encoding="utf-8"
-        )
-
-    def _good_reports_dir(self, tmp_path):
-        self.registry["good_strat"] = None
-        reports_dir = tmp_path / "reports"
-        reports_dir.mkdir()
-        summary = {
-            "strategy_id": "good_strat", "deployable": True,
-            "report_date": date.today().isoformat(),
-        }
-        (reports_dir / "good_strat_validation_summary.json").write_text(
-            json.dumps(summary), encoding="utf-8"
-        )
+    def _alerts(self):
+        calls = []
+        return calls, patch("observability.alerts.send_alert",
+                            side_effect=lambda *a, **kw: calls.append((a, kw)))
 
     def test_exits_0_on_pass(self, tmp_path):
         from scripts.preflight_check import main
-        self._good_reports_dir(tmp_path)
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            code = main(["--validation-staleness-only"])
-        assert code == 0
+        _write_family(tmp_path)
+        assert main(["--validation-staleness-only"]) == 0
 
     def test_exits_1_on_fail(self, tmp_path):
         from scripts.preflight_check import main
-        self._bad_reports_dir(tmp_path)
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            code = main(["--validation-staleness-only"])
-        assert code == 1
+        _write_family(tmp_path, deployable=False)
+        assert main(["--validation-staleness-only"]) == 1
+
+    def test_exits_1_on_stale_family_report(self, tmp_path):
+        from scripts.preflight_check import main
+        _write_family(tmp_path, report_date=date.today() - timedelta(days=45))
+        assert main(["--validation-staleness-only"]) == 1
 
     def test_fires_alert_on_fail_without_needing_fire_alerts_flag(self, tmp_path):
-        """Always fire_alert=True — a scheduled cron invocation shouldn't need
+        """Always fire_alert=True -- a scheduled cron invocation shouldn't need
         to also remember to pass the separate --fire-alerts flag."""
         from scripts.preflight_check import main
-        self._bad_reports_dir(tmp_path)
-        calls = []
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            with patch(
-                "observability.alerts.send_alert",
-                side_effect=lambda *a, **kw: calls.append((a, kw)),
-            ):
-                main(["--validation-staleness-only"])
-        assert len(calls) == 1
+        _write_family(tmp_path, deployable=False)
+        calls, patcher = self._alerts()
+        with patcher:
+            main(["--validation-staleness-only"])
+        assert [c[0][0] for c in calls] == ["CRITICAL"]
 
     def test_does_not_fire_alert_on_pass(self, tmp_path):
         from scripts.preflight_check import main
-        self._good_reports_dir(tmp_path)
-        calls = []
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            with patch(
-                "observability.alerts.send_alert",
-                side_effect=lambda *a, **kw: calls.append((a, kw)),
-            ):
-                main(["--validation-staleness-only"])
+        _write_family(tmp_path)
+        calls, patcher = self._alerts()
+        with patcher:
+            main(["--validation-staleness-only"])
         assert calls == []
 
-    def test_ignores_unregistered_orphan_report(self, tmp_path):
-        """--validation-staleness-only judges registered strategies only: a
-        registered good report plus a stale, non-deployable summary left behind
-        by an archived (unregistered) strategy still exits 0 and does not alert."""
+    def test_research_problems_never_change_exit_code(self, tmp_path, monkeypatch):
+        """A stale registered research validation warns (WARNING alert) and an
+        unregistered orphan is ignored, but the exit code stays 0."""
         from scripts.preflight_check import main
-        self._good_reports_dir(tmp_path)
-        orphan = {
-            "strategy_id": "archived_strat", "deployable": False,
-            "report_date": (date.today() - timedelta(days=90)).isoformat(),
-        }
-        (tmp_path / "reports" / "archived_strat_validation_summary.json").write_text(
-            json.dumps(orphan), encoding="utf-8"
-        )
-        calls = []
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            with patch(
-                "observability.alerts.send_alert",
-                side_effect=lambda *a, **kw: calls.append((a, kw)),
-            ):
-                code = main(["--validation-staleness-only"])
+        monkeypatch.setattr("scripts.refresh_validations.STRATEGY_REGISTRY",
+                            {"paper_rules_family": None, "research_a": None})
+        _write_family(tmp_path)
+        _write_research(tmp_path, "research_a", age_days=90)
+        _write_research(tmp_path, "archived_strat", deployable=False, age_days=90)
+        calls, patcher = self._alerts()
+        with patcher:
+            code = main(["--validation-staleness-only"])
         assert code == 0
-        assert calls == []
+        assert [c[0][0] for c in calls] == ["WARNING"]
+        assert "archived_strat" not in calls[0][0][1]
 
-    def test_bypasses_advisory_only_auto_skip(self, tmp_path):
+    def test_bypasses_advisory_only_auto_skip(self, tmp_path, monkeypatch):
         """The full go-live gate auto-skips validation_reports when
-        ADVISORY_ONLY=True (see _ADVISORY_AUTO_SKIP) since it's framed there
-        as a live-order-submission gate. This flag must NOT inherit that
-        skip — strategy-health staleness is worth alerting on in advisory
-        mode too (the platform's default, per README), which is the whole
-        reason this flag exists instead of just scheduling --fire-alerts."""
-        from scripts.preflight_check import main
-        self._bad_reports_dir(tmp_path)
-        s = _settings(tmp_path, ADVISORY_ONLY=True)
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            with patch("scripts.preflight_check.settings", s):
-                code = main(["--validation-staleness-only"])
-        assert code == 1  # NOT silently auto-skipped to a passing 0
+        ADVISORY_ONLY=True; this flag must not inherit that skip."""
+        from scripts import preflight_check as pc
+        _write_family(tmp_path, deployable=False)
+        monkeypatch.setattr(pc.settings, "ADVISORY_ONLY", True, raising=False)
+        assert pc.main(["--validation-staleness-only"]) == 1  # NOT auto-skipped to 0
 
     def test_ignores_skip_flag(self, tmp_path):
-        """--skip validation_reports must not suppress this flag's check —
+        """--skip validation_reports must not suppress this flag's check --
         it is an entirely separate code path from run_checks/ALL_CHECKS."""
         from scripts.preflight_check import main
-        self._bad_reports_dir(tmp_path)
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            code = main(["--validation-staleness-only", "--skip", "validation_reports"])
-        assert code == 1
+        _write_family(tmp_path, deployable=False)
+        assert main(["--validation-staleness-only", "--skip", "validation_reports"]) == 1
 
     def test_json_output_format(self, tmp_path, capsys):
+        """Still one object (the shape this mode always printed); the research
+        line is nested under ``research``."""
         from scripts.preflight_check import main
-        self._good_reports_dir(tmp_path)
-        with patch("scripts.preflight_check._REPO_ROOT", tmp_path):
-            main(["--validation-staleness-only", "--json"])
-        out = capsys.readouterr().out
-        data = json.loads(out)
-        assert data == {
-            "name": "validation_reports", "passed": True,
-            "warning": False, "reason": data["reason"],
-        }
+        _write_family(tmp_path)
+        main(["--validation-staleness-only", "--json"])
+        data = json.loads(capsys.readouterr().out)
+        assert {k: data[k] for k in ("name", "passed", "warning")} == {
+            "name": "validation_reports", "passed": True, "warning": False}
+        assert data["research"]["name"] == "validation_reports_research"
+        assert data["research"]["passed"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -2103,10 +2165,11 @@ class TestAdvisoryAutoSkip:
         from scripts.preflight_check import _ADVISORY_AUTO_SKIP
         assert "no_unexpected_risk_blocks" in _ADVISORY_AUTO_SKIP
 
-    def test_auto_skip_has_six_entries(self):
-        """Exactly 6 checks are in _ADVISORY_AUTO_SKIP (3 broker + 3 false-positives)."""
+    def test_auto_skip_has_seven_entries(self):
+        """Exactly 7 checks are in _ADVISORY_AUTO_SKIP (3 broker + 3 false-positives
+        + the warning-only validation_reports_research line, 2026-11-21)."""
         from scripts.preflight_check import _ADVISORY_AUTO_SKIP
-        assert len(_ADVISORY_AUTO_SKIP) == 6
+        assert len(_ADVISORY_AUTO_SKIP) == 7
 
     def test_state_snapshot_not_auto_skipped(self):
         """state_snapshot_fresh must remain active in advisory mode (it IS the liveness check)."""
