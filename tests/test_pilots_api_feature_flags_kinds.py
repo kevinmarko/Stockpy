@@ -1,0 +1,143 @@
+"""Feature Flags editor field kinds (GET/PUT /settings/feature-flags).
+
+Regression: the PAPER_PIPELINE_* numeric DANGEROUS_KEYS (#1224/#1236) fell
+through to kind "bool", so the screen drew ATR multiple 2.5 as an on/off
+switch and every numeric write was rejected ``expected_boolean``. These tests
+pin that every served field's kind matches its Settings annotation, and that a
+numeric write validates as a number with the Field's bounds.
+"""
+
+from __future__ import annotations
+
+import typing
+
+import pytest
+
+import api.pilots_api as pilots_api
+from settings import Settings
+
+PAPER_NUMERIC_KEYS = {
+    "PAPER_PIPELINE_PROBE_WEIGHT": "float",
+    "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": "int",
+    "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": "int",
+    "PAPER_PIPELINE_ATR_STOP_MULTIPLE": "float",
+    "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": "int",
+    "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": "int",
+    "PAPER_PIPELINE_MAX_RUNUP_20D": "float",
+}
+
+
+def _served_specs():
+    return {
+        key: (kind, extras)
+        for _group, specs in pilots_api._FEATURE_FLAGS_GROUPS
+        for key, kind, extras in specs
+    }
+
+
+def _field_bounds(key):
+    lo = hi = None
+    for meta in Settings.model_fields[key].metadata:
+        if getattr(meta, "ge", None) is not None:
+            lo = meta.ge
+        if getattr(meta, "le", None) is not None:
+            hi = meta.le
+    return lo, hi
+
+
+@pytest.mark.parametrize("key,kind", sorted(PAPER_NUMERIC_KEYS.items()))
+def test_paper_pipeline_numeric_keys_are_numbers_with_field_bounds(key, kind):
+    served_kind, extras = _served_specs()[key]
+    assert served_kind == kind
+    lo, hi = _field_bounds(key)
+    assert extras["min"] == lo
+    assert extras["max"] == hi
+
+
+def test_no_non_bool_setting_is_served_as_a_switch():
+    for key, (kind, _extras) in _served_specs().items():
+        field = Settings.model_fields.get(key)
+        if field is None or kind != "bool":
+            continue
+        assert field.annotation is bool, f"{key} is {field.annotation} but served as bool"
+
+
+def test_derivation_covers_a_numeric_key_missing_from_the_explicit_map(monkeypatch):
+    monkeypatch.delitem(
+        pilots_api._FEATURE_FLAGS_NON_BOOL_SPECS, "PAPER_PIPELINE_MAX_RUNUP_20D"
+    )
+    kind, extras = pilots_api._feature_flag_spec("PAPER_PIPELINE_MAX_RUNUP_20D")
+    assert kind == "float"
+    assert (extras["min"], extras["max"]) == (0.0, 2.0)
+
+
+def test_literal_annotation_derives_an_enum():
+    kind, extras = pilots_api._feature_flag_spec("BROKER_BACKEND")
+    annotation = Settings.model_fields["BROKER_BACKEND"].annotation
+    assert typing.get_origin(annotation) is typing.Literal
+    assert kind == "enum"
+    assert extras["options"] == ["fmp_paper"]
+
+
+def test_payload_renders_numbers_not_booleans():
+    payload = pilots_api._settings_editor_payload(
+        pilots_api._FEATURE_FLAGS_GROUPS, pilots_api._FEATURE_FLAGS_INDEX
+    )
+    fields = {f["key"]: f for g in payload["groups"] for f in g["fields"]}
+    for key in PAPER_NUMERIC_KEYS:
+        assert fields[key]["type"] == "number", key
+        assert fields[key]["min"] is not None
+        assert fields[key]["max"] is not None
+
+
+def _validate(values, confirm, monkeypatch):
+    """Run the PUT validator without touching .env or the runtime store."""
+    writes = {}
+
+    def _fake_write(*args, **kwargs):
+        writes["args"] = args
+        writes["kwargs"] = kwargs
+        return None
+
+    monkeypatch.setattr(pilots_api.env_io, "write_many_atomic", _fake_write)
+    monkeypatch.setattr(
+        pilots_api, "_apply_live_overrides", lambda to_write, actor=None: {}
+    )
+    return pilots_api._validate_and_write_payload(
+        values, pilots_api._FEATURE_FLAGS_INDEX, confirm=confirm
+    ), writes
+
+
+def test_numeric_write_is_not_rejected_as_expected_boolean(monkeypatch):
+    key = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+    result, writes = _validate({key: 2.5}, {key: key}, monkeypatch)
+    assert result["rejected"] == {}
+    assert result["written"] == {key: 2.5}
+    assert writes["args"][0] == {key: 2.5}
+
+
+def test_numeric_write_out_of_range_is_rejected(monkeypatch):
+    key = "PAPER_PIPELINE_MAX_RUNUP_20D"
+    result, writes = _validate({key: 5.0}, {key: key}, monkeypatch)
+    assert result["rejected"][key] == "out_of_range"
+    assert writes == {}
+
+
+def test_boolean_write_to_a_numeric_key_is_rejected(monkeypatch):
+    key = "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"
+    result, writes = _validate({key: True}, {key: key}, monkeypatch)
+    assert result["rejected"][key] == "expected_number"
+    assert writes == {}
+
+
+def test_hmm_calibration_parameters_are_served_in_regime_model():
+    groups = dict(pilots_api._TUNABLE_GROUPS)
+    keys = {spec[0]: spec for spec in groups["Regime Model"]}
+    assert keys["HMM_CALIBRATION_TEMPERATURE"][1] == "float"
+    assert keys["HMM_CALIBRATION_TEMPERATURE"][2]["min"] == 1.0
+    assert keys["HMM_CALIBRATION_SMOOTHING_SESSIONS"][1] == "int"
+    assert (keys["HMM_CALIBRATION_SMOOTHING_SESSIONS"][2]["min"],
+            keys["HMM_CALIBRATION_SMOOTHING_SESSIONS"][2]["max"]) == (1, 20)
+    assert keys["HMM_SIDEWAYS_RISK_WEIGHT"][1] == "float"
+    assert (keys["HMM_SIDEWAYS_RISK_WEIGHT"][2]["min"],
+            keys["HMM_SIDEWAYS_RISK_WEIGHT"][2]["max"]) == (0.0, 1.0)
