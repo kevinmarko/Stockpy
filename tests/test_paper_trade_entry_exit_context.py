@@ -734,11 +734,40 @@ def test_contexts_without_macro_dto_record_none_and_are_otherwise_unchanged():
     assert json.loads(_stop_ctx()["exit_context_json"])["macro_inputs"] is None
 
 
-def test_macro_inputs_survive_budget_pressure_before_being_dropped():
+def test_macro_inputs_survive_budget_pressure_before_being_dropped(monkeypatch):
     big = "x" * 1500
     row = _entry_row(**{"Actionable Advice Signal": big, "Advisory_Rationale": big})
-    exit_ = json.loads(tc.build_exit_context(row, signal="SELL", held_qty=1.0,
-                                             macro_dto=_macro_dto())["exit_context_json"])
-    assert len(json.dumps(exit_)) <= tc._EXIT_JSON_BUDGET
-    assert exit_["macro_inputs"] is not None
-    assert exit_["macro_inputs"]["vix"] == pytest.approx(16.5)
+    dto = _macro_dto()
+
+    def _exit_payload():
+        return json.loads(tc.build_exit_context(row, signal="SELL", held_qty=1.0,
+                                                macro_dto=dto)["exit_context_json"])
+
+    full = len(json.dumps(_exit_payload(), sort_keys=True))
+    macro_len = len(json.dumps(tc.macro_inputs_snapshot(dto), sort_keys=True))
+    # Too small for the long text fields, big enough for macro_inputs:
+    # the earlier keys drop, macro_inputs stays.
+    monkeypatch.setattr(tc, "_EXIT_JSON_BUDGET", full - 1000)
+    pressured = _exit_payload()
+    assert pressured["context_status"] == "truncated"
+    assert pressured["advisory_rationale"] is None
+    assert pressured["actionable_advice"] is None
+    assert pressured["macro_inputs"]["vix"] == pytest.approx(16.5)
+    # Smaller still: macro_inputs is dropped last, before the minimal header.
+    monkeypatch.setattr(tc, "_EXIT_JSON_BUDGET", full - 1500 - macro_len + 200)
+    squeezed = _exit_payload()
+    assert squeezed.get("macro_inputs") is None
+
+
+def test_macro_inputs_placeholder_data_is_never_status_ok():
+    snap = tc.macro_inputs_snapshot(_macro_dto(data_unavailable=True))
+    assert snap["vix"] == pytest.approx(16.5)  # finite, but a placeholder per the DTO
+    assert snap["kill_switch"] is True
+    assert snap["macro_inputs_status"] == "partial"
+
+
+def test_macro_inputs_marks_a_naive_build_time():
+    from datetime import timezone as _tz
+    assert tc.macro_inputs_snapshot(_macro_dto())["dto_built_at_is_naive"] is True
+    aware = tc.macro_inputs_snapshot(_macro_dto(date=datetime(2026, 11, 21, 19, 30, tzinfo=_tz.utc)))
+    assert aware["dto_built_at_is_naive"] is False
