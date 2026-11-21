@@ -105,6 +105,10 @@ These are written by `main_orchestrator.py` after `run_pre_compute()` is called.
 
 ---
 
+## Composite ablation (`signal_replay_weighting_ablate_xsec*`, 2026-11-21, real run pending)
+
+This module's weight inside the live composite is under a 20-year point-in-time ablation test, run because it carries the live entry-score inversion ([`score_rewards_extension_2026_11.md`](../known_issues/score_rewards_extension_2026_11.md), "20-year module-ablation replay"). The standalone gate below tests the module's own rule, not its weighted contribution to the composite. Results go here and in `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+
 ## Backtest Validation (`cross_sectional_momentum`, 2026-07 / 2026-08)
 
 The `STRATEGY_REGISTRY` proxy for this module — `cross_sectional_momentum` — originally

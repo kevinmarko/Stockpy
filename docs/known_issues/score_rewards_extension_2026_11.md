@@ -201,6 +201,38 @@ passes and its live IC is still immature. The smoothed multiplier starts from 1.
 the way toward the raw value each trading day. How it works and its scope limits:
 `docs/signals/README.md` ("Dynamic signal weighting"). Flip and rollback: `docs/RUNBOOK.md` §3.20.
 
+## Follow-up: 20-year module-ablation replay (2026-11-21, real run pending)
+
+The case for removing `cross_sectional_momentum` above rests on 2 months and 2 entry days. Before
+any live weight changes, the composite is tested point in time with the module removed. Three
+trials were added to the dynamic-weight replay (`scripts/refresh_validations.py`,
+`WEIGHTING_ABLATION_TRIALS`), pre-registered with no sweep:
+
+| Registry id | Change vs static weights |
+|---|---|
+| `signal_replay_weighting_ablate_xsec` | `cross_sectional_momentum` weight 0 |
+| `signal_replay_weighting_ablate_xsec_rs` | `cross_sectional_momentum` and `relative_strength` weight 0 |
+| `signal_replay_weighting_half_xsec` | `cross_sectional_momentum` weight × 0.5 |
+
+Each recombines the same per-module raw-score panel as `signal_replay_weighting_static` and trades
+the same top-half SPY-SMA200 book. The criterion is the paired block-bootstrap 95% CI on the daily
+net return difference (trial − static), in `weighting_diagnostics.json` → `ablation`. Each trial also
+gets its own gate.
+
+**Decision rule, fixed before the run.** Recommend removing or halving a module only if its trial's
+CI lies entirely above zero, or its lower bound is above −0.2%/yr while the trial passes its own
+gate, and the in-sample evidence above points the same way. Otherwise the inversion reads as a
+2-month regime effect, and the weights stay. Either way the live change goes through
+`DISABLED_SIGNAL_MODULES` / `SIGNAL_WEIGHTS` in the runtime-flags store or `.env`, both already set
+on the operator's machine. Since those scores also feed the Robinhood queue, the change is the
+operator's call.
+
+Command (needs `FMP_API_KEY`, about an hour, run alone):
+
+```
+python -m scripts.refresh_validations --strategies signal_replay_weighting_family,signal_replay_weighting_static,signal_replay_weighting_ablate_xsec,signal_replay_weighting_ablate_xsec_rs,signal_replay_weighting_half_xsec --start 2005-01-01 --workers 1 --json
+```
+
 ## How to reproduce
 
 - Trades: `PaperAccountStore(readonly=True).get_full_closed_trades()` through

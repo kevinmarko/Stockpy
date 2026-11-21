@@ -258,11 +258,14 @@ class TestFamilyWiring:
     def test_family_end_to_end_on_a_small_replay(self, replay_panel):
         closes, ohlcv, _panel = replay_panel
         bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
-        assert set(bundle["returns"]) == {"SignalReplay_Static_TopHalf", "SignalReplay_DynamicIC_TopHalf"}
+        ablation_trials = {v["trial"] for v in rv.WEIGHTING_ABLATION_TRIALS.values()}
+        assert set(bundle["returns"]) == ({"SignalReplay_Static_TopHalf", "SignalReplay_DynamicIC_TopHalf"}
+                                          | ablation_trials)
         diag = bundle["diagnostics"]
         # 3 names < the 15-name IC floor: the IC is undefined, the neutral gate is
         # factor 1.0, so the dynamic book must equal the static one exactly.
-        s, d = bundle["returns"].values()
+        s = bundle["returns"]["SignalReplay_Static_TopHalf"]
+        d = bundle["returns"]["SignalReplay_DynamicIC_TopHalf"]
         assert np.array_equal(s.to_numpy(), d.to_numpy())
         prim = diag["primary_bootstrap_net_of_measured_turnover"]
         assert prim["ci_low_daily"] == 0.0 and prim["ci_high_daily"] == 0.0 and prim["n"] > 100
@@ -287,3 +290,69 @@ class TestFamilyWiring:
         closes, ohlcv = _replay_inputs()
         X, y, pre = _patched(rv._build_weighting_adapter("family"), closes.iloc[:500], ohlcv)
         assert X.empty and y.empty and pre == {}
+
+
+# ---------------------------------------------------------------------------
+# Module-ablation trials (score_rewards_extension_2026_11.md)
+# ---------------------------------------------------------------------------
+class TestModuleAblation:
+    def test_pre_registered_trials(self):
+        assert {k: v["factors"] for k, v in rv.WEIGHTING_ABLATION_TRIALS.items()} == {
+            "ablate_xsec": {"cross_sectional_momentum": 0.0},
+            "ablate_xsec_rs": {"cross_sectional_momentum": 0.0, "relative_strength": 0.0},
+            "half_xsec": {"cross_sectional_momentum": 0.5},
+        }
+
+    def test_the_replay_panel_carries_both_ablated_modules(self, replay_panel):
+        _, _, panel = replay_panel
+        assert {"cross_sectional_momentum", "relative_strength"} <= set(panel.module_weights)
+
+    def test_ablated_weights_scale_only_the_named_modules(self):
+        base = {"cross_sectional_momentum": 15.0, "relative_strength": 10.0, "aroon_trend": 15.0}
+        out = rv._ablated_weights(base, {"cross_sectional_momentum": 0.5})
+        assert out == {"cross_sectional_momentum": 7.5, "relative_strength": 10.0, "aroon_trend": 15.0}
+        assert base["cross_sectional_momentum"] == 15.0  # input not mutated
+
+    def test_missing_module_fails_closed(self):
+        with pytest.raises(RuntimeError, match="not in the replayed panel"):
+            rv._ablated_weights({"aroon_trend": 15.0}, {"cross_sectional_momentum": 0.0})
+
+    def test_zero_weight_removes_exactly_that_modules_contribution(self, replay_panel):
+        _, _, panel = replay_panel
+        w = rv._ablated_weights(panel.module_weights, {"cross_sectional_momentum": 0.0})
+        ablated = dwr.combine_scores(panel.module_raw, w)
+        static = dwr.combine_scores(panel.module_raw, panel.module_weights)
+        raw = panel.module_raw["cross_sectional_momentum"].reindex_like(static)
+        contrib = np.where(np.isfinite(raw.to_numpy(float)), raw.to_numpy(float), 0.0) \
+            * panel.module_weights["cross_sectional_momentum"]
+        unclamped = static.to_numpy() - contrib
+        inside = (static.to_numpy() > 0) & (static.to_numpy() < 100) & (unclamped > 0) & (unclamped < 100)
+        assert inside.any()
+        assert np.allclose(ablated.to_numpy()[inside], unclamped[inside], atol=1e-9)
+
+    def test_family_diagnostics_carry_one_ci_per_ablation(self, replay_panel):
+        closes, ohlcv, _panel = replay_panel
+        bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
+        abl = bundle["diagnostics"]["ablation"]
+        assert set(abl) == set(rv.WEIGHTING_ABLATION_TRIALS)
+        for key, d in abl.items():
+            assert d["factors"] == rv.WEIGHTING_ABLATION_TRIALS[key]["factors"]
+            assert d["primary_bootstrap_net_of_measured_turnover"]["n"] > 100
+            assert d["mean_daily_turnover"] >= 0.0
+            trial = rv.WEIGHTING_ABLATION_TRIALS[key]["trial"]
+            assert trial in bundle["net_returns"]
+
+    def test_single_trial_registry_entries(self, replay_panel):
+        closes, ohlcv, _panel = replay_panel
+        bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
+        blend = rv.STRATEGY_REGISTRY["signal_replay_balanced_blend"]
+        with patch.object(rv, "_weighting_family", return_value=bundle):
+            for key, spec in rv.WEIGHTING_ABLATION_TRIALS.items():
+                fn, turnover, universe = rv.STRATEGY_REGISTRY[spec["registry_id"]]
+                assert turnover == blend[1] and universe == blend[2]
+                X, y, strat = fn(closes, {})
+                assert [t["params"] for t in strat(X, y, X, y)] == [spec["trial"]]
+            # the family keeps its original two trials
+            X, y, fam = rv.STRATEGY_REGISTRY[rv.WEIGHTING_FAMILY_ID][0](closes, {})
+            assert [t["params"] for t in fam(X, y, X, y)] == [
+                "SignalReplay_Static_TopHalf", "SignalReplay_DynamicIC_TopHalf"]

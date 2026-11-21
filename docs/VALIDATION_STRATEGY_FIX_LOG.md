@@ -3610,3 +3610,10 @@ For comparison, full-sample Sharpe: V0 0.071, V3 0.147, N 0.677, NONE 0.777; 202
 no-regime baseline, but the pre-2024 history is unmeasured for this configuration. **Open:** decide
 whether the live HMM config (features on) is what should be validated, and re-run with the features
 off to compare against the published family; neither is done. The flag decision stands: keep it off.
+
+## 2026-11-21 — `signal_replay_weighting_ablate_*`: momentum-module ablation trials (registered; real run pending)
+
+These are three pre-registered trials in the weighting replay. They test whether the composite does better point in time with `cross_sectional_momentum` removed (`ablate_xsec`), with it and `relative_strength` removed (`ablate_xsec_rs`), or with it halved (`half_xsec`).
+- **Why:** these are the modules behind the live entry-score inversion (`docs/known_issues/score_rewards_extension_2026_11.md`).
+- **Criterion:** the paired block-bootstrap CI on each trial's net daily return difference vs static, plus each trial's own gate.
+- **Scope:** no gate, threshold, weight or flag changed. The decision rule and the command are in the known-issue doc. The results will be recorded here, whatever they are.

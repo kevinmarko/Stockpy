@@ -140,7 +140,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -2800,6 +2800,45 @@ WEIGHTING_BOOTSTRAP_RESAMPLES = 5000
 WEIGHTING_BOOTSTRAP_SEED = 20261121
 _WEIGHTING_TRIAL_STATIC = "SignalReplay_Static_TopHalf"
 _WEIGHTING_TRIAL_DYNAMIC = "SignalReplay_DynamicIC_TopHalf"
+
+# Module-ablation trials (2026-11-21, docs/known_issues/score_rewards_extension_2026_11.md):
+# does the composite do better point in time with the momentum modules that
+# carry the live entry-score inversion removed or halved? Pre-registered before
+# any run (no sweep): each trial is the static weight vector with the named
+# modules' weights multiplied by the given factor, recombined on the SAME panel
+# and compared with static through the same paired bootstrap. They are not part
+# of the family entry, so its two-trial verdict stays comparable with runs 1-2.
+WEIGHTING_ABLATION_TRIALS: Dict[str, Dict[str, Any]] = {
+    "ablate_xsec": {
+        "trial": "SignalReplay_AblateXSec_TopHalf",
+        "registry_id": "signal_replay_weighting_ablate_xsec",
+        "factors": {"cross_sectional_momentum": 0.0},
+    },
+    "ablate_xsec_rs": {
+        "trial": "SignalReplay_AblateXSecRS_TopHalf",
+        "registry_id": "signal_replay_weighting_ablate_xsec_rs",
+        "factors": {"cross_sectional_momentum": 0.0, "relative_strength": 0.0},
+    },
+    "half_xsec": {
+        "trial": "SignalReplay_HalfXSec_TopHalf",
+        "registry_id": "signal_replay_weighting_half_xsec",
+        "factors": {"cross_sectional_momentum": 0.5},
+    },
+}
+
+
+def _ablated_weights(base: Mapping[str, float], factors: Mapping[str, float]) -> Dict[str, float]:
+    """``base`` with each module in ``factors`` multiplied by its factor.
+
+    Fails closed: a module the panel does not carry would make the trial a
+    silent copy of static, so it raises instead."""
+    missing = sorted(m for m in factors if m not in base)
+    if missing:
+        raise RuntimeError(f"weighting ablation: module(s) {missing} not in the replayed panel")
+    out = {m: float(w) for m, w in base.items()}
+    for m, f in factors.items():
+        out[m] = out[m] * float(f)
+    return out
 WEIGHTING_SCOPE_NOTES: List[str] = [
     "IC-only: the engine's gate prior cannot be reconstructed point in time, so the replay "
     "uses a neutral gate (factor 1.0) and validates the live-IC schedule alone.",
@@ -2905,6 +2944,24 @@ def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
     boot_kwargs = dict(block_len=WEIGHTING_BOOTSTRAP_BLOCK_LEN, n_resamples=WEIGHTING_BOOTSTRAP_RESAMPLES,
                        seed=WEIGHTING_BOOTSTRAP_SEED)
     primary = paired_block_bootstrap(net_d, net_s, **boot_kwargs)
+
+    ablation_returns: Dict[str, pd.Series] = {}
+    ablation_net: Dict[str, pd.Series] = {}
+    ablation_diag: Dict[str, Any] = {}
+    for key, spec in WEIGHTING_ABLATION_TRIALS.items():
+        w_a = _ablated_weights(panel.module_weights, spec["factors"])
+        score_a = dwr.combine_scores(panel.module_raw, w_a,
+                                     valid=panel.close_valid, override=panel.score_override)
+        book_a = dwr.top_half_book(score_a, rets_df, panel.spy_close)
+        net_a = book_a["gross"] - book_a["turnover"] * rate
+        ablation_returns[spec["trial"]] = book_a["gross"]
+        ablation_net[spec["trial"]] = net_a
+        ablation_diag[key] = {
+            "factors": dict(spec["factors"]),
+            "criterion": f"{key} - static, net of measured turnover x the harness cost rate",
+            "primary_bootstrap_net_of_measured_turnover": paired_block_bootstrap(net_a, net_s, **boot_kwargs),
+            "mean_daily_turnover": float(book_a["turnover"].mean()),
+        }
     flat_cost = WEIGHTING_REGISTRY_TURNOVER * rate
     secondary = paired_block_bootstrap(book_d["gross"] - flat_cost, book_s["gross"] - flat_cost, **boot_kwargs)
 
@@ -2926,12 +2983,14 @@ def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
         "excluded_modules": sorted(_REPLAY_EXCLUDED_MODULES),
         "multiplier_schedule": _schedule_summary(schedule),
         "scope_notes": list(WEIGHTING_SCOPE_NOTES),
+        "ablation": ablation_diag,
     }
     universe_rets = rets_df.mean(axis=1).fillna(0.0)
     return {
         "dates": dates,
-        "returns": {_WEIGHTING_TRIAL_STATIC: book_s["gross"], _WEIGHTING_TRIAL_DYNAMIC: book_d["gross"]},
-        "net_returns": {_WEIGHTING_TRIAL_STATIC: net_s, _WEIGHTING_TRIAL_DYNAMIC: net_d},
+        "returns": {_WEIGHTING_TRIAL_STATIC: book_s["gross"], _WEIGHTING_TRIAL_DYNAMIC: book_d["gross"],
+                    **ablation_returns},
+        "net_returns": {_WEIGHTING_TRIAL_STATIC: net_s, _WEIGHTING_TRIAL_DYNAMIC: net_d, **ablation_net},
         "composite": ((static - 50.0) / 50.0).mean(axis=1).fillna(0.0),
         "y": universe_rets,
         "diagnostics": _json_safe(diagnostics),
@@ -2960,7 +3019,8 @@ def _build_weighting_adapter(which: str) -> Callable:
     """Adapter for the family (both trials) or one trial (``static`` /
     ``dynamic_ic``) -- the single-trial entries give each trial its own gate."""
     names = {"family": [_WEIGHTING_TRIAL_STATIC, _WEIGHTING_TRIAL_DYNAMIC],
-             "static": [_WEIGHTING_TRIAL_STATIC], "dynamic_ic": [_WEIGHTING_TRIAL_DYNAMIC]}[which]
+             "static": [_WEIGHTING_TRIAL_STATIC], "dynamic_ic": [_WEIGHTING_TRIAL_DYNAMIC],
+             **{k: [v["trial"]] for k, v in WEIGHTING_ABLATION_TRIALS.items()}}[which]
 
     def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None):
         bundle = _weighting_family(closes)
@@ -4315,6 +4375,12 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
                           ["SPY", *_XSEC_UNIVERSE_CAPPED]),
     WEIGHTING_DYNAMIC_ID: (_build_weighting_adapter("dynamic_ic"), WEIGHTING_REGISTRY_TURNOVER,
                            ["SPY", *_XSEC_UNIVERSE_CAPPED]),
+    # Module-ablation trials (score_rewards_extension_2026_11.md): static with
+    # cross_sectional_momentum (and relative_strength) removed or halved; the
+    # paired CI vs static is in weighting_diagnostics["ablation"].
+    **{spec["registry_id"]: (_build_weighting_adapter(key), WEIGHTING_REGISTRY_TURNOVER,
+                             ["SPY", *_XSEC_UNIVERSE_CAPPED])
+       for key, spec in WEIGHTING_ABLATION_TRIALS.items()},
 
     # news_catalyst / regime_multiplier / forecast_alignment were briefly added
     # here as permanently-erroring "ungateable" stubs and removed again in the same
