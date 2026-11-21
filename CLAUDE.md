@@ -208,11 +208,10 @@ is the operator's call once the count is reached.
   something the platform already has work better: more accurate, more robust, better inputs,
   wider coverage, faster, clearer to use (e.g. improving an existing signal module's inputs or
   logic, adding a panel or control to an existing webapp screen, adding a variant to an existing
-  strategy, improving an existing forecaster or sizing rule). A new settings flag that switches
-  such an enhancement on is fine without asking. The default-value policy still applies: an
-  enhancement that changes trading behavior (signals, sizing, data sources, forecasting,
-  execution) ships default-off/opt-in, and anything touching the "Everything else" tier still
-  needs a plan and a PR.
+  strategy, improving an existing forecaster or sizing rule). A new setting that tunes
+  such an enhancement is fine without asking. Per the default-value policy it ships on
+  (paper behavior included; real-money/live-execution switches stay off), and anything touching
+  the "Everything else" tier still needs a plan and a PR.
 - **Needs the operator's explicit OK first:** wholly new capabilities that don't extend something
   already there — a new signal module, strategy, Pilot, webapp screen, data source or ML model.
 - If a request looks like a wholly new capability, say that the freeze is on and ask before
@@ -403,10 +402,16 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   also update or clear that key's runtime-flags store override**, or the stored value silently wins
   (`PUT /automation/execution-mode` does this; see
   `docs/known_issues/runtime_flags_store_test_contamination_2026_10.md`).
-- **Default-value policy.** New admin/API write or execution capabilities ship active by default
-  rather than behind a fresh opt-in flag. New settings that change **trading behavior** (signals,
-  sizing, data sources, forecasting, execution) default to today's exact behavior (off/opt-in) — a
-  silent behavior change on `git pull` is a real risk for a live account.
+- **Default-value policy: features ship on (operator, 2026-11-21).** Every feature we build ships
+  enabled by default — no fresh default-off flag waiting for a flip. This includes paper-pipeline
+  trading behavior (signals, sizing, entry/exit rules, regime, forecasting). A tunable may still be
+  a setting, but its default is the working value, not "off". Exceptions, which stay off/opt-in and
+  need the operator's explicit OK to enable: anything that moves **real money** or touches live
+  Robinhood execution (`ROBINHOOD_EXECUTION_MODE`, `PAPER_TRADING`/`ADVISORY_ONLY`, notional caps,
+  queue mode), and credentials; and a setting the operator has explicitly decided to keep off
+  (recorded with a reason in its docs, e.g. `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`,
+  `PAPER_PIPELINE_MAX_RUNUP_20D`). Because a `git pull` now changes paper behavior, say in the PR which
+  defaults changed.
 
 ### Signals, validation and sizing
 - Scoring in `StrategyEngine.evaluate_security` is decoupled into `SignalModule`s under `signals/`,

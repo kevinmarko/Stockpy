@@ -289,11 +289,11 @@ class Settings(BaseSettings):
         ),
     )
     # 2026-11-20 (regime-adaptive plan, PR B): entry discipline + protective
-    # stop for the pipeline's own paper orders. All three default to today's
-    # exact behavior. execution/paper_entry_rules.py holds the logic; they
+    # stop for the pipeline's own paper orders. On by default since 2026-11-21
+    # (operator: features ship on). execution/paper_entry_rules.py holds the logic; they
     # change WHICH orders go, never their size.
     PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY: int = Field(
-        default=0,
+        default=3,
         ge=0,
         le=100,
         description=(
@@ -303,12 +303,12 @@ class Settings(BaseSettings):
             "Target descending, then a neutral daily hash -- never by signal score. If today's "
             "count can't be read from the paper ledger, no new entries that cycle "
             "(fail closed). A BUY the risk gate or broker rejects does not use up "
-            "the allowance. 0 (default) = unlimited, today's behavior. Never "
+            "the allowance. Default 3 (on since 2026-11-21); 0 = unlimited. Never "
             "applies to the Robinhood queue."
         ),
     )
     PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR: int = Field(
-        default=0,
+        default=2,
         ge=0,
         le=100,
         description=(
@@ -316,12 +316,12 @@ class Settings(BaseSettings):
             "dashboard sector after a new BUY (BUYs accepted earlier in the same "
             "cycle count). A missing or blank sector is its own 'UNKNOWN' bucket "
             "and is capped like any sector, never exempt. Open positions with no "
-            "dashboard row this cycle count as UNKNOWN. 0 (default) = off, today's "
-            "behavior. Never applies to the Robinhood queue."
+            "dashboard row this cycle count as UNKNOWN. Default 2 (on since 2026-11-21); 0 = off."
+            " Never applies to the Robinhood queue."
         ),
     )
     PAPER_PIPELINE_ATR_STOP_MULTIPLE: float = Field(
-        default=0.0,
+        default=2.5,
         ge=0.0,
         le=10.0,
         description=(
@@ -332,7 +332,7 @@ class Settings(BaseSettings):
             "current dashboard ATR. No usable ATR or price -> no stop for that "
             "symbol (a warning is logged; signal exits such as RISK REDUCE still "
             "apply, and win when both fire). Runs only in regular US hours, like "
-            "every pipeline paper order. 0 (default) = off, today's behavior."
+            "every pipeline paper order. Default 2.5 (on since 2026-11-21); 0 = off."
         ),
     )
     PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS: int = Field(
@@ -341,7 +341,7 @@ class Settings(BaseSettings):
         le=30,
         description=(
             "Paper ledger only, and consulted ONLY while PAPER_PIPELINE_ATR_STOP_MULTIPLE "
-            "> 0 (so the default changes nothing until the stop is turned on): after a "
+            "> 0 (it is by default): after a "
             "main_pipeline position is closed by the ATR stop (close_reason 'stop_atr') on "
             "US/Eastern day D, new BUYs of that symbol are withheld through day D + this "
             "many days, so a name whose row still says BUY is not re-bought the next "
@@ -350,8 +350,8 @@ class Settings(BaseSettings):
         ),
     )
     # 2026-11-20 (paper-losses write-up, Options 5 and 3): two more opt-in
-    # entry filters for the pipeline's own paper BUYs. Both default to today's
-    # exact behavior (off). execution/paper_entry_rules.py holds the logic;
+    # entry filters for the pipeline's own paper BUYs. Off by operator decision
+    # (2026-11-21), the named exception to features-ship-on. execution/paper_entry_rules.py holds the logic;
     # they change WHICH BUYs go, never a size, and never touch an exit.
     PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS: int = Field(
         default=0,
@@ -367,8 +367,8 @@ class Settings(BaseSettings):
             "(earnings_date_unavailable). A fresh fetch with no upcoming date (ETFs) "
             "is allowed. Needs FMP_EARNINGS_ENABLED (otherwise the table goes stale "
             "and every BUY is withheld). Exits always run. Not validated by any "
-            "replay; measured forward on the paper ledger. 0 (default) = off, "
-            "today's behavior. Never applies to the Robinhood queue."
+            "replay; measured forward on the paper ledger. 0 (default) = off: operator "
+            "decision 2026-11-21 (earnings-date errors; shadow-log first, then 5). Never applies to the Robinhood queue."
         ),
     )
     PAPER_PIPELINE_MAX_RUNUP_20D: float = Field(
@@ -382,7 +382,7 @@ class Settings(BaseSettings):
             "above this fraction (0.10 = +10%); a value equal to it passes. A "
             "missing, NaN, non-numeric or infinite ROC_20 withholds the BUY "
             "(runup_20d_unavailable), never read as 0. Exits always run. 0 "
-            "(default) = off, today's behavior. Never applies to the Robinhood queue."
+            "(default) = off: operator decision 2026-11-21 (neutral in the 9-variant replay). Never applies to the Robinhood queue."
         ),
     )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
@@ -1714,11 +1714,10 @@ class Settings(BaseSettings):
     # once at the source, so all four consumers of hmm_risk_on_probability
     # (the regime sizing multiplier, the RISK ON downgrade, the RECESSION
     # kill-switch agreement and the risk gate's hmm_regime BUY veto) switch
-    # together. Off by default (default-value policy: a new trading-behavior
-    # setting keeps today's exact behavior until the operator turns it on).
+    # together. On by default since 2026-11-21 (operator: features ship on).
     # The master flag is a DANGEROUS_KEYS member (settings_keysets.py).
     HMM_REGIME_CALIBRATION_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description=(
             "When True, the HMM risk-on probability every consumer reads "
             "(MacroEconomicDTO.hmm_risk_on_probability: the regime sizing multiplier, the "
@@ -1731,7 +1730,7 @@ class Settings(BaseSettings):
             "risk_on = 1 - (HMM_SIDEWAYS_RISK_WEIGHT * P(sideways) + P(bear)). Ambiguous "
             "labels (vol and VIX orderings disagree) give None: sizing goes to 0. The raw "
             "P(bull) is kept as raw_risk_on_probability and in "
-            "OUTPUT_DIR/hmm_regime_calibration.json. When False (default), today's raw "
+            "OUTPUT_DIR/hmm_regime_calibration.json. True by default since 2026-11-21. When False, the raw "
             "P(bull) is used unchanged and no file is written."
         ),
     )

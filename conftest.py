@@ -401,6 +401,32 @@ def _isolate_daemon_control_api_in_tests(monkeypatch):
     monkeypatch.setattr(_settings, "ORCHESTRATOR_API_PORT", 1)
 
 
+# Features that ship ON by default (operator, 2026-11-21) but change which paper
+# orders go or what HMM value every consumer reads. Most of the suite predates
+# them and pins exact order lists / raw P(bull) values, so tests start from the
+# features-off baseline. A test that exercises one of them sets it explicitly
+# (its own monkeypatch runs after this). The shipped defaults are pinned ON by
+# tests/test_paper_entry_rules.py and tests/test_hmm_regime_calibration.py, which
+# read ``Settings.model_fields`` directly.
+_FEATURES_OFF_BASELINE_FOR_TESTS = {
+    "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0,
+    "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": 0,
+    "PAPER_PIPELINE_ATR_STOP_MULTIPLE": 0.0,
+    "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": 0,
+    "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0,
+    "HMM_REGIME_CALIBRATION_ENABLED": False,
+}
+
+
+@pytest.fixture(autouse=True)
+def _features_off_baseline_in_tests(monkeypatch):
+    """Start every test with the default-on paper/HMM features switched off."""
+    from settings import settings as _settings
+
+    for _key, _value in _FEATURES_OFF_BASELINE_FOR_TESTS.items():
+        monkeypatch.setattr(_settings, _key, _value)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_runtime_flags_store_in_tests(monkeypatch, tmp_path_factory):
     """Point the runtime-flags store (and its sibling audit log) at a per-test

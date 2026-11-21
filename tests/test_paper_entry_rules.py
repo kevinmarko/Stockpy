@@ -737,14 +737,14 @@ def test_stop_close_reason_fits_the_store_pattern():
     assert PaperAccountStore._normalize_close_reason(STOP_ATR_CLOSE_REASON) == "stop_atr"
 
 
-def test_new_settings_default_to_today_and_need_typed_confirmation():
+def test_new_settings_default_on_and_need_typed_confirmation():
     from settings import Settings
     from settings_keysets import DANGEROUS_KEYS
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
-    assert fields["PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"].default == 0
-    assert fields["PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"].default == 0
-    assert fields["PAPER_PIPELINE_ATR_STOP_MULTIPLE"].default == 0.0
+    assert fields["PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"].default == 3
+    assert fields["PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"].default == 2
+    assert fields["PAPER_PIPELINE_ATR_STOP_MULTIPLE"].default == 2.5
     for key in ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
                 "PAPER_PIPELINE_ATR_STOP_MULTIPLE"):
         assert key in DANGEROUS_KEYS

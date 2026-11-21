@@ -79,7 +79,7 @@ The `confidence` field is repurposed as the Kelly scaling factor. Its value:
 
 ---
 
-## Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default off)
+## Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default on since 2026-11-21)
 
 The module itself is unchanged. It still passes through whatever
 `MacroEconomicDTO.hmm_risk_on_probability` holds. With the flag on, that value is the calibrated
