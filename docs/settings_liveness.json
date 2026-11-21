@@ -47,30 +47,37 @@
       "rules": []
     },
     {
+      "expr": "getattr(settings, name, None)",
+      "file": "api/pilots_api.py",
+      "line": 2062,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3327,
+      "line": 3357,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4569,
+      "line": 4599,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4674,
+      "line": 4704,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5526,
+      "line": 5556,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -152,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 400,
+  "files_scanned": 401,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -518,7 +525,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5099",
+        "site": "api/pilots_api.py:5129",
         "via": []
       },
       {
@@ -538,7 +545,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4321",
+        "site": "api/pilots_api.py:4351",
         "via": []
       }
     ],
@@ -576,7 +583,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:344",
+        "site": "api/pilots_api.py:345",
         "via": []
       },
       {
@@ -1290,7 +1297,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5050",
+        "site": "api/pilots_api.py:5080",
         "via": []
       }
     ],
@@ -1301,7 +1308,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5049",
+        "site": "api/pilots_api.py:5079",
         "via": []
       }
     ],
@@ -1347,7 +1354,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5170",
+        "site": "api/pilots_api.py:5200",
         "via": []
       }
     ],
@@ -1382,7 +1389,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:638",
+        "site": "api/pilots_api.py:639",
         "via": []
       }
     ],
@@ -2519,7 +2526,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:633",
+        "site": "api/pilots_api.py:634",
         "via": []
       },
       {
