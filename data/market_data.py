@@ -79,22 +79,31 @@ class Quote:
     ask:
         Best ask price; ``float('nan')`` when unavailable.
     timestamp:
-        UTC-aware datetime of the quote.
+        UTC-aware datetime of the quote, or ``None`` when the provider gave no
+        usable quote time (an FMP ``/quote`` row with no, or an unparseable,
+        ``timestamp``). ``None`` means "age unknown" -- it is never replaced by
+        the fetch time, which would make a quote of unknown age read as fresh
+        (CONSTRAINT #4). Freshness checks must treat ``None`` as not current.
     is_stale:
         True when the quote is delayed (yfinance always), market is closed, or
         the timestamp is older than the configured TTL threshold.
     source:
         Provider name string for dashboard/Sheet attribution ("fmp",
         "yfinance").
+    timestamp_unavailable_reason:
+        Why ``timestamp`` is ``None`` (e.g. ``"FMP quote has no timestamp
+        field"``); ``None`` whenever ``timestamp`` is set. ``is_stale`` is NOT
+        forced by an unknown age: it stays the provider's delayed-feed flag.
     """
 
     symbol: str
     price: float
     bid: float
     ask: float
-    timestamp: datetime
+    timestamp: Optional[datetime]
     is_stale: bool
     source: str
+    timestamp_unavailable_reason: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -732,24 +741,36 @@ def _fmp_first_row(payload: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _fmp_quote_timestamp_to_datetime(ts_raw: Any) -> datetime:
-    """Convert FMP's ``/quote`` ``timestamp`` field (Unix epoch seconds) to a
-    UTC-AWARE ``datetime`` — matching the ``Quote`` dataclass's own
-    documented contract ("timestamp: UTC-aware datetime of the quote") and
-    the yfinance provider's convention (``YFinanceProvider`` uses
-    ``datetime.now(timezone.utc)``, tz-aware since ``fast_info`` exposes no
-    usable timestamp). Falls back to "now" (UTC-aware) when the field is
-    missing or unparsable — an approximate-but-honestly-aware timestamp beats
-    raising over a field whose presence FMP does not guarantee for every
-    account tier, and beats silently emitting a naive datetime that breaks
-    every downstream ``(now - timestamp).total_seconds()`` staleness check.
+def parse_fmp_quote_timestamp(ts_raw: Any) -> Tuple[Optional[datetime], Optional[str]]:
+    """Parse FMP's ``/quote`` ``timestamp`` field (Unix epoch seconds).
+
+    Returns ``(utc_aware_datetime, None)`` for a usable value, else
+    ``(None, reason)``: the field is missing, not a number, non-finite
+    (``NaN``/``inf``) or outside the range a ``datetime`` can hold. The fetch
+    time is never substituted -- a quote of unknown age must not read as fresh
+    to the paper-fill stale-quote check (``execution/fmp_paper_broker.py``),
+    paper marking (``pilots/price_provider.get_latest_prices``) or the
+    latency tracker (CONSTRAINT #4; see
+    ``docs/known_issues/fmp_quote_frozen_paper_close_rejected_2026_11_16.md``).
+    A parsed value is returned as-is, whatever its age. Never raises.
+
+    Replaces ``_fmp_quote_timestamp_to_datetime`` (removed 2026-11-21), which
+    fell back to the fetch time.
     """
-    if ts_raw is not None:
-        try:
-            return datetime.fromtimestamp(float(ts_raw), tz=timezone.utc)
-        except Exception:
-            pass
-    return datetime.now(timezone.utc)
+    if ts_raw is None:
+        return None, "FMP quote has no timestamp field"
+    if isinstance(ts_raw, bool):
+        return None, f"FMP quote timestamp is not a number ({ts_raw!r})"
+    try:
+        ts_f = float(ts_raw)
+    except (TypeError, ValueError):
+        return None, f"FMP quote timestamp is not a number ({str(ts_raw)[:40]!r})"
+    if not math.isfinite(ts_f):
+        return None, f"FMP quote timestamp is not finite ({ts_f!r})"
+    try:
+        return datetime.fromtimestamp(ts_f, tz=timezone.utc), None
+    except (OverflowError, OSError, ValueError):
+        return None, f"FMP quote timestamp is out of range ({ts_f!r})"
 
 
 def _fmp_bars_payload_to_df(payload: Any) -> Optional[pd.DataFrame]:
@@ -958,7 +979,9 @@ class FMPProvider(MarketDataProvider):
                     f"FMP quote payload for {symbol} has no 'price' field"
                 )
 
-            timestamp = _fmp_quote_timestamp_to_datetime(row.get("timestamp"))
+            timestamp, ts_reason = parse_fmp_quote_timestamp(row.get("timestamp"))
+            if timestamp is None:
+                logger.debug("FMPProvider: %s quote age unknown: %s", symbol, ts_reason)
 
             return Quote(
                 symbol=symbol.upper(),
@@ -968,6 +991,7 @@ class FMPProvider(MarketDataProvider):
                 timestamp=timestamp,
                 is_stale=not self.IS_REALTIME,
                 source=self.SOURCE,
+                timestamp_unavailable_reason=ts_reason,
             )
         except MarketDataError:
             raise
@@ -1052,7 +1076,7 @@ class FMPProvider(MarketDataProvider):
                     price_f = float(price)
                 except (TypeError, ValueError):
                     continue
-                timestamp = _fmp_quote_timestamp_to_datetime(row.get("timestamp"))
+                timestamp, ts_reason = parse_fmp_quote_timestamp(row.get("timestamp"))
                 out[sym] = Quote(
                     symbol=sym,
                     price=price_f,
@@ -1061,6 +1085,7 @@ class FMPProvider(MarketDataProvider):
                     timestamp=timestamp,
                     is_stale=not self.IS_REALTIME,
                     source=self.SOURCE,
+                    timestamp_unavailable_reason=ts_reason,
                 )
         except Exception as exc:  # noqa: BLE001 -- dead-letter the whole batch, CONSTRAINT #6
             if fmp_client.is_endpoint_out_of_plan("batch-quote"):
