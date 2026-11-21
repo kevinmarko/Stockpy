@@ -115,7 +115,15 @@ export function StrategyMatrix({ embedded = false }: { embedded?: boolean } = {}
         </div>
         {loading && !data && <Loading lines={4} />}
         {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-        {!loading && !error && data && (
+        {/* Gated on `data`, NOT `!loading`: every reload() (the post-Save
+            refresh and each auto-poll tick) flips `loading` back to true while
+            `data` still holds the last good matrix. Gating on `!loading`
+            unmounted every card -- including the "restart to apply" notice --
+            for the whole refetch, with nothing in their place (the skeleton
+            only shows when there is no data), then remounted fresh DOM nodes.
+            Keep the last good matrix on screen while refreshing; `useApi`
+            clears `data` on a hard error, so the error branch is unaffected. */}
+        {!error && data && (
           <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>
             <div key="meta-label">
               <div style={{ height: "100%" }}>
