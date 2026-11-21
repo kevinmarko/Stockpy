@@ -408,9 +408,7 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   a setting, but its default is the working value, not "off". Exceptions, which stay off/opt-in and
   need the operator's explicit OK to enable: anything that moves **real money** or touches live
   Robinhood execution (`ROBINHOOD_EXECUTION_MODE`, `PAPER_TRADING`/`ADVISORY_ONLY`, notional caps,
-  queue mode), and credentials; and a setting the operator has explicitly decided to keep off
-  (recorded with a reason in its docs, e.g. `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS`,
-  `PAPER_PIPELINE_MAX_RUNUP_20D`). Because a `git pull` now changes paper behavior, say in the PR which
+  queue mode), and credentials. Because a `git pull` now changes paper behavior, say in the PR which
   defaults changed.
 
 ### Signals, validation and sizing

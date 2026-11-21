@@ -1,8 +1,8 @@
 # Regime-adaptive paper strategy: operator flip note (2026-11-20)
 
 **Update 2026-11-21:** everything below is now ON by default (operator: features ship on): entry cap 3,
-sector cap 2, 2.5 x ATR stop and calibration. The earnings blackout and the 20-day run-up filter
-stay 0 (off) by operator decision 2026-11-21 (see `docs/signals/regime_multiplier.md`). The "Recommended order" below is kept for history; "Rollback" still applies
+sector cap 2, 2.5 x ATR stop and calibration, plus the earnings blackout (5 days) and the 20-day
+run-up filter (0.10). The "Recommended order" below is kept for history; "Rollback" still applies
 (set a value to 0 / false in the settings screen or runtime-flags store). The numbers are
 backtest measurements (point-in-time replay, 2007-2026, today's 101-name S&P 500 slice, so
 absolute results are survivorship-inflated); they are not a forecast and not a promise of profit.

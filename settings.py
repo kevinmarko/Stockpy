@@ -350,11 +350,11 @@ class Settings(BaseSettings):
         ),
     )
     # 2026-11-20 (paper-losses write-up, Options 5 and 3): two more opt-in
-    # entry filters for the pipeline's own paper BUYs. Off by operator decision
-    # (2026-11-21), the named exception to features-ship-on. execution/paper_entry_rules.py holds the logic;
+    # entry filters for the pipeline's own paper BUYs. On by default since
+    # 2026-11-21 (operator: features ship on). execution/paper_entry_rules.py holds the logic;
     # they change WHICH BUYs go, never a size, and never touch an exit.
     PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS: int = Field(
-        default=0,
+        default=5,
         ge=0,
         le=30,
         description=(
@@ -367,12 +367,12 @@ class Settings(BaseSettings):
             "(earnings_date_unavailable). A fresh fetch with no upcoming date (ETFs) "
             "is allowed. Needs FMP_EARNINGS_ENABLED (otherwise the table goes stale "
             "and every BUY is withheld). Exits always run. Not validated by any "
-            "replay; measured forward on the paper ledger. 0 (default) = off: operator "
-            "decision 2026-11-21 (earnings-date errors; shadow-log first, then 5). Never applies to the Robinhood queue."
+            "replay; measured forward on the paper ledger. Default 5 (operator, "
+            "2026-11-21: features ship on); 0 = off. Never applies to the Robinhood queue."
         ),
     )
     PAPER_PIPELINE_MAX_RUNUP_20D: float = Field(
-        default=0.0,
+        default=0.10,
         ge=0.0,
         le=2.0,
         allow_inf_nan=False,
@@ -381,8 +381,8 @@ class Settings(BaseSettings):
             "dashboard's 20-day run-up ROC_20 (Close[t-1] / Close[t-21] - 1) is "
             "above this fraction (0.10 = +10%); a value equal to it passes. A "
             "missing, NaN, non-numeric or infinite ROC_20 withholds the BUY "
-            "(runup_20d_unavailable), never read as 0. Exits always run. 0 "
-            "(default) = off: operator decision 2026-11-21 (neutral in the 9-variant replay). Never applies to the Robinhood queue."
+            "(runup_20d_unavailable), never read as 0. Exits always run. Default "
+            "0.10 (the replay's convention; on since 2026-11-21); 0 = off. Never applies to the Robinhood queue."
         ),
     )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(

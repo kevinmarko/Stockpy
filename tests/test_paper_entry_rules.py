@@ -1067,15 +1067,15 @@ def test_new_filters_off_submit_exactly_the_old_order_list(monkeypatch, queue):
 # 2. defaults, bounds and registration
 # ---------------------------------------------------------------------------
 
-def test_filter_settings_default_off_bounded_and_need_typed_confirmation():
+def test_filter_settings_default_on_bounded_and_need_typed_confirmation():
     from pydantic import ValidationError
 
     from settings import Settings
     from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
-    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 0
-    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.0
+    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 5
+    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.10
     for key in ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D"):
         assert key in DANGEROUS_KEYS
         assert SAFETY_CRITICAL_KEY_REASONS[key]
