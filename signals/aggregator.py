@@ -520,7 +520,17 @@ class SignalAggregator:
 
     def __init__(self, registry: SignalRegistry, weights: Dict[str, float] = None):
         self.registry = registry
+        # weights=None (every production caller): effective weights come from
+        # the one resolver, signals.dynamic_weights.resolve_effective_weights()
+        # -- regime-resolved SIGNAL_WEIGHTS, times the dynamic multipliers only
+        # when DYNAMIC_SIGNAL_WEIGHTS_MODE == "on" (off/shadow: unchanged).
+        # Explicit weights (unit tests) keep the plain regime resolution.
+        self._explicit_weights = weights is not None
         self.weights = weights if weights is not None else settings.SIGNAL_WEIGHTS
+        # The exact weights the most recent aggregate()/aggregate_vectorized()
+        # call applied (StrategyEngine's Score_Components and the snapshot's
+        # signal_weights_used read these, never a settings re-read).
+        self.last_effective_weights: Optional[Dict[str, float]] = None
         # Non-finite guard bookkeeping for the most recent aggregate() /
         # aggregate_vectorized() call: ticker -> names of the modules whose
         # contribution was excluded as non-finite. Empty when none were.
@@ -534,6 +544,28 @@ class SignalAggregator:
             validate_signal_weight_config(self.weights, settings.REGIME_SIGNAL_WEIGHTS)
         except Exception as exc:  # pragma: no cover — defensive; validator itself never raises
             logger.warning("SignalAggregator: signal weight config validation failed: %s", exc)
+
+    def _resolve_weights(self, market_regime: Any) -> Dict[str, float]:
+        """Effective weights for this call (and record them).
+
+        Explicit weights: ``resolve_regime_weights`` exactly as before.
+        Otherwise the dynamic-weights resolver over ``self.weights``; in
+        ``off``/``shadow`` that returns the same regime-resolved dict. A
+        resolver failure falls back to the plain regime resolution
+        (CONSTRAINT #6), never to unweighted scoring.
+        """
+        if self._explicit_weights:
+            weights = resolve_regime_weights(market_regime, settings.REGIME_SIGNAL_WEIGHTS, self.weights)
+        else:
+            try:
+                from signals.dynamic_weights import resolve_effective_weights  # noqa: PLC0415
+
+                weights, _info = resolve_effective_weights(market_regime, base_weights=self.weights)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("SignalAggregator: dynamic weight resolver failed (%s); regime weights used", exc)
+                weights = resolve_regime_weights(market_regime, settings.REGIME_SIGNAL_WEIGHTS, self.weights)
+        self.last_effective_weights = dict(weights)
+        return weights
 
     def aggregate(
         self, row: pd.Series, context: SignalContext
@@ -574,11 +606,7 @@ class SignalAggregator:
         # Tier 2.1: resolve effective weights for the current macro regime.
         # Falls back to self.weights when REGIME_SIGNAL_WEIGHTS is empty (default).
         market_regime = getattr(context.macro, "market_regime", "")
-        effective_weights = resolve_regime_weights(
-            market_regime,
-            settings.REGIME_SIGNAL_WEIGHTS,
-            self.weights,
-        )
+        effective_weights = self._resolve_weights(market_regime)
 
         outputs = self.registry.compute_all(row, context)
 
@@ -775,11 +803,7 @@ class SignalAggregator:
             Dict mapping ticker string to the standard 6-tuple returned by aggregate().
         """
         market_regime = getattr(context.macro, "market_regime", "")
-        effective_weights = resolve_regime_weights(
-            market_regime,
-            settings.REGIME_SIGNAL_WEIGHTS,
-            self.weights,
-        )
+        effective_weights = self._resolve_weights(market_regime)
 
         outputs = self.registry.compute_all_vectorized(universe_df, context)
         meta_registry = _get_meta_registry()

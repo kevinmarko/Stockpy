@@ -925,6 +925,11 @@ ORCHESTRATOR_ONLY_TOP_LEVEL_FIELDS: set[str] = {
     # Signal modules with live weight that are not deployable / unknown / never
     # validated -- shared/live_weight_deployability.py (observability only).
     "live_weight_deployability",
+    # The weights the cycle's scores were aggregated with, and the dynamic
+    # signal-weight decision block -- StrategyEvalStep via
+    # signals/dynamic_weights.py (plan .claude/dynamic_signal_weights_implementation_plan.md).
+    "signal_weights_used",
+    "dynamic_signal_weights",
 }
 
 

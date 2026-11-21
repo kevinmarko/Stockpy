@@ -371,7 +371,8 @@ class StrategyEngine:
                           robinhood_position: Optional[RobinhoodPositionDTO] = None,
                           context_extras: Optional[Dict[str, Any]] = None,
                           precomputed_signal_tuple: Optional[tuple] = None,
-                          forecast_is_fallback: Optional[bool] = None) -> Dict[str, Any]:
+                          forecast_is_fallback: Optional[bool] = None,
+                          signal_weights: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
         """
         Executes multi-phase quantitative scoring across the security.
         Synthesizes technical, fundamental, macro, and volatility factors to produce
@@ -439,14 +440,21 @@ class StrategyEngine:
                     setattr(context, _field_name, _value)
 
         # 2. Run weighted aggregation
+        # The weights the score was ACTUALLY aggregated with (Score_Components
+        # below must use them, not a settings re-read): the batch aggregator's
+        # (passed by StrategyEvalStep with its precomputed tuple) or this
+        # call's own aggregator's.
+        _applied_weights: Optional[Dict[str, float]] = None
         if precomputed_signal_tuple is not None:
             final_score_raw, score_log, warnings, details, outputs, meta_label_composite = precomputed_signal_tuple
+            _applied_weights = signal_weights
         else:
             aggregator = SignalAggregator(global_registry)
             # aggregate() returns a 6-tuple; the 6th element (meta_label_composite)
             # is a Stage 4 placeholder — geometric mean of active modules'
             # meta_label_proba values, always 1.0 until real meta-labels are wired.
             final_score_raw, score_log, warnings, details, outputs, meta_label_composite = aggregator.aggregate(row, context)
+            _applied_weights = aggregator.last_effective_weights
             
         final_score = int(round(final_score_raw))
 
@@ -459,11 +467,13 @@ class StrategyEngine:
         # this stays additive to the aggregator's public contract.
         # NaN/None-score modules are skipped (never fabricated contributions).
         # ---------------------------------------------------------------------
-        from signals.aggregator import resolve_regime_weights as _resolve_regime_weights
-        _market_regime = getattr(macro, "market_regime", "")
-        _effective_weights = _resolve_regime_weights(
-            _market_regime, settings.REGIME_SIGNAL_WEIGHTS, settings.SIGNAL_WEIGHTS,
-        )
+        if _applied_weights is not None:
+            _effective_weights = _applied_weights
+        else:
+            # No record of the applied weights (a caller-supplied tuple without
+            # signal_weights): the one resolver, exactly as the aggregator does.
+            from signals.dynamic_weights import resolve_effective_weights as _resolve_effective_weights
+            _effective_weights, _ = _resolve_effective_weights(getattr(macro, "market_regime", ""))
         score_components: Dict[str, float] = {}
         for _name, _output in outputs.items():
             if _name in settings.DISABLED_SIGNAL_MODULES:
