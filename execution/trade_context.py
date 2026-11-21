@@ -220,11 +220,22 @@ def macro_inputs_snapshot(macro_dto: Any) -> Optional[Dict[str, Any]]:
         built = _safe_attr(macro_dto, "date")
         try:
             out["dto_built_at"] = built.isoformat() if built is not None else None
+            # MacroEconomicDTO.date defaults to a naive datetime.now() (machine
+            # local time); say so rather than guess a zone.
+            out["dto_built_at_is_naive"] = (built.tzinfo is None) if built is not None else None
         except Exception:  # noqa: BLE001
             out["dto_built_at"] = None
+            out["dto_built_at_is_naive"] = None
         out["kill_switch"] = _bool_or_none(_safe_attr(macro_dto, "killSwitch"))
         out["market_regime"] = _str_or_none(_safe_attr(macro_dto, "market_regime"), 50)
-        complete = all(out[k] is not None for k in _MACRO_CORE_KEYS) and out["kill_switch"] is not None
+        # "ok" only when the core readings are measured: finite AND the DTO
+        # says no placeholder was substituted (a FRED-outage fallback is
+        # finite but fabricated; unknown provenance is not "ok" either).
+        complete = (
+            all(out[k] is not None for k in _MACRO_CORE_KEYS)
+            and out["kill_switch"] is not None
+            and out["data_unavailable"] is False
+        )
         out["macro_inputs_status"] = "ok" if complete else "partial"
         return out
     except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order
