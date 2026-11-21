@@ -322,6 +322,15 @@ def daily_ic_series(
         return empty, empty
     S = scores.loc[dates].astype(float)
     F = fwd.reindex(index=dates, columns=S.columns)
+    return _rank_ic_rows(S, F, min_cross_section), pd.Series(1.0, index=dates)
+
+
+def _rank_ic_rows(S: pd.DataFrame, F: pd.DataFrame, min_cross_section: int = MIN_CROSS_SECTION) -> pd.Series:
+    """Per-row Spearman rank IC of scores ``S`` against forward returns ``F``
+    (same index and columns). NaN where the row is undefined: fewer than
+    ``min_cross_section`` paired names, or a ~constant score/return
+    cross-section. The one definition shared by :func:`daily_ic_series` (live)
+    and the point-in-time replay (``validation/dynamic_weights_replay.py``)."""
     mask = S.notna() & F.notna()
     Sv = S.where(mask)
     Fv = F.where(mask)
@@ -338,7 +347,7 @@ def daily_ic_series(
     with np.errstate(invalid="ignore", divide="ignore"):
         ic = num / den
     ic = ic.where(defined & (den > 1e-12))
-    return ic.astype(float), pd.Series(1.0, index=dates)
+    return ic.astype(float)
 
 
 def module_ic_stats(
@@ -388,11 +397,7 @@ def module_ic_stats(
         panel = pd.DataFrame(columns=["trading_date", "symbol", "module", "raw_score"])
     present = [str(m) for m in panel["module"].dropna().unique()] if not panel.empty else []
     wanted = list(modules) if modules is not None else present
-    base = {
-        "mean_ic": None, "t_nw": None, "se_nw": None, "t_naive": None,
-        "n_days": None, "n_eff": None, "n_matured_days": None, "n_undefined_days": None,
-        "horizon_days": horizon, "window_days": window,
-    }
+    base = _base_ic_record(horizon, window)
     _raw = _normalize_closes(closes)
     if as_of is not None and not _raw.empty:
         _raw = _raw.loc[_raw.index <= pd.Timestamp(as_of).normalize()]
@@ -416,29 +421,43 @@ def module_ic_stats(
                 rec.update(status="immature", n_days=0, n_eff=0.0, n_matured_days=0, n_undefined_days=0)
             out[module] = rec
             continue
-        ic = ic.sort_index()
-        n_matured = int(len(ic))
-        # The window counts DEFINED days (an undefined day carries no
-        # evidence), so n_eff can reach window / horizon.
-        valid = ic.dropna().iloc[-window:]
-        n_days = int(len(valid))
-        rec["n_matured_days"] = n_matured
-        rec["n_undefined_days"] = int(ic.isna().sum())
-        rec["n_days"] = n_days
-        rec["n_eff"] = n_days / float(horizon)
-        if n_days == 0:
-            rec["status"] = "undefined"
-            out[module] = rec
-            continue
-        values = valid.to_numpy(dtype=float)
-        rec["mean_ic"] = float(values.mean())
-        t_nw, se_nw = newey_west_t(values, horizon - 1)
-        rec["t_nw"] = t_nw
-        rec["se_nw"] = se_nw
-        rec["t_naive"] = naive_t(values)
-        rec["status"] = "immature" if rec["n_eff"] < MIN_N_EFF else "ok"
-        out[module] = rec
+        out[module] = _fill_ic_record(rec, ic.sort_index(), window, horizon)
     return out
+
+
+def _fill_ic_record(rec: Dict[str, Any], ic: pd.Series, window: int, horizon: int) -> Dict[str, Any]:
+    """Fill ``rec`` (a :func:`module_ic_stats` base record) from a non-empty,
+    date-sorted series of matured daily ICs (NaN = undefined day). Shared by
+    the live stats and the point-in-time replay."""
+    n_matured = int(len(ic))
+    # The window counts DEFINED days (an undefined day carries no
+    # evidence), so n_eff can reach window / horizon.
+    valid = ic.dropna().iloc[-window:]
+    n_days = int(len(valid))
+    rec["n_matured_days"] = n_matured
+    rec["n_undefined_days"] = int(ic.isna().sum())
+    rec["n_days"] = n_days
+    rec["n_eff"] = n_days / float(horizon)
+    if n_days == 0:
+        rec["status"] = "undefined"
+        return rec
+    values = valid.to_numpy(dtype=float)
+    rec["mean_ic"] = float(values.mean())
+    t_nw, se_nw = newey_west_t(values, horizon - 1)
+    rec["t_nw"] = t_nw
+    rec["se_nw"] = se_nw
+    rec["t_naive"] = naive_t(values)
+    rec["status"] = "immature" if rec["n_eff"] < MIN_N_EFF else "ok"
+    return rec
+
+
+def _base_ic_record(horizon: int, window: int) -> Dict[str, Any]:
+    """The empty :func:`module_ic_stats` record (every unmeasured number None)."""
+    return {
+        "mean_ic": None, "t_nw": None, "se_nw": None, "t_naive": None,
+        "n_days": None, "n_eff": None, "n_matured_days": None, "n_undefined_days": None,
+        "horizon_days": int(horizon), "window_days": int(window),
+    }
 
 
 # ---------------------------------------------------------------------------
