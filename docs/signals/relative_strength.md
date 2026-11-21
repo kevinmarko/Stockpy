@@ -90,9 +90,9 @@ longer SPY period: a 63-bar stock up 5% against SPY up 35% over two years (3% ov
 
 ---
 
-## Composite ablation (`signal_replay_weighting_ablate_xsec*`, 2026-11-21, real run pending)
+## Composite ablation (`signal_replay_weighting_ablate_xsec*`, 2026-11-21)
 
-This module's weight inside the live composite is under a 20-year point-in-time ablation test, run because it carries the live entry-score inversion ([`score_rewards_extension_2026_11.md`](../known_issues/score_rewards_extension_2026_11.md), "20-year module-ablation replay"). The standalone gate below tests the module's own rule, not its weighted contribution to the composite. Results go here and in `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+This module's weight inside the live composite is under a 20-year point-in-time ablation test, run because it carries the live entry-score inversion ([`score_rewards_extension_2026_11.md`](../known_issues/score_rewards_extension_2026_11.md), "20-year module-ablation replay"). The standalone gate below tests the module's own rule, not its weighted contribution to the composite. **Result** (5,003 days, 2007–2026, coverage 100%): removing this module together with `cross_sectional_momentum` makes the composite significantly worse: −1.16%/yr net, 95% CI [−2.30%, −0.07%]. The weight stays. Full table: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 ## Backtest Validation (`relative_strength_xsec`, 2026-07 / 2026-08)
 

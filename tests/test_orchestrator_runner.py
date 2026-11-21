@@ -338,3 +338,55 @@ def test_compute_stage_status_follows_the_handles_own_log(monkeypatch, runner):
     # No orchestrator markers present → first stage is "pending" / others too.
     for v in status.values():
         assert v in {"idle", "pending"}
+
+
+# ---------------------------------------------------------------------------
+# Child reaping (docs/known_issues/gui_job_children_unreaped_until_polled_2026_11.md)
+# ---------------------------------------------------------------------------
+
+def test_subprocess_handle_reaps_its_child_without_being_polled(runner):
+    import os
+    import subprocess
+
+    popen = subprocess.Popen([sys.executable, "-c", "pass"])
+    handle = runner.RunHandle(pid=popen.pid, started_at=time.time(), dry_run=False,
+                              refresh_account=False, _popen=popen)
+    deadline = time.time() + 10
+    while popen.returncode is None and time.time() < deadline:  # attribute only: never calls poll()
+        time.sleep(0.02)
+    assert popen.returncode == 0
+    with pytest.raises(ChildProcessError):  # already reaped: no <defunct> entry left
+        os.waitpid(popen.pid, os.WNOHANG)
+    assert handle.is_running() is False and handle.returncode() == 0
+
+
+def test_no_reaper_for_daemon_or_popen_less_handles(monkeypatch, runner):
+    started = []
+    monkeypatch.setattr(runner.threading, "Thread",
+                        lambda *a, **k: started.append(k) or SimpleNamespace(start=lambda: None))
+    runner.RunHandle(pid=0, started_at=0.0, dry_run=False, refresh_account=False,
+                     backend="daemon", daemon_run_id="r1")
+    runner.RunHandle(pid=123, started_at=0.0, dry_run=False, refresh_account=False)
+    assert started == []
+    # a test double is never waited on (its wait() need not block like a real child's)
+    runner.RunHandle(pid=5, started_at=0.0, dry_run=False, refresh_account=False,
+                     _popen=SimpleNamespace(pid=5, wait=lambda: 0))
+    assert started == []
+
+    import subprocess
+
+    real = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        runner.RunHandle(pid=real.pid, started_at=0.0, dry_run=False, refresh_account=False, _popen=real)
+        assert len(started) == 1 and started[0]["daemon"] is True
+    finally:
+        real.wait()
+
+
+def test_reaper_tolerates_doubles_without_wait_or_failing_wait(runner):
+    runner._reap_on_exit(SimpleNamespace(pid=1))  # no wait(): left alone
+
+    def boom():
+        raise OSError("gone")
+
+    runner._reap_on_exit(SimpleNamespace(pid=2, wait=boom))  # never raises

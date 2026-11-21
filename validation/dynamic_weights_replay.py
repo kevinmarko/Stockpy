@@ -223,6 +223,13 @@ def build_dynamic_schedule(
         if not pd.DatetimeIndex(f.index).equals(all_dates):
             raise ValueError(f"build_dynamic_schedule: module {m!r} frame index differs from the panel's")
     all_norm = all_dates.normalize()
+    # Dates are compared normalized below; the per-date recomputation this
+    # replaced sliced raw labels, which only agrees for midnight daily dates.
+    if not all_norm.equals(all_dates) or getattr(all_dates, "tz", None) is not None:
+        raise ValueError("build_dynamic_schedule: panel dates must be tz-naive midnight dates")
+    _cidx = pd.DatetimeIndex(pd.to_datetime(closes.index)) if len(closes.index) else pd.DatetimeIndex([])
+    if getattr(_cidx, "tz", None) is not None or not _cidx.normalize().equals(_cidx):
+        raise ValueError("build_dynamic_schedule: closes index must be tz-naive midnight dates")
     if dates is None:
         dates = all_dates
     pos = {d: i for i, d in enumerate(all_dates)}

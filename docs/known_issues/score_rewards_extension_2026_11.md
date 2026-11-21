@@ -1,6 +1,6 @@
 # Entry score rewards extension: which signal modules drive the inversion (2026-11)
 
-**Status: diagnosed 2026-11-21; no code change.** The inversion comes mostly from two signal
+**Status: diagnosed 2026-11-21; a 20-year ablation replay (same day) keeps both modules. No weight change.** The inversion comes mostly from two signal
 modules, `cross_sectional_momentum` and `relative_strength`. The data does not support a new
 extension-aware penalty: in-sample, simply turning the two modules off does at least as well as
 every penalty variant tried, and the operator can already do that with
@@ -201,7 +201,7 @@ passes and its live IC is still immature. The smoothed multiplier starts from 1.
 the way toward the raw value each trading day. How it works and its scope limits:
 `docs/signals/README.md` ("Dynamic signal weighting"). Flip and rollback: `docs/RUNBOOK.md` §3.20.
 
-## Follow-up: 20-year module-ablation replay (2026-11-21, real run pending)
+## Follow-up: 20-year module-ablation replay (2026-11-21): keep both modules
 
 The case for removing `cross_sectional_momentum` above rests on 2 months and 2 entry days. Before
 any live weight changes, the composite is tested point in time with the module removed. Three
@@ -232,6 +232,25 @@ Command (needs `FMP_API_KEY`, about an hour, run alone):
 ```
 python -m scripts.refresh_validations --strategies signal_replay_weighting_family,signal_replay_weighting_static,signal_replay_weighting_ablate_xsec,signal_replay_weighting_ablate_xsec_rs,signal_replay_weighting_half_xsec --start 2005-01-01 --workers 1 --json
 ```
+
+**Result.** Run on 2026-11-21, 16:55–17:10 ET, on the operator's machine with real FMP bars. Coverage 100% on every entry; n = 5,003 days, 2007-01-04..2026-11-20; 100 names. It is the first run on the precomputed-IC schedule (#1271). It took 15 minutes, against more than an hour for the weighting entries before. `static` and `dynamic_ic` reproduce run 2 exactly (Sharpe 0.863 / 0.864; dynamic − static +0.06%/yr, CI [−0.41%, +0.54%]), which is the end-to-end check of that rewrite.
+
+| Trial (vs static) | Mean diff, net, /yr | 95% CI, /yr | Sharpe (net) | MaxDD | Own gate |
+|---|---|---|---|---|---|
+| `ablate_xsec` (`cross_sectional_momentum` 0) | −0.84% | [−1.62%, −0.04%] | 0.839 | 16.4% | pass |
+| `ablate_xsec_rs` (+ `relative_strength` 0) | −1.16% | [−2.30%, −0.07%] | 0.860 | 15.8% | pass |
+| `half_xsec` (`cross_sectional_momentum` × 0.5) | −0.35% | [−0.88%, +0.20%] | 0.860 | 16.0% | pass |
+| static (reference) | — | — | 0.863 | 15.9% | pass |
+
+By the rule above, **neither module is removed or halved**. Over 20 years, point in time, the composite does significantly *better* with `cross_sectional_momentum`, and better still with `relative_strength` as well. The 2-month inversion in the trades and BUY candidates above is therefore best read as a regime effect: a momentum reversal in semiconductors and energy. It does not show a broken signal.
+
+What still limits the damage is the entry and exit discipline that has shipped on since #1249:
+- the daily entry cap;
+- the sector cap;
+- the 2.5× ATR stop;
+- the 20-day run-up filter. On the operator's machine `.env` sets it to 0, which turns it off.
+
+Re-run this analysis when the freeze reaches 50 closed trades from more than a handful of entry days.
 
 ## How to reproduce
 

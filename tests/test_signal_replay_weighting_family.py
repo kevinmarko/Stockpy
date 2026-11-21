@@ -529,3 +529,15 @@ def test_misaligned_module_frame_fails_closed():
     module_raw = dict(module_raw, junk=module_raw["junk"].iloc[:100])
     with pytest.raises(ValueError, match="frame index differs"):
         dwr.build_dynamic_schedule(module_raw, closes, base, horizon=10, window=60)
+
+
+@pytest.mark.parametrize("which", ["closes", "panel"])
+def test_intraday_timestamps_fail_closed(which):
+    module_raw, closes, base = _synthetic_module_panel(n_dates=120)
+    if which == "closes":
+        closes = closes.copy()
+        closes.index = closes.index + pd.Timedelta(hours=16)
+    else:
+        module_raw = {m: f.set_axis(f.index + pd.Timedelta(hours=16)) for m, f in module_raw.items()}
+    with pytest.raises(ValueError, match="midnight dates"):
+        dwr.build_dynamic_schedule(module_raw, closes, base, horizon=10, window=60)

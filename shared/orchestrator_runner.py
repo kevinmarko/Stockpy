@@ -42,6 +42,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -193,6 +194,20 @@ class RunHandle:
     daemon_run_id: Optional[str] = None
     _popen: Optional[subprocess.Popen] = field(default=None, repr=False)
 
+    def __post_init__(self) -> None:
+        # Reap the child as soon as it exits. Otherwise it is only reaped when
+        # something polls this handle (the API's job status/list), and with no
+        # webapp open a finished job stays <defunct> -- alive to every pid-based
+        # check (kill -0, _pid_alive, pgrep).
+        # docs/known_issues/gui_job_children_unreaped_until_polled_2026_11.md
+        # Real OS children only (the class captured at import, so a test's
+        # monkeypatched Popen double is never waited on).
+        if self.backend == "subprocess" and isinstance(self._popen, _REAL_POPEN):
+            threading.Thread(
+                target=_reap_on_exit, args=(self._popen,),
+                name=f"reap-{self.pid}", daemon=True,
+            ).start()
+
     def is_running(self) -> bool:
         """True while the run has not yet finished."""
         if self.backend == "daemon":
@@ -226,6 +241,24 @@ class RunHandle:
         if self._popen is None:
             return None
         return self._popen.poll()
+
+
+_REAL_POPEN = subprocess.Popen
+
+
+def _reap_on_exit(popen: object) -> None:
+    """Block until ``popen`` exits, reaping it. ``Popen`` caches the exit code,
+    so ``poll()``/``is_running()`` read the same result afterwards; ``wait`` and
+    ``poll`` serialize on the Popen's own lock. Never raises (CONSTRAINT #6); a
+    test double without ``wait`` is left alone."""
+    wait = getattr(popen, "wait", None)
+    if not callable(wait):
+        return
+    try:
+        rc = wait()
+        logger.debug("Reaped launched child pid=%s rc=%s", getattr(popen, "pid", None), rc)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Reaper for pid=%s stopped: %s", getattr(popen, "pid", None), exc)
 
 
 def _daemon_run_status(daemon_run_id: Optional[str]) -> Optional[dict]:
