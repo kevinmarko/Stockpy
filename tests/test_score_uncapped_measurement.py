@@ -51,9 +51,15 @@ class TestHelper:
     def test_base_plus_finite_contributions(self):
         assert uncapped_score_from_components({"a": 30.0, "b": -5.0}) == pytest.approx(75.0)
 
-    def test_nan_and_floor_entries_ignored(self):
-        got = uncapped_score_from_components({"a": 10.0, "b": float("nan"), "coverage_floor": -99.0})
+    def test_nan_entries_ignored(self):
+        got = uncapped_score_from_components({"a": 10.0, "b": float("nan")})
         assert got == pytest.approx(60.0)
+
+    def test_floored_row_has_no_uncapped_score(self):
+        # The coverage floor replaced the score ("HOLD (insufficient data)"):
+        # reporting the modules' raw sum would misstate the decision.
+        got = uncapped_score_from_components({"a": 70.0, "coverage_floor": -70.0})
+        assert math.isnan(got)
 
     @pytest.mark.parametrize("comps", [{}, None, {"a": float("nan")}, {"coverage_floor": 5.0}])
     def test_unmeasurable_is_nan_not_base_or_capped(self, comps):

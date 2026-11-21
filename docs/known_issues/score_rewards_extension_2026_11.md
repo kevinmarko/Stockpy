@@ -198,7 +198,7 @@ apart. The clamp is `max(0.0, min(100.0, score))` in `signals/aggregator.py::Sig
 int `Score`. No uncapped value was kept anywhere except implicitly in `Score_Components` (`50 + Σ components`).
 
 `evaluate_security()` now also returns **`Score_Uncapped`** (float): `50 + Σ finite module contributions`, i.e. before
-the 0–100 clamp and before the coverage floor; NaN when no module contribution is measurable (never the capped
+the 0–100 clamp; NaN when no module contribution is measurable or when the coverage floor applied (the row is "HOLD (insufficient data)", so there is no uncapped decision score) (never the capped
 score or a bare 50). It is threaded into `dashboard_df` (`pipeline/production_steps.py`, default None → NaN) and into
 the paper entry snapshot's `key_indicators_json` as `score_uncapped` (null when NaN; `CONTEXT_SCHEMA_VERSION`
 unchanged). It is deliberately **not** added to `state_snapshot.json` (either writer), so parity is untouched.

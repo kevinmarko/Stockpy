@@ -42,13 +42,16 @@ def _nan_if_none(value: Optional[float]) -> float:
 
 def uncapped_score_from_components(score_components: Dict[str, float]) -> float:
     """Pre-clamp entry score: the 50.0 neutral base plus every finite module
-    contribution in ``score_components`` (the ``coverage_floor`` pseudo-entry is
-    ignored, so this is also pre-floor). NaN -- never 50.0 or the capped score --
-    when no contribution is finite. Measurement only; ``Score`` is unaffected."""
+    contribution in ``score_components``. NaN -- never 50.0 or the capped score --
+    when no contribution is finite, and NaN when the ``coverage_floor``
+    pseudo-entry is present: the floor replaced the score with "HOLD
+    (insufficient data)", so no uncapped decision score exists, and showing
+    the modules' raw sum next to the floored Score would misstate the
+    decision (CONSTRAINT #4). Measurement only; ``Score`` is unaffected."""
+    if "coverage_floor" in (score_components or {}):
+        return float("nan")
     finite = []
     for name, value in (score_components or {}).items():
-        if name == "coverage_floor":
-            continue
         try:
             v = float(value)
         except (TypeError, ValueError):
