@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-20T19:57:03.537682+00:00",
+  "generated_at": "2026-11-21T12:38:03.145342+00:00",
   "command_count": 16,
   "dead_letters": [],
   "commands": [
@@ -499,7 +499,7 @@
           "aliases": [
             "--validation-staleness-only"
           ],
-          "description": "Run ONLY the validation_reports check (strategy backtest staleness and deployability), bypassing the ADVISORY_ONLY auto-skip that applies to the full go-live gate, and always firing an alert on FAIL (fire_alert=True). Intended for a daily scheduled cron invocation independent of the go-live gate below \u2014 strategy health is worth monitoring whether or not the platform is submitting live orders. Ignores --skip and --fire-alerts.",
+          "description": "Run ONLY the validation_reports check (the order-placing strategy's validation: staleness and deployability) plus the warning-only validation_reports_research line, bypassing the ADVISORY_ONLY auto-skip that applies to the full go-live gate, and always firing an alert on FAIL (fire_alert=True). The exit code follows validation_reports only. Intended for a daily scheduled cron invocation independent of the go-live gate below \u2014 strategy health is worth monitoring whether or not the platform is submitting live orders. Ignores --skip and --fire-alerts.",
           "default": false,
           "choices": null,
           "required": false,

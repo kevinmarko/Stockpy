@@ -385,6 +385,21 @@ class Settings(BaseSettings):
             "0.10 (the replay's convention; on since 2026-11-21); 0 = off. Never applies to the Robinhood queue."
         ),
     )
+    RISK_GATE_VALIDATION_OWNER_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "Paper ledger only, main_pipeline only: feed the pre-trade risk gate's "
+            "minimum_validation check with the paper-rules validation of the LIVE "
+            "configuration (execution/validation_owner.py): the live paper-rules settings "
+            "are matched to a pre-registered replay variant, and a new BUY is withheld "
+            "unless reports/paper_rules_family_validation_summary.json is deployable, at "
+            "most 30 days old, and that variant's own family-deflated DSR, Sharpe and "
+            "max drawdown clear the gate. A missing, stale or unreadable report, or a "
+            "config that matches no variant, withholds BUYs (fail closed). Exits always "
+            "run. Resolved once per cycle. False (default) = today's behavior (the check "
+            "receives no data and passes every order). Never applies to the Robinhood queue."
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,
