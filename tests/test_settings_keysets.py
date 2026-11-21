@@ -319,7 +319,10 @@ class TestExistingEditorsAreNotBootstrap:
             # nothing read it once the Streamlit dashboard was deleted.
             # 81 -> 80: PROGRESS_POLL_SECONDS ("Runtime & Ops") retired with
             # compute_run_progress (the Streamlit Launcher's progress bar).
-            "_TUNABLE_INDEX": 80,
+            # 80 -> 83: HMM_CALIBRATION_TEMPERATURE, HMM_CALIBRATION_SMOOTHING_SESSIONS
+            # and HMM_SIDEWAYS_RISK_WEIGHT added to "Regime Model" (calibrated
+            # regime, #1236; trade-quality controls panel).
+            "_TUNABLE_INDEX": 83,
             # 33 -> 31 (2026-09 vendor removal): REDDIT_BACKFILL_MAX_PAGES and
             # FINNHUB_RATE_LIMIT_PER_MIN retired with Reddit/Finnhub.
             "_SENTIMENT_INDEX": 31,
@@ -338,7 +341,8 @@ class TestExistingEditorsAreNotBootstrap:
         # 155 -> 154 (step 5.6): ORCHESTRATOR_DAEMON_ENABLED.
         # 154 -> 153: DASHBOARD_REFRESH_SECONDS.
         # 153 -> 152: PROGRESS_POLL_SECONDS.
-        assert len(ALL_EDITOR_KEYS) == 152
+        # 152 -> 155: the three HMM calibration tunables (Regime Model).
+        assert len(ALL_EDITOR_KEYS) == 155
 
     def test_no_editor_exposes_a_bootstrap_key(self):
         offenders = {

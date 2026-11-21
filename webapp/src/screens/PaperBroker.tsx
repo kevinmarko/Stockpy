@@ -9,6 +9,7 @@ import { RetrospectiveDetailModal } from "../components/RetrospectiveDetailModal
 import { SymbolInput } from "../components/SymbolInput";
 import { theme } from "../theme";
 import { EquityOrderTicket } from "../components/EquityOrderTicket";
+import { TradeQualityControlsPanel } from "../components/TradeQualityControlsPanel";
 import type { Quote } from "../api/types";
 import { fmtUsd } from "../format";
 
@@ -143,6 +144,11 @@ export function PaperBroker() {
 
       <div style={{ flex: 1, overflowY: "auto", padding: 24, display: "flex", flexDirection: "column", gap: 24 }}>
         <TabGuide tabKey="paper-broker" />
+
+        {/* Opt-in main_pipeline entry/exit rules (#1224/#1227/#1236): status at a
+            glance plus a typed-confirmation on/off at the runbook's proposed
+            starting value. */}
+        <TradeQualityControlsPanel />
 
         {/* Quick Trade -- paper-trade ANY FMP-quotable symbol, not just what's
             already tracked in your watchlist/pipeline universe. Everything

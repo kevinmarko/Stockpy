@@ -4391,6 +4391,14 @@ _TUNABLE_GROUPS: List[tuple] = [
             ("HMM_N_STATES", "int", {"min": 2, "max": 10, "step": 1}),
             ("HMM_RETRAIN_FREQ_DAYS", "int", {"min": 1, "max": 30, "step": 1}),
             ("HMM_RISK_OFF_BLOCK_THRESHOLD", "float", {"min": 0.0, "max": 1.0, "step": 0.05}),
+            # Calibrated-measure parameters (#1227): in ALLOWED_KEYS since then
+            # but served by no editor until now. Read only while
+            # HMM_REGIME_CALIBRATION_ENABLED (Feature Flags) is on. Bounds
+            # mirror settings.py's field validators (T >= 1 has no upper
+            # validator; 50 is an editor cap, not a model limit).
+            ("HMM_CALIBRATION_TEMPERATURE", "float", {"min": 1.0, "max": 50.0, "step": 0.5}),
+            ("HMM_CALIBRATION_SMOOTHING_SESSIONS", "int", {"min": 1, "max": 20, "step": 1}),
+            ("HMM_SIDEWAYS_RISK_WEIGHT", "float", {"min": 0.0, "max": 1.0, "step": 0.05}),
         ],
     ),
     (
@@ -5259,7 +5267,15 @@ def put_settings_paper_broker(body: TunablesUpdateRequest) -> Dict[str, Any]:
 # annotation alone would render FMP_BARS_ADJUSTMENT and
 # ROBINHOOD_EXECUTION_MODE as free-text inputs with no options constraint,
 # which is precisely wrong for the two highest-risk string fields in the
-# whole registry. Every other feature-flag key is a plain bool.
+# whole registry.
+#
+# The PAPER_PIPELINE_* numeric knobs (#1224/#1236) joined DANGEROUS_KEYS as
+# ints/floats. Before they were listed here they fell through to "bool", so
+# the Feature Flags screen drew ATR multiple 2.5 as an on/off switch and
+# every numeric PUT was rejected `expected_boolean`. Their bounds mirror the
+# settings.py Field(ge=, le=). `_feature_flag_spec` also derives a kind from
+# the annotation for any future non-bool key, so a number never renders as a
+# switch again (tests/test_pilots_api_feature_flags_kinds.py pins this).
 _FEATURE_FLAGS_NON_BOOL_SPECS: Dict[str, tuple] = {
     "ROBINHOOD_EXECUTION_MODE": ("enum", {"options": ["off", "review", "live"]}),
     "DAEMON_AGENTIC_QUEUE_MODE": ("enum", {"options": ["off", "shadow", "primary"]}),
@@ -5268,16 +5284,50 @@ _FEATURE_FLAGS_NON_BOOL_SPECS: Dict[str, tuple] = {
         {"options": ["dividend-adjusted", "light", "full", "non-split-adjusted"]},
     ),
     "CORS_ALLOWED_ORIGINS": ("json", {}),
+    "PAPER_PIPELINE_PROBE_WEIGHT": ("float", {"min": 0.0, "max": 0.05, "step": 0.005}),
+    "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": ("int", {"min": 0, "max": 100, "step": 1}),
+    "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": ("int", {"min": 0, "max": 100, "step": 1}),
+    "PAPER_PIPELINE_ATR_STOP_MULTIPLE": ("float", {"min": 0.0, "max": 10.0, "step": 0.5}),
+    "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": ("int", {"min": 0, "max": 30, "step": 1}),
+    "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": ("int", {"min": 0, "max": 30, "step": 1}),
+    "PAPER_PIPELINE_MAX_RUNUP_20D": ("float", {"min": 0.0, "max": 2.0, "step": 0.01}),
 }
+
+
+def _feature_flag_spec(key: str) -> tuple:
+    """(kind, extras) for one Feature Flags key: the explicit spec above, else
+    a kind derived from the Settings annotation (bool, int/float with the
+    Field's ge/le bounds, a Literal as an enum). Unknown shapes stay "bool",
+    the historical default for this registry."""
+    explicit = _FEATURE_FLAGS_NON_BOOL_SPECS.get(key)
+    if explicit is not None:
+        return explicit
+    field = Settings.model_fields.get(key)
+    if field is None:
+        return ("bool", {})
+    annotation = field.annotation
+    if annotation is bool:
+        return ("bool", {})
+    if typing.get_origin(annotation) is typing.Literal:
+        return ("enum", {"options": [str(v) for v in typing.get_args(annotation)]})
+    if annotation in (int, float):
+        extras: Dict[str, Any] = {"step": 1} if annotation is int else {}
+        for meta in field.metadata:
+            if getattr(meta, "ge", None) is not None:
+                extras["min"] = meta.ge
+            if getattr(meta, "le", None) is not None:
+                extras["max"] = meta.le
+        return ("int" if annotation is int else "float", extras)
+    return ("bool", {})
 
 
 def _build_feature_flags_index():
     dangerous_specs = [
-        (key, *_FEATURE_FLAGS_NON_BOOL_SPECS.get(key, ("bool", {})))
+        (key, *_feature_flag_spec(key))
         for key in sorted(settings_keysets.DANGEROUS_KEYS | set(feature_flags.WRITE_GATE_REASONS))
     ]
     diagnostic_specs = [
-        (key, *_FEATURE_FLAGS_NON_BOOL_SPECS.get(key, ("bool", {})))
+        (key, *_feature_flag_spec(key))
         for key in sorted(feature_flags.DIAGNOSTIC_FLAG_REASONS)
     ]
     groups = [
