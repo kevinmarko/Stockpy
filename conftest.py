@@ -402,7 +402,8 @@ def _isolate_daemon_control_api_in_tests(monkeypatch):
 
 
 # Features that ship ON by default (operator, 2026-11-21) but change which paper
-# orders go or what HMM value every consumer reads. Most of the suite predates
+# orders go, what HMM value every consumer reads, what forecasts publish, or
+# reach the network (backfill EDGAR facts, headless Chromium). Most of the suite predates
 # them and pins exact order lists / raw P(bull) values, so tests start from the
 # features-off baseline. A test that exercises one of them sets it explicitly
 # (its own monkeypatch runs after this). The shipped defaults are pinned ON by
@@ -415,6 +416,17 @@ _FEATURES_OFF_BASELINE_FOR_TESTS = {
     "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": 0,
     "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0,
     "HMM_REGIME_CALIBRATION_ENABLED": False,
+    "BROWSER_DIAGNOSTICS_ENABLED": False,
+    "SIZING_CAP_ALERT_ENABLED": False,
+    "FEATURE_DRIFT_PSI_ENABLED": False,
+    "EVAL_BROKER_TRADES_ENABLED": False,
+    "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED": False,
+    "FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED": False,
+    "HMM_CREDIT_SPREAD_FEATURE_ENABLED": False,
+    "HMM_INFLATION_FEATURE_ENABLED": False,
+    "HMM_VOL_TERM_SPREAD_FEATURE_ENABLED": False,
+    "SIZING_CAP_ESCALATION_ENABLED": False,
+    "FORECAST_NAIVE_GATE_ENABLED": False,
 }
 
 

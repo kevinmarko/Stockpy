@@ -642,9 +642,9 @@ class TestFlagOffIsByteIdentical:
         shadow = {r[2]: r[3] for r in _rows_on(db_gate, today) if r[1] == MODEL_GATED_BLEND}
         assert shadow[10] != with_gate["Forecast_10"]
 
-    def test_default_setting_is_off(self):
+    def test_default_setting_is_on(self):
         from settings import Settings
-        assert Settings.model_fields["FORECAST_NAIVE_GATE_ENABLED"].default is False
+        assert Settings.model_fields["FORECAST_NAIVE_GATE_ENABLED"].default is True
         assert Settings.model_fields["FORECAST_NAIVE_GATE_MIN_IMPROVEMENT"].default == 0.005
         assert Settings.model_fields["FORECAST_NAIVE_GATE_MIN_OBS"].default == 60
 
