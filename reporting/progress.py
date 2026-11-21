@@ -383,6 +383,46 @@ def read_progress(output_dir: Optional[Path] = None) -> Optional[ProgressState]:
         return None
 
 
+def read_last_cycle_started_at(output_dir: Optional[Path] = None) -> Optional[datetime]:
+    """The last pipeline cycle's ``started_at`` from ``progress.json``, as an
+    aware UTC datetime, or ``None`` when it cannot be trusted.
+
+    Strict, unlike ``read_progress()`` (whose ``ProgressState.from_dict``
+    falls back to *now* for a bad timestamp, which is right for a progress bar
+    but would make a corrupt file look like "a cycle just started"). Used by
+    the daemon to anchor its first interval wait after a restart
+    (``desktop/daemon_runtime.py::OrchestratorDaemon._anchored_first_interval_wait``).
+
+    Returns ``None`` for a missing, empty or unparseable file, a non-object
+    payload, a missing/non-string ``started_at``, an unparseable timestamp, or
+    a naive one (the writer, ``ProgressReporter``, always writes an aware UTC
+    ISO string, so a naive value came from something else and is not guessed
+    at). Any ``state`` counts, including a stale ``running`` left by a killed
+    process. Never raises (CONSTRAINT #6).
+    """
+    base = Path(output_dir) if output_dir is not None else settings.OUTPUT_DIR
+    path = base / PROGRESS_FILENAME
+    try:
+        if not path.exists():
+            return None
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return None
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return None
+        started = payload.get("started_at")
+        if not isinstance(started, str) or not started.strip():
+            return None
+        dt = datetime.fromisoformat(started.strip())
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.astimezone(timezone.utc)
+    except Exception:  # noqa: BLE001 — reader must never raise
+        logger.debug("Could not read last cycle started_at from %s", path, exc_info=True)
+        return None
+
+
 def clear_progress(output_dir: Optional[Path] = None) -> None:
     """Remove the progress file if present (best-effort; never raises).
 
