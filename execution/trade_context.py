@@ -308,6 +308,8 @@ def build_entry_context(
             "advisory_conviction_same_cycle": _advisory_conviction(row),
             "advisory_rationale": _str_or_none(_get(row, "Advisory_Rationale"), 500),
             "score_components": _json_safe(_get(row, "Score_Components")),
+            # Pre-clamp score (Score is capped at 100); None when unmeasurable.
+            "score_uncapped": _finite_or_none(_get(row, "Score_Uncapped")),
             "macro_inputs": macro_inputs_snapshot(macro_dto),
         })
         # Dynamic signal weights (signals/dynamic_weights.py): the mode and,
