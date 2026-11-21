@@ -106,6 +106,11 @@ failure isolation, time budget, end to end into `pre_compute`), plus the extende
     were NaN), so the expected live count is 29/36 with at least one ratio.
   - An entry with an older integer cache schema now logs one INFO line and re-fetches, instead
     of a "malformed" WARNING per ticker.
+- **Thin sectors pooled, 2026-11-21** (branch `sneqr-small-sector-pool`): after the fixes
+  above, SNEQR ranked 26 of 36 live tickers. Five (AAL, UPBD, NTDOY, KRO, CMCL) were dropped
+  only because their sector had fewer than 5 names. They now form one pooled peer group,
+  ranked when it has at least 5 names. Expected live result: 29 ranked (NTDOY and CMCL still
+  have no inputs).
 - **The rest of the live gap is honest:** DIV, NTDOY, SDIV and SRET have no SEC CIK; CRAC is a
   SPAC with no full fiscal year; AM, PK, XOM, V and AAL have no cost-of-revenue line; banks,
   mortgage REITs and BDCs have no gross profit. SHEL and CMCL file IFRS (`ifrs-full`), which is

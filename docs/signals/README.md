@@ -106,14 +106,16 @@ records it in the state snapshot (`dynamic_signal_weights`). Whether it is appli
    inside a small blend Pilot (`macd_momentum`, `aroon_trend` via `macd_trend`) gets that verdict as
    a *proxy*, halfway toward 0.75.
 2. *Live IC*: the daily cross-sectional Spearman correlation of the module's raw score with the
-   forward 10-day return (`DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS`), over the last 60 matured days
-   (`..._IC_WINDOW_DAYS`), with a Newey-West t-statistic and `n_eff = days / horizon`. Factor:
+   forward 10-day return (`DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS`), over the last 120 matured days with a
+   defined IC (`..._IC_WINDOW_DAYS`; undefined days are skipped, not counted), with a Newey-West t-statistic and `n_eff = days / horizon`. Factor:
    `1 + 0.5·clip(t/2, −1, 1)`. Used only once `n_eff ≥ 6`.
 
 **Combination.** `m = λ·gate + (1−λ)·ic`, `λ = 6 / (6 + n_eff)`: the gate verdict is a prior that
 fades as live evidence matures. Until then `m = gate`. Bounds `[0.25, 1.25]`
 (`DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER`); a multiplier above 1.0 needs a mature, positive IC.
-Smoothed with an EMA (alpha 0.3), updated at most once per ET trading day.
+Smoothed with an EMA (alpha 0.3) that starts from 1.0, so a new vector ramps in over several days.
+It is updated at most once per ET trading day. An `unknown` gate verdict never lifts a module above
+its previous smoothed multiplier.
 
 **Pinned at 1.0:** `macro_regime` (the same score for every symbol, so it has no cross-sectional
 IC), `regime_multiplier` (weight 0, sizing only), disabled modules and weight-0 modules.
@@ -122,7 +124,9 @@ IC), `regime_multiplier` (weight 0, sizing only), disabled modules and weight-0 
 so fewer names reach BUY (55) or STRONG BUY (75). This is the fail-closed direction, and the fixed
 cut-offs keep their meaning.
 
-**When evidence is missing.** If the validation DB or the score panel can't be read, the last good
+**When evidence is missing.** If the validation DB returns nothing and no report is readable, the
+score panel can't be read, or the closes are too thin (under 15 symbols) or stale (last bar older
+than the previous trading day) while the panel has rows, the last good
 vector is kept for up to 3 trading days (`stale`), then every multiplier goes to 1.0
 (`unavailable`). A score is never computed from a fabricated multiplier.
 

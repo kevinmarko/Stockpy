@@ -150,3 +150,29 @@ def test_tz_aware_and_lowercase_symbol_inputs_align():
     a = module_ic_stats(panel, closes, 10, 60)["alpha"]
     b = module_ic_stats(p2, tz, 10, 60)["alpha"]
     assert a == b
+
+
+def test_window_counts_defined_days_so_n_eff_can_mature():
+    """Review fix: undefined days inside the window used to cap n_eff below 6."""
+    panel, closes = _fixture(n_days=200)
+    dates = sorted(panel["trading_date"].unique())
+    flat = set(dates[::2])  # every other day: a constant cross-section (undefined)
+    panel.loc[panel["trading_date"].isin(flat), "raw_score"] = 0.3
+    stats = module_ic_stats(panel, closes, horizon=10, window=60)["alpha"]
+    assert stats["n_days"] == 60
+    assert stats["n_eff"] == pytest.approx(6.0)
+    assert stats["status"] == "ok"
+    assert stats["n_undefined_days"] > 0
+
+
+def test_thin_closes_row_is_dropped_before_the_row_based_horizon():
+    panel, closes = _fixture()
+    base_ic, _ = daily_ic_series(panel, closes, 10)
+    # A half-empty extra row (e.g. a holiday a vendor reports for 3 names)
+    # must not shift every h-row-forward return around it.
+    holiday = pd.Timestamp("2026-03-14")  # a Saturday, between business days in the fixture
+    extra = pd.DataFrame([[np.nan] * closes.shape[1]], index=[holiday], columns=closes.columns)
+    extra.iloc[0, :3] = 100.0
+    with_thin = pd.concat([closes, extra]).sort_index()
+    thin_ic, _ = daily_ic_series(panel, with_thin, 10)
+    pd.testing.assert_series_equal(base_ic, thin_ic, check_exact=True)

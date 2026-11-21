@@ -139,7 +139,7 @@ All hyperparameters are centralized in `settings.py` and configurable via `.env`
 | `FORECAST_BACKFILL_RANDOM_STATE` | `42` | Random seed for reproducibility. |
 | `FORECAST_BACKFILL_CLASSIFIER_TYPE` | `"random_forest"` | Algorithm (`"random_forest"` or `"lightgbm"`). |
 | `FORECAST_BACKFILL_DEADLINE_SECONDS` | `5400` (90 min) | Hard wall-clock deadline for one run, from worker start to a terminal result — the process group is SIGKILLed if it hasn't produced a result by then. Raised from a prior `1800` (30 min) default, which was too short for a full ~500-ticker operator universe. GUI-writable. |
-| `FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED` | `False` | Opt-in real SEC EDGAR fetch (accrual_ratio/gross_profitability/sector) per ticker in step 2 — the raw inputs `sector_quality_rank` needs. Off preserves byte-identical pre-2026-09 behavior; see the "Real Accrual/Gross-Profitability/Sector Data (WP3)" section below. GUI-writable. |
+| `FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED` | `True` (default on since 2026-11-21 (operator: features ship on)) | Real SEC EDGAR fetch (accrual_ratio/gross_profitability/sector) per ticker in step 2 — the raw inputs `sector_quality_rank` needs. Turning it off preserves byte-identical pre-2026-09 behavior; see the "Real Accrual/Gross-Profitability/Sector Data (WP3)" section below. GUI-writable. |
 | `FORECAST_BACKFILL_VRP_PROXY_ENABLED` | `False` | Opt-in, OHLCV-only, no-network computation of `IVR_Proxy`/`VRP_Proxy` (realized-vol-derived stand-ins for the options-chain-derived `True_IVR`/`VRP`) and training of a SEPARATE, quarantined `vrp_premium_selling_proxy` model_type against them. Never touches `signals/vrp_premium_selling.py` or its live behavior, and structurally excluded from `ml/forecast_backfill_registry_bridge.py::BACKFILL_ELIGIBLE_SIGNAL_IDS` so it can never reach live inference. Off preserves byte-identical pre-2026-09 behavior; see the "Quarantined Realized-Vol Proxy for vrp_premium_selling (WP4)" section below. GUI-writable. |
 
 ---
@@ -151,8 +151,8 @@ single model regardless of universe size or history length — `signals/sector_q
 own "Data Availability Gap" docstring documents why: neither raw input (`accrual_ratio`,
 `gross_profitability`) was computed anywhere in this pipeline. This is now fixed FOR THE
 BACKFILL/RESEARCH PATH ONLY, gated behind `FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED`
-(opt-in, default `False` — no network call, no new columns, byte-identical to before this
-change whenever the flag is off).
+(default on since 2026-11-21 (operator: features ship on); with the flag off: no network call, no new columns, byte-identical to before this
+change).
 
 **Reused, not reimplemented.** `data/sneqr_quality_facts.py::fetch_sneqr_quality_facts()` is
 the same, already live-EDGAR-verified computation `scripts/refresh_validations.py`'s

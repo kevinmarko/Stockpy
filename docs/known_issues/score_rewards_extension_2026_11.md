@@ -194,10 +194,11 @@ the `macd-trend` blend), `news_catalyst`. So `cross_sectional_momentum` is not t
 per-module multiplier every cycle from each module's gate verdict and live cross-sectional IC, and
 records it in `state_snapshot.json` → `dynamic_signal_weights`. It ships in `shadow` mode, so no score
 changes until the operator sets `DYNAMIC_SIGNAL_WEIGHTS_MODE=on`. On 2026-11-21's data the shadow
-decision halves the failed-gate modules (`cross_sectional_momentum`, `rsi_extremes`, `graham_value`,
+decision's raw (pre-smoothing) multipliers halve the failed-gate modules (`cross_sectional_momentum`, `rsi_extremes`, `graham_value`,
 `forecast_alignment`, `lgbm_ranker`) and sets `macd_momentum`/`aroon_trend` to 0.625 (failed blend
 proxy) and `news_catalyst` to 0.75. It leaves `relative_strength` at 1.0, because its own validation
-passes and its live IC is still immature. How it works and its scope limits:
+passes and its live IC is still immature. The smoothed multiplier starts from 1.0 and moves 30% of
+the way toward the raw value each trading day. How it works and its scope limits:
 `docs/signals/README.md` ("Dynamic signal weighting"). Flip and rollback: `docs/RUNBOOK.md` §3.20.
 
 ## How to reproduce

@@ -159,8 +159,8 @@ Unmeasured numbers are `null`, never 0.
 ## Verification
 - Targeted tests per workstream. Lookahead perturbation test on the IC builder (mutate future bars →
   past IC and multipliers bit-identical). Shadow mode gives byte-identical `Score`/`Action Signal`
-  against `off` on a fixture cycle. In `on` mode, Σ|weights| is preserved and `Score_Components`
-  sums to the score.
+  against `off` on a fixture cycle. In `on` mode, total weight is deliberately NOT preserved (§2:
+  no rescaling; downweighting shrinks scores toward 50), and `Score_Components` sums to the score.
 - Webapp: `npm run --prefix webapp typecheck`, then `npm run dev` plus a browser check of the panel
   (mock and live).
 - `make local-ci` run serially before merge. The replay family run is recorded honestly.

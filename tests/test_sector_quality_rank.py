@@ -22,6 +22,8 @@ from signals.sector_quality_rank import (
     ACCRUAL_RATIO_COL,
     GROSS_PROFITABILITY_COL,
     MIN_SECTOR_SIZE,
+    SMALL_SECTOR_POOL_LABEL,
+    sector_peer_groups,
 )
 from signals.base import SignalContext, SignalModule
 from dto_models import MarketBarDTO, FundamentalDataDTO, MacroEconomicDTO
@@ -410,6 +412,95 @@ def test_sector_mean_score_is_zero_for_every_sector():
         vals = [2.0 * (v - 0.5) for t, v in ctx.sector_quality_ranks.items() if t.startswith(prefix)]
         assert vals, prefix
         assert sum(vals) / len(vals) == pytest.approx(0.0, abs=1e-12)
+
+
+# =============================================================================
+# Small-sector pool (2026-11-21): thin-sector names ranked as one peer group
+# =============================================================================
+
+def _thin_rows(sector: str, prefix: str, n: int, base: float) -> list:
+    # Strictly increasing quality on both inputs within the block.
+    return [{
+        SYMBOL_COL: f"{prefix}{i}", SECTOR_COL: sector,
+        ACCRUAL_RATIO_COL: base + 0.01 * i, GROSS_PROFITABILITY_COL: base + 0.02 * i,
+    } for i in range(n)]
+
+
+def test_thin_sectors_are_pooled_and_ranked_together_when_pool_is_large_enough():
+    """3 Materials + 2 Industrials names: neither sector is rankable alone,
+    but the 5-name pool is. They are ranked against each other with the
+    same unbiased (r-1)/(N-1) ranks, and the large sectors are unchanged."""
+    base_df = _synthetic_universe()
+    ctx_base = _make_context()
+    SectorNeutralQualitySignal().pre_compute(base_df, ctx_base)
+
+    thin = _thin_rows("Basic Materials", "MAT", 3, 0.10) + _thin_rows("Industrials", "IND", 2, 0.20)
+    df = pd.concat([base_df, pd.DataFrame(thin)], ignore_index=True)
+    ctx = _make_context()
+    SectorNeutralQualitySignal().pre_compute(df, ctx)
+
+    pooled = {t: ctx.sector_quality_ranks[t] for t in ("MAT0", "MAT1", "MAT2", "IND0", "IND1")}
+    assert sorted(pooled.values()) == pytest.approx([0.0, 0.25, 0.5, 0.75, 1.0], abs=1e-12)
+    # IND* have the higher raw values, so they rank above every MAT* name:
+    # one cross-sector peer group, not two tiny within-sector ones.
+    assert pooled["IND1"] == pytest.approx(1.0) and pooled["IND0"] == pytest.approx(0.75)
+    assert pooled["MAT0"] == pytest.approx(0.0)
+    # Adequately sized sectors are ranked exactly as before.
+    for t, v in ctx_base.sector_quality_ranks.items():
+        assert ctx.sector_quality_ranks[t] == pytest.approx(v, abs=1e-12)
+
+
+def test_pool_smaller_than_min_sector_size_stays_excluded():
+    thin = _thin_rows("Basic Materials", "MAT", 2, 0.10) + _thin_rows("Industrials", "IND", 2, 0.20)
+    df = pd.concat([_synthetic_universe(), pd.DataFrame(thin)], ignore_index=True)
+    ctx = _make_context()
+    SectorNeutralQualitySignal().pre_compute(df, ctx)
+    for t in ("MAT0", "MAT1", "IND0", "IND1"):
+        assert t not in ctx.sector_quality_ranks
+    assert "FIN_GOOD0" in ctx.sector_quality_ranks
+
+
+def test_pooled_name_with_no_inputs_counts_toward_pool_size_but_is_not_ranked():
+    """Pool size counts names regardless of their inputs (same rule as a
+    sector), but a pooled name whose inputs are all NaN still gets no rank."""
+    thin = _thin_rows("Basic Materials", "MAT", 3, 0.10) + _thin_rows("Industrials", "IND", 2, 0.20)
+    thin[0][ACCRUAL_RATIO_COL] = np.nan
+    thin[0][GROSS_PROFITABILITY_COL] = np.nan
+    df = pd.DataFrame(thin)
+    ctx = _make_context()
+    SectorNeutralQualitySignal().pre_compute(df, ctx)
+    assert "MAT0" not in ctx.sector_quality_ranks
+    assert sorted(ctx.sector_quality_ranks.values()) == pytest.approx([0.0, 1 / 3, 2 / 3, 1.0], abs=1e-12)
+
+
+def test_names_without_a_sector_are_never_pooled():
+    rows = _thin_rows("Basic Materials", "MAT", 3, 0.10)
+    rows += [{SYMBOL_COL: f"NOSEC{i}", SECTOR_COL: label, ACCRUAL_RATIO_COL: 0.3,
+              GROSS_PROFITABILITY_COL: 0.3} for i, label in enumerate([None, np.nan, "  "])]
+    ctx = _make_context()
+    SectorNeutralQualitySignal().pre_compute(pd.DataFrame(rows), ctx)
+    assert ctx.sector_quality_ranks == {}
+
+
+def test_sector_peer_groups_shapes():
+    labels = {f"A{i}": "Tech" for i in range(5)}
+    labels.update({"B0": "Energy", "B1": "Energy", "C0": "Utilities", "C1": "Utilities",
+                   "C2": "Utilities", "X0": None, "X1": float("nan"), "X2": ""})
+    groups = sector_peer_groups(labels)
+    assert set(groups) == {"Tech", SMALL_SECTOR_POOL_LABEL}
+    assert groups["Tech"] == [f"A{i}" for i in range(5)]
+    assert sorted(groups[SMALL_SECTOR_POOL_LABEL]) == ["B0", "B1", "C0", "C1", "C2"]
+    del labels["C2"]
+    assert set(sector_peer_groups(labels)) == {"Tech"}
+
+
+def test_pooled_ranks_do_not_depend_on_row_order():
+    thin = _thin_rows("Basic Materials", "MAT", 3, 0.10) + _thin_rows("Industrials", "IND", 2, 0.20)
+    df = pd.concat([_synthetic_universe(), pd.DataFrame(thin)], ignore_index=True)
+    ctx_a, ctx_b = _make_context(), _make_context()
+    SectorNeutralQualitySignal().pre_compute(df, ctx_a)
+    SectorNeutralQualitySignal().pre_compute(df.sample(frac=1.0, random_state=7), ctx_b)
+    assert ctx_a.sector_quality_ranks == pytest.approx(ctx_b.sector_quality_ranks, abs=1e-12)
 
 
 # =============================================================================

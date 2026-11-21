@@ -37,7 +37,7 @@ to `off` until the flip.
 ## Public signatures (Workstream C imports these)
 
 ```python
-module_ic_stats(panel, closes, horizon=10, window=60, *, as_of=None,
+module_ic_stats(panel, closes, horizon=10, window=120, *, as_of=None,
                 min_cross_section=15, modules=None) -> Dict[str, Dict[str, Any]]
 compute_weight_multipliers(evidence, base_weights, *, disabled=(), min_multiplier=0.25,
                            max_multiplier=1.25) -> Dict[str, Dict[str, Any]]
@@ -88,7 +88,7 @@ stored closes (`HistoricalStore(readonly=True)`) and the live `validation_runs` 
 was written. Every module's IC is `immature` (n_eff ≤ 3.4) or `undefined`, so the decision is the
 gate prior alone:
 
-| Module | Base | Mult | Proposed | Gate |
+| Module | Base | Raw mult | Raw proposed | Gate |
 |---|---|---|---|---|
 | cross_sectional_momentum, rsi_extremes, graham_value, forecast_alignment, lgbm_ranker | 15/20/15/10/0.1 | 0.5 | half | failed |
 | macd_momentum, aroon_trend | 15/15 | 0.625 | 9.375 | failed via `macd_trend` (proxy) |
@@ -96,6 +96,43 @@ gate prior alone:
 | macro_regime | 45 | 1.0 | 45 | pinned |
 | dividend_quality, relative_strength, sortino_drawdown, edge_garch, timeseries_momentum, rsi2_mean_reversion, multifactor, sector_quality_rank | — | 1.0 | unchanged | deployable |
 
-Total weight goes from 280.1 to 236.3 if this were applied. The live panel starts empty: the
+Total weight would go from 280.1 to 236.3 at the raw multipliers. Since the review fixes, the smoothed
+vector starts from 1.0 and moves 30% of the way toward the raw value each trading day, so the first
+applied day would be 0.85 / 0.8875 / 0.925 for the 0.5 / 0.625 / 0.75 rows. The live panel starts empty: the
 daemon fills it from its first trading-day cycle after a restart on this code. Running
 `scripts/backfill_signal_score_panel.py --write` (the operator's call) adds the ~42 historical days.
+
+## Review fixes (independent review of PR #1261)
+
+1. **IC could almost never mature.** The window now counts the last `window` matured days with a
+   DEFINED IC (`ic.dropna().iloc[-window:]`); `DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS` default 60 → 120
+   (n_eff up to 12); preflight WARNs when window / horizon < 6 (any mode but off).
+2. **Lost gate evidence relaxed failed verdicts.** `gate_evidence(strict=True)` (the daily refresh)
+   raises when `validation_runs` returned nothing and no mapped strategy has a readable report → the
+   stale-hold path. An `unknown` verdict never lifts a module above its previous smoothed multiplier.
+3. **Degraded first cycle locked in as ok.** With panel rows present, closes with < 15 symbols or a last
+   bar older than the previous trading day raise → stale-hold.
+4. **Circular byte-identity test.** Replaced by a hand-computed baseline (`50 + Σ score ×
+   resolve_regime_weights(...)[name]`, clipped, plus the Action Signal ladder), on both the per-ticker
+   path and the precomputed-tuple + `signal_weights=` path, with a non-empty `REGIME_SIGNAL_WEIGHTS`
+   override and a disabled module.
+5. **Pre-close bar cut untested.** End-to-end test through `refresh_daily_decision`: 15:00 ET ignores
+   today's bar, 16:30 ET uses it, and perturbing today's bar pre-close leaves the block bit-identical.
+6. **`applied: true` from an unpersisted state.** `applied` / `applied_weight` now come from the state
+   file the resolver reads (`load_state(path)` after the write), not the in-memory new state.
+
+Nits: `sqlalchemy.inspect(engine).has_table` for the missing panel table; closes rows with < 15 real
+closes dropped before the row-based horizon; first-ever EMA prior 1.0; a reseeded state is due the same
+day; fsync before `os.replace`; the outer failure block reports the real mode; MIN_MULTIPLIER
+description says 0.5 is the lowest reachable; plan Verification line corrected (total weight is not
+preserved).
+
+**Runtime-flags typed confirmation (checked, no gap in this PR).** `runtime_flags_writer.write_override`
+itself has no confirmation by design (its docstring: a UI concern). The API paths that call it do:
+`api/pilots_api.py::_validate_and_write_payload` (the settings editors) pops any `DANGEROUS_KEYS`
+member without an exact `confirm` echo BEFORE `env_io.write_many_atomic` and `_apply_live_overrides`,
+and `_require_dangerous_confirmation` gates the execution-mode endpoint. `DYNAMIC_SIGNAL_WEIGHTS_MODE`
+is in `DANGEROUS_KEYS`, so it inherits that gate; it is not yet in the settings editor's tunable index
+(Workstream B owns `api/pilots_api.py`), so today an API write is refused as `unknown_key`. The CLI
+writer and a direct `.env` edit are operator actions with no confirmation, as for every other
+dangerous key.

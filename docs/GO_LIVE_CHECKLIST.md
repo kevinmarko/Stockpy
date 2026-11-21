@@ -48,8 +48,11 @@
 
 ## ✅ Strategy Validation
 
-- [ ] Every active strategy has a `ValidationReport.deployable == True` in `reports/`.
+- [ ] Every strategy that places orders passes its validation — today that is `main_pipeline`, judged by
+  `scripts/preflight_check.py`'s `validation_reports` (the live paper-rules variant must pass on its own).
   - Reports must be dated within the last **30 days**.
+  - Disclosed gap: the Robinhood `advisory`/`composed` queue has **no** validation owner (no backtest covers
+    it); `validation_reports_research` names it rather than passing it.
   - Run: `python -m validation.harness --strategy <name> --start YYYY-MM-DD --end YYYY-MM-DD`
 - [ ] Stress tests (Stage 3.3) passed for EVERY options-selling strategy across all four shock windows:
   - `OCT_2008` (Lehman, VIX > 80)

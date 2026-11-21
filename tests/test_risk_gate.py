@@ -875,6 +875,25 @@ class TestMinimumValidationCheck:
         result = gate.minimum_validation_check(_buy(strategy="unknown"), ctx)
         assert not result.passed
 
+    def test_sell_passes_even_when_strategy_not_deployable(self):
+        # A failed validation stops new risk; it must never trap a position
+        # (signal exits, ATR stops and RISK REDUCE are SELLs).
+        gate = PreTradeRiskGate()
+        ctx = RiskContext(validation_reports={"main_pipeline": False})
+        result = gate.minimum_validation_check(_sell(strategy="main_pipeline"), ctx)
+        assert result.passed
+        assert "exits are never blocked" in result.reason
+
+    def test_sell_passes_unknown_strategy_even_when_required(self):
+        gate = PreTradeRiskGate(require_validation_report=True)
+        result = gate.minimum_validation_check(_sell(strategy="unknown"), RiskContext())
+        assert result.passed
+
+    def test_buy_still_blocked_when_not_deployable(self):
+        gate = PreTradeRiskGate()
+        ctx = RiskContext(validation_reports={"main_pipeline": False})
+        assert not gate.minimum_validation_check(_buy(strategy="main_pipeline"), ctx).passed
+
 
 # ---------------------------------------------------------------------------
 # 10. max_order_rate_check
