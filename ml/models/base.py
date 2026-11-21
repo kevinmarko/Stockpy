@@ -14,13 +14,55 @@ Concrete implementations:
 
 from __future__ import annotations
 
+import logging
 import pickle
+import re
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+
+def latest_dated_pickle(
+    directory: Path,
+    stem_prefix: str,
+    *,
+    allow_horizon_tag: bool = False,
+) -> Optional[Path]:
+    """Newest ``<stem_prefix>_<YYYYMMDD>[_<HHMMSS>].pkl`` in ``directory``, or None.
+
+    Only files whose suffix after ``stem_prefix + "_"`` is a real date stamp
+    qualify (``allow_horizon_tag`` additionally tolerates the backfill bridge's
+    ``<N>d_`` infix). Per-horizon diagnostic pickles such as
+    ``meta_<id>_90d.pkl``, ``<prefix>_<other_id>_<date>.pkl`` and
+    ``lgbm_latest.pkl`` never match, so lexical glob order can no longer pick a
+    non-model file. Newest is chosen by the parsed (date, time), not by name
+    order. Fails closed: a missing/unreadable directory or no match is None and
+    this never raises for a stray file name.
+    """
+    horizon = r"(?:\d+d_)?" if allow_horizon_tag else ""
+    pattern = re.compile(
+        re.escape(f"{stem_prefix}_") + horizon + r"(\d{8})(?:_(\d{6}))?\.pkl"
+    )
+    best_key = None
+    best_path: Optional[Path] = None
+    try:
+        entries = list(Path(directory).iterdir())
+    except OSError as exc:
+        logger.warning("latest_dated_pickle: cannot list %s (%s)", directory, exc)
+        return None
+    for entry in entries:
+        m = pattern.fullmatch(entry.name)
+        if m is None:
+            continue
+        key = (m.group(1), m.group(2) or "000000", entry.name)
+        if best_key is None or key > best_key:
+            best_key, best_path = key, entry
+    return best_path
 
 
 class Model(ABC):
