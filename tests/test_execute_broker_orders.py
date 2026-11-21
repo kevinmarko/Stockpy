@@ -938,7 +938,7 @@ def _context_df() -> pd.DataFrame:
     ])
 
 
-def _run_context_cycle(monkeypatch, *, builders_raise: bool, priority_queue: bool):
+def _run_context_cycle(monkeypatch, *, builders_raise: bool, priority_queue: bool, macro_dto=None):
     import execution.trade_context as tc
 
     broker = MockBroker(
@@ -958,7 +958,7 @@ def _run_context_cycle(monkeypatch, *, builders_raise: bool, priority_queue: boo
         monkeypatch.setattr(tc, "build_entry_context", _boom)
         monkeypatch.setattr(tc, "build_exit_context", _boom)
 
-    asyncio.run(main_orchestrator._execute_broker_orders(_context_df(), dry_run=False))
+    asyncio.run(main_orchestrator._execute_broker_orders(_context_df(), dry_run=False, macro_dto=macro_dto))
     return broker.submitted, telemetry_mock
 
 
@@ -1021,6 +1021,42 @@ def test_decision_context_content_for_entry_probe_and_exit(monkeypatch):
     assert exit_ctx["exit_signal"] == "RISK REDUCE"
     assert exit_ctx["dual_momentum_signal"] == "BIL"
     assert exit_ctx["held_qty"] == pytest.approx(1.3)
+
+
+def test_decision_context_records_the_cycle_macro_inputs_on_entry_and_exit(monkeypatch):
+    """The macro_dto handed to _execute_broker_orders (the one the risk gate's
+    macro kill-switch check reads) is recorded on BUY and exit contexts, so a
+    decision can be replayed against the inputs it actually used."""
+    import json
+    from dto_models import MacroEconomicDTO
+
+    monkeypatch.setattr(main_orchestrator.settings, "MACRO_REGIME_GATE_ENABLED", False, raising=False)
+    dto = MacroEconomicDTO(
+        yield_curve_10y_2y=0.42, high_yield_oas=3.1, inflation_rate=2.5,
+        sahm_rule_indicator=0.13, vix_value=16.5, data_unavailable=False,
+        macro_data_as_of={"T10Y2Y": "2026-10-02", "VIXCLS": "2026-10-02"},
+    )
+    submitted, _ = _run_context_cycle(monkeypatch, builders_raise=False, priority_queue=False, macro_dto=dto)
+    by_symbol = {i.symbol: i.decision_context for i in submitted}
+
+    entry = json.loads(by_symbol["AAPL"]["key_indicators_json"])["macro_inputs"]
+    exit_ = json.loads(by_symbol["SPY"]["exit_context_json"])["macro_inputs"]
+    for recorded in (entry, exit_):
+        assert recorded["yield_curve_10y2y"] == pytest.approx(0.42)
+        assert recorded["vix"] == pytest.approx(16.5)
+        assert recorded["sahm_rule_indicator"] == pytest.approx(0.13)
+        assert recorded["kill_switch"] is dto.killSwitch
+        assert recorded["market_regime"] == dto.market_regime
+        assert recorded["macro_data_as_of"] == {"T10Y2Y": "2026-10-02", "VIXCLS": "2026-10-02"}
+
+
+def test_decision_context_without_macro_dto_records_none(monkeypatch):
+    import json
+
+    submitted, _ = _run_context_cycle(monkeypatch, builders_raise=False, priority_queue=False)
+    by_symbol = {i.symbol: i.decision_context for i in submitted}
+    assert json.loads(by_symbol["AAPL"]["key_indicators_json"])["macro_inputs"] is None
+    assert json.loads(by_symbol["SPY"]["exit_context_json"])["macro_inputs"] is None
 
 
 # ---------------------------------------------------------------------------
