@@ -513,6 +513,8 @@ python scripts/preflight_check.py
 ```
 V3X PASS → turning the flag on is safe to consider. V3X FAIL → the live
 configuration is not validated; turning the flag on would stop paper BUYs.
+**Result 2026-11-21: V3X FAIL** (Sharpe 0.326 < 0.50, DSR 0.919 < 0.95; MaxDD 2.1%, PBO 0.000).
+Keep the flag off; see `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 **Immediate action**:
 

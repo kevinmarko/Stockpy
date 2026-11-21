@@ -109,7 +109,7 @@ agreement input:
 | V1 | `paper_rules_v1_hmm_calibrated` | calibrated measure, (T, k) chosen on pre-2025 calibration |
 | V2 | `paper_rules_v2_caps` | V1 + 3 entries/day + 2 positions/sector |
 | V3 | `paper_rules_v3_caps_stop` | V2 + 2.5 x ATR14 stop, 5-day cooldown |
-| V3X | `paper_rules_v3x_caps_stop_runup` | V3 + the same 0.10 run-up filter: **the live defaults since #1249** (added 2026-11-21, after every published result; not yet replayed — pending the Mac run) |
+| V3X | `paper_rules_v3x_caps_stop_runup` | V3 + the same 0.10 run-up filter: **the live defaults since #1249** (added 2026-11-21, after every published result; **replayed 2026-11-21: FAIL** — Sharpe 0.326, DSR 0.919; see Results) |
 | V3R | `paper_rules_v3r_raw_caps_stop` | V0 (raw HMM) + the same caps and stop: PR B's controls without the calibration flag |
 | V0X | `paper_rules_v0x_hmm_raw_runup` | V0 + skip a BUY whose 20-day run-up is above 0.10 (added 2026-11-20, after the 7-variant result) |
 | V3RX | `paper_rules_v3rx_raw_caps_stop_runup` | V3R + the same run-up filter (added 2026-11-20, after the 7-variant result) |
@@ -347,6 +347,13 @@ differ from the full-sample ones in the table above, as for every variant).
 Stress windows (total return / max drawdown, all covered): V0X 2018Q4 -8.8% / 10.1%, 2020-02..06
 -8.6% / 13.9%, 2022 -12.6% / 13.2%, 2025 +7.9% / 4.0%; V3RX -5.9% / 7.7%, -6.3% / 10.5%, -7.4% / 7.3%,
 +9.3% / 4.6% (V0 and V3R above).
+
+**V3X result (2026-11-21 Mac run, honest FAIL).** `paper_rules_v3x_caps_stop_runup` harness entry:
+Sharpe 0.326 (< 0.50), PBO 0.000, DSR 0.919 (< 0.95), MaxDD 2.1%, coverage 101/101, `deployable=False`
+(single-variant entry, one trial; skew -2.96, kurtosis 106). The 10-trial `paper_rules_family` still
+passes but with less margin: Sharpe 0.787, PBO 0.133, DSR 0.970, MaxDD 16.8% (was 0.858 / 0.111 /
+0.9996 / 11.0% at nine trials; superseded). The shipped live configuration is therefore **not
+validated**, and nothing was re-tuned to change that. Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 **Verdict on the run-up filter (measured, relative; no profitability claim).** V0X vs V0: lower
 full-period Sharpe (0.717 vs 0.761), the same MaxDD, lower 2025+ return (+7.9% vs +12.4%) with a

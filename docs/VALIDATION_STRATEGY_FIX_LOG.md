@@ -3556,3 +3556,39 @@ what trades, not for how it performed, and it is counted as a trial.
 `python -m scripts.refresh_validations --strategies paper_rules_family,paper_rules_v3x_caps_stop_runup --start 2005-01-01 --workers 1 --json`.
 Write-ups: `docs/signals/regime_multiplier.md`,
 `docs/known_issues/validation_gate_wrong_population_2026_11.md`.
+
+
+## 2026-11-21 — Paper-rules variant V3X real run: honest FAIL (the live configuration is not deployable)
+
+`python -m scripts.refresh_validations --strategies paper_rules_family,paper_rules_v3x_caps_stop_runup --start 2005-01-01 --workers 1 --json`
+on the operator's Mac (real FMP bars, exit 0; replay span 2007-01-04..2026-11-20, 5,003 sessions;
+universe coverage 101/101 for both entries).
+
+| Strategy | Sharpe | PBO | DSR | MaxDD | Result |
+|---|---|---|---|---|---|
+| `paper_rules_v3x_caps_stop_runup` (V3X, single-variant entry) | 0.326 | 0.000 | 0.919 | 2.1% | **FAIL** — DSR 0.92 < 0.95, Sharpe 0.33 < 0.50 |
+| `paper_rules_family` (10 trials) | 0.787 | 0.133 | 0.970 | 16.8% | PASS |
+
+**Not a gate fix: no threshold, window or trial count was changed to move V3X.** V3X has almost no
+drawdown (2.1%) and PBO 0.000 — the failure is too little return, not overfitting. The harness entry
+is the weak-return, fat-tailed one (skew -2.96, kurtosis 106, one trial, so the DSR is the
+single-variant figure; the Benjamini-Hochberg family test finds 0/2 significant). Family DSR across
+the two entries: V3X 0.918.
+
+**Family result moved when V3X joined (10 trials):** `paper_rules_family` was Sharpe 0.858 / DSR
+0.9996 / MaxDD 11.0% on the 9-trial run earlier on 2026-11-21 (`origin/main` `c7b86de49`) and is
+0.787 / 0.970 / 16.8% now — a one-trial increase and a different selected variant, still PASS but with
+much less margin. The earlier 9-trial figures are superseded.
+
+**Consequence:** the configuration that trades (calibrated HMM + 3/day + 2/sector + 2.5x ATR stop +
+0.10 run-up filter, since #1249) is not validated. `RISK_GATE_VALIDATION_OWNER_ENABLED` must stay
+off: turning it on would stop new paper BUYs and stall the feature-freeze trade count. Preflight run
+from the V3X checkout shows `validation_reports` FAIL (`paper_rules_family: paper_rules_diagnostics
+missing`; the earnings blackout and 0.01 probe weight are not replayable), and no `live calibration
+differs` warning.
+
+**Not done / open:** the V3X variant's own diagnostics (full-sample and 2025+ Sharpe, exposure,
+entries, stress windows) were not read out of this run; they are the first thing to inspect before
+deciding whether to change the live defaults. No defaults were changed. Write-ups:
+`docs/signals/regime_multiplier.md`, `docs/known_issues/validation_gate_wrong_population_2026_11.md`,
+`docs/RUNBOOK.md` (validation owner).

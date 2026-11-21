@@ -87,6 +87,10 @@ and the full 2005+ history, so it was not run in the cloud: until the operator's
 step. After the re-run it reports V3X's own verdict (and `live calibration differs` if the
 pre-2025 calibration picked a cell other than the shipped T/k/w). The flag stays off until then.
 
+**Re-run done (2026-11-21, Mac): V3X FAILS** — Sharpe 0.326 (< 0.50), DSR 0.919 (< 0.95), PBO 0.000,
+MaxDD 2.1%. No `live calibration differs` warning. The live configuration is not validated, so the
+flag stays off. Details: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+
 ## Tests
 
 `tests/test_validation_owner.py` (resolver), `tests/test_preflight.py`
