@@ -11,6 +11,7 @@ exists. Every number below is worked by hand from the fixture.
 """
 
 import math
+from datetime import date
 from unittest import mock
 
 import pytest
@@ -171,6 +172,81 @@ def test_twelve_month_point_inside_a_10q_is_not_a_fiscal_year():
     assert out.loc["2023-10-25", "accrual_ratio"] == pytest.approx(-(100 - 80) / 1200)
 
 
+def _ifrs(**concepts):
+    return {"facts": {"ifrs-full": {k: {"units": {"USD": v}} for k, v in concepts.items()}}}
+
+
+def _fy20f(val):
+    return [_pt(*FY22, val, "2023-03-10", "20-F")]
+
+
+IFRS_ASSETS = [_pt(None, "2022-12-31", 1000, "2023-03-10", "20-F")]
+
+
+def test_ifrs_filer_gets_an_accrual_ratio():
+    # SHEL shape: a 20-F filer with only ifrs-full facts.
+    out = _run(_ifrs(ProfitLoss=_fy20f(100), CashFlowsFromUsedInOperatingActivities=_fy20f(80),
+                     Assets=IFRS_ASSETS))
+    assert out.loc["2023-03-10", "accrual_ratio"] == pytest.approx(-(100 - 80) / 1000)
+
+
+def test_ifrs_revenue_minus_cost_of_sales_is_gross_profit():
+    out = _run(_ifrs(Revenue=_fy20f(1000), CostOfSales=_fy20f(700), Assets=IFRS_ASSETS))
+    assert out.loc["2023-03-10", "gross_profitability"] == pytest.approx(300 / 1000)
+
+
+def test_ifrs_filer_without_cost_of_sales_has_no_gross_profitability():
+    # SHEL presents costs by nature: revenue but no CostOfSales / GrossProfit.
+    out = _run(_ifrs(Revenue=_fy20f(1000), ProfitLoss=_fy20f(100),
+                     CashFlowsFromUsedInOperatingActivities=_fy20f(80), Assets=IFRS_ASSETS))
+    assert math.isnan(out.loc["2023-03-10", "gross_profitability"])
+    assert not math.isnan(out.loc["2023-03-10", "accrual_ratio"])
+
+
+def test_a_us_gaap_filer_is_never_mixed_with_ifrs_facts():
+    # A filer with us-gaap SNEQR facts is read in us-gaap only; stray
+    # ifrs-full points never fill a gap (no cross-taxonomy ratio).
+    facts = _facts(NetIncomeLoss=_fy(100), Assets=ASSETS)
+    facts["facts"]["ifrs-full"] = {
+        "CashFlowsFromUsedInOperatingActivities": {"units": {"USD": _fy(80)}},
+    }
+    assert sq.sneqr_taxonomy(facts) == "us-gaap"
+    assert math.isnan(_run(facts).loc["2023-10-25", "accrual_ratio"])
+
+
+def test_non_usd_ifrs_filer_stays_nan():
+    eur = {"facts": {"ifrs-full": {
+        "ProfitLoss": {"units": {"EUR": _fy20f(100)}},
+        "CashFlowsFromUsedInOperatingActivities": {"units": {"EUR": _fy20f(80)}},
+        "Assets": {"units": {"EUR": IFRS_ASSETS}},
+    }}}
+    r = sq.sneqr_quality_ratios_asof(eur, date(2023, 6, 1))
+    assert math.isnan(r["accrual_ratio"]) and math.isnan(r["gross_profitability"])
+
+
+def test_taxonomy_selection():
+    assert sq.sneqr_taxonomy({"facts": {"dei": {"x": {}}}}) is None
+    assert sq.sneqr_taxonomy({}) is None
+    assert sq.sneqr_taxonomy(_ifrs(Assets=IFRS_ASSETS)) == "ifrs-full"
+    assert sq.sneqr_taxonomy(_facts(Assets=ASSETS)) == "us-gaap"
+
+
+def test_ifrs_no_lookahead_into_later_filings():
+    facts = _ifrs(ProfitLoss=_fy20f(100), CashFlowsFromUsedInOperatingActivities=_fy20f(80),
+                  Assets=IFRS_ASSETS)
+    before = sq.sneqr_quality_ratios_asof(facts, date(2023, 6, 1))
+    later = [_pt("2023-01-01", "2023-12-31", 5000, "2024-03-10", "20-F")]
+    facts["facts"]["ifrs-full"]["ProfitLoss"]["units"]["USD"] += later
+    facts["facts"]["ifrs-full"]["Assets"]["units"]["USD"].append(
+        _pt(None, "2023-12-31", 9999, "2024-03-10", "20-F"))
+    after = sq.sneqr_quality_ratios_asof(facts, date(2023, 6, 1))
+    assert before["accrual_ratio"] == pytest.approx(-(100 - 80) / 1000)
+    assert after["accrual_ratio"] == before["accrual_ratio"]
+    assert math.isnan(after["gross_profitability"]) and math.isnan(before["gross_profitability"])
+    # Non-vacuous: once filed, the later points do change the answer.
+    assert sq.sneqr_quality_ratios_asof(facts, date(2024, 6, 1))["accrual_ratio"] != before["accrual_ratio"]
+
+
 def test_no_common_period_is_nan():
     ni = [_pt("2022-01-01", "2022-12-31", 100, "2023-02-15", "10-K")]
     cfo = [_pt("2021-01-01", "2021-12-31", 80, "2022-02-15", "10-K")]
@@ -219,4 +295,8 @@ def test_concept_tuple_covers_every_tag_the_ratios_read():
         "GrossProfit", "Revenues", "SalesRevenueNet",
         "RevenueFromContractWithCustomerExcludingAssessedTax",
         "CostOfRevenue", "CostOfGoodsAndServicesSold",
+    }
+    assert set(sq.SNEQR_IFRS_CONCEPTS) == {
+        "Assets", "ProfitLoss", "CashFlowsFromUsedInOperatingActivities",
+        "GrossProfit", "Revenue", "CostOfSales",
     }

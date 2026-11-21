@@ -18,8 +18,8 @@ What it does
   into an earlier as-of date.
 * EDGAR ``companyfacts`` JSON is cached per ticker under
   ``settings.LOCAL_DATA_ROOT / "edgar_companyfacts_cache"`` for
-  :data:`CACHE_TTL_SECONDS` (24 h). Only the us-gaap tags the ratios read are
-  kept (``SNEQR_US_GAAP_CONCEPTS``), so an entry is kilobytes, not the
+  :data:`CACHE_TTL_SECONDS` (24 h). Only the us-gaap / ifrs-full tags the ratios
+  read are kept (``SNEQR_CONCEPTS_BY_NAMESPACE``), so an entry is kilobytes, not the
   multi-megabyte payload. Writes are atomic (temp file + ``os.replace``).
   Keying by ticker means a warm cache needs no CIK lookup either: a cycle whose
   tickers are all cached makes zero EDGAR requests.
@@ -53,7 +53,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 
-from data.sneqr_quality_facts import SNEQR_US_GAAP_CONCEPTS, sneqr_quality_ratios_asof
+from data.sneqr_quality_facts import SNEQR_CONCEPTS_BY_NAMESPACE, sneqr_quality_ratios_asof
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +74,12 @@ CACHE_TTL_SECONDS: float = 24 * 3600.0
 LIVE_MAX_FACT_AGE_DAYS: int = 548
 
 #: Bumped if the cache file layout or the kept tag set
-#: (``SNEQR_US_GAAP_CONCEPTS``) changes; an entry with another version is
+#: (``SNEQR_CONCEPTS_BY_NAMESPACE``) changes; an entry with another version is
 #: treated as a miss and re-fetched. 2 (2026-11-20): the ASC 606 revenue tag
 #: was added, which version-1 trimmed payloads lack. 3 (2026-11-21):
-#: ``ProfitLoss`` was added as the net-income fallback.
-CACHE_SCHEMA_VERSION = 3
+#: ``ProfitLoss`` was added as the net-income fallback. 4 (2026-11-21): the
+#: ``ifrs-full`` concepts are kept too, for IFRS filers.
+CACHE_SCHEMA_VERSION = 4
 
 ACCRUAL_RATIO_COL = "accrual_ratio"
 GROSS_PROFITABILITY_COL = "gross_profitability"
@@ -116,13 +117,17 @@ def live_as_of_date(now_utc: Optional[datetime] = None) -> date:
 
 
 def trim_companyfacts(facts: Mapping[str, Any]) -> Dict[str, Any]:
-    """Keep only the us-gaap concepts the SNEQR ratios read."""
-    us_gaap = (facts.get("facts") or {}).get("us-gaap") or {}
-    kept = {c: us_gaap[c] for c in SNEQR_US_GAAP_CONCEPTS if c in us_gaap}
+    """Keep only the concepts the SNEQR ratios read, per taxonomy (us-gaap
+    and, for IFRS filers, ifrs-full: ``SNEQR_CONCEPTS_BY_NAMESPACE``)."""
+    all_ns = facts.get("facts") or {}
+    kept: Dict[str, Any] = {}
+    for namespace, concepts in SNEQR_CONCEPTS_BY_NAMESPACE.items():
+        ns = all_ns.get(namespace) or {}
+        kept[namespace] = {c: ns[c] for c in concepts if c in ns}
     return {
         "cik": facts.get("cik"),
         "entityName": facts.get("entityName"),
-        "facts": {"us-gaap": kept},
+        "facts": kept,
     }
 
 
@@ -222,7 +227,7 @@ def load_companyfacts(
         # breaker open); nothing is cached so the next cycle retries.
         return None, "unavailable: EDGAR companyfacts fetch failed"
     trimmed = trim_companyfacts(facts)
-    # A real answer, even one with no us-gaap facts (a fund that files only
+    # A real answer, even one with no SNEQR facts (a fund that files only
     # dei facts), is cached so it is not re-requested every cycle.
     _write_cache(path, ticker, cik, trimmed, now_fn())
     return trimmed, "edgar"
