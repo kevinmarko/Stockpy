@@ -139,6 +139,42 @@ vector is kept for up to 3 trading days (`stale`), then every multiplier goes to
   days on 2026-11-21), so every module's IC stays `immature` (n_eff ≤ 3.4) for several more weeks,
   and the decision is the gate prior alone until then.
 
+### Backtest Validation (`signal_replay_weighting_family`, 2026-11) -- PENDING real run
+
+The point-in-time replay compares two books on one recombined per-module score panel (the blend's
+equal-weight top-half, SPY-SMA200-gated book): `static` (the blend's renormalized `SIGNAL_WEIGHTS`)
+and `dynamic_ic` (static weight x the EMA-smoothed multiplier, computed at each date from
+`module_ic_stats(as_of=d)` only, with the engine's own `compute_weight_multipliers` and
+`EMA_ALPHA`; shipped defaults, no tuning). **Criterion:** a paired circular block-bootstrap 95% CI
+(20-day blocks, 5,000 resamples, fixed seed) on the daily return difference dynamic - static, net of
+each book's measured turnover; each trial also has its own harness gate
+(`signal_replay_weighting_static`, `signal_replay_weighting_dynamic_ic`). The family's own two-trial
+PBO/DSR is not the criterion.
+
+| Metric | `static` | `dynamic_ic` | Gate |
+|---|---|---|---|
+| Sharpe (net) | pending | pending | needs > 0.50 |
+| PBO | pending | pending | < 0.50 |
+| DSR | pending | pending | needs > 0.95 |
+| MaxDD | pending | pending | < 30% |
+| `deployable` | pending | pending | |
+
+Paired difference (dynamic - static, daily, 95% CI): **pending**. n, dates and universe coverage:
+**pending**.
+
+**Verdict: none yet.** The one real run needs `FMP_API_KEY` (the implementing worktree has no
+`.env`; the run failed at the price download before computing anything), so the numbers above are
+deliberately empty rather than estimated. The scheme stays in `shadow` and the result must be filled
+in here and in `docs/VALIDATION_STRATEGY_FIX_LOG.md` (entry "2026-11-21 -- `signal_replay_weighting_*`")
+before anyone considers `on`. A recommendation to flip needs the dynamic trial to pass the gate and
+the CI not to show significant underperformance; the flip stays the operator's. A run is valid only
+at 100% universe coverage.
+
+**Scope of what this can show:** the IC-driven schedule only. The gate prior cannot be replayed
+point in time (the replay feeds a neutral gate, factor 1.0). The replay excludes `news_catalyst`,
+`lgbm_ranker`, `forecast_alignment` and `sector_quality_rank`, so those modules' weights are neither
+replayed nor re-weighted, and the universe is the blend's capped, survivorship-biased 100 names.
+
 Code and contract: `docs/architecture/validation-and-signals.md` ("Dynamic signal weights").
 
 ---

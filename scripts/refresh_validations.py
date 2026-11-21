@@ -136,7 +136,7 @@ import sys
 import threading
 import warnings
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from functools import partial
 from pathlib import Path
@@ -2262,6 +2262,20 @@ class SignalReplayPanel:
     macro_dtos: Dict[pd.Timestamp, Any]
     ohlcv: Dict[str, pd.DataFrame]
     sectors: Dict[str, str]
+    # Per-module RAW scores behind ``raw_scores`` (workstream C, dynamic signal
+    # weights): module -> wide frame (replay dates x tickers) of that module's
+    # raw ``SignalOutput.score``; NaN where the module was inactive in the
+    # regime / disabled / non-finite or the ticker had no close.
+    # ``module_weights`` is the replay's renormalized static weight vector that
+    # produced ``raw_scores``; ``score_override`` holds the aggregator's forced
+    # scores (core-input coverage floor, per-(ticker, date) dead-letter 50.0)
+    # where not NaN; ``close_valid`` is True where the ticker had a close.
+    # ``validation.dynamic_weights_replay.combine_scores`` recombines these under
+    # any weight vector. Empty for hand-built panels (older tests).
+    module_raw: Dict[str, pd.DataFrame] = field(default_factory=dict)
+    module_weights: Dict[str, float] = field(default_factory=dict)
+    score_override: Optional[pd.DataFrame] = None
+    close_valid: Optional[pd.DataFrame] = None
 
 
 # In-process memo for the score panel, active only inside
@@ -2300,6 +2314,27 @@ def _closes_fingerprint(closes: pd.DataFrame) -> str:
     return h.hexdigest()
 
 
+def _replay_weights_fingerprint() -> str:
+    """Fingerprint of everything besides ``closes`` that determines the score
+    panel: the base ``SIGNAL_WEIGHTS`` vector, the replay-excluded set and the
+    operator-disabled modules (the aggregator drops those from the score). The
+    memo used to key on the closes alone, so a changed weight vector in the same
+    run scope would silently reuse a panel scored under the old one."""
+    from settings import settings
+
+    payload = {
+        "weights": {str(k): float(v) for k, v in sorted(dict(settings.SIGNAL_WEIGHTS).items())},
+        "excluded": sorted(_REPLAY_EXCLUDED_MODULES),
+        "disabled": sorted(str(m) for m in (settings.DISABLED_SIGNAL_MODULES or [])),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _signal_replay_panel_key(closes: pd.DataFrame) -> str:
+    """Memo key of :func:`_signal_replay_panel`: closes + the weight vector."""
+    return f"{_closes_fingerprint(closes)}|w={_replay_weights_fingerprint()}"
+
+
 def _signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplayPanel"]:
     """:func:`_compute_signal_replay_panel`, memoized inside
     :func:`signal_replay_panel_memo` (computed fresh outside it). Holding the
@@ -2311,7 +2346,7 @@ def _signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplayPanel"]:
         memo = _SIGNAL_REPLAY_PANEL_MEMO
         if memo is None:  # the scope closed meanwhile
             return _compute_signal_replay_panel(closes)
-        key = _closes_fingerprint(closes)
+        key = _signal_replay_panel_key(closes)
         if key not in memo:
             memo[key] = _compute_signal_replay_panel(closes)
         return memo[key]
@@ -2487,7 +2522,18 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
     # rolling-window trim convention.
     warm_index = common_index[504:]
 
-    for dt in warm_index:
+    # Per-module RAW score capture (workstream C): what each module contributed
+    # (raw ``SignalOutput.score``, NaN when excluded) plus the aggregator's two
+    # forced-score cases, so the panel can be recombined under any weights.
+    from signals.aggregator import _finite_float_or_none  # noqa: PLC0415
+
+    module_names = list(surviving_names)
+    mod_arrays = {m: np.full((len(warm_index), len(tickers)), np.nan) for m in module_names}
+    override_arr = np.full((len(warm_index), len(tickers)), np.nan)
+    ticker_pos = {t: j for j, t in enumerate(tickers)}
+    disabled_modules = set(settings.DISABLED_SIGNAL_MODULES or [])
+
+    for row_i, dt in enumerate(warm_index):
         universe_rows = []
         for ticker in tickers:
             f = features[ticker]
@@ -2510,6 +2556,11 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
             fundamentals=_pit_row_to_fundamentals_dto("_UNIVERSE_", "N/A", {}),
             macro=macro_dto,
         )
+        # Same regime gate / operator-disable as SignalAggregator.aggregate().
+        active_modules = {
+            m for m in module_names
+            if m not in disabled_modules and replay_registry.get(m).is_active_in_regime(macro_dto)
+        }
         if multifactor_module is not None:
             multifactor_module.pre_compute(universe_df, precompute_ctx)
         if xsec_module is not None:
@@ -2580,15 +2631,26 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
                 xsec_percentile_ranks=precompute_ctx.xsec_percentile_ranks,
                 multifactor_scores=precompute_ctx.multifactor_scores,
             )
+            j = ticker_pos[ticker]
             try:
-                final_score, *_rest = aggregator.aggregate(row, ctx)
+                final_score, _log, _warn, _det, outputs, _meta = aggregator.aggregate(row, ctx)
+                for m in active_modules:
+                    out_m = outputs.get(m)
+                    v = _finite_float_or_none(getattr(out_m, "score", None)) if out_m is not None else None
+                    if v is not None:
+                        mod_arrays[m][row_i, j] = float(v)
+                if aggregator.last_insufficient_data:
+                    override_arr[row_i, j] = final_score  # coverage floor
             except Exception as exc:  # noqa: BLE001 -- per-(ticker,date) dead-letter
                 logger.debug("signal_replay: aggregate failed for %s@%s: %s", ticker, dt, exc)
                 final_score = 50.0
+                override_arr[row_i, j] = 50.0
             raw_score_series[ticker].append(final_score)
         valid_dates.append(dt)
 
     raw_scores = pd.DataFrame(raw_score_series, index=pd.DatetimeIndex(valid_dates))
+    module_raw = {m: pd.DataFrame(a, index=raw_scores.index, columns=tickers) for m, a in mod_arrays.items()}
+    score_override = pd.DataFrame(override_arr, index=raw_scores.index, columns=tickers)
     return SignalReplayPanel(
         common_index=common_index,
         tickers=tickers,
@@ -2599,6 +2661,10 @@ def _compute_signal_replay_panel(closes: pd.DataFrame) -> Optional["SignalReplay
         macro_dtos=macro_dtos,
         ohlcv=ohlcv,
         sectors=sectors,
+        module_raw=module_raw,
+        module_weights={m: float(replay_weights[m]) for m in module_names},
+        score_override=score_override,
+        close_valid=raw_scores.notna(),
     )
 
 
@@ -2686,6 +2752,226 @@ def _build_signal_replay_adapter(
 
     precomputed = {"SignalReplay_TopHalf": portfolio_returns}
     return X, y, precomputed
+
+
+# ---------------------------------------------------------------------------
+# Dynamic signal-weight scheme validation (signal_replay_weighting_*)
+# ---------------------------------------------------------------------------
+#
+# Workstream C of .claude/dynamic_signal_weights_implementation_plan.md: does
+# the IC-driven weight schedule (signals/dynamic_weights.py) beat the static
+# SIGNAL_WEIGHTS vector, out of sample, point in time?
+#
+# Both trials score the SAME persisted per-module raw-score panel
+# (SignalReplayPanel.module_raw -- one aggregate() replay per run, recombined
+# under each weight vector by validation/dynamic_weights_replay.combine_scores)
+# and trade it through the same equal-weight top-half, SPY-SMA200-gated book as
+# signal_replay_balanced_blend:
+#   static     -- the replay's renormalized SIGNAL_WEIGHTS (== the blend's score)
+#   dynamic_ic -- weight = static x EMA-smoothed multiplier, the multiplier at
+#                 date d from module_ic_stats(as_of=d) ONLY, via the engine's own
+#                 compute_weight_multipliers and EMA_ALPHA. Parameters are the
+#                 engine's shipped defaults (horizon 10, window 60, floor 0.25,
+#                 cap 1.25, alpha 0.3): pre-registered, no tuning sweep.
+#
+# PRIMARY CRITERION: a paired circular block-bootstrap 95% CI (block 20 days,
+# 5000 resamples, fixed seed; validation/paired_bootstrap.py) on the daily
+# return difference dynamic - static, each net of the turnover it actually
+# trades x the harness's cost rate. A 2-trial PBO is not the criterion. Each
+# trial additionally gets its own harness gate (the single-trial entries) and
+# the family entry reports the two-trial harness verdict; their costs use the
+# blend's registered flat turnover (0.06), so the static trial is comparable
+# with signal_replay_balanced_blend.
+#
+# SCOPE LIMITS (also in the diagnostics): IC-only -- the engine's gate prior
+# (a deployability verdict) cannot be reconstructed point in time, so the replay
+# feeds a neutral gate (factor 1.0); the replay excludes news_catalyst,
+# lgbm_ranker, forecast_alignment and sector_quality_rank (_REPLAY_EXCLUDED_MODULES),
+# so those modules' weights are neither replayed nor re-weighted; survivorship
+# and the 100-name capped universe are the blend's own.
+
+WEIGHTING_STATIC_ID = "signal_replay_weighting_static"
+WEIGHTING_DYNAMIC_ID = "signal_replay_weighting_dynamic_ic"
+WEIGHTING_FAMILY_ID = "signal_replay_weighting_family"
+WEIGHTING_REGISTRY_TURNOVER = 0.06  # == signal_replay_balanced_blend's registered turnover
+WEIGHTING_BOOTSTRAP_BLOCK_LEN = 20
+WEIGHTING_BOOTSTRAP_RESAMPLES = 5000
+WEIGHTING_BOOTSTRAP_SEED = 20261121
+_WEIGHTING_TRIAL_STATIC = "SignalReplay_Static_TopHalf"
+_WEIGHTING_TRIAL_DYNAMIC = "SignalReplay_DynamicIC_TopHalf"
+WEIGHTING_SCOPE_NOTES: List[str] = [
+    "IC-only: the engine's gate prior cannot be reconstructed point in time, so the replay "
+    "uses a neutral gate (factor 1.0) and validates the live-IC schedule alone.",
+    "The replay excludes news_catalyst, lgbm_ranker, forecast_alignment and "
+    "sector_quality_rank; their weights are neither replayed nor re-weighted.",
+    "Parameters are the engine defaults (IC horizon 10, window 60, multiplier floor 0.25, "
+    "cap 1.25, EMA alpha 0.3), fixed before the run; there was no tuning sweep.",
+    "Costs: the primary difference is net of each book's measured daily turnover x the "
+    "harness's flat cost rate; the per-trial harness gates use the blend's registered "
+    "flat turnover (0.06).",
+    "Capped 100-name universe, survivorship-biased roster, equal-weight top-half book "
+    "with the SPY-SMA200 gate: the blend's own construction.",
+]
+
+
+def _harness_cost_rate() -> float:
+    """The harness's per-unit-turnover cost (its flat ``_apply_cost_model``
+    rate), read from the harness itself so there is one definition."""
+    from validation.harness import StrategyValidationHarness
+
+    h = StrategyValidationHarness.__new__(StrategyValidationHarness)
+    return -float(h._apply_cost_model(pd.Series([0.0]), turnover=1.0).iloc[0])
+
+
+def _weighting_params() -> Dict[str, Any]:
+    """The engine's SHIPPED defaults (field defaults, not this machine's .env)."""
+    from settings import Settings
+    from signals.dynamic_weights import EMA_ALPHA, MAX_MULTIPLIER
+
+    f = Settings.model_fields
+    return {
+        "horizon_days": int(f["DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS"].default),
+        "window_days": int(f["DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS"].default),
+        "min_multiplier": float(f["DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER"].default),
+        "max_multiplier": float(MAX_MULTIPLIER),
+        "ema_alpha": float(EMA_ALPHA),
+    }
+
+
+def _schedule_summary(schedule: pd.DataFrame) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for m in schedule.columns:
+        s = schedule[m].dropna()
+        if s.empty:
+            continue
+        out[m] = {
+            "mean": float(s.mean()), "min": float(s.min()), "max": float(s.max()),
+            "last": float(s.iloc[-1]),
+            "pct_days_below_0p95": float((s < 0.95).mean()),
+            "pct_days_above_1p05": float((s > 1.05).mean()),
+        }
+    return out
+
+
+def _compute_weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
+    """Static vs dynamic_ic books on one recombined score panel (see the block
+    comment above). Returns None when the window is too short for the panel;
+    raises (fail closed) when the recombined static score does not reproduce the
+    replay's own aggregate() score."""
+    from settings import settings
+    from validation import dynamic_weights_replay as dwr
+    from validation.paired_bootstrap import paired_block_bootstrap
+
+    panel = _signal_replay_panel(closes)
+    if panel is None:
+        return None
+    if not panel.module_raw or panel.score_override is None or panel.close_valid is None:
+        raise RuntimeError("weighting family: the score panel carries no per-module raw scores")
+    params = _weighting_params()
+    tickers = list(panel.tickers)
+    dates = pd.DatetimeIndex(panel.raw_scores.index)
+
+    static = dwr.combine_scores(panel.module_raw, panel.module_weights,
+                                valid=panel.close_valid, override=panel.score_override)
+    # Fail closed: recombination under the static weights must reproduce the
+    # replay's own aggregate() output, else the dynamic result means nothing.
+    ref = panel.raw_scores
+    if not static.notna().equals(ref.notna()):
+        raise RuntimeError("weighting family: recombined static score has a different NaN pattern")
+    gap = float((static - ref).abs().max().max())
+    if not math.isfinite(gap) or gap > 1e-6:
+        raise RuntimeError(f"weighting family: recombined static score differs from the replay (max |diff| {gap})")
+
+    closes_t = closes[tickers].reindex(panel.common_index)
+    schedule = dwr.build_dynamic_schedule(
+        panel.module_raw, closes_t, panel.module_weights,
+        disabled=list(settings.DISABLED_SIGNAL_MODULES or []),
+        horizon=params["horizon_days"], window=params["window_days"],
+        min_multiplier=params["min_multiplier"], max_multiplier=params["max_multiplier"],
+        ema_alpha=params["ema_alpha"], dates=dates,
+    )
+    dyn_w = dwr.apply_schedule_to_weights(panel.module_weights, schedule)
+    dynamic = dwr.combine_scores(panel.module_raw, dyn_w,
+                                 valid=panel.close_valid, override=panel.score_override)
+
+    rets_df = pd.DataFrame({t: panel.returns[t].reindex(dates) for t in tickers})
+    book_s = dwr.top_half_book(static, rets_df, panel.spy_close)
+    book_d = dwr.top_half_book(dynamic, rets_df, panel.spy_close)
+    rate = _harness_cost_rate()
+    net_s = book_s["gross"] - book_s["turnover"] * rate
+    net_d = book_d["gross"] - book_d["turnover"] * rate
+    boot_kwargs = dict(block_len=WEIGHTING_BOOTSTRAP_BLOCK_LEN, n_resamples=WEIGHTING_BOOTSTRAP_RESAMPLES,
+                       seed=WEIGHTING_BOOTSTRAP_SEED)
+    primary = paired_block_bootstrap(net_d, net_s, **boot_kwargs)
+    flat_cost = WEIGHTING_REGISTRY_TURNOVER * rate
+    secondary = paired_block_bootstrap(book_d["gross"] - flat_cost, book_s["gross"] - flat_cost, **boot_kwargs)
+
+    diagnostics = {
+        "criterion": ("paired circular block-bootstrap CI on the daily return difference "
+                      "dynamic_ic - static, net of measured turnover x the harness cost rate"),
+        "primary_bootstrap_net_of_measured_turnover": primary,
+        "secondary_bootstrap_flat_registered_turnover": secondary,
+        "cost_rate_per_unit_turnover": rate,
+        "mean_daily_turnover": {"static": float(book_s["turnover"].mean()),
+                                "dynamic_ic": float(book_d["turnover"].mean()),
+                                "registered_flat": WEIGHTING_REGISTRY_TURNOVER},
+        "params": params,
+        "bootstrap": {"block_len": WEIGHTING_BOOTSTRAP_BLOCK_LEN,
+                      "n_resamples": WEIGHTING_BOOTSTRAP_RESAMPLES, "seed": WEIGHTING_BOOTSTRAP_SEED},
+        "replay_span": [str(dates[0].date()), str(dates[-1].date())] if len(dates) else None,
+        "n_dates": int(len(dates)), "n_tickers": len(tickers),
+        "modules_replayed": sorted(panel.module_weights),
+        "excluded_modules": sorted(_REPLAY_EXCLUDED_MODULES),
+        "multiplier_schedule": _schedule_summary(schedule),
+        "scope_notes": list(WEIGHTING_SCOPE_NOTES),
+    }
+    universe_rets = rets_df.mean(axis=1).fillna(0.0)
+    return {
+        "dates": dates,
+        "returns": {_WEIGHTING_TRIAL_STATIC: book_s["gross"], _WEIGHTING_TRIAL_DYNAMIC: book_d["gross"]},
+        "net_returns": {_WEIGHTING_TRIAL_STATIC: net_s, _WEIGHTING_TRIAL_DYNAMIC: net_d},
+        "composite": ((static - 50.0) / 50.0).mean(axis=1).fillna(0.0),
+        "y": universe_rets,
+        "diagnostics": _json_safe(diagnostics),
+    }
+
+
+def _weighting_family(closes: pd.DataFrame) -> Optional[Dict[str, Any]]:
+    """:func:`_compute_weighting_family`, memoized in the run scope (keyed on the
+    closes, the weight vector and the schedule parameters) so the three
+    registry entries compute it once."""
+    if _SIGNAL_REPLAY_PANEL_MEMO is None:
+        return _compute_weighting_family(closes)
+    with _SIGNAL_REPLAY_PANEL_LOCK:
+        memo = _SIGNAL_REPLAY_PANEL_MEMO
+        if memo is None:
+            return _compute_weighting_family(closes)
+        key = (f"weighting|{json.dumps(_weighting_params(), sort_keys=True)}|"
+               f"{WEIGHTING_BOOTSTRAP_BLOCK_LEN}|{WEIGHTING_BOOTSTRAP_RESAMPLES}|{WEIGHTING_BOOTSTRAP_SEED}|"
+               + _signal_replay_panel_key(closes))
+        if key not in memo:
+            memo[key] = _compute_weighting_family(closes)
+        return memo[key]
+
+
+def _build_weighting_adapter(which: str) -> Callable:
+    """Adapter for the family (both trials) or one trial (``static`` /
+    ``dynamic_ic``) -- the single-trial entries give each trial its own gate."""
+    names = {"family": [_WEIGHTING_TRIAL_STATIC, _WEIGHTING_TRIAL_DYNAMIC],
+             "static": [_WEIGHTING_TRIAL_STATIC], "dynamic_ic": [_WEIGHTING_TRIAL_DYNAMIC]}[which]
+
+    def adapter(closes: pd.DataFrame, shares: Optional[Dict[str, float]] = None):
+        bundle = _weighting_family(closes)
+        if bundle is None:
+            return pd.DataFrame(), pd.Series(dtype=float), {}
+        returns = {n: bundle["returns"][n] for n in names}
+        X = pd.DataFrame({"SignalReplay_Composite": bundle["composite"]})
+        fn = _make_strategy_fn(returns, turnover=WEIGHTING_REGISTRY_TURNOVER)
+        fn.weighting_diagnostics = bundle["diagnostics"]
+        return X, bundle["y"].reindex(X.index).fillna(0.0), fn
+
+    adapter.__name__ = f"_weighting_adapter_{which}"
+    return adapter
 
 
 # ---------------------------------------------------------------------------
@@ -2946,7 +3232,7 @@ def _paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> Optional
         memo = _SIGNAL_REPLAY_PANEL_MEMO
         if memo is None:  # the scope closed meanwhile
             return _compute_paper_rules_family(closes, cache=cache)
-        key = f"paper_rules|cache={bool(cache)}|" + _closes_fingerprint(closes)
+        key = f"paper_rules|cache={bool(cache)}|" + _signal_replay_panel_key(closes)
         if key not in memo:
             memo[key] = _compute_paper_rules_family(closes, cache=cache)
         return memo[key]
@@ -4018,6 +4304,19 @@ STRATEGY_REGISTRY: Dict[str, Tuple[Callable, float, Union[List[str], Callable[[]
     # signal_replay_balanced_blend; the score panel is computed once per run.
     **_paper_rules_registry_entries(),
 
+    # Dynamic signal-weight scheme validation (workstream C): the IC-driven
+    # schedule vs the static weights on one recombined score panel. The family
+    # carries both trials (its DSR/PBO is a 2-trial figure and NOT the
+    # criterion -- the paired bootstrap CI in its weighting_diagnostics is);
+    # the single-trial entries give each trial its own gate. Same universe and
+    # registered turnover as signal_replay_balanced_blend.
+    WEIGHTING_FAMILY_ID: (_build_weighting_adapter("family"), WEIGHTING_REGISTRY_TURNOVER,
+                          ["SPY", *_XSEC_UNIVERSE_CAPPED]),
+    WEIGHTING_STATIC_ID: (_build_weighting_adapter("static"), WEIGHTING_REGISTRY_TURNOVER,
+                          ["SPY", *_XSEC_UNIVERSE_CAPPED]),
+    WEIGHTING_DYNAMIC_ID: (_build_weighting_adapter("dynamic_ic"), WEIGHTING_REGISTRY_TURNOVER,
+                           ["SPY", *_XSEC_UNIVERSE_CAPPED]),
+
     # news_catalyst / regime_multiplier / forecast_alignment were briefly added
     # here as permanently-erroring "ungateable" stubs and removed again in the same
     # PR that introduced this comment (2026-08 audit-branch cleanup): none of
@@ -4355,6 +4654,17 @@ def _validate_single_strategy(
                 atomic_write_json(output_dir / f"{name}_paper_rules_diagnostics.json", diagnostics)
             except Exception as exc:  # noqa: BLE001 -- side report only
                 logger.warning("paper_rules diagnostics write failed for %s: %s", name, exc)
+        # signal_replay_weighting_* adapters attach the paired-bootstrap
+        # criterion, the schedule summary and the scope notes the same way.
+        weighting_diag = getattr(strategy_fn, "weighting_diagnostics", None)
+        if weighting_diag:
+            summary["weighting_diagnostics"] = weighting_diag
+            try:
+                from reporting.atomic_write import atomic_write_json
+
+                atomic_write_json(output_dir / f"{name}_weighting_diagnostics.json", weighting_diag)
+            except Exception as exc:  # noqa: BLE001 -- side report only
+                logger.warning("weighting diagnostics write failed for %s: %s", name, exc)
         logger.info(
             "  %-32s deployable=%-5s  Sharpe=%s  PBO=%s  DSR=%s  MaxDD=%s",
             name,

@@ -3434,3 +3434,69 @@ FRED-timing swing of up to 0.13, and the filter withholds a large number of BUY 
 still not replayed (no point-in-time source of scheduled earnings dates). Per-variant detail:
 `docs/signals/regime_multiplier.md` (Backtest Validation) and `docs/signals/macro_regime.md`.
 Survivorship and fidelity caveats are unchanged from the 2026-11-20 entry.
+
+## 2026-11-21 — `signal_replay_weighting_*`: point-in-time validation of the dynamic signal-weight scheme (PENDING real run)
+
+Workstream C of `.claude/dynamic_signal_weights_implementation_plan.md` (PR stacked on #1261, the
+engine). The new entries validate the weighting scheme itself, not a new strategy: do the
+IC-driven weights beat the static `SIGNAL_WEIGHTS`, point in time? No gate, threshold or existing
+adapter changed, and nothing edited `.env` or a flag.
+
+**Result: not yet measured.** The one real run (`--start 2005-01-01 --workers 1`, network, FMP) could
+not start in the implementing session: the worktree has no `.env`, so `settings.FMP_API_KEY` was
+unset and the price download failed before any computation (`Price download failed`, all three
+entries `ERROR`, nothing recorded; the shared FMP limit was not used). The run is the operator's
+machine step; until it is recorded here, **no verdict exists and the scheme must not be flipped
+`on` on the strength of this entry.** Command:
+
+```
+python -m scripts.refresh_validations \
+  --strategies signal_replay_weighting_family,signal_replay_weighting_static,signal_replay_weighting_dynamic_ic \
+  --start 2005-01-01 --workers 1 --json
+```
+
+The schedule step costs about 0.45 s per replay date at 14 modules x 100 names (measured on a
+synthetic panel; about 35-40 minutes for the ~4,900 dates of a 2005 window) on top of the existing
+replay, so run it in a terminal that is not subject to a 10-minute command cap. A run is valid only
+if `universe_coverage_pct` is 100% for every entry; a partial-universe run must be discarded and
+repeated (a concurrent FMP-limited run in another worktree can silently drop names).
+
+| Entry | Sharpe (net) | PBO | DSR | MaxDD | Coverage | `deployable` |
+|---|---|---|---|---|---|---|
+| `signal_replay_weighting_static` | pending | pending | pending | pending | pending | pending |
+| `signal_replay_weighting_dynamic_ic` | pending | pending | pending | pending | pending | pending |
+| `signal_replay_weighting_family` (2 trials; PBO/DSR not the criterion) | pending | pending | pending | pending | pending | pending |
+
+Primary criterion (paired block-bootstrap 95% CI on the daily return difference dynamic - static,
+net of measured turnover): **pending** (`reports/signal_replay_weighting_family_weighting_diagnostics.json`
+holds it, with the secondary flat-turnover CI, both books' mean turnover, the per-module multiplier
+schedule summary, n, dates and the scope notes).
+
+**Method (fixed before any result; no tuning sweep).**
+- One `aggregate()` replay per run. `SignalReplayPanel` now keeps each module's RAW score (plus the
+  aggregator's coverage-floor and dead-letter overrides), and
+  `validation/dynamic_weights_replay.py::combine_scores` recombines it under any weight vector with
+  the aggregator's arithmetic (`50 + sum(raw x weight)`, clipped to 0-100). The family refuses to run
+  (fail closed) unless the recombined static score reproduces the replay's own score to 1e-6.
+- Static trial = the blend's renormalized `SIGNAL_WEIGHTS`. Dynamic trial = static weight x the
+  engine's EMA-smoothed multiplier, the multiplier at date `d` from
+  `signals.dynamic_weights.module_ic_stats(as_of=d)` ONLY, then `compute_weight_multipliers`, then
+  `EMA_ALPHA` (0.3) seeded with the first proposal, exactly as the engine does. Parameters are the
+  shipped defaults: IC horizon 10, window 60, floor 0.25, cap 1.25. Proven point-in-time by a
+  perturbation test (mutate every close and score after `d`; the schedule up to `d` is bit-identical).
+- Both books are the blend's equal-weight top-half, SPY-SMA200-gated book. The panel memo key now
+  includes the weight vector, the excluded set and the disabled modules, not just the closes.
+- Criterion: `validation/paired_bootstrap.py` (circular blocks of 20 days, 5,000 resamples, fixed
+  seed), on each book's daily return net of its measured turnover x the harness's flat cost rate.
+  The per-trial harness gates (single-trial entries) and the family entry's two-trial verdict use the
+  blend's registered flat turnover 0.06, so the static trial is comparable to
+  `signal_replay_balanced_blend`.
+
+**Scope limits.** IC-only: the gate prior is a deployability verdict from a run that includes the
+future, so it cannot be replayed point in time; the replay feeds a neutral gate (factor 1.0, not the
+engine's `unknown` 0.75, which would be a constant down-weight confounding the test). The replay
+excludes `news_catalyst`, `lgbm_ranker`, `forecast_alignment` and `sector_quality_rank`. Capped
+100-name current-roster universe (survivorship bias), as the blend. A recommendation to flip
+`DYNAMIC_SIGNAL_WEIGHTS_MODE=on` needs the dynamic trial to pass the gate AND the CI not to show
+significant underperformance; the flip itself stays the operator's. Docs:
+`docs/signals/README.md` ("Dynamic signal weighting", Backtest Validation).

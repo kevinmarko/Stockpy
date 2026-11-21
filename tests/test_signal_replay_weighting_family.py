@@ -1,0 +1,289 @@
+"""Offline tests for the dynamic signal-weight replay validation (workstream C).
+
+Plan: ``.claude/dynamic_signal_weights_implementation_plan.md`` section 5.
+
+Covers the per-module raw-score recombination (must equal a direct aggregate()
+replay under the static weights), the panel memo key (must change with the
+weight vector), the point-in-time multiplier schedule (lookahead perturbation:
+mutate everything after date d, rows up to d are bit-identical), and the paired
+block bootstrap. Fixture data only; no network.
+"""
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import scripts.refresh_validations as rv
+from validation import dynamic_weights_replay as dwr
+from validation.paired_bootstrap import MIN_OBS, paired_block_bootstrap
+
+from tests.test_validation_signal_replay import _mock_store, _synthetic_closes
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _replay_inputs():
+    closes = _synthetic_closes(["SPY", "AAA", "BBB", "CCC"], n_days=700)
+    ohlcv = {}
+    for t in ("AAA", "BBB"):
+        c = closes[t]
+        ohlcv[t] = pd.DataFrame({"Open": c * 0.999, "High": c * 1.01, "Low": c * 0.99,
+                                 "Close": c, "Volume": 1e6})
+    return closes, ohlcv
+
+
+def _patched(fn, closes, ohlcv):
+    store = _mock_store(closes.index)
+    sectors = {"AAA": "Technology", "BBB": "Energy", "CCC": "Technology"}
+    with patch("data.historical_store.HistoricalStore", return_value=store), \
+            patch("scripts.refresh_validations._load_ticker_sectors", return_value=sectors), \
+            patch("scripts.refresh_validations._download_ohlcv", return_value=ohlcv):
+        return fn(closes)
+
+
+@pytest.fixture(scope="module")
+def replay_panel():
+    closes, ohlcv = _replay_inputs()
+    panel = _patched(rv._compute_signal_replay_panel, closes, ohlcv)
+    return closes, ohlcv, panel
+
+
+def _synthetic_module_panel(n_dates=220, n_tickers=24, seed=7):
+    """Three modules over a synthetic universe: one predictive, one anti-predictive,
+    one noise. Built from the (future) forward return, which is legitimate for
+    FABRICATING test data; the schedule under test must not read the future."""
+    rng = np.random.RandomState(seed)
+    idx = pd.bdate_range("2021-01-04", periods=n_dates)
+    cols = [f"T{i:02d}" for i in range(n_tickers)]
+    closes = pd.DataFrame(100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, (n_dates, n_tickers)), axis=0)),
+                          index=idx, columns=cols)
+    fwd = closes.shift(-10) / closes - 1.0
+    z = (fwd - fwd.mean(axis=1).values[:, None]) / (fwd.std(axis=1).values[:, None] + 1e-9)
+    noise = lambda: pd.DataFrame(rng.normal(0, 1, fwd.shape), index=idx, columns=cols)  # noqa: E731
+    good = (0.4 * z.fillna(0.0) + 0.6 * noise()).clip(-1, 1) * 0.5
+    bad = (-0.4 * z.fillna(0.0) + 0.6 * noise()).clip(-1, 1) * 0.5
+    junk = noise().clip(-1, 1) * 0.5
+    module_raw = {"good": good, "bad": bad, "junk": junk}
+    return module_raw, closes, {"good": 20.0, "bad": 20.0, "junk": 20.0}
+
+
+# ---------------------------------------------------------------------------
+# Recombination == direct replay
+# ---------------------------------------------------------------------------
+class TestRecombination:
+    def test_static_recombination_equals_the_direct_replay(self, replay_panel):
+        _, _, panel = replay_panel
+        assert len(panel.raw_scores) > 100
+        assert set(panel.module_raw) == set(panel.module_weights)
+        static = dwr.combine_scores(panel.module_raw, panel.module_weights,
+                                    valid=panel.close_valid, override=panel.score_override)
+        assert static.notna().equals(panel.raw_scores.notna())
+        assert float((static - panel.raw_scores).abs().max().max()) < 1e-9
+
+    def test_unit_multipliers_reproduce_the_static_score(self, replay_panel):
+        _, _, panel = replay_panel
+        ones = pd.DataFrame(1.0, index=panel.raw_scores.index, columns=list(panel.module_weights))
+        w = dwr.apply_schedule_to_weights(panel.module_weights, ones)
+        dyn = dwr.combine_scores(panel.module_raw, w, valid=panel.close_valid,
+                                 override=panel.score_override)
+        assert float((dyn - panel.raw_scores).abs().max().max()) < 1e-9
+
+    def test_a_different_weight_vector_changes_the_score(self, replay_panel):
+        _, _, panel = replay_panel
+        halved = {m: w * 0.5 for m, w in panel.module_weights.items()}
+        s = dwr.combine_scores(panel.module_raw, halved, valid=panel.close_valid,
+                               override=panel.score_override)
+        assert float((s - panel.raw_scores).abs().max().max()) > 1e-3
+
+    def test_static_book_equals_the_existing_adapter_book(self, replay_panel):
+        closes, ohlcv, panel = replay_panel
+        _X, _y, pre = _patched(rv._build_signal_replay_adapter, closes, ohlcv)
+        rets = pd.DataFrame({t: panel.returns[t].reindex(panel.raw_scores.index) for t in panel.tickers})
+        book = dwr.top_half_book(panel.raw_scores, rets, panel.spy_close)
+        assert np.array_equal(book["gross"].to_numpy(), pre["SignalReplay_TopHalf"].to_numpy())
+        assert (book["turnover"] >= 0).all()
+
+    def test_combine_handles_nan_override_and_invalid(self):
+        idx = pd.bdate_range("2022-01-03", periods=3)
+        raw = {"a": pd.DataFrame([[0.5, np.nan], [np.nan, -1.0], [1.0, 1.0]], index=idx, columns=["X", "Y"])}
+        override = pd.DataFrame([[np.nan, np.nan], [np.nan, np.nan], [50.0, np.nan]], index=idx, columns=["X", "Y"])
+        valid = pd.DataFrame([[True, True], [True, True], [True, False]], index=idx, columns=["X", "Y"])
+        out = dwr.combine_scores(raw, {"a": 40.0}, valid=valid, override=override)
+        assert out.loc[idx[0], "X"] == pytest.approx(70.0)
+        assert out.loc[idx[0], "Y"] == pytest.approx(50.0)      # NaN contributes 0
+        assert out.loc[idx[1], "Y"] == pytest.approx(10.0)
+        assert out.loc[idx[2], "X"] == pytest.approx(50.0)      # override wins (and clip 90 -> irrelevant)
+        assert np.isnan(out.loc[idx[2], "Y"])                   # no close -> NaN
+        clipped = dwr.combine_scores(raw, {"a": 400.0})
+        assert clipped.max().max() == 100.0 and clipped.min().min() == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Memo key
+# ---------------------------------------------------------------------------
+class TestPanelMemoKey:
+    def test_key_changes_with_the_weight_vector(self):
+        import settings as settings_module
+
+        closes = _synthetic_closes(["SPY", "AAA"], n_days=50)
+        k0 = rv._signal_replay_panel_key(closes)
+        assert k0 == rv._signal_replay_panel_key(closes.copy())
+        altered = dict(settings_module.settings.SIGNAL_WEIGHTS)
+        name = next(iter(altered))
+        altered[name] = altered[name] + 1.0
+        with patch.object(settings_module.settings, "SIGNAL_WEIGHTS", altered):
+            k1 = rv._signal_replay_panel_key(closes)
+        assert k1 != k0
+        assert rv._signal_replay_panel_key(closes * 1.01) != k0
+
+    def test_memo_recomputes_when_the_weights_change_inside_a_run_scope(self):
+        import settings as settings_module
+
+        closes = _synthetic_closes(["SPY", "AAA"], n_days=50)
+        calls = []
+        altered = dict(settings_module.settings.SIGNAL_WEIGHTS)
+        altered[next(iter(altered))] += 1.0
+        with patch.object(rv, "_compute_signal_replay_panel", side_effect=lambda c: calls.append(1)):
+            with rv.signal_replay_panel_memo():
+                rv._signal_replay_panel(closes)
+                rv._signal_replay_panel(closes)
+                assert len(calls) == 1
+                with patch.object(settings_module.settings, "SIGNAL_WEIGHTS", altered):
+                    rv._signal_replay_panel(closes)
+                assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Point-in-time schedule
+# ---------------------------------------------------------------------------
+class TestDynamicSchedule:
+    def test_schedule_moves_and_ranks_good_above_bad(self):
+        module_raw, closes, base = _synthetic_module_panel()
+        sched = dwr.build_dynamic_schedule(module_raw, closes, base, horizon=10, window=60)
+        last = sched.iloc[-1]
+        assert sched.shape == (len(closes), 3)
+        assert last["good"] > last["bad"]
+        assert sched.min().min() >= 0.25 - 1e-12 and sched.max().max() <= 1.25 + 1e-12
+        assert (sched.iloc[:10] == 1.0).all().all()  # no matured evidence yet: neutral gate -> 1.0
+
+    def test_schedule_up_to_d_ignores_everything_after_d(self):
+        module_raw, closes, base = _synthetic_module_panel()
+        cut = 150
+        d = closes.index[cut]
+        base_sched = dwr.build_dynamic_schedule(module_raw, closes, base, horizon=10, window=60)
+
+        closes2 = closes.copy()
+        closes2.iloc[cut + 1:] = closes2.iloc[cut + 1:] * np.random.RandomState(1).uniform(0.5, 2.0, closes2.iloc[cut + 1:].shape)
+        raw2 = {m: f.copy() for m, f in module_raw.items()}
+        for f in raw2.values():
+            f.iloc[cut + 1:] = np.random.RandomState(2).uniform(-0.5, 0.5, f.iloc[cut + 1:].shape)
+        mutated = dwr.build_dynamic_schedule(raw2, closes2, base, horizon=10, window=60)
+
+        pd.testing.assert_frame_equal(mutated.loc[:d], base_sched.loc[:d], check_exact=True)
+        assert not mutated.loc[closes.index[cut + 30]:].equals(base_sched.loc[closes.index[cut + 30]:])
+
+    def test_pinned_and_disabled_modules_stay_at_one(self):
+        module_raw, closes, base = _synthetic_module_panel()
+        sched = dwr.build_dynamic_schedule(module_raw, closes, base, disabled=["junk"], horizon=10, window=60)
+        assert (sched["junk"] == 1.0).all()
+
+    def test_neutral_gate_is_factor_one(self):
+        from signals.dynamic_weights import gate_factor
+
+        assert gate_factor(dwr.NEUTRAL_GATE["verdict"], bool(dwr.NEUTRAL_GATE["proxy"])) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Paired block bootstrap
+# ---------------------------------------------------------------------------
+class TestPairedBlockBootstrap:
+    def _series(self, n=400, seed=0):
+        idx = pd.bdate_range("2020-01-01", periods=n)
+        return pd.Series(np.random.RandomState(seed).normal(0.0004, 0.01, n), index=idx)
+
+    def test_identical_series_give_a_zero_interval(self):
+        a = self._series()
+        r = paired_block_bootstrap(a, a.copy(), n_resamples=500)
+        assert r["ci_low_daily"] == 0.0 and r["ci_high_daily"] == 0.0
+        assert r["mean_diff_daily"] == 0.0
+        assert r["excludes_zero"] is False
+        assert r["significant_underperformance"] is False
+
+    def test_constant_positive_difference_excludes_zero(self):
+        a = self._series()
+        r = paired_block_bootstrap(a + 0.001, a, n_resamples=500)
+        assert r["ci_low_daily"] == pytest.approx(0.001) and r["ci_high_daily"] == pytest.approx(0.001)
+        assert r["excludes_zero"] is True and r["significant_outperformance"] is True
+        assert r["ci_low_annualized"] == pytest.approx(0.001 * 252)
+        neg = paired_block_bootstrap(a - 0.001, a, n_resamples=500)
+        assert neg["significant_underperformance"] is True
+
+    def test_deterministic_for_a_seed_and_noise_includes_zero(self):
+        a, b = self._series(seed=1), self._series(seed=2)
+        r1 = paired_block_bootstrap(a, b, n_resamples=2000, seed=11)
+        r2 = paired_block_bootstrap(a, b, n_resamples=2000, seed=11)
+        assert r1 == r2
+        assert r1["ci_low_daily"] < r1["mean_diff_daily"] < r1["ci_high_daily"]
+        assert r1["n_resamples"] == 2000 and r1["block_len"] == 20
+        assert r1["excludes_zero"] is False  # two independent noise series: no real difference
+
+    def test_too_few_days_returns_none_not_a_number(self):
+        a = self._series(n=MIN_OBS - 1)
+        r = paired_block_bootstrap(a, a * 0.9)
+        assert r["ci_low_daily"] is None and r["mean_diff_daily"] is None and r["reason"]
+
+    def test_nan_days_are_dropped_pairwise(self):
+        a = self._series()
+        b = a.copy()
+        b.iloc[:50] = np.nan
+        r = paired_block_bootstrap(a, b, n_resamples=200)
+        assert r["n"] == len(a) - 50
+
+
+# ---------------------------------------------------------------------------
+# Family wiring
+# ---------------------------------------------------------------------------
+class TestFamilyWiring:
+    def test_registry_entries_and_universe(self):
+        for sid in (rv.WEIGHTING_FAMILY_ID, rv.WEIGHTING_STATIC_ID, rv.WEIGHTING_DYNAMIC_ID):
+            fn, turnover, universe = rv.STRATEGY_REGISTRY[sid]
+            assert turnover == rv.STRATEGY_REGISTRY["signal_replay_balanced_blend"][1]
+            assert universe == rv.STRATEGY_REGISTRY["signal_replay_balanced_blend"][2]
+        assert rv.STRATEGY_REGISTRY[rv.WEIGHTING_FAMILY_ID][0].__name__ == "_weighting_adapter_family"
+
+    def test_family_end_to_end_on_a_small_replay(self, replay_panel):
+        closes, ohlcv, _panel = replay_panel
+        bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
+        assert set(bundle["returns"]) == {"SignalReplay_Static_TopHalf", "SignalReplay_DynamicIC_TopHalf"}
+        diag = bundle["diagnostics"]
+        # 3 names < the 15-name IC floor: the IC is undefined, the neutral gate is
+        # factor 1.0, so the dynamic book must equal the static one exactly.
+        s, d = bundle["returns"].values()
+        assert np.array_equal(s.to_numpy(), d.to_numpy())
+        prim = diag["primary_bootstrap_net_of_measured_turnover"]
+        assert prim["ci_low_daily"] == 0.0 and prim["ci_high_daily"] == 0.0 and prim["n"] > 100
+        assert diag["bootstrap"] == {"block_len": 20, "n_resamples": 5000, "seed": rv.WEIGHTING_BOOTSTRAP_SEED}
+        assert diag["excluded_modules"] == sorted(rv._REPLAY_EXCLUDED_MODULES)
+        assert any("IC-only" in n for n in diag["scope_notes"])
+
+    def test_adapter_returns_a_strategy_fn_with_the_requested_trials(self, replay_panel):
+        closes, ohlcv, _panel = replay_panel
+        bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
+        with patch.object(rv, "_weighting_family", return_value=bundle):
+            X, y, fn = rv.STRATEGY_REGISTRY[rv.WEIGHTING_FAMILY_ID][0](closes, {})
+            assert len(X) == len(y) > 100
+            trials = fn(X, y, X, y)
+            assert [t["params"] for t in trials] == ["SignalReplay_Static_TopHalf", "SignalReplay_DynamicIC_TopHalf"]
+            assert all(t["turnover"] == rv.WEIGHTING_REGISTRY_TURNOVER for t in trials)
+            assert fn.weighting_diagnostics["params"]["horizon_days"] == 10
+            _X, _y, one = rv.STRATEGY_REGISTRY[rv.WEIGHTING_STATIC_ID][0](closes, {})
+            assert [t["params"] for t in one(X, y, X, y)] == ["SignalReplay_Static_TopHalf"]
+
+    def test_short_window_returns_empty(self):
+        closes, ohlcv = _replay_inputs()
+        X, y, pre = _patched(rv._build_weighting_adapter("family"), closes.iloc[:500], ohlcv)
+        assert X.empty and y.empty and pre == {}
