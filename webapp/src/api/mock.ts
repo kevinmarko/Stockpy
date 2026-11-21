@@ -1950,9 +1950,11 @@ export function mockDynamicWeights(variant: DynamicWeightsVariant = "partial"): 
     reasons: ["never validated alone: gate prior only", "IC immature (n_eff 2.2): not used yet"],
   };
   const value: DynamicWeightsModule = {
-    module: "graham_value", base_weight: 15, proposed_weight: 15, applied_weight: 15,
+    // Illustrative numbers; module/verdict pairing matches the live registry
+    // (dividend_quality -> dividend_yield_edgar_pit is deployable).
+    module: "dividend_quality", base_weight: 25, proposed_weight: 25, applied_weight: 25,
     multiplier: 1.0, pinned: false,
-    gate: { verdict: "deployable", strategy_id: "graham_value", proxy: false, pbo: 0.31, dsr: 0.97, sharpe: 0.82, max_drawdown: 0.18, run_date: "2026-11-14", factor: 1.0 },
+    gate: { verdict: "deployable", strategy_id: "dividend_yield_edgar_pit", proxy: false, pbo: 0.31, dsr: 0.97, sharpe: 0.82, max_drawdown: 0.18, run_date: "2026-11-14", factor: 1.0 },
     ic: { status: "ok", mean_ic: 0.01, t_nw: 0.3, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 1.0 },
     lambda: 0.5,
     reasons: ["gate deployable", "live IC indistinguishable from zero"],
