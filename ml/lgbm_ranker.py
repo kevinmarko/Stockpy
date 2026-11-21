@@ -27,7 +27,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from ml.models.base import Model
+from ml.models.base import Model, latest_dated_pickle
 from settings import settings
 
 logger = logging.getLogger("ML.LGBMRanker")
@@ -414,7 +414,7 @@ class LGBMCrossSectionalRanker(Model):
     @classmethod
     def load_latest(cls) -> Optional["LGBMCrossSectionalRanker"]:
         """Load the most recent persisted model, or None if no model exists."""
-        pickles = sorted(_MODELS_DIR.glob("lgbm_*.pkl"))
-        if not pickles:
+        path = latest_dated_pickle(_MODELS_DIR, "lgbm")
+        if path is None:
             return None
-        return cls.load(pickles[-1])
+        return cls.load(path)
