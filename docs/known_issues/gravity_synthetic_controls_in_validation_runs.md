@@ -1,6 +1,9 @@
 # Gravity suite's synthetic controls written to the real `validation_runs` table
 
-**Status:** Fixed (2026-09-27). Existing rows need a one-time manual cleanup (below).
+**Status:** Fixed (2026-09-27). The one-time cleanup (below) is done: on 2026-11-21 the live
+`validation_runs` table held zero rows for `Random_Audit`, `Trending_Audit` or `strategy_id='s'`
+(573 rows, 62 strategies). The removal date and any `.backup` were not recorded, so the command
+below is kept as history only.
 
 ## What happened
 
@@ -35,7 +38,7 @@ Gravity suite passes `False` for both controls. Regression test:
 Any future sandbox that runs synthetic strategies through the harness outside
 pytest must pass `record_to_history_db=False`.
 
-## One-time cleanup
+## One-time cleanup (done; kept for history)
 
 The fix stops new rows. The existing ones stay until removed. Besides the two
 controls, there is one `strategy_id='s'` row from a pytest run on 2026-08-22.
