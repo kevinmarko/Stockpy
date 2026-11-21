@@ -637,3 +637,43 @@ def test_stale_assets_alone_blank_both_ratios():
     uncapped = sq.sneqr_quality_ratios_asof(payload, as_of)
     assert math.isfinite(uncapped["accrual_ratio"])
     assert math.isfinite(uncapped["gross_profitability"])
+
+
+def _ifrs_payload():
+    def pt(start, end, val, filed="2023-03-10", form="20-F"):
+        p = {"end": end, "val": val, "filed": filed, "form": form}
+        if start:
+            p["start"] = start
+        return p
+    usd = lambda pts: {"units": {"USD": pts}}  # noqa: E731
+    return {"cik": 1, "entityName": "IFRS Co", "facts": {
+        "dei": {"EntityCommonStockSharesOutstanding": usd([])},
+        "ifrs-full": {
+            "ProfitLoss": usd([pt("2022-01-01", "2022-12-31", 100)]),
+            "CashFlowsFromUsedInOperatingActivities": usd([pt("2022-01-01", "2022-12-31", 80)]),
+            "Assets": usd([pt(None, "2022-12-31", 1000)]),
+            "Revenue": usd([pt("2022-01-01", "2022-12-31", 900)]),
+            "OtherComprehensiveIncome": usd([pt("2022-01-01", "2022-12-31", 5)]),
+        },
+    }}
+
+
+def test_trimmed_ifrs_payload_keeps_ifrs_tags_and_gives_identical_ratios():
+    """SHEL shape: an ifrs-full filer's trimmed cache entry must keep the
+    IFRS tags (schema 4) and give the same ratios as the full payload."""
+    full = _ifrs_payload()
+    trimmed = live.trim_companyfacts(full)
+    assert set(trimmed["facts"]["ifrs-full"]) == {
+        "ProfitLoss", "CashFlowsFromUsedInOperatingActivities", "Assets", "Revenue"}
+    assert "dei" not in trimmed["facts"]
+    as_of = date(2023, 6, 1)
+    a = sq.sneqr_quality_ratios_asof(full, as_of)
+    b = sq.sneqr_quality_ratios_asof(trimmed, as_of)
+    assert a["accrual_ratio"] == pytest.approx(-(100 - 80) / 1000)
+    assert _row_bits(a) == _row_bits(b)
+
+
+def test_cache_schema_is_4_for_the_ifrs_tags():
+    # A schema-3 entry was trimmed to us-gaap only, so an IFRS filer's
+    # cached payload has no ifrs-full facts: it must re-fetch.
+    assert live.CACHE_SCHEMA_VERSION == 4

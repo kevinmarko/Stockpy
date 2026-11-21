@@ -84,18 +84,70 @@ SNEQR_US_GAAP_CONCEPTS: Tuple[str, ...] = tuple(dict.fromkeys(
     + _REVENUE + _COST_OF_REVENUE
 ))
 
+# IFRS filers (foreign private issuers filing 20-F, e.g. SHEL, CMCL) tag the
+# same lines under ``ifrs-full`` (2026-11-21). ``ProfitLoss`` is consolidated
+# profit including non-controlling interests, the same scope as IFRS
+# consolidated operating cash flow. ``Revenue`` minus ``CostOfSales`` is the
+# IFRS gross-profit fallback; a filer that reports neither ``GrossProfit``
+# nor ``CostOfSales`` (SHEL presents costs by nature) stays NaN.
+_IFRS_NET_INCOME = ("ProfitLoss",)
+_IFRS_OPERATING_CASH_FLOW = ("CashFlowsFromUsedInOperatingActivities",)
+_IFRS_GROSS_PROFIT = ("GrossProfit",)
+_IFRS_REVENUE = ("Revenue",)
+_IFRS_COST_OF_REVENUE = ("CostOfSales",)
+
+SNEQR_IFRS_CONCEPTS: Tuple[str, ...] = tuple(dict.fromkeys(
+    ("Assets",) + _IFRS_NET_INCOME + _IFRS_OPERATING_CASH_FLOW + _IFRS_GROSS_PROFIT
+    + _IFRS_REVENUE + _IFRS_COST_OF_REVENUE
+))
+
+#: Concept groups per XBRL taxonomy. A filer is read in ONE taxonomy
+#: (:func:`sneqr_taxonomy`), never a mix: every value in a ratio comes from
+#: the same set of statements.
+_CONCEPT_GROUPS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    "us-gaap": {
+        "net_income": _NET_INCOME, "cfo": _OPERATING_CASH_FLOW,
+        "gross_profit": _GROSS_PROFIT, "revenue": _REVENUE, "cost": _COST_OF_REVENUE,
+    },
+    "ifrs-full": {
+        "net_income": _IFRS_NET_INCOME, "cfo": _IFRS_OPERATING_CASH_FLOW,
+        "gross_profit": _IFRS_GROSS_PROFIT, "revenue": _IFRS_REVENUE,
+        "cost": _IFRS_COST_OF_REVENUE,
+    },
+}
+
+#: The tags kept per taxonomy -- the live cache's contract (a trimmed payload
+#: must give the same ratios as the full one).
+SNEQR_CONCEPTS_BY_NAMESPACE: Dict[str, Tuple[str, ...]] = {
+    "us-gaap": SNEQR_US_GAAP_CONCEPTS,
+    "ifrs-full": SNEQR_IFRS_CONCEPTS,
+}
+
+
+def sneqr_taxonomy(facts: Mapping[str, Any]) -> Optional[str]:
+    """The taxonomy SNEQR reads this filer in: ``us-gaap`` when it tags any
+    SNEQR concept there, else ``ifrs-full`` when it tags any there, else None.
+    Values are read in USD only; an IFRS filer reporting in another currency
+    has no USD points and stays NaN (CONSTRAINT #4)."""
+    ns_all = (facts.get("facts") or {}) if isinstance(facts, Mapping) else {}
+    for namespace, concepts in SNEQR_CONCEPTS_BY_NAMESPACE.items():
+        ns = ns_all.get(namespace) or {}
+        if any(c in ns for c in concepts):
+            return namespace
+    return None
+
 
 def _best_flow(facts: Mapping[str, Any], concepts: Sequence[str], as_of: date,
-               annual_only: bool) -> Optional[SourceValue]:
+               annual_only: bool, namespace: str = "us-gaap") -> Optional[SourceValue]:
     """The group's twelve-month value whose period ends latest (ties: list
     order): the TTM-or-annual value (``edgar_flow_ttm``), or with
     ``annual_only`` the latest 10-K fiscal-year total."""
     best: Optional[SourceValue] = None
     for concept in concepts:
         if annual_only:
-            v = edgar_latest_annual(facts, concept, as_of)
+            v = edgar_latest_annual(facts, concept, as_of, namespace=namespace)
         else:
-            v, _why = edgar_flow_ttm(facts, concept, as_of)
+            v, _why = edgar_flow_ttm(facts, concept, as_of, namespace=namespace)
         if v is None or v.value is None or not math.isfinite(v.value):
             continue
         if best is None or (v.period_end or "") > (best.period_end or ""):
@@ -104,7 +156,8 @@ def _best_flow(facts: Mapping[str, Any], concepts: Sequence[str], as_of: date,
 
 
 def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]],
-                       as_of: date, min_period_end: Optional[str] = None) -> Optional[List[float]]:
+                       as_of: date, min_period_end: Optional[str] = None,
+                       namespace: str = "us-gaap") -> Optional[List[float]]:
     """One value per concept group, all over the SAME twelve-month period, or
     None.
 
@@ -121,7 +174,7 @@ def _same_period_flows(facts: Mapping[str, Any], groups: Sequence[Sequence[str]]
     too old to stand for "today" and counts as missing. The annual fallback
     never ends later than the TTM, so a stale TTM means no answer."""
     for annual_only in (False, True):
-        vals = [_best_flow(facts, g, as_of, annual_only) for g in groups]
+        vals = [_best_flow(facts, g, as_of, annual_only, namespace) for g in groups]
         if all(v is not None for v in vals) and len({v.period_end for v in vals}) == 1:
             period_end = vals[0].period_end
             if min_period_end is not None and (not period_end or period_end < min_period_end):
@@ -148,11 +201,17 @@ def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date, *,
     company that stopped filing yields NaN instead of years-old ratios. The
     live path sets it (:data:`data.sneqr_live_quality_facts.LIVE_MAX_FACT_AGE_DAYS`).
     """
+    nan_result = {"accrual_ratio": float("nan"), "gross_profitability": float("nan")}
+    namespace = sneqr_taxonomy(facts)
+    if namespace is None:
+        return nan_result
+    g = _CONCEPT_GROUPS[namespace]
+
     min_period_end: Optional[str] = None
     if max_period_age_days is not None:
         min_period_end = (as_of - timedelta(days=int(max_period_age_days))).isoformat()
 
-    assets_v = edgar_latest_instant(facts, "Assets", as_of)
+    assets_v = edgar_latest_instant(facts, "Assets", as_of, namespace=namespace)
     assets = assets_v.value if assets_v is not None else None
     if min_period_end is not None and assets_v is not None and (
             not assets_v.period_end or assets_v.period_end < min_period_end):
@@ -160,17 +219,17 @@ def sneqr_quality_ratios_asof(facts: Mapping[str, Any], as_of: date, *,
     has_assets = assets is not None and math.isfinite(assets) and assets != 0.0
 
     accrual_ratio = float("nan")
-    flows = _same_period_flows(facts, [_NET_INCOME, _OPERATING_CASH_FLOW], as_of, min_period_end)
+    flows = _same_period_flows(facts, [g["net_income"], g["cfo"]], as_of, min_period_end, namespace)
     if flows is not None and has_assets:
         net_income, cfo = flows
         accrual_ratio = -((net_income - cfo) / assets)
 
     gross_profit = None
-    gp = _same_period_flows(facts, [_GROSS_PROFIT], as_of, min_period_end)
+    gp = _same_period_flows(facts, [g["gross_profit"]], as_of, min_period_end, namespace)
     if gp is not None:
         gross_profit = gp[0]
     else:
-        rev_cost = _same_period_flows(facts, [_REVENUE, _COST_OF_REVENUE], as_of, min_period_end)
+        rev_cost = _same_period_flows(facts, [g["revenue"], g["cost"]], as_of, min_period_end, namespace)
         if rev_cost is not None:
             gross_profit = rev_cost[0] - rev_cost[1]
 
@@ -217,7 +276,11 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
     columns ``accrual_ratio``/``gross_profitability`` (NaN where the
     underlying facts are unavailable -- never fabricated, CONSTRAINT #4).
     Empty DataFrame (never raises -- CONSTRAINT #6) when the ticker's CIK
-    can't be resolved or EDGAR returns no us-gaap facts at all.
+    can't be resolved or EDGAR returns no SNEQR facts in either taxonomy.
+
+    IFRS filers (no us-gaap SNEQR facts, ``ifrs-full`` instead) are read
+    with the IFRS concept groups (:data:`SNEQR_IFRS_CONCEPTS`), in USD; see
+    :func:`sneqr_taxonomy`.
     """
     from data import edgar_fundamentals as ef
 
@@ -227,14 +290,15 @@ def fetch_sneqr_quality_facts(ticker: str, since: str = SNEQR_BACKTEST_START) ->
         return pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])
 
     facts = ef.fetch_companyfacts(cik)
-    us_gaap = facts.get("facts", {}).get("us-gaap", {})
-    if not us_gaap:
-        logger.warning("fetch_sneqr_quality_facts: no us-gaap facts for %s", ticker)
+    namespace = sneqr_taxonomy(facts)
+    if namespace is None:
+        logger.warning("fetch_sneqr_quality_facts: no us-gaap or ifrs-full SNEQR facts for %s", ticker)
         return pd.DataFrame(columns=["accrual_ratio", "gross_profitability"])
+    ns_facts = facts.get("facts", {}).get(namespace, {})
 
     filed_dates: set = set()
-    for tag in SNEQR_US_GAAP_CONCEPTS:
-        fact = us_gaap.get(tag)
+    for tag in SNEQR_CONCEPTS_BY_NAMESPACE[namespace]:
+        fact = ns_facts.get(tag)
         if not fact:
             continue
         for unit_arr in fact.get("units", {}).values():
