@@ -3444,7 +3444,7 @@ the names eligible for a rank go from 91 to 99. Same re-run settings as the entr
 PBO 0.000, DSR 1.000, MaxDD 22.4% → 22.3%, price coverage 100/100. Write-up:
 `docs/signals/sector_quality_rank.md`.
 
-## 2026-11-21 — `signal_replay_weighting_*`: point-in-time validation of the dynamic signal-weight scheme (run 1: no measurable effect; run 2 pending)
+## 2026-11-21 — `signal_replay_weighting_*`: point-in-time validation of the dynamic signal-weight scheme (runs 1 and 2: no measurable effect)
 
 Workstream C of `.claude/dynamic_signal_weights_implementation_plan.md` (PR stacked on #1261, the
 engine). The new entries validate the weighting scheme itself, not a new strategy: do the
@@ -3459,8 +3459,24 @@ CI [-0.038, +0.031]. This is no case for `on`; the scheme stays `shadow`.
 
 Run 1 used the engine's pre-review defaults (60-day IC window counting undefined days, EMA started from
 the raw value). PR #1261's review changed them (120-day window over defined days, EMA seeded at 1.0,
-closes freshness check). **Run 2 with the current defaults is pending** and is the one that counts.
-Command (needs `FMP_API_KEY`, about 50 minutes):
+closes freshness check).
+
+**Run 2 (2026-11-21 10:26-11:22 ET, current defaults: horizon 10, window 120, floor 0.25, cap 1.25,
+EMA alpha 0.3; coverage 101/101, n 5,003, 2007-01-04..2026-11-20) is the one that counts and confirms
+run 1.** Paired CI (dynamic - static, net of measured turnover): mean +0.06%/yr, CI [-0.41%, +0.54%]/yr
+(includes zero). Net Sharpe 0.596 (dynamic) vs 0.595 (static), difference +0.001, CI [-0.039, +0.042].
+Secondary flat-turnover CI [-0.36%, +0.58%]/yr. Mean daily turnover static 17.8%, dynamic 18.0%.
+
+| Entry (run 2) | Sharpe (net) | PBO | DSR | MaxDD | Coverage | `deployable` |
+|---|---|---|---|---|---|---|
+| `signal_replay_weighting_static` | 0.863 | 0.000 | 0.99992 | 15.9% | 101/101 | True |
+| `signal_replay_weighting_dynamic_ic` | 0.864 | 0.000 | 0.99992 | 16.0% | 101/101 | True |
+| `signal_replay_weighting_family` (2 trials; PBO/DSR not the criterion) | 0.864 | 0.911 | 1.000 | 16.0% | 101/101 | False (PBO) |
+
+Final verdict: no significant underperformance and no measured benefit. Nothing blocks `on`, and
+nothing argues for it; the scheme stays `shadow` and the flip stays the operator's.
+
+Run 1 numbers follow. Command (needs `FMP_API_KEY`, about 55 minutes):
 
 ```
 python -m scripts.refresh_validations \
@@ -3489,8 +3505,9 @@ schedule summary, n, dates and the scope notes).
 - Static trial = the blend's renormalized `SIGNAL_WEIGHTS`. Dynamic trial = static weight x the
   engine's EMA-smoothed multiplier, the multiplier at date `d` from
   `signals.dynamic_weights.module_ic_stats(as_of=d)` ONLY, then `compute_weight_multipliers`, then
-  `EMA_ALPHA` (0.3) seeded with the first proposal, exactly as the engine does. Parameters are the
-  shipped defaults: IC horizon 10, window 60, floor 0.25, cap 1.25. Proven point-in-time by a
+  `EMA_ALPHA` (0.3), exactly as the engine does (run 1: seeded with the first proposal, window 60;
+  run 2: seeded at 1.0, window 120). Parameters are the shipped defaults, recorded in the
+  diagnostics' `params`: IC horizon 10, floor 0.25, cap 1.25. Proven point-in-time by a
   perturbation test (mutate every close and score after `d`; the schedule up to `d` is bit-identical).
 - Both books are the blend's equal-weight top-half, SPY-SMA200-gated book. The panel memo key now
   includes the weight vector, the excluded set and the disabled modules, not just the closes.

@@ -2771,8 +2771,9 @@ def _build_signal_replay_adapter(
 #   dynamic_ic -- weight = static x EMA-smoothed multiplier, the multiplier at
 #                 date d from module_ic_stats(as_of=d) ONLY, via the engine's own
 #                 compute_weight_multipliers and EMA_ALPHA. Parameters are the
-#                 engine's shipped defaults (horizon 10, window 60, floor 0.25,
-#                 cap 1.25, alpha 0.3): pre-registered, no tuning sweep.
+#                 engine's shipped defaults (read from settings / the engine at run
+#                 time and recorded in the diagnostics' "params"): pre-registered,
+#                 no tuning sweep.
 #
 # PRIMARY CRITERION: a paired circular block-bootstrap 95% CI (block 20 days,
 # 5000 resamples, fixed seed; validation/paired_bootstrap.py) on the daily
@@ -2804,8 +2805,9 @@ WEIGHTING_SCOPE_NOTES: List[str] = [
     "uses a neutral gate (factor 1.0) and validates the live-IC schedule alone.",
     "The replay excludes news_catalyst, lgbm_ranker, forecast_alignment and "
     "sector_quality_rank; their weights are neither replayed nor re-weighted.",
-    "Parameters are the engine defaults (IC horizon 10, window 60, multiplier floor 0.25, "
-    "cap 1.25, EMA alpha 0.3), fixed before the run; there was no tuning sweep.",
+    "Parameters are the engine's shipped defaults, recorded in this file's 'params' "
+    "(IC horizon, window, multiplier floor and cap, EMA alpha); fixed before the run, "
+    "no tuning sweep.",
     "Costs: the primary difference is net of each book's measured daily turnover x the "
     "harness's flat cost rate; the per-trial harness gates use the blend's registered "
     "flat turnover (0.06).",

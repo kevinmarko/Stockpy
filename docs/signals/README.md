@@ -143,7 +143,7 @@ vector is kept for up to 3 trading days (`stale`), then every multiplier goes to
   days on 2026-11-21), so every module's IC stays `immature` (n_eff ≤ 3.4) for several more weeks,
   and the decision is the gate prior alone until then.
 
-### Backtest Validation (`signal_replay_weighting_family`, 2026-11-21 run 1: no measurable effect)
+### Backtest Validation (`signal_replay_weighting_family`, 2026-11-21 runs 1 and 2: no measurable effect)
 
 The point-in-time replay compares two books on one recombined per-module score panel (the blend's
 equal-weight top-half, SPY-SMA200-gated book): `static` (the blend's renormalized `SIGNAL_WEIGHTS`)
@@ -183,9 +183,29 @@ above 1.05 of base), but the moves averaged out. The scheme stays in `shadow`.
 
 **Run 1 used the engine's pre-review defaults** (IC window 60 days, an EMA started from the raw value,
 undefined days counted in the window). The engine now defaults to a 120-day window over defined days,
-an EMA seeded at 1.0, and a freshness check (PR #1261 review fixes). A run 2 with the current defaults
-is pending, and it must be recorded here before this verdict counts as final. The flip stays the
-operator's.
+an EMA seeded at 1.0, and a freshness check (PR #1261 review fixes).
+
+**Run 2 (2026-11-21 10:26-11:22 ET, the current defaults: horizon 10, window 120, floor 0.25, cap 1.25,
+EMA alpha 0.3; same span, n = 5,003, coverage 101/101) is the run that counts, and it confirms run 1.**
+
+| Metric (run 2) | `static` | `dynamic_ic` | Gate |
+|---|---|---|---|
+| Sharpe (net) | 0.863 | 0.864 | needs > 0.50 |
+| PBO | 0.000 | 0.000 | < 0.50 |
+| DSR | 0.99992 | 0.99992 | needs > 0.95 |
+| MaxDD | 15.9% | 16.0% | < 30% |
+| `deployable` | True | True | |
+
+Paired difference (dynamic - static, net of measured turnover): mean +0.06%/yr, 95% CI
+[-0.41%, +0.54%]/yr, which includes zero. Net-of-measured-turnover Sharpe: dynamic 0.596 vs static
+0.595, difference +0.001 (95% CI [-0.039, +0.042]). Mean daily turnover: static 17.8%, dynamic 18.0%.
+Secondary CI (flat registered turnover): [-0.36%, +0.58%]/yr. The family's 2-trial PBO is 0.911
+(`deployable=False`), again not the criterion: with two near-identical trials it is noise.
+
+**Final verdict (both runs): the IC-driven schedule neither helps nor hurts.** The dynamic trial passes
+the gate and shows no significant underperformance, so nothing blocks `on`; but there is no measured
+benefit either, so this evidence gives no reason to flip. The scheme stays in `shadow`, and the flip
+stays the operator's.
 
 **Scope of what this can show:** the IC-driven schedule only. The gate prior cannot be replayed
 point in time (the replay feeds a neutral gate, factor 1.0). The replay excludes `news_catalyst`,
