@@ -3444,19 +3444,23 @@ the names eligible for a rank go from 91 to 99. Same re-run settings as the entr
 PBO 0.000, DSR 1.000, MaxDD 22.4% → 22.3%, price coverage 100/100. Write-up:
 `docs/signals/sector_quality_rank.md`.
 
-## 2026-11-21 — `signal_replay_weighting_*`: point-in-time validation of the dynamic signal-weight scheme (PENDING real run)
+## 2026-11-21 — `signal_replay_weighting_*`: point-in-time validation of the dynamic signal-weight scheme (run 1: no measurable effect; run 2 pending)
 
 Workstream C of `.claude/dynamic_signal_weights_implementation_plan.md` (PR stacked on #1261, the
 engine). The new entries validate the weighting scheme itself, not a new strategy: do the
 IC-driven weights beat the static `SIGNAL_WEIGHTS`, point in time? No gate, threshold or existing
 adapter changed, and nothing edited `.env` or a flag.
 
-**Result: not yet measured.** The one real run (`--start 2005-01-01 --workers 1`, network, FMP) could
-not start in the implementing session: the worktree has no `.env`, so `settings.FMP_API_KEY` was
-unset and the price download failed before any computation (`Price download failed`, all three
-entries `ERROR`, nothing recorded; the shared FMP limit was not used). The run is the operator's
-machine step; until it is recorded here, **no verdict exists and the scheme must not be flipped
-`on` on the strength of this entry.** Command:
+**Result (run 1, 2026-11-21 09:29-10:21 ET, operator's machine, real FMP bars, coverage 101/101):
+the IC-driven schedule is indistinguishable from static weights.** Paired block-bootstrap 95% CI on
+the daily return difference dynamic - static, net of measured turnover: mean +0.0007%/yr, CI
+[-0.40%, +0.42%]/yr (includes zero). Net Sharpe 0.591 (dynamic) vs 0.595 (static), difference -0.004,
+CI [-0.038, +0.031]. This is no case for `on`; the scheme stays `shadow`.
+
+Run 1 used the engine's pre-review defaults (60-day IC window counting undefined days, EMA started from
+the raw value). PR #1261's review changed them (120-day window over defined days, EMA seeded at 1.0,
+closes freshness check). **Run 2 with the current defaults is pending** and is the one that counts.
+Command (needs `FMP_API_KEY`, about 50 minutes):
 
 ```
 python -m scripts.refresh_validations \
@@ -3464,20 +3468,15 @@ python -m scripts.refresh_validations \
   --start 2005-01-01 --workers 1 --json
 ```
 
-The schedule step costs about 0.45 s per replay date at 14 modules x 100 names (measured on a
-synthetic panel; about 35-40 minutes for the ~4,900 dates of a 2005 window) on top of the existing
-replay, so run it in a terminal that is not subject to a 10-minute command cap. A run is valid only
-if `universe_coverage_pct` is 100% for every entry; a partial-universe run must be discarded and
-repeated (a concurrent FMP-limited run in another worktree can silently drop names).
-
 | Entry | Sharpe (net) | PBO | DSR | MaxDD | Coverage | `deployable` |
 |---|---|---|---|---|---|---|
-| `signal_replay_weighting_static` | pending | pending | pending | pending | pending | pending |
-| `signal_replay_weighting_dynamic_ic` | pending | pending | pending | pending | pending | pending |
-| `signal_replay_weighting_family` (2 trials; PBO/DSR not the criterion) | pending | pending | pending | pending | pending | pending |
+| `signal_replay_weighting_static` | 0.863 | 0.000 | 0.99992 | 15.9% | 101/101 | True |
+| `signal_replay_weighting_dynamic_ic` | 0.858 | 0.000 | 0.99991 | 16.1% | 101/101 | True |
+| `signal_replay_weighting_family` (2 trials; PBO/DSR not the criterion) | 0.863 | 0.578 | 0.99992 | 15.9% | 101/101 | False (PBO) |
 
 Primary criterion (paired block-bootstrap 95% CI on the daily return difference dynamic - static,
-net of measured turnover): **pending** (`reports/signal_replay_weighting_family_weighting_diagnostics.json`
+net of measured turnover): CI [-0.40%, +0.42%]/yr, mean +0.0007%/yr, n 5,003, 2007-01-04..2026-11-20
+(`reports/signal_replay_weighting_family_weighting_diagnostics.json`
 holds it, with the secondary flat-turnover CI, both books' mean turnover, the per-module multiplier
 schedule summary, n, dates and the scope notes).
 
