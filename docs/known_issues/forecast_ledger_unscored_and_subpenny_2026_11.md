@@ -1,6 +1,6 @@
 # Forecast ledger: unscored departed symbols, sub-$1 rows, unmatched comparisons (2026-11)
 
-**Status:** fixed on branch `forecast-ledger-honesty` (2026-11-20), pending merge.
+**Status:** fixed in code; merged to `main` on 2026-11-20 as #1232 (branch `forecast-ledger-honesty`).
 Code changes take effect on the next daemon restart. The one-off backfill
 (`scripts/score_pending_forecasts.py --write`) has **not** been run against the
 live ledger: the operator decides when.
