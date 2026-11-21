@@ -1,6 +1,6 @@
 # SNEQR never received its raw inputs in the live pipeline (2026-11)
 
-**Status:** Fixed on branch `sneqr-live-quality-facts` (2026-11-20) behind an opt-in
+**Status:** Fixed (merged to `main` 2026-11-20 as #1221, follow-up #1230) behind an opt-in
 flag, `settings.SNEQR_LIVE_QUALITY_FACTS_ENABLED`, which **ships OFF**. With the flag
 off the live pipeline behaves exactly as before. Turning it on is the operator's call
 (it changes scores; approved as a new flag under the feature freeze).

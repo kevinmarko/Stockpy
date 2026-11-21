@@ -1,6 +1,6 @@
 # CNN-LSTM reached the published forecast blend with no skill record (2026-11)
 
-**Status:** Fixed in code on branch `forecast-cnn-blend-exclusion` (PR pending, not merged). It takes effect after the daemon restarts on the merged code. No new setting.
+**Status:** Fixed in code; merged to `main` on 2026-11-20 as #1219 (branch `forecast-cnn-blend-exclusion`). It takes effect after the next daemon restart. No new setting.
 
 ## What happened
 

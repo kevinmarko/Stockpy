@@ -1,7 +1,7 @@
 # Frozen FMP bars served as current, and Dual Momentum's fabricated BIL (2026-11)
 
-**Status:** Fixed on branch `bar-staleness-dual-momentum-honesty` (2026-11-20); pending merge and a daemon
-restart. Two independent data-input bugs found in the same log review.
+**Status:** Fixed; merged to `main` on 2026-11-20 as #1220 (branch `bar-staleness-dual-momentum-honesty`).
+Live after the next daemon restart. Two independent data-input bugs found in the same log review.
 
 ## A. A frozen, non-empty FMP daily frame was never replaced
 
