@@ -52,7 +52,7 @@ from settings import parse_scheduled_login_time, settings, validate_interval_sec
 import data_engine
 from data_engine import DataEngine, MockDataEngine
 from reporting.atomic_write import atomic_write_json
-from reporting.progress import read_progress
+from reporting.progress import read_last_cycle_started_at, read_progress
 from shared.market_hours import is_automatic_run_gated
 
 logger = logging.getLogger("OrchestratorDaemon")
@@ -77,6 +77,16 @@ _STORE_UNCHECKED = object()
 #: See ``maybe_dispatch_weekly_digest``'s own docstring for the concrete
 #: case this constant was introduced to fix.
 _PARKED_TIMER_POLL_SECONDS = 3600.0
+
+#: Lower bound on the FIRST interval wait after the timer thread starts, when
+#: that wait is anchored to the last cycle's persisted start time (see
+#: ``OrchestratorDaemon._anchored_first_interval_wait``). A daemon restarted
+#: long after its last cycle runs one ~this many seconds after start instead
+#: of a full interval later, while a burst of restarts can still start at most
+#: one cycle per floor (a restart that kills an in-flight cycle leaves its
+#: ``started_at`` behind, so the next start waits out the rest of the interval
+#: from THAT cycle, not the floor). Never larger than the interval itself.
+_FIRST_INTERVAL_WAIT_FLOOR_SECONDS = 60.0
 
 def _google_trends_due_terms(
     universe: list[str],
@@ -1490,6 +1500,48 @@ class OrchestratorDaemon:
             max(until + _SCHEDULED_LOGIN_WAKE_SLACK_SECONDS, _SCHEDULED_LOGIN_MIN_WAIT_SECONDS),
         )
 
+    def _anchored_first_interval_wait(
+        self, interval: float, now_utc: Optional[datetime] = None
+    ) -> float:
+        """The first interval wait after the timer thread starts, anchored to
+        the last cycle's start time persisted in ``OUTPUT_DIR/progress.json``
+        so a daemon restart does not reset the interval countdown
+        (``docs/known_issues/daemon_timer_reset_on_restart_2026_11.md``).
+
+        ``clamp(interval - (now - last_started_at), floor, interval)`` with
+        ``floor = min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, interval)``. Any
+        recorded state anchors, including a stale ``running`` left by a killed
+        process. A missing/unreadable/naive/unparseable timestamp, or one in
+        the future (clock skew), gives the full ``interval`` -- the
+        pre-existing behaviour -- so the result is never longer than before.
+        Wall clock is used only for this one elapsed-time read; the wait
+        itself runs on ``time.monotonic()`` in ``_wait_out_interval``. Never
+        raises (CONSTRAINT #6)."""
+        full = float(interval)
+        try:
+            started_at = read_last_cycle_started_at()
+            if started_at is None:
+                return full
+            now = now_utc or datetime.now(timezone.utc)
+            elapsed = (now - started_at).total_seconds()
+            if not (elapsed >= 0.0):  # future-dated (or NaN): don't trust it
+                logger.warning(
+                    "Timer anchor: last cycle started_at %s is in the future; "
+                    "waiting the full interval (%ss).", started_at.isoformat(), interval,
+                )
+                return full
+            floor = min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, full)
+            wait = max(floor, min(full, full - elapsed))
+            logger.info(
+                "Timer anchor: last cycle started %s (%.0fs ago); first interval "
+                "wait %.0fs instead of %ss.",
+                started_at.isoformat(), elapsed, wait, interval,
+            )
+            return wait
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("Timer anchor: unexpected failure; waiting the full interval.", exc_info=True)
+            return full
+
     def _wait_out_interval(self, interval: float) -> bool:
         """Wait ``interval`` seconds for the next interval cycle, waking early
         (without shortening the cycle cadence) to run the scheduled login
@@ -1693,6 +1745,17 @@ class OrchestratorDaemon:
             logger.debug("scheduled Robinhood login alert failed: %s", exc)
 
     def _timer_loop(self) -> None:
+        # True until this thread's first interval wait runs to completion.
+        # While True, each interval wait is anchored to the last cycle's
+        # persisted start (_anchored_first_interval_wait) instead of being a
+        # full interval from now, so restarting the daemon does not reset the
+        # countdown. It stays True across an early wake (set_interval(), or a
+        # runtime-flags refresh re-applying ORCHESTRATOR_INTERVAL_SECONDS,
+        # which calls set_interval() even with an unchanged value) -- else
+        # such a wake right after start would silently restore the
+        # reset-on-restart bug. Every later wait is the full interval, as
+        # before.
+        anchor_pending = True
         while not self._stop_event.is_set():
             # Clear BEFORE reading the interval. If set_interval() fires
             # between this clear and the read below, we read its NEW value
@@ -1743,8 +1806,10 @@ class OrchestratorDaemon:
             # scheduled Robinhood login falls inside this interval; then it
             # wakes for it and resumes waiting to the SAME deadline, so the
             # interval-cycle cadence is not shortened.
-            if self._wait_out_interval(interval):
+            wait = self._anchored_first_interval_wait(interval) if anchor_pending else interval
+            if self._wait_out_interval(wait):
                 continue  # interval changed OR shutting down -- re-check at the top
+            anchor_pending = False
             if self._stop_event.is_set():
                 break
             if settings.RUNTIME_FLAGS_REFRESH_ENABLED:

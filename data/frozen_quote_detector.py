@@ -19,10 +19,9 @@ never "fresh"):
 * ``fresh``   -- the timestamp is at or after the cutoff.
 
 Only quotes whose ``source`` is ``"fmp"`` are classified; a yfinance quote is
-stamped with its fetch time and proves nothing either way. Limit (disclosed):
-``data/market_data.py::_fmp_quote_timestamp_to_datetime`` stamps an FMP quote
-that has NO ``timestamp`` field with the fetch time, so that case reads as
-fresh here.
+stamped with its fetch time and proves nothing either way. An FMP quote with no
+usable ``timestamp`` arrives with ``timestamp=None``
+(``data/market_data.py::parse_fmp_quote_timestamp``) and is classified ``unknown``.
 
 Output: one WARNING per symbol per ET day, and ``OUTPUT_DIR/fmp_frozen_quotes.json``
 (atomic: temp + ``os.replace``). A frozen/unknown symbol stays in the report until
@@ -124,9 +123,8 @@ def _write_report(state: Dict[str, Dict[str, Any]], cutoff: datetime, now: datet
         "cutoff": cutoff.isoformat(),
         "note": (
             "FMP /quote timestamps older than the last completed NYSE session's open "
-            "(minus PAPER_FILL_MAX_QUOTE_AGE_SECONDS). 'unknown' = no usable timestamp. "
-            "An FMP quote with no timestamp field is stamped with its fetch time upstream "
-            "and reads as fresh."
+            "(minus PAPER_FILL_MAX_QUOTE_AGE_SECONDS). 'unknown' = no usable timestamp "
+            "(the FMP quote arrives with timestamp=None, never the fetch time)."
         ),
         "frozen_count": sum(1 for e in state.values() if e.get("status") == STATUS_FROZEN),
         "unknown_count": sum(1 for e in state.values() if e.get("status") == STATUS_UNKNOWN),

@@ -1256,7 +1256,11 @@ as static weights. Fix the cause (validation DB: §3.11) and the next cycle reco
 ### 5.1 Unattended scheduled jobs (macOS launchd)
 
 The daily advisory run is the always-on daemon now (§0.1, `com.investyo.stack`; it cycles on
-`ORCHESTRATOR_INTERVAL_SECONDS` inside the 04:00–20:00 ET weekday window). The old
+`ORCHESTRATOR_INTERVAL_SECONDS` inside the 04:00–20:00 ET weekday window). A daemon restart does
+not reset the countdown: the first interval cycle after a start is due one interval after the last
+cycle's start in `OUTPUT_DIR/progress.json` (a cycle killed mid-run counts), and no sooner than 60 s
+after the start; with no readable `progress.json` it is a full interval after the start (2026-11-21,
+`docs/known_issues/daemon_timer_reset_on_restart_2026_11.md`). Need a cycle now? `POST /run`. The old
 `com.investyo.daily-advisory` job (`.venv/bin/python3 main.py` at 08:45 weekdays) was unloaded at the
 2026-10-12 cutover; since step 5.5 its plist lives in `legacy/scripts/` and `main.py` in `legacy/`
 (restore both by reverting the 5.5 PR, §3.15).
