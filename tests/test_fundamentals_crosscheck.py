@@ -429,3 +429,16 @@ class TestNothingComparedExitCode:
     def test_agreement_exits_0(self, monkeypatch, capsys):
         self._patch(monkeypatch, edgar(facts()), fake_fmp(ttm=[{"date": "2026-09-26", "revenue": 427.0}]))
         assert fc.main(["--symbols", "AAPL"]) == 0
+
+
+def test_latest_annual_ignores_a_twelve_month_point_from_a_10q():
+    """A 10-Q never reports a fiscal year; its twelve-month point (PSEC's
+    mis-dated 2025-09-01..2026-08-31) must not replace the 10-K year."""
+    from datetime import date as _date
+    from data.fundamentals_crosscheck import edgar_latest_annual
+    facts = {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": [
+        {"start": "2025-07-01", "end": "2026-06-30", "val": 153.0, "filed": "2026-08-20", "form": "10-K"},
+        {"start": "2025-09-01", "end": "2026-08-31", "val": 131.0, "filed": "2026-11-04", "form": "10-Q"},
+    ]}}}}}
+    v = edgar_latest_annual(facts, "NetIncomeLoss", _date(2026, 11, 20))
+    assert v is not None and v.period_end == "2026-06-30" and v.value == 153.0

@@ -412,6 +412,28 @@ def test_trimmed_payload_keeps_the_asc606_revenue_tag():
     assert tag in kept and "CostsAndExpenses" not in kept
 
 
+def test_trimmed_payload_keeps_the_profitloss_tag():
+    full = {"facts": {"us-gaap": {"ProfitLoss": {"units": {"USD": []}}}}}
+    assert "ProfitLoss" in live.trim_companyfacts(full)["facts"]["us-gaap"]
+
+
+def test_older_schema_entry_logs_info_not_a_malformed_warning(edgar, caplog):
+    """A version bump re-fetches every entry once; that is expected, so it
+    must not log one "malformed" WARNING per ticker."""
+    edgar["payloads"]["AAA"] = _payload()
+    clock = _Clock()
+    path = live._cache_path("AAA")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": live.CACHE_SCHEMA_VERSION - 1,
+                                "fetched_at_epoch": clock(),
+                                "companyfacts": {"facts": {"us-gaap": {}}}}))
+    with caplog.at_level("INFO", logger=live.logger.name):
+        _, src = live.load_companyfacts("AAA", now_fn=clock)
+    assert src == "edgar"
+    mine = [r for r in caplog.records if "AAA.json" in r.getMessage()]
+    assert mine and all(r.levelname == "INFO" for r in mine)
+
+
 def test_future_dated_cache_entry_is_not_trusted(edgar):
     edgar["payloads"]["AAA"] = _payload()
     clock = _Clock()
