@@ -3408,7 +3408,7 @@ The generated `reports/*.json` / `*.html` files are untracked and were not commi
   9-trial test. All nine variants' 14-trial diagnostic DSRs are above 0.99 (the lowest, N, is 0.9947).
   V0, V3 and V3R reproduce their 2026-11-20 Sharpe and MaxDD to the printed digit.
 
-**Run-up variants (the pre-registered ceiling 0.10, `ROC_20`; neither flag is enabled live):**
+**Run-up variants (the pre-registered ceiling 0.10, `ROC_20`; when this ran neither flag was on; the operator turned both on later the same day, see `docs/signals/regime_multiplier.md`):**
 
 | Variant | Sharpe full | MaxDD full | Sharpe 2025+ | MaxDD 2025+ | Return 2025+ | Exposure | Entries | `skipped_runup` | `skipped_runup_unavailable` | 14-trial DSR |
 |---|---|---|---|---|---|---|---|---|---|---|
