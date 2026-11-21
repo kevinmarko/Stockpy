@@ -3308,6 +3308,9 @@ class StrategyEvalStep(PipelineStep):
                     'Regime_Multiplier': strategy_output.get('Regime_Multiplier'),
                     'Kelly_Target_Pre_Regime': strategy_output.get('Kelly_Target_Pre_Regime'),
                     'Kelly_Target_Post_Regime': strategy_output.get('Kelly_Target_Post_Regime'),
+                    # Pre-clamp score (measurement only; 'Score' is capped at
+                    # 100). Bare .get(): absent stays None -> NaN.
+                    'Score_Uncapped': strategy_output.get('Score_Uncapped'),
                 }
 
             except Exception as ticker_exc:
@@ -3368,6 +3371,7 @@ class StrategyEvalStep(PipelineStep):
         _SIZING_DECOMPOSITION_COLS = (
             'Meta_Label_Composite', 'Regime_Multiplier',
             'Kelly_Target_Pre_Regime', 'Kelly_Target_Post_Regime',
+            'Score_Uncapped',
         )
         # Guardrail telemetry (sizing/position_sizer.py) -- UNLIKE
         # _SIZING_DECOMPOSITION_COLS these ARE real config.COLUMN_SCHEMA

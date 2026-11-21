@@ -40,6 +40,29 @@ def _nan_if_none(value: Optional[float]) -> float:
     return float("nan") if value is None else float(value)
 
 
+def uncapped_score_from_components(score_components: Dict[str, float]) -> float:
+    """Pre-clamp entry score: the 50.0 neutral base plus every finite module
+    contribution in ``score_components``. NaN -- never 50.0 or the capped score --
+    when no contribution is finite, and NaN when the ``coverage_floor``
+    pseudo-entry is present: the floor replaced the score with "HOLD
+    (insufficient data)", so no uncapped decision score exists, and showing
+    the modules' raw sum next to the floored Score would misstate the
+    decision (CONSTRAINT #4). Measurement only; ``Score`` is unaffected."""
+    if "coverage_floor" in (score_components or {}):
+        return float("nan")
+    finite = []
+    for name, value in (score_components or {}).items():
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v):
+            finite.append(v)
+    if not finite:
+        return float("nan")
+    return 50.0 + sum(finite)
+
+
 def precomputed_context_fields() -> Tuple[str, ...]:
     """Names of the ``SignalContext`` fields a universe-wide
     ``global_registry.run_pre_compute()`` pass fills (everything except the
@@ -464,6 +487,13 @@ class StrategyEngine:
         # as an explicit additive "coverage_floor" entry (not a module; no
         # consumer keys on it) so ``sum(components) + 50 == final_score_raw``
         # always holds and the breakdown shows why. Raw contributions are kept.
+        # Measurement only: the aggregate BEFORE the 0-100 clamp and before the
+        # coverage floor (50 + the finite module contributions), so names the cap
+        # pins at 100 stay distinguishable. NaN when no module contribution is
+        # measurable -- never a copy of the capped score (CONSTRAINT #4). Nothing
+        # reads this to decide anything; ``Score`` is unchanged.
+        score_uncapped = uncapped_score_from_components(score_components)
+
         from signals.aggregator import INSUFFICIENT_DATA_TEXT as _FLOOR_TEXT
         if any(str(_ln).startswith(_FLOOR_TEXT) for _ln in (score_log or [])):
             _raw_sum = sum(score_components.values())
@@ -636,6 +666,7 @@ class StrategyEngine:
             "Advice": advice,
             "Actionable Advice Signal": actionable_advice_signal,
             "Score": final_score,
+            "Score_Uncapped": score_uncapped,
             "Kelly Target": kelly_fraction,
             # ── GUI Strategy Matrix decomposition fields (additive; consumed
             # by gui/panels/strategy_matrix.py's score-breakdown, regime-impact,
