@@ -705,10 +705,10 @@ def test_ambiguous_none_reaches_consumers_as_unmeasured():
 # ---------------------------------------------------------------------------
 
 class TestSettings:
-    def test_defaults_keep_todays_behavior(self):
+    def test_defaults_ship_calibration_on(self):
         from settings import Settings
         fields = Settings.model_fields
-        assert fields["HMM_REGIME_CALIBRATION_ENABLED"].default is False
+        assert fields["HMM_REGIME_CALIBRATION_ENABLED"].default is True
         assert fields["HMM_CALIBRATION_TEMPERATURE"].default == 1.0
         assert fields["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default == 1
         assert fields["HMM_SIDEWAYS_RISK_WEIGHT"].default == 0.5

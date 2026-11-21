@@ -737,14 +737,14 @@ def test_stop_close_reason_fits_the_store_pattern():
     assert PaperAccountStore._normalize_close_reason(STOP_ATR_CLOSE_REASON) == "stop_atr"
 
 
-def test_new_settings_default_to_today_and_need_typed_confirmation():
+def test_new_settings_default_on_and_need_typed_confirmation():
     from settings import Settings
     from settings_keysets import DANGEROUS_KEYS
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
-    assert fields["PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"].default == 0
-    assert fields["PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"].default == 0
-    assert fields["PAPER_PIPELINE_ATR_STOP_MULTIPLE"].default == 0.0
+    assert fields["PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY"].default == 3
+    assert fields["PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR"].default == 2
+    assert fields["PAPER_PIPELINE_ATR_STOP_MULTIPLE"].default == 2.5
     for key in ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
                 "PAPER_PIPELINE_ATR_STOP_MULTIPLE"):
         assert key in DANGEROUS_KEYS
@@ -1067,15 +1067,15 @@ def test_new_filters_off_submit_exactly_the_old_order_list(monkeypatch, queue):
 # 2. defaults, bounds and registration
 # ---------------------------------------------------------------------------
 
-def test_filter_settings_default_off_bounded_and_need_typed_confirmation():
+def test_filter_settings_default_on_bounded_and_need_typed_confirmation():
     from pydantic import ValidationError
 
     from settings import Settings
     from settings_keysets import DANGEROUS_KEYS, SAFETY_CRITICAL_KEY_REASONS
     from shared.env_io import ALLOWED_KEYS
     fields = Settings.model_fields
-    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 0
-    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.0
+    assert fields["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS"].default == 5
+    assert fields["PAPER_PIPELINE_MAX_RUNUP_20D"].default == 0.10
     for key in ("PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D"):
         assert key in DANGEROUS_KEYS
         assert SAFETY_CRITICAL_KEY_REASONS[key]

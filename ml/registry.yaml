@@ -42,16 +42,16 @@ models:
     owner: TBD
     materiality_tier: experimental
     path: ml/models/lgbm_latest.pkl
-    trained_date: '2026-09-04'
-    cpcv_dsr: 1.7294176083023635e-16
-    pbo: 0.2
-    n_train: 460
+    trained_date: '2026-11-01'
+    cpcv_dsr: 3.8254300070937934e-11
+    pbo: 0.4666666666666667
+    n_train: 450
     deployable: false
     notes: LightGBM LambdaRank model for cross-sectional return rank prediction. Trained
       monthly on an expanding window of dashboard_df snapshots via PITFeatureStore.
       NDCG@1 monitored in CV logs. Weight in settings.SIGNAL_WEIGHTS["lgbm_ranker"]
       = 0.10 (modest until validated at > 200 out-of-sample dates).
-    artifact_file: lgbm_20260904.pkl
+    artifact_file: lgbm_20261101.pkl
     hyperparameters:
       objective: lambdarank
       metric: ndcg
@@ -68,9 +68,9 @@ models:
       deterministic: true
       force_row_wise: true
     train_window:
-      start: '2025-09-11'
-      end: '2026-08-05'
-      n_dates: 46
+      start: '2025-11-07'
+      end: '2026-09-25'
+      n_dates: 45
     features:
     - ROC_12M
     - ROC_6M
@@ -101,23 +101,23 @@ models:
     - earnings_yield_rank
     - quality_factor_score_rank
     - low_vol_score_rank
-    cpcv_mean_oos_sharpe: 0.4565802702593012
-    cpcv_mean_oos_max_dd: 0.01672409586126621
+    cpcv_mean_oos_sharpe: 1.101285682687429
+    cpcv_mean_oos_max_dd: 0.013049976636151555
   meta_labeler_timeseries_momentum:
     role: meta_labeler
     owner: TBD
     materiality_tier: experimental
     path: ml/models/meta_timeseries_momentum_latest.pkl
-    trained_date: '2026-09-06'
-    cpcv_dsr: 3.903957950158125e-46
+    trained_date: '2026-11-01'
+    cpcv_dsr: 1.9840483235855428e-48
     pbo: 0.0
-    n_train: 16439
+    n_train: 16488
     deployable: false
     notes: Binary LightGBM classifier predicting P(timeseries_momentum signal correct).
       Trained on triple-barrier labels from ml/triple_barrier.py. If predict_proba <
       settings.META_LABEL_MIN_CONFIDENCE (0.4), the position size for that cycle is
       zeroed by SignalAggregator.
-    artifact_file: meta_timeseries_momentum_20260906.pkl
+    artifact_file: meta_timeseries_momentum_20261101.pkl
     hyperparameters:
       objective: binary
       metric: binary_logloss
@@ -132,8 +132,8 @@ models:
       verbose: -1
       class_weight: balanced
     train_window:
-      start: '2012-03-12'
-      end: '2026-09-04'
+      start: '2012-05-07'
+      end: '2026-10-30'
       n_dates: 3643
     features:
     - momentum
@@ -141,22 +141,22 @@ models:
     - dist_sma_50
     - vol_ewma
     - primary_score
-    cpcv_mean_oos_sharpe: -0.766403239392764
+    cpcv_mean_oos_sharpe: -0.7984102753576432
     cpcv_mean_oos_max_dd: null
   meta_labeler_cross_sectional_momentum:
     role: meta_labeler
     owner: TBD
     materiality_tier: experimental
     path: ml/models/meta_cross_sectional_momentum_latest.pkl
-    trained_date: '2026-09-07'
-    cpcv_dsr: 2.36954044448318e-08
+    trained_date: '2026-11-01'
+    cpcv_dsr: 2.2588705951943456e-09
     pbo: 0.0
-    n_train: 16427
+    n_train: 16478
     deployable: false
     notes: Binary LightGBM classifier predicting P(cross_sectional_momentum signal correct).
       Shares the same triple-barrier label construction and feature set as the timeseries
       momentum meta-labeler; trained and persisted independently.
-    artifact_file: meta_cross_sectional_momentum_20260907.pkl
+    artifact_file: meta_cross_sectional_momentum_20261101.pkl
     hyperparameters:
       objective: binary
       metric: binary_logloss
@@ -171,8 +171,8 @@ models:
       verbose: -1
       class_weight: balanced
     train_window:
-      start: '2012-03-12'
-      end: '2026-09-04'
+      start: '2012-05-07'
+      end: '2026-10-30'
       n_dates: 3643
     features:
     - momentum
@@ -180,7 +180,7 @@ models:
     - dist_sma_50
     - vol_ewma
     - primary_score
-    cpcv_mean_oos_sharpe: 0.28177712147451
+    cpcv_mean_oos_sharpe: 0.24440578573738578
     cpcv_mean_oos_max_dd: null
   options_meta_labeler:
     role: options_meta_labeler
@@ -240,6 +240,30 @@ models:
     n_train: 0
     deployable: false
     notes: Forecast Backfill meta-labeler stub. Distinct from meta_labeler_sector_quality_rank.
+      AFML takes priority in meta_bootstrap.py if both exist and are deployable.
+    path: null
+    trained_date: null
+  meta_labeler_backfill_vrp_premium_selling:
+    role: meta_labeler
+    owner: TBD
+    materiality_tier: experimental
+    cpcv_dsr: null
+    pbo: null
+    n_train: 0
+    deployable: false
+    notes: Forecast Backfill meta-labeler stub. Distinct from meta_labeler_vrp_premium_selling.
+      AFML takes priority in meta_bootstrap.py if both exist and are deployable.
+    path: null
+    trained_date: null
+  meta_labeler_backfill_options_flow_sentiment:
+    role: meta_labeler
+    owner: TBD
+    materiality_tier: experimental
+    cpcv_dsr: null
+    pbo: null
+    n_train: 0
+    deployable: false
+    notes: Forecast Backfill meta-labeler stub. Distinct from meta_labeler_options_flow_sentiment.
       AFML takes priority in meta_bootstrap.py if both exist and are deployable.
     path: null
     trained_date: null

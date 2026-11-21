@@ -3308,7 +3308,12 @@ differences between variants. Replay BUY rate 38.5/day vs about 15-29 per live c
 no dividends. Full tables, windows and deltas: `docs/signals/regime_multiplier.md` -> Backtest
 Validation. Thresholds unchanged.
 
-**Post-result addendum (2026-11-20): run-up variants V0X / V3RX, not yet run.** Added to the family
+**Post-result addendum (2026-11-20): run-up variants V0X / V3RX. Run 2026-11-21: the 9-trial family
+passes (PBO 0.111, DSR 1.000, Sharpe 0.858, MaxDD 11.0%, V3 selected, `effective_trials = 14`); the
+run-up filter is neutral (V0X 0.717 vs V0 0.761; V3RX 0.714 vs V3R 0.695 full-period Sharpe, inside
+noise) and `PAPER_PIPELINE_MAX_RUNUP_20D` stays off (superseded the same day: the operator turned it on
+at 0.10, with the earnings blackout at 5, under "features ship on"). Table and decision:
+`docs/signals/regime_multiplier.md`. Original text, written before the run:** Added to the family
 after the 7-variant result above existed: `paper_rules_v0x_hmm_raw_runup` (V0 + skip BUYs whose
 `ROC_20` > 0.10) and `paper_rules_v3rx_raw_caps_stop_runup` (V3R + the same). The 0.10 ceiling was
 fixed in the plan before that result was seen and is not fitted to the 23 live trades, but the
