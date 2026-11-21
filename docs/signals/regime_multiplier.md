@@ -353,7 +353,11 @@ Sharpe 0.326 (< 0.50), PBO 0.000, DSR 0.919 (< 0.95), MaxDD 2.1%, coverage 101/1
 (single-variant entry, one trial; skew -2.96, kurtosis 106). The 10-trial `paper_rules_family` still
 passes but with less margin: Sharpe 0.787, PBO 0.133, DSR 0.970, MaxDD 16.8% (was 0.858 / 0.111 /
 0.9996 / 11.0% at nine trials; superseded). The shipped live configuration is therefore **not
-validated**, and nothing was re-tuned to change that. Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+validated**, and nothing was re-tuned to change that.
+**Caveat (see the correction in `docs/VALIDATION_STRATEGY_FIX_LOG.md`):** this run's PIT HMM had only 653
+readings from 2024-04-17 (credit/inflation/vol-term features on), so V3X was flat before then (exposure
+4.3%); it is not comparable with the features-off runs above, and V3X trails the no-regime baseline
+even over 2025+ (Sharpe 0.183 vs 0.488). Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 **Verdict on the run-up filter (measured, relative; no profitability claim).** V0X vs V0: lower
 full-period Sharpe (0.717 vs 0.761), the same MaxDD, lower 2025+ return (+7.9% vs +12.4%) with a
