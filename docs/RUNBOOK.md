@@ -294,6 +294,7 @@ Run this EVERY trading morning before 09:00 ET:
 | Advisory mode active | Web app status banner shows "Advisory Only Mode (Live Execution Disabled)" |
 | Heartbeat recent | `ls -la output/heartbeat.txt` (< 2 h old); or web app **Mission Control** → Heartbeat |
 | Preflight pass | `python scripts/preflight_check.py` (exit 0; `advisory_only_active` = PASS) |
+| Live-weight deployability | In the preflight output, `live_weight_deployability` (WARN, never FAIL) lists signal modules that carry live weight but are `failed`, `unknown` or `never_validated`, with weight, PBO/DSR/Sharpe/MaxDD and run date. It changes nothing; disabling a module is the operator's call (`DISABLED_SIGNAL_MODULES`). The same list is in `state_snapshot.json` as `live_weight_deployability`. |
 | Account snapshot fresh | Approve the daemon's 08:40 ET Robinhood push (§5.1a); if the snapshot is still > 20 h old, web app **Portfolio** → Refresh |
 | Holdings & P&L sane | Web app **Portfolio** screen — equity, buying power, per-position unrealized P&L. If empty, force refresh above. |
 | No dead-letter failures | Web app **Pipeline** screen → Dead-Letter Queue (all symbols completed) |
