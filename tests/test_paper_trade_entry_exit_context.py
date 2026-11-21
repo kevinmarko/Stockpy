@@ -617,3 +617,128 @@ def test_orchestrator_attaches_context_after_construction():
                and any(isinstance(t, ast.Attribute) and t.attr == "decision_context" for t in n.targets)]
     # entry (BUY), signal exit, and ATR-stop exit (2026-11-20, paper_entry_rules)
     assert len(assigns) == 3
+
+
+# =============================================================================
+# macro_inputs: the macro readings each decision used (schema v2, 2026-11-21)
+# =============================================================================
+
+def _macro_dto(**kw):
+    from dto_models import MacroEconomicDTO
+
+    params = dict(
+        yield_curve_10y_2y=0.42, high_yield_oas=3.1, inflation_rate=2.5,
+        sahm_rule_indicator=0.13, vix_value=16.5, hmm_risk_on_probability=0.7,
+        hmm_regime_state="bull", hmm_data_as_of="2026-11-20",
+        macro_data_as_of={"T10Y2Y": "2026-11-19", "BAMLH0A0HYM2": "2026-11-19",
+                          "UNRATE": "2026-10-01", "VIXCLS": None},
+        date=datetime(2026, 11, 21, 14, 30),
+    )
+    params.update(kw)
+    return MacroEconomicDTO(**params)
+
+
+def _stop_ctx(**kw):
+    return tc.build_stop_exit_context(
+        _entry_row(), held_qty=3.0, entry_price=100.0, atr=2.0, atr_source="entry_snapshot",
+        multiple=2.0, stop_level=96.0, price_at_decision=95.0, **kw,
+    )
+
+
+def test_schema_version_is_two():
+    assert tc.CONTEXT_SCHEMA_VERSION == 2
+
+
+def test_macro_inputs_snapshot_records_the_dto_readings_and_verdicts():
+    dto = _macro_dto()
+    snap = tc.macro_inputs_snapshot(dto)
+    assert snap["yield_curve_10y2y"] == pytest.approx(0.42)
+    assert snap["high_yield_oas"] == pytest.approx(3.1)
+    assert snap["vix"] == pytest.approx(16.5)
+    assert snap["sahm_rule_indicator"] == pytest.approx(0.13)
+    assert snap["inflation"] == pytest.approx(2.5)
+    assert snap["nominal_10y"] is None  # NaN default -> None, never 0.0
+    assert snap["hmm_risk_on_probability"] == pytest.approx(0.7)
+    assert snap["hmm_raw_risk_on_probability"] is None
+    assert snap["hmm_regime_state"] == "bull"
+    assert snap["hmm_data_as_of"] == "2026-11-20"
+    assert snap["macro_data_as_of"]["VIXCLS"] is None  # placeholder date stays None
+    assert snap["macro_data_as_of"]["T10Y2Y"] == "2026-11-19"
+    assert snap["data_unavailable"] is False
+    assert snap["kill_switch"] is dto.killSwitch
+    assert snap["market_regime"] == dto.market_regime
+    assert snap["dto_built_at"] == "2026-11-21T14:30:00"
+    assert snap["macro_inputs_status"] == "ok"
+    json.dumps(snap, allow_nan=False)
+
+
+def test_macro_inputs_snapshot_none_without_a_dto():
+    assert tc.macro_inputs_snapshot(None) is None
+
+
+def test_macro_inputs_nan_sahm_is_none_and_kill_switch_fails_closed():
+    dto = _macro_dto(sahm_rule_indicator=float("nan"))
+    snap = tc.macro_inputs_snapshot(dto)
+    assert snap["sahm_rule_indicator"] is None
+    assert snap["data_unavailable"] is True
+    assert snap["kill_switch"] is True
+    assert snap["macro_inputs_status"] == "partial"
+
+
+def test_macro_inputs_raising_verdict_is_none_not_a_crash():
+    class _BadDTO:
+        yield_curve = 0.4
+        credit_spread = 3.0
+        vix = 15.0
+        sahm_rule_indicator = 0.1
+        data_unavailable = False
+
+        @property
+        def killSwitch(self):
+            raise RuntimeError("boom")
+
+        @property
+        def market_regime(self):
+            raise RuntimeError("boom")
+
+    snap = tc.macro_inputs_snapshot(_BadDTO())
+    assert snap["kill_switch"] is None
+    assert snap["market_regime"] is None
+    assert snap["vix"] == pytest.approx(15.0)
+    assert snap["macro_inputs_status"] == "partial"
+
+
+def test_entry_exit_and_stop_contexts_carry_macro_inputs():
+    dto = _macro_dto()
+    expected = tc.macro_inputs_snapshot(dto)
+    entry = json.loads(_entry_ctx(macro_dto=dto)["key_indicators_json"])
+    exit_ = json.loads(tc.build_exit_context(_entry_row(), signal="RISK REDUCE", held_qty=5.0,
+                                             macro_dto=dto)["exit_context_json"])
+    stop = json.loads(_stop_ctx(macro_dto=dto)["exit_context_json"])
+    for payload in (entry, exit_, stop):
+        assert payload["macro_inputs"] == json.loads(json.dumps(expected))
+        assert payload["context_schema_version"] == 2
+
+
+def test_contexts_without_macro_dto_record_none_and_are_otherwise_unchanged():
+    with_dto = json.loads(_entry_ctx(macro_dto=_macro_dto())["key_indicators_json"])
+    without = json.loads(_entry_ctx()["key_indicators_json"])
+    assert without["macro_inputs"] is None
+    with_dto.pop("macro_inputs")
+    without.pop("macro_inputs")
+    # macro_status falls back to the DTO's regime only when the row has none;
+    # this row has one, so everything else is identical.
+    assert with_dto == without
+    exit_ = json.loads(tc.build_exit_context(_entry_row(), signal="SELL", held_qty=1.0)["exit_context_json"])
+    assert exit_["macro_inputs"] is None
+    assert json.loads(_stop_ctx()["exit_context_json"])["macro_inputs"] is None
+
+
+def test_macro_inputs_survive_budget_pressure_before_being_dropped():
+    big = "x" * 1500
+    row = _entry_row(**{"Actionable Advice Signal": big, "Advisory_Rationale": big})
+    exit_ = json.loads(tc.build_exit_context(row, signal="SELL", held_qty=1.0,
+                                             macro_dto=_macro_dto())["exit_context_json"])
+    assert len(json.dumps(exit_)) <= tc._EXIT_JSON_BUDGET
+    assert exit_["macro_inputs"] is not None
+    assert exit_["macro_inputs"]["vix"] == pytest.approx(16.5)
