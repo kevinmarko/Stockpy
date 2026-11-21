@@ -3443,3 +3443,85 @@ names. The backtest adapter uses the same helper. In the 100-name universe, 8 na
 the names eligible for a rank go from 91 to 99. Same re-run settings as the entry above: Sharpe 0.900 → 0.911,
 PBO 0.000, DSR 1.000, MaxDD 22.4% → 22.3%, price coverage 100/100. Write-up:
 `docs/signals/sector_quality_rank.md`.
+
+## 2026-11-21 — `signal_replay_weighting_*`: point-in-time validation of the dynamic signal-weight scheme (runs 1 and 2: no measurable effect)
+
+Workstream C of `.claude/dynamic_signal_weights_implementation_plan.md` (PR stacked on #1261, the
+engine). The new entries validate the weighting scheme itself, not a new strategy: do the
+IC-driven weights beat the static `SIGNAL_WEIGHTS`, point in time? No gate, threshold or existing
+adapter changed, and nothing edited `.env` or a flag.
+
+**Result (run 1, 2026-11-21 09:29-10:21 ET, operator's machine, real FMP bars, coverage 101/101):
+the IC-driven schedule is indistinguishable from static weights.** Paired block-bootstrap 95% CI on
+the daily return difference dynamic - static, net of measured turnover: mean +0.0007%/yr, CI
+[-0.40%, +0.42%]/yr (includes zero). Net Sharpe 0.591 (dynamic) vs 0.595 (static), difference -0.004,
+CI [-0.038, +0.031]. This is no case for `on`; the scheme stays `shadow`.
+
+Run 1 used the engine's pre-review defaults (60-day IC window counting undefined days, EMA started from
+the raw value). PR #1261's review changed them (120-day window over defined days, EMA seeded at 1.0,
+closes freshness check).
+
+**Run 2 (2026-11-21 10:26-11:22 ET, current defaults: horizon 10, window 120, floor 0.25, cap 1.25,
+EMA alpha 0.3; coverage 101/101, n 5,003, 2007-01-04..2026-11-20) is the one that counts and confirms
+run 1.** Paired CI (dynamic - static, net of measured turnover): mean +0.06%/yr, CI [-0.41%, +0.54%]/yr
+(includes zero). Net Sharpe 0.596 (dynamic) vs 0.595 (static), difference +0.001, CI [-0.039, +0.042].
+Secondary flat-turnover CI [-0.36%, +0.58%]/yr. Mean daily turnover static 17.8%, dynamic 18.0%.
+
+| Entry (run 2) | Sharpe (net) | PBO | DSR | MaxDD | Coverage | `deployable` |
+|---|---|---|---|---|---|---|
+| `signal_replay_weighting_static` | 0.863 | 0.000 | 0.99992 | 15.9% | 101/101 | True |
+| `signal_replay_weighting_dynamic_ic` | 0.864 | 0.000 | 0.99992 | 16.0% | 101/101 | True |
+| `signal_replay_weighting_family` (2 trials; PBO/DSR not the criterion) | 0.864 | 0.911 | 1.000 | 16.0% | 101/101 | False (PBO) |
+
+Final verdict: no significant underperformance and no measured benefit. Nothing blocks `on`, and
+nothing argues for it; the scheme stays `shadow` and the flip stays the operator's.
+
+Run 1 numbers follow. Command (needs `FMP_API_KEY`, about 55 minutes):
+
+```
+python -m scripts.refresh_validations \
+  --strategies signal_replay_weighting_family,signal_replay_weighting_static,signal_replay_weighting_dynamic_ic \
+  --start 2005-01-01 --workers 1 --json
+```
+
+| Entry | Sharpe (net) | PBO | DSR | MaxDD | Coverage | `deployable` |
+|---|---|---|---|---|---|---|
+| `signal_replay_weighting_static` | 0.863 | 0.000 | 0.99992 | 15.9% | 101/101 | True |
+| `signal_replay_weighting_dynamic_ic` | 0.858 | 0.000 | 0.99991 | 16.1% | 101/101 | True |
+| `signal_replay_weighting_family` (2 trials; PBO/DSR not the criterion) | 0.863 | 0.578 | 0.99992 | 15.9% | 101/101 | False (PBO) |
+
+Primary criterion (paired block-bootstrap 95% CI on the daily return difference dynamic - static,
+net of measured turnover): CI [-0.40%, +0.42%]/yr, mean +0.0007%/yr, n 5,003, 2007-01-04..2026-11-20
+(`reports/signal_replay_weighting_family_weighting_diagnostics.json`
+holds it, with the secondary flat-turnover CI, both books' mean turnover, the per-module multiplier
+schedule summary, n, dates and the scope notes).
+
+**Method (fixed before any result; no tuning sweep).**
+- One `aggregate()` replay per run. `SignalReplayPanel` now keeps each module's RAW score (plus the
+  aggregator's coverage-floor and dead-letter overrides), and
+  `validation/dynamic_weights_replay.py::combine_scores` recombines it under any weight vector with
+  the aggregator's arithmetic (`50 + sum(raw x weight)`, clipped to 0-100). The family refuses to run
+  (fail closed) unless the recombined static score reproduces the replay's own score to 1e-6.
+- Static trial = the blend's renormalized `SIGNAL_WEIGHTS`. Dynamic trial = static weight x the
+  engine's EMA-smoothed multiplier, the multiplier at date `d` from
+  `signals.dynamic_weights.module_ic_stats(as_of=d)` ONLY, then `compute_weight_multipliers`, then
+  `EMA_ALPHA` (0.3), exactly as the engine does (run 1: seeded with the first proposal, window 60;
+  run 2: seeded at 1.0, window 120). Parameters are the shipped defaults, recorded in the
+  diagnostics' `params`: IC horizon 10, floor 0.25, cap 1.25. Proven point-in-time by a
+  perturbation test (mutate every close and score after `d`; the schedule up to `d` is bit-identical).
+- Both books are the blend's equal-weight top-half, SPY-SMA200-gated book. The panel memo key now
+  includes the weight vector, the excluded set and the disabled modules, not just the closes.
+- Criterion: `validation/paired_bootstrap.py` (circular blocks of 20 days, 5,000 resamples, fixed
+  seed), on each book's daily return net of its measured turnover x the harness's flat cost rate.
+  The per-trial harness gates (single-trial entries) and the family entry's two-trial verdict use the
+  blend's registered flat turnover 0.06, so the static trial is comparable to
+  `signal_replay_balanced_blend`.
+
+**Scope limits.** IC-only: the gate prior is a deployability verdict from a run that includes the
+future, so it cannot be replayed point in time; the replay feeds a neutral gate (factor 1.0, not the
+engine's `unknown` 0.75, which would be a constant down-weight confounding the test). The replay
+excludes `news_catalyst`, `lgbm_ranker`, `forecast_alignment` and `sector_quality_rank`. Capped
+100-name current-roster universe (survivorship bias), as the blend. A recommendation to flip
+`DYNAMIC_SIGNAL_WEIGHTS_MODE=on` needs the dynamic trial to pass the gate AND the CI not to show
+significant underperformance; the flip itself stays the operator's. Docs:
+`docs/signals/README.md` ("Dynamic signal weighting", Backtest Validation).
