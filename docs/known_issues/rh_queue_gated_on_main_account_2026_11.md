@@ -61,8 +61,12 @@ no-ops in the queue: `max_correlation` (`returns_df=None`), `daily_loss_limit`
   and the preflight sizes `full`/`fraction` from the Agentic account's own sellable shares
   (`.claude/agentic_trading_review_fixes_walkthrough.md`). Agentic-only positions still get no
   exit intent (the bullet above).
-- **No daily-loss-limit measurement for the Agentic account** anywhere. It was a no-op before this
-  change too.
+- **Daily-loss-limit for the Agentic account — fixed 2026-11-18 (PR #1156).** At the time of this
+  change nothing measured it (it was a no-op before too). `execution/agentic_preflight.py::daily_pnl`
+  now measures the Agentic account's day P&L (portfolio previous close when available, else positions
+  vs previous close, with the basis in `limits["daily_pnl_source"]`) and vetoes BUYs below
+  `-MAX_DAILY_LOSS_PCT` (`daily_loss_limit`), or fail-closed when unmeasurable
+  (`daily_loss_unavailable`). It is BUY-only: SELLs are never blocked by it.
 - **`max_correlation` was already a no-op in the queue** (`returns_df=None`) and is still not
   measured for the Agentic account.
 - BUY notional at queue time still comes from the main-account snapshot (equity x pct, capped by
