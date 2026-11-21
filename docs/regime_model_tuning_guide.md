@@ -97,6 +97,10 @@ regime explainer and the agentic preflight regime re-check also read it, through
 | `HMM_CALIBRATION_SMOOTHING_SESSIONS` | `1` | 1..20 | sessions averaged; a one-day flip moves the reading by at most 1/k |
 | `HMM_SIDEWAYS_RISK_WEIGHT` | `0.5` | 0..1 | weight of P(sideways) in the risk score |
 
+Where to edit (2026-11-21): the master switch is on the Feature Flags screen and on the Paper
+Broker screen's "Trade-quality controls" panel; T, k and w are in Settings → Tunables →
+"Regime Model" (`GET/PUT /settings/tunables`). Before that date no editor served T, k or w.
+
 The defaults for T and k are placeholders. They will be chosen by the point-in-time validation
 (PR C of the regime-adaptive plan), not fitted to the 26 closed paper trades.
 
@@ -132,6 +136,15 @@ cycle also writes an `unavailable` record, so the file is never silently stale. 
   behavior). Sizing is still 0, so no BUY gets size from it, but the gate itself does not veto.
 - A failure inside the calibrated path also gives `risk_on_probability=None`, with the raw value
   kept and the error recorded. It never raises into the cycle.
+- **Feature flags default on since 2026-11-21 (operator: features ship on).**
+  `HMM_CREDIT_SPREAD_FEATURE_ENABLED` (BAMLH0A0HYM2), `HMM_INFLATION_FEATURE_ENABLED` (T10YIE),
+  and `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` are on by default. `HMM_STANDARDIZE_FEATURES_ENABLED`
+  stays **off** (the one exception): calibration, also on by default, refuses standardized features
+  (below), so turning it on makes the calibrated `risk_on_probability` `None` every cycle (sizing 0).
+  Live check 2026-11-21 (nothing written): calibrated risk-on 0.5 with the old inputs, 0.0 with the
+  three new ones, None with standardization too. BAMLH0A0HYM2 on FRED starts
+  2023-08-08, so credit-spread-on shortens the fit history to that date. A missing FRED series silently
+  drops that column (the feature count changes) rather than failing the fit.
 - **Standardized features are refused.** With `HMM_STANDARDIZE_FEATURES_ENABLED` on, the means
   are trailing z-scores, so the 10%-vol / 1.5-VIX-point tie rules have no meaning. The calibrated
   path fails closed (`risk_on_probability=None`,

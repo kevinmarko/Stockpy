@@ -60,8 +60,9 @@ covers the paper ledger only; the Robinhood queue never uses this broker.
 - ~~**Paper marking.** `PaperAccountStore` marks positions through `CompositeProvider` batch
   quotes, which still serve FMP's frozen $20.245 for ET as the mark. Unrealized P&L for ET
   is therefore overstated until the position closes.~~ Fixed 2026-11-20, see below.
-- **Root cause at FMP.** The fallback works around the symbol-level freeze; it does not
-  detect or report which other symbols FMP has stopped updating.
+- **Root cause at FMP.** The fallback works around the symbol-level freeze and cannot
+  fix it. (Detection and reporting of other frozen symbols: added 2026-11-21, see
+  "Added 2026-11-21: frozen-quote detector".)
 
 Tests: `tests/test_fmp_paper_broker_stale_quote_fallback.py`.
 
@@ -121,12 +122,40 @@ no copied thresholds) rather than importing the broker, which would break the
 Tests: `tests/test_price_provider.py::TestGetLatestPricesDropsFrozenQuotes`,
 `tests/test_shared_market_hours.py::TestLastCompletedSessionOpen`.
 
+## Added 2026-11-21: frozen-quote detector
+
+`data/frozen_quote_detector.py` records WHICH symbols FMP has stopped updating. It is
+measurement only: no new FMP call, and no price, fill or order changes. `get_latest_prices`
+already holds every FMP quote and its timestamp, so it passes the batch plus the staleness
+cutoff it already uses (the open of the last completed NYSE session less
+`PAPER_FILL_MAX_QUOTE_AGE_SECONDS`, `shared/market_hours.py::last_completed_session_open`) to
+`observe_quotes`. For each FMP-sourced quote:
+- timestamp before the cutoff: `frozen`, with its quote timestamp and ET quote date;
+- no usable timestamp: `unknown` (never read as fresh);
+- otherwise fresh, which removes the symbol from the report.
+
+Output: one WARNING per symbol per ET day (the date is kept in the report, so a daemon
+restart does not repeat it) and `OUTPUT_DIR/fmp_frozen_quotes.json` (atomic temp +
+`os.replace`; rewritten when membership changes, otherwise at most hourly). A frozen
+symbol stays listed until a later observation shows it fresh. `scripts/preflight_check.py`
+has a WARN-only `fmp_frozen_quotes` check that lists them. The file holds real vendor
+observations, so a synthetic-data cycle keeps it (the same rule as the other real-vendor
+archives in `pipeline/synthetic_gate.py`); `observe_quotes(..., persist=False)` skips the write.
+
+**Limits (disclosed).** Only symbols that pass through `get_latest_prices` are observed
+(paper marking, the risk stream, `--live-quotes`), so a frozen symbol nobody holds or marks is
+not seen. An FMP quote with no usable `timestamp` now arrives with `timestamp=None` (see
+"Fixed 2026-11-21: FMP quotes with no timestamp" below) and is classified `unknown`;
+yfinance quotes are not classified.
+
+Tests: `tests/test_fmp_frozen_quote_detector.py`.
+
 ## Fixed 2026-11-21: FMP quotes with no timestamp
 
 `data/market_data.py::_fmp_quote_timestamp_to_datetime` used to stamp an FMP
 `/quote` row with no `timestamp` (or one that would not parse) with the
 **fetch time**. That quote then looked current to paper marking, the latency
-tracker and (once PR #1248 lands) the frozen-quote detector.
+tracker and the frozen-quote detector (PR #1248).
 
 It is replaced by `parse_fmp_quote_timestamp`, which returns
 `(None, reason)` when the field is missing, not a number, not finite
@@ -143,7 +172,7 @@ parsed exactly as before. Consumers:
 | `shared/market_data_diagnostics.validate_quote` | Reports `timestamp missing`. Only tests and the Gravity suite call it. |
 | `investyo_mcp_server.py` quote tool | Badge `Age unknown`, `as of unknown`, JSON `timestamp: null`. It used to show the fetch time and, with `FMP_QUOTES_REALTIME=true`, `Live`. |
 | `api/data_api.py` quotes, MCP L2 approximation | `timestamp: null` (they already handled `None`). |
-| `data/frozen_quote_detector.py` (PR #1248, not on `main` yet) | Already classifies `timestamp is None` as `unknown`. Its docstring describes the old fetch-time stamping and needs a one-line update when it merges. |
+| `data/frozen_quote_detector.py` (PR #1248) | Classifies `timestamp is None` as `unknown`; its docstring now says a missing timestamp arrives as `None`. |
 
 **Kept as before (ambiguous, disclosed):** `Quote.is_stale` is not forced to
 `True` for an unknown age. It is still `not FMP_QUOTES_REALTIME`, and the live

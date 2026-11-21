@@ -111,6 +111,12 @@ def get_latest_prices(symbols: List[str]) -> Dict[str, float]:
         return {}
 
     cutoff = _stale_quote_cutoff()
+    try:  # measurement only: record which FMP quotes are frozen (never raises)
+        from data.frozen_quote_detector import observe_quotes
+
+        observe_quotes(quotes, cutoff)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("frozen-quote detector unavailable: %s", exc)
     prices: Dict[str, float] = {}
     stale: Dict[str, str] = {}
     for sym, quote in (quotes or {}).items():

@@ -78,8 +78,15 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
      absent → the frame was not built by `calculate_fundamental_metrics()`; columns
      present but NaN for every ticker → "NaN for all N tickers" (a `DEBUG` line instead
      when the flag is off, because the offline replays call this once per date).
-   - **Thin-sector exclusion**: any sector with fewer than `MIN_SECTOR_SIZE` (5) names
-     this cycle is excluded from ranking entirely — its tickers never receive a rank.
+   - **Thin sectors and the small-sector pool** (`sector_peer_groups`): a sector with
+     fewer than `MIN_SECTOR_SIZE` (5) names this cycle is never ranked on its own. Since
+     2026-11-21 its names join one pooled peer group (`SMALL_SECTOR_POOL_LABEL`) with the
+     names of every other thin sector, and that pool is z-scored and ranked like a
+     sector **when it has at least 5 names**; a smaller pool stays unranked. Inside the
+     pool the comparison is cross-sector, not sector-neutral — the disclosed price of
+     scoring those names at all. Names with no sector label are never ranked. The
+     backtest adapter (`scripts/refresh_validations.py::_build_sector_quality_rank_adapter`)
+     calls the same helper, so live and backtest rank the same peer groups.
    - For the remaining eligible tickers, both raw inputs are z-scored **within sector**
      via `groupby(sector).transform(...)`, reusing `signals.multifactor._zscore_winsorize`
      (cross-sectional z-score, winsorized, NaN/degenerate-std-safe).
@@ -107,7 +114,7 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
 | 1.0 (top of sector) | +1.0 | Best accrual quality + gross profitability in its sector |
 | 0.5 (sector median) | 0.0 | Neutral |
 | 0.0 (bottom of sector) | −1.0 | Worst accrual quality + gross profitability in its sector |
-| No rank (missed thin-sector cut, or inputs missing) | 0.0 | Neutral, `confidence=0.0`, `WARNING:` explanation |
+| No rank (thin sector with a pool under 5 names, no sector label, or inputs missing) | 0.0 | Neutral, `confidence=0.0`, `WARNING:` explanation |
 
 ---
 
@@ -119,7 +126,7 @@ Two-phase hook pattern (`pre_compute` / `compute`), mirroring
 | No sector column (`sector` or `Sector`) present | Same — `WARNING`, empty ranks, no raise. |
 | `accrual_ratio` / `gross_profitability` columns missing from `universe_df` | Same — `WARNING`, empty ranks. The live pipeline's state while `SNEQR_LIVE_QUALITY_FACTS_ENABLED` is off (the default); the warning says so. |
 | Flag on, EDGAR has no usable facts for a ticker (no CIK, fetch failed, no common twelve-month period, no `Assets`) | That ticker's inputs are NaN and it is excluded from the rank (never fabricated). All tickers NaN → a `WARNING` saying so, empty ranks. |
-| Thin sector (< `MIN_SECTOR_SIZE` = 5 names this cycle) | That sector's tickers are excluded from ranking entirely — never force-ranked against too small a peer group. Documented, tested failure mode (`tests/test_sector_quality_rank.py::test_thin_sector_excluded_from_ranking`). |
+| Thin sector (< `MIN_SECTOR_SIZE` = 5 names this cycle) | Never ranked against too small a peer group. Its names join the small-sector pool, ranked when the pool has ≥ 5 names (`test_thin_sectors_are_pooled_and_ranked_together_when_pool_is_large_enough`) and left unranked otherwise (`test_thin_sector_excluded_from_ranking`, `test_pool_smaller_than_min_sector_size_stays_excluded`). |
 | A ticker's both raw inputs are `NaN` (present column, missing value) | Its composite z-score is `NaN` (skipna mean over an all-NaN row is `NaN`, not a fabricated 0); excluded from the rank by `unit_rank`'s NaN handling (and not counted in the sector's N). |
 | Ticker not present in `context.sector_quality_ranks` at `compute()` time | Neutral score (0.0), zero confidence, `WARNING:`-prefixed explanation — never a `KeyError`. |
 | Fundamentals staleness | With the flag on, the inputs are as fresh as the 24 h companyfacts cache (`data/sneqr_live_quality_facts.py::CACHE_TTL_SECONDS`) and the latest SEC filing allow. The live path also caps fact age: an `Assets` instant or twelve-month flow period that ended more than `LIVE_MAX_FACT_AGE_DAYS` (548, ~18 months) before the cycle date counts as missing, so a company that stopped filing gets NaN instead of years-old ratios. The offline backfill and validation harness keep no cap (they rebuild history filing by filing). This module does not refresh data, it only consumes `universe_df`. |
@@ -219,7 +226,7 @@ correctness.
 unblocked; the live per-cycle path above is not.** `data/sneqr_quality_facts.py`
 (extracted from `scripts/refresh_validations.py`'s already-live-EDGAR-verified
 `_fetch_sneqr_quality_facts`) computes both raw inputs for real, gated behind
-`settings.FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED` (opt-in, default `False`),
+`settings.FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED` (default on since 2026-11-21 (operator: features ship on)),
 consumed by `ml/forecast_backfill.py::step_2_calculate_technical_features()`. Verified
 live: a 6-name real Technology-sector universe (`AAPL`/`MSFT`/`AMD`/`ADBE`/`ADI`/`AVGO`)
 genuinely trains this signal's meta-labeler across all 4 horizons — see
@@ -564,6 +571,29 @@ settings as the entries above:
 
 The one added ticker is in Healthcare (11→12/12). Other ticker-dates also changed, because the
 10-Q exclusion shifts which period counts as a ticker's "fiscal year".
+
+### 2026-11-21 (later): small-sector pool — still `deployable=True`
+
+Sectors with fewer than 5 names in the universe used to be left out of the ranking entirely.
+Their names now form one pooled peer group, ranked when it has at least 5 names
+(`sector_peer_groups`, shared by `pre_compute` and the backtest adapter). In this universe the
+pool is 8 names: ALB, APD, CF (Basic Materials), APA, BKR (Energy), and APP, CHTR, CMCSA
+(Communication Services). BE has no sector label and stays out. So 99 of 100 names are now
+eligible for a rank, up from 91. Re-run with the same settings as the entries above:
+
+| Metric | Before (ProfitLoss / 10-Q fix) | After | Gate |
+|---|---|---|---|
+| Sharpe (net) | 0.900 | **0.911** | > 0.50 ✅ |
+| PBO | 0.000 | **0.000** | < 0.50 ✅ |
+| DSR | 1.000 | **1.000** | > 0.95 ✅ |
+| MaxDD | 22.4% | **22.3%** | < 30% ✅ |
+| Price coverage | 100/100 | **100/100** | ≥ 90% ✅ |
+| Names eligible for a rank | 91/100 | **99/100** | (not gated) |
+
+Inside the pool the comparison is cross-sector, not sector-neutral (a materials name is ranked
+against an energy name). This is a disclosed trade-off against leaving those names unscored.
+Live, the pool is AAL, UPBD, NTDOY, KRO and CMCL. NTDOY and CMCL have no inputs, so live ranking
+should go from 26 to 29 names.
 
 ## Backfill-Screen Live Meta-Labeler Bridge
 

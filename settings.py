@@ -385,6 +385,23 @@ class Settings(BaseSettings):
             "0.10 (the replay's convention; on since 2026-11-21); 0 = off. Never applies to the Robinhood queue."
         ),
     )
+    RISK_GATE_VALIDATION_OWNER_ENABLED: bool = Field(
+        default=False,
+        description=(
+            "Paper ledger only, main_pipeline only: feed the pre-trade risk gate's "
+            "minimum_validation check with the paper-rules validation of the LIVE "
+            "configuration (execution/validation_owner.py): the live paper-rules settings "
+            "are matched to a pre-registered replay variant, and a new BUY is withheld "
+            "unless reports/paper_rules_family_validation_summary.json is deployable, at "
+            "most 30 days old, and that variant's own family-deflated DSR, Sharpe and "
+            "max drawdown clear the gate. A missing, stale or unreadable report, or a "
+            "config that matches no variant, withholds BUYs (fail closed). Exits always "
+            "run. Resolved once per cycle. False (default) = today's behavior (the check "
+            "receives no data and passes every order). Never applies to the Robinhood queue. "
+            "Ships off as an operator-approved exception to features-ship-on (2026-11-21): the "
+            "live defaults since #1249 match no replayed variant, so on it would withhold every BUY."
+        ),
+    )
     PAPER_FILL_MAX_QUOTE_AGE_SECONDS: float = Field(
         default=900.0,
         ge=0.0,
@@ -745,12 +762,12 @@ class Settings(BaseSettings):
         ),
     )
     BROWSER_DIAGNOSTICS_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Enables genuine Chromium-based headless captures (browser_diagnostics.py) "
             "for MCP webapp introspection tools (inspect_webapp_screen, audit_webapp_vitals, "
             "compare_screen_snapshots). Requires a separate `playwright install chromium` "
-            "step by the operator. When False (the default) or when playwright is missing, "
+            "step by the operator. Default True since 2026-11-21 (operator: features ship on). When False or when playwright is missing, "
             "those tools degrade cleanly to their existing HTTP-only or mocked fallbacks."
         ),
     )
@@ -1459,13 +1476,13 @@ class Settings(BaseSettings):
     )
     # --- Broker-trade fallback for MAE/MFE/Edge Ratio (evaluation_engine.py) ---
     EVAL_BROKER_TRADES_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description=(
             "When True, evaluate_portfolio() falls back to broker-reconstructed "
             "closed trades (data/broker_fills_store.py) for MAE/MFE/'Edge "
             "Ratio' on symbols with no internal transactions_store trade "
-            "history. Internal history always wins when present. Default "
-            "False preserves today's exact behavior (those metrics stay NaN "
+            "history. Internal history always wins when present. Default True since 2026-11-21 (operator: features ship on); "
+            "False restores the old behavior (those metrics stay NaN "
             "for a symbol with no internal trade history). This NEVER writes "
             "transactions_store's `trades` table and never reaches any "
             "position-sizing path -- see data/broker_fills_store.py's module "
@@ -1641,7 +1658,7 @@ class Settings(BaseSettings):
     # policy: a new trading-behavior setting keeps today's behavior until the
     # operator turns it on). A DANGEROUS_KEYS member (settings_keysets.py).
     AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description=(
             "When True, the agentic Robinhood preflight (execution/agentic_preflight.py) "
             "re-reads the live HMM risk-on probability and macro regime "
@@ -1689,20 +1706,20 @@ class Settings(BaseSettings):
         description="HMM risk-off agreement threshold (1 - risk_on_prob) above which lowered kill-switch thresholds trigger during RECESSION.",
     )
     HMM_CREDIT_SPREAD_FEATURE_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description="Whether to include High Yield OAS credit spread (BAMLH0A0HYM2) in the HMM feature matrix.",
     )
     HMM_INFLATION_FEATURE_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description="Whether to include 10-Year Breakeven Inflation Rate (T10YIE) in the HMM feature matrix.",
     )
     HMM_VOL_TERM_SPREAD_FEATURE_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description="Whether to include 20D-60D volatility term structure spread in the HMM feature matrix.",
     )
     HMM_STANDARDIZE_FEATURES_ENABLED: bool = Field(
         default=False,
-        description="Whether to causally rolling-z-score standardize the HMM feature matrix (252d rolling window, min_periods=20) before fitting, on top of HMMRegimeDetector's own full-sample scaling.",
+        description="Whether to causally rolling-z-score standardize the HMM feature matrix (252d rolling window, min_periods=20) before fitting, on top of HMMRegimeDetector's own full-sample scaling. Stays off by default (the one exception to features-ship-on, 2026-11-21): HMM_REGIME_CALIBRATION_ENABLED refuses standardized features (tier tolerances are raw vol / VIX units), so turning this on makes the calibrated risk-on None every cycle and sizes every BUY to 0.",
     )
     HMM_N_INITS: int = Field(
         default=1,
@@ -1951,8 +1968,8 @@ class Settings(BaseSettings):
     # default so existing deployments see no behavior change until an
     # operator explicitly enables it.
     SIZING_CAP_ESCALATION_ENABLED: bool = Field(
-        default=False,
-        description="Opt-in: reduces position weight when an asset repeatedly binds the hard sizing ceiling for consecutive cycles.",
+        default=True,
+        description="Default on since 2026-11-21: reduces position weight when an asset repeatedly binds the hard sizing ceiling for consecutive cycles.",
     )
     SIZING_CAP_ESCALATION_THRESHOLD_CYCLES: int = Field(
         default=5,
@@ -1981,8 +1998,8 @@ class Settings(BaseSettings):
     # Mirrors this repo's convention for new default-off behavior toggles
     # (FORECAST_SKILL_WEIGHTING_ENABLED, GRAVITY_AI_RUNNER_ENABLED, etc.).
     SIZING_CAP_ALERT_ENABLED: bool = Field(
-        default=False,
-        description="Opt-in: fires alert notifications when the fraction of capped names in a cycle exceeds threshold.",
+        default=True,
+        description="Default on since 2026-11-21: fires alert notifications when the fraction of capped names in a cycle exceeds threshold.",
     )
     # Fires observability.alerts.send_alert("WARNING", ...) -- the platform's
     # unified multi-channel dispatcher (console/file always-on, plus
@@ -2196,7 +2213,7 @@ class Settings(BaseSettings):
         ),
     )
     FORECAST_NAIVE_GATE_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Forecasting rebuild F3. When True, each published Forecast_{h} "
             "is the NAIVE-GATED blend: only component models that beat the "
@@ -2209,7 +2226,7 @@ class Settings(BaseSettings):
             "naive (the current price) and Forecast_{h}_Is_Fallback / "
             "Forecast_{h}_Gated_Naive are True, so forecast_alignment scores it "
             "neutral. Only applies where a ForecastTracker is attached (the "
-            "daemon pipeline and the advisory path). When False (the default) "
+            "daemon pipeline and the advisory path). Default True since 2026-11-21 (operator: features ship on). When False "
             "the gated forecast is computed and recorded to forecast_errors as "
             "the shadow model 'gated_blend' only; the published forecast and "
             "every decision are unchanged. Compare with "
@@ -2386,7 +2403,7 @@ class Settings(BaseSettings):
 
     # --- Feature Drift PSI Detection ---
     FEATURE_DRIFT_PSI_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description="Enable Population Stability Index check for feature drift.",
     )
 
@@ -4943,20 +4960,20 @@ class Settings(BaseSettings):
         ),
     )
     FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Gates whether ml/forecast_backfill.py::step_2_calculate_technical_features() "
             "fetches real point-in-time accrual_ratio/gross_profitability (SEC EDGAR XBRL, "
             "via data/sneqr_quality_facts.py) and sector (forecasting/data/ticker_sectors.csv) "
             "for every ticker in the run's universe -- the raw inputs "
-            "signals/sector_quality_rank.py's meta-labeler needs. Default False preserves "
-            "today's exact behavior byte-identically: no network call, no new columns, and "
+            "signals/sector_quality_rank.py's meta-labeler needs. Default True since 2026-11-21 (operator: features ship on). False restores "
+            "the old behavior byte-identically: no network call, no new columns, and "
             "every existing offline (non-@pytest.mark.network) test that constructs an engine "
             "with synthetic prices/volumes and calls step_2 directly keeps working with zero "
             "network dependency. When True, one SEC EDGAR company-facts fetch is made per "
             "ticker (throttled ~10 req/s by data/edgar_fundamentals.py's existing cross-process "
             "throttle) -- for a wide universe this can add meaningful wall-clock time to a run, "
-            "which is why it is opt-in rather than the default even though the underlying fetch "
+            "even though the underlying fetch "
             "itself never raises and degrades a ticker to NaN inputs on any failure "
             "(CONSTRAINT #6)."
         ),

@@ -262,7 +262,8 @@ class TestCli:
         (v,) = out["verdicts"]
         return out, v
 
-    def test_setting_off_by_default_no_read(self, cli_env, monkeypatch, capsys):
+    def test_setting_off_no_read(self, cli_env, monkeypatch, capsys):
+        # Default is on since 2026-11-21; conftest's baseline pins it off here.
         from settings import settings
         assert settings.AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED is False
         monkeypatch.setattr(ap, "_live_regime_now", lambda: pytest.fail("must not read when off"))

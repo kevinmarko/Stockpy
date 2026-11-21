@@ -136,9 +136,11 @@ MultifactorSignal:
 
   pre_compute(universe_df, context)  -- ONCE per cycle
       Reads ``Symbol``, ``sector`` (verified real column name -- see below),
-      ``accrual_ratio``, ``gross_profitability`` from universe_df. Excludes
-      sectors with fewer than MIN_SECTOR_SIZE names this cycle (never
-      force-ranks a thin sector). Z-scores each raw input *within sector*,
+      ``accrual_ratio``, ``gross_profitability`` from universe_df. Sectors
+      with fewer than MIN_SECTOR_SIZE names this cycle are never ranked on
+      their own; their names are pooled into one residual peer group
+      (SMALL_SECTOR_POOL_LABEL), ranked only when the pool has at least
+      MIN_SECTOR_SIZE names. Z-scores each raw input *within sector*,
       averages into a composite, converts to a within-sector rank
       (rank - 1) / (N - 1) in [0, 1] (signals/rank_utils.py::unit_rank; N =
       names in that sector with a composite), and stores
@@ -185,7 +187,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Dict, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -225,6 +227,46 @@ RAW_INPUT_COLS = [ACCRUAL_RATIO_COL, GROSS_PROFITABILITY_COL]
 # failure mode: these sectors are excluded from ranking entirely this cycle
 # rather than force-ranked against too small a peer group.
 MIN_SECTOR_SIZE = 5
+
+# Names from thin sectors are not simply dropped: they are pooled into ONE
+# residual peer group, z-scored and ranked against each other, when that pool
+# itself has at least MIN_SECTOR_SIZE names (2026-11-21). Inside the pool the
+# comparison is cross-sector rather than sector-neutral -- a disclosed
+# trade-off against leaving those names unscored. A pool smaller than
+# MIN_SECTOR_SIZE stays excluded, exactly as before. Names with no sector
+# label are never ranked (an unknown sector is not a peer group).
+SMALL_SECTOR_POOL_LABEL = "__small_sector_pool__"
+
+
+def _has_sector_label(value: Any) -> bool:
+    if value is None:
+        return False
+    try:
+        if pd.isna(value):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip() != ""
+
+
+def sector_peer_groups(sector_by_ticker: Mapping[str, Any]) -> Dict[str, List[str]]:
+    """The peer groups SNEQR ranks within: ``{group label: [tickers]}``.
+
+    Every sector with at least :data:`MIN_SECTOR_SIZE` names is its own group.
+    Names from smaller sectors form one :data:`SMALL_SECTOR_POOL_LABEL` group,
+    present only when it has at least :data:`MIN_SECTOR_SIZE` names. Tickers
+    with no sector label are in no group. Shared by ``pre_compute`` and the
+    backtest adapter (``scripts.refresh_validations``) so both rank the same
+    peer groups."""
+    by_sector: Dict[str, List[str]] = {}
+    for ticker, label in sector_by_ticker.items():
+        if _has_sector_label(label):
+            by_sector.setdefault(str(label), []).append(str(ticker))
+    groups = {s: m for s, m in by_sector.items() if len(m) >= MIN_SECTOR_SIZE}
+    pool = [t for s, m in by_sector.items() if len(m) < MIN_SECTOR_SIZE for t in m]
+    if len(pool) >= MIN_SECTOR_SIZE:
+        groups[SMALL_SECTOR_POOL_LABEL] = pool
+    return groups
 
 
 def _resolve_sector_column(universe_df: pd.DataFrame) -> Optional[str]:
@@ -329,17 +371,23 @@ class SectorNeutralQualitySignal(SignalModule):
             )
 
         df = universe_df.set_index(SYMBOL_COL)
-        sector = df[sector_col].astype(str)
 
-        # Thin-sector exclusion: count every ticker assigned to a sector this
-        # cycle (regardless of whether its raw inputs are individually
-        # present), never force-rank a sector with too few peers.
-        sector_sizes = sector.groupby(sector).transform("size")
-        is_thin_sector = sector_sizes < MIN_SECTOR_SIZE
-        n_thin = int(is_thin_sector.sum())
+        # Peer groups (sector_peer_groups): every sector with at least
+        # MIN_SECTOR_SIZE names this cycle -- counted regardless of whether a
+        # ticker's raw inputs are present -- plus one pooled group of the
+        # thin-sector names when that pool clears MIN_SECTOR_SIZE. A thin
+        # sector is never force-ranked on its own.
+        groups = sector_peer_groups(df[sector_col].to_dict())
+        group_of = {t: label for label, members in groups.items() for t in members}
+        peer_group = pd.Series(
+            [group_of.get(str(t)) for t in df.index], index=df.index, dtype=object
+        )
+        pool_size = len(groups.get(SMALL_SECTOR_POOL_LABEL, []))
+        is_excluded = peer_group.isna()
+        n_thin = int(is_excluded.sum())
 
-        eligible_df = df.loc[~is_thin_sector].copy()
-        eligible_sector = sector.loc[~is_thin_sector]
+        eligible_df = df.loc[~is_excluded].copy()
+        eligible_sector = peer_group.loc[~is_excluded]
 
         if eligible_df.empty:
             logger.warning(
@@ -382,9 +430,11 @@ class SectorNeutralQualitySignal(SignalModule):
         context.sector_quality_ranks = ranks
         logger.info(
             "SectorNeutralQualitySignal.pre_compute: ranked %d tickers "
-            "(%d excluded for thin sector < %d names, %d excluded for "
-            "all-NaN inputs).",
-            len(ranks), n_thin, MIN_SECTOR_SIZE,
+            "(%d thin-sector names in one pooled peer group, %d excluded for "
+            "thin sector < %d names with no pool or no sector, "
+            "%d excluded for all-NaN inputs).",
+            len(ranks), pool_size,
+            n_thin, MIN_SECTOR_SIZE,
             len(eligible_df) - len(ranks),
         )
 
