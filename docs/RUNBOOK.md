@@ -1037,8 +1037,8 @@ the HMM-agreement levels are settings (`KILLSWITCH_VIX_THRESHOLD_AGREED`,
 ### 3.19 Paper entry discipline and the ATR stop (main_pipeline only)
 
 Three paper-ledger settings (2026-11-20, `execution/paper_entry_rules.py`, detail in
-`docs/architecture/execution.md`). All three default to 0 = off, which is the behavior before
-they existed. They change which `main_pipeline` paper orders go, never their size, and never touch
+`docs/architecture/execution.md`). Since #1249 (2026-11-21) they default on at the
+"Recommended start" values below; 0 = off restores the behavior before they existed. They change which `main_pipeline` paper orders go, never their size, and never touch
 the Robinhood queue. Each is a `DANGEROUS_KEYS` member (typed confirmation in the Feature Flags
 screen).
 
@@ -1054,8 +1054,8 @@ closed trades and **not yet validated**. The point-in-time replay (plan PR C, va
 is what should confirm or replace them. Report measured outcomes only.
 
 **Turn on** (paper only): use the Paper Broker screen's "Trade-quality controls" panel, which
-shows every control's current value and turns one on at the "Recommended start" value above (or
-off) with the same typed confirmation; or set any value in the Feature Flags screen (or the runtime flags
+shows every control's current value and turns one off, or back on at its shipped default, with
+the same typed confirmation; or set any value in the Feature Flags screen (or the runtime flags
 store), then restart the daemon or wait for the next wake if `RUNTIME_FLAGS_REFRESH_ENABLED`.
 If a value is set in both `.env` and the runtime flags store, the store wins, so change it there
 (or clear the override) when rolling back.

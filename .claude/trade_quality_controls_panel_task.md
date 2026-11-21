@@ -6,4 +6,4 @@
 - [x] Backend + webapp tests
 - [x] Docs (RUNBOOK §3.19, regime tuning guide, webapp architecture, help text)
 - [x] Typecheck, targeted tests, browser check in mock mode
-- [ ] `make local-ci` table in the PR
+- [x] `make local-ci` table in the PR

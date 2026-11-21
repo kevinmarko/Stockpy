@@ -18,7 +18,7 @@ fix. No trading default changes; every write goes through the existing typed-con
 3. `webapp/src/components/TradeQualityControlsPanel.tsx` on `PaperBroker.tsx`: status per control,
    on-count, "Turn on at <RUNBOOK §3.19 value>" / "Turn off" via `PUT /settings/feature-flags`
    behind the exported `DangerousConfirmDialog`. Honest states: null = Unavailable; cooldown
-   inactive while stop off; no one-click value for the run-up filter or earnings blackout
+   inactive while stop off; "Turn on" restores the shipped default (all six default on since #1249)
    (kept off by the operator after the 2026-11-21 replay).
 4. Tests: `tests/test_pilots_api_feature_flags_kinds.py`, `TradeQualityControlsPanel.test.tsx`,
    PaperBroker test mock update.

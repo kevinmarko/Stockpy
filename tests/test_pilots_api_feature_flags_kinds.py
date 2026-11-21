@@ -141,3 +141,25 @@ def test_hmm_calibration_parameters_are_served_in_regime_model():
     assert keys["HMM_SIDEWAYS_RISK_WEIGHT"][1] == "float"
     assert (keys["HMM_SIDEWAYS_RISK_WEIGHT"][2]["min"],
             keys["HMM_SIDEWAYS_RISK_WEIGHT"][2]["max"]) == (0.0, 1.0)
+
+
+def test_trade_quality_panel_turn_on_values_are_the_shipped_defaults():
+    """The Paper Broker panel's "Turn on" restores each control's shipped
+    default (#1249). Parse its TRADE_QUALITY_CONTROLS table and compare with
+    the Settings field defaults so the two can't drift apart."""
+    import re
+    from pathlib import Path
+
+    src = (
+        Path(__file__).resolve().parents[1]
+        / "webapp/src/components/TradeQualityControlsPanel.tsx"
+    ).read_text()
+    pairs = re.findall(r'key: "([A-Z0-9_]+)",.*?proposed: ([^,\n]+),', src, re.S)
+    assert len(pairs) == 7
+    for key, raw in pairs:
+        if raw == "null":
+            continue  # the cooldown has no button of its own
+        proposed = {"true": True, "false": False}.get(raw)
+        if proposed is None:
+            proposed = float(raw)
+        assert Settings.model_fields[key].default == proposed, key

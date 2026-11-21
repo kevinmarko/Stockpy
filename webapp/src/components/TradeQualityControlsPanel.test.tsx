@@ -81,14 +81,12 @@ describe("TradeQualityControlsPanel", () => {
     expect(screen.queryByTestId("trade-quality-action-PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS")).toBeNull();
   });
 
-  it("offers no turn-on value for the kept-off filters and says why", async () => {
+  it("offers the shipped default when the blackout or run-up filter is off", async () => {
     vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ PAPER_PIPELINE_MAX_RUNUP_20D: 0 }));
     renderPanel();
     await screen.findByTestId("trade-quality-on-count");
-    for (const key of ["PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D"]) {
-      expect(screen.queryByTestId(`trade-quality-action-${key}`)).toBeNull();
-      expect(screen.getByTestId(`trade-quality-note-${key}`)).toHaveTextContent("Kept off");
-    }
+    expect(screen.getByTestId("trade-quality-action-PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS")).toHaveTextContent("Turn on at 5 days");
+    expect(screen.getByTestId("trade-quality-action-PAPER_PIPELINE_MAX_RUNUP_20D")).toHaveTextContent("Turn on at ≤ +10%");
   });
 
   it("still lets an on run-up filter be turned off", async () => {

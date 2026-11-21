@@ -27,6 +27,15 @@ Main gained the 9-variant replay result while this was in progress (9825bf0fb, 7
 run-up filter is neutral and the operator kept it and the earnings blackout off. The panel was
 changed to offer no one-click value for those two and to show that decision.
 
+Second rebase: #1249 ("features ship on") then made all six controls default on, including the
+blackout (5 days) and run-up filter (0.10), superseding that keep-off decision. The panel now
+offers every control's shipped default as its "Turn on" value, the keep-off notes are gone, and
+`test_trade_quality_panel_turn_on_values_are_the_shipped_defaults` pins the panel's values to the
+`Settings` field defaults. It also adds three Regime Model tunables, so the editor-size pins in
+`tests/test_settings_keysets.py` / `test_pilots_api_tunables.py` moved (80 → 83, 152 → 155) and
+the settings liveness and census docs were regenerated. RUNBOOK §3.19's intro still said "default
+to 0 = off" after #1249; corrected.
+
 ## Not done / limits
 - Live backend (read only, no clicks): on the running daemon's API the panel showed 4 of 6 on
   (cap 3, sector 2, ATR 2.5 with the cooldown active, calibration on; run-up and blackout off),

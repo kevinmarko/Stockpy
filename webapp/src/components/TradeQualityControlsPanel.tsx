@@ -14,32 +14,26 @@ import { theme } from "../theme";
  *
  * The entry cap, sector cap and ATR stop (#1224), the earnings blackout and
  * 20-day run-up filter (#1236) and the calibrated HMM regime measure (#1227)
- * all ship default-off, and until now were only reachable as unlabelled rows
+ * ship on by default since #1249 (operator, 2026-11-21: "all features that
+ * we build must be on"). Until now they were only reachable as unlabelled rows
  * in the Feature Flags screen's "Write & Execution Gates" group. This panel
- * shows which are on, at what value, and lets the operator switch one on at
- * its proposed starting value or off, through the same typed confirmation
- * and the same `PUT /settings/feature-flags` the Feature Flags screen uses.
+ * shows which are on, at what value, and lets the operator switch one off, or
+ * back on at its shipped default, through the same typed confirmation and the
+ * same `PUT /settings/feature-flags` the Feature Flags screen uses.
  *
- * The "Turn on" values are the ones docs/RUNBOOK.md §3.19 lists as
- * "recommended start" (caps and stop). The 2026-11-21 paper-rules replay
- * selected the variant with the calibrated measure, caps and stop (V3). It
- * found the run-up filter neutral, and the operator kept the run-up filter
- * and the earnings blackout off (docs/signals/regime_multiplier.md, post-result
- * addendum), so those two rows offer no one-click value and say why; they stay
- * editable in Feature Flags.
+ * The "Turn on" values are the shipped Settings defaults (settings.py); a
+ * test pins that they match. Any other value is set in Feature Flags.
  */
 
 interface ControlDef {
   key: string;
   label: string;
   summary: string;
-  /** Starting value offered by "Turn on". `null` = none proposed. */
+  /** Value offered by "Turn on" (the shipped default). `null` = none. */
   proposed: number | boolean | null;
   format: (v: number) => string;
   /** Read only while another control is on (the stop's re-entry cooldown). */
   dependsOn?: string;
-  /** Recorded decision shown under the summary (dated, with its source). */
-  note?: string;
 }
 
 const days = (v: number) => `${v} day${v === 1 ? "" : "s"}`;
@@ -78,17 +72,15 @@ export const TRADE_QUALITY_CONTROLS: ControlDef[] = [
     key: "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",
     label: "Earnings blackout",
     summary: "Withhold a BUY when the next scheduled report is 0..N days away. Fails closed on stale earnings data.",
-    proposed: null,
+    proposed: 5,
     format: days,
-    note: "Kept off (operator, 2026-11-21): no replay can test it, and a ledger event study found no negative drift around earnings. If wanted later, use 5 days and shadow-log it first.",
   },
   {
     key: "PAPER_PIPELINE_MAX_RUNUP_20D",
     label: "20-day run-up filter",
     summary: "Withhold a BUY whose 20-day run-up (ROC_20) is above the ceiling; a missing ROC_20 is withheld too.",
-    proposed: null,
+    proposed: 0.1,
     format: (v) => `≤ +${(v * 100).toFixed(0)}%`,
-    note: "Kept off (operator, 2026-11-21): the 9-variant replay found it neutral, inside noise. If trialled, 0.10 is the only pre-registered ceiling.",
   },
   {
     key: "HMM_REGIME_CALIBRATION_ENABLED",
@@ -203,9 +195,8 @@ export function TradeQualityControlsPanel() {
           )}
         </div>
         <div style={{ color: theme.textMuted, fontSize: 12, marginTop: 4 }}>
-          &quot;Turn on&quot; uses the runbook&apos;s starting values (§3.19). The 2026-11-21
-          paper-rules replay selected the calibrated measure with the caps and stop; the run-up
-          filter and earnings blackout were kept off, so they offer no one-click value.
+          All six ship on by default. &quot;Turn on&quot; restores the shipped default; set any
+          other value in Feature Flags.
         </div>
       </div>
 
@@ -256,14 +247,6 @@ export function TradeQualityControlsPanel() {
                 <div style={{ flex: "1 1 260px", minWidth: 0 }}>
                   <div style={{ fontWeight: 600, fontSize: 14 }}>{def.label}</div>
                   <div style={{ color: theme.textSecondary, fontSize: 12 }}>{def.summary}</div>
-                  {def.note && (
-                    <div
-                      data-testid={`trade-quality-note-${def.key}`}
-                      style={{ color: theme.textMuted, fontSize: 12, fontStyle: "italic" }}
-                    >
-                      {def.note}
-                    </div>
-                  )}
                   <code style={{ color: theme.textMuted, fontSize: 11 }}>{def.key}</code>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
