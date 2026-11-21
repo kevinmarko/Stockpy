@@ -76,8 +76,9 @@ LIVE_MAX_FACT_AGE_DAYS: int = 548
 #: Bumped if the cache file layout or the kept tag set
 #: (``SNEQR_US_GAAP_CONCEPTS``) changes; an entry with another version is
 #: treated as a miss and re-fetched. 2 (2026-11-20): the ASC 606 revenue tag
-#: was added, which version-1 trimmed payloads lack.
-CACHE_SCHEMA_VERSION = 2
+#: was added, which version-1 trimmed payloads lack. 3 (2026-11-21):
+#: ``ProfitLoss`` was added as the net-income fallback.
+CACHE_SCHEMA_VERSION = 3
 
 ACCRUAL_RATIO_COL = "accrual_ratio"
 GROSS_PROFITABILITY_COL = "gross_profitability"
@@ -134,6 +135,13 @@ def _read_cache(path: Path, now: float) -> Optional[Dict[str, Any]]:
         return None
     except Exception as exc:  # noqa: BLE001 -- corrupt/unreadable: re-fetch
         logger.warning("SNEQR companyfacts cache %s unreadable (%s); re-fetching.", path.name, exc)
+        return None
+    if isinstance(raw, dict) and isinstance(raw.get("schema"), int) \
+            and raw.get("schema") != CACHE_SCHEMA_VERSION:
+        # An entry from another release (the version is bumped whenever the
+        # kept tag set changes): an expected one-time re-fetch, not damage.
+        logger.info("SNEQR companyfacts cache %s is schema %s (current %s); re-fetching.",
+                    path.name, raw.get("schema"), CACHE_SCHEMA_VERSION)
         return None
     try:
         if not isinstance(raw, dict) or raw.get("schema") != CACHE_SCHEMA_VERSION:

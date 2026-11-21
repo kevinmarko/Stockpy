@@ -145,6 +145,32 @@ def test_total_costs_are_not_used_as_cost_of_revenue():
     assert math.isnan(out.loc["2023-10-25", "gross_profitability"])
 
 
+def test_profitloss_is_the_net_income_fallback():
+    # ABR shape: ``NetIncomeLoss`` last tagged years ago, consolidated
+    # ``ProfitLoss`` current -> the accrual reads ProfitLoss.
+    stale_ni = [_pt("2019-01-01", "2019-12-31", 999, "2020-02-15", "10-K")]
+    out = _run(_facts(NetIncomeLoss=stale_ni, ProfitLoss=_fy(100),
+                      NetCashProvidedByUsedInOperatingActivities=_fy(80), Assets=ASSETS))
+    assert out.loc["2023-10-25", "accrual_ratio"] == pytest.approx(-(100 - 80) / 1200)
+
+
+def test_net_income_loss_wins_a_tie_with_profitloss():
+    out = _run(_facts(NetIncomeLoss=_fy(100), ProfitLoss=_fy(110),
+                      NetCashProvidedByUsedInOperatingActivities=_fy(80), Assets=ASSETS))
+    assert out.loc["2023-10-25", "accrual_ratio"] == pytest.approx(-(100 - 80) / 1200)
+
+
+def test_twelve_month_point_inside_a_10q_is_not_a_fiscal_year():
+    # PSEC shape: a 10-Q tags a mis-dated twelve-month net income ending
+    # after the real fiscal year. Read as "the latest fiscal year" it ended
+    # 2023-08-31 against cash flow's 2022-12-31 and the accrual went NaN.
+    ni = NET_INCOME + [_pt("2022-09-01", "2023-08-31", 500, Q3_FILED, "10-Q")]
+    out = _run(_facts(NetIncomeLoss=ni,
+                      NetCashProvidedByUsedInOperatingActivities=CASH_FLOW,
+                      Assets=ASSETS))
+    assert out.loc["2023-10-25", "accrual_ratio"] == pytest.approx(-(100 - 80) / 1200)
+
+
 def test_no_common_period_is_nan():
     ni = [_pt("2022-01-01", "2022-12-31", 100, "2023-02-15", "10-K")]
     cfo = [_pt("2021-01-01", "2021-12-31", 80, "2022-02-15", "10-K")]
@@ -187,7 +213,7 @@ def test_every_frame_row_equals_the_single_date_function():
 
 def test_concept_tuple_covers_every_tag_the_ratios_read():
     assert set(sq.SNEQR_US_GAAP_CONCEPTS) == {
-        "Assets", "NetIncomeLoss",
+        "Assets", "NetIncomeLoss", "ProfitLoss",
         "NetCashProvidedByUsedInOperatingActivities",
         "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
         "GrossProfit", "Revenues", "SalesRevenueNet",

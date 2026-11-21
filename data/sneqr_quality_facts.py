@@ -55,7 +55,11 @@ SNEQR_BACKTEST_START = "2010-01-01"
 # Concept groups, preferred tag first. Flow facts (income statement / cash
 # flow) are read over a TWELVE-MONTH period, never a lone quarter or a
 # year-to-date figure (see _same_period_flows).
-_NET_INCOME = ("NetIncomeLoss",)
+# ``ProfitLoss`` (consolidated net income, including noncontrolling
+# interests) is the fallback for filers that stopped tagging
+# ``NetIncomeLoss`` (e.g. ABR after 2016). It is the same consolidated scope
+# as operating cash flow, so the accrual numerator stays like-for-like.
+_NET_INCOME = ("NetIncomeLoss", "ProfitLoss")
 _OPERATING_CASH_FLOW = (
     "NetCashProvidedByUsedInOperatingActivities",
     "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",

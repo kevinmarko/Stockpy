@@ -212,6 +212,21 @@ def _points(facts: Mapping[str, Any], namespace: str, concept: str, unit: str,
     return out
 
 
+def _is_fiscal_year_point(p: Mapping[str, Any]) -> bool:
+    """A ~one-year duration point that can stand for a fiscal-year total.
+
+    A 10-Q never reports a fiscal year, so a twelve-month point inside one is
+    a trailing or mis-dated figure, not the fiscal-year total the callers
+    assume (2026-11: PSEC's Q1 10-Q tags net income for 2025-09-01..2026-08-31
+    against a June fiscal year; read as "the latest fiscal year" it ended later
+    than the real 10-K year and broke SNEQR's same-period match). Points with
+    no ``form`` (hand-built fixtures) are kept."""
+    if not (p["_start"] and p["_end"]
+            and _ANNUAL_DAYS[0] <= (p["_end"] - p["_start"]).days <= _ANNUAL_DAYS[1]):
+        return False
+    return not str(p.get("form") or "").upper().startswith("10-Q")
+
+
 def _latest_filed(points: Sequence[Mapping[str, Any]], key: Callable[[Mapping[str, Any]], Any]) -> Dict[Any, Dict[str, Any]]:
     """Keep, per key, the point filed last (a restatement replaces the original)."""
     best: Dict[Any, Dict[str, Any]] = {}
@@ -242,7 +257,7 @@ def edgar_ttm(facts: Mapping[str, Any], concept: str, as_of: date, *,
         d = (e - s).days
         if _QUARTER_DAYS[0] <= d <= _QUARTER_DAYS[1]:
             quarters[(s, e)] = {"start": s, "end": e, "val": p["_val"], "filed": p["_filed"], "derived": False}
-        elif _ANNUAL_DAYS[0] <= d <= _ANNUAL_DAYS[1]:
+        elif _is_fiscal_year_point(p):
             annuals.append(p)
     for fy in annuals:
         s, e = fy["_start"], fy["_end"]
@@ -278,11 +293,10 @@ def edgar_ttm(facts: Mapping[str, Any], concept: str, as_of: date, *,
 def edgar_latest_annual(facts: Mapping[str, Any], concept: str, as_of: date, *,
                         unit: str = "USD", namespace: str = "us-gaap") -> Optional[SourceValue]:
     """The latest fiscal-year (~365-day, :data:`_ANNUAL_DAYS`) duration point
-    filed on or before ``as_of``; a later filing of the same span (a
+    filed on or before ``as_of``, never one from a 10-Q
+    (:func:`_is_fiscal_year_point`); a later filing of the same span (a
     restatement) replaces the original. ``None`` when there is none."""
-    pts = [p for p in _points(facts, namespace, concept, unit, as_of)
-           if p["_start"] and p["_end"]
-           and _ANNUAL_DAYS[0] <= (p["_end"] - p["_start"]).days <= _ANNUAL_DAYS[1]]
+    pts = [p for p in _points(facts, namespace, concept, unit, as_of) if _is_fiscal_year_point(p)]
     if not pts:
         return None
     by_span = _latest_filed(pts, lambda p: (p["_start"], p["_end"]))
