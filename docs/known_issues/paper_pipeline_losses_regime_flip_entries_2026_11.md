@@ -1,6 +1,6 @@
 # Pipeline paper losses: regime-flip batch entries that buy the most-extended names (2026-11)
 
-**Status: mitigations shipped behind default-off flags; validated; awaiting the operator's flip (2026-11-20).** Diagnosed 2026-11-16. #1227 adds the calibrated regime measure (`HMM_REGIME_CALIBRATION_ENABLED`), #1224 the daily entry cap, sector cap and ATR stop (`PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY`, `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR`, `PAPER_PIPELINE_ATR_STOP_MULTIPLE`), #1222 the entry run-up measurement in `feature_freeze_status.py`, and #1228 plus the cold-refit fix the point-in-time validation. Measured results and the verdict: `docs/signals/regime_multiplier.md` -> Backtest Validation. All flags still default off; nothing changes live until the operator flips them.
+**Status: mitigations on by default since 2026-11-21 (operator: features ship on); validated 2026-11-20.** Diagnosed 2026-11-16. #1227 adds the calibrated regime measure (`HMM_REGIME_CALIBRATION_ENABLED`), #1224 the daily entry cap, sector cap and ATR stop (`PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY`, `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR`, `PAPER_PIPELINE_ATR_STOP_MULTIPLE`), #1222 the entry run-up measurement in `feature_freeze_status.py`, and #1228 plus the cold-refit fix the point-in-time validation. Measured results and the verdict: `docs/signals/regime_multiplier.md` -> Backtest Validation. All flags still default off; nothing changes live until the operator flips them.
 
 **Update 2026-11-20:** opt-in mitigations for root cause 1 and the exit gap are built, default off
 (branch `paper-entry-discipline-atr-stop`, regime-adaptive plan PR B): a daily entry cap and a
@@ -27,7 +27,9 @@ exists for a replay, so it can only be measured forward on the paper ledger. Nei
 as the 7-trial run. V0X (V0 + run-up filter): full Sharpe 0.717 vs V0 0.761, MaxDD 17.7% vs 17.6%,
 2025+ return +7.9% vs +12.4%; V3RX (V3R + filter): Sharpe 0.714 vs V3R 0.695, MaxDD 14.1% vs 14.9%.
 The effect changes sign with the base rules and is 0.02-0.04 Sharpe against a FRED-timing swing of up
-to 0.13: no evidence for enabling `PAPER_PIPELINE_MAX_RUNUP_20D`. The earnings blackout remains
+to 0.13: no evidence for enabling `PAPER_PIPELINE_MAX_RUNUP_20D`. (The operator turned it on anyway the
+same day, at 0.10 with the earnings blackout at 5, under "features ship on"; see
+`docs/signals/regime_multiplier.md`.) The earnings blackout remains
 unvalidated. Detail: `docs/signals/regime_multiplier.md`, `docs/VALIDATION_STRATEGY_FIX_LOG.md`
 (2026-11-21 entry).
 

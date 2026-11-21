@@ -20,7 +20,7 @@ The regime model is based on the Hamilton (1989) Gaussian Hidden Markov Model (H
 
 ## Calibrated regime measure (opt-in)
 
-**Flag:** `HMM_REGIME_CALIBRATION_ENABLED` (default `False`; a `DANGEROUS_KEYS` member, so a GUI
+**Flag:** `HMM_REGIME_CALIBRATION_ENABLED` (default `True` since 2026-11-21, was `False`; a `DANGEROUS_KEYS` member, so a GUI
 write needs typed confirmation). With the flag off, `MacroEngine.compute_hmm_risk_on_probability`
 returns exactly what it returned before and writes no file.
 
