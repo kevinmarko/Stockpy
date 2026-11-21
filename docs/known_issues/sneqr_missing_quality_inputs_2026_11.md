@@ -111,11 +111,14 @@ failure isolation, time budget, end to end into `pre_compute`), plus the extende
   only because their sector had fewer than 5 names. They now form one pooled peer group,
   ranked when it has at least 5 names. Expected live result: 29 ranked (NTDOY and CMCL still
   have no inputs).
+- **IFRS filers read, 2026-11-21** (branch `sneqr-ifrs-fallback`; live cache schema bumped
+  to 4): SHEL files IFRS (`ifrs-full`) only and now gets an accrual ratio (0.0668; no gross
+  profit, because it reports no cost of sales). CMCL is read too but stays NaN live, because its
+  latest data (FY2024) is past the 548-day cap. Expected live ranking: 30 of 36.
 - **The rest of the live gap is honest:** DIV, NTDOY, SDIV and SRET have no SEC CIK; CRAC is a
   SPAC with no full fiscal year; AM, PK, XOM, V and AAL have no cost-of-revenue line; banks,
-  mortgage REITs and BDCs have no gross profit. SHEL and CMCL file IFRS (`ifrs-full`), which is
-  not read (deferred: CMCL's data is past the 548-day cap and SHEL would only gain an accrual
-  ratio).
+  mortgage REITs and BDCs have no gross profit. (SHEL and CMCL file IFRS; read since the
+  entry above.)
 - `Assets` is the latest balance-sheet instant while the flows may be an older
   twelve-month period (often the last 10-K), so the numerator and denominator can be up
   to a few quarters apart. Unchanged; the backfill has the same convention.
