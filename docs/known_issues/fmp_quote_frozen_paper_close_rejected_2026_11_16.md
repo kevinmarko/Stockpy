@@ -3,6 +3,7 @@
 **Status:** Fixed (PR #1174, merged 2026-11-16) behind an opt-in flag (`PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED`, code default off). The runtime-flags store has it `true`
 since 2026-11-16 20:14Z ("operator approved 2026-11-16: 'turn both on'"), and the daemon has run on the code since the 2026-11-19 13:21 ET restart.
 The paper-marking gap below was fixed 2026-11-20 (see "Fixed 2026-11-20: paper marking").
+The missing-timestamp limit was fixed 2026-11-21 (see "Fixed 2026-11-21: FMP quotes with no timestamp").
 
 ## What happened
 
@@ -108,13 +109,51 @@ The ATR stop (`execution/paper_entry_rules.py`) prices off the dashboard
 `Price`, not this mark, so it is unaffected.
 `scripts/feature_freeze_status.py`'s live marks leave the symbol `None`.
 
-**Limits (disclosed).** FMP quotes with no `timestamp` field are stamped with
-the fetch time by `data/market_data.py::_fmp_quote_timestamp_to_datetime`, and
-yfinance `get_latest_quote` quotes always carry the fetch time, so neither can
-be detected as frozen here. The yfinance fallback mirrors
+**Limits (disclosed).** ~~FMP quotes with no `timestamp` field are stamped with
+the fetch time by `data/market_data.py::_fmp_quote_timestamp_to_datetime`~~
+(fixed 2026-11-21, see below). yfinance `get_latest_quote` quotes still always
+carry the fetch time (`fast_info` exposes no quote time), so a frozen yfinance
+quote cannot be detected here; this is still open. The yfinance fallback mirrors
 `FMPPaperBroker._fresh_fallback_price`'s rule in a few lines (same settings,
 no copied thresholds) rather than importing the broker, which would break the
 `pilots/*` dependency-light guard.
 
 Tests: `tests/test_price_provider.py::TestGetLatestPricesDropsFrozenQuotes`,
 `tests/test_shared_market_hours.py::TestLastCompletedSessionOpen`.
+
+## Fixed 2026-11-21: FMP quotes with no timestamp
+
+`data/market_data.py::_fmp_quote_timestamp_to_datetime` used to stamp an FMP
+`/quote` row with no `timestamp` (or one that would not parse) with the
+**fetch time**. That quote then looked current to paper marking, the latency
+tracker and (once PR #1248 lands) the frozen-quote detector.
+
+It is replaced by `parse_fmp_quote_timestamp`, which returns
+`(None, reason)` when the field is missing, not a number, not finite
+(`NaN`/`inf`) or out of `datetime` range. `FMPProvider.get_latest_quote` and
+`get_quotes_batch` build `Quote(timestamp=None,
+timestamp_unavailable_reason=reason)`. A quote that has a timestamp is
+parsed exactly as before. Consumers:
+
+| Consumer | Unknown age now |
+|---|---|
+| `execution/fmp_paper_broker.py` fill check | Same as a too-old quote: rejected, or (flag on, position-reducing orders only) priced off a fresh yfinance trade. It already rejected a **missing** timestamp. **Behavior change:** a `NaN`, `inf` or out-of-range timestamp used to give a NaN or negative age that passed the `age > max` test, so the fill went through. It is now rejected. The broker uses the same parser. |
+| `pilots/price_provider.get_latest_prices` (paper marking) | Same as a frozen quote: yfinance fallback when the flag is on, otherwise the price is left unknown. The WARNING says `quote age unknown (...)`. |
+| `market_data_latency.record_quote_latency` | No sample. It used to record a fabricated ~0 s latency. |
+| `shared/market_data_diagnostics.validate_quote` | Reports `timestamp missing`. Only tests and the Gravity suite call it. |
+| `investyo_mcp_server.py` quote tool | Badge `Age unknown`, `as of unknown`, JSON `timestamp: null`. It used to show the fetch time and, with `FMP_QUOTES_REALTIME=true`, `Live`. |
+| `api/data_api.py` quotes, MCP L2 approximation | `timestamp: null` (they already handled `None`). |
+| `data/frozen_quote_detector.py` (PR #1248, not on `main` yet) | Already classifies `timestamp is None` as `unknown`. Its docstring describes the old fetch-time stamping and needs a one-line update when it merges. |
+
+**Kept as before (ambiguous, disclosed):** `Quote.is_stale` is not forced to
+`True` for an unknown age. It is still `not FMP_QUOTES_REALTIME`, and the live
+`.env` sets that to `true`. `engine/advisory.py` turns `is_stale` into
+`data_quality="STALE"` and a conviction discount, and `/ws/ticks` and
+`data/portfolio_sync.py` show it. Forcing it would change advisory conviction
+on the live account, which goes beyond a display fix, so it is left for the
+operator to decide.
+
+Tests: `tests/test_fmp_quote_missing_timestamp.py` (parser matrix, provider
+single and batch, fill-path regression across missing/null/NaN/inf/garbage/
+out-of-range for entries and closes with the flag on and off, marking,
+latency).

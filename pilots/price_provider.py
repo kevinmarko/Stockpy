@@ -173,12 +173,16 @@ def _stale_quote_cutoff() -> Optional[datetime]:
 
 def _quote_staleness(quote: Any, cutoff: Optional[datetime]) -> Optional[str]:
     """``None`` when ``quote`` is current, else why it is not. A quote with
-    no usable timestamp is not current (fail closed, as in the broker)."""
+    no usable timestamp (``Quote.timestamp is None``: age unknown, e.g. an FMP
+    row with no ``timestamp`` field) is not current (fail closed, as in the
+    broker), so it takes the same yfinance-fallback-or-unknown path as a
+    frozen one."""
     if cutoff is None:
         return None
     ts = getattr(quote, "timestamp", None)
     if not isinstance(ts, datetime):
-        return "quote has no timestamp"
+        detail = getattr(quote, "timestamp_unavailable_reason", None)
+        return f"quote age unknown ({detail})" if detail else "quote has no timestamp"
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
     if ts < cutoff:

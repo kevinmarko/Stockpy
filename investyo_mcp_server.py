@@ -4860,6 +4860,10 @@ def get_quote(symbol: str) -> str:
         ask = _num(q.ask)
         ts = q.timestamp.isoformat() if q.timestamp else None
         live_badge = "🟡 Delayed" if q.is_stale else "🟢 Live"
+        if ts is None:
+            # Age unknown (e.g. an FMP quote with no timestamp field): never
+            # badge it as live, whatever the feed's delayed flag says.
+            live_badge = "⚪ Age unknown"
 
         lines = [f"# Quote: {q.symbol}\n"]
         lines.append(
@@ -4870,7 +4874,7 @@ def get_quote(symbol: str) -> str:
             )
         )
         lines.append(
-            f"\n**Live/Delayed**: {live_badge} (source: {q.source}, as of {ts})"
+            f"\n**Live/Delayed**: {live_badge} (source: {q.source}, as of {ts or 'unknown'})"
         )
 
         payload = {
