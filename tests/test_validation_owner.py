@@ -267,3 +267,53 @@ class TestOwnership:
         monkeypatch.chdir(tmp_path)
         expected = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(vo.__file__))), "reports")
         assert str(vo.summary_path("paper_rules_family").parent) == expected
+
+
+def _shipped_defaults():
+    """The Settings FIELD defaults (what a fresh `git pull` runs), not the
+    test-session singleton: conftest pins every shipped-on feature off."""
+    import settings as settings_mod
+
+    fields = settings_mod.Settings.model_fields
+    keys = ("HMM_REGIME_CALIBRATION_ENABLED", "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
+            "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "PAPER_PIPELINE_ATR_STOP_MULTIPLE",
+            "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D",
+            "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_PROBE_WEIGHT",
+            "HMM_CALIBRATION_TEMPERATURE", "HMM_CALIBRATION_SMOOTHING_SESSIONS",
+            "HMM_SIDEWAYS_RISK_WEIGHT")
+    return SimpleNamespace(**{k: fields[k].default for k in keys})
+
+
+class TestShippedDefaultsHaveAnOwner:
+    """V3X (2026-11-21) is the variant that replays what #1249 ships; before
+    it existed the shipped defaults matched no variant (always unvalidated)."""
+
+    def test_shipped_defaults_resolve_to_v3x(self):
+        cfg = vo.live_paper_rules_config(_shipped_defaults())
+        assert cfg == {"regime": "calibrated", "entry_cap": 3, "sector_cap": 2,
+                       "atr_stop_multiple": 2.5, "cooldown_days": 5, "max_runup_20d": 0.10}
+        assert vo.match_variant(cfg) == "V3X"
+
+    def test_report_without_v3x_fails_closed_naming_the_variant(self, tmp_path):
+        _write(tmp_path, drop=lambda d: d["paper_rules_diagnostics"]["variants"].pop("V3X"))
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is False and v.matched_variant == "V3X"
+        assert "no diagnostics for variant V3X" in v.reason
+
+    def test_passing_v3x_at_the_shipped_cell_is_deployable_with_blackout_disclosed(self, tmp_path):
+        _write(tmp_path)
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is True and v.matched_variant == "V3X"
+        assert any("EARNINGS_BLACKOUT" in d for d in v.disclosures)
+
+    def test_failing_v3x_is_not_rescued_by_the_family(self, tmp_path):
+        _write(tmp_path, overrides={"V3X": {"dsr": 0.5}})
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is False and v.matched_variant == "V3X"
+
+    def test_v3x_validated_at_another_calibration_cell_is_unvalidated(self, tmp_path):
+        _write(tmp_path)
+        s = _shipped_defaults()
+        s.HMM_CALIBRATION_TEMPERATURE = 2.0
+        v = _resolve(tmp_path, s)
+        assert v.deployable is False and "live calibration differs" in v.reason

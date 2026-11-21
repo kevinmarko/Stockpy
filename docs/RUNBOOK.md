@@ -500,11 +500,19 @@ a SELL). Turning it on while the live variant fails stops new paper entries —
 and so the feature-freeze trade count — until the config or the result
 changes. Turn it on/off from the Feature Flags screen (typed confirmation);
 rollback is setting it back to `false` (takes effect next cycle). It ships off
-as an operator-approved exception to the features-ship-on policy: since #1249
+as an operator-approved exception to the features-ship-on policy. Since #1249
 the live defaults (calibrated HMM + 3/day + 2/sector + 2.5× ATR stop + 0.10
-run-up filter) match none of the nine replayed variants, so today the check
-FAILs with "matches no pre-registered variant (unvalidated)" and the flag would
-withhold every BUY. Register and replay a matching variant before turning it on.
+run-up filter) map to replay variant **V3X** (`paper_rules_v3x_caps_stop_runup`,
+registered 2026-11-21). Until the family is re-run with it, the check FAILs with
+"paper_rules_family: no diagnostics for variant V3X" and the flag would withhold
+every BUY. Re-run on the Mac (network + full history; ~10% longer than the last
+family run), then check preflight:
+```bash
+python -m scripts.refresh_validations --strategies paper_rules_family,paper_rules_v3x_caps_stop_runup --start 2005-01-01 --workers 1 --json
+python scripts/preflight_check.py
+```
+V3X PASS → turning the flag on is safe to consider. V3X FAIL → the live
+configuration is not validated; turning the flag on would stop paper BUYs.
 
 **Immediate action**:
 

@@ -74,10 +74,18 @@ config changes to one of the nine).
 The repo's default-value policy (2026-11-21) is that features ship on. This flag is a stated
 exception, chosen by the operator: on, it would withhold every `main_pipeline` paper BUY from the
 next cycle on (exits still run) because the live config is unvalidated by construction, stalling the
-feature-freeze count at 26/30. Follow-up: register a calibrated + caps + stop + run-up variant
-("V3X") in `validation/paper_rules_replay.VARIANTS` so the Mac replay validates the configuration
-actually running; turn the flag on once it passes. Adding a variant after the results counts as
-another trial, and the family DSR deflation must count it.
+feature-freeze count at 26/30.
+
+**Follow-up done (2026-11-21, PR `paper-rules-v3x-variant`):** V3X
+(`paper_rules_v3x_caps_stop_runup` = V3 + the 0.10 run-up filter) is registered in
+`validation/paper_rules_replay.VARIANTS`, and the shipped defaults now resolve to it
+(`tests/test_validation_owner.py::TestShippedDefaultsHaveAnOwner`). The family grew to 10 trials
+(effective 15), so every variant's DSR deflates for one more trial. The replay needs the network
+and the full 2005+ history, so it was not run in the cloud: until the operator's Mac re-runs
+`paper_rules_family,paper_rules_v3x_caps_stop_runup`, preflight FAILs with
+`paper_rules_family: no diagnostics for variant V3X` — a more specific reason that names the next
+step. After the re-run it reports V3X's own verdict (and `live calibration differs` if the
+pre-2025 calibration picked a cell other than the shipped T/k/w). The flag stays off until then.
 
 ## Tests
 

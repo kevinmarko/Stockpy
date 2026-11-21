@@ -89,7 +89,14 @@ the live dashboard's ``ROC_20``; ``compute_runup_20d``) is above
 the BUY as unavailable (never read as 0). 0.10 is a round convention declared
 up front, NOT fitted to the 23 live trades the known-issue write-up studied
 (``docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md``);
-the live flag is ``PAPER_PIPELINE_MAX_RUNUP_20D`` (default 0 = off).
+the live flag is ``PAPER_PIPELINE_MAX_RUNUP_20D`` (on at 0.10 since #1249).
+V3X = V3 + the same filter (added 2026-11-21, after the 9-variant result
+(#1251), so NOT pre-registered either): it is the combination the live
+defaults have run since #1249 (calibrated HMM + 3/day + 2/sector + 2.5 x ATR
+stop + 0.10 run-up), added so the configuration that trades has its own
+replay. Every input was fixed before any result -- the 0.10 ceiling on
+2026-11-20, the caps / stop / calibration grid unchanged -- and it was chosen
+because it ships, not for how it performed; it counts as a tenth trial.
 The entry-cap, sector-cap and stop mechanics mirror PR B (#1224,
 ``execution/paper_entry_rules.py``): the sector buckets and the stop's
 price-ratio guard are imported from it; the cap sizes (3, 2), the 2.5 multiple
@@ -162,9 +169,11 @@ CALIBRATION_MIN_KENDALL_TAU = 0.8
 # freedom, counted even though the search used no returns and even when V1
 # falls back to the shipped default). V0X and V3RX (the run-up filter, added
 # 2026-11-20, after the 7-variant result) took the variants from 7 to 9 and the
-# effective trials from 12 to 14, so every variant's DSR deflates for them.
+# effective trials from 12 to 14; V3X (the live defaults since #1249, added
+# 2026-11-21 after the 9-variant result) takes them to 10 and 15. Every
+# variant's DSR deflates for all of them.
 GRID_EXTRA_TRIALS = 5
-N_VARIANTS = 9
+N_VARIANTS = 10
 EFFECTIVE_TRIALS = N_VARIANTS + GRID_EXTRA_TRIALS
 OOS_START = CALIBRATION_CUTOFF  # V1-V3 out-of-sample relative to the (T, k) choice
 
@@ -198,6 +207,12 @@ VARIANTS: Dict[str, VariantSpec] = {
                       entry_cap=MAX_NEW_ENTRIES_PER_DAY, sector_cap=MAX_POSITIONS_PER_SECTOR,
                       atr_stop_multiple=ATR_STOP_MULTIPLE, cooldown_days=STOP_REENTRY_COOLDOWN_DAYS,
                       description="V2 + 2.5x ATR14 stop, 5-day re-entry cooldown"),
+    "V3X": VariantSpec("V3X", "paper_rules_v3x_caps_stop_runup", "calibrated",
+                       entry_cap=MAX_NEW_ENTRIES_PER_DAY, sector_cap=MAX_POSITIONS_PER_SECTOR,
+                       atr_stop_multiple=ATR_STOP_MULTIPLE, cooldown_days=STOP_REENTRY_COOLDOWN_DAYS,
+                       max_runup_20d=MAX_RUNUP_20D,
+                       description="V3 + skip BUYs whose 20-day run-up (ROC_20) is above 0.10 "
+                                   "(the live defaults since #1249)"),
     "V3R": VariantSpec("V3R", "paper_rules_v3r_raw_caps_stop", "raw",
                        entry_cap=MAX_NEW_ENTRIES_PER_DAY, sector_cap=MAX_POSITIONS_PER_SECTOR,
                        atr_stop_multiple=ATR_STOP_MULTIPLE, cooldown_days=STOP_REENTRY_COOLDOWN_DAYS,
@@ -1001,12 +1016,12 @@ def family_selection_and_dsr(returns_by_variant: Mapping[str, pd.Series],
     in-sample Sharpe; with ``turnover=0.0`` and the same full-sample returns
     that is the argmax of each variant's full-sample Sharpe here (the
     annualization factor does not change the argmax). The DSR below uses
-    ``validation.metrics.deflated_sharpe_ratio`` with ``n_trials`` (9 variants
-    + 5 unused calibration cells = 14), the variance of the variants'
+    ``validation.metrics.deflated_sharpe_ratio`` with ``n_trials`` (10 variants
+    + 5 unused calibration cells = 15), the variance of the variants'
     annualized Sharpes (the five grid cells were never simulated, so they add
     trials but no Sharpes), each variant's own skew / non-excess kurtosis and
     sample length. It is a full-sample diagnostic: the harness's own
-    ``paper_rules_family`` DSR is a CPCV statistic with n_trials = 9.
+    ``paper_rules_family`` DSR is a CPCV statistic with n_trials = 10 (one per variant).
     """
     from validation.metrics import deflated_sharpe_ratio, sharpe_ratio
 
@@ -1072,7 +1087,7 @@ FIDELITY_NOTES: Tuple[str, ...] = (
     "(live checks hourly, on quotes).",
     "Harness 'turnover' reads 0.0 for every paper_rules_* entry: costs are charged per fill "
     "inside the replay. The measured turnover is trading.mean_daily_turnover here.",
-    "V0X / V3RX run-up filter: ROC_20 (Close.shift(1)/Close.shift(21) - 1) on the decision "
+    "V0X / V3RX / V3X run-up filter: ROC_20 (Close.shift(1)/Close.shift(21) - 1) on the decision "
     "row, from each ticker's own closes; ceiling 0.10 pre-declared, not fitted. The live "
     "earnings blackout (PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS) is NOT replayed: no "
     "point-in-time source of scheduled earnings dates back to 2005 exists, so it is "

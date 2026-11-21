@@ -470,16 +470,17 @@ class TestRunupFilter:
             with pytest.raises(ValueError, match="max_runup_20d"):
                 _sim(m, spec=replace(prr.VARIANTS["V0X"], max_runup_20d=bad))
 
-    def test_v0x_and_v3rx_are_v0_and_v3r_plus_the_pre_declared_ceiling(self):
+    def test_v0x_v3rx_v3x_are_v0_v3r_v3_plus_the_pre_declared_ceiling(self):
         from dataclasses import replace
 
         assert prr.MAX_RUNUP_20D == 0.10
-        for new, old in (("V0X", "V0"), ("V3RX", "V3R")):
+        for new, old in (("V0X", "V0"), ("V3RX", "V3R"), ("V3X", "V3")):
             spec = prr.VARIANTS[new]
             assert spec.max_runup_20d == 0.10
             assert replace(spec, key=old, strategy_id=prr.VARIANTS[old].strategy_id, max_runup_20d=0.0,
                            description=prr.VARIANTS[old].description) == prr.VARIANTS[old]
-        assert all(prr.VARIANTS[k].max_runup_20d == 0.0 for k in prr.VARIANTS if k not in ("V0X", "V3RX"))
+        assert all(prr.VARIANTS[k].max_runup_20d == 0.0 for k in prr.VARIANTS if k not in ("V0X", "V3RX", "V3X"))
+        assert prr.VARIANTS["V3X"].regime == "calibrated"  # the live defaults since #1249
 
 
 class TestRegimeInputs:
@@ -690,13 +691,13 @@ class TestDiagnostics:
         assert (f["HMM_CALIBRATION_TEMPERATURE"].default, f["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default,
                 f["HMM_SIDEWAYS_RISK_WEIGHT"].default) == (1.0, 1, 0.5)
 
-    def test_family_selection_uses_fourteen_trials(self):
+    def test_family_selection_uses_fifteen_trials(self):
         idx = pd.bdate_range("2020-01-01", periods=600)
         rets = {k: pd.Series(np.random.RandomState(i).normal(0.0003 * (i + 1), 0.01, len(idx)), index=idx)
                 for i, k in enumerate(prr.VARIANTS)}
         out = prr.family_selection_and_dsr(rets)
-        assert out["effective_trials"] == prr.EFFECTIVE_TRIALS == 14
-        assert out["trial_breakdown"] == {"variants": 9, "unused_calibration_cells": 5}
+        assert out["effective_trials"] == prr.EFFECTIVE_TRIALS == 15
+        assert out["trial_breakdown"] == {"variants": 10, "unused_calibration_cells": 5}
         best = max(rets, key=lambda k: rets[k].mean() / rets[k].std())
         assert out["harness_selected_variant"] == best
         seven = prr.family_selection_and_dsr(rets, n_trials=7)
@@ -731,13 +732,14 @@ class TestDiagnostics:
 # ---------------------------------------------------------------------------
 
 class TestRegistry:
-    def test_nine_variants_and_the_family_are_registered_on_the_blend_universe(self):
+    def test_ten_variants_and_the_family_are_registered_on_the_blend_universe(self):
         import scripts.refresh_validations as rv
 
         ids = [s.strategy_id for s in prr.VARIANTS.values()] + [prr.FAMILY_STRATEGY_ID]
         assert ids == [
             "paper_rules_v0_hmm_raw", "paper_rules_v0x_hmm_raw_runup", "paper_rules_v1_hmm_calibrated",
-            "paper_rules_v2_caps", "paper_rules_v3_caps_stop", "paper_rules_v3r_raw_caps_stop",
+            "paper_rules_v2_caps", "paper_rules_v3_caps_stop", "paper_rules_v3x_caps_stop_runup",
+            "paper_rules_v3r_raw_caps_stop",
             "paper_rules_v3rx_raw_caps_stop_runup", "paper_rules_naive_sma200_vix",
             "paper_rules_no_regime", "paper_rules_family",
         ]
@@ -767,10 +769,10 @@ class TestRegistry:
         assert v3r.regime == v0.regime == "raw"
         assert (v3r.entry_cap, v3r.sector_cap, v3r.atr_stop_multiple, v3r.cooldown_days) == \
             (v3.entry_cap, v3.sector_cap, v3.atr_stop_multiple, v3.cooldown_days) == (3, 2, 2.5, 5)
-        assert len(prr.VARIANTS) == prr.N_VARIANTS == 9
-        assert prr.EFFECTIVE_TRIALS == 14
+        assert len(prr.VARIANTS) == prr.N_VARIANTS == 10
+        assert prr.EFFECTIVE_TRIALS == 15
 
-    def test_family_adapter_returns_nine_trials_with_zero_turnover(self):
+    def test_family_adapter_returns_ten_trials_with_zero_turnover(self):
         import scripts.refresh_validations as rv
 
         bundle = self._bundle()
@@ -778,7 +780,7 @@ class TestRegistry:
             X, y, fn = rv.STRATEGY_REGISTRY["paper_rules_family"][0](pd.DataFrame(), {})
         assert callable(fn)
         trials = fn(X, y, X, y)
-        assert len(trials) == 9
+        assert len(trials) == 10
         assert {t["params"] for t in trials} == {s.strategy_id for s in prr.VARIANTS.values()}
         assert all(t["turnover"] == 0.0 for t in trials)
         assert set(fn.diagnostics["variants"]) == set(prr.VARIANTS)
