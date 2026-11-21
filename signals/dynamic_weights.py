@@ -170,6 +170,14 @@ def current_mode() -> str:
     return mode if mode in (MODE_OFF, MODE_SHADOW, MODE_ON) else MODE_OFF
 
 
+def _safe_mode() -> str:
+    """current_mode() that can never raise (it already never does)."""
+    try:
+        return current_mode()
+    except Exception:  # noqa: BLE001
+        return MODE_OFF
+
+
 def state_path() -> Path:
     from settings import settings
 
@@ -270,6 +278,19 @@ def _normalize_closes(closes: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _usable_closes(closes: pd.DataFrame, as_of: Any, min_cross_section: int) -> pd.DataFrame:
+    """Normalized closes cut to ``as_of``, minus rows with fewer than
+    ``min_cross_section`` real closes (a half-empty bar row -- a holiday or a
+    late vendor day -- would otherwise shift the row-based horizon)."""
+    c = _normalize_closes(closes)
+    if as_of is not None and not c.empty:
+        c = c.loc[c.index <= pd.Timestamp(as_of).normalize()]
+    if c.empty:
+        return c
+    numeric = c.apply(pd.to_numeric, errors="coerce")
+    return c.loc[(numeric > 0).sum(axis=1) >= int(min_cross_section)]
+
+
 def daily_ic_series(
     module_panel: pd.DataFrame,
     closes: pd.DataFrame,
@@ -285,9 +306,7 @@ def daily_ic_series(
     score/return cross-section). ``matured`` lists every panel date whose
     ``horizon`` has matured by ``as_of`` (closes after ``as_of`` are ignored).
     """
-    c = _normalize_closes(closes)
-    if as_of is not None and not c.empty:
-        c = c.loc[c.index <= pd.Timestamp(as_of).normalize()]
+    c = _usable_closes(closes, as_of, min_cross_section)
     if c.empty or module_panel is None or module_panel.empty:
         empty = pd.Series(dtype=float)
         return empty, empty
@@ -326,7 +345,7 @@ def module_ic_stats(
     panel: pd.DataFrame,
     closes: pd.DataFrame,
     horizon: int = 10,
-    window: int = 60,
+    window: int = 120,
     *,
     as_of: Any = None,
     min_cross_section: int = MIN_CROSS_SECTION,
@@ -345,7 +364,9 @@ def module_ic_stats(
         return). No forward fill.
     horizon, window:
         Forward-return horizon (trading rows) and the number of most recent
-        MATURED panel dates used.
+        matured panel dates with a DEFINED IC used (undefined days are
+        skipped, not counted). Closes rows with fewer than
+        ``min_cross_section`` real closes are dropped first.
     as_of:
         The decision date; defaults to the last closes date. A panel date is
         used only if its ``horizon``-row-later close is on or before it.
@@ -372,6 +393,10 @@ def module_ic_stats(
         "n_days": None, "n_eff": None, "n_matured_days": None, "n_undefined_days": None,
         "horizon_days": horizon, "window_days": window,
     }
+    _raw = _normalize_closes(closes)
+    if as_of is not None and not _raw.empty:
+        _raw = _raw.loc[_raw.index <= pd.Timestamp(as_of).normalize()]
+    thin_only = (not _raw.empty) and _usable_closes(closes, as_of, min_cross_section).empty
     for module in wanted:
         rec = dict(base)
         sub = panel[panel["module"] == module] if not panel.empty else panel
@@ -383,15 +408,22 @@ def module_ic_stats(
             sub, closes, horizon, as_of=as_of, min_cross_section=min_cross_section,
         )
         if len(matured) == 0:
-            rec.update(status="immature", n_days=0, n_eff=0.0, n_matured_days=0, n_undefined_days=0)
+            if thin_only:
+                # Closes exist but no row has a cross-section of
+                # min_cross_section names: undefined, not "not yet matured".
+                rec.update(status="undefined", n_days=0, n_eff=0.0, n_matured_days=0, n_undefined_days=0)
+            else:
+                rec.update(status="immature", n_days=0, n_eff=0.0, n_matured_days=0, n_undefined_days=0)
             out[module] = rec
             continue
-        ic = ic.sort_index().iloc[-window:]
+        ic = ic.sort_index()
         n_matured = int(len(ic))
-        valid = ic.dropna()
+        # The window counts DEFINED days (an undefined day carries no
+        # evidence), so n_eff can reach window / horizon.
+        valid = ic.dropna().iloc[-window:]
         n_days = int(len(valid))
         rec["n_matured_days"] = n_matured
-        rec["n_undefined_days"] = n_matured - n_days
+        rec["n_undefined_days"] = int(ic.isna().sum())
         rec["n_days"] = n_days
         rec["n_eff"] = n_days / float(horizon)
         if n_days == 0:
@@ -468,12 +500,20 @@ def gate_evidence(
     *,
     latest: Optional[Mapping[str, Mapping[str, Any]]] = None,
     reports_dir: Optional[Path] = None,
+    strict: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
-    """Gate-prior evidence per module. Never raises; unknown is never deployable.
+    """Gate-prior evidence per module; unknown is never deployable.
 
     ``latest`` (tests inject it) defaults to ``validation_runs``'
     latest-per-strategy rows; a strategy missing there falls back to its
     ``reports/<id>_validation_summary.json``.
+
+    ``strict`` (the daily refresh): when the DB gave NO rows and not one
+    mapped strategy has a readable report, the gate evidence as a whole is
+    lost (``get_latest_per_strategy`` turns a DB error into ``{}``), so this
+    raises instead of downgrading every failed verdict to ``unknown`` (0.75
+    > 0.5 would RELAX it). The caller's stale-hold path then applies.
+    Otherwise never raises.
     """
     modules = list(modules)
     try:
@@ -512,6 +552,13 @@ def gate_evidence(
             out[m] = _gate_record("unknown", sid, proxy, row, source, note)
             continue
         out[m] = _gate_record("deployable" if dep else "failed", sid, proxy, row, source, None)
+    if strict and not latest:
+        mapped = [r for r in out.values() if r.get("strategy_id")]
+        if mapped and not any(r.get("source") for r in mapped):
+            raise RuntimeError(
+                "gate evidence unavailable: validation_runs returned no rows and no mapped "
+                "strategy has a readable report" + (f" ({db_note})" if db_note else "")
+            )
     return out
 
 
@@ -643,6 +690,8 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True, allow_nan=False)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
     except Exception:
         try:
@@ -814,13 +863,16 @@ def closes_from_tech_raw(tech_raw: Optional[Mapping[str, Any]]) -> pd.DataFrame:
 def _default_panel_loader(start: date, end: date, modules: List[str]) -> pd.DataFrame:
     from data.signal_score_panel_store import PANEL_COLUMNS, SignalScorePanelStore
 
-    try:
-        store = SignalScorePanelStore(readonly=True)
-        return store.read_panel(start, end, modules, raise_on_error=True)
-    except Exception as exc:
-        if "no such table" in str(exc).lower():
-            return pd.DataFrame(columns=PANEL_COLUMNS)
-        raise
+    from sqlalchemy import inspect as _sa_inspect
+
+    from data.signal_score_panel_store import SignalModuleScoreDaily
+
+    store = SignalScorePanelStore(readonly=True)
+    if not _sa_inspect(store.engine).has_table(SignalModuleScoreDaily.__tablename__):
+        # Nothing written yet (first cycles after deploy): an empty panel,
+        # not an evidence failure. Any other read error still raises.
+        return pd.DataFrame(columns=PANEL_COLUMNS)
+    return store.read_panel(start, end, modules, raise_on_error=True)
 
 
 def _registered_modules() -> Optional[set]:
@@ -839,12 +891,20 @@ def _decision_block(
     mode: str,
     base: Mapping[str, float],
     today: date,
+    applied_state: Optional[Mapping[str, Any]] = None,
+    applied_state_given: bool = False,
 ) -> Dict[str, Any]:
-    """The snapshot ``dynamic_signal_weights`` block (plan §6) from state."""
+    """The snapshot ``dynamic_signal_weights`` block (plan §6) from state.
+
+    ``proposed_weight`` / ``multiplier`` come from ``state`` (this cycle's
+    decision); ``applied`` / ``applied_weight`` from ``applied_state`` -- the
+    state the aggregator's resolver actually reads (the persisted file). They
+    differ when ``state`` was not persisted (synthetic cycle, failed write).
+    """
     mults = state.get("multipliers") or {}
     raw = state.get("raw_multipliers") or {}
     per = {str(r.get("module")): r for r in (state.get("modules") or []) if isinstance(r, dict)}
-    usable = _usable_multipliers(state, today)
+    usable = _usable_multipliers(applied_state if applied_state_given else state, today)
     applying = mode == MODE_ON and usable is not None
     rows = []
     for module, w in base.items():
@@ -903,11 +963,11 @@ def refresh_daily_decision(
     good vector up to 3 trading days (``stale``), then 1.0 (``unavailable``).
     ``persist=False`` (synthetic cycles) computes without writing state.
     """
+    mode = _safe_mode() if mode is None else mode
     try:
         from settings import settings
         from signals.aggregator import resolve_regime_weights
 
-        mode = current_mode() if mode is None else mode
         if mode == MODE_OFF:
             return None
         now = now or datetime.now(timezone.utc)
@@ -928,8 +988,11 @@ def refresh_daily_decision(
             due = False  # weekends/holidays: keep the last trading day's vector
         if state is not None and state.get("status") not in ("ok", "partial"):
             due = True  # retry a failed/stale day every cycle
+        if state is not None and state.get("reseeded_from_snapshot"):
+            due = True  # a reseeded state has no per-module evidence: rebuild it now
         if not due:
-            return _decision_block(state, mode=mode, base=base, today=today)
+            return _decision_block(state, mode=mode, base=base, today=today,
+                                   applied_state=load_state(p), applied_state_given=True)
 
         new_state = _compute_state(
             closes, today=today, now=now, base=base, off=off, prev=state,
@@ -943,10 +1006,13 @@ def refresh_daily_decision(
                 _atomic_write_json(p, new_state)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("dynamic_weights: state write failed: %s", exc)
-        return _decision_block(new_state, mode=mode, base=base, today=today)
+        # "applied" reflects what the resolver will read from disk, not the
+        # (possibly unpersisted) new state.
+        return _decision_block(new_state, mode=mode, base=base, today=today,
+                               applied_state=load_state(p), applied_state_given=True)
     except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
         logger.warning("dynamic_weights.refresh_daily_decision failed: %s", exc)
-        return {"mode": mode, "status": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:300],
+        return {"mode": mode or _safe_mode(), "status": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:300],
                 "applied": False, "scope_notes": list(SCOPE_NOTES), "modules": []}
 
 
@@ -966,9 +1032,11 @@ def _compute_state(closes, *, today, now, base, off, prev, panel_loader, gate_lo
         lookback_start = today - timedelta(days=int((window + horizon) * 1.6) + 30)
         loader = panel_loader or _default_panel_loader
         panel = loader(lookback_start, today, modules)
-        ic = module_ic_stats(panel, closes if closes is not None else pd.DataFrame(),
-                             horizon, window, as_of=as_of, modules=modules)
-        gates = (gate_loader or (lambda ms: gate_evidence(ms)))(modules)
+        closes = closes if isinstance(closes, pd.DataFrame) else pd.DataFrame()
+        if panel is not None and not panel.empty:
+            _check_closes_usable(closes, today)
+        ic = module_ic_stats(panel, closes, horizon, window, as_of=as_of, modules=modules)
+        gates = (gate_loader or (lambda ms: gate_evidence(ms, strict=True)))(modules)
         evidence = {m: {"gate": gates.get(m) or {}, "ic": ic.get(m) or {}} for m in modules}
         proposed = compute_weight_multipliers(evidence, base, disabled=off, min_multiplier=min_mult)
     except Exception as exc:  # noqa: BLE001 -- evidence failure
@@ -984,7 +1052,13 @@ def _compute_state(closes, *, today, now, base, off, prev, panel_loader, gate_lo
             sm = 1.0
         else:
             prior = _finite(prev_mults.get(m))
-            sm = raw if prior is None else EMA_ALPHA * raw + (1.0 - EMA_ALPHA) * prior
+            # First-ever value: the EMA starts from neutral 1.0, so a new
+            # module (or a fresh install) ramps instead of jumping.
+            sm = EMA_ALPHA * raw + (1.0 - EMA_ALPHA) * (1.0 if prior is None else prior)
+            if prior is not None and (evidence[m]["gate"] or {}).get("verdict") == "unknown":
+                # Lost/unknown gate evidence never RAISES a module above its
+                # previous smoothed multiplier (a failed 0.5 must not drift to 0.75).
+                sm = min(sm, prior)
             sm = max(min_mult, min(MAX_MULTIPLIER, sm))
         smoothed[m] = float(sm)
         g = evidence[m]["gate"]
@@ -1022,6 +1096,33 @@ def _compute_state(closes, *, today, now, base, off, prev, panel_loader, gate_lo
         "raw_multipliers": {m: float(proposed[m]["multiplier"]) for m in modules},
         "modules": rows,
     }
+
+
+def _previous_trading_day(day: date) -> date:
+    from datetime import timedelta
+
+    d = day - timedelta(days=1)
+    for _ in range(15):
+        if is_trading_day(d):
+            return d
+        d -= timedelta(days=1)
+    return d
+
+
+def _check_closes_usable(closes: pd.DataFrame, today: date) -> None:
+    """Raise (-> the stale-hold path) when the panel has rows but the closes
+    cannot measure an IC honestly: fewer than MIN_CROSS_SECTION symbols, or a
+    last bar older than the previous trading day (a stale or degraded fetch
+    would otherwise be locked in as an ``ok`` day)."""
+    c = _normalize_closes(closes)
+    if c.empty or c.shape[1] < MIN_CROSS_SECTION:
+        raise RuntimeError(
+            f"closes unusable: {0 if c.empty else c.shape[1]} symbol(s) < {MIN_CROSS_SECTION}"
+        )
+    last = c.index.max().date()
+    need = _previous_trading_day(today)
+    if last < need:
+        raise RuntimeError(f"closes stale: last bar {last} older than previous trading day {need}")
 
 
 def _failure_state(prev, *, today, now, error, bounds) -> Dict[str, Any]:

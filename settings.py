@@ -2975,7 +2975,10 @@ class Settings(BaseSettings):
         le=1.0,
         description=(
             "Lowest weight multiplier the dynamic signal-weight scheme may assign a "
-            "module (0.25 = a module keeps at least a quarter of its weight)."
+            "module (0.25 = a module keeps at least a quarter of its weight). With the "
+            "current gate/IC factors (each >= 0.5) the lowest multiplier actually "
+            "reachable is 0.5, so the default floor is a defensive bound; a value "
+            "above 0.5 does bind."
         ),
     )
     DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS: int = Field(
@@ -2989,12 +2992,14 @@ class Settings(BaseSettings):
         ),
     )
     DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS: int = Field(
-        default=60,
+        default=120,
         ge=5,
         le=750,
         description=(
-            "Number of matured trading days of the live per-module IC window used by "
-            "the dynamic signal-weight scheme."
+            "Number of matured trading days with a defined IC in the live per-module IC "
+            "window of the dynamic signal-weight scheme. The IC counts as mature only "
+            "when n_eff = days / IC_HORIZON_DAYS >= 6, so window / horizon must be >= 6 "
+            "(preflight WARNs otherwise); 120 / 10 allows n_eff up to 12."
         ),
     )
 

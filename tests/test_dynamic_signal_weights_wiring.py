@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, datetime
 from types import SimpleNamespace
 from typing import List
@@ -87,34 +88,115 @@ def _iso(monkeypatch, tmp_path):
     dw._STATE_CACHE.update(key=None, state=None)
 
 
-def _main_formula(monkeypatch):
-    """The pre-change resolution: regime-resolved settings weights, nothing else."""
-    def _resolver(market_regime, *, base_weights=None, **_kw):
-        base = settings.SIGNAL_WEIGHTS if base_weights is None else base_weights
-        return resolve_regime_weights(market_regime, settings.REGIME_SIGNAL_WEIGHTS, base), {}
-    monkeypatch.setattr(dw, "resolve_effective_weights", _resolver)
-
-
 FAILED_GATE = {"rsi_extremes": 0.5, "cross_sectional_momentum": 0.5, "macd_momentum": 0.625,
                "aroon_trend": 0.625, "graham_value": 0.5, "macro_regime": 0.3}
 
 
+def _kwargs(t):
+    return dict(
+        forecast_price=t["fc"], trend_strength=t["ts"], macd_line=t["macd"][0], macd_signal=t["macd"][1],
+        aroon_osc=t["aroon"], rsi=t["rsi"], relative_strength=t["rs"], garch_vol=t["garch"],
+        roc_12m=t["roc12"], sma_200=t["sma200"], rsi_2=t["rsi2"], sma_5=t["sma5"], roc_6m=t["roc6"],
+    )
+
+
+def _bar(t):
+    return MarketBarDTO(datetime(2026, 11, 18), t["sym"], t["price"], t["price"], t["price"], t["price"], 1_000_000)
+
+
+def _hand(outputs, aroon):
+    """Hand-computed pre-change score: 50 + sum(score x w) over enabled,
+    regime-active modules with a finite score, w from the OLD formula
+    resolve_regime_weights(regime, REGIME_SIGNAL_WEIGHTS, SIGNAL_WEIGHTS)."""
+    from signals import global_registry
+
+    w = resolve_regime_weights(MACRO.market_regime, settings.REGIME_SIGNAL_WEIGHTS, settings.SIGNAL_WEIGHTS)
+    total, comps = 50.0, {}
+    for name, out in outputs.items():
+        if name in settings.DISABLED_SIGNAL_MODULES:
+            continue
+        if not global_registry.get(name).is_active_in_regime(MACRO):
+            continue
+        sc = out.score
+        if sc is None or not math.isfinite(float(sc)):
+            continue
+        c = float(sc) * float(w.get(name, 0.0))
+        comps[name] = c
+        total += c
+    score = int(round(max(0.0, min(100.0, total))))
+    if score >= 75:
+        sig = "BUY" if (aroon is not None and abs(aroon) < 50) else "STRONG BUY"
+    elif score >= 55:
+        sig = "BUY"
+    elif score >= 35:
+        sig = "HOLD"
+    else:
+        sig = "RISK REDUCE"
+    if getattr(MACRO, "killSwitch", False) and sig in ("STRONG BUY", "BUY"):
+        sig = "HOLD"
+    return {"Score": score, "Action Signal": sig, "Score_Components": comps}
+
+
+def _expected_per_ticker():
+    from signals import global_registry
+    from strategy_engine import StrategyEngine
+
+    out = {}
+    for t in _TICKERS:
+        row = StrategyEngine.build_signal_row(_bar(t), _fund(t["sym"]), **_kwargs(t))
+        ctx = SignalContext(bar=_bar(t), fundamentals=_fund(t["sym"]), macro=MACRO)
+        out[t["sym"]] = _hand(global_registry.compute_all(row, ctx), t["aroon"])
+    return out
+
+
+def _vectorized_path():
+    """StrategyEvalStep's shape: one batch aggregate_vectorized, then
+    evaluate_security(precomputed_signal_tuple=..., signal_weights=...)."""
+    from signals import global_registry
+    from strategy_engine import StrategyEngine
+    from transactions_store import TransactionsStore
+
+    rows = {t["sym"]: StrategyEngine.build_signal_row(_bar(t), _fund(t["sym"]), **_kwargs(t)) for t in _TICKERS}
+    vec_df = pd.DataFrame.from_records([r.to_dict() for r in rows.values()], index=list(rows))
+    # As production's _build_scoring_inputs does: an unmeasured (None) number is NaN.
+    vec_df = vec_df.apply(
+        lambda c: pd.to_numeric(c) if c.map(lambda v: v is None or isinstance(v, (int, float))).all() else c
+    )
+    ctx = SignalContext(bar=_bar(_TICKERS[0]), fundamentals=FundamentalDataDTO.unavailable("DUMMY"), macro=MACRO)
+    agg = SignalAggregator(global_registry)
+    vec = agg.aggregate_vectorized(vec_df, ctx)
+    se = StrategyEngine(transactions_store=TransactionsStore(db_url="sqlite:///:memory:"))
+    got, expected = {}, {}
+    for t in _TICKERS:
+        res = se.evaluate_security(bar=_bar(t), fundamentals=_fund(t["sym"]), macro=MACRO, **_kwargs(t),
+                                   precomputed_signal_tuple=vec[t["sym"]],
+                                   signal_weights=agg.last_effective_weights)
+        got[t["sym"]] = {k: res[k] for k in ("Score", "Action Signal", "Score_Components")}
+        expected[t["sym"]] = _hand(vec[t["sym"]][4], t["aroon"])
+    return got, expected
+
+
 # ---------------------------------------------------------------------------
-# off / shadow: byte-identical to the pre-change formula
+# off / shadow: byte-identical to a HAND-COMPUTED pre-change baseline
 # ---------------------------------------------------------------------------
-def test_off_and_shadow_byte_identical_to_main(_iso, monkeypatch):
+@pytest.mark.parametrize("config", ["flat", "regime_override_and_disabled"])
+def test_off_and_shadow_byte_identical_to_hand_computed_main(_iso, monkeypatch, config):
+    if config == "regime_override_and_disabled":
+        monkeypatch.setattr(settings, "REGIME_SIGNAL_WEIGHTS",
+                            {MACRO.market_regime: {"rsi_extremes": 30.0, "timeseries_momentum": 5.0}})
+        monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", ["graham_value"])
     _write_state(FAILED_GATE)  # a real, non-trivial vector is on disk
-    results = {}
+    expected = _expected_per_ticker()
+    assert any(v["Score_Components"] for v in expected.values())
     for mode in ("off", "shadow"):
         monkeypatch.setattr(settings, "DYNAMIC_SIGNAL_WEIGHTS_MODE", mode)
-        results[mode] = _evaluate_all()
-    with monkeypatch.context() as m:
-        _main_formula(m)
-        results["main"] = _evaluate_all()
-    dumped = {k: json.dumps(v, sort_keys=True) for k, v in results.items()}
-    assert dumped["off"] == dumped["main"]
-    assert dumped["shadow"] == dumped["main"]
-    assert any(v["Score_Components"] for v in results["main"].values())
+        got = _evaluate_all()
+        assert json.dumps(got, sort_keys=True) == json.dumps(expected, sort_keys=True), mode
+        vec_got, vec_expected = _vectorized_path()
+        assert json.dumps(vec_got, sort_keys=True) == json.dumps(vec_expected, sort_keys=True), mode
+        assert any(v["Score_Components"] for v in vec_expected.values())
+    if config == "regime_override_and_disabled":
+        assert all("graham_value" not in v["Score_Components"] for v in expected.values())
 
 
 # ---------------------------------------------------------------------------
@@ -360,3 +442,26 @@ def test_preflight_warns_only_when_on_and_stale_or_unavailable(_iso, monkeypatch
     _write_state({"a": 0.5}, status="ok")
     r = check_dynamic_signal_weights()
     assert r.passed and not r.warning
+
+
+def test_preflight_warns_when_window_over_horizon_cannot_mature(_iso, monkeypatch):
+    from scripts.preflight_check import check_dynamic_signal_weights
+
+    monkeypatch.setattr(settings, "DYNAMIC_SIGNAL_WEIGHTS_MODE", "shadow")
+    monkeypatch.setattr(settings, "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS", 50)
+    monkeypatch.setattr(settings, "DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS", 10)
+    r = check_dynamic_signal_weights()
+    assert r.passed and r.warning and "can never mature" in r.reason
+    monkeypatch.setattr(settings, "DYNAMIC_SIGNAL_WEIGHTS_MODE", "off")
+    assert not check_dynamic_signal_weights().warning
+
+
+def test_mode_is_an_enum_on_the_feature_flags_screen_not_a_switch():
+    """DANGEROUS_KEYS members join the Feature Flags registry automatically;
+    the str mode must be served as an enum, or a boolean write would turn it
+    into "True"/"False" (which the validator then collapses to off)."""
+    import api.pilots_api as pa
+
+    assert pa._FEATURE_FLAGS_INDEX["DYNAMIC_SIGNAL_WEIGHTS_MODE"] == (
+        "enum", {"options": ["off", "shadow", "on"]},
+    )

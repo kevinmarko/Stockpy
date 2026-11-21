@@ -1987,7 +1987,22 @@ def check_dynamic_signal_weights() -> CheckResult:
             MODE_ON, _et_date, _usable_multipliers, current_mode, load_state,
         )
 
+        from settings import settings  # noqa: PLC0415
+        from signals.dynamic_weights import MIN_N_EFF  # noqa: PLC0415
+
         mode = current_mode()
+        window = int(settings.DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS)
+        horizon = int(settings.DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS)
+        if mode != "off" and window / horizon < MIN_N_EFF:
+            # n_eff = days / horizon can never reach the maturity threshold:
+            # the live IC would stay "immature" forever (gate prior only).
+            return CheckResult(
+                name, True,
+                f"DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS / IC_HORIZON_DAYS = {window}/{horizon} "
+                f"< {MIN_N_EFF:g}: the live IC can never mature, so the dynamic weights stay "
+                "gate-prior only. Raise the window or shorten the horizon.",
+                warning=True,
+            )
         if mode != MODE_ON:
             return CheckResult(name, True, f"DYNAMIC_SIGNAL_WEIGHTS_MODE={mode}: no weight is changed")
         state = load_state()
