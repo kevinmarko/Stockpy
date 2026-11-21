@@ -395,9 +395,65 @@ def test_zero_contribution_regardless_of_weight():
 
 This structural guarantee is more robust than a documentation note.
 
-## Disclosed caveat: validation ran with the new HMM features off
+## New HMM inputs: what the validation can and cannot cover (re-run 2026-11-21)
 
-The 2026-11-20 paper-rules validation ran with `HMM_CREDIT_SPREAD_FEATURE_ENABLED`,
+The published 2026-11-20 and first 2026-11-21 paper-rules runs had `HMM_CREDIT_SPREAD_FEATURE_ENABLED`,
 `HMM_INFLATION_FEATURE_ENABLED`, `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` and
 `HMM_STANDARDIZE_FEATURES_ENABLED` all OFF. The first three default on since 2026-11-21 (operator:
-features ship on; standardization stays off because calibration refuses it), so its numbers do not cover the new feature set until the validation is re-run.
+features ship on; standardization stays off because calibration refuses it).
+
+**The credit-spread input cannot be validated before 2024.** FRED serves the ICE BofA high-yield
+spread (`BAMLH0A0HYM2`) only for about the last three years: the store's first point is 2023-09-30
+(787 rows), against 1990 for `VIXCLS`, 1976 for `T10Y2Y` and 2003 for `T10YIE`. With it on, the
+point-in-time HMM has its first reading on 2024-04-17 (653 readings), which is why the V3X run
+above was flat for 17 years. The vol-term input is computed from SPY (`realized_vol_20d -
+realized_vol_60d`), so it has full history. **The exact live configuration (all three inputs on)
+therefore has no measurable history before 2024-04.**
+
+**Re-run with the two inputs that have history (inflation + vol-term on, credit spread off).**
+Operator's machine, main checkout at `442f48dec`, real FMP bars and FRED macro,
+`HMM_CREDIT_SPREAD_FEATURE_ENABLED=0` set in the shell for this run only (the runtime-flags store was
+not changed), `--strategies paper_rules_family,paper_rules_v3x_caps_stop_runup,paper_rules_v3_caps_stop,paper_rules_v0_hmm_raw --start 2005-01-01 --workers 1`,
+17:50-18:05 ET, exit 0, no errors, coverage 101/101 for every entry. Reports were written to a
+scratch directory and the run was **not** recorded in the `validation_runs` DB, so it does not read
+back as the latest validation of any strategy. PIT HMM 5,347 readings of 5,507 sessions (first
+2005-08-22; window 400 calendar days from `BARS_BACKFILL_DAYS`); replay 2007-01-04..2026-11-20 (5,003
+sessions); `calibration_test.passed` true (cell T = 1, k = 1). **Control:** N and NONE use no HMM and
+reproduce their published Sharpe and MaxDD exactly (0.677 / 29.7%, 0.777 / 18.5%), so the data are
+the same and every difference below comes from the HMM inputs.
+
+Harness (CPCV) entries: `paper_rules_family` (10 trials) Sharpe 0.787, PBO 0.400, DSR 0.999, MaxDD
+16.8%, PASS, harness-selected variant `NONE` (no regime input). Single-variant entries (one trial
+each, not authoritative): V3X 0.673 / PBO 0.000 / DSR 0.998 / MaxDD 11.2%; V3 0.638 / 0.000 / 0.997
+/ 12.8%; V0 0.688 / 0.000 / 0.999 / 12.3%.
+
+Full-sample diagnostics, with the features-off figures from the published runs in brackets:
+
+| Variant | Sharpe full | MaxDD full | Sharpe 2025+ | Return 2025+ | MaxDD 2025+ | Exposure | Entries |
+|---|---|---|---|---|---|---|---|
+| V0 | 0.698 (0.761) | 15.4% (17.6%) | 0.520 (0.954) | +7.7% (+12.4%) | 10.9% (5.3%) | 54.4% | 1,442 |
+| V0X | 0.713 (0.717) | 14.7% (17.7%) | 0.340 (0.741) | +4.7% (+7.9%) | 11.1% (4.0%) | 54.5% | 1,415 |
+| V1 | 0.623 (0.769) | 27.3% (22.8%) | 0.114 (0.388) | +1.2% (+5.7%) | 15.3% (10.7%) | 64.9% | 1,866 |
+| V2 | 0.668 (0.811) | 17.2% (16.1%) | 0.247 (0.345) | +3.1% (+3.9%) | 10.6% (6.5%) | 57.2% | 1,499 |
+| V3 | 0.631 (0.856) | 17.5% (18.0%) | 0.187 (0.588) | +2.2% (+6.6%) | 10.7% (5.4%) | 55.2% | 1,623 |
+| **V3X (live rules)** | **0.669** | **17.0%** | **0.039** | **+0.0%** | **10.3%** | 55.0% | 1,594 |
+| V3R | 0.602 (0.695) | 18.2% (14.9%) | 0.506 (1.009) | +5.4% (+9.2%) | 7.0% (5.0%) | 44.2% | 1,249 |
+| V3RX | 0.692 (0.714) | 16.0% (14.1%) | 0.513 (1.071) | +5.2% (+9.3%) | 7.2% (4.6%) | 44.1% | 1,200 |
+| N | 0.677 (same) | 29.7% | 0.354 | +5.9% | 14.7% | 69.8% | 1,989 |
+| NONE | 0.777 (same) | 18.5% | 0.488 | +8.8% | 14.5% | 75.8% | 2,206 |
+
+V3X regime stats: gate blocked 29.3% of days, 9.2 gate flips and 13.2 label flips a year, relabel
+rate 0.20, ambiguous labels 12.4%; 268 of its 1,594 exits were the ATR stop; stress windows 2018Q4
+-7.3%, 2020-02..06 -2.6%, 2022 -11.8%, 2025+ +0.0%. Diagnostic DSRs with 15 effective trials are all
+above 0.98 (lowest V3R 0.988).
+
+**Verdict (measured, relative; no profitability claim).** Adding the inflation and vol-term inputs
+made every HMM variant's full-period Sharpe lower than with the inputs off (V3 0.856 -> 0.631, V1
+0.769 -> 0.623, V0 0.761 -> 0.698), and every 2025+ Sharpe lower too. With them on, no HMM variant
+beats the no-regime baseline NONE (0.777) over 2007-2026, the family's PBO rises from 0.111-0.133 to
+0.400 (still below 0.5), and the harness selects NONE. The live rule set's closest measurable proxy
+(V3X with credit off; never run with the inputs off) earned about 0% from 2025 on, against +8.8% for NONE and +6.6% for V3 with the
+inputs off. This is evidence against the two inputs as configured, not a validation of the live
+configuration, which also includes the credit spread and cannot be replayed before 2024-04. No
+defaults or flags were changed; turning the inputs off is the operator's call (the default-value
+policy ships features on). Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-11-21 re-run entry.
