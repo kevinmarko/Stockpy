@@ -10,4 +10,5 @@
 - [x] Targeted suites; new tests fail on the old source; #1224's golden order tests unchanged and green
 - [x] Docs: RUNBOOK §3.19, execution.md, validation-and-signals.md, testing.md, regime_multiplier.md, fix log, known issue, PR C task
 - [ ] `make local-ci --profile pr`, PR, merge
-- [ ] Operator: 9-variant replay run (V0X vs V0, V3RX vs V3R); then decide on the run-up flag. Earnings blackout: measure forward on the ledger.
+- [x] 9-variant replay run 2026-11-21 (V0X vs V0, V3RX vs V3R): neutral, inside noise. Decision (operator, 2026-11-21): `PAPER_PIPELINE_MAX_RUNUP_20D` stays 0. Detail: `docs/signals/regime_multiplier.md`.
+- [ ] Earnings blackout: stays 0; measure forward on the ledger (shadow-log the shown next-earnings date, `fetched_at`, days to earnings and would-block flags at 2/5/7/10 per entry; not built yet).
