@@ -107,6 +107,9 @@ The 7 entries scored ≥ 90 averaged **−12.2%**; the 16 below 90 averaged −1
 | AMD | 2026-10-09 | 70 | +23.2% | +17.3% | −6.7% |
 | SHEL | 2026-11-02 | 100 | +12.9% | +22.4% | −6.7% (open) |
 
+Per-module follow-up (2026-11-21): [`score_rewards_extension_2026_11.md`](score_rewards_extension_2026_11.md)
+traces most of this to `cross_sectional_momentum` and `relative_strength`.
+
 The composite is trend/momentum-heavy (exit rationales cite Aroon and "No Uptrend"; entries cite
 "Trend: Uptrend"), so it scores the names that have already run up the most. Combined with root
 cause 1, the batch that executes when the gate opens is the most extended part of the universe.
