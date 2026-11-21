@@ -2378,6 +2378,37 @@ def check_feature_drift() -> CheckResult:
             warning=True,
         )
 
+def check_fmp_frozen_quotes() -> CheckResult:
+    """WARNING-ONLY: list symbols whose FMP ``/quote`` timestamp is older than
+    the last completed NYSE session (``data/frozen_quote_detector.py``'s report).
+    Never blocking; an absent report means nothing has been observed yet."""
+    name = "fmp_frozen_quotes"
+    try:
+        from data.frozen_quote_detector import load_report
+
+        report = load_report()
+        if report is None:
+            return CheckResult(name, True, "No FMP frozen-quote report yet (nothing observed).")
+        syms = report.get("symbols") or {}
+        frozen = sorted(s for s, e in syms.items() if e.get("status") == "frozen")
+        unknown = sorted(s for s, e in syms.items() if e.get("status") == "unknown")
+        if not frozen and not unknown:
+            return CheckResult(name, True, "No frozen FMP quotes in the last report.")
+        parts = []
+        if frozen:
+            parts.append("frozen: " + ", ".join(f"{s} (quote date {syms[s].get('quote_date')})" for s in frozen))
+        if unknown:
+            parts.append("timestamp unknown: " + ", ".join(unknown))
+        return CheckResult(
+            name, True,
+            "FMP has stopped updating some quotes (" + "; ".join(parts)
+            + f"; report generated {report.get('generated_at')}).",
+            warning=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(name, True, f"fmp_frozen_quotes check could not run ({exc}).", warning=True)
+
+
 ALL_CHECKS = [
     check_fred_key_configured,
     check_key_rotation_recent,
@@ -2408,6 +2439,7 @@ ALL_CHECKS = [
     check_no_unexpected_risk_blocks,
     check_calibration_drift,
     check_feature_drift,
+    check_fmp_frozen_quotes,
     check_alert_channels_reachable,
     check_prompt_registry_signing_key_configured,
 ]
