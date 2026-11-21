@@ -24,7 +24,7 @@ strategy that trades automatically. Write-up: `docs/known_issues/validation_gate
 ## Demo (fixture reports, this session)
 ```
 A) [PASS] validation_reports: main_pipeline: live config = variant V0: DSR(14 trials)=0.990, Sharpe=0.900, MaxDD=12.0%; family deployable (PBO=0.11, DSR=0.9996, 2026-11-21)
-   [WARN] validation_reports_research: 2 research/reference validation problem(s) (... not blocking): paper_rules_no_regime: deployable=False; hmm_regime_switch: deployable=False. Order sources with no validation owner (disclosed, not judged): the Robinhood queue (advisory/composed), flatten_on_kill, mcp-agent.
+   [WARN] validation_reports_research: research/reference validation problems (... not blocking): paper_rules_no_regime: deployable=False; hmm_regime_switch: deployable=False. Order sources with no validation owner (disclosed, not judged): the Robinhood queue (advisory/composed), flatten_on_kill, mcp-agent.
 B) [FAIL] validation_reports: main_pipeline (places the automated paper orders): live config = variant V0, which fails on its own: DSR(14 trials)=0.410 <= 0.95
 ```
 
