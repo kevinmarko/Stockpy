@@ -250,6 +250,64 @@ def test_golden_is_not_vacuous():
     assert queue["intents"], "the golden queue carries no intents"
 
 
+def test_golden_edge_ratio_is_unmeasured_below_the_minimum_trades():
+    """The frozen ledger has ONE closed MSFT trade, below the default
+    EDGE_RATIO_SCORING_MIN_TRADES (3): the golden scores every symbol with an
+    unmeasured Edge Ratio, which is why the realized-edge wiring changed none
+    of the goldens."""
+    from settings import settings
+
+    assert settings.EDGE_RATIO_SCORING_MIN_TRADES > 1
+
+
+def test_daemon_overlay_scores_the_realized_edge_ratio(tmp_path, monkeypatch):
+    """With the minimum lowered to the frozen ledger's one MSFT trade, the
+    daemon's real AdvisoryOverlayStep -> build_context_extras ->
+    advisory.evaluate path scores MSFT with exactly the value
+    evaluation_engine.scoring_edge_ratios gives (the value StrategyEvalStep
+    scores with), and every other symbol stays NaN."""
+    import engine.advisory as adv
+    from evaluation_engine import scoring_edge_ratios
+    from pipeline.advisory_inputs import build_macro_dto, reset_macro_engine_cache
+    from settings import settings
+
+    _install_frozen_inputs(tmp_path, monkeypatch)
+    monkeypatch.setattr(settings, "ADVISORY_REUSE_PIPELINE_COMPUTE", False, raising=False)
+    monkeypatch.setattr(settings, "DAEMON_AGENTIC_QUEUE_MODE", "off", raising=False)
+    monkeypatch.setattr(settings, "EDGE_RATIO_SCORING_MIN_TRADES", 1, raising=False)
+    monkeypatch.setattr("alerting.notify", lambda *a, **kw: None)
+    seen: Dict[str, float] = {}
+    orig = adv._scoring_edge_ratio
+
+    def _spy(extras, symbol, synthetic=False):
+        val = orig(extras, symbol, synthetic)
+        seen[symbol] = val
+        return val
+
+    monkeypatch.setattr(adv, "_scoring_edge_ratio", _spy)
+    try:
+        macro = build_macro_dto()
+    finally:
+        reset_macro_engine_cache()
+    ctx = _make_daemon_ctx()
+    _run_daemon_fetch(ctx, monkeypatch)
+    ctx.macro_dto = macro
+    ctx.dashboard_df = pd.DataFrame({
+        "Symbol": list(ctx.symbols),
+        "Price": [float(_BARS[s]["Close"].iloc[-1]) for s in ctx.symbols],
+    })
+    _run_advisory_and_queue(ctx)
+    assert ctx.context_extras.get("advisory_overlay_ok") is True
+
+    expected = scoring_edge_ratios(
+        adv._get_transactions_store().closed_trades_df(), {"MSFT": _BARS["MSFT"]},
+        min_trades=1, lookback_trades=settings.EDGE_RATIO_SCORING_LOOKBACK_TRADES,
+    )
+    assert math.isfinite(expected["MSFT"])
+    assert seen["MSFT"] == pytest.approx(expected["MSFT"], rel=1e-12)
+    assert all(math.isnan(v) for s, v in seen.items() if s != "MSFT")
+
+
 # ---------------------------------------------------------------------------
 # AgenticQueueStep behaviour
 # ---------------------------------------------------------------------------

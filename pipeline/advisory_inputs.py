@@ -916,6 +916,41 @@ def build_realized_vol_60d_map(bars_dict: Dict[str, pd.DataFrame], processing_en
     return realized_vol_60d_map
 
 
+def build_scoring_edge_ratio_map(
+    bars_dict: Optional[Dict[str, pd.DataFrame]], store: Any
+) -> Dict[str, float]:
+    """``{symbol: Edge Ratio}`` for scoring, from ``store``'s past closed trades.
+
+    The one wrapper both scoring paths call (``StrategyEvalStep`` and
+    ``build_context_extras`` -> ``engine.advisory.evaluate``), so paper and the
+    live queue score the same value. Reads the closed-trades table through
+    ``sizing.kelly.cached_closed_trades`` -- inside ``sizing_cycle_cache()``
+    that is the same single read Kelly sizing already made this cycle, not
+    one per symbol. Math, lookahead rule and NaN cases:
+    ``evaluation_engine.scoring_edge_ratios``; thresholds:
+    ``settings.EDGE_RATIO_SCORING_MIN_TRADES`` /
+    ``EDGE_RATIO_SCORING_LOOKBACK_TRADES``. Any failure -> ``{}`` (every
+    symbol unmeasured, NaN), never a raise.
+    """
+    if store is None or not bars_dict:
+        return {}
+    try:
+        from evaluation_engine import scoring_edge_ratios
+        from settings import settings as _settings
+        from sizing.kelly import cached_closed_trades
+
+        closed = cached_closed_trades(store)
+        return scoring_edge_ratios(
+            closed,
+            bars_dict,
+            min_trades=int(getattr(_settings, "EDGE_RATIO_SCORING_MIN_TRADES", 3)),
+            lookback_trades=int(getattr(_settings, "EDGE_RATIO_SCORING_LOOKBACK_TRADES", 20)),
+        )
+    except Exception as exc:  # noqa: BLE001 - unmeasured Edge Ratio, never a crash
+        logger.debug("Scoring Edge Ratio map unavailable: %s", exc)
+        return {}
+
+
 def build_context_extras(
     symbols: List[str],
     bars_dict: Dict[str, pd.DataFrame],
@@ -1214,6 +1249,21 @@ def build_context_extras(
                 extras["excursion"] = _excursion
         except Exception as _exc_exc:
             logger.debug("Excursion pre-compute skipped: %s", _exc_exc)
+
+        # Per-symbol Edge Ratio that SCORES (signals/edge_garch.py, the
+        # MetaLabeler): mean MFE / mean MAE of the symbol's past closed trades,
+        # through the same wrapper StrategyEvalStep uses, so the live queue and
+        # the paper pipeline score the same value. engine.advisory.evaluate
+        # reads it; a symbol missing from the map scores with NaN. ("excursion"
+        # above is display only: the latest closed trade.)
+        try:
+            from engine.advisory import _get_transactions_store as _get_store
+
+            _edge_map = build_scoring_edge_ratio_map(bars_dict, _get_store())
+            if _edge_map:
+                extras["edge_ratio_scoring"] = _edge_map
+        except Exception as _edge_exc:  # noqa: BLE001 - unmeasured, never a crash
+            logger.debug("Scoring Edge Ratio pre-compute skipped: %s", _edge_exc)
 
         return extras
 

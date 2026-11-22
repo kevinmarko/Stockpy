@@ -71,9 +71,10 @@ logger = logging.getLogger("ProductionPipeline")
 # docs/known_issues/universe_count_reporting_mismatch.md).
 _UNIVERSE_FUNNEL_DROP_WARN_FRACTION = 0.5
 
-# Edge Ratio for a symbol StrategyEvalStep has not (yet) measured: NaN, never a
+# Edge Ratio for a symbol StrategyEvalStep could not measure (fewer than
+# EDGE_RATIO_SCORING_MIN_TRADES past closed trades, or no bars): NaN, never a
 # fabricated 0.0 (CONSTRAINT #4). Every decision input that reads it treats
-# NaN exactly as the old 0.0 placeholder (see StrategyEvalStep.run).
+# NaN as "not measured" (see StrategyEvalStep.run).
 MISSING_EDGE_RATIO = float('nan')
 
 # Scoring inputs StrategyEvalStep keeps as NaN (no fabricated 0.0) because
@@ -335,8 +336,8 @@ def _build_scoring_inputs(
     ).values
     inputs['garch_vol'] = garch.values
     inputs['GARCH_Vol'] = garch.values
-    # Unmeasured Edge Ratio (no real trade yet): NaN. edge_garch scores only
-    # edge > 0, so NaN and the old 0.0 placeholder score alike.
+    # Scored Edge Ratio (past closed trades; StrategyEvalStep writes the column
+    # before scoring). NaN when unmeasured: edge_garch scores only edge > 0.
     inputs['edge_ratio'] = _num_series(dashboard_df, ('Edge Ratio', 'Edge_Ratio')).values
     inputs['chandelier_long'] = symbols.map(
         lambda x: trend_vol_indicators.get(x, {}).get('Chandelier_Long', MISSING_NEUTRAL_INPUT)
@@ -3233,15 +3234,32 @@ class StrategyEvalStep(PipelineStep):
         for col in strategy_cols:
             ctx.dashboard_df[col] = ""
         ctx.dashboard_df['Kelly Target'] = 0.0
-        # Edge Ratio (MFE/MAE of a REAL trade) is not known here: it is written
-        # by ee.evaluate_portfolio() below and is NaN for a symbol with no
-        # trade history. NaN, never a fabricated 0.0 (CONSTRAINT #4). The two
-        # decision inputs read from this column keep their behavior: vec_df's
-        # 'edge_ratio' fills NaN with an explicit neutral 0.0, and the per-row
-        # edge_val below reaches signals/edge_garch.py, which scores only
-        # `edge_ratio > 0.0` (NaN and 0.0 both score nothing), and
-        # MetaLabeler._prepare_X, which fills NaN with 0.0.
-        ctx.dashboard_df['Edge Ratio'] = MISSING_EDGE_RATIO
+        # Edge Ratio that SCORES: mean MFE / mean MAE of each symbol's PAST
+        # closed trades (transactions_store, read once per cycle through the
+        # sizing cache), measured on this cycle's bars up to each trade's exit
+        # only -- lookahead-free (evaluation_engine.scoring_edge_ratios). The
+        # advisory/live-queue path gets the same map from the same wrapper
+        # (pipeline.advisory_inputs.build_context_extras), so both score alike.
+        # NaN -- never 0.0 (CONSTRAINT #4) -- for a symbol with fewer than
+        # EDGE_RATIO_SCORING_MIN_TRADES measurable trades: edge_garch scores
+        # only `edge_ratio > 0` and MetaLabeler._prepare_X fills NaN with 0.0.
+        # ee.evaluate_portfolio() below later overwrites this column with its
+        # DISPLAY value (the latest trade, open or closed); scoring is done by then.
+        from pipeline.advisory_inputs import build_scoring_edge_ratio_map
+
+        try:
+            _edge_store = se.transactions_store
+        except Exception as exc:  # noqa: BLE001 - unmeasured Edge Ratio, never a crash
+            logger.debug("Scoring Edge Ratio: no transactions store (%s)", exc)
+            _edge_store = None
+        scoring_edge_map = build_scoring_edge_ratio_map(
+            {t: ctx.tech_raw[t] for t in ctx.symbols if t in (ctx.tech_raw or {})},
+            _edge_store,
+        )
+        ctx.dashboard_df['Edge Ratio'] = (
+            ctx.dashboard_df['Symbol'].map(scoring_edge_map).astype(float)
+            if scoring_edge_map else MISSING_EDGE_RATIO
+        )
         eval_results = {}
         dead_letter_entries = []
         fund_dtos = ctx.context_extras.get("fund_dtos", {})
@@ -3380,17 +3398,11 @@ class StrategyEvalStep(PipelineStep):
                     per_ticker_scored += 1
 
                 stage = "edge_ratio"
-                # The real MAE/MFE/Edge Ratio — from an actual TransactionsStore
-                # trade's genuine intra-trade OHLC path, not a fictional window —
-                # are computed once for every ticker by ee.evaluate_portfolio()
-                # below and overwrite this placeholder unconditionally. A
-                # synthetic "entry 15 bars ago, exit today" pseudo-trade used to
-                # be computed here and appended to the Strategy Explainer Notes
-                # as if it were a real post-trade evaluation — misleading, since
-                # no real trade exists over that window, and wasted since the
-                # value was never read before being overwritten (removed).
-                # NaN until then: "not measured", never a fabricated 0.0.
-                edge_ratio_val = MISSING_EDGE_RATIO
+                # The Edge Ratio this ticker was scored with (scoring_edge_map
+                # above: past closed trades only). ee.evaluate_portfolio()
+                # below overwrites the dashboard column with the display value.
+                # NaN when unmeasured, never a fabricated 0.0.
+                edge_ratio_val = float(scoring_edge_map.get(ticker, MISSING_EDGE_RATIO))
 
                 stage = "results"
                 eval_results[ticker] = {

@@ -622,6 +622,28 @@ def technical_metrics_vs_benchmark(
     return tech
 
 
+def _scoring_edge_ratio(
+    context_extras: Optional[Dict[str, Any]], symbol: str, synthetic_inputs: bool = False
+) -> float:
+    """The Edge Ratio this symbol scores with on the advisory/live-queue path.
+
+    ``context_extras["edge_ratio_scoring"][symbol]``: mean MFE / mean MAE of
+    the symbol's past closed trades, built per cycle by
+    ``pipeline.advisory_inputs.build_context_extras`` through the same wrapper
+    the paper pipeline's ``StrategyEvalStep`` uses
+    (``build_scoring_edge_ratio_map``), so both paths score the same value.
+    NaN (never 0.0) when unmeasured, absent, non-finite, or on a synthetic
+    bar (the excursion is bar-derived)."""
+    nan = float("nan")
+    if synthetic_inputs or not isinstance(context_extras, dict):
+        return nan
+    edge_map = context_extras.get("edge_ratio_scoring")
+    if not isinstance(edge_map, dict):
+        return nan
+    val = _safe_float(edge_map.get(symbol), nan)
+    return val if math.isfinite(val) else nan
+
+
 def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dict[str, Any]:
     """Map one symbol's ``ProcessingEngine.calculate_technical_metrics`` dict
     to ``StrategyEngine.evaluate_security``'s technical keyword arguments.
@@ -636,11 +658,11 @@ def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dic
       when there are no technicals: aroon_trend then scores 0. It used to be
       ``Aroon Oscillator or 50.0``, which on short history gave a fabricated
       "+10 Bullish (Aroon >= 50)" (scoring-parity reason H).
-    * ``edge_ratio`` -- NaN. The pipeline scores with an unmeasured Edge Ratio
-      too (StrategyEvalStep sets it NaN before scoring; edge_garch scores only
-      ``edge_ratio > 0``). The RS-MACD slope used to be passed here as if it
-      were an Edge Ratio (reason F); with SPY now present it would have scored
-      +/-15 points of noise.
+    * ``edge_ratio`` -- NaN: technicals carry no trade history. ``evaluate()``
+      replaces it with the scored past-closed-trades value
+      (:func:`_scoring_edge_ratio`, the same map StrategyEvalStep scores with);
+      the ``api/metrics_api.py`` breakdown keeps NaN. The RS-MACD slope used
+      to be passed here as if it were an Edge Ratio (reason F).
     * ``roc_12m`` -- NaN with fewer than :data:`ROC_12M_MIN_BARS` bars (the
       engine's 0.0 there is a fill, not a measurement).
     * MACD line/signal, ATR, chandelier stops, SMA_200 and ROC_6M/5/20 --
@@ -1132,11 +1154,16 @@ def evaluate(
             garch_vol=garch_vol,
             # Technical inputs from ProcessingEngine, mapped by the one helper
             # api/metrics_api.py also uses (see security_inputs_from_technicals
-            # for each default and why). Edge Ratio is NaN there: the RS-MACD
-            # slope used to be passed as edge_ratio (scoring-parity reason F).
-            **security_inputs_from_technicals(
-                tech, n_bars=0 if bars_df is None else len(bars_df),
-            ),
+            # for each default and why), with the Edge Ratio replaced by the
+            # scored value below.
+            **{
+                **security_inputs_from_technicals(
+                    tech, n_bars=0 if bars_df is None else len(bars_df),
+                ),
+                "edge_ratio": _scoring_edge_ratio(
+                    context_extras, symbol, "bar_dto_synthetic" in partial_flags,
+                ),
+            },
             # Pass every pre-computed universe-wide field (xsec ranks,
             # multifactor, news, ...) so the cross-sectional modules score
             # correctly (not neutral/0) when called per symbol.
@@ -1623,8 +1650,8 @@ def evaluate(
         "covar_proxy": _safe_float(_ce.get("covar_proxy"), nan),
         # Post-trade excursion (evaluation_engine Topic — MFE/MAE and the derived
         # Edge Ratio of the latest closed trade; display only -- Step 8 scores
-        # with an unmeasured Edge Ratio, like the pipeline). NaN when this
-        # symbol has no closed trade history.
+        # with _scoring_edge_ratio, the multi-trade value the pipeline scores
+        # with). NaN when this symbol has no closed trade history.
         "mfe": _safe_float(_excursion_sym.get("MFE"), nan),
         "mae": _safe_float(_excursion_sym.get("MAE"), nan),
         "edge_ratio": _safe_float(_excursion_sym.get("Edge Ratio"), nan),

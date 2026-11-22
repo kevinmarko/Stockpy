@@ -779,6 +779,27 @@ class Settings(BaseSettings):
             "event loop from hanging on a stalled DOM."
         ),
     )
+    EDGE_RATIO_SCORING_MIN_TRADES: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "Minimum number of a symbol's past closed trades (transactions_store "
+            "`trades`, with a measurable MFE/MAE) before its realized Edge Ratio "
+            "(mean MFE / mean MAE) is scored by signals/edge_garch.py on both the "
+            "paper pipeline and the advisory/live-queue path. Fewer trades = NaN "
+            "(edge_garch scores nothing for it). See "
+            "evaluation_engine.scoring_edge_ratios."
+        ),
+    )
+    EDGE_RATIO_SCORING_LOOKBACK_TRADES: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            "How many of a symbol's most recent past closed trades the scored "
+            "Edge Ratio averages over (evaluation_engine.scoring_edge_ratios). "
+            "Raised to EDGE_RATIO_SCORING_MIN_TRADES when set below it."
+        ),
+    )
     EXCURSION_INTRADAY_ENABLED: bool = Field(
         default=False,
         description=(

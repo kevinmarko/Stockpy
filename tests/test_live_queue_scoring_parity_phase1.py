@@ -228,6 +228,44 @@ def test_rs_macd_never_reaches_edge_garch():
     assert call["output"]["Score_Components"].get("edge_garch", 0.0) == 0.0
 
 
+def test_advisory_scores_the_realized_edge_ratio_from_context_extras():
+    """evaluate() replaces the technicals' NaN with the cycle's scored Edge
+    Ratio (context_extras["edge_ratio_scoring"], built by
+    build_context_extras through the wrapper StrategyEvalStep uses), and
+    edge_garch's realized-edge half fires on it."""
+    bars = {"UPT": _ohlcv(300, 10, 0.4), "SPY": _ohlcv(300, 99, 0.1)}
+    extras = {"bars": {"UPT": bars["UPT"]}, "benchmark_bars": bars["SPY"],
+              "edge_ratio_scoring": {"UPT": 1.6}}
+    call = _evaluate("UPT", bars, extras)
+    assert call["kwargs"]["edge_ratio"] == 1.6
+    assert call["output"]["Score_Components"]["edge_garch"] == pytest.approx(15.0)
+    # A symbol missing from the map is unmeasured, never 0.0.
+    extras["edge_ratio_scoring"] = {"OTHER": 1.6}
+    assert math.isnan(_evaluate("UPT", bars, extras)["kwargs"]["edge_ratio"])
+
+
+def test_build_context_extras_exports_the_scoring_edge_ratio_map(monkeypatch):
+    """build_context_extras reads the advisory ledger once and exports the
+    map evaluate() scores with (omitted when nothing is measured)."""
+    import engine.advisory as adv
+    from evaluation_engine import scoring_edge_ratios
+    from pipeline.advisory_inputs import build_context_extras
+    from tests.test_edge_ratio_scoring_inputs import _seed
+
+    bars = _universe_bars(with_spy=True)
+    store = _store()
+    sym = next(s for s in bars if s != "SPY")
+    _seed(store, sym, bars[sym], favourable=True)
+    monkeypatch.setattr(adv, "_get_transactions_store", lambda: store)
+    extras = build_context_extras(list(bars), bars, _MACRO, _Market(bars))
+    expected = scoring_edge_ratios(store.closed_trades_df(), bars, min_trades=3, lookback_trades=20)
+    assert extras["edge_ratio_scoring"] == pytest.approx(expected)
+    assert set(expected) == {sym}
+
+    monkeypatch.setattr(adv, "_get_transactions_store", _store)
+    assert "edge_ratio_scoring" not in build_context_extras(list(bars), bars, _MACRO, _Market(bars))
+
+
 # ---------------------------------------------------------------------------
 # G -- the pipeline's bars window: ROC_12M measured
 # ---------------------------------------------------------------------------
