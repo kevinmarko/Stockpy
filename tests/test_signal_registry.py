@@ -225,6 +225,10 @@ def test_run_pre_compute_skips_operator_disabled_modules(monkeypatch):
     monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", ["beta"])
     registry.run_pre_compute(pd.DataFrame({"Symbol": ["X"]}), None)
     assert calls == ["alpha", "gamma"]
+    assert registry.last_pre_compute_skipped == frozenset({"beta"})
+    monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", [])
+    registry.run_pre_compute(pd.DataFrame({"Symbol": ["X"]}), None)
+    assert registry.last_pre_compute_skipped == frozenset()
 
 
 def test_run_pre_compute_runs_all_when_none_disabled(monkeypatch):

@@ -366,6 +366,23 @@ def test_publish_writes_panel_on_vectorized_real_cycle(_iso, monkeypatch):
     assert panel["raw_score"].iloc[0] == 0.4
 
 
+def test_publish_leaves_skipped_pre_compute_modules_out_of_panel(_iso, monkeypatch):
+    """A module whose pre_compute the registry skipped (operator-disabled) has
+    only neutral placeholder outputs: no panel row, never a fabricated 0.0."""
+    from data.signal_score_panel_store import SignalScorePanelStore
+    from pipeline import production_steps as ps
+    from signals.registry import global_registry
+
+    monkeypatch.setattr(dw, "is_trading_day", lambda d: True)
+    monkeypatch.setattr(global_registry, "last_pre_compute_skipped", frozenset({"news_catalyst"}))
+    out = {"rsi_extremes": SignalOutput(score=0.4, confidence=1.0, explanation=""),
+           "news_catalyst": SignalOutput(score=0.0, confidence=0.0, explanation="")}
+    ps._publish_dynamic_signal_weights(_fake_ctx(), SimpleNamespace(last_effective_weights=None), None,
+                                       vectorized_results={"X": (55.0, [], [], [], out, 1.0)},
+                                       write_panel=True)
+    assert list(SignalScorePanelStore().read_panel()["module"]) == ["rsi_extremes"]
+
+
 def test_publish_skips_panel_on_synthetic_or_fallback(_iso, monkeypatch):
     from data.signal_score_panel_store import SignalScorePanelStore
     from pipeline import production_steps as ps

@@ -2369,6 +2369,20 @@ class TestEarningsRowsCache:
                 assert fetch_next_earnings_any("AAPL") is not None
             assert mock_rows.call_count == 2
 
+    def test_et_date_change_refetches(self):
+        """An entry made yesterday (ET) is refetched today even inside the TTL."""
+        import signals.news_catalyst as nc
+
+        rows = self._future_rows()
+        with patch("settings.settings.FMP_NEWS_ENABLED", True), \
+             patch("settings.settings.FMP_API_KEY", "k"), \
+             patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=rows) as mock_rows:
+            assert fetch_next_earnings_any("AAPL") is not None
+            ts, day, cached = nc._EARNINGS_ROWS_CACHE["AAPL"]
+            nc._EARNINGS_ROWS_CACHE["AAPL"] = (ts, day - timedelta(days=1), cached)
+            assert fetch_next_earnings_any("AAPL") is not None
+            assert mock_rows.call_count == 2
+
     def test_failure_not_cached(self):
         rows = self._future_rows()
         with patch("settings.settings.FMP_NEWS_ENABLED", True), \

@@ -117,7 +117,6 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
 
 import requests
 
@@ -179,29 +178,37 @@ _wiki_cooldown_until: float = 0.0
 _wiki_cooldown_logged: bool = False
 
 # Pageview series are DAILY data: cache each fetched series per
-# (article_title, lookback_days) for the current US/Eastern calendar day so the
+# (article_title, lookback_days) for the current UTC calendar day -- the same
+# date the request window ends on (fetch_daily_series' ``end``) and the day
+# Wikimedia's daily buckets roll over on -- so the
 # hourly daemon cycle does not refetch it. Only successful (non-None) results
-# are cached; entries from earlier days are dropped on the next access.
-_WIKI_CACHE_TZ = ZoneInfo("America/New_York")
-_wiki_series_cache: Dict[Tuple[str, int], Tuple[object, Dict[str, float]]] = {}
+# are cached; entries from earlier days are dropped on the next access. An
+# entry also expires after _WIKI_CACHE_MAX_AGE_SECONDS: a fetch made just after
+# UTC midnight can predate Wikimedia publishing the day that just closed.
+_WIKI_CACHE_MAX_AGE_SECONDS = 6 * 3600.0
+_wiki_series_cache: Dict[Tuple[str, int], Tuple[object, float, Dict[str, float]]] = {}
 
 
 def _wiki_today() -> object:
-    return datetime.now(_WIKI_CACHE_TZ).date()
+    return datetime.now(timezone.utc).date()
 
 
 def _wiki_cache_get(key: Tuple[str, int]) -> Optional[Dict[str, float]]:
     today = _wiki_today()
     with _wiki_state_lock:
-        for k in [k for k, (d, _) in _wiki_series_cache.items() if d != today]:
+        now = time.monotonic()
+        for k in [
+            k for k, (d, ts, _) in _wiki_series_cache.items()
+            if d != today or now - ts >= _WIKI_CACHE_MAX_AGE_SECONDS
+        ]:
             _wiki_series_cache.pop(k, None)
         hit = _wiki_series_cache.get(key)
-        return dict(hit[1]) if hit is not None else None
+        return dict(hit[2]) if hit is not None else None
 
 
 def _wiki_cache_put(key: Tuple[str, int], series: Dict[str, float]) -> None:
     with _wiki_state_lock:
-        _wiki_series_cache[key] = (_wiki_today(), dict(series))
+        _wiki_series_cache[key] = (_wiki_today(), time.monotonic(), dict(series))
 
 
 def _wiki_in_cooldown() -> bool:

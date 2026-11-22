@@ -545,6 +545,16 @@ class TestWikipediaDailyCacheDeadlineCooldown:
             assert get.call_count == 3
         assert all(k[0] != "x" for k in a._wiki_series_cache)
 
+    def test_entry_older_than_max_age_refetches(self):
+        """A same-day entry past _WIKI_CACHE_MAX_AGE_SECONDS is refetched (a
+        fetch just after UTC midnight can predate the closed day's bucket)."""
+        src = WikipediaPageviewsSource()
+        with patch("data.attention_sources.requests.get", return_value=self._resp(200)) as get:
+            src.fetch_daily_series("Apple Inc.", 30)
+            with patch("data.attention_sources._WIKI_CACHE_MAX_AGE_SECONDS", 0.0):
+                src.fetch_daily_series("Apple Inc.", 30)
+            assert get.call_count == 2
+
     def test_failures_are_not_cached(self):
         src = WikipediaPageviewsSource()
         with patch("data.attention_sources.requests.get", return_value=self._resp(404)) as get:

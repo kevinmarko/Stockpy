@@ -470,6 +470,12 @@ class TestCnnLstmCacheConventionStamp:
         # own outcome is covered elsewhere -- here only reuse-vs-refit matters).
         refit = mock.Mock(side_effect=RuntimeError("refit path entered"))
         monkeypatch.setattr(forecasting_engine, "Sequential", refit, raising=False)
+        # The layer names stay None at import while CNN-LSTM subprocess isolation
+        # is on (TF is not imported in the parent, #1281), and the refit builds
+        # its layer list before Sequential is called. Stub them so the refit
+        # reaches Sequential whether or not an earlier test imported TF.
+        for _layer in ("Conv1D", "LSTM", "Dense", "MaxPooling1D"):
+            monkeypatch.setattr(forecasting_engine, _layer, mock.MagicMock(), raising=False)
 
         from sklearn.preprocessing import MinMaxScaler
 

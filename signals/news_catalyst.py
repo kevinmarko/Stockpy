@@ -536,8 +536,11 @@ def _parse_earnings_datetime(value: Any) -> Optional[datetime]:
 # pre_compute asks FMP for every symbol every cycle. Cache the RAW rows per
 # symbol for this long; fetch_next_earnings_any still derives "next earnings"
 # against the call-time clock, so a cached row set never freezes "now".
-_EARNINGS_ROWS_CACHE_TTL_SECONDS: float = 12 * 3600.0
-_EARNINGS_ROWS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+# An entry also expires when the US/Eastern date changes, so the first cycle
+# of each session (pre-market) always re-reads a date announced the day before.
+_EARNINGS_ROWS_CACHE_TTL_SECONDS: float = 6 * 3600.0
+_EARNINGS_ROWS_CACHE_TZ = ZoneInfo("America/New_York")
+_EARNINGS_ROWS_CACHE: Dict[str, Tuple[float, date, List[Dict[str, Any]]]] = {}
 _EARNINGS_ROWS_CACHE_LOCK = threading.Lock()
 
 
@@ -606,11 +609,12 @@ def _cached_earnings_rows(symbol: str) -> List[Dict[str, Any]]:
 
     key = str(symbol).strip().upper()
     now = time.monotonic()
+    today_et = datetime.now(_EARNINGS_ROWS_CACHE_TZ).date()
     with _EARNINGS_ROWS_CACHE_LOCK:
         hit = _EARNINGS_ROWS_CACHE.get(key)
         if hit is not None:
-            if now - hit[0] < _EARNINGS_ROWS_CACHE_TTL_SECONDS:
-                return list(hit[1])
+            if now - hit[0] < _EARNINGS_ROWS_CACHE_TTL_SECONDS and hit[1] == today_et:
+                return list(hit[2])
             _EARNINGS_ROWS_CACHE.pop(key, None)
     # Fetch outside the lock so different symbols fetch concurrently.
     rows = fetch_earnings_rows(symbol, strict=True)
@@ -618,7 +622,7 @@ def _cached_earnings_rows(symbol: str) -> List[Dict[str, Any]]:
         return []
     rows = list(rows)
     with _EARNINGS_ROWS_CACHE_LOCK:
-        _EARNINGS_ROWS_CACHE[key] = (time.monotonic(), rows)
+        _EARNINGS_ROWS_CACHE[key] = (time.monotonic(), today_et, rows)
     return list(rows)
 
 

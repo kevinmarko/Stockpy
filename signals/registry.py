@@ -38,6 +38,10 @@ class SignalRegistry:
 
     def __init__(self):
         self._modules: Dict[str, SignalModule] = {}
+        # Names whose pre_compute the last run_pre_compute() skipped (operator
+        # disabled). Their vectorized "introspection" outputs are neutral
+        # placeholders, so the signal score panel must not record them.
+        self.last_pre_compute_skipped: frozenset = frozenset()
 
     def register(self, module: SignalModule) -> None:
         """Registers a signal module instance.
@@ -124,6 +128,7 @@ class SignalRegistry:
                 skipped.append(name)
                 continue
             module.pre_compute(universe_df, context)
+        self.last_pre_compute_skipped = frozenset(skipped)
         if skipped:
             logger.debug(
                 "SignalRegistry.run_pre_compute: skipped disabled module(s) %s "

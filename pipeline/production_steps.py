@@ -2910,10 +2910,20 @@ def _publish_dynamic_signal_weights(
         day = et_session_date(now)
         if not is_trading_day(day):
             return
+        # A module whose pre_compute was skipped (operator-disabled) has only
+        # neutral placeholder outputs this cycle: leave it out of the panel
+        # (an honest gap) rather than record a day of fabricated 0.0 scores.
+        try:
+            from signals.registry import global_registry
+            skipped_modules = set(getattr(global_registry, "last_pre_compute_skipped", ()) or ())
+        except Exception:  # noqa: BLE001 -- telemetry only
+            skipped_modules = set()
         rows = []
         for ticker, result in vectorized_results.items():
             outputs = result[4] if isinstance(result, tuple) and len(result) > 4 else {}
             for module, out in (outputs or {}).items():
+                if str(module) in skipped_modules:
+                    continue
                 score = getattr(out, "score", None)
                 if _finite_number(score):
                     rows.append((str(ticker), str(module), float(score)))
