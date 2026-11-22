@@ -219,6 +219,12 @@ __all__ = [
     "audit_path",
     "write_override",
     "delete_override",
+    "BASELINE_REVERTED",
+    "BASELINE_NOT_FIELD",
+    "BASELINE_BOOTSTRAP",
+    "BASELINE_ENV_PINNED",
+    "BASELINE_FAILED",
+    "restore_baselines",
 ]
 
 #: Sibling of the store file. Git-ignored (``/output/`` is blanket-ignored, and
@@ -729,6 +735,84 @@ def _is_env_pinned(key: str) -> bool:
 
 
 # ===========================================================================
+# Baseline restore (shared by delete_override and the daemon's cross-process
+# refresh, desktop/daemon_runtime.py::OrchestratorDaemon.maybe_refresh_settings)
+# ===========================================================================
+
+#: The field now holds its fresh ``Settings()`` (``.env`` / env / default) value.
+BASELINE_REVERTED = "reverted"
+#: Not a ``Settings`` field; nothing to revert.
+BASELINE_NOT_FIELD = "not_field"
+#: In ``settings_keysets.BOOTSTRAP_KEYS``; the read path never applied it.
+BASELINE_BOOTSTRAP = "bootstrap"
+#: A real shell export wins; the live value is already the baseline.
+BASELINE_ENV_PINNED = "env_pinned"
+#: The baseline could not be recomputed or assigned; the old value stays live.
+BASELINE_FAILED = "failed"
+
+
+def restore_baselines(
+    keys: Iterable[str], *, target: Optional[Any] = None
+) -> dict[str, str]:
+    """Put each of ``keys`` back to the value it would have without the store.
+
+    The read path (``runtime_flags.apply_overrides``) only APPLIES stored keys;
+    it has no memory of what a field held before an override landed. So the
+    baseline is recomputed from ONE fresh ``Settings()`` (built lazily, only if
+    some key needs it), which re-reads real env vars and ``.env`` and does NOT
+    consult the store, and assigned through
+    ``Settings.__pydantic_validator__.validate_assignment`` (field validators
+    run, as on every other write). A key whose override was never in force is
+    skipped: not a field, a bootstrap key, or an env-pinned name.
+
+    Returns ``{key: BASELINE_*}``. Never raises, and never logs a value: a
+    failure is logged by key and exception type only (a pydantic error message
+    can embed the input).
+    """
+    keys = [str(k) for k in keys]
+    outcomes: dict[str, str] = {}
+    try:
+        settings_obj = settings_module.settings if target is None else target
+        model_cls = type(settings_obj)
+        fields = model_cls.model_fields
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(
+            "runtime_flags_writer: cannot restore baselines (%s).",
+            type(exc).__name__,
+        )
+        return {k: BASELINE_FAILED for k in keys}
+
+    fresh: Any = None
+    for key in keys:
+        if key not in fields:
+            outcomes[key] = BASELINE_NOT_FIELD
+            continue
+        if key in settings_keysets.BOOTSTRAP_KEYS:
+            outcomes[key] = BASELINE_BOOTSTRAP
+            continue
+        if _is_env_pinned(key):
+            outcomes[key] = BASELINE_ENV_PINNED
+            continue
+        try:
+            if fresh is None:
+                fresh = model_cls()
+            model_cls.__pydantic_validator__.validate_assignment(
+                settings_obj, key, getattr(fresh, key)
+            )
+            outcomes[key] = BASELINE_REVERTED
+        except Exception as exc:
+            logger.warning(
+                "runtime_flags_writer: could not recompute the .env/default "
+                "value of %s in this process (%s); the previous value stays "
+                "live until restart.",
+                key,
+                type(exc).__name__,
+            )
+            outcomes[key] = BASELINE_FAILED
+    return outcomes
+
+
+# ===========================================================================
 # Public API
 # ===========================================================================
 
@@ -1013,40 +1097,24 @@ def _delete_override_inner(
 
     # Removed from the store. Now put this process back to what .env /
     # environment / the field default produce — but only where the override
-    # could have been in force in the first place.
-    if not is_field:
+    # could have been in force in the first place (restore_baselines skips
+    # non-fields, bootstrap keys and env-pinned names).
+    outcome = restore_baselines((key,), target=target).get(key, BASELINE_FAILED)
+    if outcome == BASELINE_REVERTED:
+        _reapply(store)
         applies = APPLIES_IMMEDIATELY
-        applied_value = None
-    elif key in settings_keysets.BOOTSTRAP_KEYS:
-        # The read path never applied it, so nothing to revert.
-        applies = APPLIES_IMMEDIATELY
-        applied_value = getattr(target, key, None)
-    elif _is_env_pinned(key):
+    elif outcome == BASELINE_ENV_PINNED:
         # A real shell export was winning; the live value is already correct.
         applies = APPLIES_ENV_PINNED
-        applied_value = getattr(target, key, None)
+    elif outcome == BASELINE_FAILED:
+        # The entry IS gone from disk, so a fresh process reverts cleanly;
+        # this process just keeps the stale value. Report that honestly
+        # rather than claiming a revert that did not happen.
+        applies = APPLIES_NEXT_DAEMON_RESTART
     else:
-        try:
-            baseline = getattr(model_cls(), key)
-            model_cls.__pydantic_validator__.validate_assignment(
-                target, key, baseline
-            )
-            _reapply(store)
-            applies = APPLIES_IMMEDIATELY
-            applied_value = getattr(target, key, None)
-        except Exception:
-            # The entry IS gone from disk, so a fresh process reverts cleanly;
-            # this process just keeps the stale value. Report that honestly
-            # rather than claiming a revert that did not happen.
-            logger.warning(
-                "runtime_flags_writer: removed the stored override for %s, but "
-                "could not recompute its .env/default value in this process; "
-                "the previous value stays live until restart.",
-                key,
-                exc_info=True,
-            )
-            applies = APPLIES_NEXT_DAEMON_RESTART
-            applied_value = getattr(target, key, None)
+        # Not a field, or a bootstrap key the read path never applied.
+        applies = APPLIES_IMMEDIATELY
+    applied_value = getattr(target, key, None) if is_field else None
 
     _append_audit(
         store,
