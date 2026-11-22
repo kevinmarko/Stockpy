@@ -2539,3 +2539,41 @@ class TestLatestAccountSnapshotFetchedAt:
         assert daemon_runtime._latest_account_snapshot_fetched_at() is None
 
 
+
+
+class TestReviewFixesDaemonBottlenecks:
+    """Regression tests for the daemon bottleneck/bug review fixes."""
+
+    def test_thread_start_failure_releases_single_flight_slot(self, monkeypatch):
+        d = OrchestratorDaemon()
+
+        class _BoomThread:
+            def __init__(self, *a, **kw):
+                pass
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(daemon_runtime.threading, "Thread", _BoomThread)
+        with pytest.raises(RuntimeError):
+            d.trigger_run(reason="manual")
+        assert d.is_running is False
+        last = d.last_result
+        assert last is not None and last.state == RunState.FAILED
+
+    def test_failed_settings_apply_is_retried_next_tick(self, monkeypatch, tmp_path):
+        store = tmp_path / "runtime_flags.json"
+        store.write_text("{}")
+        d = OrchestratorDaemon()
+        calls = []
+
+        def _apply(_settings, path=None):
+            calls.append(path)
+            if len(calls) == 1:
+                raise ValueError("transient")
+            return mock.MagicMock(applied={})
+
+        monkeypatch.setattr(daemon_runtime.runtime_flags, "apply_overrides", _apply)
+        assert d.maybe_refresh_settings(path=store) is None  # first apply failed
+        d.maybe_refresh_settings(path=store)  # same file content: must retry
+        assert len(calls) == 2

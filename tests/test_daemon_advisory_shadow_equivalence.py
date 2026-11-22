@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 from datetime import datetime
 from pathlib import Path
@@ -583,7 +584,8 @@ class TestAdvisoryOverlayStep:
         assert [r.symbol for r in ctx.recommendations] == ["AAPL", "MSFT"]
         assert [e["symbol"] for e in ctx.errors] == ["BAD"]
         row = ctx.dashboard_df.set_index("Symbol").loc["BAD"]
-        assert row["Advisory_Action"] == "" and row["Advisory_Conviction"] == 0.0
+        assert row["Advisory_Action"] == "" and math.isnan(row["Advisory_Conviction"])
+        assert math.isnan(row["Advisory_Position_Pct"])
         assert ctx.context_extras["advisory_overlay_ok"] is True
 
     def test_missing_snapshot_uses_main_py_empty_account(self, overlay_env):

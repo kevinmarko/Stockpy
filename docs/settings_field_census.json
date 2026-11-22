@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "d17c82753e4d1bba890176d4954c565cfb6855fa",
+    "git_commit": "1a5a1c637617f4fd9bf6f28d5603568c66fd1f28",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3019,7 +3019,7 @@
     ],
     "distinct_settings_alias_count": 24,
     "form_a_attribute": {
-      "total_reads": 820,
+      "total_reads": 822,
       "distinct_fields": 262,
       "counts": {
         "OUTPUT_DIR": 125,
@@ -3098,6 +3098,7 @@
         "MAX_PORTFOLIO_GROSS": 3,
         "MCP_OAUTH_ISSUER_URL": 3,
         "NEWS_EARNINGS_DAMPEN_DAYS": 3,
+        "ORCHESTRATOR_EXTENDED_HOURS_ONLY": 3,
         "PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE": 3,
         "RISK_FREE_RATE": 3,
         "ROBINHOOD_AUTO_REFRESH_ENABLED": 3,
@@ -3160,9 +3161,9 @@
         "NEWS_LOOKBACK_DAYS": 2,
         "OPAL_RESEARCH_ENABLED": 2,
         "ORCHESTRATOR_DAEMON_TOKEN": 2,
-        "ORCHESTRATOR_EXTENDED_HOURS_ONLY": 2,
         "ORCHESTRATOR_INTERVAL_SECONDS": 2,
         "PILOTS_API_PORT": 2,
+        "PIPELINE_STALL_ALERT_ENABLED": 2,
         "PIT_CAPTURE_ENABLED": 2,
         "PROMPT_REGISTRY_BACKEND": 2,
         "PROMPT_REGISTRY_PINS": 2,
@@ -3231,7 +3232,6 @@
         "PAPER_TRADING_START_DATE": 1,
         "PILOTS_API_ENABLED": 1,
         "PILOTS_TOP_N": 1,
-        "PIPELINE_STALL_ALERT_ENABLED": 1,
         "PIPELINE_STALL_ALERT_SECONDS": 1,
         "PIPELINE_STEP_TIMEOUT_SECONDS": 1,
         "PROMPT_CACHE_DIR": 1,
@@ -3287,7 +3287,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 335,
+      "total_reads": 336,
       "distinct_fields": 187,
       "counts": {
         "FMP_API_KEY": 15,
@@ -3316,6 +3316,7 @@
         "FORECAST_NAIVE_GATE_MIN_IMPROVEMENT": 3,
         "FORECAST_NAIVE_GATE_MIN_OBS": 3,
         "FORECAST_SKILL_WINDOW_DAYS": 3,
+        "GOOGLE_TRENDS_ENABLED": 3,
         "HISTORICAL_STORE_ENABLED": 3,
         "HMM_INFLATION_FEATURE_ENABLED": 3,
         "MCP_DATABASE_URL_RO": 3,
@@ -3335,7 +3336,6 @@
         "FORECAST_MODEL_PERSISTENCE_ENABLED": 2,
         "FORECAST_PROPHET_WEIGHT": 2,
         "GEMINI_CHAT_MODEL": 2,
-        "GOOGLE_TRENDS_ENABLED": 2,
         "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED": 2,
         "LOCAL_LLM_MODEL": 2,
         "META_LABELING_BACKFILL_BRIDGE_ENABLED": 2,

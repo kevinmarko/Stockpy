@@ -78,6 +78,11 @@ _STORE_UNCHECKED = object()
 #: case this constant was introduced to fix.
 _PARKED_TIMER_POLL_SECONDS = 3600.0
 
+#: How often the timer re-checks a still-running INTERVAL cycle that overran
+#: its interval, so the next cycle starts within this many seconds of it
+#: finishing instead of a whole interval later.
+_INTERVAL_OVERRUN_POLL_SECONDS = 5.0
+
 #: Lower bound on the FIRST interval wait after the timer thread starts, when
 #: that wait is anchored to the last cycle's persisted start time (see
 #: ``OrchestratorDaemon._anchored_first_interval_wait``). A daemon restarted
@@ -447,6 +452,15 @@ class OrchestratorDaemon:
         self._wake_event = threading.Event()
         self._timer_thread: Optional[threading.Thread] = None
         self._worker_threads: dict[str, threading.Thread] = {}
+        # One RunHistoryStore per daemon, built lazily on the first finished
+        # run and reused, so each cycle doesn't build (and leak) a new engine.
+        self._run_history_store: Optional[Any] = None
+        # Single-flight background thread for the Google Trends refresh, so
+        # its network I/O never blocks the timer loop.
+        self._trends_thread: Optional[threading.Thread] = None
+        # Single-flight background thread for the stall check run from
+        # trigger_run(), so a slow alert never blocks POST /run.
+        self._stall_check_thread: Optional[threading.Thread] = None
 
         # Sentinel distinct from both `None` (file confirmed absent on the
         # last check) and any real `(mtime_ns, size)` tuple, so the very
@@ -626,7 +640,7 @@ class OrchestratorDaemon:
         # <= 0, where _timer_loop parks on an untimed wait and never gets a
         # periodic chance to check) still detects a stall the moment anyone
         # triggers or polls a run.
-        self.maybe_alert_on_pipeline_stall()
+        self._start_background_stall_check()
         with self._lock:
             if self._current_run_id is not None:
                 return TriggerResult(
@@ -652,13 +666,69 @@ class OrchestratorDaemon:
                 oldest = self._run_order.pop(0)
                 self._run_history.pop(oldest, None)
 
-        thread = threading.Thread(
-            target=self._run_one_cycle, args=(run_id, reason, mode),
-            name=f"OrchestratorDaemon-run-{run_id[:8]}", daemon=True,
-        )
-        self._worker_threads[run_id] = thread
-        thread.start()
+        try:
+            thread = threading.Thread(
+                target=self._run_one_cycle, args=(run_id, reason, mode),
+                name=f"OrchestratorDaemon-run-{run_id[:8]}", daemon=True,
+            )
+            self._worker_threads[run_id] = thread
+            thread.start()
+        except Exception as exc:
+            # Release the single-flight slot, or every later trigger would get
+            # ALREADY_RUNNING for a run that never started.
+            now = datetime.now(timezone.utc)
+            with self._lock:
+                placeholder = self._run_history.get(run_id)
+                self._run_history[run_id] = RunRecord(
+                    run_id=run_id, state=RunState.FAILED, mode=mode,
+                    started_at=placeholder.started_at if placeholder else now,
+                    finished_at=now, duration_seconds=0.0,
+                    error=f"could not start run thread: {exc}", reason=reason,
+                )
+                if self._current_run_id == run_id:
+                    self._current_run_id = None
+            self._worker_threads.pop(run_id, None)
+            logger.critical("Run %s could not start its thread: %s", run_id, exc)
+            raise
         return TriggerResult(outcome=TriggerOutcome.ACCEPTED, run_id=run_id)
+
+    def _start_background_stall_check(self) -> None:
+        """Run ``maybe_alert_on_pipeline_stall`` on a single-flight daemon
+        thread so its alert (network I/O) never blocks the caller. Never raises."""
+        try:
+            if not settings.PIPELINE_STALL_ALERT_ENABLED:
+                return
+            with self._lock:
+                current = self._stall_check_thread
+                if current is not None and current.is_alive():
+                    return
+                thread = threading.Thread(
+                    target=self.maybe_alert_on_pipeline_stall,
+                    name="OrchestratorDaemon-stall-check", daemon=True,
+                )
+                self._stall_check_thread = thread
+            thread.start()
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("Could not start the background stall check", exc_info=True)
+
+    def _start_background_google_trends_refresh(self) -> None:
+        """Run ``maybe_refresh_google_trends`` on a single-flight daemon
+        thread so its downloads never block the timer loop. Never raises."""
+        try:
+            if not getattr(settings, "GOOGLE_TRENDS_ENABLED", False):
+                return
+            with self._lock:
+                current = self._trends_thread
+                if current is not None and current.is_alive():
+                    return
+                thread = threading.Thread(
+                    target=self.maybe_refresh_google_trends,
+                    name="OrchestratorDaemon-google-trends", daemon=True,
+                )
+                self._trends_thread = thread
+            thread.start()
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("Could not start the Google Trends refresh thread", exc_info=True)
 
     def _run_one_cycle(self, run_id: str, reason: str, mode: str = "full") -> None:
         started_at = datetime.now(timezone.utc)
@@ -758,7 +828,9 @@ class OrchestratorDaemon:
         try:
             from desktop.run_history_store import RunHistoryStore
 
-            RunHistoryStore().record_run(record)
+            if self._run_history_store is None:
+                self._run_history_store = RunHistoryStore()
+            self._run_history_store.record_run(record)
         except Exception as exc:  # pragma: no cover - defensive only
             logger.warning(
                 "Run %s: failed to persist run history to DB (%s); "
@@ -900,7 +972,14 @@ class OrchestratorDaemon:
                 # as "changed" on some future tick.
                 return None
 
-            report = runtime_flags.apply_overrides(settings, path=path)
+            try:
+                report = runtime_flags.apply_overrides(settings, path=path)
+            except Exception:
+                # Forget the stat so the next tick retries this same content
+                # instead of treating it as already applied.
+                with self._lock:
+                    self._last_seen_store_stat = _STORE_UNCHECKED
+                raise
 
             if "ORCHESTRATOR_INTERVAL_SECONDS" in report.applied:
                 new_interval = report.applied["ORCHESTRATOR_INTERVAL_SECONDS"]
@@ -1775,7 +1854,7 @@ class OrchestratorDaemon:
             # operator has explicitly set the flag to False to opt out.
             if settings.RUNTIME_FLAGS_REFRESH_ENABLED:
                 self.maybe_refresh_settings()
-            self.maybe_refresh_google_trends()
+            self._start_background_google_trends_refresh()
             self.maybe_dispatch_weekly_digest()
             # Same "called unconditionally, self-gates internally" contract --
             # see maybe_alert_on_pipeline_stall's own docstring.
@@ -1814,7 +1893,7 @@ class OrchestratorDaemon:
                 break
             if settings.RUNTIME_FLAGS_REFRESH_ENABLED:
                 self.maybe_refresh_settings()
-            self.maybe_refresh_google_trends()
+            self._start_background_google_trends_refresh()
             self.maybe_dispatch_weekly_digest()
             self.maybe_alert_on_pipeline_stall()
             self.maybe_run_scheduled_robinhood_login()
@@ -1825,7 +1904,30 @@ class OrchestratorDaemon:
             ):
                 logger.debug("Market-hours gate: skipping interval cycle (outside 4am-8pm ET weekday window).")
                 continue
-            self.trigger_run(reason="interval")
+            result = self.trigger_run(reason="interval")
+            if result.outcome == TriggerOutcome.ALREADY_RUNNING and self._wait_for_interval_overrun(result.run_id):
+                if not is_automatic_run_gated(
+                    datetime.now(timezone.utc), extended_hours_only=settings.ORCHESTRATOR_EXTENDED_HOURS_ONLY
+                ):
+                    self.trigger_run(reason="interval")
+
+    def _wait_for_interval_overrun(self, run_id: Optional[str]) -> bool:
+        """When the previous INTERVAL cycle is still running at the next tick,
+        wait for it to finish so the next cycle starts right after it, instead
+        of being dropped for a whole interval. Returns True when the caller
+        should trigger now; False when the in-flight run is not an interval
+        run (a manual run just refreshed everything), or on wake/shutdown."""
+        with self._lock:
+            record = self._run_history.get(run_id) if run_id else None
+        if record is None or record.reason != "interval":
+            return False
+        while self.is_running:
+            if self._wake_event.wait(timeout=_INTERVAL_OVERRUN_POLL_SECONDS):
+                return False  # interval change or shutdown: re-check at the top
+            if self._stop_event.is_set():
+                return False
+            self.maybe_run_scheduled_robinhood_login()
+        return not self._stop_event.is_set()
 
     # ------------------------------------------------------------------
     # Introspection
