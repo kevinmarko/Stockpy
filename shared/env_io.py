@@ -211,6 +211,10 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # Structural per-step timeout for AsyncPipelineRunner.run() (pipeline/runner.py).
     # Non-secret; a GUI bug here can only change how soon a wedged step fails.
     "PIPELINE_STEP_TIMEOUT_SECONDS",
+    # How long the daemon joins a finished cycle's threads before freeing the
+    # run slot (desktop/daemon_runtime.py). Non-secret; leftover threads of a
+    # closed cycle write nothing (pipeline/cycle_abandon.py).
+    "DAEMON_CYCLE_THREAD_JOIN_SECONDS",
     # Cross-process settings hot-reload for the persistent orchestrator
     # daemon (desktop/orchestrator_daemon.py). Non-secret operational
     # tunables; a GUI bug here can only change how often/whether the daemon

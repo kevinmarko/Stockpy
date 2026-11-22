@@ -2680,6 +2680,25 @@ class Settings(BaseSettings):
             "window of legitimate slowness before doing so."
         ),
     )
+    # How long the daemon waits, after a cycle ends, for that cycle's worker
+    # threads before it frees the run slot anyway. Replaces asyncio.run()'s
+    # hard-coded 300 s join (THREAD_JOIN_TIMEOUT). Safe to keep short because
+    # a finished or timed-out cycle is marked abandoned (pipeline/cycle_abandon.py),
+    # so a leftover thread writes nothing more.
+    DAEMON_CYCLE_THREAD_JOIN_SECONDS: float = Field(
+        default=30.0,
+        ge=0.0,
+        description=(
+            "Seconds the orchestrator daemon waits, after a cycle returns or "
+            "fails, for that cycle's worker threads (asyncio.to_thread steps "
+            "and data fetches) before freeing the run slot. A thread still "
+            "running after this is left behind as abandoned: it writes nothing "
+            "durable (pipeline/cycle_abandon.py) and is counted in the daemon's "
+            "status()['abandoned_threads_alive']. Replaces asyncio.run()'s "
+            "fixed 300 s join, which kept POST /run answering 409 for up to "
+            "5 minutes after a step timeout."
+        ),
+    )
     # Wall-clock ceiling (seconds) for ProcessingEngine.calculate_fundamental_metrics()'s
     # per-ticker HistoricalStore.get_fundamentals() refresh loop -- added 2026-08 after a
     # real incident: unlike DATA_FETCH_TASK_TIMEOUT_SECONDS above (which bounds

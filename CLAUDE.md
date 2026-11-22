@@ -315,7 +315,10 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   honor it (`pipeline/synthetic_gate.py::is_cycle_synthetic`). `run_pipeline`'s inner context gets
   it via `propagate_synthetic_flag`; a writer with no `ctx` takes a `persist=False` keyword from its
   caller (e.g. `ForecastingEngine.generate_forecast`). Inventory and the real-vendor archives that are
-  kept: `.claude/synthetic_data_gate_inner_writers_walkthrough.md`.
+  kept: `.claude/synthetic_data_gate_inner_writers_walkthrough.md`. The same writers also skip once the
+  cycle is **abandoned** (a step timed out, or the cycle ended): check
+  `pipeline/cycle_abandon.py::should_persist(ctx)` (synthetic or abandoned) at write time, not once at
+  step start (`docs/known_issues/daemon_step_timeout_leftover_threads_2026_11.md`).
 - **Degenerate-std guard.** Any ratio dividing by a computed std or drawdown guards with `< 1e-12`
   (or `>= 1e-12` to proceed), never an exact `== 0`/`> 0` check (e.g.
   `validation/metrics.py::_DEGENERATE_STD`).

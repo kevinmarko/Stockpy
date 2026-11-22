@@ -638,6 +638,7 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
                   *,
                   data_is_synthetic: bool = False,
                   synthetic_reason: Optional[str] = None,
+                  abandon_event: Optional[Any] = None,
                   macro_raw_fabricated_keys: Optional[frozenset] = None,
 ) -> tuple:
     """
@@ -690,6 +691,12 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
         from pipeline.synthetic_gate import propagate_synthetic_flag
 
         propagate_synthetic_flag(ctx, synthetic_reason)
+    # The outer cycle's abandon Event (pipeline/cycle_abandon.py), shared by
+    # reference so a timeout of the outer RunPipelineStep stops these steps too.
+    if abandon_event is not None:
+        from pipeline.cycle_abandon import propagate_abandon_event
+
+        propagate_abandon_event(ctx, abandon_event)
 
     runner = PipelineRunner([
         MacroStep(),
@@ -2331,6 +2338,14 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         from pipeline.agentic_queue import close_cycle_queue_writer
 
         close_cycle_queue_writer(ctx.context_extras)
+        # Close the cycle for every other writer too (pipeline/cycle_abandon.py):
+        # once the runner has returned or raised, a step thread still running
+        # (its step timed out) writes nothing more and stops at its next
+        # checkpoint. On success nothing is still running, so this is a no-op
+        # in effect.
+        from pipeline.cycle_abandon import close_cycle
+
+        close_cycle(ctx)
 
     # Synthetic-data gate (pipeline/synthetic_gate.py): the run is still
     # recorded "succeeded" (the GET /status contract is frozen), so say why it

@@ -46,6 +46,10 @@ FinBERT scores, sector-selection correlations). A real cycle would write the
 same rows. The full inventory, with the reason for each, is in
 ``.claude/synthetic_data_gate_inner_writers_walkthrough.md``.
 
+Writers call ``pipeline/cycle_abandon.py::should_persist(ctx)``, which is this
+flag OR the cycle-abandoned flag (a step timed out, or the cycle ended), so a
+leftover step thread of a finished cycle skips the same writes.
+
 This module is a dependency-light leaf (stdlib only at import time) so the MCP
 server and the verify helper can import its constants cheaply.
 """

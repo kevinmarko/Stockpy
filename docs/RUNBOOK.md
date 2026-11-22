@@ -1078,6 +1078,22 @@ the HMM-agreement levels are settings (`KILLSWITCH_VIX_THRESHOLD_AGREED`,
 `KILLSWITCH_SAHM_THRESHOLD_AGREED`), and the base VIX > 30 / Sahm ≥ 0.5 levels are in
 `dto_models.MacroEconomicDTO.killSwitch`.
 
+
+### 3.19 A step timed out and left threads running
+
+**Symptom:** the daemon log shows `Cycle abandoned (step '...' timed out ...)` and, about
+`DAEMON_CYCLE_THREAD_JOIN_SECONDS` (default 30) later, `worker thread(s) still running after
+...; freeing the run slot anyway`.
+
+**What it means:** the run is recorded FAILED and the run slot is free, so the next cycle can
+start. The leftover threads write nothing durable, because the cycle is closed
+(`pipeline/cycle_abandon.py`), but they still use CPU and may hold the FMP rate limiter.
+`OrchestratorDaemon.status()["abandoned_threads_alive"]` counts them.
+
+**What to do:** if the count stays above 0 across cycles, a step is wedged on a blocking call.
+Find it from the stall alert's stage name and the log. Restart the stack (`launchctl kickstart -k
+gui/$(id -u)/com.investyo.stack`) to clear the threads. Background:
+`docs/known_issues/daemon_step_timeout_leftover_threads_2026_11.md`.
 ### 3.19 Paper entry discipline and the ATR stop (main_pipeline only)
 
 Three paper-ledger settings (2026-11-20, `execution/paper_entry_rules.py`, detail in
