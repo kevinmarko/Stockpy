@@ -2915,6 +2915,12 @@ class TestDaemonReviewFixesTimerAndSettings:
         monkeypatch.setattr(daemon_runtime.runtime_flags, "real_environment_keys", lambda: frozenset())
         baseline = type(settings)().ORCHESTRATOR_INTERVAL_SECONDS
         override = 600 if baseline != 600 else 900
+        # Setting the interval wakes the timer thread, which runs its own
+        # maybe_refresh_settings(). That concurrent refresh can claim the new
+        # store stat first, so this test's call returns before the revert
+        # lands (flaky). Keep the timer from refreshing; this test drives
+        # every refresh itself.
+        monkeypatch.setattr(settings, "RUNTIME_FLAGS_REFRESH_ENABLED", False)
         d = OrchestratorDaemon(interval_seconds=0)
         d.start()
         try:

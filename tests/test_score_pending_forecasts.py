@@ -291,6 +291,7 @@ class TestReviewFixes:
         db = _ledger(tmp_path)
         ForecastTracker(db_path=db).record_forecasts("SPLT", 10, {MODEL_ARIMA: 82.0, MODEL_NAIVE: 80.0}, MADE)
         rescaled = _bars([("2026-09-30", 7.9), ("2026-10-01", 8.0), ("2026-10-15", 8.4)])
+        _settle(db)
         before = _digest(db)
         dry = spf.run(db, as_of=AS_OF, bars_loader=_loader({"SPLT": rescaled}))
         assert dry["totals"]["scale_mismatch"] == 2
