@@ -25,6 +25,21 @@ from settings import settings
 logger = logging.getLogger("ML.Data.Store")
 
 _CACHE_DIR = settings.LOCAL_DATA_ROOT / "ml_feature_cache"
+_INDEX_NAME = "ticker"
+
+
+def training_cache_dir() -> Path:
+    """Where ``ml.training_data.build_training_panel`` writes its snapshots.
+
+    Separate from the daemon's live cache (2026-11-22): training panels used to
+    write into the same ``features_<YYYYMMDD>.parquet`` files and replaced the
+    daemon's real daily snapshots for every date they touched (about a fifth
+    of them since August, with a narrower, fundamentals-free panel). Derived
+    from ``_CACHE_DIR`` at call time so test isolation of ``_CACHE_DIR`` covers
+    it too.
+    """
+    return _CACHE_DIR.parent / f"{_CACHE_DIR.name}_training"
+
 
 
 class PITFeatureStore:
@@ -40,6 +55,11 @@ class PITFeatureStore:
     def __init__(self, cache_dir: Optional[Path] = None) -> None:
         self._dir = Path(cache_dir) if cache_dir else _CACHE_DIR
         self._dir.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def for_training(cls) -> "PITFeatureStore":
+        """The training-panel cache, never the daemon's live snapshots."""
+        return cls(cache_dir=training_cache_dir())
 
     def write(self, as_of_date: pd.Timestamp, features: pd.DataFrame) -> Path:
         """Write a daily feature snapshot to the cache.
@@ -60,6 +80,9 @@ class PITFeatureStore:
         """
         stamp = pd.Timestamp(as_of_date).strftime("%Y%m%d")
         path = self._dir / f"features_{stamp}.parquet"
+        # One index name for every writer (the daemon wrote ``Symbol``, the
+        # training panel ``ticker``); read_range relies on it.
+        features = features.rename_axis(_INDEX_NAME)
         features.to_parquet(path, engine="pyarrow")
         logger.debug("PITFeatureStore: wrote %s (%d tickers)", stamp, len(features))
         return path
@@ -93,6 +116,10 @@ class PITFeatureStore:
             if t_start <= dt <= t_end:
                 try:
                     df = pd.read_parquet(parquet, engine="pyarrow")
+                    # Older files carry ``Symbol`` or no index name; a mixed
+                    # concat drops the name and the set_index below raised
+                    # KeyError (2026-11-22).
+                    df = df.rename_axis(_INDEX_NAME)
                     df["__date__"] = dt
                     frames.append(df)
                 except Exception as exc:
@@ -102,7 +129,7 @@ class PITFeatureStore:
             return pd.DataFrame()
 
         panel = pd.concat(frames)
-        panel = panel.reset_index().set_index(["__date__", panel.index.name or "ticker"])
+        panel = panel.reset_index().set_index(["__date__", _INDEX_NAME])
         panel.index.names = ["date", "ticker"]
         return panel
 

@@ -91,6 +91,7 @@
 | `logs/` | `investyo.log` (rotating handler) and other platform logs | `alerting._LOGS_DIR` at the repo root |
 | `ml_models/` (+ `ml_models/forecast_cache/`) | Trained `.pkl`/`.keras` model artifacts and the CNN-LSTM per-ticker forecast cache — see `docs/architecture/ml-and-reports.md` | `ml/lgbm_ranker._MODELS_DIR`, `ml/meta_labeling._MODELS_DIR`, `ml/forecast_backfill._MODELS_DIR`, `forecasting/model_persistence.MODELS_DIR` |
 | `ml_feature_cache/` | The PIT feature-engineering cache | `ml/data/store._CACHE_DIR` |
+| `ml_feature_cache_training/` | Training-panel PIT snapshots (kept apart from the daemon's) | `ml/data/store.training_cache_dir()` |
 | `universe_cache.parquet` | S&P 500 constituent cache | `universe_engine.CACHE_PATH` |
 | `api_cache/cache.db` | The general slow-changing-data SQLite cache (`cache/cache_store.py`) | `cache/cache_store._DEFAULT_DB_PATH` |
 | `robinhood_cache/` (`account_snapshot.json`, `robinhood_orders.json`, `sync_report.json`) | Daily Robinhood account/orders/sync-report JSON caches | 3 modules' own `_CACHE_PATH` under the repo-root `cache/` dir |

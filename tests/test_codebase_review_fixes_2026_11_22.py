@@ -255,3 +255,30 @@ def test_expired_cache_entry_removed_twice_does_not_raise():
     cache._store["AAPL"] = entry  # a second thread saw the same expired entry
     cache._store.pop("AAPL")
     assert cache.get("AAPL") is None  # absent: no KeyError path
+
+
+# ---------------------------------------------------------------------------
+# PIT feature store: one index name; training has its own folder
+# ---------------------------------------------------------------------------
+
+def test_pit_read_range_handles_mixed_index_names(tmp_path):
+    from ml.data.store import PITFeatureStore
+
+    store = PITFeatureStore(cache_dir=tmp_path)
+    a = pd.DataFrame({"f": [1.0]}, index=pd.Index(["AAA"], name="ticker"))
+    b = pd.DataFrame({"f": [2.0]}, index=pd.Index(["BBB"], name="Symbol"))
+    a.to_parquet(tmp_path / "features_20261101.parquet")
+    b.to_parquet(tmp_path / "features_20261102.parquet")  # legacy daemon file
+    store.write(pd.Timestamp("2026-11-03"), pd.DataFrame({"f": [3.0]}, index=pd.Index(["CCC"], name="Symbol")))
+    panel = store.read_range("2026-11-01", "2026-11-03")
+    assert list(panel.index.names) == ["date", "ticker"]
+    assert sorted(panel.index.get_level_values("ticker")) == ["AAA", "BBB", "CCC"]
+    assert pd.read_parquet(tmp_path / "features_20261103.parquet").index.name == "ticker"
+
+
+def test_training_store_never_shares_the_live_cache():
+    from ml.data.store import PITFeatureStore, training_cache_dir
+    import ml.data.store as store_mod
+
+    assert training_cache_dir() != store_mod._CACHE_DIR
+    assert PITFeatureStore.for_training()._dir == training_cache_dir()

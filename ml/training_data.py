@@ -603,7 +603,9 @@ def build_training_panel(
     if step_days > 1:
         as_of_dates = as_of_dates[::step_days]
 
-    store = PITFeatureStore()
+    # Training snapshots go to their own folder: writing into the daemon's
+    # live cache overwrote its real daily snapshots (2026-11-22).
+    store = PITFeatureStore.for_training()
 
     # ── 3. Walk each as-of date; build + persist a PIT feature frame ────────────
     paper_orders = _load_all_paper_orders()
