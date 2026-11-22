@@ -42,6 +42,16 @@ running alongside the next cycle, which is why the two findings had to be fixed 
   `DAEMON_CYCLE_THREAD_JOIN_SECONDS` (default 30) and then frees the run slot. Threads still
   running are logged and counted in `OrchestratorDaemon.status()["abandoned_threads_alive"]`
   (daemon-side only; the frozen `GET /status` contract is unchanged).
+- **Fresh warm engines after a leftover.** A leftover thread writes nothing durable, but it can
+  still mutate the shared in-memory warm engines (`EngineContext`, e.g. the MacroEngine's
+  persistent HMM detector mid-`fit()`) and the warm `DataEngine`. When the bounded join leaves
+  any thread alive, `_run_one_cycle` rebuilds both before freeing the run slot, so the next
+  cycle never reuses a half-mutated engine. If the rebuild fails, the warm engines are dropped
+  (`engines_warm: false`) and each cycle builds its own until the daemon restarts. An unmeasurable
+  thread count is treated as unknown and does not trigger a rebuild.
+- **Slot freed before the run-history write.** The final `RunRecord` is published and the run
+  slot cleared before the `pipeline_runs` SQLite write, so a locked DB cannot hold `POST /run`
+  at 409.
 
 ## Disclosed limits
 
@@ -59,4 +69,5 @@ running alongside the next cycle, which is why the two findings had to be fixed 
 
 ## Tests
 
-`tests/test_daemon_step_timeout_abandon.py`.
+`tests/test_daemon_step_timeout_abandon.py`; engine rebuild and slot ordering:
+`tests/test_daemon_runtime.py::TestReviewRound2Lifecycle`.

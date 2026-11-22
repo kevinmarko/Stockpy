@@ -428,7 +428,8 @@ class TestRunHistoryPersistence:
             completed = _poll_until(lambda: not d.is_running, timeout=3.0)
             assert completed, "run never completed within timeout"
 
-            assert len(recorded) == 1
+            # The DB write now happens just AFTER the run slot is freed.
+            assert _poll_until(lambda: len(recorded) == 1, timeout=3.0)
             assert recorded[0].run_id == result.run_id
             assert recorded[0].state == RunState.SUCCEEDED
         finally:
@@ -449,6 +450,10 @@ class TestRunHistoryPersistence:
                 result = d.trigger_run(reason="manual")
                 completed = _poll_until(lambda: not d.is_running, timeout=3.0)
                 assert completed, "run never completed within timeout"
+                # The DB write happens just AFTER the run slot is freed.
+                assert _poll_until(
+                    lambda: "failed to persist run history" in caplog.text, timeout=3.0,
+                )
 
             record = d.get_run(result.run_id)
             assert record is not None
@@ -2577,3 +2582,195 @@ class TestReviewFixesDaemonBottlenecks:
         assert d.maybe_refresh_settings(path=store) is None  # first apply failed
         d.maybe_refresh_settings(path=store)  # same file content: must retry
         assert len(calls) == 2
+
+
+class _ObservingRunHistoryStore:
+    """Hand-written stand-in for RunHistoryStore whose record_run captures
+    what the daemon looks like at the moment the durable write happens."""
+
+    def __init__(self, daemon):
+        self._daemon = daemon
+        self.observed: list[dict] = []
+
+    def record_run(self, record):
+        self.observed.append({
+            "is_running": self._daemon.is_running,
+            "published_state": self._daemon.get_run(record.run_id).state,
+            "record_state": record.state,
+        })
+
+
+class TestReviewRound2Lifecycle:
+    """2026-11-22 review, round 2: warm engines rebuilt when a cycle leaves
+    threads behind, run slot freed before the SQLite write, the unused
+    _worker_threads dict removed, and runs served before start()."""
+
+    def test_engines_rebuilt_when_threads_are_left_alive(self, monkeypatch, caplog):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            old_engines, old_data_engine = d._engines, d._data_engine
+            monkeypatch.setattr(d, "_join_cycle_threads", lambda run_id, prefix: 2)
+            with caplog.at_level("WARNING"):
+                d.trigger_run(reason="manual")
+                assert _poll_until(lambda: not d.is_running, timeout=3.0)
+            assert d._engines is not None
+            assert d._engines is not old_engines
+            assert d._data_engine is not old_data_engine
+            rebuilt = [r for r in caplog.records if "rebuilt the warm engines" in r.getMessage()]
+            assert len(rebuilt) == 1
+            assert "2 worker thread(s)" in rebuilt[0].getMessage()
+            assert d.status()["engines_warm"] is True
+        finally:
+            d.shutdown(timeout=2.0)
+
+    @pytest.mark.parametrize("alive", [0, None])
+    def test_engines_not_rebuilt_when_no_threads_or_unknown(self, monkeypatch, caplog, alive):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            old_engines, old_data_engine = d._engines, d._data_engine
+            monkeypatch.setattr(d, "_join_cycle_threads", lambda run_id, prefix: alive)
+            with caplog.at_level("WARNING"):
+                d.trigger_run(reason="manual")
+                assert _poll_until(lambda: not d.is_running, timeout=3.0)
+            assert d._engines is old_engines
+            assert d._data_engine is old_data_engine
+            assert "rebuilt the warm engines" not in caplog.text
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_rebuild_failure_drops_engines_and_still_frees_the_slot(self, monkeypatch, caplog):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            assert d._engines is not None
+
+            def _boom(cls, *, data_engine=None):
+                raise RuntimeError("engine build exploded")
+
+            monkeypatch.setattr(main_orchestrator.EngineContext, "build", classmethod(_boom))
+            monkeypatch.setattr(d, "_join_cycle_threads", lambda run_id, prefix: 1)
+            with caplog.at_level("ERROR"):
+                result = d.trigger_run(reason="manual")
+                assert _poll_until(lambda: not d.is_running, timeout=3.0)
+            assert d._engines is None
+            assert d.status()["engines_warm"] is False
+            assert d.get_run(result.run_id).state == RunState.SUCCEEDED
+            assert "rebuilding them failed" in caplog.text
+            # The slot is free: a new run is accepted, not ALREADY_RUNNING.
+            again = d.trigger_run(reason="manual")
+            assert again.outcome == TriggerOutcome.ACCEPTED
+            assert _poll_until(lambda: not d.is_running, timeout=3.0)
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_real_leftover_thread_triggers_rebuild(self, monkeypatch):
+        """End to end: a step whose thread outlives the join budget makes
+        the daemon swap in fresh warm engines for the next cycle."""
+        import asyncio
+
+        monkeypatch.setattr(settings, "DAEMON_CYCLE_THREAD_JOIN_SECONDS", 0.1, raising=False)
+        release = threading.Event()
+
+        async def _wedged_body(*_a, **_k):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(release.wait, 30), timeout=0.05)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+        monkeypatch.setattr(main_orchestrator, "_main_body", _wedged_body)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            old_engines = d._engines
+            d.trigger_run(reason="manual")
+            assert _poll_until(lambda: not d.is_running, timeout=5.0)
+            assert d._engines is not None and d._engines is not old_engines
+        finally:
+            release.set()
+            d.shutdown(timeout=2.0)
+
+    def test_run_cycle_coroutine_reports_alive_count_and_propagates_exceptions(self):
+        d = OrchestratorDaemon()
+
+        async def _raises():
+            raise ValueError("cycle bug")
+
+        report: dict = {}
+        with pytest.raises(ValueError, match="cycle bug"):
+            d._run_cycle_coroutine("run-abc", _raises(), join_report=report)
+        assert report == {"threads_left_alive": 0}
+
+    def test_join_cycle_threads_returns_none_when_unmeasurable(self, monkeypatch):
+        d = OrchestratorDaemon()
+
+        def _broken_enumerate():
+            raise RuntimeError("cannot enumerate")
+
+        monkeypatch.setattr(daemon_runtime.threading, "enumerate", _broken_enumerate)
+        assert d._join_cycle_threads("run-abc", "no-such-prefix") is None
+
+    def test_slot_released_before_the_db_write(self, monkeypatch):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            store = _ObservingRunHistoryStore(d)
+            d._run_history_store = store
+            d.trigger_run(reason="manual")
+            assert _poll_until(lambda: len(store.observed) == 1, timeout=3.0)
+            seen = store.observed[0]
+            assert seen["is_running"] is False
+            assert seen["published_state"] == RunState.SUCCEEDED == seen["record_state"]
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_worker_threads_dict_is_gone(self):
+        d = OrchestratorDaemon()
+        assert not hasattr(d, "_worker_threads")
+
+    def test_run_before_start_uses_its_own_engines(self, monkeypatch):
+        """The Control API is served before start(); a run triggered then
+        passes engines=None so _main_body builds its own."""
+        seen: dict = {}
+
+        async def _record(*_a, **kw):
+            seen.update(kw)
+
+        monkeypatch.setattr(main_orchestrator, "_main_body", _record)
+        d = OrchestratorDaemon()
+        try:
+            assert d.status()["engines_warm"] is False
+            result = d.trigger_run(reason="manual")
+            assert result.outcome == TriggerOutcome.ACCEPTED
+            assert _poll_until(lambda: not d.is_running, timeout=3.0)
+            assert seen["engines"] is None
+            assert d.get_run(result.run_id).state == RunState.SUCCEEDED
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_set_interval_before_start_does_not_start_a_second_timer(self, monkeypatch):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon(interval_seconds=3600)
+        created = []
+        real_new_timer_thread = d._new_timer_thread
+
+        def _counting_new_timer_thread():
+            thread = real_new_timer_thread()
+            created.append(thread)
+            return thread
+
+        monkeypatch.setattr(d, "_new_timer_thread", _counting_new_timer_thread)
+        try:
+            d.set_interval(3600)
+            first = d._timer_thread
+            assert first is not None
+            d.start()
+            assert d._timer_thread is first
+            assert created == [first]
+        finally:
+            d.shutdown(timeout=2.0)
