@@ -1,8 +1,8 @@
 # Daemon StrategyEvalStep spent most of each cycle on capped network fetches (2026-11)
 
-**Status:** Fixed in code 2026-11-22 (branch `daemon-review-round3-bottlenecks`). The live saving
-has not been measured yet: read the `Pipeline step 'strategy' finished in …` lines after the
-next daemon restart.
+**Status:** Fixed in #1283 (2026-11-22) and measured on the live daemon the same day (see
+[Measured after the fix](#measured-after-the-fix)). On a warm cycle the strategy step dropped from
+180–325 s to 42 s. The first cycle after a restart is still slow (208 s).
 
 ## Symptom
 The live daemon log (36 symbols, hourly) showed cycles of **4.5–9 min**. `StrategyEvalStep`
@@ -53,3 +53,35 @@ Two smaller items:
   dashboard column.
 - **Edge Ratio** is NaN at scoring, so `edge_garch`'s ±15 edge half never fires. That needs its
   own plan and PR.
+
+## Measured after the fix
+The stack was restarted on #1283 + #1284, then two manual cycles ran 30 s apart on Sunday
+2026-11-22, with the market closed and 36 symbols. The numbers come from the
+`Pipeline step '…' finished in …` lines in `~/.stockpy_local/logs/investyo.log`.
+
+| Step | Before (11-21 log) | Cold (first cycle after restart) | Warm (second cycle) |
+|------|--------------------|----------------------------------|---------------------|
+| data | 87–131 s | 104 s | 1.7 s |
+| forecasting | 54–168 s | 50 s | 31 s |
+| **strategy** | **183–324 s** | **208 s** | **42 s** |
+| run_pipeline | 270–556 s | 301 s | 76 s |
+| advisory `'execution'` | 15–22 s | 15 s | 1.9 s |
+
+How to read these numbers:
+- **The cold cycle is the worst case.** The new caches are in memory, so a restart empties them.
+  Its 208 s split into:
+  - sentiment ingest: 60 s, its full budget. The Yahoo RSS cooldown opened after 3 HTTP 429s, and
+    GDELT spent about 40 s on retries for the first symbol before its cooldown opened;
+  - NewsCatalyst: 43 s, of which 13 s was the first-cycle FinBERT model load;
+  - FMP `grades-summary`: about 24 s;
+  - Wikipedia attention: about 74 s. The retry skip and the cooldown both fired, but the step
+    still ran past its 60 s cap.
+- **The warm cycle ran while the Yahoo RSS and Wikipedia cooldowns from the cold cycle were still
+  open**, so those sources were skipped, not fetched. An hourly cycle normally starts after the
+  cooldowns have expired, so expect it to land between the two columns.
+
+Still open from this measurement:
+- FMP `grades-summary` returns HTTP 404 for every symbol on this plan, and it is asked once per
+  symbol, one after another (about 24 s on a cold cycle). It is a candidate for the same
+  skip-after-repeated-failures treatment as the other sources.
+- The Wikipedia attention fetch can still overrun its 60 s cap by about 15 s.
