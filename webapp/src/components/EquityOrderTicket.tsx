@@ -1,10 +1,18 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Toggle } from './Toggle';
 import { theme, alpha } from '../theme';
 import { fmtUsd } from '../format';
 import { api } from '../api/client';
 import { Modal } from './Modal';
 import { loadUniverse } from './universeCache';
+
+function newClientOrderId(): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  return `qt_${rand.slice(0, 24)}`;
+}
 
 interface Props {
   symbol: string;
@@ -38,6 +46,13 @@ export const EquityOrderTicket: React.FC<Props> = ({
 
   const [isLive, setIsLive] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Idempotency key for the order being placed: reused when the same ticket
+  // is resubmitted after a failed/timed-out request (the backend fills a
+  // FILLED client_order_id only once), reset whenever the order changes.
+  const orderIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    orderIdRef.current = null;
+  }, [symbol, stockAction, sizingMode, dollarAmount, quantity, orderType, limitPrice, isLive]);
   const [submitted, setSubmitted] = useState(false);
   const [showLiveModal, setShowLiveModal] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -132,6 +147,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
         order_type: orderType,
         limit_price: orderType === 'limit' ? limitPrice : undefined,
         isLive,
+        client_order_id: (orderIdRef.current ??= newClientOrderId()),
       });
       console.log(`[Order Execution] ${isLive ? 'LIVE' : 'PAPER'} for ${symbol}:`, res);
       ok = res.ok;
@@ -143,6 +159,7 @@ export const EquityOrderTicket: React.FC<Props> = ({
 
     setIsSubmitting(false);
     if (ok) {
+      orderIdRef.current = null; // next order gets a fresh key
       setSubmitted(true);
       // Refresh available cash
       api.getPaperBrokerAccount().then(acc => acc && setAvailableCash(acc.cash)).catch(() => {});

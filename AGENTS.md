@@ -348,6 +348,22 @@ Each rule is short; the pointer names where the detail or the enforcing test liv
   removed (2026-09-30 / 2026-09). If neither source has the data, disclose the gap
   rather than build around a third provider.
 
+### Performance and concurrency
+When writing or reviewing code, run the checklist in `docs/BUG_HUNTING_PROCESS.md` §4.E. Each rule
+below comes from a defect found on 2026-11-22.
+- **Per-symbol loops do per-symbol work only.** Hoist anything that is the same for every symbol (a
+  full-table read, a fixed-seed bootstrap, a refit the pipeline already did) to once per cycle
+  (`sizing.kelly.sizing_cycle_cache`). Build cache-owning providers and stores once, not per call.
+- **No blocking I/O in `async def`.** Sync DB, HTTP, SMTP and file I/O and CPU-bound fits go
+  through `asyncio.to_thread`. A server-supplied wait (`Retry-After`) is capped.
+- **Shared state is thread-safe.** Lazy init on a shared object is locked; process-global
+  save/restore (socket default timeout, RNG seeds) is re-entrant; cache expiry uses
+  `pop(key, None)`.
+- **NaN never passes a clamp.** `max(lo, min(hi, nan))` is `hi`: check finiteness first.
+- **Orders are idempotent where they're stored.** A FILLED `client_order_id` is a no-op in the
+  store. Dedup registers only orders the broker accepted, and a limit price bounds a fill, never
+  sets it.
+
 ### Settings, credentials and storage
 - **Read config via `settings.X`, never `os.environ`/`os.getenv`.** pydantic-settings loads `.env`
   into `Settings` only, not into the process environment, so an `os.environ` read silently sees

@@ -380,7 +380,8 @@ class TestEmailChannel:
         sent: list[dict] = []
 
         class MockSMTP:
-            def __init__(self, host, port): pass
+            def __init__(self, host, port, timeout=None):
+                assert timeout is not None, "SMTP must be given a timeout"
             def __enter__(self): return self
             def __exit__(self, *a): pass
             def starttls(self, context=None): pass
@@ -409,7 +410,8 @@ class TestEmailChannel:
         sent_subjects: list[str] = []
 
         class MockSMTP:
-            def __init__(self, host, port): pass
+            def __init__(self, host, port, timeout=None):
+                assert timeout is not None, "SMTP must be given a timeout"
             def __enter__(self): return self
             def __exit__(self, *a): pass
             def starttls(self, context=None): pass

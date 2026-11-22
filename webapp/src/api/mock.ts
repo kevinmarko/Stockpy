@@ -13869,10 +13869,9 @@ function applyMockStockFill(params: {
   ensureMockPaperAccountSeeded();
 
   const orderSymbol = params.symbol.trim().toUpperCase();
-  const fillPrice =
-    params.limitPrice && params.limitPrice > 0
-      ? params.limitPrice
-      : mockStockQuotePrice(orderSymbol);
+  // Mirrors pilots/paper_equity_order.py: always fill at the quote; a limit
+  // is fill-or-reject at that quote and is never itself the fill price.
+  const fillPrice = mockStockQuotePrice(orderSymbol);
 
   if (!fillPrice || fillPrice <= 0) {
     return {
@@ -13880,6 +13879,20 @@ function applyMockStockFill(params: {
       order_id: null,
       message: `No live quote available for ${orderSymbol}; order rejected rather than filled at a fabricated price.`,
     };
+  }
+
+  if (params.limitPrice && params.limitPrice > 0) {
+    const limit = params.limitPrice;
+    const marketable = params.side === "BUY" ? fillPrice <= limit : fillPrice >= limit;
+    if (!marketable) {
+      return {
+        ok: false,
+        order_id: null,
+        message:
+          "Limit " + params.side + " at $" + limit.toFixed(2) + " not marketable: " + orderSymbol +
+          " quote is $" + fillPrice.toFixed(2) + ". Paper limit orders are fill-or-reject at the live quote.",
+      };
+    }
   }
 
   let qty: number;

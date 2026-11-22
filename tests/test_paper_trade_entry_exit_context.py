@@ -259,7 +259,7 @@ def test_order_manager_same_coid_with_or_without_context_and_dedupes(tmp_path):
     assert plain.client_order_id == with_ctx.client_order_id
     assert plain.client_order_id == make_client_order_id("main_pipeline", "AAPL", "buy", 12.5, timestamp=ts)
     assert len(broker.submitted) == 1  # the context-only difference is deduped
-    assert res2.broker_order_id is None
+    assert res2.broker_order_id == "b"  # the duplicate returns the original broker result
 
 
 # =============================================================================

@@ -2915,10 +2915,26 @@ def _publish_dynamic_signal_weights(
         telemetry.warning("Signal score panel write failed (non-fatal): %s", exc)
 
 
+def _in_sizing_cycle_cache(fn):
+    """Run ``fn`` inside ``sizing.kelly.sizing_cycle_cache()``: one closed-trades
+    read (and one Kelly bootstrap) per cycle instead of one per symbol
+    (codebase review 2026-11-22)."""
+    import functools
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        from sizing.kelly import sizing_cycle_cache
+        with sizing_cycle_cache():
+            return fn(*args, **kwargs)
+
+    return _wrapped
+
+
 class StrategyEvalStep(PipelineStep):
     """Evaluates strategy and overlaying advisory logic."""
     name = "strategy"
     
+    @_in_sizing_cycle_cache
     def run(self, ctx: RunContext) -> None:
         """Evaluate the strategy and apply the holding-aware advisory overlay."""
         from main_orchestrator import StrategyEngine, EvaluationEngine, MarketBarDTO, FundamentalDataDTO, global_registry, SignalContext, DualMomentumAllocator
@@ -4045,12 +4061,15 @@ class AdvisoryOverlayStep(PipelineStep):
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
 
+        from sizing.kelly import sizing_cycle_cache
+
         workers = max(1, max_workers)
-        if workers == 1 or len(symbols) <= 1:
-            results_by_symbol = {sym: _eval_one(sym) for sym in symbols}
-        else:
-            with ThreadPoolExecutor(max_workers=min(workers, len(symbols))) as pool:
-                results_by_symbol = dict(zip(symbols, pool.map(_eval_one, symbols)))
+        with sizing_cycle_cache():  # one closed-trades read for the whole universe
+            if workers == 1 or len(symbols) <= 1:
+                results_by_symbol = {sym: _eval_one(sym) for sym in symbols}
+            else:
+                with ThreadPoolExecutor(max_workers=min(workers, len(symbols))) as pool:
+                    results_by_symbol = dict(zip(symbols, pool.map(_eval_one, symbols)))
 
         # Assemble in universe order so the recommendations (and so the queue
         # source) are deterministic regardless of worker completion order.

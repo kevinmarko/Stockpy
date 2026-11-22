@@ -6085,6 +6085,9 @@ class EquityOrderRequestModel(BaseModel):
     order_type: Optional[str] = "market"
     limit_price: Optional[float] = None
     isLive: bool = False
+    # Idempotency key: a retried / double-tapped ticket with the same id fills
+    # once (PaperAccountStore.apply_fill no-ops on an already-FILLED id).
+    client_order_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class RollOrderRequest(BaseModel):
@@ -6180,6 +6183,7 @@ def post_paper_broker_equity_order(body: EquityOrderRequestModel) -> Dict[str, A
         order_type=body.order_type or "market",
         limit_price=body.limit_price,
         is_live=body.isLive,
+        client_order_id=body.client_order_id,
     )
 
 

@@ -4479,6 +4479,8 @@ export interface EquityOrderRequest {
   order_type?: 'market' | 'limit';
   limit_price?: number;
   isLive?: boolean;
+  /** Idempotency key: a repeat of an already-filled id fills once. */
+  client_order_id?: string;
 }
 
 export interface EquityOrderResult {

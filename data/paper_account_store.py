@@ -1349,6 +1349,12 @@ class PaperAccountStore:
             acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
             if not acc:
                 return False
+            # Idempotency: a client_order_id that already FILLED is a no-op
+            # (a retried cycle, a restarted daemon, or a double-tapped ticket
+            # must not debit cash twice). Checked under the account lock.
+            if self._already_filled(session, client_order_id):
+                logger.info("Paper fill %s already applied; skipping duplicate.", client_order_id)
+                return True
 
             now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -1581,6 +1587,12 @@ class PaperAccountStore:
             acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
             if not acc:
                 return False
+            # Idempotency: a client_order_id that already FILLED is a no-op
+            # (a retried cycle, a restarted daemon, or a double-tapped ticket
+            # must not debit cash twice). Checked under the account lock.
+            if self._already_filled(session, client_order_id):
+                logger.info("Paper fill %s already applied; skipping duplicate.", client_order_id)
+                return True
 
             # Validate all legs have a positive fill_price before processing
             for leg in legs:
@@ -1833,6 +1845,12 @@ class PaperAccountStore:
             acc = session.query(PaperAccount).filter_by(id=1).with_for_update().first()
             if not acc:
                 return False
+            # Idempotency: a client_order_id that already FILLED is a no-op
+            # (a retried cycle, a restarted daemon, or a double-tapped ticket
+            # must not debit cash twice). Checked under the account lock.
+            if self._already_filled(session, client_order_id):
+                logger.info("Paper fill %s already applied; skipping duplicate.", client_order_id)
+                return True
 
             # Validate all legs have a positive price before processing
             for leg in all_legs:
@@ -2097,6 +2115,14 @@ class PaperAccountStore:
 
             session.delete(src)
             return True
+
+    @staticmethod
+    def _already_filled(session, client_order_id) -> bool:
+        """True when ``client_order_id`` already has a FILLED paper_orders row."""
+        if not client_order_id:
+            return False
+        po = session.query(PaperOrder).filter_by(client_order_id=client_order_id).first()
+        return po is not None and str(getattr(po.status, "value", po.status)) == OrderStatus.FILLED.value
 
     def _insert_order(self, session, client_order_id, symbol, side, qty, filled_qty, fill_price, status, target_qty=None, strategy_id=None, pilot_id=None, experiment_arm=None, leg_group_id=None, order_kind=None):
         # We use a derived broker_order_id

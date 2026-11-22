@@ -172,6 +172,11 @@ class GarchVolatilityEstimator:
                     cumulative_variance = float(np.sum(variance_path[:h]))
                     effective_daily_variance = cumulative_variance / h
                     annualized_vol = (np.sqrt(effective_daily_variance) * np.sqrt(252)) / 100.0
+                    # max(0.02, min(3.0, nan)) is 3.0 (every NaN comparison is
+                    # False), so a NaN path would read as a measured 300% vol.
+                    # Treat it as a failed fit and use the historical fallback.
+                    if not np.isfinite(annualized_vol):
+                        raise ValueError(f"non-finite GARCH variance at horizon {h}")
                     # Sanity bound the forecast to realistic levels (e.g. between 2% and 300%)
                     term_structure[h] = float(max(0.02, min(3.0, annualized_vol)))
                 return term_structure
@@ -185,5 +190,9 @@ class GarchVolatilityEstimator:
         # flatly to every horizon (no fitted model -> no term structure).
         daily_vol = returns.tail(20).std()
         annualized_vol = daily_vol * np.sqrt(252)
+        if not np.isfinite(annualized_vol):
+            # Unmeasurable (e.g. non-finite closes): None, never the 3.0 the
+            # clamp below would turn a NaN into (CONSTRAINT #4).
+            return None
         bounded = float(max(0.02, min(3.0, annualized_vol)))
         return {h: bounded for h in horizons}

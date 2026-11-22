@@ -24,7 +24,7 @@ Covers:
     verbatim; Forecast_30_Is_Fallback is threaded through ONLY when it's an
     actual bool (a NaN/missing cell degrades to None, never a fabricated
     True/False -- CONSTRAINT #4).
-  * settings default: ADVISORY_REUSE_PIPELINE_COMPUTE is False out of the box.
+  * settings default: ADVISORY_REUSE_PIPELINE_COMPUTE is True out of the box (2026-11-22).
 """
 
 from __future__ import annotations
@@ -184,7 +184,7 @@ class TestEvaluateRejectsNonPositivePrecomputedValues:
 
 
 class TestSettingsDefault:
-    def test_advisory_reuse_pipeline_compute_defaults_false(self):
+    def test_advisory_reuse_pipeline_compute_defaults_true(self):
         """Checked against the field's own coded default, not a freshly
         constructed ``Settings()`` -- the latter still reads a real,
         operator-populated ``.env`` (and any real os.environ this process's
@@ -192,4 +192,4 @@ class TestSettingsDefault:
         ``load_dotenv()``), so it is not a reliable stand-in for "the
         project default" on a machine with its own ``.env``."""
         from settings import Settings
-        assert Settings.model_fields["ADVISORY_REUSE_PIPELINE_COMPUTE"].default is False
+        assert Settings.model_fields["ADVISORY_REUSE_PIPELINE_COMPUTE"].default is True

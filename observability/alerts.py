@@ -520,6 +520,9 @@ def _send_slack(
         raise
 
 
+_SMTP_TIMEOUT_SECONDS = 10.0
+
+
 def _send_email(
     level: AlertLevel, message: str, extra: Optional[dict[str, Any]]
 ) -> None:
@@ -561,7 +564,9 @@ def _send_email(
     msg["To"] = ", ".join(recipients)
 
     ctx = ssl.create_default_context()
-    with smtplib.SMTP(host, settings.ALERT_SMTP_PORT) as smtp:
+    # timeout: CLAUDE.md "every external call has a timeout" -- a black-holed
+    # relay otherwise hangs connect/send for the OS TCP timeout.
+    with smtplib.SMTP(host, settings.ALERT_SMTP_PORT, timeout=_SMTP_TIMEOUT_SECONDS) as smtp:
         smtp.starttls(context=ctx)
         if settings.ALERT_SMTP_USER and settings.ALERT_SMTP_PASSWORD:
             smtp.login(settings.ALERT_SMTP_USER, settings.ALERT_SMTP_PASSWORD)

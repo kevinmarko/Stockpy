@@ -79,6 +79,15 @@ from settings import settings
 
 logger = logging.getLogger(__name__)
 
+# Results that mean the broker took the order. Only these register a coid as
+# submitted; REJECTED / ERROR / CANCELED stay retryable.
+_REGISTERED_STATUSES = frozenset({
+    OrderStatus.PENDING,
+    OrderStatus.ACCEPTED,
+    OrderStatus.PARTIALLY_FILLED,
+    OrderStatus.FILLED,
+})
+
 
 # ---------------------------------------------------------------------------
 # Deterministic order-id generation
@@ -204,6 +213,11 @@ class OrderManager:
         # Set of client_order_ids already submitted this process lifetime.
         # Prevents a double-call bug even when the broker's dedup window expires.
         self._submitted: set[str] = set()
+        # The broker's result for each registered coid, returned as-is on a
+        # duplicate call (never a synthetic ACCEPTED). Only orders the broker
+        # actually took are registered: a REJECTED or ERROR result stays
+        # retryable, so a stale-quote reject never blocks its own retry.
+        self._submitted_results: dict[str, OrderResult] = {}
         # Per-client_order_id lock making the "check _submitted, then submit,
         # then register in _submitted" sequence atomic across concurrent
         # asyncio callers. Without this, two concurrent calls for the SAME
@@ -314,6 +328,9 @@ class OrderManager:
                     "Idempotency: client_order_id %s already submitted; skipping duplicate.",
                     coid,
                 )
+                cached = self._submitted_results.get(coid)
+                if cached is not None:
+                    return cached
                 return OrderResult(
                     client_order_id=coid,
                     broker_order_id=None,
@@ -341,8 +358,9 @@ class OrderManager:
 
             result = await self._submit_with_retry(intent)
 
-            if result.status != OrderStatus.ERROR:
+            if result.status in _REGISTERED_STATUSES:
                 self._submitted.add(coid)
+                self._submitted_results[coid] = result
                 logger.info(
                     "Order accepted: %s %s x %.4f | coid=%s broker_id=%s",
                     intent.side.value,
@@ -353,7 +371,8 @@ class OrderManager:
                 )
             else:
                 logger.error(
-                    "Order FAILED after retries: %s %s x %.4f | coid=%s | %s",
+                    "Order not accepted (%s): %s %s x %.4f | coid=%s | %s",
+                    getattr(result.status, "value", result.status),
                     intent.side.value,
                     intent.symbol,
                     intent.qty,
@@ -391,7 +410,8 @@ class OrderManager:
             # Build internal active-position map from TransactionsStore.
             # Each open trade (no exit_ts) contributes qty by symbol.
             try:
-                open_df = transactions_store.open_trades_df()
+                # Sync pandas read_sql: off the event loop (codebase review 2026-11-22).
+                open_df = await asyncio.to_thread(transactions_store.open_trades_df)
                 internal_map: dict[str, float] = {}
                 if not open_df.empty:
                     # shares column; group by symbol
@@ -564,7 +584,10 @@ class OrderManager:
         try:
             from observability.alerts import send_alert as _multichannel_alert
 
-            _multichannel_alert(
+            # Sync webhook/SMTP I/O: run off the event loop so a dead relay
+            # cannot stall order submission (codebase review 2026-11-22).
+            await asyncio.to_thread(
+                _multichannel_alert,
                 "CRITICAL",
                 message,
                 extra={
@@ -601,7 +624,7 @@ class OrderManager:
             # Bandit B310: `self._alert_url` is settings.ALERT_WEBHOOK_URL,
             # an operator-set config value (see __init__ above), never raw
             # external input.
-            urllib.request.urlopen(req, timeout=5)  # nosec B310
+            await asyncio.to_thread(urllib.request.urlopen, req, timeout=5)  # nosec B310
             logger.info("Drift alert sent to webhook.")
         except Exception as exc:
             logger.warning("Failed to send drift alert: %s", exc)
