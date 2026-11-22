@@ -20,10 +20,13 @@ This process always hosts the Control API (``api/control_api.py``) on
 ``settings.PILOTS_API_ENABLED`` is ``True`` (default ``False`` — the Pilots
 API otherwise remains an independently-launched standalone service, as
 documented in ``api/pilots_api.py`` and ``CLAUDE.md``). Both services are
-127.0.0.1-bound only and share this process's lifecycle (started after
-``daemon.start()``, stopped during teardown) but not each other's failure
-modes — a Pilots API startup failure is logged and swallowed, never aborting
-the orchestrator daemon itself.
+127.0.0.1-bound only and share this process's lifecycle (started BEFORE
+``daemon.start()`` so the ports are open while the warm engines build,
+stopped during teardown) but not each other's failure modes — a Pilots API
+startup failure is logged and swallowed, never aborting the orchestrator
+daemon itself. The Control API is not optional: if it cannot bind,
+``run_forever`` tears down and returns exit code 1 without writing a
+"running" discovery file.
 
 SIGTERM hardening
 ------------------
@@ -53,7 +56,6 @@ blocking primitive differs.
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import signal
@@ -66,6 +68,7 @@ from typing import Optional
 import uvicorn
 
 import runtime_flags
+from reporting.atomic_write import atomic_write_json
 
 # ---------------------------------------------------------------------------
 # .env loading convention (mirrors main_orchestrator.py's async main() /
@@ -102,6 +105,11 @@ _SHUTDOWN_API_JOIN_SECONDS = 5.0
 # most, one validated re-apply -- no network I/O) is still in flight the
 # instant shutdown begins.
 _SHUTDOWN_REFRESHER_JOIN_SECONDS = 2.0
+
+# How long, after daemon.start() returns, run_forever waits for the API
+# server(s) to report `started`. The servers are started BEFORE
+# daemon.start(), so they also get the whole warm-engine build to bind.
+_API_READY_TIMEOUT_SECONDS = 5.0
 
 
 def _write_daemon_file(
@@ -163,11 +171,11 @@ def _write_daemon_file(
     should only pass a port once its server has actually started listening
     — see ``run_forever``'s call site for the ordering rationale.
 
-    Uses the same atomic write-then-rename idiom as
-    ``execution/kill_switch.py``'s ``GlobalKillSwitch.activate()`` and
-    ``main_orchestrator.py``'s ``dead_letter.json`` write: write to a
-    ``.tmp`` sibling path, then ``Path.replace()`` it into place, so a
-    concurrent reader never observes a half-written file.
+    Written via ``reporting.atomic_write.atomic_write_json`` (temp file +
+    ``os.replace``) so a concurrent reader never observes a half-written
+    file; its temp name carries the pid and thread id, so two daemons (or a
+    startup and a terminal write) sharing ``OUTPUT_DIR`` never collide on one
+    fixed ``daemon.tmp``.
 
     This is a discovery convenience only, not load-bearing correctness —
     any failure (permissions, disk full, etc.) is logged as a warning and
@@ -186,9 +194,7 @@ def _write_daemon_file(
             "pilots_api_port": pilots_api_port,
         }
         final_path = output_dir / "daemon.json"
-        tmp_path = final_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        tmp_path.replace(final_path)
+        atomic_write_json(final_path, payload)
         logger.info("Wrote daemon discovery file: %s (state=%s)", final_path, payload["state"])
     except Exception as exc:  # noqa: BLE001 - discovery file is best-effort only
         logger.warning("Failed to write daemon discovery file: %s", exc)
@@ -240,16 +246,24 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
         interval_seconds, dry_run, strict,
     )
 
+    # Constructed here but NOT started yet: daemon.start() builds the warm
+    # DataEngine + EngineContext (heavy imports, seconds of work), and the
+    # API ports must already be open while it does -- otherwise every restart
+    # leaves them closed long enough for shared/orchestrator_runner.py's
+    # launch_orchestrator to fall back to a parallel subprocess cycle and for
+    # the webapp to look offline. A request served before start() finishes is
+    # safe: status() reports engines_warm=False, and a run triggered then
+    # passes engines=None to main_orchestrator._main_body, which builds its
+    # own for that cycle.
     daemon = OrchestratorDaemon(interval_seconds=interval_seconds, dry_run=dry_run, strict=strict)
-    daemon.start()
 
     from settings import settings
 
     # Deferred import (mirrors the OrchestratorDaemon import above): host the
     # Control API (api/control_api.py) inside this process so external
     # callers can query run status / trigger a cycle over HTTP without a
-    # second process. `set_daemon` wires the just-started daemon instance
-    # into that module's registry.
+    # second process. `set_daemon` wires the daemon instance into that
+    # module's registry.
     from api.control_api import app as control_api_app, set_daemon as set_control_api_daemon
 
     set_control_api_daemon(daemon)
@@ -303,94 +317,12 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
             pilots_api_server = None
             pilots_api_thread = None
 
-    # Bounded poll for the API server(s) to report ready (uvicorn.Server
-    # exposes a `started` flag) before writing the discovery file -- a
-    # discovery file pointing at a not-yet-bound port is worse than no file
-    # at all. Bounded to avoid ever blocking daemon startup indefinitely if a
-    # server fails to come up; falls through and writes the file anyway
-    # after the deadline so discovery isn't silently lost on a slow-starting
-    # server. One shared deadline covers both servers so enabling the
-    # optional Pilots API never doubles the worst-case startup delay.
-    _servers_to_await = [("Control API", api_server)]
-    if pilots_api_server is not None:
-        _servers_to_await.append(("Pilots API", pilots_api_server))
-    _api_ready_deadline = time.monotonic() + 5.0
-    while (
-        any(not getattr(srv, "started", False) for _, srv in _servers_to_await)
-        and time.monotonic() < _api_ready_deadline
-    ):
-        time.sleep(0.05)
-    for _name, _srv in _servers_to_await:
-        if not getattr(_srv, "started", False):
-            logger.warning(
-                "%s did not report 'started' within 5s; writing discovery "
-                "file anyway (port may not be bound yet).", _name,
-            )
-
-    # Captured once so the terminal write (in _teardown, below) can echo the
-    # REAL startup time rather than re-stamping "now" at the moment the
-    # daemon is shutting down -- see _write_daemon_file's docstring for why
-    # that distinction matters (CONSTRAINT #4).
-    _daemon_started_at = datetime.now(timezone.utc).isoformat()
-    _write_daemon_file(
-        daemon, settings.OUTPUT_DIR,
-        port=settings.ORCHESTRATOR_API_PORT,
-        pilots_api_port=pilots_api_port,
-        started_at=_daemon_started_at,
-    )
-
-    # Optional fourth service: cross-process settings hot-reload
-    # (settings.RUNTIME_FLAGS_REFRESH_ENABLED, default True -- a store
-    # write from THIS process's own in-process Pilots API, if hosted here
-    # via PILOTS_API_ENABLED, already applies immediately via
-    # runtime_flags_writer's own re-apply; this thread exists for a write
-    # served by a DIFFERENT process, e.g. the far more common standalone
-    # pilots_api.py deployment). Started here -- after daemon.start() and
-    # after the discovery file write, same as the API server threads above
-    # -- and, like them, inherits the SIGTERM/SIGINT-blocked mask already
-    # set at the top of this function; it does no signal handling of its
-    # own, but a thread spawned before the mask was set would still be a
-    # thread the kernel could deliver a raw signal to.
+    # State _teardown() reads. Initialised before anything can fail, so an
+    # aborted startup can call _teardown() safely: no refresher yet, and no
+    # startup discovery file to close out.
     _refresher_thread: Optional[threading.Thread] = None
     _refresher_stop_event = threading.Event()
-    if settings.RUNTIME_FLAGS_REFRESH_ENABLED:
-        def _refresh_loop() -> None:
-            # Re-read the interval INSIDE the loop, every iteration, rather
-            # than hoisting it into a local before the `while` -- so a
-            # change to RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS ITSELF (via
-            # this same refresher, on some earlier tick) actually changes
-            # this loop's own cadence starting next tick, rather than being
-            # silently inert until a restart the same way a captured-at-
-            # thread-start value would be. wait() returns True only when the
-            # event was set (shutdown requested) -- False on a plain
-            # timeout, which is the normal "time for another tick" case.
-            # Using the event as the sleep primitive (rather than
-            # time.sleep()) means _teardown() gets an immediate, responsive
-            # stop instead of waiting out up to one full interval.
-            while not _refresher_stop_event.wait(timeout=settings.RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS):
-                try:
-                    daemon.maybe_refresh_settings()  # never raises -- see its own docstring
-                except Exception as exc:  # noqa: BLE001 - belt-and-suspenders
-                    # maybe_refresh_settings() already guarantees it never
-                    # raises (CONSTRAINT #6) -- this catch exists so that
-                    # guarantee changing out from under this loop in the
-                    # future degrades to "one skipped tick, logged," not "the
-                    # refresher thread silently dies for the rest of the
-                    # process's life," matching how the OPTIONAL Pilots API
-                    # startup above is guarded against its own dependency.
-                    logger.warning(
-                        "Settings refresher tick failed unexpectedly (%s); "
-                        "will retry next interval.", exc, exc_info=True,
-                    )
-
-        _refresher_thread = threading.Thread(
-            target=_refresh_loop, daemon=True, name="OrchestratorDaemon-settings-refresher",
-        )
-        _refresher_thread.start()
-        logger.info(
-            "Cross-process settings refresh enabled: checking %s every %ds.",
-            runtime_flags.store_path(), settings.RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS,
-        )
+    _daemon_started_at: Optional[str] = None
 
     _torn_down = False
 
@@ -478,6 +410,11 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
         # can never reach this line at all -- that case is why
         # pilots.run_status.read_daemon_json() also probes pid liveness
         # directly rather than trusting this file's state alone.
+        # Skipped when startup was aborted before the startup write: there
+        # is no "running" record to close, and a terminal record would need
+        # a started_at that never happened (CONSTRAINT #4).
+        if _daemon_started_at is None:
+            return
         try:
             _write_daemon_file(
                 daemon, settings.OUTPUT_DIR,
@@ -489,6 +426,133 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
             )
         except Exception as exc:  # noqa: BLE001
             logger.error("Error writing terminal daemon discovery file: %s", exc)
+
+    def _abort_startup(reason: str) -> int:
+        """Startup failed in a way that leaves no usable daemon: say so,
+        tear everything down (idempotent), restore the signal mask exactly
+        as the normal-return ``finally`` below does, and return exit code 1.
+        No "running" discovery file is written for this process."""
+        logger.critical("Orchestrator daemon startup aborted: %s", reason)
+        _teardown()
+        try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+        except Exception as exc:  # noqa: BLE001 - restoring the mask must never mask the real error
+            logger.error("Error restoring SIGTERM/SIGINT signal mask: %s", exc)
+        return 1
+
+    try:
+        daemon.start()
+    except Exception as exc:  # noqa: BLE001 - reported, then a clean exit code
+        logger.critical("OrchestratorDaemon.start() failed", exc_info=True)
+        return _abort_startup(f"daemon.start() failed: {exc}")
+
+    # Bounded poll for the API server(s) to report ready (uvicorn.Server
+    # exposes a `started` flag) before writing the discovery file -- a
+    # discovery file pointing at a not-yet-bound port is worse than no file
+    # at all. The servers were started before daemon.start(), so they have
+    # had the whole engine build to come up already. One shared deadline
+    # covers both servers so the optional Pilots API never doubles the
+    # worst-case startup delay; a server whose thread has already died (a
+    # bind failure makes uvicorn call sys.exit(1) inside its thread, so
+    # `started` never becomes True) stops being waited on immediately.
+    _servers_to_await = [("Control API", api_server, api_thread)]
+    if pilots_api_server is not None:
+        _servers_to_await.append(("Pilots API", pilots_api_server, pilots_api_thread))
+
+    def _still_coming_up() -> bool:
+        return any(
+            not getattr(srv, "started", False) and th.is_alive()
+            for _, srv, th in _servers_to_await
+        )
+
+    _api_ready_deadline = time.monotonic() + _API_READY_TIMEOUT_SECONDS
+    while _still_coming_up() and time.monotonic() < _api_ready_deadline:
+        time.sleep(0.05)
+
+    # Fail closed on the Control API: it is the daemon's only command surface
+    # (POST /run, GET /status), so a daemon that could not serve it would run
+    # headless on its interval timer while daemon.json advertised a dead
+    # port. Decision: fail when its thread is dead, or when it is still not
+    # `started` at the deadline (a server that never bound within the engine
+    # build plus _API_READY_TIMEOUT_SECONDS is treated as failed, not slow).
+    # A server that came up late but before the deadline passes.
+    _api_alive = api_thread.is_alive()
+    _api_started = bool(getattr(api_server, "started", False))
+    if not _api_alive or not _api_started:
+        return _abort_startup(
+            f"the Control API did not start on 127.0.0.1:{settings.ORCHESTRATOR_API_PORT} "
+            f"(thread alive={_api_alive}, started={_api_started}); is the port already in use?"
+        )
+    if pilots_api_server is not None and not getattr(pilots_api_server, "started", False):
+        # Optional service: warn only, never abort the daemon.
+        logger.warning(
+            "Pilots API did not report 'started' within %.0fs (thread alive=%s); "
+            "writing the discovery file anyway (its port may not be bound).",
+            _API_READY_TIMEOUT_SECONDS, pilots_api_thread.is_alive(),
+        )
+
+    # Captured once so the terminal write (in _teardown, above) can echo the
+    # REAL startup time rather than re-stamping "now" at the moment the
+    # daemon is shutting down -- see _write_daemon_file's docstring for why
+    # that distinction matters (CONSTRAINT #4).
+    _daemon_started_at = datetime.now(timezone.utc).isoformat()
+    _write_daemon_file(
+        daemon, settings.OUTPUT_DIR,
+        port=settings.ORCHESTRATOR_API_PORT,
+        pilots_api_port=pilots_api_port,
+        started_at=_daemon_started_at,
+    )
+
+    # Optional fourth service: cross-process settings hot-reload
+    # (settings.RUNTIME_FLAGS_REFRESH_ENABLED, default True -- a store
+    # write from THIS process's own in-process Pilots API, if hosted here
+    # via PILOTS_API_ENABLED, already applies immediately via
+    # runtime_flags_writer's own re-apply; this thread exists for a write
+    # served by a DIFFERENT process, e.g. the far more common standalone
+    # pilots_api.py deployment). Started here -- after daemon.start() and
+    # after the discovery file write -- and, like the API server threads,
+    # inherits the SIGTERM/SIGINT-blocked mask already
+    # set at the top of this function; it does no signal handling of its
+    # own, but a thread spawned before the mask was set would still be a
+    # thread the kernel could deliver a raw signal to.
+    if settings.RUNTIME_FLAGS_REFRESH_ENABLED:
+        def _refresh_loop() -> None:
+            # Re-read the interval INSIDE the loop, every iteration, rather
+            # than hoisting it into a local before the `while` -- so a
+            # change to RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS ITSELF (via
+            # this same refresher, on some earlier tick) actually changes
+            # this loop's own cadence starting next tick, rather than being
+            # silently inert until a restart the same way a captured-at-
+            # thread-start value would be. wait() returns True only when the
+            # event was set (shutdown requested) -- False on a plain
+            # timeout, which is the normal "time for another tick" case.
+            # Using the event as the sleep primitive (rather than
+            # time.sleep()) means _teardown() gets an immediate, responsive
+            # stop instead of waiting out up to one full interval.
+            while not _refresher_stop_event.wait(timeout=settings.RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS):
+                try:
+                    daemon.maybe_refresh_settings()  # never raises -- see its own docstring
+                except Exception as exc:  # noqa: BLE001 - belt-and-suspenders
+                    # maybe_refresh_settings() already guarantees it never
+                    # raises (CONSTRAINT #6) -- this catch exists so that
+                    # guarantee changing out from under this loop in the
+                    # future degrades to "one skipped tick, logged," not "the
+                    # refresher thread silently dies for the rest of the
+                    # process's life," matching how the OPTIONAL Pilots API
+                    # startup above is guarded against its own dependency.
+                    logger.warning(
+                        "Settings refresher tick failed unexpectedly (%s); "
+                        "will retry next interval.", exc, exc_info=True,
+                    )
+
+        _refresher_thread = threading.Thread(
+            target=_refresh_loop, daemon=True, name="OrchestratorDaemon-settings-refresher",
+        )
+        _refresher_thread.start()
+        logger.info(
+            "Cross-process settings refresh enabled: checking %s every %ds.",
+            runtime_flags.store_path(), settings.RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS,
+        )
 
     def _run_signal_watcher() -> None:
         """Block (in a dedicated thread) until SIGTERM or SIGINT is pending,
@@ -513,7 +577,7 @@ def run_forever(interval_seconds: int, *, dry_run: bool = False, strict: bool = 
         os._exit(0)
 
     # The signal mask was already blocked at the top of run_forever(), before
-    # daemon.start()/the Control API thread were created -- this thread,
+    # the Control API thread was created and daemon.start() ran -- this thread,
     # created here, inherits that already-blocked mask.
     _watcher_thread = threading.Thread(target=_run_signal_watcher, daemon=True)
     _watcher_thread.start()

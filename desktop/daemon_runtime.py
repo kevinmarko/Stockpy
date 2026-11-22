@@ -456,7 +456,6 @@ class OrchestratorDaemon:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._timer_thread: Optional[threading.Thread] = None
-        self._worker_threads: dict[str, threading.Thread] = {}
         # One RunHistoryStore per daemon, built lazily on the first finished
         # run and reused, so each cycle doesn't build (and leak) a new engine.
         self._run_history_store: Optional[Any] = None
@@ -545,12 +544,18 @@ class OrchestratorDaemon:
             or settings.ROBINHOOD_SCHEDULED_LOGIN_ENABLED
         )
         if needs_timer_thread:
-            self._stop_event.clear()
-            self._wake_event.clear()
-            thread = self._new_timer_thread()
+            # The Control API is served before start() (desktop/
+            # orchestrator_daemon.py), so a PUT interval can already have
+            # created the timer thread via set_interval(); never start a second.
+            thread: Optional[threading.Thread] = None
             with self._lock:
-                self._timer_thread = thread
-            thread.start()
+                if self._timer_thread is None:
+                    self._stop_event.clear()
+                    self._wake_event.clear()
+                    thread = self._new_timer_thread()
+                    self._timer_thread = thread
+            if thread is not None:
+                thread.start()
 
     def shutdown(self, *, timeout: float = 10.0) -> None:
         """Stop the timer thread and wait (without forcibly killing) for any
@@ -676,7 +681,6 @@ class OrchestratorDaemon:
                 target=self._run_one_cycle, args=(run_id, reason, mode),
                 name=f"OrchestratorDaemon-run-{run_id[:8]}", daemon=True,
             )
-            self._worker_threads[run_id] = thread
             thread.start()
         except Exception as exc:
             # Release the single-flight slot, or every later trigger would get
@@ -692,7 +696,6 @@ class OrchestratorDaemon:
                 )
                 if self._current_run_id == run_id:
                     self._current_run_id = None
-            self._worker_threads.pop(run_id, None)
             logger.critical("Run %s could not start its thread: %s", run_id, exc)
             raise
         return TriggerResult(outcome=TriggerOutcome.ACCEPTED, run_id=run_id)
@@ -739,7 +742,8 @@ class OrchestratorDaemon:
     def _cycle_thread_prefix(run_id: str) -> str:
         return f"{_CYCLE_THREAD_PREFIX}{run_id[:8]}"
 
-    def _run_cycle_coroutine(self, run_id: str, coro: Any) -> Any:
+    def _run_cycle_coroutine(self, run_id: str, coro: Any,
+                             join_report: Optional[dict] = None) -> Any:
         """``asyncio.run(coro)`` with a BOUNDED wait for the cycle's threads.
 
         ``asyncio.run`` ends by joining the default executor for up to 300 s
@@ -752,6 +756,12 @@ class OrchestratorDaemon:
         running are left behind. That is safe because the cycle is already
         closed (``pipeline/cycle_abandon.py``): a leftover thread writes nothing
         durable. Exceptions from ``coro`` propagate unchanged.
+
+        ``join_report`` (optional out-param): when given, its
+        ``"threads_left_alive"`` key is set to what ``_join_cycle_threads``
+        measured -- an int, or None when it could not measure -- even when
+        ``coro`` raised, so the caller can tell whether a leftover thread may
+        still be touching the shared warm engines.
         """
         prefix = self._cycle_thread_prefix(run_id)
         executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix=prefix)
@@ -772,13 +782,16 @@ class OrchestratorDaemon:
                 logger.warning("Run %s: event-loop cleanup failed", run_id, exc_info=True)
             finally:
                 executor.shutdown(wait=False, cancel_futures=True)
-                self._join_cycle_threads(run_id, prefix)
+                alive_count = self._join_cycle_threads(run_id, prefix)
+                if join_report is not None:
+                    join_report["threads_left_alive"] = alive_count
                 asyncio.set_event_loop(None)
                 loop.close()
 
-    def _join_cycle_threads(self, run_id: str, prefix: str) -> None:
+    def _join_cycle_threads(self, run_id: str, prefix: str) -> Optional[int]:
         """Join this cycle's executor threads within the configured budget;
-        log the ones left running. Never raises."""
+        log the ones left running. Returns how many are still alive, or None
+        when that could not be measured (an unknown, not 0). Never raises."""
         try:
             budget = max(0.0, float(settings.DAEMON_CYCLE_THREAD_JOIN_SECONDS))
             deadline = time.monotonic() + budget
@@ -792,8 +805,10 @@ class OrchestratorDaemon:
                     "more (pipeline/cycle_abandon.py): %s",
                     run_id, len(alive), budget, ", ".join(alive),
                 )
+            return len(alive)
         except Exception:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("Run %s: could not join its worker threads", run_id, exc_info=True)
+            return None
 
     def abandoned_threads_alive(self) -> Optional[int]:
         """Worker threads of FINISHED cycles that are still running (left behind
@@ -821,6 +836,7 @@ class OrchestratorDaemon:
         # a real refresh so the operator's explicit action is never silently
         # skipped as "data still fresh".
         force = reason != "interval"
+        join_report: dict = {}
         try:
             self._run_cycle_coroutine(
                 run_id,
@@ -832,6 +848,7 @@ class OrchestratorDaemon:
                     mode=mode,
                     force=force,
                 ),
+                join_report=join_report,
             )
             state = RunState.SUCCEEDED
             error = None
@@ -899,26 +916,17 @@ class OrchestratorDaemon:
             progress=progress_snapshot,
         )
 
-        # Best-effort persist to the durable pipeline_runs table (desktop/
-        # run_history_store.py) so the Pipeline Dashboard's run-history table
-        # survives a daemon restart instead of being capped at the in-memory
-        # ring below. Lazy import (matches HistoricalStore's convention
-        # elsewhere in this codebase -- avoids a DB import at module load
-        # time). A DB hiccup here must never crash the daemon or affect this
-        # run's already-decided SUCCEEDED/FAILED state -- only the durable
-        # table lags, exactly like the progress_snapshot capture above.
-        try:
-            from desktop.run_history_store import RunHistoryStore
-
-            if self._run_history_store is None:
-                self._run_history_store = RunHistoryStore()
-            self._run_history_store.record_run(record)
-        except Exception as exc:  # pragma: no cover - defensive only
-            logger.warning(
-                "Run %s: failed to persist run history to DB (%s); "
-                "the run's %s state is unaffected -- only the durable "
-                "history table lags.", run_id, exc, state.value,
-            )
+        # A step that timed out can leave its executor thread running past the
+        # join budget. pipeline/cycle_abandon.py stops its durable writes, but
+        # it still mutates the shared in-memory warm engines (e.g. the
+        # MacroEngine's persistent HMM detector sets its feature stats before
+        # its model during fit()) that the NEXT cycle would reuse. Replace them
+        # BEFORE freeing the run slot so no later cycle can see a half-mutated
+        # engine; the leftover thread keeps its own references to the old ones.
+        # None (could not measure) is treated as unknown: no rebuild.
+        threads_left_alive = join_report.get("threads_left_alive")
+        if isinstance(threads_left_alive, int) and threads_left_alive > 0:
+            self._rebuild_warm_engines(run_id, threads_left_alive)
 
         with self._lock:
             # Overwrite the RUNNING placeholder inserted by trigger_run() in
@@ -927,7 +935,52 @@ class OrchestratorDaemon:
             self._run_history[run_id] = record
             self._current_run_id = None
 
-        self._worker_threads.pop(run_id, None)
+        # Best-effort persist to the durable pipeline_runs table (desktop/
+        # run_history_store.py) so the Pipeline Dashboard's run-history table
+        # survives a daemon restart instead of being capped at the in-memory
+        # ring above. Done AFTER the run slot is freed, so a locked or slow
+        # SQLite write can never hold POST /run at 409. Lazy import (avoids a
+        # DB import at module load time). A DB hiccup here must never crash
+        # the daemon or affect this run's already-decided SUCCEEDED/FAILED
+        # state -- only the durable table lags.
+        try:
+            from desktop.run_history_store import RunHistoryStore
+
+            if self._run_history_store is None:
+                self._run_history_store = RunHistoryStore()
+            self._run_history_store.record_run(record)
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning(
+                "Run %s: failed to persist run history to DB (%s); "
+                "the run's %s state is unaffected -- only the durable "
+                "history table lags.", run_id, exc, state.value,
+            )
+
+    def _rebuild_warm_engines(self, run_id: str, threads_left_alive: int) -> None:
+        """Replace ``self._data_engine`` and ``self._engines`` with fresh
+        instances because ``threads_left_alive`` threads of run ``run_id`` may
+        still be mutating the old ones. On failure ``self._engines`` is set to
+        None, so ``main_orchestrator._main_body`` builds fresh engines per
+        cycle instead of reusing possibly-corrupted ones. Never raises."""
+        try:
+            new_data_engine = self._build_data_engine()
+            new_engines = main_orchestrator.EngineContext.build(data_engine=new_data_engine)
+            self._data_engine = new_data_engine
+            self._engines = new_engines
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            self._engines = None
+            logger.error(
+                "Run %s: %d worker thread(s) were left running, so the warm "
+                "engines were dropped, but rebuilding them failed (%s); later "
+                "cycles build their own engines until the daemon restarts.",
+                run_id, threads_left_alive, exc, exc_info=True,
+            )
+            return
+        logger.warning(
+            "Run %s: rebuilt the warm engines because %d worker thread(s) were "
+            "left running and may still be mutating the old ones.",
+            run_id, threads_left_alive,
+        )
 
     # ------------------------------------------------------------------
     # Interval timer
