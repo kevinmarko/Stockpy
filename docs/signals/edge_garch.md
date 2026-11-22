@@ -9,7 +9,7 @@ PBO/DSR-gated backtest (`garch_vol_target` in `scripts/refresh_validations.py`):
 RiskMetrics EWMA vol-timing proxy on SPY (a full per-day GJR-GARCH MLE refit across 20
 years of history is prohibitively slow and lookahead-risky — see the adapter's docstring).
 This backtest covers only the GARCH tail-risk-veto half of the live signal; the
-`edge_ratio` half (depends on real closed-trade history) still isn't backtested
+`edge_ratio` half (depends on real closed-trade history, scored since 2026-11-22) still isn't backtested
 standalone — same narrower-proxy precedent as the `multifactor` Pilot's own backtest.
 
 ---
@@ -65,10 +65,53 @@ dependency upgrade re-introduced the old call signature.
 | Failure | Behaviour |
 |---------|-----------|
 | `arch` library API break (method= kwarg) | Falls back to 20-day historical std. Warning logged. Edge signal still computed from `edge_ratio`. |
-| `edge_ratio` not available | 0 pts from edge component — module still computes GARCH penalty. In the daemon (`pipeline/production_steps.py::StrategyEvalStep`) the dashboard's `Edge Ratio` is NaN until `EvaluationEngine.evaluate_portfolio` measures a real trade (`MISSING_EDGE_RATIO`, 2026-11-17; it used to be a fabricated `0.0`). Both scoring paths treat NaN exactly as the old `0.0`: the vectorized input fills NaN with `0.0`, and `compute()` scores only `edge_ratio > 0.0`. When the `edge_ratio` or `garch_vol` *column* is absent from the batch frame, `compute_vectorized` defaults it to NaN (2026-11; was `pd.Series(0.0)`): decision-identical, because edge scores only `notna() & > 0.0` and GARCH only `notna() & > 0.40`, so `0.0` and NaN both land in the no-points branch (`tests/test_scoring_signals.py::TestEdgeGarchAbsentColumns`). |
+| `edge_ratio` not available | 0 pts from edge component — module still computes GARCH penalty. A symbol with fewer than `EDGE_RATIO_SCORING_MIN_TRADES` measurable past closed trades (or no bars) scores with NaN, never a fabricated `0.0` (see *Edge Ratio input* below). `compute()` and `compute_vectorized` score only `notna() & > 0.0`. When the `edge_ratio` or `garch_vol` *column* is absent from the batch frame, `compute_vectorized` defaults it to NaN (2026-11; was `pd.Series(0.0)`): decision-identical, because edge scores only `notna() & > 0.0` and GARCH only `notna() & > 0.40` (`tests/test_scoring_signals.py::TestEdgeGarchAbsentColumns`). |
 | Insufficient price history (< 20 bars) | GARCH estimator returns NaN → no GARCH penalty applied. Module does not fabricate a score. |
 | `garch_vol` between 0.25 and 0.40 | No penalty applied — the 0.40 threshold is intentionally conservative to avoid false positives on legitimately volatile growth stocks. |
-| RS-MACD fed as `edge_ratio` (live queue) | Fixed 2026-11-17 (scoring-parity Phase 1, reason F): `engine/advisory.py` passed the RS-MACD slope as `edge_ratio`. It scored nothing only because RS-MACD was NaN without SPY; once SPY was wired in (reason E) it would have scored ±15 from a number that is not an Edge Ratio. The advisory path now passes NaN, like the pipeline (whose `Edge Ratio` is NaN at scoring time). See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
+| RS-MACD fed as `edge_ratio` (live queue) | Fixed 2026-11-17 (scoring-parity Phase 1, reason F): `engine/advisory.py` passed the RS-MACD slope as `edge_ratio`. It scored nothing only because RS-MACD was NaN without SPY; once SPY was wired in (reason E) it would have scored ±15 from a number that is not an Edge Ratio. The advisory path no longer takes `edge_ratio` from technicals; since 2026-11-22 it scores the realized Edge Ratio below, the same value as the pipeline. See [`docs/known_issues/scoring_path_divergence_live_queue_2026_11.md`](../known_issues/scoring_path_divergence_live_queue_2026_11.md). |
+
+---
+
+## Edge Ratio input (realized MFE/MAE, wired into scoring 2026-11-22)
+
+Until 2026-11-22 the `edge_ratio` half never scored: `StrategyEvalStep` set the
+dashboard's `Edge Ratio` to NaN before scoring, the real value was computed only
+afterwards by `EvaluationEngine.evaluate_portfolio()` for display, and the advisory /
+live-queue path passed NaN on purpose to match. Found in the daemon review round 3
+(#1283).
+
+Now both scoring paths score the same per-symbol value, built once per cycle before
+scoring:
+
+* **Source:** the `transactions_store` `trades` ledger's closed trades (the same table
+  production Kelly reads, unfiltered by strategy), read once per cycle through
+  `sizing.kelly.cached_closed_trades` (inside `sizing_cycle_cache()` that is the same
+  read Kelly makes). Wrapper: `pipeline/advisory_inputs.py::build_scoring_edge_ratio_map`;
+  math: `evaluation_engine.py::scoring_edge_ratios`.
+* **Metric:** `mean(MFE) / mean(MAE)` over the symbol's last
+  `EDGE_RATIO_SCORING_LOOKBACK_TRADES` (default 20) closed trades with a measurable
+  excursion, each measured on the cycle's bars from its entry through its exit with the
+  same side-aware excursion math as `calculate_edge_ratio` (long: MFE = rise above
+  entry, MAE = drop below; short swapped).
+* **Minimum:** fewer than `EDGE_RATIO_SCORING_MIN_TRADES` (default 3) measurable trades,
+  or a mean MAE below 1e-12, gives NaN — 0 points, never a fabricated 0.0. With the
+  ledger young (Kelly itself still falls back below 30 trades), most symbols score NaN
+  for now.
+* **Lookahead-free:** a symbol's "as of" is its last bar. Only trades whose exit is at or
+  before it count (New York session date for daily bars), and no bar after a trade's
+  exit is read. Perturbation tests: `tests/test_edge_ratio_scoring_inputs.py`.
+* **Wiring:** paper pipeline — `StrategyEvalStep` writes the map into the `Edge Ratio`
+  column before `_build_scoring_inputs` (`vec_df['edge_ratio']`) and uses it for the
+  per-ticker fallback's `edge_ratio_val`; `evaluate_portfolio()` then overwrites the
+  column with its display value (latest trade, open or closed). Live queue —
+  `build_context_extras` exports `context_extras["edge_ratio_scoring"]` and
+  `engine/advisory.py::evaluate` scores it (`_scoring_edge_ratio`; NaN on a synthetic
+  bar). The `api/metrics_api.py` per-module breakdown has no ledger and keeps NaN.
+* **MetaLabeler:** sees the same value at inference through the live row
+  (`edge_ratio` in `ml/meta_bootstrap.py::LIVE_ROW_FEATURE_WHITELIST`).
+* **Parity tests:** `tests/test_strategy_eval_scoring_path_parity.py` (seeded ledger,
+  advisory vs pipeline and fallback vs vectorized), `tests/test_live_queue_scoring_parity_phase1.py`,
+  `tests/test_daemon_advisory_shadow_equivalence.py` (the real daemon overlay path).
 
 **Verify the GARCH test passes:**
 ```bash

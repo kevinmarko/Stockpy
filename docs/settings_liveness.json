@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 329,
+    "live_safe": 331,
     "no_op": 2,
     "restart_required": 77,
-    "total": 408
+    "total": 410
   },
   "dynamic_sites": [
     {
@@ -226,6 +226,8 @@
     "EDGAR_FULLTEXT_ENABLED",
     "EDGAR_MAX_CONCURRENCY",
     "EDGAR_USER_AGENT",
+    "EDGE_RATIO_SCORING_LOOKBACK_TRADES",
+    "EDGE_RATIO_SCORING_MIN_TRADES",
     "EVAL_BROKER_TRADES_ENABLED",
     "EXCURSION_INTRADAY_ENABLED",
     "EXECUTION_PRIORITY_QUEUE_ENABLED",
@@ -500,13 +502,13 @@
   "read_forms": {
     "attr": 929,
     "factory_param": 4,
-    "getattr_const": 337,
+    "getattr_const": 339,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 267,
     "factory_param": 4,
-    "getattr_const": 188,
+    "getattr_const": 190,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",

@@ -303,3 +303,49 @@ def test_modules_outside_the_tables_agree_exactly(scenario):
             # math.tanh), which is not a divergence.
             assert abs(_contrib(p, module) - _contrib(a, module)) <= spd.DELTA_TOL, (
                 scenario, sym, module, _contrib(p, module), _contrib(a, module))
+
+
+# ---------------------------------------------------------------------------
+# Realized Edge Ratio (past closed trades): same value on every path
+# ---------------------------------------------------------------------------
+
+def _seeded_store(inputs):
+    from tests.test_edge_ratio_scoring_inputs import _seed
+    from transactions_store import TransactionsStore
+
+    store = TransactionsStore(db_url="sqlite:///:memory:")
+    _seed(store, "UPT", inputs.bars["UPT"], favourable=True)
+    _seed(store, "DNT", inputs.bars["DNT"], favourable=False)
+    return store
+
+
+def test_seeded_ledger_advisory_matches_pipeline_module_by_module():
+    """With a ledger that makes edge_garch's realized-edge half fire (UPT
+    strong, DNT negative), the live queue and the paper pipeline still agree
+    on every module for every symbol."""
+    inputs = spd.build_fixture_inputs("realistic")
+    report = spd.compute_paths(inputs, transactions_store=_seeded_store(inputs))
+    pairs = {s: (e["pipeline"], e["advisory"]) for s, e in report["symbols"].items()}
+    assert _diff_pairs(pairs) == {}, _diff_table(pairs)
+    assert "Mathematical Edge" in report["symbols"]["UPT"]["pipeline"]["modules"]["edge_garch"]["explanation"]
+
+
+def test_seeded_ledger_fallback_matches_vectorized(monkeypatch):
+    """StrategyEvalStep's per-ticker fallback scores the same realized Edge
+    Ratio as its vectorized path (edge_ratio_val vs vec_df['edge_ratio'])."""
+    from signals import SignalAggregator
+
+    inputs = spd.build_fixture_inputs("realistic")
+    with spd.read_only_mode():
+        vec = spd.run_pipeline_path(inputs, transactions_store=_seeded_store(inputs))
+
+        def _raise(self, *a, **k):
+            raise RuntimeError("force StrategyEvalStep's per-ticker fallback")
+
+        with monkeypatch.context() as m:
+            m.setattr(SignalAggregator, "aggregate_vectorized", _raise)
+            tick = spd.run_pipeline_path(inputs, transactions_store=_seeded_store(inputs))
+    pairs = {s: (vec[s], tick[s]) for s in inputs.symbols}
+    assert {t["scoring_path"] for _v, t in pairs.values()} == {"per_ticker_fallback"}
+    assert _diff_pairs(pairs) == {}, _diff_table(pairs)
+    assert "Mathematical Edge" in tick["DNT"]["modules"]["edge_garch"]["explanation"]

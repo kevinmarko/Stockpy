@@ -1278,6 +1278,140 @@ class EvaluationEngine:
 
 
 # =============================================================================
+# MODULE-LEVEL: pre-scoring Edge Ratio (realized MFE/MAE that reaches scoring)
+# =============================================================================
+
+def _scoring_symbol_key(symbol: Any) -> str:
+    """Uppercase/stripped ledger symbol, ``""`` for a non-string/blank cell."""
+    if not isinstance(symbol, str):
+        return ""
+    return symbol.strip().upper()
+
+
+def _symbol_scoring_edge_ratio(
+    trades: pd.DataFrame, bars: pd.DataFrame, *, min_trades: int, lookback_trades: int
+) -> float:
+    """Edge Ratio of one symbol's past closed trades (see ``scoring_edge_ratios``)."""
+    nan = float("nan")
+    if bars is None or bars.empty or not {"High", "Low"}.issubset(bars.columns):
+        return nan
+    if not isinstance(bars.index, pd.DatetimeIndex):
+        bars = bars.copy()
+        bars.index = pd.to_datetime(bars.index)
+    if not bars.index.is_monotonic_increasing:
+        bars = bars.sort_index()
+    ee = EvaluationEngine
+    daily = ee._is_daily_index(bars.index)
+    if daily:
+        as_of = ee._daily_bar_dates(bars.index).max()
+    else:
+        idx = bars.index.tz_convert(None) if bars.index.tz is not None else bars.index
+        as_of = idx.max()
+
+    # Only trades whose exit is known at the last bar ("as of") count: a trade
+    # exiting after it is invisible, and each trade's bars stop at its exit.
+    known = []
+    for rec in trades.to_dict("records"):
+        exit_raw = rec.get("exit_ts")
+        if exit_raw is None or pd.isna(exit_raw):
+            continue
+        exit_utc = ee._to_naive_utc(exit_raw)
+        if daily:
+            exit_key = ee._exchange_date(exit_utc, was_aware=ee._is_tz_aware(exit_raw))
+        else:
+            exit_key = exit_utc
+        if exit_key <= as_of:
+            known.append((exit_utc, rec))
+    known.sort(key=lambda pair: pair[0])
+    known = known[-lookback_trades:]
+
+    mfes: List[float] = []
+    maes: List[float] = []
+    for _exit_utc, rec in known:
+        hold = ee._hold_period_bars(bars, rec.get("entry_ts"), rec.get("exit_ts"))[0]
+        if hold.empty:
+            continue
+        mae, mfe = ee._excursions(
+            rec.get("entry_price"),
+            hold["High"].max(),
+            hold["Low"].min(),
+            ee._normalize_trade_side(rec.get("side")),
+        )
+        if math.isfinite(mae) and math.isfinite(mfe):
+            maes.append(mae)
+            mfes.append(mfe)
+    if len(mfes) < min_trades:
+        return nan
+    return ee._edge_ratio_from(float(np.mean(mfes)), float(np.mean(maes)))
+
+
+def scoring_edge_ratios(
+    closed_trades: Optional[pd.DataFrame],
+    bars_by_symbol: Optional[Dict[str, pd.DataFrame]],
+    *,
+    min_trades: int = 3,
+    lookback_trades: int = 20,
+) -> Dict[str, float]:
+    """Per-symbol Edge Ratio from PAST closed trades, for scoring.
+
+    The value ``signals/edge_garch.py`` and the MetaLabeler score with, on
+    both the paper pipeline (``StrategyEvalStep``) and the advisory/live-queue
+    path (``engine.advisory.evaluate`` via ``context_extras``). Different from
+    ``evaluate_portfolio``'s display column (the latest trade, open or closed).
+
+    * ``closed_trades``: ``TransactionsStore.closed_trades_df()`` (columns
+      ``symbol``, ``side``, ``entry_ts``, ``entry_price``, ``exit_ts``).
+    * ``bars_by_symbol``: the cycle's OHLC bars per symbol. The result is
+      keyed by these keys.
+    * Lookahead-free: a symbol's "as of" is its last bar. Only trades whose
+      exit is at or before it count (by New York session date for daily
+      bars, exact UTC stamp for intraday bars), and each trade is measured on
+      bars from its entry through its exit only (``_hold_period_bars``), so
+      no later bar or later trade is ever read.
+    * Aggregate: ``mean(MFE) / mean(MAE)`` over the last ``lookback_trades``
+      such trades with a measurable excursion (same side-aware excursion math
+      as ``calculate_edge_ratio``). NaN -- never 0.0 (CONSTRAINT #4) -- with
+      fewer than ``min_trades`` measurable trades or a mean MAE below 1e-12.
+    * A symbol with no measured value is omitted (NaN downstream). A failure
+      for one symbol drops only that symbol; a bad input returns ``{}``.
+    """
+    out: Dict[str, float] = {}
+    try:
+        if not isinstance(closed_trades, pd.DataFrame) or closed_trades.empty or not bars_by_symbol:
+            return out
+        needed = ["symbol", "side", "entry_ts", "entry_price", "exit_ts"]
+        if not set(needed).issubset(closed_trades.columns):
+            return out
+        min_trades = max(1, int(min_trades))
+        lookback_trades = max(min_trades, int(lookback_trades))
+        keys: Dict[str, str] = {}
+        for key in bars_by_symbol:
+            norm = _scoring_symbol_key(key)
+            if norm:
+                keys.setdefault(norm, key)
+        trades = closed_trades[needed].copy()
+        trades = trades[trades["exit_ts"].notna()]
+        trades["_sym"] = trades["symbol"].map(_scoring_symbol_key)
+        trades = trades[trades["_sym"].isin(list(keys))]
+        for norm, group in trades.groupby("_sym", sort=True):
+            key = keys[norm]
+            try:
+                val = _symbol_scoring_edge_ratio(
+                    group, bars_by_symbol.get(key),
+                    min_trades=min_trades, lookback_trades=lookback_trades,
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad symbol stays NaN
+                logger.debug("scoring_edge_ratios[%s]: unavailable (%s)", key, exc)
+                continue
+            if math.isfinite(val):
+                out[key] = float(val)
+    except Exception as exc:  # noqa: BLE001 - degrade to "nothing measured"
+        logger.debug("scoring_edge_ratios: unavailable (%s)", exc)
+        return {}
+    return out
+
+
+# =============================================================================
 # MODULE-LEVEL: Conviction Calibration (1.2 — "when 0.80, does it win 80%?")
 # =============================================================================
 
