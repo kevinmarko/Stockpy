@@ -63,10 +63,13 @@ signal engines, APIs and execution, validation/ML/webapp). All 10 findings were 
 - Cap escalation still makes one indexed cap-audit query per symbol. It was not batched.
 - The Quick Trade idempotency key protects a resubmit of the same ticket. Two separate tickets
   for the same order are two orders by design.
-- Not fixed in this pass: the ML training panel's per-(date, ticker) recompute, per-date LGBM
-  predict calls, webapp `/portfolio` request dedupe and the per-poll `localStorage` write,
-  `PITFeatureStore.read_range`'s index-name `KeyError` (no production reader yet), and
-  sentiment-audit re-inserts (gated off by default).
+- Left out of this pass and fixed in follow-ups: `PITFeatureStore.read_range`'s index-name
+  `KeyError` and training overwriting the daemon's PIT snapshots (#1278,
+  `pit_feature_cache_training_overwrote_daemon_snapshots_2026_11.md`); the ML training panel's
+  per-(date, ticker) recompute, per-date LGBM predict calls, webapp `/portfolio` request dedupe,
+  the per-poll `localStorage` write and sentiment-audit re-inserts (#1279). The 1,180,764
+  duplicate sentiment-audit rows were deleted on 2026-11-22 with
+  `scripts/dedupe_sentiment_audit.py --apply` (26,598 documents kept).
 
 ## Tests
 
