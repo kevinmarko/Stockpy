@@ -36,6 +36,26 @@ logger = logging.getLogger("Signals.LGBMRanker")
 
 _NAME = "lgbm_ranker"
 
+# Log the "not deployable" neutral fallback once per process, not once per cycle.
+_NON_DEPLOYABLE_LOGGED = False
+
+
+def _registry_deployable() -> bool:
+    """True only when ml/registry.yaml marks ``lgbm_ranker`` ``deployable: true``.
+
+    Reuses the meta-labeler bootstrap's reader (``ml.meta_bootstrap._is_deployable``)
+    and fails CLOSED: an unreadable registry, a missing row or a non-bool flag all
+    resolve to False.
+    """
+    try:
+        from ml.meta_bootstrap import _is_deployable
+        from ml.registry_io import load_registry
+
+        return bool(_is_deployable(_NAME, load_registry())[0])
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.info("LGBMRankerSignal: registry unreadable (%s); treating as non-deployable.", exc)
+        return False
+
 
 class LGBMRankerSignal(SignalModule):
     """Cross-sectional LightGBM ranker signal module (weight from settings.SIGNAL_WEIGHTS)."""
@@ -48,13 +68,27 @@ class LGBMRankerSignal(SignalModule):
         Stores results in context.lgbm_scores: {ticker -> rank_pct ∈ [0,1]}.
         Silently returns neutral (0.5) for all tickers if no model is available.
         """
-        from ml.lgbm_ranker import LGBMCrossSectionalRanker
-        from ml.feature_engineering import build_pit_feature_matrix
+        global _NON_DEPLOYABLE_LOGGED
 
         context.lgbm_scores = {}
 
         if universe_df.empty:
             return
+
+        # A non-deployable model must not move scores (CONSTRAINT #6, fail closed):
+        # skip the feature build and predict entirely and stay neutral.
+        if not _registry_deployable():
+            if not _NON_DEPLOYABLE_LOGGED:
+                _NON_DEPLOYABLE_LOGGED = True
+                logger.info(
+                    "LGBMRankerSignal.pre_compute: lgbm_ranker is not deployable per "
+                    "ml/registry.yaml; contributing neutral scores (no feature build, no predict)."
+                )
+            context.lgbm_scores = {t: 0.5 for t in universe_df.index}
+            return
+
+        from ml.lgbm_ranker import LGBMCrossSectionalRanker
+        from ml.feature_engineering import build_pit_feature_matrix
 
         try:
             ranker = LGBMCrossSectionalRanker.load_latest()

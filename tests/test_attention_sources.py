@@ -26,6 +26,14 @@ from data.attention_sources import (
 from settings import settings
 
 
+@pytest.fixture(autouse=True)
+def _reset_attention_state():
+    from data.attention_sources import reset_attention_caches
+    reset_attention_caches()
+    yield
+    reset_attention_caches()
+
+
 # ---------------------------------------------------------------------------
 # resolve_article_title
 # ---------------------------------------------------------------------------
@@ -515,3 +523,82 @@ class TestWikipedia429Backoff:
              patch("data.attention_sources.time.sleep"):
             assert WikipediaPageviewsSource().fetch_daily_series("NOPE", 30) is None
         assert get.call_count == 1
+
+
+class TestWikipediaDailyCacheDeadlineCooldown:
+    _resp = staticmethod(TestWikipedia429Backoff._resp)
+
+    def test_same_day_second_call_makes_no_http_and_new_day_refetches(self):
+        from data import attention_sources as a
+        from datetime import date
+
+        src = WikipediaPageviewsSource()
+        with patch("data.attention_sources.requests.get", return_value=self._resp(200)) as get:
+            first = src.fetch_daily_series("Apple Inc.", 30)
+            second = src.fetch_daily_series("Apple Inc.", 30)
+            assert first == second and first is not None
+            assert get.call_count == 1
+            src.fetch_daily_series("Apple Inc.", 60)  # different lookback -> own key
+            assert get.call_count == 2
+            with patch("data.attention_sources._wiki_today", return_value=date(2099, 1, 1)):
+                src.fetch_daily_series("Apple Inc.", 30)
+            assert get.call_count == 3
+        assert all(k[0] != "x" for k in a._wiki_series_cache)
+
+    def test_failures_are_not_cached(self):
+        src = WikipediaPageviewsSource()
+        with patch("data.attention_sources.requests.get", return_value=self._resp(404)) as get:
+            assert src.fetch_daily_series("NOPE", 30) is None
+            assert src.fetch_daily_series("NOPE", 30) is None
+        assert get.call_count == 2
+
+    def test_429_wait_past_deadline_is_not_retried(self):
+        with patch("data.attention_sources.requests.get",
+                   return_value=self._resp(429, {"Retry-After": "20"})) as get, \
+             patch("data.attention_sources.time.sleep") as sleep:
+            import time as _t
+            out = WikipediaPageviewsSource().fetch_daily_series(
+                "AAPL", 30, deadline=_t.monotonic() + 5.0,
+            )
+        assert out is None
+        assert get.call_count == 1
+        assert 20.0 not in [c.args[0] for c in sleep.call_args_list]
+
+    def test_compute_attention_score_checks_deadline_between_titles(self):
+        mock_source = MagicMock()
+        mock_source.fetch_daily_series.return_value = None
+        import time as _t
+        score = compute_attention_score(
+            "AAPL", "Apple Inc.", source=mock_source, lookback_days=30,
+            deadline=_t.monotonic() - 1.0,
+        )
+        assert math.isnan(score)
+        mock_source.fetch_daily_series.assert_not_called()
+
+    def test_deadline_only_passed_when_given(self):
+        mock_source = MagicMock()
+        mock_source.fetch_daily_series.return_value = None
+        compute_attention_score("AAPL", source=mock_source, lookback_days=30)
+        mock_source.fetch_daily_series.assert_called_once_with("AAPL", 30)
+
+    def test_cooldown_opens_after_three_429s_and_skips_requests(self):
+        src = WikipediaPageviewsSource()
+        with patch("data.attention_sources.requests.get", return_value=self._resp(429)) as get, \
+             patch("data.attention_sources.time.sleep"):
+            for t in ("A1", "B1", "C1"):
+                assert src.fetch_daily_series(t, 30) is None
+            n = get.call_count
+            assert src.fetch_daily_series("D1", 30) is None
+            assert get.call_count == n
+
+    def test_non_429_resets_consecutive_counter(self):
+        src = WikipediaPageviewsSource()
+        seq = ([self._resp(429)] * 3 + [self._resp(404)] + [self._resp(429)] * 6)
+        with patch("data.attention_sources.requests.get", side_effect=seq) as get, \
+             patch("data.attention_sources.time.sleep"):
+            src.fetch_daily_series("A2", 30)   # 1 consecutive (3 reqs w/ retries)
+            src.fetch_daily_series("B2", 30)   # 404 -> reset
+            assert get.call_count == 4
+            src.fetch_daily_series("C2", 30)
+            src.fetch_daily_series("D2", 30)
+            assert get.call_count == 10  # no cooldown yet (only 2 consecutive)

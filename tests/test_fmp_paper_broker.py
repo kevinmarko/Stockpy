@@ -7,6 +7,7 @@ codebase has no pytest-asyncio/anyio plugin registered, and pytest.ini's
 outright rather than silently no-op.
 """
 import asyncio
+import os
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +16,13 @@ from execution.fmp_paper_broker import FMPPaperBroker
 from execution.broker_base import OrderIntent, OrderSide, OrderType, OrderStatus
 from execution.order_manager import OrderManager
 from execution.kill_switch import GlobalKillSwitch
+
+
+def _db_url() -> str:
+    """File-backed DB: submit_order now runs store I/O in a worker thread, and a
+    ``:memory:`` SQLite DB is private to each thread's connection."""
+    import tempfile
+    return "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="fmp_paper_"), "paper.db")
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +46,7 @@ def _intent(**overrides):
 
 
 def test_submit_order_success():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0, "marketCap": 2e12}]):
         result = asyncio.run(broker.submit_order(_intent()))
 
@@ -53,7 +61,7 @@ def test_submit_order_success():
 
 
 def test_submit_order_fmp_empty_quote_is_an_error_not_a_crash():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote", return_value=[]):
         result = asyncio.run(broker.submit_order(_intent(client_order_id="test_order_2")))
 
@@ -62,7 +70,7 @@ def test_submit_order_fmp_empty_quote_is_an_error_not_a_crash():
 
 
 def test_submit_order_fmp_exception_is_an_error_not_a_crash():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote", side_effect=RuntimeError("network down")):
         result = asyncio.run(broker.submit_order(_intent(client_order_id="test_order_2b")))
 
@@ -71,7 +79,7 @@ def test_submit_order_fmp_exception_is_an_error_not_a_crash():
 
 
 def test_submit_order_invalid_price_is_rejected():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 0.0}]):
         result = asyncio.run(broker.submit_order(_intent(client_order_id="test_order_2c")))
 
@@ -82,7 +90,7 @@ def test_submit_order_invalid_price_is_rejected():
 def test_submit_order_dry_run_never_touches_quote_or_store():
     """dry_run=True must short-circuit before any quote fetch or store write
     -- the dry-run pattern every broker adapter shares (Finding 10)."""
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     intent = _intent(client_order_id="dry_run_order")
     intent.dry_run = True
     with patch("data.fmp_client.quote") as mock_quote:
@@ -102,7 +110,7 @@ def test_submit_order_missing_market_cap_uses_none_not_zero():
     ('illiquid', 20.0 bps) liquidity tier instead of the unknown-market-cap
     ('large_cap', 1.0 bps) fallback, a ~20x cost misclassification
     (Finding 21)."""
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     captured = {}
     real_calc = broker.cost_model.calculate_cost
 
@@ -121,7 +129,7 @@ def test_submit_order_missing_market_cap_uses_none_not_zero():
 
 def test_submit_order_fills_multi_leg_options_order():
     # Multi-leg options orders with leg pricing execute atomically via FMPPaperBroker
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     intent = _intent(
         strategy_id="bull_call_spread",
         symbol="AAPL",
@@ -147,7 +155,7 @@ def test_submit_order_fills_multi_leg_options_order():
 
 
 def test_submit_order_rejects_non_positive_quantity():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote") as mock_quote:
         result = asyncio.run(broker.submit_order(_intent(qty=0.0)))
         mock_quote.assert_not_called()
@@ -159,7 +167,7 @@ def test_submit_order_rejects_non_positive_quantity():
 @pytest.mark.parametrize("qty", [float("nan"), float("inf"), -1.0])
 def test_submit_order_rejects_non_finite_quantity(qty):
     # NaN is False for `qty <= 0`, so a NaN qty used to slip through to the fill.
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote") as mock_quote:
         result = asyncio.run(broker.submit_order(_intent(qty=qty)))
         mock_quote.assert_not_called()
@@ -168,7 +176,7 @@ def test_submit_order_rejects_non_finite_quantity(qty):
 
 
 def test_submit_order_rejects_nan_quote_price():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": float("nan")}]):
         result = asyncio.run(broker.submit_order(_intent()))
     assert result.status == OrderStatus.ERROR
@@ -179,7 +187,7 @@ def test_submit_order_rejects_nan_quote_price():
 def test_submit_order_marketable_limit_buy_fills_at_quote():
     # BUY limit at $160, quote is $150 -- already marketable (better than
     # asked), fills for real like a real broker's price improvement.
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     intent = _intent(order_type=OrderType.LIMIT, limit_price=160.0)
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0}]):
         result = asyncio.run(broker.submit_order(intent))
@@ -192,7 +200,7 @@ def test_submit_order_unmarketable_limit_buy_is_rejected_not_mis_filled():
     # BUY limit at $100, quote is $150 -- not marketable. V1 has no
     # resting-order book, so this must be an honest rejection, never a
     # fill at a price the order never asked for.
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     intent = _intent(order_type=OrderType.LIMIT, limit_price=100.0)
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0}]):
         result = asyncio.run(broker.submit_order(intent))
@@ -204,7 +212,7 @@ def test_submit_order_unmarketable_limit_buy_is_rejected_not_mis_filled():
 def test_submit_order_unmarketable_limit_sell_is_rejected():
     # SELL limit at $160, quote is $150 -- asking for more than the market
     # will pay right now, not marketable.
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     intent = _intent(side=OrderSide.SELL, order_type=OrderType.LIMIT, limit_price=160.0)
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0}]):
         result = asyncio.run(broker.submit_order(intent))
@@ -213,7 +221,7 @@ def test_submit_order_unmarketable_limit_sell_is_rejected():
 
 
 def test_submit_order_limit_missing_limit_price_is_rejected():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     intent = _intent(order_type=OrderType.LIMIT, limit_price=None)
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0}]):
         result = asyncio.run(broker.submit_order(intent))
@@ -228,7 +236,7 @@ def test_submit_order_insufficient_funds():
     from db_config import session_scope
     from data.paper_account_store import PaperAccount
 
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with session_scope(broker.store.Session) as session:
         acc = session.query(PaperAccount).filter_by(id=1).first()
         acc.cash_balance = 10.0
@@ -254,7 +262,7 @@ def test_submit_order_readonly_mode_never_writes(tmp_path):
 
 
 def test_cancel_order_returns_false_orders_fill_immediately():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     assert asyncio.run(broker.cancel_order("any_id")) is False
 
 
@@ -296,7 +304,7 @@ def test_get_orders_returns_recorded_fill(tmp_path):
 
 
 def test_order_manager_dry_run_never_touches_the_broker(tmp_path):
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     kill_switch = GlobalKillSwitch(sentinel_file=tmp_path / "KILL_SWITCH")
     manager = OrderManager(broker, dry_run=True, kill_switch=kill_switch)
 
@@ -313,7 +321,7 @@ def test_order_manager_dry_run_never_touches_the_broker(tmp_path):
 def test_order_manager_kill_switch_blocks_submission(tmp_path):
     from execution.kill_switch import KillSwitchActiveError
 
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     kill_switch = GlobalKillSwitch(sentinel_file=tmp_path / "KILL_SWITCH")
     kill_switch.activate("test halt")
     manager = OrderManager(broker, kill_switch=kill_switch)
@@ -325,7 +333,7 @@ def test_order_manager_kill_switch_blocks_submission(tmp_path):
 
 
 def test_order_manager_live_submission_reaches_the_paper_broker(tmp_path):
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     kill_switch = GlobalKillSwitch(sentinel_file=tmp_path / "KILL_SWITCH")
     manager = OrderManager(broker, dry_run=False, kill_switch=kill_switch)
 
@@ -349,7 +357,7 @@ def _with_max_age(monkeypatch, seconds=900.0):
 def test_stale_quote_is_rejected(monkeypatch):
     import time as _time
     _with_max_age(monkeypatch)
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     old = _time.time() - 3 * 3600
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0, "timestamp": old}]):
         result = asyncio.run(broker.submit_order(_intent(client_order_id="stale_1")))
@@ -360,7 +368,7 @@ def test_stale_quote_is_rejected(monkeypatch):
 
 def test_quote_without_timestamp_is_rejected(monkeypatch):
     _with_max_age(monkeypatch)
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0}]):
         result = asyncio.run(broker.submit_order(_intent(client_order_id="stale_2")))
     assert result.status == OrderStatus.REJECTED
@@ -370,7 +378,7 @@ def test_quote_without_timestamp_is_rejected(monkeypatch):
 def test_fresh_quote_fills(monkeypatch):
     import time as _time
     _with_max_age(monkeypatch)
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0, "timestamp": _time.time() - 30}]):
         result = asyncio.run(broker.submit_order(_intent(client_order_id="fresh_1")))
     assert result.status == OrderStatus.FILLED

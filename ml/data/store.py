@@ -1,9 +1,14 @@
 """
 ml.data.store — Point-in-Time Feature Store
 ============================================
-Caches daily cross-sectional feature matrices (as_of_date → DataFrame) so that
-monthly model retraining can pull an expanding window without recomputing
-everything from scratch.
+Caches daily cross-sectional feature matrices (as_of_date → DataFrame).
+
+Two folders use it. The default store (``PITFeatureStore()``) is the live
+cycle's archive: StrategyEvalStep writes one snapshot per cycle date
+(``settings.PIT_CAPTURE_ENABLED``). Training uses ``PITFeatureStore.for_training()``,
+a separate folder that ``ml/training_data.py`` fills with its own reconstructed
+panel. As of 2026-11-22 no trainer reads the live archive yet, so retrains do
+not see the exact features the live cycle scored on.
 
 The store uses Parquet files under {settings.LOCAL_DATA_ROOT}/ml_feature_cache/
 for efficient I/O -- lives outside every git worktree/checkout, see

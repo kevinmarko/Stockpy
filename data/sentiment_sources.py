@@ -385,6 +385,59 @@ class FMPNewsSource(SentimentSource):
 # Yahoo Finance RSS — free, no auth.
 # ---------------------------------------------------------------------------
 
+# One module-level throttle + 429 cooldown for the Yahoo RSS host. Yahoo answers
+# a per-symbol burst with HTTP 429 for every symbol; after N consecutive 429s we
+# skip the host for a cooldown window (one WARNING, not one per symbol).
+_YAHOO_RSS_MIN_INTERVAL_SECONDS = 0.25
+_YAHOO_RSS_COOLDOWN_THRESHOLD = 3
+_YAHOO_RSS_COOLDOWN_SECONDS = 300.0
+_yahoo_rss_lock = threading.Lock()
+_yahoo_rss_last_request_time: float = 0.0
+_yahoo_rss_consecutive_429s: int = 0
+_yahoo_rss_cooldown_until: float = 0.0
+
+
+def reset_yahoo_rss_limiter() -> None:
+    """Clear the Yahoo RSS throttle clock and 429 cooldown (tests / fresh start)."""
+    global _yahoo_rss_last_request_time, _yahoo_rss_consecutive_429s
+    global _yahoo_rss_cooldown_until
+    with _yahoo_rss_lock:
+        _yahoo_rss_last_request_time = 0.0
+        _yahoo_rss_consecutive_429s = 0
+        _yahoo_rss_cooldown_until = 0.0
+
+
+def _yahoo_rss_acquire() -> bool:
+    """Return False when the cooldown is open (caller must skip the request);
+    otherwise space this request at least the minimum interval after the last."""
+    global _yahoo_rss_last_request_time
+    with _yahoo_rss_lock:
+        if _yahoo_rss_cooldown_until > time.monotonic():
+            return False
+        elapsed = time.monotonic() - _yahoo_rss_last_request_time
+        if elapsed < _YAHOO_RSS_MIN_INTERVAL_SECONDS:
+            time.sleep(_YAHOO_RSS_MIN_INTERVAL_SECONDS - elapsed)
+        _yahoo_rss_last_request_time = time.monotonic()
+        return True
+
+
+def _yahoo_rss_note_status(status: object) -> None:
+    global _yahoo_rss_consecutive_429s, _yahoo_rss_cooldown_until
+    with _yahoo_rss_lock:
+        if status == 429:
+            _yahoo_rss_consecutive_429s += 1
+            if _yahoo_rss_consecutive_429s >= _YAHOO_RSS_COOLDOWN_THRESHOLD:
+                _yahoo_rss_cooldown_until = time.monotonic() + _YAHOO_RSS_COOLDOWN_SECONDS
+                logger.warning(
+                    "Yahoo RSS returned HTTP 429 %d times in a row; skipping Yahoo "
+                    "RSS for %.0fs (other sentiment sources are unaffected).",
+                    _yahoo_rss_consecutive_429s, _YAHOO_RSS_COOLDOWN_SECONDS,
+                )
+                _yahoo_rss_consecutive_429s = 0
+        else:
+            _yahoo_rss_consecutive_429s = 0
+
+
 class YahooRSSSource(SentimentSource):
     """Yahoo Finance per-symbol headline RSS feed. No credibility metadata."""
 
@@ -394,11 +447,15 @@ class YahooRSSSource(SentimentSource):
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
         try:
             from bs4 import BeautifulSoup
+            if not _yahoo_rss_acquire():
+                logger.debug("YahooRSSSource.fetch(%s) skipped: 429 cooldown open.", symbol)
+                return []
             resp = requests.get(
                 self._FEED_URL,
                 params={"s": symbol, "region": "US", "lang": "en-US"},
                 timeout=10,
             )
+            _yahoo_rss_note_status(getattr(resp, "status_code", None))
             resp.raise_for_status()
             soup = BeautifulSoup(resp.content, "xml")
             docs: List[SentimentDocument] = []

@@ -18,6 +18,7 @@ previous session's bars (before the open, weekends): only a bar dated today in
 US/Eastern counts (2026-11-17).
 """
 import asyncio
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
@@ -32,6 +33,13 @@ from execution.fmp_paper_broker import FMPPaperBroker
 _LATEST_TRADE = "data.market_data.YFinanceProvider.get_latest_trade"
 # A moment in the 2026-11-16 US/Eastern session the fixture bars below are from.
 _SAME_SESSION_NOW = datetime(2026, 11, 16, 20, 0, tzinfo=timezone.utc)
+
+
+def _db_url() -> str:
+    """File-backed DB: submit_order now runs store I/O in a worker thread, and a
+    ``:memory:`` SQLite DB is private to each thread's connection."""
+    import tempfile
+    return "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="fmp_paper_"), "paper.db")
 
 
 @pytest.fixture(autouse=True)
@@ -59,7 +67,7 @@ def _fmp(age_seconds=None, price=20.245):
 
 def _broker(held_qty=5.0, strategy_id="main_pipeline"):
     """A fresh in-memory paper broker holding ``held_qty`` ET (long > 0)."""
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_db_url())
     if held_qty > 0:
         assert broker.store.apply_fill(
             client_order_id="seed_long", symbol="ET", side="buy", qty=held_qty,

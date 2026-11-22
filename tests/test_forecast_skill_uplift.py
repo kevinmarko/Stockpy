@@ -105,21 +105,21 @@ def _finite(v) -> bool:
 # Fast, offline, unmarked — the default-OFF contract
 # ---------------------------------------------------------------------------
 
-class TestDefaultOffContract:
-    def test_skill_weighting_disabled_by_default(self):
-        """Opt-in gate: FORECAST_SKILL_WEIGHTING_ENABLED must default to False so
-        a fresh clone / CI reproduces today's exact static-blend behavior.
+class TestDefaultOnContract:
+    def test_skill_weighting_enabled_by_default(self):
+        """Ships on (operator policy 2026-11-21, flipped 2026-11-22): a fresh
+        clone blends by realized skill, like the live deployment.
 
         Checked against the field's own coded default, not a freshly
         constructed ``Settings()`` -- the latter still reads a real,
         operator-populated ``.env``, so it is not a reliable stand-in for
         "the project default" on a machine with its own ``.env``."""
         from settings import Settings
-        assert Settings.model_fields["FORECAST_SKILL_WEIGHTING_ENABLED"].default is False
+        assert Settings.model_fields["FORECAST_SKILL_WEIGHTING_ENABLED"].default is True
 
-    def test_settings_singleton_default_off(self):
+    def test_settings_singleton_default_on(self):
         from settings import settings
-        assert settings.FORECAST_SKILL_WEIGHTING_ENABLED is False
+        assert settings.FORECAST_SKILL_WEIGHTING_ENABLED is True
 
     def test_skill_window_exceeds_max_horizon(self):
         """The window must exceed the max forecast horizon (90d) or h=60/h=90

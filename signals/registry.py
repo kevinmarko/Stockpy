@@ -13,6 +13,26 @@ from signals.base import SignalModule, SignalContext, SignalOutput
 logger = logging.getLogger(__name__)
 
 
+def _operator_disabled_modules() -> frozenset:
+    """``settings.DISABLED_SIGNAL_MODULES`` as a set -- the same field and
+    the same membership test the aggregator uses (``name in
+    settings.DISABLED_SIGNAL_MODULES``; pydantic already parsed it into a
+    ``list[str]``). Fails open to the empty set (run every module, the old
+    behaviour) if settings cannot be read.
+    """
+    try:
+        from settings import settings as _settings
+
+        return frozenset(_settings.DISABLED_SIGNAL_MODULES or ())
+    except Exception as exc:
+        logger.warning(
+            "SignalRegistry.run_pre_compute: could not read "
+            "DISABLED_SIGNAL_MODULES (%s); running every module's pre_compute.",
+            exc,
+        )
+        return frozenset()
+
+
 class SignalRegistry:
     """Registry that maintains and executes pluggable signal modules."""
 
@@ -90,8 +110,26 @@ class SignalRegistry:
             Shared context whose ``xsec_percentile_ranks`` dict is populated
             in-place by any cross-sectional module's ``pre_compute``.
         """
-        for module in self._modules.values():
+        disabled = _operator_disabled_modules()
+        skipped = []
+        for name, module in self._modules.items():
+            if name in disabled:
+                # The aggregator drops a disabled module's output anyway
+                # (SignalAggregator.aggregate: ``name in
+                # settings.DISABLED_SIGNAL_MODULES``), so its universe-wide
+                # pre-compute work -- network fetches, model inference -- is
+                # skipped too. Any context fields it would fill stay at their
+                # empty defaults, and the dashboard columns read from them go
+                # NaN/"" (honest: the module did not run).
+                skipped.append(name)
+                continue
             module.pre_compute(universe_df, context)
+        if skipped:
+            logger.debug(
+                "SignalRegistry.run_pre_compute: skipped disabled module(s) %s "
+                "(settings.DISABLED_SIGNAL_MODULES).",
+                sorted(skipped),
+            )
 
     def compute_all(self, row: pd.Series, context: SignalContext) -> Dict[str, SignalOutput]:
         """Executes compute() on all registered signal modules for a given row.

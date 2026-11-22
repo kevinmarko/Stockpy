@@ -74,6 +74,17 @@ def _mock_multi_source_ingestion(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _reset_news_earnings_rows_cache():
+    """Clear the in-process earnings-rows TTL cache around every test so a
+    test that patches fetch_earnings_rows never sees another test's rows."""
+    from signals.news_catalyst import reset_earnings_rows_cache
+
+    reset_earnings_rows_cache()
+    yield
+    reset_earnings_rows_cache()
+
+
 # ===========================================================================
 # Helper fixtures
 # ===========================================================================
@@ -2240,3 +2251,164 @@ class TestEarningsDateOnlySessionClose:
             now, [{"event_date": "2026-11-20"}, {"event_date": "2027-02-19"}]
         )
         assert nxt == datetime(2027, 2, 19, 21, 0, tzinfo=timezone.utc)
+
+
+# ===========================================================================
+# Round-3 bottleneck fixes: parallel fetch pass, earnings-rows cache, no sleep
+# ===========================================================================
+
+class TestParallelHeadlinePass:
+    """The network phase runs on a thread pool; scoring and writes stay
+    serial in symbol order, so results equal the one-worker serial path."""
+
+    SYMBOLS = ["AAPL", "MSFT", "BOOM", "GOOG", "HEADX", "NVDA"]
+    # Fixed once so the serial and parallel runs see the same earnings date.
+    _NOW = datetime.now(timezone.utc)
+
+    def _run(self, workers):
+        import signals.news_catalyst as nc
+
+        now = self._NOW
+
+        def _earnings(symbol):
+            if symbol == "BOOM":
+                raise RuntimeError("earnings boom")
+            if symbol == "MSFT":
+                return now + timedelta(days=3)  # dampen window
+            return None
+
+        def _headlines(symbol, lookback):
+            if symbol == "HEADX":
+                raise RuntimeError("headline boom")
+            if symbol == "GOOG":
+                return []
+            return [
+                {"headline": f"{symbol} beats and raises guidance"},
+                {"headline": f"{symbol} faces lawsuit and losses"},
+                {"headline": f"{symbol} record strong growth"},
+            ]
+
+        sig = _make_signal()
+        ctx = _make_context()
+        with patch.object(nc, "_NEWS_FETCH_MAX_WORKERS", workers), \
+             patch("settings.settings.FMP_NEWS_ENABLED", True), \
+             patch("settings.settings.FMP_API_KEY", "k"), \
+             patch("settings.settings.FINBERT_ENABLED", False), \
+             patch("signals.news_catalyst.fetch_next_earnings_any", side_effect=_earnings), \
+             patch("signals.news_catalyst.fetch_company_headlines", side_effect=_headlines):
+            sig._score_via_provider(list(self.SYMBOLS), ctx)
+        return sig, ctx
+
+    @staticmethod
+    def _norm(d):
+        return [(k, "nan" if isinstance(v, float) and math.isnan(v) else v) for k, v in d.items()]
+
+    def test_parallel_matches_serial_including_failures(self):
+        serial, serial_ctx = self._run(1)
+        parallel, parallel_ctx = self._run(4)
+        # Same values AND same insertion order.
+        assert self._norm(parallel._news_scores) == self._norm(serial._news_scores)
+        assert self._norm(parallel._news_archive_scores) == self._norm(serial._news_archive_scores)
+        assert list(parallel._earnings_dt.items()) == list(serial._earnings_dt.items())
+        assert parallel_ctx.news_sentiment_scores == serial_ctx.news_sentiment_scores
+        assert parallel_ctx.earnings_dates == serial_ctx.earnings_dates
+
+    def test_failure_semantics_preserved(self):
+        sig, _ = self._run(4)
+        # Earnings fetch raised: neutral live score, NaN archive, no earnings entry.
+        assert sig._news_scores["BOOM"] == 0.0
+        assert math.isnan(sig._news_archive_scores["BOOM"])
+        assert "BOOM" not in sig._earnings_dt
+        # Headline fetch raised after earnings returned: earnings kept.
+        assert sig._news_scores["HEADX"] == 0.0
+        assert math.isnan(sig._news_archive_scores["HEADX"])
+        assert "HEADX" in sig._earnings_dt and sig._earnings_dt["HEADX"] is None
+        # Zero headlines: neutral live, NaN archive.
+        assert sig._news_scores["GOOG"] == 0.0
+        assert math.isnan(sig._news_archive_scores["GOOG"])
+        assert list(sig._news_scores) == self.SYMBOLS
+
+    def test_no_sleep_in_pass(self):
+        with patch("time.sleep") as mock_sleep:
+            self._run(4)
+            self._run(1)
+        mock_sleep.assert_not_called()
+
+
+class TestEarningsRowsCache:
+    def _future_rows(self, days=5):
+        d = (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%d")
+        return [{"symbol": "AAPL", "event_date": d, "source": "fmp"}]
+
+    def test_two_pre_compute_runs_fetch_once_per_symbol(self):
+        rows = self._future_rows()
+        universe = _make_universe(["AAPL", "MSFT", "GOOG"])
+        with patch("settings.settings.FMP_NEWS_ENABLED", True), \
+             patch("settings.settings.FMP_API_KEY", "k"), \
+             patch("settings.settings.FINBERT_ENABLED", False), \
+             patch("data.fmp_client.stock_news", return_value=[]), \
+             patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=rows) as mock_rows:
+            for _ in range(2):
+                sig = _make_signal()
+                sig.pre_compute(universe, _make_context())
+                assert sig._earnings_dt["AAPL"] is not None
+        called = sorted(c.args[0] for c in mock_rows.call_args_list)
+        assert called == ["AAPL", "GOOG", "MSFT"]
+
+    def test_expired_ttl_refetches(self):
+        import signals.news_catalyst as nc
+
+        rows = self._future_rows()
+        with patch("settings.settings.FMP_NEWS_ENABLED", True), \
+             patch("settings.settings.FMP_API_KEY", "k"), \
+             patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=rows) as mock_rows:
+            assert fetch_next_earnings_any("AAPL") is not None
+            assert fetch_next_earnings_any("aapl") is not None  # key is upper-cased
+            assert mock_rows.call_count == 1
+            with patch.object(nc, "_EARNINGS_ROWS_CACHE_TTL_SECONDS", 0.0):
+                assert fetch_next_earnings_any("AAPL") is not None
+            assert mock_rows.call_count == 2
+
+    def test_failure_not_cached(self):
+        rows = self._future_rows()
+        with patch("settings.settings.FMP_NEWS_ENABLED", True), \
+             patch("settings.settings.FMP_API_KEY", "k"):
+            with patch("data.fmp_feeds_company.fetch_earnings_rows",
+                       side_effect=RuntimeError("boom")):
+                assert fetch_next_earnings_any("AAPL") is None
+            # strict=True failure shape (None) is not cached either.
+            with patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=None):
+                assert fetch_next_earnings_any("AAPL") is None
+            with patch("data.fmp_feeds_company.fetch_earnings_rows",
+                       return_value=rows) as mock_rows:
+                assert fetch_next_earnings_any("AAPL") is not None
+                assert fetch_next_earnings_any("AAPL") is not None
+            assert mock_rows.call_count == 1
+
+    def test_empty_success_is_cached(self):
+        with patch("settings.settings.FMP_NEWS_ENABLED", True), \
+             patch("settings.settings.FMP_API_KEY", "k"), \
+             patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=[]) as mock_rows:
+            assert fetch_next_earnings_any("AAPL") is None
+            assert fetch_next_earnings_any("AAPL") is None
+        assert mock_rows.call_count == 1
+
+    def test_now_relative_filter_evaluated_at_call_time(self):
+        """Cached raw rows are re-filtered against the call-time clock: a row
+        that has aged past the 24h grace is no longer returned."""
+        import signals.news_catalyst as nc
+
+        rows = self._future_rows(days=5)
+        with patch("settings.settings.FMP_NEWS_ENABLED", True), \
+             patch("settings.settings.FMP_API_KEY", "k"), \
+             patch("data.fmp_feeds_company.fetch_earnings_rows", return_value=rows):
+            assert fetch_next_earnings_any("AAPL") is not None
+            real_dt = nc.datetime
+
+            class _Later(real_dt):
+                @classmethod
+                def now(cls, tz=None):
+                    return real_dt.now(tz) + timedelta(days=10)
+
+            with patch.object(nc, "datetime", _Later):
+                assert fetch_next_earnings_any("AAPL") is None

@@ -43,6 +43,14 @@ REPO = Path(__file__).resolve().parent.parent
 CLOSE_REASON_PATTERN = r"[a-z][a-z0-9_]{0,19}"
 
 
+def _file_db_url() -> str:
+    """File-backed DB: submit_order runs store I/O in a worker thread, and a
+    ``:memory:`` SQLite DB is private to each thread's connection."""
+    import os
+    import tempfile
+    return "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="fmp_paper_"), "paper.db")
+
+
 @pytest.fixture(autouse=True)
 def _no_quote_age_check(monkeypatch):
     monkeypatch.setattr("settings.settings.PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 0.0, raising=False)
@@ -296,7 +304,7 @@ def _quote(price=150.0):
 
 
 def test_broker_without_context_calls_apply_fill_exactly_as_today():
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_file_db_url())
     calls = _spy_apply_fill(broker)
     with _quote():
         result = asyncio.run(broker.submit_order(_intent()))
@@ -325,7 +333,7 @@ def test_broker_forwards_entry_and_exit_context(tmp_path):
 
 @pytest.mark.parametrize("ctx", ["garbage", {"kind": "unknown"}, 42])
 def test_broker_malformed_context_still_fills_with_todays_kwargs(ctx):
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_file_db_url())
     calls = _spy_apply_fill(broker)
     with _quote():
         result = asyncio.run(broker.submit_order(_intent(decision_context=ctx)))
@@ -340,7 +348,7 @@ def test_broker_context_mapping_crash_still_fills(monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(fmp_mod, "apply_fill_kwargs", _boom)
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_file_db_url())
     calls = _spy_apply_fill(broker)
     with _quote():
         result = asyncio.run(broker.submit_order(_intent(decision_context=_entry_ctx())))

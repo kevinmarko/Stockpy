@@ -438,6 +438,31 @@ def _features_off_baseline_in_tests(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_network_source_caches_in_tests():
+    """Clear the process-wide fetch caches and 429 cooldowns that one test
+    could otherwise leave for the next: the Wikimedia per-day series cache
+    and cooldown (``data.attention_sources``), the Yahoo RSS throttle and
+    cooldown (``data.sentiment_sources``) and NewsCatalyst's earnings-rows
+    TTL cache (``signals.news_catalyst``). Only modules already imported are
+    touched, so this adds no import cost to tests that never use them."""
+    import sys
+
+    def _reset():
+        for mod_name, fn_name in (
+            ("data.attention_sources", "reset_attention_caches"),
+            ("data.sentiment_sources", "reset_yahoo_rss_limiter"),
+            ("signals.news_catalyst", "reset_earnings_rows_cache"),
+        ):
+            fn = getattr(sys.modules.get(mod_name), fn_name, None)
+            if callable(fn):
+                fn()
+
+    _reset()
+    yield
+    _reset()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_runtime_flags_store_in_tests(monkeypatch, tmp_path_factory):
     """Point the runtime-flags store (and its sibling audit log) at a per-test
     temp file for every test.

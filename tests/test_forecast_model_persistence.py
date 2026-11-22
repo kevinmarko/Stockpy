@@ -200,8 +200,9 @@ def _fake_prophet(monkeypatch):
     monkeypatch.setattr(forecasting_engine, "Prophet", _FakeProphetModel, raising=False)
 
 
-class TestProphetPersistenceDisabledByDefault:
-    def test_default_settings_never_touches_artifact_cache(self, engine):
+class TestProphetPersistenceDisabled:
+    def test_disabled_never_touches_artifact_cache(self, engine, monkeypatch):
+        monkeypatch.setattr("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", False)
         series = _price_series(60)
         engine.run_prophet_forecast(series, days_forward=30, ticker="AAPL")
         assert not mp.MODELS_DIR.exists() or not list(mp.MODELS_DIR.glob("prophet_*"))
@@ -367,8 +368,9 @@ def _write_stamp(engine, horizons, ticker="AAPL", **overrides):
     return stamp
 
 
-class TestCnnLstmPersistenceDisabledByDefault:
-    def test_default_settings_never_touches_artifact_cache(self, engine):
+class TestCnnLstmPersistenceDisabled:
+    def test_disabled_never_touches_artifact_cache(self, engine, monkeypatch):
+        monkeypatch.setattr("settings.settings.FORECAST_MODEL_PERSISTENCE_ENABLED", False)
         df = _bars_df(100)
         engine.run_cnn_lstm_forecast(df, horizons=(10, 30, 60, 90), ticker="AAPL")
         assert not mp.MODELS_DIR.exists() or not list(mp.MODELS_DIR.glob("cnn_lstm_*"))
@@ -675,13 +677,13 @@ class TestGenerateForecastTickerThreading:
 # ============================================================================
 
 class TestSettingsDefaults:
-    def test_persistence_disabled_by_default(self):
+    def test_persistence_enabled_by_default(self):
         """Checked against the field's own coded default, not a freshly
         constructed ``Settings()`` -- the latter still reads a real,
         operator-populated ``.env``, so it is not a reliable stand-in for
         "the project default" on a machine with its own ``.env``."""
         from settings import Settings
-        assert Settings.model_fields["FORECAST_MODEL_PERSISTENCE_ENABLED"].default is False
+        assert Settings.model_fields["FORECAST_MODEL_PERSISTENCE_ENABLED"].default is True
 
     def test_retrain_days_default_is_seven(self):
         from settings import Settings

@@ -143,7 +143,8 @@ def estimate_win_rate_and_payoff(
     n_trades = len(df)
 
     if n_trades < MIN_TRADES_REQUIRED:
-        logger.warning(
+        warn_once_per_cycle(
+            logger,
             "estimate_win_rate_and_payoff: only %d closed trades available "
             "(< %d required). Kelly estimate disabled.", n_trades, MIN_TRADES_REQUIRED
         )
@@ -254,6 +255,31 @@ def fractional_kelly(p: float, b: float, fraction: float = 0.5, cap: float = 0.2
 _CYCLE_LOCK = threading.Lock()
 _CYCLE_DEPTH = 0
 _CYCLE_TRADES: Dict[int, Tuple[Any, pd.DataFrame]] = {}
+_CYCLE_WARNED: set = set()
+
+
+def warn_once_per_cycle(log: logging.Logger, msg: str, *args: Any) -> None:
+    """``log.warning(msg, *args)``, once per distinct message per sizing cycle.
+
+    Inside ``sizing_cycle_cache()`` a repeat of an already-logged message goes
+    to DEBUG (every symbol in the loop would otherwise log the same warning);
+    outside the cache every call warns, exactly as before. The seen-set resets
+    when the outermost cycle ends.
+    """
+    try:
+        text = msg % args if args else msg
+    except Exception:  # noqa: BLE001 - never let logging formatting raise
+        text = str(msg)
+    with _CYCLE_LOCK:
+        repeat = False
+        if _CYCLE_DEPTH > 0:
+            key = (log.name, text)
+            repeat = key in _CYCLE_WARNED
+            _CYCLE_WARNED.add(key)
+    if repeat:
+        log.debug("%s (repeat this cycle)", text)
+    else:
+        log.warning("%s", text)
 
 
 @contextlib.contextmanager
@@ -269,6 +295,7 @@ def sizing_cycle_cache() -> Iterator[None]:
             _CYCLE_DEPTH -= 1
             if _CYCLE_DEPTH == 0:
                 _CYCLE_TRADES.clear()
+                _CYCLE_WARNED.clear()
 
 
 def cached_closed_trades(transactions_store) -> pd.DataFrame:
@@ -319,9 +346,10 @@ def estimate_win_rate_and_payoff_per_strategy(
     n_trades = len(strategy_trades)
 
     if n_trades < min_trades:
-        logger.warning(
-            f"estimate_win_rate_and_payoff_per_strategy: only {n_trades} trades for '{strategy_id}' "
-            f"(< {min_trades} required)."
+        warn_once_per_cycle(
+            logger,
+            "estimate_win_rate_and_payoff_per_strategy: only %d trades for '%s' "
+            "(< %d required).", n_trades, strategy_id, min_trades
         )
         return float("nan"), float("nan"), n_trades
 

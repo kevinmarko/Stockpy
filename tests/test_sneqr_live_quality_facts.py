@@ -179,8 +179,8 @@ PRE_CHANGE_KEYS = {
 }
 
 
-def test_flag_defaults_off():
-    assert type(settings).model_fields["SNEQR_LIVE_QUALITY_FACTS_ENABLED"].default is False
+def test_flag_defaults_on():
+    assert type(settings).model_fields["SNEQR_LIVE_QUALITY_FACTS_ENABLED"].default is True
 
 
 def test_flag_off_output_unchanged_and_no_edgar_call(engine, edgar, monkeypatch):
