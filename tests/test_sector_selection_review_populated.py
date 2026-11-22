@@ -17,9 +17,15 @@ import math
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+import itertools
+
 import pytest
 
 from data.historical_store import HistoricalStore
+
+# Unique text per seeded doc: identical (source, symbol, as_of, text) rows are
+# one archived document now (cross-cycle dedup), not N.
+_DOC_SEQ = itertools.count()
 from data.sector_selection_heat import compute_spec_sector_heat
 
 
@@ -28,7 +34,7 @@ def _doc(**overrides):
         as_of=datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc),  # 10:00 ET
         symbol="AAPL",
         source_name="gdelt",
-        text_content="test",
+        text_content=f"test {next(_DOC_SEQ)}",
         raw_sentiment_score=0.5,
     )
     base.update(overrides)

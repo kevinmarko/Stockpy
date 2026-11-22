@@ -834,3 +834,43 @@ class TestLongShortReturnsMultiIndexDateGrouping:
         result = train_lgbm._long_short_returns(_StubRanker(), X_slice, y_slice, feat_cols)
         assert len(result) == n_dates
         assert not result.empty
+
+
+class TestLongShortReturnsSinglePredict:
+    """_long_short_returns predicts the whole slice in ONE call (it used to
+    call ranker.predict once per date, twice per candidate per CPCV fold) and
+    gets the same spreads as scoring date by date."""
+
+    def test_one_predict_call_same_spreads_as_per_date(self):
+        rng = np.random.default_rng(7)
+        dates = pd.date_range("2023-01-02", periods=30, freq="B")
+        tickers = [f"T{i}" for i in range(9)]
+        flat_index = pd.DatetimeIndex(np.repeat(dates, len(tickers)))
+        feat_cols = ["f0", "f1"]
+        X_slice = pd.DataFrame(rng.normal(size=(len(flat_index), 2)), index=flat_index, columns=feat_cols)
+        X_slice.iloc[::5, 0] = np.nan
+        y_slice = pd.Series(rng.uniform(size=len(flat_index)), index=flat_index)
+
+        class _RowRanker:
+            calls = 0
+
+            def predict(self, X):
+                type(self).calls += 1
+                v = X[feat_cols].fillna(0.0).to_numpy()
+                return v[:, 0] * 0.7 - v[:, 1] * 0.3
+
+        got = train_lgbm._long_short_returns(_RowRanker(), X_slice, y_slice, feat_cols)
+        assert _RowRanker.calls == 1
+
+        # Reference: the old per-date scoring.
+        ref_vals, ref_idx = [], []
+        ranker = _RowRanker()
+        df = X_slice.copy()
+        df["_date"] = X_slice.index
+        df["_y"] = y_slice.to_numpy()
+        for dt, grp in df.groupby("_date", sort=True):
+            grp = grp.assign(_pred=ranker.predict(grp[feat_cols])).sort_values("_pred")
+            half = max(1, len(grp) // 2)
+            ref_vals.append(float(grp["_y"].iloc[-half:].mean() - grp["_y"].iloc[:half].mean()))
+            ref_idx.append(dt)
+        pd.testing.assert_series_equal(got, pd.Series(ref_vals, index=pd.Index(ref_idx)))

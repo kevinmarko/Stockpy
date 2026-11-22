@@ -391,13 +391,16 @@ def _long_short_returns(
         )
     else:
         df["_leg_value"] = df["_y"]
+    # One predict call for the whole slice: ``ranker.predict`` scores each row
+    # on its own (raw LightGBM output, no cross-sectional normalisation), so
+    # this equals predicting date by date -- ~10x faster, and it runs twice per
+    # candidate per CPCV fold.
+    df["_pred"] = np.asarray(ranker.predict(df[feat_cols]), dtype=float)
     rets = []
     idx = []
     for dt, grp in df.groupby("_date", sort=True):
         if len(grp) < 2:
             continue
-        preds = ranker.predict(grp[feat_cols])
-        grp = grp.assign(_pred=preds)
         grp = grp.sort_values("_pred")
         half = max(1, len(grp) // 2)
         short_leg = grp["_leg_value"].iloc[:half].mean()

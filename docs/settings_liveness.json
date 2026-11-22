@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 407,
+  "files_scanned": 408,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -499,7 +499,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 922,
+    "attr": 923,
     "factory_param": 4,
     "getattr_const": 336,
     "os_environ": 2
@@ -637,7 +637,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:823",
+        "site": "data/historical_store.py:843",
         "via": []
       },
       {
@@ -810,7 +810,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:834",
+        "site": "data/historical_store.py:854",
         "via": []
       },
       {
@@ -819,7 +819,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:837",
+        "site": "data/historical_store.py:857",
         "via": []
       },
       {
@@ -1091,7 +1091,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:834",
+        "site": "data/historical_store.py:854",
         "via": []
       },
       {
@@ -1100,7 +1100,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:837",
+        "site": "data/historical_store.py:857",
         "via": []
       },
       {
@@ -1862,7 +1862,16 @@
         "rules": [
           "module_level"
         ],
-        "site": "ml/data/store.py:27",
+        "site": "ml/data/store.py:40",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "module_level"
+        ],
+        "site": "ml/data/store.py:41",
         "via": []
       },
       {
@@ -2035,7 +2044,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:834",
+        "site": "data/historical_store.py:854",
         "via": []
       },
       {
@@ -2646,7 +2655,7 @@
     "init_body": 8,
     "init_self_assign": 41,
     "method_self_assign": 7,
-    "module_level": 47,
+    "module_level": 48,
     "os_environ": 2
   },
   "restart_required_via_name_literal_only": [

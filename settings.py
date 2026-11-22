@@ -3251,9 +3251,12 @@ class Settings(BaseSettings):
             "cycle requests from every enabled source (Yahoo RSS/GDELT/"
             "EDGAR). Deliberately shorter than NEWS_LOOKBACK_DAYS "
             "(the FMP headline signal's own 7-day window): these are "
-            "higher-velocity sources meant to be polled frequently, with the "
-            "rolling dedup hash absorbing any overlap between cycles rather "
-            "than relying on a wide backward window."
+            "higher-velocity sources meant to be polled frequently. Every "
+            "cycle re-fetches the whole window; documents an earlier cycle "
+            "already archived are skipped by sentiment_ingestion_audit's "
+            "UNIQUE doc_key (docs/known_issues/"
+            "sentiment_audit_duplicate_rows_2026_11.md), but the fetch cost "
+            "still grows with this window."
         ),
     )
     # ── GDELT shared rate limiter ────────────────────────────────────────
