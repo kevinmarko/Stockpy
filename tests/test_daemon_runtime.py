@@ -428,7 +428,8 @@ class TestRunHistoryPersistence:
             completed = _poll_until(lambda: not d.is_running, timeout=3.0)
             assert completed, "run never completed within timeout"
 
-            assert len(recorded) == 1
+            # The DB write now happens just AFTER the run slot is freed.
+            assert _poll_until(lambda: len(recorded) == 1, timeout=3.0)
             assert recorded[0].run_id == result.run_id
             assert recorded[0].state == RunState.SUCCEEDED
         finally:
@@ -449,6 +450,10 @@ class TestRunHistoryPersistence:
                 result = d.trigger_run(reason="manual")
                 completed = _poll_until(lambda: not d.is_running, timeout=3.0)
                 assert completed, "run never completed within timeout"
+                # The DB write happens just AFTER the run slot is freed.
+                assert _poll_until(
+                    lambda: "failed to persist run history" in caplog.text, timeout=3.0,
+                )
 
             record = d.get_run(result.run_id)
             assert record is not None
@@ -2577,3 +2582,407 @@ class TestReviewFixesDaemonBottlenecks:
         assert d.maybe_refresh_settings(path=store) is None  # first apply failed
         d.maybe_refresh_settings(path=store)  # same file content: must retry
         assert len(calls) == 2
+
+
+class _ObservingRunHistoryStore:
+    """Hand-written stand-in for RunHistoryStore whose record_run captures
+    what the daemon looks like at the moment the durable write happens."""
+
+    def __init__(self, daemon):
+        self._daemon = daemon
+        self.observed: list[dict] = []
+
+    def record_run(self, record):
+        self.observed.append({
+            "is_running": self._daemon.is_running,
+            "published_state": self._daemon.get_run(record.run_id).state,
+            "record_state": record.state,
+        })
+
+
+class TestReviewRound2Lifecycle:
+    """2026-11-22 review, round 2: warm engines rebuilt when a cycle leaves
+    threads behind, run slot freed before the SQLite write, the unused
+    _worker_threads dict removed, and runs served before start()."""
+
+    def test_engines_rebuilt_when_threads_are_left_alive(self, monkeypatch, caplog):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            old_engines, old_data_engine = d._engines, d._data_engine
+            monkeypatch.setattr(d, "_join_cycle_threads", lambda run_id, prefix: 2)
+            with caplog.at_level("WARNING"):
+                d.trigger_run(reason="manual")
+                assert _poll_until(lambda: not d.is_running, timeout=3.0)
+            assert d._engines is not None
+            assert d._engines is not old_engines
+            assert d._data_engine is not old_data_engine
+            rebuilt = [r for r in caplog.records if "rebuilt the warm engines" in r.getMessage()]
+            assert len(rebuilt) == 1
+            assert "2 worker thread(s)" in rebuilt[0].getMessage()
+            assert d.status()["engines_warm"] is True
+        finally:
+            d.shutdown(timeout=2.0)
+
+    @pytest.mark.parametrize("alive", [0, None])
+    def test_engines_not_rebuilt_when_no_threads_or_unknown(self, monkeypatch, caplog, alive):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            old_engines, old_data_engine = d._engines, d._data_engine
+            monkeypatch.setattr(d, "_join_cycle_threads", lambda run_id, prefix: alive)
+            with caplog.at_level("WARNING"):
+                d.trigger_run(reason="manual")
+                assert _poll_until(lambda: not d.is_running, timeout=3.0)
+            assert d._engines is old_engines
+            assert d._data_engine is old_data_engine
+            assert "rebuilt the warm engines" not in caplog.text
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_rebuild_failure_drops_engines_and_still_frees_the_slot(self, monkeypatch, caplog):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            assert d._engines is not None
+
+            def _boom(cls, *, data_engine=None):
+                raise RuntimeError("engine build exploded")
+
+            monkeypatch.setattr(main_orchestrator.EngineContext, "build", classmethod(_boom))
+            monkeypatch.setattr(d, "_join_cycle_threads", lambda run_id, prefix: 1)
+            with caplog.at_level("ERROR"):
+                result = d.trigger_run(reason="manual")
+                assert _poll_until(lambda: not d.is_running, timeout=3.0)
+            assert d._engines is None
+            assert d.status()["engines_warm"] is False
+            assert d.get_run(result.run_id).state == RunState.SUCCEEDED
+            assert "rebuilding them failed" in caplog.text
+            # The slot is free: a new run is accepted, not ALREADY_RUNNING.
+            again = d.trigger_run(reason="manual")
+            assert again.outcome == TriggerOutcome.ACCEPTED
+            assert _poll_until(lambda: not d.is_running, timeout=3.0)
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_real_leftover_thread_triggers_rebuild(self, monkeypatch):
+        """End to end: a step whose thread outlives the join budget makes
+        the daemon swap in fresh warm engines for the next cycle."""
+        import asyncio
+
+        monkeypatch.setattr(settings, "DAEMON_CYCLE_THREAD_JOIN_SECONDS", 0.1, raising=False)
+        release = threading.Event()
+
+        async def _wedged_body(*_a, **_k):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(release.wait, 30), timeout=0.05)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+        monkeypatch.setattr(main_orchestrator, "_main_body", _wedged_body)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            old_engines = d._engines
+            d.trigger_run(reason="manual")
+            assert _poll_until(lambda: not d.is_running, timeout=5.0)
+            assert d._engines is not None and d._engines is not old_engines
+        finally:
+            release.set()
+            d.shutdown(timeout=2.0)
+
+    def test_run_cycle_coroutine_reports_alive_count_and_propagates_exceptions(self):
+        d = OrchestratorDaemon()
+
+        async def _raises():
+            raise ValueError("cycle bug")
+
+        report: dict = {}
+        with pytest.raises(ValueError, match="cycle bug"):
+            d._run_cycle_coroutine("run-abc", _raises(), join_report=report)
+        assert report == {"threads_left_alive": 0}
+
+    def test_join_cycle_threads_returns_none_when_unmeasurable(self, monkeypatch):
+        d = OrchestratorDaemon()
+
+        def _broken_enumerate():
+            raise RuntimeError("cannot enumerate")
+
+        monkeypatch.setattr(daemon_runtime.threading, "enumerate", _broken_enumerate)
+        assert d._join_cycle_threads("run-abc", "no-such-prefix") is None
+
+    def test_slot_released_before_the_db_write(self, monkeypatch):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        try:
+            store = _ObservingRunHistoryStore(d)
+            d._run_history_store = store
+            d.trigger_run(reason="manual")
+            assert _poll_until(lambda: len(store.observed) == 1, timeout=3.0)
+            seen = store.observed[0]
+            assert seen["is_running"] is False
+            assert seen["published_state"] == RunState.SUCCEEDED == seen["record_state"]
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_worker_threads_dict_is_gone(self):
+        d = OrchestratorDaemon()
+        assert not hasattr(d, "_worker_threads")
+
+    def test_run_before_start_uses_its_own_engines(self, monkeypatch):
+        """The Control API is served before start(); a run triggered then
+        passes engines=None so _main_body builds its own."""
+        seen: dict = {}
+
+        async def _record(*_a, **kw):
+            seen.update(kw)
+
+        monkeypatch.setattr(main_orchestrator, "_main_body", _record)
+        d = OrchestratorDaemon()
+        try:
+            assert d.status()["engines_warm"] is False
+            result = d.trigger_run(reason="manual")
+            assert result.outcome == TriggerOutcome.ACCEPTED
+            assert _poll_until(lambda: not d.is_running, timeout=3.0)
+            assert seen["engines"] is None
+            assert d.get_run(result.run_id).state == RunState.SUCCEEDED
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_set_interval_before_start_does_not_start_a_second_timer(self, monkeypatch):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon(interval_seconds=3600)
+        created = []
+        real_new_timer_thread = d._new_timer_thread
+
+        def _counting_new_timer_thread():
+            thread = real_new_timer_thread()
+            created.append(thread)
+            return thread
+
+        monkeypatch.setattr(d, "_new_timer_thread", _counting_new_timer_thread)
+        try:
+            d.set_interval(3600)
+            first = d._timer_thread
+            assert first is not None
+            d.start()
+            assert d._timer_thread is first
+            assert created == [first]
+        finally:
+            d.shutdown(timeout=2.0)
+
+
+class TestDaemonReviewFixesTimerAndSettings:
+    """2026-11-22 daemon review: overrun-loop stall check, unchanged-interval
+    re-apply, cross-process store deletes, lazy TrendsStore, the tracked
+    Google Trends universe, and background/once-per-tick periodic checks."""
+
+    def test_overrun_wait_keeps_starting_the_stall_check(self, monkeypatch):
+        """While an interval cycle is still in flight (possibly wedged), each
+        poll of _wait_for_interval_overrun must start the stall check, or the
+        stall alert never fires from an interval-only daemon."""
+        monkeypatch.setattr(daemon_runtime, "_INTERVAL_OVERRUN_POLL_SECONDS", 0.01)
+        polls = {"stall": 0, "trends": 0}
+        deadline = time.monotonic() + 2.0  # bounded: a regression fails, never hangs
+
+        class _RunningDaemon(OrchestratorDaemon):
+            @property
+            def is_running(self) -> bool:  # hand-written fake, not a MagicMock
+                return polls["stall"] < 3 and time.monotonic() < deadline
+
+        d = _RunningDaemon()
+        d._run_history["r1"] = daemon_runtime.RunRecord(
+            run_id="r1", state=RunState.RUNNING,
+            started_at=datetime.now(timezone.utc), finished_at=None,
+            duration_seconds=None, error=None, reason="interval",
+        )
+        monkeypatch.setattr(
+            d, "_start_background_stall_check",
+            lambda: polls.__setitem__("stall", polls["stall"] + 1),
+        )
+        monkeypatch.setattr(
+            d, "_start_background_google_trends_refresh",
+            lambda: polls.__setitem__("trends", polls["trends"] + 1),
+        )
+        monkeypatch.setattr(d, "maybe_run_scheduled_robinhood_login", lambda: None)
+
+        assert d._wait_for_interval_overrun("r1") is True
+        assert polls["stall"] == 3
+        assert polls["trends"] == 3
+
+    def test_unchanged_interval_reapply_does_not_wake_the_timer(self, tmp_path, monkeypatch):
+        """apply_overrides reports every valid store key as applied, so a store
+        write of an unrelated key re-reports the same interval; that must not
+        call set_interval (which sets _wake_event and restarts the wait)."""
+        monkeypatch.setattr(settings, "KELLY_FRACTION", settings.KELLY_FRACTION)
+        monkeypatch.setattr(
+            settings, "ORCHESTRATOR_INTERVAL_SECONDS", settings.ORCHESTRATOR_INTERVAL_SECONDS
+        )
+        d = OrchestratorDaemon(interval_seconds=300)
+        store = _write_store(tmp_path, {"ORCHESTRATOR_INTERVAL_SECONDS": 300, "KELLY_FRACTION": 0.6})
+        report = d.maybe_refresh_settings(path=store)
+        assert report.applied["ORCHESTRATOR_INTERVAL_SECONDS"] == 300
+        assert not d._wake_event.is_set()
+
+        _write_store(tmp_path, {"ORCHESTRATOR_INTERVAL_SECONDS": 300, "KELLY_FRACTION": 0.65})
+        report = d.maybe_refresh_settings(path=store)
+        assert report.applied["KELLY_FRACTION"] == 0.65
+        assert not d._wake_event.is_set()
+        assert d._timer_thread is None  # set_interval never ran
+
+    def test_deleted_store_key_reverts_to_baseline(self, tmp_path, monkeypatch):
+        """A key another process deletes from the store reverts to its fresh
+        Settings() (.env/default) value instead of keeping the stale override."""
+        monkeypatch.setattr(settings, "KELLY_FRACTION", settings.KELLY_FRACTION)
+        monkeypatch.setattr(settings, "KELLY_CAP", settings.KELLY_CAP)
+        monkeypatch.setattr(daemon_runtime.runtime_flags, "real_environment_keys", lambda: frozenset())
+        baseline = type(settings)().KELLY_FRACTION
+        override = 0.55 if baseline != 0.55 else 0.6
+
+        d = OrchestratorDaemon()
+        store = _write_store(tmp_path, {"KELLY_FRACTION": override, "KELLY_CAP": 0.15})
+        d.maybe_refresh_settings(path=store)
+        assert settings.KELLY_FRACTION == override
+
+        # Another process deletes KELLY_FRACTION; KELLY_CAP stays (and the
+        # rewrite differs in size, so the stat check sees a change).
+        _write_store(tmp_path, {"KELLY_CAP": 0.155})
+        d.maybe_refresh_settings(path=store)
+        assert settings.KELLY_FRACTION == baseline
+        assert settings.KELLY_CAP == 0.155
+
+    def test_deleted_interval_key_reverts_through_set_interval(self, tmp_path, monkeypatch):
+        _fast_ok_main_body(monkeypatch)
+        monkeypatch.setattr(
+            settings, "ORCHESTRATOR_INTERVAL_SECONDS", settings.ORCHESTRATOR_INTERVAL_SECONDS
+        )
+        monkeypatch.setattr(settings, "KELLY_FRACTION", settings.KELLY_FRACTION)
+        monkeypatch.setattr(daemon_runtime.runtime_flags, "real_environment_keys", lambda: frozenset())
+        baseline = type(settings)().ORCHESTRATOR_INTERVAL_SECONDS
+        override = 600 if baseline != 600 else 900
+        d = OrchestratorDaemon(interval_seconds=0)
+        d.start()
+        try:
+            store = _write_store(tmp_path, {"ORCHESTRATOR_INTERVAL_SECONDS": override})
+            d.maybe_refresh_settings(path=store)
+            assert d.status()["interval_seconds"] == override
+
+            _write_store(tmp_path, {"KELLY_FRACTION": 0.5})
+            d.maybe_refresh_settings(path=store)
+            assert settings.ORCHESTRATOR_INTERVAL_SECONDS == baseline
+            assert d.status()["interval_seconds"] == baseline
+        finally:
+            d.shutdown(timeout=2.0)
+
+    def test_trends_store_is_built_once_across_passes(self, monkeypatch):
+        import data.trends_store as trends_store_mod
+
+        monkeypatch.setattr(settings, "GOOGLE_TRENDS_ENABLED", True)
+        built: list = []
+
+        class _FakeTrendsStore:
+            def __init__(self, *a, **kw):
+                built.append(self)
+
+            def last_attempts(self):
+                return {}
+
+        monkeypatch.setattr(trends_store_mod, "TrendsStore", _FakeTrendsStore)
+        d = OrchestratorDaemon()
+        monkeypatch.setattr(d, "_google_trends_universe", lambda: [])
+        d.maybe_refresh_google_trends()
+        d.maybe_refresh_google_trends()
+        assert len(built) == 1
+        assert d._trends_store is built[0]
+
+    def test_trends_universe_uses_build_universe_detailed_with_agentic_holdings(self, monkeypatch):
+        import data.robinhood_portfolio as rh_portfolio
+        import pipeline.advisory_inputs as advisory_inputs
+
+        snapshot_calls: list = []
+
+        def _fake_snapshot(*a, **kw):
+            snapshot_calls.append(kw)
+            return None
+
+        monkeypatch.setattr(rh_portfolio, "fetch_account_snapshot", _fake_snapshot)
+        monkeypatch.setattr(advisory_inputs, "_agentic_held_symbols", lambda: {"AGNTX"})
+        seen: list = []
+        real_build = advisory_inputs.build_universe_detailed
+
+        def _spy_build(snapshot, **kw):
+            seen.append(snapshot)
+            return real_build(snapshot, **kw)
+
+        monkeypatch.setattr(advisory_inputs, "build_universe_detailed", _spy_build)
+        universe = OrchestratorDaemon()._google_trends_universe()
+        assert "AGNTX" in universe
+        assert seen == [None]
+        assert snapshot_calls == [{"allow_live_fetch": False}]
+
+    def test_trends_universe_falls_back_to_default_tickers_when_empty(self, monkeypatch):
+        import pipeline.advisory_inputs as advisory_inputs
+
+        class _EmptyBuild:
+            symbols: list = []
+
+        monkeypatch.setattr(advisory_inputs, "build_universe_detailed", lambda *a, **k: _EmptyBuild())
+        monkeypatch.setattr(settings, "DEFAULT_TICKERS", ["SPY", "QQQ"])
+        assert OrchestratorDaemon()._google_trends_universe() == ["SPY", "QQQ"]
+
+    def test_timer_runs_weekly_digest_on_a_background_thread(self, monkeypatch):
+        _fast_ok_main_body(monkeypatch)
+        monkeypatch.setattr(settings, "WEEKLY_DIGEST_ENABLED", True)
+        monkeypatch.setattr(daemon_runtime, "_PARKED_TIMER_POLL_SECONDS", 0.05)
+        thread_names: list = []
+        d = OrchestratorDaemon()
+        monkeypatch.setattr(
+            d, "maybe_dispatch_weekly_digest",
+            lambda: thread_names.append(threading.current_thread().name),
+        )
+        d.start()
+        try:
+            assert _poll_until(lambda: len(thread_names) >= 1, timeout=3.0)
+        finally:
+            d.shutdown(timeout=2.0)
+        assert thread_names[0] == "OrchestratorDaemon-weekly-digest"
+        assert "OrchestratorDaemon-timer" not in thread_names
+
+    def test_after_wait_block_only_refreshes_settings_before_trigger(self, monkeypatch):
+        """With interval > 0 the periodic checks ran at the loop top; between
+        the interval wait and the trigger only the settings refresh runs."""
+        monkeypatch.setattr(settings, "RUNTIME_FLAGS_REFRESH_ENABLED", True)
+        monkeypatch.setattr(daemon_runtime, "is_automatic_run_gated", lambda *a, **k: False)
+        events: list = []
+        d = OrchestratorDaemon(interval_seconds=300)
+
+        def _rec(name):
+            return lambda *a, **k: events.append(name)
+
+        monkeypatch.setattr(d, "maybe_refresh_settings", _rec("settings"))
+        monkeypatch.setattr(d, "_start_background_google_trends_refresh", _rec("trends"))
+        monkeypatch.setattr(d, "_start_background_weekly_digest", _rec("digest"))
+        monkeypatch.setattr(d, "maybe_dispatch_weekly_digest", _rec("digest_sync"))
+        monkeypatch.setattr(d, "_start_background_stall_check", _rec("stall"))
+        monkeypatch.setattr(d, "maybe_alert_on_pipeline_stall", _rec("stall_sync"))
+        monkeypatch.setattr(d, "maybe_run_scheduled_robinhood_login", _rec("login"))
+
+        def _wait(_interval):
+            events.append("wait")
+            return False
+
+        def _trigger(**kw):
+            events.append("trigger")
+            d._stop_event.set()
+            return daemon_runtime.TriggerResult(outcome=TriggerOutcome.ACCEPTED, run_id="x")
+
+        monkeypatch.setattr(d, "_wait_out_interval", _wait)
+        monkeypatch.setattr(d, "trigger_run", _trigger)
+        d._timer_loop()
+
+        assert events == ["settings", "trends", "digest", "stall", "login", "wait", "settings", "trigger"]
+        assert "digest_sync" not in events and "stall_sync" not in events

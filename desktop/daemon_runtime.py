@@ -98,6 +98,21 @@ _CYCLE_THREAD_PREFIX = "OrchestratorCycle-"
 #: from THAT cycle, not the floor). Never larger than the interval itself.
 _FIRST_INTERVAL_WAIT_FLOOR_SECONDS = 60.0
 
+def _import_time_store_keys() -> tuple[Optional[str], set[str]]:
+    """``(store path, keys)`` that ``settings.py``'s import-time
+    ``apply_overrides`` applied (``settings.RUNTIME_FLAGS_REPORT``), or
+    ``(None, set())``. Never raises."""
+    try:
+        import settings as settings_module
+
+        report = getattr(settings_module, "RUNTIME_FLAGS_REPORT", None)
+        if report is None:
+            return None, set()
+        return str(report.path), set(report.applied or {})
+    except Exception:  # noqa: BLE001 - CONSTRAINT #6
+        return None, set()
+
+
 def _google_trends_due_terms(
     universe: list[str],
     last_attempts: dict[str, dict[str, Optional[datetime]]],
@@ -456,7 +471,6 @@ class OrchestratorDaemon:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._timer_thread: Optional[threading.Thread] = None
-        self._worker_threads: dict[str, threading.Thread] = {}
         # One RunHistoryStore per daemon, built lazily on the first finished
         # run and reused, so each cycle doesn't build (and leak) a new engine.
         self._run_history_store: Optional[Any] = None
@@ -466,6 +480,19 @@ class OrchestratorDaemon:
         # Single-flight background thread for the stall check run from
         # trigger_run(), so a slow alert never blocks POST /run.
         self._stall_check_thread: Optional[threading.Thread] = None
+        # Single-flight background thread for the weekly digest (snapshot
+        # parse + alert sends), so it never blocks the timer loop.
+        self._digest_thread: Optional[threading.Thread] = None
+        # One TrendsStore per daemon, built lazily on the first Google Trends
+        # pass and reused (same pattern as _run_history_store).
+        self._trends_store: Optional[Any] = None
+        # Keys maybe_refresh_settings() last saw applied from the store, so a
+        # key another process deletes from it can be reverted to its
+        # .env/default baseline instead of keeping its stale override. The
+        # import-time apply in settings.py seeds it on the first refresh, but
+        # only when that refresh reads the same store path.
+        self._store_applied_keys: set[str] = set()
+        self._import_time_store_seed: tuple[Optional[str], set[str]] = _import_time_store_keys()
 
         # Sentinel distinct from both `None` (file confirmed absent on the
         # last check) and any real `(mtime_ns, size)` tuple, so the very
@@ -545,12 +572,18 @@ class OrchestratorDaemon:
             or settings.ROBINHOOD_SCHEDULED_LOGIN_ENABLED
         )
         if needs_timer_thread:
-            self._stop_event.clear()
-            self._wake_event.clear()
-            thread = self._new_timer_thread()
+            # The Control API is served before start() (desktop/
+            # orchestrator_daemon.py), so a PUT interval can already have
+            # created the timer thread via set_interval(); never start a second.
+            thread: Optional[threading.Thread] = None
             with self._lock:
-                self._timer_thread = thread
-            thread.start()
+                if self._timer_thread is None:
+                    self._stop_event.clear()
+                    self._wake_event.clear()
+                    thread = self._new_timer_thread()
+                    self._timer_thread = thread
+            if thread is not None:
+                thread.start()
 
     def shutdown(self, *, timeout: float = 10.0) -> None:
         """Stop the timer thread and wait (without forcibly killing) for any
@@ -676,7 +709,6 @@ class OrchestratorDaemon:
                 target=self._run_one_cycle, args=(run_id, reason, mode),
                 name=f"OrchestratorDaemon-run-{run_id[:8]}", daemon=True,
             )
-            self._worker_threads[run_id] = thread
             thread.start()
         except Exception as exc:
             # Release the single-flight slot, or every later trigger would get
@@ -692,54 +724,73 @@ class OrchestratorDaemon:
                 )
                 if self._current_run_id == run_id:
                     self._current_run_id = None
-            self._worker_threads.pop(run_id, None)
             logger.critical("Run %s could not start its thread: %s", run_id, exc)
             raise
         return TriggerResult(outcome=TriggerOutcome.ACCEPTED, run_id=run_id)
+
+    def _start_single_flight(
+        self, attr_name: str, target: Any, thread_name: str, enabled: bool
+    ) -> None:
+        """Run ``target`` on a daemon thread stored in ``self.<attr_name>``,
+        unless ``enabled`` is False or the previous thread is still alive
+        (single-flight), so slow network/file I/O never blocks the caller.
+        Never raises."""
+        try:
+            if not enabled:
+                return
+            with self._lock:
+                current = getattr(self, attr_name, None)
+                if current is not None and current.is_alive():
+                    return
+                thread = threading.Thread(target=target, name=thread_name, daemon=True)
+                setattr(self, attr_name, thread)
+            thread.start()
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("Could not start background thread %s", thread_name, exc_info=True)
 
     def _start_background_stall_check(self) -> None:
         """Run ``maybe_alert_on_pipeline_stall`` on a single-flight daemon
         thread so its alert (network I/O) never blocks the caller. Never raises."""
         try:
-            if not settings.PIPELINE_STALL_ALERT_ENABLED:
-                return
-            with self._lock:
-                current = self._stall_check_thread
-                if current is not None and current.is_alive():
-                    return
-                thread = threading.Thread(
-                    target=self.maybe_alert_on_pipeline_stall,
-                    name="OrchestratorDaemon-stall-check", daemon=True,
-                )
-                self._stall_check_thread = thread
-            thread.start()
+            enabled = bool(settings.PIPELINE_STALL_ALERT_ENABLED)
         except Exception:  # noqa: BLE001 - CONSTRAINT #6
-            logger.warning("Could not start the background stall check", exc_info=True)
+            return
+        self._start_single_flight(
+            "_stall_check_thread", self.maybe_alert_on_pipeline_stall,
+            "OrchestratorDaemon-stall-check", enabled,
+        )
 
     def _start_background_google_trends_refresh(self) -> None:
         """Run ``maybe_refresh_google_trends`` on a single-flight daemon
         thread so its downloads never block the timer loop. Never raises."""
         try:
-            if not getattr(settings, "GOOGLE_TRENDS_ENABLED", False):
-                return
-            with self._lock:
-                current = self._trends_thread
-                if current is not None and current.is_alive():
-                    return
-                thread = threading.Thread(
-                    target=self.maybe_refresh_google_trends,
-                    name="OrchestratorDaemon-google-trends", daemon=True,
-                )
-                self._trends_thread = thread
-            thread.start()
+            enabled = bool(getattr(settings, "GOOGLE_TRENDS_ENABLED", False))
         except Exception:  # noqa: BLE001 - CONSTRAINT #6
-            logger.warning("Could not start the Google Trends refresh thread", exc_info=True)
+            return
+        self._start_single_flight(
+            "_trends_thread", self.maybe_refresh_google_trends,
+            "OrchestratorDaemon-google-trends", enabled,
+        )
+
+    def _start_background_weekly_digest(self) -> None:
+        """Run ``maybe_dispatch_weekly_digest`` on a single-flight daemon
+        thread (it parses state_snapshot.json and sends alerts with per-channel
+        timeouts), so it never blocks the timer loop. Never raises."""
+        try:
+            enabled = bool(getattr(settings, "WEEKLY_DIGEST_ENABLED", False))
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            return
+        self._start_single_flight(
+            "_digest_thread", self.maybe_dispatch_weekly_digest,
+            "OrchestratorDaemon-weekly-digest", enabled,
+        )
 
     @staticmethod
     def _cycle_thread_prefix(run_id: str) -> str:
         return f"{_CYCLE_THREAD_PREFIX}{run_id[:8]}"
 
-    def _run_cycle_coroutine(self, run_id: str, coro: Any) -> Any:
+    def _run_cycle_coroutine(self, run_id: str, coro: Any,
+                             join_report: Optional[dict] = None) -> Any:
         """``asyncio.run(coro)`` with a BOUNDED wait for the cycle's threads.
 
         ``asyncio.run`` ends by joining the default executor for up to 300 s
@@ -752,6 +803,12 @@ class OrchestratorDaemon:
         running are left behind. That is safe because the cycle is already
         closed (``pipeline/cycle_abandon.py``): a leftover thread writes nothing
         durable. Exceptions from ``coro`` propagate unchanged.
+
+        ``join_report`` (optional out-param): when given, its
+        ``"threads_left_alive"`` key is set to what ``_join_cycle_threads``
+        measured -- an int, or None when it could not measure -- even when
+        ``coro`` raised, so the caller can tell whether a leftover thread may
+        still be touching the shared warm engines.
         """
         prefix = self._cycle_thread_prefix(run_id)
         executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix=prefix)
@@ -772,13 +829,16 @@ class OrchestratorDaemon:
                 logger.warning("Run %s: event-loop cleanup failed", run_id, exc_info=True)
             finally:
                 executor.shutdown(wait=False, cancel_futures=True)
-                self._join_cycle_threads(run_id, prefix)
+                alive_count = self._join_cycle_threads(run_id, prefix)
+                if join_report is not None:
+                    join_report["threads_left_alive"] = alive_count
                 asyncio.set_event_loop(None)
                 loop.close()
 
-    def _join_cycle_threads(self, run_id: str, prefix: str) -> None:
+    def _join_cycle_threads(self, run_id: str, prefix: str) -> Optional[int]:
         """Join this cycle's executor threads within the configured budget;
-        log the ones left running. Never raises."""
+        log the ones left running. Returns how many are still alive, or None
+        when that could not be measured (an unknown, not 0). Never raises."""
         try:
             budget = max(0.0, float(settings.DAEMON_CYCLE_THREAD_JOIN_SECONDS))
             deadline = time.monotonic() + budget
@@ -792,8 +852,10 @@ class OrchestratorDaemon:
                     "more (pipeline/cycle_abandon.py): %s",
                     run_id, len(alive), budget, ", ".join(alive),
                 )
+            return len(alive)
         except Exception:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("Run %s: could not join its worker threads", run_id, exc_info=True)
+            return None
 
     def abandoned_threads_alive(self) -> Optional[int]:
         """Worker threads of FINISHED cycles that are still running (left behind
@@ -821,6 +883,7 @@ class OrchestratorDaemon:
         # a real refresh so the operator's explicit action is never silently
         # skipped as "data still fresh".
         force = reason != "interval"
+        join_report: dict = {}
         try:
             self._run_cycle_coroutine(
                 run_id,
@@ -832,6 +895,7 @@ class OrchestratorDaemon:
                     mode=mode,
                     force=force,
                 ),
+                join_report=join_report,
             )
             state = RunState.SUCCEEDED
             error = None
@@ -899,26 +963,17 @@ class OrchestratorDaemon:
             progress=progress_snapshot,
         )
 
-        # Best-effort persist to the durable pipeline_runs table (desktop/
-        # run_history_store.py) so the Pipeline Dashboard's run-history table
-        # survives a daemon restart instead of being capped at the in-memory
-        # ring below. Lazy import (matches HistoricalStore's convention
-        # elsewhere in this codebase -- avoids a DB import at module load
-        # time). A DB hiccup here must never crash the daemon or affect this
-        # run's already-decided SUCCEEDED/FAILED state -- only the durable
-        # table lags, exactly like the progress_snapshot capture above.
-        try:
-            from desktop.run_history_store import RunHistoryStore
-
-            if self._run_history_store is None:
-                self._run_history_store = RunHistoryStore()
-            self._run_history_store.record_run(record)
-        except Exception as exc:  # pragma: no cover - defensive only
-            logger.warning(
-                "Run %s: failed to persist run history to DB (%s); "
-                "the run's %s state is unaffected -- only the durable "
-                "history table lags.", run_id, exc, state.value,
-            )
+        # A step that timed out can leave its executor thread running past the
+        # join budget. pipeline/cycle_abandon.py stops its durable writes, but
+        # it still mutates the shared in-memory warm engines (e.g. the
+        # MacroEngine's persistent HMM detector sets its feature stats before
+        # its model during fit()) that the NEXT cycle would reuse. Replace them
+        # BEFORE freeing the run slot so no later cycle can see a half-mutated
+        # engine; the leftover thread keeps its own references to the old ones.
+        # None (could not measure) is treated as unknown: no rebuild.
+        threads_left_alive = join_report.get("threads_left_alive")
+        if isinstance(threads_left_alive, int) and threads_left_alive > 0:
+            self._rebuild_warm_engines(run_id, threads_left_alive)
 
         with self._lock:
             # Overwrite the RUNNING placeholder inserted by trigger_run() in
@@ -927,7 +982,52 @@ class OrchestratorDaemon:
             self._run_history[run_id] = record
             self._current_run_id = None
 
-        self._worker_threads.pop(run_id, None)
+        # Best-effort persist to the durable pipeline_runs table (desktop/
+        # run_history_store.py) so the Pipeline Dashboard's run-history table
+        # survives a daemon restart instead of being capped at the in-memory
+        # ring above. Done AFTER the run slot is freed, so a locked or slow
+        # SQLite write can never hold POST /run at 409. Lazy import (avoids a
+        # DB import at module load time). A DB hiccup here must never crash
+        # the daemon or affect this run's already-decided SUCCEEDED/FAILED
+        # state -- only the durable table lags.
+        try:
+            from desktop.run_history_store import RunHistoryStore
+
+            if self._run_history_store is None:
+                self._run_history_store = RunHistoryStore()
+            self._run_history_store.record_run(record)
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning(
+                "Run %s: failed to persist run history to DB (%s); "
+                "the run's %s state is unaffected -- only the durable "
+                "history table lags.", run_id, exc, state.value,
+            )
+
+    def _rebuild_warm_engines(self, run_id: str, threads_left_alive: int) -> None:
+        """Replace ``self._data_engine`` and ``self._engines`` with fresh
+        instances because ``threads_left_alive`` threads of run ``run_id`` may
+        still be mutating the old ones. On failure ``self._engines`` is set to
+        None, so ``main_orchestrator._main_body`` builds fresh engines per
+        cycle instead of reusing possibly-corrupted ones. Never raises."""
+        try:
+            new_data_engine = self._build_data_engine()
+            new_engines = main_orchestrator.EngineContext.build(data_engine=new_data_engine)
+            self._data_engine = new_data_engine
+            self._engines = new_engines
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            self._engines = None
+            logger.error(
+                "Run %s: %d worker thread(s) were left running, so the warm "
+                "engines were dropped, but rebuilding them failed (%s); later "
+                "cycles build their own engines until the daemon restarts.",
+                run_id, threads_left_alive, exc, exc_info=True,
+            )
+            return
+        logger.warning(
+            "Run %s: rebuilt the warm engines because %d worker thread(s) were "
+            "left running and may still be mutating the old ones.",
+            run_id, threads_left_alive,
+        )
 
     # ------------------------------------------------------------------
     # Interval timer
@@ -1025,7 +1125,17 @@ class OrchestratorDaemon:
         the ones ``apply_overrides()`` actually applied, this method also
         calls ``self.set_interval()`` with the new value so the running
         timer thread picks up the change instead of the write silently
-        becoming a permanent no-op until the daemon restarts.
+        becoming a permanent no-op until the daemon restarts -- only when
+        the value differs from the live cadence, because ``apply_overrides``
+        reports every valid store key, changed or not, and a redundant
+        ``set_interval`` wakes the timer and restarts its interval wait.
+
+        Deletes: a key applied from the store on an earlier pass that is no
+        longer in it (another process's ``delete_override``, or the file
+        removed) is reverted to its ``.env``/env/default baseline with
+        ``runtime_flags_writer.restore_baselines`` -- the same revert
+        ``delete_override`` does in its own process. A reverted
+        ``ORCHESTRATOR_INTERVAL_SECONDS`` goes through the same hook.
 
         Never raises (CONSTRAINT #6) — a stat failure, a corrupt store, or a
         hook error all degrade to "try again next tick," logged, never
@@ -1043,15 +1153,22 @@ class OrchestratorDaemon:
                 current = None
 
             with self._lock:
+                seed_path, seed_keys = self._import_time_store_seed
+                if seed_path is not None:
+                    self._import_time_store_seed = (None, set())
+                    if seed_path == str(resolved):
+                        self._store_applied_keys |= seed_keys
                 if current == self._last_seen_store_stat:
                     return None
                 self._last_seen_store_stat = current
 
             if current is None:
                 # The store doesn't exist (never did, or was removed) --
-                # nothing to apply. Still worth recording the transition
-                # above so a file that later appears is correctly detected
-                # as "changed" on some future tick.
+                # nothing to apply, but every key it used to override is now
+                # gone and reverts to its baseline. Still worth recording the
+                # transition above so a file that later appears is correctly
+                # detected as "changed" on some future tick.
+                self._revert_removed_store_keys(set())
                 return None
 
             try:
@@ -1063,32 +1180,21 @@ class OrchestratorDaemon:
                     self._last_seen_store_stat = _STORE_UNCHECKED
                 raise
 
+            if report.error is None:
+                # Keys still present in the store, applied or not. A key that
+                # is present but now invalid/env-pinned keeps whatever value
+                # the read path leaves live; only a key that is GONE reverts.
+                present = (
+                    set(report.applied)
+                    | set(report.skipped_bootstrap)
+                    | set(report.skipped_env_pinned)
+                    | set(report.skipped_unknown)
+                    | set(report.skipped_invalid)
+                )
+                self._revert_removed_store_keys(present, applied=set(report.applied))
+
             if "ORCHESTRATOR_INTERVAL_SECONDS" in report.applied:
-                new_interval = report.applied["ORCHESTRATOR_INTERVAL_SECONDS"]
-                try:
-                    self.set_interval(new_interval)
-                except ValueError as exc:
-                    # Genuinely reachable, not a defensive-only guard: the
-                    # field itself carries no @field_validator (it's a plain
-                    # `int` -- see settings.py), so apply_overrides() accepts
-                    # any integer, while set_interval() enforces the
-                    # stricter "0 or [60, 86400]" business rule via
-                    # validate_interval_seconds(). The same gap exists on
-                    # the established write path for this field
-                    # (api/pilots_api.py's set_automation_interval writes to
-                    # .env unconditionally and only degrades its OWN
-                    # `applies` to "next_daemon_restart" when the live-apply
-                    # rejects the value) -- this hook matches that existing,
-                    # honest behavior rather than inventing a new one: the
-                    # setting is durably applied, the running timer keeps
-                    # its old cadence, and both facts are logged rather than
-                    # one silently winning.
-                    logger.warning(
-                        "maybe_refresh_settings: ORCHESTRATOR_INTERVAL_SECONDS "
-                        "changed to %r but the live timer rejected it (%s); "
-                        "the setting is applied, the running timer is not.",
-                        new_interval, exc,
-                    )
+                self._apply_interval_from_store(report.applied["ORCHESTRATOR_INTERVAL_SECONDS"])
 
             return report
         except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6, never break the poller
@@ -1097,6 +1203,82 @@ class OrchestratorDaemon:
                 "next tick.", type(exc).__name__, exc_info=True,
             )
             return None
+
+    def _revert_removed_store_keys(
+        self, present: set[str], *, applied: Optional[set[str]] = None
+    ) -> None:
+        """Revert every key applied from the store on an earlier pass that is
+        no longer in it (another process ran ``delete_override``, or the file
+        was removed) to its ``.env``/env/default baseline, via the writer's
+        ``restore_baselines`` (the same revert ``delete_override`` does).
+        Then remember ``applied`` (plus still-present keys tracked before) as
+        the keys to watch next time. Never raises; never logs a value."""
+        try:
+            with self._lock:
+                previous = set(self._store_applied_keys)
+                self._store_applied_keys = (previous & present) | set(applied or ())
+            removed = previous - present
+            if not removed:
+                return
+            import runtime_flags_writer
+
+            outcomes = runtime_flags_writer.restore_baselines(sorted(removed), target=settings)
+            reverted = sorted(
+                k for k, v in outcomes.items() if v == runtime_flags_writer.BASELINE_REVERTED
+            )
+            if reverted:
+                logger.info(
+                    "maybe_refresh_settings: reverted %d key(s) removed from the "
+                    "runtime settings store to their .env/default value: %s",
+                    len(reverted), ", ".join(reverted),
+                )
+            if "ORCHESTRATOR_INTERVAL_SECONDS" in reverted:
+                self._apply_interval_from_store(settings.ORCHESTRATOR_INTERVAL_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning(
+                "maybe_refresh_settings: could not revert keys removed from the "
+                "store (%s); they keep their old value until restart.",
+                type(exc).__name__,
+            )
+
+    def _apply_interval_from_store(self, new_interval: Any) -> None:
+        """ON_CHANGE hook for ``ORCHESTRATOR_INTERVAL_SECONDS``: push a
+        store-sourced value to the live timer, but only when it differs from
+        the current cadence -- ``apply_overrides`` reports EVERY valid store
+        key as applied, not only changed ones, and an unconditional
+        ``set_interval`` sets ``_wake_event``, which restarts the timer's
+        full interval wait on every unrelated store write. Never raises."""
+        try:
+            with self._lock:
+                unchanged = new_interval == self._interval_seconds
+            if unchanged:
+                return
+            try:
+                self.set_interval(new_interval)
+            except ValueError as exc:
+                # Genuinely reachable, not a defensive-only guard: the field
+                # itself carries no @field_validator (it's a plain `int` --
+                # see settings.py), so apply_overrides() accepts any integer,
+                # while set_interval() enforces the stricter "0 or [60,
+                # 86400]" business rule via validate_interval_seconds(). The
+                # same gap exists on the established write path for this
+                # field (api/pilots_api.py's set_automation_interval writes to
+                # .env unconditionally and only degrades its OWN `applies` to
+                # "next_daemon_restart" when the live-apply rejects the value)
+                # -- this hook matches that existing, honest behavior: the
+                # setting is durably applied, the running timer keeps its old
+                # cadence, and both facts are logged rather than one silently
+                # winning.
+                logger.warning(
+                    "maybe_refresh_settings: ORCHESTRATOR_INTERVAL_SECONDS "
+                    "changed to %r but the live timer rejected it (%s); "
+                    "the setting is applied, the running timer is not.",
+                    new_interval, exc,
+                )
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning(
+                "maybe_refresh_settings: interval hook failed (%s).", type(exc).__name__,
+            )
 
     def maybe_alert_on_pipeline_stall(self) -> None:
         """Read-only stall watchdog for a wedged pipeline cycle.
@@ -1119,8 +1301,10 @@ class OrchestratorDaemon:
         means a persisting stall re-fires as a periodic reminder rather than
         going silent forever after the first alert.
 
-        Called unconditionally from both ``_timer_loop`` per-wake spots
-        (self-gates internally, like ``maybe_refresh_google_trends``) AND from ``trigger_run`` -- ``settings.ORCHESTRATOR_INTERVAL_SECONDS``
+        Run on the single-flight ``_start_background_stall_check`` thread from
+        each ``_timer_loop`` wake, from ``_wait_for_interval_overrun``'s poll
+        while an interval cycle is still in flight, AND from ``trigger_run``
+        (self-gates internally, like ``maybe_refresh_google_trends``) -- ``settings.ORCHESTRATOR_INTERVAL_SECONDS``
         defaults to 0 (on-demand only), where ``_timer_loop`` parks on an
         untimed wait and would otherwise never get a periodic chance to check.
         """
@@ -1196,7 +1380,10 @@ class OrchestratorDaemon:
                 batch_window_id,
             )
 
-            store = TrendsStore()
+            store = self._trends_store
+            if store is None:
+                store = TrendsStore()
+                self._trends_store = store
             universe = self._google_trends_universe()
             if not universe:
                 return
@@ -1363,47 +1550,31 @@ class OrchestratorDaemon:
             logger.warning("maybe_refresh_google_trends: unexpected failure: %s", exc)
 
     def _google_trends_universe(self) -> list[str]:
-        """The tracked universe, for Google Trends: held ∪ watchlist ∪
-        discovered (minus rating auto-drops), else ``DEFAULT_TICKERS``.
+        """The tracked universe, for Google Trends.
 
-        Goes through ``compute_tracked_universe`` as CLAUDE.md requires. Like
-        ``GET /data/universe`` it reads only the cached Robinhood snapshot
-        (``allow_live_fetch=False``), never a live broker login. Each source
-        degrades to empty on error. Never raises.
+        Goes through ``pipeline/advisory_inputs.py::build_universe_detailed``
+        as CLAUDE.md requires -- the same builder the daemon's pipeline uses:
+        main-account and Agentic-account holdings ∪ ``WATCHLIST`` ∪ the
+        default watchlist file ∪ discovered candidates, minus rating
+        auto-drops, plus recently-closed positions; ``DEFAULT_TICKERS`` when
+        that is empty. Like ``GET /data/universe`` it reads only the cached
+        Robinhood snapshot (``allow_live_fetch=False``), never a live broker
+        login. Never raises.
         """
         try:
-            from data.portfolio_sync import compute_tracked_universe, load_env_watchlist
+            from pipeline.advisory_inputs import build_universe_detailed
 
+            snapshot = None
             try:
                 from data.robinhood_portfolio import fetch_account_snapshot
 
                 snapshot = fetch_account_snapshot(allow_live_fetch=False)
-                held = list((snapshot.positions or {}).keys()) if snapshot else []
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Google Trends universe: held positions unavailable: %s", exc)
-                held = []
-            try:
-                watchlist = load_env_watchlist("watchlist.txt")
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Google Trends universe: watchlist unavailable: %s", exc)
-                watchlist = []
-            try:
-                from pilots.discovery import discovery
-
-                discovered = [
-                    c["symbol"] for c in discovery(limit=None).get("candidates", [])
-                    if c.get("symbol")
-                ]
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Google Trends universe: discovery unavailable: %s", exc)
-                discovered = []
-
-            return compute_tracked_universe(
-                held=held,
-                watchlist=watchlist,
-                discovered=discovered,
-                default_tickers=list(settings.DEFAULT_TICKERS or []),
-            )
+                logger.debug("Google Trends universe: cached snapshot unavailable: %s", exc)
+            symbols = list(build_universe_detailed(snapshot).symbols or [])
+            if symbols:
+                return symbols
+            return list(settings.DEFAULT_TICKERS or [])
         except Exception as exc:  # noqa: BLE001
             logger.warning("Google Trends universe: failed to resolve: %s", exc)
             return []
@@ -1936,11 +2107,13 @@ class OrchestratorDaemon:
             # operator has explicitly set the flag to False to opt out.
             if settings.RUNTIME_FLAGS_REFRESH_ENABLED:
                 self.maybe_refresh_settings()
+            # The trends refresh, weekly digest and stall check each run on
+            # their own single-flight background thread (network sends, file
+            # parsing), so none of them can stall this loop. Each self-gates
+            # on its own settings flag.
             self._start_background_google_trends_refresh()
-            self.maybe_dispatch_weekly_digest()
-            # Same "called unconditionally, self-gates internally" contract --
-            # see maybe_alert_on_pipeline_stall's own docstring.
-            self.maybe_alert_on_pipeline_stall()
+            self._start_background_weekly_digest()
+            self._start_background_stall_check()
             self.maybe_run_scheduled_robinhood_login()
             with self._lock:
                 interval = self._interval_seconds
@@ -1973,12 +2146,12 @@ class OrchestratorDaemon:
             anchor_pending = False
             if self._stop_event.is_set():
                 break
+            # Only the settings refresh here: flags must be fresh before the
+            # trigger below. The other periodic checks already ran at the top
+            # of this iteration and run again there right after the trigger,
+            # so repeating them here only doubled the work each tick.
             if settings.RUNTIME_FLAGS_REFRESH_ENABLED:
                 self.maybe_refresh_settings()
-            self._start_background_google_trends_refresh()
-            self.maybe_dispatch_weekly_digest()
-            self.maybe_alert_on_pipeline_stall()
-            self.maybe_run_scheduled_robinhood_login()
             # ALREADY_RUNNING (previous interval cycle still in flight) is
             # expected and fine -- just proceed to the next wait.
             if is_automatic_run_gated(
@@ -2008,6 +2181,11 @@ class OrchestratorDaemon:
                 return False  # interval change or shutdown: re-check at the top
             if self._stop_event.is_set():
                 return False
+            # The in-flight cycle may be the one that wedged: keep the stall
+            # check (and the trends refresh) running while we wait, or the
+            # stall alert could never fire from an interval-only daemon.
+            self._start_background_stall_check()
+            self._start_background_google_trends_refresh()
             self.maybe_run_scheduled_robinhood_login()
         return not self._stop_event.is_set()
 

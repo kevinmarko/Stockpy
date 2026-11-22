@@ -156,6 +156,11 @@ class _FakeWatcherThread:
     def join(self, timeout=None):
         return None
 
+    def is_alive(self):
+        # run_forever's readiness check treats a dead Control API thread as a
+        # bind failure; a started fake counts as a live server thread.
+        return self.started
+
     @classmethod
     def watcher_instances(cls) -> list["_FakeWatcherThread"]:
         return [t for t in cls.instances if t.name not in cls._API_THREAD_NAMES]
@@ -248,10 +253,10 @@ class TestRunForeverHappyPath(BaseDaemonEntrypointTest):
         _, kwargs = instance.shutdown.call_args
         self.assertAlmostEqual(kwargs["timeout"], settings.DAEMON_SHUTDOWN_TIMEOUT_SECONDS, delta=1.0)
 
-    def test_control_api_daemon_registered_after_daemon_start(self):
-        """set_daemon(daemon) must be called with the real daemon instance
-        after daemon.start() succeeds, so the Control API can immediately
-        serve status/trigger requests against warm engines."""
+    def test_control_api_daemon_registered_before_daemon_start(self):
+        """set_daemon(daemon) is called BEFORE daemon.start(), so the Control
+        API answers (engines_warm=False) while the warm engines build instead
+        of leaving its port closed for the whole build."""
         daemon_cls, instance = self._make_mock_daemon_class()
         call_order = []
         instance.start.side_effect = lambda: call_order.append("daemon.start")
@@ -269,18 +274,29 @@ class TestRunForeverHappyPath(BaseDaemonEntrypointTest):
 
         mock_set_daemon.assert_called_once_with(instance)
         instance.start.assert_called_once()
-        self.assertEqual(call_order, ["daemon.start", "set_daemon"])
+        self.assertEqual(call_order, ["set_daemon", "daemon.start"])
 
-    def test_control_api_thread_started_after_daemon_start(self):
+    def test_control_api_thread_started_before_daemon_start(self):
         daemon_cls, instance = self._make_mock_daemon_class()
         call_order = []
         instance.start.side_effect = lambda: call_order.append("daemon.start")
 
+        class _StartRecordingThread(_FakeWatcherThread):
+            def start(self_inner):
+                call_order.append(f"thread_start:{self_inner.name}")
+                super().start()
+
         with self._patch_daemon_class(daemon_cls), \
              self._patch_uvicorn(), \
+             patch.object(self.mod.threading, "Thread", _StartRecordingThread), \
              patch.object(self.mod, "_write_daemon_file"):
             self.mod.run_forever(60)
 
+        self.assertLess(
+            call_order.index("thread_start:OrchestratorControlAPI"),
+            call_order.index("daemon.start"),
+            call_order,
+        )
         api_threads = _FakeWatcherThread.api_instances()
         self.assertEqual(len(api_threads), 1)
         self.assertTrue(api_threads[0].started)
@@ -862,16 +878,44 @@ class TestDaemonFileWriting(BaseDaemonEntrypointTest):
         self.assertEqual(payload2["stopped_at"], "2026-01-01T01:00:00+00:00")
 
     def test_terminal_write_uses_the_same_atomic_rename(self):
-        """Pins that the state="stopped" call path reuses the existing
-        write-then-rename idiom rather than a parallel implementation."""
+        """Pins that the state="stopped" call path reuses the shared
+        atomic writer rather than a parallel implementation."""
         instance = MagicMock()
         instance.status.return_value = {"is_running": False, "interval_seconds": 30}
 
         with self._tmp_output_dir() as output_dir:
-            with patch.object(Path, "replace", autospec=True) as mock_replace:
-                mock_replace.side_effect = lambda self_path, target: self_path.rename(target)
+            with patch.object(self.mod, "atomic_write_json") as mock_atomic:
                 self.mod._write_daemon_file(instance, output_dir, state="stopped")
-            mock_replace.assert_called_once()
+            mock_atomic.assert_called_once()
+            path, payload = mock_atomic.call_args[0]
+            self.assertEqual(path, output_dir / "daemon.json")
+            self.assertEqual(payload["state"], "stopped")
+
+    def test_write_uses_pid_scoped_temp_name_not_fixed_daemon_tmp(self):
+        """Two writers sharing OUTPUT_DIR must never collide on one fixed
+        daemon.tmp: the write goes through reporting.atomic_write's
+        pid+thread-scoped temp name and leaves no temp file behind."""
+        import os
+        import reporting.atomic_write as atomic_write
+
+        instance = MagicMock()
+        instance.status.return_value = {"is_running": False, "interval_seconds": 30}
+        replaced = []
+        real_replace = os.replace
+
+        def _spy_replace(src, dst):
+            replaced.append((Path(src).name, Path(dst).name))
+            return real_replace(src, dst)
+
+        with self._tmp_output_dir() as output_dir:
+            with patch.object(atomic_write.os, "replace", side_effect=_spy_replace):
+                self.mod._write_daemon_file(instance, output_dir)
+            self.assertEqual(len(replaced), 1)
+            tmp_name, final_name = replaced[0]
+            self.assertEqual(final_name, "daemon.json")
+            self.assertIn(f".tmp.{os.getpid()}.", tmp_name)
+            self.assertFalse((output_dir / "daemon.tmp").exists())
+            self.assertEqual(sorted(p.name for p in output_dir.iterdir()), ["daemon.json"])
 
     def _tmp_output_dir(self):
         import tempfile
@@ -1218,6 +1262,195 @@ class TestSignalHandling(BaseDaemonEntrypointTest):
         joined = "\n".join(log_ctx.output)
         self.assertIn("still in flight", joined)
         self.assertNotIn("Orchestrator daemon shut down cleanly.", joined)
+
+
+class TestStartupOrderAndControlApiFailClosed(BaseDaemonEntrypointTest):
+    """2026-11-22 review, round 2: API ports open before daemon.start()
+    builds the warm engines, and a Control API that cannot bind makes
+    run_forever exit 1 instead of running headless behind a stale daemon.json."""
+
+    def setUp(self):
+        super().setUp()
+        _FakeWatcherThread.instances = []
+        self._sigmask_patcher = patch.object(self.mod.signal, "pthread_sigmask")
+        self.mock_mask = self._sigmask_patcher.start()
+        self.addCleanup(self._sigmask_patcher.stop)
+
+    def _patch_uvicorn_with(self, server_cls):
+        return patch.multiple(
+            self.mod.uvicorn, Config=MagicMock(name="uvicorn.Config"), Server=server_cls,
+        )
+
+    def _run(self, *, server_cls, thread_cls, daemon_cls):
+        with self._patch_daemon_class(daemon_cls), \
+             self._patch_uvicorn_with(server_cls), \
+             patch.object(self.mod.threading, "Thread", thread_cls), \
+             patch.object(self.mod, "_write_daemon_file") as mock_write:
+            rc = self.mod.run_forever(60)
+        return rc, mock_write
+
+    def test_api_threads_started_before_daemon_start_with_pilots_enabled(self):
+        daemon_cls, instance = self._make_mock_daemon_class()
+        order = []
+        instance.start.side_effect = lambda: order.append("daemon.start")
+
+        class _Server:
+            def __init__(self, config):
+                self.started = True
+                self.should_exit = False
+
+            def run(self):
+                return None
+
+        class _Thread(_FakeWatcherThread):
+            def start(self_inner):
+                order.append(f"thread_start:{self_inner.name}")
+                super().start()
+
+        with patch("settings.settings.PILOTS_API_ENABLED", True):
+            rc, _ = self._run(server_cls=_Server, thread_cls=_Thread, daemon_cls=daemon_cls)
+
+        self.assertEqual(rc, 0)
+        start_idx = order.index("daemon.start")
+        self.assertLess(order.index("thread_start:OrchestratorControlAPI"), start_idx, order)
+        self.assertLess(order.index("thread_start:PilotsAPI"), start_idx, order)
+
+    def test_control_api_bind_failure_exits_1_without_running_discovery_file(self):
+        """uvicorn's Server.run calls sys.exit(1) inside its thread on a bind
+        failure: the thread dies and `started` never becomes True."""
+        daemon_cls, instance = self._make_mock_daemon_class()
+
+        class _BindFailServer:
+            def __init__(self, config):
+                self.started = False
+                self.should_exit = False
+
+            def run(self):
+                return None
+
+        class _DeadApiThread(_FakeWatcherThread):
+            def is_alive(self_inner):
+                if self_inner.name == "OrchestratorControlAPI":
+                    return False
+                return super().is_alive()
+
+        with self.assertLogs(self.mod.logger, level="CRITICAL") as logs:
+            rc, mock_write = self._run(
+                server_cls=_BindFailServer, thread_cls=_DeadApiThread, daemon_cls=daemon_cls,
+            )
+
+        self.assertEqual(rc, 1)
+        mock_write.assert_not_called()  # neither a "running" nor a terminal record
+        instance.shutdown.assert_called_once()  # _teardown ran
+        self.mock_mask.assert_any_call(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+        self.assertEqual(_FakeWatcherThread.watcher_instances(), [])
+        self.assertEqual(_FakeWatcherThread.refresher_instances(), [])
+        self.assertTrue(any("Control API did not start" in line for line in logs.output))
+
+    def test_control_api_still_not_started_at_deadline_exits_1(self):
+        daemon_cls, instance = self._make_mock_daemon_class()
+
+        class _NeverStartedServer:
+            def __init__(self, config):
+                self.started = False
+                self.should_exit = False
+
+            def run(self):
+                return None
+
+        with patch.object(self.mod, "_API_READY_TIMEOUT_SECONDS", 0.1):
+            rc, mock_write = self._run(
+                server_cls=_NeverStartedServer, thread_cls=_FakeWatcherThread,
+                daemon_cls=daemon_cls,
+            )
+
+        self.assertEqual(rc, 1)
+        mock_write.assert_not_called()
+        instance.shutdown.assert_called_once()
+
+    def test_slow_but_alive_control_api_that_starts_before_the_deadline_passes(self):
+        daemon_cls, instance = self._make_mock_daemon_class()
+        servers = []
+
+        class _SlowServer:
+            def __init__(self, config):
+                self.started = False
+                self.should_exit = False
+                servers.append(self)
+
+            def run(self):
+                return None
+
+        real_sleep = self.mod.time.sleep
+        sleeps = []
+
+        def _sleep_then_bind(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 3:
+                servers[0].started = True
+            real_sleep(0)
+
+        with patch.object(self.mod.time, "sleep", side_effect=_sleep_then_bind):
+            rc, mock_write = self._run(
+                server_cls=_SlowServer, thread_cls=_FakeWatcherThread, daemon_cls=daemon_cls,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(len(sleeps), 3)
+        self.assertEqual(mock_write.call_count, 2)  # startup + terminal
+        self.assertNotIn("state", mock_write.call_args_list[0][1])
+
+    def test_pilots_api_bind_failure_only_warns(self):
+        daemon_cls, instance = self._make_mock_daemon_class()
+        servers = []
+
+        class _Server:
+            def __init__(self, config):
+                # Control API (first) binds; Pilots API (second) does not.
+                self.started = not servers
+                self.should_exit = False
+                servers.append(self)
+
+            def run(self):
+                return None
+
+        class _DeadPilotsThread(_FakeWatcherThread):
+            def is_alive(self_inner):
+                if self_inner.name == "PilotsAPI":
+                    return False
+                return super().is_alive()
+
+        with patch("settings.settings.PILOTS_API_ENABLED", True), \
+             self.assertLogs(self.mod.logger, level="WARNING") as logs:
+            rc, mock_write = self._run(
+                server_cls=_Server, thread_cls=_DeadPilotsThread, daemon_cls=daemon_cls,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_write.call_count, 2)
+        self.assertTrue(any("Pilots API did not report 'started'" in line for line in logs.output))
+
+    def test_daemon_start_failure_exits_1_after_teardown(self):
+        daemon_cls, instance = self._make_mock_daemon_class()
+        instance.start.side_effect = RuntimeError("engine build failed")
+
+        class _Server:
+            def __init__(self, config):
+                self.started = True
+                self.should_exit = False
+
+            def run(self):
+                return None
+
+        with self.assertLogs(self.mod.logger, level="CRITICAL"):
+            rc, mock_write = self._run(
+                server_cls=_Server, thread_cls=_FakeWatcherThread, daemon_cls=daemon_cls,
+            )
+
+        self.assertEqual(rc, 1)
+        mock_write.assert_not_called()
+        instance.shutdown.assert_called_once()
+        self.assertEqual(_FakeWatcherThread.watcher_instances(), [])
 
 
 class TestArgparse(BaseDaemonEntrypointTest):

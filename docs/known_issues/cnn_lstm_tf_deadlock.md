@@ -1,5 +1,9 @@
 # Known issue (fixed): CNN-LSTM forecaster deadlocks on TensorFlow eager execution
 
+**Update (2026-11-22): the Fix-2 guarded `import tensorflow` now runs only when
+isolation is off.** See "2026-11-22: guards conditional on isolation being off"
+near the end. No change to the deadlock fix itself.
+
 **Status (Round 8, 2026-08-04): a second, distinct deadlock found and fixed
 inside the Round 5-7 isolation mechanism itself.** Unrelated to the Abseil
 ODR collision below (reproduces with pandas/pyarrow never imported in the
@@ -1111,6 +1115,49 @@ while expected to pass given the mechanism-agnostic nature of the fix
 only how it is launched and communicated with), is an honest gap left to a
 live-environment operator to confirm, matching this doc's existing
 convention of not claiming a verification that wasn't actually performed.
+
+## 2026-11-22: guards conditional on isolation being off
+
+The guarded `import tensorflow` in `main_orchestrator.py`,
+`pipeline/production_steps.py` and `forecasting_engine.py` (Fix 2, Round 5,
+plus the Round 3 reorder) used to run on every import. With
+`CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED=True` (the default since Round 7) the
+parent process never runs a TensorFlow op, so that import only cost startup
+time and memory: `python -X importtime -c "import desktop.daemon_runtime"`
+measured ~5.4–6.0 s, ~4.6 s of it TensorFlow/Keras.
+
+What changed:
+
+- Each guard reads `settings.settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED`
+  first and imports TensorFlow only when it is `False`. `settings` imports no
+  pandas/pyarrow (checked with `-X importtime`), so with isolation off the
+  TF-before-pandas order is unchanged. If the setting can't be read, the guard
+  imports TensorFlow as before.
+- `forecasting_engine.py` with isolation on sets `TENSORFLOW_AVAILABLE` from
+  `importlib.util.find_spec("tensorflow")` without importing it, and leaves
+  `tf`/`Sequential`/`Conv1D`/`LSTM`/`Dense`/`MaxPooling1D` as `None`.
+- The isolated dispatch no longer imports `cnn_lstm_worker` in the parent just
+  to pass a function (that module imports TensorFlow at its top). Only the
+  function's `__name__` crosses to the worker, so `forecasting_engine` passes a
+  small named reference (`_WorkerFunctionRef`) instead.
+- The value at import time decides. The flag is not a `BOOTSTRAP_KEYS` member,
+  so the runtime-flags store can turn it off on a running daemon. If TensorFlow
+  was skipped at import, it is **not** imported late, because pandas is already
+  loaded and that is the deadlock order. CNN-LSTM keeps using the subprocess,
+  one WARNING says a restart is needed, and after a restart the guards import
+  TensorFlow first again. `docs/settings_liveness.json` now lists the flag as
+  `restart_required` because of the module-level read.
+
+Measured after the change: ~2.9–3.3 s for the same `import desktop.daemon_runtime`,
+with `tensorflow` absent from `sys.modules`. `tests/test_tensorflow_lazy_import.py`
+covers both directions in a fresh interpreter (isolation on: no `tensorflow`
+after `import main_orchestrator`; isolation off: `tensorflow` imported before
+`pandas`/`pyarrow`, marked `slow`), plus the runtime-flip fallback.
+
+Not changed: `ml/models/sf_garch_lstm.py` still does
+`from cnn_lstm_worker import fit_predict_or_infer_lstm` in the parent when it
+runs, which loads TensorFlow into that process on first use (it runs no TF op
+there).
 
 ## What was ruled out
 
