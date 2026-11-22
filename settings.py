@@ -2039,8 +2039,8 @@ class Settings(BaseSettings):
     # A currently-held position is NEVER excluded regardless of this flag --
     # see rating/symbol_rating.py::should_exclude.
     SYMBOL_RATING_AUTO_DROP_ENABLED: bool = Field(
-        default=False,
-        description="Opt-in: automatically subtracts persistently BAD-rated unheld symbols from the resolved tracked universe.",
+        default=True,  # ships on (operator policy 2026-11-21)
+        description="On by default: automatically subtracts persistently BAD-rated unheld symbols from the resolved tracked universe.",
     )
     # Consecutive BAD-rated cycles (non-held symbols only) before auto-drop,
     # when SYMBOL_RATING_AUTO_DROP_ENABLED is True. Mirrors
@@ -2276,9 +2276,9 @@ class Settings(BaseSettings):
         ),
     )
     FORECAST_MODEL_PERSISTENCE_ENABLED: bool = Field(
-        default=False,
+        default=True,  # ships on (operator policy 2026-11-21)
         description=(
-            "Opt-in: persist the trained CNN-LSTM (.keras + both MinMaxScalers) and "
+            "On by default: persist the trained CNN-LSTM (.keras + both MinMaxScalers) and "
             "Prophet model to disk per ticker (forecasting/model_persistence.py) "
             "instead of retraining from scratch every cycle. Split train from "
             "inference the same way regime/hmm_regime.py's HMMRegimeDetector does: "
@@ -3118,9 +3118,12 @@ class Settings(BaseSettings):
         default=True,
         description=(
             "When True, the orchestrator writes TODAY's cross-sectional PIT "
-            "feature snapshot to ml/data/cache/ (via ml.data.store.PITFeatureStore) "
-            "right after signal pre_compute, so the ML training panel accumulates "
-            "real point-in-time snapshots for future incremental retrains. "
+            "feature snapshot to LOCAL_DATA_ROOT/ml_feature_cache/ (via "
+            "ml.data.store.PITFeatureStore) right after signal pre_compute: an "
+            "archive of what the live cycle actually saw. NOTE (2026-11-22): no "
+            "trainer reads it yet -- ml/training_data.py rebuilds its own panel "
+            "(PITFeatureStore.for_training(), a separate folder), so the archive "
+            "does not yet feed retrains. "
             "Dead-lettered: any capture failure is logged and never crashes the "
             "pipeline. Set False to disable forward-going capture entirely."
         ),
@@ -3765,9 +3768,9 @@ class Settings(BaseSettings):
     # Holt-Winters / CNN-LSTM by inverse recent error rather than fixed fractions.
     # Persisted to forecast_errors table in quant_platform.db.
     FORECAST_SKILL_WEIGHTING_ENABLED: bool = Field(
-        default=False,
+        default=True,  # ships on (operator policy 2026-11-21)
         description=(
-            "Opt-in activation of inverse-RMSE skill-weighted multi-model forecast "
+            "On by default. Activates inverse-RMSE skill-weighted multi-model forecast "
             "blending (ARIMA / Monte Carlo / Holt-Winters / CNN-LSTM weighted by "
             "recent realized accuracy via forecasting.forecast_tracker.ForecastTracker). "
             "When False (the default) the static sector-preference blend is used "
@@ -5068,9 +5071,9 @@ class Settings(BaseSettings):
         ),
     )
     SNEQR_LIVE_QUALITY_FACTS_ENABLED: bool = Field(
-        default=False,
+        default=True,  # ships on (operator policy 2026-11-21)
         description=(
-            "Opt-in. When True, ProcessingEngine.calculate_fundamental_metrics() adds the "
+            "On by default. When True, ProcessingEngine.calculate_fundamental_metrics() adds the "
             "two raw inputs signals/sector_quality_rank.py (SNEQR, SIGNAL_WEIGHTS weight "
             "15.0) needs -- accrual_ratio and gross_profitability -- to every ticker of the "
             "LIVE cycle universe, computed from SEC EDGAR XBRL company facts by "

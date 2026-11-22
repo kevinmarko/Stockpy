@@ -642,3 +642,77 @@ class TestAdvisoryOverlayStep:
 
         assert not asyncio.iscoroutinefunction(AdvisoryOverlayStep().run)
         assert not asyncio.iscoroutinefunction(AgenticQueueStep().run)
+
+
+# ---------------------------------------------------------------------------
+# AdvisoryOverlayStep reuses the cycle's bars (daemon review round 3, item E)
+# ---------------------------------------------------------------------------
+
+class TestAdvisoryReusesCycleBars:
+    """The overlay scores on ctx.tech_raw's frames (same store, same window
+    as AsyncDataFetchStep) and fetches only the symbols the cycle lacks."""
+
+    @staticmethod
+    def _bars(close=100.0):
+        idx = pd.date_range("2026-01-01", periods=5, freq="D")
+        return pd.DataFrame({"Open": close, "High": close, "Low": close,
+                             "Close": close, "Volume": 1000}, index=idx)
+
+    @pytest.fixture
+    def capture(self, monkeypatch):
+        seen: Dict[str, Any] = {}
+
+        def _fake_bars(symbols, market):
+            seen["fetched"] = list(symbols)
+            return {s: self._bars(50.0) for s in symbols}
+
+        def _fake_extras(symbols, bars, macro, market, **kwargs):
+            seen["bars"] = dict(bars)
+            return {}
+
+        monkeypatch.setattr("engine.advisory.evaluate",
+                            lambda **kw: _rec(kw["symbol"], conviction=0.5, pct=0.01))
+        monkeypatch.setattr("pipeline.advisory_inputs.fetch_bars_for_universe", _fake_bars)
+        monkeypatch.setattr("pipeline.advisory_inputs.build_context_extras", _fake_extras)
+        monkeypatch.setattr("data.market_data.get_provider", lambda: "provider")
+        monkeypatch.setattr("settings.settings.BARS_BACKFILL_DAYS", 504)
+        return seen
+
+    def test_only_missing_symbols_are_fetched(self, capture):
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        ctx = _overlay_ctx(("AAPL", "MSFT", "NVDA"))
+        aapl = self._bars(100.0)
+        ctx.tech_raw = {"AAPL": aapl, "NVDA": pd.DataFrame()}
+        AdvisoryOverlayStep().run(ctx)
+        assert capture["fetched"] == ["MSFT", "NVDA"]  # empty frame is refetched
+        assert list(capture["bars"]) == ["AAPL", "MSFT", "NVDA"]  # universe order
+        assert capture["bars"]["AAPL"] is aapl
+
+    def test_all_present_makes_no_fetch(self, capture):
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        ctx = _overlay_ctx(("AAPL", "MSFT"))
+        ctx.tech_raw = {"AAPL": self._bars(), "MSFT": self._bars()}
+        AdvisoryOverlayStep().run(ctx)
+        assert "fetched" not in capture
+        assert list(capture["bars"]) == ["AAPL", "MSFT"]
+
+    def test_synthetic_cycle_fetches_everything(self, capture):
+        from pipeline.production_steps import AdvisoryOverlayStep
+        from pipeline.synthetic_gate import mark_cycle_synthetic
+
+        ctx = _overlay_ctx(("AAPL", "MSFT"))
+        ctx.tech_raw = {"AAPL": self._bars(), "MSFT": self._bars()}
+        mark_cycle_synthetic(ctx, "test")
+        AdvisoryOverlayStep().run(ctx)
+        assert capture["fetched"] == ["AAPL", "MSFT"]
+
+    def test_shorter_pipeline_window_fetches_everything(self, capture, monkeypatch):
+        from pipeline.production_steps import AdvisoryOverlayStep
+
+        monkeypatch.setattr("settings.settings.BARS_BACKFILL_DAYS", 300)  # advisory floor is 450
+        ctx = _overlay_ctx(("AAPL",))
+        ctx.tech_raw = {"AAPL": self._bars()}
+        AdvisoryOverlayStep().run(ctx)
+        assert capture["fetched"] == ["AAPL"]

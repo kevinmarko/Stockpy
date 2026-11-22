@@ -498,7 +498,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 927,
+    "attr": 929,
     "factory_param": 4,
     "getattr_const": 337,
     "os_environ": 2
@@ -1890,7 +1890,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "ml/data/store.py:27",
+        "site": "ml/data/store.py:32",
         "via": []
       },
       {
@@ -2558,7 +2558,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:1772",
+        "site": "data/sentiment_sources.py:1829",
         "via": []
       }
     ],
@@ -2569,9 +2569,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1742",
+        "site": "data/sentiment_sources.py:1799",
         "via": [
-          1731
+          1788
         ]
       }
     ],

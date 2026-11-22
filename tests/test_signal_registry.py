@@ -199,3 +199,65 @@ def test_all_real_signal_modules_register_without_collision():
     # duplicate keys) -- the real assertion is that registration itself
     # never raised while loading the full real module set above.
     assert len(all_modules) == len(set(all_modules.keys()))
+
+
+class _PreComputeRecorder(SignalModule):
+    required_features = []
+
+    def __init__(self, name, calls):
+        self.name = name
+        self._calls = calls
+
+    def compute(self, row, context):
+        return SignalOutput(score=0.0, confidence=0.0, explanation="")
+
+    def pre_compute(self, universe_df, context):
+        self._calls.append(self.name)
+
+
+def test_run_pre_compute_skips_operator_disabled_modules(monkeypatch):
+    from settings import settings
+
+    calls = []
+    registry = SignalRegistry()
+    for n in ("alpha", "beta", "gamma"):
+        registry.register(_PreComputeRecorder(n, calls))
+    monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", ["beta"])
+    registry.run_pre_compute(pd.DataFrame({"Symbol": ["X"]}), None)
+    assert calls == ["alpha", "gamma"]
+    assert registry.last_pre_compute_skipped == frozenset({"beta"})
+    monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", [])
+    registry.run_pre_compute(pd.DataFrame({"Symbol": ["X"]}), None)
+    assert registry.last_pre_compute_skipped == frozenset()
+
+
+def test_run_pre_compute_runs_all_when_none_disabled(monkeypatch):
+    from settings import settings
+
+    calls = []
+    registry = SignalRegistry()
+    for n in ("alpha", "beta"):
+        registry.register(_PreComputeRecorder(n, calls))
+    monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", [])
+    registry.run_pre_compute(pd.DataFrame({"Symbol": ["X"]}), None)
+    assert calls == ["alpha", "beta"]
+
+
+def test_run_pre_compute_fails_open_when_settings_unreadable(monkeypatch):
+    import signals.registry as reg_mod
+
+    class _Broken:
+        @property
+        def DISABLED_SIGNAL_MODULES(self):
+            raise RuntimeError("settings broken")
+
+    import settings as settings_pkg
+
+    calls = []
+    registry = SignalRegistry()
+    for n in ("alpha", "beta"):
+        registry.register(_PreComputeRecorder(n, calls))
+    monkeypatch.setattr(settings_pkg, "settings", _Broken())
+    assert reg_mod._operator_disabled_modules() == frozenset()
+    registry.run_pre_compute(pd.DataFrame({"Symbol": ["X"]}), None)
+    assert calls == ["alpha", "beta"]

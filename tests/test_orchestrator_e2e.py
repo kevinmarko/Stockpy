@@ -293,12 +293,19 @@ class TestStateSnapshot:
         """The only externally-observable proof that Step 3b (the advisory
         evaluation loop) actually executed and wrote back into final_df is
         this field -- _main_body() returns None and never exposes final_df
-        directly. With the market-data provider mocked to raise on every
-        call, engine.advisory.evaluate() must take its documented
-        _fallback_hold path deterministically."""
+        directly.
+
+        Since 2026-11-22 AdvisoryOverlayStep hands evaluate() the cycle's own
+        bars (ctx.tech_raw) instead of re-fetching them through the mocked,
+        always-raising provider. This test opts out of the synthetic gate
+        (allow_synthetic_outputs), so those bars are MockDataEngine's, and
+        evaluate() scores them for real rather than taking the provider-failure
+        _fallback_hold path. (A production mock-data cycle is synthetic and never
+        reuses its bars.) So the proof is a populated, valid action, not
+        specifically HOLD."""
         snap = _read_json(orchestrator_run["output_dir"] / "state_snapshot.json")
         aapl_signal = next(s for s in snap["signals"] if s["symbol"] == "AAPL")
-        assert aapl_signal["advisory_action"] == "HOLD"
+        assert aapl_signal["advisory_action"] in {"BUY", "SELL", "HOLD"}
 
     def test_snapshot_rotated_into_history_directory(self, orchestrator_run):
         """_write_state_snapshot() calls scripts.snapshot_diff.rotate_snapshot()

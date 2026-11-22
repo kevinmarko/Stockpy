@@ -61,6 +61,8 @@ import logging
 import math
 import time
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -527,6 +529,103 @@ def _parse_earnings_datetime(value: Any) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+# ---------------------------------------------------------------------------
+# Earnings-rows cache (in-process, TTL)
+# ---------------------------------------------------------------------------
+# Earnings calendars change rarely (a date is announced weeks ahead), but
+# pre_compute asks FMP for every symbol every cycle. Cache the RAW rows per
+# symbol for this long; fetch_next_earnings_any still derives "next earnings"
+# against the call-time clock, so a cached row set never freezes "now".
+# An entry also expires when the US/Eastern date changes, so the first cycle
+# of each session (pre-market) always re-reads a date announced the day before.
+_EARNINGS_ROWS_CACHE_TTL_SECONDS: float = 6 * 3600.0
+_EARNINGS_ROWS_CACHE_TZ = ZoneInfo("America/New_York")
+_EARNINGS_ROWS_CACHE: Dict[str, Tuple[float, date, List[Dict[str, Any]]]] = {}
+_EARNINGS_ROWS_CACHE_LOCK = threading.Lock()
+
+
+# Worker threads for pre_compute's per-symbol network fetches (earnings +
+# headlines). Small on purpose: FMP's shared throttle is the real pacer.
+_NEWS_FETCH_MAX_WORKERS: int = 4
+
+# Sentinel: the earnings fetch never returned for this symbol (it raised), so
+# nothing is recorded in _earnings_dt -- distinct from a returned ``None``.
+_FETCH_NOT_REACHED = object()
+
+
+def _fetch_symbol_inputs(symbol: str, lookback: int) -> Tuple[Any, Any, Optional[BaseException]]:
+    """One symbol's network inputs: ``(next_earnings, news_items, exc)``.
+
+    Mirrors the old serial loop's order and failure points: an exception from
+    the earnings fetch leaves ``next_earnings`` as ``_FETCH_NOT_REACHED``; an
+    exception from the headline fetch keeps the earnings result. Never raises.
+    Looks both dispatchers up as module globals at call time (tests patch them).
+    """
+    try:
+        next_earnings = fetch_next_earnings_any(symbol)
+    except Exception as exc:
+        return _FETCH_NOT_REACHED, None, exc
+    try:
+        news_items = fetch_company_headlines(symbol, lookback)
+    except Exception as exc:
+        return next_earnings, None, exc
+    return next_earnings, news_items, None
+
+
+def _fetch_symbol_inputs_all(
+    symbols: List[str], lookback: int
+) -> Dict[str, Tuple[Any, Any, Optional[BaseException]]]:
+    """:func:`_fetch_symbol_inputs` for every symbol, on up to
+    ``_NEWS_FETCH_MAX_WORKERS`` threads (a plain loop for one symbol or one
+    worker). Results are keyed by symbol; callers iterate in their own order.
+    """
+    workers = max(1, int(_NEWS_FETCH_MAX_WORKERS))
+    if len(symbols) <= 1 or workers == 1:
+        return {sym: _fetch_symbol_inputs(sym, lookback) for sym in symbols}
+    with ThreadPoolExecutor(
+        max_workers=min(workers, len(symbols)), thread_name_prefix="news-fetch"
+    ) as pool:
+        futures = {sym: pool.submit(_fetch_symbol_inputs, sym, lookback) for sym in symbols}
+        return {sym: fut.result() for sym, fut in futures.items()}
+
+
+def reset_earnings_rows_cache() -> None:
+    """Drop every cached earnings row set (tests; manual refresh)."""
+    with _EARNINGS_ROWS_CACHE_LOCK:
+        _EARNINGS_ROWS_CACHE.clear()
+
+
+def _cached_earnings_rows(symbol: str) -> List[Dict[str, Any]]:
+    """``fetch_earnings_rows(symbol)`` behind the TTL cache above.
+
+    Only a successful fetch is cached (an empty list from a successful call
+    included -- "FMP lists no earnings" is a real answer). A failed fetch
+    (``strict=True`` returns ``None``) or a raised exception is never cached,
+    so the next call retries; a failure reads as ``[]`` here (the caller's
+    existing "could not check" == "not near earnings" limit) and an
+    exception propagates to the caller, which already swallows it.
+    """
+    from data.fmp_feeds_company import fetch_earnings_rows
+
+    key = str(symbol).strip().upper()
+    now = time.monotonic()
+    today_et = datetime.now(_EARNINGS_ROWS_CACHE_TZ).date()
+    with _EARNINGS_ROWS_CACHE_LOCK:
+        hit = _EARNINGS_ROWS_CACHE.get(key)
+        if hit is not None:
+            if now - hit[0] < _EARNINGS_ROWS_CACHE_TTL_SECONDS and hit[1] == today_et:
+                return list(hit[2])
+            _EARNINGS_ROWS_CACHE.pop(key, None)
+    # Fetch outside the lock so different symbols fetch concurrently.
+    rows = fetch_earnings_rows(symbol, strict=True)
+    if rows is None:
+        return []
+    rows = list(rows)
+    with _EARNINGS_ROWS_CACHE_LOCK:
+        _EARNINGS_ROWS_CACHE[key] = (time.monotonic(), today_et, rows)
+    return list(rows)
+
+
 def fetch_next_earnings_any(symbol: str) -> Optional[datetime]:
     """Next-earnings-date fetch via FMP (``data.fmp_feeds_company.
     fetch_earnings_rows``): a UTC-aware ``datetime`` of the soonest earnings
@@ -545,10 +644,10 @@ def fetch_next_earnings_any(symbol: str) -> Optional[datetime]:
 
     if getattr(_settings, "FMP_NEWS_ENABLED", False) and getattr(_settings, "FMP_API_KEY", None):
         try:
-            from data.fmp_feeds_company import fetch_earnings_rows
-
             now_utc = datetime.now(timezone.utc)
-            rows = fetch_earnings_rows(symbol)
+            # Raw rows come from a 12 h in-process cache (successful fetches
+            # only); the "next date" filter below always uses call-time now.
+            rows = _cached_earnings_rows(symbol)
             future: List[datetime] = []
             for row in rows:
                 date_str = row.get("event_date") or row.get("date") or ""
@@ -971,19 +1070,30 @@ class NewsCatalystSignal(SignalModule):
         dampen_d = float(_settings.NEWS_EARNINGS_DAMPEN_DAYS)
         now = datetime.now(timezone.utc)
 
-        for symbol in symbols:
-            try:
-                next_earnings = fetch_next_earnings_any(symbol)
-                self._earnings_dt[symbol] = next_earnings
+        # Phase 1 -- network only (earnings + headlines), fanned out over a
+        # small thread pool: each symbol's two fetches are independent, and
+        # FMP's own shared cross-process throttle (data/fmp_client.py) paces
+        # the requests, so no extra courtesy delay is needed here.
+        fetched = _fetch_symbol_inputs_all(symbols, lookback)
 
-                news_items = fetch_company_headlines(symbol, lookback)
+        # Phase 2 -- scoring (FinBERT is not shared across threads) and every
+        # write, serially in the original symbol order, so the dicts come out
+        # identical (values AND insertion order) to the old serial loop.
+        for symbol in symbols:
+            next_earnings, news_items, fetch_exc = fetched[symbol]
+            # Same as the serial loop: the earnings date is recorded as soon
+            # as its fetch returned, even if the headline fetch then failed.
+            if next_earnings is not _FETCH_NOT_REACHED:
+                self._earnings_dt[symbol] = next_earnings
+            try:
+                if fetch_exc is not None:
+                    raise fetch_exc
                 headlines = [
                     item.get("headline", "") for item in news_items if item.get("headline")
                 ]
                 # Batched (+ content-hash cached) FinBERT/lexicon scoring --
                 # replaces the old one-headline-at-a-time _score_headline loop.
-                # Scoring is local (no network call), so it is never subject
-                # to the courtesy delay below.
+                # Scoring is local (no network call).
                 distributions = score_headlines(headlines, pipeline=pipeline)
                 scores = [_distribution_to_signed(d) for d in distributions]
                 raw = float(sum(scores) / len(scores)) if scores else 0.0
@@ -999,12 +1109,6 @@ class NewsCatalystSignal(SignalModule):
                 # score above is unaffected either way (see __init__'s
                 # comment on why it must stay a safe finite float).
                 self._news_archive_scores[symbol] = live_score if scores else float("nan")
-
-                # Courtesy delay between symbols (kept from the pre-FMP-only
-                # code so cycle pacing is unchanged); FMP also has its own
-                # shared throttle in data/fmp_client.py. Unrelated to the
-                # (local, unthrottled) scoring above.
-                time.sleep(0.12)
             except Exception as exc:
                 logger.warning(
                     "NewsCatalystSignal.pre_compute: error for %s: %s", symbol, exc

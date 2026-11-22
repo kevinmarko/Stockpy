@@ -296,6 +296,7 @@ class TestComputationUnchanged:
 
     def test_dashboards_match(self, tmp_path, monkeypatch):
         import forecasting_engine
+        from settings import settings
 
         # Prophet makes Forecast_30 differ between two identical REAL cycles
         # here (measured while writing this test), unrelated to the gate; off
@@ -306,6 +307,12 @@ class TestComputationUnchanged:
         # rows) this 260-bar path trains it, and unseeded Keras training is not
         # reproducible across two runs. Off in both, for the same reason.
         monkeypatch.setattr(forecasting_engine, "TENSORFLOW_AVAILABLE", False)
+        # Skill weighting (on by default since 2026-11-22) blends by the forecast
+        # ledger's realized errors. The real cycle writes ledger rows that a later
+        # symbol's weights then read; the synthetic cycle correctly writes none, so
+        # the two blends differ by design. Off in both, so the comparison isolates
+        # the gate.
+        monkeypatch.setattr(settings, "FORECAST_SKILL_WEIGHTING_ENABLED", False, raising=False)
         synthetic =_run_cycle(tmp_path / "synthetic", monkeypatch, MockDataEngine(preset_prices=_price_path()))
         real = _run_cycle(
             tmp_path / "real", monkeypatch,

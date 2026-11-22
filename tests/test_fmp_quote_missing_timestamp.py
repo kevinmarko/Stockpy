@@ -30,6 +30,14 @@ from execution.fmp_paper_broker import FMPPaperBroker
 _LATEST_TRADE = "data.market_data.YFinanceProvider.get_latest_trade"
 
 
+def _file_db_url() -> str:
+    """File-backed DB: submit_order runs store I/O in a worker thread, and a
+    ``:memory:`` SQLite DB is private to each thread's connection."""
+    import os
+    import tempfile
+    return "sqlite:///" + os.path.join(tempfile.mkdtemp(prefix="fmp_paper_"), "paper.db")
+
+
 @pytest.fixture(autouse=True)
 def _max_age(monkeypatch):
     monkeypatch.setattr("settings.settings.PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900.0, raising=False)
@@ -156,7 +164,7 @@ def _intent(coid, side=OrderSide.BUY, qty=5.0):
 
 
 def _broker(held_qty=0.0):
-    broker = FMPPaperBroker(db_url="sqlite:///:memory:")
+    broker = FMPPaperBroker(db_url=_file_db_url())
     if held_qty > 0:
         assert broker.store.apply_fill(
             client_order_id="seed_long", symbol="ET", side="buy", qty=held_qty,

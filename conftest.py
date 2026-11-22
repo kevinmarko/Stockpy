@@ -438,6 +438,52 @@ def _features_off_baseline_in_tests(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_forecast_model_cache_in_tests(monkeypatch, tmp_path_factory):
+    """Give every test its own forecast model cache folder.
+
+    ``FORECAST_MODEL_PERSISTENCE_ENABLED`` ships on (2026-11-22), so any test
+    that runs Prophet / CNN-LSTM saves a per-ticker model under
+    ``forecasting.model_persistence.MODELS_DIR`` and reuses it for
+    ``FORECAST_MODEL_RETRAIN_DAYS``. That folder sits under the session-wide
+    temp ``LOCAL_DATA_ROOT``, so without this a model fitted by one test would
+    be loaded by a later test forecasting the same ticker on different data,
+    and results would depend on test order. The folder is created lazily by
+    ``artifact_path``; nothing is made here unless a test writes."""
+    import uuid
+
+    import forecasting.model_persistence as _mp
+
+    monkeypatch.setattr(
+        _mp, "MODELS_DIR", tmp_path_factory.getbasetemp() / "forecast_cache" / uuid.uuid4().hex,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _reset_network_source_caches_in_tests():
+    """Clear the process-wide fetch caches and 429 cooldowns that one test
+    could otherwise leave for the next: the Wikimedia per-day series cache
+    and cooldown (``data.attention_sources``), the Yahoo RSS throttle and
+    cooldown (``data.sentiment_sources``) and NewsCatalyst's earnings-rows
+    TTL cache (``signals.news_catalyst``). Only modules already imported are
+    touched, so this adds no import cost to tests that never use them."""
+    import sys
+
+    def _reset():
+        for mod_name, fn_name in (
+            ("data.attention_sources", "reset_attention_caches"),
+            ("data.sentiment_sources", "reset_yahoo_rss_limiter"),
+            ("signals.news_catalyst", "reset_earnings_rows_cache"),
+        ):
+            fn = getattr(sys.modules.get(mod_name), fn_name, None)
+            if callable(fn):
+                fn()
+
+    _reset()
+    yield
+    _reset()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_runtime_flags_store_in_tests(monkeypatch, tmp_path_factory):
     """Point the runtime-flags store (and its sibling audit log) at a per-test
     temp file for every test.

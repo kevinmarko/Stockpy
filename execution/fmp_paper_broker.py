@@ -243,7 +243,7 @@ class FMPPaperBroker(BrokerBase):
         try:
 
             # quote() returns a list of dicts, e.g. [{"symbol": "AAPL", "price": 150.0, "marketCap": 2e9}]
-            resp = fmp_client.quote(intent.symbol)
+            resp = await asyncio.to_thread(fmp_client.quote, intent.symbol)
             if not resp or not isinstance(resp, list):
                 logger.error(f"FMPPaperBroker: Empty or invalid quote for {intent.symbol}")
                 return self._error_result(client_order_id, "Quote not found or invalid format")
@@ -281,11 +281,16 @@ class FMPPaperBroker(BrokerBase):
                     # frozen FMP price, so filling it at a different live
                     # price would breach the caps it was checked against
                     # with no drift bound; entries keep the rejection.
-                    fallback_price = (
-                        self._fresh_fallback_price(intent.symbol, max_age, reason)
-                        if self._reduces_existing_position(intent)
-                        else None
-                    )
+                    # Both calls do blocking I/O (SQLite read, yfinance), so
+                    # they run together off the event loop.
+                    def _fallback() -> Optional[float]:
+                        return (
+                            self._fresh_fallback_price(intent.symbol, max_age, reason)
+                            if self._reduces_existing_position(intent)
+                            else None
+                        )
+
+                    fallback_price = await asyncio.to_thread(_fallback)
                     if fallback_price is None:
                         logger.warning(f"FMPPaperBroker: rejecting {intent.symbol}: {reason}")
                         return self._error_result(
@@ -358,7 +363,8 @@ class FMPPaperBroker(BrokerBase):
         except Exception as ctx_err:  # noqa: BLE001
             logger.warning(f"FMPPaperBroker: decision context ignored for {intent.symbol}: {ctx_err}")
             context_kwargs = {}
-        success = self.store.apply_fill(
+        success = await asyncio.to_thread(
+            self.store.apply_fill,
             client_order_id=client_order_id,
             symbol=intent.symbol,
             side=intent.side.value,

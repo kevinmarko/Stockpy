@@ -115,7 +115,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 import requests
@@ -165,6 +165,100 @@ def _wiki_retry_wait(resp: object, attempt: int) -> float:
         wait = _WIKI_DEFAULT_429_BACKOFF_SECONDS
     return min(wait, _WIKI_MAX_RETRY_WAIT_SECONDS)
 
+
+# Module-level 429 cooldown (same pattern as the GDELT limiter in
+# data/sentiment_sources.py): after this many CONSECUTIVE fetches that still
+# ended in HTTP 429 (after their own retries), skip Wikimedia entirely for the
+# cooldown window instead of letting every remaining symbol pay the retry sleeps.
+_WIKI_COOLDOWN_THRESHOLD = 3
+_WIKI_COOLDOWN_SECONDS = 300.0
+_wiki_state_lock = threading.Lock()
+_wiki_consecutive_429s: int = 0
+_wiki_cooldown_until: float = 0.0
+_wiki_cooldown_logged: bool = False
+
+# Pageview series are DAILY data: cache each fetched series per
+# (article_title, lookback_days) for the current UTC calendar day -- the same
+# date the request window ends on (fetch_daily_series' ``end``) and the day
+# Wikimedia's daily buckets roll over on -- so the
+# hourly daemon cycle does not refetch it. Only successful (non-None) results
+# are cached; entries from earlier days are dropped on the next access. An
+# entry also expires after _WIKI_CACHE_MAX_AGE_SECONDS: a fetch made just after
+# UTC midnight can predate Wikimedia publishing the day that just closed.
+_WIKI_CACHE_MAX_AGE_SECONDS = 6 * 3600.0
+_wiki_series_cache: Dict[Tuple[str, int], Tuple[object, float, Dict[str, float]]] = {}
+
+
+def _wiki_today() -> object:
+    return datetime.now(timezone.utc).date()
+
+
+def _wiki_cache_get(key: Tuple[str, int]) -> Optional[Dict[str, float]]:
+    today = _wiki_today()
+    with _wiki_state_lock:
+        now = time.monotonic()
+        for k in [
+            k for k, (d, ts, _) in _wiki_series_cache.items()
+            if d != today or now - ts >= _WIKI_CACHE_MAX_AGE_SECONDS
+        ]:
+            _wiki_series_cache.pop(k, None)
+        hit = _wiki_series_cache.get(key)
+        return dict(hit[2]) if hit is not None else None
+
+
+def _wiki_cache_put(key: Tuple[str, int], series: Dict[str, float]) -> None:
+    with _wiki_state_lock:
+        _wiki_series_cache[key] = (_wiki_today(), time.monotonic(), dict(series))
+
+
+def _wiki_in_cooldown() -> bool:
+    """True while the 429 cooldown is open; logs once when first observed."""
+    global _wiki_cooldown_logged
+    with _wiki_state_lock:
+        if _wiki_cooldown_until <= 0.0:
+            return False
+        remaining = _wiki_cooldown_until - time.monotonic()
+        if remaining <= 0:
+            return False
+        if not _wiki_cooldown_logged:
+            logger.warning(
+                "Wikimedia cooldown active for another %.0fs after %d consecutive "
+                "HTTP 429 fetches; skipping Wikipedia attention fetches until it expires.",
+                remaining, _wiki_consecutive_429s,
+            )
+            _wiki_cooldown_logged = True
+        return True
+
+
+def _wiki_note_429() -> None:
+    global _wiki_consecutive_429s, _wiki_cooldown_until, _wiki_cooldown_logged
+    with _wiki_state_lock:
+        _wiki_consecutive_429s += 1
+        if _wiki_consecutive_429s >= _WIKI_COOLDOWN_THRESHOLD:
+            _wiki_cooldown_until = time.monotonic() + _WIKI_COOLDOWN_SECONDS
+            _wiki_cooldown_logged = False
+
+
+def _wiki_note_non_429() -> None:
+    global _wiki_consecutive_429s, _wiki_cooldown_until, _wiki_cooldown_logged
+    with _wiki_state_lock:
+        _wiki_consecutive_429s = 0
+        _wiki_cooldown_until = 0.0
+        _wiki_cooldown_logged = False
+
+
+def reset_attention_caches() -> None:
+    """Clear the daily series cache and the 429 cooldown state (tests / fresh start)."""
+    global _wiki_consecutive_429s, _wiki_cooldown_until, _wiki_cooldown_logged
+    global _wiki_last_request_time
+    with _wiki_state_lock:
+        _wiki_series_cache.clear()
+        _wiki_consecutive_429s = 0
+        _wiki_cooldown_until = 0.0
+        _wiki_cooldown_logged = False
+    with _wiki_throttle_lock:
+        _wiki_last_request_time = 0.0
+
 # "Recent" window for the abnormal-attention transform -- last N days'
 # average pageviews vs. the earlier baseline median.
 _RECENT_WINDOW_DAYS = 3
@@ -190,11 +284,16 @@ class AttentionSource(ABC):
     name: str = ""
 
     @abstractmethod
-    def fetch_daily_series(self, query: str, lookback_days: int) -> Optional[Dict[str, float]]:
+    def fetch_daily_series(
+        self, query: str, lookback_days: int, *, deadline: Optional[float] = None,
+    ) -> Optional[Dict[str, float]]:
         """Return ``{"YYYY-MM-DD": value}`` for the trailing ``lookback_days``.
 
         Must return ``None`` (never raise, never an empty dict standing in
-        for "confirmed zero attention") on any failure.
+        for "confirmed zero attention") on any failure. ``deadline`` is an
+        optional ``time.monotonic()`` instant after which the implementation
+        should stop sleeping/retrying (callers only pass it to sources whose
+        signature accepts it).
         """
 
 
@@ -218,8 +317,16 @@ class WikipediaPageviewsSource(AttentionSource):
         "en.wikipedia/all-access/user/{article}/daily/{start}/{end}"
     )
 
-    def fetch_daily_series(self, article_title: str, lookback_days: int) -> Optional[Dict[str, float]]:
+    def fetch_daily_series(
+        self, article_title: str, lookback_days: int, *, deadline: Optional[float] = None,
+    ) -> Optional[Dict[str, float]]:
         if not article_title or not str(article_title).strip():
+            return None
+        cache_key = (str(article_title).strip(), int(lookback_days))
+        cached = _wiki_cache_get(cache_key)
+        if cached is not None:
+            return cached
+        if _wiki_in_cooldown():
             return None
         try:
             end = datetime.now(timezone.utc).date()
@@ -238,11 +345,21 @@ class WikipediaPageviewsSource(AttentionSource):
                 if getattr(resp, "status_code", None) != 429 or attempt >= _WIKI_MAX_429_RETRIES:
                     break
                 wait = _wiki_retry_wait(resp, attempt)
+                if deadline is not None and time.monotonic() + wait >= deadline:
+                    logger.info(
+                        "Wikimedia HTTP 429 for %r -- retry wait %.1fs would pass the "
+                        "cycle deadline; giving up on this fetch.", article_title, wait,
+                    )
+                    break
                 logger.info(
                     "Wikimedia HTTP 429 for %r -- retrying in %.1fs (attempt %d/%d).",
                     article_title, wait, attempt + 1, _WIKI_MAX_429_RETRIES,
                 )
                 time.sleep(wait)
+            if getattr(resp, "status_code", None) == 429:
+                _wiki_note_429()
+            else:
+                _wiki_note_non_429()
             resp.raise_for_status()
             payload = resp.json()
             series: Dict[str, float] = {}
@@ -256,7 +373,10 @@ class WikipediaPageviewsSource(AttentionSource):
                     series[date_str] = float(views)
                 except (ValueError, TypeError):
                     continue
-            return series if series else None
+            if series:
+                _wiki_cache_put(cache_key, series)
+                return series
+            return None
         except Exception as exc:
             logger.warning(
                 "WikipediaPageviewsSource.fetch_daily_series(%r) failed: %s",
@@ -432,9 +552,22 @@ def get_attention_source() -> WikipediaPageviewsSource:
 
 
 def reset_attention_source() -> None:
-    """Force-reset the singleton (useful in tests)."""
+    """Force-reset the singleton and the daily-series cache / 429 cooldown (useful in tests)."""
     global _default_source
     _default_source = None
+    reset_attention_caches()
+
+
+def _source_accepts_deadline(src: object) -> bool:
+    """True when ``src.fetch_daily_series`` takes a ``deadline`` keyword (or **kwargs)."""
+    import inspect
+    try:
+        params = inspect.signature(src.fetch_daily_series).parameters  # type: ignore[attr-defined]
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return "deadline" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def compute_attention_score(
@@ -444,6 +577,7 @@ def compute_attention_score(
     source: Optional[AttentionSource] = None,
     lookback_days: Optional[int] = None,
     as_of: Optional[datetime] = None,
+    deadline: Optional[float] = None,
 ) -> float:
     """Compute one symbol's ``Attention_Score`` for this cycle.
 
@@ -465,8 +599,14 @@ def compute_attention_score(
         lookback_days = int(_settings.WIKIPEDIA_ATTENTION_LOOKBACK_DAYS)
     src = source or get_attention_source()
 
+    pass_deadline = deadline is not None and _source_accepts_deadline(src)
     for title in resolve_article_title(symbol, company_name):
-        series = src.fetch_daily_series(title, lookback_days)
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if pass_deadline:
+            series = src.fetch_daily_series(title, lookback_days, deadline=deadline)
+        else:
+            series = src.fetch_daily_series(title, lookback_days)
         if not series:
             continue
         score = _abnormal_attention_score(series, as_of=as_of)
@@ -549,6 +689,7 @@ def compute_attention_scores_for_universe(
         try:
             score = compute_attention_score(
                 sym, company_names.get(sym), source=source, lookback_days=lookback_days,
+                deadline=deadline,
             )
         except Exception as exc:
             logger.warning(

@@ -2910,10 +2910,20 @@ def _publish_dynamic_signal_weights(
         day = et_session_date(now)
         if not is_trading_day(day):
             return
+        # A module whose pre_compute was skipped (operator-disabled) has only
+        # neutral placeholder outputs this cycle: leave it out of the panel
+        # (an honest gap) rather than record a day of fabricated 0.0 scores.
+        try:
+            from signals.registry import global_registry
+            skipped_modules = set(getattr(global_registry, "last_pre_compute_skipped", ()) or ())
+        except Exception:  # noqa: BLE001 -- telemetry only
+            skipped_modules = set()
         rows = []
         for ticker, result in vectorized_results.items():
             outputs = result[4] if isinstance(result, tuple) and len(result) > 4 else {}
             for module, out in (outputs or {}).items():
+                if str(module) in skipped_modules:
+                    continue
                 score = getattr(out, "score", None)
                 if _finite_number(score):
                     rows.append((str(ticker), str(module), float(score)))
@@ -3894,6 +3904,38 @@ def _cycle_benchmark_bars(ctx: RunContext) -> Optional[pd.DataFrame]:
     return None
 
 
+def _cycle_bars_for_advisory(ctx: RunContext, symbols: List[str]) -> Dict[str, pd.DataFrame]:
+    """The advisory bars this cycle already holds: ``ctx.tech_raw`` frames
+    for ``symbols``, or ``{}`` when they can't stand in for
+    ``fetch_bars_for_universe``'s.
+
+    They stand in only when (a) the cycle is not synthetic -- a mock-fallback
+    cycle's tech_raw is MockDataEngine data, while the advisory path has always
+    read the real provider -- and (b) the pipeline's window
+    (``settings.BARS_BACKFILL_DAYS``) equals the advisory window
+    (``advisory_bars_lookback_days()``, never below 450 days): a shorter
+    pipeline window would cut indicators that need the longer one. Empty or
+    non-DataFrame entries are left for the fetch. Never raises.
+    """
+    try:
+        from pipeline.advisory_inputs import advisory_bars_lookback_days
+
+        if is_cycle_synthetic(ctx):
+            return {}
+        if int(settings.BARS_BACKFILL_DAYS) != advisory_bars_lookback_days():
+            return {}
+        tech_raw = getattr(ctx, "tech_raw", None) or {}
+        out: Dict[str, pd.DataFrame] = {}
+        for sym in symbols:
+            df = tech_raw.get(sym)
+            if isinstance(df, pd.DataFrame) and not df.empty and "Close" in df.columns:
+                out[sym] = df
+        return out
+    except Exception as exc:  # noqa: BLE001 -- fall back to the full fetch
+        telemetry.warning("Advisory: cycle bars unavailable (%s); fetching all.", exc)
+        return {}
+
+
 class AdvisoryOverlayStep(PipelineStep):
     """Runs ``engine.advisory.evaluate()`` for every universe symbol, the same
     way main.py's run_once() (archived in step 5.5) did, and keeps the full ``Recommendation``
@@ -4009,7 +4051,18 @@ class AdvisoryOverlayStep(PipelineStep):
         persist_forecast = not is_cycle_synthetic(ctx)
 
         market = _get_market_provider()
-        bars_dict = fetch_bars_for_universe(symbols, market)
+        # Reuse the bars AsyncDataFetchStep already loaded this cycle
+        # (ctx.tech_raw, same store and same BARS_BACKFILL_DAYS window) and
+        # fetch only the symbols it lacks: the per-symbol re-read cost a
+        # store pass, an in-progress-bar refresh during market hours and a
+        # network refetch for any substituted (not stored) frame. Both paths
+        # then score the exact same bars (scoring parity).
+        bars_dict = _cycle_bars_for_advisory(ctx, symbols)
+        missing_bar_symbols = [s for s in symbols if s not in bars_dict]
+        if missing_bar_symbols:
+            bars_dict.update(fetch_bars_for_universe(missing_bar_symbols, market))
+            # Keep the universe order the all-fetch path produced.
+            bars_dict = {s: bars_dict[s] for s in symbols if s in bars_dict}
         # One source of truth per cycle (scoring-parity plan Phase 1.2): the
         # live queue scores with the SAME pre-computed context the paper
         # pipeline scored with (StrategyEvalStep's run_pre_compute, lifted

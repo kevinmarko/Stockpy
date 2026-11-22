@@ -24,6 +24,7 @@ from dto_models import MarketBarDTO, FundamentalDataDTO, MacroEconomicDTO, Robin
 from settings import settings
 from sizing.kelly import (
     cached_closed_trades,
+    warn_once_per_cycle,
     estimate_win_rate_and_payoff,
     fractional_kelly,
     kelly_sizing_for_strategy,
@@ -906,10 +907,11 @@ class StrategyEngine:
         if not (math.isnan(p) or math.isnan(b)):
             return fractional_kelly(p, b, fraction=settings.KELLY_FRACTION, cap=settings.KELLY_CAP), "aggregate_kelly"
 
-        logger.warning(
-            f"Kelly sizing disabled (n_trades={n_trades} closed trades; need >= 30 for an "
-            f"estimate, >= 50 for confidence). Falling back to volatility-target-only sizing "
-            f"until 50 trades are recorded."
+        warn_once_per_cycle(
+            logger,
+            "Kelly sizing disabled (n_trades=%s closed trades; need >= 30 for an "
+            "estimate, >= 50 for confidence). Falling back to volatility-target-only sizing "
+            "until 50 trades are recorded.", n_trades
         )
 
         if realized_vol is None or (isinstance(realized_vol, float) and math.isnan(realized_vol)) or realized_vol <= 0:

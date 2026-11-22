@@ -136,7 +136,13 @@ def test_abc_conformance():
 # ---------------------------------------------------------------------------
 # pre_compute degrades to neutral when no model is available (default state)
 # ---------------------------------------------------------------------------
-def test_pre_compute_neutral_when_no_model(monkeypatch):
+@pytest.fixture
+def deployable(monkeypatch):
+    """Registry says lgbm_ranker is deployable (scoring-path tests)."""
+    monkeypatch.setattr("signals.lgbm_ranker._registry_deployable", lambda: True)
+
+
+def test_pre_compute_neutral_when_no_model(monkeypatch, deployable):
     """With no trained model (the documented default), pre_compute must fill
     neutral 0.5 ranks for the whole universe and never raise."""
     import ml.lgbm_ranker as ml_lgbm
@@ -155,6 +161,68 @@ def test_pre_compute_neutral_when_no_model(monkeypatch):
     # And the per-ticker compute therefore contributes exactly 0.0.
     out = LGBMRankerSignal().compute(pd.Series({"Symbol": "AAPL"}), ctx)
     assert out.score == 0.0
+
+
+def test_pre_compute_neutral_and_never_predicts_when_not_deployable(monkeypatch):
+    """A non-deployable registry entry -> neutral, no model load, no feature build, no predict."""
+    import ml.feature_engineering as fe
+    import ml.lgbm_ranker as ml_lgbm
+
+    calls = []
+
+    class _Model:
+        def predict_score(self, feat_df):
+            calls.append("predict")
+            raise AssertionError("predict_score must not be called")
+
+    monkeypatch.setattr(
+        ml_lgbm.LGBMCrossSectionalRanker, "load_latest", staticmethod(lambda *a, **k: _Model())
+    )
+    monkeypatch.setattr(
+        fe, "build_pit_feature_matrix", lambda *a, **k: calls.append("features")
+    )
+    monkeypatch.setattr(
+        "ml.registry_io.load_registry",
+        lambda *a, **k: {"models": {"lgbm_ranker": {"deployable": False}}},
+    )
+
+    universe = pd.DataFrame(index=["AAPL", "MSFT"], data={"Close": [1.0, 2.0]})
+    ctx = SignalContext.__new__(SignalContext)
+    ctx.macro = None
+    LGBMRankerSignal().pre_compute(universe, ctx)
+
+    assert calls == []
+    assert ctx.lgbm_scores == {"AAPL": 0.5, "MSFT": 0.5}
+    assert LGBMRankerSignal().compute(pd.Series({"Symbol": "AAPL"}), ctx).score == 0.0
+
+
+def test_pre_compute_fails_closed_when_registry_unreadable(monkeypatch):
+    def _boom(*a, **k):
+        raise OSError("registry gone")
+
+    monkeypatch.setattr("ml.registry_io.load_registry", _boom)
+    assert __import__("signals.lgbm_ranker", fromlist=["x"])._registry_deployable() is False
+
+
+def test_pre_compute_scores_when_deployable(monkeypatch, deployable):
+    import ml.feature_engineering as fe
+    import ml.lgbm_ranker as ml_lgbm
+
+    class _Model:
+        def predict_score(self, feat_df):
+            return pd.Series({"AAPL": 0.9, "MSFT": 0.1})
+
+    monkeypatch.setattr(
+        ml_lgbm.LGBMCrossSectionalRanker, "load_latest", staticmethod(lambda *a, **k: _Model())
+    )
+    monkeypatch.setattr(
+        fe, "build_pit_feature_matrix", lambda *a, **k: pd.DataFrame(index=["AAPL", "MSFT"])
+    )
+    universe = pd.DataFrame(index=["AAPL", "MSFT"], data={"Close": [1.0, 2.0]})
+    ctx = SignalContext.__new__(SignalContext)
+    ctx.macro = None
+    LGBMRankerSignal().pre_compute(universe, ctx)
+    assert ctx.lgbm_scores == {"AAPL": 0.9, "MSFT": 0.1}
 
 
 def test_pre_compute_empty_universe_is_noop():
