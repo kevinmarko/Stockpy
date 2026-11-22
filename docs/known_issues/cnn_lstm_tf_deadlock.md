@@ -1140,6 +1140,12 @@ What changed:
   to pass a function (that module imports TensorFlow at its top). Only the
   function's `__name__` crosses to the worker, so `forecasting_engine` passes a
   small named reference (`_WorkerFunctionRef`) instead.
+- `ml/models/sf_garch_lstm.py` (fitted by the metrics API, after pandas) had
+  the same parent-side `from cnn_lstm_worker import fit_predict_or_infer_lstm`
+  and so loaded TensorFlow there. It now passes the name as a string
+  (`_LSTM_WORKER_FUNC`); `cnn_lstm_process_pool.run_in_subprocess` accepts a
+  function or its name. Pinned by
+  `tests/test_tensorflow_lazy_import.py::test_sf_garch_lstm_does_not_import_tensorflow_in_the_caller`.
 - The value at import time decides. The flag is not a `BOOTSTRAP_KEYS` member,
   so the runtime-flags store can turn it off on a running daemon. If TensorFlow
   was skipped at import, it is **not** imported late, because pandas is already

@@ -194,3 +194,66 @@ def test_worker_function_refs_name_dispatchable_worker_functions():
         assert ref.__name__ in dispatchable
         with pytest.raises(RuntimeError):
             ref()
+
+
+def _dispatchable_names() -> set:
+    tree = ast.parse((REPO_ROOT / "cnn_lstm_worker.py").read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_DISPATCHABLE" for t in node.targets
+        ):
+            return {k.value for k in node.value.keys}
+    return set()
+
+
+def test_sf_garch_lstm_worker_name_is_dispatchable():
+    from ml.models import sf_garch_lstm
+
+    assert sf_garch_lstm._LSTM_WORKER_FUNC in _dispatchable_names()
+
+
+def test_run_in_subprocess_accepts_a_function_name():
+    import cnn_lstm_process_pool
+
+    pool = mock.Mock()
+    pool.call.return_value = "ok"
+    with mock.patch.object(cnn_lstm_process_pool, "get_pool", return_value=pool):
+        assert cnn_lstm_process_pool.run_in_subprocess("fit_predict_or_infer_lstm", (1,), 5.0, 1) == "ok"
+    pool.call.assert_called_once_with("fit_predict_or_infer_lstm", (1,), 5.0)
+
+
+_SF_GARCH_CHILD = """
+import json, sys
+from unittest import mock
+import numpy as np, pandas as pd
+import cnn_lstm_process_pool
+from ml.models.sf_garch_lstm import SFGarchLSTMModel
+
+calls = []
+def _fake(func, args, timeout_seconds, max_workers):
+    calls.append(func)
+    if args[0] is not None:
+        return {"weights": [np.zeros(1)], "predictions": np.zeros(len(args[2]))}
+    return {"predictions": np.zeros(len(args[2]))}
+
+rng = np.random.default_rng(0)
+X = pd.DataFrame(rng.normal(size=(80, 3)), columns=["a", "b", "c"])
+y = pd.Series(rng.normal(size=80))
+with mock.patch.object(cnn_lstm_process_pool, "run_in_subprocess", _fake):
+    m = SFGarchLSTMModel().fit(X, y)
+    m.predict(X)
+print("RESULT=" + json.dumps({
+    "calls": calls,
+    "worker_imported": "cnn_lstm_worker" in sys.modules,
+    "tf_imported": "tensorflow" in sys.modules,
+}))
+"""
+
+
+def test_sf_garch_lstm_does_not_import_tensorflow_in_the_caller():
+    """The metrics API fits SFGarchLSTMModel after pandas; the LSTM runs in
+    the worker subprocess, so this process must not load TensorFlow."""
+    out = _run_child(_SF_GARCH_CHILD, "true")
+    assert out["calls"] == ["fit_predict_or_infer_lstm", "fit_predict_or_infer_lstm"]
+    assert out["worker_imported"] is False
+    assert out["tf_imported"] is False

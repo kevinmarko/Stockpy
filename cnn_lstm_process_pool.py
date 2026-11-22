@@ -220,7 +220,7 @@ atexit.register(reset_pool)
 
 
 def run_in_subprocess(
-    func: Callable[..., Any],
+    func: "Callable[..., Any] | str",
     args: Tuple[Any, ...],
     timeout_seconds: float,
     max_workers: int,
@@ -229,11 +229,14 @@ def run_in_subprocess(
     result.
 
     ``func`` must be one of the functions ``cnn_lstm_worker.py`` itself
-    dispatches by name (see its ``_DISPATCHABLE`` table) -- only its
-    ``__name__`` crosses the process boundary, resolved against that fixed
-    table inside the worker's own ``__main__`` namespace, never via a fresh
-    cross-module import inside the worker (that reintroduces the Round 8
-    deadlock -- see this module's docstring).
+    dispatches by name (see its ``_DISPATCHABLE`` table), or that function's
+    name as a string -- only the name crosses the process boundary. Callers
+    outside the worker should pass the string: importing ``cnn_lstm_worker``
+    just to get a function object imports TensorFlow into the calling process
+    (after pandas, the ordering this pool exists to avoid). The name is
+    resolved against that fixed table inside the worker's own ``__main__``
+    namespace, never via a fresh cross-module import inside the worker (that
+    reintroduces the Round 8 deadlock -- see this module's docstring).
 
     Raises on any failure (timeout, BrokenWorkerPool, an exception raised
     inside the worker) -- this module never fabricates a result. Callers are
@@ -247,5 +250,6 @@ def run_in_subprocess(
     available for tests/shutdown hooks that want to tear the whole pool down
     explicitly.
     """
+    func_name = func if isinstance(func, str) else func.__name__
     pool = get_pool(max_workers)
-    return pool.call(func.__name__, args, timeout_seconds)
+    return pool.call(func_name, args, timeout_seconds)
