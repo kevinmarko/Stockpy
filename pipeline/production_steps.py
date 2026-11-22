@@ -39,6 +39,7 @@ from pipeline.synthetic_gate import (
     mark_cycle_synthetic,
     synthetic_reason,
 )
+from pipeline.cycle_abandon import abandon_reason, is_cycle_abandoned, should_persist
 from settings import settings
 class TelemetryProxy:
     def __getattr__(self, name):
@@ -957,7 +958,7 @@ class AsyncDataFetchStep(PipelineStep):
             # Warned above; the freshness marker stays unstamped so the next
             # cycle re-pulls (stale: the missing session; partial: the final bar).
             pass
-        elif not is_cycle_synthetic(ctx):
+        elif should_persist(ctx):
             # Real (non-mock) data landed — stamp the cross-cycle freshness
             # marker so the daemon's interval gate (DATA_FRESHNESS_TTL_SECONDS)
             # can skip the next few pulls. A synthetic cycle (Mock engine OR
@@ -1006,6 +1007,10 @@ class RunPipelineStep(PipelineStep):
             main_orchestrator.run_pipeline, "macro_raw_fabricated_keys",
         ):
             extra_kwargs["macro_raw_fabricated_keys"] = frozenset(fabricated)
+        if _accepts_kwarg(main_orchestrator.run_pipeline, "abandon_event"):
+            from pipeline.cycle_abandon import cycle_abandon_event
+
+            extra_kwargs["abandon_event"] = cycle_abandon_event(ctx)
         try:
             final_df, macro_dto, shared_context = main_orchestrator.run_pipeline(
                 tickers=ctx.symbols,
@@ -1097,7 +1102,7 @@ class MacroStep(PipelineStep):
         # extra DTO kwargs, the DTO and snapshot are exactly as before.
         hmm_calibration_enabled = bool(settings.HMM_REGIME_CALIBRATION_ENABLED)
         hmm_result = me.compute_hmm_risk_on_probability(
-            ctx.tech_raw.get('SPY'), persist=not is_cycle_synthetic(ctx),
+            ctx.tech_raw.get('SPY'), persist=should_persist(ctx),
         )
         hmm_risk_on_probability = hmm_result["risk_on_probability"] if hmm_result else None
         hmm_regime_state = hmm_result["regime_state_label"] if hmm_result else None
@@ -1166,6 +1171,8 @@ class TrendVolatilityStep(PipelineStep):
         trend_vol_indicators = {}
 
         def _trend_vol_one(ticker):
+            if is_cycle_abandoned(ctx):  # pipeline/cycle_abandon.py: wind down
+                return ticker, None, None
             df_hist = ctx.tech_raw.get(ticker)
             if df_hist is None or df_hist.empty:
                 if ctx.progress is not None:
@@ -1367,6 +1374,8 @@ class ForecastingStep(PipelineStep):
 
         def _forecast_one(row) -> tuple[str, dict | None]:
             ticker = row['Symbol']
+            if is_cycle_abandoned(ctx):  # pipeline/cycle_abandon.py: wind down
+                return ticker, None
             price = row['Price']
             if not price or price == 0:
                 if ctx.progress is not None:
@@ -1387,7 +1396,9 @@ class ForecastingStep(PipelineStep):
                 forecasts = fe.generate_forecast(
                     row, price, history_series, history_df=history_df,
                     precomputed_garch_term_structure=precomputed_term_structure,
-                    persist=persist_forecasts,
+                    # Per call, not once per step: a cycle abandoned mid-loop
+                    # stops persisting from the next symbol on.
+                    persist=persist_forecasts and not is_cycle_abandoned(ctx),
                 )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Forecasting: {ticker}")
@@ -2923,6 +2934,12 @@ class StrategyEvalStep(PipelineStep):
         # sizing-cap alert.
         synthetic = is_cycle_synthetic(ctx)
 
+        def _writes_blocked() -> bool:
+            # Synthetic (fixed for the cycle) OR abandoned (can turn on at any
+            # moment if the outer RunPipelineStep timed out): checked at each
+            # write below, not once here (pipeline/cycle_abandon.py).
+            return synthetic or is_cycle_abandoned(ctx)
+
         # Populate the six paper_* ML-inference features on ctx.dashboard_df
         # as early as possible in this step -- BEFORE both of this cycle's
         # real consumers: (1) global_registry.run_pre_compute() below, which
@@ -2988,8 +3005,8 @@ class StrategyEvalStep(PipelineStep):
         # PIT snapshot capture. Skipped on a synthetic cycle: the store keeps
         # ONE file per day (features_<YYYYMMDD>.parquet), so a Mock cycle
         # would overwrite today's real snapshot that ML retraining reads.
-        if settings.PIT_CAPTURE_ENABLED and synthetic:
-            telemetry.info("PIT snapshot not written: synthetic-data cycle.")
+        if settings.PIT_CAPTURE_ENABLED and _writes_blocked():
+            telemetry.info("PIT snapshot not written: synthetic-data or abandoned cycle.")
         elif settings.PIT_CAPTURE_ENABLED:
             try:
                 from ml.feature_engineering import build_pit_feature_matrix
@@ -3239,7 +3256,7 @@ class StrategyEvalStep(PipelineStep):
         # BEFORE scoring, so in "on" mode the aggregator's resolver applies
         # today's vector. Computed but not persisted on a synthetic cycle.
         # off -> None. Never raises (signals/dynamic_weights.py).
-        dynamic_decision = _refresh_dynamic_signal_weights(ctx, persist=not synthetic)
+        dynamic_decision = _refresh_dynamic_signal_weights(ctx, persist=not _writes_blocked())
         aggregator = SignalAggregator(global_registry)
         try:
             vectorized_results = aggregator.aggregate_vectorized(vec_df, sig_ctx)
@@ -3412,9 +3429,9 @@ class StrategyEvalStep(PipelineStep):
         # replace (or, with no failures, "clear") the last REAL cycle's report
         # with one about fabricated data. The failures are still logged.
         dl_path = settings.OUTPUT_DIR / "dead_letter.json"
-        if synthetic:
+        if _writes_blocked():
             telemetry.info(
-                "dead_letter.json not written: synthetic-data cycle (%d symbol(s) "
+                "dead_letter.json not written: synthetic-data or abandoned cycle (%d symbol(s) "
                 "dead-lettered this cycle; the previous report stays in place).",
                 len(dead_letter_entries),
             )
@@ -3669,10 +3686,10 @@ class StrategyEvalStep(PipelineStep):
         # Synthetic cycle: no cap-audit rows (they feed StrategyEngine's
         # consecutive-capped-cycles escalation read) and no symbol-rating rows
         # (they drive BAD streaks and universe auto-drops).
-        if synthetic and (settings.SIZING_CAP_AUDIT_ENABLED or settings.SYMBOL_RATING_ENABLED):
-            telemetry.info("Cap-audit and symbol-rating rows not written: synthetic-data cycle.")
+        if _writes_blocked() and (settings.SIZING_CAP_AUDIT_ENABLED or settings.SYMBOL_RATING_ENABLED):
+            telemetry.info("Cap-audit and symbol-rating rows not written: synthetic-data or abandoned cycle.")
         try:
-            if settings.SIZING_CAP_AUDIT_ENABLED and not synthetic and not ctx.dashboard_df.empty:
+            if settings.SIZING_CAP_AUDIT_ENABLED and not _writes_blocked() and not ctx.dashboard_df.empty:
                 from sizing.cap_audit_store import CapAuditStore
 
                 events = []
@@ -3715,7 +3732,7 @@ class StrategyEvalStep(PipelineStep):
         # Once per trading day only — see _daemon_should_record_ratings.
         # A synthetic cycle skips even the cadence check (it opens a
         # write-mode store); logged with the cap-audit skip above.
-        if synthetic:
+        if _writes_blocked():
             pass
         elif _daemon_should_record_ratings(datetime.now(timezone.utc)):
             try:
@@ -3742,7 +3759,7 @@ class StrategyEvalStep(PipelineStep):
 
         try:
             # No outward alert about sizing computed from synthetic data.
-            if settings.SIZING_CAP_ALERT_ENABLED and not synthetic and not ctx.dashboard_df.empty:
+            if settings.SIZING_CAP_ALERT_ENABLED and not _writes_blocked() and not ctx.dashboard_df.empty:
                 _capped_mask = ctx.dashboard_df["Sizing_Was_Capped"].astype(str).str.strip().str.lower() == "yes"
                 _capped_frac = float(_capped_mask.mean())
                 if _capped_frac >= settings.SIZING_CAP_ALERT_THRESHOLD_PCT:
@@ -3778,7 +3795,7 @@ class StrategyEvalStep(PipelineStep):
         _publish_dynamic_signal_weights(
             ctx, aggregator, dynamic_decision,
             vectorized_results=vectorized_results,
-            write_panel=(not synthetic and input_coverage.get("scoring_path") == SCORING_PATH_VECTORIZED),
+            write_panel=(not _writes_blocked() and input_coverage.get("scoring_path") == SCORING_PATH_VECTORIZED),
         )
         ctx.context_extras[_INPUT_COVERAGE_KEY] = input_coverage
         ctx.context_extras[_SCORING_PATH_KEY] = input_coverage["scoring_path"]
@@ -3992,7 +4009,11 @@ class AdvisoryOverlayStep(PipelineStep):
             ctx.progress.start_stage("execution", symbols_total=len(symbols))
 
         def _eval_one(symbol: str) -> tuple:
-            """('ok', Recommendation) or ('err', error_dict). Never raises."""
+            """('ok', Recommendation), ('err', error_dict) or ('abandoned',
+            None) once the cycle was abandoned (pipeline/cycle_abandon.py).
+            Never raises."""
+            if is_cycle_abandoned(ctx):
+                return "abandoned", None
             try:
                 garch, forecast, forecast_is_fallback = _select_precomputed_for_row(
                     rows_by_symbol.get(symbol.upper()), reuse_pipeline_compute,
@@ -4007,7 +4028,8 @@ class AdvisoryOverlayStep(PipelineStep):
                     precomputed_garch=garch,
                     precomputed_forecast=forecast,
                     precomputed_forecast_is_fallback=forecast_is_fallback,
-                    persist_forecast=persist_forecast,
+                    # Per call: an abandoned cycle stops persisting at once.
+                    persist_forecast=persist_forecast and not is_cycle_abandoned(ctx),
                 )
                 if ctx.progress is not None:
                     ctx.progress.advance_symbol(f"Advisory: {symbol}")
@@ -4036,6 +4058,8 @@ class AdvisoryOverlayStep(PipelineStep):
         column_values: dict = {}
         for symbol in symbols:
             kind, payload = results_by_symbol[symbol]
+            if kind == "abandoned":
+                continue
             if kind != "ok":
                 telemetry.warning("Advisory failed for %s: %s", symbol, payload["message"])
                 ctx.errors.append(payload)
@@ -4466,6 +4490,13 @@ class BrokerExecutionStep(PipelineStep):
                 "off fabricated prices."
             )
             return
+        if is_cycle_abandoned(ctx):
+            telemetry.warning(
+                "Broker execution skipped: the cycle was abandoned ({}).".format(
+                    abandon_reason(ctx) or "no reason recorded"
+                )
+            )
+            return
 
         if getattr(settings, "ADVISORY_ONLY", True):
             telemetry.info(
@@ -4504,6 +4535,13 @@ class StateSnapshotStep(PipelineStep):
                 synthetic_reason(ctx) or "no reason recorded",
             )
             return
+        if is_cycle_abandoned(ctx):
+            telemetry.warning(
+                "State snapshot and dashboards skipped: the cycle was abandoned ({}).".format(
+                    abandon_reason(ctx) or "no reason recorded"
+                )
+            )
+            return
 
         from main_orchestrator import (
             _write_state_snapshot, _macro_raw_reading, _snapshot_regime_label,
@@ -4516,6 +4554,8 @@ class StateSnapshotStep(PipelineStep):
             primary_hist = ctx.tech_raw.get(primary_ticker)
             if primary_hist is not None and not primary_hist.empty:
                 try:
+                    if is_cycle_abandoned(ctx):
+                        raise RuntimeError("cycle abandoned")
                     plotly_df = primary_hist.copy()
                     plotly_df.columns = [col.lower() for col in plotly_df.columns]
                     generate_plotly_volatility_bands(plotly_df, primary_ticker, os.path.join(out_dir, "volatility_bands_dashboard.html"))
@@ -4564,6 +4604,11 @@ class StateSnapshotStep(PipelineStep):
         # used this cycle, so off/shadow snapshots stay byte-identical.
         if ctx.context_extras.get(MODE_USED_KEY) == "primary":
             snapshot_kwargs["recommendations"] = list(ctx.recommendations or [])
+        # Re-checked right before the write (pipeline/cycle_abandon.py): the
+        # cycle may have been abandoned while this step was building the payload.
+        if is_cycle_abandoned(ctx):
+            telemetry.warning("State snapshot not written: the cycle was abandoned (%s).", abandon_reason(ctx))
+            return
         _write_state_snapshot(ctx.macro_raw, ctx.dashboard_df, ctx.symbols, **snapshot_kwargs)
 
         # Jinja HTML report
@@ -4603,6 +4648,8 @@ class StateSnapshotStep(PipelineStep):
             except Exception as diff_exc:
                 telemetry.debug("Δ-band diff unavailable: %s", diff_exc)
 
+            if is_cycle_abandoned(ctx):
+                raise RuntimeError("cycle abandoned; HTML report not written")
             generate_html_report(
                 portfolio_dicts,
                 regime_val,

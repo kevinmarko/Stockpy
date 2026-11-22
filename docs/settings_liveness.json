@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 329,
+    "live_safe": 330,
     "no_op": 2,
     "restart_required": 76,
-    "total": 407
+    "total": 408
   },
   "dynamic_sites": [
     {
@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 406,
+  "files_scanned": 407,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -205,6 +205,7 @@
     "COMMAND_EXECUTION_ENABLED",
     "CORRELATION_CLUSTER_THRESHOLD",
     "DAEMON_AGENTIC_QUEUE_MODE",
+    "DAEMON_CYCLE_THREAD_JOIN_SECONDS",
     "DAEMON_SHUTDOWN_TIMEOUT_SECONDS",
     "DATA_FETCH_KEEP_PARTIAL_ON_TIMEOUT",
     "DATA_FETCH_MAX_CONCURRENCY",
@@ -498,13 +499,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 920,
+    "attr": 922,
     "factory_param": 4,
     "getattr_const": 336,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 265,
+    "attr": 266,
     "factory_param": 4,
     "getattr_const": 187,
     "os_environ": 2

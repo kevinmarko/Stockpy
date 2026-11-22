@@ -34,6 +34,7 @@ plain, importable, testable class with no OS-signal awareness at all.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import threading
@@ -82,6 +83,10 @@ _PARKED_TIMER_POLL_SECONDS = 3600.0
 #: its interval, so the next cycle starts within this many seconds of it
 #: finishing instead of a whole interval later.
 _INTERVAL_OVERRUN_POLL_SECONDS = 5.0
+
+#: Name prefix of each cycle's own executor threads (plus the run id's first 8
+#: characters), so the threads a timed-out cycle leaves behind can be counted.
+_CYCLE_THREAD_PREFIX = "OrchestratorCycle-"
 
 #: Lower bound on the FIRST interval wait after the timer thread starts, when
 #: that wait is anchored to the last cycle's persisted start time (see
@@ -730,6 +735,82 @@ class OrchestratorDaemon:
         except Exception:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("Could not start the Google Trends refresh thread", exc_info=True)
 
+    @staticmethod
+    def _cycle_thread_prefix(run_id: str) -> str:
+        return f"{_CYCLE_THREAD_PREFIX}{run_id[:8]}"
+
+    def _run_cycle_coroutine(self, run_id: str, coro: Any) -> Any:
+        """``asyncio.run(coro)`` with a BOUNDED wait for the cycle's threads.
+
+        ``asyncio.run`` ends by joining the default executor for up to 300 s
+        (``asyncio.constants.THREAD_JOIN_TIMEOUT``), including threads whose
+        ``wait_for`` already timed out, so one wedged step or fetch kept the
+        run slot busy (POST /run -> 409) for up to 5 more minutes. Here the
+        loop gets its own named executor; after the coroutine returns or
+        raises, its threads are joined for at most
+        ``settings.DAEMON_CYCLE_THREAD_JOIN_SECONDS`` in total and any still
+        running are left behind. That is safe because the cycle is already
+        closed (``pipeline/cycle_abandon.py``): a leftover thread writes nothing
+        durable. Exceptions from ``coro`` propagate unchanged.
+        """
+        prefix = self._cycle_thread_prefix(run_id)
+        executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix=prefix)
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            loop.set_default_executor(executor)
+            return loop.run_until_complete(coro)
+        finally:
+            try:
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:  # noqa: BLE001 - cleanup must not mask the cycle's own outcome
+                logger.warning("Run %s: event-loop cleanup failed", run_id, exc_info=True)
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+                self._join_cycle_threads(run_id, prefix)
+                asyncio.set_event_loop(None)
+                loop.close()
+
+    def _join_cycle_threads(self, run_id: str, prefix: str) -> None:
+        """Join this cycle's executor threads within the configured budget;
+        log the ones left running. Never raises."""
+        try:
+            budget = max(0.0, float(settings.DAEMON_CYCLE_THREAD_JOIN_SECONDS))
+            deadline = time.monotonic() + budget
+            for thread in [t for t in threading.enumerate() if t.name.startswith(prefix)]:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            alive = sorted(t.name for t in threading.enumerate() if t.name.startswith(prefix) and t.is_alive())
+            if alive:
+                logger.warning(
+                    "Run %s: %d worker thread(s) still running after %.0fs; freeing "
+                    "the run slot anyway. The cycle is closed, so they write nothing "
+                    "more (pipeline/cycle_abandon.py): %s",
+                    run_id, len(alive), budget, ", ".join(alive),
+                )
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("Run %s: could not join its worker threads", run_id, exc_info=True)
+
+    def abandoned_threads_alive(self) -> Optional[int]:
+        """Worker threads of FINISHED cycles that are still running (left behind
+        by a timeout). Measured from ``threading.enumerate()``; None (not 0)
+        when it could not be measured. Never raises."""
+        try:
+            with self._lock:
+                current = self._current_run_id
+            current_prefix = self._cycle_thread_prefix(current) if current else None
+            return sum(
+                1 for t in threading.enumerate()
+                if t.name.startswith(_CYCLE_THREAD_PREFIX) and t.is_alive()
+                and not (current_prefix and t.name.startswith(current_prefix))
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
     def _run_one_cycle(self, run_id: str, reason: str, mode: str = "full") -> None:
         started_at = datetime.now(timezone.utc)
         state: RunState
@@ -741,7 +822,8 @@ class OrchestratorDaemon:
         # skipped as "data still fresh".
         force = reason != "interval"
         try:
-            asyncio.run(
+            self._run_cycle_coroutine(
+                run_id,
                 main_orchestrator._main_body(
                     self._dry_run,
                     strict=self._strict,
@@ -749,7 +831,7 @@ class OrchestratorDaemon:
                     data_engine=self._data_engine,
                     mode=mode,
                     force=force,
-                )
+                ),
             )
             state = RunState.SUCCEEDED
             error = None
@@ -1951,6 +2033,7 @@ class OrchestratorDaemon:
             "run_history": run_history,
             "engines_warm": self._engines is not None,
             "started_at": self._started_at,
+            "abandoned_threads_alive": self.abandoned_threads_alive(),
         }
 
     def get_run(self, run_id: str) -> Optional[RunRecord]:
