@@ -499,7 +499,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 923,
+    "attr": 922,
     "factory_param": 4,
     "getattr_const": 336,
     "os_environ": 2
@@ -1862,16 +1862,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "ml/data/store.py:40",
-        "via": []
-      },
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "module_level"
-        ],
-        "site": "ml/data/store.py:41",
+        "site": "ml/data/store.py:27",
         "via": []
       },
       {
@@ -2655,7 +2646,7 @@
     "init_body": 8,
     "init_self_assign": 41,
     "method_self_assign": 7,
-    "module_level": 48,
+    "module_level": 47,
     "os_environ": 2
   },
   "restart_required_via_name_literal_only": [
