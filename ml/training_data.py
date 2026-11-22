@@ -309,6 +309,129 @@ def _pit_ticker_row(close: pd.Series, symbol: Optional[str] = None, as_of_date: 
     return row
 
 
+_PRICE_FEATURE_COLS = ("ROC_12M", "ROC_6M", "RSI", "RSI_2", "low_vol_score", "GARCH_Vol")
+
+
+def _rsi_at(avg_gain: np.ndarray, avg_loss: np.ndarray, pos: np.ndarray, n_bars: np.ndarray, length: int) -> np.ndarray:
+    """:func:`_causal_rsi`'s final step at many prefix ends at once."""
+    out = np.full(len(pos), np.nan)
+    ok = n_bars >= length + 1
+    g = np.where(ok, avg_gain[np.clip(pos, 0, None)], np.nan)
+    lo = np.where(ok, avg_loss[np.clip(pos, 0, None)], np.nan)
+    valid = ok & ~np.isnan(g) & ~np.isnan(lo)
+    zero = valid & (lo == 0)
+    out[zero & (g > 0)] = 100.0
+    reg = valid & (lo != 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out[reg] = 100.0 - (100.0 / (1.0 + g[reg] / lo[reg]))
+    return out
+
+
+def _realized_vol_at(rets: np.ndarray, n_rets: np.ndarray, window: int) -> np.ndarray:
+    """Annualized ``std(ddof=1)`` of the last ``window`` non-NaN returns of each
+    prefix (``n_rets`` = how many the prefix has), NaN when short or non-finite."""
+    out = np.full(len(n_rets), np.nan)
+    ok = n_rets >= window
+    if not ok.any():
+        return out
+    windows = np.lib.stride_tricks.sliding_window_view(rets, window)  # row j = rets[j:j+window]
+    picked = windows[n_rets[ok] - window]
+    with np.errstate(invalid="ignore", over="ignore"):
+        vol = np.std(picked, axis=1, ddof=1) * np.sqrt(252.0)
+    out[ok] = np.where(np.isfinite(vol), vol, np.nan)
+    return out
+
+
+def _pit_price_features(close: pd.Series, as_of_dates) -> pd.DataFrame:
+    """:func:`_pit_ticker_row`'s six price features for MANY as-of dates at once.
+
+    Row ``d`` uses only bars strictly before ``d`` -- the same cut as
+    ``close.loc[close.index < d]`` -- and matches the per-date helper
+    (pinned by tests/test_training_panel_vectorized.py). The per-date version
+    re-ran ``diff``/``ewm``/``pct_change`` over the whole prefix for every
+    (date, ticker) pair, which made the panel O(dates x history) (93 s for 100
+    tickers x 3,000 bars). Wilder ``ewm(adjust=False)`` and ``pct_change`` are
+    causal recursions, so computing them once on the full series and reading
+    the value at each prefix's last bar gives the same numbers.
+
+    Dates with no prior bar are omitted (the caller skips them, as before).
+    """
+    close = close.astype(float)
+    if not close.index.is_monotonic_increasing:
+        close = close.sort_index()
+    dates = pd.DatetimeIndex(as_of_dates)
+    pos = close.index.searchsorted(dates, side="left") - 1  # last bar < d
+    keep = pos >= 0
+    dates, pos = dates[keep], pos[keep]
+    n_bars = pos + 1
+    vals = close.to_numpy()
+
+    feats: dict[str, np.ndarray] = {}
+    for name, lb in (("ROC_12M", _ROC_12M_LB), ("ROC_6M", _ROC_6M_LB)):
+        res = np.full(len(pos), np.nan)
+        ok = n_bars > lb
+        p_now = vals[pos[ok]]
+        p_then = vals[pos[ok] - lb]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            res[ok] = np.where(p_then > 0, p_now / p_then - 1.0, np.nan)
+        feats[name] = res
+
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    for name, length in (("RSI", 14), ("RSI_2", 2)):
+        avg_gain = gain.ewm(alpha=1.0 / length, adjust=False, min_periods=length).mean().to_numpy()
+        avg_loss = loss.ewm(alpha=1.0 / length, adjust=False, min_periods=length).mean().to_numpy()
+        feats[name] = _rsi_at(avg_gain, avg_loss, pos, n_bars, length)
+
+    daily_ret = close.pct_change().dropna()
+    n_rets = daily_ret.index.searchsorted(dates, side="left")  # returns dated < d
+    rets = daily_ret.to_numpy()
+    low_vol = _realized_vol_at(rets, n_rets, _REALIZED_VOL_WINDOW)
+    feats["low_vol_score"] = -low_vol
+    feats["GARCH_Vol"] = _realized_vol_at(rets, n_rets, _GARCH_PROXY_WINDOW)
+
+    return pd.DataFrame(feats, index=dates, columns=list(_PRICE_FEATURE_COLS))
+
+
+_EMPTY_FRAME = pd.DataFrame()
+
+
+def _split_by_symbol(frame: Optional[pd.DataFrame]) -> dict:
+    """``{symbol: rows}`` for a paper ledger frame ({} when empty/absent)."""
+    if frame is None or frame.empty or "symbol" not in frame.columns:
+        return {}
+    return {sym: grp for sym, grp in frame.groupby("symbol", sort=False)}
+
+
+class _PitFundamentalsLookup:
+    """``HistoricalStore.get_fundamentals_asof`` for one symbol at many dates
+    from ONE read (``get_fundamentals_pit_rows``), instead of one SQL query per
+    (date, ticker). Same eligibility and tie-break: report_date <= d and
+    as_of <= d, latest (report_date, as_of) wins."""
+
+    def __init__(self, store, symbol: str) -> None:
+        self._store = store
+        try:
+            rows = store.get_fundamentals_pit_rows(symbol)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("training_data: PIT fundamentals preload failed for %s: %s", symbol, exc)
+            rows = []
+        self._report = [r[0] for r in rows]
+        self._written = [r[1] for r in rows]
+        self._rows = [r[2] for r in rows]
+
+    def asof(self, as_of_date) -> dict:
+        d = pd.Timestamp(as_of_date).strftime("%Y-%m-%d")
+        best = None
+        for i in range(len(self._rows) - 1, -1, -1):  # sorted ascending
+            if self._report[i] <= d and self._written[i] <= d:
+                best = self._rows[i]
+                break
+        raw = self._store._pit_fundamentals_from_row(best)
+        return {k: raw.get(k, float("nan")) for k in _PIT_FUNDAMENTAL_KEYS}
+
+
 def _paper_features_for_symbol(
     symbol: Optional[str],
     as_of_date: Optional[pd.Timestamp],
@@ -610,21 +733,45 @@ def build_training_panel(
     # ── 3. Walk each as-of date; build + persist a PIT feature frame ────────────
     paper_orders = _load_all_paper_orders()
     paper_closed_trades = _load_all_paper_closed_trades()
+    # Per-symbol slices, so each (date, ticker) pair filters its own few rows
+    # instead of the whole ledger (same result: the helper masks on symbol).
+    orders_by_symbol = _split_by_symbol(paper_orders)
+    trades_by_symbol = _split_by_symbol(paper_closed_trades)
+
+    # Price features once per ticker for every as-of date (each row still uses
+    # only bars STRICTLY BEFORE its date -- see _pit_price_features), and each
+    # symbol's PIT fundamentals in one read instead of one query per date.
+    price_feats: dict[str, dict] = {}
+    fund_lookup: dict[str, _PitFundamentalsLookup] = {}
+    for symbol, close in close_by_ticker.items():
+        try:
+            price_feats[symbol] = _pit_price_features(close, as_of_dates).to_dict("index")
+            if hist_store is not None:
+                fund_lookup[symbol] = _PitFundamentalsLookup(hist_store, symbol)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("build_training_panel: %s dead-lettered: %s", symbol, exc)
+            price_feats.pop(symbol, None)
+
+    nan_fundamentals = {k: float("nan") for k in _PIT_FUNDAMENTAL_KEYS}
     per_date_frames: list[pd.DataFrame] = []
     kept_dates: list[pd.Timestamp] = []
     for as_of_date in as_of_dates:
         rows: dict[str, dict] = {}
-        for symbol, close in close_by_ticker.items():
+        for symbol, by_date in price_feats.items():
             try:
-                # STRICTLY BEFORE as_of_date — this is the no-lookahead cut.
-                prior = close.loc[close.index < as_of_date]
-                if prior.empty:
+                price_row = by_date.get(as_of_date)
+                if price_row is None:  # no bar before as_of_date
                     continue
-                row = _pit_ticker_row(prior, symbol, as_of_date, paper_orders, paper_closed_trades)
-                # PIT fundamentals: report_date <= as_of_date (local DB read,
-                # no network — see data/historical_store.py; degrades to
-                # all-NaN per-symbol on any failure, never aborts the date).
-                row.update(_pit_fundamentals_for_symbol(symbol, as_of_date, hist_store))
+                row = dict(price_row)
+                row.update(_paper_features_for_symbol(
+                    symbol, as_of_date,
+                    orders_by_symbol.get(symbol, _EMPTY_FRAME),
+                    trades_by_symbol.get(symbol, _EMPTY_FRAME),
+                ))
+                # PIT fundamentals: report_date <= as_of_date and written by
+                # then (local DB, no network; all-NaN when absent).
+                lookup = fund_lookup.get(symbol)
+                row.update(lookup.asof(as_of_date) if lookup is not None else nan_fundamentals)
                 rows[symbol] = row
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning(
@@ -682,22 +829,25 @@ def build_training_panel(
         price_history, kept_idx, horizon_days=horizon_days
     )
 
+    # Vectorized lookups (one positional gather each, not one .loc write per
+    # event): same values as the old per-(date, ticker) loops.
+    ev_dates = X.index.get_level_values(0)
+    ev_tickers = X.index.get_level_values(1)
     y = pd.Series(np.nan, index=X.index, name="fwd_return_rank")
-    for (dt, ticker) in X.index:
-        if dt in fwd_ranks.index and ticker in fwd_ranks.columns:
-            y.loc[(dt, ticker)] = fwd_ranks.loc[dt, ticker]
+    ri = fwd_ranks.index.get_indexer(ev_dates)
+    ci = fwd_ranks.columns.get_indexer(ev_tickers)
+    hit = (ri >= 0) & (ci >= 0)
+    if hit.any():
+        y.iloc[np.flatnonzero(hit)] = fwd_ranks.to_numpy(dtype=float)[ri[hit], ci[hit]]
 
     # ── 5. t1: forward-window END timestamp per event (for CPCV purging) ────────
-    date_positions = {d: price_history.index.get_loc(d) for d in kept_idx}
     n_dates = len(price_history.index)
     t1 = pd.Series(pd.NaT, index=X.index, name="t1")
-    for (dt, ticker) in X.index:
-        loc = date_positions.get(dt)
-        if loc is None:
-            continue
-        future_loc = loc + horizon_days
-        if future_loc < n_dates:
-            t1.loc[(dt, ticker)] = price_history.index[future_loc]
+    locs = price_history.index.get_indexer(ev_dates)
+    future = locs + horizon_days
+    ok = (locs >= 0) & (future < n_dates)
+    if ok.any():
+        t1.iloc[np.flatnonzero(ok)] = price_history.index[future[ok]]
 
     logger.info(
         "build_training_panel: %d events over %d dates, %d tickers.",

@@ -9,7 +9,7 @@
 
 import { mockApi, MOCK_META } from "./mock";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
-import { readCacheEntry, writeCacheEntry } from "./offlineCache";
+import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
 import type { StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
@@ -296,7 +296,32 @@ export function trainingStatusWsUrl(): string {
 // tests spread it over a module mock: see components/LogStream.test.tsx.
 export const USE_MOCK = config.useMock;
 
-async function http<T>(
+// Identical GETs already in flight share one request. Several widgets that
+// mount together each call api.getPortfolio() (and the like) through their
+// own useApi, which used to fire N identical requests. Only plain GETs (no
+// body, signal or custom headers) are shared; the entry is dropped when the
+// request settles, so this never serves a stale response — it is not a cache.
+const inflightGets = new Map<string, Promise<unknown>>();
+
+function http<T>(
+  path: string,
+  init?: RequestInit & { method?: string }
+): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const plainGet =
+    method === "GET" && (!init || Object.keys(init).every((k) => k === "method"));
+  if (!plainGet) return httpRequest<T>(path, init);
+  const key = `${baseFor(path)}${path}`;
+  const pending = inflightGets.get(key);
+  if (pending) return pending as Promise<T>;
+  const request = httpRequest<T>(path, init).finally(() => {
+    inflightGets.delete(key);
+  });
+  inflightGets.set(key, request);
+  return request;
+}
+
+async function httpRequest<T>(
   path: string,
   init?: RequestInit & { method?: string }
 ): Promise<T> {
@@ -348,7 +373,7 @@ async function http<T>(
   }
   if (resp.status === 204) return undefined as T;
   const data = (await resp.json()) as T;
-  if (cacheable) writeCacheEntry(path, data);
+  if (cacheable) writeCacheEntryThrottled(path, data);
   return data;
 }
 

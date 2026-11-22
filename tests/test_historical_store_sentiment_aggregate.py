@@ -23,11 +23,16 @@ meaningfully negative for the same underlying documents).
 """
 from __future__ import annotations
 
+import itertools
 from datetime import datetime, timezone
 
 import pytest
 
 from data.historical_store import HistoricalStore
+
+# Unique text per seeded doc: identical (source, symbol, as_of, text) rows are
+# now one archived document (cross-cycle dedup), not N.
+_DOC_SEQ = itertools.count()
 
 
 def _make_doc(
@@ -48,7 +53,7 @@ def _make_doc(
         "symbol": symbol,
         "source_name": source_name,
         "author_handle": author_handle,
-        "text_content": "test document",
+        "text_content": f"test document {next(_DOC_SEQ)}",
         "raw_sentiment_score": raw_sentiment_score,
         "credibility_weight": credibility_weight,
         "is_bot": is_bot,

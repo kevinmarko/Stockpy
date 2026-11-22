@@ -91,6 +91,7 @@ etf_holdings        — NO LONGER CREATED OR READ (2026-09, step 4f). It held
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import math
@@ -357,7 +358,8 @@ CREATE TABLE IF NOT EXISTS sentiment_ingestion_audit (
     is_bot                INTEGER DEFAULT 0,
     final_weighted_score  REAL    NOT NULL,
     fetched_at            TEXT    NOT NULL,
-    verification_method   TEXT    DEFAULT 'placeholder'
+    verification_method   TEXT    DEFAULT 'placeholder',
+    doc_key               TEXT
 )
 """
 
@@ -382,6 +384,24 @@ CREATE INDEX IF NOT EXISTS idx_sentiment_audit_asof
 # includes the column, so this only fires against a legacy DB.
 _SENTIMENT_AUDIT_ADD_VERIFICATION_METHOD_DDL = """
 ALTER TABLE sentiment_ingestion_audit ADD COLUMN verification_method TEXT DEFAULT 'placeholder'
+"""
+
+# Cross-cycle dedup key (2026-11, docs/known_issues/sentiment_audit_duplicate_rows_2026_11.md).
+# Every cycle re-fetches the whole SENTIMENT_INGESTION_LOOKBACK_DAYS window, and
+# CompositeSentimentSource.fetch_all()'s dedup is per call only, so the same
+# document used to be re-inserted every cycle (~45 copies per document on the
+# live DB). ``doc_key`` = sha256(source|SYMBOL|as_of|author|text) (see
+# HistoricalStore.sentiment_doc_key) under a UNIQUE index, written with INSERT
+# OR IGNORE, makes a repeat a no-op. Rows written before this column existed
+# keep NULL (SQLite treats NULLs as distinct, so the index builds on a legacy
+# table); scripts/dedupe_sentiment_audit.py backfills them and removes copies.
+_SENTIMENT_AUDIT_ADD_DOC_KEY_DDL = """
+ALTER TABLE sentiment_ingestion_audit ADD COLUMN doc_key TEXT
+"""
+
+_SENTIMENT_AUDIT_DOC_KEY_INDEX_DDL = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sentiment_audit_doc_key
+    ON sentiment_ingestion_audit (doc_key)
 """
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -418,7 +438,7 @@ _SENTIMENT_AUDIT_INSERT_COLS = (
     "as_of, trading_day, symbol, source_name, author_handle, text_content, "
     "raw_sentiment_score, s_authority, s_humanity, s_verification, "
     "credibility_weight, is_bot, final_weighted_score, fetched_at, "
-    "verification_method"
+    "verification_method, doc_key"
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -933,6 +953,7 @@ class HistoricalStore:
                 conn.commit()
                 self._migrate_add_report_date_column(conn)
                 self._migrate_add_verification_method_column(conn)
+                self._migrate_add_sentiment_doc_key(conn)
                 self._migrate_edgar_debt_to_equity_to_ratio(conn)
                 self._ensure_schema_version(conn)
             finally:
@@ -1043,6 +1064,23 @@ class HistoricalStore:
         except Exception as exc:
             logger.warning(
                 "HistoricalStore._migrate_add_verification_method_column failed (non-fatal): %s", exc
+            )
+
+    def _migrate_add_sentiment_doc_key(self, conn: sqlite3.Connection) -> None:
+        """Additive migration: add ``sentiment_ingestion_audit.doc_key`` and its
+        UNIQUE index (cross-cycle dedup; see the DDL comment). Idempotent and
+        never raises (CONSTRAINT #6): if it fails, inserts still work, they
+        just are not deduplicated across cycles."""
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(sentiment_ingestion_audit)").fetchall()}
+            if "doc_key" not in cols:
+                conn.execute(_SENTIMENT_AUDIT_ADD_DOC_KEY_DDL)
+                logger.info("HistoricalStore: migrated sentiment_ingestion_audit — added doc_key column.")
+            conn.execute(_SENTIMENT_AUDIT_DOC_KEY_INDEX_DDL)
+            conn.commit()
+        except Exception as exc:
+            logger.warning(
+                "HistoricalStore._migrate_add_sentiment_doc_key failed (non-fatal): %s", exc
             )
 
     def _migrate_edgar_debt_to_equity_to_ratio(self, conn: sqlite3.Connection) -> None:
@@ -1887,14 +1925,26 @@ class HistoricalStore:
                 ]
             )
 
-    def get_fundamentals_asof(self, symbol: str, as_of_date: datetime) -> Dict[str, float]:
-        """Return the latest fundamentals_history row with report_date <= as_of_date.
-        
-        Returns exact 9 keys: book_to_market, earnings_yield, quality_factor_score,
-        log_market_cap, pe_ratio, pb_ratio, roe, market_cap, eps.
-        If no such row exists, returns all NaNs.
-        """
-        as_of_str = as_of_date.strftime("%Y-%m-%d")
+    # Point-in-time eligibility shared by every *_asof fundamentals read: the
+    # row's report (filing) date AND the date it was written must both be on
+    # or before the decision date. ``as_of`` is the write date: a daily
+    # snapshot fetched today can carry an older quarter-end ``report_date``
+    # but today's price-based ratios, so report_date alone would let it leak
+    # into an earlier decision (docs/known_issues/pit_fundamentals_write_date_guard_2026_11.md).
+    # EDGAR backfill rows set as_of = report_date, so they are unaffected.
+    _PIT_FUNDAMENTALS_WHERE = (
+        "symbol = ? AND report_date IS NOT NULL AND report_date <= ? "
+        "AND substr(as_of, 1, 10) <= ?"
+    )
+    _PIT_FUNDAMENTALS_ORDER = "ORDER BY report_date DESC, as_of DESC"
+    _PIT_FUNDAMENTALS_COLS = (
+        "pe_ratio, pb_ratio, roe, market_cap, eps, operating_margin, debt_to_equity"
+    )
+
+    @staticmethod
+    def _pit_fundamentals_from_row(row: Optional[tuple]) -> Dict[str, float]:
+        """The 9-key dict ``get_fundamentals_asof`` returns, from one
+        ``_PIT_FUNDAMENTALS_COLS`` row (all NaN for ``None``)."""
         nan = float('nan')
         out = {
             "book_to_market": nan,
@@ -1907,55 +1957,89 @@ class HistoricalStore:
             "market_cap": nan,
             "eps": nan
         }
-        
+        if not row:
+            return out
+        pe, pb, roe_val, mcap, eps_val, op_margin, dte = row
+
+        if pe is not None:
+            out["pe_ratio"] = float(pe)
+            if pe > 0:
+                out["earnings_yield"] = 1.0 / float(pe)
+
+        if pb is not None:
+            out["pb_ratio"] = float(pb)
+            if pb > 0:
+                out["book_to_market"] = 1.0 / float(pb)
+
+        if mcap is not None:
+            out["market_cap"] = float(mcap)
+            if mcap > 0:
+                out["log_market_cap"] = math.log(float(mcap))
+
+        if eps_val is not None:
+            out["eps"] = float(eps_val)
+
+        if roe_val is not None:
+            out["roe"] = float(roe_val)
+
+        # quality_factor_score
+        if roe_val is not None and op_margin is not None:
+            out["quality_factor_score"] = float(roe_val + op_margin) / 2.0
+        elif dte is not None:
+            out["quality_factor_score"] = -float(dte)
+        return out
+
+    def get_fundamentals_asof(self, symbol: str, as_of_date: datetime) -> Dict[str, float]:
+        """Return the latest fundamentals_history row known on ``as_of_date``:
+        ``report_date <= as_of_date`` and written (``as_of``) on or before it.
+
+        Returns exact 9 keys: book_to_market, earnings_yield, quality_factor_score,
+        log_market_cap, pe_ratio, pb_ratio, roe, market_cap, eps.
+        If no such row exists, returns all NaNs.
+        """
+        as_of_str = as_of_date.strftime("%Y-%m-%d")
+        row = None
         try:
             with self._lock:
                 conn = self._get_conn()
                 row = conn.execute(
-                    """
-                    SELECT pe_ratio, pb_ratio, roe, market_cap, eps, operating_margin, debt_to_equity
+                    f"""
+                    SELECT {self._PIT_FUNDAMENTALS_COLS}
                     FROM fundamentals_history
-                    WHERE symbol = ? AND report_date <= ? AND report_date IS NOT NULL
-                    ORDER BY report_date DESC
+                    WHERE {self._PIT_FUNDAMENTALS_WHERE}
+                    {self._PIT_FUNDAMENTALS_ORDER}
                     LIMIT 1
-                    """,
-                    (symbol.upper(), as_of_str)
+                    """,  # nosec B608 - class constants, no user input
+                    (symbol.upper(), as_of_str, as_of_str)
                 ).fetchone()
-                
-                if row:
-                    pe, pb, roe_val, mcap, eps_val, op_margin, dte = row
-                    
-                    if pe is not None:
-                        out["pe_ratio"] = float(pe)
-                        if pe > 0:
-                            out["earnings_yield"] = 1.0 / float(pe)
-                            
-                    if pb is not None:
-                        out["pb_ratio"] = float(pb)
-                        if pb > 0:
-                            out["book_to_market"] = 1.0 / float(pb)
-                            
-                    if mcap is not None:
-                        out["market_cap"] = float(mcap)
-                        if mcap > 0:
-                            out["log_market_cap"] = math.log(float(mcap))
-                            
-                    if eps_val is not None:
-                        out["eps"] = float(eps_val)
-                        
-                    if roe_val is not None:
-                        out["roe"] = float(roe_val)
-                        
-                    # quality_factor_score
-                    if roe_val is not None and op_margin is not None:
-                        out["quality_factor_score"] = float(roe_val + op_margin) / 2.0
-                    elif dte is not None:
-                        out["quality_factor_score"] = -float(dte)
-                        
         except Exception as exc:
             logger.warning("HistoricalStore.get_fundamentals_asof failed: %s", exc)
+            row = None
 
-        return out
+        return self._pit_fundamentals_from_row(row)
+
+    def get_fundamentals_pit_rows(self, symbol: str) -> List[tuple]:
+        """Every PIT-eligible fundamentals row for *symbol* in one read, for a
+        caller that needs ``get_fundamentals_asof`` at many dates (the ML
+        training panel). Each item is ``(report_date, as_of_day, row)`` where
+        ``row`` feeds :meth:`_pit_fundamentals_from_row`; sorted ascending by
+        ``(report_date, as_of)``. ``[]`` on any failure (CONSTRAINT #6)."""
+        try:
+            with self._lock:
+                conn = self._get_conn()
+                rows = conn.execute(
+                    f"""
+                    SELECT report_date, substr(as_of, 1, 10), {self._PIT_FUNDAMENTALS_COLS}
+                    FROM fundamentals_history
+                    WHERE symbol = ? AND report_date IS NOT NULL
+                    ORDER BY report_date ASC, as_of ASC
+                    """,  # nosec B608 - class constants, no user input
+                    (symbol.upper(),),
+                ).fetchall()
+            return [(str(r[0]), str(r[1]), tuple(r[2:])) for r in rows]
+        except Exception as exc:
+            logger.warning("HistoricalStore.get_fundamentals_pit_rows failed: %s", exc)
+            return []
 
     def get_fundamentals_raw_json_asof(self, symbol: str, as_of_date: datetime) -> Optional[str]:
         """Return the most recent ``fundamentals_history.raw_json`` whose
@@ -1981,14 +2065,14 @@ class HistoricalStore:
             with self._lock:
                 conn = self._get_conn()
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT raw_json
                     FROM fundamentals_history
-                    WHERE symbol = ? AND report_date <= ? AND report_date IS NOT NULL
-                    ORDER BY report_date DESC
+                    WHERE {self._PIT_FUNDAMENTALS_WHERE}
+                    {self._PIT_FUNDAMENTALS_ORDER}
                     LIMIT 1
-                    """,
-                    (symbol.upper(), as_of_str),
+                    """,  # nosec B608 - class constants, no user input
+                    (symbol.upper(), as_of_str, as_of_str),
                 ).fetchone()
                 return row[0] if row and row[0] else None
         except Exception as exc:
@@ -3449,6 +3533,24 @@ class HistoricalStore:
     # ─────────────────────────────────────────────────────────────────────────
 
     @staticmethod
+    def sentiment_doc_key(
+        symbol: str,
+        source_name: str,
+        as_of_iso: str,
+        text_content: str,
+        author_handle: Optional[str] = None,
+    ) -> str:
+        """Cross-cycle identity of one archived sentiment document:
+        sha256 of ``source|SYMBOL|as_of(ISO)|author|text`` (author ``""`` when
+        absent, so two accounts posting the same text at the same moment stay
+        two documents). ``as_of_iso`` is the exact string stored in the
+        ``as_of`` column (``pd.Timestamp(as_of).isoformat()``), so
+        scripts/dedupe_sentiment_audit.py can recompute it from stored rows."""
+        author = "" if author_handle is None else str(author_handle)
+        raw = f"{source_name}|{str(symbol).upper()}|{as_of_iso}|{author}|{text_content}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
     def resolve_trading_day(as_of_utc: datetime) -> str:
         """Resolve a document timestamp to its trading-day label (YYYY-MM-DD).
 
@@ -3509,13 +3611,17 @@ class HistoricalStore:
                     if doc.get("final_weighted_score") is not None
                     else raw_score
                 )
+                as_of_iso = pd.Timestamp(as_of).isoformat()
+                symbol_u = str(doc["symbol"]).upper()
+                source_name = str(doc["source_name"])
+                text_content = str(doc["text_content"])
                 rows.append((
-                    pd.Timestamp(as_of).isoformat(),
+                    as_of_iso,
                     self.resolve_trading_day(as_of),
-                    str(doc["symbol"]).upper(),
-                    str(doc["source_name"]),
+                    symbol_u,
+                    source_name,
                     doc.get("author_handle"),
-                    str(doc["text_content"]),
+                    text_content,
                     raw_score,
                     doc.get("s_authority"),
                     doc.get("s_humanity"),
@@ -3525,23 +3631,31 @@ class HistoricalStore:
                     final_score,
                     now_ts,
                     str(doc.get("verification_method") or "placeholder"),
+                    self.sentiment_doc_key(
+                        symbol_u, source_name, as_of_iso, text_content, doc.get("author_handle")
+                    ),
                 ))
             from db_config import session_scope, get_dbapi_connection
             with self._lock:
                 with session_scope(self.Session) as session:
                     raw_conn = session.connection().connection
                     conn = get_dbapi_connection(raw_conn)
+                    before = conn.total_changes
+                    # OR IGNORE on the UNIQUE doc_key index: a document an
+                    # earlier cycle already archived is a no-op, not a copy.
                     conn.executemany(
                         f"""
-                        INSERT INTO sentiment_ingestion_audit
+                        INSERT OR IGNORE INTO sentiment_ingestion_audit
                             ({_SENTIMENT_AUDIT_INSERT_COLS})
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,  # nosec B608
                         rows,
                     )
+                    inserted = conn.total_changes - before
             logger.debug(
-                "HistoricalStore: inserted %d sentiment_ingestion_audit rows.",
-                len(rows),
+                "HistoricalStore: inserted %d new sentiment_ingestion_audit rows "
+                "(%d already archived).",
+                inserted, len(rows) - inserted,
             )
         except Exception as exc:
             logger.warning("HistoricalStore.save_sentiment_documents failed: %s", exc)

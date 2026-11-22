@@ -733,4 +733,42 @@ describe("client.ts — live client (mocked fetch)", () => {
       ).toBeNull();
     });
   });
+
+  describe("in-flight GET dedupe", () => {
+    it("identical concurrent GETs share one request and both get the data", async () => {
+      const mod = await importLiveClient();
+      const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+      let resolve!: (r: Response) => void;
+      fetchMock.mockImplementationOnce(() => new Promise<Response>((r) => (resolve = r)));
+      const a = mod.api.listPilots();
+      const b = mod.api.listPilots();
+      resolve(jsonResponse([{ id: "trend-following" }]));
+      await expect(a).resolves.toEqual([{ id: "trend-following" }]);
+      await expect(b).resolves.toEqual([{ id: "trend-following" }]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("a GET after the first one settled is a new request (not a cache)", async () => {
+      const mod = await importLiveClient();
+      const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+      fetchMock.mockResolvedValueOnce(jsonResponse([{ id: "a" }]));
+      fetchMock.mockResolvedValueOnce(jsonResponse([{ id: "b" }]));
+      await expect(mod.api.listPilots()).resolves.toEqual([{ id: "a" }]);
+      await expect(mod.api.listPilots()).resolves.toEqual([{ id: "b" }]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("a shared request that fails rejects every caller, and the next call retries", async () => {
+      const mod = await importLiveClient();
+      const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+      fetchMock.mockRejectedValueOnce(new TypeError("network down"));
+      fetchMock.mockResolvedValueOnce(jsonResponse([{ id: "ok" }]));
+      const a = mod.api.listPilots();
+      const b = mod.api.listPilots();
+      await expect(a).rejects.toMatchObject({ status: 0 });
+      await expect(b).rejects.toMatchObject({ status: 0 });
+      await expect(mod.api.listPilots()).resolves.toEqual([{ id: "ok" }]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+  });
 });

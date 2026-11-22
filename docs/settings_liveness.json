@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 407,
+  "files_scanned": 408,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -637,7 +637,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:823",
+        "site": "data/historical_store.py:843",
         "via": []
       },
       {
@@ -810,7 +810,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:834",
+        "site": "data/historical_store.py:854",
         "via": []
       },
       {
@@ -819,7 +819,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:837",
+        "site": "data/historical_store.py:857",
         "via": []
       },
       {
@@ -1091,7 +1091,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:834",
+        "site": "data/historical_store.py:854",
         "via": []
       },
       {
@@ -1100,7 +1100,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:837",
+        "site": "data/historical_store.py:857",
         "via": []
       },
       {
@@ -2035,7 +2035,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:834",
+        "site": "data/historical_store.py:854",
         "via": []
       },
       {

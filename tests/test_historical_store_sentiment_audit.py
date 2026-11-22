@@ -6,12 +6,18 @@ Mirrors tests/test_historical_store_news_history.py's coverage shape.
 """
 from __future__ import annotations
 
+import itertools
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from data.historical_store import HistoricalStore
+
+# Each generated doc is a DISTINCT document (unique text): the audit table now
+# dedups identical (source, symbol, as_of, text) rows across cycles, so tests
+# that seed N documents must not seed N copies of one.
+_DOC_SEQ = itertools.count()
 
 
 class TestSentimentAuditDDL:
@@ -189,7 +195,7 @@ class TestGetSentimentAggregateBySymbol:
             as_of=datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc),  # 10:00 ET
             symbol="AAPL",
             source_name="finnhub",
-            text_content="test",
+            text_content=f"test {next(_DOC_SEQ)}",
             raw_sentiment_score=0.5,
         )
         base.update(overrides)
@@ -301,7 +307,7 @@ class TestGetSentimentDailyBySourceClass:
             as_of=datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc),  # 10:00 ET
             symbol="AAPL",
             source_name="finnhub",
-            text_content="test",
+            text_content=f"test {next(_DOC_SEQ)}",
             raw_sentiment_score=0.5,
         )
         base.update(overrides)
@@ -430,7 +436,7 @@ class TestGetSentimentArchiveDepthBySource:
             as_of=datetime(2026, 7, 1, 14, 0, tzinfo=timezone.utc),
             symbol="AAPL",
             source_name="gdelt",
-            text_content="test",
+            text_content=f"test {next(_DOC_SEQ)}",
             raw_sentiment_score=0.5,
         )
         base.update(overrides)
@@ -650,7 +656,7 @@ class TestRagIndexedDocs:
             as_of=datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc),  # 10:00 ET
             symbol="AAPL",
             source_name="finnhub",
-            text_content="test document",
+            text_content=f"test document {next(_DOC_SEQ)}",
             raw_sentiment_score=0.5,
         )
         base.update(overrides)
