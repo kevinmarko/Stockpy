@@ -9,6 +9,7 @@
 # =============================================================================
 
 import contextlib
+import importlib.util
 import logging
 import math
 import threading
@@ -35,13 +36,40 @@ from datetime import datetime, timezone
 # (verified 3/3 clean runs with real, non-zero forecasts). This ordering has no
 # effect when TensorFlow is absent (ImportError -> TENSORFLOW_AVAILABLE=False,
 # exactly as before) and no behavioral effect on any other forecaster.
+#
+# 2026-11-22: the eager import now runs only when
+# settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED is False at import time. With
+# isolation on (the default) every TF op runs in the cnn_lstm_worker.py
+# subprocess and this process never touches TF, so importing it here only cost
+# ~4.6 s of daemon startup and its memory. TENSORFLOW_AVAILABLE then comes from
+# importlib.util.find_spec (installed or not) without importing it. `settings`
+# imports no pandas/pyarrow, so reading it first keeps TF-before-pandas intact.
+# If isolation is flipped off at runtime after an isolated import, TF is NOT
+# imported late (that is the deadlock order): see _resolve_cnn_lstm_isolation.
+tf = None
+Sequential = Conv1D = LSTM = Dense = MaxPooling1D = None
 try:
-    import tensorflow as tf
-    from tensorflow.keras.models import Sequential
-    from tensorflow.keras.layers import Conv1D, LSTM, Dense, MaxPooling1D
-    TENSORFLOW_AVAILABLE = True
-except ImportError:
-    TENSORFLOW_AVAILABLE = False
+    from settings import settings as _tf_guard_settings
+    _CNN_LSTM_ISOLATED_AT_IMPORT = bool(
+        _tf_guard_settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED
+    )
+except Exception:  # noqa: BLE001 - unreadable setting: keep the old eager import
+    _CNN_LSTM_ISOLATED_AT_IMPORT = False
+
+if _CNN_LSTM_ISOLATED_AT_IMPORT:
+    try:
+        TENSORFLOW_AVAILABLE = importlib.util.find_spec("tensorflow") is not None
+    except (ImportError, ValueError):
+        TENSORFLOW_AVAILABLE = False
+else:
+    try:
+        import tensorflow as tf
+        from tensorflow.keras.models import Sequential
+        from tensorflow.keras.layers import Conv1D, LSTM, Dense, MaxPooling1D
+        TENSORFLOW_AVAILABLE = True
+    except ImportError:
+        tf = None
+        TENSORFLOW_AVAILABLE = False
 
 import numpy as np
 import pandas as pd
@@ -76,6 +104,64 @@ def _quiet_fit_warnings() -> Iterator[None]:
 
 if not TENSORFLOW_AVAILABLE:
     logger.debug("tensorflow library not available. Hybrid CNN-LSTM will fall back.")
+
+_LATE_TF_WARNING_LOCK = threading.Lock()
+_LATE_TF_WARNING_LOGGED = False
+
+
+def _resolve_cnn_lstm_isolation(isolation_enabled: bool) -> bool:
+    """Whether this CNN-LSTM call must run in the subprocess worker.
+
+    The in-process path needs the module-level ``tf`` (and the Keras names),
+    which are bound only when isolation was off when this module was first
+    imported. If isolation was on then and has since been turned off (the
+    runtime-flags store can change it on a live daemon), TensorFlow is NOT
+    imported now: pandas/pyarrow are already loaded, which is the exact
+    import order that deadlocks the first TF op
+    (docs/known_issues/cnn_lstm_tf_deadlock.md). The call stays on the
+    subprocess path and one WARNING says a restart is needed.
+    """
+    global _LATE_TF_WARNING_LOGGED
+    if isolation_enabled or tf is not None:
+        return isolation_enabled
+    with _LATE_TF_WARNING_LOCK:
+        if not _LATE_TF_WARNING_LOGGED:
+            _LATE_TF_WARNING_LOGGED = True
+            logger.warning(
+                "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED is False, but it was True "
+                "when forecasting_engine was imported, so TensorFlow was never "
+                "loaded in this process and loading it now (after pandas) risks "
+                "the TF/pyarrow deadlock. CNN-LSTM keeps running in the isolated "
+                "subprocess; restart the process to use the in-process path."
+            )
+    return True
+
+
+class _WorkerFunctionRef:
+    """Names a ``cnn_lstm_worker`` function for ``run_in_subprocess``.
+
+    ``run_in_subprocess`` sends only ``func.__name__`` to the worker, which
+    looks it up in ``cnn_lstm_worker._DISPATCHABLE``. Importing
+    ``cnn_lstm_worker`` here just to get that name would import TensorFlow
+    into this process after pandas, which isolation exists to avoid.
+    """
+
+    __slots__ = ("__name__",)
+
+    def __init__(self, name: str) -> None:
+        self.__name__ = name
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(
+            f"{self.__name__} runs only inside the cnn_lstm_worker subprocess"
+        )
+
+    def __repr__(self) -> str:
+        return f"<cnn_lstm_worker.{self.__name__} (subprocess)>"
+
+
+_FIT_PREDICT_CNN_LSTM = _WorkerFunctionRef("fit_predict_cnn_lstm")
+_LOAD_PREDICT_CNN_LSTM = _WorkerFunctionRef("load_predict_cnn_lstm")
 
 # Import libraries with robust fallback flags
 try:
@@ -1346,11 +1432,11 @@ class ForecastingEngine:
                         last_window = scaled_X_all[-lookback:][np.newaxis, ...]
 
                     isolation_enabled, timeout_seconds, pool_workers = self._cnn_lstm_isolation_config()
+                    isolation_enabled = _resolve_cnn_lstm_isolation(isolation_enabled)
                     if isolation_enabled:
                         from cnn_lstm_process_pool import run_in_subprocess
-                        from cnn_lstm_worker import load_predict_cnn_lstm
                         result = run_in_subprocess(
-                            load_predict_cnn_lstm,
+                            _LOAD_PREDICT_CNN_LSTM,
                             (keras_path, last_window, len(horizons)),
                             timeout_seconds=timeout_seconds,
                             max_workers=pool_workers,
@@ -1455,6 +1541,7 @@ class ForecastingEngine:
             # (issue #381). Both paths use the identical model architecture
             # and hyperparameters; only WHERE the fit/predict runs differs.
             isolation_enabled, timeout_seconds, pool_workers = self._cnn_lstm_isolation_config()
+            isolation_enabled = _resolve_cnn_lstm_isolation(isolation_enabled)
             if walkforward_scaling:
                 last_window, wf_lo_y, wf_denom_y = self.walkforward_inference_scaling(
                     df_features, feature_cols, lookback
@@ -1472,10 +1559,9 @@ class ForecastingEngine:
             model_saved_in_subprocess = False
             if isolation_enabled:
                 from cnn_lstm_process_pool import run_in_subprocess
-                from cnn_lstm_worker import fit_predict_cnn_lstm
                 save_path = keras_path if (persistence_enabled and persist) else None
                 result = run_in_subprocess(
-                    fit_predict_cnn_lstm,
+                    _FIT_PREDICT_CNN_LSTM,
                     (X_seq, Y_seq, last_window, len(horizons), max(horizons), save_path),
                     timeout_seconds=timeout_seconds,
                     max_workers=pool_workers,

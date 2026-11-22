@@ -13,11 +13,23 @@
 # CNN-LSTM fit/predict in a subprocess and doesn't depend on any entry
 # point's import order at all; this import is a cheap second layer for the
 # case isolation is left off.
+#
+# 2026-11-22: the import now runs only when isolation is OFF at import time.
+# With isolation on, the parent process never runs a TF op, and the eager
+# import only cost ~4.6 s of daemon startup and its memory. `settings`
+# imports no pandas/pyarrow, so reading it first keeps the TF-before-pandas
+# order. An unreadable setting keeps the old unconditional import.
 # ---------------------------------------------------------------------------
 try:
-    import tensorflow  # noqa: F401
-except ImportError:
-    pass
+    from settings import settings as _tf_guard_settings
+    _TF_GUARD_ISOLATED = bool(_tf_guard_settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED)
+except Exception:  # noqa: BLE001
+    _TF_GUARD_ISOLATED = False
+if not _TF_GUARD_ISOLATED:
+    try:
+        import tensorflow  # noqa: F401
+    except ImportError:
+        pass
 
 import asyncio
 import logging

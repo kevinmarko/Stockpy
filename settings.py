@@ -2475,7 +2475,16 @@ class Settings(BaseSettings):
             "legacy in-process path (byte-identical to this flag's original "
             "pre-2026-07-31 default); doing so re-exposes the process-scope "
             "import-order hazard for any entry point that doesn't carry its own "
-            "guarded `import tensorflow` before `import pandas`/`import pyarrow`."
+            "guarded `import tensorflow` before `import pandas`/`import pyarrow`. "
+            "Since 2026-11-22 the guarded imports in main_orchestrator.py, "
+            "pipeline/production_steps.py and forecasting_engine.py read this flag "
+            "first and import TensorFlow only when it is False at import time: with "
+            "it True the parent never runs a TF op, and skipping the import saves "
+            "~4.6 s of daemon startup and TensorFlow's memory. The value at import "
+            "time decides: setting it False on a running process (runtime-flags "
+            "store) whose import skipped TensorFlow does not load it late (that is "
+            "the deadlock order); CNN-LSTM keeps using the subprocess, one WARNING "
+            "is logged, and a restart is needed for the in-process path."
         ),
     )
     CNN_LSTM_PROCESS_POOL_WORKERS: int = Field(

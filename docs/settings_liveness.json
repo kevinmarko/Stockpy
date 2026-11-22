@@ -12,9 +12,9 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 330,
+    "live_safe": 329,
     "no_op": 2,
-    "restart_required": 76,
+    "restart_required": 77,
     "total": 408
   },
   "dynamic_sites": [
@@ -200,7 +200,6 @@
     "CLOSED_POSITION_RETENTION_DAYS",
     "CLOSED_POSITION_RETENTION_MAX_SYMBOLS",
     "CNN_LSTM_PROCESS_POOL_WORKERS",
-    "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED",
     "CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS",
     "COMMAND_EXECUTION_ENABLED",
     "CORRELATION_CLUSTER_THRESHOLD",
@@ -499,13 +498,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 922,
+    "attr": 925,
     "factory_param": 4,
     "getattr_const": 336,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 266,
+    "attr": 267,
     "factory_param": 4,
     "getattr_const": 187,
     "os_environ": 2
@@ -540,6 +539,35 @@
           "dynamic_name_literal_unattributable"
         ],
         "site": "settings_keysets.py:329",
+        "via": []
+      }
+    ],
+    "CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED": [
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "module_level"
+        ],
+        "site": "forecasting_engine.py:54",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "module_level"
+        ],
+        "site": "main_orchestrator.py:48",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "module_level"
+        ],
+        "site": "pipeline/production_steps.py:25",
         "via": []
       }
     ],
@@ -2314,7 +2342,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "main_orchestrator.py:118",
+        "site": "main_orchestrator.py:130",
         "via": []
       },
       {
@@ -2646,7 +2674,7 @@
     "init_body": 8,
     "init_self_assign": 41,
     "method_self_assign": 7,
-    "module_level": 47,
+    "module_level": 50,
     "os_environ": 2
   },
   "restart_required_via_name_literal_only": [
