@@ -1,0 +1,24 @@
+# Daemon review round 3: task tracker
+
+- [x] Read the live daemon log step timings (strategy 180–325 s, data 90–130 s cold, forecasting 55–170 s)
+- [x] Review agent 1: pipeline-step bottlenecks (8 findings, verified)
+- [x] Review agent 2: writer → store → reader feedback loops (7 findings, verified)
+- [x] Operator decisions:
+  - flip 4 defaults: yes
+  - Edge Ratio: separate plan and PR
+  - `RISK_GATE_VALIDATION_OWNER_ENABLED`: leave off
+- [x] A: attention cache, deadline and cooldown
+- [x] B: Yahoo RSS throttle and cooldown
+- [x] C: NewsCatalyst earnings cache, no sleep, threaded fetch with serial scoring
+- [x] D: registry skips disabled modules' `pre_compute`
+- [x] E: advisory reuses `ctx.tech_raw` bars
+- [x] F: paper broker `asyncio.to_thread`
+- [x] G: Kelly warnings once per cycle
+- [x] H: `lgbm_ranker` neutral while non-deployable
+- [x] I: 4 defaults ship on; settings liveness and census regenerated; pinned tests updated
+- [x] J: PIT capture documented as archive-only
+- [x] `/code-review` (high): 4 findings, all fixed in commit `0abf34033`
+- [x] Pre-existing order dependence in `test_forecast_model_persistence` fixed
+- [ ] `make local-ci`
+- [ ] PR, merge, sync main
+- [ ] After a daemon restart (operator's call): read the new step timings
