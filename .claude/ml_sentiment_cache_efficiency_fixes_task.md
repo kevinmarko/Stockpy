@@ -13,5 +13,5 @@
       `client.test.ts`, `offlineCache.test.ts`; fixtures that seeded identical docs fixed
 - [x] Docs (known issues: sentiment duplicates, PIT fundamentals guard, architecture ×4, setting help, regenerated settings docs)
 - [x] Browser check against the live backend (dedupe: 3 calls → 1 request)
-- [ ] `make local-ci` table in the PR
+- [x] `make local-ci` table in the PR (all 11 steps PASS)
 - [ ] Operator: run `scripts/dedupe_sentiment_audit.py --apply` (daemon stopped, DB backed up)
