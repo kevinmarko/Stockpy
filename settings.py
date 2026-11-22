@@ -270,6 +270,48 @@ class Settings(BaseSettings):
             "notes ('Paper bridge, ...'). Set False to stop feeding paper outcomes to the models."
         ),
     )
+    FORWARD_TEST_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper-trade every variant of the SPY timing strategies in "
+            "STRATEGY_REGISTRY (execution/forward_test_sleeves.py) as its own "
+            "sleeve in the FMP paper account, strategy_id '<pilot>/<variant>'. "
+            "Paper only: same gates as main_pipeline's paper orders (never when "
+            "going live, regular US hours only, kill switch, risk gate). Sleeve "
+            "trades never count toward the feature freeze, never reach "
+            "transactions_store (Kelly, scoring Edge Ratio) and never enter "
+            "main_pipeline's risk context."
+        ),
+    )
+    FORWARD_TEST_SLEEVE_CASH: float = Field(
+        default=2000.0,
+        gt=0.0,
+        description=(
+            "Notional each forward-test sleeve starts with. A sleeve's equity is "
+            "this plus its own realized and unrealized P&L; its target position "
+            "is exposure x sleeve equity / price."
+        ),
+    )
+    FORWARD_TEST_MAX_ACCOUNT_FRACTION: float = Field(
+        default=0.30,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Ceiling on all forward-test sleeves' combined gross position value "
+            "as a fraction of paper account equity. An order that would add "
+            "exposure beyond it is skipped (main_pipeline trades first each cycle)."
+        ),
+    )
+    FORWARD_TEST_REBALANCE_BAND: float = Field(
+        default=0.10,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "A forward-test sleeve trades only when |target - held| x price "
+            "exceeds this fraction of the sleeve's equity (going flat or "
+            "flipping side always trades)."
+        ),
+    )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(
         default=0.0,
         ge=0.0,

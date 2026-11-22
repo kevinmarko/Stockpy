@@ -167,6 +167,7 @@ from pilots import (
     discovery as discovery_reader,
     forecast_skill,
     forecasts as forecasts_reader,
+    forward_tests as forward_tests_reader,
     gravity_audit as gravity_audit_reader,
     models,
     news_catalyst,
@@ -2344,6 +2345,17 @@ def get_strategy_report_card() -> List[Dict[str, Any]]:
     validated strategy. Surfaces the full suite of out-of-sample metrics from
     the latest validation report."""
     return strategy_report_card.strategy_report_card_rows()
+
+
+@app.get("/strategy/forward-tests", dependencies=[Depends(require_read_token)])
+def get_strategy_forward_tests() -> Dict[str, Any]:
+    """The paper forward-test sleeves (``execution/forward_test_sleeves.py``):
+    every variant of the SPY timing strategies, paper-traded as its own sleeve
+    in the main FMP paper account. One row per sleeve: ledger facts (held
+    qty, closed trades, wins, realized P&L) plus the latest cycle's target
+    exposure, sleeve equity, skip reason and orders. Unknown values are null
+    with a reason (CONSTRAINT #4); never 500s (``pilots/forward_tests.py``)."""
+    return forward_tests_reader.forward_test_rows()
 
 
 @app.get("/strategy/health", dependencies=[Depends(require_read_token)])

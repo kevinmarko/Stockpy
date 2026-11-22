@@ -48,6 +48,14 @@ def _normalize_strategy_id(raw: str) -> str:
         return ""
     if raw.startswith("Follow:"):
         raw = raw[7:]
+    # A paper forward-test sleeve ("<pilot>/<variant>",
+    # execution/forward_test_sleeves.py) counts toward its Pilot; the
+    # per-variant split is GET /strategy/forward-tests.
+    from execution.forward_test_ids import sleeve_label
+
+    label = sleeve_label(raw)
+    if label is not None:
+        return label
     return LEGACY_STRATEGY_ID_ALIASES.get(raw, raw)
 
 

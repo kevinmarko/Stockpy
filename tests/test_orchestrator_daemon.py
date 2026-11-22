@@ -1654,6 +1654,7 @@ class TestMainBodyStepSelection(unittest.TestCase):
                 "AdvisoryOverlayStep",
                 "AgenticQueueStep",
                 "BrokerExecutionStep",
+                "StrategyForwardTestStep",
                 "StateSnapshotStep",
             ],
         )

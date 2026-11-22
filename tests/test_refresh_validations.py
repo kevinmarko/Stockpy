@@ -250,7 +250,13 @@ class TestRegistryStructure:
         for name, (fn, _turnover, universe) in STRATEGY_REGISTRY.items():
             if callable(universe):
                 universe = universe()
-            n_params = len(inspect.signature(fn).parameters)
+            # Positional parameters only: a keyword-only option (e.g. the
+            # SPY timing adapters' ``return_positions``) is never passed by
+            # the dispatch loop.
+            n_params = len([
+                p for p in inspect.signature(fn).parameters.values()
+                if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+            ])
             expected = 1 if len(universe) == 1 else 2
             assert n_params == expected, (
                 f"{name}: adapter has {n_params} parameter(s), expected "

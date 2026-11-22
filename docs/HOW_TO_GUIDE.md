@@ -700,6 +700,23 @@ Open the web app's **Mission Control** screen (`/observability`) for regime, por
 kill switch / circuit-breaker status, and recent risk-gate blocks, and the **Portfolio**
 screen for live P&L and open positions — see [§12 The Observability Dashboard](#12-the-observability-dashboard).
 
+### Strategy sleeves: every SPY timing strategy on paper
+
+Besides the main pipeline's own trades, every variant of the SPY timing strategies
+(RSI(2) dip buyer, 12-month trend following, MACD, Coppock, vol-targeted GARCH, RSI(14)
+reversal, Sortino/drawdown, Aroon) paper-trades as its own **sleeve** in the same paper
+account, tagged `"<pilot>/<variant>"` (for example `macd-trend/MACD_LongOnly`). Each sleeve
+uses the exact position logic its backtest uses, set at the last completed daily close and
+traded once during the next session; long/short variants open cash-collateralised paper
+shorts. A sleeve starts with `FORWARD_TEST_SLEEVE_CASH` and grows or shrinks with its own
+P&L; all sleeves together stay under `FORWARD_TEST_MAX_ACCOUNT_FRACTION` of the account, and
+the main pipeline trades first each cycle. Turn them off with `FORWARD_TEST_ENABLED=false`.
+
+Sleeve trades never count toward the feature freeze, never feed the main pipeline's Kelly
+sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
+**Strategies → Report Card**: the *Paper sleeves* panel shows each sleeve's target, holding,
+closed trades and realized P&L, and each Pilot's *Actual* column includes its sleeves' trades.
+
 ### Minimum paper trading period
 
 The preflight check requires **90 days** of continuous paper trading before going live. This is enforced via `PAPER_TRADING_START_DATE` in your `.env`.

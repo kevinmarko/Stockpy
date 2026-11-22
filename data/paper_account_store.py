@@ -13,10 +13,10 @@ import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timezone, date
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, Iterable, List, Optional
 
 
-from sqlalchemy import Column, Integer, String, Float, DateTime, inspect, text, Text, func
+from sqlalchemy import Column, Integer, String, Float, DateTime, case, inspect, text, Text, func
 from sqlalchemy.orm import declarative_base, defer, deferred, sessionmaker
 
 from db_config import resolve_database_url, create_db_engine, session_scope
@@ -948,6 +948,92 @@ class PaperAccountStore:
                 )
                 .count()
             )
+
+    def strategies_with_orders_between(
+        self, strategy_ids: Iterable[str], start_utc: datetime, end_utc: datetime
+    ) -> set:
+        """The ``strategy_ids`` with a filled or partially filled order (either
+        side) with ``start_utc <= timestamp < end_utc`` (naive UTC, like the
+        column). Rejected/errored orders don't count. Database only; raises on
+        a database error so the caller can fail closed (a fresh read-only DB
+        with no ``paper_orders`` table means none)."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return set()
+        if self._readonly and not inspect(self.engine).has_table("paper_orders"):
+            return set()
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperOrder.strategy_id)
+                .filter(
+                    PaperOrder.strategy_id.in_(ids),
+                    func.lower(PaperOrder.status).in_(("filled", "partially_filled")),
+                    PaperOrder.timestamp >= start_utc,
+                    PaperOrder.timestamp < end_utc,
+                )
+                .distinct()
+                .all()
+            )
+        return {str(r[0]) for r in rows if r[0]}
+
+    def open_positions_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, List[Dict[str, Any]]]:
+        """``{strategy_id: [{"symbol", "qty", "avg_entry_price"}]}`` for open
+        positions of the given ids, straight from the table (no quote fetch,
+        so no mark-to-market). Raises on a database error (a fresh read-only
+        DB with no ``paper_positions`` table means none)."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return {}
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return {}
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperPosition.strategy_id, PaperPosition.symbol,
+                              PaperPosition.qty, PaperPosition.avg_entry_price)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id.in_(ids))
+                .all()
+            )
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        for sid, sym, qty, avg in rows:
+            out.setdefault(str(sid), []).append(
+                {"symbol": str(sym).upper(), "qty": float(qty), "avg_entry_price": float(avg)})
+        return out
+
+    def closed_trade_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        """``{strategy_id: {"n": closed trades, "realized_pnl": sum (net of
+        costs), "wins": count with realized_pnl > 0, "last_exit_ts": iso|None}}``
+        for the given ids; an id with no closed trade is absent. Database
+        only; raises on a database error (a fresh read-only DB with no
+        ``paper_closed_trades`` table means none)."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return {}
+        if self._readonly and not inspect(self.engine).has_table("paper_closed_trades"):
+            return {}
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(
+                    PaperClosedTrade.strategy_id,
+                    func.count(PaperClosedTrade.trade_id),
+                    func.sum(PaperClosedTrade.realized_pnl),
+                    func.sum(case((PaperClosedTrade.realized_pnl > 0, 1), else_=0)),
+                    func.max(PaperClosedTrade.exit_ts),
+                )
+                .filter(PaperClosedTrade.strategy_id.in_(ids))
+                .group_by(PaperClosedTrade.strategy_id)
+                .all()
+            )
+        out: Dict[str, Dict[str, Any]] = {}
+        for sid, n, pnl, wins, last in rows:
+            if not sid:
+                continue
+            out[str(sid)] = {
+                "n": int(n or 0),
+                "realized_pnl": float(pnl or 0.0),
+                "wins": int(wins or 0),
+                "last_exit_ts": last.isoformat() if last is not None else None,
+            }
+        return out
 
     def open_position_entry_indicators(self, strategy_id: str) -> Dict[str, Optional[Dict[str, Any]]]:
         """``{SYMBOL: key_indicators dict or None}`` for open positions tagged
@@ -2181,6 +2267,14 @@ class PaperAccountStore:
         sid = str(pos.strategy_id or "untagged").strip()
         if sid.lower() in excluded:
             return f"excluded: strategy_id {sid!r} is not a model-driven strategy"
+        # Forward-test sleeves (execution/forward_test_sleeves.py) are their
+        # own strategies' outcomes, not main_pipeline's: bridging them would
+        # feed SPY-timing trades into production Kelly and the scoring Edge
+        # Ratio. They are measured on the paper ledger itself.
+        from execution.forward_test_ids import is_forward_test_strategy
+
+        if is_forward_test_strategy(sid):
+            return f"excluded: strategy_id {sid!r} is a forward-test sleeve"
         return None
 
     @staticmethod

@@ -147,8 +147,11 @@ reads a gated execution queue the pipeline writes.
   → `BrokerExecutionStep` (paper orders on the FMP paper ledger only, never when going
   live; trades only in regular US hours, skips reconciliation, acts only on `main_pipeline` positions, sizes
   zero-Kelly buys with `PAPER_PIPELINE_PROBE_WEIGHT` only at cold start (holiday-aware hours, stale
-  quotes rejected), and closes on `RISK REDUCE`) →
-  `StateSnapshotStep`.
+  quotes rejected), and closes on `RISK REDUCE`) → `StrategyForwardTestStep` (paper-trades every
+  variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
+  the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
+  never count toward the freeze, never reach `transactions_store` and never enter main_pipeline's
+  risk context) → `StateSnapshotStep`.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a
   `DANGEROUS_KEYS` member) controls `AgenticQueueStep`. `shadow` writes the advisory source and
   `execution_queue.json` under `OUTPUT_DIR/shadow/` with no side effects; `primary` makes the daemon

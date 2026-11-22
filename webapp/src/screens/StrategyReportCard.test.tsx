@@ -96,4 +96,32 @@ describe("StrategyReportCard", () => {
     await screen.findByTestId("report-card-row-trend-following");
     expect(screen.queryByText("N/A")).not.toBeInTheDocument();
   });
+
+  it("lists the paper sleeves, honestly, beside the report card", async () => {
+    renderScreen();
+    const panel = await screen.findByTestId("forward-test-panel");
+    expect(await within(panel).findByText("Each sleeve starts with $2,000.00.", { exact: false })).toBeInTheDocument();
+
+    const tf = await within(panel).findByTestId("forward-test-row-trend-following/TSMOM_ROC_12M_vol10pct");
+    expect(within(tf).getByText("+0.63")).toBeInTheDocument();
+    expect(within(tf).getByText("2.08 SPY")).toBeInTheDocument();
+    expect(within(tf).getByText("3 (2 won)")).toBeInTheDocument();
+    expect(within(tf).getByText("within rebalance band")).toBeInTheDocument();
+
+    // A short: negative target and held qty, the fill shown as its status.
+    const macd = within(panel).getByTestId("forward-test-row-macd-trend/MACD_LongShort");
+    expect(within(macd).getByText("-1.00")).toBeInTheDocument();
+    expect(within(macd).getByText("-3.31 SPY")).toBeInTheDocument();
+    expect(within(macd).getByText("sell 3.31 filled")).toBeInTheDocument();
+
+    // Unmeasured: "—" with the reason, never a fabricated 0.
+    const sortino = within(panel).getByTestId("forward-test-row-risk-adjusted/SortinoDD_Combined");
+    expect(within(sortino).getAllByText("—").length).toBeGreaterThanOrEqual(2);
+    expect(within(sortino).getByText("too little SPY history for this strategy")).toBeInTheDocument();
+    expect(within(sortino).queryByText("+0.00")).not.toBeInTheDocument();
+
+    // No Pilot: labelled by its registry strategy.
+    const aroon = within(panel).getByTestId("forward-test-row-aroon_trend/Aroon_Trend_Gated");
+    expect(within(aroon).getByText("aroon_trend")).toBeInTheDocument();
+  });
 });

@@ -10,7 +10,7 @@
 import { mockApi, MOCK_META } from "./mock";
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
 import { readCacheEntry, writeCacheEntryThrottled } from "./offlineCache";
-import type { StrategyReportCardSnapshot,
+import type { ForwardTestSnapshot, StrategyReportCardSnapshot,
   ExplainTickerResponse,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
@@ -434,6 +434,7 @@ function describeTriggerDetail(detail: unknown): string | null {
 // ---- Live client (shape-identical to mockApi) ----
 const liveApi = {
   getStrategyReportCard: () => http<StrategyReportCardSnapshot>("/strategy/report-card"),
+  getStrategyForwardTests: () => http<ForwardTestSnapshot>("/strategy/forward-tests"),
   getSignalsRadar: (limit = 10) =>
     http<RadarFeedResponse>(`/signals/radar?limit=${limit}`),
   health: () => http<{ status: string }>("/health"),

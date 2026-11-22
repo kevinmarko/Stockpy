@@ -674,7 +674,14 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # auto-discovery now actually checks it. datetime only.
         allowed = allowed | {"datetime"}
     if module_name == "strategy_report_card":
-        allowed = allowed | {"pilots", "validation", "data", "datetime"}
+        # `execution` only for execution.forward_test_ids (stdlib-only leaf):
+        # a forward-test sleeve's trades count toward its Pilot.
+        allowed = allowed | {"pilots", "validation", "data", "datetime", "execution"}
+    if module_name == "forward_tests":
+        # GET /strategy/forward-tests: data.paper_account_store (read-only,
+        # no quote fetch), execution.forward_test_ids (stdlib-only leaf) and
+        # pilots.catalog, all imported lazily.
+        allowed = allowed | {"pilots", "data", "execution"}
     if module_name == "digest_models":
         # Pure dataclass contract (DigestPayload/DigestItem) for the Weekly
         # Digest -- stdlib only.

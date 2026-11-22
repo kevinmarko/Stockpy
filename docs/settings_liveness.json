@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 331,
+    "live_safe": 335,
     "no_op": 2,
     "restart_required": 77,
-    "total": 410
+    "total": 414
   },
   "dynamic_sites": [
     {
@@ -49,35 +49,35 @@
     {
       "expr": "getattr(settings, name, None)",
       "file": "api/pilots_api.py",
-      "line": 2062,
+      "line": 2063,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3357,
+      "line": 3369,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4599,
+      "line": 4611,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4704,
+      "line": 4716,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5559,
+      "line": 5571,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 408,
+  "files_scanned": 411,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -285,6 +285,10 @@
     "FORECAST_SKILL_WINDOW_DAYS",
     "FORECAST_TRACKER_DUE_DATE_LOOKUP_ENABLED",
     "FORECAST_USE_GARCH_SIGMA",
+    "FORWARD_TEST_ENABLED",
+    "FORWARD_TEST_MAX_ACCOUNT_FRACTION",
+    "FORWARD_TEST_REBALANCE_BAND",
+    "FORWARD_TEST_SLEEVE_CASH",
     "FRED_KEY_ROTATED_DATE",
     "FRED_REQUEST_TIMEOUT_SECONDS",
     "FUNDAMENTALS_REFRESH_DAYS",
@@ -500,15 +504,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 929,
+    "attr": 934,
     "factory_param": 4,
-    "getattr_const": 339,
+    "getattr_const": 345,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 267,
+    "attr": 270,
     "factory_param": 4,
-    "getattr_const": 190,
+    "getattr_const": 193,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -531,7 +535,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5129",
+        "site": "api/pilots_api.py:5141",
         "via": []
       },
       {
@@ -580,7 +584,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4351",
+        "site": "api/pilots_api.py:4363",
         "via": []
       }
     ],
@@ -618,7 +622,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:345",
+        "site": "api/pilots_api.py:346",
         "via": []
       },
       {
@@ -1377,7 +1381,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5080",
+        "site": "api/pilots_api.py:5092",
         "via": []
       }
     ],
@@ -1388,7 +1392,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5079",
+        "site": "api/pilots_api.py:5091",
         "via": []
       }
     ],
@@ -1434,7 +1438,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5200",
+        "site": "api/pilots_api.py:5212",
         "via": []
       }
     ],
@@ -1469,7 +1473,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:639",
+        "site": "api/pilots_api.py:640",
         "via": []
       }
     ],
@@ -2615,7 +2619,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/pilots_api.py:634",
+        "site": "api/pilots_api.py:635",
         "via": []
       },
       {
