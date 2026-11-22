@@ -207,9 +207,12 @@ def test_pit_cache_populated(engine, tmp_store):
         "2021-06-01", "2021-06-15", universe, data_engine=engine, horizon_days=21,
         historical_store=False,
     )
-    store = PITFeatureStore()  # reads the monkeypatched _CACHE_DIR
+    # Training writes its own folder (derived from the monkeypatched
+    # _CACHE_DIR), never the daemon's live cache (2026-11-22).
+    assert PITFeatureStore().available_dates() == [], "training must not write the live cache"
+    store = PITFeatureStore.for_training()
     dates = store.available_dates()
-    assert len(dates) > 0, "expected PIT snapshots persisted to the cache"
+    assert len(dates) > 0, "expected PIT snapshots persisted to the training cache"
 
     # Round-trip a snapshot back out and confirm feature-column schema.
     panel = store.read_range("2021-06-01", "2021-06-15")
