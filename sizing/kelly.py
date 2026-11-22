@@ -33,9 +33,11 @@ The 5th-percentile convention was chosen over the point estimate because:
     ``bootstrap_kelly_confidence()`` in case callers want a richer signal.
 """
 
+import contextlib
 import logging
 import math
-from typing import Optional, Tuple, Union
+import threading
+from typing import Any, Dict, Iterator, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -240,6 +242,56 @@ def fractional_kelly(p: float, b: float, fraction: float = 0.5, cap: float = 0.2
     return max(0.0, min(cap, sized))
 
 
+# ---------------------------------------------------------------------------
+# Per-cycle closed-trades cache (codebase review 2026-11-22)
+# ---------------------------------------------------------------------------
+# Sizing used to read the WHOLE closed-trades table once per symbol (twice on
+# the per-strategy path), although the result is the same for every symbol in
+# a cycle. Inside ``sizing_cycle_cache()`` the first read per store is kept and
+# reused; outside it every call reads the store, exactly as before. The steps
+# that score the whole universe (StrategyEvalStep, AdvisoryOverlayStep) open it
+# around their per-symbol loops; nothing in those loops writes trades.
+_CYCLE_LOCK = threading.Lock()
+_CYCLE_DEPTH = 0
+_CYCLE_TRADES: Dict[int, Tuple[Any, pd.DataFrame]] = {}
+
+
+@contextlib.contextmanager
+def sizing_cycle_cache() -> Iterator[None]:
+    """Reuse one closed-trades read per store for the duration of the block."""
+    global _CYCLE_DEPTH
+    with _CYCLE_LOCK:
+        _CYCLE_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _CYCLE_LOCK:
+            _CYCLE_DEPTH -= 1
+            if _CYCLE_DEPTH == 0:
+                _CYCLE_TRADES.clear()
+
+
+def cached_closed_trades(transactions_store) -> pd.DataFrame:
+    """``transactions_store.closed_trades_df()``, reused within a sizing cycle.
+
+    Raises whatever the store raises (callers keep their own try/except); a
+    failed read is never cached. Returns a copy so a caller cannot mutate the
+    shared frame.
+    """
+    with _CYCLE_LOCK:
+        active = _CYCLE_DEPTH > 0
+        hit = _CYCLE_TRADES.get(id(transactions_store)) if active else None
+    if hit is not None and hit[0] is transactions_store:
+        return hit[1].copy()
+    df = transactions_store.closed_trades_df()
+    if active and isinstance(df, pd.DataFrame):
+        with _CYCLE_LOCK:
+            if _CYCLE_DEPTH > 0:
+                _CYCLE_TRADES[id(transactions_store)] = (transactions_store, df)
+        return df.copy()
+    return df
+
+
 def estimate_win_rate_and_payoff_per_strategy(
     transactions_store,
     strategy_id: str,
@@ -247,7 +299,7 @@ def estimate_win_rate_and_payoff_per_strategy(
 ) -> Tuple[float, float, int]:
     """Estimates (p, b) strictly for a specific strategy_id from transactions history."""
     try:
-        closed_trades_df = transactions_store.closed_trades_df()
+        closed_trades_df = cached_closed_trades(transactions_store)
     except Exception as e:
         logger.error(f"estimate_win_rate_and_payoff_per_strategy: failed to read transactions store: {e}")
         return float("nan"), float("nan"), 0
@@ -289,6 +341,11 @@ def estimate_win_rate_and_payoff_per_strategy(
     return p, b, n_trades
 
 
+_BOOTSTRAP_LOCK = threading.Lock()
+_BOOTSTRAP_MEMO: Dict[tuple, Tuple[float, float, float]] = {}
+_BOOTSTRAP_MEMO_MAX = 64
+
+
 def bootstrap_kelly_confidence(
     closed_trades: Union[pd.DataFrame, pd.Series, np.ndarray],
     n_bootstraps: int = 1000,
@@ -312,6 +369,15 @@ def bootstrap_kelly_confidence(
     n = len(returns)
     if n == 0:
         return float("nan"), float("nan"), float("nan")
+
+    # The generator is seeded (42), so the result depends only on these
+    # inputs: memoize it instead of re-running 1000 resamples for every
+    # symbol of a cycle (codebase review 2026-11-22).
+    memo_key = (returns.tobytes(), int(n_bootstraps), float(fraction), float(cap))
+    with _BOOTSTRAP_LOCK:
+        memo = _BOOTSTRAP_MEMO.get(memo_key)
+    if memo is not None:
+        return memo
 
     kelly_results = []
     # Seed generator for determinism
@@ -342,7 +408,12 @@ def bootstrap_kelly_confidence(
     kelly_mean = float(np.percentile(kelly_results, 50))
     kelly_high = float(np.percentile(kelly_results, 95))
 
-    return kelly_low, kelly_mean, kelly_high
+    result = (kelly_low, kelly_mean, kelly_high)
+    with _BOOTSTRAP_LOCK:
+        if len(_BOOTSTRAP_MEMO) >= _BOOTSTRAP_MEMO_MAX:
+            _BOOTSTRAP_MEMO.clear()
+        _BOOTSTRAP_MEMO[memo_key] = result
+    return result
 
 
 # =============================================================================
@@ -518,7 +589,7 @@ def kelly_sizing_for_strategy(
 
     # 1. Attempt to read from the transactions store
     try:
-        closed_df = transactions_store.closed_trades_df()
+        closed_df = cached_closed_trades(transactions_store)
     except Exception as e:
         logger.error(
             "kelly_sizing_for_strategy: failed to read transactions store: %s", e

@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import socket
+import threading
 import pandas as pd
 import numpy as np
 import yfinance as yf
@@ -191,6 +192,13 @@ class MacroRawSnapshot:
     as_of: Dict[str, Optional[str]] = field(default_factory=dict)
 
 
+_FRED_TIMEOUT_LOCK = threading.Lock()
+# Active bounds, oldest first: (token, seconds). The socket default is the
+# newest active bound, or the saved original once none is active.
+_FRED_TIMEOUT_ACTIVE: List[Tuple[object, float]] = []
+_FRED_TIMEOUT_SAVED: Optional[float] = None
+
+
 @contextmanager
 def _bounded_fred_timeout(seconds: float):
     """Bounds every socket opened inside the ``with`` block to ``seconds``.
@@ -210,13 +218,30 @@ def _bounded_fred_timeout(seconds: float):
     than depending on the socket default, so the narrow window where another
     thread opens an unrelated socket during this block (and would inherit
     this same bound) has no observed downside.
+
+    Re-entrant across threads (codebase review 2026-11-22): the save/restore
+    used to be per call, so two overlapping blocks could restore each other's
+    value -- leaving one FRED call unbounded and the 10 s default stuck on
+    for the whole process. Now the first active block saves the original
+    default, each exit falls back to the newest still-active bound, and the
+    last exit restores the original.
     """
-    previous = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(seconds)
+    global _FRED_TIMEOUT_SAVED
+    token = object()
+    with _FRED_TIMEOUT_LOCK:
+        if not _FRED_TIMEOUT_ACTIVE:
+            _FRED_TIMEOUT_SAVED = socket.getdefaulttimeout()
+        _FRED_TIMEOUT_ACTIVE.append((token, seconds))
+        socket.setdefaulttimeout(seconds)
     try:
         yield
     finally:
-        socket.setdefaulttimeout(previous)
+        with _FRED_TIMEOUT_LOCK:
+            _FRED_TIMEOUT_ACTIVE[:] = [e for e in _FRED_TIMEOUT_ACTIVE if e[0] is not token]
+            if _FRED_TIMEOUT_ACTIVE:
+                socket.setdefaulttimeout(_FRED_TIMEOUT_ACTIVE[-1][1])
+            else:
+                socket.setdefaulttimeout(_FRED_TIMEOUT_SAVED)
 
 
 def fred_series(fred: Any, series_id: str, **kwargs: Any) -> pd.Series:

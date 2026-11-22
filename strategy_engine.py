@@ -13,6 +13,7 @@ UPDATES IN THIS VERSION:
 
 import logging
 import math
+import threading
 import numpy as np
 import pandas as pd
 from typing import Dict, Any, List, Tuple, Optional
@@ -22,6 +23,7 @@ from datetime import datetime
 from dto_models import MarketBarDTO, FundamentalDataDTO, MacroEconomicDTO, RobinhoodPositionDTO, ExecutionRangeParameters
 from settings import settings
 from sizing.kelly import (
+    cached_closed_trades,
     estimate_win_rate_and_payoff,
     fractional_kelly,
     kelly_sizing_for_strategy,
@@ -244,6 +246,9 @@ class StrategyEngine:
         self.risk_free_rate = risk_free_rate
         self._transactions_store = transactions_store
         self._cap_audit_store = cap_audit_store
+        # Guards the lazy store construction below: the advisory singleton is
+        # shared by up to 8 threads, which could each build (and leak) a store.
+        self._store_init_lock = threading.Lock()
 
     @staticmethod
     def build_signal_row(
@@ -751,17 +756,27 @@ class StrategyEngine:
         from aborting the entire evaluate_security() call for a symbol.
         """
         if self._transactions_store is None:
-            from transactions_store import TransactionsStore, _OfflineTransactionsStore
-            try:
-                self._transactions_store = TransactionsStore()
-            except Exception as exc:
-                logger.error(
-                    "TransactionsStore unavailable (%s: %s); Kelly sizing will "
-                    "use the vol-target fallback for this instance.",
-                    type(exc).__name__, exc,
-                )
-                self._transactions_store = _OfflineTransactionsStore()
+            with self._lazy_store_lock():
+                if self._transactions_store is None:
+                    from transactions_store import TransactionsStore, _OfflineTransactionsStore
+                    try:
+                        self._transactions_store = TransactionsStore()
+                    except Exception as exc:
+                        logger.error(
+                            "TransactionsStore unavailable (%s: %s); Kelly sizing will "
+                            "use the vol-target fallback for this instance.",
+                            type(exc).__name__, exc,
+                        )
+                        self._transactions_store = _OfflineTransactionsStore()
         return self._transactions_store
+
+    def _lazy_store_lock(self) -> threading.Lock:
+        """The lock guarding lazy store construction (made on demand for an
+        instance built without ``__init__``, e.g. via ``object.__new__``)."""
+        lock = getattr(self, "_store_init_lock", None)
+        if lock is None:
+            lock = self.__dict__.setdefault("_store_init_lock", threading.Lock())
+        return lock
 
     @property
     def cap_audit_store(self):
@@ -776,16 +791,18 @@ class StrategyEngine:
         sizing for a symbol.
         """
         if self._cap_audit_store is None:
-            from sizing.cap_audit_store import CapAuditStore, _OfflineCapAuditStore
-            try:
-                self._cap_audit_store = CapAuditStore()
-            except Exception as exc:
-                logger.error(
-                    "CapAuditStore unavailable (%s: %s); cap-aware escalation "
-                    "will see zero consecutive capped cycles for this instance.",
-                    type(exc).__name__, exc,
-                )
-                self._cap_audit_store = _OfflineCapAuditStore()
+            with self._lazy_store_lock():
+                if self._cap_audit_store is None:
+                    from sizing.cap_audit_store import CapAuditStore, _OfflineCapAuditStore
+                    try:
+                        self._cap_audit_store = CapAuditStore()
+                    except Exception as exc:
+                        logger.error(
+                            "CapAuditStore unavailable (%s: %s); cap-aware escalation "
+                            "will see zero consecutive capped cycles for this instance.",
+                            type(exc).__name__, exc,
+                        )
+                        self._cap_audit_store = _OfflineCapAuditStore()
         return self._cap_audit_store
 
     def _calculate_kelly_sizing(
@@ -879,7 +896,7 @@ class StrategyEngine:
 
         # --- Stage 1.6 (legacy): global aggregate point-estimate path ---
         try:
-            closed_trades_df = self.transactions_store.closed_trades_df()
+            closed_trades_df = cached_closed_trades(self.transactions_store)
         except Exception as e:
             logger.error(f"Kelly sizing: failed to read transactions store: {e}")
             closed_trades_df = pd.DataFrame()

@@ -117,6 +117,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 import threading
 import time
@@ -628,6 +629,10 @@ def _gdelt_note_success() -> None:
         _gdelt_cooldown_logged = False
 
 
+# Longest GDELT Retry-After wait honored per retry, in seconds.
+_RETRY_AFTER_CAP_SECONDS = 30.0
+
+
 def _gdelt_retry_after_seconds(resp: Any, fallback: float) -> float:
     """Seconds to wait before retrying, preferring the server's own
     ``Retry-After`` header over our computed backoff when it is present and
@@ -639,9 +644,15 @@ def _gdelt_retry_after_seconds(resp: Any, fallback: float) -> float:
     if not raw:
         return fallback
     try:
-        return max(0.0, float(str(raw).strip()))
+        value = float(str(raw).strip())
     except (TypeError, ValueError):
         return fallback
+    if not math.isfinite(value):
+        return fallback
+    # Capped: the retry sleep cannot be interrupted, and an uncapped server
+    # value (e.g. Retry-After: 3600) would park this worker -- and the fetch
+    # batch that joins it -- for that long (codebase review 2026-11-22).
+    return min(_RETRY_AFTER_CAP_SECONDS, max(0.0, value))
 
 
 def _gdelt_get(params: Dict[str, Any], *, timeout: float = 10.0) -> Any:

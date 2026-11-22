@@ -519,7 +519,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/order_manager.py:203",
+        "site": "execution/order_manager.py:212",
         "via": []
       }
     ],
@@ -1369,7 +1369,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1627",
+        "site": "data/market_data.py:1629",
         "via": []
       },
       {
@@ -1378,9 +1378,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1663",
+        "site": "data/market_data.py:1665",
         "via": [
-          1602
+          1604
         ]
       }
     ],
@@ -1391,9 +1391,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1674",
+        "site": "data/market_data.py:1676",
         "via": [
-          1602
+          1604
         ]
       }
     ],
@@ -1615,7 +1615,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1593",
+        "site": "data/market_data.py:1595",
         "via": []
       },
       {
@@ -1624,7 +1624,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1599",
+        "site": "data/market_data.py:1601",
         "via": []
       },
       {
@@ -1633,7 +1633,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2283",
+        "site": "data/market_data.py:2297",
         "via": []
       },
       {
@@ -1642,7 +1642,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2428",
+        "site": "data/market_data.py:2442",
         "via": []
       }
     ],
@@ -1662,7 +1662,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1594",
+        "site": "data/market_data.py:1596",
         "via": []
       },
       {
@@ -1671,7 +1671,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1600",
+        "site": "data/market_data.py:1602",
         "via": []
       },
       {
@@ -1680,7 +1680,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2284",
+        "site": "data/market_data.py:2298",
         "via": []
       },
       {
@@ -1689,7 +1689,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2429",
+        "site": "data/market_data.py:2443",
         "via": []
       }
     ],
@@ -1700,7 +1700,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1625",
+        "site": "data/market_data.py:1627",
         "via": []
       }
     ],
@@ -1918,7 +1918,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1588",
+        "site": "data/market_data.py:1590",
         "via": []
       },
       {
@@ -1927,7 +1927,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:1978",
+        "site": "data/market_data.py:1980",
         "via": []
       }
     ],
@@ -1938,9 +1938,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1655",
+        "site": "data/market_data.py:1657",
         "via": [
-          1602
+          1604
         ]
       }
     ],
@@ -1951,7 +1951,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1583",
+        "site": "data/market_data.py:1585",
         "via": []
       }
     ],
@@ -2530,7 +2530,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:1761",
+        "site": "data/sentiment_sources.py:1772",
         "via": []
       }
     ],
@@ -2541,9 +2541,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1731",
+        "site": "data/sentiment_sources.py:1742",
         "via": [
-          1720
+          1731
         ]
       }
     ],

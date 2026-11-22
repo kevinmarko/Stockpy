@@ -2504,9 +2504,10 @@ class Settings(BaseSettings):
         ),
     )
     ADVISORY_REUSE_PIPELINE_COMPUTE: bool = Field(
-        default=False,
+        default=True,
         description=(
-            "Opt-in, OUTPUT-CHANGING: main_orchestrator.py's advisory overlay "
+            "Default on since 2026-11-22 (the live deployment already ran it on; the "
+            "features-ship-on policy). OUTPUT-CHANGING vs off: main_orchestrator.py's advisory overlay "
             "(engine.advisory.evaluate(), run AFTER run_pipeline() has already "
             "GARCH-fit and forecast-fit every ticker once) reuses run_pipeline's "
             "already-computed dashboard_df['GARCH_Vol'] / dashboard_df['Forecast_30'] "
@@ -2524,9 +2525,8 @@ class Settings(BaseSettings):
             "itself is always freshly computed with correct context. Because a fresh "
             "independent fit and a reused one are not guaranteed bit-identical "
             "(CNN-LSTM's random weight init, GARCH's numerical optimizer), turning "
-            "this on can move Advisory_* column values slightly -- hence default "
-            "False and its own opt-in flag, unlike the byte-identical PR A hot-path "
-            "changes. When False (the default), every advisory-overlay call passes "
+            "this on can move Advisory_* column values slightly versus a fresh refit. "
+            "When False, every advisory-overlay call passes "
             "precomputed_garch=None/precomputed_forecast=None, reproducing the exact "
             "pre-dedup behavior."
         ),

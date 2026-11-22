@@ -1436,7 +1436,8 @@ class _FundamentalsCache:
         payload, cached_at, is_negative = entry
         ttl = self._neg_ttl if is_negative else self._ttl
         if time.monotonic() - cached_at > ttl:
-            del self._store[symbol]
+            # pop, not del: two threads expiring the same key must not KeyError.
+            self._store.pop(symbol, None)
             return None
         # Defensive copy so callers cannot mutate the cached dict.
         return dict(payload)
@@ -1481,7 +1482,8 @@ class _QuoteCache:
             return None
         quote, cached_at = entry
         if time.monotonic() - cached_at > self._ttl:
-            del self._store[symbol]
+            # pop, not del: two threads expiring the same key must not KeyError.
+            self._store.pop(symbol, None)
             return None
         return quote
 
@@ -2213,6 +2215,19 @@ class CompositeProvider(MarketDataProvider):
             f"All bars providers in the FMP fallback chain failed for {sym}: {last_exc}"
         ) from last_exc
 
+    def _fundamentals_fallback_chain(self) -> List[MarketDataProvider]:
+        """The Yahoo-derived and yfinance fallbacks, built once per provider.
+
+        They used to be rebuilt on every fundamentals call, so the Yahoo
+        provider's SPY-returns cache never hit: each symbol that fell back
+        re-downloaded SPY history (codebase review 2026-11-22).
+        """
+        chain = getattr(self, "_fundamentals_fallbacks", None)
+        if chain is None:
+            chain = [YahooFundamentalsProvider(), YFinanceProvider()]
+            self._fundamentals_fallbacks = chain
+        return list(chain)
+
     def _get_fundamentals_via_fmp_chain(self, sym: str) -> Dict[str, Any]:
         """Ordered-chain fundamentals fetch used ONLY when
         ``self._fundamentals_provider`` is an ``FMPProvider`` (i.e.
@@ -2233,8 +2248,7 @@ class CompositeProvider(MarketDataProvider):
         """
         chain: List[MarketDataProvider] = [self._fundamentals_provider]
         if bool(getattr(settings, "FMP_FALLBACK_ENABLED", True)):
-            chain.append(YahooFundamentalsProvider())
-            chain.append(YFinanceProvider())
+            chain.extend(self._fundamentals_fallback_chain())
 
         for provider in chain:
             source = str(getattr(provider, "SOURCE", type(provider).__name__.lower()))

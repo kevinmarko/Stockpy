@@ -14,6 +14,7 @@ module is archived; keep the fill/commission math identical in both.
 from __future__ import annotations
 
 import logging
+import math
 import uuid
 from typing import Any, Dict, Optional
 
@@ -51,10 +52,18 @@ def execute_equity_order(
 
     Never raises. Returns ``{"ok", "order_id", "message"}``.
 
-    Pricing: an explicit positive ``limit_price`` is used as the fill price
-    (unchanged pre-split behavior); otherwise the live quote from
-    ``pilots.price_provider.get_current_price``. A missing quote rejects the
-    order rather than filling at a fabricated price (CONSTRAINT #4).
+    Pricing: every order fills at the live quote from
+    ``pilots.price_provider.get_current_price``; a missing quote rejects the
+    order rather than filling at a fabricated price (CONSTRAINT #4). A
+    ``limit`` order (``order_type="limit"`` or a positive ``limit_price``) is
+    fill-or-reject at that quote, like ``execution.fmp_paper_broker``: a buy
+    fills only when quote <= limit, a sell only when quote >= limit. The
+    limit is never used as the fill price (that let a $1 buy limit on a $200
+    stock fill at $1).
+
+    ``client_order_id`` is the idempotency key: ``PaperAccountStore.apply_fill``
+    treats a repeat of an already-FILLED id as a no-op, so a retried or
+    double-submitted ticket fills once.
 
     ``strategy_id`` defaults to ``"Manual Trade"`` -- the real caller is a human
     at the Quick Trade ticket. ``strategy_id``/``pilot_id``/``provenance`` are
@@ -83,13 +92,34 @@ def execute_equity_order(
         logger.exception("Failed to initialize PaperAccountStore")
         return {"ok": False, "order_id": order_id, "message": "Paper account storage is unavailable. Please try again shortly."}
 
-    fill_price = float(limit_price) if (limit_price and limit_price > 0) else get_current_price(symbol)
-    if not fill_price or fill_price <= 0:
+    is_limit = (order_type or "market").strip().lower() == "limit" or bool(limit_price and limit_price > 0)
+    if is_limit and not (limit_price and limit_price > 0):
+        return {"ok": False, "order_id": order_id, "message": "A limit order needs a positive limit price."}
+
+    quote = get_current_price(symbol)
+    try:
+        fill_price = float(quote) if quote is not None else 0.0
+    except (TypeError, ValueError):
+        fill_price = 0.0
+    if not math.isfinite(fill_price) or fill_price <= 0:
         return {
             "ok": False,
             "order_id": order_id,
             "message": f"No live quote available for {symbol}; order rejected rather than filled at a fabricated price.",
         }
+
+    if is_limit:
+        limit = float(limit_price)
+        marketable = fill_price <= limit if side == "buy" else fill_price >= limit
+        if not marketable:
+            return {
+                "ok": False,
+                "order_id": order_id,
+                "message": (
+                    f"Limit {side.upper()} at ${limit:.2f} not marketable: {symbol} quote is "
+                    f"${fill_price:.2f}. Paper limit orders are fill-or-reject at the live quote."
+                ),
+            }
 
     if dollar_amount and dollar_amount > 0:
         qty = calculate_stock_sizing(dollar_amount, fill_price, allow_fractional=True)

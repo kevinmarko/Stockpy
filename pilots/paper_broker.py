@@ -56,6 +56,7 @@ def execute_equity_order(
     order_type: str = "market",
     limit_price: Optional[float] = None,
     is_live: bool = False,
+    client_order_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Manual equity paper order (Quick Trade). See pilots.paper_equity_order."""
     from pilots.paper_equity_order import execute_equity_order as _exec_equity
@@ -67,4 +68,5 @@ def execute_equity_order(
         order_type=order_type,
         limit_price=limit_price,
         is_live=is_live,
+        client_order_id=client_order_id,
     )

@@ -66,7 +66,8 @@ def test_buy_then_sell_round_trip_against_real_store():
     store = PaperAccountStore()
     cash0 = store.get_account().cash
 
-    buy = execute_equity_order("AAPL", side="buy", dollar_amount=1000.0, limit_price=200.0)
+    with patch("pilots.paper_equity_order.get_current_price", return_value=200.0):
+        buy = execute_equity_order("AAPL", side="buy", dollar_amount=1000.0)
     assert buy["ok"] is True, buy
     assert buy["order_id"].startswith("eq_ord_")
     positions = {p.symbol: p for p in PaperAccountStore().get_open_positions()}
@@ -74,17 +75,58 @@ def test_buy_then_sell_round_trip_against_real_store():
     assert positions["AAPL"].strategy_id == "Manual Trade"
     assert PaperAccountStore().get_account().cash == pytest.approx(cash0 - 1000.0 - 1.0)
 
-    sell = execute_equity_order("AAPL", side="sell", quantity=5.0, limit_price=210.0)
+    with patch("pilots.paper_equity_order.get_current_price", return_value=210.0):
+        sell = execute_equity_order("AAPL", side="sell", quantity=5.0)
     assert sell["ok"] is True, sell
     assert "AAPL" not in {p.symbol for p in PaperAccountStore().get_open_positions()}
     assert PaperAccountStore().get_account().cash == pytest.approx(cash0 - 1001.0 + 1050.0 - 1.0)
 
 
-def test_sell_without_inventory_is_rejected_not_shorted():
-    res = execute_equity_order("MSFT", side="sell", quantity=3.0, limit_price=400.0)
+@patch("pilots.paper_equity_order.get_current_price", return_value=400.0)
+def test_sell_without_inventory_is_rejected_not_shorted(_price):
+    res = execute_equity_order("MSFT", side="sell", quantity=3.0)
     assert res["ok"] is False
     assert "Insufficient" in res["message"]
     assert "MSFT" not in {p.symbol for p in PaperAccountStore().get_open_positions()}
+
+
+@patch("pilots.paper_equity_order.get_current_price", return_value=200.0)
+def test_limit_never_used_as_fill_price(_price):
+    """Codebase review 2026-11-22: a $1 buy limit on a $200 stock used to
+    fill at $1. A non-marketable limit is rejected; a marketable one fills at
+    the live quote, never at the limit."""
+    cash0 = PaperAccountStore().get_account().cash
+    lowball = execute_equity_order("NVDA", side="buy", quantity=1.0, order_type="limit", limit_price=1.0)
+    assert lowball["ok"] is False
+    assert "not marketable" in lowball["message"]
+    assert PaperAccountStore().get_account().cash == pytest.approx(cash0)
+
+    ok = execute_equity_order("NVDA", side="buy", quantity=1.0, order_type="limit", limit_price=250.0)
+    assert ok["ok"] is True, ok
+    assert "at $200.00" in ok["message"]
+    assert PaperAccountStore().get_account().cash == pytest.approx(cash0 - 200.0 - 1.0)
+
+    high_sell = execute_equity_order("NVDA", side="sell", quantity=1.0, order_type="limit", limit_price=10000.0)
+    assert high_sell["ok"] is False
+    assert "not marketable" in high_sell["message"]
+
+
+def test_limit_order_without_price_is_rejected():
+    res = execute_equity_order("AAPL", side="buy", quantity=1.0, order_type="limit")
+    assert res["ok"] is False
+    assert "positive limit price" in res["message"]
+
+
+@patch("pilots.paper_equity_order.get_current_price", return_value=50.0)
+def test_repeated_client_order_id_fills_once(_price):
+    """A retried / double-tapped ticket with the same client_order_id fills once."""
+    cash0 = PaperAccountStore().get_account().cash
+    first = execute_equity_order("KO", side="buy", quantity=2.0, client_order_id="qt-dup-1")
+    second = execute_equity_order("KO", side="buy", quantity=2.0, client_order_id="qt-dup-1")
+    assert first["ok"] is True and second["ok"] is True
+    positions = {p.symbol: p for p in PaperAccountStore().get_open_positions()}
+    assert positions["KO"].qty == pytest.approx(2.0)
+    assert PaperAccountStore().get_account().cash == pytest.approx(cash0 - 100.0 - 1.0)
 
 
 def test_module_does_not_import_options_desk():
@@ -103,7 +145,8 @@ def test_module_does_not_import_options_desk():
 # ---------------------------------------------------------------------------
 
 
-def test_endpoint_fills_with_token_and_writes_enabled():
+@patch("pilots.paper_equity_order.get_current_price", return_value=10.0)
+def test_endpoint_fills_with_token_and_writes_enabled(_price):
     with _settings(FOLLOW_API_TOKEN=_CMD_TOKEN, PAPER_BROKER_WRITES_ENABLED=True):
         resp = _client.post(
             "/pilots/paper-broker/order",

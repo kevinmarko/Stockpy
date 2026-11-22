@@ -153,18 +153,36 @@ Before completing a bug fix:
 - [ ] **NaN/Inf Boundaries**: Confirm division operations (e.g. ratios, Z-scores) guard against zero variance/stddev without silencing true data errors.
 - [ ] **Kelly Fraction Caps**: Verify position sizing Kelly values are capped by `settings.MAX_KELLY_FRACTION`.
 - [ ] **Survivorship Bias**: Confirm historical universe backtests account for delisted symbols and display the survivorship bias warning.
+- [ ] **NaN Through Clamps**: `max(lo, min(hi, x))` returns `hi` for a NaN `x` (every NaN comparison is False), so a missing value reads as a measured extreme (the GARCH 300 % bug, 2026-11-22). Check `math.isfinite`/`np.isfinite` before clamping or bounding.
+- [ ] **No Fabricated Fallback Inputs**: A missing DTO/dict field is NaN/None or flagged `data_unavailable`, never a "neutral" literal (0.0, 0.5, 50.0, a benign macro regime) that gates and scores read as real.
 
 ### B. Broker Execution & Risk Quarantine
 - [ ] **Quarantine Compliance**: Confirm no `robin_stocks` imports exist outside `execution/` or `data/portfolio_sync.py`.
 - [ ] **Kill Switch Gate**: Verify `execution/kill_switch.py` is evaluated before any order queue composition or execution call.
 - [ ] **Paper-First Execution**: Ensure live execution requires explicit confirmation flag (`--live` or operator confirmation).
-- [ ] **Order Idempotency**: Confirm order submission logic prevents duplicate submissions on API retries.
+- [ ] **Order Idempotency**: Confirm order submission logic prevents duplicate submissions on API retries. The durable store (not only an in-memory set that resets per process or per cycle) must no-op a `client_order_id` that already FILLED, and an endpoint a human can double-tap needs a client-supplied idempotency key.
+- [ ] **Only Accepted Orders Register**: A dedup cache registers an order only when the broker took it (PENDING/ACCEPTED/FILLED). A REJECTED or ERROR result stays retryable, and a duplicate returns the original result, never a synthetic ACCEPTED.
+- [ ] **Fill Price Comes From The Market**: A limit price is a fill-or-reject bound checked against the live quote, never the fill price itself.
 
 ### C. Webapp / Pilots PWA (`webapp/`)
 - [ ] **Mock / Live Parity**: Confirm every method in `webapp/src/api/client.ts` exists with matching types in `webapp/src/api/mockApi.ts`.
 - [ ] **Typecheck Clean**: Confirm `npm run --prefix webapp typecheck` produces zero errors.
 - [ ] **Screen Help Anchors**: Confirm `<TabGuide tabKey="...">` uses valid keys declared in `webapp/src/help/helpContent.ts`.
 - [ ] **No Stale Mutations**: Verify state updates return new immutably copied objects rather than mutating existing React state objects directly.
+
+### E. Performance, Concurrency & Bottlenecks
+Run this list on any new per-symbol loop, polling path, network client or shared object. Every item comes from a real defect (the 2026-11-22 reviews: `docs/known_issues/codebase_review_paper_orders_and_bottlenecks_2026_11_22.md`, `docs/known_issues/daemon_step_timeout_leftover_threads_2026_11.md`).
+- [ ] **Hoist Symbol-Independent Work**: Inside a per-symbol loop, nothing whose result is the same for every symbol (a full-table DB read, a fixed-seed bootstrap, a model fit the pipeline already did, a benchmark download). Compute it once per cycle and pass it in, or use a cycle-scoped cache (`sizing.kelly.sizing_cycle_cache`).
+- [ ] **No Per-Call Rebuild Of Cached Objects**: A provider/store/engine that owns a cache is built once, not inside the call that uses the cache (otherwise the cache never hits). Store constructors that run DDL or open engines are not built per request or per symbol.
+- [ ] **No Blocking I/O On The Event Loop**: In an `async def`, sync DB reads (`pd.read_sql`), HTTP/SMTP sends, file writes and CPU-bound fits go through `asyncio.to_thread` (or the endpoint is a plain `def`).
+- [ ] **Every Wait Is Bounded**: Every external call has a timeout (`smtplib.SMTP(..., timeout=)` included), and a server-supplied wait (`Retry-After`) is capped. A sleeping thread cannot be interrupted, and a `with ThreadPoolExecutor()` block joins all its workers.
+- [ ] **Timed-Out Work Stops Writing**: `wait_for(to_thread(...))` stops waiting but cannot stop the thread. Writers check `pipeline/cycle_abandon.py::should_persist(ctx)` at write time, and long loops check it per item.
+- [ ] **Process-Global State Is Re-Entrant**: Save/restore of a process-wide setting (`socket.setdefaulttimeout`, global RNG seeds, warning filters) is unsafe under threads. Guard it with a lock and a nesting stack, or avoid the global.
+- [ ] **Lazy Shared Init Is Locked**: A lazily built attribute on an object shared across threads (a singleton engine's store) uses double-checked locking, or several threads each build (and leak) one.
+- [ ] **Shared Dict Mutation Is Safe**: Cache expiry uses `dict.pop(key, None)`, not `del`, when two threads can expire the same key. Multi-step check-then-act on shared state takes a lock.
+- [ ] **Single-Flight Background Work**: Periodic I/O started from a timer loop (refreshes, stall checks) runs on its own single-flight thread, not inline in the loop, so a slow call cannot skip the next tick.
+- [ ] **Network Fan-Out Respects The Shared Throttle**: Per-symbol vendor calls reuse the host's one rate limiter. Don't add a fixed `time.sleep` per symbol on top of it, and don't open a second client.
+- [ ] **Webapp Requests**: Components that mount together don't each fire the same GET (share a request or a cache), polling intervals are cleared on unmount, and a sync `localStorage` write isn't done on every poll tick for a large payload.
 
 ### D. Security & Environment Configuration
 - [ ] **No Hardcoded Secrets**: Scan for API keys, AWS credentials, FRED tokens, or Postgres connection strings.

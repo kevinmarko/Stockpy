@@ -324,3 +324,47 @@ def test_ordinary_intent_with_unrelated_context_still_submits():
     intent.decision_context = {"synthetic_inputs": True, "regime": "neutral"}
     result = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
     assert len(broker.submitted) == 1 and result.status == OrderStatus.ACCEPTED
+
+
+class _RejectThenAcceptBroker(MockBroker):
+    """First call REJECTED (e.g. stale quote), later calls ACCEPTED."""
+
+    async def submit_order(self, intent: OrderIntent) -> OrderResult:
+        self.submitted.append(intent)
+        if len(self.submitted) == 1:
+            return OrderResult(
+                client_order_id=intent.client_order_id or "",
+                broker_order_id=None,
+                status=OrderStatus.REJECTED,
+                error_message="stale quote",
+            )
+        return OrderResult(
+            client_order_id=intent.client_order_id or "",
+            broker_order_id=f"mock-{len(self.submitted)}",
+            status=OrderStatus.ACCEPTED,
+        )
+
+
+def test_rejected_order_stays_retryable():
+    """Codebase review 2026-11-22: a REJECTED result used to register the coid,
+    so the retry got a synthetic ACCEPTED and never reached the broker."""
+    broker = _RejectThenAcceptBroker()
+    om = OrderManager(broker, dry_run=False, max_retries=0)
+    intent = _intent("AAPL")
+    r1 = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    assert r1.status == OrderStatus.REJECTED
+    assert om._submitted == set()
+    r2 = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    assert r2.status == OrderStatus.ACCEPTED
+    assert r2.broker_order_id == "mock-2"
+    assert len(broker.submitted) == 2
+
+
+def test_duplicate_returns_the_original_broker_result():
+    broker = MockBroker()
+    om = OrderManager(broker, dry_run=False)
+    intent = _intent("AAPL")
+    r1 = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    r2 = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
+    assert r2 is r1
+    assert r2.broker_order_id == "mock-1"

@@ -85,6 +85,7 @@ describe("EquityOrderTicket", () => {
         order_type: "market",
         limit_price: undefined,
         isLive: false,
+        client_order_id: expect.stringMatching(/^qt_[a-z0-9]+$/),
       });
     });
   });
@@ -122,6 +123,7 @@ describe("EquityOrderTicket", () => {
         order_type: "limit",
         limit_price: 12.5,
         isLive: false,
+        client_order_id: expect.stringMatching(/^qt_[a-z0-9]+$/),
       });
     });
   });
