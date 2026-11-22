@@ -77,6 +77,13 @@ _LSTM_RANDOM_SEED = 42
 # attempting a doomed LSTM fit.
 _MIN_ROWS_FOR_LSTM = 30
 
+# Name of the cnn_lstm_worker function run_in_subprocess dispatches. A string,
+# not an imported function: importing cnn_lstm_worker loads TensorFlow into
+# this process (the metrics API, after pandas), which risks the Abseil deadlock
+# in docs/known_issues/cnn_lstm_tf_deadlock.md. Only the name crosses the
+# process boundary anyway.
+_LSTM_WORKER_FUNC = "fit_predict_or_infer_lstm"
+
 
 def _gjr_garch_conditional_vol(
     returns_scaled: np.ndarray, mu: float, omega: float, alpha: float, gamma: float, beta: float,
@@ -204,10 +211,9 @@ class SFGarchLSTMModel(Model):
             Y_seq = clean_y[self.sequence_length - 1:]
             try:
                 from cnn_lstm_process_pool import run_in_subprocess
-                from cnn_lstm_worker import fit_predict_or_infer_lstm
                 from settings import settings
                 result = run_in_subprocess(
-                    fit_predict_or_infer_lstm,
+                    _LSTM_WORKER_FUNC,
                     (X_seq, Y_seq, X_seq[-1:], self.hidden_dim, None),
                     timeout_seconds=settings.CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS,
                     max_workers=settings.CNN_LSTM_PROCESS_POOL_WORKERS,
@@ -236,10 +242,9 @@ class SFGarchLSTMModel(Model):
         preds = np.array(ridge_preds, dtype=float)
         try:
             from cnn_lstm_process_pool import run_in_subprocess
-            from cnn_lstm_worker import fit_predict_or_infer_lstm
             from settings import settings
             result = run_in_subprocess(
-                fit_predict_or_infer_lstm,
+                _LSTM_WORKER_FUNC,
                 (None, None, X_seq, self.hidden_dim, self.lstm_weights),
                 timeout_seconds=settings.CNN_LSTM_SUBPROCESS_TIMEOUT_SECONDS,
                 max_workers=settings.CNN_LSTM_PROCESS_POOL_WORKERS,

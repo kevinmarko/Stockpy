@@ -469,6 +469,10 @@ class OrchestratorDaemon:
         self._started_at: Optional[datetime] = None
 
         self._stop_event = threading.Event()
+        # Durable run-history writes started after a run freed its slot and
+        # not yet finished; shutdown() waits for them within its budget so
+        # the process exit (os._exit) cannot drop a finished run's row.
+        self._pending_history_writes = 0
         self._wake_event = threading.Event()
         self._timer_thread: Optional[threading.Thread] = None
         # One RunHistoryStore per daemon, built lazily on the first finished
@@ -628,6 +632,19 @@ class OrchestratorDaemon:
             # 0.1s sleep blows the 10ms budget by 10x), which would make
             # shutdown(timeout=T) not actually honor T for small T.
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+
+        # A run that just finished frees its slot BEFORE its pipeline_runs row
+        # is written (so a slow SQLite write never holds POST /run at 409).
+        # Wait for that write too, inside the same budget.
+        while self._pending_history_writes > 0 and time.monotonic() < deadline:
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        if self._pending_history_writes > 0:
+            logger.warning(
+                "OrchestratorDaemon.shutdown(): timeout=%.1fs elapsed while a "
+                "run-history write was still in flight; that run's "
+                "pipeline_runs row may be missing after restart.",
+                timeout,
+            )
 
         if self.is_running:
             logger.warning(
@@ -981,6 +998,9 @@ class OrchestratorDaemon:
             # second append/eviction pass is needed here.
             self._run_history[run_id] = record
             self._current_run_id = None
+            # Counted under the same lock that frees the slot, so shutdown()
+            # never sees "no run in flight" without also seeing this write.
+            self._pending_history_writes += 1
 
         # Best-effort persist to the durable pipeline_runs table (desktop/
         # run_history_store.py) so the Pipeline Dashboard's run-history table
@@ -1002,6 +1022,9 @@ class OrchestratorDaemon:
                 "the run's %s state is unaffected -- only the durable "
                 "history table lags.", run_id, exc, state.value,
             )
+        finally:
+            with self._lock:
+                self._pending_history_writes -= 1
 
     def _rebuild_warm_engines(self, run_id: str, threads_left_alive: int) -> None:
         """Replace ``self._data_engine`` and ``self._engines`` with fresh

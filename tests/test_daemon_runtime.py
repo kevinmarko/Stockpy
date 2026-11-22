@@ -2729,6 +2729,57 @@ class TestReviewRound2Lifecycle:
         finally:
             d.shutdown(timeout=2.0)
 
+    def test_shutdown_waits_for_in_flight_history_write(self, monkeypatch):
+        """The slot is freed before record_run; shutdown() must still wait
+        for that write so os._exit cannot drop the run's pipeline_runs row."""
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        entered = threading.Event()
+        release = threading.Event()
+        written = []
+
+        class _SlowStore:
+            def record_run(self, record):
+                entered.set()
+                release.wait(5.0)
+                written.append(record.run_id)
+
+        d._run_history_store = _SlowStore()
+        d.trigger_run(reason="manual")
+        assert entered.wait(3.0)
+        assert not d.is_running
+        threading.Timer(0.3, release.set).start()
+        t0 = time.monotonic()
+        d.shutdown(timeout=3.0)
+        assert written, "shutdown returned before the history write finished"
+        assert time.monotonic() - t0 >= 0.25
+        assert d._pending_history_writes == 0
+
+    def test_shutdown_history_wait_honors_budget(self, monkeypatch, caplog):
+        _fast_ok_main_body(monkeypatch)
+        d = OrchestratorDaemon()
+        d.start()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _StuckStore:
+            def record_run(self, record):
+                entered.set()
+                release.wait(5.0)
+
+        d._run_history_store = _StuckStore()
+        d.trigger_run(reason="manual")
+        assert entered.wait(3.0)
+        try:
+            t0 = time.monotonic()
+            with caplog.at_level("WARNING"):
+                d.shutdown(timeout=0.3)
+            assert time.monotonic() - t0 < 1.0
+            assert "run-history write was still in flight" in caplog.text
+        finally:
+            release.set()
+
     def test_worker_threads_dict_is_gone(self):
         d = OrchestratorDaemon()
         assert not hasattr(d, "_worker_threads")
@@ -2864,6 +2915,12 @@ class TestDaemonReviewFixesTimerAndSettings:
         monkeypatch.setattr(daemon_runtime.runtime_flags, "real_environment_keys", lambda: frozenset())
         baseline = type(settings)().ORCHESTRATOR_INTERVAL_SECONDS
         override = 600 if baseline != 600 else 900
+        # Setting the interval wakes the timer thread, which runs its own
+        # maybe_refresh_settings(). That concurrent refresh can claim the new
+        # store stat first, so this test's call returns before the revert
+        # lands (flaky). Keep the timer from refreshing; this test drives
+        # every refresh itself.
+        monkeypatch.setattr(settings, "RUNTIME_FLAGS_REFRESH_ENABLED", False)
         d = OrchestratorDaemon(interval_seconds=0)
         d.start()
         try:
