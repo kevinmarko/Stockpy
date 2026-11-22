@@ -227,7 +227,9 @@ class TestApplyFillKwargs:
 
 def test_order_intent_field_is_last_and_optional():
     names = [f.name for f in fields(OrderIntent)]
-    assert names[-1] == "decision_context"
+    # decision_context follows every trading field; only the (equally
+    # optional, default-False) forward-test allow_short comes after it.
+    assert names[-2:] == ["decision_context", "allow_short"]
     assert len(names) == len(set(names))
     intent = OrderIntent(strategy_id="s", symbol="AAPL", side=OrderSide.BUY, qty=1.0)
     assert intent.decision_context is None
