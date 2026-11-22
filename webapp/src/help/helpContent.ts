@@ -555,7 +555,7 @@ export const TAB_HELP: Record<string, TabHelp> = {
   "strategy-report-card": {
     title: "Strategy Report Card",
     description:
-      "Each Pilot's validated backtest (Predicted) shown beside its live paper-trading track record (Actual). They are two independent measurements with different methodology, so they are never blended into one verdict. A value that cannot be measured shows '—', and a strategy seen only in closed paper trades has no Predicted side.",
+      "Each Pilot's validated backtest (Predicted) shown beside its live paper-trading track record (Actual). They are two independent measurements with different methodology, so they are never blended into one verdict. A value that cannot be measured shows '—', and a strategy seen only in closed paper trades has no Predicted side. The Paper sleeves panel lists every variant of the SPY timing strategies, each paper-traded as its own sleeve in the paper account (its target exposure from the last completed bar, holdings, closed trades and realized P&L); their trades never count toward the feature freeze or feed the main pipeline's sizing.",
     keyConcepts: ["deployable", "pbo", "dsr", "sharpe ratio", "max drawdown"],
   },
   "forecast-backfill": {

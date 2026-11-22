@@ -46,6 +46,17 @@ from settings import settings
 
 logger = logging.getLogger("FMPPaperBroker")
 
+def _short_kwargs(intent: OrderIntent, fill_price: float) -> dict:
+    """``apply_fill`` kwargs for an intent allowed to open a short.
+
+    ``{}`` (today's call) unless ``intent.allow_short`` is set on a SELL. Then
+    the short is opened only with full cash collateral (``qty * fill_price``),
+    the same check ``apply_fill`` applies to option shorts."""
+    if not getattr(intent, "allow_short", False) or intent.side != OrderSide.SELL:
+        return {}
+    return {"allow_short": True, "collateral_required": float(intent.qty) * float(fill_price)}
+
+
 class FMPPaperBroker(BrokerBase):
     def __init__(self, db_url: Optional[str] = None, *, readonly: bool = False):
         self.store = PaperAccountStore(db_url, readonly=readonly)
@@ -375,6 +386,7 @@ class FMPPaperBroker(BrokerBase):
             status=OrderStatus.FILLED.value,
             strategy_id=getattr(intent, "strategy_id", "untagged"),
             **context_kwargs,
+            **_short_kwargs(intent, fill_price),
         )
         
         if not success:

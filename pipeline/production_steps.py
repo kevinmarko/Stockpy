@@ -4608,6 +4608,46 @@ class BrokerExecutionStep(PipelineStep):
             await main_orchestrator._execute_broker_orders(ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto)
 
 
+class StrategyForwardTestStep(PipelineStep):
+    """Paper-trades every SPY timing strategy variant as its own sleeve
+    (``execution/forward_test_sleeves.py``), after main_pipeline's own paper
+    orders so main_pipeline gets the account's cash first.
+
+    Same gates as ``BrokerExecutionStep``: nothing on a synthetic or
+    abandoned cycle (checked again before the targets file is written),
+    ``ADVISORY_ONLY``, going live, or outside regular US hours. Bounded by
+    ``PIPELINE_STEP_TIMEOUT_SECONDS``; never raises.
+    """
+    name = "forward_test"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "FORWARD_TEST_ENABLED", True):
+            return
+        if not should_persist(ctx):
+            telemetry.info("Forward-test sleeves skipped: synthetic or abandoned cycle.")
+            return
+        try:
+            from execution.forward_test_sleeves import run_forward_tests, write_targets_file
+
+            timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
+            report = await asyncio.wait_for(
+                run_forward_tests(
+                    bars_by_symbol=ctx.tech_raw,
+                    macro_dto=ctx.macro_dto,
+                    dry_run=bool(ctx.force_account),
+                ),
+                timeout=timeout,
+            )
+            ctx.context_extras["forward_test"] = {
+                "ran": report.ran, "reason": report.reason,
+                "orders": sum(len(s.get("orders") or []) for s in report.sleeves),
+            }
+            if report.ran and should_persist(ctx):
+                await asyncio.to_thread(write_targets_file, report, Path(settings.OUTPUT_DIR))
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Forward-test sleeves failed: {exc}")
+
+
 class StateSnapshotStep(PipelineStep):
     """Saves state snapshots for telemetry and UI, and renders Jinja reports.
 

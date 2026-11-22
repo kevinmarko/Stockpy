@@ -148,6 +148,7 @@ These reads pass a gap through as `None`/null with a reason, never as 0.0 (CONST
 - **`GET /pilots/paper-broker/orders`** (`PaperAccountStore.get_full_orders`). `price` is the fill
   price, or `None` for an unfilled or rejected order; it was `0.0`. Test:
   `tests/test_paper_orders_rejected_price_null.py`.
+- **`GET /strategy/forward-tests`** (2026-11-22, `pilots/forward_tests.py`, fail-open read tier). One row per paper forward-test sleeve (`execution/forward_test_sleeves.py`): ledger facts from `PaperAccountStore(readonly=True)` (held qty, entry price, closed trades, wins, realized P&L; null with `ledger_error` when unreadable) and the latest cycle's `OUTPUT_DIR/forward_tests/forward_test_targets.json` (target exposure + as-of bar, sleeve equity, target qty, skip reason, orders; null with `targets_available=false` before the first cycle). Never fabricates, never 500s. The Report Card's Actual column groups each sleeve's trades under its Pilot (`_normalize_strategy_id` maps `"<pilot>/<variant>"` to the Pilot).
 - **`GET /strategy/report-card`** (`pilots/strategy_report_card.py::_actual_side`). A closed trade whose
   `realized_pnl` is missing, None or NaN is unmeasured.
   - It counts in `trade_count` and in the new `unmeasured_trade_count`.

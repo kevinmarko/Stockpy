@@ -8,7 +8,7 @@
  */
 
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
-import type { StrategyReportCardSnapshot,
+import type { ForwardTestSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
   BridgeReliabilityResponse,
@@ -9428,6 +9428,49 @@ export const mockApi = {
         as_of: new Date().toISOString(),
         items: all.slice(0, capped),
         reason: null,
+      };
+    },
+    getStrategyForwardTests: async (): Promise<ForwardTestSnapshot> => {
+      await delay(300);
+      const base = {
+        symbol: "SPY", avg_entry_price: null, closed_trades: 0, wins: 0, realized_pnl: 0,
+        last_exit_ts: null, target_as_of: "2026-11-20", target_reason: null,
+        skip: null, last_orders: [],
+      };
+      return {
+        enabled: true,
+        sleeve_cash: 2000,
+        targets_available: true,
+        generated_at: new Date().toISOString(),
+        session_date: "2026-11-23",
+        ran: true,
+        reason: null,
+        ledger_error: null,
+        sleeves: [
+          { ...base, strategy_id: "trend-following/TSMOM_ROC_12M_vol10pct", strategy: "timeseries_momentum",
+            variant: "TSMOM_ROC_12M_vol10pct", pilot_id: "trend-following", held_qty: 2.08,
+            avg_entry_price: 604.1, closed_trades: 3, wins: 2, realized_pnl: 41.2,
+            last_exit_ts: "2026-11-12T19:31:00", target_exposure: 0.63, sleeve_equity: 2041.2,
+            target_qty: 2.13, skip: "within rebalance band" },
+          // A long/short variant currently short (a cash-collateralised paper short).
+          { ...base, strategy_id: "macd-trend/MACD_LongShort", strategy: "macd_trend",
+            variant: "MACD_LongShort", pilot_id: "macd-trend", held_qty: -3.31,
+            avg_entry_price: 598.7, target_exposure: -1, sleeve_equity: 1987.5, target_qty: -3.31,
+            last_orders: [{ side: "sell", qty: 3.31, status: "filled", error: null }] },
+          { ...base, strategy_id: "dip-buyer/RSI2_Gated", strategy: "rsi2_mean_reversion",
+            variant: "RSI2_Gated", pilot_id: "dip-buyer", held_qty: 0, target_exposure: 0,
+            sleeve_equity: 2000, target_qty: 0, skip: "at target" },
+          // Unmeasured: exposure null with a reason, never a fabricated 0.
+          { ...base, strategy_id: "risk-adjusted/SortinoDD_Combined", strategy: "sortino_drawdown",
+            variant: "SortinoDD_Combined", pilot_id: "risk-adjusted", held_qty: 0,
+            target_exposure: null, target_reason: "too little SPY history for this strategy",
+            sleeve_equity: null, target_qty: null, skip: "too little SPY history for this strategy" },
+          // A registry strategy with no Pilot.
+          { ...base, strategy_id: "aroon_trend/Aroon_Trend_Gated", strategy: "aroon_trend",
+            variant: "Aroon_Trend_Gated", pilot_id: null, held_qty: 0, target_exposure: 0,
+            sleeve_equity: 1962.4, closed_trades: 1, wins: 0, realized_pnl: -37.6,
+            target_qty: 0, skip: "at target" },
+        ],
       };
     },
     getStrategyReportCard: async (): Promise<StrategyReportCardSnapshot> => {

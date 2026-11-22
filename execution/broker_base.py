@@ -96,6 +96,13 @@ class OrderIntent:
     # may ignore it; today only FMPPaperBroker forwards it to the paper
     # ledger (entry snapshot / close reason). ``None`` for every other caller.
     decision_context: Optional[dict] = None
+    # Opening or adding to a SHORT equity position on the FMP paper ledger
+    # (fully cash-collateralised). Only the forward-test sleeves
+    # (execution/forward_test_sleeves.py) set it, for a variant whose
+    # backtested position goes negative. Default False: every other caller's
+    # sell-without-a-position is rejected as before. Not part of
+    # make_client_order_id.
+    allow_short: bool = False
 
 
 @dataclass

@@ -1,6 +1,11 @@
 import { useNavigate } from "react-router";
 import { api, apiMeta } from "../api/client";
-import type { StrategyReportCardRow, StrategyReportCardSnapshot } from "../api/types";
+import type {
+  ForwardTestSleeve,
+  ForwardTestSnapshot,
+  StrategyReportCardRow,
+  StrategyReportCardSnapshot,
+} from "../api/types";
 import { ErrorState, InfoTip, Loading } from "../components/ui";
 import { useApi } from "../hooks/useApi";
 import { useAutoPoll } from "../hooks/useAutoPoll";
@@ -61,6 +66,8 @@ export function StrategyReportCard({ embedded = false }: { embedded?: boolean } 
       </p>
 
       <TabGuide tabKey="strategy-report-card" />
+
+      <ForwardTestPanel />
 
       {loading && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
@@ -253,5 +260,126 @@ function ReportCardRow({ row }: { row: StrategyReportCardRow }) {
         </div>
       </div>
     </div>
+  );
+}
+
+/** "+0.63" / "-1.00" / "—" for a target exposure (fraction of sleeve equity). */
+function fmtExposure(x: number | null): string {
+  if (x == null || !Number.isFinite(x)) return "—";
+  return `${x >= 0 ? "+" : ""}${x.toFixed(2)}`;
+}
+
+function fmtQty(x: number | null): string {
+  if (x == null || !Number.isFinite(x)) return "—";
+  return x.toFixed(x === Math.trunc(x) ? 0 : 2);
+}
+
+/**
+ * Paper sleeves -- every variant of the SPY timing strategies, paper-traded
+ * as its own strategy_id in the paper account (`GET /strategy/forward-tests`).
+ * Ledger facts and the latest cycle's target are shown as reported; a null is
+ * "—" with its reason, never a 0.
+ */
+function ForwardTestPanel() {
+  const { data, loading, error, status, reload } = useApi<ForwardTestSnapshot>(
+    () => api.getStrategyForwardTests(),
+    []
+  );
+  useAutoPoll(reload, "observability", { hasError: error != null });
+
+  return (
+    <section
+      style={{
+        border: `1px solid ${theme.borderStrong}`,
+        padding: "var(--s-4)",
+        borderRadius: 8,
+        marginBottom: "var(--s-4)",
+      }}
+      data-testid="forward-test-panel"
+    >
+      <div style={{ display: "flex", alignItems: "baseline", gap: "var(--s-2)", marginBottom: "var(--s-2)" }}>
+        <h2 style={{ fontSize: "var(--t-title)", margin: 0, color: theme.textPrimary }}>Paper sleeves</h2>
+        <InfoTip
+          triggerClassName="chip"
+          content="Each variant of the SPY timing strategies trades as its own sleeve in the paper account, from the same position logic its backtest uses (the target is set at the last completed daily close). Sleeve trades never count toward the feature freeze and never feed the main pipeline's Kelly sizing or Edge Ratio."
+        >
+          ?
+        </InfoTip>
+      </div>
+      {loading && <Loading lines={3} />}
+      {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
+      {!loading && !error && data && <ForwardTestBody data={data} />}
+    </section>
+  );
+}
+
+function ForwardTestBody({ data }: { data: ForwardTestSnapshot }) {
+  const meta: string[] = [];
+  if (!data.enabled) meta.push("Forward testing is turned off.");
+  if (data.sleeve_cash != null) meta.push(`Each sleeve starts with ${fmtUsd(data.sleeve_cash)}.`);
+  if (!data.targets_available) meta.push("No cycle has computed targets yet.");
+  else if (data.ran === false && data.reason) meta.push(`Last cycle placed nothing: ${data.reason}.`);
+  else if (data.session_date) meta.push(`Last targets: session ${data.session_date}.`);
+  if (data.ledger_error) meta.push(data.ledger_error);
+
+  return (
+    <>
+      <p style={{ fontSize: "var(--t-caption)", color: theme.textMuted, margin: "0 0 var(--s-3)" }}>
+        {meta.join(" ")}
+      </p>
+      <div style={{ overflowX: "auto" }}>
+        <table className="table" style={{ width: "100%", fontSize: "var(--t-caption)" }}>
+          <thead>
+            <tr>
+              <th style={{ textAlign: "left" }}>Sleeve</th>
+              <th style={{ textAlign: "right" }}>Target</th>
+              <th style={{ textAlign: "right" }}>Held</th>
+              <th style={{ textAlign: "right" }}>Equity</th>
+              <th style={{ textAlign: "right" }}>Trades</th>
+              <th style={{ textAlign: "right" }}>Realized</th>
+              <th style={{ textAlign: "left" }}>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.sleeves.map((s) => (
+              <ForwardTestRow key={s.strategy_id} sleeve={s} />
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+function ForwardTestRow({ sleeve: s }: { sleeve: ForwardTestSleeve }) {
+  const order = s.last_orders.length > 0 ? s.last_orders[s.last_orders.length - 1] : null;
+  const status = order
+    ? `${order.side} ${fmtQty(order.qty)} ${order.status}${order.error ? ` (${order.error})` : ""}`
+    : s.skip ?? s.target_reason ?? "—";
+  const pnlColor =
+    s.realized_pnl == null || s.realized_pnl === 0
+      ? theme.textPrimary
+      : s.realized_pnl > 0
+        ? theme.growth
+        : theme.decline;
+  return (
+    <tr data-testid={`forward-test-row-${s.strategy_id}`}>
+      <td>
+        <div style={{ color: theme.textPrimary }}>{s.pilot_id ?? s.strategy}</div>
+        <div style={{ color: theme.textMuted }}>{s.variant}</div>
+      </td>
+      <td style={{ textAlign: "right", fontFamily: "monospace" }} title={s.target_reason ?? undefined}>
+        {fmtExposure(s.target_exposure)}
+      </td>
+      <td style={{ textAlign: "right", fontFamily: "monospace" }}>
+        {s.held_qty == null ? "—" : `${fmtQty(s.held_qty)} ${s.symbol}`}
+      </td>
+      <td style={{ textAlign: "right", fontFamily: "monospace" }}>{fmtUsd(s.sleeve_equity)}</td>
+      <td style={{ textAlign: "right", fontFamily: "monospace" }}>
+        {s.closed_trades == null ? "—" : `${s.closed_trades}${s.closed_trades > 0 ? ` (${s.wins ?? 0} won)` : ""}`}
+      </td>
+      <td style={{ textAlign: "right", fontFamily: "monospace", color: pnlColor }}>{fmtUsd(s.realized_pnl)}</td>
+      <td style={{ color: theme.textSecondary }}>{status}</td>
+    </tr>
   );
 }

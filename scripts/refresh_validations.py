@@ -263,7 +263,9 @@ _STRATEGIES_NEEDING_SHARES = {"multifactor_lowvol_size"}
 
 def _build_rsi2_adapter(
     spy_close: pd.Series,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    *,
+    return_positions: bool = False,
+) -> Any:
     """RSI(2) mean-reversion on SPY with SMA-200 long-only trend filter and a
     price-derived crash/recession risk-off gate.
 
@@ -341,6 +343,8 @@ def _build_rsi2_adapter(
         index=valid_idx,
     )
 
+    if return_positions:
+        return {"RSI2_Gated": gated_pos.loc[valid_idx]}
     gated_ret = (gated_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx]
 
     precomputed = {"RSI2_Gated": gated_ret}
@@ -349,7 +353,9 @@ def _build_rsi2_adapter(
 
 def _build_tsmom_adapter(
     spy_close: pd.Series,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    *,
+    return_positions: bool = False,
+) -> Any:
     """12-1M time-series momentum on SPY with volatility targeting.
 
     Single, a-priori-fixed specification: the canonical Moskowitz-Ooi-Pedersen
@@ -411,6 +417,7 @@ def _build_tsmom_adapter(
     )
 
     precomputed: Dict[str, pd.Series] = {}
+    positions: Dict[str, pd.Series] = {}
     for roc_col, target_vol in [
         ("ROC_12M", 0.10),
     ]:
@@ -421,14 +428,20 @@ def _build_tsmom_adapter(
         sign_val = np.sign(roc.values)
         score = pd.Series(sign_val * vol_scalar, index=valid_idx)
         ret = (score.shift(1) * y).fillna(0.0)
-        precomputed[f"TSMOM_{roc_col}_vol{int(target_vol * 100)}pct"] = ret
+        variant = f"TSMOM_{roc_col}_vol{int(target_vol * 100)}pct"
+        precomputed[variant] = ret
+        positions[variant] = score
 
+    if return_positions:
+        return positions
     return X, y, precomputed
 
 
 def _build_macd_adapter(
     spy_close: pd.Series,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    *,
+    return_positions: bool = False,
+) -> Any:
     """MACD (12/26/9) trend-following on SPY — causal, long-only + long/short.
 
     MACD line = EMA12 − EMA26; signal line = EMA9(MACD); histogram = line − signal.
@@ -466,6 +479,12 @@ def _build_macd_adapter(
     long_short = pd.Series(np.sign(hist.values), index=hist.index)
     trend = long_only.where(spy_close > sma_200, 0.0)
 
+    if return_positions:
+        return {
+            "MACD_LongOnly": long_only.loc[valid_idx],
+            "MACD_LongShort": long_short.loc[valid_idx],
+            "MACD_TrendFilter": trend.loc[valid_idx],
+        }
     precomputed = {
         "MACD_LongOnly": (long_only.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
         "MACD_LongShort": (long_short.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
@@ -488,7 +507,9 @@ def _wma(series: pd.Series, window: int) -> pd.Series:
 
 def _build_coppock_adapter(
     spy_close: pd.Series,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    *,
+    return_positions: bool = False,
+) -> Any:
     """Coppock-curve long-horizon momentum on SPY — causal, monthly-scaled.
 
     Classic Coppock (Coppock 1962) = 10-period WMA of (ROC(14) + ROC(11)),
@@ -559,6 +580,11 @@ def _build_coppock_adapter(
     long_pos = ((coppock > 0.0) & trend_ok).astype(float)
     rising_pos = long_pos.where(coppock > coppock.shift(1), 0.0)
 
+    if return_positions:
+        return {
+            "Coppock_Long": long_pos.loc[valid_idx],
+            "Coppock_Rising": rising_pos.loc[valid_idx],
+        }
     precomputed = {
         "Coppock_Long": (long_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
         "Coppock_Rising": (rising_pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
@@ -702,7 +728,9 @@ def _wilder_rsi(s: pd.Series, length: int = 14, fill: float = 50.0) -> pd.Series
 
 def _build_garch_voltarget_adapter(
     spy_close: pd.Series,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    *,
+    return_positions: bool = False,
+) -> Any:
     """GARCH-edge vol-timing on SPY via a RiskMetrics EWMA vol forecast,
     gated by a Faber-style SMA-200 trend filter.
 
@@ -796,6 +824,11 @@ def _build_garch_voltarget_adapter(
     expo_10 = _voltarget(ewma_vol_ann, 0.10) * trend_gate
     expo_15 = _voltarget(ewma_vol_ann, 0.15) * trend_gate
 
+    if return_positions:
+        return {
+            "GARCH_VolTarget_10pct": expo_10.loc[valid_idx],
+            "GARCH_VolTarget_15pct": expo_15.loc[valid_idx],
+        }
     precomputed = {
         "GARCH_VolTarget_10pct": (expo_10.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
         "GARCH_VolTarget_15pct": (expo_15.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
@@ -1011,7 +1044,9 @@ def _build_relative_strength_adapter(
 
 def _build_rsi14_extremes_adapter(
     spy_close: pd.Series,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    *,
+    return_positions: bool = False,
+) -> Any:
     """RSI(14) 30/70 mean-reversion on SPY — the ``rsi_extremes`` analogue.
 
     Distinct from ``rsi2_mean_reversion`` (RSI(2)); this is the classic RSI(14)
@@ -1108,6 +1143,12 @@ def _build_rsi14_extremes_adapter(
         {"RSI_14": rsi.loc[valid_idx], "SMA_200": sma_200.loc[valid_idx]},
         index=valid_idx,
     )
+    if return_positions:
+        return {
+            "RSI14_OversoldLong": pos_long.loc[valid_idx],
+            "RSI14_LongShort": pos_ls.loc[valid_idx],
+            "RSI14_TrendFilteredLong": pos_trend.loc[valid_idx],
+        }
     precomputed = {
         "RSI14_OversoldLong": (pos_long.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
         "RSI14_LongShort": (pos_ls.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
@@ -1118,7 +1159,9 @@ def _build_rsi14_extremes_adapter(
 
 def _build_sortino_drawdown_adapter(
     spy_close: pd.Series,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    *,
+    return_positions: bool = False,
+) -> Any:
     """Trailing Sortino-ratio reward / drawdown-penalty gating on SPY, ANDed with
     a Faber (2007) SMA-200 trend filter — the ``sortino_drawdown`` analogue.
 
@@ -1209,6 +1252,12 @@ def _build_sortino_drawdown_adapter(
     # TestBuildSortinoDrawdownAdapter::test_combined_is_and_of_both_gates).
     pos_combined = pos_sortino * pos_dd
 
+    if return_positions:
+        return {
+            "SortinoDD_HighSortino": pos_sortino.loc[valid_idx],
+            "SortinoDD_DrawdownGate": pos_dd.loc[valid_idx],
+            "SortinoDD_Combined": pos_combined.loc[valid_idx],
+        }
     precomputed = {
         "SortinoDD_HighSortino": (pos_sortino.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
         "SortinoDD_DrawdownGate": (pos_dd.shift(1) * daily_ret).fillna(0.0).loc[valid_idx],
@@ -4078,7 +4127,9 @@ def _aroon(series: pd.Series, window: int = 25) -> Tuple[pd.Series, pd.Series, p
 
 def _build_aroon_trend_adapter(
     spy_close: pd.Series | pd.DataFrame,
-) -> Tuple[pd.DataFrame, pd.Series, Dict[str, pd.Series]]:
+    *,
+    return_positions: bool = False,
+) -> Any:
     """Aroon Oscillator trend-following on SPY (25-day rolling window) with
     Faber (2007) SMA-200 long-only trend gate.
 
@@ -4121,6 +4172,8 @@ def _build_aroon_trend_adapter(
         index=valid_idx,
     )
 
+    if return_positions:
+        return {"Aroon_Trend_Gated": pos.loc[valid_idx]}
     gated_ret = (pos.shift(1) * daily_ret).fillna(0.0).loc[valid_idx]
     precomputed = {
         "Aroon_Trend_Gated": gated_ret,

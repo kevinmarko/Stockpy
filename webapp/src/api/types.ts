@@ -4587,6 +4587,59 @@ export interface StrategyReportCardRow {
  */
 export type StrategyReportCardSnapshot = StrategyReportCardRow[];
 
+/** One order a forward-test sleeve placed in the latest cycle. */
+export interface ForwardTestOrder {
+  side: "buy" | "sell";
+  qty: number;
+  /** OrderStatus value ("filled", "rejected", ...) or "error"/"kill_switch". */
+  status: string;
+  error: string | null;
+}
+
+/**
+ * One paper forward-test sleeve (`GET /strategy/forward-tests`,
+ * `pilots/forward_tests.py`): one variant of a SPY timing strategy,
+ * paper-traded as its own `strategy_id` ("<pilot>/<variant>") in the main FMP
+ * paper account. Ledger fields (`held_qty`, `closed_trades`, `wins`,
+ * `realized_pnl`) are null only when the ledger was unreadable; target fields
+ * are null before the first cycle wrote its targets file, or with a
+ * `target_reason` when the exposure could not be measured -- never 0.
+ */
+export interface ForwardTestSleeve {
+  strategy_id: string;
+  strategy: string;
+  variant: string;
+  pilot_id: string | null;
+  symbol: string;
+  held_qty: number | null;
+  avg_entry_price: number | null;
+  closed_trades: number | null;
+  wins: number | null;
+  /** Sum of closed trades' realized P&L, net of costs (USD). */
+  realized_pnl: number | null;
+  last_exit_ts: string | null;
+  /** Fraction of sleeve equity (negative = short). */
+  target_exposure: number | null;
+  target_as_of: string | null;
+  target_reason: string | null;
+  sleeve_equity: number | null;
+  target_qty: number | null;
+  skip: string | null;
+  last_orders: ForwardTestOrder[];
+}
+
+export interface ForwardTestSnapshot {
+  enabled: boolean;
+  sleeve_cash: number | null;
+  targets_available: boolean;
+  generated_at: string | null;
+  session_date: string | null;
+  ran: boolean | null;
+  reason: string | null;
+  ledger_error: string | null;
+  sleeves: ForwardTestSleeve[];
+}
+
 /**
  * One entry in `GET /signals/radar`'s ranked feed ("Today's Radar" --
  * `pilots/radar_ranking.py::radar_feed`). `rank` is 1-indexed. Every
