@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "5bfe5b90fd4db3bbb3c0e881b3bc9943af495363",
+    "git_commit": "bf33d347f4ae80b41db072c27566a59e4b599172",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3023,7 +3023,7 @@
     ],
     "distinct_settings_alias_count": 25,
     "form_a_attribute": {
-      "total_reads": 827,
+      "total_reads": 829,
       "distinct_fields": 264,
       "counts": {
         "OUTPUT_DIR": 125,
@@ -3039,12 +3039,12 @@
         "MAX_LEVERAGE": 8,
         "MAX_POSITION_WEIGHT": 8,
         "KELLY_CAP": 7,
+        "ORCHESTRATOR_API_PORT": 7,
         "VOL_TARGET": 7,
         "DRY_RUN": 6,
         "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": 6,
         "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 6,
         "HISTORICAL_STORE_ENABLED": 6,
-        "ORCHESTRATOR_API_PORT": 6,
         "STATE_API_TOKEN": 6,
         "AI_CHAT_TIMEOUT_SECONDS": 5,
         "CORS_ALLOWED_ORIGINS": 5,
@@ -3104,6 +3104,7 @@
         "MCP_OAUTH_ISSUER_URL": 3,
         "NEWS_EARNINGS_DAMPEN_DAYS": 3,
         "ORCHESTRATOR_EXTENDED_HOURS_ONLY": 3,
+        "ORCHESTRATOR_INTERVAL_SECONDS": 3,
         "PROCESSING_FUNDAMENTALS_MAX_SECONDS_PER_CYCLE": 3,
         "RISK_FREE_RATE": 3,
         "ROBINHOOD_AUTO_REFRESH_ENABLED": 3,
@@ -3166,7 +3167,6 @@
         "NEWS_LOOKBACK_DAYS": 2,
         "OPAL_RESEARCH_ENABLED": 2,
         "ORCHESTRATOR_DAEMON_TOKEN": 2,
-        "ORCHESTRATOR_INTERVAL_SECONDS": 2,
         "PILOTS_API_PORT": 2,
         "PIPELINE_STALL_ALERT_ENABLED": 2,
         "PIPELINE_STEP_TIMEOUT_SECONDS": 2,
@@ -3293,8 +3293,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 336,
-      "distinct_fields": 187,
+      "total_reads": 337,
+      "distinct_fields": 188,
       "counts": {
         "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
@@ -3482,7 +3482,8 @@
         "STATE_API_TOKEN": 1,
         "SYMBOL_RATING_DROP_THRESHOLD_CYCLES": 1,
         "VALIDATION_HARNESS_OOS_GATE_ENABLED": 1,
-        "WATCH_RULES_FILE": 1
+        "WATCH_RULES_FILE": 1,
+        "WEEKLY_DIGEST_ENABLED": 1
       }
     },
     "form_c_getattr_dynamic": {
@@ -3565,12 +3566,12 @@
         },
         {
           "file": "runtime_flags_writer.py",
-          "line": 884,
+          "line": 968,
           "expr": "getattr(settings_module.settings, key, None)"
         },
         {
           "file": "runtime_flags_writer.py",
-          "line": 893,
+          "line": 977,
           "expr": "getattr(settings_module.settings, key, None)"
         },
         {

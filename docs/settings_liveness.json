@@ -126,14 +126,14 @@
     {
       "expr": "getattr(settings_module.settings, key, None)",
       "file": "runtime_flags_writer.py",
-      "line": 884,
+      "line": 968,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_module.settings, key, None)",
       "file": "runtime_flags_writer.py",
-      "line": 893,
+      "line": 977,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -498,15 +498,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 925,
+    "attr": 927,
     "factory_param": 4,
-    "getattr_const": 336,
+    "getattr_const": 337,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 267,
     "factory_param": 4,
-    "getattr_const": 187,
+    "getattr_const": 188,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2286,7 +2286,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "desktop/orchestrator_daemon.py:592",
+        "site": "desktop/orchestrator_daemon.py:656",
         "via": []
       }
     ],

@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `5bfe5b90fd4db3bbb3c0e881b3bc9943af495363`
+- Measured at commit: `bf33d347f4ae80b41db072c27566a59e4b599172`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -237,8 +237,8 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 827 | 264 |
-| (b) `getattr(settings, "KEY", default)` | 336 | 187 |
+| (a) `settings.KEY` | 829 | 264 |
+| (b) `getattr(settings, "KEY", default)` | 337 | 188 |
 | (c) `getattr(settings, <var>)` (dynamic) | 20 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
@@ -426,8 +426,8 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `execution/validation_owner.py:188` | `getattr(settings_obj, setting, None)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:580` | `getattr(settings, name)` |
-| `runtime_flags_writer.py:884` | `getattr(settings_module.settings, key, None)` |
-| `runtime_flags_writer.py:893` | `getattr(settings_module.settings, key, None)` |
+| `runtime_flags_writer.py:968` | `getattr(settings_module.settings, key, None)` |
+| `runtime_flags_writer.py:977` | `getattr(settings_module.settings, key, None)` |
 | `scripts/scoring_parity_diff.py:453` | `getattr(settings, key)` |
 | `scripts/step5_4_verify_cycle.py:167` | `getattr(settings, key, None)` |
 | `scripts/step5_4_verify_cycle.py:275` | `getattr(settings, name)` |
