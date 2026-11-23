@@ -311,16 +311,12 @@ def get_signal_registry() -> Dict[str, Any]:
     return {"registry": registry, "count": len(registry)}
 
 
-def _neutral_macro() -> MacroEconomicDTO:
-    """The same neutral macro default the advisory layer uses when no FRED."""
-    return MacroEconomicDTO(
-        yield_curve_10y_2y=0.50,
-        high_yield_oas=3.50,
-        inflation_rate=3.0,
-        nominal_10y=4.5,
-        vix_value=18.0,
-        sahm_rule_indicator=0.0,
-    )
+def _resolved_macro() -> MacroEconomicDTO:
+    """The macro DTO the advisory layer itself uses when a caller has none:
+    the real reading (``build_macro_dto(persist=False)``, briefly cached) or a
+    fail-closed ``data_unavailable`` DTO -- never invented RISK-ON values
+    (docs/known_issues/advisory_invented_macro_defaults_2026_11.md)."""
+    return engine.advisory._resolve_missing_macro_dto()
 
 
 def _bar_dto(symbol: str, bars: pd.DataFrame, price: float) -> MarketBarDTO:
@@ -418,7 +414,7 @@ def _module_breakdown(
 
     fund_raw = provider.get_fundamentals(symbol) or {}
     fund_dto = FundamentalDataDTO.from_raw_dict(symbol, fund_raw)
-    macro_dto = _neutral_macro()
+    macro_dto = _resolved_macro()
     bar_dto = _bar_dto(symbol, bars, current_price)
 
     # The row StrategyEngine.evaluate_security scores, built by the same
@@ -589,8 +585,12 @@ def get_symbol_signals(symbol: str) -> Dict[str, Any]:
     ``action`` + ``conviction`` come from the authoritative, dead-letter-safe
     ``engine.advisory.evaluate`` (it never raises). ``final_score`` +
     ``modules`` come from a direct ``SignalAggregator.aggregate`` (see
-    ``_module_breakdown``). No Robinhood/FRED dependency: ``position``/
-    ``snapshot`` are ``None`` and macro uses neutral defaults.
+    ``_module_breakdown``). No Robinhood dependency: ``position``/
+    ``snapshot`` are ``None``. ``macro_dto=None`` makes ``evaluate`` build the
+    real macro DTO read-only (``build_macro_dto(persist=False)``, briefly
+    cached); without FRED it fails closed (RECESSION regime: the action is
+    capped at HOLD, never a fresh BUY) instead of the old invented neutral
+    defaults. ``final_score``/``modules`` are scored with the same DTO.
     """
     symbol = symbol.upper()
     provider = get_provider()
