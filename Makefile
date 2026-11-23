@@ -15,6 +15,7 @@
 #                     pip-audit, ML leakage. GitHub Actions is no longer used, so this
 #                     (not a remote runner) is the pre-merge gate. Flags via ARGS, e.g.
 #                     make local-ci ARGS="--profile quick"   (see scripts/local_ci.py)
+#                     The pytest suites hold a machine-wide lock: concurrent runs queue.
 #
 # All targets assume Python 3.12 lives in .venv; run ./setup.sh first.
 # A git worktree under .claude/worktrees/<name>/ has no .venv of its own, so
