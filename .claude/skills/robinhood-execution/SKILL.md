@@ -233,6 +233,16 @@ overrides (the coordinator passes them verbatim):
   `preflight.json` has any run blocker, place nothing; otherwise place only its
   passed intents. Quotes, spread and price drift were already checked fresh by
   the preflight, and the market-open re-check below still applies.
+- **Burn-in rehearsal** (the coordinator says the cycle is a rehearsal; the
+  run's `cycle.json` and `preflight.json` say `rehearsal: true`; always
+  `review` mode). The daemon's `hmm_regime` risk-gate check blocked every
+  intent and nothing else did, so the cycle runs only to exercise the chain
+  for the burn-in. The preflight's `rehearsal_selected` intents take the place
+  of the passed ones: **preview each with `review_equity_order` at its
+  verdict's `qty` and `limit_price`, exactly as a passed intent, and never
+  call `place_equity_order`**. Their verdicts keep `passed: false` (and
+  `placeable: false`), so the order guard denies them anyway. Report them as
+  previewed rehearsal orders.
 - Place only on the **approval path**. Never ask in chat: an order that would
   need in-chat confirmation is skipped with the note
   `in_chat_confirmation_unavailable`. With trade approvals off, place nothing.

@@ -6,6 +6,7 @@
  * points there.
  */
 import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DataExplorer } from "./DataExplorer";
@@ -47,6 +48,14 @@ describe("DataExplorer screen (real mock API)", () => {
     renderScreen();
     const recs = await screen.findByTestId("recommended-stocks");
     expect(await within(recs).findByTestId("rec-row-NVDA")).toBeInTheDocument();
+  });
+
+  it("picking a recommended stock updates the Symbol box to that ticker (not just the panels)", async () => {
+    renderScreen();
+    await screen.findByText("Fundamentals · AAPL");
+    await userEvent.click(await screen.findByTestId("rec-btn-NVDA"));
+    expect(await screen.findByText("Fundamentals · NVDA")).toBeInTheDocument();
+    expect((screen.getByLabelText("Symbol") as HTMLInputElement).value).toBe("NVDA");
   });
 
   it("points to Settings for tracked-universe management (no inline control here)", async () => {

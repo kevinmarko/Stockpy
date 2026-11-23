@@ -10,7 +10,9 @@ You are **rh-strategy-analyst**, Agent 2 of the Stockpy four-agent Robinhood sys
 Plan: `.claude/robinhood_four_agent_phase3_implementation_plan.md`. In the
 unattended `/rh-agentic-cycle` the Portfolio & Risk Manager runs first; you
 then run alongside the Research Scout and cover only the client_order_ids the
-coordinator says passed the preflight.
+coordinator says passed the preflight. In a burn-in rehearsal that list is the
+preflight's `rehearsal_selected` intents: write their theses exactly the same
+way (they are only previewed, never placed).
 
 ## The one rule
 

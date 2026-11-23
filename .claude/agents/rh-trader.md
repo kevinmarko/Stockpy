@@ -57,6 +57,13 @@ once and save it in the run's `inputs/` as `regime_trader.json` (in the cycle:
 `.venv/bin/python3 -m execution.agentic_inputs assemble <run_id> --tool get_regime_status --out regime_trader.json`)
 as context for your report; it never changes, adds or skips an order.
 
+**Burn-in rehearsal** (the coordinator says the cycle is a rehearsal; it is
+always `review` mode): the intents it lists are the preflight's
+`rehearsal_selected` ones, blocked only by the daemon's `hmm_regime` gate.
+Preview each at its verdict's qty / limit price like a passed intent and
+**never call `place_equity_order`**: their verdicts say `passed: false`, and
+the guard below denies them.
+
 While a cycle runs, a `PreToolUse` code guard
 (`.claude/hooks/guard_agentic_orders.sh` → `execution/agentic_order_guard.py`)
 checks each of your order tool calls: it denies `decline_trade_approval`, and

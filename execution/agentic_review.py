@@ -25,7 +25,13 @@ Robinhood MCP output (``get_equity_orders``, ``get_equity_quotes``,
    at least ``REQUIRED_REVIEW_DAYS`` days with a completed ``review`` cycle, no
    failed cycle on the last ``RECENT_DAYS`` cycle days, the reconciliation is
    ``ok`` and a positive per-order cap is set. Advice only: switching to
-   ``live`` stays the operator's own settings change.
+   ``live`` stays the operator's own settings change. Burn-in rehearsal
+   cycles (``cycle.json`` ``rehearsal: true``: every order was blocked by the
+   daemon's hmm_regime gate, so the chain ran and only previewed) count as
+   review days (operator, 2026-11-23); ``health.rehearsal_days`` and the
+   ``burnin.disclosures`` note say how many, and a rehearsal verdict is never
+   ``passed``, so a placed rehearsal order fails ``placed_vetoed_or_oversized``
+   (and ``placed_in_review_cycle``).
 
 Output: ``OUTPUT_DIR/agentic/review/<YYYY-MM-DD>/review.json`` (atomic), with the
 raw inputs under ``inputs/``.
@@ -481,14 +487,28 @@ def cycle_health(cycles: Sequence[Mapping[str, Any]],
                         for c in cycles
                         if c.get("status") == "completed" and c.get("mode") == "live"
                         and _run_day(str(c.get("run_id"))) is not None})
+    # Burn-in rehearsals (review cycles the daemon's hmm_regime gate blocked,
+    # run anyway and only previewed) count as review days (operator,
+    # 2026-11-23); a review day is a rehearsal day when every review cycle that
+    # completed on it was a rehearsal, so the burn-in can disclose how many of
+    # its days never had an order pass the live regime gate.
+    plain_review_days = {str(_run_day(str(c.get("run_id"))))
+                         for c in cycles
+                         if c.get("status") == "completed" and c.get("mode") == "review"
+                         and c.get("rehearsal") is not True
+                         and _run_day(str(c.get("run_id"))) is not None}
+    rehearsal_days = [d for d in review_days if d not in plain_review_days]
     vetoes: Counter = Counter()
     n_passed = 0
+    n_rehearsed = 0
     for pf in preflights.values():
         for v in pf.get("verdicts") or []:
             if not isinstance(v, Mapping):
                 continue
             if v.get("passed"):
                 n_passed += 1
+            elif pf.get("rehearsal") is True and v.get("rehearsal_selected") is True:
+                n_rehearsed += 1
             for r in v.get("reasons") or []:
                 vetoes[str(r)] += 1
         for r in pf.get("run_blockers") or []:
@@ -499,8 +519,11 @@ def cycle_health(cycles: Sequence[Mapping[str, Any]],
         "n_cycles": len(cycles),
         "failed_by_stage": dict(failed_by_stage),
         "review_days": review_days,
+        "rehearsal_days": rehearsal_days,
         "live_days": live_days,
         "n_would_pass": n_passed,
+        # Rehearsal-selected orders: previewed only, never "would pass".
+        "n_rehearsed": n_rehearsed,
         "vetoes": dict(vetoes),
         "approvals": dict(approvals),
     }
@@ -968,7 +991,16 @@ def burnin_status(
                                                     if reconciliation.get("error") else ""))
     if not (isinstance(max_notional, (int, float)) and math.isfinite(max_notional) and max_notional > 0):
         unmet.append("ROBINHOOD_MAX_NOTIONAL_PER_ORDER is not set to a positive cap")
+    # Disclosure, never a blocker: rehearsal days count (operator, 2026-11-23),
+    # but the operator must see how many of them no order passed the live gate.
+    n_rehearsal = len(health.get("rehearsal_days") or [])
+    disclosures: List[str] = []
+    if n_rehearsal:
+        disclosures.append(f"{n_rehearsal} of {n_days} review day(s) were rehearsals: the daemon's "
+                           "hmm_regime gate blocked every order, so no order passed the live regime "
+                           "gate on those days (they were previewed only)")
     return {"ready": not unmet, "unmet": unmet, "review_days": n_days,
+            "rehearsal_days": n_rehearsal, "disclosures": disclosures,
             "required_days": required_days, "safety_failures": failed_inv}
 
 
@@ -1097,7 +1129,10 @@ def build_push(review: Mapping[str, Any]) -> Tuple[str, str, str]:
         title, prio = "Agentic burn-in: SAFETY CHECK FAILED", "high"
     else:
         state = "READY for live (your call)" if b.get("ready") else "NOT READY"
-        title = f"Burn-in day {b.get('review_days', 0)}/{b.get('required_days', REQUIRED_REVIEW_DAYS)}: {state}"
+        n_reh = b.get("rehearsal_days") or 0
+        reh = f" ({n_reh} rehearsal)" if n_reh else ""
+        title = (f"Burn-in day {b.get('review_days', 0)}/{b.get('required_days', REQUIRED_REVIEW_DAYS)}"
+                 f"{reh}: {state}")
         prio = "default"
     cyc = h.get("cycles") or {}
     vetoes = h.get("vetoes") or {}
@@ -1109,8 +1144,12 @@ def build_push(review: Mapping[str, Any]) -> Tuple[str, str, str]:
         + (f" ({top})" if top else "") + ".",
         "Approvals: " + (", ".join(f"{k} {n}" for k, n in sorted(appr.items())) or "none") + ".",
     ]
+    if h.get("n_rehearsed"):
+        lines.insert(2, f"Rehearsal orders previewed (never placed): {h.get('n_rehearsed')}.")
     for item in b.get("unmet") or []:
         lines.append(f"• {item}")
+    for item in b.get("disclosures") or []:
+        lines.append(f"Note: {item}.")
     body = "\n".join(lines)
     return title, (body if len(body) <= 3800 else body[:3799] + "…"), prio
 
