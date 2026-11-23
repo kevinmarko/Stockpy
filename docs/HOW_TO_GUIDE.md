@@ -1093,7 +1093,7 @@ overrides when macro conditions deteriorate.  These are applied per-symbol insid
 | Condition | Effect on advisory signal |
 |---|---|
 | `market_regime = RECESSION` or `CREDIT EVENT` | Hard gate: all BUY / STRONG BUY → HOLD |
-| `VIX > 30` OR `Sahm Rule ≥ 0.5` | Soft gate: composite score penalised by 25 pts |
+| `VIX > 30` OR `Sahm Rule ≥ 0.5` | Soft gate: composite score penalised by `ADVISORY_MACRO_SCORE_PENALTY` pts (default 10; always 25 when `HMM_REGIME_GATE_MODE=block`) |
 | Finance / Financial Services / Real Estate sector AND yield curve inverted (`< 0`) OR HY OAS > 6% | Sector veto: BUY → HOLD for structurally exposed sectors |
 
 When a gate fires, the advisory rationale explains the override (e.g. "Macro regime is
@@ -1646,7 +1646,7 @@ VIX=18.4, Sahm Rule=0.10, 10y-2y spread=+0.32.
 trades (payoff ratio 1.8:1; Kelly edge 0.45 — positive — edge exists).
 [C] Invalidation: score drop below 35 converts signal to RISK REDUCE; RSI rising
 above 35 (currently 22) voids the oversold entry; VIX > 30 or Sahm Rule ≥ 0.5
-applies a −25pt macro penalty; close below SMA-200 ($95.00) invalidates the
+applies the macro score penalty (−10pt by default); close below SMA-200 ($95.00) invalidates the
 uptrend filter.
 [D] Indicator notes: Aroon Trend: Aroon Oscillator chop-filtering for trend
 detection; Macd Momentum: MACD Bullish/Bearish crossover scoring; Timeseries

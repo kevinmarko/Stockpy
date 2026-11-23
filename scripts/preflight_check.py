@@ -452,6 +452,42 @@ def check_robinhood_execution_mode() -> CheckResult:
     )
 
 
+def check_bear_regime_size_down_disclosed() -> CheckResult:
+    """WARNING-ONLY: say that bear-regime BUYs reach the phone when going live.
+
+    ``HMM_REGIME_GATE_MODE="size_down"`` (default since 2026-11-23) lets BUYs
+    through a high HMM risk-off regime at reduced size instead of blocking
+    them, in the paper pipeline and the agentic preflight alike. With
+    ``ROBINHOOD_EXECUTION_MODE=live`` that means bear-regime BUYs are sent to
+    the operator's phone for approval. This is the operator's choice, so it
+    warns (discloses) rather than blocks. Any other combination passes quietly.
+    """
+    name = "bear_regime_size_down_disclosed"
+    try:
+        mode = _robinhood_mode()
+        gate_mode = str(getattr(settings, "HMM_REGIME_GATE_MODE", "block"))
+        floor = getattr(settings, "HMM_BEAR_MIN_SIZE_MULTIPLIER", None)
+    except Exception as exc:
+        return CheckResult(name, False, f"Check raised: {exc}")
+    if gate_mode == "size_down" and mode == "live":
+        try:
+            floor_txt = f"{float(floor):.2f}"
+        except (TypeError, ValueError):
+            floor_txt = "unset"
+        return CheckResult(
+            name, True,
+            "⚠️  HMM_REGIME_GATE_MODE=size_down with ROBINHOOD_EXECUTION_MODE=live — "
+            "BUYs in a bear (HMM risk-off) regime are sent to the phone at reduced "
+            f"size (regime multiplier floor {floor_txt}) instead of being blocked. "
+            "Set HMM_REGIME_GATE_MODE=block to restore the veto.",
+            warning=True,
+        )
+    return CheckResult(
+        name, True,
+        f"HMM_REGIME_GATE_MODE={gate_mode}, ROBINHOOD_EXECUTION_MODE={mode} — "
+        "no live bear-regime BUYs to disclose.",
+    )
+
 def check_robinhood_kill_switch_clear() -> CheckResult:
     """When Robinhood is live, verify the global kill switch is inactive.
 
@@ -2429,6 +2465,7 @@ ALL_CHECKS = [
     check_key_rotation_recent,
     check_advisory_only_active,
     check_robinhood_execution_mode,
+    check_bear_regime_size_down_disclosed,
     check_robinhood_kill_switch_clear,
     check_robinhood_queue_fresh,
     check_robinhood_session_present,

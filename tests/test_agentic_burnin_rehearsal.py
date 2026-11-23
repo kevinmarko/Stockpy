@@ -205,6 +205,13 @@ def p_queue(*intents, mode="review"):
 
 
 class TestPreflight:
+    @pytest.fixture(autouse=True)
+    def _pin_hmm_regime_gate_block_mode(self, monkeypatch):
+        # Rehearsal waives the REGIME_RISK_OFF veto, which exists only in
+        # HMM_REGIME_GATE_MODE=block (size_down drops it; 2026-11-23).
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
+
     def test_rehearsal_selected_never_passed_with_real_sizes(self):
         r = p_run(p_queue(blocked_intent("AAPL", ctx={"regime": "RISK ON"})))
         (v,) = r.verdicts

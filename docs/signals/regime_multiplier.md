@@ -77,6 +77,24 @@ The `confidence` field is repurposed as the Kelly scaling factor. Its value:
 - **0.30–0.99:** HMM partially agrees; position sizes scaled proportionally.
 - **< 0.30:** HMM strongly disagrees with RISK ON; rules-based regime may be downgraded.
 
+### Bear-regime size-down floor (operator, 2026-11-23)
+
+With `settings.HMM_REGIME_GATE_MODE == "size_down"` (the default) a finite multiplier is
+floored at `settings.HMM_BEAR_MIN_SIZE_MULTIPLIER` (default `0.25`):
+`confidence = max(floor, p)`. Before this, a bear reading such as risk-on `0.015` sized a
+new entry at ×0.015, which rounds to nothing, so the platform could not take any long
+in a bear market. Now a BUY that clears every other gate trades at a quarter of its
+normal size (or more, when `p` is above the floor). The explanation string says
+`(bear-regime size-down floor)` when the floor applied.
+
+- **NaN stays NaN** in both modes: no HMM reading still means no new entry (fail closed).
+- `signals/regime_multiplier.py::bear_sizing_multiplier(p, cfg)` is the one formula;
+  `engine/advisory.py` (the Robinhood queue's sizing) calls it too, and the paper
+  cold-start probe (`main_orchestrator._probe_weight_for_row`) reads this module's
+  `Regime_Multiplier` column, so all three sizing paths agree.
+- `HMM_REGIME_GATE_MODE=block` restores the raw probability (and the risk gate's
+  `hmm_regime` block, the −25 advisory penalty and the preflight `REGIME_RISK_OFF` veto).
+
 ---
 
 ## Calibrated measure (`HMM_REGIME_CALIBRATION_ENABLED`, default on since 2026-11-21)

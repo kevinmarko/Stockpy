@@ -75,3 +75,13 @@ coordinator's rule for this workstream); run `make local-ci` before merging.
 
 Set `PAPER_PIPELINE_SKIP_REGIME_GATES=false` (runtime flags store). Entry-rule flags, if the
 coordinator loosened them: cap=3, blackout=5, runup=0.1. `docs/RUNBOOK.md` §3.19.
+
+## Revision 2026-11-23: #1325's size-down governs probe sizing
+
+Operator decision (relayed from the A/B/C testing session): "#1325 size-down governs". After main's
+#1325 (`HMM_REGIME_GATE_MODE=size_down`, floor `HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25`) merged into this
+branch, the unscaled-probe part above was reverted: `_probe_weight_for_row` lost its `skip_regime`
+parameter and again scales by (and withholds on a ≤0/NaN) `Regime_Multiplier`, and the
+"regime-derated Kelly gets the probe" branch was removed. The skip still removes the `hmm_regime` /
+`macro_kill_switch` vetoes and uses the pre-macro action. The skip-off HMM-veto test pins
+`HMM_REGIME_GATE_MODE=block`, since size_down passes that check by itself.

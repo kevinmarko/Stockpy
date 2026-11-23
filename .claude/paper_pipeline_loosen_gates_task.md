@@ -5,7 +5,7 @@
 - [x] `pipeline/production_steps.py` (`StrategyEvalStep`): carry the column
 - [x] `evaluation_engine.py`: heat halt rewrites the pre-macro column too
 - [x] `settings.py` / `settings_keysets.py` / `shared/env_io.py`: `PAPER_PIPELINE_SKIP_REGIME_GATES`
-- [x] `main_orchestrator.py`: pre-macro BUYs, `risk_skip`, probe unscaled, regime-derated Kelly → probe, entry tags, missing-data / no-DTO fail-closed
+- [x] `main_orchestrator.py`: pre-macro BUYs, `risk_skip`, probe sized by the regime multiplier (#1325 size-down governs; unscaled probe reverted), entry tags, missing-data / no-DTO fail-closed
 - [x] Entry rules: 0 = off/unlimited confirmed (no default change)
 - [x] Tests: new `tests/test_paper_pipeline_regime_skip.py`; strategy engine, evaluation engine, AST pin; conftest baseline
 - [x] Regenerate `docs/settings_field_census.*`, `docs/settings_liveness.json`

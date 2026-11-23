@@ -672,6 +672,23 @@ class PreTradeRiskGate:
             threshold = float(self.hmm_risk_off_block_threshold)
 
         if risk_off > threshold:
+            # Bear-regime size-down (operator, 2026-11-23): in "size_down"
+            # mode a high risk-off reading no longer vetoes the order; the
+            # regime sizing multiplier (signals/regime_multiplier.py::
+            # bear_sizing_multiplier, floored at HMM_BEAR_MIN_SIZE_MULTIPLIER)
+            # already made it smaller. The check stays in the result list
+            # so the audit trail shows the reading. "block" mode is unchanged.
+            if getattr(settings, "HMM_REGIME_GATE_MODE", "block") == "size_down":
+                floor = getattr(settings, "HMM_BEAR_MIN_SIZE_MULTIPLIER", float("nan"))
+                try:
+                    floor_txt = f"{float(floor):.2f}"
+                except (TypeError, ValueError):
+                    floor_txt = "unset"
+                return RiskCheckResult(
+                    name, True,
+                    f"size-down mode: HMM risk-off={risk_off:.3f} > {threshold:.2f} — "
+                    f"sized by regime multiplier (floor {floor_txt})",
+                )
             return RiskCheckResult(
                 name, False,
                 f"HMM risk-off={risk_off:.3f} > block threshold {threshold:.2f}",

@@ -889,7 +889,7 @@ def _fill_cash_delta(intent: Any, result: Any, prices: Dict[str, float]) -> floa
     return freed if math.isfinite(freed) else 0.0
 
 
-def _probe_weight_for_row(row: Any, base_weight: float, skip_regime: bool = False) -> tuple:
+def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
     """Paper probe weight for one zero-Kelly BUY row, or 0.0 + a reason.
 
     The probe stands in for a Kelly Target that is zero because Kelly has not
@@ -906,9 +906,11 @@ def _probe_weight_for_row(row: Any, base_weight: float, skip_regime: bool = Fals
         not "Kelly has not scaled in yet", the only zero the probe stands in
         for (``vol_unmeasured``). New entries only: exits never read Kelly.
     It is scaled by the regime multiplier, like a real Kelly weight would be.
-    ``skip_regime`` (PAPER_PIPELINE_SKIP_REGIME_GATES): the regime multiplier
-    neither withholds nor scales the probe (the paper ledger skips the regime
-    vetoes); every other withhold above still applies.
+    That holds with PAPER_PIPELINE_SKIP_REGIME_GATES on too (operator,
+    2026-11-23: "#1325 size-down governs"): the skip removes the regime
+    *vetoes* from the paper risk gate, while the row's ``Regime_Multiplier``
+    (``signals/regime_multiplier.py::bear_sizing_multiplier``, floored at
+    HMM_BEAR_MIN_SIZE_MULTIPLIER in ``size_down`` mode) still sizes the probe.
     Returns ``(weight, reason)``; reason is None when the probe applies.
     """
     def _num(key: str) -> float:
@@ -924,7 +926,7 @@ def _probe_weight_for_row(row: Any, base_weight: float, skip_regime: bool = Fals
     if safe_asset and dm_signal == safe_asset and str(row.get("Symbol", "")).upper() in risky:
         return 0.0, "dual_momentum_safe_asset"
     regime = _num("Regime_Multiplier")
-    if not skip_regime and not (regime > 0):  # False for NaN too
+    if not (regime > 0):  # False for NaN too
         return 0.0, "regime_multiplier_not_positive"
     meta = _num("Meta_Label_Composite")
     if not (meta > 0):
@@ -932,8 +934,6 @@ def _probe_weight_for_row(row: Any, base_weight: float, skip_regime: bool = Fals
     vol = _num("GARCH_Vol")
     if not (math.isfinite(vol) and vol > 0):
         return 0.0, "vol_unmeasured"
-    if skip_regime:
-        return base_weight, None
     return base_weight * min(regime, 1.0), None
 
 
@@ -1676,22 +1676,14 @@ async def _execute_broker_orders(
             # closed pipeline trades Kelly scales every target to 0, and after
             # the cold start a measured zero edge does the same -- either way
             # the pipeline would stop collecting the closed trades Kelly
-            # needs. A positive Kelly Target always wins.
-            # With the regime gates skipped, a BUY the regime multiplier sized
-            # below the probe (but above 0) also gets the probe: on paper the
-            # regime no longer derates the floor.
-            regime_derated = False
-            if regime_skip_on and 0 < kelly < probe_weight:
-                try:
-                    _rm = float(row.get("Regime_Multiplier"))
-                except (TypeError, ValueError):
-                    _rm = float("nan")
-                regime_derated = not (_rm >= 1.0)
+            # needs. A positive Kelly Target always wins. The probe is sized by
+            # the row's regime multiplier even with the regime gates skipped
+            # (#1325's bear size-down governs paper sizing).
             if (
-                "BUY" in signal and (kelly <= 0 or regime_derated)
+                "BUY" in signal and kelly <= 0
                 and probe_weight > 0 and symbol not in open_symbols
             ):
-                w, why = _probe_weight_for_row(row, probe_weight, skip_regime=regime_skip_on)
+                w, why = _probe_weight_for_row(row, probe_weight)
                 if why is None and w > probe_gross_left:
                     w, why = 0.0, "gross_cap"
                 if why is None and w > 0:

@@ -9,7 +9,8 @@ Covers:
     regime checks: a kill-switch-held BUY and an HMM-blocked BUY trade on paper
     with the skip on, never with it off, and never when the macro data is
     unavailable (missing-data fail-closed is not a regime veto);
-  * the probe is unscaled by the regime multiplier with the skip on;
+  * the probe stays sized by the row's regime multiplier with the skip on
+    (operator 2026-11-23: #1325's bear size-down governs paper sizing);
   * entry snapshots are tagged ``regime_gates_skipped``;
   * ``final_df`` (what the advisory path, the snapshot and the Robinhood queue
     read) is never mutated, the queue builder's output does not depend on the
@@ -145,21 +146,33 @@ def test_paper_action_signal(action, pre, use, expected):
     assert main_orchestrator._paper_action_signal(row, use) == expected
 
 
-@pytest.mark.parametrize("regime", [0.0, float("nan"), None, 0.0145, 0.5, 1.0])
-def test_probe_unscaled_by_regime_when_skipped(regime):
+def test_probe_honors_bear_size_down_floor(monkeypatch):
+    # #1325 size-down governs: a deep-bear HMM reading sizes the probe at the
+    # HMM_BEAR_MIN_SIZE_MULTIPLIER floor, never at full weight.
+    from signals.regime_multiplier import bear_sizing_multiplier
+    monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "size_down", raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.25, raising=False)
+    row = {"Regime_Multiplier": bear_sizing_multiplier(0.0145), "Meta_Label_Composite": 1.0,
+           "GARCH_Vol": 0.25, "DualMomentum_Signal": "disabled"}
+    w, why = main_orchestrator._probe_weight_for_row(row, 0.01)
+    assert why is None and w == pytest.approx(0.0025)
+
+
+@pytest.mark.parametrize("regime", [0.0, float("nan"), None])
+def test_probe_withheld_on_unmeasured_or_zero_regime(regime):
     row = {"Regime_Multiplier": regime, "Meta_Label_Composite": 1.0, "GARCH_Vol": 0.25,
            "DualMomentum_Signal": "disabled"}
-    assert main_orchestrator._probe_weight_for_row(row, 0.01, skip_regime=True) == (0.01, None)
+    assert main_orchestrator._probe_weight_for_row(row, 0.01) == (0.0, "regime_multiplier_not_positive")
 
 
 @pytest.mark.parametrize("col,val,reason", [
     ("GARCH_Vol", float("nan"), "vol_unmeasured"),
     ("Meta_Label_Composite", 0.0, "meta_label_not_positive"),
 ])
-def test_probe_keeps_non_regime_withholds_when_skipped(col, val, reason):
+def test_probe_keeps_non_regime_withholds(col, val, reason):
     row = {"Regime_Multiplier": 1.0, "Meta_Label_Composite": 1.0, "GARCH_Vol": 0.25,
            "DualMomentum_Signal": "disabled", col: val}
-    assert main_orchestrator._probe_weight_for_row(row, 0.01, skip_regime=True) == (0.0, reason)
+    assert main_orchestrator._probe_weight_for_row(row, 0.01) == (0.0, reason)
 
 
 def test_probe_still_regime_scaled_when_not_skipped():
@@ -196,6 +209,7 @@ def test_real_macro_check_blocks_a_buy_with_skip_off_not_on(monkeypatch, tmp_pat
     assert [r.check_name for r in gate.results[0] if not r.passed] == ["macro_kill_switch"]
 
     monkeypatch.undo()
+    monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     broker, _ = _run(monkeypatch, df, macro=macro, skip_on=True, tmp_path=tmp_path)
     assert [o.symbol for o in broker.submitted] == ["AGNC"]
 
@@ -204,11 +218,15 @@ def test_real_hmm_check_blocks_a_buy_with_skip_off_not_on(monkeypatch, tmp_path)
     macro = _macro(vix=15.0, hmm_on=0.05)  # HMM risk-off 0.95 > 0.7, no kill switch
     assert macro.killSwitch is False
     df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Kelly Target": 0.02, "Price": 10.0}])
+    # block mode: in size_down (the default since #1325) the HMM check passes
+    # on its own, so pin block to prove the skip is what lets the BUY through.
+    monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     broker, gate = _run(monkeypatch, df, macro=macro, skip_on=False, tmp_path=tmp_path)
     assert broker.submitted == []
     assert [r.check_name for r in gate.results[0] if not r.passed] == ["hmm_regime"]
 
     monkeypatch.undo()
+    monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     broker, _ = _run(monkeypatch, df, macro=macro, skip_on=True, tmp_path=tmp_path)
     assert [o.symbol for o in broker.submitted] == ["AGNC"]
 
@@ -277,45 +295,32 @@ def test_unmeasured_hmm_probability_is_recorded_as_none(monkeypatch, tmp_path):
 # probe with the skip on
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("regime", [0.0145, 0.0, float("nan")])
-def test_probe_is_unscaled_with_skip_on(monkeypatch, tmp_path, regime):
+@pytest.mark.parametrize("skip_on", [True, False])
+@pytest.mark.parametrize("regime", [0.25, 0.0])
+def test_probe_withheld_or_scaled_by_regime_either_way(monkeypatch, tmp_path, regime, skip_on):
     _probe_on(monkeypatch, weight=0.01, closed=31)
     df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0, "Regime_Multiplier": regime}])
-    broker, _ = _run(monkeypatch, df, macro=_macro(), skip_on=True, tmp_path=tmp_path)
-    assert [(o.symbol, o.qty) for o in broker.submitted] == [("AGNC", pytest.approx(100.0))]
-
-
-@pytest.mark.parametrize("regime", [0.0145, 0.0])
-def test_probe_withheld_or_scaled_by_regime_with_skip_off(monkeypatch, tmp_path, regime):
-    _probe_on(monkeypatch, weight=0.01, closed=31)
-    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0, "Regime_Multiplier": regime}])
-    broker, _ = _run(monkeypatch, df, macro=_macro(), skip_on=False, tmp_path=tmp_path)
+    broker, _ = _run(monkeypatch, df, macro=_macro(), skip_on=skip_on, tmp_path=tmp_path)
     if regime == 0.0:
         assert broker.submitted == []
     else:
         assert broker.submitted[0].qty == pytest.approx(100.0 * regime)
 
 
-def test_regime_derated_kelly_below_probe_gets_the_probe(monkeypatch, tmp_path):
+def test_regime_derated_positive_kelly_stands_with_skip_on(monkeypatch, tmp_path):
+    # A positive Kelly the regime multiplier derated is not replaced by the
+    # probe: the size-down sizing governs.
     _probe_on(monkeypatch, weight=0.01, closed=31)
-    df = _probe_df([
-        # Kelly 0.0002 only because the regime multiplier derated it.
-        {"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0,
-         "Kelly Target": 0.0002, "Regime_Multiplier": 0.0145},
-        # Same tiny Kelly with no regime derate: Kelly's own number stands.
-        {"Symbol": "XOM", "Action Signal": "BUY", "Price": 10.0,
-         "Kelly Target": 0.0002, "Regime_Multiplier": 1.0},
-    ])
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0,
+                     "Kelly Target": 0.0025, "Regime_Multiplier": 0.25}])
     broker, _ = _run(monkeypatch, df, macro=_macro(), skip_on=True, tmp_path=tmp_path)
-    assert [(o.symbol, o.qty) for o in broker.submitted] == [
-        ("AGNC", pytest.approx(100.0)), ("XOM", pytest.approx(2.0)),
-    ]
+    assert [(o.symbol, o.qty) for o in broker.submitted] == [("AGNC", pytest.approx(25.0))]
 
 
 def test_probe_vol_unmeasured_still_withheld_with_skip_on(monkeypatch, tmp_path):
     _probe_on(monkeypatch, weight=0.01, closed=31)
     df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0,
-                     "Regime_Multiplier": 0.0145, "GARCH_Vol": float("nan")}])
+                     "Regime_Multiplier": 0.25, "GARCH_Vol": float("nan")}])
     broker, _ = _run(monkeypatch, df, macro=_macro(), skip_on=True, tmp_path=tmp_path)
     assert broker.submitted == []
 
