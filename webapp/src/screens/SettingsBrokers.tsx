@@ -22,6 +22,7 @@ export function SettingsBrokers() {
   const {
     data: brokerageData,
     loading: brokerageLoading,
+    refreshing: brokerageRefreshing,
     error: brokerageError,
     status: brokerageHttpStatus,
     reload: reloadBrokerage,
@@ -41,6 +42,7 @@ export function SettingsBrokers() {
       <BrokerageSection
         data={brokerageData}
         loading={brokerageLoading}
+        refreshing={brokerageRefreshing}
         error={brokerageError}
         httpStatus={brokerageHttpStatus}
         reload={reloadBrokerage}
@@ -76,12 +78,15 @@ export function SettingsBrokers() {
 function BrokerageSection({
   data,
   loading,
+  refreshing,
   error,
   httpStatus: status,
   reload,
 }: {
   data: BrokerageStatus | null;
   loading: boolean;
+  /** useApi's `refreshing`: a reload of the same request is in flight. */
+  refreshing: boolean;
   error: string | null;
   httpStatus: number | null;
   reload: () => void;
@@ -120,11 +125,11 @@ function BrokerageSection({
       title="Brokerage"
       sub="Connect Robinhood for read-only portfolio snapshots, or disconnect to clear the stored credentials."
     >
-      {loading && <Loading lines={2} />}
+      {loading && !refreshing && <Loading lines={2} />}
       {!loading && error && (
         <ErrorState message={error} status={status} onRetry={reload} />
       )}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         <div className="list">
           {data.connected && (
             <div className="row">

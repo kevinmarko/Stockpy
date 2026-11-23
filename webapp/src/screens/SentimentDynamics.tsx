@@ -323,6 +323,9 @@ function SentimentVixChart({ symbol }: { symbol: string }) {
   }, [vix.data, sentimentHist.data]);
 
   const loading = vix.loading || sentimentHist.loading;
+  // A refresh only when every in-flight fetch is a refresh of its own current data.
+  const refreshing =
+    loading && (vix.refreshing || !vix.loading) && (sentimentHist.refreshing || !sentimentHist.loading);
   const error = vix.error || sentimentHist.error;
 
   return (
@@ -337,7 +340,7 @@ function SentimentVixChart({ symbol }: { symbol: string }) {
         </p>
       </div>
       <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto", display: "flex", flexDirection: "column" }}>
-      {loading && <Loading lines={4} />}
+      {loading && !refreshing && <Loading lines={4} />}
       {!loading && error && (
         <ErrorState
           message={error}
@@ -348,12 +351,12 @@ function SentimentVixChart({ symbol }: { symbol: string }) {
           }}
         />
       )}
-      {!loading && !error && chartData.length === 0 && (
+      {(!loading || refreshing) && !error && chartData.length === 0 && (
         <div className="empty" style={{ padding: "var(--s-5)" }} data-testid="sentiment-vix-empty">
           No VIX or sentiment history archived yet.
         </div>
       )}
-      {!loading && !error && chartData.length > 0 && (
+      {(!loading || refreshing) && !error && chartData.length > 0 && (
         <>
           {alignedDays < _MIN_ALIGNED_DAYS && (
             <Notice
@@ -444,7 +447,7 @@ function SentimentVixChart({ symbol }: { symbol: string }) {
 export function SentimentDynamics() {
   const nav = useNavigate();
   const [symbol, setSymbol] = useState("AAPL");
-  const { data, loading, error, status, reload } = useApi<SentimentDynamicsData>(
+  const { data, loading, refreshing, error, status, reload } = useApi<SentimentDynamicsData>(
     () => api.getSentimentDynamics(symbol),
     [symbol]
   );
@@ -490,21 +493,21 @@ export function SentimentDynamics() {
 
       <SymbolInput initial={symbol} onSubmit={setSymbol} pending={loading} />
 
-      {!loading && !error && data && <EarningsCatalystBanner c={data.earnings_catalyst} />}
+      {(!loading || refreshing) && !error && data && <EarningsCatalystBanner c={data.earnings_catalyst} />}
 
       <div style={{ marginTop: "var(--s-4)" }}>
         <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>
           <div key="breakdown">
-            {loading && <Loading lines={3} />}
+            {loading && !refreshing && <Loading lines={3} />}
             {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-            {!loading && !error && data && <Breakdown d={data} />}
+            {(!loading || refreshing) && !error && data && <Breakdown d={data} />}
           </div>
           <div key="chart">
             <SentimentVixChart symbol={symbol} />
           </div>
           <div key="headlines">
-            {loading && <Loading lines={3} />}
-            {!loading && !error && data && (
+            {loading && !refreshing && <Loading lines={3} />}
+            {(!loading || refreshing) && !error && data && (
               <HeadlineFeed headlines={data.headlines} providerUsed={data.provider_used} sourceBreakdown={data.source_breakdown} />
             )}
           </div>

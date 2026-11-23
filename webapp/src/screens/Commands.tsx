@@ -45,7 +45,7 @@ function saveFavoriteCommands(favs: string[]) {
 }
 
 export function Commands() {
-  const { data, loading, error, status, stale, cachedAt, reload } =
+  const { data, loading, refreshing, error, status, stale, cachedAt, reload } =
     useApi<CommandManifest>(() => api.getCommands(), []);
 
   const strategyRegistry = data?.strategy_registry ?? [];
@@ -137,10 +137,10 @@ export function Commands() {
 
       {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
 
-      {loading && <Loading lines={3} />}
+      {loading && !refreshing && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
 
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         data.commands.length === 0 ? (
           <EmptyState
             title="No commands available yet"

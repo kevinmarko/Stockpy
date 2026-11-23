@@ -311,7 +311,7 @@ function DisagreementRowView({ row }: { row: AiDisagreementRow }) {
 }
 
 function AiDisagreementSection() {
-  const { data, loading, error, status, reload } = useApi<AiDisagreementsResponse>(
+  const { data, loading, refreshing, error, status, reload } = useApi<AiDisagreementsResponse>(
     () => api.getAiDisagreements(),
     []
   );
@@ -328,9 +328,9 @@ function AiDisagreementSection() {
         cached results in <code>output/llm_commentary_cache.json</code>.
       </p>
 
-      {loading && <Loading lines={3} />}
+      {loading && !refreshing && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         data.rows.length === 0 ? (
           <div className="empty" style={{ padding: "var(--s-5)" }}>
             {data.reason ?? "No cached Claude/Gemini verdicts yet."}
@@ -369,7 +369,7 @@ function AiDisagreementSection() {
 }
 
 function GravityAuditSection() {
-  const { data, loading, error, status, reload } = useApi<GravityAuditStatus>(
+  const { data, loading, refreshing, error, status, reload } = useApi<GravityAuditStatus>(
     () => api.getGravityAuditStatus(),
     []
   );
@@ -385,9 +385,9 @@ function GravityAuditSection() {
       </div>
 
       <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>
-      {loading && <Loading lines={3} />}
+      {loading && !refreshing && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         <>
           <div className="card card-pad" style={{ marginBottom: "var(--s-3)", background: theme.surface2 }}>
             <div
@@ -479,7 +479,7 @@ function GravityAuditSection() {
  */
 export function StrategyHealth({ embedded = false }: { embedded?: boolean } = {}) {
   const nav = useNavigate();
-  const { data, loading, error, status, reload } = useApi<StrategyHealthRow[]>(
+  const { data, loading, refreshing, error, status, reload } = useApi<StrategyHealthRow[]>(
     () => api.getStrategyHealth(),
     []
   );
@@ -552,9 +552,9 @@ export function StrategyHealth({ embedded = false }: { embedded?: boolean } = {}
 
       <TabGuide tabKey="strategy-health" />
 
-      {loading && <Loading lines={4} />}
+      {loading && !refreshing && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         data.length === 0 ? (
           <div className="empty" style={{ padding: "var(--s-7-5)" }}>
             No pilots in the catalog yet.

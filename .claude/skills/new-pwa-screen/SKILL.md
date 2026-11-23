@@ -41,6 +41,12 @@ those PRs before they were caught.
    Only reach for `usePoll` if the screen's data genuinely changes without a
    user action (most screens don't — don't poll a status that only changes
    once a day).
+   Gate content on `(!loading || refreshing) && !error && data` and the
+   skeleton on `loading && !refreshing` (`useApi().refreshing`), never on
+   `!loading && ... && data`: that unmounts the whole screen on every
+   reload/poll tick. `refreshing` is false on a deps change, so a switch to a
+   new symbol still hides the old one's data (see
+   `docs/architecture/webapp-and-gui.md`, "Refetch without blanking").
 
 5. **`webapp/src/App.tsx`** — add the `<Route>`. Then decide nav placement
    (see below) — do not skip this: a route with no way to reach it is a

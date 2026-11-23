@@ -193,7 +193,7 @@ function ModelCard({
 
 export function Models() {
   const nav = useNavigate();
-  const { data, loading, error, status, reload } = useApi<ModelRow[]>(
+  const { data, loading, refreshing, error, status, reload } = useApi<ModelRow[]>(
     () => api.getModels(),
     []
   );
@@ -411,9 +411,9 @@ export function Models() {
           </Notice>
         )}
 
-        {loading && <Loading lines={3} />}
+        {loading && !refreshing && <Loading lines={3} />}
         {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-        {!loading && !error && data && (
+        {(!loading || refreshing) && !error && data && (
           data.length === 0 ? (
             <div className="empty" style={{ padding: "var(--s-7-5)" }}>
               No model registry available yet.

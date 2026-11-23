@@ -34,7 +34,7 @@ import { TabGuide } from "../components/TabGuide";
  */
 export function StrategyReportCard({ embedded = false }: { embedded?: boolean } = {}) {
   const navigate = useNavigate();
-  const { data, loading, error, status, reload } = useApi<StrategyReportCardSnapshot>(
+  const { data, loading, refreshing, error, status, reload } = useApi<StrategyReportCardSnapshot>(
     () => api.getStrategyReportCard(),
     []
   );
@@ -69,9 +69,9 @@ export function StrategyReportCard({ embedded = false }: { embedded?: boolean } 
 
       <ForwardTestPanel />
 
-      {loading && <Loading lines={4} />}
+      {loading && !refreshing && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         data.length === 0 ? (
           <div className="empty" style={{ padding: "var(--s-7-5)" }}>
             No strategies to report on yet.
@@ -281,7 +281,7 @@ function fmtQty(x: number | null): string {
  * "—" with its reason, never a 0.
  */
 function ForwardTestPanel() {
-  const { data, loading, error, status, reload } = useApi<ForwardTestSnapshot>(
+  const { data, loading, refreshing, error, status, reload } = useApi<ForwardTestSnapshot>(
     () => api.getStrategyForwardTests(),
     []
   );
@@ -306,9 +306,9 @@ function ForwardTestPanel() {
           ?
         </InfoTip>
       </div>
-      {loading && <Loading lines={3} />}
+      {loading && !refreshing && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && <ForwardTestBody data={data} />}
+      {(!loading || refreshing) && !error && data && <ForwardTestBody data={data} />}
     </section>
   );
 }

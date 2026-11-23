@@ -28,20 +28,20 @@ import {
 const noop = () => {};
 
 export function ok<T>(data: T): AsyncState<T> {
-  return { data, loading: false, error: null, status: null, stale: false, cachedAt: null, reload: noop };
+  return { data, loading: false, error: null, status: null, stale: false, cachedAt: null, refreshing: false, reload: noop };
 }
 
 export function failed<T>(error: string, status: number | null = 500): AsyncState<T> {
-  return { data: null, loading: false, error, status, stale: false, cachedAt: null, reload: noop };
+  return { data: null, loading: false, error, status, stale: false, cachedAt: null, refreshing: false, reload: noop };
 }
 
 export function loading<T>(): AsyncState<T> {
-  return { data: null, loading: true, error: null, status: null, stale: false, cachedAt: null, reload: noop };
+  return { data: null, loading: true, error: null, status: null, stale: false, cachedAt: null, refreshing: false, reload: noop };
 }
 
 /** Served from the offline cache: real-looking data that is NOT live. */
 export function cached<T>(data: T): AsyncState<T> {
-  return { data, loading: false, error: null, status: null, stale: true, cachedAt: "2026-11-17T10:00:00Z", reload: noop };
+  return { data, loading: false, error: null, status: null, stale: true, cachedAt: "2026-11-17T10:00:00Z", refreshing: false, reload: noop };
 }
 
 const isoAgo = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();

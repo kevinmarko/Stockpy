@@ -524,7 +524,7 @@ function AttributionBody({ data }: { data: PortfolioAttributionT }) {
 
 export function Attribution() {
   const nav = useNavigate();
-  const { data, loading, error, status, stale, cachedAt, reload } =
+  const { data, loading, refreshing, error, status, stale, cachedAt, reload } =
     useApi<PortfolioAttributionT>(() => api.getPortfolioAttribution(), []);
   const back = () => (window.history.length > 1 ? nav(-1) : nav("/"));
 
@@ -552,9 +552,9 @@ export function Attribution() {
 
       <TabGuide tabKey="attribution" />
 
-      {loading && <Loading lines={3} />}
+      {loading && !refreshing && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         <>
           {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
           <AttributionBody data={data} />

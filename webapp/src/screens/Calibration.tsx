@@ -408,11 +408,11 @@ function MfeMaeSection({ mfeMae }: { mfeMae: CalibrationSummary["mfe_mae"] }) {
 // ---------------------------------------------------------------------------
 
 function EdgeByStrategySection() {
-  const { data, loading, error, status, reload } = useApi<EdgeByStrategy>(
+  const { data, loading, refreshing, error, status, reload } = useApi<EdgeByStrategy>(
     () => api.getEdgeByStrategy(),
     []
   );
-  if (loading) return <Loading lines={2} />;
+  if (loading && !refreshing) return <Loading lines={2} />;
   if (error) return <ErrorState message={error} status={status} onRetry={reload} />;
   if (!data || data.rows.length === 0) {
     return (
@@ -593,7 +593,7 @@ export function Calibration({ embedded = false }: { embedded?: boolean } = {}) {
   const nav = useNavigate();
   const [horizon, setHorizon] = useState(30);
   const [showEdge, setShowEdge] = useState(false);
-  const { data, loading, error, status, reload } = useApi<CalibrationSummary>(
+  const { data, loading, refreshing, error, status, reload } = useApi<CalibrationSummary>(
     () => api.getCalibrationSummary(horizon),
     [horizon]
   );
@@ -632,10 +632,10 @@ export function Calibration({ embedded = false }: { embedded?: boolean } = {}) {
 
       <TabGuide tabKey="calibration" />
 
-      {loading && <Loading lines={4} />}
+      {loading && !refreshing && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
 
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         <>
           <SectionHead
             title="Conviction calibration"

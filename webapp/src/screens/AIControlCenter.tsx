@@ -34,7 +34,7 @@ export function AIControlCenter() {
   const nav = useNavigate();
   const back = () => (window.history.length > 1 ? nav(-1) : nav("/settings"));
 
-  const { data, loading, error, status, stale, cachedAt, reload } = useApi<LlmStatus>(
+  const { data, loading, refreshing, error, status, stale, cachedAt, reload } = useApi<LlmStatus>(
     () => api.getLlmStatus(),
     []
   );
@@ -67,9 +67,9 @@ export function AIControlCenter() {
 
       <TabGuide tabKey="settings-ai" />
 
-      {loading && <Loading lines={5} />}
+      {loading && !refreshing && <Loading lines={5} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         <>
           {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
           <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>

@@ -163,7 +163,7 @@ function Breakdown({ d }: { d: SignalBreakdownData }) {
  * this batch").
  */
 function GlobalImportancePanel() {
-  const { data, loading, error, status, reload } = useApi<SignalImportance>(async () => {
+  const { data, loading, refreshing, error, status, reload } = useApi<SignalImportance>(async () => {
     const universe = await api.getUniverse();
     const symbols = universe.symbols.map((s) => s.symbol);
     if (symbols.length === 0) {
@@ -187,14 +187,14 @@ function GlobalImportancePanel() {
         </p>
       </div>
       <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>
-      {loading && <Loading lines={3} />}
+      {loading && !refreshing && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && data.rows.length === 0 && (
+      {(!loading || refreshing) && !error && data && data.rows.length === 0 && (
         <div className="empty" style={{ padding: "var(--s-5)" }}>
           No tracked symbols yet — run the pipeline, then reload.
         </div>
       )}
-      {!loading && !error && data && data.rows.length > 0 && (
+      {(!loading || refreshing) && !error && data && data.rows.length > 0 && (
         <>
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-2)" }}>
             {data.rows.map((r) => (
@@ -272,7 +272,7 @@ export function SignalBreakdown() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const { data, loading, error, status, reload } = useApi<SignalBreakdownData>(
+  const { data, loading, refreshing, error, status, reload } = useApi<SignalBreakdownData>(
     () => api.getSignalBreakdown(symbol),
     [symbol]
   );
@@ -302,9 +302,9 @@ export function SignalBreakdown() {
 
       <SymbolInput initial={symbol} onSubmit={setSymbol} pending={loading} />
 
-      {loading && <Loading lines={3} />}
+      {loading && !refreshing && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         <div style={{ flex: 1, minHeight: 0 }}>
           <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>
             <div key="breakdown">

@@ -192,6 +192,19 @@ A `NetworkFirst` runtime caching rule is configured for API `GET` requests (excl
 
 **Live client request handling (`webapp/src/api/client.ts`, 2026-11).** Identical plain GETs already in flight share one request (`inflightGets`; the entry is dropped when it settles, so it is never a cache), so widgets that mount together and each call `api.getPortfolio()` send one request. Each successful GET's offline copy (`api/offlineCache.ts`) is rewritten at most once per `CACHE_WRITE_MIN_INTERVAL_MS` (15 s) per path (`writeCacheEntryThrottled`; Console's 1.5 s status poll used to re-serialize every tick); when storage is full the oldest half of the cache's entries is evicted and the write retried once, instead of the cache silently freezing.
 
+### Refetch without blanking: `useApi().refreshing` (2026-11)
+`hooks/useApi.ts` sets `loading=true` on every fetch, including a `reload()` or `useAutoPoll` tick, while `data` still holds the last good response. Screens that rendered content under `!loading && !error && data` therefore unmounted it for every refresh (nothing replaced it, or a skeleton did) and remounted fresh DOM: focus, scroll and half-typed input were lost on every poll tick, and tests that held a node across a reload flaked ("non-labellable", 2026-11-21).
+
+`useApi` now also returns **`refreshing`**: true only while a fetch is in flight **and** the current `data` came from the same request (its `deps` compare element-wise equal with `Object.is`). A change of `deps` (a different symbol, id or horizon) is not a refresh, so the previous entity's data is never shown under the new one (CONSTRAINT #4). A deps array element rebuilt every render (an object literal) never compares equal, so it degrades to the old behavior. The screen pattern is:
+
+```tsx
+{loading && !refreshing && <Loading />}
+{!loading && error && <ErrorState ... />}
+{(!loading || refreshing) && !error && data && <Content />}
+```
+
+Applied to every screen that used the old gate: AIControlCenter, Attribution, Calibration (incl. `EdgeByStrategySection`'s early return), Commands, DataExplorer (bars, fundamentals, macro), ForecastViewer (summary, `view`), Models, PipelineDashboard (dead-letter queue), PromptRegistry, ReportLibrary, SectorSelection, SentimentDynamics (the VIX chart combines two hooks: a refresh only when both are), SettingsBrokers (passed to `BrokerageSection` as a prop), SignalBreakdown, StrategyHealth, StrategyReportCard. StrategyMatrix uses `!error && data` (deps `[]`, so equivalent). Tests: `hooks/useApi.test.tsx` (refresh vs deps change vs hard error), `screens/DataExplorer.refetch.test.tsx` (a poll tick keeps the table mounted; a symbol switch hides the old symbol's values), `screens/StrategyMatrix.test.tsx`. Walkthrough: `.claude/webapp_refetch_blanking_walkthrough.md`.
+
 ### Unavailable values on trading screens (2026-11)
 These endpoints and screens return or show a gap as a gap (CONSTRAINT #4). Each has a mock fixture for the null case and a test.
 - **`GET /data/ladder/{symbol}`** (`api/data_api.py::get_order_book_ladder`): with no usable quote, it returns `current_price: null`, empty `bids`/`asks` and a `reason`. It no longer builds levels around a fixed 450 (SPY) / 150 placeholder. `ActiveTraderLadder` takes the live tick, then the ladder quote, then the caller's `currentPrice`. With a price but no levels it shows the price and "Depth levels unavailable"; with no price at all it shows "Ladder unavailable for X." and the reason. The mock returns the null shape for symbols outside a short known-quote list (SPY, QQQ, AAPL, MSFT, NVDA). Tests: `tests/test_data_api_macro_sentiment.py::TestGetOrderBookLadder`, `ActiveTraderLadder.test.tsx`.

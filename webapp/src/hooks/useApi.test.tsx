@@ -89,4 +89,61 @@ describe("useApi", () => {
     expect(result.current.data).toEqual(["fresh"]);
     expect(result.current.cachedAt).toBeNull();
   });
+  describe("refreshing (refetch without unmounting)", () => {
+    function deferred<T>() {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    }
+
+    it("a reload() of the same request keeps data and reports refreshing", async () => {
+      const second = deferred<string[]>();
+      let calls = 0;
+      const { result } = renderHook(() =>
+        useApi(() => (++calls === 1 ? Promise.resolve(["v1"]) : second.promise), []),
+      );
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect(result.current.refreshing).toBe(false);
+
+      act(() => result.current.reload());
+      await waitFor(() => expect(result.current.loading).toBe(true));
+      expect(result.current.refreshing).toBe(true);
+      expect(result.current.data).toEqual(["v1"]);
+
+      await act(async () => { second.resolve(["v2"]); });
+      expect(result.current.loading).toBe(false);
+      expect(result.current.refreshing).toBe(false);
+      expect(result.current.data).toEqual(["v2"]);
+    });
+
+    it("a deps change (different symbol) is NOT a refresh, so the old symbol's data is never shown as current", async () => {
+      const pending = deferred<string>();
+      const { result, rerender } = renderHook(
+        ({ sym }: { sym: string }) =>
+          useApi(() => (sym === "AAPL" ? Promise.resolve("AAPL-data") : pending.promise), [sym]),
+        { initialProps: { sym: "AAPL" } },
+      );
+      await waitFor(() => expect(result.current.data).toBe("AAPL-data"));
+
+      rerender({ sym: "MSFT" });
+      await waitFor(() => expect(result.current.loading).toBe(true));
+      expect(result.current.refreshing).toBe(false);
+
+      await act(async () => { pending.resolve("MSFT-data"); });
+      expect(result.current.data).toBe("MSFT-data");
+      expect(result.current.refreshing).toBe(false);
+    });
+
+    it("a hard error after a refresh clears data and refreshing", async () => {
+      let calls = 0;
+      const { result } = renderHook(() =>
+        useApi(() => (++calls === 1 ? Promise.resolve("v1") : Promise.reject(new ApiError("down", 500))), []),
+      );
+      await waitFor(() => expect(result.current.data).toBe("v1"));
+      act(() => result.current.reload());
+      await waitFor(() => expect(result.current.error).toBe("down"));
+      expect(result.current.data).toBeNull();
+      expect(result.current.refreshing).toBe(false);
+    });
+  });
 });

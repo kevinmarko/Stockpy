@@ -83,7 +83,7 @@ function FundamentalsTable({ f }: { f: Fundamentals }) {
 }
 
 function MacroSection() {
-  const { data, loading, error, status, reload } = useApi<MacroSnapshot>(() => api.getMacro(), []);
+  const { data, loading, refreshing, error, status, reload } = useApi<MacroSnapshot>(() => api.getMacro(), []);
   const known: [string, string][] = [
     ["VIXCLS", "VIX"],
     ["T10Y2Y", "10y–2y curve"],
@@ -96,9 +96,9 @@ function MacroSection() {
         <h2 style={{ fontSize: "var(--t-subhead)", margin: 0 }}>Macro snapshot</h2>
       </div>
       <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>
-      {loading && <Loading lines={1} />}
+      {loading && !refreshing && <Loading lines={1} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {(!loading || refreshing) && !error && data && (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: "var(--s-2-5)" }}>
           {known.map(([key, lbl]) =>
             key in data ? (
@@ -162,11 +162,11 @@ export function DataExplorer() {
                 <h2 style={{ fontSize: "var(--t-subhead)", margin: 0 }}>Price bars · {symbol}</h2>
               </div>
               <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>
-                {bars.loading && <Loading lines={2} />}
+                {bars.loading && !bars.refreshing && <Loading lines={2} />}
                 {!bars.loading && bars.error && (
                   <ErrorState message={bars.error} status={bars.status} onRetry={bars.reload} />
                 )}
-                {!bars.loading && !bars.error && bars.data && <BarsChart bars={bars.data} />}
+                {(!bars.loading || bars.refreshing) && !bars.error && bars.data && <BarsChart bars={bars.data} />}
               </div>
             </section>
           </div>
@@ -177,11 +177,11 @@ export function DataExplorer() {
                 <h2 style={{ fontSize: "var(--t-subhead)", margin: 0 }}>Fundamentals · {symbol}</h2>
               </div>
               <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>
-                {fundamentals.loading && <Loading lines={2} />}
+                {fundamentals.loading && !fundamentals.refreshing && <Loading lines={2} />}
                 {!fundamentals.loading && fundamentals.error && (
                   <ErrorState message={fundamentals.error} status={fundamentals.status} onRetry={fundamentals.reload} />
                 )}
-                {!fundamentals.loading && !fundamentals.error && fundamentals.data && (
+                {(!fundamentals.loading || fundamentals.refreshing) && !fundamentals.error && fundamentals.data && (
                   <FundamentalsTable f={fundamentals.data} />
                 )}
               </div>
