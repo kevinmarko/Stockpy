@@ -30,6 +30,16 @@ Target by it and sizes a NEW entry at 0 when it is NaN (operator decision,
 2026-11: a missing HMM opinion is not a "yes"). Until 2026-11 a missing HMM
 read as 1.0, i.e. full size. Exits, holds and RISK REDUCE do not use this
 weight, so they are unaffected.
+
+BEAR-REGIME SIZE-DOWN FLOOR (operator, 2026-11-23)
+---------------------------------------------------
+With settings.HMM_REGIME_GATE_MODE == "size_down" (the default) a finite
+multiplier is floored at settings.HMM_BEAR_MIN_SIZE_MULTIPLIER (0.25), so a
+BUY that clears every other gate in a bear regime trades at a reduced size
+instead of a size rounded to nothing (risk-on 0.015 used to mean x0.015).
+bear_sizing_multiplier() below is the ONE formula; engine/advisory.py calls it
+too. NaN stays NaN in both modes (fail closed: no HMM reading, no new entry).
+"block" mode keeps the raw probability.
 """
 
 from __future__ import annotations
@@ -43,6 +53,36 @@ from signals.base import SignalModule, SignalContext, SignalOutput
 from signals.registry import global_registry
 
 logger = logging.getLogger(__name__)
+
+
+def bear_sizing_multiplier(p, cfg=None) -> float:
+    """The regime sizing multiplier for HMM risk-on probability ``p``.
+
+    ``size_down`` mode: ``max(HMM_BEAR_MIN_SIZE_MULTIPLIER, p)`` for a finite
+    ``p``. ``block`` mode: ``p`` unchanged. A missing or non-finite ``p``
+    returns NaN in both modes (callers size a new entry at 0 on NaN).
+    The result is clamped to [0, 1] after the finiteness check (a NaN never
+    reaches a clamp). ``cfg`` defaults to the live ``settings`` singleton.
+    """
+    try:
+        value = float(p) if p is not None else float("nan")
+    except (TypeError, ValueError):
+        value = float("nan")
+    if not math.isfinite(value):
+        return float("nan")
+    value = min(1.0, max(0.0, value))
+    if cfg is None:
+        from settings import settings as cfg  # lazy: keep import light
+    if getattr(cfg, "HMM_REGIME_GATE_MODE", "block") != "size_down":
+        return value
+    try:
+        floor = float(getattr(cfg, "HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.0))
+    except (TypeError, ValueError):
+        floor = 0.0
+    if not math.isfinite(floor):
+        floor = 0.0
+    floor = min(1.0, max(0.0, floor))
+    return max(floor, value)
 
 
 class RegimeMultiplierSignal(SignalModule):
@@ -69,11 +109,18 @@ class RegimeMultiplierSignal(SignalModule):
                 ),
             )
 
-        return SignalOutput(
-            score=0.0,
-            confidence=multiplier,
-            explanation=f"DETAIL: regime_multiplier: HMM risk_on_probability={multiplier:.3f} -> sizing multiplier={multiplier:.3f}.",
-        )
+        sized = bear_sizing_multiplier(multiplier)
+        if sized > multiplier:
+            explanation = (
+                f"DETAIL: regime_multiplier: HMM risk_on_probability={multiplier:.3f} -> "
+                f"sizing multiplier={sized:.3f} (bear-regime size-down floor)."
+            )
+        else:
+            explanation = (
+                f"DETAIL: regime_multiplier: HMM risk_on_probability={multiplier:.3f} -> "
+                f"sizing multiplier={sized:.3f}."
+            )
+        return SignalOutput(score=0.0, confidence=sized, explanation=explanation)
 
 
 # Auto-register

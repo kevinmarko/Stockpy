@@ -205,7 +205,7 @@ overrides per-symbol when macro conditions deteriorate:
 | Condition | Effect |
 |---|---|
 | `market_regime` = `RECESSION` or `CREDIT EVENT` | Hard gate: BUY / STRONG BUY → HOLD |
-| `VIX > 30` OR `Sahm ≥ 0.5` | Soft gate: composite score –25 pts |
+| `VIX > 30` OR `Sahm ≥ 0.5` | Soft gate: composite score minus `ADVISORY_MACRO_SCORE_PENALTY` (default 10; 25 in `HMM_REGIME_GATE_MODE=block`) |
 | Financials / Financial Services / Real Estate + inverted curve (`< 0`) OR HY OAS `> 6%` | Sector veto: BUY → HOLD |
 
 Each override is cited in the advisory rationale so the HTML report explains the gate.

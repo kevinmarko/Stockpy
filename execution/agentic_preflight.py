@@ -1059,9 +1059,23 @@ def regime_data_age_days(data_as_of: Any, now: Optional[datetime] = None) -> Opt
     return age if age >= 0 else None
 
 
+def regime_size_down_mode() -> bool:
+    """True when ``settings.HMM_REGIME_GATE_MODE == "size_down"`` (the default since
+    2026-11-23): a high HMM risk-off reading sizes BUYs down instead of vetoing them.
+    Unreadable settings → False (the stricter "block" behavior: fail closed)."""
+    try:
+        from settings import settings
+        return getattr(settings, "HMM_REGIME_GATE_MODE", "block") == "size_down"
+    except Exception as exc:  # noqa: BLE001
+        logger.error("agentic_preflight: HMM_REGIME_GATE_MODE unreadable (%s); "
+                     "treated as 'block'", exc)
+        return False
+
+
 def regime_level_reasons(regime_now: RegimeNow, block_threshold: Optional[float], *,
                          now: Optional[datetime] = None,
-                         max_data_age_days: int = REGIME_DATA_MAX_AGE_DAYS) -> List[str]:
+                         max_data_age_days: int = REGIME_DATA_MAX_AGE_DAYS,
+                         size_down: Optional[bool] = None) -> List[str]:
     """BUY vetoes from the live HMM reading alone (no decision context).
 
     Same comparison as ``PreTradeRiskGate.hmm_regime_check`` (strict ``>``), but
@@ -1072,12 +1086,21 @@ def regime_level_reasons(regime_now: RegimeNow, block_threshold: Optional[float]
     date is unknown (:data:`REGIME_DATA_AGE_UNKNOWN`): an old reading labelled
     with today's wall clock is not today's regime. *now* defaults to the wall
     clock.
+
+    Bear-regime size-down (``size_down``; None reads
+    :func:`regime_size_down_mode`): a risk-off reading above the threshold is
+    not a veto, because the daemon already sized the BUY down by the regime
+    multiplier and its own ``hmm_regime`` check passed it. Every fail-closed
+    reason (unavailable, stale, age unknown) still applies, and so do the flip
+    checks in :func:`regime_flip_reasons`.
     """
+    if size_down is None:
+        size_down = regime_size_down_mode()
     p_now = _probability(regime_now.hmm_risk_on_probability)
     thr = _num(block_threshold)
     if p_now is None or thr is None:
         return [REGIME_UNAVAILABLE]
-    reasons = [REGIME_RISK_OFF] if (1.0 - p_now) > thr else []
+    reasons = [REGIME_RISK_OFF] if (not size_down and (1.0 - p_now) > thr) else []
     age = regime_data_age_days(getattr(regime_now, "data_as_of", None), now)
     if age is None:
         reasons.append(REGIME_DATA_AGE_UNKNOWN)
@@ -1119,9 +1142,11 @@ def regime_flip_reasons(context: Any, regime_now: RegimeNow,
 def regime_veto_reasons(context: Any, regime_now: RegimeNow, *,
                         block_threshold: Optional[float],
                         flip_threshold: Optional[float],
-                        now: Optional[datetime] = None) -> List[str]:
+                        now: Optional[datetime] = None,
+                        size_down: Optional[bool] = None) -> List[str]:
     """Every regime veto for one BUY: :func:`regime_level_reasons` + :func:`regime_flip_reasons`."""
-    return list(dict.fromkeys(regime_level_reasons(regime_now, block_threshold, now=now)
+    return list(dict.fromkeys(regime_level_reasons(regime_now, block_threshold, now=now,
+                                                   size_down=size_down)
                               + regime_flip_reasons(context, regime_now, flip_threshold)))
 
 
@@ -1571,7 +1596,8 @@ def preflight(
     :func:`regime_veto_reasons` against ``hmm_risk_off_block_threshold``
     (default ``settings.HMM_RISK_OFF_BLOCK_THRESHOLD``) and ``hmm_flip_threshold``
     (default ``settings.HMM_RISK_ON_DOWNGRADE_THRESHOLD``):
-    :data:`REGIME_RISK_OFF`, :data:`REGIME_FLIPPED_RISK_OFF`, and, fail closed,
+    :data:`REGIME_RISK_OFF` (not in ``HMM_REGIME_GATE_MODE="size_down"``, the
+    default: :func:`regime_size_down_mode`), :data:`REGIME_FLIPPED_RISK_OFF`, and, fail closed,
     :data:`REGIME_UNAVAILABLE` / :data:`REGIME_FLIP_UNVERIFIABLE` /
     :data:`REGIME_DATA_STALE` / :data:`REGIME_DATA_AGE_UNKNOWN` (the HMM's last
     SPY bar older than :data:`REGIME_DATA_MAX_AGE_DAYS` before ``now``, or unknown).
@@ -1595,6 +1621,7 @@ def preflight(
     heat = portfolio_heat(account, quotes)
     day_pnl, day_pnl_source, day_pnl_intraday_known = _daily_pnl_detail(account, quotes)
     regime_check = regime_now is not None
+    regime_size_down = regime_size_down_mode() if regime_check else False
     regime_block_thr = regime_flip_thr = None
     regime_p_now = None
     if regime_check:
@@ -1757,7 +1784,8 @@ def preflight(
         if regime_check and side == "buy":
             (v.rehearsal_waived if waive else v.reasons).extend(
                 regime_veto_reasons(ctx_raw, regime_now, block_threshold=regime_block_thr,
-                                    flip_threshold=regime_flip_thr, now=now))
+                                    flip_threshold=regime_flip_thr, now=now,
+                                    size_down=regime_size_down))
 
         holding = account.positions.get(symbol) if account.positions is not None else None
         if side == "sell" and account.positions is None:
@@ -1952,6 +1980,7 @@ def preflight(
             "hmm_risk_on_probability_now": regime_p_now,
             "hmm_risk_off_now": round(1.0 - regime_p_now, 6) if regime_p_now is not None else None,
             "hmm_risk_off_block_threshold": regime_block_thr,
+            "hmm_regime_gate_mode": "size_down" if regime_size_down else "block",
             "hmm_flip_threshold": regime_flip_thr,
             "market_regime_now": regime_now.market_regime,
             "regime_as_of": regime_now.as_of,

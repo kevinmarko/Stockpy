@@ -31,6 +31,16 @@ from execution.risk_gate import ACCOUNT_LEVEL_CHECKS, HaltState, PreTradeRiskGat
 from settings import settings
 
 
+@pytest.fixture(autouse=True)
+def _pin_hmm_regime_gate_block_mode(monkeypatch):
+    """This module tests the HMM risk-off VETO, which since 2026-11-23 exists
+    only in HMM_REGIME_GATE_MODE="block" (the default "size_down" sizes BUYs
+    down instead; tests/test_bear_regime_size_down.py covers that mode)."""
+    from settings import settings as _s
+    monkeypatch.setattr(_s, "HMM_REGIME_GATE_MODE", "block")
+
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

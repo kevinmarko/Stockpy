@@ -370,7 +370,11 @@ class TestSizingWiring:
         assert out["Kelly Target"] == pytest.approx(min(settings.KELLY_CAP, settings.MAX_POSITION_WEIGHT))
         assert out["Kelly Target"] <= settings.MAX_POSITION_WEIGHT + 1e-12
 
-    def test_kelly_target_never_negative(self):
+    def test_kelly_target_never_negative(self, monkeypatch):
+        # "block" mode keeps the raw HMM multiplier (size_down would floor it
+        # at HMM_BEAR_MIN_SIZE_MULTIPLIER; tests/test_bear_regime_size_down.py).
+        from settings import settings as _s
+        monkeypatch.setattr(_s, "HMM_REGIME_GATE_MODE", "block")
         out = self._run(garch_vol=0.20, hmm=0.0)  # multiplier 0.0 -> Post 0.0
         assert out["Kelly Target"] >= 0.0
         assert out["Kelly_Target_Post_Regime"] == pytest.approx(0.0)

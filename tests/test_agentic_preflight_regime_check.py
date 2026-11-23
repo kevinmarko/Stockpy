@@ -20,6 +20,16 @@ from tests.test_agentic_preflight import (
     run,
 )
 
+
+@pytest.fixture(autouse=True)
+def _pin_hmm_regime_gate_block_mode(monkeypatch):
+    """This module tests the HMM risk-off VETO, which since 2026-11-23 exists
+    only in HMM_REGIME_GATE_MODE="block" (the default "size_down" sizes BUYs
+    down instead; tests/test_bear_regime_size_down.py covers that mode)."""
+    from settings import settings as _s
+    monkeypatch.setattr(_s, "HMM_REGIME_GATE_MODE", "block")
+
+
 _ = cli_env  # re-exported fixture
 
 #: The last SPY bar of a fresh reading for the pure ``run`` tests (``NOW`` is 2026-11-03).
@@ -60,7 +70,7 @@ def run_regime(*intents, regime_now=RISK_ON, thr=THR, flip=FLIP, **kw):
 REGIME_LIMIT_KEYS = {"regime_check_enabled", "hmm_risk_on_probability_now", "hmm_risk_off_now",
                      "hmm_risk_off_block_threshold", "hmm_flip_threshold", "market_regime_now",
                      "regime_as_of", "regime_source", "regime_error", "regime_data_as_of",
-                     "regime_data_age_days", "regime_data_max_age_days"}
+                     "regime_data_age_days", "regime_data_max_age_days", "hmm_regime_gate_mode"}
 
 #: preflight.json for :func:`golden_scenario`, produced by the PRE-CHANGE module
 #: (execution/agentic_preflight.py at 1527d1c9, before the regime re-check existed).

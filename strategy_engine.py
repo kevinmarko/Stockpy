@@ -221,6 +221,26 @@ def apply_sell_side_range(
     return f"Sell Now @ market | Stop @ ${stop_loss:.2f}"
 
 
+
+def _kill_switch_forces_hold(macro) -> bool:
+    """Whether an active macro kill switch turns a BUY into HOLD.
+
+    True when settings.MACRO_REGIME_GATE_ENABLED is on (the default, unchanged
+    behavior), and also with it off when the macro inputs are missing
+    (``data_unavailable``: fail closed) or the regime is RECESSION / CREDIT
+    EVENT. Only a VIX/Sahm stress reading in a NEUTRAL or RISK ON regime is
+    let through when the operator has turned the gate off.
+    """
+    if bool(getattr(settings, "MACRO_REGIME_GATE_ENABLED", True)):
+        return True
+    if getattr(macro, "data_unavailable", False) is True:
+        return True
+    try:
+        regime = getattr(macro, "market_regime", None)
+    except Exception:  # noqa: BLE001 -- an unreadable regime fails closed
+        return True
+    return regime in ("RECESSION", "CREDIT EVENT")
+
 class StrategyEngine:
     """
     Multi-phase quantitative engine that translates validated technical, fundamental,
@@ -559,9 +579,16 @@ class StrategyEngine:
             signal = "RISK REDUCE"
             advice = f"CRITICAL RISK. Structural deterioration or macro headwinds. Trim position or deploy hedges."
 
-        # Hard overlay override for killSwitch: force BUY/STRONG BUY signals to HOLD
+        # Hard overlay override for killSwitch: force BUY/STRONG BUY signals to HOLD.
+        # Honors settings.MACRO_REGIME_GATE_ENABLED (bear-regime size-down,
+        # operator 2026-11-23): with the gate off, a VIX/Sahm-only kill switch
+        # no longer turns a BUY into HOLD here -- matching the risk gate's
+        # macro_kill_switch_check, which already skips when the flag is off.
+        # Two cases still force HOLD with the flag off, because they are not
+        # "volatile market" but "unknown or crisis": missing macro data (fail
+        # closed, CONSTRAINT #6) and a RECESSION / CREDIT EVENT regime.
         if hasattr(macro, 'killSwitch') and macro.killSwitch:
-            if signal in ["STRONG BUY", "BUY"]:
+            if signal in ["STRONG BUY", "BUY"] and _kill_switch_forces_hold(macro):
                 signal = "HOLD"
                 advice = "Fresh capital halted. Systemic Risk Overlay Active (Sahm/VIX Breach)."
 
