@@ -58,7 +58,8 @@ def render(out: Dict[str, Any]) -> str:
     parts.append("\nSTRATEGIES")
     parts.append(_table(
         ["strategy", "family", "closed", "open", "win", "expect", "hold_d", "sharpe~", "trd/day", "pnl", "last"],
-        [[s["strategy_id"], s["family"], str(s["n_closed"]), str(s["n_open"]), _pct(s["win_rate"], 1),
+        [[s["strategy_id"], s["family"],
+          str(s["n_closed"]) + (f" (+{s['excluded']} excl)" if s.get("excluded") else ""), str(s["n_open"]), _pct(s["win_rate"], 1),
           _pct(s["expectancy_pct"]), _num(s["median_hold_days"], 1), _num(s["sharpe_proxy"]),
           _num(s["trades_per_day"]), _num(s["total_realized_pnl"], 0), (s["last_trade"] or "-")[:10]]
          for s in out["strategies"]]))

@@ -283,3 +283,33 @@ def test_helpers_rank_and_spearman():
     assert po._average_ranks([3.0, 1.0, 1.0, 2.0]) == [4.0, 1.5, 1.5, 3.0]
     assert po._spearman([1, 2, 3, 4], [4, 3, 2, 1]) == pytest.approx(-1.0)
     assert po._spearman([1, 1, 1], [1, 2, 3]) is None
+
+
+def test_operator_excluded_trade_is_filtered_and_counted(db, monkeypatch):
+    from execution import model_trade_policy as mtp
+
+    con, _ = db
+    # trade_id 1 = the excluded one (same key shape as the real EXCLUDED_TRADES rows).
+    monkeypatch.setattr(mtp, "EXCLUDED_TRADES", {
+        (1, "SPY", _T0.isoformat() + "+00:00"): "test: ruled out"})
+    _trade(con, "main_pipeline", -0.50, day=0, symbol="SPY", snap="sx")
+    _snap(con, "sx", {"macd_momentum": 99.0})
+    for i in range(1, 8):
+        _trade(con, "main_pipeline", 0.01, day=i, snap=f"s{i}")
+        _snap(con, f"s{i}", {"macd_momentum": float(i)})
+    # a manual trade on the same symbol/entry must NOT be excluded (policy is pipeline-only)
+    _trade(con, "Manual Trade", -0.1, day=0, symbol="SPY")
+    out = _commit_out(db)
+    s = _by_id(out, "main_pipeline")
+    assert s["n_closed"] == 7 and s["excluded"] == 1
+    assert s["expectancy_pct"] == pytest.approx(0.01)  # the -50% row is not in the figures
+    assert "excluded" not in _by_id(out, "Manual Trade")
+    assert _by_id(out, "Manual Trade")["n_closed"] == 1
+    attr = {m["module"]: m for m in out["modules"]}["macd_momentum"]["pipeline_attribution"]
+    assert attr["n"] == 7  # the excluded trade's snapshot is not attributed
+
+
+def test_no_excluded_field_when_nothing_is_excluded(db):
+    con, _ = db
+    _trade(con, "main_pipeline", 0.01)
+    assert "excluded" not in _by_id(_commit_out(db), "main_pipeline")

@@ -5,7 +5,8 @@ Closes the paper -> model feedback loop's *measurement* half. Every paper trade 
 platform closes is already in ``paper_closed_trades`` (with the entry decision's
 ``score_components`` in ``paper_entry_snapshots``); this module turns those rows into:
 
-* ``strategies`` -- one row per ``strategy_id``: n, win rate, expectancy, hold time,
+* ``strategies`` -- one row per ``strategy_id`` (the ``main_pipeline`` row also carries an
+  optional ``excluded`` count of operator-excluded trades, left out of every figure): n, win rate, expectancy, hold time,
   a Sharpe proxy and trades/day, tagged by ``family``;
 * ``modules`` -- for each signal module, (a) its own paper sleeve ``module/<name>``
   vs the random-entry control ``module/control_random`` (excess expectancy), and (b)
@@ -117,6 +118,18 @@ def family_of(strategy_id: Optional[str]) -> str:
     except Exception:  # noqa: BLE001 -- classification must never raise
         pass
     return "other"
+
+
+def _is_excluded(row: Dict[str, Any]) -> bool:
+    """True when ``row`` is an operator-excluded main_pipeline trade. The single source of
+    truth is ``execution.model_trade_policy.EXCLUDED_TRADES`` (lazy import; the list is
+    never duplicated here). Fails open to "not excluded" only if the policy is unimportable."""
+    try:
+        from execution.model_trade_policy import excluded_trade_reason
+
+        return excluded_trade_reason(row.get("symbol"), row.get("entry_ts"), row.get("trade_id")) is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _weekdays_between(a: datetime, b: datetime) -> int:
@@ -285,7 +298,7 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
         valid: List[Dict[str, Any]] = []
         with engine.connect() as conn:
             if insp.has_table("paper_closed_trades"):
-                sql = ("SELECT strategy_id, symbol, entry_ts, exit_ts, realized_pnl, realized_pnl_pct, "
+                sql = ("SELECT trade_id, strategy_id, symbol, entry_ts, exit_ts, realized_pnl, realized_pnl_pct, "
                        "holding_period_days, close_reason, entry_snapshot_id FROM paper_closed_trades")
                 params: Dict[str, Any] = {}
                 if since_naive:
@@ -367,8 +380,13 @@ def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = 
 
 def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
     by_closed: Dict[str, List[Dict[str, Any]]] = {}
+    excluded = 0
     for r in closed:
-        by_closed.setdefault(str(r.get("strategy_id") or "untagged"), []).append(r)
+        sid = str(r.get("strategy_id") or "untagged")
+        if sid == PIPELINE_STRATEGY_ID and _is_excluded(r):
+            excluded += 1
+            continue
+        by_closed.setdefault(sid, []).append(r)
     open_counts: Dict[str, int] = {}
     open_entries: Dict[str, List[datetime]] = {}
     for r in opened:
@@ -385,6 +403,16 @@ def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
         {"strategy_id": sid, "family": family_of(sid), **st}
         for sid, st in sorted(stats.items(), key=lambda kv: (-kv[1]["n_closed"], kv[0]))
     ]
+    if excluded:
+        # Operator-ruled-out trades (execution/model_trade_policy.py::EXCLUDED_TRADES, the
+        # same table the freeze count and Kelly use): reported, never counted.
+        row = next((x for x in strategies if x["strategy_id"] == PIPELINE_STRATEGY_ID), None)
+        if row is None:
+            row = {"strategy_id": PIPELINE_STRATEGY_ID, "family": "main_pipeline",
+                   **_strategy_stats([], open_counts.get(PIPELINE_STRATEGY_ID, 0),
+                                     open_entries.get(PIPELINE_STRATEGY_ID, []))}
+            strategies.append(row)
+        row["excluded"] = excluded
 
     # ---- module attribution on main_pipeline closed trades -----------------
     per_module: Dict[str, List[Tuple[float, float]]] = {}
