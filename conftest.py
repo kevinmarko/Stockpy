@@ -440,10 +440,23 @@ def _isolate_daemon_control_api_in_tests(monkeypatch):
     non-dry run, so a test reaching it unpatched would ``POST /run`` a real cycle.
     Port 1 is never served locally, so the probe fails fast and the code takes
     its documented fallback. A test that needs a specific port sets its own.
+
+    Each test also starts with no daemon attached to the in-process Control API
+    (``api.control_api._daemon``). ``desktop.orchestrator_daemon.run_forever``
+    attaches one with ``set_daemon`` and its tests pass a ``MagicMock``, which
+    otherwise stayed for every later test on the worker: ``GET /health`` then
+    reported ``daemon_alive: True`` with no daemon
+    (docs/known_issues/module_global_cache_test_leaks_2026_11.md). Only touched
+    when the module is already imported.
     """
+    import sys
+
     from settings import settings as _settings
 
     monkeypatch.setattr(_settings, "ORCHESTRATOR_API_PORT", 1)
+    _control_api = sys.modules.get("api.control_api")
+    if _control_api is not None:
+        monkeypatch.setattr(_control_api, "_daemon", None)
 
 
 # Features that ship ON by default (operator, 2026-11-21) but change which paper

@@ -20,6 +20,10 @@ Four in-process caches leaked the same way and are now cleared by root
 cache, the stale-quote fallback price cache, the frozen-quote detector's state
 and the alert dedup table. ``test_4`` fills each through its real code path
 and ``test_5`` asserts the next test starts with all four empty.
+
+``test_6``/``test_7`` do the same for the in-process Control API's attached daemon
+(``api.control_api._daemon``), reset by root
+``conftest.py::_isolate_daemon_control_api_in_tests``.
 """
 from __future__ import annotations
 
@@ -145,3 +149,23 @@ def test_5_the_next_test_starts_with_them_empty():
     }
     leaked = {name: value for name, value in leaked.items() if value}
     assert leaked == {}, f"in-process caches leaked from an earlier test: {leaked}"
+
+
+def test_6_a_test_that_attaches_a_fake_daemon_to_the_control_api():
+    from api import control_api
+
+    control_api.set_daemon(mock.MagicMock(name="fake_daemon"))
+    assert control_api.get_daemon() is not None
+
+
+def test_7_the_next_test_sees_no_daemon_attached():
+    """Fails without the reset in ``_isolate_daemon_control_api_in_tests``:
+    test_6's mock would still be attached and ``GET /health`` would report
+    ``daemon_alive: True`` with no daemon (as after
+    ``tests/test_orchestrator_daemon.py::TestRunForeverHappyPath``)."""
+    from fastapi.testclient import TestClient
+
+    from api import control_api
+
+    assert control_api.get_daemon() is None
+    assert TestClient(control_api.app).get("/health").json()["daemon_alive"] is False
