@@ -2358,6 +2358,33 @@ def get_strategy_forward_tests() -> Dict[str, Any]:
     return forward_tests_reader.forward_test_rows()
 
 
+@app.get("/strategy/paper-outcomes", dependencies=[Depends(require_read_token)])
+def get_strategy_paper_outcomes(since: Optional[str] = None) -> Dict[str, Any]:
+    """Paper-trading outcomes per strategy and per signal module
+    (``pilots/paper_outcomes.py::compute_paper_outcomes``): closed/open trade
+    counts, win rate, expectancy, Sharpe proxy, module sleeves vs. the random
+    control, main_pipeline module attribution and forward-test rows beside their
+    backtest. ``*_pct`` and ``win_rate`` are fractions. Unmeasurable values are
+    null with a reason (CONSTRAINT #4). Fail-open read tier; the helper is
+    imported lazily and any failure degrades to an honest empty payload with
+    ``error`` set -- never a 500 (CONSTRAINT #6)."""
+    try:
+        from pilots import paper_outcomes as _paper_outcomes
+
+        return _paper_outcomes.compute_paper_outcomes(since=since)
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("paper outcomes unavailable: %s", exc)
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "since": since,
+            "min_n": None,
+            "strategies": [],
+            "modules": [],
+            "forward_tests": [],
+            "error": f"paper outcomes unavailable: {type(exc).__name__}: {exc}",
+        }
+
+
 @app.get("/strategy/health", dependencies=[Depends(require_read_token)])
 def get_strategy_health() -> List[Dict[str, Any]]:
     """Deployability-gate breakdown for EVERY catalog Pilot — a bird's-eye view
