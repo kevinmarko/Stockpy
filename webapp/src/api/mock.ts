@@ -1939,6 +1939,10 @@ export function mockDynamicWeights(variant: DynamicWeightsVariant = "partial"): 
     },
     ic: { status: "ok", mean_ic: -0.18, t_nw: -2.4, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 0.75 },
     lambda: 0.5,
+    paper: {
+      strategy_id: "module/cross_sectional_momentum", n_closed: 3, excess_vs_control_pct: null,
+      prior_n: 30, factor: null, reason: "sleeve n=3 below min 5",
+    },
     reasons: ["gate failed (PBO 0.867 >= 0.50)", "live IC negative (t_NW -2.4, n_eff 6.1)"],
   };
   const trend: DynamicWeightsModule = {

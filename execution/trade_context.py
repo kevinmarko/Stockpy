@@ -121,10 +121,30 @@ def _json_safe(obj: Any, depth: int = 0) -> Any:
         return None
 
 
-def _dumps_within_budget(payload: Dict[str, Any], budget: int, drop_order: tuple) -> str:
-    """Serialise ``payload``; drop the keys in ``drop_order`` until it fits."""
+_TEXT_TRIM_LENGTHS = (400, 120)
+
+
+def _dumps_within_budget(payload: Dict[str, Any], budget: int, drop_order: tuple,
+                         trim_text_keys: tuple = ()) -> str:
+    """Serialise ``payload`` within ``budget`` bytes.
+
+    First shorten the long free-text fields in ``trim_text_keys`` (to 400, then
+    120 characters), then drop the keys in ``drop_order`` one at a time.
+    """
     data = dict(payload)
     text = json.dumps(data, sort_keys=True, allow_nan=False)
+    for limit in _TEXT_TRIM_LENGTHS:
+        if len(text) <= budget:
+            break
+        trimmed = False
+        for key in trim_text_keys:
+            val = data.get(key)
+            if isinstance(val, str) and len(val) > limit:
+                data[key] = val[: limit - 1] + "…"
+                trimmed = True
+        if trimmed:
+            data["context_status"] = "truncated"
+            text = json.dumps(data, sort_keys=True, allow_nan=False)
     for key in drop_order:
         if len(text) <= budget:
             break
@@ -316,10 +336,15 @@ def build_entry_context(
         # in mode "on", the multipliers applied to this entry's score. None
         # map in off/shadow (every applied multiplier is 1.0 there).
         indicators.update(_signal_weight_fields(macro_regime))
+        # score_components is the paper -> model feedback loop's key input
+        # (pilots/paper_outcomes.py attributes realized pnl to it), so it is
+        # the LAST thing to go: long free-text fields are trimmed first, then
+        # the bulky optional blocks are dropped.
         key_indicators_json = _dumps_within_budget(
             indicators, _ENTRY_JSON_BUDGET,
-            drop_order=("score_components", "signal_weight_multipliers_applied", "advisory_rationale",
-                        "hmm_regime_state", "macro_inputs"),
+            drop_order=("signal_weight_multipliers_applied", "advisory_rationale",
+                        "hmm_regime_state", "macro_inputs", "score_components"),
+            trim_text_keys=("advisory_rationale",),
         )
         return {
             "kind": "entry",

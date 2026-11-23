@@ -1697,6 +1697,21 @@ export interface DynamicWeightsIc {
   factor: number | null;
 }
 
+/** Realized paper-sleeve evidence (third input; null/absent = module has no sleeve). */
+export interface DynamicWeightsPaper {
+  /** The module's paper sleeve, e.g. "module/macd_momentum". */
+  strategy_id: string | null;
+  n_closed: number | null;
+  /** Sleeve expectancy minus random-control expectancy, FRACTION (0.01 = 1%); null below min-n. */
+  excess_vs_control_pct: number | null;
+  /** Shrinkage prior: the excess is scaled by n / (n + prior_n). */
+  prior_n: number | null;
+  /** Factor (0.75-1.25) this input contributed; null when excluded. */
+  factor: number | null;
+  /** Why the input was excluded; null when used. */
+  reason: string | null;
+}
+
 export interface DynamicWeightsModule {
   module: string;
   base_weight: number | null;
@@ -1709,6 +1724,8 @@ export interface DynamicWeightsModule {
   ic: DynamicWeightsIc | null;
   /** Weight of the gate prior in the blend (fades as IC matures). */
   lambda: number | null;
+  /** Realized paper evidence; optional/additive (absent on older payloads). */
+  paper?: DynamicWeightsPaper | null;
   reasons: string[];
 }
 
