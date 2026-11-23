@@ -13,7 +13,7 @@ be the thing that actually flips ``status`` to ``"approved"``/``"rejected"``,
 which is the real enforcement boundary this module exists to create.
 
 The backend is resolved through ``db_config.py`` (SQLite by default,
-Postgres/Supabase when ``DATABASE_URL`` is set), matching
+Postgres when ``DATABASE_URL`` is set), matching
 ``rlhf_calibration_store.py`` / ``data/paper_account_store.py``'s convention
 exactly (own ``Base``, own table, ``session_scope`` for writes, a
 ``readonly=True`` database-level engine for read-only consumers).

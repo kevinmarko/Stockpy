@@ -154,7 +154,7 @@ def create_readonly_db_engine(db_url: str | None = None) -> Engine:
       lacks the privilege. Create such a role yourself (this codebase never
       grants/revokes database privileges on your behalf); a starting point::
 
-          -- Run by a superuser/admin against your Postgres/Supabase database.
+          -- Run by a superuser/admin against your Postgres database.
           CREATE ROLE mcp_readonly WITH LOGIN PASSWORD '<choose-a-strong-password>';
           GRANT CONNECT ON DATABASE <your_db> TO mcp_readonly;
           GRANT USAGE ON SCHEMA public TO mcp_readonly;

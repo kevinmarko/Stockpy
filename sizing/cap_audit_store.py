@@ -18,7 +18,7 @@ timestamped home so:
      ``size_position()``'s escalation hook.
 
 The backend is resolved through ``db_config.py`` (SQLite by default,
-Postgres/Supabase when ``DATABASE_URL`` is set), matching
+Postgres when ``DATABASE_URL`` is set), matching
 ``transactions_store.py`` / ``desktop/run_history_store.py``'s convention
 exactly (own ``Base``, own table, ``session_scope`` for writes, a
 ``readonly=True`` database-level engine for read-only consumers).
@@ -219,7 +219,7 @@ class _OfflineCapAuditStore:
 
     ``CapAuditStore()`` construction does an eager connection (``Base
     .metadata.create_all``), so a network/DNS outage on a remote backend
-    (e.g. a Postgres/Supabase ``DATABASE_URL``) raises before a single query
+    (e.g. a Postgres ``DATABASE_URL``) raises before a single query
     is ever made. Mirrors ``transactions_store._OfflineTransactionsStore``:
     read methods degrade to empty/neutral results (a DB outage must never
     itself trigger cap-aware escalation, nor abort sizing for a symbol --
