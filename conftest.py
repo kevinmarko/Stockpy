@@ -161,6 +161,26 @@ _BOOL_FIELD_NAMES: tuple[str, ...] = ()
 #      test might legitimately construct from a real `.env` fixture and this
 #      reset has no business overwriting sight-unseen.
 _SECRET_STR_FIELD_NAMES: tuple[str, ...] = ()
+#
+# Keep the operator's live ``.env`` out of the test process entirely
+# (2026-11-23, docs/known_issues/pytest_loads_live_dotenv_2026_11.md).
+# ``settings.Settings`` reads ``settings.ENV_PATH`` (repo-anchored), so a pytest
+# run from a checkout that holds the operator's real ``.env`` (``make verify``
+# from the main checkout) loaded it into the singleton: a non-empty
+# DISABLED_SIGNAL_MODULES, RAG_INDEX_LOOKBACK_DAYS=669, 400-row forecast
+# backfill windows... broke 22 default- and golden-asserting tests that pass in
+# a worktree with no ``.env``. Tests therefore always see "no .env": python-dotenv's
+# one shared file-open (used by pydantic-settings' file source AND every
+# ``load_dotenv(ENV_PATH)`` caller, which would otherwise copy the file into
+# os.environ and poison fresh ``Settings()`` too) serves an empty stream for the
+# repo ``.env`` path, installed BEFORE ``settings`` is first imported (the
+# singleton is built at import time). ``ENV_PATH`` / ``model_config`` stay as-is:
+# tests/test_env_loading.py pins them. Another path (a test's own tmp .env) is
+# read normally. See tests/_empty_dotenv.py.
+from tests._empty_dotenv import install_empty_repo_dotenv  # noqa: E402
+
+install_empty_repo_dotenv()
+
 try:
     from settings import Settings, settings
     import runtime_flags
