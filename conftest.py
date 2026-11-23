@@ -357,6 +357,51 @@ def _isolate_validation_runs_db_in_tests(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _isolate_daily_alert_guard_in_tests(monkeypatch, tmp_path):
+    """Per-test once-per-day alert claims (observability/daily_alert_guard.py),
+    so one test's claim can never suppress another test's alert."""
+    import observability.daily_alert_guard as _dag
+
+    _dag.reset_memory_claims()
+    monkeypatch.setattr(_dag, "_guard_path", lambda: tmp_path / _dag.GUARD_FILENAME)
+    yield
+    _dag.reset_memory_claims()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_run_history_db_in_tests(monkeypatch, tmp_path):
+    """Point a bare ``RunHistoryStore()`` at a per-test temp DB.
+
+    ``OrchestratorDaemon.start()`` now builds one (to mark leftover RUNNING
+    rows ``interrupted``) and every run writes a RUNNING row, so any test that
+    starts a daemon or triggers a run would otherwise write ``pipeline_runs``
+    rows into the DB that ``settings.DATABASE_URL`` (possibly the operator's
+    live one, from ``.env``) names. Tests passing their own ``db_url``, using
+    ``redirect_class_to_memory_db``, or pointing ``settings.DATABASE_URL`` at
+    their own temp DB still win."""
+    import desktop.run_history_store as _rhs
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_pipeline_runs.db'}"
+    monkeypatch.setattr(_rhs, "resolve_database_url", _redirect_default_db_url(_rhs, isolated_url))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_live_trade_proposals_db_in_tests(monkeypatch, tmp_path):
+    """Point a bare ``LiveTradeProposalStore()`` at a per-test temp DB.
+
+    ``OrchestratorDaemon.start()`` builds a write-mode store (to create the
+    ``live_trade_proposals`` table for the read-only API processes), and many
+    tests start a daemon. Without this, an explicit ``DATABASE_URL`` in the
+    operator's ``.env`` would let the suite run ``create_all`` on the live DB.
+    A test that passes its own ``db_url`` or points ``settings.DATABASE_URL``
+    at its own temp DB (tests/test_pilots_api.py) still wins."""
+    import execution.live_trade_proposals_store as _ltp
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_live_trade_proposals.db'}"
+    monkeypatch.setattr(_ltp, "resolve_database_url", _redirect_default_db_url(_ltp, isolated_url))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_broker_fills_db_in_tests(monkeypatch):
     """Point the default broker-order-fills DB resolver at an in-memory db
     for every test, unless the test passes its own explicit ``db_url`` to
@@ -966,6 +1011,8 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     files) derive from ``settings.LOCAL_DATA_ROOT`` and need nothing here.
     """
     import data.analyst_revisions as _ar
+    import desktop.run_history_store as _rhs
+    import execution.live_trade_proposals_store as _ltp
     import rlhf_calibration_store as _rlhf
     import runtime_flags as _rf
     import sizing.cap_audit_store as _cas
@@ -981,6 +1028,12 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     mp.setattr(_cas, "resolve_database_url", lambda: cap_url)
     mp.setattr(_rlhf, "resolve_database_url", _redirect_default_db_url(_rlhf, rlhf_url))
     mp.setattr(_ar, "resolve_database_url", _redirect_default_db_url(_ar, analyst_url))
+    # OrchestratorDaemon.start() builds both stores (run rows: marks leftover
+    # RUNNING rows interrupted; proposals: create_all).
+    mp.setattr(_rhs, "resolve_database_url", _redirect_default_db_url(
+        _rhs, f"sqlite:///{base / 'session_pipeline_runs.db'}"))
+    mp.setattr(_ltp, "resolve_database_url", _redirect_default_db_url(
+        _ltp, f"sqlite:///{base / 'session_live_trade_proposals.db'}"))
     mp.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(base / _rf.STORE_FILENAME))
     try:
         yield
@@ -1293,6 +1346,38 @@ def _force_mock_data_engine_in_tests(request: pytest.FixtureRequest, monkeypatch
     except Exception:
         return
     monkeypatch.setattr(_de, "live_data_configured", lambda: False)
+
+
+@pytest.fixture(autouse=True)
+def _stub_advisory_macro_resolver_in_tests(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``engine.advisory.evaluate(macro_dto=None)`` off live FRED in tests.
+
+    Since 2026-11-23 a missing ``macro_dto`` is built for real through
+    ``pipeline.advisory_inputs.build_macro_dto`` (a FRED fetch + HMM fit when a
+    key is configured) instead of invented RISK-ON values
+    (docs/known_issues/advisory_invented_macro_defaults_2026_11.md). Dozens of
+    pre-existing tests call ``evaluate`` without a DTO, so this stub hands them
+    a measured, benign test DTO (the inputs those tests were written against).
+    Test-only; production never sees it. Opt out with
+    ``@pytest.mark.real_advisory_macro_resolver`` and patch
+    ``pipeline.advisory_inputs.build_macro_dto`` yourself.
+    """
+    try:
+        import engine.advisory as _adv
+        from dto_models import MacroEconomicDTO as _Macro
+    except Exception:
+        return
+    if request.node.get_closest_marker("real_advisory_macro_resolver") is not None:
+        # The real resolver caches its DTO briefly; start each test empty.
+        monkeypatch.setattr(_adv, "_MACRO_FALLBACK_CACHE", None)
+        return
+    monkeypatch.setattr(
+        _adv, "_resolve_missing_macro_dto",
+        lambda: _Macro(
+            yield_curve_10y_2y=0.50, high_yield_oas=3.50, inflation_rate=3.0,
+            nominal_10y=4.5, vix_value=18.0, sahm_rule_indicator=0.0,
+        ),
+    )
 
 
 @pytest.fixture(autouse=True)

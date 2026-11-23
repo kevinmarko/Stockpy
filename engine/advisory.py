@@ -37,7 +37,12 @@ import pandas as pd
 from data.market_data import MarketDataError, MarketDataProvider
 from data.robinhood_portfolio import AccountSnapshot, PortfolioPosition
 from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
-from sizing.kelly import aggregate_kelly_lower_bound, estimate_win_rate_and_payoff, post_cutover_scale_in
+from sizing.kelly import (
+    aggregate_kelly_lower_bound,
+    cached_closed_trades,
+    estimate_win_rate_and_payoff,
+    post_cutover_scale_in,
+)
 from sizing.vol_target import volatility_target_weight
 
 # Advisory's own single-name ceiling (CONFIG["max_single_position_pct"]) is a
@@ -193,6 +198,101 @@ def _get_transactions_store() -> Any:
                     )
                     _TRANSACTIONS_STORE = _OfflineTransactionsStore()
     return _TRANSACTIONS_STORE
+
+
+def _unavailable_macro_dto() -> MacroEconomicDTO:
+    """A macro DTO that claims no reading at all: every value NaN and
+    ``data_unavailable=True``, which ``MacroEconomicDTO`` turns into
+    ``market_regime == "RECESSION"`` / ``killSwitch`` on (fail closed,
+    CONSTRAINT #4/#6). Never a plausible-looking RISK-ON default."""
+    nan = float("nan")
+    return MacroEconomicDTO(
+        yield_curve_10y_2y=nan,
+        high_yield_oas=nan,
+        inflation_rate=nan,
+        nominal_10y=nan,
+        vix_value=nan,
+        sahm_rule_indicator=nan,
+        data_unavailable=True,
+    )
+
+
+# Short-lived, process-wide reuse of the resolved macro DTO. Every read-only
+# caller (MCP get_recommendation per queued symbol, the metrics API per
+# request/symbol) would otherwise re-run build_macro_dto(persist=False) -- ~10
+# FRED series reads plus a cold HMM fit -- for a value that is the same for
+# every symbol (BUG_HUNTING_PROCESS 4.E). A measured DTO is reused for
+# _MACRO_FALLBACK_TTL_S; an unavailable one only for _MACRO_FALLBACK_UNAVAILABLE_TTL_S
+# so a FRED blip clears quickly. The build runs under the lock (single-flight:
+# concurrent first callers wait for one build, bounded by the FRED timeouts).
+# During a FRED outage that wait can be tens of seconds; for the daemon's
+# overlay step (the one in-cycle caller, and only when ctx.macro_dto is unset)
+# it is spent inside PIPELINE_STEP_TIMEOUT_SECONDS.
+# MacroEconomicDTO is never mutated after construction, so sharing it is safe.
+_MACRO_FALLBACK_TTL_S = 300.0
+_MACRO_FALLBACK_UNAVAILABLE_TTL_S = 30.0
+_MACRO_FALLBACK_LOCK = threading.Lock()
+_MACRO_FALLBACK_CACHE: Optional[Tuple[float, MacroEconomicDTO]] = None
+
+
+def _reset_macro_fallback_cache() -> None:
+    """Drop the cached resolved macro DTO (tests)."""
+    global _MACRO_FALLBACK_CACHE
+    with _MACRO_FALLBACK_LOCK:
+        _MACRO_FALLBACK_CACHE = None
+
+
+def _resolve_missing_macro_dto() -> MacroEconomicDTO:
+    """The macro DTO for a caller that passed ``macro_dto=None`` (cached
+    briefly; see ``_MACRO_FALLBACK_TTL_S``). Never raises."""
+    global _MACRO_FALLBACK_CACHE
+    import time  # noqa: PLC0415
+
+    with _MACRO_FALLBACK_LOCK:
+        now = time.monotonic()
+        hit = _MACRO_FALLBACK_CACHE
+        if hit is not None and now < hit[0]:
+            return hit[1]
+        dto = _build_missing_macro_dto()
+        ttl = (
+            _MACRO_FALLBACK_UNAVAILABLE_TTL_S if dto.data_unavailable
+            else _MACRO_FALLBACK_TTL_S
+        )
+        _MACRO_FALLBACK_CACHE = (time.monotonic() + ttl, dto)
+        return dto
+
+
+def _build_missing_macro_dto() -> MacroEconomicDTO:
+    """Build the macro DTO for a caller that passed ``macro_dto=None``.
+
+    Uses the daemon's own builder, ``pipeline.advisory_inputs.build_macro_dto``,
+    read-only (``persist=False``: no ``macro_history`` upsert, no refit of the
+    process-wide warm HMM). That builder already returns a ``data_unavailable``
+    DTO when FRED is unconfigured or unreachable; if it raises anyway, or
+    returns something that is not a DTO, this returns
+    ``_unavailable_macro_dto()``. Never raises.
+
+    Before 2026-11-23 a missing DTO was replaced with invented RISK-ON values
+    (VIX 18, Sahm 0, ...) and no flag, so a read-only caller could be shown a
+    BUY during a real recession with ``data_quality == "OK"``
+    (docs/known_issues/advisory_invented_macro_defaults_2026_11.md).
+    """
+    try:
+        from pipeline.advisory_inputs import build_macro_dto  # noqa: PLC0415 -- lazy: heavy
+
+        dto = build_macro_dto(persist=False)
+        if isinstance(dto, MacroEconomicDTO):
+            return dto
+        logger.warning(
+            "advisory: build_macro_dto returned %s, not a MacroEconomicDTO; "
+            "treating macro as unavailable.", type(dto).__name__,
+        )
+    except Exception as exc:
+        logger.warning(
+            "advisory: macro DTO build failed (%s: %s); treating macro as unavailable.",
+            type(exc).__name__, exc,
+        )
+    return _unavailable_macro_dto()
 
 
 def _get_historical_store() -> Any:
@@ -727,6 +827,7 @@ def evaluate(
     precomputed_forecast_is_fallback: Optional[bool] = None,
     historical_store: Optional[Any] = None,
     persist_forecast: bool = True,
+    macro_dto_is_fallback: bool = False,
 ) -> Recommendation:
     """Produce a holding-aware advisory recommendation for ``symbol``.
 
@@ -755,8 +856,11 @@ def evaluate(
         because it reads ``transactions_store``, not account equity.
     macro_dto : MacroEconomicDTO or None
         Pre-computed macro regime DTO (should carry ``hmm_risk_on_probability``
-        when available).  When ``None`` a neutral/default DTO is constructed so
-        the pipeline degrades gracefully on missing FRED data.
+        when available).  When ``None`` the real DTO is built read-only via
+        ``pipeline.advisory_inputs.build_macro_dto(persist=False)``; if macro
+        data cannot be measured the DTO is ``data_unavailable`` (fail closed:
+        RECESSION regime, no fresh BUY) and ``"macro_unavailable"`` is added
+        to the PARTIAL flags. Never invented RISK-ON values.
     transactions_store : TransactionsStore or None
         Optional injected transactions store for Kelly sizing (avoids the live
         DB in tests — pass ``TransactionsStore(db_url="sqlite:///:memory:")``).
@@ -810,6 +914,12 @@ def evaluate(
         computed as usual but writes no forecast-ledger rows or model-cache
         artifacts (``ForecastingEngine.generate_forecast(persist=False)``).
         Default ``True`` keeps every other caller unchanged.
+    macro_dto_is_fallback : bool (keyword-only)
+        ``True`` when the caller passed a ``macro_dto`` it got from
+        ``_resolve_missing_macro_dto()`` (``AdvisoryOverlayStep`` does, once per
+        cycle, when its pipeline step left ``ctx.macro_dto`` unset), so a
+        ``data_unavailable`` DTO still adds ``"macro_unavailable"``. Default
+        ``False``: a caller's own pipeline DTO is not re-flagged.
     historical_store : HistoricalStore or None (keyword-only)
         Optional pre-built ``data.historical_store.HistoricalStore`` instance,
         analogous to the other engine injection params.  When ``None`` (the
@@ -1106,21 +1216,20 @@ def evaluate(
     # Step 7 — Macro regime DTO (use provided or construct a safe default)
     # ──────────────────────────────────────────────────────────────────────────
     if macro_dto is None:
-        # Neutral defaults: no recession indicators, moderate VIX, RISK ON regime.
-        # The advisory layer will still produce a signal; macro data can be injected
-        # by the orchestrator when FRED is available.
-        macro_dto = MacroEconomicDTO(
-            yield_curve_10y_2y=0.50,
-            high_yield_oas=3.50,
-            inflation_rate=3.0,
-            nominal_10y=4.5,
-            vix_value=18.0,
-            sahm_rule_indicator=0.0,
-        )
-        # Note: NOT added to partial_flags — a missing macro_dto is an
-        # intentional caller choice (e.g. orchestrator has no FRED key),
-        # not a data failure.  Callers that need to surface this can check
-        # key_indicators for any HMM probability being NaN.
+        # No caller-supplied DTO (read-only callers: MCP tools, metrics API,
+        # llm_commentary). Build the real one; never invent RISK-ON values
+        # (CONSTRAINT #4). A DTO that could not be measured is data_unavailable,
+        # which forces market_regime=RECESSION (the hard gate below blocks a
+        # fresh BUY) and is disclosed as "macro_unavailable" -> PARTIAL
+        # (CONSTRAINT #6). A caller-supplied DTO (the daemon's) is used as-is.
+        macro_dto = _resolve_missing_macro_dto()
+        macro_dto_is_fallback = True
+    # The same disclosure when the caller already ran the fallback resolver
+    # for us (AdvisoryOverlayStep resolves a missing ctx.macro_dto once per
+    # cycle and passes macro_dto_is_fallback=True). A DTO the caller built
+    # from its own pipeline step is not re-flagged.
+    if macro_dto_is_fallback and macro_dto.data_unavailable:
+        partial_flags.append("macro_unavailable")
 
     # ──────────────────────────────────────────────────────────────────────────
     # Step 8 — StrategyEngine.evaluate_security()
@@ -1219,10 +1328,16 @@ def evaluate(
     ):
         # Soft gate: elevated systemic stress → penalty on composite score.
         adjusted_score = max(0, adjusted_score - CONFIG["macro_score_penalty"])
-        _vix_part = f"VIX={macro_dto.vix:.1f}" if macro_dto.vix else ""
+        # Non-finite readings (an unavailable DTO is all-NaN) are left out
+        # rather than printed as "VIX=nan".
+        _vix_part = (
+            f"VIX={macro_dto.vix:.1f}"
+            if macro_dto.vix and math.isfinite(macro_dto.vix) else ""
+        )
         _sahm_part = (
             f"Sahm={macro_dto.sahm_rule_indicator:.2f}"
-            if macro_dto.sahm_rule_indicator else ""
+            if macro_dto.sahm_rule_indicator
+            and math.isfinite(macro_dto.sahm_rule_indicator) else ""
         )
         _stress_desc = ", ".join(x for x in [_vix_part, _sahm_part] if x)
         if macro_dto.data_unavailable:
@@ -1332,7 +1447,15 @@ def evaluate(
     # Classify forecast direction (symmetric — A3)
     is_bearish_forecast = False
     is_bullish_forecast = False
-    if forecast_price is not None and forecast_price > 0 and current_price > 0:
+    # A forecast known to be the every-model-failed fallback carries no
+    # direction: the scoring already treats it as neutral (forecast_alignment),
+    # so it must not drive Case A's full exit or the bullish boost either. It
+    # reads as "flat" here (neither flag set). Unknown (None) keeps the old
+    # behaviour -- only an explicit True is excluded.
+    if (
+        forecast_price is not None and forecast_price > 0 and current_price > 0
+        and forecast_is_fallback is not True
+    ):
         forecast_chg = (forecast_price - current_price) / current_price
         is_bearish_forecast = forecast_chg < CONFIG["bearish_forecast_pct_threshold"]
         is_bullish_forecast = forecast_chg > CONFIG["bullish_forecast_pct_threshold"]
@@ -1479,7 +1602,7 @@ def evaluate(
         # by _compute_kelly_sizing; pre-computing here so _build_rationale is I/O-free.
         try:
             _ts_v = resolved_store
-            _cdf = _ts_v.closed_trades_df()
+            _cdf = cached_closed_trades(_ts_v)  # one read per cycle store
             # The same sample production Kelly sizes from: model trades only,
             # entered on or after KELLY_SAMPLE_START_DATE.
             from execution.model_trade_policy import filter_model_trades
@@ -1550,6 +1673,7 @@ def evaluate(
         vix_value=macro_dto.vix,
         sahm_rule_indicator=macro_dto.sahm_rule_indicator,
         yield_curve=macro_dto.yield_curve,
+        macro_data_unavailable=bool(macro_dto.data_unavailable),
         win_rate_data=_verbose_win_rate,
         active_module_docs=_verbose_module_docs,
         strategy_explainer_notes=strategy_out.get("Strategy Explainer Notes", ""),
@@ -1862,7 +1986,9 @@ def _compute_kelly_sizing_detailed(
             # helper still gets the ONE process-wide store, not a fresh build.
             transactions_store = _get_transactions_store()
 
-        closed_df = transactions_store.closed_trades_df()
+        # One full-table read per cycle (sizing_cycle_cache), not per symbol;
+        # outside a cycle this is a plain read.
+        closed_df = cached_closed_trades(transactions_store)
         # The same helper StrategyEngine's aggregate path calls (CONSTRAINT #7):
         # bootstrap 5th-percentile Kelly over model trades entered on or after
         # KELLY_SAMPLE_START_DATE, with this path's own CONFIG fraction/cap.
@@ -1959,6 +2085,7 @@ def _build_rationale(
     vix_value: float = 18.0,
     sahm_rule_indicator: float = 0.0,
     yield_curve: float = 0.50,
+    macro_data_unavailable: bool = False,
     win_rate_data: Optional[tuple] = None,      # (p, b, n_trades) or None
     active_module_docs: Optional[Dict[str, str]] = None,
     strategy_explainer_notes: str = "",         # from StrategyEngine (informational)
@@ -2102,10 +2229,22 @@ def _build_rationale(
     else:
         hmm_desc = "HMM regime estimate unavailable (insufficient FRED history or first run)"
 
+    def _fmt(v: Any, spec: str) -> str:
+        # A data_unavailable DTO's readings are NaN or substituted literals
+        # (build_macro_dto's no-FRED DTO carries VIX 18 / Sahm 0): either way
+        # they are not measurements, so say so (CONSTRAINT #4).
+        if macro_data_unavailable:
+            return "unavailable"
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return "unavailable"
+        return format(fv, spec) if math.isfinite(fv) else "unavailable"
+
     verbose_parts.append(
         f"[A] Regime context: {macro_regime} — {hmm_desc}. "
-        f"VIX={vix_value:.1f}, Sahm Rule={sahm_rule_indicator:.2f}, "
-        f"10y-2y spread={yield_curve:+.2f}."
+        f"VIX={_fmt(vix_value, '.1f')}, Sahm Rule={_fmt(sahm_rule_indicator, '.2f')}, "
+        f"10y-2y spread={_fmt(yield_curve, '+.2f')}."
     )
 
     # ── [B] Historical Calibration ────────────────────────────────────────────

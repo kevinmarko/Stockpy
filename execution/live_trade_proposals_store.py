@@ -84,6 +84,12 @@ class LiveTradeProposal(Base):
     error_message = Column(String(500), nullable=True)
 
 
+def _is_missing_table_error(exc: BaseException) -> bool:
+    """True for SQLite's / Postgres' "table does not exist" read error."""
+    text = str(exc).lower()
+    return "no such table" in text or ("relation" in text and "does not exist" in text)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -301,6 +307,18 @@ class LiveTradeProposalStore:
         )
 
     # -- reads ------------------------------------------------------------
+
+    def _log_read_failure(self, method: str, exc: BaseException) -> None:
+        """A read-only engine polling before any write-mode store has created
+        the table (the daemon does so at start) is expected, not a fault: one
+        DEBUG line, no SQL dump. Every other read failure stays a WARNING."""
+        if self._readonly and _is_missing_table_error(exc):
+            logger.debug(
+                "LiveTradeProposalStore.%s: live_trade_proposals table not created "
+                "yet (read-only engine); no proposals.", method,
+            )
+            return
+        logger.warning("LiveTradeProposalStore.%s: %s", method, exc)
     # Never raise (CONSTRAINT #6, dead-letter resilience) -- degrade to
     # empty/None on any failure.
 
@@ -319,7 +337,7 @@ class LiveTradeProposalStore:
             finally:
                 session.close()
         except Exception as exc:  # noqa: BLE001 - dead-letter: DB errors degrade to None
-            logger.warning("LiveTradeProposalStore.get_by_token(%s): %s", token, exc)
+            self._log_read_failure(f"get_by_token({token})", exc)
             return None
         return self._lazily_expire(row)
 
@@ -344,5 +362,5 @@ class LiveTradeProposalStore:
             finally:
                 session.close()
         except Exception as exc:  # noqa: BLE001 - dead-letter: DB errors degrade to []
-            logger.warning("LiveTradeProposalStore.get_pending: %s", exc)
+            self._log_read_failure("get_pending", exc)
             return []
