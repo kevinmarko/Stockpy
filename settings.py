@@ -3293,6 +3293,20 @@ class Settings(BaseSettings):
             "above 0.5 does bind."
         ),
     )
+    DYNAMIC_WEIGHTS_PAPER_PRIOR_N: int = Field(
+        default=30,
+        ge=1,
+        le=1000,
+        description=(
+            "Prior strength of the realized-paper-evidence input to the dynamic "
+            "signal-weight scheme: a module sleeve's excess expectancy over the random "
+            "control (pilots/paper_outcomes.py) is shrunk toward 0 by "
+            "n / (n + this) before it moves the multiplier (default 30 = a sleeve needs "
+            "30 closed trades to count half). A module without a measurable sleeve "
+            "excess simply drops this input and the blend renormalizes over gate + IC. "
+            "Inert while DYNAMIC_SIGNAL_WEIGHTS_MODE is shadow/off (recorded, not applied)."
+        ),
+    )
     DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS: int = Field(
         default=10,
         ge=1,

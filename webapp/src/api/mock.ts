@@ -8,7 +8,7 @@
  */
 
 import { ApiError, ForecastBackfillConflictError, JobConflictError, JobsListResponse } from "./types";
-import type { ForwardTestSnapshot, StrategyReportCardSnapshot,
+import type { ForwardTestSnapshot, PaperOutcomesSnapshot, StrategyReportCardSnapshot,
   RetrospectiveTradeRecord,
   BatchRetrospectiveInsightsResponse,
   BridgeReliabilityResponse,
@@ -1939,6 +1939,10 @@ export function mockDynamicWeights(variant: DynamicWeightsVariant = "partial"): 
     },
     ic: { status: "ok", mean_ic: -0.18, t_nw: -2.4, n_days: 61, n_eff: 6.1, horizon_days: 10, factor: 0.75 },
     lambda: 0.5,
+    paper: {
+      strategy_id: "module/cross_sectional_momentum", n_closed: 3, excess_vs_control_pct: null,
+      prior_n: 30, factor: null, reason: "sleeve n=3 below min 5",
+    },
     reasons: ["gate failed (PBO 0.867 >= 0.50)", "live IC negative (t_NW -2.4, n_eff 6.1)"],
   };
   const trend: DynamicWeightsModule = {
@@ -9482,6 +9486,79 @@ export const mockApi = {
         as_of: new Date().toISOString(),
         items: all.slice(0, capped),
         reason: null,
+      };
+    },
+    getPaperOutcomes: async (since?: string): Promise<PaperOutcomesSnapshot> => {
+      await delay(300);
+      // Honest error path: `since === "error"` returns the backend's fail-open payload.
+      if (since === "error") {
+        return {
+          generated_at: new Date().toISOString(), since, min_n: null,
+          strategies: [], modules: [], forward_tests: [],
+          error: "paper outcomes unavailable: ImportError: No module named 'pilots.paper_outcomes'",
+        };
+      }
+      const none = { win_rate: null, expectancy_pct: null, median_hold_days: null, sharpe_proxy: null,
+        trades_per_day: null, total_realized_pnl: null, first_trade: null, last_trade: null };
+      const attrNone = (n: number, reason: string) => ({
+        n, spearman_ic: null, top_tercile_expectancy_pct: null, bottom_tercile_expectancy_pct: null, reason,
+      });
+      return {
+        generated_at: new Date().toISOString(),
+        since: since ?? null,
+        min_n: { stats: 5, sharpe: 10, ic: 10 },
+        strategies: [
+          { strategy_id: "main_pipeline", family: "main_pipeline", n_closed: 31, n_open: 4,
+            win_rate: 0.548, expectancy_pct: 0.0061, median_hold_days: 3.5, sharpe_proxy: 0.82,
+            trades_per_day: 0.9, total_realized_pnl: 412.35, first_trade: "2026-10-12", last_trade: "2026-11-21",
+            reason: null },
+          { strategy_id: "module/momentum", family: "module_sleeve", n_closed: 18, n_open: 2,
+            win_rate: 0.611, expectancy_pct: 0.0094, median_hold_days: 2, sharpe_proxy: 1.31,
+            trades_per_day: 1.4, total_realized_pnl: 96.1, first_trade: "2026-11-03", last_trade: "2026-11-21",
+            reason: null },
+          { strategy_id: "module/value", family: "module_sleeve", n_closed: 7, n_open: 1,
+            win_rate: 0.429, expectancy_pct: -0.0031, median_hold_days: 4, sharpe_proxy: null,
+            trades_per_day: 0.6, total_realized_pnl: -12.8, first_trade: "2026-11-05", last_trade: "2026-11-20",
+            reason: "Sharpe proxy needs at least 10 closed trades (n=7)" },
+          { strategy_id: "module/sentiment", family: "module_sleeve", n_closed: 2, n_open: 3, ...none,
+            reason: "insufficient sample (n=2 closed; stats need at least 5)" },
+          { strategy_id: "module/control_random", family: "module_sleeve", n_closed: 21, n_open: 2,
+            win_rate: 0.476, expectancy_pct: 0.0008, median_hold_days: 2.5, sharpe_proxy: 0.12,
+            trades_per_day: 1.6, total_realized_pnl: 8.4, first_trade: "2026-11-03", last_trade: "2026-11-21",
+            reason: null },
+          { strategy_id: "trend-following/TSMOM_ROC_12M_vol10pct", family: "forward_test", n_closed: 3, n_open: 1, ...none,
+            reason: "insufficient sample (n=3 closed; stats need at least 5)" },
+          { strategy_id: "manual", family: "manual", n_closed: 6, n_open: 0,
+            win_rate: 0.5, expectancy_pct: 0.002, median_hold_days: 6, sharpe_proxy: null,
+            trades_per_day: 0.1, total_realized_pnl: 22.0, first_trade: "2026-10-02", last_trade: "2026-11-10",
+            reason: "Sharpe proxy needs at least 10 closed trades (n=6)" },
+        ],
+        modules: [
+          { module: "momentum",
+            sleeve: { strategy_id: "module/momentum", n_closed: 18, win_rate: 0.611, expectancy_pct: 0.0094,
+              excess_vs_control_pct: 0.0086, reason: null },
+            pipeline_attribution: { n: 31, spearman_ic: 0.18, top_tercile_expectancy_pct: 0.012,
+              bottom_tercile_expectancy_pct: -0.002, reason: null } },
+          { module: "value",
+            sleeve: { strategy_id: "module/value", n_closed: 7, win_rate: 0.429, expectancy_pct: -0.0031,
+              excess_vs_control_pct: -0.0039, reason: null },
+            pipeline_attribution: { n: 31, spearman_ic: -0.04, top_tercile_expectancy_pct: 0.001,
+              bottom_tercile_expectancy_pct: 0.004, reason: null } },
+          { module: "sentiment",
+            sleeve: { strategy_id: "module/sentiment", n_closed: 2, win_rate: null, expectancy_pct: null,
+              excess_vs_control_pct: null, reason: "insufficient sample (n=2 closed; stats need at least 5)" },
+            pipeline_attribution: attrNone(4, "insufficient sample (n=4 scored trades; IC needs at least 10)") },
+          { module: "quality", sleeve: null,
+            pipeline_attribution: attrNone(0, "no module sleeve and no scored main_pipeline trades yet") },
+        ],
+        forward_tests: [
+          { strategy_id: "trend-following/TSMOM_ROC_12M_vol10pct", n_closed: 3, win_rate: null,
+            expectancy_pct: null, sharpe_proxy: null, backtest_sharpe: 0.94, backtest_win_rate: null,
+            reason: "insufficient sample (n=3 closed; stats need at least 5)" },
+          { strategy_id: "macd-trend/MACD_LongShort", n_closed: 12, win_rate: 0.5, expectancy_pct: 0.0042,
+            sharpe_proxy: 0.61, backtest_sharpe: null, backtest_win_rate: null,
+            reason: "no validated backtest for this variant" },
+        ],
       };
     },
     getStrategyForwardTests: async (): Promise<ForwardTestSnapshot> => {

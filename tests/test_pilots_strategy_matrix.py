@@ -594,6 +594,13 @@ def test_pilots_read_helpers_stay_dependency_light(module_name):
         # `execution/` rather than `data/` -- so the extra allowed import
         # root here is `execution`, not `data`.
         allowed = allowed | {"execution"}
+    if module_name == "paper_outcomes":
+        # pilots.paper_outcomes reads paper_closed_trades / paper_positions /
+        # paper_entry_snapshots / validation_runs through db_config's READ-ONLY
+        # engine (sqlalchemy text() queries -- no store class, no engine) and
+        # classifies strategy ids via execution.forward_test_ids (a stdlib-only
+        # leaf, imported lazily). statistics/datetime/zoneinfo are stdlib.
+        allowed = allowed | {"sqlalchemy", "db_config", "execution", "datetime", "statistics", "zoneinfo"}
     if module_name == "prompt_registry":
         allowed = allowed | {"prompt_registry"}
     if module_name == "catalog":
