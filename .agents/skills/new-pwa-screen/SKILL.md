@@ -6,8 +6,8 @@ description: Add a new screen to the Stockpy Pilots PWA (webapp/). Use when aske
 <!--
   Ported from this repo's Claude Code sibling skill (`.claude/skills/new-pwa-screen/SKILL.md`)
   to Antigravity's skill format. Frontmatter and body content are carried over verbatim --
-  Antigravity's own `google-antigravity-sdk` skill and this repo's existing `.agents/skills/supabase`
-  skill both use the same minimal `name` + `description` frontmatter shape Claude's SKILL.md already
+  Antigravity's own `google-antigravity-sdk` skill uses
+  the same minimal `name` + `description` frontmatter shape Claude's SKILL.md already
   used here, so no restructuring was required for this port beyond this note.
 -->
 

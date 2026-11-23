@@ -748,7 +748,7 @@ class StrategyEngine:
     def transactions_store(self):
         """Lazily constructs a real TransactionsStore if none was injected.
 
-        A DB connectivity failure (e.g. an unreachable Postgres/Supabase
+        A DB connectivity failure (e.g. an unreachable Postgres
         ``DATABASE_URL`` host) degrades to ``_OfflineTransactionsStore`` — a
         read-only stub reporting zero closed trades — instead of raising out
         of this property. Every sizing call site already treats zero closed
