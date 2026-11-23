@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "cdddd177c855284766bacd32dbbaed39f96cb0c1",
+    "git_commit": "6aff97167d1a33e5880e09fa1c937411a550cbfa",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3573,7 +3573,7 @@
         },
         {
           "file": "execution/agentic_preflight.py",
-          "line": 1083,
+          "line": 1169,
           "expr": "getattr(settings, name)"
         },
         {
