@@ -3424,13 +3424,90 @@ def run_lookahead_check(symbol: str, decision_date: str) -> str:
 # not "this symbol has no signals". Say so, and point at where the queued
 # decision's signal numbers really live.
 _NO_DAILY_SIGNALS_MESSAGE = (
-    "No signals found for {symbol} in the database. The DailySignals table "
-    "this tool reads is not written by the live pipeline (see database_setup.py), "
-    "so this is not evidence that {symbol} has no signals. For a queued order, "
-    "the decision's per-signal score_components, forecast, data quality and "
-    "ranges are in that intent's `context` in execution_queue.json; for a fresh "
-    "evaluation, call get_recommendation."
+    "No signals found for {symbol}. The live pipeline has not scored it: "
+    "signal_module_scores_daily (the per-module scores every daemon cycle "
+    "writes) has no row for it, so it is not in the daemon's tracked universe "
+    "yet or has not been through a cycle. This is not evidence that {symbol} "
+    "has no signals. For a queued order, the decision's per-signal "
+    "score_components, forecast, data quality and ranges are in that intent's "
+    "`context` in execution_queue.json; for a fresh evaluation, call "
+    "get_recommendation."
 )
+
+
+def _panel_signal_breakdown(symbol: str) -> str | None:
+    """Renders the latest trading day's raw per-module scores for ``symbol``
+    from ``signal_module_scores_daily`` (data/signal_score_panel_store.py,
+    written by ``StrategyEvalStep`` every live cycle).
+
+    Returns None when the table is missing or has no row for the symbol, so
+    the caller can fall back. Each value is the module's own raw
+    ``SignalOutput.score`` in [-1, 1], exactly as stored; the configured
+    ``SIGNAL_WEIGHTS`` entry is shown beside it but never multiplied in, and
+    no composite is computed here: the aggregator renormalizes over active
+    modules per regime, so a re-derived composite would not be the one the
+    pipeline used (CONSTRAINT #4). The stored row is the FIRST score of that
+    trading day (first-write-wins).
+    """
+    sql = (
+        "SELECT trading_date, module, raw_score, written_at "
+        "FROM signal_module_scores_daily "
+        "WHERE symbol = ? AND trading_date = ("
+        "SELECT MAX(trading_date) FROM signal_module_scores_daily WHERE symbol = ?"
+        ") ORDER BY module"
+    )
+    try:
+        _cols, rows = _db_query(sql, (symbol, symbol))
+    except FileNotFoundError:
+        raise
+    except Exception:  # noqa: BLE001 -- e.g. no such table on an old DB
+        return None
+    scored = []
+    for trading_date, module, raw_score, written_at in rows:
+        try:
+            val = float(raw_score)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(val):
+            continue
+        scored.append((str(trading_date), str(module), val, written_at))
+    if not scored:
+        return None
+
+    try:
+        weights = dict(getattr(_settings, "SIGNAL_WEIGHTS", {}) or {})
+    except Exception:  # noqa: BLE001
+        weights = {}
+
+    trading_date = scored[0][0]
+    written_at = min((w for *_x, w in scored if w is not None), default=None)
+    lines = [
+        f"# Signal Breakdown: {symbol} (trading day {trading_date})\n",
+        "Raw per-module scores in [-1, 1] from the live pipeline's first cycle "
+        "of that trading day (signal_module_scores_daily), before weighting. "
+        "No composite is shown: the pipeline's aggregator renormalizes over "
+        "the modules active in the current regime.\n",
+    ]
+    for _d, module, val, _w in scored:
+        w = weights.get(module)
+        w_txt = f" (weight {w})" if isinstance(w, (int, float)) and math.isfinite(w) else ""
+        lines.append(f"- **{module}**: {val:+.4f}{w_txt}")
+    if written_at is not None:
+        lines.append(f"\nWritten at {written_at}.")
+
+    tree_payload = {
+        "symbol": symbol,
+        "timestamp": trading_date,
+        "tree": {
+            "name": f"Signal Breakdown: {symbol}",
+            "value": None,
+            "children": [{"name": m, "value": v} for _d, m, v, _w in scored],
+        },
+    }
+    lines.append("\n```json")
+    lines.append(json.dumps(tree_payload, indent=2, default=str))
+    lines.append("```")
+    return "\n".join(lines)
 
 
 @mcp.tool(meta=_SIGNAL_TREE_UI)
@@ -3439,20 +3516,32 @@ def get_signal_breakdown(symbol: str) -> str:
     Returns the most recent DailySignals row for a ticker (individual signal
     scores, factor weights, final conviction) when one exists.
 
-    The live pipeline does not write DailySignals, so this usually returns an
-    explicit "not written" message instead. For a queued order, read the
-    intent's `context` in execution_queue.json (score_components etc.).
+    Reads the latest trading day's raw per-module scores from
+    signal_module_scores_daily, which every live daemon cycle writes for the
+    symbols in its tracked universe. Falls back to the legacy DailySignals
+    table (no live writer) only when the panel has nothing for the symbol. A
+    symbol outside the universe returns an explicit "not scored" message. For
+    a queued order, the intent's `context` in execution_queue.json has the
+    decision-time score_components.
 
     Args:
         symbol: Stock ticker (e.g., AAPL).
     """
     try:
-        columns, rows = _db_query(
-            """SELECT * FROM DailySignals
-               WHERE "Symbol" = ?
-               ORDER BY timestamp DESC LIMIT 1""",
-            (symbol.upper(),),
-        )
+        panel = _panel_signal_breakdown(symbol.upper())
+        if panel is not None:
+            return panel
+        try:
+            columns, rows = _db_query(
+                """SELECT * FROM DailySignals
+                   WHERE "Symbol" = ?
+                   ORDER BY timestamp DESC LIMIT 1""",
+                (symbol.upper(),),
+            )
+        except FileNotFoundError:
+            raise
+        except Exception:  # noqa: BLE001 -- legacy table absent: nothing scored
+            columns, rows = [], []
         if not rows:
             return _NO_DAILY_SIGNALS_MESSAGE.format(symbol=symbol.upper())
 

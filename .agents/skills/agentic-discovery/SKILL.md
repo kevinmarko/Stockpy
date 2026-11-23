@@ -147,8 +147,10 @@ or has no parseable `generated_at`, so always write `generated_at`.
    from its JSON as returned. If the symbol is also in the current
    `execution_queue.json`, that intent's `context` is the decision-time record;
    cite it rather than the fresh evaluation for "why it was queued". Don't
-   use `get_signal_breakdown`: it reads a `DailySignals` table nothing writes,
-   so its answer says nothing about the symbol today. If the call fails (including a generic
+   use `get_signal_breakdown` for `action`/`conviction`: it returns the raw
+   per-module scores the daemon wrote for symbols already in its universe
+   (`signal_module_scores_daily`), with no action, no conviction and no
+   composite, and "not scored" for a new candidate. If the call fails (including a generic
    backend error unrelated to any specific symbol — that's a tool bug, not a
    per-symbol gap; say so explicitly) or the symbol isn't in the platform's
    tracked universe, leave `action`/`conviction` as `null` — **never** invent a

@@ -4446,9 +4446,10 @@ class TestGetSignalBreakdown:
 
         result = srv.get_signal_breakdown("aapl")
         assert "No signals found for AAPL" in result
-        # Finding #6: say the table has no live writer and point at the queue
-        # intent's context, instead of implying AAPL has no signals.
-        assert "not written by the live pipeline" in result
+        # Finding #6: say the live pipeline has not scored it and point at the
+        # queue intent's context, instead of implying AAPL has no signals.
+        assert "has not scored it" in result
+        assert "not evidence" in result
         assert "`context`" in result and "execution_queue.json" in result
 
     def test_renders_most_recent_row_excluding_meta_keys(self, monkeypatch, tmp_path):
@@ -4477,6 +4478,86 @@ class TestGetSignalBreakdown:
         assert "**id**" not in result
         assert "**Symbol**" not in result
         assert "**timestamp**" not in result
+
+
+class TestGetSignalBreakdownFromLivePanel:
+    """get_signal_breakdown reads signal_module_scores_daily, the per-module
+    score panel every live daemon cycle writes, written here through the real
+    SignalScorePanelStore so the schema cannot drift from production."""
+
+    def _db_url(self, tmp_path):
+        return f"sqlite:///{tmp_path / 'quant_platform.db'}"
+
+    def _seed(self, tmp_path):
+        from data.signal_score_panel_store import SignalScorePanelStore
+
+        store = SignalScorePanelStore(self._db_url(tmp_path))
+        store.write_day("2026-11-20", [("JPM", "momentum", 0.10)])
+        store.write_day(
+            "2026-11-23",
+            [
+                ("JPM", "momentum", 0.25),
+                ("JPM", "rsi2_mean_reversion", -0.5),
+                ("JPM", "value", float("nan")),  # never stored, never rendered
+                ("MSFT", "momentum", 0.9),
+            ],
+        )
+        return store
+
+    def test_renders_latest_trading_day_raw_scores(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)
+        self._seed(tmp_path)
+        monkeypatch.setattr(
+            srv._settings, "SIGNAL_WEIGHTS", {"momentum": 0.3}, raising=False
+        )
+
+        result = srv.get_signal_breakdown("jpm")
+
+        assert "Signal Breakdown: JPM (trading day 2026-11-23)" in result
+        assert "**momentum**: +0.2500 (weight 0.3)" in result
+        assert "**rsi2_mean_reversion**: -0.5000" in result
+        # rsi2 has no configured weight: nothing invented for it.
+        assert "rsi2_mean_reversion**: -0.5000 (weight" not in result
+        # Older day, NaN score and other symbols never leak in.
+        assert "+0.1000" not in result
+        assert "value" not in result.split("```json")[0].split("before weighting")[1]
+        assert "+0.9000" not in result
+        payload = json.loads(result.split("```json")[1].split("```")[0])
+        assert payload["symbol"] == "JPM"
+        assert payload["tree"]["value"] is None  # no fabricated composite
+        assert {c["name"]: c["value"] for c in payload["tree"]["children"]} == {
+            "momentum": 0.25,
+            "rsi2_mean_reversion": -0.5,
+        }
+
+    def test_panel_wins_over_legacy_daily_signals(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)
+        import database_setup
+
+        database_setup.initialize_database("quant_platform.db")
+        conn = sqlite3.connect("quant_platform.db")
+        conn.execute(
+            'INSERT INTO DailySignals ("Symbol", timestamp, "Score") VALUES (?, ?, ?)',
+            ("JPM", "2026-01-02 09:30:00", 50.0),
+        )
+        conn.commit()
+        conn.close()
+        self._seed(tmp_path)
+
+        result = srv.get_signal_breakdown("JPM")
+        assert "trading day 2026-11-23" in result
+        assert "**Score**" not in result
+
+    def test_symbol_outside_panel_says_not_scored(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        _route_default_db_to_tmp_path(monkeypatch, tmp_path)
+        self._seed(tmp_path)
+
+        result = srv.get_signal_breakdown("NVDA")
+        assert "No signals found for NVDA" in result
+        assert "has not scored it" in result
 
 
 # ---------------------------------------------------------------------------
