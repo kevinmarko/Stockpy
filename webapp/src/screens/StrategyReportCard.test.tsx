@@ -138,6 +138,9 @@ describe("StrategyReportCard", () => {
       expect(within(mp).getByText("31")).toBeInTheDocument();
       expect(within(mp).getByText("54.80%")).toBeInTheDocument(); // win rate fraction -> pct
       expect(within(mp).getByText("+0.61%")).toBeInTheDocument();
+      // operator-excluded trades are shown next to the count, never added to it
+      expect(within(mp).getByTestId("paper-outcome-excluded-main_pipeline")).toHaveTextContent("+2 excl.");
+      expect(within(panel).queryByTestId("paper-outcome-excluded-module/momentum")).not.toBeInTheDocument();
       // below-min-n row: dashes, reason in title, no fabricated zeros
       const sent = within(panel).getByTestId("paper-outcome-strategy-module/sentiment");
       expect(within(sent).getAllByText("—").length).toBeGreaterThanOrEqual(5);

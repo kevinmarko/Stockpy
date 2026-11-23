@@ -96,7 +96,18 @@ function StrategyTable({ rows }: { rows: PaperOutcomeStrategy[] }) {
               <td style={{ color: theme.textPrimary }}>{s.strategy_id}</td>
               <td style={{ color: theme.textMuted }}>{FAMILY_LABEL[s.family] ?? s.family}</td>
               <Cell text={fmtNum(s.trades_per_day, 2)} value={s.trades_per_day} reason={s.reason} />
-              <td style={MONO}>{s.n_closed}</td>
+              <td style={MONO}>
+                {s.n_closed}
+                {s.excluded ? (
+                  <span
+                    data-testid={`paper-outcome-excluded-${s.strategy_id}`}
+                    title="Operator-excluded closed trades, left out of every figure in this row"
+                    style={{ color: theme.textMuted }}
+                  >
+                    {` +${s.excluded} excl.`}
+                  </span>
+                ) : null}
+              </td>
               <td style={MONO}>{s.n_open}</td>
               <Cell text={pctOrDash(s.win_rate)} value={s.win_rate} reason={s.reason} />
               <Cell text={pctOrDash(s.expectancy_pct, true)} value={s.expectancy_pct} reason={s.reason} colored />
