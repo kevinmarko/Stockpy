@@ -137,7 +137,7 @@ def _load_finbert_locked() -> None:
         model_ref = "ProsusAI/finbert"
         try:
             from huggingface_hub import snapshot_download  # type: ignore
-            model_ref = snapshot_download(model_ref, local_files_only=True)
+            model_ref = snapshot_download(model_ref, local_files_only=True)  # nosec B615 -- local_files_only: a cache lookup, never a download
         except Exception:
             pass
         _FINBERT_PIPELINE = _hf_pipeline(
