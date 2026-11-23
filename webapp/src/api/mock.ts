@@ -2268,6 +2268,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",
   // 2026-11-23: bear regime sizes BUYs down instead of blocking them.
   "HMM_REGIME_GATE_MODE",
+  // 2026-11-23: main_pipeline paper orders skip the HMM/macro regime vetoes.
+  "PAPER_PIPELINE_SKIP_REGIME_GATES",
   // 2026-11-20: opt-in calibrated HMM regime measure (regime-adaptive PR A).
   "HMM_REGIME_CALIBRATION_ENABLED",
   // 2026-11-21: opt-in order-time validation owner for main_pipeline BUYs.
@@ -4634,6 +4636,15 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     default: true,
     description:
       "Paper ledger only: after the cold start, a BUY measured Kelly sized to zero still buys PAPER_PIPELINE_PROBE_WEIGHT, so evidence keeps arriving. Never applies to the Robinhood queue.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_SKIP_REGIME_GATES",
+    type: "boolean",
+    value: true,
+    default: true,
+    description:
+      "Paper ledger only: main_pipeline paper orders skip the HMM risk-off and macro kill-switch vetoes (missing macro data still blocks). Bear-regime sizing still applies (HMM_REGIME_GATE_MODE size-down). The advisory path and the Robinhood queue keep both vetoes.",
   },
   {
     group: "Write & Execution Gates",
