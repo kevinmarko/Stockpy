@@ -844,24 +844,57 @@ class Settings(BaseSettings):
         ),
     )
     EDGE_RATIO_SCORING_MIN_TRADES: int = Field(
-        default=3,
+        default=10,
         ge=1,
         description=(
-            "Minimum number of a symbol's past closed trades (transactions_store "
-            "`trades`, with a measurable MFE/MAE) before its realized Edge Ratio "
-            "(mean MFE / mean MAE) is scored by signals/edge_garch.py on both the "
-            "paper pipeline and the advisory/live-queue path. Fewer trades = NaN "
-            "(edge_garch scores nothing for it). See "
-            "evaluation_engine.scoring_edge_ratios."
+            "Minimum number of a symbol's past closed MODEL trades "
+            "(transactions_store `trades` rows passing "
+            "execution.model_trade_policy.filter_model_trades, each with a "
+            "measurable MFE/MAE) before its realized Edge Ratio (mean MFE / "
+            "mean MAE, shrunk toward 1.0 by EDGE_RATIO_SCORING_PRIOR_TRADES) is "
+            "scored by signals/edge_garch.py on both the paper pipeline and the "
+            "advisory/live-queue path. Fewer trades = NaN (edge_garch scores "
+            "nothing for it). Trades whose entry predates the first bar, "
+            "one-session holds on daily bars, and daily-bar entries outside the "
+            "entry session's range (EDGE_RATIO_SCALE_TOLERANCE) are "
+            "unmeasurable and do not count. Default 10 since 2026-11-23 (was 3; "
+            "operator-approved). See evaluation_engine.scoring_edge_ratios."
         ),
     )
     EDGE_RATIO_SCORING_LOOKBACK_TRADES: int = Field(
         default=20,
         ge=1,
         description=(
-            "How many of a symbol's most recent past closed trades the scored "
-            "Edge Ratio averages over (evaluation_engine.scoring_edge_ratios). "
-            "Raised to EDGE_RATIO_SCORING_MIN_TRADES when set below it."
+            "How many of a symbol's most recent measurable past closed model "
+            "trades the scored Edge Ratio averages over "
+            "(evaluation_engine.scoring_edge_ratios). Raised to "
+            "EDGE_RATIO_SCORING_MIN_TRADES when set below it."
+        ),
+    )
+    EDGE_RATIO_SCORING_PRIOR_TRADES: int = Field(
+        default=10,
+        ge=0,
+        description=(
+            "Sample-size shrinkage of the scored Edge Ratio toward neutral 1.0 "
+            "before signals/edge_garch.py thresholds it (+15 at >= 1.2, -15 "
+            "below 0.8): r_shrunk = (n * r + k * 1.0) / (n + k), with n the "
+            "number of measurable trades used and k this value (a pseudo-count "
+            "of neutral trades). 0 = no shrinkage. Applied inside "
+            "evaluation_engine.scoring_edge_ratios, so both scoring paths get it."
+        ),
+    )
+    EDGE_RATIO_SCALE_TOLERANCE: float = Field(
+        default=0.02,
+        ge=0.0,
+        description=(
+            "Scale check for the scored Edge Ratio on daily bars "
+            "(evaluation_engine.scoring_edge_ratios): bars are split/dividend "
+            "adjusted in place by the vendor while a trade's entry_price is the "
+            "raw fill, so a trade whose entry price lies outside the entry "
+            "session's [Low, High] widened by this relative tolerance "
+            "(Low * (1 - tol) .. High * (1 + tol)) is skipped as unmeasurable. "
+            "Catches splits and large re-adjustments; a small dividend "
+            "re-adjustment inside the tolerance is NOT detected."
         ),
     )
     EXCURSION_INTRADAY_ENABLED: bool = Field(
