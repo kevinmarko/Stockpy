@@ -46,6 +46,11 @@ those PRs before they were caught.
    hand-rolled dialog shipped a real a11y bug), `Toggle`, `Input`, `Button`,
    `Loading`, `EmptyState`, `ErrorState` (branches on `status===404` for an
    honest cold-start message), `StaleDataNotice`, `useApi`, `useMutation`.
+   Gate `useApi` content on `!error && data` with the skeleton under
+   `loading && !data` — never `!loading && !error && data`, which unmounts the
+   block on every `reload()`/poll tick. When `deps` pick the entity
+   (`[symbol]`, `[id]`, `[horizon]`), destructure `currentData: data` so a
+   switch never shows the previous entity's numbers while the new fetch runs.
    Only reach for `usePoll` if the screen's data genuinely changes without a
    user action (most screens don't — don't poll a status that only changes
    once a day).
