@@ -14,11 +14,18 @@ The fix is root ``conftest.py::_reset_advisory_engine_singletons_in_tests``.
 These tests run in file order on one worker (``xdist_group``): the first test
 builds every singleton, the second asserts the reset ran before it, and the
 third checks the behaviour the leak broke.
+
+Four in-process caches leaked the same way and are now cleared by root
+``conftest.py::_reset_network_source_caches_in_tests``: the economics-calendar
+cache, the stale-quote fallback price cache, the frozen-quote detector's state
+and the alert dedup table. ``test_4`` fills each through its real code path
+and ``test_5`` asserts the next test starts with all four empty.
 """
 from __future__ import annotations
 
 import sqlite3
 import unittest.mock as mock
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -88,3 +95,53 @@ def test_3_evaluate_records_forecasts_into_this_tests_own_tracker_db():
     with sqlite3.connect(own_db) as conn:
         rows = conn.execute("SELECT COUNT(*) FROM forecast_errors").fetchone()[0]
     assert rows > 0, "evaluate() recorded no forecasts into this test's own tracker DB"
+
+
+def test_4_a_test_that_fills_the_in_process_caches(tmp_path, monkeypatch):
+    import data.fmp_feeds_market as feeds
+    import data.frozen_quote_detector as fqd
+    import observability.alerts as alerts
+    import pilots.price_provider as pp
+    from settings import settings
+
+    # Economics calendar: a fake FMP payload is cached under its date key.
+    with mock.patch("data.fmp_client.economics_calendar",
+                    return_value=[{"event": "CPI MoM", "date": "2026-08-20"}]):
+        assert feeds.fetch_economics_calendar(from_date="2026-08-01")
+    # Stale-quote fallback: "price unknown" is cached for the symbol.
+    monkeypatch.setattr(settings, "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED", False)
+    assert pp._fresh_fallback_mark("ET", "quote is stale") is None
+    # Frozen-quote detector: state is loaded from, and bound to, this OUTPUT_DIR.
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    now = datetime.now(timezone.utc)
+    quote = mock.MagicMock(source="fmp", timestamp=now - timedelta(days=30))
+    fqd.observe_quotes({"ET": quote}, now - timedelta(days=1), now=now)
+    # Alert dedup: the key is recorded when the alert is dispatched.
+    monkeypatch.setattr(alerts, "_active_channels", lambda: ["console"])
+    alerts.send_alert("CRITICAL", "kill switch activated", dedup_key="kill_switch_activate")
+
+    assert feeds._ECON_CALENDAR_CACHE
+    assert "ET" in pp._STALE_FALLBACK_CACHE
+    assert "ET" in (fqd._STATE or {})
+    assert "kill_switch_activate" in alerts._dedup_state
+
+
+def test_5_the_next_test_starts_with_them_empty():
+    """Fails without the four resets: each cache would still hold test_4's
+    values. Each one was shown to change a later test's result: its own FMP
+    mock never ran, a fresh fallback price came back as unknown, an earlier
+    test's symbol appeared in its own frozen-quote report, and a real alert
+    was suppressed."""
+    import data.fmp_feeds_market as feeds
+    import data.frozen_quote_detector as fqd
+    import observability.alerts as alerts
+    import pilots.price_provider as pp
+
+    leaked = {
+        "data.fmp_feeds_market._ECON_CALENDAR_CACHE": dict(feeds._ECON_CALENDAR_CACHE),
+        "pilots.price_provider._STALE_FALLBACK_CACHE": dict(pp._STALE_FALLBACK_CACHE),
+        "data.frozen_quote_detector._STATE": fqd._STATE,
+        "observability.alerts._dedup_state": dict(alerts._dedup_state),
+    }
+    leaked = {name: value for name, value in leaked.items() if value}
+    assert leaked == {}, f"in-process caches leaked from an earlier test: {leaked}"

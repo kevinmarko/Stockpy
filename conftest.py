@@ -505,12 +505,20 @@ def _isolate_forecast_model_cache_in_tests(monkeypatch, tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _reset_network_source_caches_in_tests():
-    """Clear the process-wide fetch caches and 429 cooldowns that one test
-    could otherwise leave for the next: the Wikimedia per-day series cache
-    and cooldown (``data.attention_sources``), the Yahoo RSS throttle and
-    cooldown (``data.sentiment_sources``) and NewsCatalyst's earnings-rows
-    TTL cache (``signals.news_catalyst``). Only modules already imported are
-    touched, so this adds no import cost to tests that never use them."""
+    """Clear the process-wide caches and 429 cooldowns that one test could
+    otherwise leave for the next: the Wikimedia per-day series cache and
+    cooldown (``data.attention_sources``), the Yahoo RSS throttle and
+    cooldown (``data.sentiment_sources``), NewsCatalyst's earnings-rows TTL
+    cache (``signals.news_catalyst``), the economics-calendar cache
+    (``data.fmp_feeds_market``), the stale-quote fallback price cache
+    (``pilots.price_provider``), the frozen-quote detector's state, which is
+    loaded once from the report under the ``OUTPUT_DIR`` of the test that
+    first used it (``data.frozen_quote_detector``), and the alert dedup table
+    (``observability.alerts``). Each of the last four was shown to change a
+    later test's result
+    (docs/known_issues/module_global_cache_test_leaks_2026_11.md). Only
+    modules already imported are touched, so this adds no import cost to
+    tests that never use them."""
     import sys
 
     def _reset():
@@ -518,6 +526,10 @@ def _reset_network_source_caches_in_tests():
             ("data.attention_sources", "reset_attention_caches"),
             ("data.sentiment_sources", "reset_yahoo_rss_limiter"),
             ("signals.news_catalyst", "reset_earnings_rows_cache"),
+            ("data.fmp_feeds_market", "reset_econ_calendar_cache"),
+            ("pilots.price_provider", "_reset_stale_quote_fallback_cache"),
+            ("data.frozen_quote_detector", "reset_for_tests"),
+            ("observability.alerts", "reset_dedup_state"),
         ):
             fn = getattr(sys.modules.get(mod_name), fn_name, None)
             if callable(fn):
