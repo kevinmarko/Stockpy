@@ -612,10 +612,13 @@ class TestEdgarFullTextSearch:
         assert efts_call.args[0] == EdgarSource._FULLTEXT_URL
         assert efts_call.kwargs["params"]["forms"] == "10-K,8-K"
 
-    def test_fulltext_search_ingests_10k_body_and_scores_in_batch(self):
+    def test_fulltext_search_ingests_10k_body_and_scores_in_batch(self, monkeypatch):
         """Full-text search parse success + 10-K body ingestion + chunk-
         token-limit splitting + batched scoring (PR417's score_headlines),
         all in one call rather than per-chunk."""
+        # EdgarSource.fetch asks for the FinBERT pipeline before it calls the
+        # (patched) score_headlines; unpatched, this loaded the real model.
+        monkeypatch.setattr("signals.news_catalyst._get_finbert_pipeline", lambda: None)
         src = EdgarSource()
         mock_efts_resp = MagicMock()
         mock_efts_resp.raise_for_status = MagicMock()
@@ -722,10 +725,13 @@ class TestEdgarFullTextSearch:
                         docs = src.fetch("AAPL", datetime(2026, 7, 1, tzinfo=timezone.utc))
         assert docs == []
 
-    def test_missing_filing_text_degrades_to_headline_stand_in(self):
+    def test_missing_filing_text_degrades_to_headline_stand_in(self, monkeypatch):
         """A filing whose body text can't be fetched (HTTP error) must not
         drop the filing entirely -- it degrades to a short headline-style
         stand-in string rather than raising or vanishing."""
+        # EdgarSource.fetch asks for the FinBERT pipeline before it calls the
+        # (patched) score_headlines; unpatched, this loaded the real model.
+        monkeypatch.setattr("signals.news_catalyst._get_finbert_pipeline", lambda: None)
         src = EdgarSource()
         mock_efts_resp = MagicMock()
         mock_efts_resp.raise_for_status = MagicMock()
