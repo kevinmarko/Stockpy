@@ -5115,3 +5115,70 @@ export interface TrendsSviResponse extends TrendsConfig {
   recompute_check: TrendsRecomputeCheck | null;
   asvi: TrendsAsvi | null;
 }
+
+// ---- Paper outcomes (GET /strategy/paper-outcomes; pilots/paper_outcomes.py) ----
+// `*_pct` and `win_rate` are FRACTIONS (0.012 = 1.2%). Every metric is null with a
+// `reason` when it cannot be measured (below the min-n in `PaperOutcomesSnapshot.min_n`).
+export type PaperOutcomeFamily = "main_pipeline" | "module_sleeve" | "forward_test" | "manual" | "other";
+
+export interface PaperOutcomeStrategy {
+  strategy_id: string;
+  family: PaperOutcomeFamily;
+  n_closed: number;
+  n_open: number;
+  win_rate: number | null;
+  expectancy_pct: number | null;
+  median_hold_days: number | null;
+  sharpe_proxy: number | null;
+  trades_per_day: number | null;
+  total_realized_pnl: number | null;
+  first_trade: string | null;
+  last_trade: string | null;
+  reason: string | null;
+}
+
+export interface PaperOutcomeModuleSleeve {
+  strategy_id: string;
+  n_closed: number;
+  win_rate: number | null;
+  expectancy_pct: number | null;
+  excess_vs_control_pct: number | null;
+  reason: string | null;
+}
+
+export interface PaperOutcomeModuleAttribution {
+  n: number;
+  spearman_ic: number | null;
+  top_tercile_expectancy_pct: number | null;
+  bottom_tercile_expectancy_pct: number | null;
+  reason: string | null;
+}
+
+export interface PaperOutcomeModule {
+  module: string;
+  sleeve: PaperOutcomeModuleSleeve | null;
+  pipeline_attribution: PaperOutcomeModuleAttribution;
+}
+
+export interface PaperOutcomeForwardTest {
+  strategy_id: string;
+  n_closed: number;
+  win_rate: number | null;
+  expectancy_pct: number | null;
+  sharpe_proxy: number | null;
+  backtest_sharpe: number | null;
+  backtest_win_rate: number | null;
+  reason: string | null;
+}
+
+export interface PaperOutcomesSnapshot {
+  generated_at: string;
+  since: string | null;
+  /** Minimum sample sizes the backend applied; null when the payload is an error fallback. */
+  min_n: { stats: number; sharpe: number; ic: number } | null;
+  strategies: PaperOutcomeStrategy[];
+  modules: PaperOutcomeModule[];
+  forward_tests: PaperOutcomeForwardTest[];
+  /** Set when the backend could not compute outcomes ("paper outcomes unavailable: ..."). */
+  error?: string;
+}

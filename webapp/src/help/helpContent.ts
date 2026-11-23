@@ -36,6 +36,12 @@ export type GlossaryValue = string | ((t: Thresholds | null) => string);
 export const GLOSSARY: Record<string, GlossaryValue> = {
   "live trade proposal":
     "A real, unfilled order an MCP tool proposed against your live brokerage account. It sits in `pending_approval` until a human explicitly approves or rejects it here — this screen is the ONLY way to act on one; there is no MCP-callable approve/reject, so a proposal can never be filled without an operator looking at it first.",
+  expectancy:
+    "The average return per closed trade, as a percentage of what the trade put at risk (win rate times average win, minus loss rate times average loss). Positive means the strategy earned on average per trade. It is shown as '—' until the strategy has the minimum number of closed trades the Paper outcomes panel states.",
+  "excess vs control":
+    "A module sleeve's expectancy minus the random-entry control sleeve's. The control trades the same way with no signal, so a module only shows skill if this is clearly positive; near zero or negative means the module did no better than chance in paper.",
+  "minimum sample (min-n)":
+    "The fewest closed trades a statistic needs before it is shown. The Paper outcomes panel prints the live thresholds (one for win rate and expectancy, a larger one for the Sharpe proxy and rank IC). Below them the cell reads '—' and hovering shows why, instead of a number that would mostly be noise.",
   "paper broker":
     "A simulated trading environment that tracks mock cash and positions without risking real money, allowing strategies to be tested against real-time market data.",
   "tiered cost model":
@@ -555,8 +561,8 @@ export const TAB_HELP: Record<string, TabHelp> = {
   "strategy-report-card": {
     title: "Strategy Report Card",
     description:
-      "Each Pilot's validated backtest (Predicted) shown beside its live paper-trading track record (Actual). They are two independent measurements with different methodology, so they are never blended into one verdict. A value that cannot be measured shows '—', and a strategy seen only in closed paper trades has no Predicted side. The Paper sleeves panel lists every variant of the SPY timing strategies, each paper-traded as its own sleeve in the paper account (its target exposure from the last completed bar, holdings, closed trades and realized P&L); their trades never count toward the feature freeze or feed the main pipeline's sizing. Sleeves skip the risk gate's regime vetoes (HMM regime, macro kill switch), because none of their backtests has one; the panel says so when it applies. The global kill switch, daily-loss limit and market hours still stop them.",
-    keyConcepts: ["deployable", "pbo", "dsr", "sharpe ratio", "max drawdown"],
+      "Each Pilot's validated backtest (Predicted) shown beside its live paper-trading track record (Actual). They are two independent measurements with different methodology, so they are never blended into one verdict. A value that cannot be measured shows '—', and a strategy seen only in closed paper trades has no Predicted side. The Paper sleeves panel lists every variant of the SPY timing strategies, each paper-traded as its own sleeve in the paper account (its target exposure from the last completed bar, holdings, closed trades and realized P&L); their trades never count toward the feature freeze or feed the main pipeline's sizing. Sleeves skip the risk gate's regime vetoes (HMM regime, macro kill switch), because none of their backtests has one; the panel says so when it applies. The global kill switch, daily-loss limit and market hours still stop them. The Paper outcomes panel shows what each strategy and each signal module actually earned in paper: a per-strategy table, a module leaderboard ranked by excess vs the random control (the control is pinned as the baseline), and how well each module's score predicted the main pipeline's own trades. The Paper sleeves table adds expectancy and paper vs backtest Sharpe from the same data.",
+    keyConcepts: ["deployable", "pbo", "dsr", "sharpe ratio", "max drawdown", "expectancy", "excess vs control", "minimum sample (min-n)"],
   },
   "forecast-backfill": {
     title: "Forecast Backfill & Meta-Labeling",
