@@ -261,11 +261,14 @@ class Settings(BaseSettings):
             "estimate and evaluation_engine's MAE/MFE/calibration learn from paper fills. "
             "Defaults True (operator decision, 2026-09): paper trading is the platform's "
             "primary execution venue, so its realized outcomes are the only closed-trade "
-            "history the models can learn from. Only signal-driven EQUITY trades are bridged: "
-            "option contracts and any strategy_id in PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES "
-            "(manual clicks, delta hedges, untagged legacy inventory) are recorded with "
-            "bridge_status='excluded' and never reach the ledger, because strategy_engine's "
-            "aggregate Kelly path reads that ledger unfiltered. Note: 'trades' has no "
+            "history the models can learn from. Only MODEL trades are bridged "
+            "(execution/model_trade_policy.py): an EQUITY trade whose strategy_id is in the "
+            "MODEL_TRADE_STRATEGIES allowlist and is not an operator-EXCLUDED_TRADES row. "
+            "Option contracts, non-allowlisted ids, forward-test sleeves and any strategy_id "
+            "in PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES (an extra deny list: manual clicks, "
+            "delta hedges, untagged legacy inventory) are recorded with "
+            "bridge_status='excluded' and a reason, and never reach the ledger. Production "
+            "Kelly applies the same filter again when it reads it. Note: 'trades' has no "
             "paper/live discriminator column -- bridged rows are identifiable only by their "
             "notes ('Paper bridge, ...'). Set False to stop feeding paper outcomes to the models."
         ),
@@ -324,10 +327,27 @@ class Settings(BaseSettings):
             "Kelly needs. When > 0, a BUY/STRONG BUY whose Kelly Target is 0 buys this "
             "fraction of paper equity instead (e.g. 0.01 = 1%). A positive Kelly Target "
             "always wins. Never applies to the Robinhood queue. "
-            "0 (default) = today's behavior. Only active while the pipeline has fewer "
-            "closed paper trades than Kelly needs to scale in; withheld when Dual "
-            "Momentum, the regime multiplier or the meta-label composite says no; "
-            "scaled by the regime multiplier; capped by MAX_PORTFOLIO_GROSS."
+            "0 (default) = today's behavior. A cold-start probe while the pipeline has "
+            "fewer closed paper trades than Kelly needs to scale in; after that a paper "
+            "floor while PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY is on. Withheld when Dual "
+            "Momentum, the regime multiplier or the meta-label composite says no, or the "
+            "row's vol is unmeasured; scaled by the regime multiplier; capped by "
+            "MAX_PORTFOLIO_GROSS."
+        ),
+    )
+    PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY: bool = Field(
+        default=True,
+        description=(
+            "PAPER ONLY, never the Robinhood/advisory queue. After the cold start "
+            "(>= 30 closed main_pipeline paper trades) keep PAPER_PIPELINE_PROBE_WEIGHT "
+            "as a floor: a BUY whose measured Kelly Target is 0 still buys the probe "
+            "weight of paper equity, so closed-trade evidence keeps arriving and a "
+            "negative early Kelly estimate can recover (2026-11-23 operator decision, "
+            "option b). Same guards as the cold-start probe (Dual Momentum, regime "
+            "multiplier, meta-label, unmeasured vol, MAX_PORTFOLIO_GROSS, an unknown "
+            "closed-trade count fails closed). Inert while PAPER_PIPELINE_PROBE_WEIGHT is "
+            "0. False = the old behavior: the probe switches off at 30 closed trades and "
+            "a measured zero stays zero."
         ),
     )
     # 2026-11-20 (regime-adaptive plan, PR B): entry discipline + protective

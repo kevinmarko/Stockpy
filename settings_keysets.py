@@ -416,7 +416,7 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
     "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": (
         "Bridges simulated PaperAccountStore closed trades into the real "
         "transactions_store 'trades' ledger (default ON since 2026-09, "
-        "signal-driven equity trades only), which has no paper/live "
+        "allowlisted model equity trades only), which has no paper/live "
         "discriminator column and feeds strategy_engine.py's Kelly sizing, "
         "main_orchestrator.py, and MCP reporting tools -- "
         "toggling it changes what those consumers learn from and report."
@@ -437,9 +437,10 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
     "PAPER_PIPELINE_PROBE_WEIGHT": (
         "Turns on automated cold-start paper orders (a fraction of paper equity "
         "per zero-Kelly BUY). Their closed trades are bridged into the "
-        "transactions_store 'trades' ledger that production Kelly reads "
-        "unfiltered, so changing it changes what live sizing learns from -- "
-        "same blast radius as PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED."
+        "transactions_store 'trades' ledger that production Kelly sizes from "
+        "(as allowlisted main_pipeline model trades), so changing it changes "
+        "what live sizing learns from -- same blast radius as "
+        "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED."
     ),
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": (
         "Changes which automated main_pipeline paper BUYs are placed each day "

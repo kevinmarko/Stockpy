@@ -12,7 +12,7 @@ ACCEPTANCE CRITERIA:
   3. Global aggregate vs per-strategy: point estimates differ when
      strategies have genuinely different edges.
   4. strategy_id=None in StrategyEngine._calculate_kelly_sizing() uses the
-     global aggregate path (backward-compatible, tagged "aggregate_kelly").
+     aggregate model-trade path (bootstrap lower bound, tagged "aggregate_kelly_5th_pct(...)").
   5. strategy_id provided in StrategyEngine._calculate_kelly_sizing() uses
      the per-strategy bootstrap path (tagged "bootstrap_kelly_5th_pct(...)").
 
@@ -225,16 +225,17 @@ class TestStrategyEngineDispatch:
     """StrategyEngine._calculate_kelly_sizing dispatches correctly."""
 
     def test_no_strategy_id_uses_global_aggregate_path(self):
-        """strategy_id=None → global pool point estimate (backward-compatible)."""
+        """strategy_id=None → aggregate path: bootstrap lower bound over the
+        MODEL trades (main_pipeline), never other strategies' trades."""
         store = TransactionsStore(db_url="sqlite:///:memory:")
-        _seed_store(store, STRAT_MOMENTUM, n_wins=60, n_losses=40,
+        _seed_store(store, "main_pipeline", n_wins=60, n_losses=40,
                     win_pct=0.10, loss_pct=-0.05)
 
         engine = StrategyEngine(transactions_store=store)
         weight, tag = engine._calculate_kelly_sizing(realized_vol=REALIZED_VOL, strategy_id=None)
 
-        assert tag == "aggregate_kelly", (
-            f"Expected 'aggregate_kelly' for strategy_id=None, got '{tag}'"
+        assert tag.startswith("aggregate_kelly_5th_pct(n=100,"), (
+            f"Expected the aggregate lower-bound tag for strategy_id=None, got '{tag}'"
         )
         # Must be positive and <= MAX_POSITION_WEIGHT
         assert 0.0 < weight <= 1.0, f"Weight {weight:.4f} out of bounds [0, 1]"

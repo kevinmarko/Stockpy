@@ -785,11 +785,13 @@ _ENTRY_OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pendi
 
 
 def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
-    """Paper cold-start probe weight for one zero-Kelly BUY row, or 0.0 + a reason.
+    """Paper probe weight for one zero-Kelly BUY row, or 0.0 + a reason.
 
-    The probe only stands in for a Kelly Target that is zero because Kelly has
-    not scaled in yet (no closed trades). It must never override a zero the
-    risk logic set on purpose, so it is withheld when:
+    The probe stands in for a Kelly Target that is zero because Kelly has not
+    scaled in yet (cold start) or, as the paper floor
+    (PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY), because measured Kelly came out
+    zero. It must never override a zero the risk logic set on purpose, so it
+    is withheld when:
       * Dual Momentum picked the safe asset and this is one of its risky assets
         (pipeline/production_steps.py zeroes their Kelly Target);
       * the HMM regime multiplier or the meta-label composite is <= 0, or is
@@ -888,7 +890,9 @@ async def _execute_broker_orders(
       best-effort; the analysis pipeline's value must never be held hostage
       to broker connectivity.
     * Only BUY signals with Kelly Target > 0 generate new orders (on the paper
-      ledger, PAPER_PIPELINE_PROBE_WEIGHT stands in for a zero Kelly Target);
+      ledger, PAPER_PIPELINE_PROBE_WEIGHT stands in for a zero Kelly Target:
+      during the cold start, and afterwards as a floor while
+      PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY is on);
       EXIT_SIGNALS (SELL/TRIM/RISK REDUCE/AVOID) close existing positions.
     * Entry discipline and the ATR stop (execution/paper_entry_rules.py, all
       off by default): PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY and
@@ -1057,14 +1061,23 @@ async def _execute_broker_orders(
             ):
                 entry_budget.record(entry_sector)
 
-        # Paper cold-start probe (settings.PAPER_PIPELINE_PROBE_WEIGHT). Active
-        # only while the pipeline has fewer closed paper trades than Kelly
-        # needs to scale in; after that, measured Kelly decides (a measured
-        # zero stays zero). Probe exposure is capped together with the
-        # pipeline's existing exposure at MAX_PORTFOLIO_GROSS.
+        # Paper probe (settings.PAPER_PIPELINE_PROBE_WEIGHT). While the
+        # pipeline has fewer closed paper trades than Kelly needs to scale in
+        # it is the cold-start probe. After that, when
+        # PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY (default on), it is a paper
+        # FLOOR: a BUY measured Kelly sized to zero still buys the probe
+        # weight, so evidence keeps arriving and Kelly can recover (2026-11-23,
+        # operator option b). With the floor off, a measured zero stays zero.
+        # Either way probe exposure is capped together with the pipeline's
+        # existing exposure at MAX_PORTFOLIO_GROSS, an unknown closed-trade
+        # count fails closed (no probe), and _probe_weight_for_row withholds it
+        # on unmeasured vol and on every risk-logic zero. Paper only: the
+        # advisory/live Robinhood queue never sees it.
         probe_weight = float(getattr(settings, "PAPER_PIPELINE_PROBE_WEIGHT", 0.0) or 0.0)
         probe_skips: Dict[str, int] = {}
         probe_gross_left = 0.0
+        probe_is_floor = False
+        n_closed: Optional[int] = None
         if probe_weight > 0:
             from sizing.kelly import MIN_TRADES_REQUIRED
             try:
@@ -1074,14 +1087,25 @@ async def _execute_broker_orders(
                 telemetry.warning("Probe disabled this cycle: closed-trade count unavailable (%s)", exc)
                 n_closed = None
             equity_now = float(account.equity) if account is not None else 0.0
-            if n_closed is None or n_closed >= MIN_TRADES_REQUIRED or equity_now <= 0:
-                if n_closed is not None and n_closed >= MIN_TRADES_REQUIRED:
+            past_cold_start = n_closed is not None and n_closed >= MIN_TRADES_REQUIRED
+            floor_on = bool(getattr(settings, "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY", True))
+            if n_closed is None or equity_now <= 0 or (past_cold_start and not floor_on):
+                if past_cold_start and not floor_on:
                     telemetry.info(
-                        "Probe off: %d closed pipeline trades >= %d; measured Kelly sizes buys.",
+                        "Probe off: %d closed pipeline trades >= %d and "
+                        "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY is off; measured Kelly sizes buys.",
                         n_closed, MIN_TRADES_REQUIRED,
                     )
                 probe_weight = 0.0
             else:
+                if past_cold_start:
+                    probe_is_floor = True
+                    telemetry.info(
+                        "Probe FLOOR active: %d closed pipeline trades >= %d; a BUY measured "
+                        "Kelly sized to 0 still buys %.4f of paper equity "
+                        "(PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY).",
+                        n_closed, MIN_TRADES_REQUIRED, probe_weight,
+                    )
                 existing = sum(
                     abs(float(p.market_value)) for p in own_pos
                     if p.market_value is not None and math.isfinite(float(p.market_value))
@@ -1317,10 +1341,11 @@ async def _execute_broker_orders(
             # Records whether the probe sized this BUY (decision context only).
             used_probe = False
 
-            # Paper-only cold-start probe (settings.PAPER_PIPELINE_PROBE_WEIGHT):
-            # with no closed pipeline trades Kelly scales every target to 0,
-            # which would stop the pipeline ever collecting the closed trades
-            # Kelly needs. A positive Kelly Target always wins.
+            # Paper-only probe (settings.PAPER_PIPELINE_PROBE_WEIGHT): with no
+            # closed pipeline trades Kelly scales every target to 0, and after
+            # the cold start a measured zero edge does the same -- either way
+            # the pipeline would stop collecting the closed trades Kelly
+            # needs. A positive Kelly Target always wins.
             if "BUY" in signal and kelly <= 0 and probe_weight > 0 and symbol not in open_symbols:
                 w, why = _probe_weight_for_row(row, probe_weight)
                 if why is None and w > probe_gross_left:
@@ -1329,6 +1354,13 @@ async def _execute_broker_orders(
                     kelly = w
                     probe_gross_left -= w
                     used_probe = True
+                    if probe_is_floor:
+                        telemetry.info(
+                            "Paper probe FLOOR sized BUY %s at %.4f of equity: measured Kelly "
+                            "Target was 0 after %s closed pipeline trades "
+                            "(PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY; not the cold-start probe).",
+                            symbol, w, n_closed,
+                        )
                 else:
                     probe_skips[why] = probe_skips.get(why, 0) + 1
 
@@ -1383,7 +1415,9 @@ async def _execute_broker_orders(
                     # sizing, the risk gate and the client_order_id.
                     intent.decision_context = _safe_decision_context(
                         "build_entry_context", symbol, row,
-                        sizing_source="probe" if used_probe else "kelly",
+                        sizing_source=(
+                            ("probe_floor" if probe_is_floor else "probe") if used_probe else "kelly"
+                        ),
                         effective_weight=kelly,
                         equity=equity,
                         price=price,

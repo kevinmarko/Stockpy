@@ -23,10 +23,9 @@ from datetime import datetime
 from dto_models import MarketBarDTO, FundamentalDataDTO, MacroEconomicDTO, RobinhoodPositionDTO, ExecutionRangeParameters
 from settings import settings
 from sizing.kelly import (
+    aggregate_kelly_lower_bound,
     cached_closed_trades,
     warn_once_per_cycle,
-    estimate_win_rate_and_payoff,
-    fractional_kelly,
     kelly_sizing_for_strategy,
     MIN_TRADES_REQUIRED,
 )
@@ -824,12 +823,16 @@ class StrategyEngine:
                  5th-percentile Kelly fraction -- the conservative/epistemic-
                  humility sizing -- tagged "bootstrap_kelly_5th_pct(...)".
 
-        When ``strategy_id`` is None (backward-compatible global aggregate path):
-          - Calls ``estimate_win_rate_and_payoff(all_closed_trades)`` on the
-            global pool (no strategy filtering) and takes the point-estimate
-            fractional Kelly. Falls back to vol-target-only when fewer than 30
-            total closed trades exist. Tagged "aggregate_kelly" or
-            "vol_target_fallback" accordingly.
+        When ``strategy_id`` is None (the production aggregate path):
+          - Calls ``sizing.kelly.aggregate_kelly_lower_bound`` on the model
+            trades only (``execution/model_trade_policy.py`` allowlist, no
+            excluded trades, entered on or after
+            ``settings.KELLY_SAMPLE_START_DATE``) and takes the bootstrap
+            5th-percentile Kelly -- a lower confidence bound, not the point
+            estimate. Tagged "aggregate_kelly_5th_pct(...)". With fewer than
+            30 sample trades it falls back to vol-target x scale-in, where the
+            scale-in counts every model trade with no date cut, tagged
+            "vol_target_fallback(...)".
 
         The returned weight IS already clamped to ``settings.MAX_POSITION_WEIGHT``
         here -- this is a directly-tested contract (``tests/test_kelly_no_history.py``,
@@ -895,23 +898,26 @@ class StrategyEngine:
             )
             return weight, tag
 
-        # --- Stage 1.6 (legacy): global aggregate point-estimate path ---
+        # --- Aggregate path: bootstrap lower bound over model trades ---
+        # (sizing.kelly.aggregate_kelly_lower_bound; the advisory/live-queue
+        # path calls the same helper.)
         try:
             closed_trades_df = cached_closed_trades(self.transactions_store)
         except Exception as e:
             logger.error(f"Kelly sizing: failed to read transactions store: {e}")
             closed_trades_df = pd.DataFrame()
 
-        p, b, n_trades = estimate_win_rate_and_payoff(closed_trades_df, lookback_trades=100)
-
-        if not (math.isnan(p) or math.isnan(b)):
-            return fractional_kelly(p, b, fraction=settings.KELLY_FRACTION, cap=settings.KELLY_CAP), "aggregate_kelly"
+        k5, n_sample, n_trades, kelly_tag = aggregate_kelly_lower_bound(
+            closed_trades_df, fraction=settings.KELLY_FRACTION, cap=settings.KELLY_CAP,
+        )
+        if not math.isnan(k5):
+            return k5, kelly_tag
 
         warn_once_per_cycle(
             logger,
-            "Kelly sizing disabled (n_trades=%s closed trades; need >= 30 for an "
-            "estimate, >= 50 for confidence). Falling back to volatility-target-only sizing "
-            "until 50 trades are recorded.", n_trades
+            "Kelly sizing disabled (%s: %s model trades in the Kelly sample, %s in all; "
+            "need >= 30 in the sample). Falling back to volatility-target-only sizing.",
+            kelly_tag, n_sample, n_trades,
         )
 
         if realized_vol is None or (isinstance(realized_vol, float) and math.isnan(realized_vol)) or realized_vol <= 0:
@@ -923,7 +929,9 @@ class StrategyEngine:
         # discontinuously from the Kelly-capped path to a full vol-target weight
         # the instant trade history is wiped or a new strategy is added. Factor
         # is 1.0 once >= MIN_TRADES_REQUIRED trades exist (warm behaviour
-        # unchanged); it only ever reduces sizing on cold start.
+        # unchanged); it only ever reduces sizing on cold start. n_trades is
+        # every clean MODEL trade with no date cut (history depth), so the
+        # KELLY_SAMPLE_START_DATE cut never shrinks this ramp.
         scale_in = min(1.0, max(0, n_trades) / MIN_TRADES_REQUIRED)
         weight = volatility_target_weight(
             realized_vol, target_vol=settings.VOL_TARGET, max_leverage=settings.MAX_LEVERAGE
