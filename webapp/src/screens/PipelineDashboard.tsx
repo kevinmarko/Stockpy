@@ -67,8 +67,8 @@ function StateBadge({ state }: { state: RunRecord["state"] }) {
   const cls =
     state === "succeeded"
       ? "badge badge-good"
-      : state === "failed"
-        ? "badge badge-bad"
+      : state === "failed" || state === "interrupted"
+        ? "badge badge-bad" // interrupted: killed by a daemon restart, outcome never recorded
         : "badge badge-warn"; // running | queued — amber (pending)
   return <span className={cls}>{state}</span>;
 }

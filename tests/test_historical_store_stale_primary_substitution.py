@@ -327,3 +327,70 @@ def test_attr_key_is_stable():
     """The pipeline and tests read this exact key."""
     assert SUBSTITUTED_BARS_ATTR == "stale_primary_substitute"
 
+
+
+class _AlertRecorder:
+    """Hand-written stand-in for ``observability.alerts.send_alert``."""
+
+    def __init__(self) -> None:
+        self.calls: list = []
+
+    def __call__(self, level, message, channels=None, extra=None, dedup_key=None):
+        self.calls.append({"level": level, "message": message, "extra": extra})
+
+
+class TestFrozenPrimaryAlert:
+    """A primary vendor frozen for ``_FROZEN_PRIMARY_ALERT_SESSIONS`` completed
+    sessions alerts the operator at most once per symbol per ET day (the
+    every-cycle "serving STALE"/substitution logs never escalated). What is
+    served and stored is unchanged."""
+
+    @pytest.fixture
+    def alerts(self, monkeypatch):
+        import observability.alerts as alerts_mod
+
+        rec = _AlertRecorder()
+        monkeypatch.setattr(alerts_mod, "send_alert", rec)
+        return rec
+
+    def _wait_for(self, alerts, n):
+        import time as _time
+
+        deadline = _time.monotonic() + 3.0
+        while _time.monotonic() < deadline and len(alerts.calls) < n:
+            _time.sleep(0.01)
+        return len(alerts.calls)
+
+    def test_no_alert_before_n_sessions(self, seeded, monkeypatch, alerts):
+        db, store, fmp = seeded
+        yf = _FakeVendor("2026-11-17", scale=0.97)
+        # 11-17 10:00 ET: 3 completed sessions after 11-11 -> substituted, below N.
+        out = _get(store, monkeypatch, fmp, yf, day="2026-11-17", hour=10)
+        assert SUBSTITUTED_BARS_ATTR in out.attrs
+        assert store._alert_if_primary_frozen(SYM, out.attrs[SUBSTITUTED_BARS_ATTR], hs._now_et()) == 3
+        assert self._wait_for(alerts, 1) == 0
+
+    def test_alert_fires_once_per_day_after_n_sessions(self, seeded, monkeypatch, alerts):
+        db, store, fmp = seeded
+        before = _db_rows(db)
+        yf = _FakeVendor(NOW_DAY, scale=0.97)
+        for _ in range(3):  # three cycles on the same ET day
+            _get(store, monkeypatch, fmp, yf)
+        assert self._wait_for(alerts, 1) == 1
+        call = alerts.calls[0]
+        assert call["level"] == "WARNING"
+        assert SYM in call["message"] and FROZEN in call["message"]
+        assert call["extra"]["frozen_sessions"] >= hs._FROZEN_PRIMARY_ALERT_SESSIONS
+        # Next ET day: alerts again (still frozen).
+        yf_next = _FakeVendor("2026-11-20", scale=0.97)
+        _get(store, monkeypatch, fmp, yf_next, day="2026-11-20")
+        assert self._wait_for(alerts, 2) == 2
+        # Observability only: nothing persisted.
+        pd.testing.assert_frame_equal(_db_rows(db), before)
+
+    def test_unknown_primary_date_is_silent(self, tmp_path, alerts):
+        store = HistoricalStore(db_path=str(tmp_path / "b.db"))
+        assert store._alert_if_primary_frozen(SYM, None, datetime(2026, 11, 19, 17, tzinfo=hs._SENTIMENT_ET)) is None
+        assert store._alert_if_primary_frozen(SYM, {"primary_last_bar_date": None},
+                                              datetime(2026, 11, 19, 17, tzinfo=hs._SENTIMENT_ET)) is None
+        assert self._wait_for(alerts, 1) == 0

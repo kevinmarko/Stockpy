@@ -357,6 +357,34 @@ def _isolate_validation_runs_db_in_tests(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _isolate_daily_alert_guard_in_tests(monkeypatch, tmp_path):
+    """Per-test once-per-day alert claims (observability/daily_alert_guard.py),
+    so one test's claim can never suppress another test's alert."""
+    import observability.daily_alert_guard as _dag
+
+    _dag.reset_memory_claims()
+    monkeypatch.setattr(_dag, "_guard_path", lambda: tmp_path / _dag.GUARD_FILENAME)
+    yield
+    _dag.reset_memory_claims()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_live_trade_proposals_db_in_tests(monkeypatch, tmp_path):
+    """Point a bare ``LiveTradeProposalStore()`` at a per-test temp DB.
+
+    ``OrchestratorDaemon.start()`` builds a write-mode store (to create the
+    ``live_trade_proposals`` table for the read-only API processes), and many
+    tests start a daemon. Without this, an explicit ``DATABASE_URL`` in the
+    operator's ``.env`` would let the suite run ``create_all`` on the live DB.
+    A test that passes its own ``db_url`` or points ``settings.DATABASE_URL``
+    at its own temp DB (tests/test_pilots_api.py) still wins."""
+    import execution.live_trade_proposals_store as _ltp
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_live_trade_proposals.db'}"
+    monkeypatch.setattr(_ltp, "resolve_database_url", _redirect_default_db_url(_ltp, isolated_url))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_broker_fills_db_in_tests(monkeypatch):
     """Point the default broker-order-fills DB resolver at an in-memory db
     for every test, unless the test passes its own explicit ``db_url`` to

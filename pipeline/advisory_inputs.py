@@ -299,6 +299,19 @@ def _warn_if_discovery_stale(generated_at: Any) -> None:
                 "agentic-discovery skill if they should be fresh.",
                 path, age_days, generated_at, _DISCOVERY_STALE_AFTER_DAYS,
             )
+            # Operator alert at most once per ET day (survives restarts);
+            # the log line above repeats every cycle.
+            from observability.daily_alert_guard import send_once_per_day
+
+            send_once_per_day(
+                "discovery_candidates_stale",
+                "WARNING",
+                f"Discovery candidates ({path}) are {age_days:.1f} days old "
+                f"(threshold {_DISCOVERY_STALE_AFTER_DAYS} days) and are still merged "
+                "into the trading universe. Re-run the agentic-discovery skill, or "
+                "decide whether stale candidates should keep being merged.",
+                extra={"path": path, "generated_at": str(generated_at), "age_days": round(age_days, 2)},
+            )
     except Exception as exc:  # noqa: BLE001 -- observability must never break the build
         logger.debug("discovery staleness check failed: %s", exc)
 
@@ -307,6 +320,7 @@ def build_universe_detailed(
     snapshot: Optional[AccountSnapshot],
     *,
     watchlist_file: Optional[str] = None,
+    warn_stale_discovery: bool = True,
 ) -> UniverseBuild:
     """Return the evaluation universe: held symbols ∪ watchlist, deduped, sorted.
 
@@ -373,7 +387,12 @@ def build_universe_detailed(
         discovered = {c["symbol"].upper().strip() for c in candidates if c.get("symbol")}
         if discovered:
             logger.info("Loaded %d candidates from scan discovery.", len(discovered))
-            _warn_if_discovery_stale(discovery_result.get("generated_at"))
+            # The cycle's own build (AsyncDataFetchStep) warns; secondary
+            # builders of the same universe in the same process (the daemon's
+            # Google Trends refresh) pass False, so a stale file is reported
+            # once per cycle instead of once per builder.
+            if warn_stale_discovery:
+                _warn_if_discovery_stale(discovery_result.get("generated_at"))
     except Exception as exc:
         logger.warning("Failed to load discovery candidates: %s", exc)
 

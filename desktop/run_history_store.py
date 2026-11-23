@@ -20,7 +20,7 @@ read-only consumers like ``api/control_api.py``).
 
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy import Column, DateTime, Float, String, Text
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -30,6 +30,18 @@ from db_config import create_db_engine, resolve_database_url, session_scope
 logger = logging.getLogger(__name__)
 
 Base = declarative_base()
+
+#: States a ``pipeline_runs`` row can hold. ``running`` is written when a run
+#: is accepted (``OrchestratorDaemon.trigger_run``) and overwritten in place
+#: by the final ``succeeded``/``failed`` row. ``interrupted`` is never set by
+#: a live run: the next daemon ``start()`` gives it to a ``running`` row its
+#: process left behind (killed by a restart before the cycle finished).
+RUNNING_STATE = "running"
+INTERRUPTED_STATE = "interrupted"
+INTERRUPTED_ERROR = (
+    "interrupted: the daemon stopped (restart/kill) before this run finished; "
+    "its outcome was never recorded."
+)
 
 
 class PipelineRun(Base):
@@ -104,6 +116,52 @@ class RunHistoryStore:
             row.progress_json = (
                 json.dumps(record.progress) if record.progress is not None else None
             )
+
+    def record_started(self, record: Any) -> bool:
+        """Insert a RUNNING row for a just-accepted run, never overwriting an
+        existing row (so a placeholder can never clobber the final
+        ``record_run`` upsert). Returns True if a row was inserted. Raises on
+        a readonly store or a DB failure (CONSTRAINT #4); the caller treats
+        it as best-effort."""
+        if self._readonly:
+            raise RuntimeError("RunHistoryStore is read-only; cannot record a run.")
+        started_at = record.started_at.replace(tzinfo=None) if record.started_at else None
+        with session_scope(self.Session) as session:
+            if session.get(PipelineRun, record.run_id) is not None:
+                return False
+            session.add(PipelineRun(
+                run_id=record.run_id,
+                state=RUNNING_STATE,
+                mode=getattr(record, "mode", "full") or "full",
+                reason=record.reason,
+                started_at=started_at,
+                finished_at=None,
+                duration_seconds=None,
+                error=None,
+                progress_json=None,
+            ))
+        return True
+
+    def mark_interrupted(self, exclude_run_ids: Iterable[str] = ()) -> int:
+        """Turn every ``running`` row not in ``exclude_run_ids`` into
+        ``interrupted`` (``finished_at``/``duration_seconds`` stay NULL: the
+        real end time is unknown, never guessed -- CONSTRAINT #4). Called by
+        a starting daemon, which excludes the runs it already owns. Returns
+        the number of rows changed. Raises on a readonly store or DB failure;
+        the caller treats it as best-effort."""
+        if self._readonly:
+            raise RuntimeError("RunHistoryStore is read-only; cannot mark runs.")
+        excluded = {str(r) for r in exclude_run_ids}
+        changed = 0
+        with session_scope(self.Session) as session:
+            rows = session.query(PipelineRun).filter(PipelineRun.state == RUNNING_STATE).all()
+            for row in rows:
+                if row.run_id in excluded:
+                    continue
+                row.state = INTERRUPTED_STATE
+                row.error = INTERRUPTED_ERROR
+                changed += 1
+        return changed
 
     def get_recent(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Most-recent-first list of JSON-safe run dicts (same shape as
