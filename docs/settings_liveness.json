@@ -677,7 +677,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:905",
+        "site": "data/historical_store.py:920",
         "via": []
       },
       {
