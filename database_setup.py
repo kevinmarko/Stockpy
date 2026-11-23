@@ -216,6 +216,18 @@ def initialize_database(db_file: str = DB_FILE):
             raise e.orig
         raise
 
+    # live_trade_proposals is an ORM table (execution/live_trade_proposals_store.py)
+    # that only a write-mode store creates; read-only API processes poll it, so
+    # create it here too (idempotent create_all). Best-effort: a failure here
+    # must not fail the schema setup above.
+    try:
+        from execution.live_trade_proposals_store import LiveTradeProposalStore
+
+        LiveTradeProposalStore(db_url).engine.dispose()
+        logger.info("'live_trade_proposals' table verified.")
+    except Exception as e:  # noqa: BLE001 - CONSTRAINT #6
+        logger.warning(f"Could not ensure the live_trade_proposals table: {e}")
+
     logger.info("Database initialization complete.")
 
 

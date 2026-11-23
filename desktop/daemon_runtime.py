@@ -98,6 +98,12 @@ _CYCLE_THREAD_PREFIX = "OrchestratorCycle-"
 #: from THAT cycle, not the floor). Never larger than the interval itself.
 _FIRST_INTERVAL_WAIT_FLOOR_SECONDS = 60.0
 
+
+def _monotonic() -> float:
+    """``time.monotonic()``, indirected so the timer-anchor tests can drive a
+    fake clock without patching the global ``time`` module."""
+    return time.monotonic()
+
 def _import_time_store_keys() -> tuple[Optional[str], set[str]]:
     """``(store path, keys)`` that ``settings.py``'s import-time
     ``apply_overrides`` applied (``settings.RUNTIME_FLAGS_REPORT``), or
@@ -475,9 +481,19 @@ class OrchestratorDaemon:
         self._pending_history_writes = 0
         self._wake_event = threading.Event()
         self._timer_thread: Optional[threading.Thread] = None
-        # One RunHistoryStore per daemon, built lazily on the first finished
-        # run and reused, so each cycle doesn't build (and leak) a new engine.
+        # Monotonic time of the timer's last interval tick (a wait that ran
+        # out, whether or not the market-hours gate then skipped the cycle).
+        # None until the timer loop seeds it from the persisted last-cycle
+        # start (_anchored_first_interval_wait). Every interval wait is
+        # measured from it, so an early wake (set_interval) never restarts
+        # the countdown. Owned by the timer thread; set_interval only reads.
+        self._last_tick: Optional[float] = None
+        # One RunHistoryStore per daemon, built lazily (first trigger or first
+        # finished run) and reused, so each cycle doesn't build (and leak) a
+        # new engine. Its own lock: the build does DB I/O (create_all), which
+        # must not run under self._lock.
         self._run_history_store: Optional[Any] = None
+        self._run_history_store_lock = threading.Lock()
         # Single-flight background thread for the Google Trends refresh, so
         # its network I/O never blocks the timer loop.
         self._trends_thread: Optional[threading.Thread] = None
@@ -538,6 +554,8 @@ class OrchestratorDaemon:
             "OrchestratorDaemon started: engines warm, data_engine=%s, interval_seconds=%s",
             type(self._data_engine).__name__, self._interval_seconds,
         )
+        self._mark_interrupted_runs()
+        self._ensure_live_trade_proposals_table()
         self._start_finbert_preload()
         # Synthetic-data gate (pipeline/synthetic_gate.py): every cycle on this
         # engine computes but writes nothing (no queue, snapshot, dashboards,
@@ -892,6 +910,16 @@ class OrchestratorDaemon:
             return None
 
     def _run_one_cycle(self, run_id: str, reason: str, mode: str = "full") -> None:
+        # Durable RUNNING row first, so a run killed by a restart (the
+        # shutdown budget is far shorter than a cycle) still leaves a
+        # pipeline_runs row; the next start() marks it interrupted. Written
+        # here on the run thread -- outside self._lock, never delaying POST
+        # /run -- and in the same thread as (so always before) this run's
+        # final record_run upsert. Best-effort: never blocks the run.
+        with self._lock:
+            placeholder = self._run_history.get(run_id)
+        if placeholder is not None:
+            self._persist_run_started(placeholder)
         started_at = datetime.now(timezone.utc)
         state: RunState
         error: Optional[str]
@@ -1012,11 +1040,7 @@ class OrchestratorDaemon:
         # the daemon or affect this run's already-decided SUCCEEDED/FAILED
         # state -- only the durable table lags.
         try:
-            from desktop.run_history_store import RunHistoryStore
-
-            if self._run_history_store is None:
-                self._run_history_store = RunHistoryStore()
-            self._run_history_store.record_run(record)
+            self._get_run_history_store().record_run(record)
         except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning(
                 "Run %s: failed to persist run history to DB (%s); "
@@ -1026,6 +1050,67 @@ class OrchestratorDaemon:
         finally:
             with self._lock:
                 self._pending_history_writes -= 1
+
+    def _get_run_history_store(self) -> Any:
+        """The daemon's one write-mode ``RunHistoryStore``, built on first
+        use under its own lock (a trigger and a finishing run can both reach
+        here). Lazy import keeps the DB off module import. Raises on failure;
+        every caller is best-effort."""
+        with self._run_history_store_lock:
+            if self._run_history_store is None:
+                from desktop.run_history_store import RunHistoryStore
+
+                self._run_history_store = RunHistoryStore()
+            return self._run_history_store
+
+    def _persist_run_started(self, record: RunRecord) -> None:
+        """Best-effort RUNNING row for an accepted run. Never raises."""
+        try:
+            self._get_run_history_store().record_started(record)
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning(
+                "Run %s: could not write its RUNNING row to the run-history DB "
+                "(%s); the run proceeds, but a restart before it finishes "
+                "would leave no pipeline_runs row.", record.run_id, exc,
+            )
+
+    def _mark_interrupted_runs(self) -> None:
+        """At start(): mark ``running`` pipeline_runs rows left by a previous
+        process (killed mid-cycle) as ``interrupted``. Runs this process
+        already accepted -- the Control API is served before start() -- are
+        excluded. Best-effort; never raises."""
+        try:
+            with self._lock:
+                own = list(self._run_history)
+            # started_before: a POST /run landing between the snapshot above
+            # and the UPDATE starts after self._started_at, so it is skipped.
+            changed = self._get_run_history_store().mark_interrupted(
+                exclude_run_ids=own, started_before=self._started_at,
+            )
+            if changed:
+                logger.warning(
+                    "OrchestratorDaemon: marked %d run(s) left RUNNING by a previous "
+                    "daemon process as interrupted in pipeline_runs.", changed,
+                )
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning(
+                "OrchestratorDaemon: could not mark leftover RUNNING runs as "
+                "interrupted (%s); they keep showing 'running' in run history.", exc,
+            )
+
+    @staticmethod
+    def _ensure_live_trade_proposals_table() -> None:
+        """Create the ``live_trade_proposals`` table if missing, so the
+        read-only API processes that poll it (``pilots/live_trade_proposals.py``)
+        find it instead of logging "no such table". A write-mode store's
+        constructor runs ``create_all`` (idempotent). Best-effort; never raises."""
+        try:
+            from execution.live_trade_proposals_store import LiveTradeProposalStore
+
+            store = LiveTradeProposalStore()
+            store.engine.dispose()
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("OrchestratorDaemon: could not ensure the live_trade_proposals table: %s", exc)
 
     def _start_finbert_preload(self) -> None:
         """Load the FinBERT model on a background thread at start-up, so the
@@ -1107,6 +1192,16 @@ class OrchestratorDaemon:
         interval_seconds = validate_interval_seconds(interval_seconds)
         thread_to_start: Optional[threading.Thread] = None
         with self._lock:
+            if interval_seconds == self._interval_seconds and self._timer_thread is not None:
+                # Saving the same value (PUT /automation/schedule/interval
+                # always calls this) must not wake the timer: the loop would
+                # re-enter its wait, which is harmless now that waits are
+                # measured from _last_tick, but there is nothing to do.
+                logger.debug(
+                    "OrchestratorDaemon interval unchanged (%s seconds); timer not woken.",
+                    interval_seconds,
+                )
+                return
             self._interval_seconds = interval_seconds
             if self._timer_thread is None:
                 self._stop_event.clear()
@@ -1116,9 +1211,10 @@ class OrchestratorDaemon:
             thread_to_start.start()
         # Wake a loop that's already parked/waiting on the OLD interval so
         # the new cadence takes effect immediately rather than after the old
-        # interval elapses. A no-op if the thread was just created above
-        # (its first action is to clear this event and re-read the interval
-        # anyway).
+        # interval elapses. The loop then waits the NEW interval measured
+        # from its last tick (_next_interval_wait), not a full interval from
+        # now. A no-op if the thread was just created above (its first action
+        # is to clear this event and re-read the interval anyway).
         self._wake_event.set()
         logger.info("OrchestratorDaemon interval changed to %s seconds.", interval_seconds)
 
@@ -1619,7 +1715,11 @@ class OrchestratorDaemon:
                 snapshot = fetch_account_snapshot(allow_live_fetch=False)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Google Trends universe: cached snapshot unavailable: %s", exc)
-            symbols = list(build_universe_detailed(snapshot).symbols or [])
+            # warn_stale_discovery=False: the cycle's own build already
+            # reports a stale scan_candidates.json once per cycle.
+            symbols = list(
+                build_universe_detailed(snapshot, warn_stale_discovery=False).symbols or []
+            )
             if symbols:
                 return symbols
             return list(settings.DEFAULT_TICKERS or [])
@@ -1898,10 +1998,28 @@ class OrchestratorDaemon:
         itself runs on ``time.monotonic()`` in ``_wait_out_interval``. Never
         raises (CONSTRAINT #6)."""
         full = float(interval)
+        elapsed = self._anchor_elapsed_seconds(interval, now_utc)
+        if elapsed is None:
+            return full
+        floor = min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, full)
+        wait = max(floor, min(full, full - elapsed))
+        logger.info(
+            "Timer anchor: last cycle started %.0fs ago; first interval wait "
+            "%.0fs instead of %ss.", elapsed, wait, interval,
+        )
+        return wait
+
+    def _anchor_elapsed_seconds(
+        self, interval: float, now_utc: Optional[datetime] = None
+    ) -> Optional[float]:
+        """Seconds since the last cycle's persisted start
+        (``OUTPUT_DIR/progress.json``), or None when it is missing, unreadable,
+        naive, unparseable or in the future (clock skew) -- callers then wait
+        the full interval. Never raises (CONSTRAINT #6)."""
         try:
             started_at = read_last_cycle_started_at()
             if started_at is None:
-                return full
+                return None
             now = now_utc or datetime.now(timezone.utc)
             elapsed = (now - started_at).total_seconds()
             if not (elapsed >= 0.0):  # future-dated (or NaN): don't trust it
@@ -1909,17 +2027,45 @@ class OrchestratorDaemon:
                     "Timer anchor: last cycle started_at %s is in the future; "
                     "waiting the full interval (%ss).", started_at.isoformat(), interval,
                 )
-                return full
-            floor = min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, full)
-            wait = max(floor, min(full, full - elapsed))
-            logger.info(
-                "Timer anchor: last cycle started %s (%.0fs ago); first interval "
-                "wait %.0fs instead of %ss.",
-                started_at.isoformat(), elapsed, wait, interval,
-            )
-            return wait
+                return None
+            return elapsed
         except Exception:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("Timer anchor: unexpected failure; waiting the full interval.", exc_info=True)
+            return None
+
+    def _next_interval_wait(self, interval: float) -> float:
+        """How long the timer waits before its next interval tick.
+
+        ``clamp(interval - (now - _last_tick), min(60, interval), interval)``
+        on the monotonic clock. ``_last_tick`` is seeded once per timer
+        thread from ``_anchored_first_interval_wait`` (so a restart keeps the
+        persisted countdown) and moved to "now" by the loop each time a wait
+        runs out. Because every wait is measured from that tick, an early
+        wake (``set_interval`` to a new value, a runtime-flags refresh) never
+        restarts the countdown: 3600 -> 1800 at minute 50 ticks ~1 minute
+        later (the floor), not at minute 80. Never raises (CONSTRAINT #6)."""
+        full = float(interval)
+        try:
+            now = _monotonic()
+            if self._last_tick is None:
+                # The last cycle's persisted start becomes a virtual last
+                # tick (its TRUE age, not the floored wait), so a later
+                # interval change measures from the same, real reference.
+                elapsed = self._anchor_elapsed_seconds(interval)
+                self._last_tick = now - (elapsed if elapsed is not None else 0.0)
+                logger.info(
+                    "Timer anchor: last cycle started %s; first interval wait %.0fs.",
+                    "unknown (full interval)" if elapsed is None else f"{elapsed:.0f}s ago",
+                    max(min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, full),
+                        min(full, full - (elapsed or 0.0))),
+                )
+            elapsed = now - self._last_tick
+            if not (elapsed >= 0.0):  # NaN/clock oddity: never wait longer than before
+                return full
+            floor = min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, full)
+            return max(floor, min(full, full - elapsed))
+        except Exception:  # noqa: BLE001 - CONSTRAINT #6
+            logger.warning("Timer: could not compute the next wait; waiting the full interval.", exc_info=True)
             return full
 
     def _wait_out_interval(self, interval: float) -> bool:
@@ -2125,17 +2271,17 @@ class OrchestratorDaemon:
             logger.debug("scheduled Robinhood login alert failed: %s", exc)
 
     def _timer_loop(self) -> None:
-        # True until this thread's first interval wait runs to completion.
-        # While True, each interval wait is anchored to the last cycle's
-        # persisted start (_anchored_first_interval_wait) instead of being a
-        # full interval from now, so restarting the daemon does not reset the
-        # countdown. It stays True across an early wake (set_interval(), or a
-        # runtime-flags refresh re-applying ORCHESTRATOR_INTERVAL_SECONDS,
-        # which calls set_interval() even with an unchanged value) -- else
-        # such a wake right after start would silently restore the
-        # reset-on-restart bug. Every later wait is the full interval, as
-        # before.
-        anchor_pending = True
+        # Every interval wait is measured from self._last_tick (see
+        # _next_interval_wait): seeded once per timer thread from the last
+        # cycle's persisted start, so a restart does not reset the countdown,
+        # and moved to "now" only when a wait runs out. An early wake --
+        # set_interval() with a NEW value (an unchanged value no longer wakes
+        # at all), or a runtime-flags refresh changing
+        # ORCHESTRATOR_INTERVAL_SECONDS (_apply_interval_from_store, #1281) --
+        # therefore re-waits only the remainder under the new interval, never
+        # a full interval from the wake. See
+        # docs/known_issues/daemon_timer_reset_on_restart_2026_11.md.
+        self._last_tick = None
         while not self._stop_event.is_set():
             # Clear BEFORE reading the interval. If set_interval() fires
             # between this clear and the read below, we read its NEW value
@@ -2168,6 +2314,10 @@ class OrchestratorDaemon:
             if self._stop_event.is_set():
                 break
             if interval <= 0:
+                # Re-enabling later re-seeds from the persisted last-cycle
+                # start (which includes manual runs made while parked), not
+                # from a pre-park tick that would fire at the 60 s floor.
+                self._last_tick = None
                 # Bounded park (NOT an unbounded wait()): _stop_event.wait(0)
                 # would spin a core, but an unbounded self._wake_event.wait()
                 # -- woken only by set_interval()/shutdown() -- would leave
@@ -2188,10 +2338,12 @@ class OrchestratorDaemon:
             # scheduled Robinhood login falls inside this interval; then it
             # wakes for it and resumes waiting to the SAME deadline, so the
             # interval-cycle cadence is not shortened.
-            wait = self._anchored_first_interval_wait(interval) if anchor_pending else interval
+            wait = self._next_interval_wait(interval)
             if self._wait_out_interval(wait):
                 continue  # interval changed OR shutting down -- re-check at the top
-            anchor_pending = False
+            # A tick: the next wait counts from here, whether the cycle below
+            # runs or the market-hours gate skips it.
+            self._last_tick = _monotonic()
             if self._stop_event.is_set():
                 break
             # Only the settings refresh here: flags must be fresh before the
@@ -2213,6 +2365,10 @@ class OrchestratorDaemon:
                     datetime.now(timezone.utc), extended_hours_only=settings.ORCHESTRATOR_EXTENDED_HOURS_ONLY
                 ):
                     self.trigger_run(reason="interval")
+                # The cycle started late (after the overrun), so the next
+                # tick is a full interval after THIS start, not after the
+                # original tick -- otherwise long cycles run back to back.
+                self._last_tick = _monotonic()
 
     def _wait_for_interval_overrun(self, run_id: Optional[str]) -> bool:
         """When the previous INTERVAL cycle is still running at the next tick,
