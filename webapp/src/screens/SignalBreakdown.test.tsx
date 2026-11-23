@@ -64,6 +64,12 @@ describe("SignalBreakdown screen (real mock API)", () => {
       expect(spy).toHaveBeenCalledWith("NVDA");
     });
 
+    it("the Symbol box shows the handed-off symbol, not the default it mounted with", async () => {
+      renderScreen("/signals?symbol=NVDA");
+      await screen.findByText("timeseries_momentum");
+      expect((screen.getByLabelText("Symbol") as HTMLInputElement).value).toBe("NVDA");
+    });
+
     it("with no query param, falls back to the default symbol unchanged", async () => {
       const spy = vi.spyOn(api, "getSignalBreakdown");
       renderScreen("/signals");
