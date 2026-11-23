@@ -104,7 +104,7 @@ import subprocess
 import sys
 import sysconfig
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional, Sequence, TextIO
 
@@ -175,6 +175,7 @@ class Step:
     env: tuple[str, ...] = ()  # "KEY=VALUE" settings, applied by running the command under `env`
     heavy: bool = False  # a full pytest suite: runs only while holding the machine-wide lock
     requires: tuple[tuple[str, str], ...] = ()  # (repo-relative path, how to create it)
+    preflight_error: str = ""  # non-empty = reported ERROR with this reason, never run
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -289,6 +290,17 @@ def measure_workers() -> tuple[str, str]:
     n = auto_workers(cpus=cpus, available_bytes=available)
     return str(n), (f"auto: {available / 2**30:.1f} GiB free / {PER_WORKER_GIB} GiB per worker, "
                     f"{cpus} cpus, cap {MAX_AUTO_WORKERS}")
+
+
+def venv_problem(prefix: str, base_prefix: str) -> str:
+    """Why this interpreter is not a project ``.venv`` (empty if it is). pip-audit audits the
+    running interpreter's site-packages, so outside a ``.venv`` it would audit the wrong packages
+    (e.g. Homebrew's) and still PASS. A worktree using the main checkout's ``.venv`` is fine."""
+    if os.path.realpath(prefix) == os.path.realpath(base_prefix):
+        return f"not running in a virtualenv ({prefix}); run ./setup.sh so pip-audit audits .venv"
+    if Path(prefix).name != ".venv":
+        return f"interpreter prefix {prefix} is not a project .venv; run ./setup.sh"
+    return ""
 
 
 def _parse_workers(value: str) -> str:
@@ -528,6 +540,8 @@ def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, b
         missing = next((exe for exe in (step.argv[0], step.cmd[0]) if shutil.which(exe) is None), None)
         if missing is not None:
             record(Result(step.id, ERROR, 0.0, f"executable not found: {missing}"))
+        elif step.preflight_error:
+            record(Result(step.id, ERROR, 0.0, step.preflight_error))
         elif (absent := next(((p, fix) for p, fix in step.requires if not (root / p).exists()), None)):
             record(Result(step.id, ERROR, 0.0, f"{absent[0]} is missing; run `{absent[1]}`"))
         else:
@@ -634,6 +648,9 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Runner = default_runne
         parser.error(str(exc))  # exits 2
     if not selected:
         parser.error("no steps selected")
+    if (problem := venv_problem(sys.prefix, sys.base_prefix)):
+        selected = [replace(s, preflight_error=problem) if s.id == "pip-audit" else s
+                    for s in selected]
 
     if args.list or args.dry_run:
         for s in selected if args.dry_run else steps:

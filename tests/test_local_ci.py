@@ -545,6 +545,25 @@ class TestPreflightAndInterrupts:
         assert "HEAD " in text and sys.executable in text
 
 
+class TestVenvCheck:
+    def test_project_venv_is_fine(self):
+        assert local_ci.venv_problem("/repo/.venv", "/usr") == ""
+
+    @pytest.mark.parametrize("prefix,base", [("/opt/homebrew/py", "/opt/homebrew/py"),
+                                             ("/home/x/other-env", "/usr")])
+    def test_non_venv_is_a_problem(self, prefix, base):
+        assert local_ci.venv_problem(prefix, base)
+
+    def test_pip_audit_outside_venv_is_an_error_and_never_runs(self, monkeypatch):
+        monkeypatch.setattr(local_ci.sys, "prefix", "/opt/homebrew/py")
+        monkeypatch.setattr(local_ci.sys, "base_prefix", "/opt/homebrew/py")
+        code, text, runner = _run(["--only", "pip-audit,lint"])
+        status = _statuses(text)
+        assert code == 1 and status["pip-audit"] == local_ci.ERROR and status["lint"] == local_ci.PASS
+        assert "./setup.sh" in text
+        assert [FakeRunner()._key(c) for c in runner.calls] == ["lint"]
+
+
 class TestDefaultRunner:
     def test_success_and_failure_exit_codes(self, tmp_path):
         assert local_ci.default_runner(["sh", "-c", "exit 0"], 30, tmp_path) == 0
