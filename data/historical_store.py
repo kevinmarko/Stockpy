@@ -282,6 +282,21 @@ CREATE INDEX IF NOT EXISTS idx_macro_history_series
     ON macro_history (series_id, date)
 """
 
+# Pending-observation retry for get_macro() (2026-11-23). FRED posts some
+# daily series (VIXCLS, BAMLH0A0HYM2) a business day late, often after the
+# daemon's first cycle of the day. The top-up then stores that day as a NULL
+# row (another series already has the date), and the MACRO_REFRESH_HOURS
+# window kept the NULL for up to a day, so the HMM's newest complete feature
+# row lagged a session behind what FRED had already published.
+# A trailing NULL counts as "pending" only when the series' last real value is
+# at most this many calendar days older than the NULL row: daily series end
+# 1-4 days back (a weekend plus one holiday), monthly ones (UNRATE, FEDFUNDS,
+# SAHMREALTIME) weeks back, so they never trigger the retry.
+_MACRO_PENDING_MAX_GAP_DAYS = 5
+# Minimum age (hours) of the last fetch before a pending observation is
+# retried: at most one extra FRED request per hour while it stays pending.
+_MACRO_PENDING_RETRY_HOURS = 1.0
+
 # ─────────────────────────────────────────────────────────────────────────────
 # DDL — news_history (forward-archive only; see signals/news_catalyst.py)
 #
@@ -2300,6 +2315,19 @@ class HistoricalStore:
                             "HistoricalStore.get_macro(%s): cache fresh (age %.1fh < %dh).",
                             series_id, age_hours, _s.MACRO_REFRESH_HOURS,
                         )
+                        # A fresh fetch can still have stored the newest date
+                        # as NULL because FRED had not posted it yet; retry
+                        # that hourly instead of waiting out the whole window.
+                        if age_hours >= _MACRO_PENDING_RETRY_HOURS:
+                            pending_date = self._macro_pending_observation_date(series_id)
+                            if pending_date is not None:
+                                needs_topup = True
+                                logger.info(
+                                    "HistoricalStore.get_macro(%s): newest row %s has no "
+                                    "value yet (FRED publishes it late); retrying the "
+                                    "top-up (last fetch %.1fh ago).",
+                                    series_id, pending_date, age_hours,
+                                )
             except Exception as exc:
                 logger.debug(
                     "HistoricalStore.get_macro(%s): freshness check failed: %s; "
@@ -2600,6 +2628,45 @@ class HistoricalStore:
         if not rows:
             return pd.DataFrame(columns=["date", "value"])
         return pd.DataFrame(rows, columns=["date", "value"])
+
+    def _macro_pending_observation_date(self, series_id: str) -> Optional[str]:
+        """Return the date of *series_id*'s trailing NULL row when it looks like
+        an observation FRED has not published yet, else None.
+
+        Pending means: the newest stored row has ``value IS NULL`` and the
+        series' last real value is at most ``_MACRO_PENDING_MAX_GAP_DAYS``
+        calendar days older (a daily series). A monthly series' trailing NULL
+        rows, a series with no real value at all, or a read error return None,
+        so the normal ``MACRO_REFRESH_HOURS`` window applies unchanged.
+        """
+        try:
+            with self._lock:
+                conn = self._get_conn()
+                row = conn.execute(
+                    """
+                    SELECT MAX(date),
+                           MAX(CASE WHEN value IS NOT NULL THEN date END)
+                    FROM macro_history WHERE series_id = ?
+                    """,
+                    (series_id,),
+                ).fetchone()
+            if not row or not row[0] or not row[1]:
+                return None
+            newest, newest_real = str(row[0]), str(row[1])
+            if newest_real >= newest:
+                return None
+            gap_days = (
+                datetime.fromisoformat(newest[:10]) - datetime.fromisoformat(newest_real[:10])
+            ).days
+            if 0 < gap_days <= _MACRO_PENDING_MAX_GAP_DAYS:
+                return newest[:10]
+            return None
+        except Exception as exc:  # noqa: BLE001 -- a hint only; never block the read
+            logger.debug(
+                "HistoricalStore._macro_pending_observation_date(%s) failed: %s",
+                series_id, exc,
+            )
+            return None
 
     def _latest_macro_fetched_at(self, series_id: str) -> Optional[str]:
         """Return the MAX(fetched_at) ISO string for *series_id*, or None."""
