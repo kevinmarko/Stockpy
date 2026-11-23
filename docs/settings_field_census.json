@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "df80f53d0ab975ff6ca32566983bae188bdc60c5",
+    "git_commit": "ef888a803451144b4d9eb5005edb27bf3bf3936f",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3347,8 +3347,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 355,
-      "distinct_fields": 200,
+      "total_reads": 356,
+      "distinct_fields": 201,
       "counts": {
         "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
@@ -3543,6 +3543,7 @@
         "SECTOR_SELECTION_ENABLED": 1,
         "SECTOR_SIMILARITY_EMBEDDER": 1,
         "SENTIMENT_LLM_VERIFICATION_PROVIDER": 1,
+        "SIGNAL_WEIGHTS": 1,
         "SNAPSHOT_HISTORY_DAYS": 1,
         "SNEQR_LIVE_QUALITY_FACTS_ENABLED": 1,
         "STATE_API_TOKEN": 1,

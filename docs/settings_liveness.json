@@ -511,13 +511,13 @@
   "read_forms": {
     "attr": 936,
     "factory_param": 4,
-    "getattr_const": 355,
+    "getattr_const": 356,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 271,
     "factory_param": 4,
-    "getattr_const": 200,
+    "getattr_const": 201,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2148,7 +2148,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6705",
+        "site": "investyo_mcp_server.py:6794",
         "via": []
       }
     ],
@@ -2168,7 +2168,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6650",
+        "site": "investyo_mcp_server.py:6739",
         "via": []
       }
     ],
@@ -2208,7 +2208,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6658",
+        "site": "investyo_mcp_server.py:6747",
         "via": []
       }
     ],
