@@ -693,6 +693,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
     "MODEL_TRADE_STRATEGIES",  # JSON-encoded list[str]; see _JSON_KEYS
     "PAPER_PIPELINE_PROBE_WEIGHT",
+    "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",  # bool — paper probe keeps acting as a zero-Kelly floor after cold start (2026-11-23)
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",  # int — daily main_pipeline paper entry cap, 0 = off (2026-11-20)
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",  # int — per-sector main_pipeline paper position cap, 0 = off
     "PAPER_PIPELINE_ATR_STOP_MULTIPLE",  # float — protective ATR stop multiple for main_pipeline paper positions, 0 = off
