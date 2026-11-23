@@ -47,4 +47,7 @@ Revert check: with the old lookup restored, 23 tests fail.
 
 ## Defaults changed
 None. `RISK_GATE_VALIDATION_OWNER_ENABLED` stays off. The only visible change is preflight's reason
-text on a machine with real reports. It now gives V3X's own verdict, a FAIL (Sharpe 0.326, DSR 0.919).
+text on a machine with real reports. It now gives V3X's own verdict, a FAIL, on the owner's own metrics: the full-sample Sharpe
+and the 15-trial DSR. On the Mac after the 2026-11-23 re-run that was Sharpe 0.134 and DSR(15)
+0.132. Correction: an earlier version of this line quoted 0.326 / 0.919, the single-variant
+harness entry's CPCV Sharpe and one-trial DSR. The owner never reads those.

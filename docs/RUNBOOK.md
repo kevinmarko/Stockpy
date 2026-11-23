@@ -525,8 +525,18 @@ python scripts/preflight_check.py
 ```
 V3X PASS → turning the flag on is safe to consider. V3X FAIL → the live
 configuration is not validated; turning the flag on would stop paper BUYs.
-**Result 2026-11-21: V3X FAIL** (Sharpe 0.326 < 0.50, DSR 0.919 < 0.95; MaxDD 2.1%, PBO 0.000).
-Keep the flag off; see `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+**Result 2026-11-21: V3X FAIL.** Keep the flag off; see `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
+Two different V3X numbers exist; don't compare one with the other:
+- **What preflight judges** (from the `_paper_rules_diagnostics.json` side report): the
+  full-sample replay Sharpe and the DSR deflated for the family's effective trials (15).
+  2026-11-21 run: full-sample Sharpe 0.107. 2026-11-23 re-run, as preflight printed it:
+  Sharpe 0.134, DSR(15 trials) 0.132.
+- **The single-variant harness entry** `paper_rules_v3x_caps_stop_runup`: the CPCV Sharpe and
+  a one-trial DSR. 2026-11-21: Sharpe 0.326, DSR 0.919, MaxDD 2.1%, PBO 0.000. Preflight never
+  shows these numbers.
+
+A DSR deflated for 15 trials sits far below a one-trial DSR on the same returns. So "0.919 then,
+0.132 now" is two measurements, not a decline.
 
 **Immediate action**:
 
