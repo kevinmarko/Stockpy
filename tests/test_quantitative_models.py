@@ -1005,7 +1005,7 @@ def test_garch_and_edge_scoring(monkeypatch):
     #
     # WS3 cold-start scale-in note: the vol-target fallback weight is now ramped
     # in by min(1, n_trades / MIN_TRADES_REQUIRED). To keep the Case A / Case D
-    # sizing assertions (which verify the *un-scaled* 2/3 vol-target weight),
+    # sizing assertions (which verify the *un-scaled* 2/3 vol-target weight, KELLY_CAP-capped),
     # seed 30 all-winning trades: n_trades=30 makes the scale-in factor exactly
     # 1.0, while an all-winning sample leaves the payoff ratio b undefined so the
     # aggregate path still takes the vol-target fallback (not the Kelly path).
@@ -1038,7 +1038,8 @@ def test_garch_and_edge_scoring(monkeypatch):
     # closed-trade history in this test's TransactionsStore, Kelly is disabled and
     # sizing falls back to volatility-target-only:
     # volatility_target_weight(realized_vol=0.15, target_vol=0.10, max_leverage=2.0)
-    # = min(2.0, 0.10/0.15) = 0.6667. Score/Sortino/Edge Ratio no longer gate sizing
+    # = min(2.0, 0.10/0.15) = 0.6667, then capped at KELLY_CAP (0.20) since
+    # 2026-11-23. Score/Sortino/Edge Ratio no longer gate sizing
     # brackets directly (that arbitrary score-bracket logic was removed).
     res_strong_edge = engine.evaluate_security(
         bar=bar, fundamentals=fundamentals, macro=macro,
@@ -1049,7 +1050,7 @@ def test_garch_and_edge_scoring(monkeypatch):
     )
     assert res_strong_edge["Score"] == 100
     assert res_strong_edge["Action Signal"] == "STRONG BUY"
-    assert math.isclose(res_strong_edge["Kelly_Target_Pre_Regime"], 2.0 / 3.0, rel_tol=1e-6)
+    assert math.isclose(res_strong_edge["Kelly_Target_Pre_Regime"], min(2.0 / 3.0, settings.KELLY_CAP), rel_tol=1e-6)
     # This macro DTO carries no HMM probability: since 2026-11 the regime
     # multiplier is unmeasured and the NEW entry is sized at 0 (operator
     # decision), not at the full pre-regime weight.
@@ -1096,5 +1097,5 @@ def test_garch_and_edge_scoring(monkeypatch):
         garch_vol=0.15, edge_ratio=0.9
     )
     assert res_restricted_kelly["Action Signal"] == "STRONG BUY"
-    assert math.isclose(res_restricted_kelly["Kelly_Target_Pre_Regime"], 2.0 / 3.0, rel_tol=1e-6)
+    assert math.isclose(res_restricted_kelly["Kelly_Target_Pre_Regime"], min(2.0 / 3.0, settings.KELLY_CAP), rel_tol=1e-6)
     assert res_restricted_kelly["Kelly Target"] == 0.0  # no HMM in this macro: new entry sized at 0

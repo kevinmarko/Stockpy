@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, Any, List, Optional, TYPE_CHECKING
+from typing import Dict, Any, List, Optional, Tuple, TYPE_CHECKING
 from diagnostics_and_visuals import telemetry
 
 if TYPE_CHECKING:
@@ -42,6 +42,13 @@ _DEGENERATE_EXCURSION = 1e-12
 _EXCHANGE_TZ = "America/New_York"
 # Median bar spacing at/above which a history is treated as daily bars.
 _DAILY_MIN_SPACING = pd.Timedelta(hours=20)
+# How far (relative) a raw fill may sit outside its entry bar's [Low, High]
+# before the bars are treated as inconsistent with the fill (2026-11-23).
+# Bars are split- AND dividend-adjusted (FMP_BARS_ADJUSTMENT) while ledger
+# fills are raw prices; a later split rescales the entry bar by its ratio
+# (>= 1.5x for any real split), a later dividend by ~1%. 2% keeps recent
+# dividend drift measurable and rejects every split.
+_ENTRY_BAR_TOLERANCE = 0.02
 
 # Try importing QuantFAA library for Brinson-Fachler attribution
 try:
@@ -195,6 +202,60 @@ class EvaluationEngine:
         if side == "long":
             return max(0.0, down), max(0.0, up)
         return max(0.0, up), max(0.0, down)
+
+    #: Reasons ``_entry_unmeasurable_reason`` returns (skip-count keys).
+    SKIP_FILL_OUTSIDE_ENTRY_BAR = "fill_outside_entry_bar"
+    SKIP_ENTRY_BAR_MISSING = "entry_bar_missing"
+
+    @classmethod
+    def _entry_unmeasurable_reason(
+        cls, entry_price: Any, hold_period: pd.DataFrame, entry_ts: Any = None
+    ) -> Optional[str]:
+        """None when the raw fill can be measured against these bars, else why not.
+
+        Ledger fills are raw prices; the bars are split- and dividend-adjusted.
+        A split after entry rescales every pre-split bar (a 4:1 split turns a
+        $100 entry bar into ~$25), and comparing the raw $100 fill with those
+        bars would score a ~75% adverse excursion that never happened. So the
+        fill must lie within the hold's FIRST bar's [Low, High] +/-
+        ``_ENTRY_BAR_TOLERANCE`` (``SKIP_FILL_OUTSIDE_ENTRY_BAR`` otherwise).
+        The first bar, not the whole hold: a split DURING the hold leaves
+        post-split bars at the fill's scale, so the whole range would still
+        contain the fill.
+
+        Daily bars: that first bar must BE the entry session (America/New_York
+        date of ``entry_ts``). When the entry-day bar is missing, a later
+        session's bar would be tested instead, and the trades that moved most
+        would be skipped as if split: ``SKIP_ENTRY_BAR_MISSING`` instead.
+        Intraday bars: the slice starts at the first bar stamped at/after the
+        fill (a disclosed limit: a > 2% move before that bar skips the trade).
+
+        Callers skip the trade or leave MFE/MAE NaN (CONSTRAINT #4), never
+        rescale by a guessed factor. Missing/non-finite price or range ->
+        ``SKIP_FILL_OUTSIDE_ENTRY_BAR``.
+        """
+        try:
+            px = float(entry_price)
+            first = hold_period.iloc[0]
+            lo = float(first["Low"])
+            hi = float(first["High"])
+        except (TypeError, ValueError, KeyError, IndexError):
+            return cls.SKIP_FILL_OUTSIDE_ENTRY_BAR
+        if not (math.isfinite(px) and math.isfinite(lo) and math.isfinite(hi)):
+            return cls.SKIP_FILL_OUTSIDE_ENTRY_BAR
+        if entry_ts is not None and cls._is_daily_index(hold_period.index):
+            try:
+                entry_day = cls._exchange_date(
+                    cls._to_naive_utc(entry_ts), was_aware=cls._is_tz_aware(entry_ts)
+                )
+                first_day = cls._daily_bar_dates(hold_period.index[:1])[0]
+            except Exception:  # noqa: BLE001 - undatable: cannot confirm the entry bar
+                return cls.SKIP_ENTRY_BAR_MISSING
+            if first_day != entry_day:
+                return cls.SKIP_ENTRY_BAR_MISSING
+        if not (lo * (1.0 - _ENTRY_BAR_TOLERANCE) <= px <= hi * (1.0 + _ENTRY_BAR_TOLERANCE)):
+            return cls.SKIP_FILL_OUTSIDE_ENTRY_BAR
+        return None
 
     # -- hold-window alignment ------------------------------------------------
     #
@@ -411,6 +472,16 @@ class EvaluationEngine:
 
             if hold_period.empty:
                 telemetry.warning(f"No pricing data found between {entry_ts} and {exit_ts}.")
+                return {"MFE": np.nan, "MAE": np.nan, "Edge Ratio": np.nan, "Return Std Dev": np.nan}
+
+            _why = self._entry_unmeasurable_reason(
+                trade_entry_price, hold_period, None if bars_used == "intraday" else entry_date
+            )
+            if _why is not None:
+                telemetry.warning(
+                    f"Entry price {trade_entry_price} not measurable against these bars "
+                    f"({_why}; adjusted bars vs raw fill, e.g. a later split): MFE/MAE left NaN."
+                )
                 return {"MFE": np.nan, "MAE": np.nan, "Edge Ratio": np.nan, "Return Std Dev": np.nan}
 
             # Localized high and low extreme prices
@@ -1144,7 +1215,14 @@ class EvaluationEngine:
                             # daily bars by New York session date entry..exit
                             # inclusive, intraday bars on exact UTC stamps.
                             hold_period = self._hold_period_bars(history_df, entry_ts, exit_ts)[0]
-                            if not hold_period.empty:
+                            # A fill outside its (adjusted) entry bar, e.g.
+                            # after a split, is not measurable here: NaN.
+                            # Realized Slippage stays NaN too, deliberately:
+                            # it compares the raw fill with today's (split-
+                            # adjusted) Price, equally wrong after a split.
+                            if not hold_period.empty and self._entry_unmeasurable_reason(
+                                entry_price, hold_period, entry_ts
+                            ) is None:
                                 max_high = float(hold_period['High'].max())
                                 min_low = float(hold_period['Low'].min())
                                 position_type = self._normalize_trade_side(latest_trade['side'])

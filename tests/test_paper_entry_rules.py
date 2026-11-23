@@ -50,8 +50,10 @@ def _flags(monkeypatch, *, entries=0, sector=0, atr=0.0, queue=False, cooldown=0
     monkeypatch.setattr(s, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", atr, raising=False)
     monkeypatch.setattr(s, "PAPER_PIPELINE_PROBE_WEIGHT", 0.0, raising=False)
     monkeypatch.setattr(s, "EXECUTION_PRIORITY_QUEUE_ENABLED", queue, raising=False)
-    # Pace the queue drain fast so the queue-path tests stay quick.
-    monkeypatch.setattr(s, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", 1000.0, raising=False)
+    # Disable queue pacing so the queue-path tests stay quick (a positive rate
+    # is now paced under MAX_ORDER_RATE_PER_MIN: execution/priority_queue.py::
+    # effective_leak_rate; tests/test_priority_queue_rate_pacing.py covers it).
+    monkeypatch.setattr(s, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", -1, raising=False)
 
 
 def _entries_today(monkeypatch, value):
@@ -1424,3 +1426,32 @@ def test_both_filters_on_together(monkeypatch):
     assert [o.symbol for o in broker.submitted] == ["OK"]
     text = _info_text(tel)
     assert "earnings_within_blackout=1" in text and "runup_20d_above_max=1" in text
+
+
+def test_queue_drain_is_paced_under_the_order_rate_cap(monkeypatch):
+    """2026-11-23 wiring: _execute_broker_orders builds the priority queue with
+    effective_leak_rate(EXECUTION_QUEUE_LEAK_RATE_PER_SEC, MAX_ORDER_RATE_PER_MIN),
+    not the raw 2/s that let the risk gate refuse orders 11+. The queue's
+    sleep is stubbed so the test stays fast."""
+    import execution.priority_queue as pq
+
+    _flags(monkeypatch, queue=True)
+    s = main_orchestrator.settings
+    monkeypatch.setattr(s, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", 2.0, raising=False)
+    monkeypatch.setattr(s, "MAX_ORDER_RATE_PER_MIN", 10, raising=False)
+    built = []
+    real_cls = pq.LeakyBucketPriorityQueue
+
+    async def _no_sleep(_seconds):
+        return None
+
+    def _spy(leak_rate_per_sec=2.0, **kw):
+        built.append(leak_rate_per_sec)
+        return real_cls(leak_rate_per_sec, sleep=_no_sleep, **kw)
+
+    monkeypatch.setattr(pq, "LeakyBucketPriorityQueue", _spy)
+    _entries_today(monkeypatch, 0)
+    broker, _tel = _stack(monkeypatch, positions=_golden_positions())
+    _run(pd.DataFrame(_GOLDEN_ROWS))
+    assert built == [pytest.approx(pq.RATE_CAP_HEADROOM * 10 / 60)]
+    assert broker.submitted  # the drain still submits
