@@ -54,14 +54,16 @@ All from files in `/Users/kevinlee/Stockpy-live/reports/` unless marked *rebuild
    1.57: tails dominate *within the active span*, which is why the estimate is so uncertain, but this does not
    explain the gap between the two bases. 20-day block bootstrap of the active-span Sharpe (2000 draws):
    5/50/95% = −0.59 / 0.27 / 1.26.
-7. **Rebuild caveat.** I rebuilt the family replay myself (script in the session scratchpad) and got a
-   different full-sample V3X Sharpe (0.090) than the 11:27 family report (0.134); N and NONE are identical to
-   3 decimals, the HMM-gated variants moved (V0 0.196 vs 0.102, V1 0.086 vs 0.145, V3RX 0.297 vs 0.277). Two
-   consecutive rebuilds are bit-identical (all 10 variants), so the replay is deterministic given its inputs;
-   the 0.134→0.090 shift is input drift (macro store / bars refreshed between 11:27 and 13:48, or a
-   difference between my script and `refresh_validations`' feed). **Not isolated.** Treat the rebuild
-   numbers in items 2, 6 as indicative; items 1, 3, 4, 5 come straight from the reports and are firm. The
-   sensitivity itself matters: a thin 619-day history moves by ~0.05 when its inputs move.
+7. **Rebuild vs the 11:27 report (resolved).** My rebuild gives a full-sample V3X Sharpe of 0.090, the 11:27
+   family report 0.134; N and NONE are identical, the HMM-gated variants moved (V0 0.196 vs 0.102, V1 0.086 vs
+   0.145, V3RX 0.297 vs 0.277). Two consecutive rebuilds are bit-identical for all 10 variants, and the rebuild
+   reproduces the live `paper_rules_family_paper_rules_diagnostics.json` written at 13:47 (after the merged HMM
+   default change, #1316/#1317: T = 64, floor 0.03) to 4 decimals for all 10 variants. So the 0.134 → 0.090
+   shift is the HMM-default change, not data drift or non-determinism, and the rebuild numbers in items 2 and 6
+   are the live ones. Items 1 and 4 (the CPCV NaN-path arithmetic and the 0.374 / 2.0% standalone numbers) come
+   from the pre-change 12:02 run; the mechanism does not depend on the HMM defaults (the reading exists on ~13%
+   of days either way), but the standalone entry should be re-run to quote post-change CPCV numbers. A thin
+   619-day history moved by ~0.04 Sharpe when the HMM defaults moved: the sensitivity itself matters.
 
 ## Decision
 

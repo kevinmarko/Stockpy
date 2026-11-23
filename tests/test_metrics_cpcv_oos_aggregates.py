@@ -3,11 +3,18 @@ genuinely-out-of-sample aggregates (mean_oos_max_dd / mean_oos_sortino /
 mean_oos_hit_rate / mean_oos_avg_trade_pct / mean_oos_turnover) and its new
 optional cost_model_fn parameter.
 
+Also pins the disclosure-only ``oos_paths_total`` / ``oos_paths_valid`` counts
+(``TestOosPathCounts``): how many CPCV paths were evaluated, and how many of
+them had a finite OOS Sharpe for the DSR-selected strategy (the ``mean_oos_*``
+aggregates skip the rest).
+
 Fully offline/deterministic: a synthetic X/y and a hand-constructed
 strategy_fn whose returns are known constants, so every aggregate is
 hand-computable rather than merely "non-crashing".
 """
 from __future__ import annotations
+
+from math import comb
 
 import numpy as np
 import pandas as pd
@@ -359,3 +366,179 @@ class TestSkewKurtosisTrialConsistency:
         # config B's returns on paths where B won in-sample -- a length or
         # value mismatch here is exactly that contamination.
         assert captured["values"] == pytest.approx(expected_a_returns)
+
+
+def _flat_then_active_returns(index, flat_rows, drift=0.001, wobble=0.0005):
+    """A return series that is exactly 0.0 (flat, no position) for the first
+    ``flat_rows`` bars and a +/-wobble around ``drift`` afterwards. The wobble
+    keeps the active part's Sharpe well-defined (a constant series is NaN under
+    the degenerate-std guard); a test block that lies wholly inside the flat
+    part is all zeros, so its OOS Sharpe is genuinely undefined (NaN)."""
+    sign = np.resize([1.0, -1.0], len(index))
+    values = np.where(np.arange(len(index)) < flat_rows, 0.0, drift + sign * wobble)
+    return pd.Series(values, index=index)
+
+
+def _fixed_returns_strategy_fn(*named_returns, turnover=0.0):
+    """One trial per ``(name, full_return_series)``: each trial's train/test
+    returns are that series reindexed onto the slice. The series is built once
+    up front (not re-drawn per call), so the CPCV loop and a test's own
+    recomputation see identical numbers."""
+    def strategy_fn(X_train, y_train, X_test, y_test):
+        return [{
+            "params": name,
+            "train_returns": series.reindex(y_train.index),
+            "test_returns": series.reindex(y_test.index),
+            "turnover": turnover,
+        } for name, series in named_returns]
+    return strategy_fn
+
+
+_PRE_EXISTING_KEYS = {
+    "paths", "dsr", "pbo", "mean_oos_sharpe", "distribution", "mean_oos_max_dd",
+    "mean_oos_sortino", "mean_oos_hit_rate", "mean_oos_avg_trade_pct",
+    "mean_oos_turnover", "mean_oos_return", "dsr_inputs",
+}
+
+
+class TestOosPathCounts:
+    """``oos_paths_total`` / ``oos_paths_valid``: disclosure-only counts of the
+    CPCV paths behind the ``mean_oos_*`` aggregates. ``_synthetic_xy()`` has 200
+    rows, so ``n_splits=5`` makes five 40-row blocks and ``n_test_splits=2``
+    gives C(5, 2) = 10 paths; a path is valid when the DSR-selected strategy's
+    OOS Sharpe on it is finite."""
+
+    N_SPLITS, N_TEST_SPLITS = 5, 2
+
+    def _run(self, strategy_fn, **kw):
+        X, y = _synthetic_xy()
+        return run_cpcv_evaluation(
+            strategy_fn, X, y, n_splits=self.N_SPLITS, n_test_splits=self.N_TEST_SPLITS, **kw
+        )
+
+    @pytest.mark.parametrize("n_splits,n_test_splits", [(5, 2), (4, 1), (6, 3)])
+    def test_fully_active_strategy_has_every_path_valid(self, n_splits, n_test_splits):
+        X, y = _synthetic_xy()
+        result = run_cpcv_evaluation(
+            _wobbling_return_strategy_fn(daily_return=0.001, wobble=0.0005), X, y,
+            n_splits=n_splits, n_test_splits=n_test_splits,
+        )
+        assert result["oos_paths_total"] == comb(n_splits, n_test_splits)
+        assert result["oos_paths_valid"] == result["oos_paths_total"]
+        # Plain ints (JSON-serialisable as-is), not numpy scalars or bools.
+        assert type(result["oos_paths_total"]) is int
+        assert type(result["oos_paths_valid"]) is int
+
+    def test_strategy_flat_in_some_blocks_has_fewer_valid_paths(self):
+        from validation.purged_cv import CombinatorialPurgedCV
+
+        X, y = _synthetic_xy()
+        flat_blocks = {0, 1, 2}  # the first 120 rows are all zeros; blocks 3 and 4 trade
+        rets = _flat_then_active_returns(X.index, flat_rows=120)
+        result = self._run(_fixed_returns_strategy_fn(("sparse", rets)))
+
+        n_paths = comb(self.N_SPLITS, self.N_TEST_SPLITS)
+        n_flat_paths = comb(len(flat_blocks), self.N_TEST_SPLITS)  # both test blocks flat -> all-zero OOS
+        assert result["oos_paths_total"] == n_paths == 10
+        assert result["oos_paths_valid"] == n_paths - n_flat_paths == 7
+        assert result["oos_paths_valid"] < result["oos_paths_total"]
+
+        # The counts describe `distribution` itself, and exactly the paths whose
+        # test blocks are both flat are the NaN ones.
+        distribution = result["distribution"]
+        assert result["oos_paths_total"] == len(distribution)
+        assert result["oos_paths_valid"] == int(np.isfinite(distribution).sum())
+        combos = list(CombinatorialPurgedCV(n_splits=self.N_SPLITS, n_test_splits=self.N_TEST_SPLITS)
+                      .split(X, y, None))
+        expected_nan = [set(combo) <= flat_blocks for _train, _test, combo in combos]
+        assert np.isnan(distribution).tolist() == expected_nan
+
+    def test_mean_oos_sharpe_still_averages_only_the_valid_paths(self):
+        """The new keys are additive: ``mean_oos_sharpe`` keeps skipping NaN paths
+        (it is the mean of the active ones), not a zero-filled mean over all paths."""
+        from validation.metrics import sharpe_ratio
+        from validation.purged_cv import CombinatorialPurgedCV
+
+        X, y = _synthetic_xy()
+        rets = _flat_then_active_returns(X.index, flat_rows=120)
+        result = self._run(_fixed_returns_strategy_fn(("sparse", rets)))
+
+        distribution = result["distribution"]
+        finite = distribution[np.isfinite(distribution)]
+        assert len(finite) == result["oos_paths_valid"] == 7
+        assert result["mean_oos_sharpe"] == pytest.approx(float(np.nanmean(distribution)), abs=1e-5)
+        assert result["mean_oos_sharpe"] == pytest.approx(float(finite.mean()), abs=1e-5)
+
+        # Independent recomputation from the splitter and sharpe_ratio, not from
+        # run_cpcv_evaluation's own matrices.
+        per_path = [
+            sharpe_ratio(rets.reindex(y.index[test_idx]), freq=252)
+            for _train, test_idx, _combo in CombinatorialPurgedCV(
+                n_splits=self.N_SPLITS, n_test_splits=self.N_TEST_SPLITS).split(X, y, None)
+        ]
+        expected = float(np.nanmean(per_path))
+        assert result["mean_oos_sharpe"] == pytest.approx(expected, abs=1e-5)
+        # ...and it is not the mean with the undefined paths counted as 0.0.
+        zero_filled = float(np.nansum(distribution) / result["oos_paths_total"])
+        assert result["mean_oos_sharpe"] != pytest.approx(zero_filled, abs=1e-3)
+
+    def test_constant_returns_have_no_valid_path(self):
+        """A constant series has a degenerate std, so every OOS Sharpe is NaN:
+        all paths were evaluated, none is valid, and the aggregate stays NaN."""
+        result = self._run(_constant_return_strategy_fn(daily_return=0.001))
+        assert result["oos_paths_total"] == 10
+        assert result["oos_paths_valid"] == 0
+        assert np.isnan(result["mean_oos_sharpe"])
+
+    def test_counts_paths_not_trials(self):
+        X, _ = _synthetic_xy()
+        a = _flat_then_active_returns(X.index, flat_rows=0, drift=0.002, wobble=0.0005)
+        b = _flat_then_active_returns(X.index, flat_rows=0, drift=0.0004, wobble=0.0005)
+        result = self._run(_fixed_returns_strategy_fn(("a", a), ("b", b)))
+        assert result["oos_paths_total"] == 10  # not 2 trials x 10 paths
+        assert result["oos_paths_valid"] == 10
+
+    def test_flat_trial_that_is_not_selected_does_not_reduce_valid(self):
+        """The counts follow the DSR-selected strategy: a trial that is flat in
+        some blocks but loses on in-sample Sharpe does not make paths invalid."""
+        X, _ = _synthetic_xy()
+        flat_part = _flat_then_active_returns(X.index, flat_rows=120)
+        active = _flat_then_active_returns(X.index, flat_rows=0, drift=0.002, wobble=0.0005)
+        result = self._run(_fixed_returns_strategy_fn(("flat_part", flat_part), ("active", active)))
+        assert {p["params"] for p in result["paths"]} == {"active"}  # premise: active is selected
+        assert result["oos_paths_total"] == 10
+        assert result["oos_paths_valid"] == 10
+
+    def test_selected_trial_that_is_flat_in_some_blocks_is_what_valid_counts(self):
+        """Mirror of the above: when the partly-flat trial IS the one with the
+        best mean in-sample Sharpe, its undefined paths are what valid excludes
+        (a noisy, low-Sharpe always-active trial exists but is not selected)."""
+        X, _ = _synthetic_xy()
+        flat_part = _flat_then_active_returns(X.index, flat_rows=120)
+        noisy = _flat_then_active_returns(X.index, flat_rows=0, drift=0.0005, wobble=0.005)
+        result = self._run(_fixed_returns_strategy_fn(("noisy", noisy), ("flat_part", flat_part)))
+        assert result["oos_paths_total"] == 10
+        assert result["oos_paths_valid"] == 7
+        # mean_oos_sharpe is the flat_part trial's active-path mean (the same
+        # number the single-trial run above reports), so it was the selected one.
+        alone = self._run(_fixed_returns_strategy_fn(("flat_part", flat_part)))
+        assert result["mean_oos_sharpe"] == pytest.approx(alone["mean_oos_sharpe"], abs=1e-5)
+
+    def test_no_evaluated_path_is_zero_zero(self):
+        def empty_strategy_fn(X_train, y_train, X_test, y_test):
+            return []
+
+        result = self._run(empty_strategy_fn)
+        # Honest zero counts (never NaN / None) next to the NaN aggregates.
+        assert result["oos_paths_total"] == 0 and result["oos_paths_valid"] == 0
+        assert type(result["oos_paths_total"]) is int and type(result["oos_paths_valid"]) is int
+        assert np.isnan(result["mean_oos_sharpe"])
+
+    def test_pre_existing_keys_are_all_still_returned(self):
+        X, _ = _synthetic_xy()
+        rets = _flat_then_active_returns(X.index, flat_rows=120)
+        sparse = self._run(_fixed_returns_strategy_fn(("sparse", rets)))
+        empty = self._run(lambda *a: [])
+        for result in (sparse, empty):
+            assert _PRE_EXISTING_KEYS <= set(result)
+            assert {"oos_paths_total", "oos_paths_valid"} <= set(result)

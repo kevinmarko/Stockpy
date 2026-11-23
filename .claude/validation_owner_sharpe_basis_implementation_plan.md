@@ -13,7 +13,7 @@ number. Reject the CPCV nanmean basis.
 ## Phase A — in scope, small, additive (recommend doing now)
 
 Goal: the preflight / risk-gate reason for V3X reads "fails on its own: DSR(15 trials)=0.132, Sharpe=0.134 —
-replay active on 619 of 5004 days since 2024-06-06; active-span Sharpe 0.26" instead of just the two failed
+replay active span 619 of 5004 days since 2024-06-06; active-span Sharpe 0.26" instead of just the two failed
 numbers.
 
 1. `validation/paper_rules_replay.py` — add `active_span_metrics(returns)` next to `headline_metrics`: first
@@ -86,8 +86,7 @@ strategy whose status changes, and `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 * Extending the PIT HMM macro history (why `reading_available_pct` is 13%): investigate separately; it would
   give the replay real evidence for 2007–2022 and may dissolve the question.
-* Isolating the 0.134 → 0.090 input drift between the 11:27 family report and my rebuild (see finding, item 7).
-  Worth a short follow-up: diff the macro store / bars between runs.
+* (Done) The 0.134 → 0.090 shift is the merged HMM-default change (T = 64, floor 0.03); see finding, item 7.
 * Any change to thresholds, `DSR_MIN`, or the family trial count.
 
 ## Review checklist
