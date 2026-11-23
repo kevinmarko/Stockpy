@@ -558,6 +558,43 @@ def _isolate_runtime_flags_store_in_tests(monkeypatch, tmp_path_factory):
     monkeypatch.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(store_dir / _rf.STORE_FILENAME))
 
 
+_SETTINGS_FIELD_MISSING = object()
+
+
+@pytest.fixture(autouse=True)
+def _restore_live_settings_fields_after_each_test():
+    """Put every field of the process-wide ``settings`` singleton back to the
+    value it had when this test started.
+
+    The fixture above isolates the runtime-flags store FILE, but applying a
+    store (``runtime_flags.apply_overrides``, reached via
+    ``OrchestratorDaemon.maybe_refresh_settings`` and the ``/settings/*``
+    endpoints) writes the values onto the live singleton, which nothing
+    restored. ``tests/test_daemon_runtime.py`` applied ``KELLY_FRACTION=0.6``
+    and the next Kelly test on the same xdist worker sized at 1.2x half-Kelly
+    (``docs/known_issues/local_ci_red_on_main_test_clock_and_tf_stub_2026_11.md``).
+    Per-test ``monkeypatch.setattr(settings, ...)`` stays the way to change a
+    setting; this is the backstop for writes that bypass monkeypatch.
+
+    Module/class/session fixtures are set up before this function-scoped one,
+    so values they set are part of the snapshot and survive. The restore
+    writes ``__dict__`` directly: it puts back already-validated values
+    without running validators or on-change hooks.
+    """
+    from settings import settings as live
+
+    fields = tuple(type(live).model_fields)
+    before = {k: live.__dict__.get(k, _SETTINGS_FIELD_MISSING) for k in fields}
+    yield
+    state = live.__dict__
+    for k, v in before.items():
+        if state.get(k, _SETTINGS_FIELD_MISSING) is not v:
+            if v is _SETTINGS_FIELD_MISSING:
+                state.pop(k, None)
+            else:
+                state[k] = v
+
+
 @pytest.fixture(autouse=True)
 def _restore_urllib_default_opener_after_each_test():
     """Undo any process-wide ``urllib`` opener a test leaves installed.

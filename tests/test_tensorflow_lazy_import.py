@@ -14,7 +14,7 @@ isolated import keeps using the subprocess instead of importing TF late.
 from __future__ import annotations
 
 import ast
-import importlib.util
+import importlib.machinery
 import json
 import logging
 import os
@@ -77,8 +77,9 @@ def test_isolation_on_main_orchestrator_does_not_import_tensorflow():
 
 
 _EAGER_CHILD = """
-import json, sys
+import json, sys, importlib.machinery
 
+tf_installed = importlib.machinery.PathFinder.find_spec("tensorflow") is not None
 order = []
 
 class _Recorder:
@@ -93,6 +94,7 @@ import main_orchestrator
 import forecasting_engine
 print("RESULT=" + json.dumps({
     "order": order,
+    "tf_installed": tf_installed,
     "tf_loaded": "tensorflow" in sys.modules,
     "tf_available": forecasting_engine.TENSORFLOW_AVAILABLE,
     "tf_name_is_none": forecasting_engine.tf is None,
@@ -100,13 +102,32 @@ print("RESULT=" + json.dumps({
 """
 
 
+def _tensorflow_installed_on_disk() -> bool:
+    """Whether a FRESH interpreter (the child) can import TensorFlow.
+
+    Not ``importlib.util.find_spec``: that returns
+    ``sys.modules["tensorflow"].__spec__`` when the module is already there,
+    and test modules collected earlier in this process
+    (``tests/test_forecasting_lookahead.py``, ``tests/test_lstm_attention_worker.py``)
+    plant a stub ``tensorflow`` with a real ``ModuleSpec`` at import time. In
+    the slow ``-n auto`` step every worker collects those files, so the old
+    check said "installed" and the child, which has no stub, imported nothing.
+    ``PathFinder`` searches ``sys.path`` only, as the child's import does.
+    """
+    return importlib.machinery.PathFinder.find_spec("tensorflow") is not None
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(
-    importlib.util.find_spec("tensorflow") is None,
+    not _tensorflow_installed_on_disk(),
     reason="TensorFlow not installed: the eager guard is a no-op",
 )
 def test_isolation_off_guard_imports_tensorflow_before_pandas():
     result = _run_child(_EAGER_CHILD, "false")
+    assert result["tf_installed"] is True, (
+        "the skip condition said TensorFlow is installed but the child "
+        "interpreter cannot find it (sys.path/sys.executable mismatch?)"
+    )
     order = result["order"]
     assert result["tf_loaded"] is True
     assert result["tf_available"] is True

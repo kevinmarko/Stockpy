@@ -260,9 +260,14 @@ def paper_env(monkeypatch):
     monkeypatch.setattr(settings, "FORWARD_TEST_MAX_ACCOUNT_FRACTION", 0.30, raising=False)
     monkeypatch.setattr(settings, "FORWARD_TEST_REBALANCE_BAND", 0.10, raising=False)
     monkeypatch.setattr(settings, "MAX_ORDER_RATE_PER_MIN", 100, raising=False)
-    # The risk gate reads the real clock (run_forward_tests' market_open is
-    # injected, the gate's is not): without this the order tests fail outside RTH.
-    monkeypatch.setattr(settings, "RISK_GATE_ENFORCE_MARKET_HOURS", False, raising=False)
+    # The real PreTradeRiskGate's market-hours check stays ON (its default):
+    # it judges RiskContext.timestamp, which run_forward_tests sets from the
+    # injected ``now`` -- the fixed in-RTH NOW below -- so the order tests are
+    # wall-clock-free without disabling the gate. (Before #1296 NOW was
+    # datetime.now(): run_forward_tests' own market_open was injected but the
+    # gate's was not, and every order was rejected "market closed" outside
+    # 09:30-16:00 ET.) Pin the setting so an operator .env can't flip it.
+    monkeypatch.setattr(settings, "RISK_GATE_ENFORCE_MARKET_HOURS", True, raising=False)
     monkeypatch.setattr("execution.broker_selection.resolve_broker_backend", lambda: "fmp_paper")
     monkeypatch.setattr("execution.kill_switch.GlobalKillSwitch.is_active",
                         lambda self, *a, **k: False, raising=False)

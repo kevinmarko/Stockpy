@@ -406,6 +406,10 @@ below comes from a defect found on 2026-11-22.
   environment variable to a temp dir before any import, so import-time path constants are covered too
   (`docs/known_issues/output_dir_test_contamination_2026_10.md`); `LOCAL_DATA_ROOT` is overridden even
   when the shell exports it, and the per-store fixtures stay as a second layer.
+  In-memory settings get the same treatment: `_restore_live_settings_fields_after_each_test` puts every
+  field of the `settings` singleton back after each test, because `runtime_flags.apply_overrides` (daemon
+  refresh, `/settings/*`) writes it without monkeypatch. Tests still change settings via
+  `monkeypatch.setattr(settings, ...)`; the fixture is the backstop.
 - **`.env` writes go through `shared/env_io.py`** (`write_setting`/`write_many`/`write_many_atomic`):
   `ALLOWED_KEYS` is the allowlist of non-secret GUI-writable keys, `SECRET_KEYS` are masked on read and
   refused on write, anything else raises. Never add a credential to `ALLOWED_KEYS`. Pass `_JSON_KEYS`
