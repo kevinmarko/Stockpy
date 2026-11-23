@@ -1,6 +1,6 @@
-# `make local-ci` red on `main`: a wall-clock test fixture and a `sys.modules` TensorFlow stub (2026-11)
+# `make local-ci` red on `main`: a wall-clock test fixture, a `sys.modules` TensorFlow stub and a leaked settings override (2026-11)
 
-**Status: fixed (test-only, 2026-11-23).** No product code changed. Two unrelated
+**Status: fixed (test-only, 2026-11-23).** No product code changed. Three unrelated
 failures kept `scripts/local_ci.py --profile pr` red on `main`. Both came from the
 tests, not from `execution/` or `forecasting_engine.py`.
 
@@ -75,3 +75,33 @@ mismatch), the failure says so instead of showing a bare `False is True`.
 **Not changed (follow-up candidate):** the two stub-installing modules still leak the
 fake `tensorflow` into every later test module in the same worker. They depend on it at
 module scope, so moving them to a fixture is a separate change.
+
+## 3. `tests/test_kelly_no_history.py`: a settings override leaked from `tests/test_daemon_runtime.py`
+
+Found by the first `local_ci.py --profile pr` run of this fix (the offline step);
+it was not in the original report.
+
+**Symptom:** `test_kelly_enabled_once_history_sufficient` failed only in the full
+`-n auto` offline step (`isclose(0.12, 0.10)`) and passed alone.
+
+**Root cause.** `runtime_flags.apply_overrides`, reached through
+`OrchestratorDaemon.maybe_refresh_settings` and the `/settings/*` endpoints, writes
+stored overrides onto the process-wide `settings` singleton. The root conftest's
+`_isolate_runtime_flags_store_in_tests` redirects the store *file*, but nothing restored
+the *values* it applied. Several `tests/test_daemon_runtime.py` tests apply
+`KELLY_FRACTION=0.6` (e.g. `TestMaybeRefreshSettingsAppliesChanges::test_first_check_with_a_real_store_applies_it`)
+without a `monkeypatch.setattr(settings, "KELLY_FRACTION", ...)` guard, and the value
+stayed 0.6 for the rest of the worker. Production Kelly reads `settings.KELLY_FRACTION`
+while the test's expected value hard-codes 0.5. Below the cap, fractional Kelly scales
+linearly, so the result was exactly 1.2× too large. To reproduce:
+
+```bash
+pytest tests/test_daemon_runtime.py tests/test_kelly_no_history.py   # before: 1 failed
+```
+
+**Fix.** A root `conftest.py` autouse fixture, `_restore_live_settings_fields_after_each_test`,
+snapshots every model field of the singleton (`__dict__`) before each test and puts back
+any that changed. Module, class and session fixtures are set up first, so their values
+are part of the snapshot and survive. Regression test:
+`tests/test_settings_singleton_isolation.py`. It is mutation-checked: with the fixture
+disabled, its second test fails.

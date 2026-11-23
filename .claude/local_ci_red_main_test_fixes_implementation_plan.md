@@ -11,5 +11,7 @@ Scope: test-only (no runtime/trading logic). Root-cause write-up:
 3. Reproduce the TF eager-guard failure without xdist by collecting a stub-planting module
    first; replace the `importlib.util.find_spec` skip with `PathFinder.find_spec`; child
    reports `tf_installed` and the test asserts it.
-4. Docs: known-issues write-up + README index row. No CLAUDE.md/AGENTS.md rule changes.
+3b. (Found by the first gate run) Restore the settings singleton after each test in the root
+    conftest; regression test tests/test_settings_singleton_isolation.py.
+4. Docs: known-issues write-up + README index row. CLAUDE.md/AGENTS.md test-isolation rule + docs/architecture/testing.md.
 5. Verify: both files alone, polluted ordering, and `scripts/local_ci.py --profile pr`.
