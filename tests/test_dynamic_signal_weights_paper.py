@@ -218,3 +218,21 @@ def test_pilots_reader_passes_paper_through_additively(tmp_path):
     assert rows["mod_a"]["paper"]["n_closed"] == 12 and rows["mod_a"]["paper"]["factor"] == 1.04
     assert rows["mod_b"]["paper"] is None
     assert rows["mod_c"]["paper"]["excess_vs_control_pct"] is None and rows["mod_c"]["paper"]["n_closed"] is None
+
+
+def test_positive_paper_never_lifts_a_module_with_negative_live_ic():
+    ev = {"gate": {"verdict": "deployable"},
+          "ic": {"status": "ok", "t_nw": -1.5, "n_eff": 200.0},
+          "paper": {"excess_vs_control_pct": 0.03, "n_closed": 200}}
+    out = _mult(ev)
+    assert out["ic_factor"] < 1.0 < out["paper_factor"]
+    assert out["multiplier"] <= 1.0
+
+
+def test_negative_paper_never_lets_positive_ic_upweight():
+    ev = {"gate": {"verdict": "deployable"},
+          "ic": {"status": "ok", "t_nw": 2.0, "n_eff": 200.0},
+          "paper": {"excess_vs_control_pct": -0.03, "n_closed": 200}}
+    out = _mult(ev)
+    assert out["paper_factor"] < 1.0 < out["ic_factor"]
+    assert out["multiplier"] <= 1.0

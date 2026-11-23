@@ -2349,8 +2349,9 @@ for machine output, `--since 2026-11-01` to window it) prints three tables:
 
 A "-" is never a zero: it means the number is below its minimum sample (5 trades for rates and
 expectancy, 10 for the Sharpe proxy and IC) or is missing, and the reasons are printed under the
-tables. The Sharpe proxy is `mean/std` of per-trade returns scaled by `sqrt(trades per year)`; it
-is a comparison aid, not a daily-return Sharpe. The same data feeds the dynamic signal weights:
+tables. The Sharpe proxy is `mean/std` of per-trade returns scaled by `sqrt(365.25 / mean hold
+days)` -- one slot holding the trades back to back, so holding many positions at once does not
+inflate it; it is a comparison aid, not a daily-return Sharpe. The same data feeds the dynamic signal weights:
 a module sleeve's excess over control is shrunk by `n / (n + DYNAMIC_WEIGHTS_PAPER_PRIOR_N)`
 (default 30) and shown per module in the Strategy Matrix "Dynamic weights" panel, where it only
 changes scores if `DYNAMIC_SIGNAL_WEIGHTS_MODE` is `on` (default `shadow`).

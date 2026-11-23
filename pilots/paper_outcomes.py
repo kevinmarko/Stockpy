@@ -24,11 +24,13 @@ Formulas (all ``*_pct`` and ``win_rate`` are FRACTIONS: 0.012 = 1.2%):
 
 * ``win_rate``      = share of measurable trades with ``realized_pnl_pct > 0``.
 * ``expectancy_pct`` = mean ``realized_pnl_pct`` of measurable trades.
-* ``sharpe_proxy``  = ``mean(r) / std(r, ddof=1) * sqrt(trades_per_year)`` where ``r`` is
-  the per-trade ``realized_pnl_pct`` and ``trades_per_year = n_measurable / (span_days /
-  365.25)``, ``span_days`` = first entry -> last exit. It is a *per-trade* ratio scaled by
-  trade frequency, NOT a daily-return Sharpe: it ignores overlap, cash drag and sizing.
-  ``None`` when n < 10, std < 1e-12 or span < 1 day.
+* ``sharpe_proxy``  = ``mean(r) / std(r, ddof=1) * sqrt(365.25 / mean_hold_days)`` where
+  ``r`` is the per-trade ``realized_pnl_pct`` and ``mean_hold_days`` the mean holding
+  period (calendar days, floored at 1) of the measurable trades. It is the Sharpe of one
+  capital slot holding these trades back to back, so it does NOT grow with the number of
+  positions held at once (annualizing by trades-per-year would inflate it by
+  ``sqrt(concurrency)``). Still a proxy, NOT a daily-return Sharpe: it ignores cash drag
+  and sizing. ``None`` when n < 10, std < 1e-12 or no holding period is known.
 * ``trades_per_day`` = (closed entries + open entries) / weekdays (Mon-Fri, ET dates,
   inclusive) between the first and last trade timestamp. Exchange holidays are not
   subtracted. ``None`` below one weekday.
@@ -211,19 +213,20 @@ def _strategy_stats(rows: List[Dict[str, Any]], n_open: int, open_entries: List[
             reasons.append("trades_per_day: less than one session of history")
 
     sharpe = None
-    first_entry = min((t for t in (_parse_ts(r.get("entry_ts")) for r in rows) if t is not None), default=None)
-    last_exit = max(exits) if exits else None
+    hold_days = _measured_hold_days(rows)
     if n_m < MIN_N["sharpe"]:
         reasons.append(f"n={n_m} < min {MIN_N['sharpe']} for sharpe_proxy")
-    elif first_entry is None or last_exit is None or (last_exit - first_entry).total_seconds() < 86400:
-        reasons.append("sharpe_proxy: trade span under one day or entry times unknown")
+    elif not hold_days:
+        reasons.append("sharpe_proxy: no holding period known for the measurable trades")
     else:
         sd = statistics.stdev(pcts)
         if sd < _DEGENERATE_STD:
             reasons.append("sharpe_proxy: zero dispersion of trade returns")
         else:
-            span_years = (last_exit - first_entry).total_seconds() / 86400.0 / 365.25
-            sharpe = statistics.fmean(pcts) / sd * math.sqrt(n_m / span_years)
+            # One slot holding trades back to back: periods/year = 365.25 / mean hold.
+            # Independent of how many positions overlap (see module docstring).
+            mean_hold = max(1.0, statistics.fmean(hold_days))
+            sharpe = statistics.fmean(pcts) / sd * math.sqrt(365.25 / mean_hold)
 
     pnls = [p for p in (_fin(r.get("realized_pnl")) for r in rows) if p is not None]
     return {
@@ -239,6 +242,25 @@ def _strategy_stats(rows: List[Dict[str, Any]], n_open: int, open_entries: List[
         "last_trade": _iso(last),
         "reason": "; ".join(reasons) if reasons else None,
     }
+
+
+def _measured_hold_days(rows: List[Dict[str, Any]]) -> List[float]:
+    """Holding period (calendar days) of each trade with a measurable return.
+
+    Uses ``holding_period_days`` when finite, else entry -> exit; trades with
+    neither are left out rather than given a guessed hold (CONSTRAINT #4)."""
+    out: List[float] = []
+    for r in rows:
+        if _fin(r.get("realized_pnl_pct")) is None:
+            continue
+        h = _fin(r.get("holding_period_days"))
+        if h is None:
+            a, b = _parse_ts(r.get("entry_ts")), _parse_ts(r.get("exit_ts"))
+            if a is not None and b is not None and b >= a:
+                h = (b - a).total_seconds() / 86400.0
+        if h is not None and h >= 0:
+            out.append(h)
+    return out
 
 
 def _score_components(raw: Any) -> Dict[str, float]:
@@ -306,11 +328,17 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
                     params["since"] = since_naive
                 closed = [dict(r._mapping) for r in conn.execute(text(sql), params)]
             if insp.has_table("paper_positions"):
-                sql = "SELECT strategy_id, symbol, entry_ts FROM paper_positions"
+                # Only positions still held: a flat (qty 0) row is a closed position
+                # and must not count toward n_open / trades_per_day / first_trade.
+                pos_cols = {c["name"] for c in insp.get_columns("paper_positions")}
+                where: List[str] = ["ABS(qty) > 1e-9"] if "qty" in pos_cols else []
                 params = {}
                 if since_naive:
-                    sql += " WHERE entry_ts >= :since"
+                    where.append("entry_ts >= :since")
                     params["since"] = since_naive
+                sql = "SELECT strategy_id, symbol, entry_ts FROM paper_positions"
+                if where:
+                    sql += " WHERE " + " AND ".join(where)
                 opened = [dict(r._mapping) for r in conn.execute(text(sql), params)]
             if insp.has_table("paper_entry_snapshots"):
                 snaps = {
@@ -320,9 +348,15 @@ def _read_all(db_url: Optional[str], since_naive: Optional[str]):
                         "WHERE strategy_id = :sid"), {"sid": PIPELINE_STRATEGY_ID})
                 }
             if insp.has_table("validation_runs"):
+                # Latest run per strategy only: the table only grows and summary_json
+                # blobs are large, so never pull the whole history per call.
                 valid = [dict(r._mapping) for r in conn.execute(text(
-                    "SELECT strategy_id, recorded_at, sharpe, summary_json FROM validation_runs "
-                    "ORDER BY recorded_at DESC"))]
+                    "SELECT v.strategy_id, v.recorded_at, v.sharpe, v.summary_json "
+                    "FROM validation_runs v JOIN ("
+                    "  SELECT strategy_id, MAX(recorded_at) AS mx FROM validation_runs "
+                    "  GROUP BY strategy_id) m "
+                    "ON v.strategy_id = m.strategy_id AND v.recorded_at = m.mx "
+                    "ORDER BY v.recorded_at DESC"))]
         return closed, opened, snaps, valid
     finally:
         engine.dispose()

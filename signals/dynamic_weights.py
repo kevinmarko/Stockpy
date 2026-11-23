@@ -753,9 +753,14 @@ def compute_weight_multipliers(
             reasons.append(paper_note)
         if paper_f is not None:
             m = (1.0 - PAPER_BLEND_WEIGHT) * m + PAPER_BLEND_WEIGHT * paper_f
-        mature_positive = (ic_f is not None and ic_f > 1.0) or (paper_f is not None and paper_f > 1.0)
+        # Upweight only when the measured evidence agrees: at least one input
+        # (live IC, realized paper) is positive and none is negative. A positive
+        # paper excess must never lift a module whose live IC says to cut it, or
+        # the reverse -- negative evidence never upweights.
+        measured = [f for f in (ic_f, paper_f) if f is not None]
+        mature_positive = any(f > 1.0 for f in measured) and not any(f < 1.0 for f in measured)
         if not mature_positive:
-            m = min(m, 1.0)  # unknown / immature / negative evidence never upweights
+            m = min(m, 1.0)  # unknown / immature / negative / conflicting evidence never upweights
         m = max(lo, min(hi, m))
         out[module] = {
             "multiplier": float(m), "pinned": False, "gate_factor": float(g),

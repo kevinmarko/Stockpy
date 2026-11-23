@@ -120,11 +120,11 @@ def test_stats_and_sharpe_proxy_formula(db):
     n = len(pcts)
     mean = sum(pcts) / n
     sd = math.sqrt(sum((p - mean) ** 2 for p in pcts) / (n - 1))
-    span_years = (9 + 2.0) / 365.25  # first entry -> last exit
     assert s["win_rate"] == pytest.approx(0.7)
     assert s["expectancy_pct"] == pytest.approx(mean)
     assert s["median_hold_days"] == pytest.approx(2.0)
-    assert s["sharpe_proxy"] == pytest.approx(mean / sd * math.sqrt(n / span_years), rel=1e-6)
+    # One slot holding 2-day trades back to back: 365.25 / 2 periods a year.
+    assert s["sharpe_proxy"] == pytest.approx(mean / sd * math.sqrt(365.25 / 2.0), rel=1e-6)
     assert s["trades_per_day"] is not None and s["trades_per_day"] > 0
     assert s["first_trade"] < s["last_trade"]
 
@@ -313,3 +313,36 @@ def test_no_excluded_field_when_nothing_is_excluded(db):
     con, _ = db
     _trade(con, "main_pipeline", 0.01)
     assert "excluded" not in _by_id(_commit_out(db), "main_pipeline")
+
+
+def test_sharpe_proxy_does_not_grow_with_overlapping_positions(tmp_path):
+    """Same trade returns and holds, sequential vs all entered the same day: the
+    annualization is per holding period, so concurrency must not inflate it."""
+    pcts = [0.02, -0.01, 0.03, 0.01, -0.02, 0.04, 0.01, 0.02, -0.005, 0.015]
+    out = {}
+    for label, days in (("seq", range(0, 30, 3)), ("overlap", [0] * 10)):
+        path = tmp_path / f"{label}.db"
+        con = _make_db(path)
+        for d, p in zip(days, pcts):
+            _trade(con, "main_pipeline", p, day=d, hold=3.0)
+        con.commit()
+        con.close()
+        out[label] = _by_id(po.compute_paper_outcomes(db_url=_url(path)), "main_pipeline")["sharpe_proxy"]
+    assert out["seq"] is not None
+    assert out["overlap"] == pytest.approx(out["seq"], rel=1e-9)
+
+
+def test_flat_positions_are_not_counted_as_open(tmp_path):
+    path = tmp_path / "flat.db"
+    con = _make_db(path)
+    con.execute("ALTER TABLE paper_positions ADD COLUMN qty REAL")
+    _trade(con, "main_pipeline", 0.01, day=0, hold=0.5)
+    ts = (_T0 + timedelta(days=1)).isoformat(sep=" ")
+    con.execute("INSERT INTO paper_positions VALUES ('BBB','main_pipeline',?, 10.0)", (ts,))
+    con.execute("INSERT INTO paper_positions VALUES ('CCC','main_pipeline',?, 0.0)",
+                ((_T0 + timedelta(days=-20)).isoformat(sep=" "),))
+    con.commit()
+    con.close()
+    s = _by_id(po.compute_paper_outcomes(db_url=_url(path)), "main_pipeline")
+    assert s["n_open"] == 1
+    assert s["first_trade"].startswith("2026-11-02")  # the flat row's older entry is ignored
