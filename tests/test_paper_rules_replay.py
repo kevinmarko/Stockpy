@@ -13,12 +13,15 @@ scripts/refresh_validations.py:
 * the pre-registered V1 calibration choice;
 * the V0X / V3RX 20-day run-up filter (pre-registered 2026-11-20): causal
   ROC_20 alignment (future-perturbation test), off == V0, the skip counters;
+* active_span_metrics: the span from the first non-zero net return, None (never
+  0.0) when unmeasurable, and a perturbation test on the span's start;
 * registry entries and the family adapter (n_trials = 9, turnover 0.0);
 * signal_replay_balanced_blend byte-identity against a verbatim copy of the
   pre-PR-C adapter, and the run-scoped panel memo.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,7 +29,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tests.lookahead_check import verify_no_lookahead
 from validation import paper_rules_replay as prr
+from validation.metrics import sharpe_ratio
 from validation.pit_hmm_regime import cal_column
 
 SIZING = dict(vol_target=0.10, max_leverage=2.0, max_position_weight=1.0, max_portfolio_gross=2.0)
@@ -726,6 +731,171 @@ class TestDiagnostics:
         d = prr.regime_diagnostics(reg, pit, prr.VARIANTS["V0"], None)
         assert d["refits"] == 3
         assert d["relabel_rate"] == pytest.approx(0.5)  # 1 of the 2 comparable refits
+
+
+def _daily(values, start="2024-01-01"):
+    """A business-day NET return series (NaN stays NaN)."""
+    return pd.Series(values, index=pd.bdate_range(start, periods=len(values)), dtype=float)
+
+
+class TestActiveSpanMetrics:
+    """``active_span_metrics``: the replay's span from its first NON-ZERO net return
+    to the last date. A disclosure, not a gate: unmeasurable fields are None
+    (CONSTRAINT #4), never 0.0."""
+
+    KEYS = {"first_active_date", "active_days", "total_days", "active_share",
+            "sharpe", "max_drawdown", "total_return"}
+
+    def test_all_zero_series_is_unmeasurable_except_total_days(self):
+        out = prr.active_span_metrics(_daily([0.0] * 30))
+        assert set(out) == self.KEYS
+        assert out["total_days"] == 30
+        # `is None`, not falsiness: a 0.0 would read as a measured, flat result.
+        assert all(v is None for k, v in out.items() if k != "total_days"), out
+
+    def test_empty_series(self):
+        for empty in (_daily([]), pd.Series(dtype=float)):
+            out = prr.active_span_metrics(empty)
+            assert set(out) == self.KEYS and out["total_days"] == 0
+            assert all(v is None for k, v in out.items() if k != "total_days"), out
+
+    def test_all_nan_series_is_unmeasurable_but_counts_its_days(self):
+        out = prr.active_span_metrics(_daily([np.nan] * 12))
+        assert out["total_days"] == 12
+        assert all(v is None for k, v in out.items() if k != "total_days"), out
+
+    def test_flat_then_active_matches_the_modules_own_metrics_on_the_tail(self):
+        flat, n_active = 40, 60
+        tail_vals = np.random.RandomState(3).normal(0.002, 0.01, n_active)
+        r = _daily([0.0] * flat + list(tail_vals))
+        tail = r.iloc[flat:]
+
+        out = prr.active_span_metrics(r)
+
+        assert out["first_active_date"] == str(r.index[flat].date())
+        assert out["active_days"] == n_active and out["total_days"] == 100
+        assert out["active_share"] == pytest.approx(0.6, abs=1e-12)
+        assert out["sharpe"] == pytest.approx(sharpe_ratio(tail, freq=252), abs=1e-12)
+        assert out["max_drawdown"] == pytest.approx(prr._max_drawdown(tail), abs=1e-12)
+        assert out["total_return"] == pytest.approx(float(np.expm1(np.log1p(tail).sum())), abs=1e-12)
+        # The leading flat days really are cut off, not averaged in.
+        assert abs(out["sharpe"] - sharpe_ratio(r, freq=252)) > 1e-3
+
+    def test_hand_computed_span_drawdown_and_return(self):
+        # Span starts at +10%: equity 1.10 -> 0.88 -> 0.924, so the peak-to-trough
+        # drawdown is 1 - 0.88/1.10 and the compounded return is 0.924 - 1.
+        out = prr.active_span_metrics(_daily([0.0, 0.0, 0.10, -0.20, 0.05]))
+        assert out["first_active_date"] == "2024-01-03"
+        assert (out["active_days"], out["total_days"]) == (3, 5)
+        assert out["active_share"] == pytest.approx(0.6, abs=1e-12)
+        assert out["max_drawdown"] == pytest.approx(0.2, abs=1e-12)
+        assert out["total_return"] == pytest.approx(-0.076, abs=1e-12)
+
+    def test_zero_days_inside_the_span_count(self):
+        r = _daily([0.0, 0.01, 0.0, 0.0, -0.01, 0.02])
+        out = prr.active_span_metrics(r)
+        assert out["first_active_date"] == str(r.index[1].date())
+        assert out["active_days"] == 5 and out["total_days"] == 6
+        assert out["sharpe"] == pytest.approx(sharpe_ratio(r.iloc[1:], freq=252), abs=1e-12)
+
+    def test_a_negative_first_return_starts_the_span(self):
+        r = _daily([0.0, 0.0, -0.03, 0.01, 0.0])
+        out = prr.active_span_metrics(r)
+        assert out["first_active_date"] == str(r.index[2].date()) and out["active_days"] == 3
+        assert out["total_return"] == pytest.approx(0.97 * 1.01 - 1.0, abs=1e-12)
+        assert out["max_drawdown"] == pytest.approx(prr._max_drawdown(r.iloc[2:]), abs=1e-12)
+
+    # `_max_drawdown` anchors the peak at the starting equity 1.0, so a loss on the first
+    # bar is a drawdown (the span cut removes the flat day that used to hide a bad anchor).
+    @pytest.mark.parametrize("vals,dd", [([-0.02], 0.02), ([-0.02, 0.05], 0.02), ([0.0, -0.02], 0.02),
+                                         ([0.05, -0.02], 0.02), ([0.01, 0.02], 0.0)])
+    def test_max_drawdown_is_measured_from_the_starting_equity(self, vals, dd):
+        assert prr._max_drawdown(_daily(vals)) == pytest.approx(dd, abs=1e-12)
+
+    @pytest.mark.parametrize("vals,dd", [([0.0, 0.0, -0.03, 0.01, 0.0], 0.03), ([0.0] * 5 + [-0.02], 0.02)])
+    def test_a_first_bar_loss_counts_as_drawdown_from_starting_equity(self, vals, dd):
+        out = prr.active_span_metrics(_daily(vals))
+        assert out["max_drawdown"] == pytest.approx(dd, abs=1e-12)
+
+    @pytest.mark.parametrize("last", [0.02, -0.02])
+    def test_single_active_day_at_the_end_has_no_sharpe(self, last):
+        r = _daily([0.0] * 29 + [last])
+        out = prr.active_span_metrics(r)
+        assert out["first_active_date"] == str(r.index[-1].date())
+        assert out["active_days"] == 1 and out["total_days"] == 30
+        assert out["active_share"] == pytest.approx(1 / 30, abs=1e-12)
+        assert out["sharpe"] is None  # one observation has no std: unmeasurable, not 0.0
+        assert out["max_drawdown"] == pytest.approx(prr._max_drawdown(r.iloc[-1:]), abs=1e-12)
+        assert out["total_return"] == pytest.approx(last, abs=1e-12)
+
+    def test_constant_return_span_has_degenerate_std_so_sharpe_is_none(self):
+        out = prr.active_span_metrics(_daily([0.001] * 20))
+        assert out["active_days"] == 20 and out["active_share"] == 1.0
+        assert out["sharpe"] is None  # never the ~1e16 noise ratio or inf
+        assert out["total_return"] == pytest.approx(1.001 ** 20 - 1.0, abs=1e-12)
+
+    def test_nan_returns_are_flat_for_first_active_detection(self):
+        # NaN != 0.0 is True, so a naive `r != 0` would start the span on day 0.
+        r = _daily([np.nan, np.nan, 0.0, np.nan, 0.01, 0.0, np.nan, 0.02])
+        out = prr.active_span_metrics(r)
+        assert out["first_active_date"] == str(r.index[4].date())
+        assert out["active_days"] == 4 and out["total_days"] == 8  # NaN days stay counted
+        assert out["max_drawdown"] == pytest.approx(prr._max_drawdown(r.iloc[4:]), abs=1e-12)
+        assert out["total_return"] == pytest.approx(1.01 * 1.0 * 1.0 * 1.02 - 1.0, abs=1e-12)
+        assert out["sharpe"] == pytest.approx(sharpe_ratio(r.iloc[4:], freq=252), abs=1e-12)
+
+    def test_result_is_json_native_with_no_nan_leaking(self):
+        r = _daily([0.0] * 5 + list(np.random.RandomState(5).normal(0.001, 0.01, 30)))
+        out = prr.active_span_metrics(r)
+        json.dumps(out, allow_nan=False)  # raises on NaN/inf: it is written into the diagnostics file
+        assert type(out["active_days"]) is int and type(out["total_days"]) is int
+        assert type(out["sharpe"]) is float and isinstance(out["first_active_date"], str)
+
+    def test_does_not_mutate_its_input(self):
+        r = _daily([np.nan, 0.0, 0.01, -0.02, 0.0])
+        before = r.copy()
+        prr.active_span_metrics(r)
+        pd.testing.assert_series_equal(r, before)
+
+    # -- lookahead: the span's START is the one point-in-time quantity --------------
+
+    @staticmethod
+    def _first_active(series, _t):
+        # verify_no_lookahead perturbs with 99999.9 "returns", which overflows the
+        # equity curve inside the drawdown/return fields; only the date is compared.
+        with np.errstate(all="ignore"):
+            return prr.active_span_metrics(series)["first_active_date"]
+
+    @staticmethod
+    def _series_first_active_at(pos, n=100, seed=11):
+        vals = np.random.RandomState(seed).normal(0.001, 0.01, n)
+        vals[:pos] = 0.0
+        return _daily(vals)
+
+    def test_perturbing_bars_after_t_cannot_move_a_start_at_or_before_t(self):
+        r = self._series_first_active_at(25)
+        assert verify_no_lookahead(self._first_active, r, t=60)
+        assert verify_no_lookahead(self._first_active, r, t=25)  # boundary: the start bar itself
+
+    def test_the_perturbation_has_power_when_t_precedes_the_start(self):
+        # Sanity for the test above: the same helper must DETECT a change when the
+        # perturbed region contains the first non-zero bar.
+        r = self._series_first_active_at(25)
+        assert not verify_no_lookahead(self._first_active, r, t=10)
+
+    @pytest.mark.parametrize("mutation", ["zeros", "nan", "negative", "large"])
+    def test_any_future_mutation_leaves_the_start_and_prefix_unchanged(self, mutation):
+        r = self._series_first_active_at(25)
+        t = 60
+        mutated = r.copy()
+        mutated.iloc[t + 1:] = {"zeros": 0.0, "nan": np.nan, "negative": -0.5, "large": 5.0}[mutation]
+        assert not mutated.equals(r)  # the future really was changed
+        a, b = prr.active_span_metrics(r), prr.active_span_metrics(mutated)
+        assert a["first_active_date"] == b["first_active_date"] == str(r.index[25].date())
+        assert a["total_days"] == b["total_days"]
+        # The span's start is the same when the series is cut at t: the past alone decides it.
+        assert prr.active_span_metrics(r.iloc[:t + 1])["first_active_date"] == a["first_active_date"]
+        assert prr.active_span_metrics(mutated.iloc[:t + 1]) == prr.active_span_metrics(r.iloc[:t + 1])
 
 
 # ---------------------------------------------------------------------------

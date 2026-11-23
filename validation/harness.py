@@ -304,6 +304,8 @@ class ValidationReport:
         universe_coverage: Optional[Dict[str, Any]] = None,
         signal_sparsity_note: Optional[str] = None,
         dsr_inputs: Optional[Dict[str, Any]] = None,
+        oos_paths_total: Optional[int] = None,
+        oos_paths_valid: Optional[int] = None,
     ):
         self.name = name
         self.start_date = start_date
@@ -330,6 +332,13 @@ class ValidationReport:
         # the deployable gate). Surfaced only by the dedicated CPCV HTML report
         # (see _render_cpcv_report) — not part of the deployability decision.
         self.mean_oos_sharpe = mean_oos_sharpe
+        # CPCV paths evaluated / paths with a finite OOS Sharpe (disclosure only,
+        # never a gate input). With the OOS gate on, sharpe/max_dd are the mean over
+        # the valid paths, so valid < total means a strategy that was flat (undefined
+        # Sharpe) in some periods is summarized by the periods where it traded. None =
+        # not recorded (a report built by a caller that does not pass the counts).
+        self.oos_paths_total = oos_paths_total
+        self.oos_paths_valid = oos_paths_valid
         # Tail-scenario stress testing (validation/stress_scenarios.py). Only
         # populated/enforced for options-selling strategies, whose negatively
         # skewed payoff is not protected by the full-sample MaxDD gate below.
@@ -546,6 +555,11 @@ class ValidationReport:
             ),
             "sharpe": float(self.sharpe) if not np.isnan(self.sharpe) else None,
             "max_drawdown": float(self.max_dd) if not np.isnan(self.max_dd) else None,
+            # CPCV paths evaluated / with a finite OOS Sharpe (None = not recorded).
+            # Disclosure only: valid < total means sharpe/max_drawdown above (OOS gate
+            # on) average only the paths where the strategy was not flat.
+            "oos_paths_total": self.oos_paths_total,
+            "oos_paths_valid": self.oos_paths_valid,
             "is_options_selling": self.is_options_selling,
             "stress_gate_passed": self.stress_gate_passed,
             # Universe-fetch coverage for this run (None when not tracked by
@@ -1324,6 +1338,8 @@ class StrategyValidationHarness:
             universe_coverage=universe_coverage,
             signal_sparsity_note=signal_sparsity_note,
             dsr_inputs=cpcv_results.get("dsr_inputs"),
+            oos_paths_total=cpcv_results.get("oos_paths_total"),
+            oos_paths_valid=cpcv_results.get("oos_paths_valid"),
         )
 
         # Print the stress summary at the TOP of every options-selling report so
