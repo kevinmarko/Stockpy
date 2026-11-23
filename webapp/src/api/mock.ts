@@ -9522,7 +9522,7 @@ export const mockApi = {
           { strategy_id: "main_pipeline", family: "main_pipeline", n_closed: 31, n_open: 4,
             win_rate: 0.548, expectancy_pct: 0.0061, median_hold_days: 3.5, sharpe_proxy: 0.82,
             trades_per_day: 0.9, total_realized_pnl: 412.35, first_trade: "2026-10-12", last_trade: "2026-11-21",
-            reason: null },
+            reason: null, excluded: 2 },
           { strategy_id: "module/momentum", family: "module_sleeve", n_closed: 18, n_open: 2,
             win_rate: 0.611, expectancy_pct: 0.0094, median_hold_days: 2, sharpe_proxy: 1.31,
             trades_per_day: 1.4, total_realized_pnl: 96.1, first_trade: "2026-11-03", last_trade: "2026-11-21",

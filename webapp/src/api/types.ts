@@ -5135,6 +5135,9 @@ export interface PaperOutcomeStrategy {
   first_trade: string | null;
   last_trade: string | null;
   reason: string | null;
+  /** main_pipeline only, present when > 0: operator-excluded closed trades
+   * (execution/model_trade_policy.py::EXCLUDED_TRADES) left out of every figure above. */
+  excluded?: number;
 }
 
 export interface PaperOutcomeModuleSleeve {
