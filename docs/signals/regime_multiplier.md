@@ -270,6 +270,11 @@ scale-in, daily-close stops (live checks hourly), 14 of 18 live modules scored. 
 
 #### Post-result addendum: run-up variants V0X / V3RX (added 2026-11-20, run 2026-11-21)
 
+> **Threshold sweep (diagnostic, 2026-11-23):** caps 0–0.20 were swept on the full-history N / NONE /
+> N+caps+stop bases, because the HMM variants only trade from 2024-04. 0.10 is roughly neutral, and
+> 0.03 is worse than no cap on all three bases. The live 0.10 stays. See
+> `docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-23, run-up cap threshold sweep).
+
 Two variants were added to the family **after** the 7-variant results above were published (#1233):
 V0X (`paper_rules_v0x_hmm_raw_runup`, V0 + a 20-day run-up filter) and V3RX
 (`paper_rules_v3rx_raw_caps_stop_runup`, V3R + the same filter). They replay the live
