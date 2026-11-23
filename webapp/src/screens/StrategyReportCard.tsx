@@ -313,6 +313,15 @@ function ForwardTestPanel() {
   );
 }
 
+const RISK_CHECK_LABELS: Record<string, string> = {
+  hmm_regime: "HMM regime",
+  macro_kill_switch: "macro kill switch",
+};
+
+function riskCheckLabel(name: string): string {
+  return RISK_CHECK_LABELS[name] ?? name;
+}
+
 function ForwardTestBody({ data }: { data: ForwardTestSnapshot }) {
   const meta: string[] = [];
   if (!data.enabled) meta.push("Forward testing is turned off.");
@@ -320,6 +329,9 @@ function ForwardTestBody({ data }: { data: ForwardTestSnapshot }) {
   if (!data.targets_available) meta.push("No cycle has computed targets yet.");
   else if (data.ran === false && data.reason) meta.push(`Last cycle placed nothing: ${data.reason}.`);
   else if (data.session_date) meta.push(`Last targets: session ${data.session_date}.`);
+  if (data.skipped_risk_checks && data.skipped_risk_checks.length > 0) {
+    meta.push(`Regime gates skipped for sleeves: ${data.skipped_risk_checks.map(riskCheckLabel).join(", ")}.`);
+  }
   if (data.ledger_error) meta.push(data.ledger_error);
 
   return (

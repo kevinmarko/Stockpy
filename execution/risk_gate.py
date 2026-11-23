@@ -158,6 +158,9 @@ _CHECK_NAME_BY_METHOD = {
     "max_order_rate_check": "max_order_rate",
 }
 _ALL_CHECK_NAMES = frozenset(_CHECK_NAME_BY_METHOD.values())
+# Public alias: callers that hold a skip list (OrderManager(risk_skip=...))
+# validate their names against it up front.
+ALL_CHECK_NAMES = _ALL_CHECK_NAMES
 
 
 #: Quantity tolerance when comparing a buy-to-cover with the short it closes.

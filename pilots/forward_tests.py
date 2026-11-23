@@ -52,7 +52,8 @@ def _read_targets(output_dir: Path) -> Optional[Dict[str, Any]]:
 
 def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -> Dict[str, Any]:
     """``{"enabled", "sleeve_cash", "targets_available", "generated_at",
-    "session_date", "ran", "reason", "ledger_error", "sleeves": [...]}``."""
+    "session_date", "ran", "reason", "skipped_risk_checks", "ledger_error",
+    "sleeves": [...]}``."""
     from execution.forward_test_ids import FORWARD_TEST_LABELS, all_sleeves
     from settings import settings
 
@@ -121,6 +122,12 @@ def forward_test_rows(*, output_dir: Optional[Path] = None, store: Any = None) -
         "session_date": (targets or {}).get("session_date"),
         "ran": (targets or {}).get("ran"),
         "reason": (targets or {}).get("reason"),
+        # Risk checks the last cycle's sleeve orders skipped (the regime
+        # vetoes, FORWARD_TEST_SKIP_REGIME_GATES); null before any cycle ran.
+        "skipped_risk_checks": (
+            [str(c) for c in (targets or {}).get("skipped_risk_checks") or []]
+            if targets is not None else None
+        ),
         "ledger_error": ledger_error,
         "sleeves": rows,
     }
