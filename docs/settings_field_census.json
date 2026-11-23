@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "27be20595cc3cddee669911d865a78f2339d5d67",
+    "git_commit": "a89746ecafbba9294382c699c7accf5cf8685748",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3610,12 +3610,12 @@
         },
         {
           "file": "execution/agentic_preflight.py",
-          "line": 1083,
+          "line": 1169,
           "expr": "getattr(settings, name)"
         },
         {
           "file": "execution/validation_owner.py",
-          "line": 188,
+          "line": 235,
           "expr": "getattr(settings_obj, setting, None)"
         },
         {

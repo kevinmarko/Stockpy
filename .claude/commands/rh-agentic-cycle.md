@@ -36,7 +36,9 @@ agent's prompt below so no agent re-resolves it.
 - Exit code **3** = skip (mode off, kill switch, market closed or about to
   close, stale queue, empty queue, every intent blocked by the daemon's risk
   gate, nothing placeable, already handled, an agentic dry run in progress
-  (`dryrun_active`), or another cycle running). Print
+  (`dryrun_active`), another cycle running, or today's burn-in rehearsal
+  already done / out of attempts: `rehearsal_done_today`,
+  `rehearsal_attempts_exhausted`). Print
   the reason in one line (with `gate_blocked_checks` / `not_placeable_reasons`
   when present) and end. A skip
   is not a failure; send nothing.
@@ -51,6 +53,15 @@ agent's prompt below so no agent re-resolves it.
   rewrites the live one about hourly and may do so mid-cycle. The snapshot is
   what the preflight checks and what the Trader places; a newer live queue
   waits for the next cycle.
+- **`rehearsal: true`** in `begin`'s output = a **burn-in rehearsal**: the mode
+  is `review` and the daemon's `hmm_regime` risk-gate check blocked every
+  intent (nothing else did). The code decided it and wrote it into
+  `$RUN_DIR/cycle.json`; the preflight reads it from there, so never pass any
+  rehearsal flag yourself. Run every step exactly as below: the preflight
+  waives only that regime block, "the passed list" is the rehearsal-selected
+  intents (`passed` prints them, with `rehearsal: true`), and the Trader only
+  previews them. **Nothing is ever placed in a rehearsal**; tell every agent
+  it is a rehearsal.
 
 ## 2. Run the stages: risk first, then research, then the Trader
 
@@ -128,7 +139,10 @@ Artifact check — the preflight for THIS queue, and which intents passed:
 - Non-zero exit (no readable preflight for this queue) → fail the `risk`
   stage.
 - Otherwise record `risk` completed. The output's `passed_client_order_ids`
-  and `symbols` are "the passed list" below.
+  and `symbols` are "the passed list" below. In a rehearsal (the output has
+  `rehearsal: true`) they are the preflight's `rehearsal_selected` intents:
+  their verdicts say `passed: false`, and they are researched and previewed
+  exactly like passed ones, never placed.
 - **`n_passed` is 0** (a run blocker, or every intent vetoed): there is
   nothing to research or send. Do not run the other three agents; end the
   cycle with
@@ -201,6 +215,12 @@ unattended cycle:
 - Run every Python command from the repo root with `.venv/bin/python3`, never
   a bare `python3`.
 - `review` mode: preview only, as the skill says. Never call `place_equity_order`.
+- **Rehearsal** (the coordinator says this cycle is a rehearsal; it is always
+  `review` mode): preview each intent in the passed list (the preflight's
+  `rehearsal_selected` intents) at its preflight verdict's `qty` and
+  `limit_price`, exactly as a passed intent; **never call
+  `place_equity_order`**. Their verdicts say `passed: false` and the order
+  guard denies placing them anyway. Report the previews.
 - `live` mode: if `get_trade_approval_setting` does not report that trades need
   approval, **place nothing** and report it as a failure (without the phone
   gate nothing may be placed unattended).
@@ -253,5 +273,6 @@ unattended cycle:
 
 This marks the cycle completed and sends one push built from the run's files:
 "N trades awaiting your approval in Robinhood" with each order's validated
-thesis (or "Review run: …" in review mode), the vetoes, and any stale pending
+thesis (or "Review run: …" in review mode, "Rehearsal: N previewed (blocked
+by the regime gate), M vetoed" in a rehearsal), the vetoes, and any stale pending
 approvals. Print the summary it returns and end. Do not send a push of your own.

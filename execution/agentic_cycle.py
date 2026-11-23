@@ -39,6 +39,15 @@ deterministic code lives here, so no "should we run?", "did it finish?" or
   (``execution/agentic_dryrun.py``'s ``active.json`` marker) is a skip too
   (``dryrun_active``): the project-wide MCP capture hook would file the dry
   run's Robinhood reads into this cycle's ``inputs/raw/``.
+  **Burn-in rehearsal** (operator, 2026-11-23): in ``review`` mode only (the
+  settings AND the queue), a queue whose every intent the daemon's risk gate
+  blocked on ``hmm_regime`` alone runs anyway with ``rehearsal: true`` in
+  ``cycle.json``, so the burn-in can count the day: the preflight waives that
+  block (and its own regime vetoes) into ``rehearsal_waived`` but keeps
+  ``passed`` False, the Scout and Analyst cover the ``rehearsal_selected``
+  intents and the Trader only previews them. At most one completed and two
+  started rehearsals per UTC day (``rehearsal_done_today``,
+  ``rehearsal_attempts_exhausted``); an unreadable count never rehearses.
 * **Queue snapshot.** ``begin`` reads ``OUTPUT_DIR/execution_queue.json``
   ONCE, gates on those bytes and copies the same bytes atomically to
   ``OUTPUT_DIR/agentic/<run_id>/execution_queue.json`` before ``cycle.json``
@@ -95,9 +104,13 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 
 from execution.agentic_preflight import (
     DEFAULT_STALE_AFTER_MINUTES,
+    NON_RISK_GATE_REASONS,
     PREFLIGHT_FILENAME,
+    REHEARSAL_WAIVABLE_GATE_CHECKS,
     _output_dir,
     _parse_dt,
+    covered_verdicts,
+    rehearsal_waivable,
 )
 
 logger = logging.getLogger(__name__)
@@ -219,12 +232,25 @@ VERIFY_LIVE_QUEUE_INTENT_SUPERSEDED = "live_queue_intent_superseded"
 # marker: its Robinhood read calls would be captured into this cycle's inputs.
 SKIP_DRYRUN_ACTIVE = "dryrun_active"
 
-# ``gate_reasons`` entries the queue builder appends that are NOT risk-gate
-# checks (``execution/queue_builder.py::_intent_dict``: ``notional_cap_unset``
-# is appended to every live intent when no per-order cap is configured,
-# whatever ``gate_allowed`` says). They explain ``allow_place``, never a
-# gate block, so :func:`count_gate_blocked_checks` leaves them out.
-NON_RISK_GATE_REASONS = frozenset({"notional_cap_unset"})
+# ``NON_RISK_GATE_REASONS`` (imported above from ``agentic_preflight``, its one
+# definition): ``gate_reasons`` entries the queue builder appends that are NOT
+# risk-gate checks (``notional_cap_unset``, appended to every live intent when
+# no per-order cap is configured), so :func:`count_gate_blocked_checks` leaves
+# them out.
+
+# Burn-in rehearsal (operator, 2026-11-23;
+# .claude/agentic_burnin_rehearsal_implementation_plan.md). In review mode only,
+# when every intent is gate-blocked by nothing but the checks in
+# ``REHEARSAL_WAIVABLE_GATE_CHECKS`` (``hmm_regime``), the gate runs the cycle
+# anyway as a rehearsal: the four agents run, the Trader only previews, and
+# nothing is ever placed (the preflight keeps ``passed`` False). At most
+# REHEARSAL_MAX_COMPLETED_PER_DAY completed and REHEARSAL_MAX_STARTS_PER_DAY
+# started rehearsals per UTC day (the burn-in needs one cycle a day; each is
+# four Opus agents). Code constants, not settings.
+REHEARSAL_MAX_COMPLETED_PER_DAY = 1
+REHEARSAL_MAX_STARTS_PER_DAY = 2
+SKIP_REHEARSAL_DONE_TODAY = "rehearsal_done_today"
+SKIP_REHEARSAL_ATTEMPTS_EXHAUSTED = "rehearsal_attempts_exhausted"
 
 # Stage name ``begin`` records when the queue snapshot cannot be written.
 STAGE_BEGIN = "begin"
@@ -366,6 +392,9 @@ class GateResult:
     dryrun_id: Optional[str] = None
     # The other run still running (``cycle_in_progress`` from the gate only).
     running_run_id: Optional[str] = None
+    # Burn-in rehearsal: every intent is gate-blocked by hmm_regime alone and the
+    # mode is review, so the cycle runs but only previews (see :func:`gate`).
+    rehearsal: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -403,6 +432,7 @@ def gate(
     handled: Optional[Set[Tuple[str, str]]] = None,
     dryrun_active: Optional[Mapping[str, Any]] = None,
     running_run_id: Optional[str] = None,
+    rehearsals_today: Optional[Mapping[str, int]] = None,
     stale_after_minutes: float = DEFAULT_STALE_AFTER_MINUTES,
     stale_headroom_minutes: float = QUEUE_STALE_HEADROOM_MINUTES,
     close_buffer_minutes: float = CLOSE_BUFFER_MINUTES,
@@ -446,6 +476,18 @@ def gate(
     ``execution.agentic_dryrun.active_dry_run``). It is checked last, so it is
     the reason only when it is what stopped an otherwise runnable cycle
     (``dryrun_active``, a skip, never a failure).
+
+    Burn-in rehearsal: when every intent is gate-blocked, both the settings
+    and the queue mode are ``review``, and every intent was blocked ONLY by
+    :data:`REHEARSAL_WAIVABLE_GATE_CHECKS` (``agentic_preflight.rehearsal_waivable``),
+    the cycle runs with ``rehearsal=True`` instead of skipping
+    ``all_intents_gate_blocked``: the agents run and the Trader only previews.
+    ``rehearsals_today`` (``{"completed": n, "started": m}`` for today's UTC
+    date, see :func:`rehearsals_today`) limits it: a completed rehearsal today
+    → ``rehearsal_done_today``; :data:`REHEARSAL_MAX_STARTS_PER_DAY` started →
+    ``rehearsal_attempts_exhausted``; ``None`` (unreadable) → no rehearsal,
+    the plain ``all_intents_gate_blocked`` skip (fail closed). The later checks
+    (already handled, another cycle running, all handled, dry run) still apply.
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     s_mode = str(settings_mode or "off").strip().lower()
@@ -486,29 +528,121 @@ def gate(
     # gate fields mean), the same rule the preflight applies.
     actionable = [i for i in intents if _actionable(i, q_mode)]
     n_act = len(actionable)
+    rehearsal = False
+    blocked: Optional[Dict[str, int]] = None
     if n_act == 0:
         if not intents:
             return GateResult(False, SKIP_NO_ACTIONABLE, run_id=run_id, mode=mode)
         blocked = count_gate_blocked_checks(intents) or None
         if not any(i.get("gate_allowed") is True for i in intents):
-            return GateResult(False, SKIP_ALL_GATE_BLOCKED, run_id=run_id, mode=mode,
-                              gate_blocked_checks=blocked)
+            if not _rehearsal_eligible(intents, s_mode=s_mode, q_mode=q_mode, blocked=blocked):
+                return GateResult(False, SKIP_ALL_GATE_BLOCKED, run_id=run_id, mode=mode,
+                                  gate_blocked_checks=blocked)
+            # The cap counts the cycle being gated too, so this queue's own
+            # existing cycle is reported as already_handled first.
+            if existing_cycle is None:
+                if rehearsals_today is None:
+                    logger.warning("agentic_cycle: today's rehearsal count is unreadable; "
+                                   "no rehearsal (fail closed)")
+                    return GateResult(False, SKIP_ALL_GATE_BLOCKED, run_id=run_id, mode=mode,
+                                      gate_blocked_checks=blocked)
+                if int(rehearsals_today.get("completed") or 0) >= REHEARSAL_MAX_COMPLETED_PER_DAY:
+                    return GateResult(False, SKIP_REHEARSAL_DONE_TODAY, run_id=run_id, mode=mode,
+                                      gate_blocked_checks=blocked)
+                if int(rehearsals_today.get("started") or 0) >= REHEARSAL_MAX_STARTS_PER_DAY:
+                    return GateResult(False, SKIP_REHEARSAL_ATTEMPTS_EXHAUSTED, run_id=run_id,
+                                      mode=mode, gate_blocked_checks=blocked)
+            rehearsal = True
+            actionable = list(intents)
+            n_act = len(actionable)
+    if n_act == 0:
         # Some intent passed the gate, so with nothing actionable this is a live
         # queue (review actionability IS gate_allowed) whose intents aren't placeable.
         return GateResult(False, SKIP_NO_PLACEABLE, run_id=run_id, mode=mode,
                           gate_blocked_checks=blocked,
                           not_placeable_reasons=count_not_placeable_reasons(intents) or None)
+    # A rehearsal's results carry its flag and the gate-block counts behind it.
+    extra: Dict[str, Any] = {"rehearsal": True, "gate_blocked_checks": blocked} if rehearsal else {}
     if existing_cycle is not None:
-        return GateResult(False, SKIP_ALREADY_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act)
+        return GateResult(False, SKIP_ALREADY_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act,
+                          **extra)
     if running_run_id is not None and running_run_id != run_id:
         return GateResult(False, SKIP_IN_PROGRESS, run_id=run_id, mode=mode, n_actionable=n_act,
-                          running_run_id=running_run_id)
+                          running_run_id=running_run_id, **extra)
     if handled and all(_intent_key(i) in handled for i in actionable):
-        return GateResult(False, SKIP_ALL_INTENTS_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act)
+        return GateResult(False, SKIP_ALL_INTENTS_HANDLED, run_id=run_id, mode=mode, n_actionable=n_act,
+                          **extra)
     if dryrun_active is not None:
         return GateResult(False, SKIP_DRYRUN_ACTIVE, run_id=run_id, mode=mode, n_actionable=n_act,
-                          dryrun_id=str(dryrun_active.get("dryrun_id") or "") or None)
-    return GateResult(True, None, run_id=run_id, mode=mode, n_actionable=n_act)
+                          dryrun_id=str(dryrun_active.get("dryrun_id") or "") or None, **extra)
+    return GateResult(True, None, run_id=run_id, mode=mode, n_actionable=n_act, **extra)
+
+
+def _rehearsal_eligible(intents: Sequence[Mapping[str, Any]], *, s_mode: str, q_mode: str,
+                        blocked: Optional[Mapping[str, int]]) -> bool:
+    """Whether an all-gate-blocked queue may run as a burn-in rehearsal. Pure.
+
+    Both modes ``review`` (a live queue, or live settings, never rehearses),
+    and every intent blocked ONLY by :data:`REHEARSAL_WAIVABLE_GATE_CHECKS`
+    (``agentic_preflight.rehearsal_waivable``: a blocked intent with no
+    readable check name is not waivable). Fail closed on anything else.
+    """
+    if s_mode != "review" or q_mode != "review" or not intents:
+        return False
+    if not blocked or not set(blocked) <= REHEARSAL_WAIVABLE_GATE_CHECKS:
+        return False
+    return all(rehearsal_waivable(i) for i in intents)
+
+
+def rehearsals_today(output_dir: Optional[Any] = None, *,
+                     now: Optional[datetime] = None) -> Optional[Dict[str, int]]:
+    """Today's (UTC) burn-in rehearsals, from the run folders' ``cycle.json``.
+
+    ``{"completed": n, "started": m}``: ``started`` counts every rehearsal
+    cycle whose run id (the queue's ``generated_at``) or ``started_at`` falls
+    on today's UTC date, whatever its status; ``completed`` those of them that
+    completed. Scans the newest :data:`RUNNING_CYCLE_SCAN_MAX` run folders
+    (the queue refreshes about hourly, so a day is well inside that). No
+    ``agentic/`` folder → zero. ``None`` when the folder can't be listed or a
+    today's ``cycle.json`` can't be read (the gate then does not rehearse:
+    fail closed). Never raises.
+    """
+    now = now or _now()
+    now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    today = now.astimezone(timezone.utc).date()
+    root = _agentic_dir(output_dir)
+    counts = {"completed": 0, "started": 0}
+    try:
+        if not root.exists():
+            return counts
+        names = sorted((p.name for p in root.iterdir() if _RUN_ID_RE.match(p.name) and p.is_dir()),
+                       reverse=True)
+    except Exception as exc:  # noqa: BLE001 -- can't tell → no rehearsal
+        logger.warning("agentic_cycle: cannot list run folders for the rehearsal count (%s)", exc)
+        return None
+    for name in names[:RUNNING_CYCLE_SCAN_MAX]:
+        path = root / name / CYCLE_FILENAME
+        if not path.exists():
+            continue
+        state = _read_json(path)
+        run_time = _run_id_time(name)
+        if not isinstance(state, dict):
+            if run_time is not None and run_time.date() == today:
+                logger.warning("agentic_cycle: today's cycle.json for run %s is unreadable; "
+                               "rehearsal count unknown", name)
+                return None
+            continue
+        if state.get("rehearsal") is not True:
+            continue
+        started = _parse_dt(state.get("started_at"))
+        on_today = ((run_time is not None and run_time.date() == today)
+                    or (started is not None and started.astimezone(timezone.utc).date() == today))
+        if not on_today:
+            continue
+        counts["started"] += 1
+        if state.get("status") == "completed":
+            counts["completed"] += 1
+    return counts
 
 
 def _intent_key(intent: Mapping[str, Any]) -> Tuple[str, str]:
@@ -750,6 +884,7 @@ def evaluate_gate(output_dir: Optional[Any] = None, *, now: Optional[datetime] =
             handled=handled,
             dryrun_active=_active_dry_run(output_dir, now),
             running_run_id=running,
+            rehearsals_today=rehearsals_today(output_dir, now=now),
         )
     except Exception as exc:
         logger.warning("agentic_cycle: gate state unavailable (%s); skipping", exc)
@@ -1135,6 +1270,9 @@ def start_cycle(gate_result: GateResult, queue: Mapping[str, Any], *, now: Optio
         "queue_generated_at": snap["generated_at"],
         "queue_snapshot": snap,
         "mode": gate_result.mode,
+        # Decided by the gate (never by an agent): the preflight CLI reads it
+        # from here, and a rehearsal is only ever previewed.
+        "rehearsal": bool(gate_result.rehearsal and gate_result.mode == "review"),
         "launched_by": "timer" if launched else "manual",
         "status": "running",
         "started_at": _iso(now),
@@ -1198,9 +1336,18 @@ def _current_stage(state: Mapping[str, Any]) -> str:
 def preflight_passed(run_id: str, output_dir: Optional[Any] = None) -> Optional[Dict[str, Any]]:
     """What this run's preflight passed, read from files only, or None.
 
-    ``{"n_passed", "passed_client_order_ids", "symbols", "run_blockers"}``.
-    None when ``cycle.json`` or ``preflight.json`` is missing/unreadable or the
-    preflight is for another queue (fail closed: unknown is not "zero").
+    ``{"n_passed", "passed_client_order_ids", "symbols", "run_blockers"}``,
+    plus ``"rehearsal": True`` for a rehearsal cycle. None when ``cycle.json``
+    or ``preflight.json`` is missing/unreadable or the preflight is for another
+    queue (fail closed: unknown is not "zero").
+
+    Burn-in rehearsal (``cycle.json`` says ``rehearsal: true``): the listed
+    intents are the preflight's ``rehearsal_selected`` ones, which the Scout,
+    Analyst and Trader cover exactly as passed ones, except that the Trader
+    only previews them. Their verdicts' own ``passed`` stays False, so nothing
+    downstream that gates placement on ``passed`` ever sees them. A
+    rehearsal cycle whose preflight is not a rehearsal report (or the other way
+    round) lists nothing (fail closed).
     """
     state = read_cycle(run_id, output_dir)
     pf = _read_json(_agentic_dir(output_dir) / run_id / PREFLIGHT_FILENAME)
@@ -1208,13 +1355,22 @@ def preflight_passed(run_id: str, output_dir: Optional[Any] = None) -> Optional[
         return None
     if pf.get("queue_generated_at") != state.get("queue_generated_at"):
         return None
-    passed = [v for v in pf["verdicts"] if isinstance(v, Mapping) and v.get("passed") is True]
-    return {
-        "n_passed": len(passed),
-        "passed_client_order_ids": sorted(str(v.get("client_order_id")) for v in passed),
-        "symbols": sorted({str(v.get("symbol") or "").upper() for v in passed if v.get("symbol")}),
+    rehearsal = state.get("rehearsal") is True
+    if rehearsal != (pf.get("rehearsal") is True):
+        logger.warning("agentic_cycle: run %s cycle.json rehearsal=%s but preflight.json rehearsal=%s; "
+                       "covering nothing", run_id, rehearsal, pf.get("rehearsal"))
+        covered: List[Mapping[str, Any]] = []
+    else:
+        covered = covered_verdicts(pf)
+    out: Dict[str, Any] = {
+        "n_passed": len(covered),
+        "passed_client_order_ids": sorted(str(v.get("client_order_id")) for v in covered),
+        "symbols": sorted({str(v.get("symbol") or "").upper() for v in covered if v.get("symbol")}),
         "run_blockers": list(pf.get("run_blockers") or []),
     }
+    if rehearsal:
+        out["rehearsal"] = True   # only a rehearsal adds the key (normal output unchanged)
+    return out
 
 
 def finish_cycle(run_id: str, *, now: Optional[datetime] = None,
@@ -1258,6 +1414,8 @@ def finish_cycle(run_id: str, *, now: Optional[datetime] = None,
               "finished_at": state["finished_at"]}
     if nothing_passed:
         record["reason"] = REASON_NOTHING_PASSED
+    if state.get("rehearsal") is True:
+        record["rehearsal"] = True
     _append_log(output_dir, record)
     return state
 
@@ -1309,8 +1467,11 @@ def fail_cycle(run_id: Optional[str], stage: Optional[str], reason: str, *,
             logger.warning("agentic_cycle: %s; recording the failure without the lock", exc)
             _record()
         if not final:
-            _append_log(output_dir, {"run_id": run_id, "status": "failed", "failed_stage": stage,
-                                     "reason": reason, "finished_at": state["finished_at"]})
+            rec = {"run_id": run_id, "status": "failed", "failed_stage": stage,
+                   "reason": reason, "finished_at": state["finished_at"]}
+            if state.get("rehearsal") is True:
+                rec["rehearsal"] = True
+            _append_log(output_dir, rec)
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("agentic_cycle: could not record failure (%s)", exc)
     if final:
@@ -1401,6 +1562,7 @@ def build_summary(
     stale_pending: Sequence[Mapping[str, Any]] = (),
     earnings: Optional[Mapping[str, Any]] = None,
     not_sent_notes: Optional[Mapping[str, str]] = None,
+    rehearsal: bool = False,
 ) -> Tuple[str, str]:
     """``(title, body)`` for the end-of-cycle push. Pure.
 
@@ -1415,7 +1577,13 @@ def build_summary(
 
     To fit ntfy's limit the theses and invalidations are shortened first;
     only if that is not enough is the tail cut.
+
+    A burn-in rehearsal (``rehearsal=True``, review mode only) lists the
+    preflight's ``rehearsal_selected`` orders as previewed, each tagged
+    "rehearsal, not placed", under a title that says the regime gate blocked
+    them; every other verdict is listed as vetoed.
     """
+    rehearsal = bool(rehearsal) and mode != "live"
     verdicts = [v for v in (preflight or {}).get("verdicts") or [] if isinstance(v, Mapping)]
     by_coid = {str(v.get("client_order_id")): v for v in verdicts}
     blockers = list((preflight or {}).get("run_blockers") or [])
@@ -1447,11 +1615,17 @@ def build_summary(
         return " | ".join(parts)
 
     passed = [v for v in verdicts if v.get("passed")]
+    # The orders the cycle worked on: passed ones, or a rehearsal's selected ones.
+    covered = ([v for v in verdicts if v.get("rehearsal_selected") is True] if rehearsal else passed)
+    covered_ids = {id(v) for v in covered}
     placed_coids = {str(r.get("client_order_id") or "") for r in placed_records}
     if mode == "live":
         n = len(placed_records)
         title = (f"{n} trade{'s' if n != 1 else ''} awaiting your approval in Robinhood"
                  if n else "Agentic cycle: no orders sent")
+    elif rehearsal:
+        title = (f"Rehearsal: {len(covered)} previewed (blocked by the regime gate), "
+                 f"{len(verdicts) - len(covered)} vetoed")
     else:
         title = f"Review run: {len(passed)} would pass, {len(verdicts) - len(passed)} vetoed"
 
@@ -1471,11 +1645,17 @@ def build_summary(
                 note = not_sent_notes.get(coid)
                 lines.append(f"Passed but not sent: {str(v.get('side') or '?').upper()} {_fmt_qty(v.get('qty'))} "
                              f"{v.get('symbol') or '?'} ({note or 'no send recorded by the Trader'}).")
+        elif rehearsal:
+            for v in covered:
+                lines.append("Previewed (rehearsal, not placed) "
+                             + order_line(str(v.get("symbol") or "?"), str(v.get("side") or "?"),
+                                          v.get("qty"), str(v.get("client_order_id") or ""), cap))
         else:
             for v in passed:
                 lines.append("Would send " + order_line(str(v.get("symbol") or "?"), str(v.get("side") or "?"),
                                                         v.get("qty"), str(v.get("client_order_id") or ""), cap))
-        vetoed = [v for v in verdicts if not v.get("passed")]
+        vetoed = [v for v in verdicts if id(v) not in covered_ids] if rehearsal else \
+            [v for v in verdicts if not v.get("passed")]
         if vetoed:
             lines.append("Vetoed: " + "; ".join(
                 f"{v.get('symbol')} {str(v.get('side') or '').upper()} "
@@ -1585,10 +1765,11 @@ def summary_for_run(run_id: str, output_dir: Optional[Any] = None) -> Tuple[str,
         if not_sent:
             notes = _skip_notes(output_dir, not_sent, _parse_dt(state.get("started_at")))
 
+    rehearsal = state.get("rehearsal") is True
     title, body = build_summary(mode=mode, preflight=preflight, placed_records=placed,
                                 valid_theses=valid, stale_pending=stale, earnings=earnings,
-                                not_sent_notes=notes)
-    facts = {"run_id": run_id, "mode": mode, "n_placed": len(placed),
+                                not_sent_notes=notes, rehearsal=rehearsal)
+    facts = {"run_id": run_id, "mode": mode, "rehearsal": rehearsal, "n_placed": len(placed),
              "has_preflight": preflight is not None, "n_valid_theses": len(valid),
              "valid_thesis_ids": sorted(valid), "n_stale_pending": len(stale),
              "n_passed_not_sent": n_not_sent}

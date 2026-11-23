@@ -116,7 +116,7 @@ export function SectorSelection() {
   const [target, setTarget] = useState(DEFAULT_TARGET);
   const [n, setN] = useState(3);
 
-  const { data, loading, error, status, stale, cachedAt, reload } = useApi<SectorSelectionView>(
+  const { currentData: data, loading, error, status, stale, cachedAt, reload } = useApi<SectorSelectionView>(
     () => api.getSectorSelection(target, n),
     [target, n]
   );
@@ -203,16 +203,16 @@ export function SectorSelection() {
 
       {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
 
-      {loading && <Loading lines={4} />}
+      {loading && !data && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
 
-      {!loading && !error && data && rows.length === 0 && (
+      {!error && data && rows.length === 0 && (
         <div className="empty" style={{ padding: "var(--s-7-5)" }}>
           {data.reason ?? "No sector selection has been computed for this symbol yet."}
         </div>
       )}
 
-      {!loading && !error && data && rows.length > 0 && (
+      {!error && data && rows.length > 0 && (
         <>
           <div
             style={{

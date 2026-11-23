@@ -72,6 +72,17 @@
 # which silently disabled the same-day dedup, the pending reservation and the
 # decline cooldown. ``write_preflight`` writes through a unique temp file.
 #
+# 2026-11-23 burn-in rehearsal (.claude/agentic_burnin_rehearsal_implementation_plan.md,
+# operator-approved): with ``rehearsal=True`` in a ``review`` queue (the CLI
+# reads it from the run's ``cycle.json``, which only ``agentic_cycle.gate()``
+# sets), check 1's GATE_BLOCKED for an intent blocked ONLY by checks in
+# REHEARSAL_WAIVABLE_GATE_CHECKS (the daemon's ``hmm_regime``) and that
+# intent's regime re-check (R) reasons go to ``rehearsal_waived`` instead of
+# ``reasons``. Every other check still vetoes, and sizing runs as normal so the
+# Trader previews real sizes. ``passed`` stays honest (False whenever anything
+# was waived) and so does ``placeable``; ``rehearsal_selected`` marks the
+# intents the rest of the cycle researches and previews. Nothing is placed.
+#
 # Honesty (CONSTRAINT #4) / fail-closed (CONSTRAINT #6): a value that cannot
 # be read is None, never 0.0; any check that needs a missing value VETOES the
 # intent with a reason instead of passing it. Parsers never raise.
@@ -94,7 +105,7 @@ from dataclasses import asdict, dataclass, field
 from dataclasses import fields as dataclass_fields
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from execution.receipts_store import make_dedup_key
 
@@ -224,6 +235,19 @@ REGIME_DATA_AGE_UNKNOWN = "regime_data_age_unknown"
 #: USFederalHolidayCalendar is not the NYSE calendar). A module constant, not a
 #: setting (feature freeze).
 REGIME_DATA_MAX_AGE_DAYS = 5
+
+#: Burn-in rehearsal (see the module header): the daemon risk-gate checks a
+#: rehearsal may waive. Only the HMM regime check; anything else (the macro kill
+#: switch, stress, a notional cap, ...) still stops the cycle. One source:
+#: ``execution.agentic_cycle.gate`` imports it.
+REHEARSAL_WAIVABLE_GATE_CHECKS = frozenset({"hmm_regime"})
+
+#: ``gate_reasons`` entries the queue builder appends that are NOT risk-gate
+#: checks (``execution/queue_builder.py::_intent_dict``: ``notional_cap_unset``
+#: is appended to every live intent when no per-order cap is configured,
+#: whatever ``gate_allowed`` says). They explain ``allow_place``, never a gate
+#: block. ``execution.agentic_cycle`` re-exports it.
+NON_RISK_GATE_REASONS = frozenset({"notional_cap_unset"})
 
 #: The macro regime labels ``dto_models.MacroEconomicDTO.market_regime`` can
 #: return, ranked from most risk-on (0) to most risk-off. A label not in this
@@ -866,6 +890,51 @@ def parse_buy_range(raw: Any) -> Optional[Tuple[float, float]]:
 # Result types
 # ---------------------------------------------------------------------------
 
+def gate_block_check_names(intent: Mapping[str, Any]) -> Set[str]:
+    """The daemon risk-gate checks named in ``intent``'s ``gate_reasons``. Pure.
+
+    A name is the text before the first ``:`` of an entry (the queue builder
+    writes ``"<check_name>: <reason>"``); :data:`NON_RISK_GATE_REASONS` are
+    left out. Empty when none is readable (never guessed).
+    """
+    reasons = intent.get("gate_reasons") if isinstance(intent, Mapping) else None
+    names: Set[str] = set()
+    if isinstance(reasons, (list, tuple)):
+        for r in reasons:
+            name = str(r).split(":", 1)[0].strip() if r is not None else ""
+            if name and name not in NON_RISK_GATE_REASONS:
+                names.add(name)
+    return names
+
+
+def rehearsal_waivable(intent: Mapping[str, Any]) -> bool:
+    """True when ``intent`` failed the daemon's risk gate ONLY on checks a
+    burn-in rehearsal may waive (:data:`REHEARSAL_WAIVABLE_GATE_CHECKS`). Pure.
+
+    Fail closed: a gate-allowed intent, or a blocked one with no readable
+    check name, is not waivable.
+    """
+    if not isinstance(intent, Mapping) or intent.get("gate_allowed") is True:
+        return False
+    names = gate_block_check_names(intent)
+    return bool(names) and names <= REHEARSAL_WAIVABLE_GATE_CHECKS
+
+
+def covered_verdicts(preflight_doc: Optional[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """The verdicts the rest of the cycle works on (research, theses, the Trader). Pure.
+
+    Normally the ``passed`` ones. In a burn-in rehearsal (the document's
+    top-level ``rehearsal`` is ``True``) the ``rehearsal_selected`` ones
+    instead: they are researched and previewed like passed orders and never
+    placed (their ``passed`` and ``placeable`` stay False). An unreadable
+    document covers nothing.
+    """
+    if not isinstance(preflight_doc, Mapping) or not isinstance(preflight_doc.get("verdicts"), list):
+        return []
+    key = "rehearsal_selected" if preflight_doc.get("rehearsal") is True else "passed"
+    return [v for v in preflight_doc["verdicts"] if isinstance(v, Mapping) and v.get(key) is True]
+
+
 @dataclass
 class IntentVerdict:
     client_order_id: str
@@ -906,6 +975,13 @@ class IntentVerdict:
     # the pre-2026-11-16 output (golden test in
     # tests/test_agentic_preflight_regime_check.py).
     regime_at_decision: Optional[str] = None
+    # Burn-in rehearsal only (serialised only when the report is a rehearsal,
+    # so a normal preflight.json keeps its exact shape): the vetoes the
+    # rehearsal waived (GATE_BLOCKED for an hmm_regime-only block, the REGIME_*
+    # reasons), and whether the intent survived every OTHER check. A rehearsal
+    # verdict is never ``passed`` nor ``placeable``.
+    rehearsal_waived: List[str] = field(default_factory=list)
+    rehearsal_selected: bool = False
 
 
 @dataclass(frozen=True)
@@ -1057,6 +1133,8 @@ class PreflightReport:
     run_blockers: List[str]
     verdicts: List[IntentVerdict]
     limits: Dict[str, Any]
+    # Burn-in rehearsal run (see the module header). Serialised only when True.
+    rehearsal: bool = False
 
     @property
     def n_passed(self) -> int:
@@ -1068,6 +1146,14 @@ class PreflightReport:
             # Regime re-check off: keep the pre-change verdict shape exactly.
             for v in d["verdicts"]:
                 v.pop("regime_at_decision", None)
+        if self.rehearsal:
+            d["n_rehearsal_selected"] = sum(1 for v in self.verdicts if v.rehearsal_selected)
+        else:
+            # Not a rehearsal: no rehearsal keys at all (the pre-change shape).
+            d.pop("rehearsal", None)
+            for v in d["verdicts"]:
+                v.pop("rehearsal_waived", None)
+                v.pop("rehearsal_selected", None)
         d["n_intents"] = len(self.verdicts)
         d["n_passed"] = self.n_passed
         return d
@@ -1398,6 +1484,7 @@ def preflight(
     regime_now: Optional[RegimeNow] = None,
     hmm_risk_off_block_threshold: Optional[float] = None,
     hmm_flip_threshold: Optional[float] = None,
+    rehearsal: bool = False,
 ) -> PreflightReport:
     """Veto-only check of every queue intent against the live account.
 
@@ -1488,9 +1575,19 @@ def preflight(
     :data:`REGIME_UNAVAILABLE` / :data:`REGIME_FLIP_UNVERIFIABLE` /
     :data:`REGIME_DATA_STALE` / :data:`REGIME_DATA_AGE_UNKNOWN` (the HMM's last
     SPY bar older than :data:`REGIME_DATA_MAX_AGE_DAYS` before ``now``, or unknown).
+
+    Burn-in rehearsal (``rehearsal=True``; ignored unless the queue's mode is
+    ``review``): for an intent :func:`rehearsal_waivable` says the daemon
+    blocked only on ``hmm_regime``, :data:`GATE_BLOCKED` and its regime
+    re-check reasons are recorded in ``rehearsal_waived`` instead of
+    ``reasons``; every other check still vetoes, and sizing runs as normal.
+    ``passed`` is False whenever anything was waived (so ``placeable`` is too);
+    ``rehearsal_selected`` is True when nothing but waived reasons stopped the
+    intent and the run has no blocker.
     """
     now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     mode = str(queue.get("mode") or "off")
+    rehearse = bool(rehearsal) and mode == "review"
     cap = max_notional if max_notional is not None else _settings_default("ROBINHOOD_MAX_NOTIONAL_PER_ORDER")
     weight_cap = max_position_weight if max_position_weight is not None else _settings_default("MAX_POSITION_WEIGHT")
     gross_cap = max_portfolio_gross if max_portfolio_gross is not None else _settings_default("MAX_PORTFOLIO_GROSS")
@@ -1633,10 +1730,12 @@ def preflight(
             v.reasons.append(INTENT_MALFORMED)
             continue
 
-        # 1. the daemon's gate is final, never re-litigated upward
+        # 1. the daemon's gate is final, never re-litigated upward (a burn-in
+        # rehearsal records an hmm_regime-only block as waived: never passed)
         gate_ok = intent.get("allow_place") is True if mode == "live" else intent.get("gate_allowed") is True
+        waive = rehearse and not gate_ok and rehearsal_waivable(intent)
         if not gate_ok:
-            v.reasons.append(GATE_BLOCKED)
+            (v.rehearsal_waived if waive else v.reasons).append(GATE_BLOCKED)
         # 1b. SOFT_HALT: no new risk (BUYs), exits still allowed
         if soft_halt_active and side == "buy":
             v.reasons.append(SOFT_HALT_ACTIVE)
@@ -1656,9 +1755,9 @@ def preflight(
                 v.reasons.append(CRITICAL_DATA_GAP)
         # R. (on by default since 2026-11-21) the regime now, and since the intent was queued — BUYs only
         if regime_check and side == "buy":
-            v.reasons.extend(regime_veto_reasons(ctx_raw, regime_now,
-                                                 block_threshold=regime_block_thr,
-                                                 flip_threshold=regime_flip_thr, now=now))
+            (v.rehearsal_waived if waive else v.reasons).extend(
+                regime_veto_reasons(ctx_raw, regime_now, block_threshold=regime_block_thr,
+                                    flip_threshold=regime_flip_thr, now=now))
 
         holding = account.positions.get(symbol) if account.positions is not None else None
         if side == "sell" and account.positions is None:
@@ -1767,6 +1866,7 @@ def preflight(
             elif qty is not None and qty > holding.sellable + _EPS:
                 v.reasons.append(SELL_EXCEEDS_SELLABLE)
         v.reasons[:] = list(dict.fromkeys(v.reasons))  # one code once, order kept
+        v.rehearsal_waived[:] = list(dict.fromkeys(v.rehearsal_waived))
 
     # -- cycle-wide: buys together must fit buying power and the gross cap ---
     survivors = sorted(
@@ -1805,8 +1905,10 @@ def preflight(
             cycle_by_sector.setdefault(v.sector.casefold(), set()).add(v.symbol)
 
     for v in verdicts:
-        v.passed = not blockers and not v.reasons
+        # Honest: a waived veto is still a veto, so a rehearsal never passes.
+        v.passed = not blockers and not v.reasons and not v.rehearsal_waived
         v.placeable = v.passed and mode == "live"
+        v.rehearsal_selected = rehearse and not blockers and not v.reasons and bool(v.rehearsal_waived)
 
     limits: Dict[str, Any] = {"critical_gap_fields": sorted(critical) or None,
                 "max_notional_per_order": cap, "max_position_weight": weight_cap,
@@ -1868,6 +1970,7 @@ def preflight(
         run_blockers=blockers,
         verdicts=verdicts,
         limits=limits,
+        rehearsal=rehearse,
     )
 
 
@@ -2144,6 +2247,27 @@ def _with_ledger_notionals(pending: Iterable[PendingApproval], placed: Sequence[
     return out
 
 
+def _cycle_is_rehearsal(queue_path: Path, queue: Any) -> bool:
+    """Whether the run that owns ``queue_path`` is a burn-in rehearsal. Never raises.
+
+    Read from ``<queue_path>.parent/cycle.json`` (the run folder
+    ``agentic_cycle begin`` snapshots the queue into), never from an agent's
+    flag: True only when that file is readable, says ``rehearsal: true`` and
+    ``mode: review``, and is for this queue (same ``queue_generated_at``).
+    Anything else, a missing or unreadable file included, is not a rehearsal
+    (fail closed: the normal vetoes apply).
+    """
+    try:
+        state = json.loads((Path(queue_path).parent / "cycle.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 -- missing/unreadable → not a rehearsal
+        return False
+    if not isinstance(state, Mapping) or not isinstance(queue, Mapping):
+        return False
+    return (state.get("rehearsal") is True and state.get("mode") == "review"
+            and state.get("queue_generated_at") is not None
+            and state.get("queue_generated_at") == queue.get("generated_at"))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Agent 3 preflight: veto queue intents against the live Robinhood account.")
     ap.add_argument("--portfolio", required=True, help="saved get_portfolio output (JSON)")
@@ -2271,6 +2395,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_positions_per_sector=MAX_POSITIONS_PER_SECTOR,
         max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
         regime_now=regime_now,
+        rehearsal=_cycle_is_rehearsal(queue_path, queue),
     )
     summary = report.to_dict()
     if not args.no_write:

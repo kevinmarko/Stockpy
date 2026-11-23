@@ -560,9 +560,9 @@ function DeadLetterQueueSection() {
         isolated — the rest of the run was unaffected.
       </p>
 
-      {loading && <Loading lines={2} />}
+      {loading && !data && <Loading lines={2} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         data.is_clean == null ? (
           <p style={{ color: theme.textMuted, fontSize: "var(--t-body)" }}>
             {data.reason ?? "No dead-letter report yet — run the pipeline once to populate it."}

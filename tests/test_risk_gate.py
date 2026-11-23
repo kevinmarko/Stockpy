@@ -1040,3 +1040,140 @@ class TestRunAll:
         names = {r.check_name for r in results}
         assert not names & ACCOUNT_LEVEL_CHECKS
         assert {"kill_switch_halt", "macro_kill_switch", "max_order_rate"} <= names
+
+
+# ---------------------------------------------------------------------------
+# Risk-increasing orders: sleeve shorts (fix-sleeve-short-risk-gate, 2026-11-23)
+# ---------------------------------------------------------------------------
+
+_SLEEVE = "macd-trend/MACD_LongShort"
+
+
+def _short_open(qty: float = 2.0) -> OrderIntent:
+    """A forward-test sleeve opening / growing a short."""
+    intent = _sell("SPY", qty, _SLEEVE)
+    intent.allow_short = True
+    return intent
+
+
+def _short_position(qty: float = -2.0, strategy: str = _SLEEVE) -> PositionSnapshot:
+    return PositionSnapshot(symbol="SPY", qty=qty, avg_entry_price=500.0,
+                            market_value=qty * 500.0, unrealized_pl=0.0,
+                            strategy_id=strategy)
+
+
+def _cover_ctx(**kw) -> RiskContext:
+    return RiskContext(open_positions=[_short_position()], **kw)
+
+
+class TestIncreasesRisk:
+    def test_rule(self):
+        from execution.risk_gate import _increases_risk
+
+        ctx = _cover_ctx()
+        assert _increases_risk(_short_open(), ctx) is True
+        assert _increases_risk(_sell("SPY", 2.0, _SLEEVE), ctx) is False   # plain SELL
+        assert _increases_risk(_buy("SPY", 2.0, _SLEEVE), ctx) is False    # full cover
+        assert _increases_risk(_buy("SPY", 1.0, _SLEEVE), ctx) is False    # partial cover
+        assert _increases_risk(_buy("SPY", 3.0, _SLEEVE), ctx) is True     # flip into a long
+        assert _increases_risk(_buy("SPY", 2.0, "other"), ctx) is True     # someone else's short
+        assert _increases_risk(_buy("QQQ", 2.0, _SLEEVE), ctx) is True     # other symbol
+        assert _increases_risk(_buy("SPY", 2.0, _SLEEVE), RiskContext()) is True
+        long_ctx = RiskContext(open_positions=[_short_position(qty=+2.0)])
+        assert _increases_risk(_buy("SPY", 1.0, _SLEEVE), long_ctx) is True
+
+
+class TestShortOpenAndCoverAreJudgedByRisk:
+    """Kill switch / soft halt / daily loss: a short-open is blocked like a new
+    long, its buy-to-cover passes like a long's exit."""
+
+    def test_macro_kill_switch(self, monkeypatch):
+        monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True)
+        gate = PreTradeRiskGate()
+        ctx = _cover_ctx(macro=_macro(kill_switch=True, data_unavailable=True))
+        assert not gate.macro_kill_switch_check(_short_open(), ctx).passed
+        assert gate.macro_kill_switch_check(_buy("SPY", 2.0, _SLEEVE), ctx).passed
+
+    def test_soft_halt(self):
+        gate = PreTradeRiskGate(side_effects=False)
+        ctx = _cover_ctx(halt_state=HaltState.SOFT_HALT, halt_reason="test")
+        blocked = gate.kill_switch_halt_check(_short_open(), ctx)
+        assert not blocked.passed and "risk-increasing SELL" in blocked.reason
+        assert gate.kill_switch_halt_check(_buy("SPY", 2.0, _SLEEVE), ctx).passed
+
+    def test_daily_loss_breach_and_unmeasured(self):
+        gate = PreTradeRiskGate(daily_loss_limit_pct=0.02)
+        breached = _cover_ctx(account=_account(95_000.0), start_of_day_equity=100_000.0)
+        assert not gate.daily_loss_limit_check(_short_open(), breached).passed
+        assert gate.daily_loss_limit_check(_buy("SPY", 2.0, _SLEEVE), breached).passed
+        unmeasured = _cover_ctx(account=_account(), start_of_day_equity=None)
+        assert not gate.daily_loss_limit_check(_short_open(), unmeasured).passed
+        assert gate.daily_loss_limit_check(_buy("SPY", 2.0, _SLEEVE), unmeasured).passed
+
+    def test_hmm_heat_size_and_validation(self):
+        gate = PreTradeRiskGate(max_position_size_pct=0.01, max_portfolio_heat=0.01)
+        losing = PositionSnapshot(symbol="SPY", qty=-2.0, avg_entry_price=500.0,
+                                  market_value=-1000.0, unrealized_pl=-5_000.0,
+                                  strategy_id=_SLEEVE)
+        ctx = RiskContext(
+            open_positions=[losing], account=_account(100_000.0),
+            current_prices={"SPY": 500_000.0},
+            macro=_macro(hmm_risk_on_probability=0.05),
+            validation_reports={_SLEEVE: False},
+        )
+        for check in ("hmm_regime_check", "portfolio_heat_check",
+                      "max_position_size_check", "minimum_validation_check"):
+            fn = getattr(gate, check)
+            assert not fn(_short_open(), ctx).passed, check
+            assert fn(_buy("SPY", 2.0, _SLEEVE), ctx).passed, check
+
+    def test_run_all_kill_switch_traps_nothing(self, monkeypatch):
+        monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True)
+        gate = PreTradeRiskGate(enforce_market_hours=False, side_effects=False,
+                                max_order_rate_per_min=100)
+        ctx = _cover_ctx(macro=_macro(kill_switch=True, data_unavailable=True),
+                         account=_account(), start_of_day_equity=100_000.0,
+                         halt_state=HaltState.NORMAL)
+        ok, results = gate.run_all(_short_open(), ctx)
+        assert not ok and results[-1].check_name == "macro_kill_switch"
+        ok, _ = gate.run_all(_buy("SPY", 2.0, _SLEEVE), ctx)
+        assert ok
+
+
+class TestLongOnlyVerdictsUnchanged:
+    """main_pipeline is long-only: every check gives the same verdict as the
+    old ``side == BUY`` rule for plain BUYs and SELLs."""
+
+    @pytest.mark.parametrize("macro_kwargs", [
+        dict(kill_switch=True), dict(hmm_risk_on_probability=0.05), dict(),
+    ])
+    @pytest.mark.parametrize("halt", [HaltState.NORMAL, HaltState.SOFT_HALT])
+    @pytest.mark.parametrize("sod", [None, 100_000.0, 200_000.0])
+    def test_plain_buy_and_sell(self, monkeypatch, macro_kwargs, halt, sod):
+        monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True)
+        gate = PreTradeRiskGate(max_position_size_pct=0.01, max_portfolio_heat=0.01,
+                                side_effects=False)
+        ctx = RiskContext(
+            macro=_macro(**macro_kwargs),
+            open_positions=[_position("AAPL", qty=5.0, unrealized_pl=-5_000.0)],
+            account=_account(100_000.0), current_prices={"AAPL": 50_000.0},
+            start_of_day_equity=sod, validation_reports={"main_pipeline": False},
+            halt_state=halt,
+        )
+        buy, sell = _buy("AAPL", 1.0, "main_pipeline"), _sell("AAPL", 1.0, "main_pipeline")
+        for check in ("kill_switch_halt_check", "max_position_size_check",
+                      "portfolio_heat_check", "daily_loss_limit_check",
+                      "macro_kill_switch_check", "hmm_regime_check",
+                      "minimum_validation_check"):
+            fn = getattr(gate, check)
+            # A SELL (long exit) always passes, as before.
+            assert fn(sell, ctx).passed, check
+        # The BUY is judged: with this context every judged check blocks it
+        # unless its own trigger is absent.
+        assert not gate.max_position_size_check(buy, ctx).passed
+        assert not gate.portfolio_heat_check(buy, ctx).passed
+        assert not gate.minimum_validation_check(buy, ctx).passed
+        assert gate.kill_switch_halt_check(buy, ctx).passed is (halt == HaltState.NORMAL)
+        assert gate.daily_loss_limit_check(buy, ctx).passed is (sod == 100_000.0)
+        assert gate.macro_kill_switch_check(buy, ctx).passed is (not macro_kwargs.get("kill_switch"))
+        assert gate.hmm_regime_check(buy, ctx).passed is ("hmm_risk_on_probability" not in macro_kwargs)

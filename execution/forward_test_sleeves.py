@@ -24,7 +24,9 @@ Sizing
     the change is worth more than ``FORWARD_TEST_REBALANCE_BAND`` of its
     equity; going flat or flipping side always trades. New exposure is capped
     so all sleeves together stay within ``FORWARD_TEST_MAX_ACCOUNT_FRACTION``
-    of account equity. A sleeve trades at most once per session.
+    of account equity. A sleeve trades at most once per session, except one
+    left flat while its target is not (a flip whose open was rejected),
+    which retries.
 
 Gates
     The same as main_pipeline's paper orders (``main_orchestrator.
@@ -46,11 +48,14 @@ Isolation from main_pipeline
 """
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import json
 import logging
 import math
 import os
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -72,6 +77,44 @@ MIN_HISTORY_BARS = 760
 TOPUP_LOOKBACK_DAYS = 1200
 
 TARGETS_FILENAME = "forward_test_targets.json"  # also pilots/forward_tests.py
+
+#: Cash kept back per $1 of a sleeve short's market value, on top of the $1
+#: that buys it back: room for the cover's commission and for SPY moving
+#: against the short before the next cycle covers it. Neither main_pipeline's
+#: BUYs nor a sleeve's new long may spend it (the cover would then fail
+#: "Insufficient funds to close short").
+SHORT_COLLATERAL_CUSHION = 0.05
+
+#: Order statuses that mean a closing order did not (and will not) fill.
+_DEAD_STATUSES = frozenset({"rejected", "canceled", "error"})
+
+
+def sleeve_short_reserve(positions: Any) -> Tuple[bool, float]:
+    """``(any_short, cash to keep back)`` for the forward-test sleeves' short
+    positions in ``positions``: ``|market value| x (1 + cushion)`` summed.
+    An unreadable, non-finite or cost-marked (``mark_is_estimated``) sleeve
+    short, or a non-finite qty, makes the reserve ``inf``
+    (nothing may be spent), never a guess (CONSTRAINT #4/#6)."""
+    from execution.forward_test_ids import is_forward_test_strategy
+
+    any_short, reserve = False, 0.0
+    for p in positions or []:
+        try:
+            if not is_forward_test_strategy(p.strategy_id):
+                continue
+            q = float(p.qty)
+            if math.isfinite(q) and q >= 0:
+                continue
+            any_short = True  # a short, or a qty that can't be read as long/flat
+            mv = abs(float(p.market_value)) if math.isfinite(q) else float("nan")
+            if bool(getattr(p, "mark_is_estimated", False)):
+                mv = float("nan")  # valued at cost: the buy-back cost is unknown
+        except Exception:  # noqa: BLE001 -- unreadable sleeve row
+            any_short, mv = True, float("nan")
+        if not math.isfinite(mv):
+            return True, float("inf")
+        reserve += mv * (1.0 + SHORT_COLLATERAL_CUSHION)
+    return any_short, reserve
 
 
 @dataclass(frozen=True)
@@ -332,17 +375,53 @@ def _session_bounds_utc(session_date) -> Tuple[datetime, datetime]:
     return start.replace(tzinfo=None), (start + timedelta(days=1)).replace(tzinfo=None)
 
 
+#: SPY top-up per ET session date: the completed closes only change once a
+#: day, so the ~1200-day fetch runs once a session, not every cycle. Only a
+#: fetch with the full ``MIN_HISTORY_BARS`` that is at least as recent as the
+#: cycle's own bars is cached (anything else retries next cycle). Keyed
+#: by the fetch callable too, so a test's stub never sees a real fetch's data.
+_TOPUP_CACHE: Dict[Tuple[Any, Any], pd.Series] = {}
+_TOPUP_LOCK = threading.Lock()
+
+
 def _spy_closes(bars_by_symbol: Optional[Mapping[str, pd.DataFrame]], session_date,
                 fetch: Optional[Callable[[], Optional[pd.DataFrame]]]) -> pd.Series:
     closes = completed_closes((bars_by_symbol or {}).get(SLEEVE_SYMBOL), session_date)
     if len(closes) >= MIN_HISTORY_BARS or fetch is None:
         return closes
-    try:
-        longer = completed_closes(fetch(), session_date)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("forward test: SPY history top-up failed (%s)", exc)
-        return closes
+    key = (session_date, fetch)
+    with _TOPUP_LOCK:
+        longer = _TOPUP_CACHE.get(key)
+    if longer is not None and len(closes) and (
+            not len(longer) or longer.index[-1] < closes.index[-1]):
+        longer = None  # the cycle's bars are newer than the cached fetch: refetch
+    if longer is None:
+        try:
+            longer = completed_closes(fetch(), session_date)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("forward test: SPY history top-up failed (%s)", exc)
+            return closes
+        # Cache only a fetch at least as recent as the cycle's own bars (a
+        # vendor still missing yesterday's close is retried next cycle).
+        if len(longer) >= MIN_HISTORY_BARS and not (
+                len(closes) and longer.index[-1] < closes.index[-1]):
+            with _TOPUP_LOCK:
+                # One session at a time: drop older days' entries.
+                for k in [k for k in _TOPUP_CACHE if k[0] != session_date]:
+                    _TOPUP_CACHE.pop(k, None)
+                _TOPUP_CACHE[key] = longer
     return longer if len(longer) > len(closes) else closes
+
+
+def off_target_side(target_qty: float, held_qty: float) -> bool:
+    """True when a sleeve is flat while its measured target is not: the only
+    state a half-failed flip (close filled, open rejected) can leave. Holding
+    the opposite side is NOT a retry case -- a target whose sign changed within
+    the session would otherwise get a second full flip. Same-side drift keeps
+    the once-per-session rule."""
+    if not (math.isfinite(target_qty) and math.isfinite(held_qty)):
+        return False
+    return held_qty == 0 and target_qty != 0
 
 
 def _default_fetch() -> Optional[pd.DataFrame]:
@@ -382,8 +461,13 @@ async def run_forward_tests(
     broker: Any = None,
     fetch_history: Optional[Callable[[], Optional[pd.DataFrame]]] = _default_fetch,
     market_open: Optional[Callable[[datetime], bool]] = None,
+    may_persist: Optional[Callable[[], bool]] = None,
 ) -> ForwardTestReport:
-    """Compute every sleeve's target and place the paper orders. Never raises."""
+    """Compute every sleeve's target and place the paper orders. Never raises.
+
+    ``may_persist`` (the step passes ``should_persist(ctx)``) is re-checked in
+    the worker thread right before the start-of-day equity write, so a thread
+    left running after a step timeout never writes for an abandoned cycle."""
     now = now or datetime.now(timezone.utc)
     report = ForwardTestReport(False, None, now.isoformat())
     try:
@@ -406,8 +490,11 @@ async def run_forward_tests(
         session = et_session_date(now)
         report.session_date = session.isoformat()
 
-        closes = _spy_closes(bars_by_symbol, session, fetch_history)
-        targets = target_exposures(closes)
+        # Synchronous work (the SPY top-up fetch, the 8 adapters, the store
+        # reads below) runs in a worker thread so the step's asyncio.wait_for
+        # can bound it; nothing it does places an order.
+        closes = await asyncio.to_thread(_spy_closes, bars_by_symbol, session, fetch_history)
+        targets = await asyncio.to_thread(target_exposures, closes)
         # The completed closes feed the strategies' signals only. Sizing, the
         # rebalance band and the gross cap use the live quote the broker fills at.
         signal_close = float(closes.iloc[-1]) if len(closes) else float("nan")
@@ -438,9 +525,10 @@ async def run_forward_tests(
         sleeve_pos = [p for p in open_pos if p.strategy_id in set(ids)]
         account = await broker.get_account()
         store = broker.store
-        stats = store.closed_trade_stats_by_strategy(ids)
+        stats = await asyncio.to_thread(store.closed_trade_stats_by_strategy, ids)
         start, end = _session_bounds_utc(session)
-        traded_today = store.strategies_with_orders_between(ids, start, end)
+        traded_today = await asyncio.to_thread(
+            store.strategies_with_orders_between, ids, start, end)
 
         states: Dict[str, SleeveState] = {}
         for p in sleeve_pos:
@@ -462,11 +550,17 @@ async def run_forward_tests(
             if not math.isfinite(price):
                 plan = SleevePlan(t.strategy_id, float("nan"), float("nan"),
                                   skip="no live SPY quote")
-            elif t.strategy_id in traded_today:
-                plan = SleevePlan(t.strategy_id, float("nan"), float("nan"),
-                                  skip="already traded this session")
             else:
                 plan = plan_sleeve(t, st, price=price, sleeve_cash=sleeve_cash, band=band)
+                if t.strategy_id in traded_today:
+                    # Once per session, except a sleeve left on the wrong side of
+                    # its target (a flip whose close filled and whose open was
+                    # rejected): it may retry this session.
+                    if plan.orders and off_target_side(plan.target_qty, st.held_qty):
+                        plan.skip = "retry: off target after an earlier order this session"
+                    else:
+                        plan = SleevePlan(t.strategy_id, float("nan"), float("nan"),
+                                          skip="already traded this session")
             plans.append(plan)
 
         equity = float(getattr(account, "equity", float("nan")))
@@ -485,9 +579,14 @@ async def run_forward_tests(
         # Same start-of-day rule as main_pipeline (usually already recorded
         # by its order step earlier in this cycle).
         if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-            start_of_day_equity = sod.record_if_new_session(account.equity, now)
+            def _record_sod(eq=account.equity):
+                if may_persist is not None and not may_persist():
+                    return sod.get(now)
+                return sod.record_if_new_session(eq, now)
+
+            start_of_day_equity = await asyncio.to_thread(_record_sod)
         else:
-            start_of_day_equity = sod.get(now)
+            start_of_day_equity = await asyncio.to_thread(sod.get, now)
         # The sleeves' own risk context: only sleeve positions (the gate's
         # 10-orders-a-minute limit is per gate, so a busy day's last few
         # rebalances wait for the next cycle).
@@ -502,7 +601,26 @@ async def run_forward_tests(
         )
         om = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate())
         results: Dict[str, List[Dict[str, Any]]] = {}
+        # Short collateral: a new long BUY may spend only the cash beyond
+        # every sleeve short's buy-back reserve, tracked through this run's
+        # fills (a filled cover releases its reserve, a filled short adds one).
+        try:
+            cash_now = float(getattr(account, "cash", float("nan")))
+        except (TypeError, ValueError):
+            cash_now = float("nan")
+        reserves: Dict[str, float] = {}
+        held_short: Dict[str, float] = {}
+        for p in sleeve_pos:
+            if p.symbol.upper() == SLEEVE_SYMBOL:
+                _any, r = sleeve_short_reserve([p])
+                if _any:
+                    reserves[p.strategy_id] = reserves.get(p.strategy_id, 0.0) + r
+                    try:
+                        held_short[p.strategy_id] = held_short.get(p.strategy_id, 0.0) + abs(float(p.qty))
+                    except (TypeError, ValueError):
+                        pass
         for plan in plans:
+            flipped = False
             for o in plan.orders:
                 try:
                     intent = OrderIntent(
@@ -524,11 +642,70 @@ async def run_forward_tests(
                              f"{plan.target_qty * price / plan.sleeve_equity:+.3f} of sleeve equity"
                          )[:500]}
                     )
+                    ctx = risk_ctx
+                    if not o.closing and flipped:
+                        # The flip's close filled: judge the open against the
+                        # book without that position. With the stale snapshot
+                        # a short->long open would look like a buy-to-cover
+                        # and skip every risk-increasing check.
+                        ctx = dataclasses.replace(risk_ctx, open_positions=[
+                            p for p in risk_ctx.open_positions
+                            if not (p.strategy_id == o.strategy_id
+                                    and p.symbol.upper() == SLEEVE_SYMBOL)])
+                    if o.side == "buy" and not o.closing:
+                        need = o.qty * price * (1.0 + SHORT_COLLATERAL_CUSHION)
+                        free = cash_now - sum(reserves.values())
+                        if not (math.isfinite(need) and math.isfinite(free) and need <= free):
+                            results.setdefault(o.strategy_id, []).append(
+                                {"side": o.side, "qty": o.qty, "status": "skipped",
+                                 "error": "cash beyond the sleeves' short collateral "
+                                          "is too small (or unknown)"})
+                            break
+                    # The flip's open gets its own client_order_id bucket: with
+                    # |held| == target its (strategy, symbol, side, qty) equal
+                    # the close's, and the shared id would dedup it away.
+                    coid_ts = now + timedelta(seconds=60) if ctx is not risk_ctx else now
                     res = await om.submit_order_with_idempotency(
-                        intent, timestamp=now, risk_context=risk_ctx)
+                        intent, timestamp=coid_ts, risk_context=ctx)
                     results.setdefault(o.strategy_id, []).append(
                         {"side": o.side, "qty": o.qty, "status": res.status.value,
                          "error": res.error_message})
+                    status = str(res.status.value).lower()
+                    try:
+                        filled = float(res.filled_qty or 0.0)
+                    except (TypeError, ValueError):
+                        filled = float("nan")
+                    try:
+                        fpx = float(res.filled_avg_price) if res.filled_avg_price else price
+                    except (TypeError, ValueError):
+                        fpx = price
+                    ok = status in ("accepted", "filled", "partially_filled", "pending")
+                    has_fill = math.isfinite(filled) and filled > 0
+                    if o.side == "buy" and (ok or has_fill):
+                        # An accepted/pending BUY can still fill: charge the
+                        # larger of its filled value and its intended cost.
+                        spent = max(o.qty * price, (filled if has_fill else 0.0) * fpx)
+                        cash_now -= spent if math.isfinite(spent) else float("inf")
+                    elif o.side == "sell" and has_fill:
+                        cash_now += filled * fpx
+                    if has_fill and o.side == "buy" and o.closing and o.strategy_id in reserves:
+                        # A cover releases its share of the reserve it set
+                        # (by quantity, not by the fill's value).
+                        held = held_short.get(o.strategy_id, 0.0)
+                        frac = min(1.0, filled / held) if held > 0 else 1.0
+                        left = reserves[o.strategy_id] * (1.0 - frac)
+                        reserves[o.strategy_id] = 0.0 if frac >= 1.0 else left
+                        held_short[o.strategy_id] = max(0.0, held - filled)
+                    elif has_fill and o.allow_short:
+                        reserves[o.strategy_id] = reserves.get(o.strategy_id, 0.0) + (
+                            filled * fpx * (1.0 + SHORT_COLLATERAL_CUSHION))
+                        held_short[o.strategy_id] = held_short.get(o.strategy_id, 0.0) + filled
+                    if o.closing:
+                        if status in _DEAD_STATUSES:
+                            # Never open the new side over a position the
+                            # close failed to remove.
+                            break
+                        flipped = True
                 except KillSwitchActiveError as exc:
                     logger.critical("forward test %s: kill switch active (%s)", o.strategy_id, exc)
                     results.setdefault(o.strategy_id, []).append(

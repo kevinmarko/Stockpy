@@ -1286,3 +1286,91 @@ def test_real_gate_blocks_paper_buy_without_start_of_day_equity_but_not_the_sell
                        qty=1.0, order_type=OrderType.MARKET)
     assert not gate.daily_loss_limit_check(buy, ctx).passed
     assert gate.daily_loss_limit_check(sell, ctx).passed
+
+
+# ---------------------------------------------------------------------------
+# Forward-test sleeve short collateral (fix-sleeve-short-risk-gate, 2026-11-23)
+# ---------------------------------------------------------------------------
+
+def _sleeve_short(market_value: float) -> PositionSnapshot:
+    return PositionSnapshot(
+        symbol="SPY", qty=market_value / 500.0, avg_entry_price=500.0,
+        market_value=market_value, unrealized_pl=0.0,
+        strategy_id="macd-trend/MACD_LongShort",
+    )
+
+
+def test_buys_cannot_spend_sleeve_short_collateral(monkeypatch):
+    """Cash 100k, sleeve shorts worth 95k: a 10k main_pipeline BUY would spend
+    the proceeds the cover needs, so it is skipped; the SELL still goes."""
+    broker = MockBroker(positions=[_pos("MSFT", 5.0), _sleeve_short(-95_000.0)],
+                        equity=100_000.0)
+    tel = _install_enabled_broker_stack(
+        monkeypatch, broker=broker, ts_store=_make_ts_store({"MSFT": 5.0}),
+        kill_switch=_FakeKillSwitch(active=False))
+    df = _df([
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "MSFT", "Action Signal": "SELL", "Kelly Target": 0.0, "Price": 200.0},
+    ])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert [(i.symbol, i.side) for i in broker.submitted] == [("MSFT", OrderSide.SELL)]
+    warned = " ".join(str(c.args[0]) for c in tel.warning.call_args_list if c.args)
+    assert "short collateral" in warned
+
+
+def test_cash_beyond_the_collateral_is_spent_once(monkeypatch):
+    """Cash 100k, shorts 80k (+5% cushion = 84k kept) -> 16k spendable: the
+    first 10k BUY goes, the second does not (the accepted first one already
+    spent the room)."""
+    broker = MockBroker(positions=[_sleeve_short(-80_000.0)], equity=100_000.0)
+    _install_enabled_broker_stack(
+        monkeypatch, broker=broker, ts_store=_make_ts_store({}),
+        kill_switch=_FakeKillSwitch(active=False))
+    df = _df([
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "NVDA", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+    ])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert [i.symbol for i in broker.submitted] == ["AAPL"]
+
+
+def test_no_sleeve_short_leaves_buys_unchanged(monkeypatch):
+    """A sleeve LONG reserves nothing: main_pipeline's BUYs are as before."""
+    long_sleeve = _sleeve_short(95_000.0)
+    broker = MockBroker(positions=[long_sleeve], equity=100_000.0)
+    _install_enabled_broker_stack(
+        monkeypatch, broker=broker, ts_store=_make_ts_store({}),
+        kill_switch=_FakeKillSwitch(active=False))
+    df = _df([
+        {"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+        {"Symbol": "NVDA", "Action Signal": "STRONG BUY", "Kelly Target": 0.1, "Price": 100.0},
+    ])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert [i.symbol for i in broker.submitted] == ["AAPL", "NVDA"]
+
+
+def test_spendable_cash_helpers():
+    acct = AccountSnapshot(equity=100_000.0, cash=40_000.0, buying_power=40_000.0)
+    f = main_orchestrator._spendable_cash_after_sleeve_shorts
+    assert f([_pos("AAPL", 5.0)], acct) is None                      # no sleeve short
+    # 30k short + 5% cushion = 31.5k kept back.
+    assert f([_sleeve_short(-30_000.0)], acct) == pytest.approx(8_500.0)
+    assert f([_sleeve_short(-50_000.0)], acct) == 0.0                # never negative
+    bad = _sleeve_short(-1.0)
+    bad.market_value = float("nan")
+    assert f([bad], acct) == 0.0                                     # unmeasured: reserve all
+    assert f([_sleeve_short(-1.0)], None) == 0.0
+
+    d = main_orchestrator._fill_cash_delta
+    buy = OrderIntent(strategy_id="main_pipeline", symbol="AAPL", side=OrderSide.BUY, qty=10)
+    sell = OrderIntent(strategy_id="main_pipeline", symbol="AAPL", side=OrderSide.SELL, qty=10)
+    px = {"AAPL": 100.0}
+    filled = OrderResult("c", "b", OrderStatus.FILLED, filled_qty=10, filled_avg_price=101.0)
+    rejected = OrderResult("c", None, OrderStatus.REJECTED)
+    accepted = OrderResult("c", "b", OrderStatus.ACCEPTED)
+    assert d(buy, filled, px) == pytest.approx(-1010.0)
+    assert d(buy, accepted, px) == pytest.approx(-1000.0)
+    assert d(buy, rejected, px) == 0.0
+    assert d(sell, filled, px) == pytest.approx(1010.0)
+    assert d(sell, accepted, px) == 0.0
+    assert d(buy, accepted, {}) == float("-inf")

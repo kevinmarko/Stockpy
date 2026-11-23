@@ -67,9 +67,9 @@ export function AIControlCenter() {
 
       <TabGuide tabKey="settings-ai" />
 
-      {loading && <Loading lines={5} />}
+      {loading && !data && <Loading lines={5} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         <>
           {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
           <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>
