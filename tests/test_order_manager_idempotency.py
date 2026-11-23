@@ -368,3 +368,39 @@ def test_duplicate_returns_the_original_broker_result():
     r2 = asyncio.run(om.submit_order_with_idempotency(intent, timestamp=_FIXED_TS))
     assert r2 is r1
     assert r2.broker_order_id == "mock-1"
+
+
+# ---------------------------------------------------------------------------
+# risk_skip (forward-test-sleeve-regime-exemption, 2026-11-23)
+# ---------------------------------------------------------------------------
+
+class TestRiskSkip:
+    def _intent(self):
+        from execution.broker_base import OrderIntent, OrderSide, OrderType
+
+        return OrderIntent(symbol="SPY", side=OrderSide.BUY, qty=1.0,
+                           order_type=OrderType.MARKET, strategy_id="t/skip")
+
+    def test_unknown_name_raises_at_construction(self):
+        with pytest.raises(ValueError, match="hmm_regim"):
+            OrderManager(MagicMock(), risk_skip={"hmm_regim"})
+
+    @pytest.mark.parametrize("skip,expected", [
+        ((), frozenset()),
+        (("hmm_regime", "macro_kill_switch"), frozenset({"hmm_regime", "macro_kill_switch"})),
+    ])
+    def test_skip_reaches_run_all(self, skip, expected, monkeypatch):
+        from execution.broker_base import OrderResult, OrderStatus
+        from execution.risk_gate import RiskContext
+
+        monkeypatch.setattr("execution.kill_switch.GlobalKillSwitch.is_active",
+                            lambda self, *a, **k: False, raising=False)
+        gate = MagicMock()
+        gate.run_all.return_value = (True, [])
+        broker = MagicMock()
+        broker.submit_order = AsyncMock(side_effect=lambda i: OrderResult(
+            i.client_order_id, "b1", OrderStatus.FILLED))
+        om = OrderManager(broker, risk_gate=gate, risk_skip=skip)
+        asyncio.run(om.submit_order_with_idempotency(self._intent(), risk_context=RiskContext()))
+        assert gate.run_all.call_count == 1
+        assert gate.run_all.call_args.kwargs["skip"] == expected

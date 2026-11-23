@@ -63,7 +63,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Iterable, Optional
 
 from execution.broker_base import (
     BrokerBase,
@@ -74,7 +74,7 @@ from execution.broker_base import (
 from execution.dryrun_markers import intent_refusal
 from execution.kill_switch import GlobalKillSwitch, KillSwitchActiveError
 from execution.leaky_bucket_queue import LeakyBucketQueue
-from execution.risk_gate import PreTradeRiskGate, RiskContext
+from execution.risk_gate import ALL_CHECK_NAMES, PreTradeRiskGate, RiskContext
 from settings import settings
 
 logger = logging.getLogger(__name__)
@@ -190,6 +190,11 @@ class OrderManager:
         Seconds to wait between retry attempts (default 2.0).
     alert_webhook_url : str | None
         Slack/Discord incoming webhook; sourced from settings if None.
+    risk_skip : Iterable[str]
+        Risk-gate check names (``execution.risk_gate.ALL_CHECK_NAMES``) this
+        manager never runs; passed to ``run_all(skip=...)``. Default ``()``
+        runs every check. Only the forward-test sleeves pass one (the regime
+        vetoes); an unknown name raises ``ValueError`` here.
     """
 
     def __init__(
@@ -202,10 +207,18 @@ class OrderManager:
         max_retries: int = 1,
         retry_delay_seconds: float = 2.0,
         alert_webhook_url: Optional[str] = None,
+        risk_skip: Iterable[str] = (),
     ) -> None:
         self._broker = broker
         self._dry_run = dry_run
         self._risk_gate = risk_gate
+        # Risk-gate checks this manager never runs (passed to run_all(skip=)).
+        # Validated here so a typo fails at construction, not on the first
+        # order. Default () = every check, exactly as before.
+        self._risk_skip = frozenset(risk_skip)
+        unknown = self._risk_skip - ALL_CHECK_NAMES
+        if unknown:
+            raise ValueError(f"OrderManager: unknown risk check name(s) in risk_skip: {sorted(unknown)}")
         self._kill_switch = kill_switch or GlobalKillSwitch()
         self._max_retries = max_retries
         self._retry_delay = retry_delay_seconds
@@ -346,7 +359,9 @@ class OrderManager:
                     intent.side.value, intent.symbol, intent.qty, coid,
                 )
             if self._risk_gate is not None and risk_context is not None:
-                gate_passed, gate_results = self._risk_gate.run_all(intent, risk_context)
+                gate_passed, gate_results = self._risk_gate.run_all(
+                    intent, risk_context, skip=self._risk_skip
+                )
                 if not gate_passed:
                     failing = next(r for r in gate_results if not r.passed)
                     return OrderResult(

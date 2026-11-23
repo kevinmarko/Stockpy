@@ -9463,6 +9463,7 @@ export const mockApi = {
         session_date: "2026-11-23",
         ran: true,
         reason: null,
+        skipped_risk_checks: ["hmm_regime", "macro_kill_switch"],
         ledger_error: null,
         sleeves: [
           { ...base, strategy_id: "trend-following/TSMOM_ROC_12M_vol10pct", strategy: "timeseries_momentum",

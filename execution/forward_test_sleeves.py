@@ -33,7 +33,13 @@ Gates
     _execute_broker_orders``): ``FORWARD_TEST_ENABLED``, ``ADVISORY_ONLY``
     off, ``resolve_broker_backend()`` (None when going live: nothing is
     placed), regular US hours, then OrderManager + kill switch +
-    PreTradeRiskGate per order. The pipeline step checks the synthetic /
+    PreTradeRiskGate per order, minus the regime vetoes (``hmm_regime``,
+    ``macro_kill_switch``) while ``FORWARD_TEST_SKIP_REGIME_GATES`` is on:
+    no sleeve's backtest has one (operator, 2026-11-23). The global kill
+    switch, daily-loss limit, market hours and order rate still apply.
+    Skipping ``macro_kill_switch`` also skips its missing-FRED fail-closed
+    block; sleeves read SPY closes only, so it has nothing to protect. The
+    pipeline step checks the synthetic /
     abandoned-cycle gate. NaN exposure (too little history, no position on the
     last bar) means no trade, never a guess (CONSTRAINT #4). One failing sleeve
     never stops the others (CONSTRAINT #6).
@@ -77,6 +83,19 @@ MIN_HISTORY_BARS = 760
 TOPUP_LOOKBACK_DAYS = 1200
 
 TARGETS_FILENAME = "forward_test_targets.json"  # also pilots/forward_tests.py
+
+#: Risk-gate checks the sleeves skip while ``FORWARD_TEST_SKIP_REGIME_GATES``
+#: is on: the regime vetoes. No sleeve's backtest has one, so with them the
+#: paper record would measure the veto, not the strategy. Everything else
+#: (global kill switch, daily loss, market hours, order rate) still runs.
+SLEEVE_SKIPPED_RISK_CHECKS = frozenset({"hmm_regime", "macro_kill_switch"})
+
+
+def sleeve_risk_skip() -> frozenset:
+    """The risk checks sleeve orders skip under the current settings."""
+    if bool(getattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True)):
+        return SLEEVE_SKIPPED_RISK_CHECKS
+    return frozenset()
 
 #: Cash kept back per $1 of a sleeve short's market value, on top of the $1
 #: that buys it back: room for the cover's commission and for SPY moving
@@ -364,6 +383,8 @@ class ForwardTestReport:
     price: Optional[float] = None
     #: Last COMPLETED SPY close, used only for the strategies' signals.
     signal_close: Optional[float] = None
+    #: Risk-gate checks the sleeve orders skipped (sorted names).
+    skipped_risk_checks: List[str] = field(default_factory=list)
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -599,7 +620,13 @@ async def run_forward_tests(
             timestamp=now,
             is_premium_sell_strategy=False,
         )
-        om = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate())
+        risk_skip = sleeve_risk_skip()
+        report.skipped_risk_checks = sorted(risk_skip)
+        if risk_skip:
+            logger.info("forward test: sleeve orders skip the risk checks %s "
+                        "(FORWARD_TEST_SKIP_REGIME_GATES)", ", ".join(sorted(risk_skip)))
+        om = OrderManager(broker, dry_run=dry_run, risk_gate=PreTradeRiskGate(),
+                          risk_skip=risk_skip)
         results: Dict[str, List[Dict[str, Any]]] = {}
         # Short collateral: a new long BUY may spend only the cash beyond
         # every sleeve short's buy-back reserve, tracked through this run's

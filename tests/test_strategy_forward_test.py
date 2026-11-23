@@ -18,6 +18,7 @@ import asyncio
 import json
 import math
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List
 
 import numpy as np
@@ -448,6 +449,7 @@ def test_targets_file_round_trips_through_the_read_helper(paper_env, tmp_path):
         if row["strategy_id"] in traded:
             assert row["held_qty"] and row["last_orders"]
     assert {r["pilot_id"] for r in data["sleeves"]} >= {"macd-trend", "dip-buyer", None}
+    assert data["skipped_risk_checks"] == ["hmm_regime", "macro_kill_switch"]
 
 
 def test_read_helper_without_targets_or_ledger_is_honest(tmp_path):
@@ -459,6 +461,7 @@ def test_read_helper_without_targets_or_ledger_is_honest(tmp_path):
 
     data = forward_test_rows(output_dir=tmp_path, store=_Broken())
     assert data["targets_available"] is False and data["ledger_error"]
+    assert data["skipped_risk_checks"] is None
     assert all(r["held_qty"] is None and r["target_exposure"] is None for r in data["sleeves"])
 
 
@@ -687,10 +690,12 @@ def _seed_short(store, sid: str, qty: float, price: float) -> None:
 def test_short_to_long_flip_open_is_judged_as_new_risk(paper_env, monkeypatch):
     """Kill switch on: the cover of a short goes through, but the long it flips
     into is new risk and is blocked (the stale pre-order snapshot must not make
-    it look like a second cover)."""
+    it look like a second cover). The regime vetoes are switched back on for
+    sleeves here: this test uses the macro kill switch as its blocker."""
     from types import SimpleNamespace
 
     monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", False, raising=False)
     px = float(_spy(end="2026-11-20").iloc[-1])
     exp = _expected_orders()
     sid = next(s for s, e in exp.items() if e > 0)
@@ -909,3 +914,140 @@ def test_risk_gate_market_hours_still_blocks_sleeve_orders(paper_env, monkeypatc
     assert orders and all(o["status"] in ("rejected", "error") for o in orders)
     assert all("market_hours" in (o["error"] or "") for o in orders)
     assert broker.submitted == [] and broker.store.get_open_positions() == []
+
+
+# ---------------------------------------------------------------------------
+# forward-test-sleeve-regime-exemption (2026-11-23): sleeves skip the risk
+# gate's regime vetoes (FORWARD_TEST_SKIP_REGIME_GATES, default on); every
+# other check still applies.
+# ---------------------------------------------------------------------------
+
+def _risk_off_macro():
+    from types import SimpleNamespace
+
+    # Both regime vetoes would fire: HMM risk-off 1.0 and the macro kill switch.
+    return SimpleNamespace(killSwitch=True, data_unavailable=False, market_regime="RISK OFF",
+                           hmm_risk_on_probability=0.0, vix=20.0)
+
+
+def _run_with(broker, macro):
+    return asyncio.run(fwd.run_forward_tests(
+        bars_by_symbol={"SPY": pd.DataFrame({"Close": _spy(end="2026-11-20")})},
+        macro_dto=macro, now=NOW, broker=broker, fetch_history=None,
+        market_open=lambda _n: True))
+
+
+def test_regime_vetoes_do_not_block_sleeve_orders(paper_env, monkeypatch):
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+    exp = _expected_orders()
+    assert any(e > 0 for e in exp.values())
+    broker = _FakeBroker()
+    report = _run_with(broker, _risk_off_macro())
+    assert report.ran, report.reason
+    assert report.skipped_risk_checks == ["hmm_regime", "macro_kill_switch"]
+    for sid, e in exp.items():
+        row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+        if e != 0:
+            # Longs and the short-opening SELL both fill despite the veto.
+            assert [o["status"] for o in row["orders"]] == ["filled"], row
+    held = {p.strategy_id: p.qty for p in broker.store.get_open_positions()}
+    assert {sid for sid, e in exp.items() if e != 0} == set(held)
+
+
+@pytest.mark.parametrize("skip,blocked_by", [
+    (fwd.SLEEVE_SKIPPED_RISK_CHECKS, None),
+    (frozenset(), "macro_kill_switch"),
+])
+def test_short_opening_sell_skips_the_regime_vetoes(monkeypatch, skip, blocked_by):
+    """A sleeve's short-opening SELL is risk-increasing, so the regime vetoes
+    would judge it; with the sleeve skip list they do not run at all."""
+    from execution.broker_base import AccountSnapshot, OrderIntent, OrderSide
+    from execution.risk_gate import PreTradeRiskGate, RiskContext
+
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    monkeypatch.setattr("execution.kill_switch.GlobalKillSwitch.is_active",
+                        lambda self, *a, **k: False, raising=False)
+    intent = OrderIntent(strategy_id="macd-trend/MACD_LongShort", symbol="SPY",
+                         side=OrderSide.SELL, qty=1.0, allow_short=True)
+    ctx = RiskContext(macro=_risk_off_macro(),
+                      account=AccountSnapshot(equity=100_000.0, cash=100_000.0,
+                                              buying_power=100_000.0),
+                      start_of_day_equity=100_000.0, current_prices={"SPY": 700.0},
+                      timestamp=NOW, halt_state="NORMAL")
+    ok, results = PreTradeRiskGate().run_all(intent, ctx, skip=skip)
+    names = [r.check_name for r in results]
+    if blocked_by is None:
+        assert ok, results
+        assert not ({"hmm_regime", "macro_kill_switch"} & set(names))
+    else:
+        assert not ok and results[-1].check_name == blocked_by
+
+
+@pytest.mark.parametrize("macro_kw,check", [
+    ({"killSwitch": False}, "hmm_regime"),
+    ({"hmm_risk_on_probability": None}, "macro_kill_switch"),
+])
+def test_setting_off_restores_the_regime_vetoes(paper_env, monkeypatch, macro_kw, check):
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", False, raising=False)
+    macro = _risk_off_macro()
+    for k, v in macro_kw.items():
+        setattr(macro, k, v)
+    broker = _FakeBroker()
+    report = _run_with(broker, macro)
+    assert report.ran and report.skipped_risk_checks == []
+    orders = [o for s in report.sleeves for o in s["orders"]]
+    assert orders and all(o["status"] != "filled" for o in orders)
+    assert all(check in (o.get("error") or "") for o in orders), orders
+    assert broker.store.get_open_positions() == []
+
+
+def test_daily_loss_limit_still_blocks_sleeves(paper_env, monkeypatch):
+    import execution.start_of_day_equity as sod
+
+    monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+    # Start-of-day equity far above the ledger's: a >2% intraday loss.
+    monkeypatch.setattr(sod, "record_if_new_session", lambda *a, **k: 10_000_000.0)
+    monkeypatch.setattr(sod, "get", lambda *a, **k: 10_000_000.0)
+    broker = _FakeBroker()
+    report = _run_with(broker, _risk_off_macro())
+    orders = [o for s in report.sleeves for o in s["orders"]]
+    assert orders and all("daily_loss_limit" in (o.get("error") or "") for o in orders), orders
+    assert broker.store.get_open_positions() == []
+
+
+def test_global_kill_switch_still_blocks_sleeves(paper_env, monkeypatch):
+    monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", True, raising=False)
+    monkeypatch.setattr("execution.kill_switch.GlobalKillSwitch.is_active",
+                        lambda self, *a, **k: True, raising=False)
+    broker = _FakeBroker()
+    report = _run_with(broker, _risk_off_macro())
+    orders = [o for s in report.sleeves for o in s["orders"]]
+    # Orders were planned (not a vacuous pass) and every one hit the halt.
+    assert orders and all(o["status"] == "kill_switch" for o in orders), orders
+    assert broker.submitted == []
+    assert broker.store.get_open_positions() == []
+
+
+def test_only_forward_test_sleeves_pass_risk_skip():
+    """No OrderManager outside execution/forward_test_sleeves.py passes risk_skip."""
+    import ast
+
+    root = Path(__file__).resolve().parent.parent
+    offenders, seen = [], 0
+    for path in root.rglob("*.py"):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(("legacy/", "tests/", ".venv/", "webapp/", ".claude/")) \
+                or rel == "execution/forward_test_sleeves.py":
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if "OrderManager(" not in text:
+            continue
+        for n in ast.walk(ast.parse(text)):
+            if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None)) == "OrderManager":
+                seen += 1
+                if any(k.arg == "risk_skip" or k.arg is None for k in n.keywords):
+                    offenders.append(f"{rel}:{n.lineno}")
+    assert seen, "expected production OrderManager call sites"
+    assert offenders == [], offenders
