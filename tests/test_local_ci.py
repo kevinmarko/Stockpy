@@ -13,9 +13,11 @@ stubbed so the tests do not depend on npm/uvx being installed.
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import sys
 import sysconfig
+import time
 from pathlib import Path
 
 import pytest
@@ -48,6 +50,8 @@ class FakeRunner:
             argv = argv[1:]
             while argv and "=" in argv[0] and not argv[0].startswith("/"):
                 argv = argv[1:]
+        # The worker count is filled in at run time; map it back to the table's placeholder.
+        argv = [local_ci.WORKERS_TOKEN if i and argv[i - 1] == "-n" else a for i, a in enumerate(argv)]
         text = " ".join(argv)
         for coverage in (True, False):
             for step in local_ci.build_steps(python=sys.executable, coverage=coverage,
@@ -69,10 +73,20 @@ def _tools_exist(monkeypatch):
     monkeypatch.setattr(local_ci.shutil, "which", lambda name: f"/usr/bin/{name}")
 
 
-def _run(argv, *, runner=None, changed=lambda base: []):
+@pytest.fixture(autouse=True)
+def _fake_repo_root(tmp_path, monkeypatch):
+    """A repo root with webapp/node_modules, so the webapp preflight passes unless a test removes it."""
+    (tmp_path / "webapp" / "node_modules").mkdir(parents=True)
+    monkeypatch.setattr(local_ci, "REPO_ROOT", tmp_path)
+    return tmp_path
+
+
+def _run(argv, *, runner=None, changed=lambda base: [], lock_path=None,
+         measure=lambda: ("4", "test sizing"), describe=lambda: "HEAD abc123 (test checkout)"):
     out = io.StringIO()
     runner = runner or FakeRunner()
-    code = local_ci.main(argv, runner=runner, changed=changed, out=out)
+    code = local_ci.main(argv, runner=runner, changed=changed, out=out, lock_path=lock_path,
+                         measure=measure, describe=describe)
     return code, out.getvalue(), runner
 
 
@@ -116,7 +130,9 @@ class TestStepTable:
         assert "-m slow and not network" in by["slow"] and "--timeout=600" in by["slow"]
         assert "-r . -x ./tests,./webapp,./.venv,./node_modules,./legacy,./.claude/worktrees -ll -ii" in by["bandit"]
         assert "--fail-on HIGH" in by["ml-audit"]
-        assert "pip-audit --desc --path /venv/lib/python3.12/site-packages" in by["pip-audit"]
+        assert "--desc --path /venv/lib/python3.12/site-packages" in by["pip-audit"]
+        for sid in ("slow", "nightly"):  # xdist_group markers mean nothing without loadgroup
+            assert "--dist loadgroup" in by[sid], sid
         nightly = next(s for s in _steps() if s.id == "nightly")
         # The nightly job ran the COMPLETE suite: no `-m <marker>` filter after `python -m pytest`.
         assert nightly.cmd[:3] == ("/usr/bin/python3", "-m", "pytest")
@@ -253,10 +269,17 @@ class TestCoverageDependency:
         assert status["offline"] == local_ci.FAIL and status["coverage"] == local_ci.SKIPPED
         assert "needs offline to pass first" in text
 
-    def test_coverage_alone_runs_without_offline(self):
-        """Re-reporting an existing .coverage file is legitimate: only selected deps are enforced."""
-        code, text, _ = _run(["--only", "coverage"])
-        assert code == 0 and _statuses(text) == {"coverage": local_ci.PASS}
+    def test_coverage_alone_is_skipped_not_passed(self):
+        """A .coverage file left by an earlier run (maybe on another branch) is not evidence that
+        THIS tree meets the floor: coverage needs offline to pass in the same run."""
+        code, text, runner = _run(["--only", "coverage"])
+        assert code == 0 and _statuses(text) == {"coverage": local_ci.SKIPPED}
+        assert "needs offline in this run" in text
+        assert runner.calls == []
+
+    def test_coverage_is_skipped_when_offline_is_skipped(self):
+        code, text, runner = _run(["--only", "offline,coverage", "--skip", "offline"])
+        assert _statuses(text) == {"coverage": local_ci.SKIPPED} and runner.calls == []
 
     def test_no_coverage_is_labelled(self):
         code, text, runner = _run(["--only", "offline,coverage", "--no-coverage"])
@@ -331,6 +354,240 @@ class TestUsage:
         assert exc.value.code == 2
 
 
+class TestRunOrder:
+    def test_seconds_long_steps_run_before_the_long_suites(self):
+        """A typo or a missing node_modules must be reported before ~10 minutes of pytest."""
+        ids = [s.id for s in _steps()]
+        first_suite = ids.index("offline")
+        for sid in ("lint", "webapp-typecheck", "webapp-test", "webapp-build", "bandit",
+                    "ml-audit", "ml-lookahead"):
+            assert ids.index(sid) < first_suite, sid
+
+    def test_security_tools_are_pinned(self):
+        by = {s.id: s.cmd for s in _steps()}
+        assert by["bandit"][1] == local_ci.BANDIT_PIN and "@" in local_ci.BANDIT_PIN
+        assert by["pip-audit"][1] == local_ci.PIP_AUDIT_PIN and "@" in local_ci.PIP_AUDIT_PIN
+
+    def test_only_the_pytest_suites_are_heavy(self):
+        heavy = {s.id for s in _steps() if s.heavy}
+        assert heavy == {"offline", "slow", "nightly"}
+
+
+class TestWorkers:
+    @pytest.mark.parametrize("cpus,gib,expected", [
+        (10, 8.0, 6),    # memory-bound: 8 / 1.25
+        (10, 64.0, 8),   # capped
+        (4, 64.0, 3),    # one core left free
+        (10, 0.5, 1),    # never zero
+        (1, 64.0, 1),    # never zero
+    ])
+    def test_auto_workers(self, cpus, gib, expected):
+        assert local_ci.auto_workers(cpus=cpus, available_bytes=gib * 2**30) == expected
+
+    def test_auto_measures_once_and_fills_every_suite(self):
+        calls = []
+
+        def measure():
+            calls.append(1)
+            return "5", "test"
+
+        code, text, runner = _run(["--only", "offline,slow"], measure=measure)
+        assert code == 0 and calls == [1]
+        for cmd in runner.calls:
+            assert cmd[cmd.index("-n") + 1] == "5"
+            assert local_ci.WORKERS_TOKEN not in cmd
+        assert "workers: 5 (test)" in text
+
+    def test_explicit_workers_never_measures(self):
+        def measure():
+            raise AssertionError("--workers N must not measure")
+
+        code, _, runner = _run(["--only", "offline", "--workers", "2"], measure=measure)
+        assert code == 0 and runner.calls[0][runner.calls[0].index("-n") + 1] == "2"
+
+    def test_no_suite_no_measurement(self):
+        def measure():
+            raise AssertionError("no xdist step selected")
+
+        code, _, _ = _run(["--profile", "quick"], measure=measure)
+        assert code == 0
+
+    @pytest.mark.parametrize("bad", ["0", "-1", "many"])
+    def test_bad_workers_is_a_usage_error(self, bad):
+        with pytest.raises(SystemExit) as exc:
+            _run(["--only", "offline", "--workers", bad])
+        assert exc.value.code == 2
+
+    def test_measure_workers_returns_a_count(self):
+        count, how = local_ci.measure_workers()
+        assert count == "auto" or int(count) >= 1
+        assert how
+
+
+class TestSuiteLock:
+    def test_second_holder_is_refused_with_no_wait_and_names_the_first(self, tmp_path):
+        path = tmp_path / "locks" / "suite.lock"
+        first = local_ci.SuiteLock(path, wait=False, out=io.StringIO(), describe="first run")
+        second = local_ci.SuiteLock(path, wait=False, out=io.StringIO())
+        assert first.acquire() is None and first.held
+        why = second.acquire()
+        assert why is not None and "first run" in why and "--no-wait" in why
+        assert not second.held
+        first.release()
+        assert second.acquire() is None
+        second.release()
+
+    def test_waiting_holder_gets_it_after_release(self, tmp_path):
+        path = tmp_path / "suite.lock"
+        first = local_ci.SuiteLock(path, wait=False, out=io.StringIO())
+        assert first.acquire() is None
+        out = io.StringIO()
+        waiter = local_ci.SuiteLock(path, wait=True, out=out, poll_seconds=0.01, notify_seconds=0.0)
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 3:
+                first.release()
+
+        original = local_ci.time.sleep
+        local_ci.time.sleep = fake_sleep
+        try:
+            assert waiter.acquire() is None
+        finally:
+            local_ci.time.sleep = original
+        assert len(sleeps) == 3 and "waiting for the suite lock" in out.getvalue()
+        waiter.release()
+
+    def test_heavy_step_with_no_wait_is_an_error_and_light_steps_still_ran(self, tmp_path):
+        path = tmp_path / "suite.lock"
+        holder = local_ci.SuiteLock(path, wait=False, out=io.StringIO(), describe="other session")
+        assert holder.acquire() is None
+        try:
+            code, text, runner = _run(["--only", "lint,offline", "--no-wait"], lock_path=path)
+        finally:
+            holder.release()
+        status = _statuses(text)
+        assert code == 1
+        assert status == {"lint": local_ci.PASS, "offline": local_ci.ERROR}
+        assert "other session" in text
+        assert [FakeRunner()._key(c) for c in runner.calls] == ["lint"]
+
+    def test_lock_is_released_when_the_run_ends(self, tmp_path):
+        path = tmp_path / "suite.lock"
+        code, _, _ = _run(["--only", "offline"], lock_path=path)
+        assert code == 0
+        probe = local_ci.SuiteLock(path, wait=False, out=io.StringIO())
+        assert probe.acquire() is None
+        probe.release()
+
+    def test_lock_is_released_when_the_runner_raises(self, tmp_path):
+        path = tmp_path / "suite.lock"
+
+        def boom(cmd, timeout, cwd):
+            raise RuntimeError("unexpected")
+
+        with pytest.raises(RuntimeError):
+            _run(["--only", "offline"], runner=boom, lock_path=path)
+        probe = local_ci.SuiteLock(path, wait=False, out=io.StringIO())
+        assert probe.acquire() is None
+        probe.release()
+
+    def test_quick_profile_never_takes_the_lock(self, tmp_path):
+        path = tmp_path / "suite.lock"
+        code, _, _ = _run(["--profile", "quick"], lock_path=path)
+        assert code == 0 and not path.exists()
+
+    def test_workers_are_measured_after_the_lock_is_held(self, tmp_path):
+        path = tmp_path / "suite.lock"
+        seen = []
+
+        def measure():
+            probe = local_ci.SuiteLock(path, wait=False, out=io.StringIO())
+            seen.append(probe.acquire())  # must be refused: this run already holds it
+            return "3", "test"
+
+        code, _, _ = _run(["--only", "offline"], lock_path=path, measure=measure)
+        assert code == 0 and len(seen) == 1 and seen[0] is not None
+
+    def test_default_lock_path_is_machine_wide(self):
+        from settings import settings
+
+        path = local_ci.default_lock_path()
+        assert path.name == "local_ci_suite.lock"
+        assert Path(settings.LOCAL_DATA_ROOT).expanduser() in path.parents
+
+
+class TestPreflightAndInterrupts:
+    def test_missing_node_modules_is_an_error_with_the_fix(self, _fake_repo_root):
+        (_fake_repo_root / "webapp" / "node_modules").rmdir()
+        code, text, runner = _run(["--only", "webapp-typecheck,webapp-test,lint"])
+        status = _statuses(text)
+        assert code == 1
+        assert status["webapp-typecheck"] == status["webapp-test"] == local_ci.ERROR
+        assert status["lint"] == local_ci.PASS
+        assert "npm ci --prefix webapp" in text
+        assert [FakeRunner()._key(c) for c in runner.calls] == ["lint"]
+
+    def test_ctrl_c_records_an_error_and_stops(self):
+        runner = FakeRunner(raises={"lint": KeyboardInterrupt()})
+        code, text, _ = _run(["--profile", "quick"], runner=runner)
+        status = _statuses(text)
+        assert code == 1 and status["lint"] == local_ci.ERROR and "interrupted" in text
+        assert all(v == local_ci.SKIPPED for k, v in status.items() if k != "lint")
+
+    def test_summary_names_what_was_tested(self):
+        code, text, _ = _run(["--only", "lint"])
+        assert "tested: HEAD abc123 (test checkout)" in text.split("== summary", 1)[1]
+
+    def test_describe_checkout_names_head_and_interpreter(self):
+        text = local_ci.describe_checkout()
+        assert "HEAD " in text and sys.executable in text
+
+
+class TestVenvCheck:
+    def test_project_venv_is_fine(self):
+        assert local_ci.venv_problem("/repo/.venv", "/usr") == ""
+
+    @pytest.mark.parametrize("prefix,base", [("/opt/homebrew/py", "/opt/homebrew/py"),
+                                             ("/home/x/other-env", "/usr")])
+    def test_non_venv_is_a_problem(self, prefix, base):
+        assert local_ci.venv_problem(prefix, base)
+
+    def test_pip_audit_outside_venv_is_an_error_and_never_runs(self, monkeypatch):
+        monkeypatch.setattr(local_ci.sys, "prefix", "/opt/homebrew/py")
+        monkeypatch.setattr(local_ci.sys, "base_prefix", "/opt/homebrew/py")
+        code, text, runner = _run(["--only", "pip-audit,lint"])
+        status = _statuses(text)
+        assert code == 1 and status["pip-audit"] == local_ci.ERROR and status["lint"] == local_ci.PASS
+        assert "./setup.sh" in text
+        assert [FakeRunner()._key(c) for c in runner.calls] == ["lint"]
+
+
+class TestDefaultRunner:
+    def test_success_and_failure_exit_codes(self, tmp_path):
+        assert local_ci.default_runner(["sh", "-c", "exit 0"], 30, tmp_path) == 0
+        assert local_ci.default_runner(["sh", "-c", "exit 3"], 30, tmp_path) == 3
+
+    def test_timeout_kills_the_whole_process_group(self, tmp_path):
+        """subprocess.run(timeout=) killed only the leader; xdist/vitest workers outlived it."""
+        pidfile = tmp_path / "child.pid"
+        script = f"sleep 60 & echo $! > {pidfile}; wait"
+        with pytest.raises(subprocess.TimeoutExpired):
+            local_ci.default_runner(["sh", "-c", script], 1, tmp_path)
+        child = int(pidfile.read_text().strip())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(child, 9)
+            pytest.fail("the step's background child survived the timeout")
+
+
 # --------------------------------------------------------------------------- git helper
 
 
@@ -340,6 +597,8 @@ class TestChangedFiles:
 
         def fake_run(cmd, **kwargs):
             assert "timeout" in kwargs  # repo rule: every subprocess call has a timeout
+            if cmd[1] == "diff":  # a moved file must list its old path too
+                assert "--no-renames" in cmd
             return subprocess.CompletedProcess(cmd, 0, stdout=next(outputs), stderr="")
 
         monkeypatch.setattr(local_ci.subprocess, "run", fake_run)

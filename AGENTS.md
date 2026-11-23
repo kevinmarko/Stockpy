@@ -262,7 +262,7 @@ python -c "from shared import daemon_client as d; print(d.trigger_run())"   # on
 # ── Tests & gates ─────────────────────────────────────────────────────────────
 pytest tests/test_<module>.py        # targeted tests; add ::test_name for one test
 make ci                              # offline suite: pytest -m "not network and not slow" -n auto --dist loadgroup
-make local-ci [ARGS="--profile quick"]   # everything the retired GitHub Actions ran: lint, offline+slow suites, coverage floor, webapp, bandit, pip-audit, ML leakage (scripts/local_ci.py; --list shows the steps)
+make local-ci [ARGS="--profile quick"]   # everything the retired GitHub Actions ran: lint, offline+slow suites, coverage floor, webapp, bandit, pip-audit, ML leakage (scripts/local_ci.py; --list shows the steps). Its pytest suites hold a machine-wide lock, so a second run waits instead of competing for memory: start it, don't hand-queue it (--no-wait to fail instead; --workers N to pin xdist)
 make verify                          # env check + pytest + one standalone dry-run cycle (queue mode forced off: no queue/orders/pushes; fails on synthetic data) + summary (./verify.command = same)
 python scripts/preflight_check.py [--json]   # pre-live readiness gate (exit 0 = all pass)
 

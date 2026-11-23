@@ -1455,6 +1455,9 @@ no marker filter (network and slow tests included), the local replacement for th
 tests the checkout it is installed from exactly as it is (no fetch, pull or checkout), so install it
 from the checkout that tracks `main`. 22:30 is after the close and after the daemon's 04:00–20:00 ET
 window, and the run (3 h timeout at most) ends before the Sunday 02:00 `weekly-edgar` job.
+Like every `local_ci.py` run, its pytest suite takes the machine-wide suite lock
+(`<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock`), so if a PR gate is still running at 22:30 the
+nightly run waits for it instead of running a second suite beside it.
 
 `install_schedule.command` does **not** install it. Install it by hand, from the repo root:
 

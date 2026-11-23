@@ -12,21 +12,22 @@ The workflow files themselves were deleted on 2026-10-30 (operator decision). Th
 commit that deleted it, e.g. ``git show "$(git log --diff-filter=D -1 --format=%H --
 .github/workflows/ci.yml)^:.github/workflows/ci.yml"``.
 
-What each step reproduces
+What each step reproduces (in the order they run: seconds-long steps first, so a typo or a
+missing ``node_modules`` is reported before the ~10-minute suites start)
 -------------------------
     step              was (workflow / job)                      command
     ----------------  ----------------------------------------  --------------------------------
     lint              ci.yml / test shard 1 / Lint (ruff)       ruff check . --select=F821,...
-    offline           ci.yml / test shards 1-4                  pytest -m "not network and not slow"
-    coverage          ci.yml / test (offline suite)             coverage report  (fail_under in .coveragerc)
-    slow              ci.yml / test (slow suite)                pytest -m "slow and not network"
     webapp-typecheck  ci.yml / webapp (Pilots PWA)              npm run typecheck
     webapp-test       ci.yml / webapp (Pilots PWA)              npm run test
     webapp-build      ci.yml / webapp (Pilots PWA)              npm run build
     bandit            ci.yml / bandit (SAST)                    bandit -r . -x ... -ll -ii (agent worktrees excluded)
-    pip-audit         ci.yml / security (pip-audit)             pip-audit --desc
     ml-audit          ml_leakage_audit.yml                      stockpy_codebase_auditor.py
     ml-lookahead      ml_leakage_audit.yml                      pytest <3 leakage test files>
+    pip-audit         ci.yml / security (pip-audit)             pip-audit --desc
+    offline           ci.yml / test shards 1-4                  pytest -m "not network and not slow"
+    coverage          ci.yml / test (offline suite)             coverage report  (fail_under in .coveragerc)
+    slow              ci.yml / test (slow suite)                pytest -m "slow and not network"
     nightly           nightly.yml                               pytest (no marker filter)
 
 Deliberately NOT reproduced
@@ -35,16 +36,34 @@ Deliberately NOT reproduced
   ``auto-update-pr-branches.yml`` (a GitHub-only branch updater) have no local form.
 * Sharding. One machine runs the whole offline suite in one go, so the 4-way shard
   splitter (``scripts/ci_shard.py``) and its duration map were deleted with the workflows.
-* ``npm ci``. The webapp steps assume ``webapp/node_modules`` is installed; if it is not,
-  they fail (loudly) rather than silently skip.
+* ``npm ci``. The webapp steps need ``webapp/node_modules``; without it they are an ERROR
+  (with the command that fixes it) before anything else runs, never a skip.
 
 Fail-closed behaviour
 ---------------------
 A step whose tool is missing, whose command cannot start, or that exceeds its timeout is
 an ERROR/TIMEOUT, never a skip. The only legitimate skips are shown with their reason:
-``--skip``/``--no-coverage`` (you asked), an unmet dependency (``coverage`` after a failed
-``offline``), and the path-gated ML-leakage steps when git says nothing watched changed
-(and when git cannot say, they RUN).
+``--skip``/``--no-coverage`` (you asked), an unmet dependency (``coverage`` when ``offline``
+did not pass in THIS run: a ``.coverage`` file left by an earlier run is not evidence), and
+the path-gated ML-leakage steps when git says nothing watched changed (and when git cannot
+say, they RUN).
+
+One suite at a time, machine-wide
+---------------------------------
+The pytest suites (``offline``, ``slow``, ``nightly``) take an exclusive lock
+(``<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock``, an ``fcntl`` lock the OS releases if the
+holder dies) before they start, and hold it until the run ends. Two suites at once on the
+16 GB Mac swapped or got workers killed; sessions used to queue with ``while pgrep ...;
+sleep`` loops, which race. Now a second run simply waits (printing who holds the lock) or,
+with ``--no-wait``, reports ERROR at once. The seconds-long steps run before the lock.
+
+Worker count
+------------
+``--workers auto`` (default) picks the xdist worker count AFTER the lock is held, from free
+memory (``PER_WORKER_GIB`` per worker, measured 0.35-1.0 GB RSS) and cores (one left free),
+capped at ``MAX_AUTO_WORKERS``. ``-n auto`` used one worker per core whatever the memory,
+which is why sessions pinned ``PYTEST_XDIST_AUTO_NUM_WORKERS=3``; with the lock guaranteeing
+one suite at a time, a quiet machine can use more. ``--workers N`` pins it.
 
 Thread cap for parallel steps
 -----------------------------
@@ -53,6 +72,12 @@ The ``offline``, ``slow`` and ``nightly`` steps fan out across pytest-xdist work
 core in every worker, oversubscribes the CPUs, and its training calls stall or crash workers. This
 was reproduced on a clean ``origin/main`` and is why a plain ``-n auto`` run could not finish on a
 4-core machine. It changes thread counts only, not which tests run.
+
+Each step runs in its own process group; a timeout or Ctrl-C terminates the whole group, so no
+xdist or vitest worker outlives its step (they used to, holding memory for the next run).
+
+The summary names the commit, tree and interpreter that were tested, so a pasted table can be
+matched to the code it covers.
 
 Exit codes: 0 every selected step passed or was legitimately skipped; 1 at least one
 step failed, errored or timed out; 2 bad usage.
@@ -63,19 +88,23 @@ Examples::
     python scripts/local_ci.py --profile quick           # everything except the long suites
     python scripts/local_ci.py --only lint,ml-audit      # just those steps
     python scripts/local_ci.py --no-coverage --fail-fast # the full set, without coverage
+    python scripts/local_ci.py --workers 4 --no-wait     # pin workers; don't queue behind another run
     make local-ci ARGS="--profile quick"
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import fnmatch
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional, Sequence, TextIO
 
@@ -105,6 +134,10 @@ ML_WATCHED_PATHS = (
 # fails bandit on code that is not this tree (2026-11-15: all 65 findings came from five finished
 # agent worktrees, none from the repo itself).
 BANDIT_EXCLUDES = "./tests,./webapp,./.venv,./node_modules,./legacy,./.claude/worktrees"
+# Pinned so a new upstream release (new rules, new advisories format) can't turn an unchanged tree
+# red. Bump deliberately.
+BANDIT_PIN = "bandit@1.9.4"
+PIP_AUDIT_PIN = "pip-audit@2.10.1"
 # pytest-xdist runs one worker per core (`-n auto`). LightGBM, with no thread count set, starts one
 # OpenMP thread per core IN EACH WORKER, so N workers on N cores run N*N threads. On a 4-core
 # container that made LightGBM training stall for the full per-test timeout or crash the worker
@@ -112,6 +145,14 @@ BANDIT_EXCLUDES = "./tests,./webapp,./.venv,./node_modules,./legacy,./.claude/wo
 # origin/main too; with this cap they pass in 7 seconds; serial: 10 seconds). OMP_THREAD_LIMIT is
 # a hard cap that LightGBM's own num_threads cannot override. Only the xdist steps get it.
 XDIST_ENV = ("OMP_THREAD_LIMIT=1",)
+
+# Placeholder for the xdist worker count, filled in at run time once the suite lock is held.
+WORKERS_TOKEN = "{workers}"
+# Measured 2026-11-23 on the 16 GB Mac: xdist workers sit at 0.35-1.0 GB RSS during the suites.
+PER_WORKER_GIB = 1.25
+MAX_AUTO_WORKERS = 8
+
+WEBAPP_NODE_MODULES = "webapp/node_modules"
 
 ML_LOOKAHEAD_TESTS = (
     "tests/test_lgbm_no_leakage.py",
@@ -128,10 +169,13 @@ class Step:
     timeout: int  # seconds; the step is killed and reported TIMEOUT after this
     mirrors: str  # which old workflow job this reproduces
     profiles: tuple[str, ...]
-    needs: tuple[str, ...] = ()  # step ids that must PASS first, when they are selected
+    needs: tuple[str, ...] = ()  # step ids that must PASS earlier in this same run
     only_if_paths: tuple[str, ...] = ()  # run only if a changed file matches; empty = always
     skip_reason: str = ""  # non-empty = reported SKIPPED with this reason
     env: tuple[str, ...] = ()  # "KEY=VALUE" settings, applied by running the command under `env`
+    heavy: bool = False  # a full pytest suite: runs only while holding the machine-wide lock
+    requires: tuple[tuple[str, str], ...] = ()  # (repo-relative path, how to create it)
+    preflight_error: str = ""  # non-empty = reported ERROR with this reason, never run
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -154,42 +198,30 @@ ChangedFiles = Callable[[str], Optional[list[str]]]
 
 
 def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step]:
-    """The step table. Pure: no I/O, so tests can pin it."""
+    """The step table, in run order. Pure: no I/O, so tests can pin it."""
     offline = [
         python, "-m", "pytest", "-m", "not network and not slow", "-q", "--tb=short",
-        "-n", "auto", "--dist", "loadgroup", "--timeout=180", "--timeout-method=thread",
+        "-n", WORKERS_TOKEN, "--dist", "loadgroup", "--timeout=180", "--timeout-method=thread",
     ]
     if coverage:
         offline += ["--cov", "--cov-report=", "--cov-fail-under=0"]
+    webapp = ((WEBAPP_NODE_MODULES, "npm ci --prefix webapp"),)
     return [
         Step("lint", "ruff genuine-bug rules",
              (python, "-m", "ruff", "check", ".", "--select=F821,F822,F823,E9"),
              300, "ci.yml / test shard 1 / Lint (ruff)", ("pr", "quick")),
-        Step("offline", "offline test suite (not network, not slow)",
-             tuple(offline), 7200, "ci.yml / test shards 1-4", ("pr",), env=XDIST_ENV),
-        Step("coverage", "coverage floor (fail_under in .coveragerc)",
-             (python, "-m", "coverage", "report", "--skip-covered"),
-             600, "ci.yml / test (offline suite)", ("pr",), needs=("offline",),
-             skip_reason="" if coverage else "--no-coverage given"),
-        Step("slow", "slow-marked test suite",
-             (python, "-m", "pytest", "-m", "slow and not network", "-q", "--tb=short",
-              "-n", "auto", "--timeout=600", "--timeout-method=thread"),
-             3600, "ci.yml / test (slow suite)", ("pr",), env=XDIST_ENV),
         Step("webapp-typecheck", "webapp typecheck",
              ("npm", "--prefix", "webapp", "run", "typecheck"),
-             600, "ci.yml / webapp (Pilots PWA)", ("pr", "quick")),
+             600, "ci.yml / webapp (Pilots PWA)", ("pr", "quick"), requires=webapp),
         Step("webapp-test", "webapp unit tests (Vitest)",
              ("npm", "--prefix", "webapp", "run", "test"),
-             900, "ci.yml / webapp (Pilots PWA)", ("pr", "quick")),
+             900, "ci.yml / webapp (Pilots PWA)", ("pr", "quick"), requires=webapp),
         Step("webapp-build", "webapp production build",
              ("npm", "--prefix", "webapp", "run", "build"),
-             900, "ci.yml / webapp (Pilots PWA)", ("pr", "quick")),
+             900, "ci.yml / webapp (Pilots PWA)", ("pr", "quick"), requires=webapp),
         Step("bandit", "bandit SAST (medium+ severity, medium+ confidence)",
-             ("uvx", "bandit", "-r", ".", "-x", BANDIT_EXCLUDES, "-ll", "-ii"),
+             ("uvx", BANDIT_PIN, "-r", ".", "-x", BANDIT_EXCLUDES, "-ll", "-ii"),
              900, "ci.yml / bandit (SAST)", ("pr", "quick")),
-        Step("pip-audit", "dependency vulnerability audit of this environment",
-             ("uvx", "pip-audit", "--desc", "--path", site_packages),
-             900, "ci.yml / security (pip-audit); needs network", ("pr",)),
         Step("ml-audit", "ML data-leakage codebase auditor",
              (python, "scripts/auditor/stockpy_codebase_auditor.py", "--root", ".",
               "--fail-on", "HIGH"),
@@ -197,11 +229,26 @@ def build_steps(*, python: str, coverage: bool, site_packages: str) -> list[Step
         Step("ml-lookahead", "ML lookahead/leakage tests",
              (python, "-m", "pytest", *ML_LOOKAHEAD_TESTS, "-q"),
              1800, "ml_leakage_audit.yml", ("pr", "quick"), only_if_paths=ML_WATCHED_PATHS),
-        Step("nightly", "full suite, no marker filter (network + slow)",
-             (python, "-m", "pytest", "-q", "--tb=short", "-n", "auto", "--timeout=600",
+        Step("pip-audit", "dependency vulnerability audit of this environment",
+             ("uvx", PIP_AUDIT_PIN, "--desc", "--path", site_packages),
+             900, "ci.yml / security (pip-audit); needs network", ("pr",)),
+        Step("offline", "offline test suite (not network, not slow)",
+             tuple(offline), 7200, "ci.yml / test shards 1-4", ("pr",), env=XDIST_ENV,
+             heavy=True),
+        Step("coverage", "coverage floor (fail_under in .coveragerc)",
+             (python, "-m", "coverage", "report", "--skip-covered"),
+             600, "ci.yml / test (offline suite)", ("pr",), needs=("offline",),
+             skip_reason="" if coverage else "--no-coverage given"),
+        Step("slow", "slow-marked test suite",
+             (python, "-m", "pytest", "-m", "slow and not network", "-q", "--tb=short",
+              "-n", WORKERS_TOKEN, "--dist", "loadgroup", "--timeout=600",
               "--timeout-method=thread"),
+             3600, "ci.yml / test (slow suite)", ("pr",), env=XDIST_ENV, heavy=True),
+        Step("nightly", "full suite, no marker filter (network + slow)",
+             (python, "-m", "pytest", "-q", "--tb=short", "-n", WORKERS_TOKEN,
+              "--dist", "loadgroup", "--timeout=600", "--timeout-method=thread"),
              10800, "nightly.yml (hits live upstreams; a red run can be upstream flake)",
-             ("nightly",), env=XDIST_ENV),
+             ("nightly",), env=XDIST_ENV, heavy=True),
     ]
 
 
@@ -223,14 +270,149 @@ def select_steps(steps: Sequence[Step], *, profile: str, only: Sequence[str],
     return [s for s in chosen if s.id not in skip]
 
 
+# --------------------------------------------------------------------------- workers
+
+
+def auto_workers(*, cpus: int, available_bytes: float) -> int:
+    """xdist workers for the free memory and cores: >= 1, one core left free, capped."""
+    by_memory = int(available_bytes // (PER_WORKER_GIB * 2**30))
+    return max(1, min(cpus - 1, by_memory, MAX_AUTO_WORKERS))
+
+
+def measure_workers() -> tuple[str, str]:
+    """(worker count for ``-n``, how it was chosen). Falls back to xdist's own ``auto``."""
+    try:
+        import psutil
+    except ImportError:
+        return "auto", "psutil not installed; xdist's own -n auto"
+    cpus = psutil.cpu_count(logical=True) or os.cpu_count() or 2
+    available = psutil.virtual_memory().available
+    n = auto_workers(cpus=cpus, available_bytes=available)
+    return str(n), (f"auto: {available / 2**30:.1f} GiB free / {PER_WORKER_GIB} GiB per worker, "
+                    f"{cpus} cpus, cap {MAX_AUTO_WORKERS}")
+
+
+def venv_problem(prefix: str, base_prefix: str) -> str:
+    """Why this interpreter is not a project ``.venv`` (empty if it is). pip-audit audits the
+    running interpreter's site-packages, so outside a ``.venv`` it would audit the wrong packages
+    (e.g. Homebrew's) and still PASS. A worktree using the main checkout's ``.venv`` is fine."""
+    if os.path.realpath(prefix) == os.path.realpath(base_prefix):
+        return f"not running in a virtualenv ({prefix}); run ./setup.sh so pip-audit audits .venv"
+    if Path(prefix).name != ".venv":
+        return f"interpreter prefix {prefix} is not a project .venv; run ./setup.sh"
+    return ""
+
+
+def _parse_workers(value: str) -> str:
+    if value == "auto":
+        return value
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--workers takes 'auto' or a positive integer") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError("--workers takes 'auto' or a positive integer")
+    return str(n)
+
+
+# --------------------------------------------------------------------------- suite lock
+
+
+class SuiteLock:
+    """Exclusive, machine-wide lock around the pytest suites (``fcntl.flock``).
+
+    The OS drops a flock when its holder exits or dies, so a crashed run never leaves a stale
+    lock. The holder writes a one-line description into the file for whoever waits."""
+
+    def __init__(self, path: Path, *, wait: bool, out: TextIO, poll_seconds: float = 5.0,
+                 notify_seconds: float = 60.0, describe: str = ""):
+        self.path = path
+        self.wait = wait
+        self.out = out
+        self.poll_seconds = poll_seconds
+        self.notify_seconds = notify_seconds
+        self.describe = describe
+        self._fd: Optional[int] = None
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def _holder(self) -> str:
+        try:
+            return self.path.read_text(encoding="utf-8").strip() or "unknown holder"
+        except OSError:
+            return "unknown holder"
+
+    def acquire(self) -> Optional[str]:
+        """None once held; otherwise why not (only with wait=False, or an I/O error)."""
+        import fcntl
+
+        if self._fd is not None:
+            return None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as exc:
+            return f"could not open the suite lock {self.path}: {exc}"
+        started = time.monotonic()
+        last_note = -self.notify_seconds
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not self.wait:
+                        holder = self._holder()
+                        os.close(fd)
+                        return f"another local-ci suite holds {self.path} ({holder}); --no-wait given"
+                    waited = time.monotonic() - started
+                    if waited - last_note >= self.notify_seconds:
+                        print(f"   waiting for the suite lock ({self._holder()}); "
+                              f"waited {waited / 60:.0f} min", file=self.out, flush=True)
+                        last_note = waited
+                    time.sleep(self.poll_seconds)
+            os.ftruncate(fd, 0)
+            os.write(fd, (f"pid {os.getpid()}, {self.describe or REPO_ROOT}, since "
+                          f"{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n").encode())
+        except BaseException:  # Ctrl-C while waiting: don't leak the descriptor (or the lock)
+            os.close(fd)
+            raise
+        self._fd = fd
+        return None
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        import fcntl
+
+        try:
+            os.ftruncate(self._fd, 0)
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self._fd)
+            self._fd = None
+
+
+def default_lock_path() -> Path:
+    """``<LOCAL_DATA_ROOT>/locks/local_ci_suite.lock``: shared by every worktree on the machine."""
+    from settings import settings
+
+    return Path(settings.LOCAL_DATA_ROOT).expanduser() / "locks" / "local_ci_suite.lock"
+
+
 # --------------------------------------------------------------------------- environment
 
 
 def changed_files(base: str, *, timeout: int = 60) -> Optional[list[str]]:
-    """Paths changed vs ``base`` (committed, uncommitted and untracked), or None if git can't say."""
+    """Paths changed vs ``base`` (committed, uncommitted and untracked), or None if git can't say.
+
+    ``--no-renames``: with rename detection git lists only a moved file's new path, so moving a
+    file out of a watched directory would skip the ML gates."""
     commands = (
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
-        ["git", "diff", "--name-only", "HEAD"],
+        ["git", "diff", "--name-only", "--no-renames", f"{base}...HEAD"],
+        ["git", "diff", "--name-only", "--no-renames", "HEAD"],
         ["git", "ls-files", "--others", "--exclude-standard"],
     )
     paths: set[str] = set()
@@ -246,9 +428,61 @@ def changed_files(base: str, *, timeout: int = 60) -> Optional[list[str]]:
     return sorted(paths)
 
 
+def describe_checkout(*, timeout: int = 30) -> str:
+    """What is being tested: HEAD, its tree, whether the worktree differs, and the interpreter."""
+    def git(*args: str) -> Optional[str]:
+        try:
+            proc = subprocess.run(["git", *args], cwd=str(REPO_ROOT), capture_output=True,
+                                  text=True, timeout=timeout, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    head = git("rev-parse", "--short=12", "HEAD")
+    tree = git("rev-parse", "--short=12", "HEAD^{tree}")
+    status = git("status", "--porcelain")
+    if status is None:
+        state = "worktree state unknown"
+    elif status:
+        state = f"DIRTY worktree ({len(status.splitlines())} changed/untracked paths not in HEAD)"
+    else:
+        state = "clean worktree"
+    return (f"HEAD {head or 'unknown'} (tree {tree or 'unknown'}), {state}; "
+            f"python {sys.executable} (prefix {sys.prefix})")
+
+
+def _kill_group(proc: subprocess.Popen, grace_seconds: float = 10.0) -> None:
+    """SIGTERM the step's whole process group, then SIGKILL whatever is left."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            proc.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            continue
+        if sig == signal.SIGTERM:
+            # The leader exited; its workers may not have. Make sure the group is gone.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            return
+
+
 def default_runner(cmd: Sequence[str], timeout: int, cwd: Path) -> int:
-    """Run ``cmd`` with inherited stdio so progress is visible; return its exit code."""
-    return subprocess.run(list(cmd), cwd=str(cwd), timeout=timeout, check=False).returncode
+    """Run ``cmd`` with inherited stdio so progress is visible; return its exit code.
+
+    The step gets its own process group (``start_new_session``) so a timeout or Ctrl-C can stop
+    the whole tree: ``subprocess.run(timeout=)`` would kill only pytest/npm and leave their
+    xdist/vitest workers running."""
+    proc = subprocess.Popen(list(cmd), cwd=str(cwd), start_new_session=True)
+    try:
+        return proc.wait(timeout=timeout)
+    except BaseException:  # TimeoutExpired, KeyboardInterrupt
+        _kill_group(proc)
+        raise
 
 
 # --------------------------------------------------------------------------- execution
@@ -259,11 +493,14 @@ def _matches_any(paths: Sequence[str], patterns: Sequence[str]) -> bool:
 
 
 def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, base: str,
-              all_paths: bool, fail_fast: bool, out: TextIO) -> list[Result]:
+              all_paths: bool, fail_fast: bool, out: TextIO,
+              lock: Optional[SuiteLock] = None,
+              workers: Callable[[], tuple[str, str]] = lambda: ("auto", "xdist's own -n auto"),
+              root: Path = REPO_ROOT) -> list[Result]:
     results: list[Result] = []
     by_id: dict[str, Result] = {}
-    selected_ids = {s.id for s in steps}
     changed_cache: dict[str, Optional[list[str]]] = {}
+    resolved_workers: list[str] = []
     stop = False
 
     def record(res: Result) -> None:
@@ -281,9 +518,12 @@ def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, b
         if step.skip_reason:
             record(Result(step.id, SKIPPED, 0.0, step.skip_reason))
             continue
-        unmet = [n for n in step.needs if n in selected_ids and by_id.get(n, Result(n, SKIPPED, 0.0)).status != PASS]
+        # A dependency must PASS earlier in this same run. Not selected counts as unmet: e.g. a
+        # .coverage file left by an earlier run (maybe another branch) is not evidence.
+        unmet = [n for n in step.needs if by_id.get(n) is None or by_id[n].status != PASS]
         if unmet:
-            record(Result(step.id, SKIPPED, 0.0, f"needs {', '.join(unmet)} to pass first"))
+            why = [f"{n} to pass first" if n in by_id else f"{n} in this run" for n in unmet]
+            record(Result(step.id, SKIPPED, 0.0, f"needs {', '.join(why)}"))
             continue
         note = ""
         if step.only_if_paths and not all_paths:
@@ -297,18 +537,44 @@ def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, b
                 continue
         if note:
             print(f"   note: {note}", file=out, flush=True)
-        print(f"   $ {' '.join(step.argv)}", file=out, flush=True)
-        started = time.monotonic()
-        missing = next((exe for exe in {step.argv[0], step.cmd[0]} if shutil.which(exe) is None), None)
+        missing = next((exe for exe in (step.argv[0], step.cmd[0]) if shutil.which(exe) is None), None)
         if missing is not None:
             record(Result(step.id, ERROR, 0.0, f"executable not found: {missing}"))
+        elif step.preflight_error:
+            record(Result(step.id, ERROR, 0.0, step.preflight_error))
+        elif (absent := next(((p, fix) for p, fix in step.requires if not (root / p).exists()), None)):
+            record(Result(step.id, ERROR, 0.0, f"{absent[0]} is missing; run `{absent[1]}`"))
         else:
+            if step.heavy and lock is not None and not lock.held:
+                try:
+                    why = lock.acquire()
+                except KeyboardInterrupt:
+                    why = "interrupted while waiting for the suite lock"
+                    fail_fast = True
+                if why is not None:
+                    record(Result(step.id, ERROR, 0.0, why))
+                    if fail_fast:
+                        stop = True
+                    continue
+            argv = step.argv
+            if WORKERS_TOKEN in argv:
+                if not resolved_workers:
+                    count, how = workers()
+                    resolved_workers.append(count)
+                    print(f"   workers: {count} ({how})", file=out, flush=True)
+                argv = tuple(resolved_workers[0] if a == WORKERS_TOKEN else a for a in argv)
+            print(f"   $ {' '.join(argv)}", file=out, flush=True)
+            started = time.monotonic()
             try:
-                code = runner(step.argv, step.timeout, REPO_ROOT)
+                code = runner(argv, step.timeout, root)
             except subprocess.TimeoutExpired:
                 record(Result(step.id, TIMEOUT, time.monotonic() - started, f"exceeded {step.timeout}s"))
             except OSError as exc:
                 record(Result(step.id, ERROR, time.monotonic() - started, f"could not start: {exc}"))
+            except KeyboardInterrupt:
+                record(Result(step.id, ERROR, time.monotonic() - started, "interrupted"))
+                stop = True
+                continue
             else:
                 elapsed = time.monotonic() - started
                 record(Result(step.id, PASS if code == 0 else FAIL, elapsed,
@@ -318,9 +584,11 @@ def run_steps(steps: Sequence[Step], *, runner: Runner, changed: ChangedFiles, b
     return results
 
 
-def print_summary(results: Sequence[Result], out: TextIO) -> None:
+def print_summary(results: Sequence[Result], out: TextIO, tested: str = "") -> None:
     width = max((len(r.id) for r in results), default=4)
     print("== summary", file=out)
+    if tested:
+        print(f"   tested: {tested}", file=out)
     for r in results:
         detail = f"  {r.detail}" if r.detail else ""
         print(f"   {r.id:<{width}}  {r.status:<7} {r.seconds:8.1f}s{detail}", file=out)
@@ -351,12 +619,24 @@ def build_parser() -> argparse.ArgumentParser:
                    help="run the path-gated ML-leakage steps even if no watched file changed")
     p.add_argument("--base", default="origin/main",
                    help="ref to diff against for path-gated steps (default: origin/main)")
+    p.add_argument("--workers", type=_parse_workers, default="auto",
+                   help="xdist workers for the pytest suites: auto (default; sized from free memory "
+                        "and cores once the suite lock is held) or a number")
+    p.add_argument("--no-wait", action="store_true",
+                   help="if another local-ci suite holds the machine-wide lock, report ERROR "
+                        "instead of waiting for it")
     return p
 
 
 def main(argv: Optional[Sequence[str]] = None, *, runner: Runner = default_runner,
-         changed: ChangedFiles = changed_files, out: Optional[TextIO] = None) -> int:
+         changed: ChangedFiles = changed_files, out: Optional[TextIO] = None,
+         lock_path: Optional[Path] = None,
+         measure: Callable[[], tuple[str, str]] = measure_workers,
+         describe: Callable[[], str] = describe_checkout,
+         root: Optional[Path] = None) -> int:
+    """``lock_path=None`` runs without the suite lock (tests); ``_entrypoint`` passes the real one."""
     out = out or sys.stdout
+    root = root or REPO_ROOT
     parser = build_parser()
     args = parser.parse_args(argv)
     steps = build_steps(python=sys.executable, coverage=not args.no_coverage,
@@ -368,18 +648,33 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Runner = default_runne
         parser.error(str(exc))  # exits 2
     if not selected:
         parser.error("no steps selected")
+    if (problem := venv_problem(sys.prefix, sys.base_prefix)):
+        selected = [replace(s, preflight_error=problem) if s.id == "pip-audit" else s
+                    for s in selected]
 
     if args.list or args.dry_run:
         for s in selected if args.dry_run else steps:
             gate = f"  [only if changed: {', '.join(s.only_if_paths)}]" if s.only_if_paths else ""
             needs = f"  [needs: {', '.join(s.needs)}]" if s.needs else ""
+            lock = "  [suite lock]" if s.heavy else ""
             print(f"{s.id:<17} profiles={','.join(s.profiles):<9} timeout={s.timeout:>5}s  "
-                  f"{s.mirrors}{needs}{gate}\n{'':<17} $ {' '.join(s.argv)}", file=out)
+                  f"{s.mirrors}{needs}{gate}{lock}\n{'':<17} $ {' '.join(s.argv)}", file=out)
+        print(f"\n{WORKERS_TOKEN} = --workers ({args.workers}); auto is sized from free memory "
+              "and cores when the suite lock is taken", file=out)
         return 0
 
-    results = run_steps(selected, runner=runner, changed=changed, base=args.base,
-                        all_paths=args.all_paths, fail_fast=args.fail_fast, out=out)
-    print_summary(results, out)
+    tested = describe()
+    workers = (lambda: (args.workers, "--workers")) if args.workers != "auto" else measure
+    lock = (SuiteLock(lock_path, wait=not args.no_wait, out=out, describe=tested)
+            if lock_path is not None else None)
+    try:
+        results = run_steps(selected, runner=runner, changed=changed, base=args.base,
+                            all_paths=args.all_paths, fail_fast=args.fail_fast, out=out,
+                            lock=lock, workers=workers, root=root)
+    finally:
+        if lock is not None:
+            lock.release()
+    print_summary(results, out, tested=tested)
     return 1 if any(r.status in BAD_STATUSES for r in results) else 0
 
 
@@ -390,7 +685,7 @@ def _entrypoint() -> int:
     from scripts._bootstrap import bootstrap
 
     bootstrap()
-    return main()
+    return main(lock_path=default_lock_path())
 
 
 if __name__ == "__main__":
