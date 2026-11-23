@@ -3687,6 +3687,30 @@ It read the per-variant numbers from `paper_rules_diagnostics` inside
 `paper_rules_family_paper_rules_diagnostics.json`, so the owner always FAILed with "diagnostics
 missing". It now reads the side report and requires its `replay_span` to equal the summary's
 `start_date`..`end_date` (same run), failing closed otherwise. The verdict for the live variant is
-unchanged: V3X FAILs on its own (Sharpe 0.326, DSR 0.919, 2026-11-21 Mac run), and
+unchanged: V3X FAILs on its own (2026-11-21 Mac run; see the next entry for which numbers the owner judges), and
 `RISK_GATE_VALIDATION_OWNER_ENABLED` stays off. Details:
 `docs/known_issues/validation_gate_wrong_population_2026_11.md`.
+
+## 2026-11-23 — V3X: two different numbers, not a decline (docs correction only)
+
+On 2026-11-23 the Mac preflight, after that morning's re-run, printed V3X at Sharpe 0.134 and
+DSR(15 trials) 0.132. The docs quoted V3X at "Sharpe 0.326, DSR 0.919", which made it look as
+though V3X had collapsed since 2026-11-21. It hadn't. Those are two different measurements:
+
+| Number | Where it comes from | Sharpe | DSR trials | 2026-11-21 | 2026-11-23 |
+|---|---|---|---|---|---|
+| Harness entry `paper_rules_v3x_caps_stop_runup` | `_validation_summary.json` | CPCV | 1 | 0.326 / DSR 0.919 | not quoted here |
+| What the validation owner (preflight) judges | `_paper_rules_diagnostics.json`: `variants.V3X.headline.full.sharpe`, `selection_and_dsr.per_variant.V3X.dsr_family_trials` | full-sample replay | 15 (effective) | Sharpe 0.107 (DSR(15) not recorded) | Sharpe 0.134 / DSR 0.132 |
+
+Like for like, the full-sample Sharpe went from 0.107 to 0.134. DSR deflated for 15 trials sits far
+below a one-trial DSR on the same returns, because the bar becomes the best of 15 random tries
+rather than zero.
+
+- **Not established:** whether the 2026-11-23 re-run still had the HMM credit/inflation/vol-term
+  features on (the reason V3X sat mostly flat before 2024-04 in the 2026-11-21 run). Its exposure
+  and entry counts were not read here.
+- **Verdict unchanged:** FAIL. No threshold, trial count or flag changed.
+  `RISK_GATE_VALIDATION_OWNER_ENABLED` stays off.
+- **Corrected:** `docs/RUNBOOK.md` (validation owner), `docs/signals/regime_multiplier.md`,
+  `docs/known_issues/validation_gate_wrong_population_2026_11.md` and its `README.md` row, and
+  `.claude/validation_owner_diagnostics_side_report_walkthrough.md`.

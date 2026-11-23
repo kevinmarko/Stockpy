@@ -117,7 +117,7 @@ agreement input:
 | V1 | `paper_rules_v1_hmm_calibrated` | calibrated measure, (T, k) chosen on pre-2025 calibration |
 | V2 | `paper_rules_v2_caps` | V1 + 3 entries/day + 2 positions/sector |
 | V3 | `paper_rules_v3_caps_stop` | V2 + 2.5 x ATR14 stop, 5-day cooldown |
-| V3X | `paper_rules_v3x_caps_stop_runup` | V3 + the same 0.10 run-up filter: **the live defaults since #1249** (added 2026-11-21, after every published result; **replayed 2026-11-21: FAIL** — Sharpe 0.326, DSR 0.919; see Results) |
+| V3X | `paper_rules_v3x_caps_stop_runup` | V3 + the same 0.10 run-up filter: **the live defaults since #1249** (added 2026-11-21, after every published result; **replayed 2026-11-21: FAIL**. Harness entry Sharpe 0.326, 1-trial DSR 0.919. Full-sample replay Sharpe 0.107. Preflight judges the full-sample Sharpe and the 15-trial DSR. See Results.) |
 | V3R | `paper_rules_v3r_raw_caps_stop` | V0 (raw HMM) + the same caps and stop: PR B's controls without the calibration flag |
 | V0X | `paper_rules_v0x_hmm_raw_runup` | V0 + skip a BUY whose 20-day run-up is above 0.10 (added 2026-11-20, after the 7-variant result) |
 | V3RX | `paper_rules_v3rx_raw_caps_stop_runup` | V3R + the same run-up filter (added 2026-11-20, after the 7-variant result) |
@@ -358,7 +358,12 @@ Stress windows (total return / max drawdown, all covered): V0X 2018Q4 -8.8% / 10
 
 **V3X result (2026-11-21 Mac run, honest FAIL).** `paper_rules_v3x_caps_stop_runup` harness entry:
 Sharpe 0.326 (< 0.50), PBO 0.000, DSR 0.919 (< 0.95), MaxDD 2.1%, coverage 101/101, `deployable=False`
-(single-variant entry, one trial; skew -2.96, kurtosis 106). The 10-trial `paper_rules_family` still
+(single-variant entry, one trial; skew -2.96, kurtosis 106). These are the harness's CPCV figures.
+They are **not** what preflight's validation owner judges. The owner reads the diagnostics side
+report: V3X's full-sample Sharpe (0.107 on this run) and its DSR deflated for the family's 15
+effective trials. On the 2026-11-23 re-run, preflight printed Sharpe 0.134 and DSR(15) 0.132 for
+those. Comparing 0.919 with 0.132 compares a one-trial DSR with a 15-trial one, not two runs of the
+same metric. The 10-trial `paper_rules_family` still
 passes but with less margin: Sharpe 0.787, PBO 0.133, DSR 0.970, MaxDD 16.8% (was 0.858 / 0.111 /
 0.9996 / 11.0% at nine trials; superseded). The shipped live configuration is therefore **not
 validated**, and nothing was re-tuned to change that.

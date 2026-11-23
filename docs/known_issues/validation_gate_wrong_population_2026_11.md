@@ -87,8 +87,11 @@ and the full 2005+ history, so it was not run in the cloud: until the operator's
 step. After the re-run it reports V3X's own verdict (and `live calibration differs` if the
 pre-2025 calibration picked a cell other than the shipped T/k/w). The flag stays off until then.
 
-**Re-run done (2026-11-21, Mac): V3X FAILS** — Sharpe 0.326 (< 0.50), DSR 0.919 (< 0.95), PBO 0.000,
-MaxDD 2.1%. No `live calibration differs` warning. The live configuration is not validated, so the
+**Re-run done (2026-11-21, Mac): V3X FAILS.** Single-variant harness entry: CPCV Sharpe 0.326
+(< 0.50), one-trial DSR 0.919 (< 0.95), PBO 0.000, MaxDD 2.1%. Preflight's owner judges different
+numbers from the diagnostics side report: the full-sample Sharpe (0.107 on this run) and the DSR
+deflated for 15 effective trials. On the 2026-11-23 re-run, preflight printed Sharpe 0.134 and
+DSR(15) 0.132. The two sets don't compare. No `live calibration differs` warning. The live configuration is not validated, so the
 flag stays off. Details: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
 **Follow-up bug (2026-11-23): the owner looked for the diagnostics in the wrong file.**
