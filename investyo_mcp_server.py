@@ -1921,28 +1921,44 @@ def execute_paper_trade(
     side: str,
     price: float,
     shares: float,
-    strategy: str | None = None,
+    strategy: str | None = "Manual Trade",
     notes: str | None = None,
     conviction: float | None = None,
 ) -> str:
     """
     Submits a simulated paper trade (records a new open trade) or closes an open trade in the TransactionsStore.
 
+    These rows are discretionary and NEVER count as model evidence: production
+    Kelly sizing, the scoring Edge Ratio and the ML paper_* features read only
+    allowlisted model strategies (settings.MODEL_TRADE_STRATEGIES,
+    execution/model_trade_policy.py). So the tool refuses a model strategy id
+    (e.g. 'main_pipeline') -- a caller-supplied price must never become model
+    evidence -- and 'close' only closes a non-model open trade.
+
     Args:
         symbol: The stock ticker (e.g. AAPL).
         side: The trade direction: 'buy'/'long' to open a long position, 'sell'/'short' to open a short position, or 'close' to close the position.
         price: Execution price for entry or exit.
         shares: Number of shares.
-        strategy: Optional strategy identifier (e.g. 'RSI2').
+        strategy: Strategy label; defaults to 'Manual Trade'. A model strategy id is refused.
         notes: Optional custom notes.
         conviction: Optional signal conviction level [0, 1].
     """
     from datetime import datetime
 
+    from execution.model_trade_policy import is_model_strategy
     from transactions_store import TransactionsStore
 
     symbol_upper = symbol.upper().strip()
     side_lower = side.lower().strip()
+    strategy = (str(strategy).strip() if strategy is not None else "") or "Manual Trade"
+    if is_model_strategy(strategy):
+        return (
+            f"Refused paper trade: strategy {strategy!r} is a model strategy "
+            "(MODEL_TRADE_STRATEGIES). Trades recorded by this tool are discretionary and "
+            "must never count as model evidence for Kelly sizing, the Edge Ratio or the ML "
+            "features. Use a non-model label such as 'Manual Trade'."
+        )
 
     # The trades ledger feeds production Kelly sizing: a 0/NaN/inf price
     # would poison its payoff ratio, so refuse it before touching the store.
@@ -1981,6 +1997,14 @@ def execute_paper_trade(
                 )
 
             symbol_trades = df[df["symbol"] == symbol_upper]
+            if "strategy" in symbol_trades.columns:
+                # Never close a model trade at a caller-supplied price.
+                symbol_trades = symbol_trades[~symbol_trades["strategy"].map(is_model_strategy)]
+                if symbol_trades.empty:
+                    return (
+                        f"Refused to close: the only open trades for {symbol_upper} belong to a "
+                        "model strategy; this tool never closes model trades."
+                    )
             trade_id = int(symbol_trades.iloc[-1]["trade_id"])
 
             store.close_trade(

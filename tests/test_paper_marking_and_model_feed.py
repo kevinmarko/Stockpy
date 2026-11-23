@@ -197,13 +197,86 @@ def _closed(store):
 def test_bridge_is_on_by_default_and_feeds_signal_equity_trades(tmp_path):
     db_url = f"sqlite:///{tmp_path / 'feed.db'}"
     store = PaperAccountStore(db_url=db_url)
-    store.apply_fill("b", "MSFT", "buy", 5.0, 400.0, strategy_id="momentum-pilot")
-    store.apply_fill("s", "MSFT", "sell", 5.0, 420.0, strategy_id="momentum-pilot")
+    store.apply_fill("b", "MSFT", "buy", 5.0, 400.0, strategy_id="main_pipeline")
+    store.apply_fill("s", "MSFT", "sell", 5.0, 420.0, strategy_id="main_pipeline")
 
     df = _bridged_rows(db_url)
     assert len(df) == 1
-    assert df.iloc[0]["strategy"] == "momentum-pilot"
+    assert df.iloc[0]["strategy"] == "main_pipeline"
     assert _closed(store)[0][2] == "bridged"
+
+
+@pytest.mark.parametrize("strategy_id", ["momentum-pilot", "mcp-agent", "Main Pipeline v2"])
+def test_bridge_allowlist_rejects_a_new_strategy_id(tmp_path, strategy_id):
+    # 2026-11-23: an allowlist, not a denylist -- an id nobody named in
+    # MODEL_TRADE_STRATEGIES is not model evidence and never reaches the ledger.
+    db_url = f"sqlite:///{tmp_path / 'allow.db'}"
+    store = PaperAccountStore(db_url=db_url)
+    store.apply_fill("b", "MSFT", "buy", 5.0, 400.0, strategy_id=strategy_id)
+    store.apply_fill("s", "MSFT", "sell", 5.0, 420.0, strategy_id=strategy_id)
+
+    assert _bridged_rows(db_url).empty
+    [(_, _, status, err)] = _closed(store)
+    assert status == "excluded"
+    assert "MODEL_TRADE_STRATEGIES allowlist" in err
+    assert store.get_bridge_completeness_metrics()["attempted_count"] == 0
+
+
+def test_bridge_allowlist_is_the_setting(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", "momentum-pilot"])
+    db_url = f"sqlite:///{tmp_path / 'allow2.db'}"
+    store = PaperAccountStore(db_url=db_url)
+    store.apply_fill("b", "MSFT", "buy", 5.0, 400.0, strategy_id="Momentum-Pilot")
+    store.apply_fill("s", "MSFT", "sell", 5.0, 420.0, strategy_id="Momentum-Pilot")
+    assert len(_bridged_rows(db_url)) == 1  # case-insensitive
+
+
+def test_bridge_excludes_operator_excluded_trade(tmp_path, monkeypatch):
+    import execution.model_trade_policy as mtp
+
+    db_url = f"sqlite:///{tmp_path / 'ruled.db'}"
+    store = PaperAccountStore(db_url=db_url)
+    store.apply_fill("b", "SPY", "buy", 5.0, 500.0, strategy_id="main_pipeline")
+    with session_scope(store.Session) as s:
+        from data.paper_account_store import PaperPosition
+        entry_ts = s.query(PaperPosition).first().entry_ts
+    # The first closed paper trade in a fresh DB gets trade_id 1.
+    monkeypatch.setattr(mtp, "EXCLUDED_TRADES", {(1, "SPY", entry_ts.isoformat()): "test: ruled out"})
+    store.apply_fill("s", "SPY", "sell", 5.0, 490.0, strategy_id="main_pipeline")
+
+    assert _bridged_rows(db_url).empty
+    [(_, _, status, err)] = _closed(store)
+    assert status == "excluded"
+    assert err == "excluded: operator-excluded trade (test: ruled out)"
+
+
+def test_bridge_excluded_trade_needs_the_paper_trade_id(tmp_path, monkeypatch):
+    # The paper trade_id is known at close time, so a different id with the
+    # same symbol and entry time is NOT ruled out (a reused id guard).
+    import execution.model_trade_policy as mtp
+
+    db_url = f"sqlite:///{tmp_path / 'ruled2.db'}"
+    store = PaperAccountStore(db_url=db_url)
+    store.apply_fill("b", "SPY", "buy", 5.0, 500.0, strategy_id="main_pipeline")
+    with session_scope(store.Session) as s:
+        from data.paper_account_store import PaperPosition
+        entry_ts = s.query(PaperPosition).first().entry_ts
+    monkeypatch.setattr(mtp, "EXCLUDED_TRADES", {(99, "SPY", entry_ts.isoformat()): "test: other id"})
+    store.apply_fill("s", "SPY", "sell", 5.0, 490.0, strategy_id="main_pipeline")
+    assert len(_bridged_rows(db_url)) == 1
+
+
+def test_bridge_excludes_forward_test_sleeve_even_if_allowlisted(tmp_path, monkeypatch):
+    from execution.forward_test_ids import all_sleeves
+
+    sleeve = all_sleeves()[0][0]
+    monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", sleeve])
+    db_url = f"sqlite:///{tmp_path / 'sleeve.db'}"
+    store = PaperAccountStore(db_url=db_url)
+    store.apply_fill("b", "SPY", "buy", 1.0, 500.0, strategy_id=sleeve)
+    store.apply_fill("s", "SPY", "sell", 1.0, 505.0, strategy_id=sleeve)
+    assert _bridged_rows(db_url).empty
+    assert "forward-test sleeve" in _closed(store)[0][3]
 
 
 @pytest.mark.parametrize("strategy_id", ["Manual Trade", "Delta Hedge", "untagged", "manual trade"])
@@ -236,6 +309,9 @@ def test_bridge_excludes_option_contracts(tmp_path):
 
 
 def test_bridge_exclusion_list_is_configurable(tmp_path, monkeypatch):
+    # The deny list still applies on top of the allowlist (backward compat):
+    # an allowlisted id comes through only once the deny list drops it.
+    monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", "Delta Hedge"])
     monkeypatch.setattr(settings, "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES", ["Manual Trade"])
     db_url = f"sqlite:///{tmp_path / 'cfg.db'}"
     store = PaperAccountStore(db_url=db_url)

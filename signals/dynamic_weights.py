@@ -22,6 +22,8 @@ Evidence per module
   matured by ``as_of``; mean IC with a Newey-West standard error (Bartlett lag
   ``h - 1``, the overlap of consecutive h-day returns) and ``n_eff = n_days / h``.
   This ONE function is shared by the live path and the point-in-time replay.
+  A module whose score definition changed (:data:`MODULE_DEFINITION_CUTOVERS`)
+  uses only panel rows dated on/after its cut-over.
 
 Multiplier (:func:`compute_weight_multipliers`, pure)
 -----------------------------------------------------
@@ -78,6 +80,7 @@ __all__ = [
     "MODE_SHADOW",
     "MODE_ON",
     "module_ic_stats",
+    "MODULE_DEFINITION_CUTOVERS",
     "newey_west_t",
     "naive_t",
     "gate_factor",
@@ -125,6 +128,21 @@ PINNED_MODULES: Dict[str, str] = {
     "macro_regime": "pinned: cycle-wide regime score (same for every symbol), so its cross-sectional IC is undefined",
     "regime_multiplier": "pinned: sizing-only module (weight must stay 0)",
 }
+
+#: Module -> ISO date its RAW score definition last changed. The live IC
+#: (:func:`module_ic_stats`) ignores that module's panel rows dated before it,
+#: so one IC window never blends two score definitions (the module reads
+#: ``immature`` until enough post-cut-over days mature -- correct, not a gap).
+#: * edge_garch: its realized Edge Ratio half started scoring on 2026-11-22
+#:   (#1284) and was redefined on 2026-11-23 (model trades only, unmeasurable
+#:   holds skipped, minimum 10 trades, shrinkage toward 1.0). The cut-over is
+#:   2026-11-24, the first session AFTER that change deploys: the score panel
+#:   keeps the first row written per day, so 2026-11-23 rows may predate it.
+#: The point-in-time replay (validation/dynamic_weights_replay.py) does not
+#: read the live panel: it recomputes raw scores from its own replay data, with
+#: edge_garch's ``edge_ratio`` NaN (scripts/refresh_validations.py), so these
+#: cut-overs do not apply there.
+MODULE_DEFINITION_CUTOVERS: Dict[str, str] = {"edge_garch": "2026-11-24"}
 
 STATE_FILENAME = "dynamic_signal_weights_state.json"
 STATE_VERSION = 1
@@ -359,6 +377,7 @@ def module_ic_stats(
     as_of: Any = None,
     min_cross_section: int = MIN_CROSS_SECTION,
     modules: Optional[Iterable[str]] = None,
+    definition_cutovers: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Live IC evidence per module.
 
@@ -382,10 +401,17 @@ def module_ic_stats(
     modules:
         Modules to report (default: every module in ``panel``). A requested
         module with no panel rows is ``unavailable``.
+    definition_cutovers:
+        ``{module: ISO date}`` (default :data:`MODULE_DEFINITION_CUTOVERS`).
+        A listed module's panel rows dated before its cut-over are ignored, so
+        its window never blends two score definitions; its record carries
+        ``"definition_cutover"``. A module whose rows all predate the cut-over
+        reads ``immature`` (n_days 0), not ``unavailable``.
 
     Returns ``{module: {"status", "mean_ic", "t_nw", "se_nw", "t_naive",
     "n_days", "n_eff", "n_matured_days", "n_undefined_days", "horizon_days",
-    "window_days"}}``. ``status``: ``ok`` | ``immature`` (n_eff < 6) |
+    "window_days"}}`` (+ ``"definition_cutover"`` for a cut-over module).
+    ``status``: ``ok`` | ``immature`` (n_eff < 6) |
     ``undefined`` (every matured day undefined -- constant scores or a
     cross-section under 15) | ``unavailable`` (no panel rows). Unmeasured
     numbers are ``None``, never 0.
@@ -402,6 +428,7 @@ def module_ic_stats(
     if as_of is not None and not _raw.empty:
         _raw = _raw.loc[_raw.index <= pd.Timestamp(as_of).normalize()]
     thin_only = (not _raw.empty) and _usable_closes(closes, as_of, min_cross_section).empty
+    cutovers = MODULE_DEFINITION_CUTOVERS if definition_cutovers is None else definition_cutovers
     for module in wanted:
         rec = dict(base)
         sub = panel[panel["module"] == module] if not panel.empty else panel
@@ -409,6 +436,16 @@ def module_ic_stats(
             rec["status"] = "unavailable"
             out[module] = rec
             continue
+        cut = cutovers.get(module)
+        if cut:
+            # The module's score definition changed on ``cut``: earlier rows
+            # measure a different signal and are not evidence about this one.
+            rec["definition_cutover"] = str(cut)
+            days = pd.to_datetime(sub["trading_date"])
+            if days.dt.tz is not None:
+                days = days.dt.tz_localize(None)
+            days = days.dt.normalize()
+            sub = sub[(days >= pd.Timestamp(cut).normalize()).to_numpy()]
         ic, matured = daily_ic_series(
             sub, closes, horizon, as_of=as_of, min_cross_section=min_cross_section,
         )
@@ -664,6 +701,8 @@ def compute_weight_multipliers(
         else:
             m = g
             reasons.append(_ic_reason(status, ic, n_eff))
+        if ic.get("definition_cutover"):
+            reasons.append(f"ic window starts at definition cut-over {ic['definition_cutover']}")
         mature_positive = ic_f is not None and ic_f > 1.0
         if not mature_positive:
             m = min(m, 1.0)  # unknown / immature / negative evidence never upweights
@@ -1099,6 +1138,7 @@ def _compute_state(closes, *, today, now, base, off, prev, panel_loader, gate_lo
                 "t_nw": _round(_finite(i.get("t_nw")), 3), "n_days": i.get("n_days"),
                 "n_eff": _round(_finite(i.get("n_eff")), 2), "horizon_days": horizon,
                 "factor": _round(rec["ic_factor"]),
+                **({"definition_cutover": i["definition_cutover"]} if i.get("definition_cutover") else {}),
             },
         })
     unknown_gate = any((not r["pinned"]) and (r["gate"] or {}).get("verdict") == "unknown" for r in rows)

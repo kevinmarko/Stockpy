@@ -12,16 +12,16 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 335,
+    "live_safe": 340,
     "no_op": 2,
     "restart_required": 77,
-    "total": 414
+    "total": 419
   },
   "dynamic_sites": [
     {
       "expr": "getattr(_rh_settings, _MISSING_ATTR, None)",
       "file": "Gravity AI Review Suite.py",
-      "line": 2684,
+      "line": 2685,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 411,
+  "files_scanned": 412,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -226,8 +226,10 @@
     "EDGAR_FULLTEXT_ENABLED",
     "EDGAR_MAX_CONCURRENCY",
     "EDGAR_USER_AGENT",
+    "EDGE_RATIO_SCALE_TOLERANCE",
     "EDGE_RATIO_SCORING_LOOKBACK_TRADES",
     "EDGE_RATIO_SCORING_MIN_TRADES",
+    "EDGE_RATIO_SCORING_PRIOR_TRADES",
     "EVAL_BROKER_TRADES_ENABLED",
     "EXCURSION_INTRADAY_ENABLED",
     "EXECUTION_PRIORITY_QUEUE_ENABLED",
@@ -337,6 +339,7 @@
     "JULES_REQUEST_TIMEOUT_SECONDS",
     "KELLY_CAP",
     "KELLY_FRACTION",
+    "KELLY_SAMPLE_START_DATE",
     "KILLSWITCH_SAHM_THRESHOLD_AGREED",
     "KILLSWITCH_VIX_THRESHOLD_AGREED",
     "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED",
@@ -365,6 +368,7 @@
     "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS",
     "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS",
     "META_LABELING_ENABLED",
+    "MODEL_TRADE_STRATEGIES",
     "MULTIFACTOR_MICROCAP_THRESHOLD",
     "NEWS_EARNINGS_DAMPEN_DAYS",
     "NEWS_EARNINGS_SUPPRESS_HOURS",
@@ -389,6 +393,7 @@
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
     "PAPER_PIPELINE_MAX_RUNUP_20D",
+    "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",
     "PAPER_PIPELINE_PROBE_WEIGHT",
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
@@ -504,15 +509,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 934,
+    "attr": 937,
     "factory_param": 4,
-    "getattr_const": 345,
+    "getattr_const": 351,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 270,
+    "attr": 271,
     "factory_param": 4,
-    "getattr_const": 193,
+    "getattr_const": 198,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2188,7 +2193,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6681",
+        "site": "investyo_mcp_server.py:6705",
         "via": []
       }
     ],
@@ -2208,7 +2213,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6626",
+        "site": "investyo_mcp_server.py:6650",
         "via": []
       }
     ],
@@ -2248,7 +2253,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "investyo_mcp_server.py:6634",
+        "site": "investyo_mcp_server.py:6658",
         "via": []
       }
     ],

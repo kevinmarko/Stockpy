@@ -819,19 +819,164 @@ def _probe_df(rows: list[dict]) -> pd.DataFrame:
     return _df(full)
 
 
-def _probe_on(monkeypatch, weight=0.01, closed=0):
+def _probe_on(monkeypatch, weight=0.01, closed=0, ledger_ok=True):
     monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_WEIGHT", weight, raising=False)
     import data.paper_account_store as pas
     monkeypatch.setattr(pas.PaperAccountStore, "count_closed_trades", lambda self, sid: closed)
+    # The floor needs a readable Kelly ledger with >= 30 model trades.
+    monkeypatch.setattr(main_orchestrator, "_kelly_ledger_has_model_history", lambda: ledger_ok)
 
 
-def test_probe_off_once_kelly_has_enough_closed_trades(monkeypatch):
+def test_probe_floor_withheld_when_kelly_ledger_evidence_is_missing(monkeypatch):
+    # 2026-11-23 review: an unreadable/empty Kelly ledger also sizes every BUY
+    # to 0. That zero means "sizing could not run" -- the floor must not buy.
     broker = MockBroker(equity=100_000.0)
-    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
-    _probe_on(monkeypatch, closed=30)
+    telemetry_mock = _install_fmp_paper_stack(
+        monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True
+    )
+    _probe_on(monkeypatch, weight=0.01, closed=40, ledger_ok=False)
     df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0}])
     asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
     assert broker.submitted == []
+    assert "Probe FLOOR withheld" in str(telemetry_mock.warning.call_args_list)
+
+
+def test_cold_start_count_subtracts_operator_excluded_trades(monkeypatch, tmp_path):
+    import pandas as pd
+    import sqlalchemy as sa
+
+    import data.paper_account_store as pas
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'p.db'}")
+    pd.DataFrame({
+        "trade_id": [2, 3], "symbol": ["SPY", "SPY"], "strategy_id": ["main_pipeline"] * 2,
+        "entry_ts": ["2026-09-30 14:34:25.398092", "2026-10-02 14:00:00"],
+    }).to_sql("paper_closed_trades", engine, index=False)
+
+    class _Store:
+        def __init__(self, readonly=True):
+            self.engine = engine
+
+        def count_closed_trades(self, sid):
+            return 30
+
+    monkeypatch.setattr(pas, "PaperAccountStore", _Store)
+    # 30 rows, one of them the operator-excluded SPY benchmark leak -> 29.
+    assert main_orchestrator._model_paper_closed_count() == 29
+
+
+def test_probe_off_once_kelly_has_enough_closed_trades_when_floor_disabled(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _probe_on(monkeypatch, closed=30)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY", False, raising=False)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert broker.submitted == []
+
+
+# ---------------------------------------------------------------------------
+# (j2) paper probe FLOOR after the cold start (2026-11-23, operator option b):
+#      a BUY measured Kelly sized to zero still buys the probe weight
+# ---------------------------------------------------------------------------
+
+def _info_text(telemetry_mock) -> str:
+    return " ".join(
+        (str(c.args[0]) % tuple(c.args[1:])) if len(c.args) > 1 else str(c.args[0])
+        for c in telemetry_mock.info.call_args_list if c.args
+    )
+
+
+def test_probe_floor_on_by_default():
+    from settings import Settings
+
+    assert Settings.model_fields["PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY"].default is True
+
+
+@pytest.mark.parametrize("closed", [29, 30, 31, 200])
+def test_zero_kelly_buy_gets_the_probe_on_both_sides_of_30(monkeypatch, closed):
+    # n=29: cold-start probe. n>=30: Kelly measured 0 (the 11-16 profile's lower
+    # bound) -- the paper floor applies instead of zero.
+    broker = MockBroker(equity=100_000.0)
+    telemetry_mock = _install_fmp_paper_stack(
+        monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True
+    )
+    _probe_on(monkeypatch, weight=0.01, closed=closed)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert [(o.symbol, o.qty) for o in broker.submitted] == [("AGNC", pytest.approx(100.0))]
+    floor_logged = "Paper probe FLOOR sized BUY AGNC" in _info_text(telemetry_mock)
+    assert floor_logged is (closed >= 30)
+
+
+def test_probe_floor_never_overrides_a_positive_kelly(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _probe_on(monkeypatch, weight=0.01, closed=40)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0, "Kelly Target": 0.03}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert broker.submitted[0].qty == pytest.approx(300.0)
+
+
+@pytest.mark.parametrize("col,val", [
+    ("Regime_Multiplier", 0.0), ("Meta_Label_Composite", float("nan")),
+    ("GARCH_Vol", float("nan")), ("GARCH_Vol", 0.0),
+])
+def test_probe_floor_keeps_risk_zeros_and_no_probe_on_unmeasured_vol(monkeypatch, col, val):
+    broker = MockBroker(equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _probe_on(monkeypatch, closed=30)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0, col: val}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert broker.submitted == []
+
+
+def test_probe_floor_is_gross_capped(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _probe_on(monkeypatch, weight=0.05, closed=30)
+    monkeypatch.setattr(main_orchestrator.settings, "MAX_PORTFOLIO_GROSS", 0.12, raising=False)
+    df = _probe_df([{"Symbol": s, "Action Signal": "BUY", "Price": 10.0} for s in ("A", "B", "C")])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert [o.symbol for o in broker.submitted] == ["A", "B"]
+
+
+def test_probe_floor_fails_closed_when_count_unavailable(monkeypatch):
+    broker = MockBroker(equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_WEIGHT", 0.01, raising=False)
+    monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY", True, raising=False)
+    import data.paper_account_store as pas
+
+    def _boom(self, sid):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(pas.PaperAccountStore, "count_closed_trades", _boom)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert broker.submitted == []
+
+
+def test_probe_floor_never_applies_when_going_live(monkeypatch):
+    broker, broker_ctor, _alert = _install_going_live(monkeypatch)
+    _probe_on(monkeypatch, weight=0.01, closed=30)
+    df = _df([{"Symbol": "AGNC", "Action Signal": "BUY", "Kelly Target": 0.0, "Price": 10.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    broker_ctor.assert_not_called()
+    assert broker.submitted == []
+
+
+def test_probe_floor_tags_the_decision_context(monkeypatch):
+    import json
+
+    broker = MockBroker(equity=100_000.0)
+    _install_fmp_paper_stack(monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True)
+    _probe_on(monkeypatch, weight=0.01, closed=30)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    ctx = broker.submitted[0].decision_context
+    assert ctx["provenance_tag"] == "main_pipeline:probe_floor"
+    assert json.loads(ctx["key_indicators_json"])["sizing_source"] == "probe_floor"
 
 
 def test_probe_withheld_for_dual_momentum_zeroed_risky_asset(monkeypatch):

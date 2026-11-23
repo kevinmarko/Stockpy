@@ -248,9 +248,8 @@ def test_build_context_extras_exports_the_scoring_edge_ratio_map(monkeypatch):
     """build_context_extras reads the advisory ledger once and exports the
     map evaluate() scores with (omitted when nothing is measured)."""
     import engine.advisory as adv
-    from evaluation_engine import scoring_edge_ratios
     from pipeline.advisory_inputs import build_context_extras
-    from tests.test_edge_ratio_scoring_inputs import _seed
+    from tests.test_edge_ratio_scoring_inputs import _expected, _seed
 
     bars = _universe_bars(with_spy=True)
     store = _store()
@@ -258,7 +257,7 @@ def test_build_context_extras_exports_the_scoring_edge_ratio_map(monkeypatch):
     _seed(store, sym, bars[sym], favourable=True)
     monkeypatch.setattr(adv, "_get_transactions_store", lambda: store)
     extras = build_context_extras(list(bars), bars, _MACRO, _Market(bars))
-    expected = scoring_edge_ratios(store.closed_trades_df(), bars, min_trades=3, lookback_trades=20)
+    expected = _expected(store.closed_trades_df(), bars)  # model trades, the settings' knobs
     assert extras["edge_ratio_scoring"] == pytest.approx(expected)
     assert set(expected) == {sym}
 

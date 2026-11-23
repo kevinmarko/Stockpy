@@ -24,6 +24,24 @@ is the high-level entry point for per-strategy, bootstrap-conservative sizing:
   4. Returns ``(kelly_weight, sizing_path_tag)`` so StrategyEngine can
      surface the sizing path in its verbose notes.
 
+Aggregate path (production, 2026-11-23)
+----------------------------------------
+``aggregate_kelly_lower_bound(closed_df, fraction=, cap=)`` is the ONE helper
+both production copies call -- ``StrategyEngine._raw_kelly_or_vol_target_sizing``
+(paper pipeline) and ``engine/advisory.py::_compute_kelly_sizing_detailed``
+(advisory / live Robinhood queue). It samples only model trades
+(``execution/model_trade_policy.py``: the ``MODEL_TRADE_STRATEGIES`` allowlist,
+no option contracts, no ``EXCLUDED_TRADES``) entered on or after
+``settings.KELLY_SAMPLE_START_DATE``, and returns the bootstrap 5th-percentile
+Kelly (NaN below 30 sample trades) plus the uncut model-trade count that the
+vol-target cold-start scale-in uses. No floor is applied here; the paper-only
+probe floor lives in ``main_orchestrator._execute_broker_orders``.
+
+Breakeven convention: a trade whose return is exactly 0 counts in ``n`` (so
+``p = wins / n`` treats it as a non-win) but is not a loss sample for ``b``,
+which averages strictly negative returns only (here, in the per-strategy
+estimate and in every bootstrap resample).
+
 The 5th-percentile convention was chosen over the point estimate because:
   - With 30–100 trades, confidence intervals on p and b are wide.
   - Using the 5th percentile ensures we never over-bet on an edge that may
@@ -93,6 +111,19 @@ def _finite_or_nan(x: float) -> float:
     return float("nan") if f is None else f
 
 
+def _recent_clean_returns(df: pd.DataFrame, lookback_trades: int) -> pd.Series:
+    """Clean side-aware returns of the last ``lookback_trades`` trades by exit time.
+
+    Unusable rows are dropped BEFORE the lookback truncation and the
+    MIN_TRADES gate (see ``_clean_trade_returns``), so the count is the clean
+    count. Index-aligned with the surviving rows of ``df``.
+    """
+    clean = df.dropna(subset=["entry_price", "exit_price", "side"]).copy()
+    clean, ret = _clean_trade_returns(clean)
+    clean = clean.sort_values("exit_ts").tail(lookback_trades)
+    return ret.loc[clean.index]
+
+
 def estimate_win_rate_and_payoff(
     closed_trades_df: pd.DataFrame,
     lookback_trades: int = 100,
@@ -134,13 +165,8 @@ def estimate_win_rate_and_payoff(
     if missing_cols:
         raise ValueError(f"closed_trades_df missing required columns: {sorted(missing_cols)}")
 
-    df = closed_trades_df.dropna(subset=["entry_price", "exit_price", "side"]).copy()
-    # Drop unusable rows (bad entry price / non-finite return) BEFORE the
-    # lookback truncation and the MIN_TRADES gate, so n is the clean count.
-    df, ret = _clean_trade_returns(df)
-    df = df.sort_values("exit_ts").tail(lookback_trades)
-    ret = ret.loc[df.index]
-    n_trades = len(df)
+    ret = _recent_clean_returns(closed_trades_df, lookback_trades)
+    n_trades = len(ret)
 
     if n_trades < MIN_TRADES_REQUIRED:
         warn_once_per_cycle(
@@ -157,8 +183,12 @@ def estimate_win_rate_and_payoff(
             n_trades, MIN_TRADES_FOR_CONFIDENCE
         )
 
+    # Breakeven convention (2026-11-23): a trade with return exactly 0 counts
+    # in n (so p = wins / n treats it as a non-win) but is NOT a loss sample
+    # for b -- averaging zeros into the losses shrank avg_loss and inflated
+    # the payoff ratio b.
     wins = ret[ret > 0]
-    losses = ret[ret <= 0]
+    losses = ret[ret < 0]
     p = float(len(wins)) / n_trades
 
     if losses.empty:
@@ -353,8 +383,10 @@ def estimate_win_rate_and_payoff_per_strategy(
         )
         return float("nan"), float("nan"), n_trades
 
+    # Breakeven (ret == 0) counts in n but is not a loss sample for b --
+    # same convention as estimate_win_rate_and_payoff.
     wins = ret[ret > 0]
-    losses = ret[ret <= 0]
+    losses = ret[ret < 0]
     p = float(len(wins)) / n_trades
 
     if losses.empty or wins.empty:
@@ -414,7 +446,8 @@ def bootstrap_kelly_confidence(
     for _ in range(n_bootstraps):
         sample = rng.choice(returns, size=n, replace=True)
         wins = sample[sample > 0]
-        losses = sample[sample <= 0]
+        # Breakeven (== 0) counts in n, never as a loss sample for b.
+        losses = sample[sample < 0]
         p_boot = len(wins) / n
         if len(losses) == 0:
             b_boot = float("nan")
@@ -442,6 +475,151 @@ def bootstrap_kelly_confidence(
             _BOOTSTRAP_MEMO.clear()
         _BOOTSTRAP_MEMO[memo_key] = result
     return result
+
+
+# =============================================================================
+# AGGREGATE (MODEL-TRADE) PATH: BOOTSTRAP LOWER BOUND
+# =============================================================================
+
+def aggregate_kelly_lower_bound(
+    closed_df: Optional[pd.DataFrame],
+    *,
+    fraction: float,
+    cap: float,
+    n_bootstraps: int = 1000,
+    lookback_trades: int = 100,
+) -> Tuple[float, int, int, str]:
+    """Production aggregate Kelly weight: the bootstrap 5th-percentile Kelly
+    over the MODEL trades of the transactions ``trades`` ledger.
+
+    The one helper both production copies call -- the paper pipeline's
+    aggregate path (``StrategyEngine._raw_kelly_or_vol_target_sizing``) and
+    the advisory / live-queue path (``engine/advisory.py``). Operator
+    decision 2026-11-23 (option b): the point estimate on the whole ledger
+    let a 23-trade, mostly pre-cutover sample with a negative measured edge
+    zero every BUY for good.
+
+    * **Sample.** ``execution.model_trade_policy.filter_model_trades`` with
+      ``since=settings.KELLY_SAMPLE_START_DATE`` (empty = no cut): allowlisted
+      model strategies only (``MODEL_TRADE_STRATEGIES``), no option
+      contracts, no ``EXCLUDED_TRADES``, entered on or after the cut-over.
+      Then the usual ``_clean_trade_returns`` cleaning and the last
+      ``lookback_trades`` trades by exit time.
+    * **Estimate.** Fewer than ``MIN_TRADES_REQUIRED`` sample trades -> NaN.
+      An undefined payoff ratio on the sample (no strictly losing trade, or
+      a zero average loss) -> NaN, as the point-estimate path always did.
+      Otherwise the 5th percentile of ``bootstrap_kelly_confidence`` -- a
+      lower confidence bound, not the point estimate (deterministic seed,
+      memoized). A measured non-positive edge is 0.0, not NaN.
+    * **History depth.** ``n_model_all`` counts every clean model trade with
+      NO date cut. Callers use it to tell a true cold start (vol-target
+      scale-in ``min(1, n_model_all/30)``) from set-aside history, where
+      :func:`post_cutover_scale_in` ramps on the fresh sample instead.
+
+    Returns ``(weight_or_nan, n_sample, n_model_all, tag)``; the tag is
+    auditable, e.g. ``aggregate_kelly_5th_pct(n=30,k5=0.0000,k50=0.0123)``.
+    Never raises: an unusable frame is "no trades" (CONSTRAINT #6).
+    """
+    nan = float("nan")
+    try:
+        from execution.model_trade_policy import filter_model_trades
+
+        try:
+            from settings import settings as _settings
+
+            since = str(getattr(_settings, "KELLY_SAMPLE_START_DATE", "") or "").strip() or None
+        except Exception as exc:  # noqa: BLE001 - a settings read never blocks sizing
+            logger.debug("aggregate_kelly_lower_bound: settings unavailable (%s)", exc)
+            since = None
+
+        if closed_df is None or not isinstance(closed_df, pd.DataFrame) or closed_df.empty:
+            return nan, 0, 0, "aggregate_kelly_insufficient(n=0,n_all=0)"
+        required = {"entry_price", "exit_price", "side", "exit_ts"}
+        if required - set(closed_df.columns):
+            logger.warning(
+                "aggregate_kelly_lower_bound: closed trades missing columns %s; no Kelly estimate.",
+                sorted(required - set(closed_df.columns)),
+            )
+            return nan, 0, 0, "aggregate_kelly_insufficient(n=0,n_all=0)"
+
+        model_all = filter_model_trades(closed_df, strategy_col="strategy")
+        n_model_all = len(_recent_clean_returns(model_all, len(model_all))) if not model_all.empty else 0
+        sample = filter_model_trades(closed_df, strategy_col="strategy", since=since)
+        returns = (
+            _recent_clean_returns(sample, lookback_trades) if not sample.empty
+            else pd.Series(dtype=float)
+        )
+        n_sample = len(returns)
+
+        if n_sample < MIN_TRADES_REQUIRED:
+            warn_once_per_cycle(
+                logger,
+                "aggregate Kelly: only %d model trades entered since %s (< %d required; "
+                "%d model trades in all). Kelly estimate disabled.",
+                n_sample, since or "the start", MIN_TRADES_REQUIRED, n_model_all,
+            )
+            return nan, n_sample, n_model_all, (
+                f"aggregate_kelly_insufficient(n={n_sample},n_all={n_model_all})"
+            )
+
+        losses = returns[returns < 0]  # breakeven is not a loss sample
+        if losses.empty or float(abs(losses.mean())) < 1e-12:
+            warn_once_per_cycle(
+                logger,
+                "aggregate Kelly: no losing model trade among the last %d; payoff ratio "
+                "undefined, Kelly estimate disabled.", n_sample,
+            )
+            return nan, n_sample, n_model_all, (
+                f"aggregate_kelly_undefined_payoff(n={n_sample},n_all={n_model_all})"
+            )
+        k5, k50, _k95 = bootstrap_kelly_confidence(
+            returns.to_numpy(dtype=float),
+            n_bootstraps=n_bootstraps,
+            fraction=fraction,
+            cap=cap,
+        )
+        if not math.isfinite(k5):
+            return nan, n_sample, n_model_all, (
+                f"aggregate_kelly_undefined_payoff(n={n_sample},n_all={n_model_all})"
+            )
+        tag = f"aggregate_kelly_5th_pct(n={n_sample},k5={k5:.4f},k50={k50:.4f})"
+        logger.info(
+            "aggregate Kelly: %d model trades since %s -> bootstrap 5th pct %.4f (median %.4f).",
+            n_sample, since or "the start", k5, k50,
+        )
+        return k5, n_sample, n_model_all, tag
+    except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6: degrade to "no estimate"
+        logger.warning("aggregate_kelly_lower_bound failed (%s); no Kelly estimate.", exc)
+        return nan, 0, 0, "aggregate_kelly_insufficient(n=0,n_all=0)"
+
+
+def post_cutover_scale_in(n_sample: int, n_model_all: int) -> Optional[float]:
+    """Vol-target ramp when Kelly has no estimate but model history EXISTS.
+
+    ``aggregate_kelly_lower_bound`` returns NaN with fewer than
+    ``MIN_TRADES_REQUIRED`` trades in its post-``KELLY_SAMPLE_START_DATE``
+    sample. If the ledger already holds ``MIN_TRADES_REQUIRED`` or more model
+    trades in all, that NaN is not a cold start: the old evidence was set
+    aside, not absent. Falling back to a FULL vol-target weight then would
+    size larger than the measured evidence ever allowed (40 losing pre-cut
+    trades measured Kelly 0.0; with the cut they must not become full size --
+    2026-11-23 review). The ramp is ``n_sample / MIN_TRADES_REQUIRED`` -- fresh
+    evidence earns size -- so with no post-cut trade it is 0.0.
+
+    Returns that ramp, or ``None`` -- the caller keeps its own fallback rule --
+    while the ledger is still in its true cold start (``n_model_all <
+    MIN_TRADES_REQUIRED``) or when the sample itself is full (``n_sample >=
+    MIN_TRADES_REQUIRED``: Kelly declined for another reason, e.g. an undefined
+    payoff ratio, and the fresh evidence is complete). Pure; never raises.
+    """
+    try:
+        n_s = max(0, int(n_sample))
+        n_a = max(0, int(n_model_all))
+    except (TypeError, ValueError):
+        return 0.0
+    if n_a < MIN_TRADES_REQUIRED or n_s >= MIN_TRADES_REQUIRED:
+        return None
+    return n_s / MIN_TRADES_REQUIRED
 
 
 # =============================================================================

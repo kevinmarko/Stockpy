@@ -311,8 +311,8 @@ def test_empty_ledger_reports_nulls_not_zeros(tmp_path):
     assert r["trades"] == [] and r["n_closed_trades_in_scope"] == 0
     o = r["aggregate"]["overall"]
     assert o == {"n": 0, "n_with_pnl": 0, "total_pnl": None, "mean_pnl": None,
-                 "win_rate": None, "n_with_pnl_pct": 0, "mean_pnl_pct_net_exit_cost": None,
-                 "mean_price_return_pct": None}
+                 "win_rate": None, "n_with_pnl_pct": 0, "mean_pnl_pct_on_entry_notional": None,
+                 "mean_stored_realized_pnl_pct": None}
 
 
 def test_ledger_db_without_tables_is_an_empty_report(tmp_path):
@@ -419,34 +419,35 @@ def test_entry_day_counts_includes_every_row_passed():
 
 def test_pnl_pct_uses_the_same_basis_as_dollar_pnl():
     # Long 10 @ 100 -> 100.10: price return +0.10%, but the stored P&L is net of a
-    # $1.30 exit commission: 1.00 - 1.30 = -0.30 -> -0.03% of the $1,000 notional.
+    # $1.30 exit commission (old-basis example): 1.00 - 1.30 = -0.30 -> -0.03% of the $1,000 notional.
     t = {"realized_pnl": -0.30, "realized_pnl_pct": 0.001, "entry_price": 100.0, "qty": 10.0}
-    assert tp.pnl_pct_net_exit_cost(t) == pytest.approx(-0.0003)
-    g = tp._group_stats([{"realized_pnl": -0.30, "pnl_pct_net_exit_cost": -0.0003,
-                          "price_return_pct": 0.001}])
+    assert tp.pnl_pct_on_entry_notional(t) == pytest.approx(-0.0003)
+    g = tp._group_stats([{"realized_pnl": -0.30, "pnl_pct_on_entry_notional": -0.0003,
+                          "stored_realized_pnl_pct": 0.001}])
     # Win rate and mean % net agree in sign (both say "loss"); the price return is separate.
     assert g["win_rate"] == 0.0
-    assert g["mean_pnl_pct_net_exit_cost"] == pytest.approx(-0.0003)
-    assert g["mean_price_return_pct"] == pytest.approx(0.001)
+    assert g["mean_pnl_pct_on_entry_notional"] == pytest.approx(-0.0003)
+    assert g["mean_stored_realized_pnl_pct"] == pytest.approx(0.001)
 
 
 def test_pnl_pct_unmeasurable_is_none_not_zero():
-    assert tp.pnl_pct_net_exit_cost({"realized_pnl": 5.0, "entry_price": 10.0, "qty": None}) is None
-    assert tp.pnl_pct_net_exit_cost({"realized_pnl": 5.0, "entry_price": 0.0, "qty": 3.0}) is None
-    assert tp.pnl_pct_net_exit_cost({"realized_pnl": None, "entry_price": 10.0, "qty": 3.0}) is None
+    assert tp.pnl_pct_on_entry_notional({"realized_pnl": 5.0, "entry_price": 10.0, "qty": None}) is None
+    assert tp.pnl_pct_on_entry_notional({"realized_pnl": 5.0, "entry_price": 0.0, "qty": 3.0}) is None
+    assert tp.pnl_pct_on_entry_notional({"realized_pnl": None, "entry_price": 10.0, "qty": 3.0}) is None
 
 
 def test_built_trade_carries_both_labelled_pcts(world):
     t = _by_id(_collect(world, trade_id=10))[10]
     # LITE: P&L -291.78 on 10 x 1103.0 notional; stored price return -0.256.
-    assert t["pnl_pct_net_exit_cost"] == pytest.approx(-291.78 / 11030.0)
-    assert t["price_return_pct"] == pytest.approx(-0.256)
+    assert t["pnl_pct_on_entry_notional"] == pytest.approx(-291.78 / 11030.0)
+    assert t["stored_realized_pnl_pct"] == pytest.approx(-0.256)
     assert "realized_pnl_pct" not in t  # renamed: it was the price-only return
 
 
 def test_trade_line_labels_the_pnl_basis(world):
     line = tp.format_trade_line(_by_id(_collect(world, trade_id=10))[10])
-    assert "net of exit cost" in line and "of entry notional" in line and "price return" in line
+    assert "of entry notional" in line and "stored pct" in line
+    assert "basis" in line or "net of entry+exit" in line
 
 
 # ---------------------------------------------------------------------------
@@ -602,3 +603,42 @@ def test_entry_and_exit_records_surface_macro_inputs():
     # Rows from before context schema v2 have no macro_inputs: None, not invented.
     old = tp.exit_record({"exit_context_json": json.dumps({"exit_signal": "SELL"}), "exit_price": 10.0})
     assert old["macro_inputs"] is None
+
+
+# ---------------------------------------------------------------------------
+# #1194 (2026-11-18): realized_pnl is net of entry AND exit costs
+# ---------------------------------------------------------------------------
+
+def test_cost_basis_is_marked_by_exit_time():
+    assert tp.cost_basis({"exit_ts": "2026-11-17T20:59:59+00:00"}) == "pre_2026_11_18_basis"
+    assert tp.cost_basis({"exit_ts": "2026-11-18T00:00:00+00:00"}) == "net_entry_and_exit"
+    assert tp.cost_basis({"exit_ts": "2026-12-01T15:00:00"}) == "net_entry_and_exit"  # naive = UTC
+    assert tp.cost_basis({"exit_ts": None}) == "unavailable"
+    assert tp.cost_basis({}) == "unavailable"
+
+
+def test_group_by_cost_basis_keeps_bases_apart_and_labels_are_corrected():
+    rows = [
+        {"realized_pnl": 5.0, "pnl_pct_on_entry_notional": 0.01, "stored_realized_pnl_pct": 0.02,
+         "cost_basis": "pre_2026_11_18_basis"},
+        {"realized_pnl": -1.0, "pnl_pct_on_entry_notional": -0.002, "stored_realized_pnl_pct": -0.002,
+         "cost_basis": "net_entry_and_exit"},
+    ]
+    by = tp._by(rows, lambda t: t["cost_basis"])
+    assert set(by) == {"net_entry_and_exit", "pre_2026_11_18_basis"}
+    assert by["net_entry_and_exit"]["win_rate"] == 0.0
+    assert by["pre_2026_11_18_basis"]["win_rate"] == 1.0
+    text = " ".join(tp.aggregate([{**r, "excluded": False, "close_reason": "x", "entry_day_et": "d",
+                                   "entry_decision": {}, "regime": {"at_entry_snapshot": {}}}
+                                  for r in rows])["notes"])
+    assert "net of entry AND exit costs" in text and "exit commission only before" in text
+    assert "price move only" not in text and "before any cost" not in text
+
+
+def test_built_trade_has_cost_basis_and_line_names_it(world):
+    t = _by_id(_collect(world, trade_id=10))[10]
+    assert t["cost_basis"] in {"net_entry_and_exit", "pre_2026_11_18_basis", "unavailable"}
+    assert tp.cost_basis({"exit_ts": t["exit_ts"]}) == t["cost_basis"]
+    line = tp.format_trade_line(t)
+    assert ("net of entry+exit costs" in line) or ("OLD basis" in line) or ("unavailable" in line)
+    assert "before any cost" not in line and "net of exit cost" not in line

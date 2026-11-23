@@ -1013,7 +1013,8 @@ def test_garch_and_edge_scoring(monkeypatch):
     _seed_ts = datetime.now()
     for _i in range(30):
         _tid = empty_store.record_trade(
-            symbol="SEED", side="long", entry_ts=_seed_ts, entry_price=100.0, shares=1.0
+            symbol="SEED", side="long", entry_ts=_seed_ts, entry_price=100.0, shares=1.0,
+            strategy="main_pipeline",  # only model trades count (2026-11-23)
         )
         empty_store.close_trade(_tid, exit_ts=_seed_ts, exit_price=110.0)
     engine = StrategyEngine(transactions_store=empty_store)

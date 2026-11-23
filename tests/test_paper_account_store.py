@@ -1073,10 +1073,10 @@ def test_transactions_store_bridge_lands_row_fast_and_correctly(tmp_path, monkey
     store = PaperAccountStore(db_url=db_url)
     assert store._transactions_store is not None
 
-    assert store.apply_fill("bridge_buy", "TEST", "buy", 10.0, 100.0, strategy_id="bridge_strat") is True
+    assert store.apply_fill("bridge_buy", "TEST", "buy", 10.0, 100.0, strategy_id="main_pipeline") is True
 
     t0 = time.time()
-    assert store.apply_fill("bridge_sell", "TEST", "sell", 10.0, 110.0, strategy_id="bridge_strat") is True
+    assert store.apply_fill("bridge_sell", "TEST", "sell", 10.0, 110.0, strategy_id="main_pipeline") is True
     elapsed = time.time() - t0
 
     assert store._transactions_bridge_failures == 0
@@ -1094,7 +1094,7 @@ def test_transactions_store_bridge_lands_row_fast_and_correctly(tmp_path, monkey
     assert len(df) == 1
     row = df.iloc[0]
     assert row["symbol"] == "TEST"
-    assert row["strategy"] == "bridge_strat"
+    assert row["strategy"] == "main_pipeline"
     assert row["entry_price"] == pytest.approx(100.0)
     assert row["exit_price"] == pytest.approx(110.0)
     assert row["shares"] == pytest.approx(10.0)
@@ -1114,10 +1114,10 @@ def test_transactions_store_bridge_failure_is_non_fatal_and_visible(monkeypatch,
 
     monkeypatch.setattr(store._transactions_store, "record_trade", _boom)
 
-    assert store.apply_fill("boom_buy", "TEST", "buy", 5.0, 50.0, strategy_id="s1") is True
+    assert store.apply_fill("boom_buy", "TEST", "buy", 5.0, 50.0, strategy_id="main_pipeline") is True
 
     with caplog.at_level("WARNING"):
-        assert store.apply_fill("boom_sell", "TEST", "sell", 5.0, 55.0, strategy_id="s1") is True
+        assert store.apply_fill("boom_sell", "TEST", "sell", 5.0, 55.0, strategy_id="main_pipeline") is True
 
     # (a) The paper close itself is unaffected by the bridge failure.
     assert store.get_open_positions() == []

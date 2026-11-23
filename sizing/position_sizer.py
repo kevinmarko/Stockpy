@@ -156,10 +156,10 @@ def detect_raw_cap_binding(
     """
     if raw_weight is None:
         return None
-    if path_tag == "aggregate_kelly" or path_tag.startswith("bootstrap_kelly_5th_pct"):
+    if path_tag.startswith("aggregate_kelly") or path_tag.startswith("bootstrap_kelly_5th_pct"):
         if raw_weight >= kelly_cap - epsilon:
             return KELLY_CAP
-    elif path_tag.startswith("vol_target_fallback"):
+    elif path_tag.startswith(("vol_target_fallback", "vol_target_postcut_ramp")):
         if raw_weight >= max_leverage - epsilon:
             return VOL_TARGET_LEVERAGE
     return None

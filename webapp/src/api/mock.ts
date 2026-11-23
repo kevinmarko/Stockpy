@@ -4603,6 +4603,15 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
   },
   {
     group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",
+    type: "boolean",
+    value: true,
+    default: true,
+    description:
+      "Paper ledger only: after the cold start, a BUY measured Kelly sized to zero still buys PAPER_PIPELINE_PROBE_WEIGHT, so evidence keeps arriving. Never applies to the Robinhood queue.",
+  },
+  {
+    group: "Write & Execution Gates",
     key: "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
     type: "number",
     value: 0,

@@ -674,8 +674,7 @@ class TestAcceptanceCriteria:
              mock.patch("engine.advisory.ForecastingEngine") as MockFE, \
              mock.patch("engine.advisory.GarchVolatilityEstimator") as MockTOE, \
              mock.patch("engine.advisory.StrategyEngine") as MockSE, \
-             mock.patch("engine.advisory.estimate_win_rate_and_payoff") as mock_kelly_est, \
-             mock.patch("engine.advisory.fractional_kelly") as mock_frac_kelly:
+             mock.patch("engine.advisory.aggregate_kelly_lower_bound") as mock_kelly_lb:
 
             pe_instance = MagicMock()
             pe_instance.calculate_technical_metrics.return_value = {"TEST": {**_MOCK_TECH}}
@@ -698,9 +697,8 @@ class TestAcceptanceCriteria:
             }
             MockSE.return_value = se_instance
 
-            # Positive Kelly edge
-            mock_kelly_est.return_value = (0.60, 1.8, 80)
-            mock_frac_kelly.return_value = 0.04  # 4%
+            # Positive Kelly edge (bootstrap lower bound 4%)
+            mock_kelly_lb.return_value = (0.04, 80, 80, "aggregate_kelly_5th_pct(n=80,k5=0.0400,k50=0.0600)")
 
             rec = evaluate(
                 symbol="TEST",
@@ -1241,8 +1239,7 @@ class TestPositionSizing:
              mock.patch("engine.advisory.ForecastingEngine") as MockFE, \
              mock.patch("engine.advisory.GarchVolatilityEstimator") as MockTOE, \
              mock.patch("engine.advisory.StrategyEngine") as MockSE, \
-             mock.patch("engine.advisory.fractional_kelly") as mock_fk, \
-             mock.patch("engine.advisory.estimate_win_rate_and_payoff") as mock_est:
+             mock.patch("engine.advisory.aggregate_kelly_lower_bound") as mock_lb:
 
             MockPE.return_value.calculate_technical_metrics.return_value = {"TEST": _MOCK_TECH}
             MockFE.return_value.generate_forecast.return_value = {"Forecast_30": 115.0}
@@ -1253,9 +1250,8 @@ class TestPositionSizing:
                 "Score": 85,
                 "Kelly Target": 0.10,
             }
-            mock_est.return_value = (0.65, 2.0, 100)
             # Return a value larger than the cap to verify clamping
-            mock_fk.return_value = 0.99
+            mock_lb.return_value = (0.99, 100, 100, "aggregate_kelly_5th_pct(n=100,k5=0.9900,k50=0.9900)")
 
             rec = evaluate(
                 "TEST", None, market, _make_account_snapshot(), transactions_store=ts
@@ -1280,8 +1276,7 @@ class TestPositionSizing:
              mock.patch("engine.advisory.ForecastingEngine") as MockFE, \
              mock.patch("engine.advisory.GarchVolatilityEstimator") as MockTOE, \
              mock.patch("engine.advisory.StrategyEngine") as MockSE, \
-             mock.patch("engine.advisory.fractional_kelly") as mock_fk, \
-             mock.patch("engine.advisory.estimate_win_rate_and_payoff") as mock_est:
+             mock.patch("engine.advisory.aggregate_kelly_lower_bound") as mock_lb:
 
             MockPE.return_value.calculate_technical_metrics.return_value = {"TEST": _MOCK_TECH}
             MockFE.return_value.generate_forecast.return_value = {"Forecast_30": 108.0}
@@ -1292,8 +1287,8 @@ class TestPositionSizing:
                 "Score": 58,
                 "Kelly Target": 0.03,
             }
-            mock_est.return_value = (0.40, 0.8, 50)
-            mock_fk.return_value = 0.0  # no edge → Kelly returns 0.0
+            # no edge → the lower bound is 0.0
+            mock_lb.return_value = (0.0, 50, 50, "aggregate_kelly_5th_pct(n=50,k5=0.0000,k50=0.0000)")
 
             rec = evaluate(
                 "TEST", None, market, _make_account_snapshot(), transactions_store=ts
