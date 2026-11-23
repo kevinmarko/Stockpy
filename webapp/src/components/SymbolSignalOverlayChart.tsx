@@ -39,21 +39,23 @@ export function SymbolSignalOverlayChart({ defaultTicker }: { defaultTicker?: st
     return list;
   }, [portfolio.data, defaultTicker]);
 
-  const [symbol, setSymbol] = useState(defaultTicker || (symbols[0] ?? "AAPL"));
+  const [chosen, setSymbol] = useState(defaultTicker || (symbols[0] ?? "AAPL"));
 
-  // Keep the selection valid as `symbols` resolves from the fallback list to
-  // the operator's real holdings (portfolio fetch lands after mount).
-  useEffect(() => {
-    if (symbols.length > 0 && !symbols.includes(symbol)) setSymbol(symbols[0]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbols]);
+  // The symbol actually shown and fetched is DERIVED during render: the
+  // operator's last pick while it is still in `symbols`, else the first entry
+  // (the list moves from the fallback symbols to real holdings once the
+  // portfolio fetch lands). This used to be a useEffect that reset `symbol`
+  // one render later; in that render the <select> already showed the first
+  // new option (a select whose value isn't among its options shows option 0)
+  // while the panel still showed the old symbol's data.
+  const symbol = symbols.includes(chosen) ? chosen : (symbols[0] ?? chosen);
 
   // `useState(defaultTicker || ...)` above only ever reads `defaultTicker`
   // at MOUNT -- a later change to the prop (the operator edits this widget's
   // config in the Configure modal, or opens a different saved view whose
   // config carries a different `defaultTicker`, both of which re-render this
   // same mounted component with a new prop rather than remounting it) was
-  // silently ignored: the `symbols` effect above only resets `symbol` when it
+  // silently ignored: the derived `symbol` above only falls back when the pick
   // falls OUT of the current `symbols` list, which rarely happens since
   // `defaultTicker` is unioned INTO `symbols` rather than replacing anything.
   // This effect reacts to the prop itself, and ONLY the prop -- it must not
