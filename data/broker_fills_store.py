@@ -23,7 +23,7 @@ persisted fill history on every read. Recomputing FIFO over a few thousand
 fills costs microseconds; there is no need for a separate closed-trades table.
 
 The backend is resolved through ``db_config.py`` (SQLite by default,
-Postgres/Supabase when ``DATABASE_URL`` is set), matching
+Postgres when ``DATABASE_URL`` is set), matching
 ``validation/validation_history_store.py`` / ``sizing/cap_audit_store.py`` /
 ``desktop/run_history_store.py``'s convention exactly (own ``Base``, own
 table, ``session_scope`` for writes, a ``readonly=True`` database-level

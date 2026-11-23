@@ -14,7 +14,7 @@ different worktree's API process. This module gives every validation run a secon
 home so that view can survive both a restart AND a different worktree -- the JSON/JSONL/HTML
 file outputs are UNCHANGED and remain the primary raw-report artifacts.
 
-The backend is resolved through ``db_config.py`` (SQLite by default, Postgres/Supabase when
+The backend is resolved through ``db_config.py`` (SQLite by default, Postgres when
 ``DATABASE_URL`` is set), matching ``desktop/run_history_store.py`` / ``sizing/cap_audit_store.py``
 / ``data/sector_correlation_store.py`` / ``transactions_store.py``'s convention exactly (own
 ``Base``, own table, ``session_scope`` for writes, a ``readonly=True`` database-level engine

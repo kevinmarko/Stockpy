@@ -1,4 +1,4 @@
-"""SQLAlchemy-backed transactions database for tracking active and closed trades. The backend is resolved through db_config.py (SQLite by default, Postgres/Supabase when DATABASE_URL is set). On a DB-outage it substitutes a read-only offline stub so a connectivity failure can't dead-letter the advisory pipeline."""
+"""SQLAlchemy-backed transactions database for tracking active and closed trades. The backend is resolved through db_config.py (SQLite by default, Postgres when DATABASE_URL is set). On a DB-outage it substitutes a read-only offline stub so a connectivity failure can't dead-letter the advisory pipeline."""
 
 import logging
 import math
@@ -258,7 +258,7 @@ class _OfflineTransactionsStore:
 
     ``TransactionsStore()`` construction does an eager connection (``Base
     .metadata.create_all``), so a network/DNS outage on a remote backend
-    (e.g. a Postgres/Supabase ``DATABASE_URL``) raises before a single query
+    (e.g. a Postgres ``DATABASE_URL``) raises before a single query
     is ever made. Sizing callers (``sizing/kelly.py``, ``StrategyEngine``)
     already treat "zero closed trades" as a normal cold-start condition and
     fall back to volatility-target sizing (CONSTRAINT #6) — this stub reuses

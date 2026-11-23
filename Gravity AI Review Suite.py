@@ -4383,7 +4383,7 @@ class GravityAIAuditor:
         self.step_73_validation_lab_audit()
         # Progress indicator — reporting/progress.py + GUI wiring audit
         self.step_74_progress_indicator_audit()
-        # DB backend resilience — Postgres/Supabase outage must not dead-letter every symbol
+        # DB backend resilience — Postgres outage must not dead-letter every symbol
         self.step_75_db_backend_resilience_audit()
         # Phase 4b reconciliation — steps migrated in from gravity/__init__.py
         # GUI Help Explainers — glossary/onboarding smoke check + full 10-check suite
@@ -11459,9 +11459,9 @@ class GravityAIAuditor:
         self.report["step_74_progress_indicator_audit"] = audit
 
     def step_75_db_backend_resilience_audit(self) -> None:
-        """Step 75 — DB backend resilience audit (Postgres/Supabase outage isolation).
+        """Step 75 — DB backend resilience audit (Postgres outage isolation).
 
-        Incident: with ``DATABASE_URL`` pointed at a remote Postgres/Supabase
+        Incident: with ``DATABASE_URL`` pointed at a remote Postgres
         backend, a DNS/connectivity failure at ``TransactionsStore()`` construction
         (``Base.metadata.create_all`` does an eager connection) propagated straight
         out of ``engine.advisory._get_transactions_store()`` and
@@ -11499,7 +11499,7 @@ class GravityAIAuditor:
         """
         audit = {
             "step": "step_75_db_backend_resilience_audit",
-            "description": "DB backend resilience — a Postgres/Supabase outage must degrade sizing, not dead-letter every symbol",
+            "description": "DB backend resilience — a Postgres outage must degrade sizing, not dead-letter every symbol",
             "checks": [],
             "overall_pass": False,
         }

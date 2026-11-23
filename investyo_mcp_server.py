@@ -225,7 +225,7 @@ def _qmark_to_named(sql: str, params: tuple) -> tuple:
     """
     Rewrites SQLite-style positional ``?`` placeholders into SQLAlchemy
     ``:pN`` named binds, for use with ``sqlalchemy.text()`` against the
-    Postgres/Supabase backend.
+    Postgres backend.
 
     ``sqlalchemy.text(sql)`` does not recognize ``?`` as a bind parameter
     (SQLAlchemy uses ``:name``-style binds), and passing a plain tuple as
@@ -298,7 +298,7 @@ def _resolve_sqlite_db_path(db_url: str) -> str:
 def _db_query(sql: str, params: tuple = ()):
     """
     Executes a read query against the platform database, transparently
-    supporting both the local SQLite file and a configured Postgres/Supabase
+    supporting both the local SQLite file and a configured Postgres
     DATABASE_URL (the dual-backend seam in db_config.py).
 
     The connection is opened DATABASE-LEVEL read-only (SQLite `?mode=ro`,
@@ -350,7 +350,7 @@ def _db_query(sql: str, params: tuple = ()):
         finally:
             conn.close()
     else:
-        # Postgres/Supabase backend via SQLAlchemy (cached read-only engine).
+        # Postgres backend via SQLAlchemy (cached read-only engine).
         # sql uses SQLite's `?` positional placeholder syntax, which
         # sqlalchemy.text() does not understand — rewrite to `:pN` named
         # binds first (see _qmark_to_named's docstring for why this is

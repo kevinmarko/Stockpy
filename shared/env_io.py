@@ -730,7 +730,7 @@ SECRET_KEYS: tuple[str, ...] = (
     "ROBINHOOD_PASSWORD",
     "RH_USERNAME",
     "RH_PASSWORD",
-    # Postgres/Supabase DSN — may embed user:pass@host; never logged, never
+    # Postgres DSN — may embed user:pass@host; never logged, never
     # returned in cleartext by the GUI (CONSTRAINT #3).
     "DATABASE_URL",
     # Optional dedicated read-only Postgres DSN (a restricted ROLE with no write

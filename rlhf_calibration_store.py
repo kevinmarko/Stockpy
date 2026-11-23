@@ -14,7 +14,7 @@ foreign key to ``transactions_store.py`` and no P&L/cash-ledger concept by
 design; it is a rating queue, nothing more.
 
 The backend is resolved through ``db_config.py`` (SQLite by default,
-Postgres/Supabase when ``DATABASE_URL`` is set), matching
+Postgres when ``DATABASE_URL`` is set), matching
 ``transactions_store.py`` / ``sizing/cap_audit_store.py``'s convention exactly
 (own ``Base``, own table, ``session_scope`` for writes, a ``readonly=True``
 database-level engine for read-only consumers).
@@ -375,7 +375,7 @@ class _OfflineRlhfCalibrationStore:
 
     ``RlhfCalibrationStore()`` construction does an eager connection (``Base
     .metadata.create_all``), so a network/DNS outage on a remote backend
-    (e.g. a Postgres/Supabase ``DATABASE_URL``) raises before a single query
+    (e.g. a Postgres ``DATABASE_URL``) raises before a single query
     is ever made. Mirrors ``transactions_store._OfflineTransactionsStore`` /
     ``sizing.cap_audit_store._OfflineCapAuditStore``: read methods degrade to
     empty/neutral results; write methods intentionally still raise

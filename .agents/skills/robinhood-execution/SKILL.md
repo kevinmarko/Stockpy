@@ -13,8 +13,8 @@ description: >-
 <!--
   Ported from this repo's Claude Code sibling skill (`.claude/skills/robinhood-execution/SKILL.md`)
   to Antigravity's skill format. Frontmatter and body content are carried over verbatim --
-  Antigravity's own `google-antigravity-sdk` skill and this repo's existing `.agents/skills/supabase`
-  skill both use the same minimal `name` + `description` frontmatter shape Claude's SKILL.md already
+  Antigravity's own `google-antigravity-sdk` skill uses
+  the same minimal `name` + `description` frontmatter shape Claude's SKILL.md already
   used here, so no restructuring was required for this port beyond this note.
 -->
 

@@ -553,7 +553,7 @@ Where `VOL_TARGET` = 0.10 (10%). A stock with 20% annualized vol gets a 50% weig
 
 **Both paths are clamped** to `MAX_POSITION_WEIGHT` = 1.0 (100% max single name). In practice the Kelly cap (20%) and the HMM regime multiplier keep actual targets much lower.
 
-**On a database-backend outage** (e.g. an unreachable Postgres/Supabase host), sizing does **not** fail. The platform substitutes a read-only offline transactions store that reports zero closed trades — the same cold-start shape as an empty `trades` table — so `_calculate_kelly_sizing()` transparently degrades to the volatility-target fallback for the cycle instead of dead-lettering the symbol. Advisory recommendations keep flowing; only the Kelly refinement is temporarily unavailable until the backend recovers.
+**On a database-backend outage** (e.g. an unreachable Postgres host), sizing does **not** fail. The platform substitutes a read-only offline transactions store that reports zero closed trades — the same cold-start shape as an empty `trades` table — so `_calculate_kelly_sizing()` transparently degrades to the volatility-target fallback for the cycle instead of dead-lettering the symbol. Advisory recommendations keep flowing; only the Kelly refinement is temporarily unavailable until the backend recovers.
 
 ### HMM regime multiplier
 
