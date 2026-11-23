@@ -3714,3 +3714,24 @@ rather than zero.
 - **Corrected:** `docs/RUNBOOK.md` (validation owner), `docs/signals/regime_multiplier.md`,
   `docs/known_issues/validation_gate_wrong_population_2026_11.md` and its `README.md` row, and
   `.claude/validation_owner_diagnostics_side_report_walkthrough.md`.
+
+### paper_rules_family at the new HMM defaults (2026-11-23)
+
+**Re-run at the new HMM defaults (2026-11-23, after #1313: T = 64, transition floor 0.03).**
+`python -m scripts.refresh_validations --strategies paper_rules_family` from the main checkout.
+The calibration test still fails (`no_monotone_cell`), so V1/V2/V3/V3X ran at the shipped cell, now
+recorded as `{T: 64, k: 1, w: 0.5, F: 0.03}`. Results:
+- `paper_rules_family` (15 effective trials, harness-selected variant `NONE`): Sharpe 0.757,
+  PBO 0.156, DSR 0.968, MaxDD 17.0%, coverage 101/101, `deployable=True`. This passes because the
+  no-regime reference wins, not because of any HMM variant.
+- V3X (the live rules), what preflight judges: full-sample Sharpe 0.090, DSR(15) 0.086, so it
+  **fails** (was 0.134 / 0.132 on the earlier 11-23 run at T = 1). V1: Sharpe 0.086 full, 0.320 from
+  2025, MaxDD 14.9%.
+- The floor changed how often the gate acts. V1/V3/V3X block 2.5% of days and flip 0.75 times a
+  year, against 8.6% and 4.1 for raw V0. The HMM reading exists on only 13% of replay days (credit
+  feature from 2024-04), so every HMM variant is flat most of the period; this run says nothing
+  about 2007–2023.
+- Preflight `check_validation_reports` now fails on performance (the V3X numbers above), no longer
+  on a calibration-cell mismatch. Earnings blackout and probe sizing remain unreplayed.
+
+Nothing was re-tuned to change the verdict: the live configuration is still **not validated**.
