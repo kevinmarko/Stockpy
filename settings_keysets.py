@@ -421,6 +421,19 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "main_orchestrator.py, and MCP reporting tools -- "
         "toggling it changes what those consumers learn from and report."
     ),
+    "MODEL_TRADE_STRATEGIES": (
+        "The allowlist of strategy ids whose closed trades count as model "
+        "evidence (execution/model_trade_policy.py): it decides what the "
+        "paper bridge writes into the 'trades' ledger and what production "
+        "Kelly (paper AND the live Robinhood queue), the scoring Edge Ratio "
+        "and the ML paper_* features learn from. Adding an id lets that "
+        "strategy's outcomes size real-money orders."
+    ),
+    "KELLY_SAMPLE_START_DATE": (
+        "Sets which closed trades production Kelly (paper AND the live "
+        "Robinhood queue) estimates its win rate and payoff from; moving it "
+        "changes live position sizes."
+    ),
     "PAPER_PIPELINE_PROBE_WEIGHT": (
         "Turns on automated cold-start paper orders (a fraction of paper equity "
         "per zero-Kelly BUY). Their closed trades are bridged into the "

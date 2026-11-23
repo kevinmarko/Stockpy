@@ -133,6 +133,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "EDGE_RATIO_SCORING_LOOKBACK_TRADES",
     "EDGE_RATIO_SCORING_PRIOR_TRADES",
     "EDGE_RATIO_SCALE_TOLERANCE",
+    "KELLY_SAMPLE_START_DATE",
     "HMM_RISK_OFF_BLOCK_THRESHOLD",
     "RISK_GATE_ENFORCE_MARKET_HOURS",
     "MACRO_REGIME_GATE_ENABLED",
@@ -690,6 +691,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # stay because paper option marking still reads them.
     "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
+    "MODEL_TRADE_STRATEGIES",  # JSON-encoded list[str]; see _JSON_KEYS
     "PAPER_PIPELINE_PROBE_WEIGHT",
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",  # int — daily main_pipeline paper entry cap, 0 = off (2026-11-20)
     "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",  # int — per-sector main_pipeline paper position cap, 0 = off
@@ -875,6 +877,7 @@ _JSON_KEYS: frozenset[str] = frozenset(
         "SIGNAL_WEIGHTS",
         "DISABLED_SIGNAL_MODULES",
         "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",  # list[str] of strategy_ids
+        "MODEL_TRADE_STRATEGIES",  # list[str] of strategy_ids (allowlist)
         "CORS_ALLOWED_ORIGINS",  # list[str] of allowed browser origins
         "PROMPT_REGISTRY_PINS",  # dict[str, str] {"prompt_id": "version"}
         # Multi-horizon forecast backfill list
