@@ -11,6 +11,7 @@ import json
 import math
 import sqlite3
 
+import data.historical_store as _hs
 from data.historical_store import HistoricalStore, _EDGAR_DE_RATIO_MIGRATION
 
 
@@ -56,6 +57,9 @@ def _legacy_db(tmp_path):
     # marker so the next construction sees a pre-migration DB.
     with sqlite3.connect(db) as conn:
         conn.execute("DELETE FROM data_migrations")
+    # The schema step runs once per process per DB file; the next
+    # construction stands for the next process start, so forget this one.
+    _hs.reset_schema_ensure_cache()
     return db
 
 
@@ -127,6 +131,7 @@ def test_failure_rolls_back_marker_and_rows_then_retries(tmp_path):
     assert _marker_count(db) == 0
     assert _rows(db)[("AAA", "2025-02-15", "edgar")][0] == 150.0
     # The next startup retries and succeeds.
+    _hs.reset_schema_ensure_cache()
     HistoricalStore(db_path=db)
     assert _rows(db)[("AAA", "2025-02-15", "edgar")][0] == 1.5
     assert _marker_count(db) == 1
