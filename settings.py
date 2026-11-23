@@ -478,6 +478,28 @@ class Settings(BaseSettings):
             "('Delta Hedge'), and legacy unattributed inventory ('untagged'). JSON array in .env."
         ),
     )
+    MODEL_TRADE_STRATEGIES: list[str] = Field(
+        default_factory=lambda: ["main_pipeline"],
+        description=(
+            "ALLOWLIST of strategy ids whose closed trades count as model outcomes "
+            "(execution/model_trade_policy.py): only these are bridged from the paper "
+            "ledger into the transactions_store 'trades' ledger, and only these feed "
+            "production Kelly sizing, the scoring Edge Ratio and the ML paper_* features. "
+            "Case-insensitive; option contracts and EXCLUDED_TRADES never count. A new "
+            "strategy id is not evidence until it is named here (2026-11-23 paper-feedback "
+            "review: the old denylist bridged any unrecognized id). JSON array in .env."
+        ),
+    )
+    KELLY_SAMPLE_START_DATE: str = Field(
+        default="2026-11-17",
+        description=(
+            "Production Kelly (StrategyEngine aggregate path and the advisory/live-queue "
+            "path) estimates p and b only from model trades ENTERED on or after this date "
+            "(YYYY-MM-DD, UTC). Default: the 2026-11-17 scoring-parity cutover, so trades "
+            "decided by the old scoring model never judge the current one. Empty = no cut. "
+            "The cold-start scale-in still counts every model trade (history depth)."
+        ),
+    )
     PAPER_OPTION_MARK_CACHE_SECONDS: float = Field(
         default=60.0,
         description=(
