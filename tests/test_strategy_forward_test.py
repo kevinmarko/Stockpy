@@ -488,7 +488,8 @@ def test_fixed_now_is_in_regular_hours():
 
 def test_off_target_side():
     assert fwd.off_target_side(-2.0, 0.0) and fwd.off_target_side(2.0, 0.0)
-    assert fwd.off_target_side(-2.0, 1.0) and fwd.off_target_side(2.0, -1.0)
+    # Opposite side is not a retry: only a half-failed flip (flat) is.
+    assert not fwd.off_target_side(-2.0, 1.0) and not fwd.off_target_side(2.0, -1.0)
     assert not fwd.off_target_side(2.0, 1.0) and not fwd.off_target_side(-2.0, -3.0)
     assert not fwd.off_target_side(0.0, 1.0) and not fwd.off_target_side(float("nan"), 0.0)
 
@@ -503,9 +504,9 @@ def test_flip_whose_open_was_rejected_retries_this_session(paper_env):
     victim = next(s for s, e in exp.items() if e < 0)
     drifter = next(s for s, e in exp.items() if e > 0)
     broker = _FakeBroker(reject_short_opens=True)
-    # The victim starts long (so its plan is a flip: close, then open short).
-    assert broker.store.apply_fill(client_order_id="seed", symbol="SPY", side="buy",
-                                   qty=1.0, fill_price=500.0, strategy_id=victim)
+    # The victim starts long (from an earlier session), so its plan is a flip.
+    _yesterday_fill(broker.store, client_order_id="seed", symbol="SPY", side="buy",
+                    qty=1.0, fill_price=500.0, strategy_id=victim)
     first = _run(broker, bars=bars)
     assert first.ran, first.reason
     row = next(s for s in first.sleeves if s["strategy_id"] == victim)
@@ -578,10 +579,30 @@ def test_history_top_up_is_fetched_once_per_session(paper_env):
     assert calls.count("x") == 2                               # a failure is not cached
 
 
+def _yesterday_fill(store, **kw) -> None:
+    """A seed fill stamped in the previous session (not "traded today")."""
+    import data.paper_account_store as pas
+    from datetime import timedelta
+
+    saved = pas.datetime
+
+    class _Prev(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            t = NOW - timedelta(days=3)
+            return t if tz is not None else t.replace(tzinfo=None)
+
+    pas.datetime = _Prev
+    try:
+        assert store.apply_fill(**kw)
+    finally:
+        pas.datetime = saved
+
+
 def _seed_short(store, sid: str, qty: float, price: float) -> None:
-    assert store.apply_fill(client_order_id=f"seed-short-{sid}", symbol="SPY", side="sell",
-                            qty=qty, fill_price=price, strategy_id=sid,
-                            allow_short=True, collateral_required=qty * price)
+    _yesterday_fill(store, client_order_id=f"seed-short-{sid}", symbol="SPY", side="sell",
+                    qty=qty, fill_price=price, strategy_id=sid,
+                    allow_short=True, collateral_required=qty * price)
 
 
 def test_short_to_long_flip_open_is_judged_as_new_risk(paper_env, monkeypatch):
@@ -717,3 +738,76 @@ def test_short_reserve_fails_closed():
     assert fwd.sleeve_short_reserve([_p(-1.0, -500.0)]) == (True, pytest.approx(525.0))
     assert fwd.sleeve_short_reserve([_p(-1.0, -500.0, est=True)]) == (True, math.inf)
     assert fwd.sleeve_short_reserve([_p(float("nan"), -500.0)]) == (True, math.inf)
+
+
+def test_opposite_side_after_trading_today_is_not_flipped_again(paper_env):
+    """A sleeve that traded today and now holds the opposite side of its
+    target (its target's sign changed within the session) waits for the next
+    session: no second full flip."""
+    px = float(_spy(end="2026-11-20").iloc[-1])
+    exp = _expected_orders()
+    sid = next(s for s, e in exp.items() if e > 0)
+    broker = _FakeBroker(price=px)
+    assert broker.store.apply_fill(client_order_id="today-short", symbol="SPY", side="sell",
+                                   qty=5.0, fill_price=px, strategy_id=sid,
+                                   allow_short=True, collateral_required=5.0 * px)
+    report = _run(broker)
+    row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+    assert row["skip"] == "already traded this session" and row["orders"] == []
+
+
+def test_full_cover_releases_its_whole_reserve(paper_env):
+    """Cover marked above its fill value: the reserve is released by quantity,
+    so a full cover leaves no phantom reserve blocking another sleeve's long."""
+    from execution.broker_base import AccountSnapshot
+
+    spy = _spy(end="2026-11-20")
+    px = float(spy.iloc[-1])
+    exp = {t.strategy_id: t.exposure for t in fwd.target_exposures(spy)}
+    coverer = next(s for s, e in exp.items() if e == 0)       # flat target: full cover
+    longs = [s for s, e in exp.items() if e > 0]
+    broker = _FakeBroker(price=px)
+    qty = 40.0
+    _seed_short(broker.store, coverer, qty=qty, price=px)
+    real_positions = broker.get_open_positions
+
+    async def _marked_high():
+        # Marked 20% above the fill price: reserve = 1.2 x fill value x 1.05.
+        import dataclasses
+        return [dataclasses.replace(p, market_value=p.qty * px * 1.2)
+                for p in await real_positions()]
+
+    broker.get_open_positions = _marked_high
+    real_account = broker.get_account
+    reserve = qty * px * 1.2 * (1 + fwd.SHORT_COLLATERAL_CUSHION)
+    need_all = sum(math.trunc(exp[s] * 2000.0 / px * 1e6) / 1e6 for s in longs) * px * (
+        1 + fwd.SHORT_COLLATERAL_CUSHION)
+
+    async def _cash():
+        acct = await real_account()
+        # Enough for the cover (fill value) plus every long, not for a phantom reserve.
+        return AccountSnapshot(equity=acct.equity, cash=qty * px + need_all + 10.0,
+                               buying_power=0.0)
+
+    broker.get_account = _cash
+    assert reserve > qty * px  # the phantom would be > 0 under a value-based release
+    report = _run(broker)
+    assert report.ran, report.reason
+    row = next(s for s in report.sleeves if s["strategy_id"] == coverer)
+    assert [o["status"] for o in row["orders"]] == ["filled"], row
+    for sid in longs:
+        r = next(s for s in report.sleeves if s["strategy_id"] == sid)
+        assert r["orders"] and r["orders"][-1]["status"] == "filled", r
+
+
+def test_start_of_day_write_rechecks_persist(paper_env, monkeypatch):
+    import execution.start_of_day_equity as sod
+
+    writes = []
+    monkeypatch.setattr(sod, "record_if_new_session", lambda eq, now: writes.append(eq) or eq)
+    monkeypatch.setattr(sod, "get", lambda now: None)
+    broker = _FakeBroker()
+    _run(broker, may_persist=lambda: False)
+    assert writes == []
+    _run(_FakeBroker(), may_persist=lambda: True)
+    assert len(writes) == 1

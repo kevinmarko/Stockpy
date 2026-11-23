@@ -25,7 +25,7 @@ Sizing
     equity; going flat or flipping side always trades. New exposure is capped
     so all sleeves together stay within ``FORWARD_TEST_MAX_ACCOUNT_FRACTION``
     of account equity. A sleeve trades at most once per session, except one
-    left on the wrong side of its target (a flip whose open was rejected),
+    left flat while its target is not (a flip whose open was rejected),
     which retries.
 
 Gates
@@ -411,14 +411,14 @@ def _spy_closes(bars_by_symbol: Optional[Mapping[str, pd.DataFrame]], session_da
 
 
 def off_target_side(target_qty: float, held_qty: float) -> bool:
-    """True when a sleeve holds the wrong side of its measured target: flat
-    while the target is not, or long vs short. Same-side size drift is not
-    "off target" (the once-per-session rule still holds for it)."""
+    """True when a sleeve is flat while its measured target is not: the only
+    state a half-failed flip (close filled, open rejected) can leave. Holding
+    the opposite side is NOT a retry case -- a target whose sign changed within
+    the session would otherwise get a second full flip. Same-side drift keeps
+    the once-per-session rule."""
     if not (math.isfinite(target_qty) and math.isfinite(held_qty)):
         return False
-    if target_qty == 0:
-        return False
-    return held_qty == 0 or (held_qty > 0) != (target_qty > 0)
+    return held_qty == 0 and target_qty != 0
 
 
 def _default_fetch() -> Optional[pd.DataFrame]:
@@ -458,8 +458,13 @@ async def run_forward_tests(
     broker: Any = None,
     fetch_history: Optional[Callable[[], Optional[pd.DataFrame]]] = _default_fetch,
     market_open: Optional[Callable[[datetime], bool]] = None,
+    may_persist: Optional[Callable[[], bool]] = None,
 ) -> ForwardTestReport:
-    """Compute every sleeve's target and place the paper orders. Never raises."""
+    """Compute every sleeve's target and place the paper orders. Never raises.
+
+    ``may_persist`` (the step passes ``should_persist(ctx)``) is re-checked in
+    the worker thread right before the start-of-day equity write, so a thread
+    left running after a step timeout never writes for an abandoned cycle."""
     now = now or datetime.now(timezone.utc)
     report = ForwardTestReport(False, None, now.isoformat())
     try:
@@ -553,8 +558,12 @@ async def run_forward_tests(
         # Same start-of-day rule as main_pipeline (usually already recorded
         # by its order step earlier in this cycle).
         if account is not None and not any(getattr(p, "mark_is_estimated", False) for p in open_pos):
-            start_of_day_equity = await asyncio.to_thread(
-                sod.record_if_new_session, account.equity, now)
+            def _record_sod(eq=account.equity):
+                if may_persist is not None and not may_persist():
+                    return sod.get(now)
+                return sod.record_if_new_session(eq, now)
+
+            start_of_day_equity = await asyncio.to_thread(_record_sod)
         else:
             start_of_day_equity = await asyncio.to_thread(sod.get, now)
         # The sleeves' own risk context: only sleeve positions (the gate's
@@ -579,11 +588,16 @@ async def run_forward_tests(
         except (TypeError, ValueError):
             cash_now = float("nan")
         reserves: Dict[str, float] = {}
+        held_short: Dict[str, float] = {}
         for p in sleeve_pos:
             if p.symbol.upper() == SLEEVE_SYMBOL:
                 _any, r = sleeve_short_reserve([p])
                 if _any:
                     reserves[p.strategy_id] = reserves.get(p.strategy_id, 0.0) + r
+                    try:
+                        held_short[p.strategy_id] = held_short.get(p.strategy_id, 0.0) + abs(float(p.qty))
+                    except (TypeError, ValueError):
+                        pass
         for plan in plans:
             flipped = False
             for o in plan.orders:
@@ -618,7 +632,7 @@ async def run_forward_tests(
                             if not (p.strategy_id == o.strategy_id
                                     and p.symbol.upper() == SLEEVE_SYMBOL)])
                     if o.side == "buy" and not o.closing:
-                        need = o.qty * price
+                        need = o.qty * price * (1.0 + SHORT_COLLATERAL_CUSHION)
                         free = cash_now - sum(reserves.values())
                         if not (math.isfinite(need) and math.isfinite(free) and need <= free):
                             results.setdefault(o.strategy_id, []).append(
@@ -636,18 +650,35 @@ async def run_forward_tests(
                         {"side": o.side, "qty": o.qty, "status": res.status.value,
                          "error": res.error_message})
                     status = str(res.status.value).lower()
-                    filled = float(res.filled_qty or 0.0)
-                    if filled > 0 and math.isfinite(filled):
+                    try:
+                        filled = float(res.filled_qty or 0.0)
+                    except (TypeError, ValueError):
+                        filled = float("nan")
+                    try:
                         fpx = float(res.filled_avg_price) if res.filled_avg_price else price
-                        cash_now += (-1.0 if o.side == "buy" else 1.0) * filled * fpx
-                        if o.side == "buy" and o.closing and o.strategy_id in reserves:
-                            # A (partial) cover releases its share of the reserve.
-                            left = reserves[o.strategy_id] - filled * fpx * (
-                                1.0 + SHORT_COLLATERAL_CUSHION)
-                            reserves[o.strategy_id] = max(0.0, left)
-                        elif o.allow_short:
-                            reserves[o.strategy_id] = reserves.get(o.strategy_id, 0.0) + (
-                                filled * fpx * (1.0 + SHORT_COLLATERAL_CUSHION))
+                    except (TypeError, ValueError):
+                        fpx = price
+                    ok = status in ("accepted", "filled", "partially_filled", "pending")
+                    has_fill = math.isfinite(filled) and filled > 0
+                    if o.side == "buy" and (ok or has_fill):
+                        # An accepted/pending BUY can still fill: charge the
+                        # larger of its filled value and its intended cost.
+                        spent = max(o.qty * price, (filled if has_fill else 0.0) * fpx)
+                        cash_now -= spent if math.isfinite(spent) else float("inf")
+                    elif o.side == "sell" and has_fill:
+                        cash_now += filled * fpx
+                    if has_fill and o.side == "buy" and o.closing and o.strategy_id in reserves:
+                        # A cover releases its share of the reserve it set
+                        # (by quantity, not by the fill's value).
+                        held = held_short.get(o.strategy_id, 0.0)
+                        frac = min(1.0, filled / held) if held > 0 else 1.0
+                        left = reserves[o.strategy_id] * (1.0 - frac)
+                        reserves[o.strategy_id] = 0.0 if frac >= 1.0 else left
+                        held_short[o.strategy_id] = max(0.0, held - filled)
+                    elif has_fill and o.allow_short:
+                        reserves[o.strategy_id] = reserves.get(o.strategy_id, 0.0) + (
+                            filled * fpx * (1.0 + SHORT_COLLATERAL_CUSHION))
+                        held_short[o.strategy_id] = held_short.get(o.strategy_id, 0.0) + filled
                     if o.closing:
                         if status in _DEAD_STATUSES:
                             # Never open the new side over a position the
