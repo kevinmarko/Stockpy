@@ -93,7 +93,15 @@ gate, the RISK ON downgrade and the kill-switch agreement. With the flag on, `st
 also publishes the raw P(bull) as `hmm_raw_risk_on_probability` (`null` when unavailable, never
 0.0) and the calibrated session date as `hmm_data_as_of`; with it off neither key is written.
 These are reporting-only: nothing sizes or gates on the raw value. Details:
-`docs/regime_model_tuning_guide.md` ("Calibrated regime measure (opt-in)").
+`docs/regime_model_tuning_guide.md` ("Calibrated regime measure").
+
+**Saturation fix (2026-11-23).** At the old default T = 1 the calibrated value was saturated (one
+state above 99.9%) on 90% of days in a 2024-11..2026-11 walk-forward, and read risk-on 0.0 live on
+2026-11-23, so this multiplier sized every new entry at 0. `HMM_CALIBRATION_TEMPERATURE` is now 64
+and the new `HMM_CALIBRATION_TRANSITION_FLOOR` (0.03) mixes the transition matrix toward uniform.
+Saturation fell to 1.1% and the live reading to risk-on 0.379, so new entries are sized at about
+0.38 of full instead of 0. The value ranks forward stress but is not a calibrated probability.
+Rollback: T = 1, floor = 0. See the tuning guide's "Saturation fix" section.
 
 ## Backtest Validation
 

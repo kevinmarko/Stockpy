@@ -398,7 +398,7 @@ class TestTunablesScopeInvariants:
                 "ADVISORY_REUSE_PIPELINE_COMPUTE", "ADVISORY_ONLY",
                 # Regime Model: calibrated-regime parameters (#1236).
                 "HMM_CALIBRATION_TEMPERATURE", "HMM_CALIBRATION_SMOOTHING_SESSIONS",
-                "HMM_SIDEWAYS_RISK_WEIGHT",
+                "HMM_SIDEWAYS_RISK_WEIGHT", "HMM_CALIBRATION_TRANSITION_FLOOR",
             }
             | _NEW_ADVANCED_KEYS
             | _NEW_RLHF_KEYS

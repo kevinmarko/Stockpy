@@ -1896,7 +1896,8 @@ class Settings(BaseSettings):
             "RISK ON->NEUTRAL downgrade, the RECESSION kill-switch agreement and the risk "
             "gate's hmm_regime BUY veto) becomes the calibrated measure: states labelled by "
             "the fitted MEANS of realized_vol_20d and vix_level (not by variance), a "
-            "forward-only (filtered) pass tempered by HMM_CALIBRATION_TEMPERATURE, averaged "
+            "forward-only (filtered) pass tempered by HMM_CALIBRATION_TEMPERATURE with "
+            "HMM_CALIBRATION_TRANSITION_FLOOR mixed into the transition matrix, averaged "
             "over the last HMM_CALIBRATION_SMOOTHING_SESSIONS completed sessions (today's "
             "partial bar is dropped before the 16:00 ET close), and "
             "risk_on = 1 - (HMM_SIDEWAYS_RISK_WEIGHT * P(sideways) + P(bear)). Ambiguous "
@@ -1907,13 +1908,30 @@ class Settings(BaseSettings):
         ),
     )
     HMM_CALIBRATION_TEMPERATURE: float = Field(
-        default=1.0,
+        default=64.0,
         description=(
             "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission "
-            "log-likelihood is divided by T before the forward pass, which softens the "
-            "saturated (1e-20 .. 1.0) posteriors that persistent level features (VIX, "
-            "20d vol, yield curve) produce. 1.0 = no tempering. Used only when "
+            "log-likelihood is divided by T before the forward pass. The HMM scores every "
+            "day as independent evidence, but four of its five features are persistent "
+            "levels (lag-1 autocorrelation 0.90-0.996: VIX, credit spread, 20d vol, yield "
+            "curve), so one day counts as roughly (1+rho)/(1-rho) = 20-450 independent "
+            "draws and the posteriors saturate (P(bull) 1.6e-87 on 2026-11-23). 64 (since "
+            "2026-11-23) undoes that inflation; with HMM_CALIBRATION_TRANSITION_FLOOR it cut "
+            "saturated days from 90% to about 1% in a 2024-11..2026-11 walk-forward "
+            "(docs/regime_model_tuning_guide.md). 1.0 = no tempering. Used only when "
             "HMM_REGIME_CALIBRATION_ENABLED is True."
+        ),
+    )
+    HMM_CALIBRATION_TRANSITION_FLOOR: float = Field(
+        default=0.03,
+        description=(
+            "Transition floor eps (0..0.5) for the calibrated HMM measure: the forward pass "
+            "uses A' = (1 - eps) * A + eps / n_states instead of the fitted transition matrix "
+            "A (a local copy; the fit is unchanged). The fit leaves some exits near 0, which "
+            "makes states absorbing: once the filter commits, no amount of emission "
+            "tempering moves it. 0.03 (since 2026-11-23) gives every exit at least 1% per "
+            "session. 0 = the fitted matrix. Used only when HMM_REGIME_CALIBRATION_ENABLED is "
+            "True."
         ),
     )
     HMM_CALIBRATION_SMOOTHING_SESSIONS: int = Field(
@@ -5373,6 +5391,13 @@ class Settings(BaseSettings):
     def _validate_hmm_calibration_temperature(cls, value: float) -> float:
         if not math.isfinite(float(value)) or value < 1.0:
             raise ValueError("HMM_CALIBRATION_TEMPERATURE must be a finite number >= 1.0")
+        return float(value)
+
+    @field_validator("HMM_CALIBRATION_TRANSITION_FLOOR")
+    @classmethod
+    def _validate_hmm_calibration_transition_floor(cls, value: float) -> float:
+        if not math.isfinite(float(value)) or not 0.0 <= value <= 0.5:
+            raise ValueError("HMM_CALIBRATION_TRANSITION_FLOOR must be between 0.0 and 0.5")
         return float(value)
 
     @field_validator("HMM_CALIBRATION_SMOOTHING_SESSIONS")

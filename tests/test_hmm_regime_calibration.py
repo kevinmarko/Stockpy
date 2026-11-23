@@ -115,9 +115,10 @@ def _rows_at(means_rows, start="2026-10-01") -> pd.DataFrame:
                         index=pd.bdate_range(start, periods=len(means_rows)))
 
 
-def _with_flag(monkeypatch, enabled=True, *, temperature=1.0, k=1, w=0.5):
+def _with_flag(monkeypatch, enabled=True, *, temperature=1.0, k=1, w=0.5, floor=0.0):
     monkeypatch.setattr(settings, "HMM_REGIME_CALIBRATION_ENABLED", enabled)
     monkeypatch.setattr(settings, "HMM_CALIBRATION_TEMPERATURE", temperature)
+    monkeypatch.setattr(settings, "HMM_CALIBRATION_TRANSITION_FLOOR", floor)
     monkeypatch.setattr(settings, "HMM_CALIBRATION_SMOOTHING_SESSIONS", k)
     monkeypatch.setattr(settings, "HMM_SIDEWAYS_RISK_WEIGHT", w)
 
@@ -301,6 +302,55 @@ class TestFilteredPosteriors:
         assert p20.max() < p1.max()
         assert p20.min() > p1.min()
 
+    def test_floor_zero_is_bit_identical_to_the_fitted_matrix(self, fitted):
+        det, features = fitted
+        for temp in (1.0, 64.0):
+            assert np.array_equal(det.filtered_posteriors(features, temp),
+                                  det.filtered_posteriors(features, temp, transition_floor=0.0))
+
+    def test_floor_rows_are_probabilities_and_fit_untouched(self, fitted):
+        det, features = fitted
+        before = np.array(det.model.transmat_, copy=True)
+        post = det.filtered_posteriors(features, 64.0, transition_floor=0.03)
+        assert np.all(post >= 0.0) and np.allclose(post.sum(axis=1), 1.0)
+        assert np.array_equal(det.model.transmat_, before)  # a local copy only
+
+    @pytest.mark.parametrize("t", [120, 401])
+    def test_floor_perturbation_future_rows_do_not_change_row_t(self, fitted, t):
+        det, features = fitted
+        mutated = features.copy()
+        rng = np.random.default_rng(t)
+        tail = mutated.iloc[t + 1:, :].to_numpy()
+        mutated.iloc[t + 1:, :] = tail * 3.0 + rng.normal(0, 5, size=tail.shape)
+        truncated = det.filtered_posteriors(features.iloc[: t + 1], 64.0, transition_floor=0.03)
+        full_mut = det.filtered_posteriors(mutated, 64.0, transition_floor=0.03)
+        assert np.array_equal(truncated, full_mut[: t + 1])
+
+    def test_floor_unpins_a_near_absorbing_state(self):
+        """The 2026-11-23 failure mode. With a near-absorbing fitted matrix and
+        60 stressed sessions followed by 3 middling ones: T=1 flips all the way
+        (bear mass exactly 0 -- saturated the other way), T=64 alone stays
+        pinned in bear (the exits are ~0, so tempering cannot move it), and
+        T=64 with the 0.03 floor gives a graded reading with no state > 99.9%."""
+        det = _manual_detector(_MEANS_RAW, _VARIANCES, feature_means=_FEATURE_MEANS,
+                               feature_stds=_FEATURE_STDS, self_transition=1.0 - 1e-12)
+        frame = _rows_at([_MEANS_RAW[2]] * 60 + [_MEANS_RAW[1]] * 3)
+        plain = det.filtered_posteriors(frame, 1.0, transition_floor=0.0)[-1]
+        tempered = det.filtered_posteriors(frame, 64.0, transition_floor=0.0)[-1]
+        floored = det.filtered_posteriors(frame, 64.0, transition_floor=0.03)[-1]
+        assert plain.max() > 0.999 and plain[2] < 1e-12
+        assert tempered[2] > 0.999
+        assert floored.max() < 0.999 and floored.min() > 0.05
+        assert floored[2] < tempered[2]
+
+    @pytest.mark.parametrize("bad", [-0.01, 0.51, float("nan"), float("inf")])
+    def test_bad_floor_raises(self, fitted, bad):
+        det, features = fitted
+        with pytest.raises(ValueError):
+            det.filtered_posteriors(features, transition_floor=bad)
+        with pytest.raises(ValueError):
+            det.calibrated_regime(features, transition_floor=bad)
+
     def test_deterministic(self, fitted):
         det, features = fitted
         assert np.array_equal(det.filtered_posteriors(features, 5.0), det.filtered_posteriors(features, 5.0))
@@ -393,6 +443,9 @@ class TestCalibratedRegime:
         det = _manual()
         cal = det.calibrated_regime(_rows_at([_MEANS_RAW[1]] * 5), 4.0, 2, 0.3)
         assert (cal["temperature"], cal["smoothing_sessions"], cal["sideways_weight"]) == (4.0, 2, 0.3)
+        assert cal["transition_floor"] == 0.0
+        assert det.calibrated_regime(_rows_at([_MEANS_RAW[1]] * 5), 4.0, 2, 0.3,
+                                     transition_floor=0.05)["transition_floor"] == 0.05
         assert cal["fit_id"].startswith("2026-11-19-")
         assert len(cal["fit_id"]) == len("2026-11-19-") + 10
         assert det.fit_id() == _manual().fit_id()  # stable for identical means
@@ -407,7 +460,7 @@ class TestCalibratedRegime:
     def test_nan_posterior_raises_never_full_size(self, monkeypatch):
         det = _manual()
         monkeypatch.setattr(det, "filtered_posteriors",
-                            lambda f, temperature=1.0: np.full((len(f), 3), np.nan))
+                            lambda f, temperature=1.0, transition_floor=0.0: np.full((len(f), 3), np.nan))
         with pytest.raises(ValueError):
             det.calibrated_regime(_rows_at([_MEANS_RAW[2]] * 5))
 
@@ -503,9 +556,10 @@ class TestMacroEngineWiring:
         mde, spy_df, out_dir = macro_inputs
         _with_flag(monkeypatch, False)
         raw_result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)
-        _with_flag(monkeypatch, True, temperature=5.0, k=3, w=0.5)
+        _with_flag(monkeypatch, True, temperature=5.0, k=3, w=0.5, floor=0.07)
         result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df)
         cal = result["calibration"]
+        assert cal["transition_floor"] == 0.07  # the setting reaches the filter
         assert result["raw_risk_on_probability"] == raw_result["risk_on_probability"]
         assert result["raw_regime_state_label"] == raw_result["regime_state_label"]
         assert result["risk_on_probability"] == cal["calibrated_risk_on_probability"]
@@ -591,7 +645,7 @@ class TestMacroEngineWiring:
             "labels": {0: "bull", 1: "sideways", 2: "bear"}, "tiers": [], "merged_states": [],
             "ambiguity_reason": None, "tie_vol_rel": 0.10, "tie_vix_points": 1.5})
         monkeypatch.setattr(HMMRegimeDetector, "filtered_posteriors",
-                            lambda self, f, temperature=1.0: np.full((len(f), 3), np.nan))
+                            lambda self, f, temperature=1.0, transition_floor=0.0: np.full((len(f), 3), np.nan))
         result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)
         assert result["risk_on_probability"] is None
         assert "non-finite" in result["calibration"]["error"]
@@ -709,13 +763,20 @@ class TestSettings:
         from settings import Settings
         fields = Settings.model_fields
         assert fields["HMM_REGIME_CALIBRATION_ENABLED"].default is True
-        assert fields["HMM_CALIBRATION_TEMPERATURE"].default == 1.0
+        # 1.0 -> 64.0 and the 0.03 transition floor (2026-11-23): the
+        # untempered, unfloored filter saturated on 90% of days
+        # (docs/regime_model_tuning_guide.md).
+        assert fields["HMM_CALIBRATION_TEMPERATURE"].default == 64.0
+        assert fields["HMM_CALIBRATION_TRANSITION_FLOOR"].default == 0.03
         assert fields["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default == 1
         assert fields["HMM_SIDEWAYS_RISK_WEIGHT"].default == 0.5
 
     @pytest.mark.parametrize("key,bad", [
         ("HMM_CALIBRATION_TEMPERATURE", 0.5),
         ("HMM_CALIBRATION_TEMPERATURE", float("inf")),
+        ("HMM_CALIBRATION_TRANSITION_FLOOR", -0.01),
+        ("HMM_CALIBRATION_TRANSITION_FLOOR", 0.51),
+        ("HMM_CALIBRATION_TRANSITION_FLOOR", float("nan")),
         ("HMM_CALIBRATION_SMOOTHING_SESSIONS", 0),
         ("HMM_CALIBRATION_SMOOTHING_SESSIONS", 21),
         ("HMM_SIDEWAYS_RISK_WEIGHT", -0.1),

@@ -97,7 +97,7 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 # Bump when the series' construction changes, so old cache files are ignored.
-PIT_HMM_CACHE_VERSION = 2  # 2: cold refits (warm_start_refits)
+PIT_HMM_CACHE_VERSION = 3  # 2: cold refits (warm_start_refits); 3: transition_floor
 
 # Mirrors macro_engine.MacroEngine.HMM_MIN_FIT_ROWS (a class attribute there;
 # copied here so this module does not import macro_engine and its data stack).
@@ -149,6 +149,10 @@ class PitHmmConfig:
     # False: every refit starts EM cold (the live daemon's usual case, see the
     # module docstring). True: one warm-started chain from the first date.
     warm_start_refits: bool = False
+    # The calibrated cells' transition floor (production's
+    # HMM_CALIBRATION_TRANSITION_FLOOR), applied to every (T, k) cell. 0.0 =
+    # the fitted transition matrix. In asdict(config), so in the cache key.
+    transition_floor: float = 0.0
 
     @classmethod
     def from_settings(cls, **overrides: Any) -> "PitHmmConfig":
@@ -167,6 +171,7 @@ class PitHmmConfig:
             vol_term_spread_feature=bool(s.HMM_VOL_TERM_SPREAD_FEATURE_ENABLED),
             standardize_features=bool(s.HMM_STANDARDIZE_FEATURES_ENABLED),
             window_calendar_days=int(s.BARS_BACKFILL_DAYS),
+            transition_floor=float(s.HMM_CALIBRATION_TRANSITION_FLOOR),
         )
         values.update(overrides)
         return cls(**values)
@@ -310,7 +315,8 @@ def _empty_row(cells: Sequence[Tuple[float, int]]) -> Dict[str, Any]:
 
 
 class _FilterMemo:
-    """Per-(date, fit) memo of ``detector.filtered_posteriors`` keyed by T.
+    """Per-(date, fit) memo of ``detector.filtered_posteriors`` keyed by
+    (T, transition_floor).
 
     ``calibrated_regime`` runs the full forward pass on every call, so the
     six-cell grid would run it six times per date although only three
@@ -322,28 +328,31 @@ class _FilterMemo:
 
     def __init__(self, detector) -> None:
         self._orig = type(detector).filtered_posteriors.__get__(detector)
-        self._cache: Dict[float, np.ndarray] = {}
+        self._cache: Dict[Tuple[float, float], np.ndarray] = {}
         detector.filtered_posteriors = self  # shadows the class method
 
     def reset(self) -> None:
         self._cache.clear()
 
-    def __call__(self, features_df: pd.DataFrame, temperature: float = 1.0) -> np.ndarray:
-        key = float(temperature)
+    def __call__(self, features_df: pd.DataFrame, temperature: float = 1.0,
+                 transition_floor: float = 0.0) -> np.ndarray:
+        key = (float(temperature), float(transition_floor))
         if key not in self._cache:
-            self._cache[key] = self._orig(features_df, temperature=temperature)
+            self._cache[key] = self._orig(features_df, temperature=temperature,
+                                          transition_floor=transition_floor)
         return self._cache[key].copy()
 
 
 def _calibrated_fields(detector, features: pd.DataFrame, t: float, k: int, w: float,
-                       standardized: bool) -> Dict[str, Any]:
+                       standardized: bool, transition_floor: float = 0.0) -> Dict[str, Any]:
     """One cell's calibrated reading, via production's ``calibrated_regime``.
     Any failure or refusal is a None reading with a reason (fail closed)."""
     if standardized:
         return {"risk_on": np.nan, "risk_score": np.nan, "p_bear": np.nan, "label": None,
                 "ambiguous": None, "reason": "standardized_features_unsupported"}
     try:
-        cal = detector.calibrated_regime(features, temperature=t, smoothing_sessions=k, sideways_weight=w)
+        cal = detector.calibrated_regime(features, temperature=t, smoothing_sessions=k, sideways_weight=w,
+                                         transition_floor=transition_floor)
     except Exception as exc:  # noqa: BLE001 -- macro_engine turns this into None too
         return {"risk_on": np.nan, "risk_score": np.nan, "p_bear": np.nan, "label": None,
                 "ambiguous": None, "reason": f"calibration_error: {type(exc).__name__}"}
@@ -495,7 +504,8 @@ def build_pit_hmm_series(
                 pre_raw_label = None
             for t_, k_ in cells:
                 pre_cal_labels[cell_key(t_, k_)] = _calibrated_fields(
-                    detector, features, t_, k_, w, config.standardize_features)["label"]
+                    detector, features, t_, k_, w, config.standardize_features,
+                    config.transition_floor)["label"]
 
         prev_fit_date = detector.last_fit_date
         memo.reset()  # the fit may change below
@@ -528,7 +538,8 @@ def build_pit_hmm_series(
         except Exception as exc:  # noqa: BLE001
             row["ambiguity_reason"] = f"tiering_error: {type(exc).__name__}"
         for t_, k_ in cells:
-            fields = _calibrated_fields(detector, features, t_, k_, w, config.standardize_features)
+            fields = _calibrated_fields(detector, features, t_, k_, w, config.standardize_features,
+                                        config.transition_floor)
             for f in _CAL_FIELDS:
                 row[cal_column(t_, k_, f)] = fields[f]
             row[cal_column(t_, k_, "label_pre_refit")] = pre_cal_labels.get(cell_key(t_, k_)) if refit else None
