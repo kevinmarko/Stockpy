@@ -1,8 +1,8 @@
 # `make local-ci` red on `main`: a wall-clock test fixture, a `sys.modules` TensorFlow stub and a leaked settings override (2026-11)
 
 **Status: fixed (test-only, 2026-11-23).** No product code changed. Three unrelated
-failures kept `scripts/local_ci.py --profile pr` red on `main`. Both came from the
-tests, not from `execution/` or `forecasting_engine.py`.
+failures kept `scripts/local_ci.py --profile pr` red on `main`. All three came from the
+tests and the test harness, not from `execution/`, `sizing/` or `forecasting_engine.py`.
 
 ## 1. `tests/test_strategy_forward_test.py`: order tests failed outside market hours
 
