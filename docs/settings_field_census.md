@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `3e346d06e03e53ddaf0d2ff078bf1d2c53a827ae`
+- Measured at commit: `0cdf56f3df8aaa8d41b6513df86db8f9e1d957f0`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -63,7 +63,7 @@ A future kind-derivation switch needs an explicit branch for each of these:
 
 | Name | len() | len(set()) | Note |
 |---|---|---|---|
-| `ALLOWED_KEYS` | 380 | 380 | 0 duplicate entries (clean) |
+| `ALLOWED_KEYS` | 381 | 381 | 0 duplicate entries (clean) |
 | `SECRET_KEYS` | 42 | 41 | 1 duplicate entries |
 | `_JSON_KEYS` | 11 | 11 | frozenset |
 | `EXCLUDED_FROM_GUI` | 11 | 11 | frozenset; third classification bucket |
@@ -77,17 +77,16 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 | Bucket | Count | Definition |
 |---|---|---|
 | `SECRET` | 34 | in `env_io.SECRET_KEYS` |
-| `IN_ALLOWED_KEYS` | 380 | in `env_io.ALLOWED_KEYS` |
-| `UNCLASSIFIED` | 12 | in neither |
+| `IN_ALLOWED_KEYS` | 381 | in `env_io.ALLOWED_KEYS` |
+| `UNCLASSIFIED` | 11 | in neither |
 
-Of the 12 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **1** are accounted for nowhere.
+Of the 11 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
 
 ### Every `UNCLASSIFIED` field
 
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
 | `ALERT_FILE_PATH` | L2038 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `DYNAMIC_WEIGHTS_PAPER_PRIOR_N` | L3241 | **no** | Prior strength of the realized-paper-evidence input to the dynamic signal-weight scheme: a module sleeve's excess expectancy over the random control (pilots/paper_outcomes.py) is shrunk toward 0 by... |
 | `GCLOUD_BIN` | L5613 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
 | `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L4849 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
 | `KELLY_SAMPLE_START_DATE` | L527 | yes | Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s... |
