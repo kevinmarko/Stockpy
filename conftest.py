@@ -25,11 +25,21 @@ sys.path.insert(0, os.path.dirname(__file__))
 # docs/known_issues/output_dir_test_contamination_2026_10.md). Set as a real
 # environment variable BEFORE any platform import, so settings.OUTPUT_DIR AND
 # every module-level constant derived from it at import time point at a
-# throwaway directory. A shell-provided OUTPUT_DIR is honored unchanged.
-if not os.environ.get("OUTPUT_DIR"):
+# throwaway directory. An inherited OUTPUT_DIR is honored only when it is one
+# of these throwaway directories (the xdist controller's, which its workers
+# inherit and share). Any other inherited value is replaced: a parent process
+# that called load_dotenv() (the daemon, the Pilots API, the MCP server's
+# run_platform_tests) exports .env's real OUTPUT_DIR into os.environ, and a
+# pytest it spawns then wrote fixture data into the live directory -- a test's
+# daemon.json (pid of the test worker, port 1) replaced the running daemon's
+# (2026-11-23, docs/known_issues/output_dir_inherited_from_dotenv_parent_2026_11.md).
+_TEST_OUTPUT_DIR_PREFIX = "stockpy_test_output_"
+if not os.path.basename(
+    os.path.normpath(os.environ.get("OUTPUT_DIR") or "")
+).startswith(_TEST_OUTPUT_DIR_PREFIX):
     import tempfile
 
-    os.environ["OUTPUT_DIR"] = tempfile.mkdtemp(prefix="stockpy_test_output_")
+    os.environ["OUTPUT_DIR"] = tempfile.mkdtemp(prefix=_TEST_OUTPUT_DIR_PREFIX)
 
 # The same for LOCAL_DATA_ROOT (~/.stockpy_local): the live DB, caches,
 # rate-limiter state files and logs all derive their paths from
