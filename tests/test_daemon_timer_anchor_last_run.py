@@ -449,3 +449,54 @@ class TestSetIntervalWake:
         d = OrchestratorDaemon(interval_seconds=3600)
         d._last_tick = clock.now + 50
         assert d._next_interval_wait(3600) == 3600.0
+
+    def test_seed_uses_the_true_elapsed_not_the_floored_wait(self, out_dir, clock):
+        # Last cycle 3 h ago: first wait is the 60 s floor. A change to 7200
+        # before that tick must measure from the REAL 3 h, not a fake
+        # "interval - 60" tick (which would wait 3660 s).
+        _write_progress(out_dir, started_at=_iso(datetime.now(timezone.utc) - timedelta(hours=3)))
+        d = OrchestratorDaemon(interval_seconds=3600)
+        assert d._next_interval_wait(3600) == pytest.approx(60.0)
+        assert d._next_interval_wait(7200) == pytest.approx(60.0)
+        assert d._next_interval_wait(14400) == pytest.approx(14400 - 3 * 3600, abs=5)
+
+
+class TestOverrunReanchorsTheTick:
+    def test_next_tick_is_a_full_interval_after_the_delayed_start(self, out_dir, monkeypatch, clock):
+        d = OrchestratorDaemon(interval_seconds=600)
+        waits = _WaitRecorder(d, script=[False], clock=clock)
+        monkeypatch.setattr(d, "_wait_out_interval", waits)
+
+        def _busy_trigger(*, reason="manual", mode="full"):
+            return TriggerResult(outcome=TriggerOutcome.ALREADY_RUNNING, run_id="prev")
+
+        def _overrun(run_id):
+            clock.advance(400)  # the previous interval cycle ends 400 s after the tick
+            return True
+
+        monkeypatch.setattr(d, "trigger_run", _busy_trigger)
+        monkeypatch.setattr(d, "_wait_for_interval_overrun", _overrun)
+        d._timer_loop()
+        # Without the re-anchor the second wait would be 600 - 400 = 200 s.
+        assert waits.waits == [600, 600]
+
+
+class TestParkedThenReenabled:
+    def test_reenable_reseeds_from_the_persisted_last_cycle(self, out_dir, monkeypatch, clock):
+        # Tick long ago, then parked (interval 0), then a manual run 5 min
+        # ago, then re-enabled: wait from the manual run, not the 60 s floor.
+        d = OrchestratorDaemon(interval_seconds=0)
+        d._last_tick = clock.now - 5 * HOUR
+        original_wait = d._wake_event.wait
+        calls = {"n": 0}
+
+        def _parked_wait(timeout=None):
+            calls["n"] += 1
+            d._stop_event.set()
+            return original_wait(0)
+
+        monkeypatch.setattr(d._wake_event, "wait", _parked_wait)
+        d._timer_loop()
+        assert d._last_tick is None
+        _write_progress(out_dir, started_at=_iso(datetime.now(timezone.utc) - timedelta(minutes=5)))
+        assert d._next_interval_wait(3600) == pytest.approx(HOUR - 300, abs=5)

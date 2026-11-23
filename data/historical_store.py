@@ -772,6 +772,9 @@ SUBSTITUTED_BARS_ATTR = "stale_primary_substitute"
 #: survives daemon restarts. Observability only: what is served or stored is
 #: unchanged.
 _FROZEN_PRIMARY_ALERT_SESSIONS = 5
+# (symbol, ET date) pairs already logged at WARNING in this process.
+_FROZEN_WARNED: set = set()
+_FROZEN_WARNED_LOCK = threading.Lock()
 
 # ``DataFrame.attrs`` key a bars provider sets to name the backend that actually
 # served the frame (``data/market_data.py`` sets ``FMPProvider.SOURCE`` /
@@ -4603,24 +4606,35 @@ class HistoricalStore:
             if frozen_sessions < _FROZEN_PRIMARY_ALERT_SESSIONS:
                 return frozen_sessions
             source = info.get("primary_source") or "primary vendor"
-            logger.warning(
-                "HistoricalStore: %s's %s bars have been frozen at %s for %d completed "
-                "session(s); every cycle re-fetches and serves a substitute without "
-                "advancing price_bars.", symbol, source, primary_last, frozen_sessions,
-            )
             from observability.daily_alert_guard import send_once_per_day
 
-            send_once_per_day(
-                f"frozen_primary_bars:{symbol}",
+            # ONE key for the whole universe: a vendor-wide freeze must not
+            # send one alert per symbol. The first frozen symbol of the day
+            # is named; the rest log a WARNING once per symbol per day here.
+            claimed = send_once_per_day(
+                "frozen_primary_bars",
                 "WARNING",
                 f"{symbol}: {source} daily bars frozen at {primary_last} for "
                 f"{frozen_sessions} completed sessions. Cycles serve a substitute "
                 f"frame ({info.get('served_last_bar_date')}) that is never stored, so "
-                "price_bars stays stale until the vendor catches up. Check the vendor "
-                "feed for this symbol.",
+                "price_bars stays stale until the vendor catches up. Other frozen "
+                "symbols are in the daemon log (one WARNING each per day).",
                 extra={"symbol": symbol, "primary_last_bar_date": str(primary_last),
                        "frozen_sessions": frozen_sessions},
                 now=now_et,
+            )
+            # WARNING only when today's alert is dispatched (once per symbol
+            # per ET day); every other cycle repeats it at INFO, so this adds
+            # no per-cycle WARNING noise.
+            day_key = (symbol, now_et.date().isoformat())
+            with _FROZEN_WARNED_LOCK:
+                first_today = day_key not in _FROZEN_WARNED
+                _FROZEN_WARNED.add(day_key)
+            logger.log(
+                logging.WARNING if (claimed or first_today) else logging.INFO,
+                "HistoricalStore: %s's %s bars have been frozen at %s for %d completed "
+                "session(s); every cycle re-fetches and serves a substitute without "
+                "advancing price_bars.", symbol, source, primary_last, frozen_sessions,
             )
             return frozen_sessions
         except Exception as exc:  # noqa: BLE001 - observability must never break a read

@@ -93,6 +93,14 @@ class TestDailyAlertGuard:
         assert dag.claim("k", now=ET_NOON, path=path) is True
         assert dag.claim("k", now=ET_NOON, path=path) is False
 
+    def test_broken_guard_path_still_alerts_once_per_process_day(self, monkeypatch):
+        def _boom():
+            raise OSError("no OUTPUT_DIR")
+
+        monkeypatch.setattr(dag, "_guard_path", _boom)
+        assert dag.claim("k", now=ET_NOON) is True
+        assert dag.claim("k", now=ET_NOON) is False
+
     def test_send_once_per_day_dispatches_one_alert(self, alerts):
         assert dag.send_once_per_day("k", "WARNING", "hello", now=ET_NOON) is True
         assert dag.send_once_per_day("k", "WARNING", "hello", now=ET_NOON) is False
@@ -132,21 +140,29 @@ def _stale_warnings(caplog) -> list:
 
 
 class TestStaleDiscovery:
-    def test_one_alert_per_day_across_many_cycles(self, isolated_universe, alerts, caplog):
+    def test_builder_reports_but_never_alerts(self, isolated_universe, alerts, caplog):
         with caplog.at_level(logging.WARNING):
             for _ in range(4):
                 build = ai.build_universe_detailed(None)
                 assert build.symbols == ["ZZTA", "ZZTB"]  # still merged
-        assert len(_stale_warnings(caplog)) == 4  # one log line per cycle
-        assert _settle(alerts, 1) == 1
-        assert "days old" in alerts.calls[0]["message"]
+                assert "days old" in (build.stale_discovery_alert or "")
+        assert len(_stale_warnings(caplog)) == 4  # one log line per build (= per cycle)
+        # Scripts / make verify / the Trends universe call the builder too:
+        # the alert is sent only by AsyncDataFetchStep after its synthetic
+        # decision (tests/test_production_steps_universe.py).
+        assert _settle(alerts, 1) == 0
 
-    def test_secondary_builder_does_not_warn_or_alert(self, isolated_universe, alerts, caplog):
+    def test_many_cycles_one_alert_per_day(self, alerts):
+        for _ in range(5):
+            dag.send_once_per_day("discovery_candidates_stale", "WARNING", "stale")
+        assert _settle(alerts, 1) == 1
+
+    def test_secondary_builder_does_not_warn(self, isolated_universe, alerts, caplog):
         with caplog.at_level(logging.WARNING):
             build = ai.build_universe_detailed(None, warn_stale_discovery=False)
         assert build.symbols == ["ZZTA", "ZZTB"]
+        assert build.stale_discovery_alert is None
         assert _stale_warnings(caplog) == []
-        assert _settle(alerts, 1) == 0
 
     def test_daemon_trends_universe_does_not_repeat_the_warning(
         self, isolated_universe, alerts, caplog, monkeypatch
@@ -161,10 +177,9 @@ class TestStaleDiscovery:
         assert symbols == ["ZZTA", "ZZTB"]
         assert _stale_warnings(caplog) == []
 
-    def test_fresh_candidates_never_alert(self, isolated_universe, alerts, monkeypatch):
+    def test_fresh_candidates_have_no_alert_text(self, isolated_universe, monkeypatch):
         monkeypatch.setattr(ai, "discovery", lambda limit=None, **k: _discovery_result(1))
-        ai.build_universe_detailed(None)
-        assert _settle(alerts, 1) == 0
+        assert ai.build_universe_detailed(None).stale_discovery_alert is None
 
 
 # ---------------------------------------------------------------------------

@@ -365,11 +365,13 @@ function RunHistory({ runs }: { runs: RunRecord[] }) {
  * GET /runs/history — the daemon's durable pipeline_runs DB table (desktop/
  * run_history_store.py). Distinct from RunHistory above (which reflects
  * ControlStatus.run_history, an in-memory ring capped at 10 and lost on a
- * daemon restart): this table survives a restart, at the cost of only ever
- * showing terminal (succeeded/failed) runs — a run still in flight is never
- * written here, so it won't appear until it finishes. No auto-polling (this
- * isn't a "live" view); a manual refresh mirrors the honest, battery-minded
- * posture the rest of this screen already takes toward polling.
+ * daemon restart): this table survives a restart. Since 2026-11-23 a run is
+ * written here as "running" when it starts and overwritten with
+ * "succeeded"/"failed" when it ends; a run a killed daemon left "running" is
+ * marked "interrupted" by the next daemon start. No auto-polling (this isn't
+ * a "live" view): a "running" row only updates on a reload (manual Refresh,
+ * or the auto-refresh when an in-flight run completes), mirroring the
+ * battery-minded posture the rest of this screen takes toward polling.
  */
 function DurableRunHistory({
   runs,

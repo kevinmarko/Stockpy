@@ -1081,7 +1081,11 @@ class OrchestratorDaemon:
         try:
             with self._lock:
                 own = list(self._run_history)
-            changed = self._get_run_history_store().mark_interrupted(exclude_run_ids=own)
+            # started_before: a POST /run landing between the snapshot above
+            # and the UPDATE starts after self._started_at, so it is skipped.
+            changed = self._get_run_history_store().mark_interrupted(
+                exclude_run_ids=own, started_before=self._started_at,
+            )
             if changed:
                 logger.warning(
                     "OrchestratorDaemon: marked %d run(s) left RUNNING by a previous "
@@ -1969,10 +1973,28 @@ class OrchestratorDaemon:
         itself runs on ``time.monotonic()`` in ``_wait_out_interval``. Never
         raises (CONSTRAINT #6)."""
         full = float(interval)
+        elapsed = self._anchor_elapsed_seconds(interval, now_utc)
+        if elapsed is None:
+            return full
+        floor = min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, full)
+        wait = max(floor, min(full, full - elapsed))
+        logger.info(
+            "Timer anchor: last cycle started %.0fs ago; first interval wait "
+            "%.0fs instead of %ss.", elapsed, wait, interval,
+        )
+        return wait
+
+    def _anchor_elapsed_seconds(
+        self, interval: float, now_utc: Optional[datetime] = None
+    ) -> Optional[float]:
+        """Seconds since the last cycle's persisted start
+        (``OUTPUT_DIR/progress.json``), or None when it is missing, unreadable,
+        naive, unparseable or in the future (clock skew) -- callers then wait
+        the full interval. Never raises (CONSTRAINT #6)."""
         try:
             started_at = read_last_cycle_started_at()
             if started_at is None:
-                return full
+                return None
             now = now_utc or datetime.now(timezone.utc)
             elapsed = (now - started_at).total_seconds()
             if not (elapsed >= 0.0):  # future-dated (or NaN): don't trust it
@@ -1980,18 +2002,11 @@ class OrchestratorDaemon:
                     "Timer anchor: last cycle started_at %s is in the future; "
                     "waiting the full interval (%ss).", started_at.isoformat(), interval,
                 )
-                return full
-            floor = min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, full)
-            wait = max(floor, min(full, full - elapsed))
-            logger.info(
-                "Timer anchor: last cycle started %s (%.0fs ago); first interval "
-                "wait %.0fs instead of %ss.",
-                started_at.isoformat(), elapsed, wait, interval,
-            )
-            return wait
+                return None
+            return elapsed
         except Exception:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("Timer anchor: unexpected failure; waiting the full interval.", exc_info=True)
-            return full
+            return None
 
     def _next_interval_wait(self, interval: float) -> float:
         """How long the timer waits before its next interval tick.
@@ -2008,10 +2023,17 @@ class OrchestratorDaemon:
         try:
             now = _monotonic()
             if self._last_tick is None:
-                anchored = self._anchored_first_interval_wait(interval)
-                # Express the anchored wait as a virtual last tick, so later
-                # waits (after an interval change) keep the same reference.
-                self._last_tick = now - (full - anchored)
+                # The last cycle's persisted start becomes a virtual last
+                # tick (its TRUE age, not the floored wait), so a later
+                # interval change measures from the same, real reference.
+                elapsed = self._anchor_elapsed_seconds(interval)
+                self._last_tick = now - (elapsed if elapsed is not None else 0.0)
+                logger.info(
+                    "Timer anchor: last cycle started %s; first interval wait %.0fs.",
+                    "unknown (full interval)" if elapsed is None else f"{elapsed:.0f}s ago",
+                    max(min(_FIRST_INTERVAL_WAIT_FLOOR_SECONDS, full),
+                        min(full, full - (elapsed or 0.0))),
+                )
             elapsed = now - self._last_tick
             if not (elapsed >= 0.0):  # NaN/clock oddity: never wait longer than before
                 return full
@@ -2267,6 +2289,10 @@ class OrchestratorDaemon:
             if self._stop_event.is_set():
                 break
             if interval <= 0:
+                # Re-enabling later re-seeds from the persisted last-cycle
+                # start (which includes manual runs made while parked), not
+                # from a pre-park tick that would fire at the 60 s floor.
+                self._last_tick = None
                 # Bounded park (NOT an unbounded wait()): _stop_event.wait(0)
                 # would spin a core, but an unbounded self._wake_event.wait()
                 # -- woken only by set_interval()/shutdown() -- would leave
@@ -2314,6 +2340,10 @@ class OrchestratorDaemon:
                     datetime.now(timezone.utc), extended_hours_only=settings.ORCHESTRATOR_EXTENDED_HOURS_ONLY
                 ):
                     self.trigger_run(reason="interval")
+                # The cycle started late (after the overrun), so the next
+                # tick is a full interval after THIS start, not after the
+                # original tick -- otherwise long cycles run back to back.
+                self._last_tick = _monotonic()
 
     def _wait_for_interval_overrun(self, run_id: Optional[str]) -> bool:
         """When the previous INTERVAL cycle is still running at the next tick,

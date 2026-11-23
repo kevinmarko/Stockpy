@@ -201,6 +201,12 @@ class UniverseBuild:
     #: Recorded so a partial data fetch can insist on bars for every symbol the
     #: platform holds (``main_orchestrator._salvage_partial``).
     pipeline_held: FrozenSet[str] = frozenset()
+    #: Operator-alert text when the merged discovery candidates are older than
+    #: ``_DISCOVERY_STALE_AFTER_DAYS``, else None. The builder only reports
+    #: it; the daemon cycle (``AsyncDataFetchStep``) sends the once-per-day
+    #: alert after its synthetic-data decision, so scripts, ``make verify``'s
+    #: dry run and synthetic cycles never push it.
+    stale_discovery_alert: Optional[str] = None
 
     @property
     def default_tickers_is_fallback(self) -> bool:
@@ -264,8 +270,9 @@ def _agentic_held_symbols() -> set:
 _DISCOVERY_STALE_AFTER_DAYS = 7
 
 
-def _warn_if_discovery_stale(generated_at: Any) -> None:
-    """Observability only: WARN when the discovery candidates file is old.
+def _warn_if_discovery_stale(generated_at: Any) -> Optional[str]:
+    """Observability only: WARN when the discovery candidates file is old,
+    and return the operator-alert text (None when fresh, undated or on error).
 
     Stale (or undated) candidates still merge into the universe exactly as
     before -- this never changes which symbols enter it and never raises
@@ -288,7 +295,7 @@ def _warn_if_discovery_stale(generated_at: Any) -> None:
                 "Universe: discovery candidates in %s have a missing or unparseable "
                 "generated_at (%r); cannot tell how old they are.", path, generated_at,
             )
-            return
+            return None
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         age_days = (datetime.now(timezone.utc) - parsed).total_seconds() / 86400.0
@@ -299,21 +306,16 @@ def _warn_if_discovery_stale(generated_at: Any) -> None:
                 "agentic-discovery skill if they should be fresh.",
                 path, age_days, generated_at, _DISCOVERY_STALE_AFTER_DAYS,
             )
-            # Operator alert at most once per ET day (survives restarts);
-            # the log line above repeats every cycle.
-            from observability.daily_alert_guard import send_once_per_day
-
-            send_once_per_day(
-                "discovery_candidates_stale",
-                "WARNING",
+            return (
                 f"Discovery candidates ({path}) are {age_days:.1f} days old "
                 f"(threshold {_DISCOVERY_STALE_AFTER_DAYS} days) and are still merged "
                 "into the trading universe. Re-run the agentic-discovery skill, or "
-                "decide whether stale candidates should keep being merged.",
-                extra={"path": path, "generated_at": str(generated_at), "age_days": round(age_days, 2)},
+                "decide whether stale candidates should keep being merged."
             )
+        return None
     except Exception as exc:  # noqa: BLE001 -- observability must never break the build
         logger.debug("discovery staleness check failed: %s", exc)
+        return None
 
 
 def build_universe_detailed(
@@ -381,6 +383,7 @@ def build_universe_detailed(
 
     # 3. Discovered candidates
     discovered = set()
+    stale_alert: Optional[str] = None
     try:
         discovery_result = discovery(limit=None)
         candidates = discovery_result.get("candidates", [])
@@ -392,7 +395,7 @@ def build_universe_detailed(
             # Google Trends refresh) pass False, so a stale file is reported
             # once per cycle instead of once per builder.
             if warn_stale_discovery:
-                _warn_if_discovery_stale(discovery_result.get("generated_at"))
+                stale_alert = _warn_if_discovery_stale(discovery_result.get("generated_at"))
     except Exception as exc:
         logger.warning("Failed to load discovery candidates: %s", exc)
 
@@ -457,6 +460,7 @@ def build_universe_detailed(
         recently_closed=frozenset(recently_closed),
         agentic_held=frozenset(agentic_held),
         pipeline_held=frozenset(open_paper),
+        stale_discovery_alert=stale_alert,
     )
 
 

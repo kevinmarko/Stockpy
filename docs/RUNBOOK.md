@@ -39,6 +39,14 @@ triggers ("Run full advisory pipeline" plus stage-scoped ones). Runs go through 
 The old desktop app's live 0–100% progress bar (`output/progress.json`) has no web app
 equivalent yet.
 
+**Run states in "Full run history"** (`pipeline_runs`, since 2026-11-23): `running` (written when
+the cycle starts), `succeeded` / `failed` (when it ends), and `interrupted`, which the next daemon
+start gives to a run a previous daemon process left `running`. That means a restart or kill
+stopped the cycle before it finished (or its final history write failed), so its outcome was
+never recorded. It has no finish time or duration. Its outputs may be partial: check the next
+cycle's run, not the interrupted one. Restarts inside a cycle are the usual cause, so a run of
+`interrupted` rows points at restart churn (RUNBOOK §0.1 / the stack service).
+
 **Strategy validation**: the **Commands** screen (`/commands`) can compose and (with
 `COMMAND_EXECUTION_ENABLED=true`) run `scripts.refresh_validations`, including a
 "🧪 Bulk Validate All Strategies" button. The **Strategy Health** screen shows validation

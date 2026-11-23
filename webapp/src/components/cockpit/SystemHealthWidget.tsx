@@ -93,6 +93,9 @@ export function deriveHealthChecks(data: CockpitData): HealthCheck[] {
         detail: r.error ?? undefined,
       });
     } else if (r.state === "interrupted") {
+      // Defensive: last_run comes from the daemon's in-memory ring, which
+      // never holds "interrupted" (only the durable pipeline_runs table
+      // does). Kept so a widened RunRecord.state never renders "Succeeded".
       checks.push({
         id: "last_run",
         label: "Last run",

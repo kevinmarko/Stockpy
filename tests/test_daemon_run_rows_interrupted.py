@@ -211,3 +211,84 @@ class TestKilledCycleLeavesARow:
         assert result.outcome == TriggerOutcome.ACCEPTED
         assert _poll_until(lambda: broken.final == [RunState.SUCCEEDED])
         d.shutdown(timeout=3.0)
+
+
+class TestStartedBefore:
+    def test_rows_started_after_the_cutoff_are_not_marked(self, db_url):
+        store = RunHistoryStore(db_url)
+        old = _record("old")
+        store.record_started(old)
+        new = RunRecord(
+            run_id="new", state=RunState.RUNNING, mode="full",
+            started_at=datetime(2026, 11, 21, 9, 0, tzinfo=timezone.utc), finished_at=None,
+            duration_seconds=None, error=None, reason="manual",
+        )
+        store.record_started(new)
+        cutoff = datetime(2026, 11, 21, 8, 0, tzinfo=timezone.utc)
+        assert store.mark_interrupted(started_before=cutoff) == 1
+        assert _row(store, "old")["state"] == INTERRUPTED_STATE
+        assert _row(store, "new")["state"] == "running"
+
+
+class TestOwnerPid:
+    """A duplicate daemon process must not mark a run another LIVE daemon
+    still owns (owner pid in progress_json, no schema change)."""
+
+    def _set_owner(self, db_url, run_id, pid, started_at=None):
+        import json
+        import sqlite3
+
+        path = db_url.replace("sqlite:///", "")
+        with sqlite3.connect(path) as conn:
+            conn.execute(
+                "UPDATE pipeline_runs SET progress_json = ? WHERE run_id = ?",
+                (json.dumps({"_owner_pid": pid}), run_id),
+            )
+            if started_at is not None:
+                conn.execute(
+                    "UPDATE pipeline_runs SET started_at = ? WHERE run_id = ?",
+                    (started_at, run_id),
+                )
+
+    def test_running_row_records_this_pid_and_hides_it_from_readers(self, db_url):
+        import os
+        from desktop.run_history_store import _owner_pid, PipelineRun
+
+        store = RunHistoryStore(db_url)
+        store.record_started(_record("r1"))
+        with store.Session() as s:
+            assert _owner_pid(s.get(PipelineRun, "r1").progress_json) == os.getpid()
+        assert _row(store, "r1")["progress"] is None
+
+    def test_row_owned_by_another_live_process_is_left_running(self, db_url):
+        import subprocess
+        import sys
+
+        store = RunHistoryStore(db_url)
+        store.record_started(_record("theirs"))
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
+            self._set_owner(db_url, "theirs", child.pid, started_at=now)
+            assert store.mark_interrupted() == 0
+            assert _row(store, "theirs")["state"] == "running"
+        finally:
+            child.kill()
+            child.wait(timeout=10)
+        # Owner gone -> interrupted.
+        assert store.mark_interrupted() == 1
+        assert _row(store, "theirs")["state"] == INTERRUPTED_STATE
+
+    def test_live_but_very_old_owner_is_treated_as_pid_reuse(self, db_url):
+        import os
+
+        store = RunHistoryStore(db_url)
+        store.record_started(_record("ancient"))  # started 2026-11-20
+        self._set_owner(db_url, "ancient", os.getppid())  # a live, unrelated pid
+        assert store.mark_interrupted() == 1
+
+    def test_dead_owner_pid_is_interrupted(self, db_url):
+        store = RunHistoryStore(db_url)
+        store.record_started(_record("dead"))
+        self._set_owner(db_url, "dead", 2_000_000_000)  # no such pid
+        assert store.mark_interrupted() == 1

@@ -369,6 +369,23 @@ def _isolate_daily_alert_guard_in_tests(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_run_history_db_in_tests(monkeypatch, tmp_path):
+    """Point a bare ``RunHistoryStore()`` at a per-test temp DB.
+
+    ``OrchestratorDaemon.start()`` now builds one (to mark leftover RUNNING
+    rows ``interrupted``) and every run writes a RUNNING row, so any test that
+    starts a daemon or triggers a run would otherwise write ``pipeline_runs``
+    rows into the DB that ``settings.DATABASE_URL`` (possibly the operator's
+    live one, from ``.env``) names. Tests passing their own ``db_url``, using
+    ``redirect_class_to_memory_db``, or pointing ``settings.DATABASE_URL`` at
+    their own temp DB still win."""
+    import desktop.run_history_store as _rhs
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_pipeline_runs.db'}"
+    monkeypatch.setattr(_rhs, "resolve_database_url", _redirect_default_db_url(_rhs, isolated_url))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_live_trade_proposals_db_in_tests(monkeypatch, tmp_path):
     """Point a bare ``LiveTradeProposalStore()`` at a per-test temp DB.
 
@@ -957,6 +974,8 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     files) derive from ``settings.LOCAL_DATA_ROOT`` and need nothing here.
     """
     import data.analyst_revisions as _ar
+    import desktop.run_history_store as _rhs
+    import execution.live_trade_proposals_store as _ltp
     import rlhf_calibration_store as _rlhf
     import runtime_flags as _rf
     import sizing.cap_audit_store as _cas
@@ -972,6 +991,12 @@ def _session_baseline_store_isolation(tmp_path_factory) -> Any:
     mp.setattr(_cas, "resolve_database_url", lambda: cap_url)
     mp.setattr(_rlhf, "resolve_database_url", _redirect_default_db_url(_rlhf, rlhf_url))
     mp.setattr(_ar, "resolve_database_url", _redirect_default_db_url(_ar, analyst_url))
+    # OrchestratorDaemon.start() builds both stores (run rows: marks leftover
+    # RUNNING rows interrupted; proposals: create_all).
+    mp.setattr(_rhs, "resolve_database_url", _redirect_default_db_url(
+        _rhs, f"sqlite:///{base / 'session_pipeline_runs.db'}"))
+    mp.setattr(_ltp, "resolve_database_url", _redirect_default_db_url(
+        _ltp, f"sqlite:///{base / 'session_live_trade_proposals.db'}"))
     mp.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(base / _rf.STORE_FILENAME))
     try:
         yield

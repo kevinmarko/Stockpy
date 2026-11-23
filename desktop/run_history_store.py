@@ -20,6 +20,8 @@ read-only consumers like ``api/control_api.py``).
 
 import json
 import logging
+import os
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy import Column, DateTime, Float, String, Text
@@ -38,9 +40,38 @@ Base = declarative_base()
 #: process left behind (killed by a restart before the cycle finished).
 RUNNING_STATE = "running"
 INTERRUPTED_STATE = "interrupted"
+#: ``progress_json`` key a RUNNING row carries: the pid of the daemon process
+#: that owns the run (no schema change; ``record_run`` overwrites it with the
+#: final progress). Hidden from readers by ``_row_to_dict``.
+OWNER_PID_KEY = "_owner_pid"
+#: A RUNNING row whose owner pid is alive is left alone (another daemon is
+#: still running it) unless it is older than this -- then the pid has almost
+#: certainly been reused by an unrelated process (no cycle runs this long).
+_LIVE_OWNER_MAX_AGE = timedelta(hours=12)
+
+
+def _pid_alive(pid: Any) -> bool:
+    """True if ``pid`` names a live process (``os.kill(pid, 0)``). Never raises."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by another user
+    except OSError:
+        return False
+    return True
+
+
 INTERRUPTED_ERROR = (
-    "interrupted: the daemon stopped (restart/kill) before this run finished; "
-    "its outcome was never recorded."
+    "interrupted: no final outcome was recorded for this run -- the daemon "
+    "stopped (restart/kill) before it finished, or its final history write failed."
 )
 
 
@@ -138,25 +169,47 @@ class RunHistoryStore:
                 finished_at=None,
                 duration_seconds=None,
                 error=None,
-                progress_json=None,
+                progress_json=json.dumps({OWNER_PID_KEY: os.getpid()}),
             ))
         return True
 
-    def mark_interrupted(self, exclude_run_ids: Iterable[str] = ()) -> int:
+    def mark_interrupted(
+        self, exclude_run_ids: Iterable[str] = (), *, started_before: Optional[Any] = None
+    ) -> int:
         """Turn every ``running`` row not in ``exclude_run_ids`` into
         ``interrupted`` (``finished_at``/``duration_seconds`` stay NULL: the
         real end time is unknown, never guessed -- CONSTRAINT #4). Called by
-        a starting daemon, which excludes the runs it already owns. Returns
+        a starting daemon, which excludes the runs it already owns and (via
+        ``started_before``, an aware or naive-UTC datetime) any row started
+        at/after its own start. Returns
         the number of rows changed. Raises on a readonly store or DB failure;
         the caller treats it as best-effort."""
         if self._readonly:
             raise RuntimeError("RunHistoryStore is read-only; cannot mark runs.")
         excluded = {str(r) for r in exclude_run_ids}
+        cutoff = started_before
+        if cutoff is not None and cutoff.tzinfo is not None:
+            # Rows store naive UTC (record_run/record_started strip tzinfo).
+            cutoff = cutoff.astimezone(timezone.utc).replace(tzinfo=None)
         changed = 0
         with session_scope(self.Session) as session:
-            rows = session.query(PipelineRun).filter(PipelineRun.state == RUNNING_STATE).all()
+            query = session.query(PipelineRun).filter(PipelineRun.state == RUNNING_STATE)
+            if cutoff is not None:
+                query = query.filter(PipelineRun.started_at < cutoff)
+            rows = query.all()
+            now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
             for row in rows:
                 if row.run_id in excluded:
+                    continue
+                owner = _owner_pid(row.progress_json)
+                if (
+                    owner is not None
+                    and owner != os.getpid()
+                    and _pid_alive(owner)
+                    and (row.started_at is None or now_naive - row.started_at < _LIVE_OWNER_MAX_AGE)
+                ):
+                    # Another live daemon process (a duplicate-daemon
+                    # incident) still owns this run: not interrupted.
                     continue
                 row.state = INTERRUPTED_STATE
                 row.error = INTERRUPTED_ERROR
@@ -189,6 +242,31 @@ class RunHistoryStore:
             return []
 
 
+def _owner_pid(progress_json: Optional[str]) -> Optional[int]:
+    try:
+        payload = json.loads(progress_json) if progress_json else None
+        if isinstance(payload, dict) and payload.get(OWNER_PID_KEY) is not None:
+            return int(payload[OWNER_PID_KEY])
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _public_progress(progress_json: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The row's progress for readers, without the internal owner-pid key
+    (a RUNNING row's progress is then None, never a fake progress shape)."""
+    if not progress_json:
+        return None
+    try:
+        payload = json.loads(progress_json)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(payload, dict):
+        payload = {k: v for k, v in payload.items() if k != OWNER_PID_KEY}
+        return payload or None
+    return payload
+
+
 def _row_to_dict(row: PipelineRun) -> Dict[str, Any]:
     return {
         "run_id": row.run_id,
@@ -199,5 +277,5 @@ def _row_to_dict(row: PipelineRun) -> Dict[str, Any]:
         "duration_seconds": row.duration_seconds,
         "error": row.error,
         "reason": row.reason,
-        "progress": json.loads(row.progress_json) if row.progress_json else None,
+        "progress": _public_progress(row.progress_json),
     }

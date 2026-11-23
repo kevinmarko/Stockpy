@@ -381,6 +381,13 @@ class TestFrozenPrimaryAlert:
         assert call["level"] == "WARNING"
         assert SYM in call["message"] and FROZEN in call["message"]
         assert call["extra"]["frozen_sessions"] >= hs._FROZEN_PRIMARY_ALERT_SESSIONS
+        # A second frozen symbol the same day shares the one universe-wide
+        # key: no second alert (a vendor-wide freeze is one alert, not N).
+        assert store._alert_if_primary_frozen(
+            "OTHR", {"primary_source": "fmp", "primary_last_bar_date": FROZEN,
+                     "served_last_bar_date": NOW_DAY}, hs._now_et(),
+        ) >= hs._FROZEN_PRIMARY_ALERT_SESSIONS
+        assert self._wait_for(alerts, 2) == 1
         # Next ET day: alerts again (still frozen).
         yf_next = _FakeVendor("2026-11-20", scale=0.97)
         _get(store, monkeypatch, fmp, yf_next, day="2026-11-20")
