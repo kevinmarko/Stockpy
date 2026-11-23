@@ -961,6 +961,21 @@ class AsyncDataFetchStep(PipelineStep):
             ctx.context_extras["data_fetch_partial"] = partial_salvaged
             universe_funnel["partial_fetch"] = partial_salvaged
 
+        # Stale scan_candidates.json: one operator alert per ET day
+        # (observability/daily_alert_guard.py; the WARNING log repeats each
+        # cycle). Sent here, after the synthetic decision, so a synthetic
+        # cycle pushes nothing. The alert's file claim and send run on a
+        # background thread: no blocking I/O in this async step.
+        # getattr: test stand-ins (and any older builder shape) may lack the field.
+        stale_alert = getattr(build, "stale_discovery_alert", None)
+        if stale_alert and not is_cycle_synthetic(ctx):
+            try:
+                from observability.daily_alert_guard import send_once_per_day
+
+                send_once_per_day("discovery_candidates_stale", "WARNING", stale_alert)
+            except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+                logger.debug("stale-discovery alert failed: %s", exc)
+
         if not is_cycle_synthetic(ctx) and partial_salvaged:
             telemetry.warning(
                 "Partial data cycle (timed-out batch kept: "
