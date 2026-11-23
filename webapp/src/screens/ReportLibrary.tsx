@@ -274,7 +274,7 @@ function GenerateReportButton({
 function BriefingsSection({ files, onReload }: { files: ReportFile[]; onReload: () => void }) {
   const [selected, setSelected] = useState<string | null>(files[0]?.name ?? null);
   const active = selected ?? files[0]?.name ?? null;
-  const { data, loading, error, status, reload: reloadBriefing } = useApi<ReportContent>(
+  const { currentData: data, loading, error, status, reload: reloadBriefing } = useApi<ReportContent>(
     () => (active ? api.getReport(active) : Promise.resolve(null as unknown as ReportContent)),
     [active]
   );
@@ -315,9 +315,9 @@ function BriefingsSection({ files, onReload }: { files: ReportFile[]; onReload: 
             </select>
           </div>
 
-          {loading && <Loading lines={3} />}
+          {loading && !data && <Loading lines={3} />}
           {!loading && error && <ErrorState message={error} status={status} onRetry={reloadBriefing} />}
-          {!loading && !error && data && (
+          {!error && data && (
             data.reason ? (
               <Notice variant="warn">
                 <span aria-hidden>⚠️</span>
@@ -343,7 +343,7 @@ function BriefingsSection({ files, onReload }: { files: ReportFile[]; onReload: 
  * this file's module docstring). */
 function NotebookLmExportSection({ files, onReload }: { files: ReportFile[]; onReload: () => void }) {
   const file = files[0] ?? null;
-  const { data, loading, error, status, reload } = useApi<ReportContent>(
+  const { currentData: data, loading, error, status, reload } = useApi<ReportContent>(
     () => (file ? api.getReport(file.name) : Promise.resolve(null as unknown as ReportContent)),
     [file?.name]
   );
@@ -369,9 +369,9 @@ function NotebookLmExportSection({ files, onReload }: { files: ReportFile[]; onR
         <EmptyState title="No export yet" hint="Generate one with the button above." />
       ) : (
         <>
-          {loading && <Loading lines={3} />}
+          {loading && !data && <Loading lines={3} />}
           {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-          {!loading && !error && data && (
+          {!error && data && (
             <>
               <div
                 style={{
@@ -444,10 +444,10 @@ export function ReportLibrary() {
 
       {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
 
-      {loading && <Loading lines={4} />}
+      {loading && !data && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
 
-      {!loading && !error && data && (
+      {!error && data && (
         data.reports.length === 0 ? (
           <EmptyState
             title="No reports generated yet"

@@ -59,9 +59,9 @@ export function PromptRegistry() {
 
       <TabGuide tabKey="prompts" />
       <div style={{ flex: 1, overflow: "auto", display: "flex", flexDirection: "column" }}>
-        {loading && <Loading lines={4} />}
+        {loading && !data && <Loading lines={4} />}
         {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-        {!loading && !error && data && (
+        {!error && data && (
           <div style={{ flex: 1, minHeight: 0 }}>
             <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>
               <div key="notices" className="card card-pad drag-handle" style={{ display: "flex", flexDirection: "column", gap: "var(--s-3)", overflow: "auto" }}>
@@ -329,7 +329,7 @@ function PromptDetailModal({
   onClose: () => void;
   onPinChanged: () => void;
 }) {
-  const { data, loading, error, status, reload } = useApi<PromptBody>(() => api.getPrompt(id), [id]);
+  const { currentData: data, loading, error, status, reload } = useApi<PromptBody>(() => api.getPrompt(id), [id]);
 
   const versionChoices = useMemo(() => {
     if (!data) return [];
@@ -352,9 +352,9 @@ function PromptDetailModal({
           </button>
         </div>
 
-        {loading && <Loading lines={3} />}
+        {loading && !data && <Loading lines={3} />}
         {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-        {!loading && !error && data && (
+        {!error && data && (
           <>
             {!data.found ? (
               <EmptyState title="Prompt unavailable" hint={data.reason ?? undefined} />

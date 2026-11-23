@@ -187,14 +187,14 @@ function GlobalImportancePanel() {
         </p>
       </div>
       <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>
-      {loading && <Loading lines={3} />}
+      {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && data.rows.length === 0 && (
+      {!error && data && data.rows.length === 0 && (
         <div className="empty" style={{ padding: "var(--s-5)" }}>
           No tracked symbols yet — run the pipeline, then reload.
         </div>
       )}
-      {!loading && !error && data && data.rows.length > 0 && (
+      {!error && data && data.rows.length > 0 && (
         <>
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--s-2)" }}>
             {data.rows.map((r) => (
@@ -272,7 +272,7 @@ export function SignalBreakdown() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const { data, loading, error, status, reload } = useApi<SignalBreakdownData>(
+  const { currentData: data, loading, error, status, reload } = useApi<SignalBreakdownData>(
     () => api.getSignalBreakdown(symbol),
     [symbol]
   );
@@ -300,11 +300,14 @@ export function SignalBreakdown() {
 
       <TabGuide tabKey="signals" />
 
-      <SymbolInput initial={symbol} onSubmit={setSymbol} pending={loading} />
+      {/* key={symbol}: SymbolInput reads `initial` only on mount, so remount it
+          when the symbol changes from outside the box (the ?symbol= handoff), or the box keeps
+          showing the previous ticker (same pattern as ForecastViewer/PaperBroker). */}
+      <SymbolInput key={symbol} initial={symbol} onSubmit={setSymbol} pending={loading} />
 
-      {loading && <Loading lines={3} />}
+      {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         <div style={{ flex: 1, minHeight: 0 }}>
           <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>
             <div key="breakdown">

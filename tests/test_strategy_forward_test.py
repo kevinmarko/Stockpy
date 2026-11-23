@@ -196,16 +196,31 @@ def test_gross_cap_drops_new_exposure_but_never_a_close():
 class _FakeBroker:
     """FMPPaperBroker's ledger path with a fixed fill price (no quotes)."""
 
-    def __init__(self, price: float = 500.0, fail_symbol_sid: str = ""):
+    def __init__(self, price: float = 500.0, fail_symbol_sid: str = "",
+                 reject_short_opens: bool = False, store: Any = None):
         from data.paper_account_store import PaperAccountStore
 
-        self.store = PaperAccountStore("sqlite:///:memory:")
+        # A file DB, not :memory:: the runner reads the store from worker
+        # threads, and each thread would get its own empty in-memory DB.
+        import tempfile
+
+        self.store = store if store is not None else PaperAccountStore(
+            f"sqlite:///{tempfile.mkdtemp(prefix='fwd_test_')}/paper.db")
         self.price = price
         self.fail = fail_symbol_sid
+        self.reject_short_opens = reject_short_opens
         self.submitted: List[Any] = []
 
     async def get_open_positions(self):
-        return self.store.get_open_positions()
+        # Marked at the fixed fill price (offline the store would value them
+        # at cost, mark_is_estimated=True, and the planner would skip them).
+        import dataclasses
+
+        return [dataclasses.replace(
+                    p, market_value=p.qty * self.price,
+                    unrealized_pl=(self.price - p.avg_entry_price) * p.qty,
+                    mark_is_estimated=False)
+                for p in self.store.get_open_positions()]
 
     async def get_account(self):
         return self.store.get_account()
@@ -217,6 +232,9 @@ class _FakeBroker:
         self.submitted.append(intent)
         if intent.strategy_id == self.fail:
             raise RuntimeError("broker down for this sleeve")
+        if self.reject_short_opens and intent.allow_short:
+            return OrderResult(intent.client_order_id, None, OrderStatus.REJECTED,
+                               error_message="insufficient collateral (test)")
         ok = self.store.apply_fill(
             client_order_id=intent.client_order_id, symbol=intent.symbol,
             side=intent.side.value, qty=intent.qty, fill_price=self.price,
@@ -238,12 +256,29 @@ def paper_env(monkeypatch):
     monkeypatch.setattr("execution.broker_selection.resolve_broker_backend", lambda: "fmp_paper")
     monkeypatch.setattr("execution.kill_switch.GlobalKillSwitch.is_active",
                         lambda self, *a, **k: False, raising=False)
+    # The ledger stamps orders with its own clock and the once-per-session
+    # check compares them with NOW's session: pin both to NOW.
+    import data.paper_account_store as pas
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is not None else NOW.replace(tzinfo=None)
+
+        @classmethod
+        def utcnow(cls):
+            return NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(pas, "datetime", _Frozen)
+    fwd._TOPUP_CACHE.clear()
+    yield
+    fwd._TOPUP_CACHE.clear()
 
 
-# Wall-clock: the ledger stamps orders with the real time, and the
-# once-per-session check compares against this session's bounds. Market hours
-# are forced open; the SPY bars end before any real "today".
-NOW = datetime.now(timezone.utc)
+# A fixed regular-hours instant (Mon 2026-11-23 10:00 ET), after the last SPY
+# bar (Fri 2026-11-20): the real risk gate's market_hours_check reads it, so
+# the order tests pass at any wall-clock time.
+NOW = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)
 
 
 def _macro():
@@ -436,3 +471,362 @@ def test_step_skips_a_synthetic_cycle(monkeypatch):
 
     asyncio.run(StrategyForwardTestStep().run(_Ctx()))
     assert called == []
+
+
+# ---------------------------------------------------------------------------
+# fix-sleeve-short-risk-gate (2026-11-23)
+# ---------------------------------------------------------------------------
+
+def test_fixed_now_is_in_regular_hours():
+    from execution.risk_gate import PreTradeRiskGate, RiskContext
+    from execution.broker_base import OrderIntent, OrderSide
+
+    intent = OrderIntent(strategy_id="x", symbol="SPY", side=OrderSide.BUY, qty=1)
+    gate = PreTradeRiskGate(enforce_market_hours=True)
+    assert gate.market_hours_check(intent, RiskContext(timestamp=NOW)).passed
+
+
+def test_off_target_side():
+    assert fwd.off_target_side(-2.0, 0.0) and fwd.off_target_side(2.0, 0.0)
+    # Opposite side is not a retry: only a half-failed flip (flat) is.
+    assert not fwd.off_target_side(-2.0, 1.0) and not fwd.off_target_side(2.0, -1.0)
+    assert not fwd.off_target_side(2.0, 1.0) and not fwd.off_target_side(-2.0, -3.0)
+    assert not fwd.off_target_side(0.0, 1.0) and not fwd.off_target_side(float("nan"), 0.0)
+
+
+def test_flip_whose_open_was_rejected_retries_this_session(paper_env):
+    """A flip's close fills and its short open is rejected: the sleeve is flat
+    with a short target. It must retry this session, not sit flat."""
+    # Two bars earlier, MACD_LongShort is short on this synthetic series.
+    spy = _spy(end="2026-11-20").iloc[:-2]
+    bars = {"SPY": pd.DataFrame({"Close": spy})}
+    exp = {t.strategy_id: t.exposure for t in fwd.target_exposures(spy)}
+    victim = next(s for s, e in exp.items() if e < 0)
+    drifter = next(s for s, e in exp.items() if e > 0)
+    broker = _FakeBroker(reject_short_opens=True)
+    # The victim starts long (from an earlier session), so its plan is a flip.
+    _yesterday_fill(broker.store, client_order_id="seed", symbol="SPY", side="buy",
+                    qty=1.0, fill_price=500.0, strategy_id=victim)
+    first = _run(broker, bars=bars)
+    assert first.ran, first.reason
+    row = next(s for s in first.sleeves if s["strategy_id"] == victim)
+    assert [o["status"] for o in row["orders"]] == ["filled", "rejected"], row["skip"]
+    held = {p.strategy_id: p.qty for p in broker.store.get_open_positions()}
+    assert victim not in held                                  # flat, off target
+
+    retry = _FakeBroker(store=broker.store)                    # collateral back
+    second = _run(retry, bars=bars)
+    row = next(s for s in second.sleeves if s["strategy_id"] == victim)
+    assert row["skip"].startswith("retry") and row["orders"][0]["status"] == "filled"
+    held = {p.strategy_id: p.qty for p in broker.store.get_open_positions()}
+    assert held[victim] < 0
+    # A sleeve on its target's side is still traded once per session only.
+    row = next(s for s in second.sleeves if s["strategy_id"] == drifter)
+    assert row["skip"] == "already traded this session" and row["orders"] == []
+
+
+def test_slow_history_fetch_is_bounded_by_the_step_timeout(paper_env):
+    """The SPY top-up runs in a worker thread, so asyncio.wait_for cuts a
+    stalled fetch off instead of waiting for it."""
+    import threading
+    import time as _time
+
+    release = threading.Event()
+
+    def _stall():
+        release.wait(10)
+        return None
+
+    async def _bounded():
+        t0 = _time.monotonic()
+        try:
+            await asyncio.wait_for(fwd.run_forward_tests(
+                bars_by_symbol={"SPY": pd.DataFrame({"Close": _spy(n=100)})},
+                macro_dto=_macro(), now=NOW, broker=_FakeBroker(),
+                fetch_history=_stall, market_open=lambda _n: True), timeout=0.3)
+        except asyncio.TimeoutError:
+            return _time.monotonic() - t0
+        finally:
+            release.set()
+        return None
+
+    elapsed = asyncio.run(_bounded())
+    assert elapsed is not None and elapsed < 2.0
+
+
+def test_history_top_up_is_fetched_once_per_session(paper_env):
+    calls = []
+    long_bars = pd.DataFrame({"Close": _spy(n=1200)})
+
+    def _fetch():
+        calls.append(1)
+        return long_bars
+
+    short = {"SPY": pd.DataFrame({"Close": _spy(n=100)})}
+    session = datetime(2026, 11, 23).date()
+    a = fwd._spy_closes(short, session, _fetch)
+    b = fwd._spy_closes(short, session, _fetch)
+    assert calls == [1] and len(a) == len(b) == 1200
+    fwd._spy_closes(short, datetime(2026, 11, 24).date(), _fetch)
+    assert calls == [1, 1]
+
+    def _broken():
+        calls.append("x")
+        raise RuntimeError("down")
+
+    fwd._spy_closes(short, session, _broken)
+    fwd._spy_closes(short, session, _broken)
+    assert calls.count("x") == 2                               # a failure is not cached
+
+
+def _yesterday_fill(store, **kw) -> None:
+    """A seed fill stamped in the previous session (not "traded today")."""
+    import data.paper_account_store as pas
+    from datetime import timedelta
+
+    saved = pas.datetime
+
+    class _Prev(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            t = NOW - timedelta(days=3)
+            return t if tz is not None else t.replace(tzinfo=None)
+
+    pas.datetime = _Prev
+    try:
+        assert store.apply_fill(**kw)
+    finally:
+        pas.datetime = saved
+
+
+def _seed_short(store, sid: str, qty: float, price: float) -> None:
+    _yesterday_fill(store, client_order_id=f"seed-short-{sid}", symbol="SPY", side="sell",
+                    qty=qty, fill_price=price, strategy_id=sid,
+                    allow_short=True, collateral_required=qty * price)
+
+
+def test_short_to_long_flip_open_is_judged_as_new_risk(paper_env, monkeypatch):
+    """Kill switch on: the cover of a short goes through, but the long it flips
+    into is new risk and is blocked (the stale pre-order snapshot must not make
+    it look like a second cover)."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    px = float(_spy(end="2026-11-20").iloc[-1])
+    exp = _expected_orders()
+    sid = next(s for s, e in exp.items() if e > 0)
+    broker = _FakeBroker(price=px)
+    # Short 50 shares; the long target is ~2000/px (~21) shares, < 50.
+    _seed_short(broker.store, sid, qty=50.0, price=px)
+    macro = SimpleNamespace(killSwitch=True, data_unavailable=True, market_regime="RISK OFF",
+                            hmm_risk_on_probability=None, vix=20.0)
+    report = _run(broker, macro_dto=macro) if False else asyncio.run(fwd.run_forward_tests(
+        bars_by_symbol={"SPY": pd.DataFrame({"Close": _spy(end="2026-11-20")})},
+        macro_dto=macro, now=NOW, broker=broker, fetch_history=None,
+        market_open=lambda _n: True))
+    row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+    statuses = [o["status"] for o in row["orders"]]
+    assert statuses[0] == "filled" and len(statuses) == 2 and statuses[1] != "filled", row
+    held = {p.strategy_id: p.qty for p in broker.store.get_open_positions()}
+    assert sid not in held
+
+
+def test_rejected_close_never_opens_the_other_side(paper_env):
+    """A flip whose close is rejected sends no open."""
+    px = float(_spy(end="2026-11-20").iloc[-1])
+    exp = _expected_orders()
+    sid = next(s for s, e in exp.items() if e > 0)
+    broker = _FakeBroker(price=px)
+    _seed_short(broker.store, sid, qty=1.0, price=px)
+
+    async def _reject(intent):
+        from execution.broker_base import OrderResult, OrderStatus
+
+        broker.submitted.append(intent)
+        return OrderResult(intent.client_order_id, None, OrderStatus.REJECTED)
+
+    broker.submit_order = _reject
+    report = _run(broker)
+    row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+    assert [o["status"] for o in row["orders"]] == ["rejected"]
+
+
+def test_sleeve_long_cannot_spend_short_collateral(paper_env):
+    """Cash barely above one sleeve's short buy-back reserve: the other
+    sleeves' new longs are withheld, the short sleeve (at target) is kept."""
+    from execution.broker_base import AccountSnapshot
+
+    spy = _spy(end="2026-11-20").iloc[:-2]          # MACD_LongShort is short here
+    px = float(spy.iloc[-1])
+    exp = {t.strategy_id: t.exposure for t in fwd.target_exposures(spy)}
+    shorter = next(s for s, e in exp.items() if e < 0)
+    longs = [s for s, e in exp.items() if e > 0]
+    broker = _FakeBroker(price=px)
+    qty = math.trunc(2000.0 / px * 1e6) / 1e6       # its exact target
+    _seed_short(broker.store, shorter, qty=qty, price=px)
+    reserve = qty * px * (1 + fwd.SHORT_COLLATERAL_CUSHION)
+    real = broker.get_account
+
+    async def _tight_cash():
+        acct = await real()
+        return AccountSnapshot(equity=acct.equity, cash=reserve + 50.0, buying_power=reserve)
+
+    broker.get_account = _tight_cash
+    report = asyncio.run(fwd.run_forward_tests(
+        bars_by_symbol={"SPY": pd.DataFrame({"Close": spy})}, macro_dto=_macro(), now=NOW,
+        broker=broker, fetch_history=None, market_open=lambda _n: True))
+    assert report.ran, report.reason
+    for sid in longs:
+        row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+        assert [o["status"] for o in row["orders"]] == ["skipped"], row
+    held = {p.strategy_id: p.qty for p in broker.store.get_open_positions()}
+    assert set(held) == {shorter} and held[shorter] < 0
+
+
+def test_cached_top_up_older_than_the_cycle_bars_is_refetched(paper_env):
+    calls = []
+    stale = pd.DataFrame({"Close": _spy(n=1200, end="2026-11-19")})
+    fresh = pd.DataFrame({"Close": _spy(n=1200, end="2026-11-20")})
+    feeds = [stale, fresh]
+
+    def _fetch():
+        calls.append(1)
+        return feeds[min(len(calls) - 1, 1)]
+
+    session = datetime(2026, 11, 23).date()
+    cycle = {"SPY": pd.DataFrame({"Close": _spy(n=100, end="2026-11-20")})}
+    a = fwd._spy_closes(cycle, session, _fetch)        # stale: used, not cached
+    b = fwd._spy_closes(cycle, session, _fetch)        # refetched: fresh, cached
+    c = fwd._spy_closes(cycle, session, _fetch)        # cache hit
+    assert calls == [1, 1]
+    assert a.index[-1] < b.index[-1] == c.index[-1]
+
+
+def test_same_qty_flip_open_is_not_deduped_against_its_close(paper_env):
+    """|held| == target: the open leg must still reach the broker (it used to
+    share the close's client_order_id and be skipped as a duplicate)."""
+    px = float(_spy(end="2026-11-20").iloc[-1])
+    exp = _expected_orders()
+    sid = next(s for s, e in exp.items() if e > 0)
+    broker = _FakeBroker(price=px)
+    _seed_short(broker.store, sid, qty=1.0, price=px)
+    st = fwd.SleeveState(held_qty=-1.0, avg_entry_price=px, market_value=-px)
+    target_qty = math.trunc(exp[sid] * fwd.plan_sleeve(
+        fwd.SleeveTarget(sid, "", "", exp[sid], None), st, price=px,
+        sleeve_cash=2000.0, band=0.1).sleeve_equity / px * 1e6) / 1e6
+    # Re-seed so the short equals the target exactly.
+    broker = _FakeBroker(price=px)
+    _seed_short(broker.store, sid, qty=target_qty, price=px)
+    report = _run(broker)
+    row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+    mine = [i for i in broker.submitted if i.strategy_id == sid]
+    assert [o["status"] for o in row["orders"]] == ["filled", "filled"], row
+    assert len(mine) == 2 and mine[0].client_order_id != mine[1].client_order_id
+    held = {p.strategy_id: p.qty for p in broker.store.get_open_positions()}
+    assert held[sid] > 0
+
+
+def test_short_reserve_fails_closed():
+    from execution.broker_base import PositionSnapshot
+
+    def _p(qty, mv, est=False, sid="macd-trend/MACD_LongShort"):
+        return PositionSnapshot(symbol="SPY", qty=qty, avg_entry_price=500.0, market_value=mv,
+                                unrealized_pl=0.0, strategy_id=sid, mark_is_estimated=est)
+
+    assert fwd.sleeve_short_reserve([_p(1.0, 500.0)]) == (False, 0.0)
+    assert fwd.sleeve_short_reserve([_p(-1.0, -500.0, sid="main_pipeline")]) == (False, 0.0)
+    assert fwd.sleeve_short_reserve([_p(-1.0, -500.0)]) == (True, pytest.approx(525.0))
+    assert fwd.sleeve_short_reserve([_p(-1.0, -500.0, est=True)]) == (True, math.inf)
+    assert fwd.sleeve_short_reserve([_p(float("nan"), -500.0)]) == (True, math.inf)
+
+
+def test_opposite_side_after_trading_today_is_not_flipped_again(paper_env):
+    """A sleeve that traded today and now holds the opposite side of its
+    target (its target's sign changed within the session) waits for the next
+    session: no second full flip."""
+    px = float(_spy(end="2026-11-20").iloc[-1])
+    exp = _expected_orders()
+    sid = next(s for s, e in exp.items() if e > 0)
+    broker = _FakeBroker(price=px)
+    assert broker.store.apply_fill(client_order_id="today-short", symbol="SPY", side="sell",
+                                   qty=5.0, fill_price=px, strategy_id=sid,
+                                   allow_short=True, collateral_required=5.0 * px)
+    report = _run(broker)
+    row = next(s for s in report.sleeves if s["strategy_id"] == sid)
+    assert row["skip"] == "already traded this session" and row["orders"] == []
+
+
+def test_full_cover_releases_its_whole_reserve(paper_env):
+    """Cover marked above its fill value: the reserve is released by quantity,
+    so a full cover leaves no phantom reserve blocking another sleeve's long."""
+    from execution.broker_base import AccountSnapshot
+
+    spy = _spy(end="2026-11-20")
+    px = float(spy.iloc[-1])
+    exp = {t.strategy_id: t.exposure for t in fwd.target_exposures(spy)}
+    coverer = next(s for s, e in exp.items() if e == 0)       # flat target: full cover
+    longs = [s for s, e in exp.items() if e > 0]
+    broker = _FakeBroker(price=px)
+    qty = 40.0
+    _seed_short(broker.store, coverer, qty=qty, price=px)
+    real_positions = broker.get_open_positions
+
+    async def _marked_high():
+        # Marked 20% above the fill price: reserve = 1.2 x fill value x 1.05.
+        import dataclasses
+        return [dataclasses.replace(p, market_value=p.qty * px * 1.2)
+                for p in await real_positions()]
+
+    broker.get_open_positions = _marked_high
+    real_account = broker.get_account
+    reserve = qty * px * 1.2 * (1 + fwd.SHORT_COLLATERAL_CUSHION)
+    need_all = sum(math.trunc(exp[s] * 2000.0 / px * 1e6) / 1e6 for s in longs) * px * (
+        1 + fwd.SHORT_COLLATERAL_CUSHION)
+
+    async def _cash():
+        acct = await real_account()
+        # Enough for the cover (fill value) plus every long, not for a phantom reserve.
+        return AccountSnapshot(equity=acct.equity, cash=qty * px + need_all + 10.0,
+                               buying_power=0.0)
+
+    broker.get_account = _cash
+    assert reserve > qty * px  # the phantom would be > 0 under a value-based release
+    report = _run(broker)
+    assert report.ran, report.reason
+    row = next(s for s in report.sleeves if s["strategy_id"] == coverer)
+    assert [o["status"] for o in row["orders"]] == ["filled"], row
+    for sid in longs:
+        r = next(s for s in report.sleeves if s["strategy_id"] == sid)
+        assert r["orders"] and r["orders"][-1]["status"] == "filled", r
+
+
+def test_start_of_day_write_rechecks_persist(paper_env, monkeypatch):
+    import execution.start_of_day_equity as sod
+
+    writes = []
+    monkeypatch.setattr(sod, "record_if_new_session", lambda eq, now: writes.append(eq) or eq)
+    monkeypatch.setattr(sod, "get", lambda now: None)
+    broker = _FakeBroker()
+    _run(broker, may_persist=lambda: False)
+    assert writes == []
+    _run(_FakeBroker(), may_persist=lambda: True)
+    assert len(writes) == 1
+
+
+def test_risk_gate_market_hours_still_blocks_sleeve_orders(paper_env, monkeypatch):
+    """The fixture pins NOW inside regular hours; it does not turn the gate's
+    hours check off. At a fixed after-hours instant (17:00 ET), with the
+    runner's own market-open gate forced open, the real PreTradeRiskGate
+    rejects every sleeve order and nothing fills."""
+    monkeypatch.setattr(settings, "RISK_GATE_ENFORCE_MARKET_HOURS", True, raising=False)
+    after_hours = datetime(2026, 11, 23, 22, 0, tzinfo=timezone.utc)
+    broker = _FakeBroker()
+    report = asyncio.run(fwd.run_forward_tests(
+        bars_by_symbol={"SPY": pd.DataFrame({"Close": _spy(end="2026-11-20")})},
+        macro_dto=_macro(), now=after_hours, broker=broker, fetch_history=None,
+        market_open=lambda _n: True))
+    assert report.ran, report.reason
+    orders = [o for s in report.sleeves for o in s["orders"]]
+    assert orders and all(o["status"] in ("rejected", "error") for o in orders)
+    assert all("market_hours" in (o["error"] or "") for o in orders)
+    assert broker.submitted == [] and broker.store.get_open_positions() == []

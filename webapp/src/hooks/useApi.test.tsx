@@ -89,4 +89,100 @@ describe("useApi", () => {
     expect(result.current.data).toEqual(["fresh"]);
     expect(result.current.cachedAt).toBeNull();
   });
+  describe("currentData: kept across reload(), cleared on a deps change", () => {
+    function deferred<T>() {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    }
+
+    it("a plain reload() keeps data AND currentData while the refetch is in flight", async () => {
+      const second = deferred<string>();
+      let call = 0;
+      const fn = () => (++call === 1 ? Promise.resolve("first") : second.promise);
+      const { result } = renderHook(() => useApi(fn, []));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect(result.current.currentData).toBe("first");
+
+      act(() => result.current.reload());
+      expect(result.current.loading).toBe(true);
+      expect(result.current.data).toBe("first");
+      expect(result.current.currentData).toBe("first");
+
+      await act(async () => {
+        second.resolve("second");
+        await second.promise;
+      });
+      expect(result.current.loading).toBe(false);
+      expect(result.current.currentData).toBe("second");
+    });
+
+    it("a deps change nulls currentData and reports loading on the SAME render, before the effect runs", async () => {
+      const pending = deferred<string>();
+      const fn = (sym: string) => (sym === "AAPL" ? Promise.resolve("AAPL-data") : pending.promise);
+      const seen: Array<{ sym: string; current: string | null; loading: boolean }> = [];
+      const { result, rerender } = renderHook(
+        ({ sym }) => {
+          const r = useApi(() => fn(sym), [sym]);
+          seen.push({ sym, current: r.currentData, loading: r.loading });
+          return r;
+        },
+        { initialProps: { sym: "AAPL" } }
+      );
+      await waitFor(() => expect(result.current.currentData).toBe("AAPL-data"));
+
+      seen.length = 0;
+      rerender({ sym: "NVDA" });
+      // EVERY render with sym=NVDA (including the first, pre-effect one) must
+      // be free of AAPL's data and report loading.
+      expect(seen.length).toBeGreaterThan(0);
+      for (const s of seen) {
+        expect(s).toEqual({ sym: "NVDA", current: null, loading: true });
+      }
+      // `data` keeps its documented contract: the last settled response.
+      expect(result.current.data).toBe("AAPL-data");
+
+      await act(async () => {
+        pending.resolve("NVDA-data");
+        await pending.promise;
+      });
+      expect(result.current.currentData).toBe("NVDA-data");
+      expect(result.current.loading).toBe(false);
+    });
+
+    it("a superseded response from the previous deps never becomes currentData", async () => {
+      const aapl = deferred<string>();
+      const nvda = deferred<string>();
+      const { result, rerender } = renderHook(
+        ({ sym }) => useApi(() => (sym === "AAPL" ? aapl.promise : nvda.promise), [sym]),
+        { initialProps: { sym: "AAPL" } }
+      );
+      rerender({ sym: "NVDA" });
+      await act(async () => {
+        aapl.resolve("AAPL-late"); // lands AFTER the switch: must be ignored
+        await aapl.promise;
+      });
+      expect(result.current.data).toBeNull();
+      expect(result.current.currentData).toBeNull();
+      expect(result.current.loading).toBe(true);
+
+      await act(async () => {
+        nvda.resolve("NVDA-data");
+        await nvda.promise;
+      });
+      expect(result.current.currentData).toBe("NVDA-data");
+    });
+
+    it("an offline-cache (stale) response counts as current for the deps it was fetched for", async () => {
+      const err = new ApiError("offline", 0);
+      err.cachedData = "cached";
+      err.cachedAt = "2026-07-01T00:00:00.000Z";
+      const { result } = renderHook(() => useApi(() => Promise.reject(err), ["X"]));
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect(result.current.currentData).toBe("cached");
+      expect(result.current.stale).toBe(true);
+    });
+  });
 });

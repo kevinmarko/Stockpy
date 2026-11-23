@@ -381,7 +381,7 @@ function GateBlock({ cell }: { cell: ForecastSummaryHorizon }) {
 
 function LedgerCard({ symbol }: { symbol: string }) {
   const [horizon, setHorizon] = useState<number>(30);
-  const { data, loading, error, status, reload } = useApi<ForecastSummary>(
+  const { currentData: data, loading, error, status, reload } = useApi<ForecastSummary>(
     () => api.getForecastSummary(symbol),
     [symbol]
   );
@@ -399,9 +399,9 @@ function LedgerCard({ symbol }: { symbol: string }) {
         </div>
       </div>
       <div style={{ marginTop: "var(--s-3)" }}>
-        {loading && <Loading lines={2} />}
+        {loading && !data && <Loading lines={2} />}
         {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-        {!loading && !error && data && (
+        {!error && data && (
           <>
             {data.reason && (
               <Notice variant="info" style={{ marginBottom: "var(--s-3)" }}>
@@ -452,7 +452,9 @@ function ChartCard({ symbol, row }: { symbol: string; row: ForecastRow | null })
         return c && c.forecast != null ? [{ day: h, mid: c.forecast, lower: c.lower, upper: c.upper }] : [];
       })
     : [];
-  const barList = bars.data ?? [];
+  // currentData, not data: on a symbol/range switch the previous bars must
+  // not be drawn under the new symbol's forecast while the fetch runs.
+  const barList = bars.currentData ?? [];
   return (
     <section className="card card-pad">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "var(--s-2)" }}>
@@ -576,9 +578,9 @@ export function ForecastViewer({ embedded = false }: { embedded?: boolean } = {}
             </div>
           )}
         </div>
-        {view.loading && <Loading lines={2} />}
+        {view.loading && !view.data && <Loading lines={2} />}
         {!view.loading && view.error && <ErrorState message={view.error} status={view.status} onRetry={view.reload} />}
-        {!view.loading && !view.error && view.data && (
+        {!view.error && view.data && (
           <UniverseTable view={view.data} selected={symbol} onSelect={select} />
         )}
       </section>
@@ -604,7 +606,7 @@ export function ForecastViewer({ embedded = false }: { embedded?: boolean } = {}
               )}
             </div>
           </div>
-          {!view.loading && !view.error && !row && (
+          {!view.error && view.data && !row && (
             <Notice variant="info">
               {symbol} is not in the latest pipeline snapshot, so there is no published forecast for it. This screen never refits a
               model; the ledger below may still have history.

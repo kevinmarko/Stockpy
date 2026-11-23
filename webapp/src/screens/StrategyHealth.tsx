@@ -328,9 +328,9 @@ function AiDisagreementSection() {
         cached results in <code>output/llm_commentary_cache.json</code>.
       </p>
 
-      {loading && <Loading lines={3} />}
+      {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         data.rows.length === 0 ? (
           <div className="empty" style={{ padding: "var(--s-5)" }}>
             {data.reason ?? "No cached Claude/Gemini verdicts yet."}
@@ -385,9 +385,9 @@ function GravityAuditSection() {
       </div>
 
       <div style={{ padding: "var(--s-3)", flex: 1, overflow: "auto" }}>
-      {loading && <Loading lines={3} />}
+      {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         <>
           <div className="card card-pad" style={{ marginBottom: "var(--s-3)", background: theme.surface2 }}>
             <div
@@ -552,9 +552,9 @@ export function StrategyHealth({ embedded = false }: { embedded?: boolean } = {}
 
       <TabGuide tabKey="strategy-health" />
 
-      {loading && <Loading lines={4} />}
+      {loading && !data && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         data.length === 0 ? (
           <div className="empty" style={{ padding: "var(--s-7-5)" }}>
             No pilots in the catalog yet.

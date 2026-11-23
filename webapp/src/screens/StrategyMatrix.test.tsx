@@ -160,13 +160,16 @@ describe("StrategyMatrix screen", () => {
     // batches loading=true -> data -> loading=false into one commit; holding
     // the refetch pending makes the in-flight state deterministic.
     let releaseRefetch!: () => void;
+    // Default behind the two Once mocks: any further call (e.g. an auto-poll
+    // tick) gets the same fixture instead of falling through to the real client.
     const getSpy = vi
       .spyOn(api, "getStrategyMatrix")
+      .mockResolvedValue(baseMatrix())
       .mockResolvedValueOnce(baseMatrix())
       .mockImplementationOnce(
         () => new Promise<StrategyMatrixT>((resolve) => { releaseRefetch = () => resolve(baseMatrix()); }),
       );
-    vi.spyOn(api, "setStrategyModules").mockResolvedValue({
+    const setSpy = vi.spyOn(api, "setStrategyModules").mockResolvedValue({
       written: ["SIGNAL_WEIGHTS", "DISABLED_SIGNAL_MODULES"],
       configured_weights: { macro_regime: 50, macd_momentum: 20, regime_multiplier: 0 },
       disabled: [],
@@ -182,8 +185,10 @@ describe("StrategyMatrix screen", () => {
     await userEvent.click(saveButton);
     const dialog = await screen.findByRole("dialog");
     await userEvent.click(within(dialog).getByRole("button", { name: /Write to \.env/ }));
-    // The post-save refetch is now in flight and held pending.
+    // The post-save refetch is now in flight and held pending. It must be the
+    // reload doSave fires AFTER the write, not an unrelated poll tick.
     await waitFor(() => expect(getSpy).toHaveBeenCalledTimes(2));
+    expect(getSpy.mock.invocationCallOrder[1]).toBeGreaterThan(setSpy.mock.invocationCallOrder[0]);
     expect(row.isConnected).toBe(true);
     expect(screen.getByTestId("saved-notice")).toBeInTheDocument();
     expect((within(row).getByLabelText("Weight") as HTMLInputElement).value).toBe("50");
@@ -192,6 +197,61 @@ describe("StrategyMatrix screen", () => {
     expect(row.isConnected).toBe(true);
     expect(screen.getByTestId("saved-notice")).toBeInTheDocument();
     expect((within(row).getByLabelText("Weight") as HTMLInputElement).value).toBe("50");
+  });
+
+  it("after a successful Save the form is clean even though the running weights have not changed (no re-save of the same diff)", async () => {
+    // Live behavior: the matrix reports the RUNNING process's weights, so the
+    // post-save refetch still says macro_regime=45 until the daemon restarts.
+    vi.spyOn(api, "getStrategyMatrix").mockResolvedValue(baseMatrix());
+    const setSpy = vi.spyOn(api, "setStrategyModules").mockResolvedValue({
+      written: ["SIGNAL_WEIGHTS", "DISABLED_SIGNAL_MODULES"],
+      configured_weights: { macro_regime: 50, macd_momentum: 20, regime_multiplier: 0 },
+      disabled: [],
+      applies: "next_daemon_restart",
+      note: "Written to .env.",
+    });
+    renderScreen();
+    await screen.findByText("macro_regime");
+    const row = screen.getByText("macro_regime").closest("section")!;
+    fireEvent.change(within(row).getByLabelText("Weight"), { target: { value: "50" } });
+    const saveButton = screen.getByRole("button", { name: /Save changes/ });
+    await waitFor(() => expect(saveButton).not.toBeDisabled());
+    await userEvent.click(saveButton);
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByRole("button", { name: /Write to \.env/ }));
+    expect(await screen.findByTestId("saved-notice")).toBeInTheDocument();
+    // Saved values are the baseline: Save is disabled, the edit is kept.
+    expect(screen.getByRole("button", { name: /Save changes/ })).toBeDisabled();
+    const rowAfter = screen.getByText("macro_regime").closest("section")!;
+    expect((within(rowAfter).getByLabelText("Weight") as HTMLInputElement).value).toBe("50");
+    // A further edit is diffed against the SAVED value (50), not the running 45.
+    fireEvent.change(within(rowAfter).getByLabelText("Weight"), { target: { value: "55" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: /Save changes/ })).not.toBeDisabled());
+    await userEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    const dialog2 = await screen.findByRole("dialog");
+    expect(within(dialog2).getByText(/50 → 55/)).toBeInTheDocument();
+    expect(setSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed write keeps the confirm modal open with the error and does not reload", async () => {
+    const getSpy = vi.spyOn(api, "getStrategyMatrix").mockResolvedValue(baseMatrix());
+    vi.spyOn(api, "setStrategyModules").mockRejectedValue(new Error("incomplete_weights: every module needs a weight"));
+    renderScreen();
+    await screen.findByText("macro_regime");
+    const row = screen.getByText("macro_regime").closest("section")!;
+    fireEvent.change(within(row).getByLabelText("Weight"), { target: { value: "50" } });
+    const saveButton = screen.getByRole("button", { name: /Save changes/ });
+    await waitFor(() => expect(saveButton).not.toBeDisabled());
+    await userEvent.click(saveButton);
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByRole("button", { name: /Write to \.env/ }));
+    expect(await within(dialog).findByText(/incomplete_weights/)).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.queryByTestId("saved-notice")).not.toBeInTheDocument();
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    // Nothing was written, so the edit is still dirty and can be retried.
+    await userEvent.click(within(dialog).getByRole("button", { name: /Cancel/ }));
+    expect(screen.getByRole("button", { name: /Save changes/ })).not.toBeDisabled();
   });
 
   it("an out-of-bounds weight marks the input invalid and disables Save", async () => {

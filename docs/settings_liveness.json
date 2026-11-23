@@ -98,14 +98,14 @@
     {
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
-      "line": 1083,
+      "line": 1169,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
-      "line": 188,
+      "line": 235,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -642,7 +642,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:200",
+        "site": "execution/risk_gate.py:249",
         "via": []
       }
     ],
@@ -1775,7 +1775,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:210",
+        "site": "execution/risk_gate.py:259",
         "via": []
       }
     ],
@@ -1971,7 +1971,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:195",
+        "site": "execution/risk_gate.py:244",
         "via": []
       }
     ],
@@ -1982,7 +1982,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:205",
+        "site": "execution/risk_gate.py:254",
         "via": []
       }
     ],
@@ -1993,7 +1993,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:192",
+        "site": "execution/risk_gate.py:241",
         "via": []
       }
     ],
@@ -2004,7 +2004,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:189",
+        "site": "execution/risk_gate.py:238",
         "via": []
       }
     ],
@@ -2497,7 +2497,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:215",
+        "site": "execution/risk_gate.py:264",
         "via": []
       }
     ],

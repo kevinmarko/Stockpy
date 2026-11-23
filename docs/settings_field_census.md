@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `0b572e9369f230d7ee1fa842e2014081a2f51641`
+- Measured at commit: `9cdb89b0fc56e9a1b6b443b15b539879a11129ac`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -425,8 +425,8 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `api/pilots_api.py:5571` | `getattr(settings, key, None)` |
 | `data/brokerage_credentials.py:125` | `getattr(_settings, k, None)` |
 | `data/robinhood_portfolio.py:85` | `getattr(_settings, name, None)` |
-| `execution/agentic_preflight.py:1083` | `getattr(settings, name)` |
-| `execution/validation_owner.py:188` | `getattr(settings_obj, setting, None)` |
+| `execution/agentic_preflight.py:1169` | `getattr(settings, name)` |
+| `execution/validation_owner.py:235` | `getattr(settings_obj, setting, None)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:580` | `getattr(settings, name)` |
 | `runtime_flags_writer.py:968` | `getattr(settings_module.settings, key, None)` |
