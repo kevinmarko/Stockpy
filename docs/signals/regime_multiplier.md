@@ -397,6 +397,20 @@ recorded as `{T: 64, k: 1, w: 0.5, F: 0.03}`. Results:
 
 Nothing was re-tuned to change the verdict: the live configuration is still **not validated**.
 
+**Which Sharpe judges V3X, and what the verdict now discloses (2026-11-23, no gate change).**
+Preflight judges V3X on its full-sample Sharpe / MaxDD and family-deflated DSR, not on the standalone
+harness entry's CPCV mean-OOS figures (Sharpe 0.374, MaxDD 2.0%). That mean averages only the 17 of 45
+CPCV paths in which V3X traded: the other 28 have all-zero test returns (the PIT HMM reading exists on
+about 13% of days, so V3X holds cash the rest of the time), an undefined Sharpe, and are dropped;
+counting them as 0 gives 0.141, close to the full-sample 0.134. The CPCV mean is therefore not the judged
+basis, and neither number measures V3X. The owner's reason now also reads
+`; replay active span N of M days since DATE, active-span Sharpe S` (from the diagnostics'
+`headline.active_span`), disclosure only: it never enters the verdict. Indicative (rebuild): V3X
+traded for 619 days from 2024-06-06 with an active-span Sharpe of 0.255, a block-bootstrap 5/50/95%
+of -0.59 / 0.27 / 1.26: not enough evidence either way. Fix log and evidence:
+`docs/VALIDATION_STRATEGY_FIX_LOG.md` (2026-11-23),
+`.claude/validation_owner_sharpe_basis_finding.md`.
+
 **Verdict on the run-up filter (measured, relative; no profitability claim).** V0X vs V0: lower
 full-period Sharpe (0.717 vs 0.761), the same MaxDD, lower 2025+ return (+7.9% vs +12.4%) with a
 shallower 2025+ drawdown (4.0% vs 5.3%). V3RX vs V3R: slightly better on every headline (Sharpe 0.714
