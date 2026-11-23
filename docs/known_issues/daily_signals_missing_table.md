@@ -177,3 +177,16 @@ Full `test_database_setup.py` + `test_investyo_mcp_server.py` suite:
   recent incidents involving this same live `LOCAL_DATA_ROOT` database,
   each surfaced by direct manual inspection rather than an automated
   check, matching this incident's discovery pattern.
+
+## Update 2026-11-23: `get_signal_breakdown` reads the live score panel
+
+`DailySignals` still has no live writer (0 rows on the live DB), so
+`get_signal_breakdown` answered "No signals found" for every symbol, including
+the daemon's own universe. It now reads `signal_module_scores_daily`
+(`data/signal_score_panel_store.py`, written by `StrategyEvalStep` every
+cycle) and renders the latest trading day's raw per-module scores with each
+module's configured `SIGNAL_WEIGHTS` entry beside it. It computes no composite,
+because the aggregator renormalizes over the modules active in the regime. It
+falls back to `DailySignals` only when the panel has nothing for the symbol,
+and a symbol outside the universe gets an explicit "not scored" message. A
+missing legacy table no longer errors.
