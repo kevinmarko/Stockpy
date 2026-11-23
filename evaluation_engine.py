@@ -203,26 +203,36 @@ class EvaluationEngine:
             return max(0.0, down), max(0.0, up)
         return max(0.0, up), max(0.0, down)
 
-    @staticmethod
-    def _entry_consistent_with_bar(entry_price: Any, hold_period: pd.DataFrame) -> bool:
-        """True when the raw fill lies within the hold's FIRST bar's
-        [Low, High] (+/- ``_ENTRY_BAR_TOLERANCE``).
+    #: Reasons ``_entry_unmeasurable_reason`` returns (skip-count keys).
+    SKIP_FILL_OUTSIDE_ENTRY_BAR = "fill_outside_entry_bar"
+    SKIP_ENTRY_BAR_MISSING = "entry_bar_missing"
+
+    @classmethod
+    def _entry_unmeasurable_reason(
+        cls, entry_price: Any, hold_period: pd.DataFrame, entry_ts: Any = None
+    ) -> Optional[str]:
+        """None when the raw fill can be measured against these bars, else why not.
 
         Ledger fills are raw prices; the bars are split- and dividend-adjusted.
         A split after entry rescales every pre-split bar (a 4:1 split turns a
         $100 entry bar into ~$25), and comparing the raw $100 fill with those
-        bars would score a ~75% adverse excursion that never happened. When
-        the fill does not fit its entry bar, the excursion is not measurable
-        from these bars (CONSTRAINT #4): callers skip the trade or leave
-        MFE/MAE NaN, never rescale by a guessed factor.
-
+        bars would score a ~75% adverse excursion that never happened. So the
+        fill must lie within the hold's FIRST bar's [Low, High] +/-
+        ``_ENTRY_BAR_TOLERANCE`` (``SKIP_FILL_OUTSIDE_ENTRY_BAR`` otherwise).
         The first bar, not the whole hold: a split DURING the hold leaves
         post-split bars at the fill's scale, so the whole range would still
-        contain the fill. Known limits: when the entry-day daily bar is
-        missing, the first bar is a later session's; an intraday slice starts
-        at the first bar stamped at/after the fill. Either can, rarely, skip a
-        genuine trade whose price moved > 2% beyond that bar. False when the
-        entry price or the bar's range is missing/non-finite.
+        contain the fill.
+
+        Daily bars: that first bar must BE the entry session (America/New_York
+        date of ``entry_ts``). When the entry-day bar is missing, a later
+        session's bar would be tested instead, and the trades that moved most
+        would be skipped as if split: ``SKIP_ENTRY_BAR_MISSING`` instead.
+        Intraday bars: the slice starts at the first bar stamped at/after the
+        fill (a disclosed limit: a > 2% move before that bar skips the trade).
+
+        Callers skip the trade or leave MFE/MAE NaN (CONSTRAINT #4), never
+        rescale by a guessed factor. Missing/non-finite price or range ->
+        ``SKIP_FILL_OUTSIDE_ENTRY_BAR``.
         """
         try:
             px = float(entry_price)
@@ -230,10 +240,22 @@ class EvaluationEngine:
             lo = float(first["Low"])
             hi = float(first["High"])
         except (TypeError, ValueError, KeyError, IndexError):
-            return False
+            return cls.SKIP_FILL_OUTSIDE_ENTRY_BAR
         if not (math.isfinite(px) and math.isfinite(lo) and math.isfinite(hi)):
-            return False
-        return lo * (1.0 - _ENTRY_BAR_TOLERANCE) <= px <= hi * (1.0 + _ENTRY_BAR_TOLERANCE)
+            return cls.SKIP_FILL_OUTSIDE_ENTRY_BAR
+        if entry_ts is not None and cls._is_daily_index(hold_period.index):
+            try:
+                entry_day = cls._exchange_date(
+                    cls._to_naive_utc(entry_ts), was_aware=cls._is_tz_aware(entry_ts)
+                )
+                first_day = cls._daily_bar_dates(hold_period.index[:1])[0]
+            except Exception:  # noqa: BLE001 - undatable: cannot confirm the entry bar
+                return cls.SKIP_ENTRY_BAR_MISSING
+            if first_day != entry_day:
+                return cls.SKIP_ENTRY_BAR_MISSING
+        if not (lo * (1.0 - _ENTRY_BAR_TOLERANCE) <= px <= hi * (1.0 + _ENTRY_BAR_TOLERANCE)):
+            return cls.SKIP_FILL_OUTSIDE_ENTRY_BAR
+        return None
 
     # -- hold-window alignment ------------------------------------------------
     #
@@ -452,10 +474,13 @@ class EvaluationEngine:
                 telemetry.warning(f"No pricing data found between {entry_ts} and {exit_ts}.")
                 return {"MFE": np.nan, "MAE": np.nan, "Edge Ratio": np.nan, "Return Std Dev": np.nan}
 
-            if not self._entry_consistent_with_bar(trade_entry_price, hold_period):
+            _why = self._entry_unmeasurable_reason(
+                trade_entry_price, hold_period, None if bars_used == "intraday" else entry_date
+            )
+            if _why is not None:
                 telemetry.warning(
-                    f"Entry price {trade_entry_price} is outside its entry bar's range "
-                    f"(adjusted bars vs raw fill, e.g. a later split): MFE/MAE left NaN."
+                    f"Entry price {trade_entry_price} not measurable against these bars "
+                    f"({_why}; adjusted bars vs raw fill, e.g. a later split): MFE/MAE left NaN."
                 )
                 return {"MFE": np.nan, "MAE": np.nan, "Edge Ratio": np.nan, "Return Std Dev": np.nan}
 
@@ -1195,9 +1220,9 @@ class EvaluationEngine:
                             # Realized Slippage stays NaN too, deliberately:
                             # it compares the raw fill with today's (split-
                             # adjusted) Price, equally wrong after a split.
-                            if not hold_period.empty and self._entry_consistent_with_bar(
-                                entry_price, hold_period
-                            ):
+                            if not hold_period.empty and self._entry_unmeasurable_reason(
+                                entry_price, hold_period, entry_ts
+                            ) is None:
                                 max_high = float(hold_period['High'].max())
                                 min_low = float(hold_period['Low'].min())
                                 position_type = self._normalize_trade_side(latest_trade['side'])
@@ -1343,13 +1368,13 @@ def _scoring_symbol_key(symbol: Any) -> str:
 
 def _symbol_scoring_edge_ratio(
     trades: pd.DataFrame, bars: pd.DataFrame, *, min_trades: int, lookback_trades: int
-) -> Tuple[float, int]:
-    """``(edge_ratio, n_skipped)`` for one symbol's past closed trades (see
-    ``scoring_edge_ratios``). ``n_skipped`` counts trades left out because
-    their raw fill does not fit their adjusted entry bar."""
+) -> Tuple[float, Dict[str, int]]:
+    """``(edge_ratio, skipped)`` for one symbol's past closed trades (see
+    ``scoring_edge_ratios``). ``skipped`` counts, by reason, the trades left
+    out because their raw fill cannot be measured against the adjusted bars."""
     nan = float("nan")
     if bars is None or bars.empty or not {"High", "Low"}.issubset(bars.columns):
-        return nan, 0
+        return nan, {}
     if not isinstance(bars.index, pd.DatetimeIndex):
         bars = bars.copy()
         bars.index = pd.to_datetime(bars.index)
@@ -1382,13 +1407,14 @@ def _symbol_scoring_edge_ratio(
 
     mfes: List[float] = []
     maes: List[float] = []
-    skipped = 0
+    skipped: Dict[str, int] = {}
     for _exit_utc, rec in known:
         hold = ee._hold_period_bars(bars, rec.get("entry_ts"), rec.get("exit_ts"))[0]
         if hold.empty:
             continue
-        if not ee._entry_consistent_with_bar(rec.get("entry_price"), hold):
-            skipped += 1
+        why = ee._entry_unmeasurable_reason(rec.get("entry_price"), hold, rec.get("entry_ts"))
+        if why is not None:
+            skipped[why] = skipped.get(why, 0) + 1
             continue
         mae, mfe = ee._excursions(
             rec.get("entry_price"),
@@ -1410,7 +1436,7 @@ def scoring_edge_ratios(
     *,
     min_trades: int = 3,
     lookback_trades: int = 20,
-    skipped: Optional[Dict[str, int]] = None,
+    skipped: Optional[Dict[str, Dict[str, int]]] = None,
 ) -> Dict[str, float]:
     """Per-symbol Edge Ratio from PAST closed trades, for scoring.
 
@@ -1434,10 +1460,14 @@ def scoring_edge_ratios(
       fewer than ``min_trades`` measurable trades or a mean MAE below 1e-12.
     * Split/adjustment guard (2026-11-23): fills are raw prices, bars are
       split- and dividend-adjusted. A trade whose fill lies outside its
-      entry bar's [Low, High] (+/- 2%, ``_ENTRY_BAR_TOLERANCE``) --
-      e.g. a split after entry -- is skipped, not measured. ``skipped`` (optional,
-      filled in place) receives the per-symbol skip count, and the total is
-      logged; a skipped trade does not count toward ``min_trades``.
+      entry bar's [Low, High] (+/- 2%, ``_ENTRY_BAR_TOLERANCE``) -- e.g. a
+      split after entry -- or whose entry-day bar is missing is skipped, not
+      measured (``EvaluationEngine._entry_unmeasurable_reason``). ``skipped``
+      (optional, filled in place) receives ``{symbol: {reason: count}}`` and
+      the totals are logged at WARNING. A skipped trade does not count toward
+      ``min_trades`` but does use one of the ``lookback_trades`` slots (the
+      window is taken first). Trades that pass can still carry up to ~2% of
+      dividend-adjustment bias in MAE/MFE (bars adjusted, fill raw).
     * A symbol with no measured value is omitted (NaN downstream). A failure
       for one symbol drops only that symbol; a bad input returns ``{}``.
     """
@@ -1458,7 +1488,7 @@ def scoring_edge_ratios(
         trades = closed_trades[needed].copy()
         trades = trades[trades["exit_ts"].notna()]
         trades["_sym"] = trades["symbol"].map(_scoring_symbol_key)
-        total_skipped = 0
+        total_skipped: Dict[str, int] = {}
         trades = trades[trades["_sym"].isin(list(keys))]
         for norm, group in trades.groupby("_sym", sort=True):
             key = keys[norm]
@@ -1471,15 +1501,17 @@ def scoring_edge_ratios(
                 logger.debug("scoring_edge_ratios[%s]: unavailable (%s)", key, exc)
                 continue
             if n_skip:
-                total_skipped += n_skip
+                for why, cnt in n_skip.items():
+                    total_skipped[why] = total_skipped.get(why, 0) + cnt
                 if skipped is not None:
-                    skipped[key] = n_skip
+                    skipped[key] = dict(n_skip)
             if math.isfinite(val):
                 out[key] = float(val)
         if total_skipped:
-            logger.info(
-                "scoring_edge_ratios: skipped %d trade(s) whose raw fill is outside its "
-                "adjusted entry bar (e.g. a split after entry).", total_skipped,
+            logger.warning(
+                "scoring_edge_ratios: skipped trade(s) not measurable against the adjusted "
+                "bars (raw fill vs split/dividend-adjusted bars): %s.",
+                ", ".join(f"{k}={v}" for k, v in sorted(total_skipped.items())),
             )
     except Exception as exc:  # noqa: BLE001 - degrade to "nothing measured"
         logger.debug("scoring_edge_ratios: unavailable (%s)", exc)

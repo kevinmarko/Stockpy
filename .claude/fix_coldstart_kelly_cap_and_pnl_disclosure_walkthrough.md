@@ -36,7 +36,21 @@ fixtures were changed to fill inside their entry bars (the old ones did not).
 `execution/priority_queue.py::effective_leak_rate` = `min(leak, 0.9 x MAX_ORDER_RATE_PER_MIN/60)`;
 `main_orchestrator._execute_broker_orders` uses it (gate untouched; it reads wall-clock time, so pacing
 works). Logs the expected drain time. The queue takes an injectable clock/sleep for tests.
-Not covered: the inline path when the queue is disabled (the default; the live `.env` enables it).
+The inline path (queue disabled, the default) gets `RateWindowPacer`: at most
+`MAX_ORDER_RATE_PER_MIN - 1` admissions per 61 s, sleeping only when the next order would exceed
+that, so small cycles are not delayed and orders 11+ wait instead of being dropped.
+
+## Peer review round (orchestrating session, 2026-11-23)
+- Cold-start cap excluded from the escalation count (already `cold_start_kelly_cap`, not
+  `was_capped`); 8-cycle end-to-end test through `CapAuditStore`.
+- Gravity check 7 renamed `kelly_cap_clamps_fallback`, expects `min(KELLY_CAP, MAX_POSITION_WEIGHT)`.
+- Inline path paced (above), with a wiring test.
+- Unusable KELLY_CAP -> `(0.0, "cold_start_bad_cap")`, not a cap binding.
+- Edge Ratio: daily first bar must be the entry session, else `entry_bar_missing`; skip counts
+  by reason, WARNING log; `docs/signals/edge_garch.md` documents the ~2% dividend bias and that
+  skipped trades use lookback slots. Weekend entry dates in the test fixtures moved to sessions.
+- Webapp `pnl_basis` caveat in `FreezeProgressWidget`: follow-up (no `node_modules` in this
+  worktree for the typecheck + browser check the repo requires).
 
 ## Verification
 Targeted suites listed in the PR; `make local-ci` table in the PR.

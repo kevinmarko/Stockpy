@@ -100,3 +100,77 @@ def test_unusable_rate_cap_leaves_the_configured_rate(cap):
 
 def test_infinite_leak_is_paced_to_the_cap():
     assert math.isclose(effective_leak_rate(float("inf"), 10), RATE_CAP_HEADROOM * 10 / 60)
+
+
+# ---------------------------------------------------------------------------
+# Inline path (EXECUTION_PRIORITY_QUEUE_ENABLED=false, the default)
+# ---------------------------------------------------------------------------
+from execution.priority_queue import RateWindowPacer
+
+
+def _inline(n_orders: int, rate_cap, work_s: float = 0.0):
+    clock = _FakeClock()
+    gate = PreTradeRiskGate(max_order_rate_per_min=10)
+    pacer = RateWindowPacer(rate_cap, clock=clock.monotonic, sleep=clock.sleep)
+
+    async def run():
+        passed = refused = 0
+        for i in range(n_orders):
+            await pacer.wait_for_slot()
+            clock.t += work_s
+            intent = OrderIntent(strategy_id="main_pipeline", symbol=f"S{i:02d}", side=OrderSide.SELL, qty=1.0)
+            res = gate.max_order_rate_check(intent, RiskContext(timestamp=clock.utc()))
+            passed += res.passed
+            refused += not res.passed
+        return passed, refused, clock.t
+
+    return asyncio.run(run())
+
+
+def test_inline_unpaced_drops_orders_past_the_cap():
+    assert _inline(12, None)[:2] == (10, 2)
+
+
+@pytest.mark.parametrize("work_s", [0.0, 0.5])
+def test_inline_twelve_orders_all_submit(work_s):
+    passed, refused, _ = _inline(12, 10, work_s=work_s)
+    assert (passed, refused) == (12, 0)
+
+
+def test_inline_small_cycle_is_not_delayed():
+    passed, refused, elapsed = _inline(9, 10)
+    assert (passed, refused) == (9, 0)
+    assert elapsed == 0.0
+
+
+def test_inline_thirty_orders_all_submit():
+    assert _inline(30, 10, work_s=0.2)[:2] == (30, 0)
+
+
+def test_execute_broker_orders_inline_path_paces_with_the_rate_cap(monkeypatch):
+    """Wiring: the default (queue-disabled) path builds a RateWindowPacer
+    from MAX_ORDER_RATE_PER_MIN and waits on it before each submission."""
+    import execution.priority_queue as pq
+    import main_orchestrator
+    from tests import test_paper_entry_rules as per
+
+    per._flags(monkeypatch, queue=False)
+    monkeypatch.setattr(main_orchestrator.settings, "MAX_ORDER_RATE_PER_MIN", 10, raising=False)
+    calls = {"built": [], "waits": 0}
+    real = pq.RateWindowPacer
+
+    class _Spy(real):
+        def __init__(self, cap, **kw):
+            calls["built"].append(cap)
+            super().__init__(cap, **kw)
+
+        async def wait_for_slot(self):
+            calls["waits"] += 1
+            await super().wait_for_slot()
+
+    monkeypatch.setattr(pq, "RateWindowPacer", _Spy)
+    per._entries_today(monkeypatch, 0)
+    broker, _ = per._stack(monkeypatch, positions=per._golden_positions())
+    per._run(per.pd.DataFrame(per._GOLDEN_ROWS))
+    assert calls["built"] == [10]
+    assert calls["waits"] == len(broker.submitted) > 0

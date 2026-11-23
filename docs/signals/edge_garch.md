@@ -100,6 +100,18 @@ scoring:
 * **Lookahead-free:** a symbol's "as of" is its last bar. Only trades whose exit is at or
   before it count (New York session date for daily bars), and no bar after a trade's
   exit is read. Perturbation tests: `tests/test_edge_ratio_scoring_inputs.py`.
+* **Raw fills vs adjusted bars (2026-11-23):** ledger fills are raw prices; the bars are
+  split- and dividend-adjusted (`FMP_BARS_ADJUSTMENT`). A trade is skipped, not measured,
+  when its fill is outside its entry bar's [Low, High] ± 2% (`fill_outside_entry_bar`;
+  every trade entered before a later split lands here — a 4:1 split used to fake a ~75%
+  MAE) or when the daily entry-session bar is missing (`entry_bar_missing`). See
+  `EvaluationEngine._entry_unmeasurable_reason`. Skips are logged at WARNING with their
+  reason counts (`scoring_edge_ratios: skipped trade(s) ...`); `scoring_edge_ratios(...,
+  skipped=)` returns them per symbol. A skipped trade does not count toward the minimum
+  but still uses a lookback slot. Limits: trades that pass can carry up to ~2% of
+  dividend-adjustment bias in MAE/MFE, and older trades in high-yield names whose
+  cumulative adjustment passes 2% are skipped. `calculate_edge_ratio` and the
+  `evaluate_portfolio` display leave MFE/MAE NaN for the same trades.
 * **Wiring:** paper pipeline — `StrategyEvalStep` writes the map into the `Edge Ratio`
   column before `_build_scoring_inputs` (`vec_df['edge_ratio']`) and uses it for the
   per-ticker fallback's `edge_ratio_val`; `evaluate_portfolio()` then overwrites the

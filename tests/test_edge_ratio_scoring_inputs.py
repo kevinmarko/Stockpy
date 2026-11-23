@@ -62,8 +62,8 @@ def _oracle(bars: pd.DataFrame, trades: pd.DataFrame) -> float:
 
 _THREE = [
     ("AAA", "long", "2026-09-01", 100.0, "2026-09-10"),
-    ("AAA", "long", "2026-09-20", 101.0, "2026-10-02"),
-    ("AAA", "long", "2026-10-10", 99.5, "2026-10-20"),
+    ("AAA", "long", "2026-09-21", 101.0, "2026-10-02"),
+    ("AAA", "long", "2026-10-12", 99.5, "2026-10-20"),
 ]
 
 
@@ -116,7 +116,7 @@ def test_open_trades_and_unknown_sides_do_not_count():
 
 def test_lookback_keeps_the_most_recent_exits():
     bars = _bars()
-    rows = [("AAA", "long", "2026-08-01", 98.0, "2026-08-10"),
+    rows = [("AAA", "long", "2026-08-03", 98.0, "2026-08-10"),
             ("AAA", "long", "2026-08-12", 103.0, "2026-08-20")] + _THREE
     out = scoring_edge_ratios(_trades(rows), {"AAA": bars}, min_trades=3, lookback_trades=3)
     assert out["AAA"] == pytest.approx(_oracle(bars, _trades(_THREE)), rel=1e-12)
@@ -379,7 +379,7 @@ def test_four_for_one_split_after_entry_does_not_fake_a_75pct_mae():
     # Every pre-split raw fill (~100) faces ~25 adjusted bars: all three are
     # skipped, including the one held across the split, instead of scoring a
     # fabricated ~0.75 MAE. The ratio is the post-split trades' alone.
-    assert skipped == {"AAA": 3}
+    assert skipped == {"AAA": {"fill_outside_entry_bar": 3}}
     only_post = scoring_edge_ratios(post, {"AAA": adjusted}, min_trades=2, lookback_trades=20)
     assert out["AAA"] == pytest.approx(only_post["AAA"], rel=1e-12)
     # With the minimum at 3 the symbol is unmeasured (absent), never a guess.
@@ -394,13 +394,13 @@ def test_split_after_every_entry_is_skipped_not_measured():
     skipped: dict = {}
     assert scoring_edge_ratios(trades, {"AAA": adjusted}, min_trades=1, lookback_trades=20,
                                skipped=skipped) == {}
-    assert skipped == {"AAA": 3}
+    assert skipped == {"AAA": {"fill_outside_entry_bar": 3}}
 
 
 def test_per_trade_path_leaves_a_split_trade_nan():
     bars = _split_adjusted(_bars(), "2026-10-15", 4.0)
     ee = EvaluationEngine()
-    res = ee.calculate_edge_ratio(bars, 99.5, pd.Timestamp("2026-10-10"), pd.Timestamp("2026-10-20"),
+    res = ee.calculate_edge_ratio(bars, 99.5, pd.Timestamp("2026-10-12"), pd.Timestamp("2026-10-20"),
                                   side="long")
     assert math.isnan(res["MAE"]) and math.isnan(res["MFE"]) and math.isnan(res["Edge Ratio"])
 
@@ -418,3 +418,17 @@ def test_small_dividend_adjustment_is_still_measured():
                               skipped=skipped)
     assert math.isfinite(base["AAA"]) and math.isfinite(out["AAA"])
     assert skipped == {}
+
+
+def test_missing_entry_day_bar_is_its_own_skip_reason():
+    """A later session's bar is never used to judge the fill: the trade is
+    unmeasurable as entry_bar_missing, not mistaken for a split."""
+    bars = _bars()
+    trades = _mid_fill_trades(bars, [(e, x) for _s, _side, e, _px, x in _THREE])
+    entry_day = trades["entry_ts"].iloc[2].normalize()
+    gappy = bars.drop(index=[entry_day])
+    skipped: dict = {}
+    out = scoring_edge_ratios(trades, {"AAA": gappy}, min_trades=2, lookback_trades=20, skipped=skipped)
+    assert skipped == {"AAA": {"entry_bar_missing": 1}}
+    two = scoring_edge_ratios(trades.iloc[:2], {"AAA": gappy}, min_trades=2, lookback_trades=20)
+    assert out["AAA"] == pytest.approx(two["AAA"], rel=1e-12)

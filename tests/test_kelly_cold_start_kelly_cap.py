@@ -109,8 +109,9 @@ def test_unusable_vol_sizes_zero(vol):
 def test_unusable_kelly_cap_fails_closed(cap):
     w, tag = cold_start_vol_target_weight(0.02, 26, min_trades=30, target_vol=0.1,
                                           max_leverage=2.0, kelly_cap=cap)
-    assert w == 0.0
-    assert tag.endswith(",kelly_cap)")
+    assert (w, tag) == (0.0, "cold_start_bad_cap")
+    # Not a cap binding: never counted toward escalation.
+    assert detect_raw_cap_binding(tag, w, kelly_cap=0.2, max_leverage=2.0) is None
 
 
 def test_detect_raw_cap_binding_reads_the_tag():
@@ -151,3 +152,32 @@ def test_max_position_weight_below_the_cold_start_cap_is_still_a_capped_event():
     )
     assert d.binding_constraint == "max_position_weight"
     assert d.was_capped is True
+
+
+def test_six_capped_cold_start_cycles_never_escalate(tmp_path):
+    """End to end through the durable audit log: the cold-start cap binds
+    every cycle, but is recorded as was_capped=False (as the pipeline's
+    audit writer does from Sizing_Was_Capped), so the consecutive-capped
+    count stays 0 and the default-on escalation (5 cycles, x0.5) never halves
+    the weight."""
+    from sizing.cap_audit_store import CapAuditStore
+
+    store = CapAuditStore(f"sqlite:///{tmp_path / 'cap.db'}")
+    tag = "vol_target_fallback(scalein=0.87,n=26,kelly_cap)"
+    weights = []
+    for cycle in range(8):
+        history = store.get_consecutive_capped_cycles("CRAC", strategy_id="main_pipeline")
+        d = size_position(
+            0.20 * 26 / 30, regime_multiplier=1.0, meta_label_composite=1.0, max_position_weight=1.0,
+            path_tag=tag, raw_weight=0.20 * 26 / 30, kelly_cap=0.20, max_leverage=2.0,
+            recent_cap_events=history, escalation_threshold=5, escalation_factor=0.5,
+        )
+        weights.append(d.final_weight)
+        store.record_cap_events([{
+            "symbol": "CRAC", "strategy_id": "main_pipeline", "raw_weight": None,
+            "final_weight": d.final_weight, "binding_constraint": d.binding_constraint,
+            "was_capped": d.was_capped, "cycle_id": f"c{cycle}",
+        }], cycle_id=f"c{cycle}")
+        assert d.escalation_applied is False
+    assert store.get_consecutive_capped_cycles("CRAC", strategy_id="main_pipeline").consecutive_capped_cycles == 0
+    assert weights == [pytest.approx(0.20 * 26 / 30)] * 8

@@ -11,10 +11,11 @@ Plan: `.claude/fix_coldstart_kelly_cap_and_pnl_disclosure_implementation_plan.md
 - [x] 4. Priority-queue drain paced by `effective_leak_rate` under MAX_ORDER_RATE_PER_MIN
 - [x] Regression tests for each item, plus a wiring test for item 4
 - [x] `/code-review high` + fresh Fable reviewer; confirmed findings fixed
-- [x] Docs: paper-losses known issue, signal-engines sizing notes, paper_rules_replay docstring
+- [x] Peer review round: escalation test, Gravity rename, inline pacer, bad-cap tag, entry-session check
+- [x] Docs: edge_garch.md, paper-losses known issue, signal-engines sizing notes, paper_rules_replay docstring
 - [ ] `make local-ci` green, PR opened and merged
 
 Follow-ups (not in this PR):
-- Pace the inline (queue-disabled) submission path too; default `EXECUTION_PRIORITY_QUEUE_ENABLED=false` still drops orders 11+.
+- Show the `pnl_basis` caveat in the webapp `FreezeProgressWidget` (types.ts + mock parity + browser check).
 - Bring `validation/paper_rules_replay.py` sizing in line with the live cold-start cap/ramp and re-run the replay variants.
 - Surface the Edge Ratio skip count beyond a log line (snapshot / UI).

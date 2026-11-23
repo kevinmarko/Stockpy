@@ -125,6 +125,8 @@ def portfolio_vol_target(
 #: Path-tag suffix the cold-start fallback adds when ``KELLY_CAP`` bound;
 #: ``sizing.position_sizer.detect_raw_cap_binding`` reads it.
 KELLY_CAP_TAG_SUFFIX = ",kelly_cap"
+#: Tag when KELLY_CAP itself is unusable (NaN/negative): weight 0.0, fail closed.
+COLD_START_BAD_CAP_TAG = "cold_start_bad_cap"
 
 
 def cold_start_vol_target_weight(
@@ -150,7 +152,8 @@ def cold_start_vol_target_weight(
       applied before the ramp so the ramp keeps scaling capped names in. Before 2026-11-23 the fallback was bounded only by
       ``max_leverage`` and ``MAX_POSITION_WEIGHT``, so a 2%-vol name sized
       at the full position limit at cold start (the paper-review finding).
-      A non-finite or negative ``kelly_cap`` fails closed to 0.0.
+      A non-finite or negative ``kelly_cap`` fails closed to ``(0.0,
+      COLD_START_BAD_CAP_TAG)``.
 
     The tag is ``vol_target_fallback(scalein=..,n=..)``, with
     ``KELLY_CAP_TAG_SUFFIX`` inside the parentheses when the cap bound.
@@ -171,7 +174,9 @@ def cold_start_vol_target_weight(
         cap = float("nan")
     if not math.isfinite(cap) or cap < 0:
         logger.warning("cold_start_vol_target_weight: KELLY_CAP=%r unusable; weight 0.0.", kelly_cap)
-        return 0.0, tag + KELLY_CAP_TAG_SUFFIX + ")"
+        # Its own tag: not a cap binding (detect_raw_cap_binding ignores it),
+        # so it never enters the cap-escalation count.
+        return 0.0, COLD_START_BAD_CAP_TAG
     base = volatility_target_weight(vol, target_vol=target_vol, max_leverage=max_leverage)
     if not math.isfinite(base):
         return 0.0, "cold_start_no_vol"

@@ -160,3 +160,55 @@ def classify_priority(intent: OrderIntent) -> OrderPriority:
     if intent.side == OrderSide.SELL:
         return OrderPriority.URGENT
     return OrderPriority.NORMAL
+
+
+class RateWindowPacer:
+    """Sliding-window pacer for the INLINE submission path (queue disabled).
+
+    Admits at most ``max_per_window`` submissions in any ``window_s`` seconds
+    and sleeps only when the next one would exceed that, so a cycle with a
+    handful of orders is never delayed, and a busy one waits instead of having
+    orders 11+ refused (and dropped) by ``PreTradeRiskGate.max_order_rate_check``.
+    ``max_per_window`` is ``MAX_ORDER_RATE_PER_MIN - 1`` and the window
+    ``60 s + margin``: the gate stamps an order a little after its admission,
+    so one slot and the margin absorb that gap. The gate is unchanged and
+    still authoritative. A missing/non-positive cap disables pacing.
+    """
+
+    def __init__(
+        self,
+        max_order_rate_per_min: Optional[float],
+        *,
+        margin_s: float = 1.0,
+        clock: Optional[Callable[[], float]] = None,
+        sleep: Optional[Callable[[float], Awaitable[None]]] = None,
+    ) -> None:
+        import math
+        from collections import deque
+
+        try:
+            cap = float(max_order_rate_per_min) if max_order_rate_per_min is not None else float("nan")
+        except (TypeError, ValueError):
+            cap = float("nan")
+        self._limit = max(1, int(cap) - 1) if math.isfinite(cap) and cap >= 1 else None
+        self._window = 60.0 + max(0.0, float(margin_s))
+        self._clock = clock or time.monotonic
+        self._sleep = sleep
+        self._admitted: "deque[float]" = deque()
+
+    async def wait_for_slot(self) -> None:
+        import asyncio
+
+        if self._limit is None:
+            return
+        now = self._clock()
+        while self._admitted and self._admitted[0] <= now - self._window:
+            self._admitted.popleft()
+        if len(self._admitted) >= self._limit:
+            wait = self._admitted[0] + self._window - now
+            if wait > 0:
+                await (self._sleep or asyncio.sleep)(wait)
+            now = self._clock()
+            while self._admitted and self._admitted[0] <= now - self._window:
+                self._admitted.popleft()
+        self._admitted.append(self._clock())

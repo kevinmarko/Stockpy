@@ -913,7 +913,7 @@ async def _execute_broker_orders(
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
         from execution.order_manager import OrderManager
-        from execution.priority_queue import LeakyBucketPriorityQueue, effective_leak_rate
+        from execution.priority_queue import LeakyBucketPriorityQueue, RateWindowPacer, effective_leak_rate
         from execution.risk_gate import PreTradeRiskGate, RiskContext
 
         from execution.broker_selection import resolve_broker_backend
@@ -1035,6 +1035,13 @@ async def _execute_broker_orders(
         pending_queue: Optional[LeakyBucketPriorityQueue] = (
             LeakyBucketPriorityQueue(leak_rate_per_sec=leak_rate) if priority_queue_enabled else None
         )
+        # Inline path (queue disabled, the default): a sliding-window pacer
+        # that waits only when the next order would pass MAX_ORDER_RATE_PER_MIN,
+        # so orders 11+ of a busy cycle wait instead of being refused and lost.
+        inline_pacer: Optional[RateWindowPacer] = (
+            None if priority_queue_enabled
+            else RateWindowPacer(getattr(settings, "MAX_ORDER_RATE_PER_MIN", None))
+        )
 
         async def _submit_and_log(intent: "OrderIntent", log_fn, entry_sector: Optional[str] = None) -> None:
             """Shared submit+log+error-handling for both the inline (disabled)
@@ -1053,6 +1060,8 @@ async def _execute_broker_orders(
                 if why is not None:
                     entry_skips[why] = entry_skips.get(why, 0) + 1
                     return
+            if inline_pacer is not None:
+                await inline_pacer.wait_for_slot()
             result = await om.submit_order_with_idempotency(
                 intent, timestamp=now, risk_context=risk_ctx
             )
