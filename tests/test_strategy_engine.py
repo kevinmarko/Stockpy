@@ -298,7 +298,7 @@ class TestSizingWiring:
             global_meta_registry._labelers.clear()
             global_meta_registry._labelers.update(snapshot)
 
-    def _run(self, *, garch_vol=0.20, hmm=None):
+    def _run(self, *, garch_vol=0.80, hmm=None):
         # Warm store (WS3 scale-in factor 1.0) so the pre-regime weight is the
         # full un-ramped vol-target weight these wiring assertions expect.
         return _engine_warm_vol_target().evaluate_security(
@@ -307,17 +307,26 @@ class TestSizingWiring:
         )
 
     def test_vol_target_fallback_sets_pre_regime_weight(self):
-        """Warm store (scale-in 1.0) + garch_vol=0.20 -> vol-target fallback = 0.10/0.20 = 0.5 (Pre-regime)."""
-        out = self._run(garch_vol=0.20, hmm=None)
-        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(0.5, rel=1e-6)
+        """Warm store (scale-in 1.0) + garch_vol=0.80 -> vol-target fallback = 0.10/0.80 = 0.125
+        (Pre-regime), below KELLY_CAP (0.20) so the cap does not bind."""
+        out = self._run(garch_vol=0.80, hmm=None)
+        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(0.125, rel=1e-6)
+
+    def test_low_vol_fallback_is_capped_at_kelly_cap(self):
+        """2026-11-23: garch_vol=0.20 -> vol-target 0.5, capped at KELLY_CAP (0.20)
+        on the cold-start fallback, and the telemetry names KELLY_CAP."""
+        out = self._run(garch_vol=0.20, hmm=1.0)
+        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(settings.KELLY_CAP, rel=1e-9)
+        assert out["Sizing_Binding_Constraint"] == "kelly_cap"
+        assert out["Sizing_Was_Capped"] is True
 
     def test_unmeasured_multiplier_when_hmm_absent_sizes_new_entry_at_zero(self):
         # Operator decision (2026-11): a missing HMM opinion is unmeasured
         # (NaN), and size_position() sizes the new entry at 0. It used to be
         # a neutral 1.0 (Post == Pre, full size).
-        out = self._run(garch_vol=0.20, hmm=None)
+        out = self._run(garch_vol=0.80, hmm=None)
         assert math.isnan(out["Regime_Multiplier"])
-        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(0.5, rel=1e-6)
+        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(0.125, rel=1e-6)
         assert out["Kelly_Target_Post_Regime"] == 0.0
         assert out["Kelly Target"] == 0.0
         # Not a hard-ceiling cap event.
@@ -325,10 +334,10 @@ class TestSizingWiring:
 
     def test_regime_multiplier_scales_kelly_target(self):
         """hmm_risk_on_probability=0.5 -> Regime_Multiplier==0.5, Post = Pre * 0.5."""
-        out = self._run(garch_vol=0.20, hmm=0.5)
+        out = self._run(garch_vol=0.80, hmm=0.5)
         assert out["Regime_Multiplier"] == pytest.approx(0.5, rel=1e-6)
-        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(0.5, rel=1e-6)
-        assert out["Kelly_Target_Post_Regime"] == pytest.approx(0.25, rel=1e-6)
+        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(0.125, rel=1e-6)
+        assert out["Kelly_Target_Post_Regime"] == pytest.approx(0.0625, rel=1e-6)
         # Kelly Target is the post-regime figure.
         assert out["Kelly Target"] == pytest.approx(out["Kelly_Target_Post_Regime"])
 
@@ -348,13 +357,15 @@ class TestSizingWiring:
         assert out["Kelly_Target_Post_Regime"] == pytest.approx(expected, rel=1e-9)
 
     def test_kelly_target_clamped_to_max_position_weight(self):
-        """garch_vol=0.01 -> vol-target 0.10/0.01=10 capped at MAX_LEVERAGE(2.0); the
-        MAX_POSITION_WEIGHT(1.0) clamp inside _calculate_kelly_sizing brings Pre to 1.0,
-        so the surfaced Kelly Target is 1.0 (never 2.0). hmm=1.0 (a measured,
+        """garch_vol=0.01 -> vol-target 0.10/0.01=10 capped at MAX_LEVERAGE(2.0), then
+        at KELLY_CAP (2026-11-23); a MAX_POSITION_WEIGHT below KELLY_CAP clamps it
+        further inside _calculate_kelly_sizing (never 2.0). hmm=1.0 (a measured,
         neutral regime opinion; a missing one would size the entry at 0)."""
         out = self._run(garch_vol=0.01, hmm=1.0)
-        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(settings.MAX_POSITION_WEIGHT)
-        assert out["Kelly Target"] == pytest.approx(1.0)
+        assert out["Kelly_Target_Pre_Regime"] == pytest.approx(
+            min(settings.KELLY_CAP, settings.MAX_POSITION_WEIGHT)
+        )
+        assert out["Kelly Target"] == pytest.approx(min(settings.KELLY_CAP, settings.MAX_POSITION_WEIGHT))
         assert out["Kelly Target"] <= settings.MAX_POSITION_WEIGHT + 1e-12
 
     def test_kelly_target_never_negative(self):

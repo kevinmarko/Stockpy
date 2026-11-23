@@ -30,7 +30,7 @@ from sizing.kelly import (
     kelly_sizing_for_strategy,
     MIN_TRADES_REQUIRED,
 )
-from sizing.vol_target import volatility_target_weight
+from sizing.vol_target import cold_start_vol_target_weight
 from sizing.position_sizer import size_position
 
 logger = logging.getLogger(__name__)
@@ -914,21 +914,18 @@ class StrategyEngine:
             "until 50 trades are recorded.", n_trades
         )
 
-        if realized_vol is None or (isinstance(realized_vol, float) and math.isnan(realized_vol)) or realized_vol <= 0:
+        # Cold-start vol-target fallback, ramped in by
+        # min(1.0, n_trades / MIN_TRADES_REQUIRED) (WS3) and capped at
+        # KELLY_CAP like the Kelly path (2026-11-23). One implementation,
+        # shared with sizing/kelly.py's per-strategy fallback.
+        weight, tag = cold_start_vol_target_weight(
+            realized_vol, n_trades,
+            min_trades=MIN_TRADES_REQUIRED, target_vol=settings.VOL_TARGET,
+            max_leverage=settings.MAX_LEVERAGE, kelly_cap=settings.KELLY_CAP,
+        )
+        if tag == "cold_start_no_vol":
             logger.warning("Kelly sizing fallback: realized_vol unavailable/non-positive; sizing weight = 0.0.")
-            return 0.0, "cold_start_no_vol"
-
-        # Cold-start scale-in (WS3): ramp the vol-target fallback weight in by
-        # min(1.0, n_trades / MIN_TRADES_REQUIRED) so sizing does not step
-        # discontinuously from the Kelly-capped path to a full vol-target weight
-        # the instant trade history is wiped or a new strategy is added. Factor
-        # is 1.0 once >= MIN_TRADES_REQUIRED trades exist (warm behaviour
-        # unchanged); it only ever reduces sizing on cold start.
-        scale_in = min(1.0, max(0, n_trades) / MIN_TRADES_REQUIRED)
-        weight = volatility_target_weight(
-            realized_vol, target_vol=settings.VOL_TARGET, max_leverage=settings.MAX_LEVERAGE
-        ) * scale_in
-        return weight, f"vol_target_fallback(scalein={scale_in:.2f},n={n_trades})"
+        return weight, tag
 
 
 # =============================================================================

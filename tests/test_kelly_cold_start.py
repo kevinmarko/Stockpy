@@ -34,6 +34,14 @@ from transactions_store import TransactionsStore
 # =============================================================================
 
 REALIZED_VOL = 0.20
+KELLY_CAP_DEFAULT = 0.20  # kelly_sizing_for_strategy's default ``cap``
+
+
+def _capped(weight: float, scale_tag: str, cap: float = KELLY_CAP_DEFAULT):
+    """Expected (weight, tag) after the 2026-11-23 KELLY_CAP on the fallback."""
+    if weight > cap:
+        return cap, f"vol_target_fallback({scale_tag},kelly_cap)"
+    return weight, f"vol_target_fallback({scale_tag})"
 STRATEGY_A = "momentum_v1"
 STRATEGY_B = "mean_reversion_v1"
 
@@ -136,11 +144,14 @@ class TestColdStartInsufficientMatchingTrades:
         )
         # WS3: weight is the vol-target weight ramped by min(1, n/30).
         scale_in = min(1.0, n / MIN_TRADES_REQUIRED)
-        expected = volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0) * scale_in
+        expected, expected_tag = _capped(
+            volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0) * scale_in,
+            f"scalein={scale_in:.2f},n={n}",
+        )
         assert math.isclose(weight, expected, rel_tol=1e-9, abs_tol=1e-12), (
             f"Expected scaled vol-target weight ({expected:.4f}) for n={n} trades, got ({weight:.4f})"
         )
-        assert tag == f"vol_target_fallback(scalein={scale_in:.2f},n={n})", (
+        assert tag == expected_tag, (
             f"Expected scale-in-tagged fallback for n={n} trades, got '{tag}'"
         )
 
@@ -160,12 +171,15 @@ class TestColdStartInsufficientMatchingTrades:
             min_trades=custom_min_trades,
         )
         scale_in = min(1.0, n / custom_min_trades)
-        expected = volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0) * scale_in
+        expected, expected_tag = _capped(
+            volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0) * scale_in,
+            f"scalein={scale_in:.2f},n={n}",
+        )
         assert math.isclose(weight, expected, rel_tol=1e-9, abs_tol=1e-12), (
             f"Expected scale-in against custom min_trades={custom_min_trades} "
             f"({expected:.4f}), got ({weight:.4f})"
         )
-        assert tag == f"vol_target_fallback(scalein={scale_in:.2f},n={n})", (
+        assert tag == expected_tag, (
             f"Expected tag scaled against custom min_trades, got '{tag}'"
         )
 
@@ -215,7 +229,8 @@ class TestColdStartProperties:
 
     def test_cold_start_vol_target_matches_standalone_function(self):
         """At the warm scale-in ceiling (n_trades >= MIN_TRADES_REQUIRED) the
-        fallback value equals the standalone volatility_target_weight().
+        fallback value equals the standalone volatility_target_weight(),
+        capped at KELLY_CAP (2026-11-23).
 
         Seeds 30 all-winning trades for STRATEGY_A: the payoff ratio b is
         undefined (no losses) so the per-strategy path still takes the vol-target
@@ -226,9 +241,12 @@ class TestColdStartProperties:
             weight, tag = kelly_sizing_for_strategy(
                 store, strategy_id=STRATEGY_A, realized_vol=vol
             )
-            expected = volatility_target_weight(vol, target_vol=0.10, max_leverage=2.0)
+            expected, expected_tag = _capped(
+                volatility_target_weight(vol, target_vol=0.10, max_leverage=2.0),
+                "scalein=1.00,n=30",
+            )
             assert math.isclose(weight, expected, rel_tol=1e-9), (
                 f"Warm-ceiling weight ({weight:.4f}) != standalone vol-target ({expected:.4f}) "
                 f"for realized_vol={vol}"
             )
-            assert tag == "vol_target_fallback(scalein=1.00,n=30)", tag
+            assert tag == expected_tag, tag

@@ -160,6 +160,13 @@ def detect_raw_cap_binding(
         if raw_weight >= kelly_cap - epsilon:
             return KELLY_CAP
     elif path_tag.startswith("vol_target_fallback"):
+        # The cold-start fallback caps at KELLY_CAP since 2026-11-23 and says
+        # so in its tag (sizing/vol_target.py::KELLY_CAP_TAG_SUFFIX). Read the
+        # tag rather than compare against ``kelly_cap``: advisory's own
+        # vol-target path is not KELLY_CAP-capped and passes kelly_cap=0.0.
+        from sizing.vol_target import KELLY_CAP_TAG_SUFFIX
+        if KELLY_CAP_TAG_SUFFIX in path_tag:
+            return KELLY_CAP
         if raw_weight >= max_leverage - epsilon:
             return VOL_TARGET_LEVERAGE
     return None

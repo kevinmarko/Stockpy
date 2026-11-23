@@ -14,7 +14,8 @@ is the high-level entry point for per-strategy, bootstrap-conservative sizing:
      ``estimate_win_rate_and_payoff_per_strategy()``.
   2. If fewer than ``min_trades`` (default 30) exist for that strategy
      (cold start), falls back to ``volatility_target_weight(realized_vol)``
-     -- no Kelly multiplier -- and returns the string tag
+     -- no Kelly multiplier, ramped in and capped at ``KELLY_CAP``
+     (``sizing.vol_target.cold_start_vol_target_weight``) -- and returns the string tag
      ``"vol_target_fallback"`` so callers can log clearly.
   3. Otherwise bootstraps (n=1_000 default) the per-strategy return
      distribution, takes the **5th-percentile** Kelly fraction
@@ -533,7 +534,8 @@ def kelly_sizing_for_strategy(
     ~~~~~~~~~~~~~~~~~~~~
     When fewer than ``min_trades`` closed trades exist for ``strategy_id``,
     or when ``realized_vol`` is unavailable, the function falls back to
-    ``volatility_target_weight(realized_vol)`` (no Kelly multiplier) and
+    ``volatility_target_weight(realized_vol)`` (no Kelly multiplier), ramped
+    in by ``n / min_trades`` and capped at ``cap`` (``KELLY_CAP``), and
     tags the path as ``"vol_target_fallback"``. This matches the behavior
     of ``StrategyEngine._raw_kelly_or_vol_target_sizing()`` for the global
     aggregate case, keeping the fallback logic symmetric.
@@ -580,7 +582,7 @@ def kelly_sizing_for_strategy(
           e.g. ``"bootstrap_kelly_5th_pct(n=30,k5=0.08,k50=0.11,k95=0.19)"``,
           ``"vol_target_fallback"``, or ``"cold_start_no_vol"``.
     """
-    from sizing.vol_target import volatility_target_weight  # avoid circular at module level
+    from sizing.vol_target import cold_start_vol_target_weight  # avoid circular at module level
 
     def _vol_fallback(reason: str, n_trades_for_scalein: int = 0) -> Tuple[float, str]:
         """Shared vol-target fallback branch.
@@ -593,27 +595,30 @@ def kelly_sizing_for_strategy(
         trades exist (>= ``MIN_TRADES_REQUIRED``), so warm behaviour is
         unchanged; it only ever REDUCES sizing on cold start (never inflates),
         keeping it honesty-safe. It is reflected in the returned path tag so the
-        sizing decision stays auditable.
+        sizing decision stays auditable. The result is then capped at ``cap``
+        (``KELLY_CAP``), like the Kelly path.
         """
-        if realized_vol is None or (isinstance(realized_vol, float) and math.isnan(realized_vol)) or realized_vol <= 0:
+        # One implementation shared with StrategyEngine's aggregate fallback
+        # (sizing/vol_target.py::cold_start_vol_target_weight): ramp against the
+        # caller-supplied `min_trades` (not the module constant), and cap at
+        # `cap` -- the same per-asset KELLY_CAP ceiling the Kelly path uses
+        # (2026-11-23: the fallback used to be bounded only by max_leverage).
+        weight, tag = cold_start_vol_target_weight(
+            realized_vol, n_trades_for_scalein,
+            min_trades=min_trades, target_vol=target_vol,
+            max_leverage=max_leverage, kelly_cap=cap,
+        )
+        if tag == "cold_start_no_vol":
             logger.warning(
                 "kelly_sizing_for_strategy: %s AND realized_vol unavailable/non-positive; "
                 "weight = 0.0.", reason
             )
-            return 0.0, "cold_start_no_vol"
-        weight = volatility_target_weight(realized_vol, target_vol=target_vol, max_leverage=max_leverage)
-        # Ramp against the caller-supplied `min_trades` (not the module
-        # constant) so a caller passing a non-default min_trades sees the
-        # cold-start ramp actually respect it. `max(1, ...)` guards against a
-        # non-positive min_trades causing a ZeroDivisionError (CONSTRAINT #6).
-        scale_in = min(1.0, max(0, n_trades_for_scalein) / max(1, min_trades))
-        weight *= scale_in
+            return weight, tag
         logger.warning(
-            "kelly_sizing_for_strategy: %s. Falling back to vol-target weight=%.4f "
-            "(scale_in=%.2f, n=%d).",
-            reason, weight, scale_in, n_trades_for_scalein
+            "kelly_sizing_for_strategy: %s. Falling back to vol-target weight=%.4f [%s].",
+            reason, weight, tag,
         )
-        return weight, f"vol_target_fallback(scalein={scale_in:.2f},n={n_trades_for_scalein})"
+        return weight, tag
 
     # 1. Attempt to read from the transactions store
     try:

@@ -77,9 +77,11 @@ def test_kelly_fewer_than_30_trades_scales_in_by_n_over_30(empty_store):
         empty_store.close_trade(trade_id, exit_ts=now, exit_price=105.0)
 
     engine = StrategyEngine(transactions_store=empty_store)
-    sizing, tag = engine._calculate_kelly_sizing(realized_vol=0.20)
+    # vol 0.40 -> unscaled 0.25; the ramped 0.125 stays under KELLY_CAP (0.20),
+    # so this pins the ramp, not the cap.
+    sizing, tag = engine._calculate_kelly_sizing(realized_vol=0.40)
 
-    unscaled = volatility_target_weight(0.20, target_vol=0.10, max_leverage=2.0)
+    unscaled = volatility_target_weight(0.40, target_vol=0.10, max_leverage=2.0)
     assert math.isclose(sizing, 0.5 * unscaled, rel_tol=1e-9)  # 15/30 = 0.5
     assert tag == "vol_target_fallback(scalein=0.50,n=15)"
 
@@ -128,9 +130,10 @@ def test_per_strategy_scale_in_half_at_15_trades():
     un-scaled vol-target weight (15/30)."""
     store = _FakeStore(_strategy_trades("my-strat", 15))
     weight, tag = kelly_sizing_for_strategy(
-        store, strategy_id="my-strat", realized_vol=0.20, target_vol=0.10, max_leverage=2.0
+        store, strategy_id="my-strat", realized_vol=0.40, target_vol=0.10, max_leverage=2.0
     )
-    unscaled = volatility_target_weight(0.20, target_vol=0.10, max_leverage=2.0)
+    # 0.5 x 0.25 = 0.125, under the 0.20 KELLY_CAP: the ramp binds, not the cap.
+    unscaled = volatility_target_weight(0.40, target_vol=0.10, max_leverage=2.0)
     assert math.isclose(weight, 0.5 * unscaled, rel_tol=1e-9)
     assert tag == "vol_target_fallback(scalein=0.50,n=15)"
 
@@ -144,14 +147,15 @@ def test_kelly_no_realized_vol_and_no_history_returns_zero(empty_store):
     assert tag == "cold_start_no_vol"
 
 
-def test_max_position_weight_clamps_vol_target_fallback(empty_store):
+def test_max_position_weight_clamps_vol_target_fallback(empty_store, monkeypatch):
     """A very low realized_vol would otherwise hit MAX_LEVERAGE (2.0x) via the
-    vol-target fallback; settings.MAX_POSITION_WEIGHT (1.0) must clamp it.
+    vol-target fallback. Since 2026-11-23 KELLY_CAP bounds it first; a
+    MAX_POSITION_WEIGHT below KELLY_CAP still clamps it further.
 
     Uses 30 all-winning trades so the aggregate payoff ratio b is undefined
     (NaN) -> the vol-target fallback path is taken with n_trades=30, making the
-    WS3 scale-in factor 1.0 so the MAX_POSITION_WEIGHT clamp is the binding
-    constraint (not the scale-in)."""
+    WS3 scale-in factor 1.0 so a cap (not the scale-in) is what binds."""
+    import settings as settings_mod
     now = pd.Timestamp.now("UTC")
     for i in range(30):  # all winners -> b undefined -> vol-target fallback, n=30
         trade_id = empty_store.record_trade(
@@ -165,7 +169,12 @@ def test_max_position_weight_clamps_vol_target_fallback(empty_store):
     uncapped_vol_target = volatility_target_weight(low_vol, target_vol=0.10, max_leverage=2.0)
     assert uncapped_vol_target == 2.0  # confirms the raw function would exceed 1.0
 
+    monkeypatch.setattr(settings_mod.settings, "KELLY_CAP", 0.20)
+    monkeypatch.setattr(settings_mod.settings, "MAX_POSITION_WEIGHT", 1.0)
     sizing, tag = engine._calculate_kelly_sizing(realized_vol=low_vol)
-    assert sizing == 1.0  # clamped by settings.MAX_POSITION_WEIGHT, not 2.0
-    # Scale-in is 1.0 at n=30, so the clamp (not the ramp) is what binds.
-    assert tag == "vol_target_fallback(scalein=1.00,n=30)"
+    assert sizing == 0.20  # KELLY_CAP, not 2.0 (MAX_LEVERAGE) or 1.0 (MAX_POSITION_WEIGHT)
+    assert tag == "vol_target_fallback(scalein=1.00,n=30,kelly_cap)"
+
+    monkeypatch.setattr(settings_mod.settings, "MAX_POSITION_WEIGHT", 0.10)
+    sizing, tag = engine._calculate_kelly_sizing(realized_vol=low_vol)
+    assert sizing == 0.10  # MAX_POSITION_WEIGHT below KELLY_CAP still clamps

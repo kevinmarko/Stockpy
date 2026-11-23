@@ -7,7 +7,7 @@ matches a target level, instead of an arbitrary score-derived allocation.
 
 import logging
 import math
-from typing import Dict
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -120,3 +120,61 @@ def portfolio_vol_target(
     for s in missing:
         scaled[s] = 0.0
     return scaled
+
+
+#: Path-tag suffix the cold-start fallback adds when ``KELLY_CAP`` bound;
+#: ``sizing.position_sizer.detect_raw_cap_binding`` reads it.
+KELLY_CAP_TAG_SUFFIX = ",kelly_cap"
+
+
+def cold_start_vol_target_weight(
+    realized_vol: Optional[float],
+    n_trades: int,
+    *,
+    min_trades: int,
+    target_vol: float,
+    max_leverage: float,
+    kelly_cap: float,
+) -> Tuple[float, str]:
+    """Vol-target fallback weight used before Kelly has enough closed trades.
+
+    The one implementation behind both cold-start fallbacks
+    (``sizing.kelly.kelly_sizing_for_strategy`` and
+    ``StrategyEngine._raw_kelly_or_vol_target_sizing``):
+
+    * ``realized_vol`` missing, non-finite or non-positive -> ``(0.0,
+      "cold_start_no_vol")`` (no risk estimate, no position).
+    * weight = ``volatility_target_weight(vol) x scale_in``, with
+      ``scale_in = min(1, n_trades / min_trades)`` (the WS3 ramp).
+    * then capped at ``kelly_cap``, the same per-asset ceiling the Kelly
+      paths use. Before 2026-11-23 the fallback was bounded only by
+      ``max_leverage`` and ``MAX_POSITION_WEIGHT``, so a 2%-vol name sized
+      at the full position limit at cold start (the paper-review finding).
+      A non-finite or negative ``kelly_cap`` fails closed to 0.0.
+
+    The tag is ``vol_target_fallback(scalein=..,n=..)``, with
+    ``KELLY_CAP_TAG_SUFFIX`` inside the parentheses when the cap bound.
+    """
+    if realized_vol is None:
+        return 0.0, "cold_start_no_vol"
+    try:
+        vol = float(realized_vol)
+    except (TypeError, ValueError):
+        return 0.0, "cold_start_no_vol"
+    if not math.isfinite(vol) or vol <= 0:
+        return 0.0, "cold_start_no_vol"
+    scale_in = min(1.0, max(0, int(n_trades)) / max(1, int(min_trades)))
+    weight = volatility_target_weight(vol, target_vol=target_vol, max_leverage=max_leverage) * scale_in
+    tag = f"vol_target_fallback(scalein={scale_in:.2f},n={int(n_trades)}"
+    try:
+        cap = float(kelly_cap)
+    except (TypeError, ValueError):
+        cap = float("nan")
+    if not math.isfinite(cap) or cap < 0:
+        logger.warning("cold_start_vol_target_weight: KELLY_CAP=%r unusable; weight 0.0.", kelly_cap)
+        return 0.0, tag + KELLY_CAP_TAG_SUFFIX + ")"
+    if not math.isfinite(weight):
+        return 0.0, "cold_start_no_vol"
+    if weight > cap:
+        return cap, tag + KELLY_CAP_TAG_SUFFIX + ")"
+    return max(0.0, weight), tag + ")"
