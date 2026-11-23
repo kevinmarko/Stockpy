@@ -327,7 +327,62 @@ class Settings(BaseSettings):
             "False = sleeves get "
             "the regime vetoes too. Skipping macro_kill_switch also skips its "
             "missing-FRED fail-closed block; sleeves read SPY closes only, no "
-            "macro data."
+            "macro data. Also applies to the signal-module sleeves "
+            "(MODULE_SLEEVES_ENABLED)."
+        ),
+    )
+    MODULE_SLEEVES_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper-trade every registered SignalModule (execution/module_sleeves.py) "
+            "as its own long-only sleeve in the FMP paper account, strategy_id "
+            "'module/<module>', plus a random-pick control 'module/control_random'. "
+            "Once per ET session each sleeve holds the MODULE_SLEEVE_TOP_K names with "
+            "the highest positive raw module score. Paper only: same gates as the "
+            "forward-test sleeves (never when going live, regular US hours only, kill "
+            "switch, risk gate). Sleeve trades never count toward the feature freeze, "
+            "never reach transactions_store (Kelly, scoring Edge Ratio) and never "
+            "enter main_pipeline's risk context."
+        ),
+    )
+    MODULE_SLEEVE_TOP_K: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description=(
+            "Names each signal-module sleeve holds: the top K universe names by the "
+            "module's raw score, strictly positive scores only (fewer positives -> "
+            "fewer names, never padded). The control sleeve holds K random names."
+        ),
+    )
+    MODULE_SLEEVE_CASH: float = Field(
+        default=1500.0,
+        gt=0.0,
+        description=(
+            "Notional each signal-module sleeve starts with. Sleeve equity is this "
+            "plus its own realized and unrealized P&L; each new entry buys sleeve "
+            "equity / MODULE_SLEEVE_TOP_K at the live quote."
+        ),
+    )
+    MODULE_SLEEVE_MAX_HOLD_DAYS: int = Field(
+        default=10,
+        ge=1,
+        le=260,
+        description=(
+            "Weekdays a signal-module sleeve holds a name at most; then it is sold "
+            "(close_reason 'max_hold') and not re-bought that session. Names also "
+            "leave when they drop out of the module's top K."
+        ),
+    )
+    MODULE_SLEEVE_MAX_ACCOUNT_FRACTION: float = Field(
+        default=0.40,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Ceiling on all signal-module sleeves' combined gross position value as "
+            "a fraction of paper account equity. An entry that would pass it is "
+            "skipped. main_pipeline and the forward-test sleeves trade earlier in "
+            "each cycle, so they get the account's cash first."
         ),
     )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(
@@ -3262,6 +3317,20 @@ class Settings(BaseSettings):
             "current gate/IC factors (each >= 0.5) the lowest multiplier actually "
             "reachable is 0.5, so the default floor is a defensive bound; a value "
             "above 0.5 does bind."
+        ),
+    )
+    DYNAMIC_WEIGHTS_PAPER_PRIOR_N: int = Field(
+        default=30,
+        ge=1,
+        le=1000,
+        description=(
+            "Prior strength of the realized-paper-evidence input to the dynamic "
+            "signal-weight scheme: a module sleeve's excess expectancy over the random "
+            "control (pilots/paper_outcomes.py) is shrunk toward 0 by "
+            "n / (n + this) before it moves the multiplier (default 30 = a sleeve needs "
+            "30 closed trades to count half). A module without a measurable sleeve "
+            "excess simply drops this input and the blend renormalizes over gate + IC. "
+            "Inert while DYNAMIC_SIGNAL_WEIGHTS_MODE is shadow/off (recorded, not applied)."
         ),
     )
     DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS: int = Field(

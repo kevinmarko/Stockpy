@@ -1255,16 +1255,17 @@ async def _execute_broker_orders(
         else:
             start_of_day_equity = _sod_store.get(_now_sod)
 
-        # Forward-test sleeves (execution/forward_test_sleeves.py) are other
-        # strategies' positions in the same paper account: they stay out of
+        # Paper sleeves (forward-test: execution/forward_test_sleeves.py;
+        # signal-module: execution/module_sleeves.py) are other strategies'
+        # positions in the same paper account: they stay out of
         # main_pipeline's correlation / heat / position checks. Manual
         # positions stay in, as before; the daily-loss check below still uses
         # the whole account's equity.
-        from execution.forward_test_ids import is_forward_test_strategy
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
 
         risk_ctx = RiskContext(
             macro=macro_dto,
-            open_positions=[p for p in open_pos if not is_forward_test_strategy(p.strategy_id)],
+            open_positions=[p for p in open_pos if not is_paper_sleeve_strategy(p.strategy_id)],
             account=account,
             current_prices=prices,
             start_of_day_equity=start_of_day_equity,
@@ -2696,6 +2697,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         AgenticQueueStep,
         BrokerExecutionStep,
         StrategyForwardTestStep,
+        ModuleSleeveStep,
         StateSnapshotStep
     )
 
@@ -2729,6 +2731,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             AgenticQueueStep(),
             BrokerExecutionStep(),
             StrategyForwardTestStep(),
+            ModuleSleeveStep(),
             StateSnapshotStep(),
         ]
 

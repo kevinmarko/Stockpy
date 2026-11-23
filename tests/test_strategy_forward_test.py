@@ -422,7 +422,7 @@ def test_main_pipeline_risk_context_excludes_sleeves():
     import main_orchestrator
 
     src = _inspect.getsource(main_orchestrator._execute_broker_orders)
-    assert "open_positions=[p for p in open_pos if not is_forward_test_strategy(p.strategy_id)]" in src
+    assert "open_positions=[p for p in open_pos if not is_paper_sleeve_strategy(p.strategy_id)]" in src
 
 
 def test_freeze_count_ignores_sleeves():
@@ -1034,11 +1034,12 @@ def test_global_kill_switch_still_blocks_sleeves(paper_env, monkeypatch):
 
 # Files allowed to build an OrderManager with ``risk_skip``. Each skips only the
 # regime vetoes (forward_test_sleeves.SLEEVE_SKIPPED_RISK_CHECKS) on the paper
-# ledger: the sleeves themselves, and main_pipeline's paper path behind
+# ledger: the sleeves themselves (forward-test and per-module), and main_pipeline's paper path behind
 # PAPER_PIPELINE_SKIP_REGIME_GATES (main_orchestrator._paper_regime_skip, whose
 # skip set is pinned in tests/test_paper_pipeline_regime_skip.py).
 _RISK_SKIP_ALLOWED_FILES = frozenset({
     "execution/forward_test_sleeves.py",
+    "execution/module_sleeves.py",
     "main_orchestrator.py",
 })
 

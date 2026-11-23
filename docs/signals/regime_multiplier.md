@@ -415,6 +415,34 @@ recorded as `{T: 64, k: 1, w: 0.5, F: 0.03}`. Results:
 
 Nothing was re-tuned to change the verdict: the live configuration is still **not validated**.
 
+**Re-run with the long-history credit input (2026-11-23, after #1326: `HMM_CREDIT_SPREAD_SERIES=BAA10Y`).**
+`python -m scripts.refresh_validations --strategies paper_rules_family` from the main checkout at
+`4af2ac2a5`. The PIT HMM now reads on 5,388 of 5,508 rows from 2005-06-24, so this is the first run
+that covers 2008, 2020 and 2022. Results:
+- `paper_rules_family` (10 harness trials, 15 effective; harness-selected variant `V3X`): Sharpe
+  0.756, DSR 0.999, MaxDD 10.6%, **PBO 0.733**, coverage 101/101, `deployable=False` (honest FAIL on
+  PBO; it was 0.156 / PASS on the earlier run). The ten variants' full-sample Sharpes sit within
+  0.68–0.76 (variance 0.0007), so CPCV's in-sample winner is close to a coin flip out of sample;
+  the family's edge over buy-and-hold is still significant (`family_bh_significant` true).
+- The calibration test now **passes**, at the grid cell `{T: 1, k: 1}` (Kendall tau 1.0 over
+  three populated buckets, 4,493 readings). So V1/V2/V3/V3X ran at **T = 1**, not the shipped
+  T = 64; their cell is recorded as `{T: 1, k: 1, w: 0.5, F: 0.03, C: BAA10Y}`. These numbers
+  describe T = 1 and do not validate the live T = 64.
+- Full-sample Sharpe / MaxDD: V3X 0.759 / 13.2% (was 0.090 on the HY-only run), V3 0.738 / 16.1%,
+  V2 0.746 / 17.8%, V1 0.721 / 23.7%, V0 (raw) 0.725 / 15.0%, NONE 0.750 / 18.0%, N 0.677 / 29.9%.
+  From 2025 V3X is only 0.363. At T = 1 V3X's gate blocks 34.9% of days and flips 9.3 times a
+  year.
+- Preflight `check_validation_reports` fails on the family's PBO; earnings blackout and probe
+  sizing remain unreplayed.
+
+Nothing was re-tuned to change the verdict: the live configuration is still **not validated**.
+Two open questions for the operator, neither acted on: whether the live temperature should follow
+the calibration test (T = 1 is calibrated on 2007+ data but was saturated live, the reason T = 64
+shipped), and whether the near-identical variants should be pruned from the family (fewer trials
+would change PBO, so that is a pre-registration decision, not a fix). No no-credit replay was run
+in this family, so it does not say whether BAA10Y beats no credit input; the study in
+`docs/regime_model_tuning_guide.md` (2026-11-23) found neither dominates.
+
 **Which Sharpe judges V3X, and what the verdict now discloses (2026-11-23, no gate change).**
 Preflight judges V3X on its full-sample Sharpe / MaxDD and family-deflated DSR, not on the standalone
 harness entry's CPCV mean-OOS figures (Sharpe 0.374, MaxDD 2.0%). That mean averages only the 17 of 45
