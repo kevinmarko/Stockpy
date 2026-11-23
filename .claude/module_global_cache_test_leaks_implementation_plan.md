@@ -1,23 +1,41 @@
-# Module-global cache test leaks: implementation plan
+# Implementation plan: stop module-global caches leaking between tests
 
-Branch: `module-global-cache-test-leaks`. Test-only; no product behaviour change (tier: low-risk, but shipped as a PR because it touches the root `conftest.py`).
+Tier: test-only (root `conftest.py`, tests, docs), so low-risk. No product code changes and
+no setting defaults change. Shipped as a PR because the operator asked for one.
 
-## Goal
-Find tests that leave a module-global cache in production code filled with test data or a value built from a fake; fix the real leaks; add a guard if it can be made reliable.
+## Problem
+Under `pytest -n auto --dist loadgroup` each xdist worker is one process that runs many
+tests, so a value cached in a module global survives into later tests unless something
+puts it back. The root `conftest.py` already resets many such caches; the question is
+which ones it misses, and whether any of them actually changes a later test's result.
 
-## Approach
-1. AST inventory of module-global caches (non-test, non-legacy): `global` rebinds, module containers written in functions, `functools` caches. 111 found.
-2. Measure instead of reading: a throwaway pytest plugin (kept out of the repo) snapshots every inventoried global after each test's teardown, over the full offline suite, and logs transitions.
-3. Prove each suspect with `pytest <suspect> <consumer>` in one process plus a control (consumer alone).
-4. Fix: one registry (`tests/_process_global_caches.py::RESETTABLE`) and one root autouse fixture that snapshots at setup and restores at teardown; patch the two EDGAR tests that loaded a real FinBERT.
-5. Guard: restore-per-cache test; leak-then-clean ordered pair under `xdist_group`; AST inventory that fails on an unclassified new cache. Mutation-check each.
+## Steps
+1. **Inventory** (AST scan of non-test, non-`legacy/` code): `global X` rebinds in
+   functions, `lru_cache`/`cache` decorators, module-level containers written by
+   functions. Record the list (109 entries).
+2. **Sweep** the whole offline suite with two throwaway plugins (scratchpad, not
+   committed): one flags any inventoried global left holding a `Mock` or a test class
+   after teardown; one records every inventoried global changed and not restored, with
+   its DB path or URL.
+3. **Prove** each suspect: a temporary probe test under `tests/`, run alone and right
+   after the suspect (`pytest -p no:randomly <suspect> <probe>`). Only a changed result
+   counts as a leak. Delete the probes.
+4. **Fix** with the smallest correct change:
+   - many tests reach the cache → a root `conftest.py` autouse fixture, reusing the
+     module's own reset function where one exists;
+   - one file builds state outside function scope → fix that file.
+   Never skip, xfail or quarantine a test.
+5. **Check dependents**: run every touched or dependent test file alone and in reverse
+   order.
+6. **Guard**: a targeted regression file (`tests/test_module_global_cache_isolation.py`)
+   that pins each proven leak, mutation-checked. A blanket "no global changed" guard is
+   rejected (too much intentional, harmless state changes; see the known-issue doc).
+7. **Verify**: `python3 scripts/local_ci.py --profile pr` all green; table in the PR.
 
-## Documentation step
-- `docs/known_issues/module_global_cache_test_leaks_2026_11.md` (new): inventory, proofs, fix, not-leaks.
-- `docs/known_issues/README.md`: row.
-- `docs/architecture/testing.md`: entry for the new test file and helper.
-- `CLAUDE.md` / `AGENTS.md` (mirrors): one sentence in the test-isolation rule.
-
-## Risks
-- Restoring at teardown could break a test that silently depended on a leak (as `TestCnnLstmCacheConventionStamp` did in #1302): run touched files alone and in reverse, then the full gate.
-- Serialize full runs on the 16 GB Mac (another session's suite was running).
+## Documentation
+- `docs/known_issues/module_global_cache_test_leaks_2026_11.md` (new): method, proof
+  tables, fix, mutation checks, why no general guard, the full inventory with verdicts.
+- `docs/known_issues/README.md`: index row.
+- `docs/architecture/testing.md`: entry for the new test file.
+- `CLAUDE.md` / `AGENTS.md` (mirrors): one sentence in the test-isolation rule naming the
+  new fixture and where a new cache's reset goes.

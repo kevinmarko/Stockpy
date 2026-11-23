@@ -15,7 +15,8 @@ restores them after every test. Three guards here:
    code. A new module-global cache must be added to ``RESETTABLE`` or given a reason in
    ``CLASSIFIED_BENIGN``, so a new leak cannot arrive unreviewed.
 
-Evidence and the leaks found: ``docs/known_issues/module_global_cache_test_leaks_2026_11.md``.
+Evidence: ``docs/known_issues/module_global_cache_registry_followup_2026_11.md``; the six caches
+PR #1310 reset are pinned by ``tests/test_module_global_cache_isolation.py``.
 """
 
 from __future__ import annotations
@@ -97,14 +98,14 @@ def test_a_cache_left_as_found_is_not_reported_changed():
 def test_a_module_imported_during_the_test_goes_back_to_its_pristine_value(monkeypatch):
     """A cache whose module was not imported at setup has no recorded value; restore
     returns it to the never-populated value from the table."""
-    import api.control_api as control_api
+    import data.market_data as market_data
 
-    monkeypatch.setattr(control_api, "_daemon", None)
+    monkeypatch.setattr(market_data, "_default_provider", None)
     snap = snapshot()
-    snap.pop("api.control_api:_daemon")  # as if the module had not been imported at setup
-    control_api._daemon = MagicMock()
-    assert "api.control_api:_daemon" in restore(snap)
-    assert control_api._daemon is None
+    snap.pop("data.market_data:_default_provider")  # as if the module had not been imported at setup
+    market_data._default_provider = MagicMock(name="provider-built-by-a-test")
+    assert "data.market_data:_default_provider" in restore(snap)
+    assert market_data._default_provider is None
 
 
 # ---------------------------------------------------------------------------
@@ -139,26 +140,13 @@ class TestAutouseFixtureIsWired:
     """Run in definition order on one worker (module-level xdist_group)."""
 
     def test_a_leaves_caches_filled_through_the_real_code_paths(self, monkeypatch):
-        import data.fmp_client as fmp_client
-        import data.fmp_feeds_market as fmp_feeds_market
+        import data.attention_sources as attention_sources
         import data.market_data as market_data
         import db_config
-        import engine.advisory as advisory
+        import engine.portfolio_exposure as portfolio_exposure
         import investyo_mcp_server as srv
         import signals.news_catalyst as news_catalyst
-        from api import control_api
-        from observability import alerts
 
-        # api.control_api: a MagicMock daemon (what tests/test_orchestrator_daemon.py left behind).
-        control_api.set_daemon(MagicMock(name="daemon_instance"))
-        # observability.alerts: a dedup_key claimed by a real send_alert call.
-        alerts.send_alert("INFO", "guard probe", channels=["console"], dedup_key="guard-probe")
-        # data.fmp_feeds_market: fixture rows cached under a date range.
-        monkeypatch.setattr(
-            fmp_client, "economics_calendar",
-            lambda from_date=None, to_date=None: [{"event": "GUARD", "date": "2026-08-20 08:30:00", "country": "US"}],
-        )
-        fmp_feeds_market.fetch_economics_calendar("1999-01-01")
         # investyo_mcp_server: an lru_cache holding a fake engine keyed by db_url.
         monkeypatch.setattr(db_config, "create_readonly_db_engine", lambda url: _Marker())
         srv._readonly_engine("guard://postgres/url")
@@ -170,18 +158,19 @@ class TestAutouseFixtureIsWired:
         monkeypatch.setattr(news_catalyst, "_FINBERT_PIPELINE", None)
         monkeypatch.setattr(news_catalyst, "_FINBERT_LOAD_ATTEMPTED", False)
         news_catalyst._get_finbert_pipeline()
-        # data.market_data and engine.advisory: singletons built under this test's settings and DB.
+        # data.market_data / data.attention_sources: singletons built under this test's settings.
         market_data.get_provider()
-        advisory._get_transactions_store()
+        attention_sources.get_attention_source()
+        # engine.portfolio_exposure: a sector map cached regardless of the csv_path asked for.
+        portfolio_exposure._load_sector_map()
 
         assert _dirty_names() >= {
-            "api.control_api:_daemon",
-            "observability.alerts:_dedup_state",
-            "data.fmp_feeds_market:_ECON_CALENDAR_CACHE",
             "investyo_mcp_server:_readonly_engine",
             "signals.news_catalyst:_FINBERT_PIPELINE",
+            "signals.news_catalyst:_FINBERT_LOAD_ATTEMPTED",
             "data.market_data:_default_provider",
-            "engine.advisory:_TRANSACTIONS_STORE",
+            "data.attention_sources:_default_source",
+            "engine.portfolio_exposure:_SECTOR_MAP_LOADED",
         }, "the leaking test did not fill the caches it is meant to fill"
         _PAIR_RAN["leaker"] = True
 
@@ -190,9 +179,9 @@ class TestAutouseFixtureIsWired:
             # Run on its own (e.g. -k test_b): nothing was leaked, so only check the state.
             assert _dirty_names() == set()
             return
-        from api import control_api
+        import data.market_data as market_data
 
-        assert control_api.get_daemon() is None
+        assert market_data._default_provider is None
         assert _dirty_names() == set()
 
 

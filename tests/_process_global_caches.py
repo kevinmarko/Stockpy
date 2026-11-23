@@ -9,7 +9,10 @@ read by every later test on that worker. When the value was built from a
 silently computes against the earlier test's fixture.
 
 ``RESETTABLE`` lists the caches where that can change a later test's result
-(value derived from test-controlled input; key, if any, does not capture it).
+(value derived from test-controlled input; key, if any, does not capture it) and
+that no other root-conftest fixture already resets. The caches PR #1310 reset
+(`_reset_advisory_engine_singletons_in_tests`, `_reset_network_source_caches_in_tests`,
+`_isolate_daemon_control_api_in_tests`) stay there and are classified below.
 The root ``conftest.py`` autouse fixture ``_restore_process_global_caches_after_each_test``
 calls :func:`snapshot` at test setup and :func:`restore` at teardown, so a test
 leaves each of them exactly as it found it.
@@ -22,7 +25,8 @@ cache is put in one of the two tables, so a new leak cannot arrive unreviewed.
 Known-good alternative for a single test: ``monkeypatch.setattr(module, "_X",
 ...)`` (pytest restores it), as in
 ``tests/test_news_catalyst.py::test_finbert_loads_from_the_local_cache_without_network``.
-Investigation and evidence: ``docs/known_issues/module_global_cache_test_leaks_2026_11.md``.
+Investigation and evidence: ``docs/known_issues/module_global_cache_test_leaks_2026_11.md`` (PR #1310)
+and ``docs/known_issues/module_global_cache_registry_followup_2026_11.md``.
 """
 
 from __future__ import annotations
@@ -43,31 +47,15 @@ class ProcessCache(NamedTuple):
 
 
 # Each entry was seen filled at test teardown in the 2026-11-23 offline run
-# (docs/known_issues/module_global_cache_test_leaks_2026_11.md). The control_api,
-# FinBERT, alert-dedup, economics-calendar, read-only-engine and advisory-store
-# entries were also proven to change what a later test returned.
+# (docs/known_issues/module_global_cache_registry_followup_2026_11.md). The FinBERT
+# and read-only-engine entries were also proven to change what a later test returned.
 RESETTABLE: Tuple[ProcessCache, ...] = (
-    # A MagicMock daemon left by tests/test_orchestrator_daemon.py made a later
-    # GET /health report daemon_alive=True with no daemon running.
-    ProcessCache("api.control_api", "_daemon", "attr", None),
     # Real FinBERT pipeline loaded by the EDGAR full-text tests (a ~10-30 s model
     # load) and then served to every later NewsCatalyst test on the worker.
     ProcessCache("signals.news_catalyst", "_FINBERT_PIPELINE", "attr", None),
     ProcessCache("signals.news_catalyst", "_FINBERT_LOAD_ATTEMPTED", "attr", False),
-    # dedup_key suppression from one test silenced the same key in the next.
-    ProcessCache("observability.alerts", "_dedup_state", "container", None),
-    # Fixture rows cached by date range; a later test with its own fixture got these.
-    ProcessCache("data.fmp_feeds_market", "_ECON_CALENDAR_CACHE", "container", None),
     # lru_cache holding a _FakeSQLAlchemyEngine keyed by the test's db_url.
     ProcessCache("investyo_mcp_server", "_readonly_engine", "lru", None),
-    # Advisory singletons bind the DB / settings of the test that built them.
-    ProcessCache("engine.advisory", "_PROCESSING_ENGINE", "attr", None),
-    ProcessCache("engine.advisory", "_GARCH_ESTIMATOR", "attr", None),
-    ProcessCache("engine.advisory", "_FORECASTING_ENGINE", "attr", None),
-    ProcessCache("engine.advisory", "_STRATEGY_ENGINE", "attr", None),
-    ProcessCache("engine.advisory", "_TRANSACTIONS_STORE", "attr", None),
-    ProcessCache("engine.advisory", "_HISTORICAL_STORE", "attr", None),
-    ProcessCache("engine.advisory", "_MACRO_FALLBACK_CACHE", "attr", None),
     # Provider / source singletons are built from the settings and patches live
     # at first call.
     ProcessCache("data.market_data", "_default_provider", "attr", None),
@@ -75,10 +63,6 @@ RESETTABLE: Tuple[ProcessCache, ...] = (
     ProcessCache("data.market_data", "_PROVIDER_SERVE_COUNTS", "container", None),
     ProcessCache("data.attention_sources", "_default_source", "attr", None),
     ProcessCache("data.sentiment_sources", "_default_source", "attr", None),
-    # Quote-staleness state fed by whatever quotes the test supplied.
-    ProcessCache("data.frozen_quote_detector", "_STATE", "attr", None),
-    ProcessCache("data.frozen_quote_detector", "_LAST_WRITE_MONO", "attr", 0.0),
-    ProcessCache("pilots.price_provider", "_STALE_FALLBACK_CACHE", "container", None),
     # Caches whose key omits the input a test varies (csv_path; fake provider).
     ProcessCache("engine.portfolio_exposure", "_SECTOR_MAP_CACHE", "container", None),
     ProcessCache("engine.portfolio_exposure", "_SECTOR_MAP_LOADED", "attr", False),
@@ -153,7 +137,10 @@ _RATE_LIMIT = (
 _WARN_ONCE = "log-once / validate-once flag: it only suppresses a log line or a repeat check, it never returns a value"
 _PURE_MEMO = "pure memo: the key holds every input, or the value is a static artifact no test substitutes"
 _SCOPED = "scoped by a context manager that restores it in `finally` (nothing outlives the `with`)"
-_CONFTEST = "already reset by a root-conftest autouse fixture"
+_CONFTEST = (
+    "already reset by a root-conftest autouse fixture (`_reset_advisory_engine_singletons_in_tests`, "
+    "`_reset_network_source_caches_in_tests`, `_isolate_daemon_control_api_in_tests` and the per-store `_isolate_*` fixtures)"
+)
 _HANDLE = "stateless handle, counter or job registry: no later test reads a value derived from test input"
 _MEASURED = (
     "ended every test of the 2026-11-23 offline run (16,955 tests, probe at teardown) "
@@ -202,6 +189,12 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "sizing.kelly:_CYCLE_DEPTH", "sizing.kelly:_CYCLE_TRADES", "pipeline.production_steps:run",
     ),
     _CONFTEST: (
+        "api.control_api:_daemon", "observability.alerts:_dedup_state",
+        "data.fmp_feeds_market:_ECON_CALENDAR_CACHE", "pilots.price_provider:_STALE_FALLBACK_CACHE",
+        "data.frozen_quote_detector:_STATE", "data.frozen_quote_detector:_LAST_WRITE_MONO",
+        "engine.advisory:_PROCESSING_ENGINE", "engine.advisory:_GARCH_ESTIMATOR",
+        "engine.advisory:_FORECASTING_ENGINE", "engine.advisory:_STRATEGY_ENGINE",
+        "engine.advisory:_TRANSACTIONS_STORE", "engine.advisory:_HISTORICAL_STORE",
         "api.data_api:_SYNC_REPORT_CACHE", "data_engine:_DIVIDENDS_CACHE",
         "data.historical_store:_ENGINES", "data.historical_store:_ENSURED_DB_PATHS",
         "observability.daily_alert_guard:_inflight", "observability.daily_alert_guard:_memory_claims",
@@ -215,7 +208,7 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "pipeline.agentic_queue:_owner_current",
     ),
     _MEASURED: (
-        "api.ws_api:_MAIN_LOOP", "cache.cache_store:_default_cache", "data.market_data:_SUBSTITUTION_REPORTS",
+        "api.ws_api:_MAIN_LOOP", "engine.advisory:_MACRO_FALLBACK_CACHE", "cache.cache_store:_default_cache", "data.market_data:_SUBSTITUTION_REPORTS",
         "execution.forward_test_sleeves:_TOPUP_CACHE", "ml.forecast_backfill_job:_jobs",
         "pilots.var_es:_cache", "pipeline.advisory_inputs:_MACRO_ENGINE_CACHE",
         "pipeline.agentic_queue:_owner_current", "prompt_registry.registry:_global_registry",
