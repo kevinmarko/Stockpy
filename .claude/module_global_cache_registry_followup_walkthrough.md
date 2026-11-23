@@ -11,4 +11,15 @@
 
 Evidence and details: `docs/known_issues/module_global_cache_registry_followup_2026_11.md`.
 
-Verification table: see PR #1312 (re-run on the merged tree).
+## Verification (python3 scripts/local_ci.py --profile pr, on the tree merged with #1310)
+| step | result |
+|---|---|
+| lint | PASS |
+| offline | PASS (648.2 s) |
+| coverage | PASS |
+| slow | PASS (83.7 s) |
+| webapp-typecheck / webapp-test / webapp-build | PASS / PASS / PASS |
+| bandit, pip-audit | PASS, PASS |
+| ml-audit, ml-lookahead | SKIPPED (no watched path changed) |
+
+Mutation checks: restore call disabled -> `TestAutouseFixtureIsWired::test_b` fails (`_default_provider` still set); entry dropped from `RESETTABLE` -> pair test and classification test fail; `sizing.kelly:_BOOTSTRAP_MEMO` unclassified -> classification test fails.

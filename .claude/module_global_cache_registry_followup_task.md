@@ -7,5 +7,5 @@
 - [x] `tests/test_process_global_cache_isolation.py` + mutation checks
 - [x] Merge #1310 (landed first); cut `RESETTABLE` to the delta, classify the rest
 - [x] Docs: follow-up known issue, README row, testing.md, CLAUDE.md/AGENTS.md
-- [ ] `python3 scripts/local_ci.py --profile pr` green on the merged tree
-- [ ] Push the merge to PR #1312
+- [x] `python3 scripts/local_ci.py --profile pr` green on the merged tree
+- [x] Push the merge to PR #1312
