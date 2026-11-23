@@ -73,6 +73,16 @@ MEAN_RISK_TIE_VOL_REL = 0.10
 MEAN_RISK_TIE_VIX_POINTS = 1.5
 
 
+def credit_input_id(credit_spread_feature: bool, credit_spread_series: Any) -> str:
+    """The HMM's credit input as one id: the FRED series (``settings.
+    HMM_CREDIT_SPREAD_SERIES``), or ``"none"`` when the credit feature is off.
+    Written to the calibration sidecar, recorded as a validated calibration
+    cell's ``"C"`` and compared with live by ``execution/validation_owner.py``
+    (which re-states this rule inline to stay free of hmmlearn;
+    ``tests/test_validation_owner.py`` pins the two together)."""
+    return str(credit_spread_series) if credit_spread_feature else "none"
+
+
 def build_feature_matrix(
     spy_price_df: pd.DataFrame,
     vix_series: pd.Series,
@@ -94,7 +104,9 @@ def build_feature_matrix(
     yield_curve_series : pd.Series
         Daily 10Y-2Y yield curve spread, indexed by date.
     credit_spread_series : Optional[pd.Series]
-        Optional daily High-Yield OAS credit spread (BAMLH0A0HYM2).
+        Optional daily credit spread: the series ``settings.HMM_CREDIT_SPREAD_SERIES``
+        names (Moody's Baa-10y ``BAA10Y`` by default, or ICE HY OAS
+        ``BAMLH0A0HYM2``). Its level ranks the risk tiers within the one series.
     include_vol_term_spread : bool
         If True, computes and includes the 20D minus 60D realized volatility spread.
     feature_columns : Optional[List[str]]

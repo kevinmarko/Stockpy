@@ -228,9 +228,9 @@ def _load_paper_rules_diagnostics(
 
 
 def _calibration_mismatch(variant_diag: Mapping[str, Any], settings_obj: Any) -> Optional[str]:
-    """A calibrated variant was validated at one (T, k, w, F) cell; the live
-    temperature / smoothing / sideways weight / transition floor must be that
-    cell. A cell without ``F`` predates the transition floor, so it was run at
+    """A calibrated variant was validated at one (T, k, w, F, C) cell; the live
+    temperature / smoothing / sideways weight / transition floor / credit input
+    must be that cell. A cell without ``F`` predates the transition floor, so it was run at
     floor 0.0 and is compared as such (never skipped: a live floor > 0 against
     an old run is unvalidated)."""
     cell = variant_diag.get("calibration_cell")
@@ -254,6 +254,20 @@ def _calibration_mismatch(variant_diag: Mapping[str, Any], settings_obj: Any) ->
         return "calibration cell F or live HMM_CALIBRATION_TRANSITION_FLOOR unreadable"
     if not math.isclose(floor_validated, floor_live, abs_tol=1e-9):
         diffs.append(f"HMM_CALIBRATION_TRANSITION_FLOOR={floor_live:g} (validated F={floor_validated:g})")
+    # Credit input ("C"): the FRED series, or "none" with the feature off --
+    # regime.hmm_regime.credit_input_id's rule, re-stated here so this module
+    # stays free of hmmlearn (tests pin the two together). A cell without "C"
+    # predates the choice of series and was run on HY OAS.
+    credit_validated = cell.get("C", "BAMLH0A0HYM2")
+    credit_flag = getattr(settings_obj, "HMM_CREDIT_SPREAD_FEATURE_ENABLED", None)
+    credit_series = getattr(settings_obj, "HMM_CREDIT_SPREAD_SERIES", None)
+    if not isinstance(credit_validated, str) or not isinstance(credit_flag, bool) or (
+        credit_flag and not isinstance(credit_series, str)
+    ):
+        return "calibration cell C or live HMM credit input unreadable"
+    credit_live = credit_series if credit_flag else "none"
+    if credit_live != credit_validated:
+        diffs.append(f"HMM credit input={credit_live} (validated C={credit_validated})")
     if diffs:
         return "live calibration differs from the validated cell: " + ", ".join(diffs) + " (unvalidated)"
     return None

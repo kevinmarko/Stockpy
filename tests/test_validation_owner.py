@@ -25,13 +25,16 @@ TODAY = date(2026, 11, 21)
 
 
 def _shipped_cell():
-    """The calibration cell the shipped field defaults validate at (T, k, w, F)."""
+    """The calibration cell the shipped field defaults validate at (T, k, w, F, C)."""
+    from regime.hmm_regime import credit_input_id
     from settings import Settings
     f = Settings.model_fields
     return {"T": float(f["HMM_CALIBRATION_TEMPERATURE"].default),
             "k": int(f["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default),
             "w": float(f["HMM_SIDEWAYS_RISK_WEIGHT"].default),
-            "F": float(f["HMM_CALIBRATION_TRANSITION_FLOOR"].default)}
+            "F": float(f["HMM_CALIBRATION_TRANSITION_FLOOR"].default),
+            "C": credit_input_id(f["HMM_CREDIT_SPREAD_FEATURE_ENABLED"].default,
+                                 f["HMM_CREDIT_SPREAD_SERIES"].default)}
 
 
 def _settings(**over):
@@ -48,6 +51,8 @@ def _settings(**over):
         HMM_CALIBRATION_SMOOTHING_SESSIONS=_shipped_cell()["k"],
         HMM_SIDEWAYS_RISK_WEIGHT=_shipped_cell()["w"],
         HMM_CALIBRATION_TRANSITION_FLOOR=_shipped_cell()["F"],
+        HMM_CREDIT_SPREAD_FEATURE_ENABLED=True,
+        HMM_CREDIT_SPREAD_SERIES="BAA10Y",
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -231,6 +236,60 @@ class TestVerdict:
         v = _resolve(tmp_path, s)
         assert v.deployable is False and "unreadable" in v.reason
 
+    def test_credit_series_is_part_of_the_cell(self, tmp_path):
+        _write(tmp_path)
+        s = _settings_for(VARIANTS["V1"])
+        assert _resolve(tmp_path, s).deployable is True
+        s.HMM_CREDIT_SPREAD_SERIES = "BAMLH0A0HYM2"
+        v = _resolve(tmp_path, s)
+        assert v.deployable is False and "HMM credit input=BAMLH0A0HYM2" in v.reason
+
+    def test_credit_feature_off_reads_as_none(self, tmp_path):
+        _write(tmp_path)
+        s = _settings_for(VARIANTS["V1"])
+        s.HMM_CREDIT_SPREAD_FEATURE_ENABLED = False
+        v = _resolve(tmp_path, s)
+        assert v.deployable is False and "HMM credit input=none" in v.reason
+
+    def test_cell_without_credit_counts_as_hy_oas(self, tmp_path):
+        """A run from before the series choice was replayed on HY OAS: it
+        validates live HY OAS and never the BAA10Y default."""
+        def _drop_c(d):
+            for diag in d["paper_rules_diagnostics"]["variants"].values():
+                if diag.get("calibration_cell"):
+                    diag["calibration_cell"].pop("C")
+        _write(tmp_path, drop=_drop_c)
+        s = _settings_for(VARIANTS["V1"])
+        v = _resolve(tmp_path, s)
+        assert v.deployable is False and "validated C=BAMLH0A0HYM2" in v.reason
+        s.HMM_CREDIT_SPREAD_SERIES = "BAMLH0A0HYM2"
+        assert _resolve(tmp_path, s).deployable is True
+
+    def test_missing_live_credit_series_fails_closed(self, tmp_path):
+        _write(tmp_path)
+        s = _settings_for(VARIANTS["V1"])
+        del s.HMM_CREDIT_SPREAD_SERIES
+        v = _resolve(tmp_path, s)
+        assert v.deployable is False and "unreadable" in v.reason
+
+    @pytest.mark.parametrize("flag,series", [(True, "BAA10Y"), (True, "BAMLH0A0HYM2"), (False, "BAA10Y")])
+    def test_inline_rule_matches_credit_input_id(self, tmp_path, flag, series):
+        """validation_owner re-states regime.hmm_regime.credit_input_id inline
+        (to stay free of hmmlearn); a cell recorded with that function must
+        validate the same live settings."""
+        from regime.hmm_regime import credit_input_id
+
+        cid = credit_input_id(flag, series)
+        def _set_c(d):
+            for diag in d["paper_rules_diagnostics"]["variants"].values():
+                if diag.get("calibration_cell"):
+                    diag["calibration_cell"]["C"] = cid
+        _write(tmp_path, drop=_set_c)
+        s = _settings_for(VARIANTS["V1"])
+        s.HMM_CREDIT_SPREAD_FEATURE_ENABLED = flag
+        s.HMM_CREDIT_SPREAD_SERIES = series
+        assert _resolve(tmp_path, s).deployable is True
+
     def test_raw_variant_ignores_calibration_settings(self, tmp_path):
         _write(tmp_path)
         assert _resolve(tmp_path, _settings(HMM_CALIBRATION_TEMPERATURE=3.0)).deployable is True
@@ -345,7 +404,8 @@ def _shipped_defaults():
             "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D",
             "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_PROBE_WEIGHT",
             "HMM_CALIBRATION_TEMPERATURE", "HMM_CALIBRATION_SMOOTHING_SESSIONS",
-            "HMM_SIDEWAYS_RISK_WEIGHT", "HMM_CALIBRATION_TRANSITION_FLOOR")
+            "HMM_SIDEWAYS_RISK_WEIGHT", "HMM_CALIBRATION_TRANSITION_FLOOR",
+            "HMM_CREDIT_SPREAD_FEATURE_ENABLED", "HMM_CREDIT_SPREAD_SERIES")
     return SimpleNamespace(**{k: fields[k].default for k in keys})
 
 
