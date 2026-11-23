@@ -23,12 +23,15 @@ gate's `hmm_regime` BUY veto, so a saturated value zeroes sizing and vetoes ever
 | 1, 0 | 90% | 1.087 | 18.6% |
 | 64, 0.03 | 1.1% | 0.779 | 14.8% |
 
-Constant 0.5 scores 0.693: the reading ranks stress but is not a calibrated probability. Live
-(fit as of 2026-11-20): risk-on 5.2e-8 → 0.379.
+Constant 0.5 scores 0.693: the reading ranks stress but is not a calibrated probability.
+
+Live after merge (daemon cycle 2026-11-23 13:28 ET, data as of 11-20): risk-on 0.0 → 0.0145,
+P(bear) 0.985. The pre-merge scratch figure of 0.379 came from a different (single-init) fit and
+was wrong as a prediction of the live value.
 
 ## Paper behavior changes (defaults changed)
-BUYs are sized at about 0.38 of full instead of 0; the `hmm_regime` veto and the RECESSION
-agreement do not fire at today's reading. Rollback: `HMM_CALIBRATION_TEMPERATURE=1`,
+In calm markets BUYs are no longer zeroed by a saturated reading. At the 11-20 sell-off reading
+the veto still fires (risk-off 0.985 > 0.80) and sizing stays near zero. Rollback: `HMM_CALIBRATION_TEMPERATURE=1`,
 `HMM_CALIBRATION_TRANSITION_FLOOR=0`.
 
 ## Open
