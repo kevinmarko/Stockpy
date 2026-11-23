@@ -17,6 +17,13 @@ docs/known_issues/paper_pipeline_losses_regime_flip_entries_2026_11.md) is repor
 Open positions are marked from stored ``price_bars`` closes (no network);
 ``--live-quotes`` opts in to live quotes. Unmeasurable values are None.
 
+Realized P&L is gross of ENTRY costs for every trade entered before
+``ENTRY_FEES_RECORDED_SINCE`` (#1194, 2026-11-18): the paper ledger only began
+charging entry commission + fees into realized P&L then, and no record of the
+older entry costs exists (``paper_orders`` has no commission column), so they
+are disclosed (``entry_costs_unrecorded``, ``entry_costs_unrecorded_open``,
+``pnl_basis``), never estimated into the total.
+
 Exit codes: 0 = the minimum (``--min``, default 30) is reached; 2 = still
 frozen. It never writes anything.
 
@@ -67,6 +74,15 @@ EXCLUDED_TRADES: Dict[tuple, str] = {
     ),
 }
 
+# When the paper ledger started recording entry commission + fees
+# (paper_positions.entry_fees, prorated into realized_pnl at close): the merge
+# of #1194. A position opened before it has entry_fees 0.0 (never recorded),
+# so its close is net of the exit cost only. Honest limitation: a position
+# opened between this merge and the daemon's next restart would also lack
+# them but is not flagged; no pipeline entry happened in that window
+# (entries 2026-11-02, then none until after 2026-11-19).
+ENTRY_FEES_RECORDED_SINCE = datetime(2026, 11, 18, 20, 5, 39, tzinfo=timezone.utc)
+
 _ET = ZoneInfo("America/New_York")
 _STALE_MARK_DAYS = 4  # shown, never hidden: an older mark is flagged in the text output
 _LOW_SAMPLE_N = 10
@@ -100,6 +116,7 @@ def summarize(closed: List[Dict[str, Any]], open_positions: List[Any],
     pnls = [t["realized_pnl"] for t in own if t.get("realized_pnl") is not None]
     wins = sum(1 for p in pnls if p > 0)
     n = len(own)
+    n_unrecorded = entry_costs_unrecorded(own)
     return {
         "closed_pipeline_trades": n,
         "excluded_pipeline_trades": [
@@ -113,11 +130,69 @@ def summarize(closed: List[Dict[str, Any]], open_positions: List[Any],
         "win_rate": (wins / len(pnls)) if pnls else None,
         "total_realized_pnl": sum(pnls) if pnls else None,
         "unmeasured_pnl_trades": n - len(pnls),
+        # Counted closes whose realized P&L excludes entry costs (entered
+        # before ENTRY_FEES_RECORDED_SINCE, or entry time unknown). Never
+        # backfilled: no record of those costs exists (CONSTRAINT #4).
+        "entry_costs_unrecorded": n_unrecorded,
+        "pnl_basis": _pnl_basis(n_unrecorded, n),
         "open_pipeline_positions": sorted(
             p.symbol for p in open_positions
             if getattr(p, "strategy_id", None) == PIPELINE_STRATEGY_ID
         ),
     }
+
+
+def _entry_cost_unrecorded(entry_ts: Any) -> bool:
+    """True when a trade/position entered before entry fees were recorded
+    (or its entry time is unknown, so it cannot be shown to be after)."""
+    entry = _parse_ts(entry_ts)
+    return entry is None or entry < ENTRY_FEES_RECORDED_SINCE
+
+
+def entry_costs_unrecorded(own_closed: List[Dict[str, Any]]) -> int:
+    """Counted closes whose realized P&L is gross of entry costs."""
+    return sum(1 for t in own_closed if _entry_cost_unrecorded(t.get("entry_ts")))
+
+
+def _pnl_basis(n_unrecorded: int, n: int) -> str:
+    if n == 0:
+        return "no counted closes"
+    if n_unrecorded == 0:
+        return "net of entry and exit costs"
+    if n_unrecorded == n:
+        return "gross of entry costs (all closes predate entry-fee recording, #1194); net of exit costs"
+    return (f"mixed: {n_unrecorded} of {n} closes gross of entry costs (entered before "
+            f"entry-fee recording, #1194); the rest net of entry and exit costs")
+
+
+def read_open_entry_costs_unrecorded(store: Any) -> Optional[int]:
+    """Open pipeline positions with no recorded entry costs, from the database.
+
+    Flagged when the position predates ``ENTRY_FEES_RECORDED_SINCE`` (or its
+    entry time is unknown), or its ``entry_fees`` is NULL, non-finite or 0.0
+    (the migration default for rows whose fees were never recorded), or the
+    database has no ``entry_fees`` column yet. None when unreadable -- never
+    a fabricated 0 (CONSTRAINT #4).
+    """
+    from sqlalchemy import inspect, text
+    try:
+        if not _has_table(store.engine, "paper_positions"):
+            return 0
+        cols = {c["name"] for c in inspect(store.engine).get_columns("paper_positions")}
+        fee_col = "entry_fees" if "entry_fees" in cols else "NULL"
+        with store.engine.connect() as conn:
+            rows = conn.execute(text(
+                f"SELECT entry_ts, {fee_col} FROM paper_positions "
+                "WHERE qty != 0 AND strategy_id = :sid"), {"sid": PIPELINE_STRATEGY_ID}).fetchall()
+    except Exception as exc:  # noqa: BLE001 -- unknown, not zero
+        logger.warning("feature_freeze_status: open entry fees unreadable: %s", exc)
+        return None
+    n = 0
+    for entry_ts, fees in rows:
+        fee = _finite(fees)
+        if _entry_cost_unrecorded(entry_ts) or fee is None or fee <= 0.0:
+            n += 1
+    return n
 
 
 # --------------------------------------------------------------------------
@@ -672,6 +747,8 @@ def collect_status(min_trades: int = FREEZE_MIN_TRADES, *, live_quotes: bool = F
     if open_positions_error is not None:
         s["open_pipeline_positions"] = None
     s["open_positions_error"] = open_positions_error
+    # Disclosure only; never changes the gate.
+    s["entry_costs_unrecorded_open"] = read_open_entry_costs_unrecorded(store)
     # Quality report: informational only. A failure here must never change the
     # gate result or the exit code, both of which are fixed by ``s`` above.
     try:
@@ -705,6 +782,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             open_txt = ", ".join(s["open_pipeline_positions"]) or "none"
         print(f"Win rate {wr}; realized P&L {pnl}; open pipeline positions: {open_txt}")
+        if s.get("entry_costs_unrecorded"):
+            print(f"Realized P&L is gross of entry costs for {s['entry_costs_unrecorded']} of "
+                  f"{s['closed_pipeline_trades']} closes (entered before entry-fee recording "
+                  f"began, #1194, {ENTRY_FEES_RECORDED_SINCE:%Y-%m-%d}); those costs were never "
+                  "recorded and are not estimated here.")
+        open_unrec = s.get("entry_costs_unrecorded_open")
+        if open_unrec is None:
+            print("Open positions' entry costs: unavailable (entry fees unreadable).")
+        elif open_unrec:
+            print(f"{open_unrec} open pipeline position(s) have no recorded entry costs; "
+                  "their eventual realized P&L will be gross of entry costs too.")
         for ex in s["excluded_pipeline_trades"]:
             print(f"Excluded from the count: trade {ex['trade_id']} {ex['symbol']} -- {ex['reason']}")
         for line in format_quality(s["quality"]):
