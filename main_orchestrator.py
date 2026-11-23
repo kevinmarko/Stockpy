@@ -784,6 +784,56 @@ EXIT_SIGNALS = frozenset({"SELL", "TRIM", "RISK REDUCE", "AVOID"})
 _ENTRY_OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pending"})
 
 
+def _model_paper_closed_count() -> int:
+    """Closed ``main_pipeline`` paper trades that count as model evidence --
+    the same rule Kelly uses (``execution.model_trade_policy``): the raw count
+    minus the operator's ``EXCLUDED_TRADES`` rows. Raises on a database error
+    so the caller fails closed."""
+    from data.paper_account_store import PaperAccountStore
+    from execution.model_trade_policy import EXCLUDED_TRADES, filter_model_trades
+
+    store = PaperAccountStore(readonly=True)
+    n = int(store.count_closed_trades(PIPELINE_STRATEGY_ID))
+    symbols = sorted({sym for (_id, sym, _entry) in EXCLUDED_TRADES})
+    if n <= 0 or not symbols:
+        return max(0, n)
+    import pandas as pd
+    from sqlalchemy import bindparam, inspect as _sa_inspect, text
+
+    try:
+        has_table = _sa_inspect(store.engine).has_table("paper_closed_trades")
+    except Exception:  # noqa: BLE001 -- same read-only semantics as count_closed_trades
+        has_table = False
+    if not has_table:
+        return n
+    query = text(
+        "SELECT trade_id, symbol, strategy_id, entry_ts FROM paper_closed_trades "
+        "WHERE strategy_id = :sid AND symbol IN :syms"
+    ).bindparams(bindparam("syms", expanding=True))
+    with store.engine.connect() as conn:
+        frame = pd.read_sql_query(query, conn, params={"sid": PIPELINE_STRATEGY_ID, "syms": symbols})
+    excluded = len(frame) - len(filter_model_trades(frame, strategy_col="strategy_id", ledger="paper"))
+    return max(0, n - int(excluded))
+
+
+def _kelly_ledger_has_model_history() -> bool:
+    """True when the transactions ``trades`` ledger (what production Kelly
+    reads) was readable and holds >= ``MIN_TRADES_REQUIRED`` model trades.
+    False on any error or an empty read (fail closed)."""
+    try:
+        from sizing.kelly import MIN_TRADES_REQUIRED, aggregate_kelly_lower_bound, cached_closed_trades
+        from transactions_store import TransactionsStore
+
+        closed = cached_closed_trades(TransactionsStore())
+        _k, _n_sample, n_all, _tag = aggregate_kelly_lower_bound(
+            closed, fraction=float(settings.KELLY_FRACTION), cap=float(settings.KELLY_CAP),
+        )
+        return int(n_all) >= MIN_TRADES_REQUIRED
+    except Exception as exc:  # noqa: BLE001 -- unknown evidence: no floor
+        telemetry.warning("Kelly ledger check failed (%s); probe floor withheld.", exc)
+        return False
+
+
 def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
     """Paper probe weight for one zero-Kelly BUY row, or 0.0 + a reason.
 
@@ -1081,15 +1131,30 @@ async def _execute_broker_orders(
         if probe_weight > 0:
             from sizing.kelly import MIN_TRADES_REQUIRED
             try:
-                from data.paper_account_store import PaperAccountStore
-                n_closed = PaperAccountStore(readonly=True).count_closed_trades(PIPELINE_STRATEGY_ID)
+                n_closed = _model_paper_closed_count()
             except Exception as exc:  # noqa: BLE001 -- unknown count: fail closed (no probe)
                 telemetry.warning("Probe disabled this cycle: closed-trade count unavailable (%s)", exc)
                 n_closed = None
             equity_now = float(account.equity) if account is not None else 0.0
             past_cold_start = n_closed is not None and n_closed >= MIN_TRADES_REQUIRED
             floor_on = bool(getattr(settings, "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY", True))
-            if n_closed is None or equity_now <= 0 or (past_cold_start and not floor_on):
+            # The floor stands in only for a MEASURED zero: the Kelly ledger
+            # must have been read and hold >= 30 model trades. A failed or
+            # empty read also sizes every BUY to 0 -- that zero means "sizing
+            # could not run" and must stay a zero (fail closed; 2026-11-23 review).
+            floor_evidence_ok = False
+            if past_cold_start and floor_on:
+                floor_evidence_ok = _kelly_ledger_has_model_history()
+                if not floor_evidence_ok:
+                    telemetry.warning(
+                        "Probe FLOOR withheld: the Kelly trades ledger is unreadable or holds "
+                        "fewer than %d model trades, so a zero Kelly Target is not a measured "
+                        "edge this cycle.", MIN_TRADES_REQUIRED,
+                    )
+            if (
+                n_closed is None or equity_now <= 0
+                or (past_cold_start and not (floor_on and floor_evidence_ok))
+            ):
                 if past_cold_start and not floor_on:
                     telemetry.info(
                         "Probe off: %d closed pipeline trades >= %d and "

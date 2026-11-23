@@ -193,7 +193,7 @@ def _two_modules(n_days=200):
 def test_definition_cutover_constant_names_edge_garch():
     from signals.dynamic_weights import MODULE_DEFINITION_CUTOVERS
 
-    assert MODULE_DEFINITION_CUTOVERS == {"edge_garch": "2026-11-23"}
+    assert MODULE_DEFINITION_CUTOVERS == {"edge_garch": "2026-11-24"}
 
 
 def test_cutover_drops_pre_cutover_rows_for_that_module_only():
@@ -217,14 +217,14 @@ def test_cutover_drops_pre_cutover_rows_for_that_module_only():
 
 
 def test_cutover_after_every_panel_row_reads_immature_not_unavailable():
-    # Default constant: the fixture's panel (early 2026) is entirely before 2026-11-23.
+    # Default constant: the fixture's panel (early 2026) is entirely before 2026-11-24.
     panel, closes = _two_modules(n_days=120)
     stats = module_ic_stats(panel, closes, horizon=10, window=60)
     eg = stats["edge_garch"]
     assert eg["status"] == "immature"
     assert eg["n_days"] == 0 and eg["n_eff"] == 0.0
     assert eg["mean_ic"] is None and eg["t_nw"] is None   # unmeasured, never 0
-    assert eg["definition_cutover"] == "2026-11-23"
+    assert eg["definition_cutover"] == "2026-11-24"
     assert stats["alpha"]["status"] == "ok"
 
 
@@ -236,11 +236,11 @@ def test_cutover_is_shown_in_the_reasons_and_the_decision_block(tmp_path, monkey
 
     out = dw.compute_weight_multipliers(
         {"edge_garch": {"gate": {"verdict": "deployable"},
-                        "ic": {"status": "immature", "n_eff": 0.0, "definition_cutover": "2026-11-23"}},
+                        "ic": {"status": "immature", "n_eff": 0.0, "definition_cutover": "2026-11-24"}},
          "alpha": {"gate": {"verdict": "deployable"}, "ic": {"status": "immature", "n_eff": 0.0}}},
         {"edge_garch": 35.0, "alpha": 10.0},
     )
-    assert "ic window starts at definition cut-over 2026-11-23" in out["edge_garch"]["reasons"]
+    assert "ic window starts at definition cut-over 2026-11-24" in out["edge_garch"]["reasons"]
     assert any("immature" in r for r in out["edge_garch"]["reasons"])
     assert not any("cut-over" in r for r in out["alpha"]["reasons"])
 
@@ -267,6 +267,6 @@ def test_cutover_is_shown_in_the_reasons_and_the_decision_block(tmp_path, monkey
     rows = {r["module"]: r for r in block["modules"]}
     assert rows["edge_garch"]["ic"]["status"] == "immature"
     assert rows["edge_garch"]["ic"]["n_days"] == 0
-    assert "ic window starts at definition cut-over 2026-11-23" in rows["edge_garch"]["reasons"]
+    assert "ic window starts at definition cut-over 2026-11-24" in rows["edge_garch"]["reasons"]
     assert rows["alpha"]["ic"]["n_days"] > 0
     assert not any("cut-over" in r for r in rows["alpha"]["reasons"])

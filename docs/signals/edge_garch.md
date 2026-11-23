@@ -129,7 +129,7 @@ scoring:
   cycle's bars are used, so a hold older than the bar window is unmeasurable rather than
   backfilled.
 * **Dynamic weights:** the score definition changed on 2026-11-22 (#1284) and again on
-  2026-11-23, so the live IC for `edge_garch` uses only panel days on/after 2026-11-23
+  2026-11-23, so the live IC for `edge_garch` uses only panel days on/after 2026-11-24 (the first session after the change deploys: the score panel keeps the first row written each day, so 2026-11-23 rows may predate it)
   (`signals/dynamic_weights.py::MODULE_DEFINITION_CUTOVERS`); the module reads `immature`
   there until enough days mature.
 * **Lookahead-free:** a symbol's "as of" is its last bar. Only trades whose exit is at or

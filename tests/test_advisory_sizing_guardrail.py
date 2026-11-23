@@ -123,6 +123,35 @@ class TestAggregateLowerBoundNoFloor:
         assert final_pct == pytest.approx(0.5)
 
 
+class TestPostCutoverRampLiveQueue:
+    """2026-11-23 review: 40 losing model trades entered BEFORE
+    KELLY_SAMPLE_START_DATE measured Kelly 0.0. The date cut must not turn
+    that into a full vol-target weight on the real-money path: with history
+    but no post-cut trade the advisory weight ramps on fresh evidence (0/30)."""
+
+    def test_old_negative_history_does_not_become_full_size(self, empty_store, monkeypatch):
+        from settings import settings
+
+        _seed_trades(empty_store, n_wins=12, win_ret=0.01, n_losses=28, loss_ret=0.08)
+        far_future = (pd.Timestamp.now("UTC") + pd.Timedelta(days=400)).strftime("%Y-%m-%d")
+        monkeypatch.setattr(settings, "KELLY_SAMPLE_START_DATE", far_future)
+        final_pct, _capped, _binding = _compute_kelly_sizing_detailed(
+            garch_vol=0.20, transactions_store=empty_store, max_pct=0.75,
+        )
+        assert final_pct == pytest.approx(0.0)
+
+    def test_true_cold_start_keeps_the_existing_fallback(self, empty_store, monkeypatch):
+        from settings import settings
+
+        _seed_trades(empty_store, n_wins=5, win_ret=0.01, n_losses=5, loss_ret=0.08)
+        far_future = (pd.Timestamp.now("UTC") + pd.Timedelta(days=400)).strftime("%Y-%m-%d")
+        monkeypatch.setattr(settings, "KELLY_SAMPLE_START_DATE", far_future)
+        final_pct, _capped, _binding = _compute_kelly_sizing_detailed(
+            garch_vol=0.20, transactions_store=empty_store, max_pct=0.75,
+        )
+        assert final_pct == pytest.approx(0.5)  # 10 model trades < 30: unchanged
+
+
 class TestVolTargetFallbackCapDetection:
     def test_vol_target_leverage_binds_at_low_realized_vol(self, empty_store):
         """No trade history -> vol-target fallback; target_vol(0.10)/garch_vol(0.01)=10.0,

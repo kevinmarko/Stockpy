@@ -603,6 +603,7 @@ def _portfolio_forecast_stats(
     from datetime import datetime, timedelta as _timedelta, timezone
 
     from db_config import sqlite_readonly_uri
+    import numpy as np
     import pandas as pd
 
     from forecasting.forecast_tracker import (
@@ -622,7 +623,8 @@ def _portfolio_forecast_stats(
     try:
         scorable = _scorable_expr(conn)
         skill_rows = conn.execute(
-            f"""SELECT id, symbol, model_name, forecast_ts, {_forecast_day_expr(conn)}, squared_error
+            f"""SELECT id, symbol, model_name, forecast_ts, {_forecast_day_expr(conn)},
+                      forecast_price, actual_price
                FROM forecast_errors
                WHERE horizon_days   = ?
                  AND actual_price   IS NOT NULL
@@ -649,34 +651,37 @@ def _portfolio_forecast_stats(
     if not skill_rows:
         return {"skill_weights": {}, "pending": pending, "completed": completed, "n_by_model": {}}
 
-    per_symbol = skill_model_stats_from_rows(
-        pd.DataFrame(skill_rows, columns=["id", "symbol", "model_name", "forecast_ts",
-                                          "forecast_day", "squared_error"]),
-        horizon_days,
-    )
-    # Portfolio-wide, scale-free. ``squared_error`` is (actual - forecast)^2 in
-    # dollars squared, so averaging raw per-symbol MSEs would let expensive
-    # symbols dominate. Per symbol, each model's MSE is divided by the mean MSE
-    # of all models present on that symbol (its relative MSE; 1.0 = average),
-    # and a model's portfolio relative MSE is the unweighted mean of those over
-    # the symbols it covers. Independent outcomes (n_eff) still add across
-    # symbols. A symbol whose mean MSE is below 1e-12 has no usable scale and is
-    # skipped. (2026-11-23: was a dollar-weighted mean, mislabelled "row-weighted".)
+    # Portfolio-wide, scale-free (2026-11-23). The ledger's ``squared_error`` is
+    # (actual - forecast)^2 in dollars squared, so pooling it across symbols
+    # lets expensive names dominate. Each ROW is scored instead by its squared
+    # log error ln(forecast / actual)^2 -- unit-free, so symbols are comparable
+    # whatever models cover them (a per-symbol "relative to the models present"
+    # scale gave a symbol covered by one model a free 1.0). A row whose prices
+    # are not both finite and > 0 has no log error and is dropped.
+    frame = pd.DataFrame(skill_rows, columns=["id", "symbol", "model_name", "forecast_ts",
+                                              "forecast_day", "forecast_price", "actual_price"])
+    f_px = pd.to_numeric(frame["forecast_price"], errors="coerce")
+    a_px = pd.to_numeric(frame["actual_price"], errors="coerce")
+    ok = f_px.gt(0) & a_px.gt(0) & np.isfinite(f_px) & np.isfinite(a_px)
+    frame = frame[ok].copy()
+    frame["squared_error"] = np.log(f_px[ok] / a_px[ok]) ** 2
+    if frame.empty:
+        return {"skill_weights": {}, "pending": pending, "completed": completed, "n_by_model": {}}
+    per_symbol = skill_model_stats_from_rows(frame.drop(columns=["forecast_price", "actual_price"]),
+                                             horizon_days)
+    # A model's portfolio MSLE is the n_eff-weighted mean of its per-symbol
+    # MSLEs (a symbol with one independent outcome must not weigh as much as
+    # one with fifty); n_eff adds across symbols.
     sums: Dict[str, list] = {}
     for stats in per_symbol.values():
-        finite = [mse for (_, mse) in stats.values() if mse is not None and math.isfinite(mse)]
-        if not finite:
-            continue
-        scale = sum(finite) / len(finite)
-        if scale < 1e-12:
-            continue
         for name, (n_eff, mse) in stats.items():
             if mse is None or not math.isfinite(mse):
                 continue
+            w = max(1, int(n_eff))
             acc = sums.setdefault(name, [0, 0.0, 0])
             acc[0] += n_eff
-            acc[1] += mse / scale
-            acc[2] += 1
+            acc[1] += w * mse
+            acc[2] += w
     model_stats = {name: (n, tot / cnt) for name, (n, tot, cnt) in sums.items()}
     if not model_stats:
         return {"skill_weights": {}, "pending": pending, "completed": completed, "n_by_model": {}}

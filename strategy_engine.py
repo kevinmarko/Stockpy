@@ -25,6 +25,7 @@ from settings import settings
 from sizing.kelly import (
     aggregate_kelly_lower_bound,
     cached_closed_trades,
+    post_cutover_scale_in,
     warn_once_per_cycle,
     kelly_sizing_for_strategy,
     MIN_TRADES_REQUIRED,
@@ -830,9 +831,12 @@ class StrategyEngine:
             ``settings.KELLY_SAMPLE_START_DATE``) and takes the bootstrap
             5th-percentile Kelly -- a lower confidence bound, not the point
             estimate. Tagged "aggregate_kelly_5th_pct(...)". With fewer than
-            30 sample trades it falls back to vol-target x scale-in, where the
-            scale-in counts every model trade with no date cut, tagged
-            "vol_target_fallback(...)".
+            30 sample trades it falls back to vol-target x scale-in: during the
+            true cold start (< 30 model trades in all) the scale-in is
+            n_model_all / 30, tagged "vol_target_fallback(...)"; once that
+            history exists it ramps on the post-cut sample, n_sample / 30
+            (``post_cutover_scale_in``), tagged "vol_target_postcut_ramp(...)",
+            so the date cut never sizes larger than the evidence allowed.
 
         The returned weight IS already clamped to ``settings.MAX_POSITION_WEIGHT``
         here -- this is a directly-tested contract (``tests/test_kelly_no_history.py``,
@@ -930,13 +934,21 @@ class StrategyEngine:
         # the instant trade history is wiped or a new strategy is added. Factor
         # is 1.0 once >= MIN_TRADES_REQUIRED trades exist (warm behaviour
         # unchanged); it only ever reduces sizing on cold start. n_trades is
-        # every clean MODEL trade with no date cut (history depth), so the
-        # KELLY_SAMPLE_START_DATE cut never shrinks this ramp.
-        scale_in = min(1.0, max(0, n_trades) / MIN_TRADES_REQUIRED)
-        weight = volatility_target_weight(
+        # every clean MODEL trade with no date cut (history depth).
+        vt = volatility_target_weight(
             realized_vol, target_vol=settings.VOL_TARGET, max_leverage=settings.MAX_LEVERAGE
-        ) * scale_in
-        return weight, f"vol_target_fallback(scalein={scale_in:.2f},n={n_trades})"
+        )
+        # Model history exists but the post-KELLY_SAMPLE_START_DATE sample is
+        # short: ramp on the FRESH evidence (n_sample / 30), never a full
+        # vol-target weight the old measured evidence never allowed
+        # (sizing.kelly.post_cutover_scale_in, 2026-11-23 review).
+        post = post_cutover_scale_in(n_sample, n_trades)
+        if post is not None:
+            return vt * post, (
+                f"vol_target_postcut_ramp(scalein={post:.2f},n={n_sample},n_all={n_trades})"
+            )
+        scale_in = min(1.0, max(0, n_trades) / MIN_TRADES_REQUIRED)
+        return vt * scale_in, f"vol_target_fallback(scalein={scale_in:.2f},n={n_trades})"
 
 
 # =============================================================================

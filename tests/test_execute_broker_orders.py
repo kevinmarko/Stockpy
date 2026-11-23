@@ -819,10 +819,50 @@ def _probe_df(rows: list[dict]) -> pd.DataFrame:
     return _df(full)
 
 
-def _probe_on(monkeypatch, weight=0.01, closed=0):
+def _probe_on(monkeypatch, weight=0.01, closed=0, ledger_ok=True):
     monkeypatch.setattr(main_orchestrator.settings, "PAPER_PIPELINE_PROBE_WEIGHT", weight, raising=False)
     import data.paper_account_store as pas
     monkeypatch.setattr(pas.PaperAccountStore, "count_closed_trades", lambda self, sid: closed)
+    # The floor needs a readable Kelly ledger with >= 30 model trades.
+    monkeypatch.setattr(main_orchestrator, "_kelly_ledger_has_model_history", lambda: ledger_ok)
+
+
+def test_probe_floor_withheld_when_kelly_ledger_evidence_is_missing(monkeypatch):
+    # 2026-11-23 review: an unreadable/empty Kelly ledger also sizes every BUY
+    # to 0. That zero means "sizing could not run" -- the floor must not buy.
+    broker = MockBroker(equity=100_000.0)
+    telemetry_mock = _install_fmp_paper_stack(
+        monkeypatch, broker=broker, ts_store=_make_ts_store(), market_open=True
+    )
+    _probe_on(monkeypatch, weight=0.01, closed=40, ledger_ok=False)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Price": 10.0}])
+    asyncio.run(main_orchestrator._execute_broker_orders(df, dry_run=False))
+    assert broker.submitted == []
+    assert "Probe FLOOR withheld" in str(telemetry_mock.warning.call_args_list)
+
+
+def test_cold_start_count_subtracts_operator_excluded_trades(monkeypatch, tmp_path):
+    import pandas as pd
+    import sqlalchemy as sa
+
+    import data.paper_account_store as pas
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'p.db'}")
+    pd.DataFrame({
+        "trade_id": [2, 3], "symbol": ["SPY", "SPY"], "strategy_id": ["main_pipeline"] * 2,
+        "entry_ts": ["2026-09-30 14:34:25.398092", "2026-10-02 14:00:00"],
+    }).to_sql("paper_closed_trades", engine, index=False)
+
+    class _Store:
+        def __init__(self, readonly=True):
+            self.engine = engine
+
+        def count_closed_trades(self, sid):
+            return 30
+
+    monkeypatch.setattr(pas, "PaperAccountStore", _Store)
+    # 30 rows, one of them the operator-excluded SPY benchmark leak -> 29.
+    assert main_orchestrator._model_paper_closed_count() == 29
 
 
 def test_probe_off_once_kelly_has_enough_closed_trades_when_floor_disabled(monkeypatch):

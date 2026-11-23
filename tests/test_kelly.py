@@ -429,9 +429,35 @@ def test_strategy_engine_scale_in_counts_history_depth_not_the_cut(_kelly_cut):
             return old
 
     weight, tag = StrategyEngine(transactions_store=_Store())._calculate_kelly_sizing(realized_vol=0.20)
-    # 0 trades since the cut -> fallback, but 30 model trades of history -> scale-in 1.0.
-    assert tag == "vol_target_fallback(scalein=1.00,n=30)"
-    assert weight == pytest.approx(volatility_target_weight(0.20, target_vol=0.10, max_leverage=2.0))
+    # 0 trades since the cut but 30 model trades of history: NOT a cold start.
+    # The ramp runs on the fresh evidence (0/30), never a full vol-target weight
+    # the old evidence never allowed (2026-11-23 review).
+    assert tag == "vol_target_postcut_ramp(scalein=0.00,n=0,n_all=30)"
+    assert weight == pytest.approx(0.0)
+
+
+def test_strategy_engine_true_cold_start_still_ramps_on_history_depth(_kelly_cut):
+    from sizing.vol_target import volatility_target_weight
+    from strategy_engine import StrategyEngine
+
+    old = _book_from_returns([0.10] * 9 + [-0.05] * 6, strategy="main_pipeline", entry="2026-11-10")
+
+    class _Store:
+        def closed_trades_df(self):
+            return old
+
+    weight, tag = StrategyEngine(transactions_store=_Store())._calculate_kelly_sizing(realized_vol=0.20)
+    assert tag == "vol_target_fallback(scalein=0.50,n=15)"
+    assert weight == pytest.approx(0.5 * volatility_target_weight(0.20, target_vol=0.10, max_leverage=2.0))
+
+
+def test_post_cutover_ramp_earns_size_with_fresh_trades(_kelly_cut):
+    from sizing.kelly import post_cutover_scale_in
+
+    assert post_cutover_scale_in(0, 29) is None          # true cold start
+    assert post_cutover_scale_in(0, 30) == pytest.approx(0.0)
+    assert post_cutover_scale_in(15, 45) == pytest.approx(0.5)
+    assert post_cutover_scale_in(40, 45) is None         # full sample: caller's own fallback
 
 
 @pytest.mark.parametrize("n_wins,expect_tag", [

@@ -5252,6 +5252,24 @@ class Settings(BaseSettings):
             )
         return path
 
+    @field_validator("KELLY_SAMPLE_START_DATE")
+    @classmethod
+    def _valid_kelly_sample_start_date(cls, value: object) -> str:
+        """Empty (no cut) or an ISO ``YYYY-MM-DD`` date -- anything else is
+        refused at load/assignment instead of silently emptying the Kelly
+        sample (2026-11-23 review). Stored as the canonical ISO string."""
+        from datetime import date as _date
+
+        text = "" if value is None else str(value).strip()
+        if not text:
+            return ""
+        try:
+            return _date.fromisoformat(text).isoformat()
+        except ValueError as exc:
+            raise ValueError(
+                f"KELLY_SAMPLE_START_DATE must be empty or YYYY-MM-DD, got {value!r}"
+            ) from exc
+
     @field_validator("DAEMON_SHUTDOWN_TIMEOUT_SECONDS")
     @classmethod
     def _validate_daemon_shutdown_timeout(cls, value: float) -> float:

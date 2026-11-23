@@ -331,7 +331,7 @@ class TestMatchedSkill:
 
 
 # ---------------------------------------------------------------------------
-# 2026-11-23: portfolio aggregate is scale-free (relative MSE per symbol)
+# 2026-11-23: portfolio aggregate is scale-free (per-row squared log error)
 # ---------------------------------------------------------------------------
 
 
@@ -362,13 +362,25 @@ class TestPortfolioSkillIsScaleFree:
                 assert other["skill_weights"][k] == pytest.approx(v, rel=1e-9)
             assert other["n_by_model"] == base["n_by_model"]
 
-    def test_weights_match_hand_computed_relative_mse(self, tmp_path):
+    def test_weights_match_hand_computed_msle(self, tmp_path):
+        import math
         out = self._weights(tmp_path, "h.db", 1.0)
-        # A: mse arima 1, mc 16 -> mean 8.5 -> rel 1/8.5, 16/8.5
-        # B: mse arima 9, mc 16 -> mean 12.5 -> rel 9/12.5, 16/12.5
-        rel_a = (1 / 8.5 + 9 / 12.5) / 2
-        rel_m = (16 / 8.5 + 16 / 12.5) / 2
-        inv = {MODEL_ARIMA: 1 / rel_a, MODEL_MONTE_CARLO: 1 / rel_m}
+        # Per row: ln(forecast/actual)^2; each symbol has n_eff = 1 (three days
+        # inside one 30-day horizon), so the portfolio MSLE is the plain mean.
+        msle_a = (math.log(1.01) ** 2 + math.log(1.03) ** 2) / 2
+        msle_m = (math.log(1.04) ** 2 + math.log(1.04) ** 2) / 2
+        inv = {MODEL_ARIMA: 1 / msle_a, MODEL_MONTE_CARLO: 1 / msle_m}
         tot = sum(inv.values())
         assert out["skill_weights"][MODEL_ARIMA] == pytest.approx(inv[MODEL_ARIMA] / tot, rel=1e-6)
         assert out["skill_weights"][MODEL_MONTE_CARLO] == pytest.approx(inv[MODEL_MONTE_CARLO] / tot, rel=1e-6)
+
+    def test_symbol_covered_by_one_model_is_not_a_free_average(self, tmp_path):
+        """A model alone on a symbol is scored on its own error there, not 1.0."""
+        from pilots.observability import _portfolio_forecast_stats
+        db = str(tmp_path / "solo.db")
+        for back in (40, 41, 42):
+            _seed_day(db, "AAA", back, {MODEL_ARIMA: 101.0, MODEL_MONTE_CARLO: 101.0}, actual=100.0)
+            # Monte Carlo alone on BBB, and badly wrong there.
+            _seed_day(db, "BBB", back, {MODEL_MONTE_CARLO: 150.0}, actual=100.0)
+        out = _portfolio_forecast_stats(db, 30, 365, 1)  # min_obs 1: both models mature
+        assert out["skill_weights"][MODEL_ARIMA] > out["skill_weights"][MODEL_MONTE_CARLO]

@@ -89,3 +89,26 @@ class TestFilter:
 def test_freeze_status_uses_the_shared_table():
     import scripts.feature_freeze_status as ffs
     assert ffs.EXCLUDED_TRADES is mtp.EXCLUDED_TRADES
+
+
+class TestKellySampleStartDateValidator:
+    """2026-11-23 review: an unparseable date used to empty the Kelly sample
+    silently; it is now refused at load/assignment."""
+
+    @pytest.mark.parametrize("value,expect", [("2026-11-17", "2026-11-17"), ("", ""), (" 2026-11-17 ", "2026-11-17")])
+    def test_accepts_iso_or_empty(self, value, expect):
+        from settings import Settings, settings
+        out = Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), "KELLY_SAMPLE_START_DATE", value)
+        assert out.KELLY_SAMPLE_START_DATE == expect
+
+    @pytest.mark.parametrize("value", ["11/17/2026", "2026-13-01", "garbage"])
+    def test_refuses_anything_else(self, value):
+        from settings import Settings, settings
+        with pytest.raises(Exception):
+            Settings.__pydantic_validator__.validate_assignment(settings.model_copy(), "KELLY_SAMPLE_START_DATE", value)
+
+    def test_evidence_policy_keys_are_not_gui_writable(self):
+        from shared import env_io
+        for key in ("MODEL_TRADE_STRATEGIES", "KELLY_SAMPLE_START_DATE"):
+            assert key in env_io.EXCLUDED_FROM_GUI
+            assert key not in env_io.ALLOWED_KEYS

@@ -37,7 +37,7 @@ import pandas as pd
 from data.market_data import MarketDataError, MarketDataProvider
 from data.robinhood_portfolio import AccountSnapshot, PortfolioPosition
 from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
-from sizing.kelly import aggregate_kelly_lower_bound, estimate_win_rate_and_payoff
+from sizing.kelly import aggregate_kelly_lower_bound, estimate_win_rate_and_payoff, post_cutover_scale_in
 from sizing.vol_target import volatility_target_weight
 
 # Advisory's own single-name ceiling (CONFIG["max_single_position_pct"]) is a
@@ -1870,7 +1870,7 @@ def _compute_kelly_sizing_detailed(
         # measured zero stays zero. (The paper-only probe floor,
         # PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY, lives in main_orchestrator's
         # paper order loop and never reaches this path.)
-        raw, _n_sample, _n_all, kelly_tag = aggregate_kelly_lower_bound(
+        raw, n_sample, n_all, kelly_tag = aggregate_kelly_lower_bound(
             closed_df,
             fraction=CONFIG["kelly_fraction"],
             cap=CONFIG["kelly_cap"],
@@ -1878,10 +1878,22 @@ def _compute_kelly_sizing_detailed(
         if not math.isnan(raw):
             return _clamp_and_report(raw, max_pct, path_tag=kelly_tag, kelly_cap=CONFIG["kelly_cap"])
 
-        # Insufficient trade history — fall back to volatility targeting
+        # Insufficient trade history — fall back to volatility targeting.
+        # When model history exists but the post-KELLY_SAMPLE_START_DATE
+        # sample is short, the weight ramps on the fresh evidence
+        # (n_sample / 30; 0.0 with none) instead of jumping to full vol-target
+        # -- on real money the date cut must never size LARGER than the
+        # measured evidence allowed (sizing.kelly.post_cutover_scale_in).
         if garch_vol is not None and garch_vol > 0.0:
             max_leverage = 2.0
             raw = volatility_target_weight(garch_vol, target_vol=0.10, max_leverage=max_leverage)
+            post = post_cutover_scale_in(n_sample, n_all)
+            if post is not None:
+                return _clamp_and_report(
+                    raw * post, max_pct,
+                    path_tag=f"vol_target_postcut_ramp(scalein={post:.2f},n={n_sample},n_all={n_all})",
+                    max_leverage=max_leverage,
+                )
             return _clamp_and_report(
                 raw, max_pct, path_tag="vol_target_fallback", max_leverage=max_leverage,
             )

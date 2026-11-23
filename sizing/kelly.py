@@ -512,8 +512,9 @@ def aggregate_kelly_lower_bound(
       lower confidence bound, not the point estimate (deterministic seed,
       memoized). A measured non-positive edge is 0.0, not NaN.
     * **History depth.** ``n_model_all`` counts every clean model trade with
-      NO date cut, so the vol-target cold-start scale-in (``min(1, n/30)``)
-      keeps counting history and the cut never shrinks today's sizing.
+      NO date cut. Callers use it to tell a true cold start (vol-target
+      scale-in ``min(1, n_model_all/30)``) from set-aside history, where
+      :func:`post_cutover_scale_in` ramps on the fresh sample instead.
 
     Returns ``(weight_or_nan, n_sample, n_model_all, tag)``; the tag is
     auditable, e.g. ``aggregate_kelly_5th_pct(n=30,k5=0.0000,k50=0.0123)``.
@@ -590,6 +591,35 @@ def aggregate_kelly_lower_bound(
     except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6: degrade to "no estimate"
         logger.warning("aggregate_kelly_lower_bound failed (%s); no Kelly estimate.", exc)
         return nan, 0, 0, "aggregate_kelly_insufficient(n=0,n_all=0)"
+
+
+def post_cutover_scale_in(n_sample: int, n_model_all: int) -> Optional[float]:
+    """Vol-target ramp when Kelly has no estimate but model history EXISTS.
+
+    ``aggregate_kelly_lower_bound`` returns NaN with fewer than
+    ``MIN_TRADES_REQUIRED`` trades in its post-``KELLY_SAMPLE_START_DATE``
+    sample. If the ledger already holds ``MIN_TRADES_REQUIRED`` or more model
+    trades in all, that NaN is not a cold start: the old evidence was set
+    aside, not absent. Falling back to a FULL vol-target weight then would
+    size larger than the measured evidence ever allowed (40 losing pre-cut
+    trades measured Kelly 0.0; with the cut they must not become full size --
+    2026-11-23 review). The ramp is ``n_sample / MIN_TRADES_REQUIRED`` -- fresh
+    evidence earns size -- so with no post-cut trade it is 0.0.
+
+    Returns that ramp, or ``None`` -- the caller keeps its own fallback rule --
+    while the ledger is still in its true cold start (``n_model_all <
+    MIN_TRADES_REQUIRED``) or when the sample itself is full (``n_sample >=
+    MIN_TRADES_REQUIRED``: Kelly declined for another reason, e.g. an undefined
+    payoff ratio, and the fresh evidence is complete). Pure; never raises.
+    """
+    try:
+        n_s = max(0, int(n_sample))
+        n_a = max(0, int(n_model_all))
+    except (TypeError, ValueError):
+        return 0.0
+    if n_a < MIN_TRADES_REQUIRED or n_s >= MIN_TRADES_REQUIRED:
+        return None
+    return n_s / MIN_TRADES_REQUIRED
 
 
 # =============================================================================

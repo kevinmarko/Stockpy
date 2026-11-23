@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "ca4cb442357b90ad4630b09defd2bba44ceb7cbf",
+    "git_commit": "27be20595cc3cddee669911d865a78f2339d5d67",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -967,29 +967,29 @@
       "FORECAST_BACKFILL_DEADLINE_SECONDS": 5169,
       "FORECAST_BACKFILL_SNEQR_QUALITY_FACTS_ENABLED": 5192,
       "SNEQR_LIVE_QUALITY_FACTS_ENABLED": 5211,
-      "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": 5373,
-      "GOOGLE_TRENDS_ENABLED": 5377,
-      "GOOGLE_TRENDS_WINDOW_DAYS": 5381,
-      "GOOGLE_TRENDS_OVERLAP_DAYS": 5385,
-      "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 5389,
-      "GOOGLE_TRENDS_MAX_RETRIES": 5393,
-      "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 5397,
-      "GOOGLE_TRENDS_COOLDOWN_SECONDS": 5401,
-      "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 5405,
-      "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 5419,
-      "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 5430,
-      "WATCHLIST": 5479,
-      "GCLOUD_BIN": 5483,
-      "GRAVITY_REQUIRE_NATIVE": 5499,
-      "QDRANT_COLLECTION": 5503,
-      "QDRANT_URL": 5507,
-      "WEEKLY_DIGEST_ENABLED": 5512,
-      "WEEKLY_DIGEST_INTERVAL_HOURS": 5522
+      "GOOGLE_TRENDS_REFRESH_INTERVAL_HOURS": 5391,
+      "GOOGLE_TRENDS_ENABLED": 5395,
+      "GOOGLE_TRENDS_WINDOW_DAYS": 5399,
+      "GOOGLE_TRENDS_OVERLAP_DAYS": 5403,
+      "GOOGLE_TRENDS_MIN_REQUEST_INTERVAL_SECONDS": 5407,
+      "GOOGLE_TRENDS_MAX_RETRIES": 5411,
+      "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 5415,
+      "GOOGLE_TRENDS_COOLDOWN_SECONDS": 5419,
+      "GOOGLE_TRENDS_MAX_SECONDS_PER_CYCLE": 5423,
+      "GOOGLE_TRENDS_RAW_RETENTION_BATCHES": 5437,
+      "GOOGLE_TRENDS_MAX_TERMS_PER_PASS": 5448,
+      "WATCHLIST": 5497,
+      "GCLOUD_BIN": 5501,
+      "GRAVITY_REQUIRE_NATIVE": 5517,
+      "QDRANT_COLLECTION": 5521,
+      "QDRANT_URL": 5525,
+      "WEEKLY_DIGEST_ENABLED": 5530,
+      "WEEKLY_DIGEST_INTERVAL_HOURS": 5540
     }
   },
   "env_io_lists": {
-    "allowed_keys_len": 376,
-    "allowed_keys_unique_len": 376,
+    "allowed_keys_len": 374,
+    "allowed_keys_unique_len": 374,
     "allowed_keys_duplicates": {},
     "allowed_keys_duplicate_total_extra": 0,
     "secret_keys_len": 42,
@@ -998,7 +998,7 @@
       "OPTIONS_ALERT_WEBHOOK_URL": 2
     },
     "json_keys_name": "_JSON_KEYS",
-    "json_keys_len": 12,
+    "json_keys_len": 11,
     "json_keys": [
       "CORS_ALLOWED_ORIGINS",
       "DEFAULT_TICKERS",
@@ -1007,20 +1007,21 @@
       "FORECAST_BACKFILL_HORIZONS",
       "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS",
       "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS",
-      "MODEL_TRADE_STRATEGIES",
       "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
       "PROMPT_REGISTRY_PINS",
       "REGIME_SIGNAL_WEIGHTS",
       "SIGNAL_WEIGHTS"
     ],
     "excluded_from_gui_name": "EXCLUDED_FROM_GUI",
-    "excluded_from_gui_len": 9,
+    "excluded_from_gui_len": 11,
     "excluded_from_gui": [
       "ALERT_FILE_PATH",
       "GCLOUD_BIN",
       "GRAVITY_AI_RUNNER_OUTPUT_PATH",
+      "KELLY_SAMPLE_START_DATE",
       "LLM_COMMENTARY_CACHE_PATH",
       "LOCAL_DATA_ROOT",
+      "MODEL_TRADE_STRATEGIES",
       "OUTPUT_DIR",
       "PROMPT_CACHE_DIR",
       "SYNC_WATCHLIST_FILES",
@@ -1051,8 +1052,8 @@
   "partition": {
     "counts": {
       "SECRET": 34,
-      "IN_ALLOWED_KEYS": 376,
-      "UNCLASSIFIED": 9
+      "IN_ALLOWED_KEYS": 374,
+      "UNCLASSIFIED": 11
     },
     "secret": [
       "ALERT_EMAIL_FROM",
@@ -1290,7 +1291,6 @@
       "JULES_REQUEST_TIMEOUT_SECONDS",
       "KELLY_CAP",
       "KELLY_FRACTION",
-      "KELLY_SAMPLE_START_DATE",
       "KILLSWITCH_SAHM_THRESHOLD_AGREED",
       "KILLSWITCH_VIX_THRESHOLD_AGREED",
       "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED",
@@ -1328,7 +1328,6 @@
       "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS",
       "META_LABELING_ENABLED",
       "META_LABEL_MIN_CONFIDENCE",
-      "MODEL_TRADE_STRATEGIES",
       "MULTIFACTOR_MICROCAP_THRESHOLD",
       "NEWS_EARNINGS_DAMPEN_DAYS",
       "NEWS_EARNINGS_SUPPRESS_HOURS",
@@ -1472,8 +1471,10 @@
       "ALERT_FILE_PATH",
       "GCLOUD_BIN",
       "GRAVITY_AI_RUNNER_OUTPUT_PATH",
+      "KELLY_SAMPLE_START_DATE",
       "LLM_COMMENTARY_CACHE_PATH",
       "LOCAL_DATA_ROOT",
+      "MODEL_TRADE_STRATEGIES",
       "OUTPUT_DIR",
       "PROMPT_CACHE_DIR",
       "SYNC_WATCHLIST_FILES",
@@ -1489,7 +1490,7 @@
       {
         "field": "GCLOUD_BIN",
         "in_excluded_from_gui": true,
-        "settings_py_line": 5483,
+        "settings_py_line": 5501,
         "description": "Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')..."
       },
       {
@@ -1497,6 +1498,12 @@
         "in_excluded_from_gui": true,
         "settings_py_line": 4744,
         "description": "Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored."
+      },
+      {
+        "field": "KELLY_SAMPLE_START_DATE",
+        "in_excluded_from_gui": true,
+        "settings_py_line": 513,
+        "description": "Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s..."
       },
       {
         "field": "LLM_COMMENTARY_CACHE_PATH",
@@ -1509,6 +1516,12 @@
         "in_excluded_from_gui": true,
         "settings_py_line": 2192,
         "description": "Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ..."
+      },
+      {
+        "field": "MODEL_TRADE_STRATEGIES",
+        "in_excluded_from_gui": true,
+        "settings_py_line": 501,
+        "description": "ALLOWLIST of strategy ids whose closed trades count as model outcomes (execution/model_trade_policy.py): only these are bridged from the paper ledger into the transactions_store 'trades' ledger, an..."
       },
       {
         "field": "OUTPUT_DIR",
@@ -1539,8 +1552,10 @@
       "ALERT_FILE_PATH",
       "GCLOUD_BIN",
       "GRAVITY_AI_RUNNER_OUTPUT_PATH",
+      "KELLY_SAMPLE_START_DATE",
       "LLM_COMMENTARY_CACHE_PATH",
       "LOCAL_DATA_ROOT",
+      "MODEL_TRADE_STRATEGIES",
       "OUTPUT_DIR",
       "PROMPT_CACHE_DIR",
       "SYNC_WATCHLIST_FILES",
@@ -3058,7 +3073,7 @@
     ],
     "distinct_settings_alias_count": 25,
     "form_a_attribute": {
-      "total_reads": 837,
+      "total_reads": 839,
       "distinct_fields": 268,
       "counts": {
         "OUTPUT_DIR": 127,
@@ -3071,15 +3086,16 @@
         "REGIME_SIGNAL_WEIGHTS": 11,
         "BARS_BACKFILL_DAYS": 10,
         "FORECAST_SKILL_MIN_OBS": 8,
+        "KELLY_CAP": 8,
         "MAX_LEVERAGE": 8,
         "MAX_POSITION_WEIGHT": 8,
-        "KELLY_CAP": 7,
         "ORCHESTRATOR_API_PORT": 7,
         "VOL_TARGET": 7,
         "DRY_RUN": 6,
         "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": 6,
         "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 6,
         "HISTORICAL_STORE_ENABLED": 6,
+        "KELLY_FRACTION": 6,
         "STATE_API_TOKEN": 6,
         "AI_CHAT_TIMEOUT_SECONDS": 5,
         "CORS_ALLOWED_ORIGINS": 5,
@@ -3088,7 +3104,6 @@
         "GOOGLE_TRENDS_ENABLED": 5,
         "HMM_N_ITER": 5,
         "HMM_RETRAIN_FREQ_DAYS": 5,
-        "KELLY_FRACTION": 5,
         "MAX_PORTFOLIO_HEAT": 5,
         "PAPER_TRADING": 5,
         "RATIONALE_VERBOSITY": 5,

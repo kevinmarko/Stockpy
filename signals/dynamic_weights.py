@@ -135,12 +135,14 @@ PINNED_MODULES: Dict[str, str] = {
 #: ``immature`` until enough post-cut-over days mature -- correct, not a gap).
 #: * edge_garch: its realized Edge Ratio half started scoring on 2026-11-22
 #:   (#1284) and was redefined on 2026-11-23 (model trades only, unmeasurable
-#:   holds skipped, minimum 10 trades, shrinkage toward 1.0).
+#:   holds skipped, minimum 10 trades, shrinkage toward 1.0). The cut-over is
+#:   2026-11-24, the first session AFTER that change deploys: the score panel
+#:   keeps the first row written per day, so 2026-11-23 rows may predate it.
 #: The point-in-time replay (validation/dynamic_weights_replay.py) does not
 #: read the live panel: it recomputes raw scores from its own replay data, with
 #: edge_garch's ``edge_ratio`` NaN (scripts/refresh_validations.py), so these
 #: cut-overs do not apply there.
-MODULE_DEFINITION_CUTOVERS: Dict[str, str] = {"edge_garch": "2026-11-23"}
+MODULE_DEFINITION_CUTOVERS: Dict[str, str] = {"edge_garch": "2026-11-24"}
 
 STATE_FILENAME = "dynamic_signal_weights_state.json"
 STATE_VERSION = 1

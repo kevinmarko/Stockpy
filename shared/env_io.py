@@ -133,7 +133,6 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "EDGE_RATIO_SCORING_LOOKBACK_TRADES",
     "EDGE_RATIO_SCORING_PRIOR_TRADES",
     "EDGE_RATIO_SCALE_TOLERANCE",
-    "KELLY_SAMPLE_START_DATE",
     "HMM_RISK_OFF_BLOCK_THRESHOLD",
     "RISK_GATE_ENFORCE_MARKET_HOURS",
     "MACRO_REGIME_GATE_ENABLED",
@@ -691,7 +690,6 @@ ALLOWED_KEYS: tuple[str, ...] = (
     # stay because paper option marking still reads them.
     "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
-    "MODEL_TRADE_STRATEGIES",  # JSON-encoded list[str]; see _JSON_KEYS
     "PAPER_PIPELINE_PROBE_WEIGHT",
     "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",  # bool — paper probe keeps acting as a zero-Kelly floor after cold start (2026-11-23)
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",  # int — daily main_pipeline paper entry cap, 0 = off (2026-11-20)
@@ -868,6 +866,15 @@ EXCLUDED_FROM_GUI: frozenset[str] = frozenset(
         "LLM_COMMENTARY_CACHE_PATH",
         "SYNC_WATCHLIST_FILES",  # colon-separated local filesystem paths
         "GCLOUD_BIN",  # path/name of the gcloud binary override
+        # --- Model-evidence policy (2026-11-23) ------------------------------
+        # Which closed trades count as model evidence for production Kelly
+        # (paper AND the live Robinhood queue), the scoring Edge Ratio and the
+        # ML paper_* features (execution/model_trade_policy.py). Set by hand
+        # in .env only: a GUI typo (an unparseable date, "Manual Trade" in the
+        # allowlist) would silently change real-money sizing, and the Feature
+        # Flags screen has no list/string kind to confirm them safely.
+        "MODEL_TRADE_STRATEGIES",
+        "KELLY_SAMPLE_START_DATE",
     }
 )
 
@@ -878,7 +885,6 @@ _JSON_KEYS: frozenset[str] = frozenset(
         "SIGNAL_WEIGHTS",
         "DISABLED_SIGNAL_MODULES",
         "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",  # list[str] of strategy_ids
-        "MODEL_TRADE_STRATEGIES",  # list[str] of strategy_ids (allowlist)
         "CORS_ALLOWED_ORIGINS",  # list[str] of allowed browser origins
         "PROMPT_REGISTRY_PINS",  # dict[str, str] {"prompt_id": "version"}
         # Multi-horizon forecast backfill list
