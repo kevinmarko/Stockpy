@@ -3676,3 +3676,17 @@ inflation and vol-term inputs back off is the operator's decision.
 `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` are back off, in the runtime-flags store and as code defaults.
 `HMM_CREDIT_SPREAD_FEATURE_ENABLED` stays on (unvalidated before 2024-04). The live model is now the
 features-off HMM of the published runs plus the credit spread, which no replay covers before 2024-04.
+
+## 2026-11-23 — validation owner reads the paper-rules diagnostics side report
+
+**Not a gate change: no threshold, window, variant or trial count changed.** This fixes how the
+order-time and preflight validation owner (`execution/validation_owner.py`) reads its input.
+It read the per-variant numbers from `paper_rules_diagnostics` inside
+`paper_rules_family_validation_summary.json`, but the harness writes that file without the key.
+`scripts/refresh_validations.py` saves the diagnostics only to
+`paper_rules_family_paper_rules_diagnostics.json`, so the owner always FAILed with "diagnostics
+missing". It now reads the side report and requires its `replay_span` to equal the summary's
+`start_date`..`end_date` (same run), failing closed otherwise. The verdict for the live variant is
+unchanged: V3X FAILs on its own (Sharpe 0.326, DSR 0.919, 2026-11-21 Mac run), and
+`RISK_GATE_VALIDATION_OWNER_ENABLED` stays off. Details:
+`docs/known_issues/validation_gate_wrong_population_2026_11.md`.
