@@ -564,3 +564,12 @@ configuration, which also includes the credit spread and cannot be replayed befo
 turned both inputs back off, in the runtime-flags store and as code defaults
 (`HMM_INFLATION_FEATURE_ENABLED` and `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` default False). The credit
 spread stays on and remains unvalidated before 2024-04. Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-11-21 re-run entry.
+
+> **Update 2026-11-23 (fit ensemble):** the calibrated risk-on is now the mean over six HMM fits
+> (`HMM_ENSEMBLE_SEEDS` [42, 1, 2] × `HMM_ENSEMBLE_WINDOW_DAYS` [504, 730]). A member that is
+> ambiguous or failed is excluded, and fewer than a majority of usable members means no reading.
+> In the 2007–2026 replay, risk-on sizing went from Sharpe 0.555 / MaxDD −14.3% (single fit) to
+> 0.660 / −12.3%, and veto flips went from 7.8 to 5.2 a year. The old `block` mode got worse; it is
+> off by default. `paper_rules_family` records the ensemble as the calibration cell's `"E"`, so
+> main_pipeline reads as unvalidated until the family is re-run. Details:
+> `docs/regime_model_tuning_guide.md`, "Fit ensemble".

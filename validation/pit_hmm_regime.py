@@ -97,7 +97,8 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 # Bump when the series' construction changes, so old cache files are ignored.
-PIT_HMM_CACHE_VERSION = 4  # 2: cold refits (warm_start_refits); 3: transition_floor; 4: credit_spread_series
+PIT_HMM_CACHE_VERSION = 5  # 2: cold refits (warm_start_refits); 3: transition_floor; 4: credit_spread_series;
+                           # 5: p_bull / p_sideways per cell (the ensemble combines them)
 
 # Mirrors macro_engine.MacroEngine.HMM_MIN_FIT_ROWS (a class attribute there;
 # copied here so this module does not import macro_engine and its data stack).
@@ -113,7 +114,7 @@ DEFAULT_CALIBRATION_GRID: Tuple[Tuple[float, int], ...] = (
 )
 PRE_REGISTERED_SIDEWAYS_WEIGHT = 0.5
 
-_CAL_FIELDS = ("risk_on", "risk_score", "p_bear", "label", "ambiguous")
+_CAL_FIELDS = ("risk_on", "risk_score", "p_bear", "p_bull", "p_sideways", "label", "ambiguous")
 
 
 def cell_key(temperature: float, smoothing_sessions: int) -> str:
@@ -157,6 +158,13 @@ class PitHmmConfig:
     # HMM_CALIBRATION_TRANSITION_FLOOR), applied to every (T, k) cell. 0.0 =
     # the fitted transition matrix. In asdict(config), so in the cache key.
     transition_floor: float = 0.0
+    # The fit ensemble (production's HMM_ENSEMBLE_SEEDS x
+    # HMM_ENSEMBLE_WINDOW_DAYS), read only by build_pit_hmm_ensemble_series.
+    # Empty = one fit (random_state, window_calendar_days). Each member is run
+    # with these cleared, so a member's cache entry does not depend on which
+    # ensemble it belongs to.
+    ensemble_seeds: Tuple[int, ...] = ()
+    ensemble_window_days: Tuple[int, ...] = ()
 
     @classmethod
     def from_settings(cls, **overrides: Any) -> "PitHmmConfig":
@@ -177,6 +185,8 @@ class PitHmmConfig:
             standardize_features=bool(s.HMM_STANDARDIZE_FEATURES_ENABLED),
             window_calendar_days=int(s.BARS_BACKFILL_DAYS),
             transition_floor=float(s.HMM_CALIBRATION_TRANSITION_FLOOR),
+            ensemble_seeds=tuple(int(x) for x in s.HMM_ENSEMBLE_SEEDS),
+            ensemble_window_days=tuple(int(x) for x in s.HMM_ENSEMBLE_WINDOW_DAYS),
         )
         values.update(overrides)
         return cls(**values)
@@ -320,6 +330,8 @@ def _empty_row(cells: Sequence[Tuple[float, int]]) -> Dict[str, Any]:
         row[cal_column(t, k, "risk_on")] = np.nan
         row[cal_column(t, k, "risk_score")] = np.nan
         row[cal_column(t, k, "p_bear")] = np.nan
+        row[cal_column(t, k, "p_bull")] = np.nan
+        row[cal_column(t, k, "p_sideways")] = np.nan
         row[cal_column(t, k, "label")] = None
         row[cal_column(t, k, "ambiguous")] = None
         row[cal_column(t, k, "label_pre_refit")] = None
@@ -360,21 +372,27 @@ def _calibrated_fields(detector, features: pd.DataFrame, t: float, k: int, w: fl
     """One cell's calibrated reading, via production's ``calibrated_regime``.
     Any failure or refusal is a None reading with a reason (fail closed)."""
     if standardized:
-        return {"risk_on": np.nan, "risk_score": np.nan, "p_bear": np.nan, "label": None,
+        return {"risk_on": np.nan, "risk_score": np.nan, "p_bear": np.nan, "p_bull": np.nan,
+                "p_sideways": np.nan, "label": None,
                 "ambiguous": None, "reason": "standardized_features_unsupported"}
     try:
         cal = detector.calibrated_regime(features, temperature=t, smoothing_sessions=k, sideways_weight=w,
                                          transition_floor=transition_floor)
     except Exception as exc:  # noqa: BLE001 -- macro_engine turns this into None too
-        return {"risk_on": np.nan, "risk_score": np.nan, "p_bear": np.nan, "label": None,
+        return {"risk_on": np.nan, "risk_score": np.nan, "p_bear": np.nan, "p_bull": np.nan,
+                "p_sideways": np.nan, "label": None,
                 "ambiguous": None, "reason": f"calibration_error: {type(exc).__name__}"}
     ro = cal.get("calibrated_risk_on_probability")
     rs = cal.get("risk_score")
     pb = cal.get("p_bear")
+    pbu = cal.get("p_bull")
+    psi = cal.get("p_sideways")
     return {
         "risk_on": float(ro) if ro is not None else np.nan,
         "risk_score": float(rs) if rs is not None else np.nan,
         "p_bear": float(pb) if pb is not None else np.nan,
+        "p_bull": float(pbu) if pbu is not None else np.nan,
+        "p_sideways": float(psi) if psi is not None else np.nan,
         "label": cal.get("regime_state_label") if ro is not None else None,
         "ambiguous": bool(cal.get("labels_ambiguous")),
         "reason": cal.get("ambiguity_reason"),
@@ -408,8 +426,8 @@ def build_pit_hmm_series(
     this date), ``raw_label_pre_refit`` (on refit dates: the previous fit's
     dominant label for the same window, for the relabel rate),
     ``ambiguity_reason`` (mean-risk tiering of the current fit), and per cell
-    ``cal_<T..>_<k..>_{risk_on, risk_score, p_bear, label, ambiguous,
-    label_pre_refit}``.
+    ``cal_<T..>_<k..>_{risk_on, risk_score, p_bear, p_bull, p_sideways, label,
+    ambiguous, label_pre_refit}``.
     """
     from regime.hmm_regime import HMMRegimeDetector, build_feature_matrix
 
@@ -579,6 +597,117 @@ def build_pit_hmm_series(
         except Exception as exc:  # noqa: BLE001 -- the cache is an optimization
             logger.warning("pit_hmm_regime: cache write failed (%s); result not cached.", exc)
     return frame
+
+
+def ensemble_members(config: PitHmmConfig) -> List[Tuple[int, int]]:
+    """(seed, window_days) of every fit in ``config``'s ensemble, the primary
+    (seed ``random_state`` if configured, else the first seed; the first
+    window) first. No ensemble configured: the one fit
+    ``(random_state, window_calendar_days)``."""
+    seeds = [int(x) for x in config.ensemble_seeds] or [int(config.random_state)]
+    windows = [int(x) for x in config.ensemble_window_days] or [int(config.window_calendar_days)]
+    members = [(sd, wd) for sd in seeds for wd in windows]
+    primary_seed = int(config.random_state) if int(config.random_state) in seeds else seeds[0]
+    primary = (primary_seed, windows[0])
+    return [primary] + [m for m in members if m != primary]
+
+
+def ensemble_id_for(config: PitHmmConfig) -> str:
+    """``regime.hmm_regime.ensemble_id`` of ``config``'s ensemble."""
+    from regime.hmm_regime import ensemble_id
+
+    members = ensemble_members(config)
+    return ensemble_id(sorted({m[0] for m in members}), sorted({m[1] for m in members}))
+
+
+def build_pit_hmm_ensemble_series(
+    spy_close: pd.Series,
+    macro: Mapping[str, pd.Series],
+    *,
+    cells: Iterable[Tuple[float, int]] = DEFAULT_CALIBRATION_GRID,
+    sideways_weight: float = PRE_REGISTERED_SIDEWAYS_WEIGHT,
+    config: Optional[PitHmmConfig] = None,
+    start: Optional[Any] = None,
+    end: Optional[Any] = None,
+    cache: bool = True,
+    cache_dir: Optional[Path] = None,
+) -> pd.DataFrame:
+    """The replay of production's calibrated reading under the fit ensemble.
+
+    Runs ``build_pit_hmm_series`` once per member (seed x window, each cached
+    on its own) and combines every (T, k) cell per date with
+    ``regime.hmm_regime.combine_calibrated``, the rule the live path uses: a
+    member without an "ok" reading, with ambiguous labels or a non-finite
+    reading is excluded, and fewer than a majority of usable members is no
+    reading. Each member reads only rows dated <= t, so the combined row does
+    too.
+
+    Columns are ``build_pit_hmm_series``'s. The raw columns (``raw_*``,
+    ``status``, ``fit_id``, ``refit``, ``*_label_pre_refit``, ...) are the
+    primary member's, since live keeps one raw detector; every
+    ``cal_*`` value is the ensemble's, plus ``cal_<cell>_members_used``.
+    With one member the frame is that member's frame plus ``members_used``.
+    """
+    from dataclasses import replace
+
+    from regime.hmm_regime import combine_calibrated
+
+    config = config or PitHmmConfig.from_settings()
+    cells = tuple((float(t), int(k)) for t, k in cells)
+    members = ensemble_members(config)
+    frames: List[pd.DataFrame] = []
+    for seed, win in members:
+        member_cfg = replace(config, random_state=seed, window_calendar_days=win,
+                             ensemble_seeds=(), ensemble_window_days=())
+        frames.append(build_pit_hmm_series(
+            spy_close, macro, cells=cells, sideways_weight=sideways_weight, config=member_cfg,
+            start=start, end=end, cache=cache, cache_dir=cache_dir,
+        ))
+    out = frames[0].copy()
+    if out.empty or not cells:
+        for t_, k_ in cells:
+            out[cal_column(t_, k_, "members_used")] = pd.Series(dtype=float)
+        return out
+    aligned = [f.reindex(out.index) for f in frames]
+    w = float(sideways_weight)
+    for t_, k_ in cells:
+        cols = {f: cal_column(t_, k_, f) for f in _CAL_FIELDS}
+        vals: Dict[str, List[Any]] = {f: [] for f in _CAL_FIELDS}
+        used: List[float] = []
+        per_member = [
+            (f["status"].tolist(), {fld: f[c].tolist() for fld, c in cols.items()}, f["features_as_of"].tolist())
+            for f in aligned
+        ]
+        for i in range(len(out)):
+            readings = []
+            for (seed, win), (status, fields, as_of) in zip(members, per_member):
+                if status[i] != "ok":
+                    readings.append({"seed": seed, "window_days": win, "calibration": None,
+                                     "excluded_reason": status[i] or "no_reading"})
+                    continue
+                ro = fields["risk_on"][i]
+                readings.append({"seed": seed, "window_days": win, "excluded_reason": None, "calibration": {
+                    "calibrated_risk_on_probability": None if ro is None or not np.isfinite(ro) else float(ro),
+                    "p_bull": fields["p_bull"][i], "p_sideways": fields["p_sideways"][i],
+                    "p_bear": fields["p_bear"][i],
+                    "labels_ambiguous": bool(fields["ambiguous"][i]) if fields["ambiguous"][i] is not None else True,
+                    "regime_state_label": fields["label"][i],
+                    "sideways_weight": w, "as_of": as_of[i],
+                }})
+            comb = combine_calibrated(readings)
+            ro = comb["calibrated_risk_on_probability"]
+            vals["risk_on"].append(np.nan if ro is None else float(ro))
+            vals["risk_score"].append(np.nan if comb["risk_score"] is None else float(comb["risk_score"]))
+            vals["p_bear"].append(np.nan if comb["p_bear"] is None else float(comb["p_bear"]))
+            vals["p_bull"].append(np.nan if comb["p_bull"] is None else float(comb["p_bull"]))
+            vals["p_sideways"].append(np.nan if comb["p_sideways"] is None else float(comb["p_sideways"]))
+            vals["label"].append(comb["regime_state_label"])
+            vals["ambiguous"].append(bool(comb["labels_ambiguous"]))
+            used.append(float(comb["members_used"]))
+        for fld, c in cols.items():
+            out[c] = pd.Series(vals[fld], index=out.index, dtype=object if fld in ("label", "ambiguous") else float)
+        out[cal_column(t_, k_, "members_used")] = pd.Series(used, index=out.index, dtype=float)
+    return out
 
 
 def load_macro_from_store(config: Optional[PitHmmConfig] = None) -> Dict[str, pd.Series]:

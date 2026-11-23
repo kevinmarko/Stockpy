@@ -30,6 +30,10 @@ from regime.hmm_regime import (
     MEAN_RISK_TIE_VIX_POINTS,
     MEAN_RISK_TIE_VOL_REL,
     HMMRegimeDetector,
+    build_feature_matrix,
+    combine_calibrated,
+    ensemble_id,
+    ensemble_min_members,
 )
 from settings import settings
 from shared.market_hours import has_regular_session_closed
@@ -602,7 +606,9 @@ class TestMacroEngineWiring:
         original = macro_engine.build_feature_matrix
 
         def spy_build(*a, **kw):
-            seen["credit"] = kw.get("credit_spread_series")
+            # The first call is the full frame (the raw fit); the ensemble
+            # members then rebuild it on their own windows.
+            seen.setdefault("credit", kw.get("credit_spread_series"))
             return original(*a, **kw)
 
         monkeypatch.setattr(macro_engine, "build_feature_matrix", spy_build)
@@ -629,7 +635,9 @@ class TestMacroEngineWiring:
         original = macro_engine.build_feature_matrix
 
         def spy_build(*a, **kw):
-            seen["credit"] = kw.get("credit_spread_series")
+            # The first call is the full frame (the raw fit); the ensemble
+            # members then rebuild it on their own windows.
+            seen.setdefault("credit", kw.get("credit_spread_series"))
             return original(*a, **kw)
 
         monkeypatch.setattr(macro_engine, "build_feature_matrix", spy_build)
@@ -854,3 +862,226 @@ class TestSettings:
         for key in ("HMM_REGIME_CALIBRATION_ENABLED", "HMM_CALIBRATION_TEMPERATURE",
                     "HMM_CALIBRATION_SMOOTHING_SESSIONS", "HMM_SIDEWAYS_RISK_WEIGHT"):
             assert key in ALLOWED_KEYS
+
+
+# ---------------------------------------------------------------------------
+# 6. fit ensemble (HMM_ENSEMBLE_SEEDS x HMM_ENSEMBLE_WINDOW_DAYS, 2026-11-23)
+# ---------------------------------------------------------------------------
+
+def _member(seed, p_bull, p_side, p_bear, *, w=0.5, ambiguous=False, window=504, as_of="2026-11-20"):
+    risk = min(1.0, max(0.0, w * p_side + p_bear))
+    return {"seed": seed, "window_days": window, "excluded_reason": None, "calibration": {
+        "p_bull": p_bull, "p_sideways": p_side, "p_bear": p_bear, "sideways_weight": w,
+        "calibrated_risk_on_probability": 1.0 - risk, "labels_ambiguous": ambiguous,
+        "ambiguity_reason": "single_tier" if ambiguous else None,
+        "regime_state_label": max((("bear", p_bear), ("sideways", p_side), ("bull", p_bull)), key=lambda kv: kv[1])[0],
+        "temperature": 64.0, "smoothing_sessions": 1, "transition_floor": 0.03, "as_of": as_of,
+        "fit_id": f"fit{seed}", "tiers": [[0], [1], [2]], "merged_states": []}}
+
+
+class TestCombineCalibrated:
+    def test_member_without_a_finite_sideways_weight_is_excluded(self):
+        bad = _member(2, 0.6, 0.3, 0.1)
+        del bad["calibration"]["sideways_weight"]
+        nan_w = _member(3, 0.6, 0.3, 0.1, w=float("nan"))
+        out = combine_calibrated([_member(1, 0.6, 0.3, 0.1), bad, nan_w], min_members=1)
+        assert out["members_used"] == 1
+        assert [m["excluded_reason"] for m in out["members"]] == [None, "non_finite_reading", "non_finite_reading"]
+
+    def test_ensemble_id_is_sorted_and_legacy_single_fit_id(self):
+        assert ensemble_id([42, 1, 2], [730, 504]) == "s1,2,42|w504,730"
+        assert ensemble_id([42], [504]) == "s42|w504"
+
+    def test_majority_rule(self):
+        assert [ensemble_min_members(n) for n in (1, 2, 3, 4, 6)] == [1, 1, 2, 2, 3]
+
+    def test_risk_on_is_the_mean_of_members_and_label_is_argmax_of_mean_mass(self):
+        ms = [_member(1, 0.7, 0.2, 0.1), _member(2, 0.1, 0.3, 0.6), _member(3, 0.5, 0.3, 0.2)]
+        out = combine_calibrated(ms)
+        expected = np.mean([m["calibration"]["calibrated_risk_on_probability"] for m in ms])
+        assert out["calibrated_risk_on_probability"] == pytest.approx(expected, abs=1e-12)
+        assert out["p_bull"] == pytest.approx(1.3 / 3)
+        assert out["regime_state_label"] == "bull"  # 0.433 bull vs 0.30 bear vs 0.267 sideways
+        assert out["members_used"] == 3 and out["labels_ambiguous"] is False
+
+    def test_ambiguous_and_nan_members_are_excluded_and_rest_renormalized(self):
+        good = [_member(1, 0.8, 0.1, 0.1), _member(2, 0.6, 0.2, 0.2)]
+        nan = _member(3, float("nan"), 0.1, 0.1)
+        amb = _member(4, 0.0, 0.0, 1.0, ambiguous=True)
+        out = combine_calibrated(good + [nan, amb])
+        assert out["members_used"] == 2
+        assert out["calibrated_risk_on_probability"] == pytest.approx(
+            np.mean([m["calibration"]["calibrated_risk_on_probability"] for m in good]))
+        reasons = {m["seed"]: m["excluded_reason"] for m in out["members"]}
+        assert reasons == {1: None, 2: None, 3: "non_finite_reading", 4: "labels_ambiguous"}
+
+    def test_below_majority_is_no_reading_fail_closed(self):
+        ms = [_member(1, 0.8, 0.1, 0.1)] + [
+            {"seed": s, "window_days": 730, "calibration": None, "excluded_reason": "insufficient_history"}
+            for s in (2, 3)]
+        out = combine_calibrated(ms)
+        assert out["calibrated_risk_on_probability"] is None and out["regime_state_label"] is None
+        assert out["labels_ambiguous"] is True
+        assert out["ambiguity_reason"] == "ensemble_too_few_members"
+        assert out["reason"].startswith("ensemble_too_few_members: 1 of 3")
+
+    def test_shared_member_ambiguity_reason_becomes_the_ensembles(self):
+        out = combine_calibrated([_member(s, 0.3, 0.3, 0.4, ambiguous=True) for s in (1, 2)])
+        assert out["ambiguity_reason"] == "single_tier"
+
+    def test_empty_ensemble_is_no_reading(self):
+        out = combine_calibrated([])
+        assert out["calibrated_risk_on_probability"] is None and out["members_total"] == 0
+
+    def test_single_member_equals_its_calibrated_regime(self):
+        rng = np.random.RandomState(4)
+        n = 300
+        X = pd.DataFrame(rng.normal(size=(n, len(FEATURE_COLUMNS))), columns=FEATURE_COLUMNS,
+                         index=pd.bdate_range("2021-01-01", periods=n))
+        det = HMMRegimeDetector(random_state=42)
+        det.fit(X)
+        cal = det.calibrated_regime(X, temperature=64.0, smoothing_sessions=1, sideways_weight=0.5,
+                                    transition_floor=0.03)
+        out = combine_calibrated([{"seed": 42, "window_days": 504, "calibration": cal, "excluded_reason": None}])
+        if cal["labels_ambiguous"]:
+            assert out["calibrated_risk_on_probability"] is None
+        else:
+            for k in ("p_bull", "p_sideways", "p_bear", "risk_score"):
+                assert out[k] == pytest.approx(cal[k], abs=1e-12)
+            assert out["calibrated_risk_on_probability"] == pytest.approx(
+                cal["calibrated_risk_on_probability"], abs=1e-12)
+            assert out["regime_state_label"] == cal["regime_state_label"]
+
+
+def _ensemble(monkeypatch, seeds, windows):
+    monkeypatch.setattr(settings, "HMM_ENSEMBLE_SEEDS", list(seeds))
+    monkeypatch.setattr(settings, "HMM_ENSEMBLE_WINDOW_DAYS", list(windows))
+
+
+class TestEnsembleWiring:
+    def test_one_detector_per_member_rebuilt_on_settings_change(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs
+        _with_flag(monkeypatch, True)
+        _ensemble(monkeypatch, [42, 1], [300, 400])
+        eng = MacroEngine(data_engine=mde)
+        eng.compute_hmm_risk_on_probability(spy_df, persist=True)
+        assert set(eng._hmm_members) == {(42, 300), (42, 400), (1, 300), (1, 400)}
+        kept = eng._hmm_members[(42, 300)]
+        assert kept.random_state == 42 and eng._hmm_members[(1, 400)].random_state == 1
+        _ensemble(monkeypatch, [42, 7], [300])
+        eng.compute_hmm_risk_on_probability(spy_df, persist=True)
+        assert set(eng._hmm_members) == {(42, 300), (7, 300)}
+        assert eng._hmm_members[(42, 300)] is kept  # unchanged members stay warm
+
+    def test_calibration_records_ensemble_and_members(self, macro_inputs, monkeypatch):
+        mde, spy_df, out_dir = macro_inputs
+        _with_flag(monkeypatch, True, temperature=64.0, floor=0.03)
+        _ensemble(monkeypatch, [42, 1, 2], [300, 400])
+        result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df)
+        cal = result["calibration"]
+        assert cal["ensemble_id"] == "s1,2,42|w300,400"
+        assert cal["members_total"] == 6 and len(cal["members"]) == 6
+        assert cal["min_members"] == 3
+        assert result["risk_on_probability"] == cal["calibrated_risk_on_probability"]
+        payload = json.loads((out_dir / SIDECAR).read_text())
+        assert payload["calibration"]["ensemble_id"] == "s1,2,42|w300,400"
+        assert len(payload["calibration"]["members"]) == 6
+
+    def test_each_member_fits_only_its_window(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs
+        _with_flag(monkeypatch, True)
+        _ensemble(monkeypatch, [42], [300, 600])
+        seen = []
+        original = HMMRegimeDetector.fit
+
+        def spy_fit(self, features):
+            seen.append((self.random_state, features.index[0], features.index[-1]))
+            return original(self, features)
+
+        monkeypatch.setattr(HMMRegimeDetector, "fit", spy_fit)
+        MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)
+        last = pd.Timestamp(spy_df.index[-1])
+        # seen[0] is the raw fit on the full frame; then one fit per member window.
+        member_starts = sorted(start for _, start, _ in seen[1:])
+        assert len(member_starts) == 2
+        assert member_starts[1] >= last - pd.Timedelta(days=300)
+        assert last - pd.Timedelta(days=600) <= member_starts[0] < last - pd.Timedelta(days=300)
+
+    def test_uncovered_window_is_excluded_never_fit_on_less_data(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs  # ~700 calendar days of history, store disabled
+        _with_flag(monkeypatch, True)
+        _ensemble(monkeypatch, [42, 1], [300, 2000])
+        cal = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)["calibration"]
+        long = [m for m in cal["members"] if m["window_days"] == 2000]
+        assert len(long) == 2 and all(m["excluded_reason"] == "insufficient_history" for m in long)
+        # A reading from part of the ensemble is flagged as such.
+        assert cal["ensemble_complete"] is False
+
+    def test_spy_top_up_failure_keeps_the_callers_frame(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs
+        monkeypatch.setattr(settings, "HISTORICAL_STORE_ENABLED", True)
+        import data.historical_store as hs
+
+        def boom(*a, **k):
+            raise RuntimeError("store down")
+
+        monkeypatch.setattr(hs.HistoricalStore, "get_bars", boom)
+        eng = MacroEngine(data_engine=mde)
+        out = eng._ensemble_spy_history(spy_df, 2000, persist=False)
+        assert out is spy_df
+
+    def test_spy_top_up_extends_history_and_keeps_callers_bars(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs
+        monkeypatch.setattr(settings, "HISTORICAL_STORE_ENABLED", True)
+        import data.historical_store as hs
+        import data.market_data as md
+
+        longer_idx = pd.bdate_range(end=spy_df.index[-1], periods=len(spy_df) + 300)
+        longer = pd.DataFrame({"Close": np.linspace(100, 200, len(longer_idx))}, index=longer_idx)
+        monkeypatch.setattr(hs.HistoricalStore, "get_bars", lambda self, *a, **k: longer)
+        monkeypatch.setattr(md, "get_provider", lambda: None)
+        out = MacroEngine(data_engine=mde)._ensemble_spy_history(spy_df, 1000, persist=False)
+        assert out.index[0] == longer_idx[0]
+        pd.testing.assert_frame_equal(out.loc[spy_df.index[0]:], spy_df, check_freq=False)
+
+    def test_single_member_ensemble_equals_a_detector_fit_on_the_same_slice(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs
+        _with_flag(monkeypatch, True, temperature=64.0, floor=0.03)
+        _ensemble(monkeypatch, [42], [400])
+        cal = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)["calibration"]
+        last = pd.Timestamp(spy_df.index[-1])
+        start = last - pd.Timedelta(days=400)
+        macro_hist = mde.fetch_macro_history()
+        feats = build_feature_matrix(spy_df[spy_df.index >= start], macro_hist.loc[macro_hist.index >= start, "VIXCLS"],
+                                     macro_hist.loc[macro_hist.index >= start, "T10Y2Y"])
+        feats, _ = drop_partial_session_row(feats, macro_engine._utc_now())
+        det = HMMRegimeDetector(n_states=settings.HMM_N_STATES, retrain_freq_days=settings.HMM_RETRAIN_FREQ_DAYS,
+                                random_state=42, covariance_type=settings.HMM_COVARIANCE_TYPE,
+                                n_iter=settings.HMM_N_ITER, tol=settings.HMM_TOL, n_inits=settings.HMM_N_INITS)
+        det.fit(feats)
+        ref = det.calibrated_regime(feats, temperature=64.0, smoothing_sessions=settings.HMM_CALIBRATION_SMOOTHING_SESSIONS,
+                                    sideways_weight=0.5, transition_floor=0.03)
+        assert cal["members"][0]["fit_id"] == ref["fit_id"]
+        if ref["labels_ambiguous"]:
+            assert cal["calibrated_risk_on_probability"] is None
+        else:
+            assert cal["calibrated_risk_on_probability"] == pytest.approx(ref["calibrated_risk_on_probability"],
+                                                                          abs=1e-12)
+
+
+class TestEnsembleSettings:
+    @pytest.mark.parametrize("field,value", [("HMM_ENSEMBLE_SEEDS", []), ("HMM_ENSEMBLE_SEEDS", [1, 1]),
+                                             ("HMM_ENSEMBLE_SEEDS", [-1]), ("HMM_ENSEMBLE_WINDOW_DAYS", [150]),
+                                             ("HMM_ENSEMBLE_WINDOW_DAYS", [504, 504])])
+    def test_invalid_ensemble_is_refused(self, field, value):
+        from pydantic import ValidationError
+
+        from settings import Settings
+        with pytest.raises(ValidationError):
+            Settings.__pydantic_validator__.validate_assignment(Settings.model_construct(), field, value)
+
+    def test_shipped_default_is_three_seeds_by_two_windows(self):
+        from settings import Settings
+        f = Settings.model_fields
+        assert f["HMM_ENSEMBLE_SEEDS"].default_factory() == [42, 1, 2]
+        assert f["HMM_ENSEMBLE_WINDOW_DAYS"].default_factory() == [504, 730]

@@ -501,24 +501,28 @@ class MacroEngine:
             logger.warning("HMM regime: no usable VIX/yield-curve history; skipping (hmm_risk_on_probability=None).")
             return _unavailable("no_macro_history")
 
-        try:
-            from settings import settings as _s
+        from settings import settings as _s
+
+        def _build_features(spy_df: pd.DataFrame, macro_df: pd.DataFrame) -> pd.DataFrame:
             # The fallback frame (fetch_macro_history) carries both
             # BAMLH0A0HYM2 and BAA10Y; pick the configured one by name.
             credit_spread_arg = (
-                macro_history.get(_s.HMM_CREDIT_SPREAD_SERIES)
+                macro_df.get(_s.HMM_CREDIT_SPREAD_SERIES)
                 if _s.HMM_CREDIT_SPREAD_FEATURE_ENABLED else None
             )
-            inflation_arg = macro_history.get('T10YIE') if getattr(_s, "HMM_INFLATION_FEATURE_ENABLED", False) else None
-            features = build_feature_matrix(
-                spy_price_df,
-                macro_history['VIXCLS'],
-                macro_history['T10Y2Y'],
+            inflation_arg = macro_df.get('T10YIE') if getattr(_s, "HMM_INFLATION_FEATURE_ENABLED", False) else None
+            return build_feature_matrix(
+                spy_df,
+                macro_df['VIXCLS'],
+                macro_df['T10Y2Y'],
                 credit_spread_series=credit_spread_arg,
                 inflation_expectation_series=inflation_arg,
                 include_vol_term_spread=_s.HMM_VOL_TERM_SPREAD_FEATURE_ENABLED,
                 standardize_features=_s.HMM_STANDARDIZE_FEATURES_ENABLED,
             )
+
+        try:
+            features = _build_features(spy_price_df, macro_history)
         except Exception as e:
             logger.warning(f"HMM regime: feature matrix construction failed: {e}; skipping.")
             return _unavailable("feature_matrix_failed")
@@ -559,7 +563,147 @@ class MacroEngine:
             return result
         return self._apply_hmm_calibration(
             detector, fit_features, result, persist=persist, partial_dropped=partial_dropped,
+            ensemble_inputs={
+                "spy": spy_price_df, "macro": macro_history, "build_features": _build_features,
+            },
         )
+
+    # ── HMM fit ensemble (HMM_ENSEMBLE_SEEDS x HMM_ENSEMBLE_WINDOW_DAYS) ─────────
+    # A member whose SPY slice starts more than this many calendar days after
+    # (reading date - window) does not have its window's history: it is
+    # excluded ("insufficient_history"), never fitted on a shorter window that
+    # would duplicate another member.
+    HMM_ENSEMBLE_HISTORY_TOLERANCE_DAYS = 7
+
+    def _ensemble_members(self) -> Dict[Tuple[int, int], HMMRegimeDetector]:
+        """One warm detector per configured (seed, window). Members no longer
+        configured (a runtime-flags change) are dropped; new ones start cold."""
+        from settings import settings as _s
+
+        wanted = [(int(seed), int(win)) for seed in _s.HMM_ENSEMBLE_SEEDS
+                  for win in _s.HMM_ENSEMBLE_WINDOW_DAYS]
+        members = getattr(self, "_hmm_members", None)
+        if members is None:
+            members = {}
+        members = {k: v for k, v in members.items() if k in wanted}
+        for key in wanted:
+            if key not in members:
+                members[key] = HMMRegimeDetector(
+                    n_states=_s.HMM_N_STATES,
+                    retrain_freq_days=_s.HMM_RETRAIN_FREQ_DAYS,
+                    random_state=key[0],
+                    covariance_type=_s.HMM_COVARIANCE_TYPE,
+                    n_iter=_s.HMM_N_ITER,
+                    tol=_s.HMM_TOL,
+                    n_inits=_s.HMM_N_INITS,
+                )
+        self._hmm_members = members
+        return {k: members[k] for k in wanted}
+
+    def _ensemble_spy_history(self, spy_df: pd.DataFrame, max_window: int, *, persist: bool) -> pd.DataFrame:
+        """``spy_df``, topped up from the HistoricalStore when it is shorter than
+        the longest ensemble window. Any failure keeps ``spy_df`` (the long
+        members are then excluded, never fitted on less data)."""
+        from settings import settings as _s
+
+        last = pd.Timestamp(spy_df.index[-1])
+        need_from = last - pd.Timedelta(days=int(max_window))
+        if pd.Timestamp(spy_df.index[0]) <= need_from + pd.Timedelta(days=self.HMM_ENSEMBLE_HISTORY_TOLERANCE_DAYS):
+            return spy_df
+        if not _s.HISTORICAL_STORE_ENABLED:
+            return spy_df
+        try:
+            from data.historical_store import HistoricalStore
+            from data.market_data import get_provider
+
+            store = HistoricalStore() if persist else HistoricalStore(readonly=True)
+            longer = store.get_bars("SPY", lookback_days=int(max_window) + 14, provider=get_provider())
+            if longer is None or longer.empty or 'Close' not in longer.columns:
+                return spy_df
+            longer = longer[longer.index <= spy_df.index[-1]]
+            if longer.empty or longer.index[0] >= spy_df.index[0]:
+                return spy_df
+            # Keep the caller's bars where both have the date (same session data).
+            merged = pd.concat([longer[longer.index < spy_df.index[0]], spy_df])
+            return merged[~merged.index.duplicated(keep="last")].sort_index()
+        except Exception as exc:  # noqa: BLE001 -- fail closed on the long members
+            logger.warning("HMM ensemble: SPY history top-up failed (%s); long-window fits excluded.", exc)
+            return spy_df
+
+    def _ensemble_calibration(self, ensemble_inputs: Dict[str, Any], *, persist: bool) -> Dict[str, Any]:
+        """Fits every ensemble member on its own window and combines their
+        calibrated readings (``regime.hmm_regime.combine_calibrated``). Each
+        member's window is applied to the SPY and macro history before the
+        feature matrix is built, as ``validation/pit_hmm_regime.py`` does."""
+        from settings import settings as _s
+
+        from regime.hmm_regime import combine_calibrated, ensemble_id
+
+        members = self._ensemble_members()
+        spy_long = self._ensemble_spy_history(
+            ensemble_inputs["spy"], max(w for _, w in members), persist=persist,
+        )
+        macro = ensemble_inputs["macro"]
+        build = ensemble_inputs["build_features"]
+        now = _utc_now()
+        last = pd.Timestamp(spy_long.index[-1])
+        readings: List[Dict[str, Any]] = []
+        for (seed, win), warm in members.items():
+            entry: Dict[str, Any] = {"seed": seed, "window_days": win, "calibration": None, "excluded_reason": None}
+            readings.append(entry)
+            start = last - pd.Timedelta(days=int(win))
+            spy_win = spy_long[spy_long.index >= start]
+            if spy_win.empty or pd.Timestamp(spy_win.index[0]) > start + pd.Timedelta(
+                    days=self.HMM_ENSEMBLE_HISTORY_TOLERANCE_DAYS):
+                entry["excluded_reason"] = "insufficient_history"
+                continue
+            try:
+                feats = build(spy_win, macro[macro.index >= start])
+                feats, _ = drop_partial_session_row(feats, now)
+                if len(feats) < self.HMM_MIN_FIT_ROWS:
+                    entry["excluded_reason"] = "insufficient_feature_rows"
+                    continue
+                det = warm if persist else copy.deepcopy(warm)
+                det.fit(feats)
+                entry["calibration"] = det.calibrated_regime(
+                    feats,
+                    temperature=_s.HMM_CALIBRATION_TEMPERATURE,
+                    smoothing_sessions=_s.HMM_CALIBRATION_SMOOTHING_SESSIONS,
+                    sideways_weight=_s.HMM_SIDEWAYS_RISK_WEIGHT,
+                    transition_floor=_s.HMM_CALIBRATION_TRANSITION_FLOOR,
+                )
+            except Exception as exc:  # noqa: BLE001 -- one member never fails the others
+                logger.warning("HMM ensemble member (seed=%s, window=%sd) failed: %s", seed, win, exc)
+                entry["excluded_reason"] = f"error: {type(exc).__name__}: {exc}"
+        combined = combine_calibrated(readings)
+        member_errors = list(dict.fromkeys(
+            r["excluded_reason"] for r in readings if str(r.get("excluded_reason") or "").startswith("error:")))
+        # No reading because members failed: say why (the sidecar reports it).
+        combined["error"] = ("; ".join(member_errors)
+                             if member_errors and combined["calibrated_risk_on_probability"] is None else None)
+        # The calibration's parameters are the settings', whether or not
+        # enough members produced a reading.
+        combined.update({
+            "temperature": float(_s.HMM_CALIBRATION_TEMPERATURE),
+            "smoothing_sessions": int(_s.HMM_CALIBRATION_SMOOTHING_SESSIONS),
+            "sideways_weight": float(_s.HMM_SIDEWAYS_RISK_WEIGHT),
+            "transition_floor": float(_s.HMM_CALIBRATION_TRANSITION_FLOOR),
+        })
+        combined["ensemble_id"] = ensemble_id(_s.HMM_ENSEMBLE_SEEDS, _s.HMM_ENSEMBLE_WINDOW_DAYS)
+        combined["ensemble_seeds"] = [int(x) for x in _s.HMM_ENSEMBLE_SEEDS]
+        combined["ensemble_window_days"] = [int(x) for x in _s.HMM_ENSEMBLE_WINDOW_DAYS]
+        # The validation cell's "E" names the configured ensemble, not the
+        # members that produced this reading. Say when they differ (e.g. the
+        # long-window members dropped for want of history) so a reading from a
+        # partial ensemble is never mistaken for the full one.
+        combined["ensemble_complete"] = combined.get("members_used") == combined.get("members_total")
+        if combined["calibrated_risk_on_probability"] is not None and not combined["ensemble_complete"]:
+            logger.warning(
+                "HMM ensemble %s: reading from %s of %s members (excluded: %s)",
+                combined["ensemble_id"], combined.get("members_used"), combined.get("members_total"),
+                sorted({str(m.get("excluded_reason")) for m in combined.get("members", [])
+                        if m.get("excluded_reason")}))
+        return combined
 
     def _calibration_unavailable(self, reason: str, *, persist: bool) -> None:
         """Early-return helper for compute_hmm_risk_on_probability: returns None
@@ -599,6 +743,7 @@ class MacroEngine:
         *,
         persist: bool,
         partial_dropped: bool = False,
+        ensemble_inputs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Swaps the raw P(bull) for the calibrated measure (flag-on path only).
 
@@ -664,6 +809,14 @@ class MacroEngine:
                     "fit_id": detector.fit_id(),
                     "as_of": pd.Timestamp(features.index[-1]).date().isoformat(),
                 }
+            elif ensemble_inputs is not None:
+                # The calibrated reading is the mean over the fit ensemble
+                # (HMM_ENSEMBLE_SEEDS x HMM_ENSEMBLE_WINDOW_DAYS); ``detector``
+                # stays the raw single fit, unchanged.
+                calibration = self._ensemble_calibration(ensemble_inputs, persist=persist)
+                calibration["fit_id"] = detector.fit_id()
+                calibration["credit_input"] = _credit_input
+                calibration["credit_input_configured"] = _credit_configured
             else:
                 calibration = detector.calibrated_regime(
                     features,

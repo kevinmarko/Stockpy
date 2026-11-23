@@ -2001,6 +2001,26 @@ class Settings(BaseSettings):
             "See docs/regime_model_tuning_guide.md."
         ),
     )
+    HMM_ENSEMBLE_SEEDS: list[int] = Field(
+        default_factory=lambda: [42, 1, 2],
+        description=(
+            "Random seeds of the HMM fit ensemble behind the calibrated risk-on (HMM_REGIME_CALIBRATION_ENABLED). "
+            "One fit per (seed, window in HMM_ENSEMBLE_WINDOW_DAYS); the calibrated risk-on is the mean over the "
+            "fits whose reading is usable, and needs a majority of them (fewer = no reading). One fit's risk-on "
+            "moved by a median 0.33 across seeds/windows on the same day (2026-11-23 study). "
+            "[42] with HMM_ENSEMBLE_WINDOW_DAYS=[504] is the single fit used before 2026-11-23. "
+            "See docs/regime_model_tuning_guide.md."
+        ),
+    )
+    HMM_ENSEMBLE_WINDOW_DAYS: list[int] = Field(
+        default_factory=lambda: [504, 730],
+        description=(
+            "Training windows (calendar days of SPY/macro history up to the reading) of the HMM fit ensemble; "
+            "see HMM_ENSEMBLE_SEEDS. Each must be >= 200. A window longer than the pipeline's SPY bars "
+            "(BARS_BACKFILL_DAYS) is topped up from the HistoricalStore; without that history its fits are "
+            "excluded from the mean rather than fitted on less data."
+        ),
+    )
     HMM_INFLATION_FEATURE_ENABLED: bool = Field(
         default=False,
         description="Whether to include 10-Year Breakeven Inflation Rate (T10YIE) in the HMM feature matrix. Default OFF (operator, 2026-11-21, an exception to features-ship-on): the paper-rules re-run with this input on scored every HMM variant lower and none beat no regime input (docs/signals/regime_multiplier.md).",
@@ -5414,6 +5434,20 @@ class Settings(BaseSettings):
             "today's exact behavior: no EDGAR call, no new columns, SNEQR stays inert."
         ),
     )
+
+    @field_validator("HMM_ENSEMBLE_SEEDS", "HMM_ENSEMBLE_WINDOW_DAYS")
+    @classmethod
+    def _validate_hmm_ensemble(cls, value: list[int], info: ValidationInfo) -> list[int]:
+        """Non-empty, no duplicates, seeds >= 0, windows >= 200 calendar days."""
+        vals = [int(v) for v in value]
+        if not vals:
+            raise ValueError(f"{info.field_name} must not be empty")
+        if len(set(vals)) != len(vals):
+            raise ValueError(f"{info.field_name} must not repeat a value: {vals}")
+        floor = 200 if info.field_name == "HMM_ENSEMBLE_WINDOW_DAYS" else 0
+        if any(v < floor for v in vals):
+            raise ValueError(f"{info.field_name} values must be >= {floor}: {vals}")
+        return vals
 
     @field_validator("OUTPUT_DIR")
     @classmethod

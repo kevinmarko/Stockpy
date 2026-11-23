@@ -603,6 +603,9 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "HMM_RISK_OFF_AGREEMENT_THRESHOLD",
     "HMM_CREDIT_SPREAD_FEATURE_ENABLED",
     "HMM_CREDIT_SPREAD_SERIES",
+    # HMM fit ensemble (regime/hmm_regime.py::combine_calibrated): list[int] each.
+    "HMM_ENSEMBLE_SEEDS",
+    "HMM_ENSEMBLE_WINDOW_DAYS",
     "HMM_INFLATION_FEATURE_ENABLED",
     "HMM_VOL_TERM_SPREAD_FEATURE_ENABLED",
     "HMM_STANDARDIZE_FEATURES_ENABLED",
@@ -903,6 +906,9 @@ _JSON_KEYS: frozenset[str] = frozenset(
         # Multi-horizon forecast backfill list
         "FORECAST_BACKFILL_HORIZONS",
         "DUAL_MOMENTUM_RISKY_ASSETS",
+        # HMM fit ensemble (list[int] each)
+        "HMM_ENSEMBLE_SEEDS",
+        "HMM_ENSEMBLE_WINDOW_DAYS",
         # Per-regime signal weight overrides (dict[str, dict[str, float]])
         "REGIME_SIGNAL_WEIGHTS",
         # Forecast Backfill live meta-labeler bridge (ml/forecast_backfill_registry_bridge.py)

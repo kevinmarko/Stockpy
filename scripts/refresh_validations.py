@@ -3155,8 +3155,9 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
     from validation.pit_hmm_regime import (
         DEFAULT_CALIBRATION_GRID,
         PitHmmConfig,
-        build_pit_hmm_series,
+        build_pit_hmm_ensemble_series,
         credit_input_id,
+        ensemble_id_for,
         load_macro_from_store,
     )
 
@@ -3192,15 +3193,19 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
     # transition floor applies to every cell, so the replay runs at the
     # shipped floor too (recorded as the cell's "F"), and on the shipped credit
     # input (recorded as "C": the FRED series, or "none" when the feature is
-    # off).
+    # off), averaged over the shipped fit ensemble (recorded as "E",
+    # regime.hmm_regime.ensemble_id).
     _fields = _Settings.model_fields
     shipped_floor = float(_fields["HMM_CALIBRATION_TRANSITION_FLOOR"].default)
     config = PitHmmConfig.from_settings(
         transition_floor=shipped_floor,
         credit_spread_feature=bool(_fields["HMM_CREDIT_SPREAD_FEATURE_ENABLED"].default),
         credit_spread_series=str(_fields["HMM_CREDIT_SPREAD_SERIES"].default),
+        ensemble_seeds=tuple(int(x) for x in _fields["HMM_ENSEMBLE_SEEDS"].default_factory()),
+        ensemble_window_days=tuple(int(x) for x in _fields["HMM_ENSEMBLE_WINDOW_DAYS"].default_factory()),
     )
     shipped_credit = credit_input_id(config.credit_spread_feature, config.credit_spread_series)
+    shipped_ensemble = ensemble_id_for(config)
     macro = load_macro_from_store(config)
     spy = closes["SPY"].dropna()
     shipped_cell = (float(_fields["HMM_CALIBRATION_TEMPERATURE"].default),
@@ -3213,7 +3218,7 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
             "for it before V1 can stand for the shipped flag."
         )
     cells = tuple(dict.fromkeys(tuple(DEFAULT_CALIBRATION_GRID) + (shipped_cell,)))
-    pit = build_pit_hmm_series(spy, macro, cells=cells, config=config, cache=cache)
+    pit = build_pit_hmm_ensemble_series(spy, macro, cells=cells, config=config, cache=cache)
     calibration = prr.select_calibration_cell(pit, spy, DEFAULT_CALIBRATION_GRID)
     resolved = prr.resolve_calibration_cell(calibration, shipped_cell)
     cell = resolved["cell"]
@@ -3258,8 +3263,9 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
             continue
         row: Dict[str, Any] = {}
         try:
-            pit_lag = build_pit_hmm_series(spy, macro, cells=(), config=_dc_replace(config, macro_lag_sessions=lag),
-                                           cache=cache)
+            # Raw readings only: the primary fit, as live keeps one raw detector.
+            pit_lag = build_pit_hmm_ensemble_series(
+                spy, macro, cells=(), config=_dc_replace(config, macro_lag_sessions=lag), cache=cache)
             for key in ("V0", "N"):
                 spec = prr.VARIANTS[key]
                 sim = prr.simulate_paper_rules(market, _regime(spec, pit_lag, lag), spec, **sim_kwargs)
@@ -3285,7 +3291,7 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
                                "deflated and its deployable flag is NOT authoritative. Cite "
                                "paper_rules_family's PBO/DSR and selection_and_dsr below."),
             "calibration_cell": ({"T": cell[0], "k": cell[1], "w": 0.5, "F": config.transition_floor,
-                                  "C": shipped_credit}
+                                  "C": shipped_credit, "E": shipped_ensemble}
                                  if spec.regime == "calibrated" else None),
             "calibration_test": calibration_test if spec.regime == "calibrated" else None,
             "headline": {

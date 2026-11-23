@@ -386,3 +386,86 @@ class TestCreditSeries:
                     config=_config(credit_spread_feature=True, credit_spread_series="BAMLH0A0HYM2"))
         assert baa.loc[:early, "status"].eq("ok").any()
         assert not hy.loc[:early, "status"].eq("ok").any()
+
+
+class TestEnsemble:
+    """build_pit_hmm_ensemble_series: production's fit ensemble in the replay."""
+
+    def test_members_put_the_primary_first_and_default_to_one_fit(self):
+        assert pit.ensemble_members(_config()) == [(42, 200)]
+        cfg = _config(ensemble_seeds=(1, 42), ensemble_window_days=(200, 150))
+        assert pit.ensemble_members(cfg) == [(42, 200), (1, 200), (1, 150), (42, 150)]
+        assert pit.ensemble_id_for(cfg) == "s1,42|w150,200"
+        assert pit.ensemble_id_for(_config()) == "s42|w200"
+
+    def test_one_member_is_the_single_fit_series(self):
+        spy, macro = _data()
+        single = _build(spy, macro, start=spy.index[200])
+        ens = pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=_config(), cache=False,
+                                                start=spy.index[200])
+        for t_, k_ in CELLS:
+            used = ens[pit.cal_column(t_, k_, "members_used")]
+            ok = (single["status"] == "ok") & ~single[pit.cal_column(t_, k_, "ambiguous")].astype(bool) \
+                & single[pit.cal_column(t_, k_, "risk_on")].notna()
+            assert (used[ok] == 1).all()
+            pd.testing.assert_series_equal(
+                ens.loc[ok, pit.cal_column(t_, k_, "risk_on")], single.loc[ok, pit.cal_column(t_, k_, "risk_on")],
+                check_exact=False, rtol=0, atol=1e-12, check_dtype=False)
+            assert ens.loc[~ok, pit.cal_column(t_, k_, "risk_on")].isna().all()
+        pd.testing.assert_series_equal(ens["raw_risk_on"], single["raw_risk_on"])
+
+    def test_members_have_their_own_cache_entries(self, tmp_path):
+        spy, macro = _data()
+        cfg = _config(ensemble_seeds=(42, 7), ensemble_window_days=(200,))
+        pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=cfg, cache=True, cache_dir=tmp_path,
+                                          start=spy.index[200])
+        assert len(list(tmp_path.glob("*.parquet"))) == 2
+        # The primary member's entry is the single fit's entry: reused, not rebuilt.
+        with patch.object(pit, "_write_cache") as wc:
+            _build(spy, macro, cache=True, cache_dir=tmp_path, start=spy.index[200])
+            wc.assert_not_called()
+
+    def test_combined_cell_is_combine_calibrated_of_the_members(self):
+        from regime.hmm_regime import combine_calibrated
+
+        spy, macro = _data()
+        start = spy.index[200]
+        cfg = _config(ensemble_seeds=(42, 7, 9), ensemble_window_days=(200,))
+        ens = pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=cfg, cache=False, start=start)
+        frames = [_build(spy, macro, config=_config(random_state=s), start=start) for s in (42, 7, 9)]
+        t_, k_ = CELLS[1]
+        for d in ens.index[::7]:
+            readings = []
+            for s, f in zip((42, 7, 9), frames):
+                r = f.loc[d]
+                if r["status"] != "ok":
+                    readings.append({"seed": s, "window_days": 200, "calibration": None, "excluded_reason": r["status"]})
+                    continue
+                ro = r[pit.cal_column(t_, k_, "risk_on")]
+                readings.append({"seed": s, "window_days": 200, "excluded_reason": None, "calibration": {
+                    "calibrated_risk_on_probability": None if pd.isna(ro) else float(ro),
+                    "p_bull": r[pit.cal_column(t_, k_, "p_bull")], "p_sideways": r[pit.cal_column(t_, k_, "p_sideways")],
+                    "p_bear": r[pit.cal_column(t_, k_, "p_bear")],
+                    "labels_ambiguous": bool(r[pit.cal_column(t_, k_, "ambiguous")]),
+                    "regime_state_label": r[pit.cal_column(t_, k_, "label")], "sideways_weight": 0.5,
+                    "as_of": r["features_as_of"]}})
+            want = combine_calibrated(readings)["calibrated_risk_on_probability"]
+            got = ens.loc[d, pit.cal_column(t_, k_, "risk_on")]
+            if want is None:
+                assert pd.isna(got)
+            else:
+                assert got == pytest.approx(want, abs=1e-12)
+
+    def test_mutating_after_t_leaves_ensemble_readings_up_to_t_bit_identical(self):
+        spy, macro = _data()
+        start, t = spy.index[190], spy.index[220]
+        cfg = _config(ensemble_seeds=(42, 7), ensemble_window_days=(150, 200))
+        base = pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=cfg, cache=False, start=start)
+        spy2 = spy.copy()
+        after = spy2.index > t
+        spy2[after] = spy2[after] * np.linspace(0.5, 1.7, after.sum())
+        vix2 = macro["VIXCLS"].copy()
+        vix2[vix2.index > t] = 80.0
+        mutated = pit.build_pit_hmm_ensemble_series(spy2, {"VIXCLS": vix2, "T10Y2Y": macro["T10Y2Y"]}, cells=CELLS,
+                                                    config=cfg, cache=False, start=start)
+        pd.testing.assert_frame_equal(base.loc[:t], mutated.loc[:t], check_exact=True)

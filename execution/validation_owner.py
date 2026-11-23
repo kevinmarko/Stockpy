@@ -227,9 +227,23 @@ def _load_paper_rules_diagnostics(
     return side, None
 
 
+def _live_ensemble_id(settings_obj: Any) -> Optional[str]:
+    """Live ``HMM_ENSEMBLE_SEEDS`` x ``HMM_ENSEMBLE_WINDOW_DAYS`` as an
+    ensemble id, or None when either is missing, empty or not all integers."""
+    parts = []
+    for prefix, setting in (("s", "HMM_ENSEMBLE_SEEDS"), ("w", "HMM_ENSEMBLE_WINDOW_DAYS")):
+        values = getattr(settings_obj, setting, None)
+        if not isinstance(values, (list, tuple)) or not values or not all(
+            isinstance(v, int) and not isinstance(v, bool) for v in values
+        ):
+            return None
+        parts.append(prefix + ",".join(str(v) for v in sorted(values)))
+    return "|".join(parts)
+
+
 def _calibration_mismatch(variant_diag: Mapping[str, Any], settings_obj: Any) -> Optional[str]:
-    """A calibrated variant was validated at one (T, k, w, F, C) cell; the live
-    temperature / smoothing / sideways weight / transition floor / credit input
+    """A calibrated variant was validated at one (T, k, w, F, C, E) cell; the live
+    temperature / smoothing / sideways weight / transition floor / credit input / fit ensemble
     must be that cell. A cell without ``F`` predates the transition floor, so it was run at
     floor 0.0 and is compared as such (never skipped: a live floor > 0 against
     an old run is unvalidated)."""
@@ -268,6 +282,16 @@ def _calibration_mismatch(variant_diag: Mapping[str, Any], settings_obj: Any) ->
     credit_live = credit_series if credit_flag else "none"
     if credit_live != credit_validated:
         diffs.append(f"HMM credit input={credit_live} (validated C={credit_validated})")
+    # Fit ensemble ("E"): regime.hmm_regime.ensemble_id's rule ("s<sorted
+    # seeds>|w<sorted windows>"), re-stated here to stay free of hmmlearn
+    # (tests pin the two together). A cell without "E" predates the ensemble
+    # and was run on the single fit, seed 42 over 504 days.
+    ensemble_validated = cell.get("E", "s42|w504")
+    ensemble_live = _live_ensemble_id(settings_obj)
+    if not isinstance(ensemble_validated, str) or ensemble_live is None:
+        return "calibration cell E or live HMM ensemble unreadable"
+    if ensemble_live != ensemble_validated:
+        diffs.append(f"HMM ensemble={ensemble_live} (validated E={ensemble_validated})")
     if diffs:
         return "live calibration differs from the validated cell: " + ", ".join(diffs) + " (unvalidated)"
     return None

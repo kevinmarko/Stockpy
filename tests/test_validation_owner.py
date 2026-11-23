@@ -25,8 +25,8 @@ TODAY = date(2026, 11, 21)
 
 
 def _shipped_cell():
-    """The calibration cell the shipped field defaults validate at (T, k, w, F, C)."""
-    from regime.hmm_regime import credit_input_id
+    """The calibration cell the shipped field defaults validate at (T, k, w, F, C, E)."""
+    from regime.hmm_regime import credit_input_id, ensemble_id
     from settings import Settings
     f = Settings.model_fields
     return {"T": float(f["HMM_CALIBRATION_TEMPERATURE"].default),
@@ -34,7 +34,9 @@ def _shipped_cell():
             "w": float(f["HMM_SIDEWAYS_RISK_WEIGHT"].default),
             "F": float(f["HMM_CALIBRATION_TRANSITION_FLOOR"].default),
             "C": credit_input_id(f["HMM_CREDIT_SPREAD_FEATURE_ENABLED"].default,
-                                 f["HMM_CREDIT_SPREAD_SERIES"].default)}
+                                 f["HMM_CREDIT_SPREAD_SERIES"].default),
+            "E": ensemble_id(f["HMM_ENSEMBLE_SEEDS"].default_factory(),
+                             f["HMM_ENSEMBLE_WINDOW_DAYS"].default_factory())}
 
 
 def _settings(**over):
@@ -53,6 +55,8 @@ def _settings(**over):
         HMM_CALIBRATION_TRANSITION_FLOOR=_shipped_cell()["F"],
         HMM_CREDIT_SPREAD_FEATURE_ENABLED=True,
         HMM_CREDIT_SPREAD_SERIES="BAA10Y",
+        HMM_ENSEMBLE_SEEDS=[42, 1, 2],
+        HMM_ENSEMBLE_WINDOW_DAYS=[504, 730],
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -406,7 +410,10 @@ def _shipped_defaults():
             "HMM_CALIBRATION_TEMPERATURE", "HMM_CALIBRATION_SMOOTHING_SESSIONS",
             "HMM_SIDEWAYS_RISK_WEIGHT", "HMM_CALIBRATION_TRANSITION_FLOOR",
             "HMM_CREDIT_SPREAD_FEATURE_ENABLED", "HMM_CREDIT_SPREAD_SERIES")
-    return SimpleNamespace(**{k: fields[k].default for k in keys})
+    out = SimpleNamespace(**{k: fields[k].default for k in keys})
+    out.HMM_ENSEMBLE_SEEDS = fields["HMM_ENSEMBLE_SEEDS"].default_factory()
+    out.HMM_ENSEMBLE_WINDOW_DAYS = fields["HMM_ENSEMBLE_WINDOW_DAYS"].default_factory()
+    return out
 
 
 class TestShippedDefaultsHaveAnOwner:
@@ -748,3 +755,43 @@ class TestWriterReaderContract:
         diag, err = vo._load_paper_rules_diagnostics(summary, tmp_path)
         assert err is None, err
         assert "V3X" in diag["variants"]
+
+
+class TestEnsembleCell:
+    """The calibration cell's "E" (fit ensemble, 2026-11-23)."""
+
+    def _verdict(self, tmp_path, cell_over, **settings_over):
+        cell = dict(_shipped_cell())
+        cell.update(cell_over)
+        for k in [k for k, v in cell_over.items() if v is _DROP]:
+            del cell[k]
+        diag = {"calibration_cell": cell}
+        return vo._calibration_mismatch(diag, _settings(**settings_over))
+
+    def test_inline_rule_matches_ensemble_id(self):
+        from regime.hmm_regime import ensemble_id
+        for seeds, wins in (([42, 1, 2], [504, 730]), ([42], [504]), ([7, 3], [900, 400])):
+            assert vo._live_ensemble_id(SimpleNamespace(HMM_ENSEMBLE_SEEDS=seeds,
+                                                         HMM_ENSEMBLE_WINDOW_DAYS=wins)) == ensemble_id(seeds, wins)
+
+    def test_matching_ensemble_passes(self, tmp_path):
+        assert self._verdict(tmp_path, {}) is None
+
+    def test_ensemble_mismatch_is_unvalidated(self, tmp_path):
+        reason = self._verdict(tmp_path, {"E": "s42|w504"})
+        assert "HMM ensemble=s1,2,42|w504,730 (validated E=s42|w504)" in reason
+
+    def test_missing_e_counts_as_the_legacy_single_fit(self, tmp_path):
+        assert "validated E=s42|w504" in self._verdict(tmp_path, {"E": _DROP})
+        assert self._verdict(tmp_path, {"E": _DROP}, HMM_ENSEMBLE_SEEDS=[42], HMM_ENSEMBLE_WINDOW_DAYS=[504]) is None
+
+    @pytest.mark.parametrize("over", [{"HMM_ENSEMBLE_SEEDS": []}, {"HMM_ENSEMBLE_WINDOW_DAYS": None},
+                                      {"HMM_ENSEMBLE_SEEDS": ["42"]}])
+    def test_unreadable_live_ensemble_fails_closed(self, tmp_path, over):
+        assert "unreadable" in self._verdict(tmp_path, {}, **over)
+
+    def test_unreadable_cell_e_fails_closed(self, tmp_path):
+        assert "unreadable" in self._verdict(tmp_path, {"E": 7})
+
+
+_DROP = object()
