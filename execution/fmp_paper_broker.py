@@ -425,6 +425,35 @@ class FMPPaperBroker(BrokerBase):
             
         return result
 
+    async def get_live_quote_price(self, symbol: str) -> Optional[float]:
+        """The current FMP quote this broker would fill a ``symbol`` order at,
+        or None when it cannot give one (empty/invalid quote, non-positive or
+        non-finite price, or older than ``PAPER_FILL_MAX_QUOTE_AGE_SECONDS``).
+
+        Same ``fmp_client.quote`` call and the same validity/freshness rules as
+        ``submit_order`` (no new vendor path, and no yfinance fallback: a caller
+        sizing an order needs the price the fill will use). Never raises.
+        """
+        try:
+            resp = await asyncio.to_thread(fmp_client.quote, symbol)
+            if not resp or not isinstance(resp, list):
+                return None
+            quote_data = resp[0]
+            price = float(quote_data.get("price", 0.0))
+            if not (math.isfinite(price) and price > 0):
+                return None
+            max_age = float(getattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900) or 0)
+            if max_age > 0:
+                from data.market_data import parse_fmp_quote_timestamp
+
+                quote_dt, _reason = parse_fmp_quote_timestamp(quote_data.get("timestamp"))
+                if quote_dt is None or time.time() - quote_dt.timestamp() > max_age:
+                    return None
+            return price
+        except Exception as exc:  # noqa: BLE001 - fail closed: no quote, no sizing
+            logger.warning(f"FMPPaperBroker: live quote for {symbol} unavailable: {exc}")
+            return None
+
     def _reduces_existing_position(self, intent: OrderIntent) -> bool:
         """True only when ``intent`` shrinks an existing paper position.
 

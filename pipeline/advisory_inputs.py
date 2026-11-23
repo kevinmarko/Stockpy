@@ -949,25 +949,36 @@ def build_scoring_edge_ratio_map(
     live queue score the same value. Reads the closed-trades table through
     ``sizing.kelly.cached_closed_trades`` -- inside ``sizing_cycle_cache()``
     that is the same single read Kelly sizing already made this cycle, not
-    one per symbol. Math, lookahead rule and NaN cases:
+    one per symbol.
+
+    Model trades only: the ledger is passed through
+    ``execution.model_trade_policy.filter_model_trades(closed,
+    strategy_col="strategy")`` (allowlisted ``settings.MODEL_TRADE_STRATEGIES``,
+    no option contracts, operator-excluded trades dropped; no date cut), so a
+    manual MCP trade or a non-model strategy never moves a symbol's score.
+    Math, lookahead rule, unmeasurable-trade skips, shrinkage and NaN cases:
     ``evaluation_engine.scoring_edge_ratios``; thresholds:
     ``settings.EDGE_RATIO_SCORING_MIN_TRADES`` /
-    ``EDGE_RATIO_SCORING_LOOKBACK_TRADES``. Any failure -> ``{}`` (every
-    symbol unmeasured, NaN), never a raise.
+    ``EDGE_RATIO_SCORING_LOOKBACK_TRADES`` / ``EDGE_RATIO_SCORING_PRIOR_TRADES``
+    / ``EDGE_RATIO_SCALE_TOLERANCE``. Any failure -> ``{}`` (every symbol
+    unmeasured, NaN), never a raise.
     """
     if store is None or not bars_dict:
         return {}
     try:
         from evaluation_engine import scoring_edge_ratios
+        from execution.model_trade_policy import filter_model_trades
         from settings import settings as _settings
         from sizing.kelly import cached_closed_trades
 
-        closed = cached_closed_trades(store)
+        closed = filter_model_trades(cached_closed_trades(store), strategy_col="strategy")
         return scoring_edge_ratios(
             closed,
             bars_dict,
-            min_trades=int(getattr(_settings, "EDGE_RATIO_SCORING_MIN_TRADES", 3)),
+            min_trades=int(getattr(_settings, "EDGE_RATIO_SCORING_MIN_TRADES", 10)),
             lookback_trades=int(getattr(_settings, "EDGE_RATIO_SCORING_LOOKBACK_TRADES", 20)),
+            prior_trades=int(getattr(_settings, "EDGE_RATIO_SCORING_PRIOR_TRADES", 10)),
+            scale_tolerance=float(getattr(_settings, "EDGE_RATIO_SCALE_TOLERANCE", 0.02)),
         )
     except Exception as exc:  # noqa: BLE001 - unmeasured Edge Ratio, never a crash
         logger.debug("Scoring Edge Ratio map unavailable: %s", exc)

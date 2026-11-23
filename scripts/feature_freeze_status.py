@@ -55,17 +55,10 @@ PIPELINE_STRATEGY_ID = "main_pipeline"  # == main_orchestrator.PIPELINE_STRATEGY
 FREEZE_MIN_TRADES = 30
 FREEZE_TARGET_TRADES = 50
 
-# Pipeline-tagged trades the operator ruled out of the freeze count, keyed by
-# (paper_closed_trades.trade_id, symbol, entry_ts in UTC ISO) -- symbol and
-# entry time guard against a reused id in another DB (a fresh test DB seeds
-# SPY rows with low ids too). Each needs a dated reason; they stay in the
-# ledger and are reported as excluded, never silently dropped.
-EXCLUDED_TRADES: Dict[tuple, str] = {
-    (2, "SPY", "2026-09-30T14:34:25.398092+00:00"): (
-        "2026-10-11 operator: SPY was only fetched as the benchmark and leaked into "
-        "the daemon universe (docs/known_issues/daemon_benchmark_spy_leak.md)"
-    ),
-}
+# Pipeline-tagged trades the operator ruled out of the freeze count. The one
+# table lives in execution/model_trade_policy.py so Kelly, the scoring Edge
+# Ratio and the ML features exclude exactly the same trades.
+from execution.model_trade_policy import EXCLUDED_TRADES  # noqa: E402
 
 _ET = ZoneInfo("America/New_York")
 _STALE_MARK_DAYS = 4  # shown, never hidden: an older mark is flagged in the text output
