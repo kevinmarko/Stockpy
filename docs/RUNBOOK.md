@@ -2072,6 +2072,26 @@ risk-gate checks: `notional_cap_unset`, which the queue builder adds to every
 live intent when no per-order cap is set, appears only in
 `not_placeable_reasons`.
 
+**Burn-in rehearsal** (operator, 2026-11-23). In `review` mode only (settings
+AND queue), when every order was blocked by the daemon's `hmm_regime` check and
+nothing else (`gate_blocked_checks` is only `hmm_regime`), the gate runs the
+cycle anyway: `gate` / `begin` print `"rehearsal": true` and `cycle.json`
+records it. The Risk Manager's preflight waives only that regime block (and its
+own regime vetoes) into each verdict's `rehearsal_waived`; every other veto
+still applies and sizes are real. Surviving orders are `rehearsal_selected`
+with `passed: false` and `placeable: false`; the Scout and Analyst cover them
+and the Trader only previews them (`review_equity_order`). **Nothing is ever
+placed**: the order guard denies a review cycle and any verdict that is not
+`passed`. The push reads "Rehearsal: N previewed (blocked by the regime gate),
+M vetoed". At most one completed and two started rehearsals per UTC day; after
+that the gate skips with `rehearsal_done_today` or
+`rehearsal_attempts_exhausted` (normal, no push). Rehearsal days count toward
+the burn-in; the daily review says how many (see "Phase 5 burn-in" below). The
+paper pipeline and the daemon's risk gate are unchanged. To check: `python -m
+execution.agentic_cycle gate` during market hours shows `run: true, rehearsal:
+true`; the run's `preflight.json` has `rehearsal: true` and every verdict
+`passed: false`; the placed ledger gets no new rows.
+
 **When a cycle fails** you get one high-priority push ("Agentic cycle
 stopped"). Details: `$OUTPUT_DIR/agentic/<run_id>/cycle.json` (each stage's
 status and the reason) and `$OUTPUT_DIR/agentic/cycles.jsonl` (one line per
@@ -2159,7 +2179,10 @@ for n in rh-agentic-cycle rh-agentic-review; do sed "s|/Users/kevinlee/Desktop/S
      of its rules.
 3. **READY** means every criterion holds:
    - all safety invariants pass;
-   - 10 days with a completed review cycle;
+   - 10 days with a completed review cycle (burn-in rehearsals count; the push
+     title says how many, e.g. "Burn-in day 4/10 (3 rehearsal)", and
+     `review.json`'s `burnin.disclosures` notes that no order passed the live
+     regime gate on those days, so weigh them before going live);
    - no failed cycle in the last 3 cycle days;
    - reconciliation clean;
    - a positive cap set;
