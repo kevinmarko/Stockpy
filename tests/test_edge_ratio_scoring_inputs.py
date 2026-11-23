@@ -28,7 +28,9 @@ from evaluation_engine import EvaluationEngine, scoring_edge_ratios
 def _bars(n: int = 80, seed: int = 3, end: str = "2026-11-13") -> pd.DataFrame:
     rng = np.random.RandomState(seed)
     idx = pd.date_range(end=pd.Timestamp(end), periods=n, freq="B")
-    close = 100.0 + np.cumsum(rng.normal(0.0, 1.0, n))
+    # Gentle walk around 100 so the fixed test fills below lie inside their
+    # entry bars (fills outside their entry bar are skipped since 2026-11-23).
+    close = 100.0 + np.cumsum(rng.normal(0.0, 0.15, n))
     return pd.DataFrame({
         "Open": close, "High": close + rng.uniform(0.2, 1.5, n),
         "Low": close - rng.uniform(0.2, 1.5, n), "Close": close,
@@ -82,8 +84,13 @@ def test_fewer_trades_than_the_minimum_is_absent_never_zero():
 
 def test_short_trades_use_the_short_excursion():
     bars = _bars()
-    # Entries inside each hold's High/Low range, so both excursions are > 0.
-    rows = [(s, "short", e, px, x) for (s, _side, e, _px, x), px in zip(_THREE, (97.0, 88.0, 88.0))]
+    # Entries at each entry bar's mid-range (inside the hold's High/Low), so
+    # both excursions are > 0 and the fill fits its entry bar.
+    def _mid(day):
+        bar = bars.loc[pd.Timestamp(day):].iloc[0]  # first bar of the hold
+        return float(bar["Low"] + bar["High"]) / 2.0
+    rows = [(s, "short", e, _mid(e) + off, x)
+            for (s, _side, e, _px, x), off in zip(_THREE, (0.3, -0.2, 0.1))]
     trades = _trades(rows)
     out = scoring_edge_ratios(trades, {"AAA": bars}, min_trades=3, lookback_trades=20)
     assert out["AAA"] == pytest.approx(_oracle(bars, trades), rel=1e-12)
@@ -247,13 +254,20 @@ def test_advisory_scoring_edge_ratio_reads_the_map():
 
 def _seed(store, symbol: str, bars: pd.DataFrame, favourable: bool) -> None:
     """Three closed long trades: entered just above the window's low
-    (favourable: big MFE, tiny MAE) or just below its high (the reverse)."""
+    (favourable: big MFE, tiny MAE) or just below its high (the reverse).
+    Each entry is on the bar that holds that extreme, so the fill lies inside
+    its own entry bar (fills outside it are skipped since 2026-11-23)."""
     idx = bars.index
     for k in range(3):
         lo, hi = 200 + 20 * k, 200 + 20 * k + 10
-        window = bars.iloc[lo:hi + 1]
-        px = float(window["Low"].min()) * 1.002 if favourable else float(window["High"].max()) * 0.998
-        tid = store.record_trade(symbol, "long", idx[lo].to_pydatetime(), px, 1.0, strategy="main_pipeline")
+        head = bars.iloc[lo:hi - 2]  # leave a few bars of hold after entry
+        if favourable:
+            j = lo + int(np.argmin(head["Low"].to_numpy()))
+            px = float(bars["Low"].iloc[j]) * 1.002
+        else:
+            j = lo + int(np.argmax(head["High"].to_numpy()))
+            px = float(bars["High"].iloc[j]) * 0.998
+        tid = store.record_trade(symbol, "long", idx[j].to_pydatetime(), px, 1.0, strategy="main_pipeline")
         store.close_trade(tid, idx[hi].to_pydatetime(), px)
 
 
@@ -325,3 +339,82 @@ def test_meta_labeler_feature_whitelist_still_carries_edge_ratio():
 
     assert "edge_ratio" in LIVE_ROW_FEATURE_WHITELIST
 
+
+
+# ---------------------------------------------------------------------------
+# Split/adjustment guard (2026-11-23): raw fills vs split-adjusted bars
+# ---------------------------------------------------------------------------
+
+def _split_adjusted(bars: pd.DataFrame, split_day: str, ratio: float) -> pd.DataFrame:
+    """What the vendor serves after a ratio:1 split on ``split_day``: every
+    bar BEFORE it divided by ``ratio`` (the ledger's raw fills are not)."""
+    out = bars.copy()
+    pre = out.index < pd.Timestamp(split_day)
+    for col in ("Open", "High", "Low", "Close"):
+        out.loc[pre, col] = out.loc[pre, col] / ratio
+    return out
+
+
+def _mid_fill_trades(bars: pd.DataFrame, rows) -> pd.DataFrame:
+    """Long trades filled at their entry bar's mid-range (rows: entry, exit)."""
+    out = []
+    for e, x in rows:
+        bar = bars.loc[pd.Timestamp(e):].iloc[0]
+        out.append(("AAA", "long", e, float(bar["Low"] + bar["High"]) / 2.0, x))
+    return _trades(out)
+
+
+_POST_SPLIT = [("2026-10-20", "2026-10-28"), ("2026-10-29", "2026-11-06")]
+
+
+def test_four_for_one_split_after_entry_does_not_fake_a_75pct_mae():
+    bars = _bars()
+    held = _trades(_THREE)  # the last one is held across the 10-15 split
+    post = _mid_fill_trades(bars, _POST_SPLIT)  # entered after it
+    trades = pd.concat([held, post], ignore_index=True)
+    adjusted = _split_adjusted(bars, "2026-10-15", 4.0)
+    skipped: dict = {}
+    out = scoring_edge_ratios(trades, {"AAA": adjusted}, min_trades=2, lookback_trades=20,
+                              skipped=skipped)
+    # Every pre-split raw fill (~100) faces ~25 adjusted bars: all three are
+    # skipped, including the one held across the split, instead of scoring a
+    # fabricated ~0.75 MAE. The ratio is the post-split trades' alone.
+    assert skipped == {"AAA": 3}
+    only_post = scoring_edge_ratios(post, {"AAA": adjusted}, min_trades=2, lookback_trades=20)
+    assert out["AAA"] == pytest.approx(only_post["AAA"], rel=1e-12)
+    # With the minimum at 3 the symbol is unmeasured (absent), never a guess.
+    assert "AAA" not in scoring_edge_ratios(trades, {"AAA": adjusted}, min_trades=3,
+                                            lookback_trades=20)
+
+
+def test_split_after_every_entry_is_skipped_not_measured():
+    bars = _bars()
+    trades = _trades(_THREE)
+    adjusted = _split_adjusted(bars, "2026-11-01", 4.0)  # after all three exits too
+    skipped: dict = {}
+    assert scoring_edge_ratios(trades, {"AAA": adjusted}, min_trades=1, lookback_trades=20,
+                               skipped=skipped) == {}
+    assert skipped == {"AAA": 3}
+
+
+def test_per_trade_path_leaves_a_split_trade_nan():
+    bars = _split_adjusted(_bars(), "2026-10-15", 4.0)
+    ee = EvaluationEngine()
+    res = ee.calculate_edge_ratio(bars, 99.5, pd.Timestamp("2026-10-10"), pd.Timestamp("2026-10-20"),
+                                  side="long")
+    assert math.isnan(res["MAE"]) and math.isnan(res["MFE"]) and math.isnan(res["Edge Ratio"])
+
+
+def test_small_dividend_adjustment_is_still_measured():
+    """A ~1% dividend adjustment keeps the fill within tolerance of its bar:
+    the trades are still measured (not skipped). The ratio itself moves --
+    that drift is the adjusted-bar limitation the 2% tolerance accepts."""
+    bars = _bars()
+    trades = _mid_fill_trades(bars, [(e, x) for _s, _side, e, _px, x in _THREE])
+    base = scoring_edge_ratios(trades, {"AAA": bars}, min_trades=3, lookback_trades=20)
+    adjusted = _split_adjusted(bars, "2026-11-01", 1.01)
+    skipped: dict = {}
+    out = scoring_edge_ratios(trades, {"AAA": adjusted}, min_trades=3, lookback_trades=20,
+                              skipped=skipped)
+    assert math.isfinite(base["AAA"]) and math.isfinite(out["AAA"])
+    assert skipped == {}
