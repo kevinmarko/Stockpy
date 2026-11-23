@@ -167,9 +167,9 @@ class TestPopulateLivePaperFeaturesDataDriven:
 
     def _paper_closed_trades_fixture(self) -> pd.DataFrame:
         return pd.DataFrame([
-            {"symbol": "AAPL", "exit_ts": pd.Timestamp("2023-04-27"), "realized_pnl": 150.0},
-            {"symbol": "AAPL", "exit_ts": pd.Timestamp("2023-04-28"), "realized_pnl": -50.0},
-            {"symbol": "MSFT", "exit_ts": pd.Timestamp("2023-04-21"), "realized_pnl": 40.0},
+            {"symbol": "AAPL", "exit_ts": pd.Timestamp("2023-04-27"), "qty": 10.0, "entry_price": 100.0, "realized_pnl": 150.0},
+            {"symbol": "AAPL", "exit_ts": pd.Timestamp("2023-04-28"), "qty": 10.0, "entry_price": 100.0, "realized_pnl": -50.0},
+            {"symbol": "MSFT", "exit_ts": pd.Timestamp("2023-04-21"), "qty": 10.0, "entry_price": 100.0, "realized_pnl": 40.0},
         ])
 
     def test_populate_writes_non_nan_paper_columns_for_symbols_with_history(self, monkeypatch):
@@ -200,9 +200,9 @@ class TestPopulateLivePaperFeaturesDataDriven:
         assert not np.isnan(aapl_row["paper_fill_rate_30d"])
         assert not np.isnan(aapl_row["paper_hit_rate_30d"])
         assert not np.isnan(aapl_row["paper_avg_realized_pnl_30d"])
-        # 1 win (+150), 1 loss (-50) -> hit rate 0.5, mean pnl 50.0
+        # 1 win (+150), 1 loss (-50) on $1000 notional each -> hit rate 0.5, mean return 5%
         assert aapl_row["paper_hit_rate_30d"] == pytest.approx(0.5)
-        assert aapl_row["paper_avg_realized_pnl_30d"] == pytest.approx(50.0)
+        assert aapl_row["paper_avg_realized_pnl_30d"] == pytest.approx(0.05)
 
         msft_row = dashboard_df.loc[dashboard_df["Symbol"] == "MSFT"].iloc[0]
         assert msft_row["paper_has_history_30d"] == 1.0

@@ -1366,27 +1366,54 @@ def _scoring_symbol_key(symbol: Any) -> str:
     return symbol.strip().upper()
 
 
+def _shrink_edge_ratio(ratio: float, n: int, prior_trades: int) -> float:
+    """``(n * ratio + k * 1.0) / (n + k)``: the ratio pulled toward neutral 1.0
+    by ``k = prior_trades`` pseudo-trades. ``k = 0`` returns ``ratio`` as is;
+    NaN stays NaN (never 0.0, CONSTRAINT #4)."""
+    k = max(0, int(prior_trades))
+    if not math.isfinite(ratio) or n <= 0 or k == 0:
+        return ratio
+    return (n * ratio + k * 1.0) / (n + k)
+
+
 def _symbol_scoring_edge_ratio(
-    trades: pd.DataFrame, bars: pd.DataFrame, *, min_trades: int, lookback_trades: int
-) -> Tuple[float, Dict[str, int]]:
-    """``(edge_ratio, skipped)`` for one symbol's past closed trades (see
-    ``scoring_edge_ratios``). ``skipped`` counts, by reason, the trades left
-    out because their raw fill cannot be measured against the adjusted bars."""
+    trades: pd.DataFrame,
+    bars: pd.DataFrame,
+    *,
+    min_trades: int,
+    lookback_trades: int,
+    prior_trades: int = 0,
+    scale_tolerance: float = 0.02,
+) -> float:
+    """Edge Ratio of one symbol's past closed trades (see ``scoring_edge_ratios``)."""
     nan = float("nan")
     if bars is None or bars.empty or not {"High", "Low"}.issubset(bars.columns):
-        return nan, {}
+        return nan
     if not isinstance(bars.index, pd.DatetimeIndex):
         bars = bars.copy()
         bars.index = pd.to_datetime(bars.index)
     if not bars.index.is_monotonic_increasing:
         bars = bars.sort_index()
+    try:
+        tol = float(scale_tolerance)
+    except (TypeError, ValueError):
+        tol = 0.0
+    if not math.isfinite(tol) or tol < 0.0:
+        tol = 0.0  # fail closed: the strictest check
     ee = EvaluationEngine
     daily = ee._is_daily_index(bars.index)
     if daily:
-        as_of = ee._daily_bar_dates(bars.index).max()
+        bar_dates = ee._daily_bar_dates(bars.index)
+        first_key, as_of = bar_dates.min(), bar_dates.max()
     else:
+        bar_dates = None
         idx = bars.index.tz_convert(None) if bars.index.tz is not None else bars.index
-        as_of = idx.max()
+        first_key, as_of = idx.min(), idx.max()
+
+    def _key(raw: Any) -> pd.Timestamp:
+        """New York session date (daily bars) or exact naive-UTC stamp (intraday)."""
+        utc = ee._to_naive_utc(raw)
+        return ee._exchange_date(utc, was_aware=ee._is_tz_aware(raw)) if daily else utc
 
     # Only trades whose exit is known at the last bar ("as of") count: a trade
     # exiting after it is invisible, and each trade's bars stop at its exit.
@@ -1395,26 +1422,51 @@ def _symbol_scoring_edge_ratio(
         exit_raw = rec.get("exit_ts")
         if exit_raw is None or pd.isna(exit_raw):
             continue
-        exit_utc = ee._to_naive_utc(exit_raw)
-        if daily:
-            exit_key = ee._exchange_date(exit_utc, was_aware=ee._is_tz_aware(exit_raw))
-        else:
-            exit_key = exit_utc
+        exit_key = _key(exit_raw)
         if exit_key <= as_of:
-            known.append((exit_utc, rec))
-    known.sort(key=lambda pair: pair[0])
-    known = known[-lookback_trades:]
+            known.append((ee._to_naive_utc(exit_raw), exit_key, rec))
+    known.sort(key=lambda item: item[0])
 
     mfes: List[float] = []
     maes: List[float] = []
-    skipped: Dict[str, int] = {}
-    for _exit_utc, rec in known:
-        hold = ee._hold_period_bars(bars, rec.get("entry_ts"), rec.get("exit_ts"))[0]
-        if hold.empty:
+    skipped = {"truncated": 0, "one_session": 0, "scale": 0, "unmeasured": 0}
+    # Most recent exit first; stop once ``lookback_trades`` MEASURABLE trades are in.
+    for _exit_utc, exit_key, rec in reversed(known):
+        if len(mfes) >= lookback_trades:
+            break
+        entry_raw = rec.get("entry_ts")
+        if entry_raw is None or pd.isna(entry_raw):
+            skipped["unmeasured"] += 1
             continue
-        why = ee._entry_unmeasurable_reason(rec.get("entry_price"), hold, rec.get("entry_ts"))
-        if why is not None:
-            skipped[why] = skipped.get(why, 0) + 1
+        entry_key = _key(entry_raw)
+        # Truncated hold: the bars start after the entry, so the excursion
+        # would compare the old entry price with later prices only.
+        if entry_key < first_key:
+            skipped["truncated"] += 1
+            continue
+        if daily:
+            # One session on daily bars: the "excursion" is only where the
+            # fill sat inside that day's range, not a hold.
+            if entry_key >= exit_key:
+                skipped["one_session"] += 1
+                continue
+            # Scale check: the raw fill must lie inside the (vendor-adjusted)
+            # entry session's range, widened by the tolerance.
+            day = bars[np.asarray(bar_dates == entry_key)]
+            try:
+                px = float(rec.get("entry_price"))
+                lo = float(day["Low"].min())
+                hi = float(day["High"].max())
+            except (TypeError, ValueError):
+                skipped["scale"] += 1
+                continue
+            if (day.empty or not (math.isfinite(px) and math.isfinite(lo) and math.isfinite(hi))
+                    or px < lo * (1.0 - tol) or px > hi * (1.0 + tol)):
+                skipped["scale"] += 1
+                continue
+        hold = ee._hold_period_bars(bars, entry_raw, rec.get("exit_ts"))[0]
+        if hold.empty:
+            skipped["unmeasured"] += 1
             continue
         mae, mfe = ee._excursions(
             rec.get("entry_price"),
@@ -1425,18 +1477,24 @@ def _symbol_scoring_edge_ratio(
         if math.isfinite(mae) and math.isfinite(mfe):
             maes.append(mae)
             mfes.append(mfe)
+        else:
+            skipped["unmeasured"] += 1
+    if any(skipped.values()):
+        logger.debug("scoring Edge Ratio: %d measurable trades, skipped %s", len(mfes), skipped)
     if len(mfes) < min_trades:
-        return nan, skipped
-    return ee._edge_ratio_from(float(np.mean(mfes)), float(np.mean(maes))), skipped
+        return nan
+    ratio = ee._edge_ratio_from(float(np.mean(mfes)), float(np.mean(maes)))
+    return _shrink_edge_ratio(ratio, len(mfes), prior_trades)
 
 
 def scoring_edge_ratios(
     closed_trades: Optional[pd.DataFrame],
     bars_by_symbol: Optional[Dict[str, pd.DataFrame]],
     *,
-    min_trades: int = 3,
+    min_trades: int = 10,
     lookback_trades: int = 20,
-    skipped: Optional[Dict[str, Dict[str, int]]] = None,
+    prior_trades: int = 10,
+    scale_tolerance: float = 0.02,
 ) -> Dict[str, float]:
     """Per-symbol Edge Ratio from PAST closed trades, for scoring.
 
@@ -1444,6 +1502,13 @@ def scoring_edge_ratios(
     both the paper pipeline (``StrategyEvalStep``) and the advisory/live-queue
     path (``engine.advisory.evaluate`` via ``context_extras``). Different from
     ``evaluate_portfolio``'s display column (the latest trade, open or closed).
+    The keyword defaults mirror the settings defaults
+    (``EDGE_RATIO_SCORING_MIN_TRADES`` / ``_LOOKBACK_TRADES`` /
+    ``_PRIOR_TRADES``, ``EDGE_RATIO_SCALE_TOLERANCE``). Production calls go
+    through ``pipeline.advisory_inputs.build_scoring_edge_ratio_map``, which
+    passes the settings and keeps model trades only
+    (``execution.model_trade_policy.filter_model_trades``); this function does
+    not filter by strategy.
 
     * ``closed_trades``: ``TransactionsStore.closed_trades_df()`` (columns
       ``symbol``, ``side``, ``entry_ts``, ``entry_price``, ``exit_ts``).
@@ -1454,20 +1519,36 @@ def scoring_edge_ratios(
       bars, exact UTC stamp for intraday bars), and each trade is measured on
       bars from its entry through its exit only (``_hold_period_bars``), so
       no later bar or later trade is ever read.
-    * Aggregate: ``mean(MFE) / mean(MAE)`` over the last ``lookback_trades``
-      such trades with a measurable excursion (same side-aware excursion math
-      as ``calculate_edge_ratio``). NaN -- never 0.0 (CONSTRAINT #4) -- with
-      fewer than ``min_trades`` measurable trades or a mean MAE below 1e-12.
-    * Split/adjustment guard (2026-11-23): fills are raw prices, bars are
-      split- and dividend-adjusted. A trade whose fill lies outside its
-      entry bar's [Low, High] (+/- 2%, ``_ENTRY_BAR_TOLERANCE``) -- e.g. a
-      split after entry -- or whose entry-day bar is missing is skipped, not
-      measured (``EvaluationEngine._entry_unmeasurable_reason``). ``skipped``
-      (optional, filled in place) receives ``{symbol: {reason: count}}`` and
-      the totals are logged at WARNING. A skipped trade does not count toward
-      ``min_trades`` but does use one of the ``lookback_trades`` slots (the
-      window is taken first). Trades that pass can still carry up to ~2% of
-      dividend-adjustment bias in MAE/MFE (bars adjusted, fill raw).
+    * Unmeasurable trades are skipped and never count toward the minimum:
+
+      - **truncated hold** -- the entry predates the symbol's first bar (New
+        York session date on daily bars, exact stamp on intraday bars). The
+        bars would start mid-hold and the excursion would compare an old
+        entry price with later prices only (e.g. a $150 entry 13 months ago
+        against bars starting near $185: huge MFE, MAE 0).
+      - **one-session hold on daily bars** -- entry and exit in the same New
+        York session: the excursion would only be the fill's position inside
+        that day's range. Holds of 2+ sessions, and any hold measured on
+        intraday bars, are kept.
+      - **scale mismatch on daily bars** -- the vendor adjusts bars for
+        splits and dividends in place, but ``entry_price`` is the raw fill. A
+        trade whose entry price is outside the entry session's
+        ``[Low * (1 - scale_tolerance), High * (1 + scale_tolerance)]`` (or
+        whose entry session has no bar) is skipped. A same-scale
+        regular-hours fill is always inside its day's range, so this catches
+        splits and large re-adjustments. Honest limitation: a small dividend
+        re-adjustment that stays inside the tolerance is NOT detected, and
+        biases that trade's excursions by the size of the adjustment.
+        Intraday bars get no scale check.
+      - an unknown side, a missing entry, or no bars in the hold window.
+    * Aggregate: ``mean(MFE) / mean(MAE)`` over the most recent
+      ``lookback_trades`` measurable trades (same side-aware excursion math
+      as ``calculate_edge_ratio``), then shrunk toward neutral 1.0 by sample
+      size before edge_garch thresholds it: ``(n * r + k * 1.0) / (n + k)``
+      with ``n`` the measurable trades used and ``k = prior_trades`` (0 = no
+      shrinkage). NaN -- never 0.0 (CONSTRAINT #4) -- with fewer than
+      ``min_trades`` measurable trades or a mean MAE below 1e-12.
+      ``lookback_trades`` is raised to ``min_trades`` when set below it.
     * A symbol with no measured value is omitted (NaN downstream). A failure
       for one symbol drops only that symbol; a bad input returns ``{}``.
     """
@@ -1480,6 +1561,7 @@ def scoring_edge_ratios(
             return out
         min_trades = max(1, int(min_trades))
         lookback_trades = max(min_trades, int(lookback_trades))
+        prior_trades = max(0, int(prior_trades))
         keys: Dict[str, str] = {}
         for key in bars_by_symbol:
             norm = _scoring_symbol_key(key)
@@ -1488,31 +1570,20 @@ def scoring_edge_ratios(
         trades = closed_trades[needed].copy()
         trades = trades[trades["exit_ts"].notna()]
         trades["_sym"] = trades["symbol"].map(_scoring_symbol_key)
-        total_skipped: Dict[str, int] = {}
         trades = trades[trades["_sym"].isin(list(keys))]
         for norm, group in trades.groupby("_sym", sort=True):
             key = keys[norm]
             try:
-                val, n_skip = _symbol_scoring_edge_ratio(
+                val = _symbol_scoring_edge_ratio(
                     group, bars_by_symbol.get(key),
                     min_trades=min_trades, lookback_trades=lookback_trades,
+                    prior_trades=prior_trades, scale_tolerance=scale_tolerance,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad symbol stays NaN
                 logger.debug("scoring_edge_ratios[%s]: unavailable (%s)", key, exc)
                 continue
-            if n_skip:
-                for why, cnt in n_skip.items():
-                    total_skipped[why] = total_skipped.get(why, 0) + cnt
-                if skipped is not None:
-                    skipped[key] = dict(n_skip)
             if math.isfinite(val):
                 out[key] = float(val)
-        if total_skipped:
-            logger.warning(
-                "scoring_edge_ratios: skipped trade(s) not measurable against the adjusted "
-                "bars (raw fill vs split/dividend-adjusted bars): %s.",
-                ", ".join(f"{k}={v}" for k, v in sorted(total_skipped.items())),
-            )
     except Exception as exc:  # noqa: BLE001 - degrade to "nothing measured"
         logger.debug("scoring_edge_ratios: unavailable (%s)", exc)
         return {}

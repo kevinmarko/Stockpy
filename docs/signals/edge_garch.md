@@ -83,35 +83,64 @@ live-queue path passed NaN on purpose to match. Found in the daemon review round
 Now both scoring paths score the same per-symbol value, built once per cycle before
 scoring:
 
-* **Source:** the `transactions_store` `trades` ledger's closed trades (the same table
-  production Kelly reads, unfiltered by strategy), read once per cycle through
-  `sizing.kelly.cached_closed_trades` (inside `sizing_cycle_cache()` that is the same
-  read Kelly makes). Wrapper: `pipeline/advisory_inputs.py::build_scoring_edge_ratio_map`;
-  math: `evaluation_engine.py::scoring_edge_ratios`.
-* **Metric:** `mean(MFE) / mean(MAE)` over the symbol's last
-  `EDGE_RATIO_SCORING_LOOKBACK_TRADES` (default 20) closed trades with a measurable
-  excursion, each measured on the cycle's bars from its entry through its exit with the
-  same side-aware excursion math as `calculate_edge_ratio` (long: MFE = rise above
-  entry, MAE = drop below; short swapped).
-* **Minimum:** fewer than `EDGE_RATIO_SCORING_MIN_TRADES` (default 3) measurable trades,
-  or a mean MAE below 1e-12, gives NaN — 0 points, never a fabricated 0.0. With the
-  ledger young (Kelly itself still falls back below 30 trades), most symbols score NaN
+* **Source:** the `transactions_store` `trades` ledger's closed trades, read once per
+  cycle through `sizing.kelly.cached_closed_trades` (inside `sizing_cycle_cache()` that
+  is the same read Kelly makes), **model trades only** since 2026-11-23:
+  `execution/model_trade_policy.py::filter_model_trades(closed, strategy_col="strategy")`
+  keeps the `settings.MODEL_TRADE_STRATEGIES` allowlist (default `main_pipeline`), drops
+  option contracts and the operator's `EXCLUDED_TRADES`, with no date cut. Before, a
+  manual MCP trade or a non-model strategy's trade moved the score. Wrapper:
+  `pipeline/advisory_inputs.py::build_scoring_edge_ratio_map`; math:
+  `evaluation_engine.py::scoring_edge_ratios`.
+* **Metric:** `mean(MFE) / mean(MAE)` over the symbol's most recent
+  `EDGE_RATIO_SCORING_LOOKBACK_TRADES` (default 20) *measurable* closed trades, each
+  measured on the cycle's bars from its entry through its exit with the same side-aware
+  excursion math as `calculate_edge_ratio` (long: MFE = rise above entry, MAE = drop
+  below; short swapped).
+* **Unmeasurable trades are skipped** (2026-11-23), never counted toward the minimum:
+  * *Truncated hold* — the entry predates the symbol's first bar (New York session date
+    on daily bars, exact stamp on intraday bars). Before, the excursion was taken from
+    the first bar to the exit against the old entry price: a $150 entry thirteen months
+    ago against bars starting near $185 gave a huge MFE, MAE 0 and a spurious +15.
+  * *One-session hold on daily bars* — entry and exit in the same New York session. The
+    "excursion" would only be where the fill sat inside that day's range. Holds of two or
+    more sessions, and any hold measured on intraday bars, are kept.
+  * *Scale mismatch on daily bars* — the vendor adjusts bars for splits and dividends in
+    place, but `entry_price` is the raw fill. A trade whose entry price lies outside the
+    entry session's `[Low × (1 − tol), High × (1 + tol)]` (`EDGE_RATIO_SCALE_TOLERANCE`,
+    default 0.02), or whose entry session has no bar, is skipped. A same-scale
+    regular-hours fill is always inside its day's range, so this catches splits and large
+    re-adjustments.
+  * An unknown side, a missing entry, or no bars in the hold window (as before).
+* **Shrinkage:** the ratio is pulled toward neutral 1.0 by sample size before the
+  thresholds above: `r_shrunk = (n × r + k × 1.0) / (n + k)`, with `n` the measurable
+  trades used and `k = EDGE_RATIO_SCORING_PRIOR_TRADES` (default 10; 0 = no shrinkage).
+  At the minimum (n = 10, k = 10) a raw ratio needs ≥ 1.4 to score +15 and < 0.6 to score
+  −15.
+* **Minimum:** fewer than `EDGE_RATIO_SCORING_MIN_TRADES` (default **10** since
+  2026-11-23, operator-approved; was 3) measurable trades, or a mean MAE below 1e-12,
+  gives NaN — 0 points, never a fabricated 0.0. `EDGE_RATIO_SCORING_LOOKBACK_TRADES` is
+  raised to the minimum when set below it. With the ledger young, most symbols score NaN
   for now.
+* **Honest limitations:** daily bars' High/Low cover whole sessions, so the entry- and
+  exit-day bars can include prices outside the exact hold. A small dividend
+  re-adjustment that stays inside the scale tolerance is not detected and biases that
+  trade's excursions by the adjustment size. Intraday bars get no scale check. Only the
+  cycle's bars are used, so a hold older than the bar window is unmeasurable rather than
+  backfilled.
+* **Dynamic weights:** the score definition changed on 2026-11-22 (#1284) and again on
+  2026-11-23, so the live IC for `edge_garch` uses only panel days on/after 2026-11-24 (the first session after the change deploys: the score panel keeps the first row written each day, so 2026-11-23 rows may predate it)
+  (`signals/dynamic_weights.py::MODULE_DEFINITION_CUTOVERS`); the module reads `immature`
+  there until enough days mature.
 * **Lookahead-free:** a symbol's "as of" is its last bar. Only trades whose exit is at or
   before it count (New York session date for daily bars), and no bar after a trade's
   exit is read. Perturbation tests: `tests/test_edge_ratio_scoring_inputs.py`.
-* **Raw fills vs adjusted bars (2026-11-23):** ledger fills are raw prices; the bars are
-  split- and dividend-adjusted (`FMP_BARS_ADJUSTMENT`). A trade is skipped, not measured,
-  when its fill is outside its entry bar's [Low, High] ± 2% (`fill_outside_entry_bar`;
-  every trade entered before a later split lands here — a 4:1 split used to fake a ~75%
-  MAE) or when the daily entry-session bar is missing (`entry_bar_missing`). See
-  `EvaluationEngine._entry_unmeasurable_reason`. Skips are logged at WARNING with their
-  reason counts (`scoring_edge_ratios: skipped trade(s) ...`); `scoring_edge_ratios(...,
-  skipped=)` returns them per symbol. A skipped trade does not count toward the minimum
-  but still uses a lookback slot. Limits: trades that pass can carry up to ~2% of
-  dividend-adjustment bias in MAE/MFE, and older trades in high-yield names whose
-  cumulative adjustment passes 2% are skipped. `calculate_edge_ratio` and the
-  `evaluate_portfolio` display leave MFE/MAE NaN for the same trades.
+* **Per-trade and display paths (2026-11-23):** the scoring path's scale check above
+  (#1291) has a counterpart in `calculate_edge_ratio` and the `evaluate_portfolio`
+  display column: `EvaluationEngine._entry_unmeasurable_reason` leaves MFE/MAE NaN when
+  the raw fill is outside the hold's first bar ± 2% (`fill_outside_entry_bar`; a 4:1
+  split after entry used to show a ~75% MAE there) or, on daily bars, when that first
+  bar is not the entry session (`entry_bar_missing`). Same ~2% dividend-bias limit.
 * **Wiring:** paper pipeline — `StrategyEvalStep` writes the map into the `Edge Ratio`
   column before `_build_scoring_inputs` (`vec_df['edge_ratio']`) and uses it for the
   per-ticker fallback's `edge_ratio_val`; `evaluate_portfolio()` then overwrites the

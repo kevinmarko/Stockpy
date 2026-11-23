@@ -163,14 +163,15 @@ def detect_raw_cap_binding(
     """
     if raw_weight is None:
         return None
-    if path_tag == "aggregate_kelly" or path_tag.startswith("bootstrap_kelly_5th_pct"):
+    if path_tag.startswith("aggregate_kelly") or path_tag.startswith("bootstrap_kelly_5th_pct"):
         if raw_weight >= kelly_cap - epsilon:
             return KELLY_CAP
-    elif path_tag.startswith("vol_target_fallback"):
-        # The cold-start fallback caps at KELLY_CAP since 2026-11-23 and says
-        # so in its tag (sizing/vol_target.py::KELLY_CAP_TAG_SUFFIX). Read the
-        # tag rather than compare against ``kelly_cap``: advisory's own
-        # vol-target path is not KELLY_CAP-capped and passes kelly_cap=0.0.
+    elif path_tag.startswith(("vol_target_fallback", "vol_target_postcut_ramp")):
+        # The cold-start / post-cutover fallbacks cap at KELLY_CAP since
+        # 2026-11-23 and say so in their tag (sizing/vol_target.py::
+        # KELLY_CAP_TAG_SUFFIX). Read the tag rather than compare against
+        # ``kelly_cap``: advisory's own vol-target path is not KELLY_CAP-capped
+        # and passes kelly_cap=0.0.
         from sizing.vol_target import KELLY_CAP_TAG_SUFFIX
         if KELLY_CAP_TAG_SUFFIX in path_tag:
             return COLD_START_KELLY_CAP

@@ -54,3 +54,16 @@ that, so small cycles are not delayed and orders 11+ wait instead of being dropp
 
 ## Verification
 Targeted suites listed in the PR; `make local-ci` table in the PR.
+
+## Merge with #1291 (2026-11-23)
+#1291 (paper-trade feedback loop) landed first and overlapped:
+- **Sizing:** it added `aggregate_kelly_lower_bound` and a post-cutover ramp
+  (`vol_target_postcut_ramp`, n_sample/30). That ramp now also goes through
+  `cold_start_vol_target_weight`, so it is KELLY_CAP-capped too; `detect_raw_cap_binding`
+  reads the `,kelly_cap` suffix on both fallback tags.
+- **Edge Ratio scoring:** #1291 added its own scale check (fill inside the entry
+  session's range ± `EDGE_RATIO_SCALE_TOLERANCE`, missing session skipped), plus truncated /
+  one-session skips and shrinkage. It supersedes this branch's scoring-path change, so the
+  scoring functions and their tests are taken from #1291 unchanged. This branch's
+  `_entry_unmeasurable_reason` stays for `calculate_edge_ratio` and the `evaluate_portfolio`
+  display only.

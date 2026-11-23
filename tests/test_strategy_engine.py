@@ -100,7 +100,8 @@ def _engine_warm_vol_target() -> StrategyEngine:
     ts = datetime.now()
     for _i in range(30):
         _tid = store.record_trade(
-            symbol="SEED", side="long", entry_ts=ts, entry_price=100.0, shares=1.0
+            symbol="SEED", side="long", entry_ts=ts, entry_price=100.0, shares=1.0,
+            strategy="main_pipeline",  # the aggregate path counts model trades only
         )
         store.close_trade(_tid, exit_ts=ts, exit_price=110.0)
     return StrategyEngine(transactions_store=store)

@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `b1f3b7a025e30d182235d8f3935621a7dfae4715`
+- Measured at commit: `bd681aedb3dc6b01645480aed23124937afbfcb3`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -14,16 +14,16 @@ a key-partition design) can build on measured numbers instead of re-deriving the
 
 ## 1. Field-type breakdown
 
-`len(Settings.model_fields)` = **414**
+`len(Settings.model_fields)` = **419**
 
 | Annotation | Count |
 |---|---|
-| `bool` | 118 |
-| `int` | 110 |
-| `float` | 86 |
-| `str` | 44 |
+| `bool` | 119 |
+| `int` | 111 |
+| `float` | 87 |
+| `str` | 45 |
 | `Optional[str]` | 41 |
-| `list[str]` | 6 |
+| `list[str]` | 7 |
 | `Literal[fmp_paper]` | 1 |
 | `Optional[Path]` | 1 |
 | `Optional[int]` | 1 |
@@ -59,10 +59,10 @@ A future kind-derivation switch needs an explicit branch for each of these:
 
 | Name | len() | len(set()) | Note |
 |---|---|---|---|
-| `ALLOWED_KEYS` | 371 | 371 | 0 duplicate entries (clean) |
+| `ALLOWED_KEYS` | 374 | 374 | 0 duplicate entries (clean) |
 | `SECRET_KEYS` | 42 | 41 | 1 duplicate entries |
 | `_JSON_KEYS` | 11 | 11 | frozenset |
-| `EXCLUDED_FROM_GUI` | 9 | 9 | frozenset; third classification bucket |
+| `EXCLUDED_FROM_GUI` | 11 | 11 | frozenset; third classification bucket |
 
 `ALLOWED_KEYS ∩ SECRET_KEYS` overlap: **0** (clean — no key is both writable and secret)
 
@@ -73,24 +73,26 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 | Bucket | Count | Definition |
 |---|---|---|
 | `SECRET` | 34 | in `env_io.SECRET_KEYS` |
-| `IN_ALLOWED_KEYS` | 371 | in `env_io.ALLOWED_KEYS` |
-| `UNCLASSIFIED` | 9 | in neither |
+| `IN_ALLOWED_KEYS` | 374 | in `env_io.ALLOWED_KEYS` |
+| `UNCLASSIFIED` | 11 | in neither |
 
-Of the 9 `UNCLASSIFIED` fields, **9** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
+Of the 11 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
 
 ### Every `UNCLASSIFIED` field
 
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
-| `ALERT_FILE_PATH` | L1875 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `GCLOUD_BIN` | L5411 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
-| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L4672 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
-| `LLM_COMMENTARY_CACHE_PATH` | L4473 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
-| `LOCAL_DATA_ROOT` | L2120 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
-| `OUTPUT_DIR` | L2137 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
-| `PROMPT_CACHE_DIR` | L4824 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
-| `SYNC_WATCHLIST_FILES` | L2163 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
-| `WATCH_RULES_FILE` | L4359 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
+| `ALERT_FILE_PATH` | L1950 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
+| `GCLOUD_BIN` | L5504 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
+| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L4747 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
+| `KELLY_SAMPLE_START_DATE` | L513 | yes | Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s... |
+| `LLM_COMMENTARY_CACHE_PATH` | L4548 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
+| `LOCAL_DATA_ROOT` | L2195 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
+| `MODEL_TRADE_STRATEGIES` | L501 | yes | ALLOWLIST of strategy ids whose closed trades count as model outcomes (execution/model_trade_policy.py): only these are bridged from the paper ledger into the transactions_store 'trades' ledger, an... |
+| `OUTPUT_DIR` | L2212 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
+| `PROMPT_CACHE_DIR` | L4899 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
+| `SYNC_WATCHLIST_FILES` | L2238 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
+| `WATCH_RULES_FILE` | L4434 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
 
 ## 4. `SECRET_KEYS` sanity check
 
@@ -137,17 +139,17 @@ deliberately never GUI-writable, cross-referenced against **actual** current
 
 | Field | Marker site(s) | In `ALLOWED_KEYS` now | In `SECRET_KEYS` | Claim holds |
 |---|---|---|---|---|
-| `FMP_API_KEY` | `settings.py:921` | no | yes | yes |
-| `FOLLOW_API_TOKEN` | `settings.py:549` | no | yes | yes |
-| `JULES_API_KEY` | `settings.py:706` | no | yes | yes |
-| `MCP_HTTP_BEARER_TOKEN` | `settings.py:563` | no | yes | yes |
-| `MCP_OAUTH_PASSWORD` | `settings.py:611` | no | yes | yes |
-| `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:530` | no | yes | yes |
-| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:4789` | no | yes | yes |
-| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:4797` | no | yes | yes |
-| `PROMPT_REGISTRY_TOKEN` | `settings.py:4781` | no | yes | yes |
-| `PROMPT_REGISTRY_URL` | `settings.py:4773` | no | yes | yes |
-| `STATE_API_TOKEN` | `settings.py:522` | no | yes | yes |
+| `FMP_API_KEY` | `settings.py:996` | no | yes | yes |
+| `FOLLOW_API_TOKEN` | `settings.py:591` | no | yes | yes |
+| `JULES_API_KEY` | `settings.py:748` | no | yes | yes |
+| `MCP_HTTP_BEARER_TOKEN` | `settings.py:605` | no | yes | yes |
+| `MCP_OAUTH_PASSWORD` | `settings.py:653` | no | yes | yes |
+| `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:572` | no | yes | yes |
+| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:4864` | no | yes | yes |
+| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:4872` | no | yes | yes |
+| `PROMPT_REGISTRY_TOKEN` | `settings.py:4856` | no | yes | yes |
+| `PROMPT_REGISTRY_URL` | `settings.py:4848` | no | yes | yes |
+| `STATE_API_TOKEN` | `settings.py:564` | no | yes | yes |
 
 ## 6. Live-write endpoint inventory — `api/pilots_api.py`
 
@@ -224,7 +226,7 @@ Module-level helpers in this file that write `.env` directly: `_validate_and_wri
 
 ## 7. Read-form census
 
-Scope: **411** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
+Scope: **412** production `.py` files (excludes `tests/`, `test_*.py`, `conftest.py`, `.venv/`, `webapp/`, `node_modules/`).
 
 Files that could not be parsed: **0**
 
@@ -237,12 +239,12 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
-| (a) `settings.KEY` | 837 | 267 |
-| (b) `getattr(settings, "KEY", default)` | 347 | 194 |
+| (a) `settings.KEY` | 840 | 268 |
+| (b) `getattr(settings, "KEY", default)` | 353 | 199 |
 | (c) `getattr(settings, <var>)` (dynamic) | 20 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
-Fields reached by at least one form: **405** of 414.
+Fields reached by at least one form: **410** of 419.
 
 ### Fields with NO statically-attributable read — **9**
 
@@ -263,7 +265,7 @@ referenced by name somewhere and is probably read dynamically.
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1638`, `pilots/feature_flags.py:49` | likely read dynamically |
 
-### Fields reachable ONLY via form (b) or (d), never via (a) — **138**
+### Fields reachable ONLY via form (b) or (d), never via (a) — **142**
 
 These are exactly the keys an attribute-only static analysis would miss entirely.
 
@@ -287,8 +289,10 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `EDGAR_COOLDOWN_SECONDS` | b | 1 | 0 |
 | `EDGAR_COOLDOWN_THRESHOLD` | b | 1 | 0 |
 | `EDGAR_MAX_CONCURRENCY` | b | 1 | 0 |
+| `EDGE_RATIO_SCALE_TOLERANCE` | b | 1 | 0 |
 | `EDGE_RATIO_SCORING_LOOKBACK_TRADES` | b | 1 | 0 |
 | `EDGE_RATIO_SCORING_MIN_TRADES` | b | 1 | 0 |
+| `EDGE_RATIO_SCORING_PRIOR_TRADES` | b | 1 | 0 |
 | `EVAL_BROKER_TRADES_ENABLED` | b | 1 | 0 |
 | `EXCURSION_INTRADAY_ENABLED` | b | 1 | 0 |
 | `EXECUTION_PRIORITY_QUEUE_ENABLED` | b | 1 | 0 |
@@ -378,12 +382,13 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `META_LABELING_BACKFILL_ELIGIBLE_SIGNALS` | b | 2 | 0 |
 | `META_LABELING_BACKFILL_LIVE_HORIZON_DAYS` | b | 1 | 0 |
 | `META_LABELING_ENABLED` | b | 1 | 0 |
+| `MODEL_TRADE_STRATEGIES` | b | 1 | 0 |
 | `NO_VENV_REEXEC` | d | 0 | 1 |
 | `OPAL_RESEARCH_MODEL` | b | 1 | 0 |
 | `OPAL_RESEARCH_PROVIDER` | b | 2 | 0 |
 | `OPAL_RESEARCH_TIMEOUT_SECONDS` | b | 1 | 0 |
 | `OPTIONS_RISK_FREE_RATE` | b | 2 | 0 |
-| `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` | b | 3 | 0 |
+| `PAPER_FILL_MAX_QUOTE_AGE_SECONDS` | b | 4 | 0 |
 | `PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED` | b | 2 | 0 |
 | `PAPER_OPTION_MARK_CACHE_SECONDS` | b | 1 | 0 |
 | `PAPER_PIPELINE_ATR_STOP_MULTIPLE` | b | 2 | 0 |
@@ -391,6 +396,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY` | b | 2 | 0 |
 | `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` | b | 2 | 0 |
 | `PAPER_PIPELINE_MAX_RUNUP_20D` | b | 2 | 0 |
+| `PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY` | b | 1 | 0 |
 | `PAPER_PIPELINE_PROBE_WEIGHT` | b | 2 | 0 |
 | `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` | b | 2 | 0 |
 | `PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES` | b | 1 | 0 |
@@ -414,7 +420,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 
 | Site | Expression |
 |---|---|
-| `Gravity AI Review Suite.py:2687` | `getattr(_rh_settings, _MISSING_ATTR, None)` |
+| `Gravity AI Review Suite.py:2688` | `getattr(_rh_settings, _MISSING_ATTR, None)` |
 | `api/_redact.py:38` | `getattr(settings, k, None)` |
 | `api/auth.py:150` | `getattr(settings, token_setting_name, None)` |
 | `api/data_api.py:166` | `getattr(settings, flag_name, False)` |

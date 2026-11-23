@@ -349,9 +349,18 @@ export function SymbolInput({
       // Always a real, known symbol by construction -- bypass requireExactMatch.
       e.preventDefault();
       commit(suggestions[activeIndex].symbol, { fromSuggestion: true });
+    } else if (e.key === "Enter") {
+      // Nothing highlighted → submit the typed text (free-text lookup of any
+      // ticker). Done here, NOT left to the browser's implicit form
+      // submission: that is a silent no-op whenever the form's submit button
+      // is disabled, and <Button> disables itself while `pending` -- which
+      // screens set from their useApi `loading`, i.e. on every load and
+      // auto-refresh tick. A caller whose onSubmit must not overlap a
+      // previous one guards that itself (PaperBroker's Quick Trade does).
+      // requireExactMatch is still enforced inside commit().
+      e.preventDefault();
+      commit(value);
     }
-    // Enter with nothing highlighted falls through to the form's submit handler,
-    // preserving free-text lookup of any ticker.
   };
 
   return (

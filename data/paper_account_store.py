@@ -2245,19 +2245,28 @@ class PaperAccountStore:
             if order_kind: po.order_kind = order_kind
 
     @staticmethod
-    def _bridge_exclusion_reason(pos: PaperPosition) -> Optional[str]:
+    def _bridge_exclusion_reason(pos: PaperPosition, trade_id: Any = None) -> Optional[str]:
         """Why a closed paper trade must NOT be bridged into the
         transactions_store 'trades' ledger, or ``None`` if it is eligible.
 
-        That ledger feeds strategy_engine's aggregate Kelly sizing unfiltered
-        by strategy, so only signal-driven EQUITY outcomes may enter it:
+        That ledger is what production Kelly, the scoring Edge Ratio and the
+        ML paper_* features learn from, so only MODEL outcomes may enter it
+        (``execution/model_trade_policy.py``, an allowlist since 2026-11-23:
+        a new strategy id is not evidence until it is named in
+        ``settings.MODEL_TRADE_STRATEGIES``). Each case has its own reason:
           * option contracts -- per-contract premium returns are a different
             distribution from the equity trades Kelly is sizing;
           * ``settings.PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES`` (default:
-            'Manual Trade', 'Delta Hedge', 'untagged') -- discretionary
-            clicks, hedge legs, and unattributed inventory are not outcomes
-            of any model decision.
+            'Manual Trade', 'Delta Hedge', 'untagged') -- kept as an extra
+            deny list for backward compatibility;
+          * forward-test sleeves -- their own strategies' outcomes;
+          * any strategy id not in the ``MODEL_TRADE_STRATEGIES`` allowlist;
+          * a trade the operator ruled out (``EXCLUDED_TRADES``), matched on
+            the paper ``trade_id`` when it is known, else on
+            ``(symbol, entry_ts)``.
         """
+        from execution.model_trade_policy import excluded_trade_reason, is_model_strategy
+
         if _is_option_symbol(str(pos.symbol or "")):
             return "excluded: option contract (equity-only model feed)"
         excluded = {
@@ -2266,7 +2275,10 @@ class PaperAccountStore:
         }
         sid = str(pos.strategy_id or "untagged").strip()
         if sid.lower() in excluded:
-            return f"excluded: strategy_id {sid!r} is not a model-driven strategy"
+            return (
+                f"excluded: strategy_id {sid!r} is not a model-driven strategy "
+                "(PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES)"
+            )
         # Forward-test sleeves (execution/forward_test_sleeves.py) are their
         # own strategies' outcomes, not main_pipeline's: bridging them would
         # feed SPY-timing trades into production Kelly and the scoring Edge
@@ -2275,6 +2287,13 @@ class PaperAccountStore:
 
         if is_forward_test_strategy(sid):
             return f"excluded: strategy_id {sid!r} is a forward-test sleeve"
+        if not is_model_strategy(pos.strategy_id):
+            return f"excluded: strategy_id {sid!r} is not in the MODEL_TRADE_STRATEGIES allowlist"
+        ruled_out = excluded_trade_reason(
+            pos.symbol, pos.entry_ts, trade_id, match_trade_id=trade_id is not None,
+        )
+        if ruled_out is not None:
+            return f"excluded: operator-excluded trade ({ruled_out})"
         return None
 
     @staticmethod
@@ -2384,7 +2403,9 @@ class PaperAccountStore:
 
         entry_snapshot_id = getattr(pos, "entry_snapshot_id", None)
         bridge_enabled = bool(getattr(settings, "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED", False))
-        exclusion_reason = self._bridge_exclusion_reason(pos) if bridge_enabled else None
+        # Decided after the flush below, once the paper trade_id exists (the
+        # EXCLUDED_TRADES match uses it).
+        exclusion_reason: Optional[str] = None
 
         pct = PaperClosedTrade(
             strategy_id=pos.strategy_id,
@@ -2405,17 +2426,18 @@ class PaperAccountStore:
             leg_group_id=None,
             exit_context_json=exit_context_json,
             entry_snapshot_id=entry_snapshot_id,
-            bridge_status=(
-                "disabled" if not bridge_enabled
-                else "excluded" if exclusion_reason
-                else "not_attempted"
-            ),
+            bridge_status="disabled" if not bridge_enabled else "not_attempted",
             bridged_trade_id=None,
-            bridge_error=exclusion_reason,
+            bridge_error=None,
             bridged_at=None,
         )
         session.add(pct)
         session.flush()
+        if bridge_enabled:
+            exclusion_reason = self._bridge_exclusion_reason(pos, trade_id=pct.trade_id)
+            if exclusion_reason:
+                pct.bridge_status = "excluded"
+                pct.bridge_error = exclusion_reason
 
         conviction_val = None
         if entry_snapshot_id:
