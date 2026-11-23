@@ -449,3 +449,94 @@ def test_main_json_and_text_include_entry_runup_from_real_db(monkeypatch, tmp_pa
     assert "close_reasons" in out["quality"]  # existing keys untouched
     ffs.main([])
     assert "Entry score and pre-entry run-up" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Entry-cost disclosure (2026-11-23): realized P&L before #1194 is gross of
+# entry costs; that is reported, never estimated into the total.
+# ---------------------------------------------------------------------------
+
+_PRE = "2026-11-02 14:43:50.000000"   # before ENTRY_FEES_RECORDED_SINCE
+_POST = "2026-11-20 15:00:00.000000"  # after it
+
+
+def _closed(entry_ts, pnl=1.0):
+    return {"strategy_id": "main_pipeline", "symbol": "AAA", "entry_ts": entry_ts, "realized_pnl": pnl}
+
+
+def test_pre_migration_closes_are_flagged_gross_of_entry_costs():
+    s = ffs.summarize([_closed(_PRE), _closed(None), _closed(_POST)], [])
+    assert s["entry_costs_unrecorded"] == 2  # pre-cutoff + unknown entry time
+    assert s["pnl_basis"].startswith("mixed: 2 of 3")
+    assert s["total_realized_pnl"] == 3.0  # never adjusted by an estimate
+
+
+def test_all_post_migration_closes_are_net():
+    s = ffs.summarize([_closed(_POST)], [])
+    assert s["entry_costs_unrecorded"] == 0
+    assert s["pnl_basis"] == "net of entry and exit costs"
+
+
+def test_no_closes_basis_is_explicit():
+    s = ffs.summarize([], [])
+    assert s["entry_costs_unrecorded"] == 0 and s["pnl_basis"] == "no counted closes"
+
+
+def _fee_db(path, rows, with_fee_col=True):
+    c = sqlite3.connect(path)
+    fee = ", entry_fees REAL DEFAULT 0.0" if with_fee_col else ""
+    c.execute(f"CREATE TABLE paper_positions (symbol TEXT, strategy_id TEXT, qty REAL, "
+              f"avg_entry_price REAL, entry_ts TEXT{fee})")
+    for r in rows:
+        if with_fee_col:
+            c.execute("INSERT INTO paper_positions VALUES (?,?,?,?,?,?)", r)
+        else:
+            c.execute("INSERT INTO paper_positions VALUES (?,?,?,?,?)", r[:5])
+    c.commit()
+    c.close()
+
+
+def _engine_store(path):
+    from sqlalchemy import create_engine
+    return SimpleNamespace(engine=create_engine(f"sqlite:///{path}"))
+
+
+def test_open_pre_migration_position_with_zero_or_null_fees_is_flagged(tmp_path):
+    db = str(tmp_path / "f.db")
+    _fee_db(db, [
+        ("SHEL", "main_pipeline", 84.5, 106.1, _PRE, 0.0),    # pre-migration, 0.0 -> flagged
+        ("NEW0", "main_pipeline", 10.0, 50.0, _POST, None),   # NULL fees -> flagged
+        ("NEW1", "main_pipeline", 10.0, 50.0, _POST, 0.0),    # 0.0 fees -> flagged
+        ("NEW2", "main_pipeline", 10.0, 50.0, _POST, 0.42),   # recorded -> not flagged
+        ("MAN", "Manual Trade", 5.0, 5.0, _PRE, 0.0),         # not pipeline
+        ("FLAT", "main_pipeline", 0.0, 5.0, _PRE, 0.0),       # closed out
+    ])
+    assert ffs.read_open_entry_costs_unrecorded(_engine_store(db)) == 3
+
+
+def test_open_positions_on_unmigrated_db_are_all_flagged(tmp_path):
+    db = str(tmp_path / "g.db")
+    _fee_db(db, [("XOM", "main_pipeline", 29.6, 169.8, _POST, None)], with_fee_col=False)
+    assert ffs.read_open_entry_costs_unrecorded(_engine_store(db)) == 1
+
+
+def test_open_entry_costs_unreadable_is_none_not_zero():
+    class _Broken:
+        @property
+        def engine(self):
+            raise RuntimeError("db gone")
+    assert ffs.read_open_entry_costs_unrecorded(_Broken()) is None
+
+
+def test_main_reports_gross_basis_in_text_and_json(monkeypatch, tmp_path, capsys):
+    _point_store_at_tmp_db(monkeypatch, tmp_path)  # 2 closes entered 2026-09-30, 1 open ARR
+    rc = ffs.main(["--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert out["entry_costs_unrecorded"] == 2
+    assert out["entry_costs_unrecorded_open"] == 1  # no entry_fees column in that DB
+    assert "gross of entry costs" in out["pnl_basis"]
+    ffs.main([])
+    text = capsys.readouterr().out
+    assert "gross of entry costs for 2 of 2 closes" in text
+    assert "1 open pipeline position(s) have no recorded entry costs" in text

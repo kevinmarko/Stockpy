@@ -135,6 +135,12 @@ scoring:
 * **Lookahead-free:** a symbol's "as of" is its last bar. Only trades whose exit is at or
   before it count (New York session date for daily bars), and no bar after a trade's
   exit is read. Perturbation tests: `tests/test_edge_ratio_scoring_inputs.py`.
+* **Per-trade and display paths (2026-11-23):** the scoring path's scale check above
+  (#1291) has a counterpart in `calculate_edge_ratio` and the `evaluate_portfolio`
+  display column: `EvaluationEngine._entry_unmeasurable_reason` leaves MFE/MAE NaN when
+  the raw fill is outside the hold's first bar ± 2% (`fill_outside_entry_bar`; a 4:1
+  split after entry used to show a ~75% MAE there) or, on daily bars, when that first
+  bar is not the entry session (`entry_bar_missing`). Same ~2% dividend-bias limit.
 * **Wiring:** paper pipeline — `StrategyEvalStep` writes the map into the `Edge Ratio`
   column before `_build_scoring_inputs` (`vec_df['edge_ratio']`) and uses it for the
   per-ticker fallback's `edge_ratio_val`; `evaluate_portfolio()` then overwrites the

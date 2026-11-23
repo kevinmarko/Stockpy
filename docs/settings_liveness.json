@@ -21,7 +21,7 @@
     {
       "expr": "getattr(_rh_settings, _MISSING_ATTR, None)",
       "file": "Gravity AI Review Suite.py",
-      "line": 2685,
+      "line": 2688,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -509,15 +509,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 938,
+    "attr": 939,
     "factory_param": 4,
-    "getattr_const": 351,
+    "getattr_const": 353,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 271,
     "factory_param": 4,
-    "getattr_const": 198,
+    "getattr_const": 199,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -2492,7 +2492,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "Gravity AI Review Suite.py:10538",
+        "site": "Gravity AI Review Suite.py:10541",
         "via": []
       }
     ],
