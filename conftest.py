@@ -25,11 +25,18 @@ sys.path.insert(0, os.path.dirname(__file__))
 # docs/known_issues/output_dir_test_contamination_2026_10.md). Set as a real
 # environment variable BEFORE any platform import, so settings.OUTPUT_DIR AND
 # every module-level constant derived from it at import time point at a
-# throwaway directory. A shell-provided OUTPUT_DIR is honored unchanged.
-if not os.environ.get("OUTPUT_DIR"):
-    import tempfile
+# throwaway directory. Always overridden, like LOCAL_DATA_ROOT below: a
+# shell-provided OUTPUT_DIR used to be honored, and `make local-ci` loads .env
+# into its own environment (scripts/_bootstrap.py) before launching pytest, so
+# an operator .env naming the real output dir sent every run's writes there --
+# including a $100,000 start_of_day_equity.json from a fresh test paper
+# account, which tripped the live daily-loss gate (2026-11-23, same doc).
+import atexit as _atexit_out  # noqa: E402
+import shutil as _shutil_out  # noqa: E402
+import tempfile as _tempfile_out  # noqa: E402
 
-    os.environ["OUTPUT_DIR"] = tempfile.mkdtemp(prefix="stockpy_test_output_")
+os.environ["OUTPUT_DIR"] = _tempfile_out.mkdtemp(prefix="stockpy_test_output_")
+_atexit_out.register(_shutil_out.rmtree, os.environ["OUTPUT_DIR"], True)
 
 # The same for LOCAL_DATA_ROOT (~/.stockpy_local): the live DB, caches,
 # rate-limiter state files and logs all derive their paths from
