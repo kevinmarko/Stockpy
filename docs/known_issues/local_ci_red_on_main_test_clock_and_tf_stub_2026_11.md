@@ -72,9 +72,11 @@ searches `sys.path` only, which is what the child's import does, and ignores
 asserts it first. If the two ever disagree again (for example a `sys.executable`/`sys.path`
 mismatch), the failure says so instead of showing a bare `False is True`.
 
-**Not changed (follow-up candidate):** the two stub-installing modules still leak the
-fake `tensorflow` into every later test module in the same worker. They depend on it at
-module scope, so moving them to a fixture is a separate change.
+**Follow-up, fixed:** the stub-installing modules (three, counting
+`tests/test_cnn_lstm_worker.py`, not two) still leaked the fake `tensorflow` into every
+later test module in the same worker. They now scope it to their own tests:
+[`tensorflow_test_stub_leak_2026_11.md`](tensorflow_test_stub_leak_2026_11.md). The
+`PathFinder` skip condition stays, because it is the right question for a child interpreter.
 
 ## 3. `tests/test_kelly_no_history.py`: a settings override leaked from `tests/test_daemon_runtime.py`
 

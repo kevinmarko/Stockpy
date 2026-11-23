@@ -410,6 +410,11 @@ below comes from a defect found on 2026-11-22.
   field of the `settings` singleton back after each test, because `runtime_flags.apply_overrides` (daemon
   refresh, `/settings/*`) writes it without monkeypatch. Tests still change settings via
   `monkeypatch.setattr(settings, ...)`; the fixture is the backstop.
+  Fake modules (e.g. a `tensorflow` stub) and mocks bound onto a production module are installed from a
+  fixture, never at a test module's top level: collection imports every test module first, so a top-level
+  write reaches every later test in the worker. For a module-wide fake use a module-scoped fixture with
+  `tests/_tensorflow_stub.py::scoped_tensorflow_stub` (`tests/test_tensorflow_stub_scoping.py` AST-guards
+  top-level `sys.modules` writes; `docs/known_issues/tensorflow_test_stub_leak_2026_11.md`).
 - **`.env` writes go through `shared/env_io.py`** (`write_setting`/`write_many`/`write_many_atomic`):
   `ALLOWED_KEYS` is the allowlist of non-secret GUI-writable keys, `SECRET_KEYS` are masked on read and
   refused on write, anything else raises. Never add a credential to `ALLOWED_KEYS`. Pass `_JSON_KEYS`

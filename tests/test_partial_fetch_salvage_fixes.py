@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -58,9 +59,29 @@ class _Engine:
     def fetch_macro_raw(self):
         return {"T10Y2Y": 0.5}
 
-    def _finish(self):
-        if self.stall:
-            self.release.wait(timeout=10)
+    def _finish(self, sink=None):
+        """Stall like a slow vendor batch.
+
+        With a sink (flag on), stall until the orchestrator gives up on the
+        batch: its timeout path closes the sink (``_salvage_partial``). The
+        old wall-clock release (``_run``'s 0.6 s Timer, started before
+        ``asyncio.run``) raced the 0.3 s per-task timeout, which only starts
+        once the loop runs: a CPU-starved xdist worker could release the stall
+        first, the batch then "finished" normally, no salvage report was
+        written and the test failed with ``KeyError: 'Fundamentals'``
+        (local-ci, 2026-11-23). Without a sink nothing closes, so the Timer
+        still releases it. 10 s is a hang backstop only.
+        """
+        if not self.stall:
+            return {}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if sink is not None:
+                if sink.closed:
+                    break
+            elif self.release.is_set():
+                break
+            time.sleep(0.005)
         return {}
 
     def fetch_fundamentals_raw(self, tickers, sink=None):
@@ -71,7 +92,7 @@ class _Engine:
                 sink.put(sym, {"info": {"sym": sym}, "dividends": pd.Series(dtype="float64")})
             for sym in self.fund_no_data:
                 sink.mark_no_data(sym)
-        return self._finish()
+        return self._finish(sink)
 
     def fetch_technical_raw_cached(self, tickers, sink=None):
         self.tech_args = list(tickers)
@@ -81,7 +102,7 @@ class _Engine:
                 sink.put(sym, _bars())
             for sym in self.tech_no_data:
                 sink.mark_no_data(sym)
-        return self._finish()
+        return self._finish(sink)
 
 
 def _run(engine, tickers, **kwargs):

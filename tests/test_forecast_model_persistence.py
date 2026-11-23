@@ -29,6 +29,7 @@ import contextlib
 import logging
 import math
 import pickle
+import sys
 import time
 from pathlib import Path
 from unittest import mock
@@ -38,6 +39,7 @@ import pandas as pd
 import pytest
 
 import forecasting_engine
+from tests._tensorflow_stub import stub_module
 from forecasting_engine import ForecastingEngine
 from forecasting import model_persistence as mp
 
@@ -476,6 +478,19 @@ class TestCnnLstmCacheConventionStamp:
         # reaches Sequential whether or not an earlier test imported TF.
         for _layer in ("Conv1D", "LSTM", "Dense", "MaxPooling1D"):
             monkeypatch.setattr(forecasting_engine, _layer, mock.MagicMock(), raising=False)
+        # The in-process refit also runs `from tensorflow.keras.callbacks import
+        # EarlyStopping` before Sequential. Until 2026-11-23 these tests got that
+        # module from tests/test_forecasting_lookahead.py's stub, which leaked
+        # into every test module (docs/known_issues/tensorflow_test_stub_leak_2026_11.md),
+        # and failed when run alone. Provide it here, for this test only.
+        tf_stub, keras_stub, callbacks_stub = (
+            stub_module(n) for n in ("tensorflow", "tensorflow.keras", "tensorflow.keras.callbacks")
+        )
+        callbacks_stub.EarlyStopping = mock.MagicMock()
+        keras_stub.callbacks = callbacks_stub
+        tf_stub.keras = keras_stub
+        for _module in (tf_stub, keras_stub, callbacks_stub):
+            monkeypatch.setitem(sys.modules, _module.__name__, _module)
 
         from sklearn.preprocessing import MinMaxScaler
 

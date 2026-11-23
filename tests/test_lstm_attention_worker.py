@@ -41,61 +41,56 @@ mock_layers.Input = MagicMock()
 mock_callbacks.EarlyStopping = MagicMock()
 mock_tf.random = MagicMock()
 
-sys.modules['tensorflow'] = mock_tf
-sys.modules['tensorflow.keras'] = mock_tf.keras
-sys.modules['tensorflow.keras.models'] = mock_models
-sys.modules['tensorflow.keras.layers'] = mock_layers
-sys.modules['tensorflow.keras.callbacks'] = mock_callbacks
+_TF_STUBS = {
+    'tensorflow': mock_tf,
+    'tensorflow.keras': mock_tf.keras,
+    'tensorflow.keras.models': mock_models,
+    'tensorflow.keras.layers': mock_layers,
+    'tensorflow.keras.callbacks': mock_callbacks,
+}
 
+# Imported as-is (no stub yet), so its import-time state is the real
+# environment's; the fixture below swaps this file's mocks in for its own tests.
 import cnn_lstm_worker
 
+from tests._tensorflow_stub import scoped_tensorflow_stub
 
-def _rebind_mocks_onto_cnn_lstm_worker() -> None:
-    """Bind this file's mocks directly onto the cnn_lstm_worker module,
-    mirroring tests/test_cnn_lstm_worker.py's own established rationale: if
-    some other test module (e.g. tests/test_cnn_lstm_worker.py, which
-    alphabetically collects first and does this same direct rebind for its
-    own names) already imported cnn_lstm_worker first, this file's
-    sys.modules mocking above is a no-op for cnn_lstm_worker's own
-    namespace -- `import cnn_lstm_worker` returns the already-cached module
-    object, whose top-level `from tensorflow.keras.layers import ...`
-    already ran against WHATEVER mock was in sys.modules at that earlier
-    point, not this file's own carefully-configured MultiHeadAttention
-    (which, unlike the other test file's bare MagicMock(), returns a real
-    2-tuple via mha_instance).
-
-    Called BOTH at module-collection time (below) AND from this file's own
-    autouse fixture, immediately before every test -- a single
-    collection-time call is not enough, since whichever of these two test
-    files' module-level code runs LAST at collection time wins the shared
-    cnn_lstm_worker module's state for every test that follows, in either
-    file, regardless of which file's tests execute first. Re-applying in
-    the fixture makes both files' tests pass regardless of collection
-    order.
-    """
-    cnn_lstm_worker.TENSORFLOW_AVAILABLE = True
-    cnn_lstm_worker.tf = mock_tf
-    cnn_lstm_worker.Sequential = mock_models.Sequential
-    cnn_lstm_worker.Model = mock_models.Model
-    cnn_lstm_worker.load_model = mock_models.load_model
-    cnn_lstm_worker.Conv1D = mock_layers.Conv1D
-    cnn_lstm_worker.LSTM = mock_layers.LSTM
-    cnn_lstm_worker.Dense = mock_layers.Dense
-    cnn_lstm_worker.MaxPooling1D = mock_layers.MaxPooling1D
-    cnn_lstm_worker.MultiHeadAttention = mock_layers.MultiHeadAttention
-    cnn_lstm_worker.GlobalAveragePooling1D = mock_layers.GlobalAveragePooling1D
-    cnn_lstm_worker.Input = mock_layers.Input
-    cnn_lstm_worker.LayerNormalization = mock_layers.LayerNormalization
-    cnn_lstm_worker.EarlyStopping = mock_callbacks.EarlyStopping
+# cnn_lstm_worker binds these names from its own top-level `from tensorflow...`
+# imports, once, at its first import, so they are bound directly. This file's
+# MultiHeadAttention differs from tests/test_cnn_lstm_worker.py's bare
+# MagicMock: it returns a real 2-tuple via mha_instance.
+_WORKER_BINDINGS = {
+    "TENSORFLOW_AVAILABLE": True,
+    "tf": mock_tf,
+    "Sequential": mock_models.Sequential,
+    "Model": mock_models.Model,
+    "load_model": mock_models.load_model,
+    "Conv1D": mock_layers.Conv1D,
+    "LSTM": mock_layers.LSTM,
+    "Dense": mock_layers.Dense,
+    "MaxPooling1D": mock_layers.MaxPooling1D,
+    "MultiHeadAttention": mock_layers.MultiHeadAttention,
+    "GlobalAveragePooling1D": mock_layers.GlobalAveragePooling1D,
+    "Input": mock_layers.Input,
+    "LayerNormalization": mock_layers.LayerNormalization,
+    "EarlyStopping": mock_callbacks.EarlyStopping,
+}
 
 
-_rebind_mocks_onto_cnn_lstm_worker()
+@pytest.fixture(scope="module", autouse=True)
+def _tensorflow_stub_for_this_module():
+    """The fake TensorFlow, for this module's tests only
+    (docs/known_issues/tensorflow_test_stub_leak_2026_11.md). Module-level
+    writes leaked it into every later module, and the two cnn_lstm_worker test
+    files raced for the shared module's names: whichever collected last won
+    for both. Each now applies its own mocks for its own tests."""
+    with scoped_tensorflow_stub(_TF_STUBS, cnn_lstm_worker, _WORKER_BINDINGS):
+        yield
 
 
 class TestFitPredictLstmAttention:
     @pytest.fixture(autouse=True)
     def reset_mocks(self):
-        _rebind_mocks_onto_cnn_lstm_worker()
         mock_model.reset_mock()
         mock_model.return_value.fit.reset_mock()
         mock_model.return_value.predict.reset_mock()
@@ -168,11 +163,8 @@ class TestFitPredictLstmAttention:
 class TestLoadPredictLstmAttention:
     @pytest.fixture(autouse=True)
     def reset_mocks(self):
-        # Same rationale as TestFitPredictLstmAttention.reset_mocks above --
-        # re-applied per class since pytest autouse fixtures are class-scoped,
-        # not file-scoped, and this class has its own tests that reach
-        # cnn_lstm_worker.load_model/Model.
-        _rebind_mocks_onto_cnn_lstm_worker()
+        # The mocks themselves are bound by the module-scoped
+        # _tensorflow_stub_for_this_module; this only clears call state.
         mock_models.load_model.reset_mock()
 
     def test_returns_pred_scaled_from_loaded_model(self):

@@ -5,9 +5,10 @@ Unit tests for cnn_lstm_worker.py -- the standalone module isolated CNN-LSTM
 fit/predict runs in when settings.CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED is
 True (see docs/known_issues/cnn_lstm_tf_deadlock.md, issue #381).
 
-Mocks TensorFlow the same way tests/test_forecasting_lookahead.py does
-(inject fake modules into sys.modules before import) since real TensorFlow
-is an optional heavy dependency. These tests verify the plumbing (model
+Mocks TensorFlow the same way tests/test_forecasting_lookahead.py does (fake
+modules in sys.modules plus the mocks bound onto cnn_lstm_worker, both scoped
+to this module by tests/_tensorflow_stub.py) since real TensorFlow is an
+optional heavy dependency. These tests verify the plumbing (model
 construction call shape, save/no-save branching, output extraction, error
 propagation) -- NOT the real native deadlock fix, which by construction
 cannot be exercised without real TensorFlow on the original macOS arm64
@@ -24,8 +25,8 @@ import numpy as np
 import pytest
 
 # ---------------------------------------------------------------------------
-# Mock TensorFlow before importing cnn_lstm_worker, mirroring
-# tests/test_forecasting_lookahead.py's established pattern.
+# Fake TensorFlow modules, installed only while this module's tests run (see
+# _tensorflow_stub_for_this_module below).
 # ---------------------------------------------------------------------------
 import importlib.machinery
 
@@ -75,56 +76,58 @@ mock_layers.Input = MagicMock()
 mock_layers.LayerNormalization = MagicMock()
 mock_callbacks.EarlyStopping = MagicMock()
 
-sys.modules['tensorflow'] = mock_tf
-sys.modules['tensorflow.keras'] = mock_keras
-sys.modules['tensorflow.keras.models'] = mock_models
-sys.modules['tensorflow.keras.layers'] = mock_layers
-sys.modules['tensorflow.keras.callbacks'] = mock_callbacks
+_TF_STUBS = {
+    'tensorflow': mock_tf,
+    'tensorflow.keras': mock_keras,
+    'tensorflow.keras.models': mock_models,
+    'tensorflow.keras.layers': mock_layers,
+    'tensorflow.keras.callbacks': mock_callbacks,
+}
 
+# Imported as-is (no stub yet), so its import-time state is the real
+# environment's; the fixture below swaps the mocks in for this module only.
 import cnn_lstm_worker  # noqa: E402
 
+from tests._tensorflow_stub import scoped_tensorflow_stub  # noqa: E402
 
-def _rebind_mocks_onto_cnn_lstm_worker() -> None:
-    """Bind this file's mocks directly onto the cnn_lstm_worker module,
-    mirroring test_forecasting_lookahead.py's rationale: if some other test
-    module already imported cnn_lstm_worker first, module-level names are
-    whatever that first import saw, regardless of what
-    sys.modules['tensorflow'] is reassigned to afterwards.
+# The names cnn_lstm_worker binds from its own top-level `from tensorflow...`
+# imports. They are bound directly because that import ran once, at the
+# module's first import, against whatever was in sys.modules then.
+_WORKER_BINDINGS = {
+    "TENSORFLOW_AVAILABLE": True,
+    "tf": mock_tf,
+    "Sequential": mock_models.Sequential,
+    "load_model": mock_models.load_model,
+    "Conv1D": mock_layers.Conv1D,
+    "LSTM": mock_layers.LSTM,
+    "Dense": mock_layers.Dense,
+    "MaxPooling1D": mock_layers.MaxPooling1D,
+    "MultiHeadAttention": mock_layers.MultiHeadAttention,
+    "GlobalAveragePooling1D": mock_layers.GlobalAveragePooling1D,
+    "Input": mock_layers.Input,
+    "LayerNormalization": mock_layers.LayerNormalization,
+    "EarlyStopping": mock_callbacks.EarlyStopping,
+}
 
-    This is called BOTH at module-collection time (below) AND from this
-    file's own autouse fixture, immediately before every test -- a single
-    collection-time call is not enough, because pytest collects every test
-    FILE's module-level code before running any test, and
-    tests/test_lstm_attention_worker.py does this identical direct-rebind
-    (by necessity, for the same reason) for its own, differently-configured
-    mocks. Whichever file's module-level code runs LAST at collection time
-    wins the shared cnn_lstm_worker module's state for every test that
-    follows -- reproduced directly: without this fixture-time re-assertion,
-    each file's own tests only pass when that file happens to collect after
-    the other one. Re-applying in the fixture makes both files' tests pass
-    regardless of collection order.
+
+@pytest.fixture(scope="module", autouse=True)
+def _tensorflow_stub_for_this_module():
+    """The fake TensorFlow, for this module's tests only.
+
+    It used to be written into sys.modules and onto cnn_lstm_worker at module
+    level, which leaked it into every later test module in the worker
+    (docs/known_issues/tensorflow_test_stub_leak_2026_11.md). Scoping it here
+    also ends the old collection-order race with
+    tests/test_lstm_attention_worker.py, which binds differently configured
+    mocks onto the same module: each module now applies its own for its own
+    tests.
     """
-    cnn_lstm_worker.TENSORFLOW_AVAILABLE = True
-    cnn_lstm_worker.tf = mock_tf
-    cnn_lstm_worker.Sequential = mock_models.Sequential
-    cnn_lstm_worker.load_model = mock_models.load_model
-    cnn_lstm_worker.Conv1D = mock_layers.Conv1D
-    cnn_lstm_worker.LSTM = mock_layers.LSTM
-    cnn_lstm_worker.Dense = mock_layers.Dense
-    cnn_lstm_worker.MaxPooling1D = mock_layers.MaxPooling1D
-    cnn_lstm_worker.MultiHeadAttention = mock_layers.MultiHeadAttention
-    cnn_lstm_worker.GlobalAveragePooling1D = mock_layers.GlobalAveragePooling1D
-    cnn_lstm_worker.Input = mock_layers.Input
-    cnn_lstm_worker.LayerNormalization = mock_layers.LayerNormalization
-    cnn_lstm_worker.EarlyStopping = mock_callbacks.EarlyStopping
-
-
-_rebind_mocks_onto_cnn_lstm_worker()
+    with scoped_tensorflow_stub(_TF_STUBS, cnn_lstm_worker, _WORKER_BINDINGS):
+        yield
 
 
 @pytest.fixture(autouse=True)
 def _reset_mock_call_state():
-    _rebind_mocks_onto_cnn_lstm_worker()
     mock_sequential.reset_mock()
     mock_sequential.return_value.predict.return_value = np.ones((1, 4)) * 0.5
     mock_models.load_model.reset_mock()
