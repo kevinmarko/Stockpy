@@ -1272,12 +1272,14 @@ def _stub_advisory_macro_resolver_in_tests(request: pytest.FixtureRequest, monke
     ``@pytest.mark.real_advisory_macro_resolver`` and patch
     ``pipeline.advisory_inputs.build_macro_dto`` yourself.
     """
-    if request.node.get_closest_marker("real_advisory_macro_resolver") is not None:
-        return
     try:
         import engine.advisory as _adv
         from dto_models import MacroEconomicDTO as _Macro
     except Exception:
+        return
+    if request.node.get_closest_marker("real_advisory_macro_resolver") is not None:
+        # The real resolver caches its DTO briefly; start each test empty.
+        monkeypatch.setattr(_adv, "_MACRO_FALLBACK_CACHE", None)
         return
     monkeypatch.setattr(
         _adv, "_resolve_missing_macro_dto",

@@ -212,7 +212,52 @@ def _unavailable_macro_dto() -> MacroEconomicDTO:
     )
 
 
+# Short-lived, process-wide reuse of the resolved macro DTO. Every read-only
+# caller (MCP get_recommendation per queued symbol, the metrics API per
+# request/symbol) would otherwise re-run build_macro_dto(persist=False) -- ~10
+# FRED series reads plus a cold HMM fit -- for a value that is the same for
+# every symbol (BUG_HUNTING_PROCESS 4.E). A measured DTO is reused for
+# _MACRO_FALLBACK_TTL_S; an unavailable one only for _MACRO_FALLBACK_UNAVAILABLE_TTL_S
+# so a FRED blip clears quickly. The build runs under the lock (single-flight:
+# concurrent first callers wait for one build, bounded by the FRED timeouts).
+# During a FRED outage that wait can be tens of seconds; for the daemon's
+# overlay step (the one in-cycle caller, and only when ctx.macro_dto is unset)
+# it is spent inside PIPELINE_STEP_TIMEOUT_SECONDS.
+# MacroEconomicDTO is never mutated after construction, so sharing it is safe.
+_MACRO_FALLBACK_TTL_S = 300.0
+_MACRO_FALLBACK_UNAVAILABLE_TTL_S = 30.0
+_MACRO_FALLBACK_LOCK = threading.Lock()
+_MACRO_FALLBACK_CACHE: Optional[Tuple[float, MacroEconomicDTO]] = None
+
+
+def _reset_macro_fallback_cache() -> None:
+    """Drop the cached resolved macro DTO (tests)."""
+    global _MACRO_FALLBACK_CACHE
+    with _MACRO_FALLBACK_LOCK:
+        _MACRO_FALLBACK_CACHE = None
+
+
 def _resolve_missing_macro_dto() -> MacroEconomicDTO:
+    """The macro DTO for a caller that passed ``macro_dto=None`` (cached
+    briefly; see ``_MACRO_FALLBACK_TTL_S``). Never raises."""
+    global _MACRO_FALLBACK_CACHE
+    import time  # noqa: PLC0415
+
+    with _MACRO_FALLBACK_LOCK:
+        now = time.monotonic()
+        hit = _MACRO_FALLBACK_CACHE
+        if hit is not None and now < hit[0]:
+            return hit[1]
+        dto = _build_missing_macro_dto()
+        ttl = (
+            _MACRO_FALLBACK_UNAVAILABLE_TTL_S if dto.data_unavailable
+            else _MACRO_FALLBACK_TTL_S
+        )
+        _MACRO_FALLBACK_CACHE = (time.monotonic() + ttl, dto)
+        return dto
+
+
+def _build_missing_macro_dto() -> MacroEconomicDTO:
     """Build the macro DTO for a caller that passed ``macro_dto=None``.
 
     Uses the daemon's own builder, ``pipeline.advisory_inputs.build_macro_dto``,
@@ -1616,6 +1661,7 @@ def evaluate(
         vix_value=macro_dto.vix,
         sahm_rule_indicator=macro_dto.sahm_rule_indicator,
         yield_curve=macro_dto.yield_curve,
+        macro_data_unavailable=bool(macro_dto.data_unavailable),
         win_rate_data=_verbose_win_rate,
         active_module_docs=_verbose_module_docs,
         strategy_explainer_notes=strategy_out.get("Strategy Explainer Notes", ""),
@@ -2008,6 +2054,7 @@ def _build_rationale(
     vix_value: float = 18.0,
     sahm_rule_indicator: float = 0.0,
     yield_curve: float = 0.50,
+    macro_data_unavailable: bool = False,
     win_rate_data: Optional[tuple] = None,      # (p, b, n_trades) or None
     active_module_docs: Optional[Dict[str, str]] = None,
     strategy_explainer_notes: str = "",         # from StrategyEngine (informational)
@@ -2152,7 +2199,11 @@ def _build_rationale(
         hmm_desc = "HMM regime estimate unavailable (insufficient FRED history or first run)"
 
     def _fmt(v: Any, spec: str) -> str:
-        # An unavailable macro DTO is all-NaN: say so, never print "nan".
+        # A data_unavailable DTO's readings are NaN or substituted literals
+        # (build_macro_dto's no-FRED DTO carries VIX 18 / Sahm 0): either way
+        # they are not measurements, so say so (CONSTRAINT #4).
+        if macro_data_unavailable:
+            return "unavailable"
         try:
             fv = float(v)
         except (TypeError, ValueError):

@@ -95,6 +95,10 @@ def _healthy_macro():
 @pytest.mark.real_advisory_macro_resolver
 class TestMissingMacroDto:
 
+    @pytest.fixture(autouse=True)
+    def _keep_monkeypatch(self, monkeypatch):
+        self._mp = monkeypatch
+
     def test_builder_raising_fails_closed_no_buy_and_flags(self, monkeypatch):
         flags = _spy_partial_flags(monkeypatch)
         with patch("pipeline.advisory_inputs.build_macro_dto",
@@ -105,7 +109,7 @@ class TestMissingMacroDto:
         assert rec.data_quality == "PARTIAL"
         assert "macro_unavailable" in flags["flags"]
 
-    def test_builder_raising_sets_partial_flag(self):
+    def test_builder_raising_returns_fail_closed_dto(self):
         """The flag itself, read through the fail-closed DTO the helper makes."""
         from engine import advisory
         with patch("pipeline.advisory_inputs.build_macro_dto",
@@ -131,10 +135,12 @@ class TestMissingMacroDto:
             nominal_10y=4.5, vix_value=18.0, sahm_rule_indicator=0.0,
             data_unavailable=True,
         )
+        flags = _spy_partial_flags(self._mp)
         with patch("pipeline.advisory_inputs.build_macro_dto", return_value=unavailable):
             rec = _run(signal="BUY", score=80)
         assert rec.action != "BUY"
         assert rec.data_quality == "PARTIAL"
+        assert "macro_unavailable" in flags["flags"]
 
     def test_healthy_builder_dto_keeps_buy_and_ok_quality(self):
         with patch("pipeline.advisory_inputs.build_macro_dto", return_value=_healthy_macro()):
@@ -211,6 +217,76 @@ def test_verbose_rationale_says_unavailable_not_nan(monkeypatch):
     assert "vix=unavailable" in rec.rationale.lower()
 
 
+@pytest.mark.real_advisory_macro_resolver
+def test_verbose_rationale_hides_substituted_literals(monkeypatch):
+    """build_macro_dto's own no-FRED DTO carries VIX 18 / Sahm 0 with
+    data_unavailable=True: those literals must not read as measurements."""
+    from dto_models import MacroEconomicDTO
+    from settings import settings
+    monkeypatch.setattr(settings, "RATIONALE_VERBOSITY", "verbose", raising=False)
+    no_fred = MacroEconomicDTO(
+        yield_curve_10y_2y=0.50, high_yield_oas=3.50, inflation_rate=3.0,
+        nominal_10y=4.5, vix_value=18.0, sahm_rule_indicator=0.0,
+        data_unavailable=True,
+    )
+    with patch("pipeline.advisory_inputs.build_macro_dto", return_value=no_fred):
+        rec = _run(signal="HOLD", score=50)
+    low = rec.rationale.lower()
+    assert "vix=18.0" not in low
+    assert "vix=unavailable" in low
+
+
+@pytest.mark.real_advisory_macro_resolver
+class TestResolverCache:
+
+    def test_measured_dto_built_once_within_ttl(self):
+        from engine import advisory
+        with patch("pipeline.advisory_inputs.build_macro_dto",
+                   return_value=_healthy_macro()) as b:
+            first = advisory._resolve_missing_macro_dto()
+            second = advisory._resolve_missing_macro_dto()
+        assert b.call_count == 1
+        assert first is second
+
+    def test_expired_entry_rebuilds(self, monkeypatch):
+        from engine import advisory
+        monkeypatch.setattr(advisory, "_MACRO_FALLBACK_TTL_S", -1.0)
+        with patch("pipeline.advisory_inputs.build_macro_dto",
+                   return_value=_healthy_macro()) as b:
+            advisory._resolve_missing_macro_dto()
+            advisory._resolve_missing_macro_dto()
+        assert b.call_count == 2
+
+    def test_unavailable_uses_short_ttl(self, monkeypatch):
+        from engine import advisory
+        monkeypatch.setattr(advisory, "_MACRO_FALLBACK_UNAVAILABLE_TTL_S", -1.0)
+        with patch("pipeline.advisory_inputs.build_macro_dto",
+                   side_effect=RuntimeError("FRED down")) as b:
+            advisory._resolve_missing_macro_dto()
+            advisory._resolve_missing_macro_dto()
+        assert b.call_count == 2
+
+    def test_concurrent_first_callers_build_once(self):
+        import threading
+        import time
+        from engine import advisory
+
+        def _slow(**_kw):
+            time.sleep(0.05)
+            return _healthy_macro()
+
+        with patch("pipeline.advisory_inputs.build_macro_dto", side_effect=_slow) as b:
+            out = []
+            ts = [threading.Thread(target=lambda: out.append(advisory._resolve_missing_macro_dto()))
+                  for _ in range(4)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        assert b.call_count == 1
+        assert len({id(d) for d in out}) == 1
+
+
 # ── 2. Fallback forecast does not drive the overlay ──────────────────────────
 
 def _held_at_minus_12():
@@ -250,6 +326,25 @@ class TestFallbackForecastOverlay:
             macro_dto=_healthy_macro(),
         )
         assert "case_a_exit" in rec.forecast_effects
+
+    def test_fallback_forecast_reads_flat_so_case_c_holds_a_winner(self):
+        """Behaviour change: a fallback forecast is flat, so a held winner's
+        BUY becomes HOLD (Case C) instead of keeping BUY + bullish boost."""
+        winner = _StubPortfolioPosition(
+            symbol="TEST", quantity=50.0, average_cost=80.0, current_price=100.0,
+            market_value=5_000.0, unrealized_pl=1_000.0, unrealized_pl_pct=25.0,
+            dividends_received=0.0, name="Test Corp",
+        )
+        fb = _run(position=winner, signal="BUY", score=70,
+                  precomputed_forecast=108.0, precomputed_forecast_is_fallback=True,
+                  macro_dto=_healthy_macro())
+        assert fb.action == "HOLD"
+        assert fb.forecast_effects == ("case_c_hold",)
+        real = _run(position=winner, signal="BUY", score=70,
+                    precomputed_forecast=108.0, precomputed_forecast_is_fallback=False,
+                    macro_dto=_healthy_macro())
+        assert real.action == "BUY"
+        assert "bullish_conviction_boost" in real.forecast_effects
 
     def test_fallback_bullish_forecast_does_not_boost(self):
         rec = _run(
@@ -342,8 +437,11 @@ class TestOverlayStepResolvesMissingMacroOnce:
         monkeypatch.setattr("engine.advisory.evaluate", _evaluate)
         monkeypatch.setattr("pipeline.advisory_inputs.fetch_bars_for_universe",
                             lambda symbols, market: {})
-        monkeypatch.setattr("pipeline.advisory_inputs.build_context_extras",
-                            lambda symbols, bars, macro, market, **_kw: {})
+        def _extras(symbols, bars, macro, market, **_kw):
+            calls["extras_macro"] = macro
+            return {}
+
+        monkeypatch.setattr("pipeline.advisory_inputs.build_context_extras", _extras)
         monkeypatch.setattr("data.market_data.get_provider", lambda: object())
         monkeypatch.setattr(settings, "ADVISORY_MAX_CONCURRENCY", 1, raising=False)
         AdvisoryOverlayStep().run(self._ctx(macro_dto))
@@ -354,9 +452,56 @@ class TestOverlayStepResolvesMissingMacroOnce:
         assert calls["resolve"] == 1
         assert len(calls["evals"]) == 3
         assert all(dto is resolved and fb is True for dto, fb in calls["evals"])
+        assert calls["extras_macro"] is resolved
 
     def test_pipeline_dto_passed_through_unflagged(self, monkeypatch):
         own = _healthy_macro()
         calls, _ = self._run(monkeypatch, own)
         assert calls["resolve"] == 0
         assert all(dto is own and fb is False for dto, fb in calls["evals"])
+
+
+# ── Entry point: metrics API /metrics/signals/{symbol} ───────────────────────
+
+@pytest.mark.real_advisory_macro_resolver
+def test_metrics_signals_endpoint_fails_closed_and_builds_macro_once(monkeypatch):
+    """Through the real endpoint function: with build_macro_dto's no-FRED DTO
+    the action is capped at HOLD, the breakdown is scored with the same DTO,
+    and two requests share one build (the cache)."""
+    from api import metrics_api
+    from dto_models import MacroEconomicDTO
+
+    no_fred = MacroEconomicDTO(
+        yield_curve_10y_2y=0.50, high_yield_oas=3.50, inflation_rate=3.0,
+        nominal_10y=4.5, vix_value=18.0, sahm_rule_indicator=0.0,
+        data_unavailable=True,
+    )
+    seen = {}
+
+    def _breakdown(symbol, provider, benchmark_cache=None):
+        seen["macro"] = metrics_api._resolved_macro()
+        return {"final_score": None, "modules": []}
+
+    monkeypatch.setattr(metrics_api, "_module_breakdown", _breakdown)
+    monkeypatch.setattr(metrics_api, "get_provider",
+                        lambda: _make_market_provider(price=100.0, bars=_make_bars(252, 100.0)))
+    monkeypatch.setattr("engine.advisory.HistoricalStore", _PassthroughHistoricalStore)
+    with mock.patch("engine.advisory.ProcessingEngine") as MockPE, \
+         mock.patch("engine.advisory.ForecastingEngine") as MockFE, \
+         mock.patch("engine.advisory.GarchVolatilityEstimator") as MockG, \
+         mock.patch("engine.advisory.StrategyEngine") as MockSE, \
+         patch("pipeline.advisory_inputs.build_macro_dto", return_value=no_fred) as b:
+        MockPE.return_value.calculate_technical_metrics.return_value = {"TEST": _MOCK_TECH}
+        MockFE.return_value.generate_forecast.return_value = {"Forecast_30": 100.0}
+        MockG.return_value.estimate_gjr_garch_volatility.return_value = 0.18
+        MockG.return_value.estimate_gjr_garch_volatility_term_structure.return_value = {
+            h: 0.18 for h in (1, 10, 30, 60, 90)
+        }
+        MockSE.return_value.evaluate_security.return_value = {
+            "Action Signal": "STRONG BUY", "Score": 90, "Kelly Target": 0.02,
+        }
+        out1 = metrics_api.get_symbol_signals("TEST")
+        out2 = metrics_api.get_symbol_signals("TEST")
+    assert out1["action"] == "HOLD" and out2["action"] == "HOLD"
+    assert seen["macro"] is no_fred
+    assert b.call_count == 1

@@ -4083,8 +4083,21 @@ class AdvisoryOverlayStep(PipelineStep):
         # (ctx.tech_raw["SPY"], fetched by AsyncDataFetchStep). Either one
         # missing (pipeline step failed, SPY fetch failed) -> build_context_extras
         # recomputes the pass / fetches SPY itself, as before.
+        #
+        # Macro: evaluate() builds a missing macro DTO itself (a FRED fetch + HMM
+        # fit); resolve it ONCE here so a cycle whose pipeline step left
+        # ctx.macro_dto unset does not repeat that per symbol. The same DTO feeds
+        # build_context_extras below, so scoring context and evaluate agree.
+        # macro_dto_is_fallback keeps evaluate()'s "macro_unavailable" PARTIAL
+        # disclosure when that resolved DTO could not be measured.
+        cycle_macro_dto = ctx.macro_dto
+        cycle_macro_is_fallback = False
+        if cycle_macro_dto is None:
+            from engine.advisory import _resolve_missing_macro_dto
+            cycle_macro_dto = _resolve_missing_macro_dto()
+            cycle_macro_is_fallback = True
         context_extras = build_context_extras(
-            symbols, bars_dict, ctx.macro_dto, market,
+            symbols, bars_dict, cycle_macro_dto, market,
             benchmark_bars=_cycle_benchmark_bars(ctx),
             shared_context=ctx.context_extras.get("shared_context"),
         )
@@ -4100,18 +4113,6 @@ class AdvisoryOverlayStep(PipelineStep):
 
         if ctx.progress is not None:
             ctx.progress.start_stage("execution", symbols_total=len(symbols))
-
-        # evaluate() builds a missing macro DTO itself (a FRED fetch + HMM
-        # fit); resolve it ONCE here so a cycle whose pipeline step left
-        # ctx.macro_dto unset does not repeat that per symbol.
-        # macro_dto_is_fallback keeps evaluate()'s "macro_unavailable" PARTIAL
-        # disclosure when that resolved DTO could not be measured.
-        cycle_macro_dto = ctx.macro_dto
-        cycle_macro_is_fallback = False
-        if cycle_macro_dto is None:
-            from engine.advisory import _resolve_missing_macro_dto
-            cycle_macro_dto = _resolve_missing_macro_dto()
-            cycle_macro_is_fallback = True
 
         def _eval_one(symbol: str) -> tuple:
             """('ok', Recommendation), ('err', error_dict) or ('abandoned',

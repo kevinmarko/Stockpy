@@ -48,6 +48,9 @@ never hit FRED; opt out with `@pytest.mark.real_advisory_macro_resolver`.
 ## 2. Fallback forecasts drove the holding overlay
 
 **Root cause.** `is_bearish_forecast` / `is_bullish_forecast` were computed from `forecast_price` alone.
+(A fresh every-model-failed fallback equals `current_price`, so on its own it reads flat; the
+directional cases need a reused pipeline forecast flagged fallback plus quote drift since the
+pipeline priced it — rarer, but it is the path the daemon takes with `ADVISORY_REUSE_PIPELINE_COMPUTE`.)
 When every forecasting model failed, `ForecastingEngine` reports the price with
 `Forecast_30_Is_Fallback=True` and the scoring (`forecast_alignment`) treats it as neutral — but the
 overlay still acted on it. A reused pipeline forecast flagged fallback at −3.5 % could fire Case A
@@ -96,5 +99,23 @@ sizes in the PR, since `git pull` would change real-money order sizes.
 - A daemon-supplied DTO with `data_unavailable=True` is not flagged `macro_unavailable` (it already
   fails closed through `market_regime`). Flagging it would decay every queue conviction during a FRED
   outage; that is a behaviour change for the real-money queue and is left for the operator.
-- `build_macro_dto(persist=False)` makes the read-only callers slower (one FRED read + HMM fit per
-  call). Correctness over speed; a short TTL cache is possible later if it shows up in latency.
+- Cost: `build_macro_dto(persist=False)` skips the DB-cached macro history, so one build is about ten
+  full-history FRED series reads (10 s timeout each), the FRED snapshot, the Sahm read, SPY bars and a
+  cold HMM fit on a deep copy. The resolver therefore caches its DTO process-wide behind a lock
+  (single-flight): a measured DTO for 300 s, an unavailable one for 30 s, so a FRED blip clears quickly
+  and a batch of `get_recommendation` / `/metrics/signals` calls gets one consistent macro reading.
+  `pipeline.advisory_inputs.get_macro_engine` lazy init is now locked too (it is reachable from the
+  metrics API threadpool).
+- `api/metrics_api.py::_module_breakdown` scored `final_score`/`modules` with its own copy of the
+  invented RISK-ON DTO (`_neutral_macro`); it now uses the same resolved DTO as `action`.
+- The verbose rationale prints `unavailable` for VIX/Sahm/curve whenever the DTO is
+  `data_unavailable`: `build_macro_dto`'s own no-FRED DTO still carries the literals VIX 18 / Sahm 0 /
+  curve +0.50 (gating already ignores them via RECESSION), and they must not read as measurements.
+- Open (operator's call, queue-side): when the daemon's pipeline step leaves `ctx.macro_dto` unset,
+  the overlay's resolved DTO is used for `evaluate` only. `build_context_extras` and
+  `AgenticQueueStep` still see `None`, so `PreTradeRiskGate`'s macro check logs "no macro context —
+  skipping" and the queue's decision-context `regime` is null, exactly as on `origin/main`. Writing the
+  resolved DTO back to `ctx.macro_dto` would align them but changes queue gating.
+- `cached_closed_trades` has no single-flight: under the overlay's thread pool a cold cache can be
+  read by several workers at once, so "one read per cycle" is really "at most one per concurrent
+  worker" on the first symbols.
