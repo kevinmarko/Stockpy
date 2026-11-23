@@ -89,7 +89,11 @@ def test_aggregator_contribution_is_always_zero():
         pd.Series({"Symbol": "TEST"}), ctx
     )
     assert final_score == 50.0  # neutral base, unchanged
-    assert outputs["regime_multiplier"].confidence == 0.05  # introspection still works
+    # introspection still works; 0.05 is below the size_down floor (default
+    # HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25), so the carried multiplier is the floor
+    # (bear-regime size-down, 2026-11-23; block mode is pinned in
+    # tests/test_bear_regime_size_down.py).
+    assert outputs["regime_multiplier"].confidence == 0.25
 
 
 # =============================================================================

@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 342,
+    "live_safe": 345,
     "no_op": 2,
     "restart_required": 77,
-    "total": 421
+    "total": 424
   },
   "dynamic_sites": [
     {
@@ -98,7 +98,7 @@
     {
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
-      "line": 1169,
+      "line": 1194,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -162,6 +162,7 @@
   "files_scanned": 413,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
+    "ADVISORY_MACRO_SCORE_PENALTY",
     "ADVISORY_MAX_CONCURRENCY",
     "ADVISORY_ONLY",
     "ADVISORY_REUSE_PIPELINE_COMPUTE",
@@ -322,12 +323,14 @@
     "GRAVITY_AI_RUNNER_OUTPUT_PATH",
     "GRAVITY_REQUIRE_NATIVE",
     "HISTORICAL_STORE_ENABLED",
+    "HMM_BEAR_MIN_SIZE_MULTIPLIER",
     "HMM_CALIBRATION_SMOOTHING_SESSIONS",
     "HMM_CALIBRATION_TEMPERATURE",
     "HMM_CALIBRATION_TRANSITION_FLOOR",
     "HMM_CREDIT_SPREAD_FEATURE_ENABLED",
     "HMM_INFLATION_FEATURE_ENABLED",
     "HMM_REGIME_CALIBRATION_ENABLED",
+    "HMM_REGIME_GATE_MODE",
     "HMM_RISK_OFF_AGREEMENT_THRESHOLD",
     "HMM_RISK_ON_DOWNGRADE_THRESHOLD",
     "HMM_SIDEWAYS_RISK_WEIGHT",
@@ -511,15 +514,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 940,
+    "attr": 941,
     "factory_param": 4,
-    "getattr_const": 358,
+    "getattr_const": 369,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 272,
     "factory_param": 4,
-    "getattr_const": 203,
+    "getattr_const": 207,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -551,7 +554,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "settings_keysets.py:329",
+        "site": "settings_keysets.py:338",
         "via": []
       }
     ],

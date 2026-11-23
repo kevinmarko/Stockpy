@@ -236,6 +236,11 @@ def _gate_verdict(check_name: str, dto: Any, symbol: str) -> Optional[Dict[str, 
         return None
 
 
+def _size_down_mode() -> bool:
+    """True when HMM_REGIME_GATE_MODE is size_down; unreadable -> False (block wording)."""
+    return _setting("HMM_REGIME_GATE_MODE") == "size_down"
+
+
 def _hmm_section(f: Mapping[str, Any], live: LiveRegime, dto: Any) -> Dict[str, Any]:
     p = f["hmm_risk_on_probability"]
     thr = _finite(_setting("HMM_RISK_OFF_BLOCK_THRESHOLD"))
@@ -248,10 +253,20 @@ def _hmm_section(f: Mapping[str, Any], live: LiveRegime, dto: Any) -> Dict[str, 
     elif thr is None:
         arithmetic = "HMM_RISK_OFF_BLOCK_THRESHOLD unavailable"
     else:
-        blocked = risk_off > thr  # the gate's own comparison (strict >)
-        arithmetic = (f"risk-off {risk_off:.3f} = 1 - risk-on {p:.3f} "
-                      f"{'>' if blocked else '<='} block threshold {thr:.2f} -> new BUYs "
-                      f"{'BLOCKED' if blocked else 'allowed'} by the hmm_regime gate")
+        over = risk_off > thr  # the gate's own comparison (strict >)
+        if over and _size_down_mode():
+            # HMM_REGIME_GATE_MODE=size_down: the gate passes and the BUY is
+            # sized by the floored regime multiplier instead (risk_gate.py).
+            blocked = False
+            arithmetic = (f"risk-off {risk_off:.3f} = 1 - risk-on {p:.3f} > block threshold "
+                          f"{thr:.2f}, but HMM_REGIME_GATE_MODE=size_down -> new BUYs allowed at "
+                          f"reduced size (regime multiplier floor "
+                          f"{_fmt(_finite(_setting('HMM_BEAR_MIN_SIZE_MULTIPLIER')), 2)})")
+        else:
+            blocked = over
+            arithmetic = (f"risk-off {risk_off:.3f} = 1 - risk-on {p:.3f} "
+                          f"{'>' if blocked else '<='} block threshold {thr:.2f} -> new BUYs "
+                          f"{'BLOCKED' if blocked else 'allowed'} by the hmm_regime gate")
     return {
         "risk_on_probability": p,
         "risk_off_probability": round(risk_off, 6) if risk_off is not None else None,
@@ -341,7 +356,10 @@ def _sizing_section(f: Mapping[str, Any], dto: Any) -> Dict[str, Any]:
         "not_applied_to": ("The Robinhood queue's BUY dollars: execution/queue_builder.py sizes them "
                            "as main-account equity x engine/advisory.py's suggested_position_pct "
                            "(its own Kelly), capped at ROBINHOOD_MAX_NOTIONAL_PER_ORDER. The HMM "
-                           "reaches that queue through the hmm_regime gate, not through size."),
+                           "reaches that queue through the hmm_regime gate, and, in "
+                           "HMM_REGIME_GATE_MODE=size_down above the block threshold, through "
+                           "engine/advisory.py multiplying that percentage by the same floored "
+                           "multiplier."),
     }
 
 

@@ -192,11 +192,15 @@ class TestParsersTrackRiskGateWording:
         assert p.parsed is True, res.reason
         return p
 
-    def test_hmm_regime(self):
+    def test_hmm_regime(self, monkeypatch):
         from types import SimpleNamespace
 
         from execution.risk_gate import RiskContext
+        from settings import settings
 
+        # The parser tracks the BLOCK wording; the default size_down mode passes
+        # instead (covered in tests/test_bear_regime_size_down.py).
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
         gate = self._gate()
         ctx = RiskContext(macro=SimpleNamespace(hmm_risk_on_probability=0.0))
         p = self._blocked(gate.hmm_regime_check, ctx)
