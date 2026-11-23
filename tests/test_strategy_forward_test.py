@@ -811,3 +811,22 @@ def test_start_of_day_write_rechecks_persist(paper_env, monkeypatch):
     assert writes == []
     _run(_FakeBroker(), may_persist=lambda: True)
     assert len(writes) == 1
+
+
+def test_risk_gate_market_hours_still_blocks_sleeve_orders(paper_env, monkeypatch):
+    """The fixture pins NOW inside regular hours; it does not turn the gate's
+    hours check off. At a fixed after-hours instant (17:00 ET), with the
+    runner's own market-open gate forced open, the real PreTradeRiskGate
+    rejects every sleeve order and nothing fills."""
+    monkeypatch.setattr(settings, "RISK_GATE_ENFORCE_MARKET_HOURS", True, raising=False)
+    after_hours = datetime(2026, 11, 23, 22, 0, tzinfo=timezone.utc)
+    broker = _FakeBroker()
+    report = asyncio.run(fwd.run_forward_tests(
+        bars_by_symbol={"SPY": pd.DataFrame({"Close": _spy(end="2026-11-20")})},
+        macro_dto=_macro(), now=after_hours, broker=broker, fetch_history=None,
+        market_open=lambda _n: True))
+    assert report.ran, report.reason
+    orders = [o for s in report.sleeves for o in s["orders"]]
+    assert orders and all(o["status"] in ("rejected", "error") for o in orders)
+    assert all("market_hours" in (o["error"] or "") for o in orders)
+    assert broker.submitted == [] and broker.store.get_open_positions() == []
