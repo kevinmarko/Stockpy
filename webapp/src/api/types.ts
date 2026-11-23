@@ -1340,7 +1340,13 @@ export interface DaemonInfo {
 
 export interface RunRecord {
   run_id: string;
-  state: "queued" | "running" | "succeeded" | "failed";
+  /**
+   * "interrupted" appears only in GET /runs/history (the durable table): a
+   * run left "running" by a daemon process that was killed before the cycle
+   * finished, marked by the next daemon start. Its finished_at and
+   * duration_seconds stay null -- the real end time is unknown.
+   */
+  state: "queued" | "running" | "succeeded" | "failed" | "interrupted";
   /**
    * Pipeline stage-scope of the run. Present on Control-triggered runs
    * (`api/control_api.py`): "full" = the whole cycle (POST /run), "data" =
@@ -1451,8 +1457,10 @@ export type ControlStatus = ControlStatusOffline | ControlStatusOnline;
  * GET /runs/history (api/control_api.py) — durable run history read from
  * the daemon's `pipeline_runs` DB table (desktop/run_history_store.py),
  * independent of `ControlStatus.run_history`'s in-memory 10-run ring.
- * Survives a daemon restart; only terminal (succeeded/failed) runs are
- * ever written here — a run still `running` never appears, by design.
+ * Survives a daemon restart. A row is written `running` when the run is
+ * accepted and overwritten with `succeeded`/`failed` when it ends; a run
+ * killed by a restart stays `running` until the next daemon start marks it
+ * `interrupted`.
  */
 export type RunHistoryEntry = RunRecord;
 

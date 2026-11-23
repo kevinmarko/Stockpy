@@ -7235,11 +7235,20 @@ const CONTROL_RUN_HISTORY: RunRecord[] = [
 // GET /runs/history's durable fixture -- deliberately LONGER than
 // CONTROL_RUN_HISTORY (the in-memory 10-run ring GET /status returns) to
 // demonstrate the whole point of the durable table: history that outlives a
-// daemon restart, not just "the same 4 runs again." Only terminal runs ever
-// land here (see RunHistoryEntry's doc comment in types.ts) -- no "running"
-// entries, unlike CONTROL_RUN_HISTORY which a test injects one into directly.
+// daemon restart, not just "the same 4 runs again." Includes one
+// "interrupted" row (a cycle killed by a daemon restart, marked by the next
+// start; finished_at/duration stay null -- see RunHistoryEntry in types.ts).
 const RUN_HISTORY_DURABLE: RunRecord[] = [
   ...CONTROL_RUN_HISTORY,
+  controlRun(
+    "orch-mock-5c77",
+    "interrupted",
+    "full",
+    300,
+    null,
+    "interval",
+    "interrupted: the daemon stopped (restart/kill) before this run finished; its outcome was never recorded.",
+  ),
   controlRun(
     "orch-mock-5b41",
     "succeeded",

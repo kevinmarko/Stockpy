@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 412,
+  "files_scanned": 413,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -509,7 +509,7 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 937,
+    "attr": 938,
     "factory_param": 4,
     "getattr_const": 351,
     "os_environ": 2
@@ -676,7 +676,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:843",
+        "site": "data/historical_store.py:856",
         "via": []
       },
       {
@@ -730,7 +730,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "desktop/run_history_store.py:62",
+        "site": "desktop/run_history_store.py:105",
         "via": []
       },
       {
@@ -739,7 +739,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "execution/live_trade_proposals_store.py:103",
+        "site": "execution/live_trade_proposals_store.py:109",
         "via": []
       },
       {
@@ -849,7 +849,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:854",
+        "site": "data/historical_store.py:867",
         "via": []
       },
       {
@@ -858,7 +858,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:857",
+        "site": "data/historical_store.py:870",
         "via": []
       },
       {
@@ -957,7 +957,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "desktop/run_history_store.py:67",
+        "site": "desktop/run_history_store.py:110",
         "via": []
       },
       {
@@ -966,7 +966,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "desktop/run_history_store.py:69",
+        "site": "desktop/run_history_store.py:112",
         "via": []
       },
       {
@@ -975,7 +975,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "execution/live_trade_proposals_store.py:108",
+        "site": "execution/live_trade_proposals_store.py:114",
         "via": []
       },
       {
@@ -984,7 +984,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "execution/live_trade_proposals_store.py:110",
+        "site": "execution/live_trade_proposals_store.py:116",
         "via": []
       },
       {
@@ -1130,7 +1130,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:854",
+        "site": "data/historical_store.py:867",
         "via": []
       },
       {
@@ -1139,7 +1139,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:857",
+        "site": "data/historical_store.py:870",
         "via": []
       },
       {
@@ -1238,7 +1238,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "desktop/run_history_store.py:67",
+        "site": "desktop/run_history_store.py:110",
         "via": []
       },
       {
@@ -1247,7 +1247,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "desktop/run_history_store.py:69",
+        "site": "desktop/run_history_store.py:112",
         "via": []
       },
       {
@@ -1256,7 +1256,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "execution/live_trade_proposals_store.py:108",
+        "site": "execution/live_trade_proposals_store.py:114",
         "via": []
       },
       {
@@ -1265,7 +1265,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "execution/live_trade_proposals_store.py:110",
+        "site": "execution/live_trade_proposals_store.py:116",
         "via": []
       },
       {
@@ -2074,7 +2074,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:854",
+        "site": "data/historical_store.py:867",
         "via": []
       },
       {
@@ -2128,7 +2128,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "desktop/run_history_store.py:67",
+        "site": "desktop/run_history_store.py:110",
         "via": []
       },
       {
@@ -2137,7 +2137,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "execution/live_trade_proposals_store.py:108",
+        "site": "execution/live_trade_proposals_store.py:114",
         "via": []
       },
       {

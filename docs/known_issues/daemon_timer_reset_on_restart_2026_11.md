@@ -1,7 +1,9 @@
 # Daemon restart reset the interval timer, so no hourly cycle ran (2026-11-20)
 
-**Status:** fixed in code (2026-11-21); a running daemon picks it up on its next restart. No
-settings flag (see "Why no flag" below).
+**Status:** fixed in code: the restart half on 2026-11-21, the early-wake half on 2026-11-23
+(store path in #1281, `set_interval()` and steady-state waits in
+`fix-daemon-interval-wake-and-run-rows`). A running daemon picks each up on its next restart.
+No settings flag (see "Why no flag" below).
 
 ## What happened
 On 2026-11-20 the live daemon ran with `ORCHESTRATOR_INTERVAL_SECONDS=3600`. Concurrent agent
@@ -17,8 +19,11 @@ less than an hour apart the timer never ran out.
 A second path did the same thing without a restart: `maybe_refresh_settings()` calls
 `set_interval()` whenever a runtime-flags store write re-applies `ORCHESTRATOR_INTERVAL_SECONDS`,
 even with an unchanged value, and that wake also restarts the wait. On 2026-11-21 the live store
-did not hold that key, so this path was not what happened that morning. It is still open for
-steady-state waits (see "Residual risk").
+did not hold that key, so this path was not what happened that morning. The same reset came from
+`set_interval()` itself: `PUT /interval` and `PUT /automation/schedule/interval` (which always
+calls it) woke the timer even for an unchanged value, and after the first completed wait every
+wait was a full interval *from the wake*. 3600 → 1800 at minute 50 ran the next cycle at minute
+80; repeated saves pushed it out indefinitely. Both are fixed (see "Fix, part 2").
 
 ## Fix
 The first interval wait after the timer thread starts is anchored to the last cycle's start time,
@@ -47,15 +52,25 @@ first_wait = clamp(interval - (now - last.started_at),
   starts nothing. Once a cycle has started, its own `started_at` anchors every later restart, so
   a restart storm cannot start back-to-back cycles: at most one cycle start per interval comes
   from the anchor.
-- The wait stays anchored across early wakes (`set_interval()`, or the runtime-flags refresh above
-  calling it right after start) until one wait runs out. After that, every wait is the full
-  interval, as before. `set_interval()` still wakes the loop at once. The next wait is anchored
-  to the new interval until the first cycle fires.
+- Early wakes (a new value from `set_interval()`) keep the reference point; see "Fix, part 2".
 - Unchanged: the 04:00–20:00 ET market-hours gate (an anchored cycle that comes due outside the
   window is skipped as before), `ALREADY_RUNNING` handling, the parked `interval <= 0` path (it
   never reads the anchor), the scheduled Robinhood login wake inside `_wait_out_interval`, and
   shutdown. Wall clock is read once, for the elapsed time. The wait itself still runs on
   `time.monotonic()`.
+
+### Fix, part 2: early wakes (2026-11-23)
+- The store path compares before calling `set_interval()` (`_apply_interval_from_store`, #1281).
+- `set_interval()` returns without waking when the value is unchanged and the timer thread exists.
+- `anchor_pending` is gone. The loop keeps a monotonic `_last_tick`: seeded once per timer thread
+  from the true age of the last cycle start above (not the floored wait), moved to *now* whenever
+  a wait runs out (also when the market-hours gate then skips the cycle), and after a delayed
+  overrun trigger (so long cycles do not run back to back). Every wait is
+  `clamp(interval - (now - _last_tick), min(60 s, interval), interval)`, so a wake re-waits only
+  the remainder under the new interval: 3600 → 1800 at minute 50 ticks about a minute later
+  (the floor), and 3600 → 7200 at minute 50 ticks 70 minutes later.
+- Parking (`interval = 0`) clears `_last_tick`, so re-enabling re-seeds from the last persisted
+  cycle start (manual runs included) instead of an old tick.
 
 Tests: `tests/test_daemon_timer_anchor_last_run.py`. `tests/test_daemon_runtime.py` pins the anchor
 off (an autouse fixture) so its timer tests do not depend on a `progress.json` left in the
@@ -73,8 +88,6 @@ cadence would have run it anyway. If the operator wants the old behaviour back, 
 new flag, which the feature freeze reserves for the operator's OK.
 
 ## Residual risk
-- A runtime-flags store write that re-applies `ORCHESTRATOR_INTERVAL_SECONDS` (unchanged value)
-  still resets a steady-state wait (after the first cycle). This is separate and not fixed here.
 - `progress.json` lives under the machine-global `OUTPUT_DIR`. A standalone
   `python3 main_orchestrator.py` or `make verify` dry run also writes it. Such a run anchors the
   daemon's first wait as if it were a daemon cycle, which can delay the first interval cycle by up
