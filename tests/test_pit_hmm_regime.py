@@ -287,6 +287,8 @@ class TestCache:
                           start=None, end=None),
             pit.cache_key(spy, macro, config=_config(transition_floor=0.03), cells=CELLS, sideways_weight=0.5,
                           start=None, end=None),
+            pit.cache_key(spy, macro, config=_config(credit_spread_series="BAA10Y"), cells=CELLS,
+                          sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=cfg, cells=((1.0, 1),), sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=cfg, cells=CELLS, sideways_weight=0.4, start=None, end=None),
             pit.cache_key(spy * 1.0001, macro, config=cfg, cells=CELLS, sideways_weight=0.5, start=None, end=None),
@@ -320,6 +322,9 @@ class TestCache:
         assert cfg.window_calendar_days == settings.BARS_BACKFILL_DAYS
         assert cfg.n_inits == settings.HMM_N_INITS
         assert cfg.transition_floor == settings.HMM_CALIBRATION_TRANSITION_FLOOR
+        assert cfg.credit_spread_series == settings.HMM_CREDIT_SPREAD_SERIES
+        with patch.object(settings, "HMM_CREDIT_SPREAD_SERIES", "BAMLH0A0HYM2"):
+            assert pit.PitHmmConfig.from_settings().credit_spread_series == "BAMLH0A0HYM2"
         with patch.object(settings, "HMM_RETRAIN_FREQ_DAYS", 3):
             assert pit.PitHmmConfig.from_settings().retrain_freq_days == 3
         assert pit.PitHmmConfig.from_settings(transition_floor=0.0).transition_floor == 0.0
@@ -348,3 +353,36 @@ class TestCache:
         assert pit.cell_key(5.0, 1) == "T5_k1"
         assert pit.cell_key(2.5, 3) == "T2.5_k3"
         assert pit.cal_column(20.0, 5, "risk_on") == "cal_T20_k5_risk_on"
+
+
+class TestCreditSeries:
+    """The credit input is the configured FRED series (2026-11-23): BAA10Y has
+    history back to 1986, the ICE HY OAS only ~3 years in FRED."""
+
+    def test_required_macro_series_follows_the_config(self):
+        assert pit.required_macro_series(_config()) == ["VIXCLS", "T10Y2Y"]
+        assert pit.required_macro_series(_config(credit_spread_feature=True, credit_spread_series="BAA10Y")) == [
+            "VIXCLS", "T10Y2Y", "BAA10Y"]
+        assert pit.required_macro_series(_config(credit_spread_feature=True)) == [
+            "VIXCLS", "T10Y2Y", "BAMLH0A0HYM2"]
+
+    def test_credit_input_id(self):
+        assert pit.credit_input_id(True, "BAA10Y") == "BAA10Y"
+        assert pit.credit_input_id(False, "BAA10Y") == "none"
+
+    def test_long_history_series_reads_where_a_short_one_cannot(self):
+        """A credit series that starts late leaves the early dates with no
+        reading (the feature matrix is the intersection); a full-history one
+        reads them. The fit reads the configured key, not a hard-coded one."""
+        spy, macro = _data(n=320)
+        rng = np.random.RandomState(1)
+        full = pd.Series(2.0 + np.cumsum(rng.normal(0, 0.02, len(spy))), index=spy.index)
+        short = full[full.index >= spy.index[240]] + 1.5
+        macro = {**macro, "BAA10Y": full, "BAMLH0A0HYM2": short}
+        early = spy.index[200]
+        baa = _build(spy, macro, cells=((1.0, 1),),
+                     config=_config(credit_spread_feature=True, credit_spread_series="BAA10Y"))
+        hy = _build(spy, macro, cells=((1.0, 1),),
+                    config=_config(credit_spread_feature=True, credit_spread_series="BAMLH0A0HYM2"))
+        assert baa.loc[:early, "status"].eq("ok").any()
+        assert not hy.loc[:early, "status"].eq("ok").any()

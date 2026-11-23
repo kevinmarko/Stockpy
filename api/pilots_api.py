@@ -4441,6 +4441,8 @@ _TUNABLE_GROUPS: List[tuple] = [
             # default is 64 since 2026-11-23).
             ("HMM_CALIBRATION_TEMPERATURE", "float", {"min": 1.0, "max": 128.0, "step": 1.0}),
             ("HMM_CALIBRATION_TRANSITION_FLOOR", "float", {"min": 0.0, "max": 0.5, "step": 0.01}),
+            # Read only while HMM_CREDIT_SPREAD_FEATURE_ENABLED (Feature Flags).
+            ("HMM_CREDIT_SPREAD_SERIES", "enum", {"options": ["BAA10Y", "BAMLH0A0HYM2"]}),
             ("HMM_CALIBRATION_SMOOTHING_SESSIONS", "int", {"min": 1, "max": 20, "step": 1}),
             ("HMM_SIDEWAYS_RISK_WEIGHT", "float", {"min": 0.0, "max": 1.0, "step": 0.05}),
         ],

@@ -399,6 +399,7 @@ class TestTunablesScopeInvariants:
                 # Regime Model: calibrated-regime parameters (#1236).
                 "HMM_CALIBRATION_TEMPERATURE", "HMM_CALIBRATION_SMOOTHING_SESSIONS",
                 "HMM_SIDEWAYS_RISK_WEIGHT", "HMM_CALIBRATION_TRANSITION_FLOOR",
+                "HMM_CREDIT_SPREAD_SERIES",
             }
             | _NEW_ADVANCED_KEYS
             | _NEW_RLHF_KEYS
