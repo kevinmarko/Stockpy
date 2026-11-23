@@ -3735,3 +3735,74 @@ recorded as `{T: 64, k: 1, w: 0.5, F: 0.03}`. Results:
   on a calibration-cell mismatch. Earnings blackout and probe sizing remain unreplayed.
 
 Nothing was re-tuned to change the verdict: the live configuration is still **not validated**.
+
+## 2026-11-23 — Run-up cap threshold sweep (diagnostic): keep 0.10, don't tighten
+
+**Not a gate change: no threshold, variant, trial count or setting changed.**
+`PAPER_PIPELINE_MAX_RUNUP_20D` stays at 0.10. This is a measurement run outside the pre-registered
+family. It is not a validation result and none of its rows enter the family's trial count.
+
+**Why it was run.** Among the 31 counted `main_pipeline` paper trades, 20-day run-up at entry
+correlated with the trade result (Spearman −0.56, p ≈ 0.001). An in-sample what-if suggested a
+tighter cap: at 3%, the win rate went from 32% to 50%. The rule was being judged on the same 31
+trades it was picked from, so it is overfit-prone. Six of those trades were 10-09 semiconductor
+entries that averaged −15.2%. Without the semis, the correlation drops to −0.26 (p = 0.20). The
+question for the history: does a tighter cap help over 2005–2026?
+
+**Method.** A scratch script (kept outside the repo, on the operator's Mac) called
+`scripts/refresh_validations.py::_compute_paper_rules_family` at main `cc4664eb5`, with
+`validation.paper_rules_replay.VARIANTS` swapped for a sweep:
+- **Cap values:** `max_runup_20d` ∈ {0 (off), 0.03, 0.05, 0.075, 0.10, 0.15, 0.20}.
+- **Data:** `PAPER_RULES_UNIVERSE` (101 tickers, FMP dividend-adjusted closes from 2005-01-01).
+- **Sizing:** the live settings.
+- **Nothing written:** no DB writes and no validation reports.
+
+**The live configuration cannot be swept this way.** As the 2026-11-23 family re-run above
+recorded, the HMM reading exists only from 2024-04. A first sweep on V0/V3/V3R confirmed it: V0's
+first replay entry is 2024-04-22, and the 2018Q4/2020/2022 windows are exactly flat. That sweep
+measured about 18 months and is set aside. The cap was therefore swept on three bases that trade
+the whole replay (first entry 2007-01-05):
+
+| Base | What it is |
+|---|---|
+| **N** | The naive gate: SPY > SMA-200 and VIX < 25 |
+| **NONE** | No regime gate |
+| **NCS** | N + the live entry caps (3 entries/day, 2/sector) and the 2.5× ATR14 stop with a 5-day cooldown. The nearest stand-in for the live rules. |
+
+**Full-sample Sharpe (net of the replay's costs):**
+
+| Cap | N | NONE | NCS |
+|---|---|---|---|
+| off | 0.677 | 0.750 | 0.786 |
+| 0.03 | 0.605 | 0.720 | 0.720 |
+| 0.05 | 0.629 | 0.766 | 0.740 |
+| 0.075 | 0.630 | 0.729 | 0.774 |
+| **0.10 (live)** | 0.666 | 0.764 | 0.815 |
+| 0.15 | 0.686 | 0.775 | 0.814 |
+| 0.20 | 0.725 | 0.791 | 0.793 |
+
+**Max drawdown at 0.10 vs off:**
+- N: 26.3% vs 29.9%
+- NONE: 19.7% vs 18.1%
+- NCS: 16.9% vs 19.0%
+
+**Reading:**
+- **A tight cap does not generalize.** 0.03 is worse than no cap on all three bases (−0.07, −0.03,
+  −0.07 Sharpe). The 31-trade what-if does not hold on 20 years.
+- **0.10 is roughly neutral.** The Sharpe change vs off is −0.011 / +0.014 / +0.029, and drawdown
+  is lower on two of three bases. This matches the V0X/V3RX verdict above.
+- **No consistent pattern across thresholds.** Sharpe moves by 0.03–0.08 as the cap changes, with no
+  steady direction. The cross-variant Sharpe variance is 0.0153 (sd ≈ 0.12), larger than any cap
+  effect.
+
+**Caveats:**
+- Survivorship: the universe is today's names.
+- These are stand-in bases, not the HMM-gated live rules.
+- 23 variants were compared, so the best row is partly luck.
+- The diagnostic family DSR (15 effective trials) is about 0.98–1.00 for the N/NONE/NCS rows. It is
+  not a gate number.
+
+**Decision (operator, 2026-11-23):**
+- Keep 0.10 and measure it forward on live paper trades.
+- Re-check the run-up/result correlation at about 50 counted trades.
+- Do not tighten the cap on the 31-trade evidence.
