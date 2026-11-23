@@ -242,14 +242,18 @@ about 1%.
 The sidecar recorded T = 64 and floor 0.03. The reading went from P(bull) 1.6e-87 (risk-on 0.0) to
 P(bear) **0.985**, risk-on **0.0145**. That is no longer saturated, but the `hmm_regime` veto
 still fires (risk-off 0.985 > 0.80), and it should: SPY fell about 9% from 11-13 to 11-20
-(−3.6% on 11-20) and VIX rose from 19.3 to 35.9. The daemon's multi-init fit merged its two calm
-states into one "bull" tier, so there is no sideways state in this fit and the measure is calm
-vs. stress.
+(−3.6% on 11-20) and VIX rose from 19.3 to 35.9. The daemon's fit (`HMM_N_INITS` = 1, seed 42,
+a 400-calendar-day window: the live `BARS_BACKFILL_DAYS`, whose code default is 504) merged its two calm states into one "bull"
+tier, so there is no sideways state in this fit and the measure is calm vs. stress.
 
 A pre-merge scratch check had reported risk-on 0.379 (P(sideways) 0.75) for the same date. That
-check used a single-init 730-day fit with a distinct sideways state, not the daemon's fit, so it
-did not predict the live value. The lesson: the reading depends on which fit the window and
-`HMM_N_INITS` produce, so check a change like this through the daemon, not a scratch fit.
+check used a 730-day window, which produced a distinct sideways state. The daemon's fit is also
+single-init, so the difference is the window (400 vs 730 calendar days), not the number of
+starts. An earlier version of this paragraph wrongly called the daemon's fit "multi-init". A
+replay of 2025-01..2026-11 across seeds {42, 1, 2, 3, 4} and windows {400, 504, 730} put 11-20 at
+risk-on 0.25–0.48 on the 730-day windows and 0.01–0.18 on the shorter ones. The lesson: the
+reading depends on which fit the window and seed produce, so check a change like this through
+the daemon, not a scratch fit.
 
 **Honest limits.**
 
