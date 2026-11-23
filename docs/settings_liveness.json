@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 340,
+    "live_safe": 341,
     "no_op": 2,
     "restart_required": 77,
-    "total": 419
+    "total": 420
   },
   "dynamic_sites": [
     {
@@ -290,6 +290,7 @@
     "FORWARD_TEST_ENABLED",
     "FORWARD_TEST_MAX_ACCOUNT_FRACTION",
     "FORWARD_TEST_REBALANCE_BAND",
+    "FORWARD_TEST_SKIP_REGIME_GATES",
     "FORWARD_TEST_SLEEVE_CASH",
     "FRED_KEY_ROTATED_DATE",
     "FRED_REQUEST_TIMEOUT_SECONDS",
@@ -511,13 +512,13 @@
   "read_forms": {
     "attr": 936,
     "factory_param": 4,
-    "getattr_const": 356,
+    "getattr_const": 357,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 271,
     "factory_param": 4,
-    "getattr_const": 201,
+    "getattr_const": 202,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -529,7 +530,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/order_manager.py:212",
+        "site": "execution/order_manager.py:225",
         "via": []
       }
     ],
@@ -647,7 +648,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:249",
+        "site": "execution/risk_gate.py:252",
         "via": []
       }
     ],
@@ -1780,7 +1781,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:259",
+        "site": "execution/risk_gate.py:262",
         "via": []
       }
     ],
@@ -1976,7 +1977,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:244",
+        "site": "execution/risk_gate.py:247",
         "via": []
       }
     ],
@@ -1987,7 +1988,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:254",
+        "site": "execution/risk_gate.py:257",
         "via": []
       }
     ],
@@ -1998,7 +1999,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:241",
+        "site": "execution/risk_gate.py:244",
         "via": []
       }
     ],
@@ -2009,7 +2010,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:238",
+        "site": "execution/risk_gate.py:241",
         "via": []
       }
     ],
@@ -2502,7 +2503,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "execution/risk_gate.py:264",
+        "site": "execution/risk_gate.py:267",
         "via": []
       }
     ],

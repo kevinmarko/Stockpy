@@ -315,6 +315,20 @@ class Settings(BaseSettings):
             "flipping side always trades)."
         ),
     )
+    FORWARD_TEST_SKIP_REGIME_GATES: bool = Field(
+        default=True,
+        description=(
+            "Forward-test sleeves skip the risk gate's regime vetoes "
+            "(hmm_regime and macro_kill_switch) so each sleeve trades the way "
+            "its strategy was backtested (no backtest has a regime veto). The "
+            "global kill switch, daily-loss limit, market hours, order-rate "
+            "limit and FORWARD_TEST_MAX_ACCOUNT_FRACTION still apply. Paper "
+            "only; main_pipeline always runs every check. False = sleeves get "
+            "the regime vetoes too. Skipping macro_kill_switch also skips its "
+            "missing-FRED fail-closed block; sleeves read SPY closes only, no "
+            "macro data."
+        ),
+    )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(
         default=0.0,
         ge=0.0,

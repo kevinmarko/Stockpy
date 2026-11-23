@@ -4644,6 +4644,9 @@ export interface ForwardTestSnapshot {
   session_date: string | null;
   ran: boolean | null;
   reason: string | null;
+  /** Risk-gate checks the last cycle's sleeve orders skipped (the regime
+   * vetoes); null before any cycle computed targets. */
+  skipped_risk_checks: string[] | null;
   ledger_error: string | null;
   sleeves: ForwardTestSleeve[];
 }

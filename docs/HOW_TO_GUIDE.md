@@ -712,6 +712,15 @@ shorts. A sleeve starts with `FORWARD_TEST_SLEEVE_CASH` and grows or shrinks wit
 P&L; all sleeves together stay under `FORWARD_TEST_MAX_ACCOUNT_FRACTION` of the account, and
 the main pipeline trades first each cycle. Turn them off with `FORWARD_TEST_ENABLED=false`.
 
+Sleeves skip the risk gate's two regime vetoes (the HMM risk-off block and the macro kill
+switch), because none of their backtests has one: with them, a risk-off reading would stop
+every sleeve and the paper record would measure the veto instead of the strategy. The
+global kill switch, the daily-loss limit, market hours and the order-rate limit still stop
+them. Skipping the macro kill switch also means sleeves still trade when FRED macro data
+is missing (the gate normally fails closed then); sleeves read only SPY prices, so that
+block has nothing to protect for them. `FORWARD_TEST_SKIP_REGIME_GATES=false` gives sleeves the regime vetoes again. The main
+pipeline always runs every check.
+
 Sleeve trades never count toward the feature freeze, never feed the main pipeline's Kelly
 sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
 **Strategies → Report Card**: the *Paper sleeves* panel shows each sleeve's target, holding,

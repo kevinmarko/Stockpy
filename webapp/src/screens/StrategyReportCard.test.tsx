@@ -101,6 +101,8 @@ describe("StrategyReportCard", () => {
     renderScreen();
     const panel = await screen.findByTestId("forward-test-panel");
     expect(await within(panel).findByText("Each sleeve starts with $2,000.00.", { exact: false })).toBeInTheDocument();
+    // The regime vetoes the sleeves skip are stated, not hidden.
+    expect(within(panel).getByText("Regime gates skipped for sleeves: HMM regime, macro kill switch.", { exact: false })).toBeInTheDocument();
 
     const tf = await within(panel).findByTestId("forward-test-row-trend-following/TSMOM_ROC_12M_vol10pct");
     expect(within(tf).getByText("+0.63")).toBeInTheDocument();
