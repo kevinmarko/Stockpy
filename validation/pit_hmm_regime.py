@@ -97,7 +97,7 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 # Bump when the series' construction changes, so old cache files are ignored.
-PIT_HMM_CACHE_VERSION = 3  # 2: cold refits (warm_start_refits); 3: transition_floor
+PIT_HMM_CACHE_VERSION = 4  # 2: cold refits (warm_start_refits); 3: transition_floor; 4: credit_spread_series
 
 # Mirrors macro_engine.MacroEngine.HMM_MIN_FIT_ROWS (a class attribute there;
 # copied here so this module does not import macro_engine and its data stack).
@@ -140,6 +140,10 @@ class PitHmmConfig:
     retrain_freq_days: int = 7
     random_state: int = 42
     credit_spread_feature: bool = False
+    # FRED id of the credit spread (production's HMM_CREDIT_SPREAD_SERIES);
+    # read only while credit_spread_feature. In asdict(config), so in the
+    # cache key.
+    credit_spread_series: str = "BAMLH0A0HYM2"
     inflation_feature: bool = False
     vol_term_spread_feature: bool = False
     standardize_features: bool = False
@@ -167,6 +171,7 @@ class PitHmmConfig:
             n_inits=int(s.HMM_N_INITS),
             retrain_freq_days=int(s.HMM_RETRAIN_FREQ_DAYS),
             credit_spread_feature=bool(s.HMM_CREDIT_SPREAD_FEATURE_ENABLED),
+            credit_spread_series=str(s.HMM_CREDIT_SPREAD_SERIES),
             inflation_feature=bool(getattr(s, "HMM_INFLATION_FEATURE_ENABLED", False)),
             vol_term_spread_feature=bool(s.HMM_VOL_TERM_SPREAD_FEATURE_ENABLED),
             standardize_features=bool(s.HMM_STANDARDIZE_FEATURES_ENABLED),
@@ -177,11 +182,18 @@ class PitHmmConfig:
         return cls(**values)
 
 
+def credit_input_id(credit_spread_feature: bool, credit_spread_series: Any) -> str:
+    """See ``regime.hmm_regime.credit_input_id`` (the one definition)."""
+    from regime.hmm_regime import credit_input_id as _cid
+
+    return _cid(credit_spread_feature, credit_spread_series)
+
+
 def required_macro_series(config: PitHmmConfig) -> List[str]:
     """FRED series ids the replay needs under ``config`` (production's set)."""
     ids = ["VIXCLS", "T10Y2Y"]
     if config.credit_spread_feature:
-        ids.append("BAMLH0A0HYM2")
+        ids.append(config.credit_spread_series)
     if config.inflation_feature:
         ids.append("T10YIE")
     return ids
@@ -467,7 +479,7 @@ def build_pit_hmm_series(
                 spy_win.to_frame("Close"),
                 mac["VIXCLS"],
                 mac["T10Y2Y"],
-                credit_spread_series=mac.get("BAMLH0A0HYM2") if config.credit_spread_feature else None,
+                credit_spread_series=mac.get(config.credit_spread_series) if config.credit_spread_feature else None,
                 inflation_expectation_series=mac.get("T10YIE") if config.inflation_feature else None,
                 include_vol_term_spread=config.vol_term_spread_feature,
                 standardize_features=config.standardize_features,

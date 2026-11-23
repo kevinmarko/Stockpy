@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 350,
+    "live_safe": 351,
     "no_op": 2,
     "restart_required": 77,
-    "total": 429
+    "total": 430
   },
   "dynamic_sites": [
     {
@@ -63,21 +63,21 @@
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4613,
+      "line": 4615,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4718,
+      "line": 4720,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5573,
+      "line": 5575,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -328,6 +328,7 @@
     "HMM_CALIBRATION_TEMPERATURE",
     "HMM_CALIBRATION_TRANSITION_FLOOR",
     "HMM_CREDIT_SPREAD_FEATURE_ENABLED",
+    "HMM_CREDIT_SPREAD_SERIES",
     "HMM_INFLATION_FEATURE_ENABLED",
     "HMM_REGIME_CALIBRATION_ENABLED",
     "HMM_REGIME_GATE_MODE",
@@ -519,15 +520,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 942,
+    "attr": 948,
     "factory_param": 4,
-    "getattr_const": 379,
+    "getattr_const": 381,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 272,
+    "attr": 273,
     "factory_param": 4,
-    "getattr_const": 212,
+    "getattr_const": 214,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -550,7 +551,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5143",
+        "site": "api/pilots_api.py:5145",
         "via": []
       },
       {
@@ -1360,7 +1361,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5094",
+        "site": "api/pilots_api.py:5096",
         "via": []
       }
     ],
@@ -1371,7 +1372,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5093",
+        "site": "api/pilots_api.py:5095",
         "via": []
       }
     ],
@@ -1417,7 +1418,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5214",
+        "site": "api/pilots_api.py:5216",
         "via": []
       }
     ],

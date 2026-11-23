@@ -1962,7 +1962,18 @@ class Settings(BaseSettings):
     )
     HMM_CREDIT_SPREAD_FEATURE_ENABLED: bool = Field(
         default=True,
-        description="Whether to include High Yield OAS credit spread (BAMLH0A0HYM2) in the HMM feature matrix.",
+        description="Whether to include a daily credit spread in the HMM feature matrix (the series is HMM_CREDIT_SPREAD_SERIES).",
+    )
+    HMM_CREDIT_SPREAD_SERIES: Literal["BAA10Y", "BAMLH0A0HYM2"] = Field(
+        default="BAA10Y",
+        description=(
+            "FRED series the HMM uses as its credit spread while HMM_CREDIT_SPREAD_FEATURE_ENABLED. "
+            "BAA10Y (Moody's Baa minus 10y Treasury, since 1986) is the default since 2026-11-23: "
+            "FRED serves only ~3 years of the ICE high-yield OAS (BAMLH0A0HYM2), so with it the "
+            "validation replay had an HMM reading on 10.8% of 2007-2026 days (none before 2024-04). "
+            "BAA10Y tracks HY OAS changes (21d-change corr 0.67) more than its level (0.40). "
+            "See docs/regime_model_tuning_guide.md."
+        ),
     )
     HMM_INFLATION_FEATURE_ENABLED: bool = Field(
         default=False,

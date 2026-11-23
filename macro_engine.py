@@ -460,7 +460,7 @@ class MacroEngine:
                 )
                 if _s.HMM_CREDIT_SPREAD_FEATURE_ENABLED:
                     credit_series = _store.get_macro(
-                        "BAMLH0A0HYM2", data_engine=self.data_engine
+                        _s.HMM_CREDIT_SPREAD_SERIES, data_engine=self.data_engine
                     )
                 if getattr(_s, "HMM_INFLATION_FEATURE_ENABLED", False):
                     inflation_series = _store.get_macro(
@@ -474,7 +474,7 @@ class MacroEngine:
                     raise RuntimeError("empty series from HistoricalStore")
                 macro_history_dict = {"VIXCLS": vix_series, "T10Y2Y": t10y2y_series}
                 if credit_series is not None and not credit_series.empty:
-                    macro_history_dict["BAMLH0A0HYM2"] = credit_series
+                    macro_history_dict[_s.HMM_CREDIT_SPREAD_SERIES] = credit_series
                 if inflation_series is not None and not inflation_series.empty:
                     macro_history_dict["T10YIE"] = inflation_series
                 macro_history = pd.DataFrame(macro_history_dict)
@@ -503,7 +503,12 @@ class MacroEngine:
 
         try:
             from settings import settings as _s
-            credit_spread_arg = macro_history.get('BAMLH0A0HYM2') if _s.HMM_CREDIT_SPREAD_FEATURE_ENABLED else None
+            # The fallback frame (fetch_macro_history) carries both
+            # BAMLH0A0HYM2 and BAA10Y; pick the configured one by name.
+            credit_spread_arg = (
+                macro_history.get(_s.HMM_CREDIT_SPREAD_SERIES)
+                if _s.HMM_CREDIT_SPREAD_FEATURE_ENABLED else None
+            )
             inflation_arg = macro_history.get('T10YIE') if getattr(_s, "HMM_INFLATION_FEATURE_ENABLED", False) else None
             features = build_feature_matrix(
                 spy_price_df,
@@ -616,6 +621,20 @@ class MacroEngine:
         """
         from settings import settings as _s
 
+        from regime.hmm_regime import credit_input_id
+
+        # What the fit actually used, not just what settings asked for: a
+        # configured series that was missing from the store/fetch never
+        # reaches the feature matrix, and the record must say so (CONSTRAINT
+        # #4). The configured value is kept alongside for comparison.
+        _credit_configured = credit_input_id(
+            bool(_s.HMM_CREDIT_SPREAD_FEATURE_ENABLED), _s.HMM_CREDIT_SPREAD_SERIES
+        )
+        _credit_input = (
+            _credit_configured
+            if features is not None and "credit_spread" in getattr(features, "columns", ())
+            else "none"
+        )
         out = dict(result)
         raw = result.get("risk_on_probability")
         out["raw_risk_on_probability"] = raw
@@ -638,6 +657,8 @@ class MacroEngine:
                     "regime_state_label": None,
                     "temperature": _s.HMM_CALIBRATION_TEMPERATURE,
                     "transition_floor": _s.HMM_CALIBRATION_TRANSITION_FLOOR,
+                    "credit_input": _credit_input,
+                    "credit_input_configured": _credit_configured,
                     "smoothing_sessions": _s.HMM_CALIBRATION_SMOOTHING_SESSIONS,
                     "sideways_weight": _s.HMM_SIDEWAYS_RISK_WEIGHT,
                     "fit_id": detector.fit_id(),
@@ -652,6 +673,8 @@ class MacroEngine:
                     transition_floor=_s.HMM_CALIBRATION_TRANSITION_FLOOR,
                 )
                 calibration["error"] = None
+                calibration["credit_input"] = _credit_input
+                calibration["credit_input_configured"] = _credit_configured
         except Exception as exc:  # noqa: BLE001 -- fail closed, never crash the cycle
             logger.error(
                 "HMM regime calibration failed (%s); risk_on_probability=None "
@@ -666,6 +689,8 @@ class MacroEngine:
                 "regime_state_label": None,
                 "temperature": _s.HMM_CALIBRATION_TEMPERATURE,
                 "transition_floor": _s.HMM_CALIBRATION_TRANSITION_FLOOR,
+                "credit_input": _credit_input,
+                "credit_input_configured": _credit_configured,
                 "smoothing_sessions": _s.HMM_CALIBRATION_SMOOTHING_SESSIONS,
                 "sideways_weight": _s.HMM_SIDEWAYS_RISK_WEIGHT,
                 "fit_id": None,
