@@ -30,7 +30,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import time
-from typing import Generic, List, Optional, TypeVar
+from typing import Awaitable, Callable, Generic, List, Optional, TypeVar
 
 from execution.broker_base import OrderIntent, OrderPriority
 
@@ -59,8 +59,17 @@ class LeakyBucketPriorityQueue(Generic[T]):
         returns immediately) — used for the disabled/pass-through mode.
     """
 
-    def __init__(self, leak_rate_per_sec: float = 2.0) -> None:
+    def __init__(
+        self,
+        leak_rate_per_sec: float = 2.0,
+        *,
+        clock: Optional[Callable[[], float]] = None,
+        sleep: Optional[Callable[[float], Awaitable[None]]] = None,
+    ) -> None:
         self._leak_rate = leak_rate_per_sec
+        # Injectable for tests; default to the monotonic clock / asyncio.sleep.
+        self._clock = clock or time.monotonic
+        self._sleep = sleep
         self._heap: List[tuple] = []
         self._counter = itertools.count()  # stable FIFO tiebreaker within a tier
         self._last_admitted_at: Optional[float] = None
@@ -88,19 +97,56 @@ class LeakyBucketPriorityQueue(Generic[T]):
         if self._leak_rate <= 0:
             return
         min_interval = 1.0 / self._leak_rate
-        now = time.monotonic()
+        now = self._clock()
         if self._last_admitted_at is not None:
             elapsed = now - self._last_admitted_at
             remaining = min_interval - elapsed
             if remaining > 0:
-                await asyncio.sleep(remaining)
-        self._last_admitted_at = time.monotonic()
+                await (self._sleep or asyncio.sleep)(remaining)
+        self._last_admitted_at = self._clock()
 
     async def drain_one(self) -> T:
         """Wait for a pacing slot, then pop and return the next item.
         Convenience combinator for the common "pace then submit" loop shape."""
         await self.wait_for_slot()
         return self.pop()
+
+
+#: Share of MAX_ORDER_RATE_PER_MIN the drain paces to. Below 1.0 so the
+#: risk gate's wall-clock 60 s window (stamped at check time, after the
+#: pacing slot and any per-order work) never sees an 11th order inside 60 s.
+RATE_CAP_HEADROOM = 0.9
+
+
+def effective_leak_rate(leak_rate_per_sec: float, max_order_rate_per_min: Optional[float]) -> float:
+    """The drain rate actually used: ``leak_rate_per_sec``, but never faster
+    than ``RATE_CAP_HEADROOM x MAX_ORDER_RATE_PER_MIN / 60``.
+
+    ``PreTradeRiskGate.max_order_rate_check`` hard-refuses (drops) any order
+    past ``MAX_ORDER_RATE_PER_MIN`` in 60 s. Draining at the configured 2/s
+    against a 10/min cap meant the 11th+ order of a busy cycle was refused
+    and lost (2026-10-09). Pacing under the cap lets every order through; the
+    gate itself is unchanged and still authoritative.
+
+    A non-positive or NaN ``leak_rate_per_sec`` keeps its meaning (pacing
+    disabled, returned as 0.0); +inf is paced to the cap; a missing, non-finite or non-positive rate cap leaves
+    the configured rate as is (the gate then decides alone).
+    """
+    import math
+
+    try:
+        leak = float(leak_rate_per_sec)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(leak) or leak <= 0:
+        return 0.0  # pacing disabled, as a non-positive rate always meant
+    try:
+        cap = float(max_order_rate_per_min) if max_order_rate_per_min is not None else float("nan")
+    except (TypeError, ValueError):
+        cap = float("nan")
+    if not math.isfinite(cap) or cap <= 0:
+        return leak
+    return min(leak, RATE_CAP_HEADROOM * cap / 60.0)
 
 
 def classify_priority(intent: OrderIntent) -> OrderPriority:

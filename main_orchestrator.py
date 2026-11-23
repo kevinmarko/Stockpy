@@ -913,7 +913,7 @@ async def _execute_broker_orders(
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
         from execution.order_manager import OrderManager
-        from execution.priority_queue import LeakyBucketPriorityQueue
+        from execution.priority_queue import LeakyBucketPriorityQueue, effective_leak_rate
         from execution.risk_gate import PreTradeRiskGate, RiskContext
 
         from execution.broker_selection import resolve_broker_backend
@@ -1025,7 +1025,13 @@ async def _execute_broker_orders(
         # -- both still gate every submission exactly as before, just at
         # drain time instead of build time.
         priority_queue_enabled = bool(getattr(settings, "EXECUTION_PRIORITY_QUEUE_ENABLED", False))
-        leak_rate = float(getattr(settings, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", 2.0))
+        # Paced under MAX_ORDER_RATE_PER_MIN (execution/priority_queue.py::
+        # effective_leak_rate): the gate refuses -- and so drops -- any order
+        # past that cap in 60 s, so a drain faster than it lost orders.
+        leak_rate = effective_leak_rate(
+            getattr(settings, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", 2.0),
+            getattr(settings, "MAX_ORDER_RATE_PER_MIN", None),
+        )
         pending_queue: Optional[LeakyBucketPriorityQueue] = (
             LeakyBucketPriorityQueue(leak_rate_per_sec=leak_rate) if priority_queue_enabled else None
         )

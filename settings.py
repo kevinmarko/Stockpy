@@ -1705,8 +1705,11 @@ class Settings(BaseSettings):
         description=(
             "Leaky-bucket drain rate (order submissions/sec) when "
             "EXECUTION_PRIORITY_QUEUE_ENABLED=true. Only paces submission "
-            "ordering within a single cycle's queue drain -- independent of "
-            "MAX_ORDER_RATE_PER_MIN's separate 60s rolling-window cap."
+            "ordering within a single cycle's queue drain. The drain never "
+            "runs faster than 0.9 x MAX_ORDER_RATE_PER_MIN / 60 "
+            "(execution/priority_queue.py::effective_leak_rate), so orders are "
+            "not refused and dropped by that 60s rolling-window cap; <= 0 "
+            "disables pacing."
         ),
     )
     HMM_RISK_OFF_BLOCK_THRESHOLD: float = Field(

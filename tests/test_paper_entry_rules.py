@@ -50,8 +50,10 @@ def _flags(monkeypatch, *, entries=0, sector=0, atr=0.0, queue=False, cooldown=0
     monkeypatch.setattr(s, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", atr, raising=False)
     monkeypatch.setattr(s, "PAPER_PIPELINE_PROBE_WEIGHT", 0.0, raising=False)
     monkeypatch.setattr(s, "EXECUTION_PRIORITY_QUEUE_ENABLED", queue, raising=False)
-    # Pace the queue drain fast so the queue-path tests stay quick.
-    monkeypatch.setattr(s, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", 1000.0, raising=False)
+    # Disable queue pacing so the queue-path tests stay quick (a positive rate
+    # is now paced under MAX_ORDER_RATE_PER_MIN: execution/priority_queue.py::
+    # effective_leak_rate; tests/test_priority_queue_rate_pacing.py covers it).
+    monkeypatch.setattr(s, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", -1, raising=False)
 
 
 def _entries_today(monkeypatch, value):
