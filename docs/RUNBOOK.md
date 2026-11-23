@@ -470,8 +470,12 @@ with its cooldown, `PAPER_PIPELINE_MAX_RUNUP_20D`) are matched to one of the
 pre-registered `validation/paper_rules_replay.VARIANTS`, and it PASSes only when
 `reports/paper_rules_family_validation_summary.json` is `deployable=True`,
 dated within 30 days, **and** that variant passes on its own (family-deflated
-DSR > 0.95, Sharpe > 0.5, MaxDD < 30% — from the file's
-`paper_rules_diagnostics`, thresholds from `validation/thresholds.py`). The PASS
+DSR > 0.95, Sharpe > 0.5, MaxDD < 30% — read from the side report
+`reports/paper_rules_family_paper_rules_diagnostics.json`, which the validation run
+writes next to the summary; thresholds from `validation/thresholds.py`). The side
+report must come from the same run: its `replay_span` must equal the summary's
+`start_date`..`end_date`, otherwise preflight FAILs with "diagnostics are from a
+different run" and names both spans. The PASS
 line names the variant and its numbers. FAIL reasons are exact: file not found,
 stale, family not deployable, "live config = variant V0, which fails on its
 own: …", "matches no pre-registered variant (unvalidated)", or a calibration
