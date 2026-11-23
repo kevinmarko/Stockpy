@@ -14,7 +14,7 @@ test. After merging #1310 the delta is the caches it did not cover.
 | Cache | Left behind by | What a later test saw | Control |
 |---|---|---|---|
 | `signals.news_catalyst._FINBERT_PIPELINE` / `_FINBERT_LOAD_ATTEMPTED` | `tests/test_sentiment_sources.py::TestEdgarFullTextSearch` (2 tests): `EdgarSource.fetch` asks for the pipeline before it calls the patched `score_headlines`, so the real model loaded (10-30 s each, on `mps`) | a real `TextClassificationPipeline` for every later NewsCatalyst test on the worker | `None` / `False` |
-| `investyo_mcp_server._readonly_engine` (`@cache`) | `tests/test_investyo_mcp_server.py::TestDbQueryPostgresBranch` | `_readonly_engine("postgresql://u:p@host/db1")` returned a `_FakeSQLAlchemyEngine` | a real `OptionEngine` |
+| `investyo_mcp_server._readonly_engine` (`@cache`) | `tests/test_investyo_mcp_server.py::TestDbQueryPostgresBranch` | `_readonly_engine("postgresql://u:p@host/db3")` returned a `_FakeSQLAlchemyEngine` (the URL that test caches; `db1` returns a real engine) | a real `OptionEngine` |
 | `data.market_data._default_provider` | `tests/test_advisory_benchmark_and_core_input_parity.py` and 4 more | a `CompositeProvider` built under the earlier test's settings when the next test starts | `None` |
 
 Persistence (no consumer shown to fail) was also measured for
