@@ -726,7 +726,12 @@ def _buy() -> OrderIntent:
     (1, False, False),  # sideways: ~half size, no veto (raw 1-P(bull) would veto)
     (2, True, True),    # bear: ~0 size, veto, RISK ON downgraded
 ])
-def test_consumers_read_the_same_calibrated_value(state_idx, expect_block, expect_downgrade):
+def test_consumers_read_the_same_calibrated_value(state_idx, expect_block, expect_downgrade,
+                                                  monkeypatch):
+    # Block mode: the sizing multiplier is the raw calibrated value and the gate
+    # vetoes. The default size_down floor/pass is in tests/test_bear_regime_size_down.py.
+    from settings import settings
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     cal = _manual().calibrated_regime(_rows_at([_MEANS_RAW[state_idx]] * 30))
     value = cal["calibrated_risk_on_probability"]
     macro = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=2.0, inflation_rate=2.0,

@@ -50,8 +50,46 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "HMM_RISK_ON_DOWNGRADE_THRESHOLD", 0.30, raising=False)
     monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
     monkeypatch.setattr(settings, "DISABLED_SIGNAL_MODULES", [], raising=False)
+    # These tests describe the block-mode gate; TestSizeDownMode covers the
+    # default size_down mode (HMM_REGIME_GATE_MODE, 2026-11-23).
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     monkeypatch.setattr(ks, "KILL_SWITCH_FILE", tmp_path / "KILL_SWITCH", raising=False)
     return tmp_path
+
+
+class TestSizeDownMode:
+    """HMM_REGIME_GATE_MODE=size_down: the report must say what the real gate,
+    sizing module and preflight do -- buys allowed at the floored size."""
+
+    @pytest.fixture
+    def size_down(self, env, monkeypatch):
+        from settings import settings
+        monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "size_down", raising=False)
+        monkeypatch.setattr(settings, "HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.25, raising=False)
+        return env
+
+    def test_gate_section_says_allowed_at_reduced_size_and_agrees_with_gate(self, size_down):
+        g = rex.explain(live=live(dto(0.002)), output_dir=size_down)["hmm"]["risk_gate"]
+        assert g["buys_blocked"] is False
+        assert "> block threshold 0.80" in g["arithmetic"]
+        assert "size_down" in g["arithmetic"] and "floor 0.25" in g["arithmetic"]
+        assert "BLOCKED" not in g["arithmetic"]
+        # the real PreTradeRiskGate check agrees
+        assert g["gate_verdict"]["passed"] is True
+        assert g["gate_verdict"]["reason"].startswith("size-down mode")
+
+    def test_below_threshold_wording_unchanged(self, size_down):
+        g = rex.explain(live=live(dto(0.95)), output_dir=size_down)["hmm"]["risk_gate"]
+        assert g["buys_blocked"] is False and "<= block threshold" in g["arithmetic"]
+
+    def test_sizing_shows_the_floored_multiplier(self, size_down):
+        s = rex.explain(live=live(dto(0.002)), output_dir=size_down)["sizing"]
+        assert s["regime_multiplier"] == pytest.approx(0.25)
+        assert "size-down floor" in s["explanation"]
+
+    def test_unavailable_hmm_still_sizes_new_entries_at_zero(self, size_down):
+        s = rex.explain(live=live(dto(None)), output_dir=size_down)["sizing"]
+        assert s["regime_multiplier"] is None and s["new_entries_sized_at_zero"] is True
 
 
 class TestHmmAndGate:

@@ -2270,6 +2270,8 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "MACRO_REGIME_GATE_ENABLED",
   // 2026-11-16: opt-in agentic preflight HMM/regime BUY veto (#1170).
   "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED",
+  // 2026-11-23: bear regime sizes BUYs down instead of blocking them.
+  "HMM_REGIME_GATE_MODE",
   // 2026-11-20: opt-in calibrated HMM regime measure (regime-adaptive PR A).
   "HMM_REGIME_CALIBRATION_ENABLED",
   // 2026-11-21: opt-in order-time validation owner for main_pipeline BUYs.
@@ -4404,6 +4406,16 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     default: false,
     description:
       "Opt-in agentic preflight regime re-check: re-reads the live HMM risk-on probability and macro regime at preflight time and vetoes BUYs that are now risk-off or whose regime flipped toward risk-off since queueing (fails closed when unavailable). SELLs are never vetoed.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "HMM_REGIME_GATE_MODE",
+    type: "enum",
+    value: "size_down",
+    default: "size_down",
+    options: ["size_down", "block"],
+    description:
+      "How a bear HMM reading (risk-off above HMM_RISK_OFF_BLOCK_THRESHOLD) treats new BUYs. 'size_down' (default): BUYs that clear every other gate trade at a reduced size -- the regime multiplier is floored at HMM_BEAR_MIN_SIZE_MULTIPLIER, the advisory VIX/Sahm penalty is ADVISORY_MACRO_SCORE_PENALTY and the agentic preflight drops its risk-off veto. 'block': the pre-2026-11-23 behavior (risk-gate veto, raw multiplier, -25 penalty, preflight veto). Unavailable or stale HMM data still blocks new entries in both modes.",
   },
   {
     group: "Write & Execution Gates",

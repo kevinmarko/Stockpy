@@ -454,7 +454,7 @@ class TestGatedModulesStillAppearInVectorizedOutputs:
         ctx = _signal_context()
         # A distinctly non-neutral value so a stale "reset to 1.0" bug is
         # trivially distinguishable from the real, gated-but-present value.
-        ctx.macro.hmm_risk_on_probability = 0.22
+        ctx.macro.hmm_risk_on_probability = 0.42  # above the size-down floor (0.25): same in both modes
 
         universe_df = pd.DataFrame([_realistic_row().to_dict()], index=["A"])
         universe_df["graham_number"] = ctx.fundamentals.graham_number
@@ -469,7 +469,7 @@ class TestGatedModulesStillAppearInVectorizedOutputs:
         # confidence carries the HMM multiplier per regime_multiplier.py's
         # contract -- still readable even though the module is disabled,
         # NOT silently reset to the neutral 1.0 default.
-        assert vec_outputs["regime_multiplier"].confidence == pytest.approx(0.22)
+        assert vec_outputs["regime_multiplier"].confidence == pytest.approx(0.42)
         # regime_multiplier never adds directional alpha -- score stays 0.0
         # regardless of gating (this is the module's own invariant, not
         # something the gate changes).

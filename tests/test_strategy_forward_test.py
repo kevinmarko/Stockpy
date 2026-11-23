@@ -990,6 +990,8 @@ def test_short_opening_sell_skips_the_regime_vetoes(monkeypatch, skip, blocked_b
 ])
 def test_setting_off_restores_the_regime_vetoes(paper_env, monkeypatch, macro_kw, check):
     monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True, raising=False)
+    # The hmm_regime veto exists only in HMM_REGIME_GATE_MODE=block (size_down passes it).
+    monkeypatch.setattr(settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     monkeypatch.setattr(settings, "FORWARD_TEST_SKIP_REGIME_GATES", False, raising=False)
     macro = _risk_off_macro()
     for k, v in macro_kw.items():

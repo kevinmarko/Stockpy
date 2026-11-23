@@ -451,7 +451,10 @@ CONFIG: Dict[str, Any] = {
     #   seizure).  Any BUY signal for a vetoed sector is suppressed to HOLD.
     "macro_vix_gate_threshold": 30.0,        # VIX above this → soft gate fires
     "macro_sahm_gate_threshold": 0.5,        # Sahm Rule at/above this → soft gate fires
-    "macro_score_penalty": 25,               # pts subtracted from score under soft gate
+    # Block-mode soft-gate penalty. Since 2026-11-23 the live value is
+    # _macro_score_penalty(): settings.ADVISORY_MACRO_SCORE_PENALTY (default 10)
+    # in HMM_REGIME_GATE_MODE="size_down", this 25 in "block" mode.
+    "macro_score_penalty": 25,               # pts subtracted under soft gate ("block" mode)
     # Sectors with structural exposure to yield-curve / credit-spread stress:
     "macro_veto_sectors": [
         "Financials", "Financial Services", "Real Estate",
@@ -807,6 +810,60 @@ def security_inputs_from_technicals(tech: Dict[str, Any], *, n_bars: int) -> Dic
         "roc_5": _tech_num(tech, "ROC_5", nan),
         "roc_20": _tech_num(tech, "ROC_20", nan),
     }
+
+
+def _macro_score_penalty() -> int:
+    """Points the macro soft gate subtracts from the score this cycle.
+
+    ``settings.ADVISORY_MACRO_SCORE_PENALTY`` (default 10) in
+    HMM_REGIME_GATE_MODE="size_down"; the original ``CONFIG["macro_score_penalty"]``
+    (25) in "block" mode, so switching back to block restores the old gate
+    exactly. An unreadable setting falls back to the block-mode 25 (the
+    stricter value: fail closed).
+    """
+    block_penalty = int(CONFIG["macro_score_penalty"])
+    if getattr(settings, "HMM_REGIME_GATE_MODE", "block") != "size_down":
+        return block_penalty
+    try:
+        value = int(getattr(settings, "ADVISORY_MACRO_SCORE_PENALTY"))
+    except (TypeError, ValueError, AttributeError):
+        return block_penalty
+    return max(0, value)
+
+
+def _bear_regime_size_factor(macro_dto: Any) -> Tuple[float, Optional[str]]:
+    """Size factor for a fresh advisory BUY in a bear (HMM risk-off) regime.
+
+    Returns ``(factor, note)``. Only in HMM_REGIME_GATE_MODE="size_down" and
+    only when HMM risk-off exceeds HMM_RISK_OFF_BLOCK_THRESHOLD -- the reading
+    the risk gate's hmm_regime check would have blocked on -- is the factor
+    below 1: the same multiplier the pipeline sizes with
+    (signals/regime_multiplier.py::bear_sizing_multiplier, the one formula).
+    A missing/non-finite HMM reading returns (1.0, None): sizing here is
+    unchanged and the agentic preflight's REGIME_UNAVAILABLE veto, not this
+    function, is what stops that order.
+    """
+    if getattr(settings, "HMM_REGIME_GATE_MODE", "block") != "size_down":
+        return 1.0, None
+    try:
+        p = float(getattr(macro_dto, "hmm_risk_on_probability", None))
+        threshold = float(settings.HMM_RISK_OFF_BLOCK_THRESHOLD)
+    except (TypeError, ValueError):
+        return 1.0, None
+    if not (math.isfinite(p) and math.isfinite(threshold)):
+        return 1.0, None
+    risk_off = 1.0 - p
+    if risk_off <= threshold:
+        return 1.0, None
+    from signals.regime_multiplier import bear_sizing_multiplier
+    factor = bear_sizing_multiplier(p)
+    if not math.isfinite(factor):
+        return 1.0, None
+    note = (
+        f"Bear regime (HMM risk-off={risk_off:.2f} > {threshold:.2f}): position "
+        f"sized down to x{factor:.2f} of normal."
+    )
+    return factor, note
 
 
 def evaluate(
@@ -1327,7 +1384,8 @@ def evaluate(
         or macro_dto.data_unavailable
     ):
         # Soft gate: elevated systemic stress → penalty on composite score.
-        adjusted_score = max(0, adjusted_score - CONFIG["macro_score_penalty"])
+        _penalty = _macro_score_penalty()
+        adjusted_score = max(0, adjusted_score - _penalty)
         # Non-finite readings (an unavailable DTO is all-NaN) are left out
         # rather than printed as "VIX=nan".
         _vix_part = (
@@ -1347,7 +1405,7 @@ def evaluate(
             )
         macro_gate_reason = (
             f"Systemic stress indicators elevated ({_stress_desc}) — "
-            f"-{CONFIG['macro_score_penalty']}pt score penalty applied."
+            f"-{_penalty}pt score penalty applied."
         )
         logger.info(
             "advisory[%s]: macro soft gate — %s, score %d → %d",
@@ -1586,6 +1644,16 @@ def evaluate(
                 max_pct=CONFIG["max_single_position_pct"],
             )
         )
+        # Bear-regime size-down (operator, 2026-11-23): the BUY survived every
+        # gate above, so in a high HMM risk-off regime it is sized down rather
+        # than blocked downstream. Same multiplier as the pipeline path.
+        _bear_factor, _bear_note = _bear_regime_size_factor(macro_dto)
+        if _bear_note is not None:
+            suggested_position_pct = suggested_position_pct * _bear_factor
+            macro_gate_reason = (
+                f"{macro_gate_reason} {_bear_note}".strip()
+                if macro_gate_reason else _bear_note
+            )
 
     # ──────────────────────────────────────────────────────────────────────────
     # Step 10b — Task 1.5: verbose-rationale pre-computation
@@ -2299,7 +2367,7 @@ def _build_rationale(
     _void.append(
         f"VIX > {CONFIG['macro_vix_gate_threshold']:.0f} or "
         f"Sahm Rule ≥ {CONFIG['macro_sahm_gate_threshold']:.1f} applies a "
-        f"−{CONFIG['macro_score_penalty']}pt macro penalty"
+        f"−{_macro_score_penalty()}pt macro penalty"
     )
 
     # Sector-veto flip point (only surfaced for the affected sectors)

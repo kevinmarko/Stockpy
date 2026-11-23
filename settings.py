@@ -1805,6 +1805,51 @@ class Settings(BaseSettings):
         default=0.80,
         description="Block new long orders when HMM risk-off probability exceeds this. The Gaussian HMM models the underlying market regime. A higher value means the system is less likely to block trades (more aggressive), while a lower value makes it more sensitive to volatility and bear market conditions, halting long entries sooner.",
     )
+    # Bear-regime "size down, don't block" (operator, 2026-11-23; plan
+    # .claude/bear_regime_size_down_implementation_plan.md). Decides what a
+    # high HMM risk-off reading does to a new long entry across the paper
+    # pipeline and the agentic review: "size_down" lets it through at a
+    # reduced size (regime multiplier floored at HMM_BEAR_MIN_SIZE_MULTIPLIER),
+    # "block" restores the old veto everywhere (risk gate hmm_regime, agentic
+    # preflight REGIME_RISK_OFF, raw regime multiplier, 25-point advisory
+    # penalty). The kill switch, the RECESSION/CREDIT EVENT hard gate and every
+    # missing-data fail-closed path are unchanged in both modes.
+    HMM_REGIME_GATE_MODE: Literal["size_down", "block"] = Field(
+        default="size_down",
+        description=(
+            "What a bear (HMM risk-off) regime does to new long entries. "
+            "'size_down' (default) lets good-scoring BUYs through at a reduced size: "
+            "the regime sizing multiplier is floored at HMM_BEAR_MIN_SIZE_MULTIPLIER, the "
+            "risk gate's hmm_regime check passes with a size-down note, and the agentic "
+            "preflight no longer vetoes on risk-off alone. 'block' restores the old "
+            "behavior: no new longs while risk-off exceeds HMM_RISK_OFF_BLOCK_THRESHOLD. "
+            "Crisis protections (kill switch, recession/credit-event hard gate, missing "
+            "or stale data) apply in both modes."
+        ),
+    )
+    HMM_BEAR_MIN_SIZE_MULTIPLIER: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "In HMM_REGIME_GATE_MODE='size_down', the smallest regime sizing multiplier a "
+            "new long entry gets: the HMM risk-on probability is used when it is higher, "
+            "this floor when it is lower. 0.25 means a bear-regime BUY is sized at no "
+            "less than a quarter of its normal size. A missing HMM reading still sizes "
+            "new entries at 0. Ignored in 'block' mode."
+        ),
+    )
+    ADVISORY_MACRO_SCORE_PENALTY: int = Field(
+        default=10,
+        ge=0,
+        le=100,
+        description=(
+            "Points the advisory engine subtracts from every score while the macro soft "
+            "gate is on (VIX or Sahm above its threshold). Lower lets strong names still "
+            "reach BUY in a volatile market; higher suppresses more. Was a fixed 25 until "
+            "2026-11-23; HMM_REGIME_GATE_MODE='block' still uses 25 whatever this is set to."
+        ),
+    )
     # Agentic preflight regime re-check (execution/agentic_preflight.py,
     # operator-approved 2026-11-16; plan
     # .claude/agent_tools_regime_explainer_and_preflight_check_implementation_plan.md).
