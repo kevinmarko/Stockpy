@@ -282,6 +282,12 @@ class PlannedOrder:
     allow_short: bool
     closing: bool        # reduces |position| toward 0
     target_qty: float
+    #: The instrument; the SPY timing sleeves always trade SPY. The signal-
+    #: module sleeves (execution/module_sleeves.py) trade single names.
+    symbol: str = SLEEVE_SYMBOL
+    #: Planner metadata the runner records with the order (module sleeves:
+    #: rank, raw score, close reason). None for the SPY sleeves.
+    meta: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -295,6 +301,14 @@ class SleevePlan:
 
 def _qty(x: float) -> float:
     return math.trunc(x * 1e6) / 1e6
+
+
+def sleeve_equity(sleeve_cash: float, realized_pnl: float, unrealized_pl: float) -> float:
+    """A sleeve's equity: its starting notional plus its own realized P&L (net
+    of costs) and the unrealized P&L of what it holds now. Shared by the SPY
+    forward-test sleeves and the signal-module sleeves. NaN in -> NaN out
+    (callers skip a sleeve whose equity is not finite and positive)."""
+    return float(sleeve_cash) + float(realized_pnl) + float(unrealized_pl)
 
 
 def plan_sleeve(
@@ -314,7 +328,8 @@ def plan_sleeve(
         return SleevePlan(sid, nan, nan, skip="no usable SPY price")
     if state.held_qty and state.mark_is_estimated:
         return SleevePlan(sid, nan, nan, skip="position mark is estimated (no live quote)")
-    equity = sleeve_cash + state.realized_pnl + (state.unrealized_pl if state.held_qty else 0.0)
+    equity = sleeve_equity(sleeve_cash, state.realized_pnl,
+                           state.unrealized_pl if state.held_qty else 0.0)
     if not (math.isfinite(equity) and equity > 0):
         return SleevePlan(sid, equity, nan, skip="sleeve equity is not positive")
     target_qty = _qty(target.exposure * equity / price)
@@ -345,24 +360,34 @@ def plan_sleeve(
 
 
 def apply_gross_cap(
-    plans: List[SleevePlan], *, current_gross: float, cap: float, price: float
+    plans: List[SleevePlan], *, current_gross: float, cap: float,
+    price: "float | Callable[[PlannedOrder], float]",
+    cap_name: str = "FORWARD_TEST_MAX_ACCOUNT_FRACTION",
 ) -> None:
     """Drop orders that would push all sleeves' gross above ``cap`` (in place).
-    Closing orders always pass and free room first."""
+    Closing orders always pass and free room first.
+
+    ``price`` is one price for every order (the SPY sleeves) or a function of
+    the order (the module sleeves' per-symbol quotes). A non-finite price for
+    a new-exposure order drops it (its cost is unknown); for a closing order
+    it frees no room (conservative)."""
+    price_of = price if callable(price) else (lambda _o, _px=float(price): _px)
     gross = current_gross
     for p in plans:
         for o in p.orders:
             if o.closing:
-                gross -= o.qty * price
+                freed = o.qty * price_of(o)
+                if math.isfinite(freed):
+                    gross -= freed
     for p in plans:
         kept = []
         for o in p.orders:
             if o.closing:
                 kept.append(o)
                 continue
-            add = o.qty * price
-            if gross + add > cap + 1e-9:
-                p.skip = "sleeve gross cap (FORWARD_TEST_MAX_ACCOUNT_FRACTION)"
+            add = o.qty * price_of(o)
+            if not math.isfinite(add) or gross + add > cap + 1e-9:
+                p.skip = f"sleeve gross cap ({cap_name})"
                 continue
             gross += add
             kept.append(o)

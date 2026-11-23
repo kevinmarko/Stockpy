@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 347,
+    "live_safe": 352,
     "no_op": 2,
     "restart_required": 77,
-    "total": 426
+    "total": 431
   },
   "dynamic_sites": [
     {
@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 415,
+  "files_scanned": 417,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -376,6 +376,11 @@
     "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS",
     "META_LABELING_ENABLED",
     "MODEL_TRADE_STRATEGIES",
+    "MODULE_SLEEVES_ENABLED",
+    "MODULE_SLEEVE_CASH",
+    "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION",
+    "MODULE_SLEEVE_MAX_HOLD_DAYS",
+    "MODULE_SLEEVE_TOP_K",
     "MULTIFACTOR_MICROCAP_THRESHOLD",
     "NEWS_EARNINGS_DAMPEN_DAYS",
     "NEWS_EARNINGS_SUPPRESS_HOURS",
@@ -516,15 +521,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 948,
+    "attr": 949,
     "factory_param": 4,
-    "getattr_const": 371,
+    "getattr_const": 381,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 274,
     "factory_param": 4,
-    "getattr_const": 209,
+    "getattr_const": 214,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",

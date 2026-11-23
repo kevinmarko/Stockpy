@@ -13,7 +13,7 @@ import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timezone, date
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 from sqlalchemy import Column, Integer, String, Float, DateTime, case, inspect, text, Text, func
@@ -998,6 +998,27 @@ class PaperAccountStore:
             out.setdefault(str(sid), []).append(
                 {"symbol": str(sym).upper(), "qty": float(qty), "avg_entry_price": float(avg)})
         return out
+
+    def open_position_entry_ts_by_strategy(
+        self, strategy_ids: Iterable[str]
+    ) -> Dict[Tuple[str, str], Optional[datetime]]:
+        """``{(strategy_id, SYMBOL): entry_ts}`` (naive UTC, like the column)
+        for open positions of the given ids. ``entry_ts`` is None for a legacy
+        row whose real open time is unknown (never fabricated). Database only;
+        raises on a database error (a fresh read-only DB with no
+        ``paper_positions`` table means none)."""
+        ids = [str(s) for s in strategy_ids]
+        if not ids:
+            return {}
+        if self._readonly and not inspect(self.engine).has_table("paper_positions"):
+            return {}
+        with session_scope(self.Session) as session:
+            rows = (
+                session.query(PaperPosition.strategy_id, PaperPosition.symbol, PaperPosition.entry_ts)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id.in_(ids))
+                .all()
+            )
+        return {(str(sid), str(sym).upper()): ts for sid, sym, ts in rows if sid and sym}
 
     def closed_trade_stats_by_strategy(self, strategy_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         """``{strategy_id: {"n": closed trades, "realized_pnl": sum (net of
@@ -2259,7 +2280,8 @@ class PaperAccountStore:
           * ``settings.PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES`` (default:
             'Manual Trade', 'Delta Hedge', 'untagged') -- kept as an extra
             deny list for backward compatibility;
-          * forward-test sleeves -- their own strategies' outcomes;
+          * forward-test sleeves and signal-module sleeves -- their own
+            strategies' outcomes;
           * any strategy id not in the ``MODEL_TRADE_STRATEGIES`` allowlist;
           * a trade the operator ruled out (``EXCLUDED_TRADES``), matched on
             the paper ``trade_id`` when it is known, else on
@@ -2287,6 +2309,12 @@ class PaperAccountStore:
 
         if is_forward_test_strategy(sid):
             return f"excluded: strategy_id {sid!r} is a forward-test sleeve"
+        # Signal-module sleeves (execution/module_sleeves.py): one module's
+        # own top-K picks, measured on the paper ledger, never model outcomes.
+        from execution.module_sleeve_ids import is_module_sleeve_strategy
+
+        if is_module_sleeve_strategy(sid):
+            return f"excluded: strategy_id {sid!r} is a signal-module sleeve"
         if not is_model_strategy(pos.strategy_id):
             return f"excluded: strategy_id {sid!r} is not in the MODEL_TRADE_STRATEGIES allowlist"
         ruled_out = excluded_trade_reason(

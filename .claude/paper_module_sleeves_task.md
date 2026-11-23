@@ -1,0 +1,35 @@
+# Paper module sleeves (WS1): task tracker
+
+- [x] Create branch `paper-module-sleeves` from origin/main.
+- [x] Add `execution/module_sleeve_ids.py`:
+  - `module/<name>` ids
+  - the control id
+  - `is_paper_sleeve_strategy`
+- [x] Generalise the forward-test building blocks:
+  - `PlannedOrder.symbol` and `PlannedOrder.meta`
+  - `sleeve_equity`
+  - `apply_gross_cap(price_of, cap_name)`
+- [x] Add `PaperAccountStore.open_position_entry_ts_by_strategy`, and exclude `module/*` from the bridge.
+- [x] Exclude every paper sleeve from the main_pipeline risk context (a one-line change in `main_orchestrator.py`).
+- [x] Publish per-module raw scores from `StrategyEvalStep`, lifted out by `RunPipelineStep`.
+- [x] Add `execution/module_sleeves.py`:
+  - selection
+  - the control sleeve
+  - planning
+  - the run, with gates, pacer, risk gate and deadline
+  - the targets file
+- [x] Add `ModuleSleeveStep`, registered after `StrategyForwardTestStep`.
+- [x] Settings:
+  - add 5 settings, all on by default
+  - add them to `ALLOWED_KEYS`
+  - regenerate the census and liveness docs
+- [x] Tests:
+  - add `tests/test_module_sleeves.py` (42 tests)
+  - update the daemon-step list
+  - update the forward-test `risk_skip` AST allowlist
+- [x] Update the docs:
+  - `docs/architecture/execution.md`
+  - `docs/architecture/testing.md`
+  - the CLAUDE.md/AGENTS.md daemon-steps bullet
+  - `docs/FEATURE_TIER_HISTORY.md`
+- [x] Commit, push and open the PR. Do not merge; the coordinator runs `make local-ci`.

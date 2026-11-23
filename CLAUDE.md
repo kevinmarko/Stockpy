@@ -152,7 +152,10 @@ reads a gated execution queue the pipeline writes.
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
   never count toward the freeze, never reach `transactions_store` and never enter main_pipeline's
-  risk context) → `StateSnapshotStep`.
+  risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
+  control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
+  picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
+  sleeves: `execution/module_sleeves.py`) → `StateSnapshotStep`.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a
   `DANGEROUS_KEYS` member) controls `AgenticQueueStep`. `shadow` writes the advisory source and
   `execution_queue.json` under `OUTPUT_DIR/shadow/` with no side effects; `primary` makes the daemon
