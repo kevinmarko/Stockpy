@@ -1686,6 +1686,21 @@ def check_validation_reports(
     return CheckResult(name, True, f"{_vo.MAIN_PIPELINE_STRATEGY_ID}: {verdict.reason}")
 
 
+def _sparse_oos_paths_note(data: dict) -> str:
+    """`` (OOS paths valid 17/45)`` when a summary records that some CPCV paths had no
+    measurable OOS Sharpe (the strategy was flat in them), else ``""``.
+
+    The harness's OOS-gate Sharpe / MaxDD average only the valid paths, so a strategy
+    that traded in a few time blocks reads better than its full-sample numbers. Counts
+    only: an older summary without them, or non-integer values, adds nothing."""
+    total, valid = data.get("oos_paths_total"), data.get("oos_paths_valid")
+    if (isinstance(total, int) and isinstance(valid, int)
+            and not isinstance(total, bool) and not isinstance(valid, bool)
+            and 0 <= valid < total):
+        return f" (OOS paths valid {valid}/{total})"
+    return ""
+
+
 def check_validation_reports_research(
     max_age_days: int = 30,
     *,
@@ -1847,7 +1862,7 @@ def _judge_validation_summaries_detail(
                 ignored += 1
                 continue  # archived strategy: no longer validated, not judged
             if not data.get("deployable"):
-                problems.append(f"{strat}: deployable=False")
+                problems.append(f"{strat}: deployable=False{_sparse_oos_paths_note(data)}")
             report_date = data.get("report_date", "")
             if report_date < cutoff:
                 problems.append(f"{strat}: report is {report_date} (older than {max_age_days}d)")
