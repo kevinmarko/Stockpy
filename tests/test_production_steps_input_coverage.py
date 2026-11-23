@@ -174,10 +174,16 @@ def _run(monkeypatch, missing_value: float, *, vectorized: bool, sizing: str):
     from signals import SignalAggregator
 
     monkeypatch.setattr(ps, "MISSING_NEUTRAL_INPUT", missing_value)
-    if sizing == "kelly":  # measured Kelly (enough closed trades)
-        monkeypatch.setattr(se_mod, "estimate_win_rate_and_payoff", lambda *a, **k: (0.56, 1.4, 80))
+    if sizing == "kelly":  # measured Kelly (enough closed model trades)
+        monkeypatch.setattr(
+            se_mod, "aggregate_kelly_lower_bound",
+            lambda *a, **k: (0.12, 80, 80, "aggregate_kelly_5th_pct(n=80,k5=0.1200,k50=0.1500)"),
+        )
     else:  # cold start: vol-target fallback, where GARCH vol sizes the position
-        monkeypatch.setattr(se_mod, "estimate_win_rate_and_payoff", lambda *a, **k: (NAN, NAN, 40))
+        monkeypatch.setattr(
+            se_mod, "aggregate_kelly_lower_bound",
+            lambda *a, **k: (NAN, 10, 40, "aggregate_kelly_insufficient(n=10,n_all=40)"),
+        )
     _register_meta_labelers(monkeypatch)
 
     captured = {}

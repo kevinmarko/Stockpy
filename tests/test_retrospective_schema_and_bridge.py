@@ -39,10 +39,12 @@ def _bridge_all_equity_strategies(monkeypatch):
     'untagged'. Eligibility filtering (manual/hedge/untagged/options are
     never fed to the models) is covered by
     tests/test_paper_marking_and_model_feed.py, so empty the strategy
-    exclusion list here."""
+    exclusion list here and allowlist this file's ids as model strategies
+    (the bridge carries only MODEL_TRADE_STRATEGIES since 2026-11-23)."""
     from settings import settings as _settings
 
     monkeypatch.setattr(_settings, "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES", [])
+    monkeypatch.setattr(_settings, "MODEL_TRADE_STRATEGIES", ['main_pipeline', 's1', 'strat_momentum', 'strat_trend', 'untagged'])
 
 
 

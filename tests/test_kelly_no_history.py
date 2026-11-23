@@ -72,7 +72,8 @@ def test_kelly_fewer_than_30_trades_scales_in_by_n_over_30(empty_store):
     now = pd.Timestamp.now("UTC")
     for i in range(15):  # below the 30-trade minimum
         trade_id = empty_store.record_trade(
-            symbol="AAPL", side="long", entry_ts=now, entry_price=100.0, shares=10.0
+            symbol="AAPL", side="long", entry_ts=now, entry_price=100.0, shares=10.0,
+            strategy="main_pipeline",
         )
         empty_store.close_trade(trade_id, exit_ts=now, exit_price=105.0)
 
@@ -91,25 +92,33 @@ def test_kelly_enabled_once_history_sufficient(empty_store):
     # 18 wins @ +10%, 12 losses @ -5% -> p=0.6, b=2.0
     for i in range(18):
         trade_id = empty_store.record_trade(
-            symbol="AAPL", side="long", entry_ts=now, entry_price=100.0, shares=10.0
+            symbol="AAPL", side="long", entry_ts=now, entry_price=100.0, shares=10.0,
+            strategy="main_pipeline",
         )
         empty_store.close_trade(trade_id, exit_ts=now + pd.Timedelta(days=i), exit_price=110.0)
     for i in range(12):
         trade_id = empty_store.record_trade(
-            symbol="AAPL", side="long", entry_ts=now, entry_price=100.0, shares=10.0
+            symbol="AAPL", side="long", entry_ts=now, entry_price=100.0, shares=10.0,
+            strategy="main_pipeline",
         )
         empty_store.close_trade(trade_id, exit_ts=now + pd.Timedelta(days=18 + i), exit_price=95.0)
 
     engine = StrategyEngine(transactions_store=empty_store)
     sizing, tag = engine._calculate_kelly_sizing(realized_vol=0.20)
 
-    # p=0.6, b=2.0 -> full Kelly = (0.6*2 - 0.4)/2 = 0.4; half-Kelly = 0.2; cap=0.20 -> 0.20
-    assert math.isclose(sizing, 0.20, rel_tol=1e-6)
+    # p=0.6, b=2.0 -> point half-Kelly = 0.2 (the cap). Production sizes from
+    # the bootstrap 5th percentile (2026-11-23), a lower bound below it.
+    from sizing.kelly import bootstrap_kelly_confidence
+    import numpy as np
+
+    k5, k50, _ = bootstrap_kelly_confidence(np.array([0.10] * 18 + [-0.05] * 12), 1000, 0.5, 0.20)
+    assert math.isclose(sizing, k5, rel_tol=1e-9)
+    assert 0.0 < sizing < 0.20
     # Confirms this is NOT the pure vol-target fallback value (0.5), i.e. Kelly is active.
     vol_target_only = volatility_target_weight(0.20, target_vol=0.10, max_leverage=2.0)
     assert not math.isclose(sizing, vol_target_only, rel_tol=1e-6)
     # Path tag must indicate the aggregate Kelly path (strategy_id=None).
-    assert tag == "aggregate_kelly"
+    assert tag == f"aggregate_kelly_5th_pct(n=30,k5={k5:.4f},k50={k50:.4f})"
 
 
 def test_per_strategy_scale_in_zero_at_no_trades():
@@ -155,7 +164,8 @@ def test_max_position_weight_clamps_vol_target_fallback(empty_store):
     now = pd.Timestamp.now("UTC")
     for i in range(30):  # all winners -> b undefined -> vol-target fallback, n=30
         trade_id = empty_store.record_trade(
-            symbol="AAPL", side="long", entry_ts=now, entry_price=100.0, shares=10.0
+            symbol="AAPL", side="long", entry_ts=now, entry_price=100.0, shares=10.0,
+            strategy="main_pipeline",
         )
         empty_store.close_trade(trade_id, exit_ts=now + pd.Timedelta(days=i), exit_price=110.0)
 

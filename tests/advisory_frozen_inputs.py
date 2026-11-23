@@ -338,6 +338,11 @@ def _install_frozen_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
                               float(_msft.loc["2026-04-01"]), 5.0, strategy="golden")
     store.close_trade(_tid, datetime(2026, 5, 15), float(_msft.loc["2026-05-15"]))
     monkeypatch.setattr(adv, "_get_transactions_store", lambda: store)
+    # The frozen trade is tagged "golden"; since 2026-11-23 only allowlisted
+    # model strategies count as Kelly / Edge Ratio evidence
+    # (execution/model_trade_policy.py). Allowlist it so the goldens keep
+    # pinning the same 1-of-30 cold-start scale-in they always did.
+    monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", "golden"], raising=False)
 
     def _no_model():
         raise FileNotFoundError("no LGBM model in the frozen advisory inputs")

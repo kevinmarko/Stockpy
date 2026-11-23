@@ -146,7 +146,8 @@ reads a gated execution queue the pipeline writes.
   `engine/advisory.py::evaluate()` per symbol and keeps the `Recommendation`s) → `AgenticQueueStep`
   → `BrokerExecutionStep` (paper orders on the FMP paper ledger only, never when going
   live; trades only in regular US hours, skips reconciliation, acts only on `main_pipeline` positions, sizes
-  zero-Kelly buys with `PAPER_PIPELINE_PROBE_WEIGHT` only at cold start (holiday-aware hours, stale
+  zero-Kelly buys with `PAPER_PIPELINE_PROBE_WEIGHT` at cold start and afterwards as a paper floor
+  (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours, stale
   quotes rejected), and closes on `RISK REDUCE`) → `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
@@ -454,8 +455,11 @@ below comes from a defect found on 2026-11-22.
   `sizing/kelly.py`/`sizing/vol_target.py`, composed with the regime multiplier and meta-label
   composite by `sizing/position_sizer.py::size_position()`, then clamped by `MAX_POSITION_WEIGHT` and
   the cycle-wide `MAX_PORTFOLIO_GROSS` cap. The advisory path (`engine/advisory.py`) keeps its own,
-  tighter per-position cap. Production Kelly reads the `transactions_store` `trades` ledger
-  unfiltered by strategy, so manual/broker trades must never be written there
+  tighter per-position cap. Production Kelly (StrategyEngine's aggregate path and the advisory
+  path, both via `sizing/kelly.py::aggregate_kelly_lower_bound`) reads only allowlisted model
+  trades (`execution/model_trade_policy.py`) entered on or after `KELLY_SAMPLE_START_DATE` from the
+  `transactions_store` `trades` ledger and sizes from a bootstrap lower bound; manual and broker
+  trades still must never be written there
   (`data/broker_fills_store.py` stays structurally separate).
 - Snapshot parity: fields added to `output/state_snapshot.json` must be written by both writers or
   pinned as orchestrator-only in `tests/test_state_snapshot_parity.py`.
