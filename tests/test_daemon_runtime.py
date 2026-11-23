@@ -1020,6 +1020,14 @@ def _no_env_pins(monkeypatch):
     Same rationale as tests/test_runtime_flags.py's own no_dotenv-style
     fixtures."""
     monkeypatch.setattr(daemon_runtime.runtime_flags, "real_environment_keys", lambda: frozenset())
+    # maybe_refresh_settings() really applies the test stores' values to the
+    # process-wide settings singleton. Snapshot every key those stores set so
+    # monkeypatch restores it at teardown; without this, KELLY_FRACTION=0.6
+    # leaked into later tests on the same xdist worker
+    # (test_kelly_no_history.py::test_kelly_enabled_once_history_sufficient).
+    from settings import settings as _settings
+    for key in ("KELLY_FRACTION", "KELLY_CAP", "ORCHESTRATOR_INTERVAL_SECONDS"):
+        monkeypatch.setattr(_settings, key, getattr(_settings, key))
 
 
 class TestMaybeRefreshSettingsDeferral:
