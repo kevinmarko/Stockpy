@@ -76,6 +76,11 @@ def main() -> int:
     parser.add_argument("--sleep-per-combo", type=float, default=0.5)
     args = parser.parse_args()
 
+    # A separate process never loads the root conftest.py, so it would read the
+    # operator's live .env (400-row backfill windows) unless told otherwise.
+    from tests._empty_dotenv import install_empty_repo_dotenv
+
+    install_empty_repo_dotenv()
     from settings import settings
     import ml.forecast_backfill as forecast_backfill
 
