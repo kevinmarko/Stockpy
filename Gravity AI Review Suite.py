@@ -1195,11 +1195,14 @@ class GravityAIAuditor:
             low_vol_sizing, _ = engine._calculate_kelly_sizing(realized_vol=0.01)
             uncapped_would_be = volatility_target_weight(0.01, target_vol=platform_settings.VOL_TARGET,
                                                            max_leverage=platform_settings.MAX_LEVERAGE)
-            max_position_weight_clamps = (
-                uncapped_would_be > platform_settings.MAX_POSITION_WEIGHT
-                and abs(low_vol_sizing - platform_settings.MAX_POSITION_WEIGHT) < 1e-6
+            # Since 2026-11-23 the fallback is capped at KELLY_CAP before the
+            # MAX_POSITION_WEIGHT clamp: the tighter of the two binds.
+            _fallback_ceiling = min(platform_settings.KELLY_CAP, platform_settings.MAX_POSITION_WEIGHT)
+            kelly_cap_clamps = (
+                uncapped_would_be > _fallback_ceiling
+                and abs(low_vol_sizing - _fallback_ceiling) < 1e-6
             )
-            kelly_report["max_position_weight_clamps_fallback"] = max_position_weight_clamps
+            kelly_report["kelly_cap_clamps_fallback"] = kelly_cap_clamps
             kelly_report["low_vol_uncapped_would_be"] = uncapped_would_be
             kelly_report["low_vol_actual_sizing"] = low_vol_sizing
 
@@ -1356,7 +1359,7 @@ class GravityAIAuditor:
             all_pass = all([
                 fractional_kelly_correct, vol_target_correct, insufficient_history_returns_nan,
                 gate_blocks_kelly_in_mock_mode, legacy_formula_absent, settings_correct,
-                max_position_weight_clamps,
+                kelly_cap_clamps,
                 # Stage 1.7 additions
                 bootstrap_5th_below_point, per_strategy_produces_different_pb,
                 cold_start_guard_works, meta_label_noop, meta_field_default_correct,

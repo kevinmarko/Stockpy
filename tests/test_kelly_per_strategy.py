@@ -205,13 +205,16 @@ class TestMixedColdAndWarm:
         assert tag_warm.startswith("bootstrap_kelly_5th_pct"), (
             f"MOMENTUM (warm) should use bootstrap path; got '{tag_warm}'"
         )
-        # Cold: vol-target fallback, ramped by WS3 scale-in min(1, 10/30) = 0.3333
-        assert tag_cold == "vol_target_fallback(scalein=0.33,n=10)", (
+        # Cold: vol-target fallback, capped at KELLY_CAP (0.20; 2026-11-23) and
+        # ramped by WS3 scale-in min(1, 10/30) = 0.3333
+        assert tag_cold == "vol_target_fallback(scalein=0.33,n=10,kelly_cap)", (
             f"MEAN_REV (cold, 10 trades) should fall back with scale-in tag; got '{tag_cold}'"
         )
         # Cold weight = standalone vol-target * scale-in factor (10/30)
         scale_in = 10 / 30
-        expected_fallback = volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0) * scale_in
+        expected_fallback = min(
+            volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0), 0.20
+        ) * scale_in
         assert math.isclose(weight_cold, expected_fallback, rel_tol=1e-9), (
             f"Cold-start weight ({weight_cold:.4f}) != scaled vol-target ({expected_fallback:.4f})"
         )

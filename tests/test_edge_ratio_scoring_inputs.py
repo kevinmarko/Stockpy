@@ -636,3 +636,43 @@ def test_meta_labeler_feature_whitelist_still_carries_edge_ratio():
     from ml.meta_bootstrap import LIVE_ROW_FEATURE_WHITELIST
 
     assert "edge_ratio" in LIVE_ROW_FEATURE_WHITELIST
+
+
+# ---------------------------------------------------------------------------
+# Per-trade / display paths: raw fill vs split-adjusted bars (2026-11-23)
+# ---------------------------------------------------------------------------
+
+def _split_adjusted_bars(split_day: str, ratio: float) -> pd.DataFrame:
+    """A flat ~100 series whose bars BEFORE ``split_day`` are divided by
+    ``ratio``, as a vendor serves them after a ratio:1 split."""
+    idx = pd.date_range("2026-09-01", "2026-11-13", freq="B")
+    close = pd.Series(100.0, index=idx)
+    out = pd.DataFrame({"Open": close, "High": close + 1.0, "Low": close - 1.0,
+                        "Close": close, "Volume": 1e6}, index=idx)
+    pre = out.index < pd.Timestamp(split_day)
+    for col in ("Open", "High", "Low", "Close"):
+        out.loc[pre, col] = out.loc[pre, col] / ratio
+    return out
+
+
+def test_per_trade_path_leaves_a_split_trade_nan():
+    """A 4:1 split during the hold: the raw $100 fill faces a ~$25 entry bar.
+    calculate_edge_ratio must not report a ~75% MAE."""
+    bars = _split_adjusted_bars("2026-10-15", 4.0)
+    res = EvaluationEngine().calculate_edge_ratio(
+        bars, 100.0, pd.Timestamp("2026-10-12"), pd.Timestamp("2026-10-20"), side="long")
+    assert math.isnan(res["MAE"]) and math.isnan(res["MFE"]) and math.isnan(res["Edge Ratio"])
+
+
+def test_per_trade_path_missing_entry_bar_is_unmeasurable():
+    bars = _split_adjusted_bars("2026-01-01", 1.0).drop(index=[pd.Timestamp("2026-10-12")])
+    assert EvaluationEngine._entry_unmeasurable_reason(
+        100.0, bars.loc["2026-10-12":"2026-10-20"], pd.Timestamp("2026-10-12")
+    ) == EvaluationEngine.SKIP_ENTRY_BAR_MISSING
+
+
+def test_per_trade_path_same_scale_trade_is_measured():
+    bars = _split_adjusted_bars("2026-01-01", 1.0)
+    res = EvaluationEngine().calculate_edge_ratio(
+        bars, 100.0, pd.Timestamp("2026-10-12"), pd.Timestamp("2026-10-20"), side="long")
+    assert res["MAE"] == pytest.approx(0.01) and res["MFE"] == pytest.approx(0.01)

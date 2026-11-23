@@ -1022,7 +1022,7 @@ async def _execute_broker_orders(
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
         from execution.order_manager import OrderManager
-        from execution.priority_queue import LeakyBucketPriorityQueue
+        from execution.priority_queue import LeakyBucketPriorityQueue, RateWindowPacer, effective_leak_rate
         from execution.risk_gate import PreTradeRiskGate, RiskContext
 
         from execution.broker_selection import resolve_broker_backend
@@ -1143,9 +1143,22 @@ async def _execute_broker_orders(
         # -- both still gate every submission exactly as before, just at
         # drain time instead of build time.
         priority_queue_enabled = bool(getattr(settings, "EXECUTION_PRIORITY_QUEUE_ENABLED", False))
-        leak_rate = float(getattr(settings, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", 2.0))
+        # Paced under MAX_ORDER_RATE_PER_MIN (execution/priority_queue.py::
+        # effective_leak_rate): the gate refuses -- and so drops -- any order
+        # past that cap in 60 s, so a drain faster than it lost orders.
+        leak_rate = effective_leak_rate(
+            getattr(settings, "EXECUTION_QUEUE_LEAK_RATE_PER_SEC", 2.0),
+            getattr(settings, "MAX_ORDER_RATE_PER_MIN", None),
+        )
         pending_queue: Optional[LeakyBucketPriorityQueue] = (
             LeakyBucketPriorityQueue(leak_rate_per_sec=leak_rate) if priority_queue_enabled else None
+        )
+        # Inline path (queue disabled, the default): a sliding-window pacer
+        # that waits only when the next order would pass MAX_ORDER_RATE_PER_MIN,
+        # so orders 11+ of a busy cycle wait instead of being refused and lost.
+        inline_pacer: Optional[RateWindowPacer] = (
+            None if priority_queue_enabled
+            else RateWindowPacer(getattr(settings, "MAX_ORDER_RATE_PER_MIN", None))
         )
 
         async def _submit_and_log(intent: "OrderIntent", log_fn, entry_sector: Optional[str] = None) -> None:
@@ -1179,6 +1192,8 @@ async def _execute_broker_orders(
                         spendable_cash,
                     )
                     return
+            if inline_pacer is not None:
+                await inline_pacer.wait_for_slot()
             result = await om.submit_order_with_idempotency(
                 intent, timestamp=now, risk_context=risk_ctx
             )
@@ -1683,6 +1698,12 @@ async def _execute_broker_orders(
             )
 
         if pending_queue is not None:
+            if len(pending_queue) > 1 and leak_rate > 0:
+                telemetry.info(
+                    "Priority queue: draining %d orders at %.3f/s (paced under "
+                    "MAX_ORDER_RATE_PER_MIN), about %.0f s.",
+                    len(pending_queue), leak_rate, (len(pending_queue) - 1) / leak_rate,
+                )
             while len(pending_queue) > 0:
                 intent, log_fn, entry_sector = await pending_queue.drain_one()
                 try:

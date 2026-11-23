@@ -447,8 +447,11 @@ def test_strategy_engine_true_cold_start_still_ramps_on_history_depth(_kelly_cut
             return old
 
     weight, tag = StrategyEngine(transactions_store=_Store())._calculate_kelly_sizing(realized_vol=0.20)
-    assert tag == "vol_target_fallback(scalein=0.50,n=15)"
-    assert weight == pytest.approx(0.5 * volatility_target_weight(0.20, target_vol=0.10, max_leverage=2.0))
+    # vol-target 0.5 is capped at KELLY_CAP (0.20) before the ramp (2026-11-23).
+    assert tag == "vol_target_fallback(scalein=0.50,n=15,kelly_cap)"
+    assert weight == pytest.approx(
+        0.5 * min(volatility_target_weight(0.20, target_vol=0.10, max_leverage=2.0), 0.20)
+    )
 
 
 def test_post_cutover_ramp_earns_size_with_fresh_trades(_kelly_cut):
@@ -461,7 +464,7 @@ def test_post_cutover_ramp_earns_size_with_fresh_trades(_kelly_cut):
 
 
 @pytest.mark.parametrize("n_wins,expect_tag", [
-    (11, "vol_target_fallback(scalein=0.97,n=29)"),
+    (11, "vol_target_fallback(scalein=0.97,n=29,kelly_cap)"),
     (12, "aggregate_kelly_5th_pct(n=30,k5=0.0000,k50=0.0000)"),
 ])
 def test_strategy_engine_n29_to_n30_with_the_1116_profile(_kelly_cut, n_wins, expect_tag):

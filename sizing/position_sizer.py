@@ -65,6 +65,13 @@ VOL_TARGET_LEVERAGE = "vol_target_leverage"
 MAX_POSITION_WEIGHT_CONSTRAINT = "max_position_weight"
 PORTFOLIO_GROSS = "portfolio_gross"
 ESCALATION = "escalation"
+# The cold-start vol-target fallback capped at KELLY_CAP (2026-11-23). Reported
+# as the binding constraint, but NOT a ``was_capped`` event: below
+# MIN_TRADES_REQUIRED it binds for nearly every name on every cycle by design,
+# so counting it would trip the cap-aware escalation (halving weights already
+# at the cap) and the capped-fraction alert every cycle -- the same reason the
+# regime derating is excluded.
+COLD_START_KELLY_CAP = "cold_start_kelly_cap"
 
 # Names of the risk-opinion inputs that can be unmeasured (``SizingDecision.
 # unmeasured_inputs``). Not hard ceilings: an unmeasured input zeroes the
@@ -160,6 +167,14 @@ def detect_raw_cap_binding(
         if raw_weight >= kelly_cap - epsilon:
             return KELLY_CAP
     elif path_tag.startswith(("vol_target_fallback", "vol_target_postcut_ramp")):
+        # The cold-start / post-cutover fallbacks cap at KELLY_CAP since
+        # 2026-11-23 and say so in their tag (sizing/vol_target.py::
+        # KELLY_CAP_TAG_SUFFIX). Read the tag rather than compare against
+        # ``kelly_cap``: advisory's own vol-target path is not KELLY_CAP-capped
+        # and passes kelly_cap=0.0.
+        from sizing.vol_target import KELLY_CAP_TAG_SUFFIX
+        if KELLY_CAP_TAG_SUFFIX in path_tag:
+            return COLD_START_KELLY_CAP
         if raw_weight >= max_leverage - epsilon:
             return VOL_TARGET_LEVERAGE
     return None
@@ -339,7 +354,9 @@ def size_position(
                 constraints.append(composed_bound)
             binding = composed_bound
 
-    was_capped = binding is not None
+    # The cold-start KELLY_CAP is a deliberate, near-universal ceiling, not a
+    # guardrail event (see COLD_START_KELLY_CAP): reported, never was_capped.
+    was_capped = binding is not None and binding != COLD_START_KELLY_CAP
 
     # Step 4: cap-aware escalation (opt-in; caller supplies recent cap history).
     escalation_applied = False

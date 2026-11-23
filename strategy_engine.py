@@ -30,7 +30,7 @@ from sizing.kelly import (
     kelly_sizing_for_strategy,
     MIN_TRADES_REQUIRED,
 )
-from sizing.vol_target import volatility_target_weight
+from sizing.vol_target import KELLY_CAP_TAG_SUFFIX, cold_start_vol_target_weight
 from sizing.position_sizer import size_position
 
 logger = logging.getLogger(__name__)
@@ -924,31 +924,29 @@ class StrategyEngine:
             kelly_tag, n_sample, n_trades,
         )
 
-        if realized_vol is None or (isinstance(realized_vol, float) and math.isnan(realized_vol)) or realized_vol <= 0:
-            logger.warning("Kelly sizing fallback: realized_vol unavailable/non-positive; sizing weight = 0.0.")
-            return 0.0, "cold_start_no_vol"
-
-        # Cold-start scale-in (WS3): ramp the vol-target fallback weight in by
-        # min(1.0, n_trades / MIN_TRADES_REQUIRED) so sizing does not step
-        # discontinuously from the Kelly-capped path to a full vol-target weight
-        # the instant trade history is wiped or a new strategy is added. Factor
-        # is 1.0 once >= MIN_TRADES_REQUIRED trades exist (warm behaviour
-        # unchanged); it only ever reduces sizing on cold start. n_trades is
-        # every clean MODEL trade with no date cut (history depth).
-        vt = volatility_target_weight(
-            realized_vol, target_vol=settings.VOL_TARGET, max_leverage=settings.MAX_LEVERAGE
-        )
         # Model history exists but the post-KELLY_SAMPLE_START_DATE sample is
         # short: ramp on the FRESH evidence (n_sample / 30), never a full
         # vol-target weight the old measured evidence never allowed
-        # (sizing.kelly.post_cutover_scale_in, 2026-11-23 review).
+        # (sizing.kelly.post_cutover_scale_in, 2026-11-23 review). Either way
+        # the vol-target weight is capped at KELLY_CAP before the ramp, like
+        # the Kelly path (one implementation, shared with sizing/kelly.py's
+        # per-strategy fallback: sizing/vol_target.py::cold_start_vol_target_weight).
         post = post_cutover_scale_in(n_sample, n_trades)
-        if post is not None:
-            return vt * post, (
-                f"vol_target_postcut_ramp(scalein={post:.2f},n={n_sample},n_all={n_trades})"
-            )
-        scale_in = min(1.0, max(0, n_trades) / MIN_TRADES_REQUIRED)
-        return vt * scale_in, f"vol_target_fallback(scalein={scale_in:.2f},n={n_trades})"
+        ramp_n = n_sample if post is not None else n_trades
+        weight, tag = cold_start_vol_target_weight(
+            realized_vol, ramp_n,
+            min_trades=MIN_TRADES_REQUIRED, target_vol=settings.VOL_TARGET,
+            max_leverage=settings.MAX_LEVERAGE, kelly_cap=settings.KELLY_CAP,
+        )
+        if tag == "cold_start_no_vol":
+            logger.warning("Kelly sizing fallback: realized_vol unavailable/non-positive; sizing weight = 0.0.")
+            return 0.0, tag
+        if post is not None and tag.startswith("vol_target_fallback("):
+            # Same weight (n_sample / 30 == post), post-cutover tag.
+            capped = KELLY_CAP_TAG_SUFFIX if KELLY_CAP_TAG_SUFFIX in tag else ""
+            tag = (f"vol_target_postcut_ramp(scalein={post:.2f},n={n_sample},"
+                   f"n_all={n_trades}{capped})")
+        return weight, tag
 
 
 # =============================================================================
