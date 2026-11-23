@@ -148,7 +148,10 @@ export function DataExplorer() {
 
       <TabGuide tabKey="data-explorer" />
 
-      <SymbolInput initial={symbol} onSubmit={setSymbol} pending={bars.loading} />
+      {/* key={symbol}: SymbolInput reads `initial` only on mount, so remount it
+          when the symbol changes from outside the box (a Recommended stocks pick), or the box keeps
+          showing the previous ticker (same pattern as ForecastViewer/PaperBroker). */}
+      <SymbolInput key={symbol} initial={symbol} onSubmit={setSymbol} pending={bars.loading} />
 
       <div style={{ flex: 1, minHeight: 0 }}>
         <div className="dashboard-layout" style={{ display: "flex", flexDirection: "column", gap: "var(--s-4)" }}>

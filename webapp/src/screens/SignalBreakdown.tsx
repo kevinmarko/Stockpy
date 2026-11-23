@@ -300,7 +300,10 @@ export function SignalBreakdown() {
 
       <TabGuide tabKey="signals" />
 
-      <SymbolInput initial={symbol} onSubmit={setSymbol} pending={loading} />
+      {/* key={symbol}: SymbolInput reads `initial` only on mount, so remount it
+          when the symbol changes from outside the box (the ?symbol= handoff), or the box keeps
+          showing the previous ticker (same pattern as ForecastViewer/PaperBroker). */}
+      <SymbolInput key={symbol} initial={symbol} onSubmit={setSymbol} pending={loading} />
 
       {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
