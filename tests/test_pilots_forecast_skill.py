@@ -328,3 +328,47 @@ class TestMatchedSkill:
         result = forecast_skill.forecast_skill_view("AAPL", horizon_days=30)
         assert result["matched_skill"]["reason"] == "error"
         assert result["error_by_model"]  # the rest of the view is unaffected
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-23: portfolio aggregate is scale-free (relative MSE per symbol)
+# ---------------------------------------------------------------------------
+
+
+class TestPortfolioSkillIsScaleFree:
+    @staticmethod
+    def _build(db: str, price_scale_b: float) -> None:
+        # Symbol A: ARIMA clearly better. Symbol B: ARIMA modestly better.
+        # Both at the same 30-day horizon, 3 distinct days each.
+        for back in (40, 41, 42):
+            _seed_day(db, "AAA", back, {MODEL_ARIMA: 101.0, MODEL_MONTE_CARLO: 104.0}, actual=100.0)
+            s = price_scale_b
+            _seed_day(db, "BBB", back, {MODEL_ARIMA: (100.0 + 3.0) * s, MODEL_MONTE_CARLO: (100.0 + 4.0) * s},
+                      actual=100.0 * s)
+
+    def _weights(self, tmp_path, name, scale):
+        from pilots.observability import _portfolio_forecast_stats
+        db = str(tmp_path / name)
+        self._build(db, scale)
+        return _portfolio_forecast_stats(db, 30, 365, 2)
+
+    def test_doubling_one_symbols_prices_does_not_change_weights(self, tmp_path):
+        base = self._weights(tmp_path, "a.db", 1.0)
+        dbl = self._weights(tmp_path, "b.db", 2.0)
+        big = self._weights(tmp_path, "c.db", 50.0)
+        assert set(base["skill_weights"]) == {MODEL_ARIMA, MODEL_MONTE_CARLO}
+        for other in (dbl, big):
+            for k, v in base["skill_weights"].items():
+                assert other["skill_weights"][k] == pytest.approx(v, rel=1e-9)
+            assert other["n_by_model"] == base["n_by_model"]
+
+    def test_weights_match_hand_computed_relative_mse(self, tmp_path):
+        out = self._weights(tmp_path, "h.db", 1.0)
+        # A: mse arima 1, mc 16 -> mean 8.5 -> rel 1/8.5, 16/8.5
+        # B: mse arima 9, mc 16 -> mean 12.5 -> rel 9/12.5, 16/12.5
+        rel_a = (1 / 8.5 + 9 / 12.5) / 2
+        rel_m = (16 / 8.5 + 16 / 12.5) / 2
+        inv = {MODEL_ARIMA: 1 / rel_a, MODEL_MONTE_CARLO: 1 / rel_m}
+        tot = sum(inv.values())
+        assert out["skill_weights"][MODEL_ARIMA] == pytest.approx(inv[MODEL_ARIMA] / tot, rel=1e-6)
+        assert out["skill_weights"][MODEL_MONTE_CARLO] == pytest.approx(inv[MODEL_MONTE_CARLO] / tot, rel=1e-6)

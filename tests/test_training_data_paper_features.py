@@ -48,7 +48,8 @@ def test_pit_ticker_row_with_paper_orders():
 
     # Conviction features
     assert row["paper_order_count_30d"] == 2.0
-    assert pytest.approx(row["paper_size_variance_30d"], 0.001) == 50.0  # var of [20, 10] = 50.0
+    # squared CV of [20, 10]: var(ddof=1)=50, mean=15 -> 50/225
+    assert pytest.approx(row["paper_size_variance_30d"], 0.001) == 50.0 / 225.0
     # Qty sum = 30. Target qty sum = 25 + 10 = 35. Ratio = 30 / 35.
     assert pytest.approx(row["paper_size_vs_kelly_ratio_30d"], 0.001) == 30.0 / 35.0
     
@@ -93,3 +94,94 @@ def test_pit_ticker_row_no_paper_orders_passed():
 
 
 
+
+
+
+# ── 2026-11-23: model-trade filter + unit-free definitions ────────────────────
+from ml.training_data import _paper_features_for_symbol  # noqa: E402
+
+
+def _closed(**kw):
+    base = {"trade_id": 1, "strategy_id": "main_pipeline", "symbol": "AAPL", "qty": 10.0,
+            "entry_ts": pd.Timestamp("2023-04-01"), "entry_price": 100.0,
+            "exit_ts": pd.Timestamp("2023-04-20"), "realized_pnl": 50.0}
+    base.update(kw)
+    return base
+
+
+def test_loaders_drop_non_model_strategies(monkeypatch, tmp_path):
+    from sqlalchemy import create_engine
+    import ml.training_data as td
+
+    eng = create_engine(f"sqlite:///{tmp_path/'p.db'}")
+    pd.DataFrame([
+        {"client_order_id": "a", "symbol": "AAPL", "qty": 10, "filled_qty": 10, "strategy_id": "main_pipeline", "timestamp": "2023-04-10"},
+        {"client_order_id": "b", "symbol": "AAPL", "qty": 99, "filled_qty": 99, "strategy_id": "manual_trade", "timestamp": "2023-04-11"},
+        {"client_order_id": "c", "symbol": "AAPL", "qty": 99, "filled_qty": 99, "strategy_id": None, "timestamp": "2023-04-12"},
+    ]).to_sql("paper_orders", eng, index=False)
+    pd.DataFrame([
+        _closed(trade_id=1, exit_ts="2023-04-20"),
+        _closed(trade_id=2, strategy_id="delta_hedge", realized_pnl=-999.0, exit_ts="2023-04-21"),
+    ]).to_sql("paper_closed_trades", eng, index=False)
+
+    class _Store:
+        engine = eng
+        def __init__(self, *a, **k):
+            pass
+
+    monkeypatch.setattr("data.paper_account_store.PaperAccountStore", _Store)
+    orders = td._load_all_paper_orders()
+    trades = td._load_all_paper_closed_trades()
+    assert list(orders["client_order_id"]) == ["a"]
+    assert list(trades["trade_id"]) == [1]
+
+
+def test_manual_trade_row_does_not_change_features(monkeypatch):
+    import ml.training_data as td
+    from execution.model_trade_policy import filter_model_trades
+
+    base = pd.DataFrame([{"symbol": "AAPL", "qty": 10.0, "filled_qty": 10.0, "target_qty": 10.0,
+                          "strategy_id": "main_pipeline", "timestamp": pd.Timestamp("2023-04-20")}])
+    noisy = pd.concat([base, pd.DataFrame([{"symbol": "AAPL", "qty": 500.0, "filled_qty": 500.0,
+                                            "target_qty": 500.0, "strategy_id": "manual_trade",
+                                            "timestamp": pd.Timestamp("2023-04-21")}])], ignore_index=True)
+    asof = pd.Timestamp("2023-05-01")
+    f_clean = _paper_features_for_symbol("AAPL", asof, base, None)
+    f_noisy = _paper_features_for_symbol(
+        "AAPL", asof, filter_model_trades(noisy, strategy_col="strategy_id", ledger="paper"), None)
+    assert pd.Series(f_clean).equals(pd.Series(f_noisy))  # NaN-aware
+
+
+def test_size_variance_is_squared_cv_and_unit_free():
+    asof = pd.Timestamp("2023-05-01")
+
+    def orders(scale):
+        return pd.DataFrame({"symbol": "AAPL", "qty": [10.0 * scale, 30.0 * scale],
+                             "filled_qty": [1.0, 1.0], "timestamp": [pd.Timestamp("2023-04-10")] * 2})
+
+    a = _paper_features_for_symbol("AAPL", asof, orders(1), None)["paper_size_variance_30d"]
+    b = _paper_features_for_symbol("AAPL", asof, orders(1000), None)["paper_size_variance_30d"]
+    assert a == pytest.approx(200.0 / 400.0)  # var=200, mean=20
+    assert a == pytest.approx(b)
+    one = _paper_features_for_symbol("AAPL", asof, orders(1).iloc[:1], None)
+    assert one["paper_size_variance_30d"] == 0.0
+    zero = orders(1).assign(qty=[0.0, 0.0])
+    assert np.isnan(_paper_features_for_symbol("AAPL", asof, zero, None)["paper_size_variance_30d"])
+
+
+def test_avg_realized_pnl_is_mean_return_on_entry_notional():
+    asof = pd.Timestamp("2023-05-01")
+    orders = pd.DataFrame({"symbol": ["AAPL"], "qty": [1.0], "filled_qty": [1.0],
+                           "timestamp": [pd.Timestamp("2023-04-10")]})
+    trades = pd.DataFrame([
+        _closed(trade_id=1, entry_price=100.0, qty=10.0, realized_pnl=50.0),    # +5%
+        _closed(trade_id=2, entry_price=200.0, qty=5.0, realized_pnl=-30.0),    # -3%
+        _closed(trade_id=3, entry_price=float("nan"), qty=5.0, realized_pnl=999.0),  # no notional: skipped
+    ])
+    out = _paper_features_for_symbol("AAPL", asof, orders, trades)
+    assert out["paper_avg_realized_pnl_30d"] == pytest.approx((0.05 - 0.03) / 2)
+    # scale-free: 100x the position size and pnl gives the same return
+    big = trades.assign(qty=trades["qty"] * 100, realized_pnl=trades["realized_pnl"] * 100)
+    assert _paper_features_for_symbol("AAPL", asof, orders, big)["paper_avg_realized_pnl_30d"] == pytest.approx(0.01)
+    none_ok = trades.assign(entry_price=0.0)
+    assert np.isnan(_paper_features_for_symbol("AAPL", asof, orders, none_ok)["paper_avg_realized_pnl_30d"])

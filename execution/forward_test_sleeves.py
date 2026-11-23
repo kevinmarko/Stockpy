@@ -317,7 +317,10 @@ class ForwardTestReport:
     reason: Optional[str]
     generated_at: str
     session_date: Optional[str] = None
+    #: SPY price the sleeves were SIZED at: the live quote the broker fills at.
     price: Optional[float] = None
+    #: Last COMPLETED SPY close, used only for the strategies' signals.
+    signal_close: Optional[float] = None
     sleeves: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -405,8 +408,10 @@ async def run_forward_tests(
 
         closes = _spy_closes(bars_by_symbol, session, fetch_history)
         targets = target_exposures(closes)
-        price = float(closes.iloc[-1]) if len(closes) else float("nan")
-        report.price = _json_num(price)
+        # The completed closes feed the strategies' signals only. Sizing, the
+        # rebalance band and the gross cap use the live quote the broker fills at.
+        signal_close = float(closes.iloc[-1]) if len(closes) else float("nan")
+        report.signal_close = _json_num(signal_close)
 
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
@@ -418,6 +423,16 @@ async def run_forward_tests(
             from execution.fmp_paper_broker import FMPPaperBroker
 
             broker = FMPPaperBroker()
+        quote_fn = getattr(broker, "get_live_quote_price", None)
+        price = float("nan")
+        if quote_fn is not None:
+            try:
+                price = float(await quote_fn(SLEEVE_SYMBOL))
+            except Exception as exc:  # noqa: BLE001 - no quote -> skip, never the stale close
+                logger.warning("forward test: live SPY quote failed (%s)", exc)
+        if not (math.isfinite(price) and price > 0):
+            price = float("nan")
+        report.price = _json_num(price)
         ids = all_sleeve_ids()
         open_pos = await broker.get_open_positions()
         sleeve_pos = [p for p in open_pos if p.strategy_id in set(ids)]
@@ -444,7 +459,10 @@ async def run_forward_tests(
         plans: List[SleevePlan] = []
         for t in targets:
             st = states.get(t.strategy_id, SleeveState())
-            if t.strategy_id in traded_today:
+            if not math.isfinite(price):
+                plan = SleevePlan(t.strategy_id, float("nan"), float("nan"),
+                                  skip="no live SPY quote")
+            elif t.strategy_id in traded_today:
                 plan = SleevePlan(t.strategy_id, float("nan"), float("nan"),
                                   skip="already traded this session")
             else:
@@ -453,7 +471,9 @@ async def run_forward_tests(
 
         equity = float(getattr(account, "equity", float("nan")))
         current_gross = sum(abs(float(p.market_value)) for p in sleeve_pos)
-        if math.isfinite(equity) and equity > 0:
+        if not math.isfinite(price):
+            pass  # every plan is already skipped: "no live SPY quote"
+        elif math.isfinite(equity) and equity > 0:
             apply_gross_cap(plans, current_gross=current_gross, price=price,
                             cap=float(settings.FORWARD_TEST_MAX_ACCOUNT_FRACTION) * equity)
         else:
@@ -475,7 +495,7 @@ async def run_forward_tests(
             macro=macro_dto,
             open_positions=sleeve_pos,
             account=account,
-            current_prices={SLEEVE_SYMBOL: price},
+            current_prices={SLEEVE_SYMBOL: price} if math.isfinite(price) else {},
             start_of_day_equity=start_of_day_equity,
             timestamp=now,
             is_premium_sell_strategy=False,
@@ -534,8 +554,8 @@ async def run_forward_tests(
             })
         report.ran = True
         n_orders = sum(len(v) for v in results.values())
-        logger.info("forward test: %d sleeves, %d orders (session %s, SPY %.2f)",
-                    len(targets), n_orders, session, price)
+        logger.info("forward test: %d sleeves, %d orders (session %s, SPY quote %.2f, signal close %.2f)",
+                    len(targets), n_orders, session, price, signal_close)
         return report
     except Exception as exc:  # noqa: BLE001 - never crash the cycle
         logger.error("forward test failed: %s", exc)

@@ -196,13 +196,20 @@ def test_gross_cap_drops_new_exposure_but_never_a_close():
 class _FakeBroker:
     """FMPPaperBroker's ledger path with a fixed fill price (no quotes)."""
 
-    def __init__(self, price: float = 500.0, fail_symbol_sid: str = ""):
+    def __init__(self, price: float = 500.0, fail_symbol_sid: str = "", quote="fill"):
         from data.paper_account_store import PaperAccountStore
+
+        # The live quote sleeves are sized at: the fill price by default,
+        # None for "no live quote", or an explicit number.
+        self.quote = price if quote == "fill" else quote
 
         self.store = PaperAccountStore("sqlite:///:memory:")
         self.price = price
         self.fail = fail_symbol_sid
         self.submitted: List[Any] = []
+
+    async def get_live_quote_price(self, symbol):
+        return self.quote
 
     async def get_open_positions(self):
         return self.store.get_open_positions()
@@ -235,6 +242,9 @@ def paper_env(monkeypatch):
     monkeypatch.setattr(settings, "FORWARD_TEST_MAX_ACCOUNT_FRACTION", 0.30, raising=False)
     monkeypatch.setattr(settings, "FORWARD_TEST_REBALANCE_BAND", 0.10, raising=False)
     monkeypatch.setattr(settings, "MAX_ORDER_RATE_PER_MIN", 100, raising=False)
+    # The risk gate reads the real clock (run_forward_tests' market_open is
+    # injected, the gate's is not): without this the order tests fail outside RTH.
+    monkeypatch.setattr(settings, "RISK_GATE_ENFORCE_MARKET_HOURS", False, raising=False)
     monkeypatch.setattr("execution.broker_selection.resolve_broker_backend", lambda: "fmp_paper")
     monkeypatch.setattr("execution.kill_switch.GlobalKillSwitch.is_active",
                         lambda self, *a, **k: False, raising=False)
@@ -270,9 +280,11 @@ def test_run_trades_each_measured_sleeve_once_per_session(paper_env):
     report = _run(broker)
     assert report.ran, report.reason
     exp = _expected_orders()
-    # Sized off the last completed close (the fill price is the broker's).
-    px = float(_spy(end="2026-11-20").iloc[-1])
+    # Sized at the live quote (the price the broker fills at), not the last
+    # completed close; the close is reported separately as signal_close.
+    px = broker.quote
     assert report.price == pytest.approx(px)
+    assert report.signal_close == pytest.approx(float(_spy(end="2026-11-20").iloc[-1]))
     traded = {i.strategy_id for i in broker.submitted}
     assert traded == {sid for sid, e in exp.items() if e != 0}
     positions = {p.strategy_id: p.qty for p in broker.store.get_open_positions()}
@@ -436,3 +448,65 @@ def test_step_skips_a_synthetic_cycle(monkeypatch):
 
     asyncio.run(StrategyForwardTestStep().run(_Ctx()))
     assert called == []
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-23: sleeves size at the live quote the broker fills at
+# ---------------------------------------------------------------------------
+
+def test_sleeves_size_at_the_live_quote_not_the_stale_close(paper_env):
+    close = float(_spy(end="2026-11-20").iloc[-1])
+    live = close * 1.07  # the market moved since the last completed close
+    broker = _FakeBroker(price=live)
+    report = _run(broker)
+    assert report.ran, report.reason
+    assert report.price == pytest.approx(live)
+    assert report.signal_close == pytest.approx(close)
+    assert report.price != pytest.approx(close)
+    exp = _expected_orders()
+    positions = {p.strategy_id: p.qty for p in broker.store.get_open_positions()}
+    assert positions
+    for sid, qty in positions.items():
+        assert qty == pytest.approx(math.trunc(exp[sid] * 2000.0 / live * 1e6) / 1e6)
+
+
+def test_no_live_quote_skips_every_sleeve_and_never_uses_the_stale_close(paper_env):
+    for quote in (None, float("nan"), 0.0):
+        broker = _FakeBroker(quote=quote)
+        report = _run(broker)
+        assert report.ran
+        assert broker.submitted == []
+        assert report.price is None and report.signal_close is not None
+        assert report.sleeves
+        assert {s["skip"] for s in report.sleeves} == {"no live SPY quote"}
+
+
+def test_broker_without_a_quote_method_places_nothing(paper_env):
+    class _NoQuote(_FakeBroker):
+        get_live_quote_price = None
+
+    broker = _NoQuote()
+    report = _run(broker)
+    assert broker.submitted == []
+    assert {s["skip"] for s in report.sleeves} == {"no live SPY quote"}
+
+
+def test_fmp_broker_live_quote_is_fresh_valid_or_none(monkeypatch):
+    import time as _time
+    from execution import fmp_paper_broker as fpb
+
+    broker = fpb.FMPPaperBroker.__new__(fpb.FMPPaperBroker)
+    monkeypatch.setattr(settings, "PAPER_FILL_MAX_QUOTE_AGE_SECONDS", 900, raising=False)
+    now = int(_time.time())
+
+    def _with(resp):
+        monkeypatch.setattr(fpb.fmp_client, "quote", lambda sym: resp)
+        return asyncio.run(broker.get_live_quote_price("SPY"))
+
+    assert _with([{"price": 612.5, "timestamp": now}]) == pytest.approx(612.5)
+    assert _with([{"price": 612.5, "timestamp": now - 5000}]) is None      # stale
+    assert _with([{"price": 612.5}]) is None                                # unknown age
+    assert _with([{"price": 0.0, "timestamp": now}]) is None
+    assert _with([{"price": float("nan"), "timestamp": now}]) is None
+    assert _with([]) is None
+    assert _with(None) is None

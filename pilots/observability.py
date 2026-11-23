@@ -654,14 +654,28 @@ def _portfolio_forecast_stats(
                                           "forecast_day", "squared_error"]),
         horizon_days,
     )
-    # Portfolio-wide: independent outcomes add across symbols; the MSE is the
-    # row-weighted mean of the per-symbol per-day MSEs' rows.
+    # Portfolio-wide, scale-free. ``squared_error`` is (actual - forecast)^2 in
+    # dollars squared, so averaging raw per-symbol MSEs would let expensive
+    # symbols dominate. Per symbol, each model's MSE is divided by the mean MSE
+    # of all models present on that symbol (its relative MSE; 1.0 = average),
+    # and a model's portfolio relative MSE is the unweighted mean of those over
+    # the symbols it covers. Independent outcomes (n_eff) still add across
+    # symbols. A symbol whose mean MSE is below 1e-12 has no usable scale and is
+    # skipped. (2026-11-23: was a dollar-weighted mean, mislabelled "row-weighted".)
     sums: Dict[str, list] = {}
     for stats in per_symbol.values():
+        finite = [mse for (_, mse) in stats.values() if mse is not None and math.isfinite(mse)]
+        if not finite:
+            continue
+        scale = sum(finite) / len(finite)
+        if scale < 1e-12:
+            continue
         for name, (n_eff, mse) in stats.items():
+            if mse is None or not math.isfinite(mse):
+                continue
             acc = sums.setdefault(name, [0, 0.0, 0])
             acc[0] += n_eff
-            acc[1] += mse
+            acc[1] += mse / scale
             acc[2] += 1
     model_stats = {name: (n, tot / cnt) for name, (n, tot, cnt) in sums.items()}
     if not model_stats:
