@@ -2740,6 +2740,17 @@ const TUNABLE_DEFS: MockTunableDef[] = [
     description:
       "Floor eps (0..0.5) mixed into the HMM transition matrix for the calibrated measure: (1 - eps) * A + eps / n_states, so no regime is absorbing. 0 = the fitted matrix. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
   },
+  // 2026-11-23: the HMM credit series, served by the live "Regime Model" group.
+  {
+    group: "Regime Model",
+    key: "HMM_CREDIT_SPREAD_SERIES",
+    type: "enum",
+    value: "BAA10Y",
+    default: "BAA10Y",
+    options: ["BAA10Y", "BAMLH0A0HYM2"],
+    description:
+      "FRED series the HMM uses as its credit spread while HMM_CREDIT_SPREAD_FEATURE_ENABLED. BAA10Y (Moody's Baa minus 10y Treasury, since 1986) is the default since 2026-11-23: FRED serves only ~3 years of the ICE high-yield OAS (BAMLH0A0HYM2), so with it the validation replay had an HMM reading on 10.8% of 2007-2026 days (none before 2024-04). BAA10Y tracks HY OAS changes (21d-change corr 0.67) more than its level (0.40). See docs/regime_model_tuning_guide.md.",
+  },
   {
     group: "Regime Model",
     key: "HMM_CALIBRATION_SMOOTHING_SESSIONS",

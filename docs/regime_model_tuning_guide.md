@@ -139,7 +139,9 @@ cycle also writes an `unavailable` record, so the file is never silently stale. 
   behavior). Sizing is still 0, so no BUY gets size from it, but the gate itself does not veto.
 - A failure inside the calibrated path also gives `risk_on_probability=None`, with the raw value
   kept and the error recorded. It never raises into the cycle.
-- **Feature flags (2026-11-21).** `HMM_CREDIT_SPREAD_FEATURE_ENABLED` (BAMLH0A0HYM2) is on by
+- **Feature flags (2026-11-21).** `HMM_CREDIT_SPREAD_FEATURE_ENABLED` (series chosen by
+  `HMM_CREDIT_SPREAD_SERIES`, default `BAA10Y` since 2026-11-23; see "Credit input with a long
+  history" below) is on by
   default (operator: features ship on). `HMM_INFLATION_FEATURE_ENABLED` (T10YIE) and
   `HMM_VOL_TERM_SPREAD_FEATURE_ENABLED` were on for part of 2026-11-21 and are back **off** by the
   operator's decision: the paper-rules re-run with both on scored every HMM variant lower and none
@@ -148,7 +150,8 @@ cycle also writes an `unavailable` record, so the file is never silently stale. 
   (below), so turning it on makes the calibrated `risk_on_probability` `None` every cycle (sizing 0).
   Live check 2026-11-21 (nothing written): calibrated risk-on 0.5 with the old inputs, 0.0 with the
   three new ones, None with standardization too. BAMLH0A0HYM2 on FRED starts
-  2023-08-08, so credit-spread-on shortens the fit history to that date. A missing FRED series silently
+  2023-08-08, so with that series the credit input shortens the fit history to that date
+  (the reason the default moved to BAA10Y). A missing FRED series silently
   drops that column (the feature count changes) rather than failing the fit.
 - **Standardized features are refused.** With `HMM_STANDARDIZE_FEATURES_ENABLED` on, the means
   are trailing z-scores, so the 10%-vol / 1.5-VIX-point tie rules have no meaning. The calibrated
@@ -279,6 +282,51 @@ leftover sidecar file is inert.
 
 Tests: `tests/test_hmm_regime_calibration.py`. Walkthrough:
 `.claude/regime_adaptive_pr_a_calibrated_hmm_walkthrough.md`.
+
+### Credit input with a long history (2026-11-23)
+
+**Why.** FRED serves the ICE BofA high-yield spread (`BAMLH0A0HYM2`) for only about three years;
+the local store starts on 2023-09-30. With it as the credit input, the point-in-time replay
+(`validation/pit_hmm_regime.py`) had an HMM reading on only 10.8% of 2007–2026 sessions (first on
+2024-04-19), so every HMM variant of `paper_rules_family` was validated on ~2.5 years with no 2008,
+2020 or 2022. The live fit would also lose history if FRED trims the series further.
+
+**Change.** `HMM_CREDIT_SPREAD_SERIES` (`Literal["BAA10Y", "BAMLH0A0HYM2"]`, default `BAA10Y`)
+picks the series fed as the `credit_spread` feature while `HMM_CREDIT_SPREAD_FEATURE_ENABLED` is on.
+Moody's Baa minus the 10-year Treasury (`BAA10Y`) is on FRED from 1986 and was already fetched and
+cached (`data_engine.FRED_MACRO_HISTORY_SERIES`).
+
+**It is not the same series.** Over their overlap, HY OAS and BAA10Y correlate 0.67 on 21-day
+changes but only 0.40 on levels: same direction of credit stress, different level. The feature's
+tier ranking is within one series, so the model is not mixing the two.
+
+**Measured (2007–2026 replay, T = 64, floor 0.03, seed 42, 400-day window; scratch study, nothing
+written):**
+
+| credit input | HMM coverage | veto-gated SPY Sharpe / MaxDD | risk-on-sized SPY Sharpe / MaxDD |
+|---|---|---|---|
+| HY OAS (before) | 10.8% (from 2024-04) | not measurable | not measurable |
+| none | 90.7% | 0.68 / −29.7% | 0.79 / −17.1% |
+| BAA10Y (new default) | 92.5% | 0.69 / −21.1% | 0.65 / −19.0% |
+| buy & hold | — | 0.61 / −55.2% | — |
+
+Neither input dominates: BAA10Y gives the gate its smallest drawdown, no credit input sizes better.
+The `paper_rules_family` re-run (now covering 2008/2020/2022) is the real test.
+
+**Where it is recorded.**
+- The daemon's calibration record (sidecar) carries `credit_input`, the series the fit actually
+  used (`"none"` when the flag is off or the series was missing, so no credit column reached the
+  fit), and `credit_input_configured`, what settings asked for
+  (`regime/hmm_regime.py::credit_input_id`). The two differ only when the series was missing.
+- `PitHmmConfig.credit_spread_series` is in the replay's cache key (`PIT_HMM_CACHE_VERSION` 4).
+- `paper_rules_family`'s calibration cell records it as `C`.
+  `execution/validation_owner.py::_calibration_mismatch` compares `C` with the live input and
+  reports main_pipeline as unvalidated on a mismatch; a cell without `C` predates the change and
+  counts as `BAMLH0A0HYM2`.
+- A missing series is left out of the fit, as before (no fabricated values).
+
+**Rollback.** `HMM_CREDIT_SPREAD_SERIES=BAMLH0A0HYM2` (Settings → Tunables → "Regime Model", or the
+runtime flags store), or `HMM_CREDIT_SPREAD_FEATURE_ENABLED=False` for no credit input.
 
 ## CLI Usage
 To audit the regime model, use the following CLI command:

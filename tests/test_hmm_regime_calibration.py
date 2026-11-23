@@ -586,6 +586,60 @@ class TestMacroEngineWiring:
         for key in ("tiers", "merged_states", "ambiguity_reason"):
             assert key in payload["calibration"]
 
+    @pytest.mark.parametrize("series", ["BAA10Y", "BAMLH0A0HYM2"])
+    def test_configured_credit_series_reaches_the_fit_and_sidecar(self, macro_inputs, monkeypatch, series):
+        """HMM_CREDIT_SPREAD_SERIES picks the column by name (2026-11-23): the
+        fit gets exactly that series, and the sidecar records it."""
+        mde, spy_df, out_dir = macro_inputs
+        base = mde.fetch_macro_history()
+        frame = base.assign(BAA10Y=2.0 + 0.001 * np.arange(len(base)),
+                            BAMLH0A0HYM2=4.0 + 0.002 * np.arange(len(base)))
+        monkeypatch.setattr(mde, "fetch_macro_history", lambda: frame)
+        monkeypatch.setattr(settings, "HMM_CREDIT_SPREAD_FEATURE_ENABLED", True)
+        monkeypatch.setattr(settings, "HMM_CREDIT_SPREAD_SERIES", series)
+        _with_flag(monkeypatch, True)
+        seen = {}
+        original = macro_engine.build_feature_matrix
+
+        def spy_build(*a, **kw):
+            seen["credit"] = kw.get("credit_spread_series")
+            return original(*a, **kw)
+
+        monkeypatch.setattr(macro_engine, "build_feature_matrix", spy_build)
+        result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df)
+        pd.testing.assert_series_equal(seen["credit"], frame[series], check_names=False)
+        assert result["calibration"]["credit_input"] == series
+        assert json.loads((out_dir / SIDECAR).read_text())["calibration"]["credit_input"] == series
+
+    def test_credit_feature_off_records_none(self, macro_inputs, monkeypatch):
+        mde, spy_df, _ = macro_inputs
+        monkeypatch.setattr(settings, "HMM_CREDIT_SPREAD_FEATURE_ENABLED", False)
+        _with_flag(monkeypatch, True)
+        result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)
+        assert result["calibration"]["credit_input"] == "none"
+
+    def test_missing_credit_series_is_left_out_never_fabricated(self, macro_inputs, monkeypatch):
+        """No column for the configured series: the credit feature is absent
+        from the fit (as before this change), never a placeholder spread."""
+        mde, spy_df, _ = macro_inputs
+        monkeypatch.setattr(settings, "HMM_CREDIT_SPREAD_FEATURE_ENABLED", True)
+        monkeypatch.setattr(settings, "HMM_CREDIT_SPREAD_SERIES", "BAA10Y")
+        _with_flag(monkeypatch, True)
+        seen = {}
+        original = macro_engine.build_feature_matrix
+
+        def spy_build(*a, **kw):
+            seen["credit"] = kw.get("credit_spread_series")
+            return original(*a, **kw)
+
+        monkeypatch.setattr(macro_engine, "build_feature_matrix", spy_build)
+        result = MacroEngine(data_engine=mde).compute_hmm_risk_on_probability(spy_df, persist=False)
+        assert seen["credit"] is None
+        # The record names what the fit used ("none"), not just the setting.
+        cal = result["calibration"]
+        assert cal["credit_input"] == "none"
+        assert cal["credit_input_configured"] == "BAA10Y"
+
     def test_flag_on_persist_false_writes_nothing(self, macro_inputs, monkeypatch):
         mde, spy_df, out_dir = macro_inputs
         _with_flag(monkeypatch, True)
