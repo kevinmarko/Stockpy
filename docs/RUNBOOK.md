@@ -492,6 +492,15 @@ replayed; when on they are named after `| not replayed:` rather than treated as
 validated. A registry that won't import, or one without `paper_rules_family`,
 still FAILs (fail closed).
 
+**Reading the disclosures (2026-11-23).** A reason ending `; replay active span N of M days since DATE,
+active-span Sharpe S` says how much of the replay the live variant actually traded (N runs from its
+first non-zero return to the last replay date) and is disclosure only, so a small N means "little
+evidence either way", not "performs badly", and the verdict stays the full-sample numbers; on the
+`validation_reports_research` line, `(OOS paths valid N/M)` after a `deployable=False` entry means
+that entry's standalone CPCV Sharpe/MaxDD average only the N of M paths in which it traded, so don't
+read them as full-history figures (both are absent on reports written before 2026-11-23; why in
+`docs/VALIDATION_STRATEGY_FIX_LOG.md`, 2026-11-23).
+
 Every other registered strategy is reported on a separate, **warning-only**
 line, `validation_reports_research`: research candidates that honestly FAIL,
 control variants, stale or missing reports — listed by name, never blocking

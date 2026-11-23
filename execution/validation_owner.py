@@ -33,6 +33,14 @@ the verdict is True only when BOTH hold:
    its full-sample headline Sharpe > NET_SHARPE_MIN and max drawdown <
    MAX_DRAWDOWN_MAX. PBO is a family statistic and is judged in (1).
 
+The judged Sharpe/MaxDD basis is the variant's FULL-sample headline, never the
+harness's CPCV mean-OOS numbers: those average only the CPCV paths with a finite
+Sharpe, and a variant that could not trade for most of the replay (no point-in-time
+regime reading) is flat, hence NaN, in most paths and is summarized by the few where
+it traded. The verdict instead DISCLOSES, without judging, how much of the replay
+the variant was active (``headline.active_span``: days active, first active date,
+active-span Sharpe); see ``.claude/validation_owner_sharpe_basis_finding.md``.
+
 Everything fails closed (CONSTRAINT #6): a missing, stale or unparseable
 file, a missing field or a non-finite number is ``deployable=False`` with
 the exact reason. A live configuration that matches no variant is
@@ -271,6 +279,45 @@ def resolve_validation(
                                  validated_by=PAPER_RULES_FAMILY_ID)
 
 
+def _active_span_disclosure(vdiag: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """``(clause, metrics)`` describing how much of the replay the variant traded.
+
+    Read from ``vdiag["headline"]["active_span"]`` (``prr.active_span_metrics``). A
+    DISCLOSURE only: it never enters the pass/fail judgment (the gate stays the
+    full-sample basis) and a report from before the key existed, or a malformed
+    mapping, yields ``("", {})`` rather than a guessed number. A Sharpe that is
+    missing or non-finite is omitted from the clause, never shown as 0.0.
+    """
+    headline = vdiag.get("headline")
+    span = headline.get("active_span") if isinstance(headline, Mapping) else None
+    if not isinstance(span, Mapping):
+        return "", {}
+    total = _finite(span.get("total_days"))
+    if total is None or total <= 0:
+        return "", {}
+    total_days = int(total)
+    first = span.get("first_active_date")
+    active = _finite(span.get("active_days"))
+    has_first = isinstance(first, str) and bool(first)
+    if not has_first:
+        # "Never traded" only when the report itself says so (no first date and no
+        # active days); a mapping that reports active days without a date is
+        # malformed, not evidence of no trading.
+        if active is None or active == 0:
+            return (f"; the replay never traded in its {total_days} days",
+                    {"active_days": 0, "total_days": total_days})
+        return "", {}
+    if active is None:
+        return "", {}
+    active_days = int(active)
+    sharpe = _finite(span.get("sharpe"))
+    clause = f"; replay active span {active_days} of {total_days} days since {first}"
+    clause += (f", active-span Sharpe {sharpe:.3f}" if sharpe is not None
+               else ", active-span Sharpe unavailable")
+    return clause, {"active_days": active_days, "total_days": total_days,
+                    "first_active_date": first, "active_span_sharpe": sharpe}
+
+
 def _resolve(strategy_id, *, settings_obj, reports_dir, today, max_age_days) -> ValidationVerdict:
     if strategy_id != MAIN_PIPELINE_STRATEGY_ID:
         return ValidationVerdict(strategy_id, None, NO_OWNER_REASON)
@@ -320,9 +367,10 @@ def _resolve(strategy_id, *, settings_obj, reports_dir, today, max_age_days) -> 
     max_dd = _finite(full.get("max_drawdown")) if isinstance(full, Mapping) else None
     dsr = _finite(per.get("dsr_family_trials")) if isinstance(per, Mapping) else None
     trials = sel.get("effective_trials")
+    active_clause, active_metrics = _active_span_disclosure(vdiag)
     metrics = {"sharpe": sharpe, "max_drawdown": max_dd, "dsr_family_trials": dsr, "effective_trials": trials,
                "family_pbo": data.get("pbo"), "family_dsr": data.get("dsr"),
-               "report_date": data.get("report_date")}
+               "report_date": data.get("report_date"), **active_metrics}
     missing = [n for n, v in (("sharpe", sharpe), ("max_drawdown", max_dd), ("dsr_family_trials", dsr)) if v is None]
     if missing:
         return fail(f"variant {variant}: {', '.join(missing)} missing or non-finite", variant, metrics)
@@ -335,12 +383,12 @@ def _resolve(strategy_id, *, settings_obj, reports_dir, today, max_age_days) -> 
     if not max_dd < _thr.MAX_DRAWDOWN_MAX:
         failures.append(f"MaxDD={max_dd:.1%} >= {_thr.MAX_DRAWDOWN_MAX:.0%}")
     if failures:
-        return fail(f"live config = variant {variant}, which fails on its own: " + "; ".join(failures),
-                    variant, metrics)
+        return fail(f"live config = variant {variant}, which fails on its own: " + "; ".join(failures)
+                    + active_clause, variant, metrics)
     return ValidationVerdict(
         strategy_id, True,
         with_disclosures(f"live config = variant {variant}: DSR({trials} trials)={dsr:.3f}, Sharpe={sharpe:.3f}, "
          f"MaxDD={max_dd:.1%}; family deployable (PBO={data.get('pbo')}, DSR={data.get('dsr')}, "
-         f"{data.get('report_date')})"),
+         f"{data.get('report_date')}){active_clause}"),
         PAPER_RULES_FAMILY_ID, variant, disclosures, metrics,
     )

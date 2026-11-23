@@ -3282,6 +3282,9 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
             "headline": {
                 "full": prr.headline_metrics(sim.returns),
                 "from_2025": prr.headline_metrics(sim.returns, start=prr.OOS_START),
+                # Where the variant actually traded (a variant with no regime reading
+                # holds cash): disclosed next to the full-sample numbers, never gated.
+                "active_span": prr.active_span_metrics(sim.returns),
                 "from_2025_note": ("Out of sample relative to V1's (T, k) choice (calibration "
                                    "used data before 2025-01-01)" if spec.regime == "calibrated"
                                    else "Same period, for comparison"),

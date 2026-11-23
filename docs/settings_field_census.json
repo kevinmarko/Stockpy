@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "f81ee7a260c0c1cc831dc8d3aabb85884605ca6a",
+    "git_commit": "e1a6c132734d1043fa53a98e77b00f78c767b929",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3643,7 +3643,7 @@
         },
         {
           "file": "execution/validation_owner.py",
-          "line": 238,
+          "line": 246,
           "expr": "getattr(settings_obj, setting, None)"
         },
         {

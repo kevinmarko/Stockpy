@@ -682,6 +682,7 @@ def run_cpcv_evaluation(
         "mean_oos_hit_rate": float("nan"), "mean_oos_avg_trade_pct": float("nan"),
         "mean_oos_turnover": float("nan"), "mean_oos_return": float("nan"),
         "dsr_inputs": None,
+        "oos_paths_total": 0, "oos_paths_valid": 0,
     }
     if not is_sharpe_matrix:
         return _empty_result
@@ -885,6 +886,16 @@ def run_cpcv_evaluation(
         # full-period-annualized ratio.
         "mean_oos_return": mean_oos_return,
         "dsr_inputs": dsr_inputs,
+        # How many CPCV paths backed mean_oos_sharpe above (the DSR-selected trial's
+        # per-path Sharpes: the same NaN-skipping set _nanmean_or averages; the other
+        # mean_oos_* lists skip their own NaNs, which can differ). The means
+        # skip a path whose OOS Sharpe is NaN (all-flat test returns, e.g. a
+        # strategy that could not trade in that period), so a strategy that
+        # traded in only a few time blocks reports the mean of those few paths.
+        # Counts are disclosed, never used by a gate: valid < total means the
+        # aggregate describes only the paths where the strategy was active.
+        "oos_paths_total": int(len(distribution)),
+        "oos_paths_valid": int((~np.isnan(distribution)).sum()),
     }
 
 

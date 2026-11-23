@@ -431,6 +431,215 @@ class TestDiagnosticsSideReport:
         assert v.deployable is True and v.matched_variant == "V3X"
 
 
+#: ``headline.active_span`` as ``prr.active_span_metrics`` writes it (a V3X-like replay
+#: that could only trade from mid-2024), and the clause the owner renders from it.
+ACTIVE_SPAN = {"first_active_date": "2024-06-06", "active_days": 619, "total_days": 5004,
+               "active_share": 619 / 5004, "sharpe": 0.2552, "max_drawdown": 0.07, "total_return": 0.21}
+ACTIVE_CLAUSE = "; replay active span 619 of 5004 days since 2024-06-06, active-span Sharpe 0.255"
+UNAVAILABLE_CLAUSE = "; replay active span 619 of 5004 days since 2024-06-06, active-span Sharpe unavailable"
+_ABSENT = object()
+
+
+def _span(**over):
+    """``ACTIVE_SPAN`` with fields replaced; ``_ABSENT`` removes a key."""
+    out = {**ACTIVE_SPAN, **over}
+    return {k: v for k, v in out.items() if v is not _ABSENT}
+
+
+def _active(variant, span):
+    """A ``_write(drop=...)`` hook that sets ``headline.active_span`` of ``variant``."""
+    def drop(d):
+        d["paper_rules_diagnostics"]["variants"][variant]["headline"]["active_span"] = span
+    return drop
+
+
+#: variant -> the live settings that resolve to it (V3X = what #1249 ships).
+_LIVE = {"V0": _settings, "V3X": _shipped_defaults}
+_ACTIVE_KEYS = ("active_days", "total_days", "first_active_date", "active_span_sharpe")
+
+
+def _baseline_and_with_span(tmp_path, span, variant="V3X", **write_kw):
+    """The same fixture resolved WITHOUT and then WITH ``headline.active_span = span``."""
+    live = _LIVE[variant]()
+    _write(tmp_path, **write_kw)
+    base = _resolve(tmp_path, live)
+    _write(tmp_path, drop=_active(variant, span), **write_kw)
+    return base, _resolve(tmp_path, live)
+
+
+def _assert_only_the_clause_differs(base, got, clause):
+    assert got.deployable is base.deployable
+    assert (got.validated_by, got.matched_variant) == (base.validated_by, base.matched_variant)
+    assert got.disclosures == base.disclosures
+    assert clause in got.reason
+    # Remove the clause and what is left is the baseline text, failures and all.
+    assert got.reason.replace(clause, "", 1) == base.reason
+    assert {k: got.metrics[k] for k in base.metrics} == dict(base.metrics)
+
+
+#: Failing V3X fixtures: each threshold alone, and all three together.
+_FAILING = {
+    "dsr": {"dsr": thr.DSR_MIN},
+    "sharpe": {"sharpe": thr.NET_SHARPE_MIN},
+    "max_dd": {"max_dd": thr.MAX_DRAWDOWN_MAX},
+    "all_three": {"dsr": 0.5, "sharpe": 0.1, "max_dd": 0.35},
+}
+
+
+class TestActiveSpanDisclosure:
+    """``headline.active_span`` is disclosed in the verdict reason and metrics and never
+    judged: ``deployable`` and the failure text are those of the same report without it."""
+
+    @pytest.mark.parametrize("failing", list(_FAILING))
+    @pytest.mark.parametrize("active_sharpe", [0.2552, 3.0, -1.0])
+    def test_failing_v3x_is_unchanged_but_for_the_clause(self, tmp_path, failing, active_sharpe):
+        base, got = _baseline_and_with_span(tmp_path, _span(sharpe=active_sharpe),
+                                            overrides={"V3X": _FAILING[failing]})
+        assert base.deployable is False and "which fails on its own" in base.reason
+        _assert_only_the_clause_differs(base, got, ACTIVE_CLAUSE.replace("0.255", f"{active_sharpe:.3f}"))
+        # The clause sits before the unreplayed-settings suffix, after the failure list.
+        assert got.reason.index("fails on its own") < got.reason.index("replay active span") \
+            < got.reason.index(" | not replayed")
+
+    def test_failing_reason_is_exactly_the_baseline_plus_the_clause_without_other_disclosures(self, tmp_path):
+        base, got = _baseline_and_with_span(tmp_path, _span(), variant="V0",
+                                            overrides={"V0": _FAILING["all_three"]})
+        assert base.deployable is False and got.deployable is False
+        assert "Sharpe=0.100" in base.reason and "MaxDD=35.0%" in base.reason and "DSR(14 trials)=0.500" in base.reason
+        assert got.reason == base.reason + ACTIVE_CLAUSE
+
+    @pytest.mark.parametrize("variant", ["V0", "V3X"])
+    @pytest.mark.parametrize("active_sharpe", [0.2552, 3.0, -2.0])
+    def test_passing_fixture_stays_deployable_with_the_clause(self, tmp_path, variant, active_sharpe):
+        # A bad (even negative) active-span Sharpe cannot sink a variant that passes in full.
+        base, got = _baseline_and_with_span(tmp_path, _span(sharpe=active_sharpe), variant=variant)
+        assert base.deployable is True and got.deployable is True
+        assert got.matched_variant == variant
+        _assert_only_the_clause_differs(base, got, ACTIVE_CLAUSE.replace("0.255", f"{active_sharpe:.3f}"))
+
+    def test_passing_reason_is_exactly_the_baseline_plus_the_clause_without_other_disclosures(self, tmp_path):
+        base, got = _baseline_and_with_span(tmp_path, _span(), variant="V0")
+        assert base.disclosures == () and got.reason == base.reason + ACTIVE_CLAUSE
+
+    def test_embedded_layout_carries_the_disclosure_too(self, tmp_path):
+        _write(tmp_path, layout="embedded", drop=_active("V0", _span()))
+        v = _resolve(tmp_path)
+        assert v.deployable is True and ACTIVE_CLAUSE in v.reason
+
+    @pytest.mark.parametrize("failing", [False, True])
+    @pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), float("-inf"), "not-a-number", _ABSENT])
+    def test_unavailable_sharpe_is_said_so_never_zero(self, tmp_path, failing, bad):
+        kw = {"overrides": {"V3X": _FAILING["sharpe"]}} if failing else {}
+        base, got = _baseline_and_with_span(tmp_path, _span(sharpe=bad), **kw)
+        assert got.deployable is (not failing)
+        _assert_only_the_clause_differs(base, got, UNAVAILABLE_CLAUSE)
+        assert "0.000" not in got.reason and "active-span Sharpe 0" not in got.reason
+        assert "inf" not in got.reason.lower() and "nan" not in got.reason.lower()
+        assert got.metrics["active_span_sharpe"] is None  # None, not 0.0 and not NaN
+        assert got.metrics["active_days"] == 619
+
+    # What active_span_metrics writes when there is no non-zero return at all.
+    NEVER_TRADED = {"first_active_date": None, "active_days": None, "total_days": 5004, "active_share": None,
+                    "sharpe": None, "max_drawdown": None, "total_return": None}
+
+    @pytest.mark.parametrize("failing", [False, True])
+    def test_never_traded_shape_gets_the_never_traded_clause(self, tmp_path, failing):
+        kw = {"overrides": {"V3X": _FAILING["dsr"]}} if failing else {}
+        base, got = _baseline_and_with_span(tmp_path, dict(self.NEVER_TRADED), **kw)
+        clause = "; the replay never traded in its 5004 days"
+        assert got.deployable is (not failing)
+        _assert_only_the_clause_differs(base, got, clause)
+        assert "never traded" in got.reason and "active-span Sharpe" not in got.reason
+        assert got.metrics["total_days"] == 5004 and got.metrics["active_days"] == 0
+        assert "first_active_date" not in got.metrics and "active_span_sharpe" not in got.metrics
+
+    @pytest.mark.parametrize("bad", [
+        ["a", "list"], "a string", 7, 1.5, True, None, [], {},
+        {"total_days": 0}, {"total_days": -3}, {"total_days": None}, {"total_days": float("nan")},
+        {"total_days": "n/a"}, {"first_active_date": "2024-06-06", "active_days": 619},
+        # active days reported but no first date: malformed, NOT "never traded"
+        {"total_days": 5004, "active_days": 300, "sharpe": 0.5},
+        # a first date without active days: malformed too
+        {"total_days": 5004, "first_active_date": "2024-06-06", "sharpe": 0.5},
+    ])
+    @pytest.mark.parametrize("failing", [False, True])
+    def test_malformed_active_span_adds_no_clause_and_changes_nothing(self, tmp_path, failing, bad):
+        kw = {"overrides": {"V3X": _FAILING["max_dd"]}} if failing else {}
+        base, got = _baseline_and_with_span(tmp_path, bad, **kw)
+        assert got.deployable is (not failing)
+        assert got.reason == base.reason and got.metrics == base.metrics
+        assert got.disclosures == base.disclosures
+        assert "replay active" not in got.reason and "never traded" not in got.reason
+        assert not any(k in got.metrics for k in _ACTIVE_KEYS)
+
+    @pytest.mark.parametrize("headline", ["not a mapping", ["x"], 3])
+    def test_malformed_headline_never_crashes_the_disclosure(self, headline):
+        assert vo._active_span_disclosure({"headline": headline}) == ("", {})
+        assert vo._active_span_disclosure({}) == ("", {})
+
+    def test_report_without_the_key_is_an_older_report_with_no_clause(self, tmp_path):
+        _write(tmp_path)
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is True
+        assert "replay active" not in v.reason and "never traded" not in v.reason
+
+    # -- verdict.metrics ------------------------------------------------------------
+
+    def test_metrics_carry_the_active_span_keys_when_present(self, tmp_path):
+        base, got = _baseline_and_with_span(tmp_path, _span())
+        assert got.metrics["active_days"] == 619 and got.metrics["total_days"] == 5004
+        assert got.metrics["first_active_date"] == "2024-06-06"
+        assert got.metrics["active_span_sharpe"] == pytest.approx(0.2552, abs=1e-12)
+        # The judged numbers are still the full-sample ones, never the active span's.
+        assert got.metrics["sharpe"] == pytest.approx(0.9, abs=1e-12) == base.metrics["sharpe"]
+        assert got.metrics["max_drawdown"] == pytest.approx(0.12, abs=1e-12)
+
+    def test_metrics_lack_the_active_span_keys_when_absent(self, tmp_path):
+        _write(tmp_path)
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert not any(k in v.metrics for k in _ACTIVE_KEYS)
+        assert {"sharpe", "max_drawdown", "dsr_family_trials", "effective_trials",
+                "family_pbo", "family_dsr", "report_date"} <= set(v.metrics)
+
+    def test_metrics_are_present_on_the_failure_path_too(self, tmp_path):
+        _, got = _baseline_and_with_span(tmp_path, _span(), overrides={"V3X": _FAILING["all_three"]})
+        assert got.deployable is False
+        assert got.metrics["active_days"] == 619 and got.metrics["first_active_date"] == "2024-06-06"
+
+    def test_non_finite_full_sample_sharpe_still_fails_closed_with_the_span_present(self, tmp_path):
+        def nan_sharpe(d):
+            d["paper_rules_diagnostics"]["variants"]["V3X"]["headline"]["full"]["sharpe"] = float("nan")
+        _write(tmp_path, drop=lambda d: (nan_sharpe(d), _active("V3X", _span())(d)))
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is False and "sharpe" in v.reason and "missing or non-finite" in v.reason
+        assert v.metrics["sharpe"] is None  # the full-sample NaN is not replaced by the active-span number
+
+    # -- producer -> consumer -------------------------------------------------------
+
+    def test_owner_reads_what_active_span_metrics_writes(self, tmp_path):
+        """Feed the REAL ``prr.active_span_metrics`` output (through JSON) to the owner."""
+        import numpy as np
+        import pandas as pd
+
+        from validation import paper_rules_replay as prr
+
+        idx = pd.bdate_range("2020-01-01", periods=400)
+        vals = np.random.RandomState(2).normal(0.0008, 0.01, len(idx))
+        vals[:150] = 0.0
+        traded = prr.active_span_metrics(pd.Series(vals, index=idx))
+        flat = prr.active_span_metrics(pd.Series(0.0, index=idx))
+
+        _write(tmp_path, drop=_active("V3X", traded))
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is True
+        assert (f"; replay active span 250 of 400 days since {idx[150].date()}, "
+                f"active-span Sharpe {traded['sharpe']:.3f}") in v.reason
+
+        _write(tmp_path, drop=_active("V3X", flat))
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is True and "; the replay never traded in its 400 days" in v.reason
+
+
 class TestWriterReaderContract:
     """Drive the REAL writer (scripts.refresh_validations.run_validations with
     the real StrategyValidationHarness) and check the owner can read what it

@@ -888,7 +888,9 @@ def _max_drawdown(returns: pd.Series) -> float:
     if r.empty:
         return float("nan")
     eq = (1.0 + r).cumprod()
-    peak = eq.cummax()
+    # The peak starts at the initial equity 1.0: a loss on the very first bar is a
+    # drawdown from the starting capital (anchoring at eq[0] hid it).
+    peak = eq.cummax().clip(lower=1.0)
     return float((1.0 - eq / peak).max())
 
 
@@ -1010,6 +1012,43 @@ def headline_metrics(returns: pd.Series, start: Optional[str] = None) -> Dict[st
         "max_drawdown": _max_drawdown(r),
         "total_return": float((1.0 + r.fillna(0.0)).prod() - 1.0),
     }
+
+
+def active_span_metrics(returns: pd.Series) -> Dict[str, Any]:
+    """How much of a replay's history the variant actually traded, and its Sharpe there.
+
+    ``headline_metrics`` averages over the whole replay, and a variant that cannot
+    trade for years (the point-in-time regime reading is unavailable, so the replay
+    holds cash) has those flat days counted as evidence. This reports the span from
+    the first non-zero net return to the last date: ``first_active_date``,
+    ``active_days`` (days in that span), ``total_days``, ``active_share`` and the span's
+    Sharpe / max drawdown / total return. A disclosure only: no gate reads it.
+
+    Unmeasurable -> ``None`` (CONSTRAINT #4), never 0.0: no non-zero return at all
+    leaves every field but ``total_days`` ``None``; the Sharpe is ``None`` unless the
+    span has at least 2 days and a finite, non-degenerate Sharpe.
+    """
+    from validation.metrics import sharpe_ratio
+
+    r = pd.Series(returns).astype(float)
+    total_days = int(len(r))
+    out: Dict[str, Any] = {"first_active_date": None, "active_days": None, "total_days": total_days,
+                           "active_share": None, "sharpe": None, "max_drawdown": None,
+                           "total_return": None}
+    nonzero = r.fillna(0.0) != 0.0
+    if total_days == 0 or not bool(nonzero.any()):
+        return out
+    first = nonzero.idxmax()  # first True (labels are unique dates)
+    span = r.loc[first:]
+    out["first_active_date"] = str(pd.Timestamp(first).date())
+    out["active_days"] = int(len(span))
+    out["active_share"] = float(len(span) / total_days)
+    out["max_drawdown"] = _max_drawdown(span)
+    out["total_return"] = float((1.0 + span.fillna(0.0)).prod() - 1.0)
+    if len(span) >= 2:
+        sr = float(sharpe_ratio(span, freq=252))
+        out["sharpe"] = sr if np.isfinite(sr) else None
+    return out
 
 
 def family_selection_and_dsr(returns_by_variant: Mapping[str, pd.Series],

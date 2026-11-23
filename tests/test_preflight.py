@@ -1078,6 +1078,180 @@ class TestValidationReportsTradingScope:
         assert "validation_reports_research" in _ADVISORY_AUTO_SKIP
 
 
+class TestSparseOosPathsNote:
+    """``_sparse_oos_paths_note`` and its use in the research view: a
+    ``deployable=False`` line gains `` (OOS paths valid 17/45)`` when the summary
+    records that some CPCV paths had no measurable OOS Sharpe (the strategy was
+    flat in them). Disclosure only: counts, never a verdict, and a summary
+    without usable counts reads exactly as before."""
+
+    REGISTRY = {"research_a": None}
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("scripts.preflight_check._REPO_ROOT", tmp_path)
+        monkeypatch.setattr("scripts.refresh_validations.STRATEGY_REGISTRY", dict(self.REGISTRY))
+
+    @staticmethod
+    def _write(tmp_path, sid="research_a", *, deployable=False, age_days=0, **extra):
+        reports = tmp_path / "reports"
+        reports.mkdir(exist_ok=True)
+        payload = {
+            "strategy_id": sid, "deployable": deployable,
+            "report_date": (date.today() - timedelta(days=age_days)).isoformat(),
+            **extra,
+        }
+        (reports / f"{sid}_validation_summary.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    # -- the helper itself ---------------------------------------------------
+
+    @pytest.mark.parametrize("total,valid,expected", [
+        (45, 17, " (OOS paths valid 17/45)"),
+        (45, 0, " (OOS paths valid 0/45)"),
+        (45, 44, " (OOS paths valid 44/45)"),
+        (10, 7, " (OOS paths valid 7/10)"),
+    ])
+    def test_sparse_counts_give_the_note(self, total, valid, expected):
+        from scripts.preflight_check import _sparse_oos_paths_note
+        assert _sparse_oos_paths_note({"oos_paths_total": total, "oos_paths_valid": valid}) == expected
+
+    @pytest.mark.parametrize("data", [
+        {},                                                        # an older summary: keys missing
+        {"oos_paths_total": None, "oos_paths_valid": None},        # recorded as "not recorded"
+        {"oos_paths_total": 45},                                   # one key only
+        {"oos_paths_valid": 17},
+        {"oos_paths_total": 45, "oos_paths_valid": None},
+        {"oos_paths_total": None, "oos_paths_valid": 17},
+        {"oos_paths_total": 45, "oos_paths_valid": 45},            # every path valid: nothing to disclose
+        {"oos_paths_total": 0, "oos_paths_valid": 0},              # nothing evaluated
+        {"oos_paths_total": 45, "oos_paths_valid": 50},            # valid > total is inconsistent
+        {"oos_paths_total": 45, "oos_paths_valid": -1},            # negative
+        {"oos_paths_total": -5, "oos_paths_valid": -10},
+        {"oos_paths_total": "45", "oos_paths_valid": "17"},        # strings
+        {"oos_paths_total": 45, "oos_paths_valid": "17"},
+        {"oos_paths_total": True, "oos_paths_valid": False},       # bool is an int, but not a count
+        {"oos_paths_total": 45, "oos_paths_valid": False},
+        {"oos_paths_total": True, "oos_paths_valid": 0},
+        {"oos_paths_total": 45.0, "oos_paths_valid": 17.0},        # floats
+        {"oos_paths_total": 45, "oos_paths_valid": 17.5},
+        {"oos_paths_total": [45], "oos_paths_valid": [17]},
+        {"oos_paths_total": {"n": 45}, "oos_paths_valid": {"n": 17}},
+    ])
+    def test_unusable_or_complete_counts_add_nothing_and_never_raise(self, data):
+        from scripts.preflight_check import _sparse_oos_paths_note
+        assert _sparse_oos_paths_note(data) == ""
+
+    # -- the research view ---------------------------------------------------
+
+    def test_deployable_false_line_shows_the_note(self, tmp_path):
+        from scripts.preflight_check import _judge_validation_summaries_detail
+        self._write(tmp_path, oos_paths_total=45, oos_paths_valid=17)
+        result, upkeep = _judge_validation_summaries_detail()
+        assert not result.passed
+        assert result.reason == "research_a: deployable=False (OOS paths valid 17/45)"
+        assert upkeep == []  # a disclosure is not an upkeep problem
+
+    @pytest.mark.parametrize("extra", [
+        {},
+        {"oos_paths_total": None, "oos_paths_valid": None},
+        {"oos_paths_total": 45, "oos_paths_valid": 45},
+        {"oos_paths_total": "45", "oos_paths_valid": "17"},
+        {"oos_paths_total": True, "oos_paths_valid": False},
+        {"oos_paths_total": 45, "oos_paths_valid": 50},
+    ])
+    def test_summary_without_usable_counts_is_byte_for_byte_unchanged(self, tmp_path, extra):
+        from scripts.preflight_check import _judge_validation_summaries_detail
+        self._write(tmp_path, **extra)
+        result, upkeep = _judge_validation_summaries_detail()
+        assert not result.passed
+        assert result.reason == "research_a: deployable=False"
+        assert upkeep == []
+
+    def test_deployable_summary_is_unaffected_by_sparse_counts(self, tmp_path):
+        """The note rides only on a ``deployable=False`` line: a passing strategy
+        stays passing, with the same message as without the counts."""
+        from scripts.preflight_check import _judge_validation_summaries_detail
+        self._write(tmp_path, deployable=True)
+        plain, _ = _judge_validation_summaries_detail()
+        self._write(tmp_path, deployable=True, oos_paths_total=45, oos_paths_valid=17)
+        sparse, _ = _judge_validation_summaries_detail()
+        assert plain.passed and sparse.passed
+        assert sparse.reason == plain.reason
+        assert "OOS paths" not in sparse.reason
+
+    def test_note_is_not_attached_to_the_stale_line_and_stale_stays_upkeep(self, tmp_path):
+        from scripts.preflight_check import _judge_validation_summaries_detail
+        self._write(tmp_path, age_days=60, oos_paths_total=45, oos_paths_valid=17)
+        stale = (date.today() - timedelta(days=60)).isoformat()
+        result, upkeep = _judge_validation_summaries_detail(max_age_days=30)
+        assert result.reason == (
+            f"research_a: deployable=False (OOS paths valid 17/45); "
+            f"research_a: report is {stale} (older than 30d)"
+        )
+        assert upkeep == [f"research_a: report is {stale} (older than 30d)"]
+
+    def test_each_strategy_carries_its_own_note(self, tmp_path, monkeypatch):
+        from scripts.preflight_check import _judge_validation_summaries_detail
+        monkeypatch.setattr("scripts.refresh_validations.STRATEGY_REGISTRY",
+                            {"research_a": None, "research_b": None, "research_c": None})
+        self._write(tmp_path, "research_a", oos_paths_total=45, oos_paths_valid=17)
+        self._write(tmp_path, "research_b")
+        self._write(tmp_path, "research_c", oos_paths_total=10, oos_paths_valid=0)
+        result, _ = _judge_validation_summaries_detail()
+        assert sorted(result.reason.split("; ")) == [
+            "research_a: deployable=False (OOS paths valid 17/45)",
+            "research_b: deployable=False",
+            "research_c: deployable=False (OOS paths valid 0/10)",
+        ]
+
+    def test_research_check_line_shows_the_note_and_stays_a_warning(self, tmp_path):
+        from scripts.preflight_check import check_validation_reports_research
+        self._write(tmp_path, oos_paths_total=45, oos_paths_valid=17)
+        r = check_validation_reports_research()
+        assert r.passed and r.warning  # never blocks
+        assert "research_a: deployable=False (OOS paths valid 17/45)" in r.reason
+
+    def test_research_check_reason_without_counts_is_exactly_the_old_text(self, tmp_path):
+        from scripts.preflight_check import _UNOWNED_ORDER_SOURCES_NOTE, check_validation_reports_research
+        self._write(tmp_path)
+        r = check_validation_reports_research()
+        assert r.passed and r.warning
+        assert r.reason == (
+            "research/reference validation problems (these strategies route no orders; "
+            f"not blocking): research_a: deployable=False. {_UNOWNED_ORDER_SOURCES_NOTE}"
+        )
+
+    def test_summary_written_by_a_real_report_feeds_the_note(self, tmp_path):
+        """Producer/consumer contract: the keys ``ValidationReport.to_summary_dict()``
+        writes are the keys the research check reads (a renamed key on either side
+        would silently drop the note)."""
+        import numpy as np
+        from scripts.preflight_check import check_validation_reports_research
+        from validation.harness import ValidationReport
+
+        def _summary(**overrides):
+            report = ValidationReport(
+                name="research_a", start_date="2020-01-01", end_date="2024-12-31",
+                sharpe=1.0, sortino=1.0, calmar=1.0, max_dd=0.1, turnover=0.05,
+                hit_rate=0.55, avg_trade_pct=0.001, dsr=0.5, pbo=0.2, bias_report={},
+                walk_forward_60_40=1.0, walk_forward_70_30=1.0, walk_forward_80_20=1.0,
+                distribution=np.array([1.0, 1.1]), paths=[], n_trials=10, **overrides,
+            )
+            assert report.deployable is False  # DSR 0.5 fails its gate
+            return report.to_summary_dict()
+
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        dest = reports / "research_a_validation_summary.json"
+
+        dest.write_text(json.dumps(_summary(oos_paths_total=45, oos_paths_valid=17)), encoding="utf-8")
+        assert "research_a: deployable=False (OOS paths valid 17/45)" in check_validation_reports_research().reason
+
+        dest.write_text(json.dumps(_summary()), encoding="utf-8")  # counts not recorded -> None
+        reason = check_validation_reports_research().reason
+        assert "research_a: deployable=False." in reason and "OOS paths" not in reason
+
+
 class TestValidationReportsFireAlert:
     """fire_alert=True: a FAIL of the trading-scope check sends one CRITICAL
     alert (dedup_key validation_reports_missing); the research line sends a
