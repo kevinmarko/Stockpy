@@ -340,10 +340,19 @@ function useMatrixEditor(data: StrategyMatrixT | null, onReload: () => void): Ma
   const saved = mutation.result != null && mutation.error == null;
 
   const max = data?.max_weight ?? 0;
-  const original = useMemo(
+  const running = useMemo(
     () => (data ? initEdit(data.modules, data.disabled) : { weights: {}, disabled: new Set<string>() }),
     [data],
   );
+  // What the form is compared against. `data.modules` carries the RUNNING
+  // process's weights (weights_source "running_process_settings"), which do
+  // not change after a Save until the daemon restarts -- so diffing against
+  // them would keep the form dirty (Save enabled, the same diff re-offered)
+  // forever after a successful write. Once a write succeeds, the values just
+  // written to .env become the baseline, immediately (not after the refetch),
+  // so Save is disabled for the post-save refresh window too.
+  const [savedBaseline, setSavedBaseline] = useState<EditState | null>(null);
+  const original = savedBaseline ?? running;
 
   const invalidNames = useMemo(() => {
     const bad = new Set<string>();
@@ -395,7 +404,13 @@ function useMatrixEditor(data: StrategyMatrixT | null, onReload: () => void): Ma
   const canSave = !!data?.writable && dirty && invalidNames.size === 0 && !mutation.pending;
 
   const doSave = async () => {
-    await mutation.run();
+    const written = { weights: { ...edit.weights }, disabled: new Set(edit.disabled) };
+    const result = await mutation.run();
+    // useMutation catches a failed write into `mutation.error` and resolves
+    // undefined. Keep the modal open so its error Notice is actually seen,
+    // and don't reload or move the baseline: nothing was written.
+    if (result === undefined) return;
+    setSavedBaseline(written);
     setConfirming(false);
     onReload(); // refresh so env_drift.detected surfaces; local edits are kept by the server echo
   };
