@@ -204,6 +204,30 @@ def test_plan_held_target_is_not_resized_and_no_quote_is_noted():
     assert plan.orders == [] and plan.notes == ["BBB: no live quote"]
 
 
+def test_plan_new_buys_never_exceed_free_sleeve_cash():
+    """Kept names that appreciated leave less than equity / k free: the new buy is
+    capped at the free cash, so the sleeve never holds more than its equity."""
+    held_t = datetime(2026, 11, 20, 15)
+    scores = {"AAA": 0.9, "BBB": 0.8, "CCC": 0.7, "DDD": 0.6, "EEE": 0.5}
+    sel = _sel(scores, k=5, held={s: held_t for s in ("AAA", "BBB", "CCC", "DDD")})
+    # 4 names bought at 300, now 360: 1440 market value, +240 unrealized.
+    pos = {s: _st(1.0, 360.0, 300.0) for s in ("AAA", "BBB", "CCC", "DDD")}
+    plan = ms.plan_module_sleeve(sel, pos, realized_pnl=-240.0, quotes={"EEE": 10.0},
+                                 sleeve_cash=1500.0, k=5, session_date=SESSION)
+    # equity = 1500 - 240 + 240 = 1500 -> equity / k = 300, but only 60 is free.
+    buys = [o for o in plan.orders if not o.closing]
+    assert [(o.symbol, o.qty) for o in buys] == [("EEE", 6.0)]
+    assert 1440.0 + 6.0 * 10.0 <= plan.sleeve_equity + 1e-9
+
+
+def test_plan_no_free_cash_skips_new_entries():
+    held_t = datetime(2026, 11, 20, 15)
+    sel = _sel({"AAA": 0.9, "BBB": 0.8}, k=2, held={"AAA": held_t})
+    plan = ms.plan_module_sleeve(sel, {"AAA": _st(1.0, 2000.0, 1500.0)}, realized_pnl=-500.0,
+                                 quotes={"BBB": 10.0}, sleeve_cash=1500.0, k=2, session_date=SESSION)
+    assert plan.orders == [] and "no free sleeve cash" in plan.skip
+
+
 def test_plan_estimated_mark_blocks_new_entries_but_not_exits():
     sel = _sel({"AAA": 0.9}, k=2, held={"ZZZ": datetime(2026, 11, 20, 15),
                                          "YYY": datetime(2026, 11, 20, 15)})

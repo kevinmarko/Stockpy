@@ -334,7 +334,16 @@ def plan_module_sleeve(
     if not (math.isfinite(equity) and equity > 0):
         plan.skip = "sleeve equity is not positive"
         return plan
-    per_name = equity / max(1, int(k))
+    # Size new names at equity / k, but never past the sleeve's free cash:
+    # equity minus what the names it keeps are worth now (sells this cycle free
+    # their value). Without the cap, kept names that appreciated would push the
+    # sleeve past 100% of its own equity, borrowing from the rest of the account.
+    kept_value = sum(float(st.market_value) for s, st in held.items() if s in targets)
+    free_cash = equity - kept_value
+    if not (math.isfinite(free_cash) and free_cash > 0):
+        plan.skip = "no free sleeve cash: kept positions already use the sleeve's equity"
+        return plan
+    per_name = min(equity / max(1, int(k)), free_cash / len(buys))
     for t in buys:
         s = t["symbol"]
         px = quotes.get(s, nan)
