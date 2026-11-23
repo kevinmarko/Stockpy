@@ -1232,6 +1232,48 @@ cover) looks exactly like an ETF, "fresh, none listed", and is allowed. Its symb
 **Rollback:** set the value back to 0 (or delete the runtime flags override). Nothing is
 persisted by either filter, so there is nothing to clean up.
 
+#### Paper loosening: regime vetoes skipped on paper (2026-11-23)
+
+The operator loosened `main_pipeline`'s **paper** entry discipline so the paper ledger measures
+the signals, not the regime filter. The advisory path and the Robinhood queue are unchanged: they
+keep the macro kill switch and the HMM risk-off veto. Real money is not affected.
+
+- `PAPER_PIPELINE_SKIP_REGIME_GATES` (new, default **true**, `DANGEROUS_KEYS`). When it is on,
+  for `main_pipeline` paper orders only:
+  - a BUY or STRONG BUY that the macro kill switch turned into HOLD (`Action_Signal_Pre_Macro`)
+    is a paper BUY candidate;
+  - the paper `OrderManager` skips the risk gate's `hmm_regime` and `macro_kill_switch` checks
+    (the same `risk_skip` set as the forward-test sleeves);
+  - the probe/floor is neither withheld nor scaled by the regime multiplier, and a BUY the
+    regime multiplier sized below `PAPER_PIPELINE_PROBE_WEIGHT` gets the probe.
+
+  **Exception:** when the macro data is unavailable (`MacroEconomicDTO.data_unavailable`), the
+  macro kill switch still blocks and kill-switch HOLDs stay HOLD. That block is a missing-data
+  fail-closed, not a regime opinion.
+- The coordinator sets the other three entry rules to off in the runtime flags store after
+  merge. Their code defaults do not change: `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0`
+  (unlimited), `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=0` (off), `PAPER_PIPELINE_MAX_RUNUP_20D=0`
+  (off).
+
+**Still enforced on paper:** the global kill switch file, the daily-loss limit, regular US
+market hours, the order-rate limit, position size, portfolio gross (`MAX_PORTFOLIO_GROSS`) and
+heat (a heat-limit halt also rewrites `Action_Signal_Pre_Macro`), the sector cap and the ATR stop.
+
+**What to look for in the daemon log:**
+- `Paper regime gates skipped for main_pipeline (PAPER_PIPELINE_SKIP_REGIME_GATES): risk checks skipped: hmm_regime, macro_kill_switch; macro-held BUYs are paper BUY candidates.`
+- `Paper regime gates skipped: N macro-held BUY row(s) are paper BUY candidates.`
+
+Every such entry's `key_indicators_json` carries `regime_gates_skipped: true`,
+`regime_skipped_risk_checks`, `action_signal_advisory` (the action the advisory path saw),
+`regime_hmm_risk_off_prob`, `regime_hmm_risk_off_block_threshold`, `regime_macro_kill_switch`
+and `regime_macro_data_unavailable`, so closed trades can be split by regime.
+
+**Revert:** set `PAPER_PIPELINE_SKIP_REGIME_GATES=false` (Feature Flags screen or the runtime
+flags store), and put the entry rules back in the runtime flags store at their previous values:
+`PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3`, `PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=5`,
+`PAPER_PIPELINE_MAX_RUNUP_20D=0.1`. The daemon reads them on its next wake. Nothing persists
+except the extra tags on entries made while the switch was on.
+
 ### 3.20 Dynamic signal weights: shadow → on, and rollback
 
 `DYNAMIC_SIGNAL_WEIGHTS_MODE` (`off` | `shadow` | `on`, default `shadow`, a `DANGEROUS_KEYS`

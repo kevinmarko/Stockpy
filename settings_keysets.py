@@ -466,6 +466,12 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "above the threshold or unmeasured. Same blast radius as "
         "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
     ),
+    "PAPER_PIPELINE_SKIP_REGIME_GATES": (
+        "Lets automated main_pipeline paper BUYs through the macro kill switch "
+        "and the HMM risk-off veto (paper ledger only; the advisory path and the "
+        "Robinhood queue keep both). Same blast radius as "
+        "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY."
+    ),
     "RISK_GATE_VALIDATION_OWNER_ENABLED": (
         "Withholds EVERY automated main_pipeline paper BUY while the live "
         "configuration's paper-rules validation fails, is stale or is missing "

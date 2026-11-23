@@ -3423,6 +3423,10 @@ class StrategyEvalStep(PipelineStep):
                 eval_results[ticker] = {
                     'Edge Ratio': edge_ratio_val,
                     'Action Signal': strategy_output['Action Signal'],
+                    # Paper-only (PAPER_PIPELINE_SKIP_REGIME_GATES): the action
+                    # before the macro kill-switch override. "" when absent,
+                    # like an unscored ticker's Action Signal (never a BUY).
+                    'Action_Signal_Pre_Macro': strategy_output.get('Action_Signal_Pre_Macro', ''),
                     'Advice': strategy_output['Advice'],
                     'Actionable Advice Signal': strategy_output['Actionable Advice Signal'],
                     # Tri-state: 1 / 0, NaN when unknown (payout not reported).
@@ -3550,7 +3554,7 @@ class StrategyEvalStep(PipelineStep):
         # "Yes"/"No" + constraint-name string via eval_results.get(x, {}).
         _SIZING_GUARDRAIL_COLS = ('Sizing_Was_Capped', 'Sizing_Binding_Constraint')
         for col in [
-            'Edge Ratio', 'Action Signal', 'Advice', 'Actionable Advice Signal',
+            'Edge Ratio', 'Action Signal', 'Action_Signal_Pre_Macro', 'Advice', 'Actionable Advice Signal',
             'is_dividend_sustainable', 'eps_trailing', 'book_value', 'graham_number',
             'Kelly Target', 'Sizing_Was_Capped', 'Sizing_Binding_Constraint',
             'buyRange', 'sellRange',

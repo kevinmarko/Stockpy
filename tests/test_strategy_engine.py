@@ -409,6 +409,16 @@ class TestKillSwitchOverlay:
         assert killed["Action Signal"] == "HOLD"
         assert "Systemic Risk Overlay" in killed["Advice"]
 
+    def test_pre_macro_action_keeps_the_buy_the_kill_switch_held(self):
+        """Action_Signal_Pre_Macro (paper-only measurement) is the action before
+        the override; "Action Signal" (advisory + Robinhood queue) still HOLDs."""
+        benign = self._run(_macro_riskon(vix=15.0))
+        killed = self._run(_macro_riskon(vix=35.0))
+        assert benign["Action_Signal_Pre_Macro"] == benign["Action Signal"]
+        assert killed["Action Signal"] == "HOLD"
+        assert killed["Action_Signal_Pre_Macro"] == benign["Action Signal"]
+        assert killed["Action_Signal_Pre_Macro"] in {"BUY", "STRONG BUY"}
+
     def test_killswitch_property_actually_active(self):
         """Sanity: the macro used above truly has killSwitch True (vix>30)."""
         assert _macro_riskon(vix=35.0).killSwitch is True

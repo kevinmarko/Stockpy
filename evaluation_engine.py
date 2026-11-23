@@ -1290,10 +1290,14 @@ class EvaluationEngine:
             df, portfolio_heat, account_equity,
             unmeasured_held_symbols=unmeasured_held_symbols,
         ):
-            if 'Action Signal' in df.columns:
-                df['Action Signal'] = df['Action Signal'].apply(
-                    lambda s: "AVOID (HEAT LIMIT)" if s in ["BUY", "STRONG BUY"] else s
-                )
+            # Action_Signal_Pre_Macro (the paper ledger's pre-macro action,
+            # PAPER_PIPELINE_SKIP_REGIME_GATES) gets the same halt: skipping
+            # the regime vetoes on paper never skips the heat limit.
+            for _sig_col in ('Action Signal', 'Action_Signal_Pre_Macro'):
+                if _sig_col in df.columns:
+                    df[_sig_col] = df[_sig_col].apply(
+                        lambda s: "AVOID (HEAT LIMIT)" if s in ["BUY", "STRONG BUY"] else s
+                    )
 
         # 3. Evaluate Brinson-Fachler Sector Attribution
         if 'sector' in df.columns and not benchmark_df.empty:

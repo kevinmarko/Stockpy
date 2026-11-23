@@ -1030,8 +1030,19 @@ def test_global_kill_switch_still_blocks_sleeves(paper_env, monkeypatch):
     assert broker.store.get_open_positions() == []
 
 
+# Files allowed to build an OrderManager with ``risk_skip``. Each skips only the
+# regime vetoes (forward_test_sleeves.SLEEVE_SKIPPED_RISK_CHECKS) on the paper
+# ledger: the sleeves themselves, and main_pipeline's paper path behind
+# PAPER_PIPELINE_SKIP_REGIME_GATES (main_orchestrator._paper_regime_skip, whose
+# skip set is pinned in tests/test_paper_pipeline_regime_skip.py).
+_RISK_SKIP_ALLOWED_FILES = frozenset({
+    "execution/forward_test_sleeves.py",
+    "main_orchestrator.py",
+})
+
+
 def test_only_forward_test_sleeves_pass_risk_skip():
-    """No OrderManager outside execution/forward_test_sleeves.py passes risk_skip."""
+    """No OrderManager outside the allowlisted paper paths passes risk_skip."""
     import ast
 
     root = Path(__file__).resolve().parent.parent
@@ -1039,7 +1050,7 @@ def test_only_forward_test_sleeves_pass_risk_skip():
     for path in root.rglob("*.py"):
         rel = path.relative_to(root).as_posix()
         if rel.startswith(("legacy/", "tests/", ".venv/", "webapp/", ".claude/")) \
-                or rel == "execution/forward_test_sleeves.py":
+                or rel in _RISK_SKIP_ALLOWED_FILES:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         if "OrderManager(" not in text:

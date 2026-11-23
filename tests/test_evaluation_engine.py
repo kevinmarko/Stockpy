@@ -787,6 +787,20 @@ class TestPortfolioHeatBreach:
         assert signals["AAPL"] == "AVOID (HEAT LIMIT)"
         assert signals["MSFT"] == "AVOID (HEAT LIMIT)"
 
+    def test_breach_also_rewrites_the_pre_macro_action(self):
+        # PAPER_PIPELINE_SKIP_REGIME_GATES trades Action_Signal_Pre_Macro on
+        # paper; the heat halt must reach it too (a kill-switch HOLD whose
+        # pre-macro action was BUY becomes AVOID, so the paper path keeps HOLD).
+        ee = _patched_ee()
+        df = self._df()
+        df["Action Signal"] = ["HOLD", "STRONG BUY", "HOLD"]
+        df["Action_Signal_Pre_Macro"] = ["BUY", "STRONG BUY", "HOLD"]
+        result = ee.evaluate_portfolio(df, account_equity=self.EQUITY)
+        assert result["Action Signal"].tolist() == ["HOLD", "AVOID (HEAT LIMIT)", "HOLD"]
+        assert result["Action_Signal_Pre_Macro"].tolist() == [
+            "AVOID (HEAT LIMIT)", "AVOID (HEAT LIMIT)", "HOLD",
+        ]
+
     def test_same_book_in_a_large_account_does_not_breach(self):
         # 6000 / 1,000,000 = 0.006 < 0.06: the held VaR is small relative to
         # the account, so no halt (the old formula halted on 0.20 here).

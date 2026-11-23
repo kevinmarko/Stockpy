@@ -559,6 +559,13 @@ class StrategyEngine:
             signal = "RISK REDUCE"
             advice = f"CRITICAL RISK. Structural deterioration or macro headwinds. Trim position or deploy hedges."
 
+        # The action before the macro kill-switch override below. Measurement
+        # for the paper ledger only: main_orchestrator._execute_broker_orders
+        # reads it while PAPER_PIPELINE_SKIP_REGIME_GATES is on. "Action
+        # Signal" (what the advisory path and the Robinhood queue read) keeps
+        # the override exactly as before.
+        signal_pre_macro = signal
+
         # Hard overlay override for killSwitch: force BUY/STRONG BUY signals to HOLD
         if hasattr(macro, 'killSwitch') and macro.killSwitch:
             if signal in ["STRONG BUY", "BUY"]:
@@ -679,6 +686,9 @@ class StrategyEngine:
             "Symbol": ticker,
             "Price": current_price,
             "Action Signal": signal,
+            # Paper-only: the action before the macro kill-switch BUY->HOLD
+            # override (equal to "Action Signal" when the switch is off).
+            "Action_Signal_Pre_Macro": signal_pre_macro,
             "Advice": advice,
             "Actionable Advice Signal": actionable_advice_signal,
             "Score": final_score,
