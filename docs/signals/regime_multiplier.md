@@ -373,6 +373,25 @@ readings from 2024-04-17 (credit/inflation/vol-term features on), so V3X was fla
 4.3%); it is not comparable with the features-off runs above, and V3X trails the no-regime baseline
 even over 2025+ (Sharpe 0.183 vs 0.488). Log: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
+**Re-run at the new HMM defaults (2026-11-23, after #1313: T = 64, transition floor 0.03).**
+`python -m scripts.refresh_validations --strategies paper_rules_family` from the main checkout.
+The calibration test still fails (`no_monotone_cell`), so V1/V2/V3/V3X ran at the shipped cell, now
+recorded as `{T: 64, k: 1, w: 0.5, F: 0.03}`. Results:
+- `paper_rules_family` (15 effective trials, harness-selected variant `NONE`): Sharpe 0.757,
+  PBO 0.156, DSR 0.968, MaxDD 17.0%, coverage 101/101, `deployable=True`. This passes because the
+  no-regime reference wins, not because of any HMM variant.
+- V3X (the live rules), what preflight judges: full-sample Sharpe 0.090, DSR(15) 0.086, so it
+  **fails** (was 0.134 / 0.132 on the earlier 11-23 run at T = 1). V1: Sharpe 0.086 full, 0.320 from
+  2025, MaxDD 14.9%.
+- The floor changed how often the gate acts. V1/V3/V3X block 2.5% of days and flip 0.75 times a
+  year, against 8.6% and 4.1 for raw V0. The HMM reading exists on only 13% of replay days (credit
+  feature from 2024-04), so every HMM variant is flat most of the period; this run says nothing
+  about 2007–2023.
+- Preflight `check_validation_reports` now fails on performance (the V3X numbers above), no longer
+  on a calibration-cell mismatch. Earnings blackout and probe sizing remain unreplayed.
+
+Nothing was re-tuned to change the verdict: the live configuration is still **not validated**.
+
 **Verdict on the run-up filter (measured, relative; no profitability claim).** V0X vs V0: lower
 full-period Sharpe (0.717 vs 0.761), the same MaxDD, lower 2025+ return (+7.9% vs +12.4%) with a
 shallower 2025+ drawdown (4.0% vs 5.3%). V3RX vs V3R: slightly better on every headline (Sharpe 0.714
