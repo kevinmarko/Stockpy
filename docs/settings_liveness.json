@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 342,
+    "live_safe": 343,
     "no_op": 2,
     "restart_required": 77,
-    "total": 421
+    "total": 422
   },
   "dynamic_sites": [
     {
@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 413,
+  "files_scanned": 415,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MAX_CONCURRENCY",
@@ -221,6 +221,7 @@
     "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS",
     "DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER",
     "DYNAMIC_SIGNAL_WEIGHTS_MODE",
+    "DYNAMIC_WEIGHTS_PAPER_PRIOR_N",
     "EDGAR_COOLDOWN_SECONDS",
     "EDGAR_COOLDOWN_THRESHOLD",
     "EDGAR_FULLTEXT_ENABLED",
@@ -511,13 +512,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 940,
+    "attr": 941,
     "factory_param": 4,
     "getattr_const": 358,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 272,
+    "attr": 273,
     "factory_param": 4,
     "getattr_const": 203,
     "os_environ": 2

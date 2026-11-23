@@ -1,0 +1,466 @@
+"""pilots/paper_outcomes.py -- realized paper-trade outcomes, per strategy and per module.
+=========================================================================================
+
+Closes the paper -> model feedback loop's *measurement* half. Every paper trade the
+platform closes is already in ``paper_closed_trades`` (with the entry decision's
+``score_components`` in ``paper_entry_snapshots``); this module turns those rows into:
+
+* ``strategies`` -- one row per ``strategy_id``: n, win rate, expectancy, hold time,
+  a Sharpe proxy and trades/day, tagged by ``family``;
+* ``modules`` -- for each signal module, (a) its own paper sleeve ``module/<name>``
+  vs the random-entry control ``module/control_random`` (excess expectancy), and (b)
+  an attribution of ``main_pipeline``'s realized pnl to that module's entry score
+  (rank IC and top-vs-bottom tercile expectancy);
+* ``forward_tests`` -- each SPY-timing forward-test sleeve's realized stats beside the
+  latest *backtest* numbers of its strategy (``validation_runs``).
+
+Contract (WS4's API and UI are built against it; do not rename fields)::
+
+    {"generated_at", "since", "min_n": {"stats", "sharpe", "ic"},
+     "strategies": [...], "modules": [...], "forward_tests": [...]}
+
+Formulas (all ``*_pct`` and ``win_rate`` are FRACTIONS: 0.012 = 1.2%):
+
+* ``win_rate``      = share of measurable trades with ``realized_pnl_pct > 0``.
+* ``expectancy_pct`` = mean ``realized_pnl_pct`` of measurable trades.
+* ``sharpe_proxy``  = ``mean(r) / std(r, ddof=1) * sqrt(trades_per_year)`` where ``r`` is
+  the per-trade ``realized_pnl_pct`` and ``trades_per_year = n_measurable / (span_days /
+  365.25)``, ``span_days`` = first entry -> last exit. It is a *per-trade* ratio scaled by
+  trade frequency, NOT a daily-return Sharpe: it ignores overlap, cash drag and sizing.
+  ``None`` when n < 10, std < 1e-12 or span < 1 day.
+* ``trades_per_day`` = (closed entries + open entries) / weekdays (Mon-Fri, ET dates,
+  inclusive) between the first and last trade timestamp. Exchange holidays are not
+  subtracted. ``None`` below one weekday.
+* ``spearman_ic``   = Pearson correlation of average ranks of (module entry points,
+  realized_pnl_pct) over ``main_pipeline`` closed trades. Terciles split the trades
+  sorted by module points (ties broken by input order) into bottom/top ``n // 3``.
+
+Honesty (CONSTRAINT #4): a metric below its minimum n (``min_n``) is ``None`` with a
+``reason`` -- never ``0.0``. A trade whose ``realized_pnl_pct`` is NULL/NaN is counted in
+``n_closed`` but excluded from every percentage metric. CONSTRAINT #6: never raises; a
+DB failure returns the same shape with empty lists and a top-level ``error``.
+
+Dependency-light by design (no engine imports; guarded by
+``tests/test_pilots_strategy_matrix.py``). Reads through ``db_config`` read-only.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import statistics
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["compute_paper_outcomes", "MIN_N", "MODULE_SLEEVE_PREFIX", "CONTROL_STRATEGY_ID"]
+
+#: Minimum sample sizes. Below these the metric is None with a reason.
+MIN_N: Dict[str, int] = {"stats": 5, "sharpe": 10, "ic": 10}
+
+PIPELINE_STRATEGY_ID = "main_pipeline"
+MODULE_SLEEVE_PREFIX = "module/"
+CONTROL_STRATEGY_ID = "module/control_random"
+_MANUAL_IDS = frozenset({"manual trade", "manual"})
+_ET = ZoneInfo("America/New_York")
+_DEGENERATE_STD = 1e-12
+
+
+# ---------------------------------------------------------------------------
+# small pure helpers
+# ---------------------------------------------------------------------------
+def _fin(v: Any) -> Optional[float]:
+    """A finite float or None (bool and non-numerics rejected)."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _parse_ts(v: Any) -> Optional[datetime]:
+    """DB timestamps are naive UTC; return an aware UTC datetime or None."""
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        dt = v
+    else:
+        try:
+            dt = datetime.fromisoformat(str(v).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _iso(dt: Optional[datetime]) -> Optional[str]:
+    return dt.isoformat() if dt is not None else None
+
+
+def family_of(strategy_id: Optional[str]) -> str:
+    """main_pipeline | module_sleeve | forward_test | manual | other."""
+    sid = (strategy_id or "").strip()
+    if sid == PIPELINE_STRATEGY_ID:
+        return "main_pipeline"
+    if sid.startswith(MODULE_SLEEVE_PREFIX):
+        return "module_sleeve"
+    if sid.lower() in _MANUAL_IDS:
+        return "manual"
+    try:
+        from execution.forward_test_ids import is_forward_test_strategy
+
+        if is_forward_test_strategy(sid):
+            return "forward_test"
+    except Exception:  # noqa: BLE001 -- classification must never raise
+        pass
+    return "other"
+
+
+def _weekdays_between(a: datetime, b: datetime) -> int:
+    """Mon-Fri ET calendar dates from a to b inclusive (0 if b < a)."""
+    d0, d1 = a.astimezone(_ET).date(), b.astimezone(_ET).date()
+    if d1 < d0:
+        return 0
+    n, d = 0, d0
+    while d <= d1:
+        if d.weekday() < 5:
+            n += 1
+        d += timedelta(days=1)
+    return n
+
+
+def _average_ranks(xs: List[float]) -> List[float]:
+    order = sorted(range(len(xs)), key=lambda i: xs[i])
+    ranks = [0.0] * len(xs)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and xs[order[j + 1]] == xs[order[i]]:
+            j += 1
+        avg = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg
+        i = j + 1
+    return ranks
+
+
+def _pearson(a: List[float], b: List[float]) -> Optional[float]:
+    n = len(a)
+    if n < 2:
+        return None
+    ma, mb = sum(a) / n, sum(b) / n
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    if va < _DEGENERATE_STD or vb < _DEGENERATE_STD:
+        return None
+    cov = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    return cov / math.sqrt(va * vb)
+
+
+def _spearman(x: List[float], y: List[float]) -> Optional[float]:
+    return _pearson(_average_ranks(x), _average_ranks(y))
+
+
+def _strategy_stats(rows: List[Dict[str, Any]], n_open: int, open_entries: List[datetime]) -> Dict[str, Any]:
+    """Stats for one strategy's closed rows (+ its open positions)."""
+    n_closed = len(rows)
+    pcts = [p for p in (_fin(r.get("realized_pnl_pct")) for r in rows) if p is not None]
+    n_m = len(pcts)
+    reasons: List[str] = []
+    if n_m < n_closed:
+        reasons.append(f"{n_closed - n_m} closed trade(s) have no measurable realized_pnl_pct and are excluded")
+
+    win_rate = expectancy = median_hold = None
+    if n_m >= MIN_N["stats"]:
+        win_rate = sum(1 for p in pcts if p > 0) / n_m
+        expectancy = sum(pcts) / n_m
+        holds = [h for h in (_fin(r.get("holding_period_days")) for r in rows
+                             if _fin(r.get("realized_pnl_pct")) is not None) if h is not None]
+        median_hold = statistics.median(holds) if holds else None
+    else:
+        reasons.append(f"n={n_m} < min {MIN_N['stats']} for win rate / expectancy / hold time")
+
+    entries = [t for t in (_parse_ts(r.get("entry_ts")) for r in rows) if t is not None] + list(open_entries)
+    exits = [t for t in (_parse_ts(r.get("exit_ts")) for r in rows) if t is not None]
+    first = min(entries) if entries else None
+    last_candidates = exits + entries
+    last = max(last_candidates) if last_candidates else None
+
+    trades_per_day = None
+    if first is not None and last is not None:
+        sessions = _weekdays_between(first, last)
+        if sessions >= 1:
+            trades_per_day = (n_closed + n_open) / sessions
+        else:
+            reasons.append("trades_per_day: less than one session of history")
+
+    sharpe = None
+    first_entry = min((t for t in (_parse_ts(r.get("entry_ts")) for r in rows) if t is not None), default=None)
+    last_exit = max(exits) if exits else None
+    if n_m < MIN_N["sharpe"]:
+        reasons.append(f"n={n_m} < min {MIN_N['sharpe']} for sharpe_proxy")
+    elif first_entry is None or last_exit is None or (last_exit - first_entry).total_seconds() < 86400:
+        reasons.append("sharpe_proxy: trade span under one day or entry times unknown")
+    else:
+        sd = statistics.stdev(pcts)
+        if sd < _DEGENERATE_STD:
+            reasons.append("sharpe_proxy: zero dispersion of trade returns")
+        else:
+            span_years = (last_exit - first_entry).total_seconds() / 86400.0 / 365.25
+            sharpe = statistics.fmean(pcts) / sd * math.sqrt(n_m / span_years)
+
+    pnls = [p for p in (_fin(r.get("realized_pnl")) for r in rows) if p is not None]
+    return {
+        "n_closed": n_closed,
+        "n_open": n_open,
+        "win_rate": win_rate,
+        "expectancy_pct": expectancy,
+        "median_hold_days": median_hold,
+        "sharpe_proxy": sharpe,
+        "trades_per_day": trades_per_day,
+        "total_realized_pnl": sum(pnls) if pnls else None,
+        "first_trade": _iso(first),
+        "last_trade": _iso(last),
+        "reason": "; ".join(reasons) if reasons else None,
+    }
+
+
+def _score_components(raw: Any) -> Dict[str, float]:
+    """``key_indicators_json`` -> {module: finite points}; {} on any problem."""
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        comps = data.get("score_components") if isinstance(data, dict) else None
+        if not isinstance(comps, dict):
+            return {}
+        return {str(k): f for k, f in ((k, _fin(v)) for k, v in comps.items()) if f is not None}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _attribution(module: str, pairs: List[Tuple[float, float]]) -> Dict[str, Any]:
+    """pairs = [(module entry points, realized_pnl_pct)] for main_pipeline trades."""
+    n = len(pairs)
+    out: Dict[str, Any] = {
+        "n": n, "spearman_ic": None,
+        "top_tercile_expectancy_pct": None, "bottom_tercile_expectancy_pct": None, "reason": None,
+    }
+    if n < MIN_N["ic"]:
+        out["reason"] = f"n={n} < min {MIN_N['ic']} main_pipeline trades with this module's score"
+        return out
+    xs = [p[0] for p in pairs]
+    ys = [p[1] for p in pairs]
+    out["spearman_ic"] = _spearman(xs, ys)
+    if out["spearman_ic"] is None:
+        out["reason"] = "module score or realized return is constant across trades; rank IC undefined"
+    k = n // 3
+    if max(xs) - min(xs) < _DEGENERATE_STD:
+        out["reason"] = "module score is constant across trades; rank IC and terciles undefined"
+        k = 0  # tercile order would be arbitrary tie-breaking, not a measurement
+    if k >= 1:
+        ordered = sorted(range(n), key=lambda i: xs[i])
+        bottom = [ys[i] for i in ordered[:k]]
+        top = [ys[i] for i in ordered[-k:]]
+        out["bottom_tercile_expectancy_pct"] = sum(bottom) / len(bottom)
+        out["top_tercile_expectancy_pct"] = sum(top) / len(top)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# DB reads
+# ---------------------------------------------------------------------------
+def _read_all(db_url: Optional[str], since_naive: Optional[str]):
+    from sqlalchemy import inspect, text
+
+    from db_config import create_readonly_db_engine
+
+    engine = create_readonly_db_engine(db_url)
+    try:
+        insp = inspect(engine)
+        closed: List[Dict[str, Any]] = []
+        opened: List[Dict[str, Any]] = []
+        snaps: Dict[str, Any] = {}
+        valid: List[Dict[str, Any]] = []
+        with engine.connect() as conn:
+            if insp.has_table("paper_closed_trades"):
+                sql = ("SELECT strategy_id, symbol, entry_ts, exit_ts, realized_pnl, realized_pnl_pct, "
+                       "holding_period_days, close_reason, entry_snapshot_id FROM paper_closed_trades")
+                params: Dict[str, Any] = {}
+                if since_naive:
+                    sql += " WHERE exit_ts >= :since"
+                    params["since"] = since_naive
+                closed = [dict(r._mapping) for r in conn.execute(text(sql), params)]
+            if insp.has_table("paper_positions"):
+                sql = "SELECT strategy_id, symbol, entry_ts FROM paper_positions"
+                params = {}
+                if since_naive:
+                    sql += " WHERE entry_ts >= :since"
+                    params["since"] = since_naive
+                opened = [dict(r._mapping) for r in conn.execute(text(sql), params)]
+            if insp.has_table("paper_entry_snapshots"):
+                snaps = {
+                    r[0]: r[1]
+                    for r in conn.execute(text(
+                        "SELECT snapshot_id, key_indicators_json FROM paper_entry_snapshots "
+                        "WHERE strategy_id = :sid"), {"sid": PIPELINE_STRATEGY_ID})
+                }
+            if insp.has_table("validation_runs"):
+                valid = [dict(r._mapping) for r in conn.execute(text(
+                    "SELECT strategy_id, recorded_at, sharpe, summary_json FROM validation_runs "
+                    "ORDER BY recorded_at DESC"))]
+        return closed, opened, snaps, valid
+    finally:
+        engine.dispose()
+
+
+def _latest_backtests(valid_rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Optional[float]]]:
+    out: Dict[str, Dict[str, Optional[float]]] = {}
+    for r in valid_rows:  # newest first
+        sid = r.get("strategy_id")
+        if not sid or sid in out:
+            continue
+        win = None
+        try:
+            blob = json.loads(r["summary_json"]) if r.get("summary_json") else {}
+            if isinstance(blob, dict):
+                win = _fin(blob.get("win_rate"))
+        except (TypeError, ValueError):
+            win = None
+        out[sid] = {"sharpe": _fin(r.get("sharpe")), "win_rate": win}
+    return out
+
+
+def _empty(since: Optional[str], error: Optional[str] = None) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "since": since,
+        "min_n": dict(MIN_N),
+        "strategies": [],
+        "modules": [],
+        "forward_tests": [],
+    }
+    if error is not None:
+        out["error"] = error
+    return out
+
+
+# ---------------------------------------------------------------------------
+# public API
+# ---------------------------------------------------------------------------
+def compute_paper_outcomes(since: Optional[str] = None, db_url: Optional[str] = None) -> Dict[str, Any]:
+    """Realized paper outcomes (see module docstring). Never raises."""
+    try:
+        since_naive: Optional[str] = None
+        if since:
+            dt = _parse_ts(since)
+            if dt is None:
+                return _empty(since, f"invalid since {since!r} (expected an ISO date or datetime)")
+            since_naive = dt.replace(tzinfo=None).isoformat(sep=" ")
+        closed, opened, snaps, valid = _read_all(db_url, since_naive)
+        return _build(since, closed, opened, snaps, valid)
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.warning("compute_paper_outcomes failed: %s", exc)
+        return _empty(since, f"{type(exc).__name__}: {exc}"[:300])
+
+
+def _build(since, closed, opened, snaps, valid) -> Dict[str, Any]:
+    by_closed: Dict[str, List[Dict[str, Any]]] = {}
+    for r in closed:
+        by_closed.setdefault(str(r.get("strategy_id") or "untagged"), []).append(r)
+    open_counts: Dict[str, int] = {}
+    open_entries: Dict[str, List[datetime]] = {}
+    for r in opened:
+        sid = str(r.get("strategy_id") or "untagged")
+        open_counts[sid] = open_counts.get(sid, 0) + 1
+        t = _parse_ts(r.get("entry_ts"))
+        if t is not None:
+            open_entries.setdefault(sid, []).append(t)
+
+    stats: Dict[str, Dict[str, Any]] = {}
+    for sid in sorted(set(by_closed) | set(open_counts)):
+        stats[sid] = _strategy_stats(by_closed.get(sid, []), open_counts.get(sid, 0), open_entries.get(sid, []))
+    strategies = [
+        {"strategy_id": sid, "family": family_of(sid), **st}
+        for sid, st in sorted(stats.items(), key=lambda kv: (-kv[1]["n_closed"], kv[0]))
+    ]
+
+    # ---- module attribution on main_pipeline closed trades -----------------
+    per_module: Dict[str, List[Tuple[float, float]]] = {}
+    for r in by_closed.get(PIPELINE_STRATEGY_ID, []):
+        pct = _fin(r.get("realized_pnl_pct"))
+        sid = r.get("entry_snapshot_id")
+        if pct is None or not sid or sid not in snaps:
+            continue
+        for module, pts in _score_components(snaps[sid]).items():
+            per_module.setdefault(module, []).append((pts, pct))
+
+    sleeve_modules = {
+        sid[len(MODULE_SLEEVE_PREFIX):] for sid in stats
+        if sid.startswith(MODULE_SLEEVE_PREFIX) and sid != CONTROL_STRATEGY_ID
+    }
+    control = stats.get(CONTROL_STRATEGY_ID)
+    modules = []
+    for module in sorted(set(per_module) | sleeve_modules):
+        sleeve = None
+        sid = MODULE_SLEEVE_PREFIX + module
+        if sid in stats:
+            st = stats[sid]
+            reason = None
+            excess = None
+            if st["expectancy_pct"] is None:
+                reason = f"sleeve n={st['n_closed']} below min {MIN_N['stats']}"
+            elif control is None or control["expectancy_pct"] is None:
+                n_c = 0 if control is None else control["n_closed"]
+                reason = f"no usable control: {CONTROL_STRATEGY_ID} n={n_c} (min {MIN_N['stats']})"
+            else:
+                excess = st["expectancy_pct"] - control["expectancy_pct"]
+            sleeve = {
+                "strategy_id": sid, "n_closed": st["n_closed"], "win_rate": st["win_rate"],
+                "expectancy_pct": st["expectancy_pct"], "excess_vs_control_pct": excess, "reason": reason,
+            }
+        modules.append({
+            "module": module,
+            "sleeve": sleeve,
+            "pipeline_attribution": _attribution(module, per_module.get(module, [])),
+        })
+
+    # ---- forward tests vs backtest ------------------------------------------
+    backtests = _latest_backtests(valid)
+    try:
+        from execution.forward_test_ids import FORWARD_TEST_LABELS, sleeve_label
+
+        label_to_key = {v: k for k, v in FORWARD_TEST_LABELS.items()}
+    except Exception:  # noqa: BLE001
+        label_to_key, sleeve_label = {}, (lambda _s: None)
+    forward = []
+    for sid, st in sorted(stats.items()):
+        label = sleeve_label(sid)
+        if label is None:
+            continue
+        key = label_to_key.get(label)
+        bt = backtests.get(key) if key else None
+        reasons = [st["reason"]] if st["reason"] else []
+        if bt is None:
+            reasons.append(f"no validation_runs row for strategy {key!r}")
+        else:
+            reasons.append("backtest figures are strategy-level (best variant), not this variant's")
+            if bt["win_rate"] is None:
+                reasons.append("validation history records no win rate")
+        forward.append({
+            "strategy_id": sid, "n_closed": st["n_closed"], "win_rate": st["win_rate"],
+            "expectancy_pct": st["expectancy_pct"], "sharpe_proxy": st["sharpe_proxy"],
+            "backtest_sharpe": None if bt is None else bt["sharpe"],
+            "backtest_win_rate": None if bt is None else bt["win_rate"],
+            "reason": "; ".join(reasons) if reasons else None,
+        })
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "since": since,
+        "min_n": dict(MIN_N),
+        "strategies": strategies,
+        "modules": modules,
+        "forward_tests": forward,
+    }

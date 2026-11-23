@@ -38,6 +38,18 @@ shrinks scores toward 50 (the fail-closed direction) and the fixed action
 cut-offs keep their meaning. ``macro_regime`` (cycle-wide, IC undefined),
 ``regime_multiplier``, disabled and weight-0 modules are pinned at 1.0.
 
+Realized paper evidence (third input)
+-------------------------------------
+A module with a paper sleeve (``module/<name>``, WS1) vs the random control
+(``module/control_random``) has a measured excess expectancy
+(``pilots/paper_outcomes.py``). It is shrunk toward 0 by ``n / (n +
+DYNAMIC_WEIGHTS_PAPER_PRIOR_N)`` (default 30) and mapped by :func:`paper_factor`
+to ``1 + 0.25 * clip(shrunk / 0.01, -1, 1)`` (range 0.75-1.25), then blended with
+fixed weight 0.4 into the gate/IC multiplier. No sleeve / below-min-n / failed
+read -> the input is excluded and the blend is exactly the gate/IC blend
+(graduated degrade). It can upweight (above 1.0) only when positive. Like the
+other inputs it is recorded every cycle but applied only in mode ``on``.
+
 Smoothing and state
 -------------------
 An EMA (alpha 0.3) on the proposed multiplier, updated at most once per ET
@@ -120,6 +132,18 @@ MIN_CROSS_SECTION: int = 15
 _DEGENERATE_STD: float = 1e-9
 #: EMA smoothing of the proposed multiplier.
 EMA_ALPHA: float = 0.3
+#: Realized paper evidence (third input; pilots/paper_outcomes.py). A module
+#: sleeve's excess expectancy over the random control, shrunk toward 0 by
+#: n / (n + DYNAMIC_WEIGHTS_PAPER_PRIOR_N), maps to
+#: ``paper_factor = 1 + PAPER_FACTOR_SPAN * clip(shrunk_excess / PAPER_EXCESS_SCALE, -1, 1)``
+#: -- i.e. within [0.75, 1.25]; a +1.0% per-trade shrunk excess saturates it. It is
+#: blended in with fixed weight PAPER_BLEND_WEIGHT (the gate/IC blend keeps the rest)
+#: so evidence this noisy can never dominate; with no measurable sleeve the input is
+#: excluded and the blend is exactly the gate/IC blend.
+PAPER_FACTOR_SPAN: float = 0.25
+PAPER_EXCESS_SCALE: float = 0.01
+PAPER_BLEND_WEIGHT: float = 0.4
+DEFAULT_PAPER_PRIOR_N: float = 30.0
 #: Evidence failure: hold the last good vector this many trading days.
 STALE_TRADING_DAYS: int = 3
 
@@ -646,6 +670,25 @@ def gate_factor(verdict: Optional[str], proxy: bool = False) -> float:
     return f
 
 
+def paper_factor(paper: Any, prior_n: float = DEFAULT_PAPER_PRIOR_N) -> Tuple[Optional[float], str]:
+    """``(factor | None, reason)`` from ``{"excess_vs_control_pct", "n_closed"}``.
+
+    ``shrunk = excess * n / (n + prior_n)``; ``factor = 1 + 0.25 * clip(shrunk / 0.01,
+    -1, 1)``. None (input excluded, never 1.0) when the excess or n is missing.
+    """
+    p = paper if isinstance(paper, Mapping) else {}
+    ex = _finite(p.get("excess_vs_control_pct"))
+    n = _finite(p.get("n_closed"))
+    if ex is None or n is None or n <= 0:
+        why = p.get("reason") if isinstance(p.get("reason"), str) and p.get("reason") else "no module sleeve excess"
+        return None, f"paper evidence unavailable ({why}); gate/IC only"
+    k = _finite(prior_n)
+    k = DEFAULT_PAPER_PRIOR_N if k is None or k < 0 else k
+    shrunk = ex * n / (n + k)
+    f = 1.0 + PAPER_FACTOR_SPAN * max(-1.0, min(1.0, shrunk / PAPER_EXCESS_SCALE))
+    return f, f"paper sleeve excess {ex:+.2%} (n {n:.0f}) shrunk to {shrunk:+.2%}; factor {f:.3f}"
+
+
 def compute_weight_multipliers(
     evidence: Mapping[str, Mapping[str, Any]],
     base_weights: Mapping[str, float],
@@ -653,6 +696,7 @@ def compute_weight_multipliers(
     disabled: Iterable[str] = (),
     min_multiplier: float = 0.25,
     max_multiplier: float = MAX_MULTIPLIER,
+    paper_prior_n: float = DEFAULT_PAPER_PRIOR_N,
 ) -> Dict[str, Dict[str, Any]]:
     """Proposed (unsmoothed) multiplier per module in ``base_weights``.
 
@@ -703,13 +747,20 @@ def compute_weight_multipliers(
             reasons.append(_ic_reason(status, ic, n_eff))
         if ic.get("definition_cutover"):
             reasons.append(f"ic window starts at definition cut-over {ic['definition_cutover']}")
-        mature_positive = ic_f is not None and ic_f > 1.0
+        # Third input: realized paper evidence (module sleeve excess vs control).
+        paper_f, paper_note = paper_factor(ev.get("paper"), paper_prior_n)
+        if ev.get("paper") is not None:
+            reasons.append(paper_note)
+        if paper_f is not None:
+            m = (1.0 - PAPER_BLEND_WEIGHT) * m + PAPER_BLEND_WEIGHT * paper_f
+        mature_positive = (ic_f is not None and ic_f > 1.0) or (paper_f is not None and paper_f > 1.0)
         if not mature_positive:
             m = min(m, 1.0)  # unknown / immature / negative evidence never upweights
         m = max(lo, min(hi, m))
         out[module] = {
             "multiplier": float(m), "pinned": False, "gate_factor": float(g),
             "ic_factor": None if ic_f is None else float(ic_f),
+            "paper_factor": None if paper_f is None else float(paper_f),
             "lambda": float(lam), "reasons": reasons,
         }
     return out
@@ -985,6 +1036,7 @@ def _decision_block(
             "gate": rec.get("gate"),
             "ic": rec.get("ic"),
             "lambda": _round(_finite(rec.get("lambda"))),
+            "paper": rec.get("paper"),
             "reasons": list(rec.get("reasons") or ([PINNED_MODULES[module]] if module in PINNED_MODULES else [])),
         })
     return {
@@ -1011,6 +1063,7 @@ def refresh_daily_decision(
     mode: Optional[str] = None,
     panel_loader: Optional[Callable[[date, date, List[str]], pd.DataFrame]] = None,
     gate_loader: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
+    paper_loader: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
     base_weights: Optional[Mapping[str, float]] = None,
     disabled: Optional[Iterable[str]] = None,
     path: Optional[Path] = None,
@@ -1058,6 +1111,8 @@ def refresh_daily_decision(
             min_mult=float(settings.DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER),
             horizon=int(settings.DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS),
             window=int(settings.DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS),
+            paper_loader=paper_loader,
+            paper_prior_n=float(settings.DYNAMIC_WEIGHTS_PAPER_PRIOR_N),
         )
         if persist:
             try:
@@ -1074,8 +1129,37 @@ def refresh_daily_decision(
                 "applied": False, "scope_notes": list(SCOPE_NOTES), "modules": []}
 
 
+def _default_paper_loader(modules: List[str]) -> Dict[str, Dict[str, Any]]:
+    """``{module: {"n_closed", "excess_vs_control_pct", "strategy_id", "reason"}}``
+    from the module sleeves in :func:`pilots.paper_outcomes.compute_paper_outcomes`.
+    Modules without a sleeve are absent. ``{}`` on any failure (the paper input
+    simply drops out of the blend -- it is never fabricated)."""
+    try:
+        from pilots.paper_outcomes import compute_paper_outcomes
+
+        out = compute_paper_outcomes()
+        if out.get("error"):
+            return {}
+        wanted = set(modules)
+        res: Dict[str, Dict[str, Any]] = {}
+        for rec in out.get("modules") or []:
+            sleeve = rec.get("sleeve")
+            if rec.get("module") in wanted and isinstance(sleeve, dict):
+                res[rec["module"]] = {
+                    "strategy_id": sleeve.get("strategy_id"),
+                    "n_closed": sleeve.get("n_closed"),
+                    "excess_vs_control_pct": sleeve.get("excess_vs_control_pct"),
+                    "reason": sleeve.get("reason"),
+                }
+        return res
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        logger.warning("dynamic_weights: paper evidence unavailable (%s)", exc)
+        return {}
+
+
 def _compute_state(closes, *, today, now, base, off, prev, panel_loader, gate_loader,
-                   min_mult, horizon, window) -> Dict[str, Any]:
+                   min_mult, horizon, window, paper_loader=None,
+                   paper_prior_n: float = DEFAULT_PAPER_PRIOR_N) -> Dict[str, Any]:
     from datetime import timedelta
 
     modules = list(base)
@@ -1096,7 +1180,17 @@ def _compute_state(closes, *, today, now, base, off, prev, panel_loader, gate_lo
         ic = module_ic_stats(panel, closes, horizon, window, as_of=as_of, modules=modules)
         gates = (gate_loader or (lambda ms: gate_evidence(ms, strict=True)))(modules)
         evidence = {m: {"gate": gates.get(m) or {}, "ic": ic.get(m) or {}} for m in modules}
-        proposed = compute_weight_multipliers(evidence, base, disabled=off, min_multiplier=min_mult)
+        try:
+            papers = (paper_loader or _default_paper_loader)(modules) or {}
+        except Exception as exc:  # noqa: BLE001 -- a missing input degrades, never fails the cycle
+            logger.warning("dynamic_weights: paper loader failed (%s)", exc)
+            papers = {}
+        for m in modules:
+            if isinstance(papers.get(m), dict):
+                evidence[m]["paper"] = papers[m]
+        proposed = compute_weight_multipliers(
+            evidence, base, disabled=off, min_multiplier=min_mult, paper_prior_n=paper_prior_n,
+        )
     except Exception as exc:  # noqa: BLE001 -- evidence failure
         logger.warning("dynamic_weights: evidence unavailable (%s)", exc)
         return _failure_state(prev, today=today, now=now, error=f"{type(exc).__name__}: {exc}", bounds=bounds)
@@ -1121,9 +1215,18 @@ def _compute_state(closes, *, today, now, base, off, prev, panel_loader, gate_lo
         smoothed[m] = float(sm)
         g = evidence[m]["gate"]
         i = evidence[m]["ic"]
+        pp = evidence[m].get("paper")
         rows.append({
             "module": m,
             "pinned": rec["pinned"],
+            "paper": None if (rec["pinned"] or pp is None) else {
+                "strategy_id": pp.get("strategy_id"),
+                "n_closed": pp.get("n_closed"),
+                "excess_vs_control_pct": _round(_finite(pp.get("excess_vs_control_pct")), 6),
+                "prior_n": paper_prior_n,
+                "factor": _round(rec.get("paper_factor")),
+                "reason": pp.get("reason"),
+            },
             "lambda": rec["lambda"],
             "reasons": rec["reasons"],
             "gate": None if rec["pinned"] and m in PINNED_MODULES else {

@@ -99,6 +99,20 @@ def _ic(raw: Any) -> Optional[Dict[str, Any]]:
     return out
 
 
+def _paper(raw: Any) -> Optional[Dict[str, Any]]:
+    """Realized paper-sleeve evidence (None when the module has no sleeve)."""
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "strategy_id": _str(raw.get("strategy_id")),
+        "n_closed": _int(raw.get("n_closed")),
+        "excess_vs_control_pct": _num(raw.get("excess_vs_control_pct")),
+        "prior_n": _num(raw.get("prior_n")),
+        "factor": _num(raw.get("factor")),
+        "reason": _str(raw.get("reason")),
+    }
+
+
 def _module(raw: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
@@ -116,6 +130,7 @@ def _module(raw: Any) -> Optional[Dict[str, Any]]:
         "gate": _gate(raw.get("gate")),
         "ic": _ic(raw.get("ic")),
         "lambda": _num(raw.get("lambda")),
+        "paper": _paper(raw.get("paper")),
         "reasons": [r for r in reasons if isinstance(r, str)] if isinstance(reasons, list) else [],
     }
 
