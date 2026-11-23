@@ -220,8 +220,11 @@ def _load_paper_rules_diagnostics(
 
 
 def _calibration_mismatch(variant_diag: Mapping[str, Any], settings_obj: Any) -> Optional[str]:
-    """A calibrated variant was validated at one (T, k) cell; the live
-    temperature / smoothing must be that cell."""
+    """A calibrated variant was validated at one (T, k, w, F) cell; the live
+    temperature / smoothing / sideways weight / transition floor must be that
+    cell. A cell without ``F`` predates the transition floor, so it was run at
+    floor 0.0 and is compared as such (never skipped: a live floor > 0 against
+    an old run is unvalidated)."""
     cell = variant_diag.get("calibration_cell")
     if not isinstance(cell, Mapping):
         return "calibration_cell missing for a calibrated variant"
@@ -237,6 +240,12 @@ def _calibration_mismatch(variant_diag: Mapping[str, Any], settings_obj: Any) ->
             return f"calibration cell {cell_key} or live {setting} unreadable"
         if not math.isclose(validated, live, abs_tol=1e-9):
             diffs.append(f"{setting}={live:g} (validated {cell_key}={validated:g})")
+    floor_validated = _finite(cell.get("F", 0.0))
+    floor_live = _finite(getattr(settings_obj, "HMM_CALIBRATION_TRANSITION_FLOOR", None))
+    if floor_validated is None or floor_live is None:
+        return "calibration cell F or live HMM_CALIBRATION_TRANSITION_FLOOR unreadable"
+    if not math.isclose(floor_validated, floor_live, abs_tol=1e-9):
+        diffs.append(f"HMM_CALIBRATION_TRANSITION_FLOOR={floor_live:g} (validated F={floor_validated:g})")
     if diffs:
         return "live calibration differs from the validated cell: " + ", ".join(diffs) + " (unvalidated)"
     return None

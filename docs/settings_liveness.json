@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 341,
+    "live_safe": 342,
     "no_op": 2,
     "restart_required": 77,
-    "total": 420
+    "total": 421
   },
   "dynamic_sites": [
     {
@@ -63,21 +63,21 @@
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4611,
+      "line": 4613,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4716,
+      "line": 4718,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5571,
+      "line": 5573,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -105,7 +105,7 @@
     {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
-      "line": 235,
+      "line": 238,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -324,6 +324,7 @@
     "HISTORICAL_STORE_ENABLED",
     "HMM_CALIBRATION_SMOOTHING_SESSIONS",
     "HMM_CALIBRATION_TEMPERATURE",
+    "HMM_CALIBRATION_TRANSITION_FLOOR",
     "HMM_CREDIT_SPREAD_FEATURE_ENABLED",
     "HMM_INFLATION_FEATURE_ENABLED",
     "HMM_REGIME_CALIBRATION_ENABLED",
@@ -510,15 +511,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 936,
+    "attr": 940,
     "factory_param": 4,
-    "getattr_const": 357,
+    "getattr_const": 358,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 271,
+    "attr": 272,
     "factory_param": 4,
-    "getattr_const": 202,
+    "getattr_const": 203,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -541,7 +542,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5141",
+        "site": "api/pilots_api.py:5143",
         "via": []
       },
       {
@@ -1351,7 +1352,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5092",
+        "site": "api/pilots_api.py:5094",
         "via": []
       }
     ],
@@ -1362,7 +1363,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5091",
+        "site": "api/pilots_api.py:5093",
         "via": []
       }
     ],
@@ -1408,7 +1409,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5212",
+        "site": "api/pilots_api.py:5214",
         "via": []
       }
     ],

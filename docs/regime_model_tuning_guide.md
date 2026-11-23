@@ -69,7 +69,9 @@ regime explainer and the agentic preflight regime re-check also read it, through
      per refit and may separate a real middle state.
 2. **Filtered, tempered posteriors** (`filtered_posteriors`). An explicit forward-only pass in log
    space: `log a_t = logsumexp(log a_{t-1} + log A) + l_t / T`, normalized each row, where `l_t` is
-   `model._compute_log_likelihood` and `T = HMM_CALIBRATION_TEMPERATURE` (>= 1). hmmlearn's
+   `model._compute_log_likelihood`, `T = HMM_CALIBRATION_TEMPERATURE` (>= 1) and `A` is the
+   fitted transition matrix mixed with a uniform one, `A' = (1 - eps) * A + eps / n_states`,
+   `eps = HMM_CALIBRATION_TRANSITION_FLOOR` (a local copy; the fit is unchanged). hmmlearn's
    `predict_proba` interior rows are smoothed (they use later rows), so they can't be averaged.
    At T = 1 the last filtered row equals `predict_proba(X)[-1]` (tested to 1e-9).
 3. **Smoothing and score** (`calibrated_regime`). The mean of the last
@@ -92,8 +94,9 @@ regime explainer and the agentic preflight regime re-check also read it, through
 
 | Setting | Default | Range | Meaning |
 |---|---|---|---|
-| `HMM_REGIME_CALIBRATION_ENABLED` | `False` | bool | master switch (typed confirmation) |
-| `HMM_CALIBRATION_TEMPERATURE` | `1.0` | >= 1.0 | divides each row's emission log-likelihood; 1 = no tempering |
+| `HMM_REGIME_CALIBRATION_ENABLED` | `True` | bool | master switch (typed confirmation) |
+| `HMM_CALIBRATION_TEMPERATURE` | `64.0` (was `1.0` until 2026-11-23) | >= 1.0 | divides each row's emission log-likelihood; 1 = no tempering |
+| `HMM_CALIBRATION_TRANSITION_FLOOR` | `0.03` (new 2026-11-23) | 0..0.5 | mixes the transition matrix with a uniform one; 0 = the fitted matrix |
 | `HMM_CALIBRATION_SMOOTHING_SESSIONS` | `1` | 1..20 | sessions averaged; a one-day flip moves the reading by at most 1/k |
 | `HMM_SIDEWAYS_RISK_WEIGHT` | `0.5` | 0..1 | weight of P(sideways) in the risk score |
 
@@ -101,8 +104,8 @@ Where to edit (2026-11-21): the master switch is on the Feature Flags screen and
 Broker screen's "Trade-quality controls" panel; T, k and w are in Settings → Tunables →
 "Regime Model" (`GET/PUT /settings/tunables`). Before that date no editor served T, k or w.
 
-The defaults for T and k are placeholders. They will be chosen by the point-in-time validation
-(PR C of the regime-adaptive plan), not fitted to the 26 closed paper trades.
+T = 64 and the 0.03 floor were chosen on 2026-11-23 from the saturation study below, not by the
+PR C calibration test (no grid cell has ever passed it, so V1/V2/V3 run at the shipped defaults).
 
 **Result and sidecar.** With the flag on, the result dict gains `raw_risk_on_probability`,
 `raw_regime_state_label` and a `calibration` sub-dict (`p_bull`, `p_sideways`, `p_bear`,
@@ -193,10 +196,69 @@ What this shows, as measured:
   the calibrated measure is close to 1 − P(stress state). It is a calm/stress switch, not the
   "partial size in sideways" the plan expected.
 - It is still saturated. T=5, k=5 moves 0.99999993 only to 0.9965 and 0.0 to 0.00042. A one-day
-  calm→stress flip still moves size from full to about zero. Larger T (the PR C grid includes 20)
-  or larger k is what would change that.
+  calm→stress flip still moves size from full to about zero. Larger T alone does not fix it (T=20
+  stayed saturated too); see "Saturation fix: temperature 64 + transition floor" below.
 
-**Rollback.** Set `HMM_REGIME_CALIBRATION_ENABLED=False` (Settings -> Feature Flags, or the runtime
+### Saturation fix: temperature 64 + transition floor (2026-11-23)
+
+**What was seen.** On 2026-11-23 the daemon's sidecar read P(bull) = 1.6e-87, so risk-on was
+exactly 0.0 (as of 11-19). On the calibrated path that zeroes the regime sizing multiplier and
+fires the `hmm_regime` BUY veto (risk-off 1.0 > 0.80) for every main_pipeline BUY.
+
+**Two causes, both measured.**
+
+1. **Evidence inflation.** The HMM treats every day as independent evidence. Four of the five
+   features are persistent levels: lag-1 autocorrelation 0.903 (VIX), 0.977 (credit spread), 0.983
+   (20d realized vol), 0.996 (10y-2y). One day of an AR(1) level carries about
+   (1 − rho)/(1 + rho) of an independent draw's information, so the filter over-counts each day
+   about 20× (VIX) to 450× (yield curve). `spy_return` (rho = −0.07) is not inflated. The last row's
+   log-likelihood gap between states was 70–90 nats per day. Dividing by T in the 32–64 range
+   undoes the inflation for the level features.
+2. **Near-absorbing transitions.** Fitted self-transitions were 0.96–0.99, with some exits near
+   0. Once the filter commits to a state, a near-zero exit pins it there however soft the emissions
+   are. That is why T alone (20 in PR C, 64 here) left 21% of days saturated. A floor
+   `A' = (1 − eps) A + eps/n` gives every exit at least eps/n per session.
+
+**Study.** A walk-forward over 497 sessions from 2024-11-20 with production features from the live
+DB (read-only). The model was refit every 5 sessions and each variant applied after the fit; 473
+sessions were scored. "Saturated" means one state holds more than 99.9%. Log-loss is scored
+against "next-21-session SPY realized vol above its median" (base rate 0.5; a constant 0.5 scores
+0.693).
+
+| T, floor | saturated days | log-loss | corr. with next-21d vol | `hmm_regime` block rate |
+|---|---|---|---|---|
+| 1, 0 (old default) | 90% | 1.087 | 0.37 | 18.6% |
+| 64, 0 | 21% | 1.068 | 0.36 | 14.8% |
+| 1, 0.03 | 87% | 1.025 | 0.46 | 19.2% |
+| 16, 0.03 | 9.1% | 0.855 | — | — |
+| 32, 0.03 | 3.2% | 0.808 | — | — |
+| **64, 0.03 (new default)** | **1.1%** | **0.779** | 0.37 | 14.8% |
+| 64, 0.10 | 0.85% | 0.750 | 0.41 | 14.6% |
+
+0.03 was chosen over 0.10 because it changes the fitted dynamics less and saturation is already
+about 1%. Through production's `calibrated_regime` on the live DB (fit as of 2026-11-20) the
+reading went from P(bull) 6e-80 / risk-on 5e-8 to P(bull) 0.005, P(sideways) 0.75, P(bear) 0.25,
+risk-on **0.379**. That is below the veto (risk-off 0.62 < 0.80) and above the RECESSION
+agreement threshold.
+
+**Honest limits.**
+
+- **Not a calibrated probability.** No variant beats a constant 0.5 forecast of high forward vol
+  (best 0.750 vs 0.693). Log-loss keeps improving as the reading moves toward the prior, so the
+  readings rank stress (corr 0.37–0.46) but their level is not a probability.
+- **The veto's value is unproven.** In this 1.3-year sample, sessions the veto blocked were
+  followed by a +3.5% SPY month, against +0.6% on open sessions. That is essentially one episode
+  (2025), too thin to act on either way.
+- **The PR C calibration test still has not passed** at any cell. With the floor the replay's grid
+  cells all run at floor 0.03 (`PitHmmConfig.transition_floor`); V1/V2/V3 fall back to the shipped
+  defaults (T=64, k=1, floor 0.03). `execution/validation_owner.py` compares the live floor with the
+  validated cell's `F` (missing `F` = 0.0, a pre-floor run), so the go-live verdict reads
+  unvalidated until `scripts/refresh_validations.py --strategies paper_rules_family` re-runs.
+
+**Rollback.** Set `HMM_CALIBRATION_TEMPERATURE=1` and `HMM_CALIBRATION_TRANSITION_FLOOR=0`
+(Settings → Tunables → "Regime Model", or the runtime flags store).
+
+**Rollback (whole measure).** Set `HMM_REGIME_CALIBRATION_ENABLED=False` (Settings -> Feature Flags, or the runtime
 flags store). The daemon re-reads the store each wake when `RUNTIME_FLAGS_REFRESH_ENABLED`.
 Otherwise, restart it. The next cycle returns the raw P(bull) and stops updating the sidecar. A
 leftover sidecar file is inert.

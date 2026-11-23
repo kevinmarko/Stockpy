@@ -3186,12 +3186,15 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
     from settings import Settings as _Settings
     from validation.pit_hmm_regime import PRE_REGISTERED_SIDEWAYS_WEIGHT
 
-    config = PitHmmConfig.from_settings()
+    # The flag's SHIPPED defaults (field defaults, not this machine's .env):
+    # V1's fallback when no grid cell passes the calibration test. The
+    # transition floor applies to every cell, so the replay runs at the
+    # shipped floor too (recorded as the cell's "F").
+    _fields = _Settings.model_fields
+    shipped_floor = float(_fields["HMM_CALIBRATION_TRANSITION_FLOOR"].default)
+    config = PitHmmConfig.from_settings(transition_floor=shipped_floor)
     macro = load_macro_from_store(config)
     spy = closes["SPY"].dropna()
-    # The flag's SHIPPED defaults (field defaults, not this machine's .env):
-    # V1's fallback when no grid cell passes the calibration test.
-    _fields = _Settings.model_fields
     shipped_cell = (float(_fields["HMM_CALIBRATION_TEMPERATURE"].default),
                     int(_fields["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default))
     shipped_w = float(_fields["HMM_SIDEWAYS_RISK_WEIGHT"].default)
@@ -3273,7 +3276,7 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
             "authority_note": ("This variant's own harness run has one trial: its DSR is not "
                                "deflated and its deployable flag is NOT authoritative. Cite "
                                "paper_rules_family's PBO/DSR and selection_and_dsr below."),
-            "calibration_cell": ({"T": cell[0], "k": cell[1], "w": 0.5}
+            "calibration_cell": ({"T": cell[0], "k": cell[1], "w": 0.5, "F": config.transition_floor}
                                  if spec.regime == "calibrated" else None),
             "calibration_test": calibration_test if spec.regime == "calibrated" else None,
             "headline": {

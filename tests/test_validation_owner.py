@@ -24,6 +24,16 @@ from validation.paper_rules_replay import VARIANTS
 TODAY = date(2026, 11, 21)
 
 
+def _shipped_cell():
+    """The calibration cell the shipped field defaults validate at (T, k, w, F)."""
+    from settings import Settings
+    f = Settings.model_fields
+    return {"T": float(f["HMM_CALIBRATION_TEMPERATURE"].default),
+            "k": int(f["HMM_CALIBRATION_SMOOTHING_SESSIONS"].default),
+            "w": float(f["HMM_SIDEWAYS_RISK_WEIGHT"].default),
+            "F": float(f["HMM_CALIBRATION_TRANSITION_FLOOR"].default)}
+
+
 def _settings(**over):
     base = dict(
         HMM_REGIME_CALIBRATION_ENABLED=False,
@@ -34,9 +44,10 @@ def _settings(**over):
         PAPER_PIPELINE_MAX_RUNUP_20D=0.0,
         PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=0,
         PAPER_PIPELINE_PROBE_WEIGHT=0.0,
-        HMM_CALIBRATION_TEMPERATURE=1.0,
-        HMM_CALIBRATION_SMOOTHING_SESSIONS=1,
-        HMM_SIDEWAYS_RISK_WEIGHT=0.5,
+        HMM_CALIBRATION_TEMPERATURE=_shipped_cell()["T"],
+        HMM_CALIBRATION_SMOOTHING_SESSIONS=_shipped_cell()["k"],
+        HMM_SIDEWAYS_RISK_WEIGHT=_shipped_cell()["w"],
+        HMM_CALIBRATION_TRANSITION_FLOOR=_shipped_cell()["F"],
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -58,7 +69,7 @@ def _variant_diag(key, *, sharpe=0.9, max_dd=0.12):
     return {
         "strategy_id": spec.strategy_id,
         "deployable_authoritative": False,
-        "calibration_cell": {"T": 1.0, "k": 1, "w": 0.5} if spec.regime == "calibrated" else None,
+        "calibration_cell": _shipped_cell() if spec.regime == "calibrated" else None,
         "headline": {"full": {"n_days": 1500, "span": "x", "sharpe": sharpe,
                               "max_drawdown": max_dd, "total_return": 0.4},
                      "from_2025": {}},
@@ -186,6 +197,40 @@ class TestVerdict:
         v = _resolve(tmp_path, s)
         assert v.deployable is False and "HMM_SIDEWAYS_RISK_WEIGHT" in v.reason
 
+    def test_transition_floor_is_part_of_the_cell(self, tmp_path):
+        _write(tmp_path)
+        s = _settings_for(VARIANTS["V1"])
+        s.HMM_CALIBRATION_TRANSITION_FLOOR = 0.10
+        v = _resolve(tmp_path, s)
+        assert v.deployable is False and "HMM_CALIBRATION_TRANSITION_FLOOR" in v.reason
+
+    def test_cell_without_floor_counts_as_floor_zero(self, tmp_path):
+        """A run from before the floor existed was replayed at floor 0: it
+        validates a live floor of 0 and never a live floor > 0."""
+        def _drop_f(d):
+            for diag in d["paper_rules_diagnostics"]["variants"].values():
+                if diag.get("calibration_cell"):
+                    diag["calibration_cell"].pop("F")
+        _write(tmp_path, drop=_drop_f)
+        s = _settings_for(VARIANTS["V1"])
+        assert s.HMM_CALIBRATION_TRANSITION_FLOOR > 0
+        v = _resolve(tmp_path, s)
+        assert v.deployable is False and "HMM_CALIBRATION_TRANSITION_FLOOR" in v.reason
+        s.HMM_CALIBRATION_TRANSITION_FLOOR = 0.0
+        assert _resolve(tmp_path, s).deployable is True
+
+    def test_missing_live_floor_fails_closed(self, tmp_path):
+        """A settings object without the floor is unreadable, never floor 0."""
+        def _drop_f(d):
+            for diag in d["paper_rules_diagnostics"]["variants"].values():
+                if diag.get("calibration_cell"):
+                    diag["calibration_cell"].pop("F")
+        _write(tmp_path, drop=_drop_f)
+        s = _settings_for(VARIANTS["V1"])
+        del s.HMM_CALIBRATION_TRANSITION_FLOOR
+        v = _resolve(tmp_path, s)
+        assert v.deployable is False and "unreadable" in v.reason
+
     def test_raw_variant_ignores_calibration_settings(self, tmp_path):
         _write(tmp_path)
         assert _resolve(tmp_path, _settings(HMM_CALIBRATION_TEMPERATURE=3.0)).deployable is True
@@ -300,7 +345,7 @@ def _shipped_defaults():
             "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS", "PAPER_PIPELINE_MAX_RUNUP_20D",
             "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS", "PAPER_PIPELINE_PROBE_WEIGHT",
             "HMM_CALIBRATION_TEMPERATURE", "HMM_CALIBRATION_SMOOTHING_SESSIONS",
-            "HMM_SIDEWAYS_RISK_WEIGHT")
+            "HMM_SIDEWAYS_RISK_WEIGHT", "HMM_CALIBRATION_TRANSITION_FLOOR")
     return SimpleNamespace(**{k: fields[k].default for k in keys})
 
 

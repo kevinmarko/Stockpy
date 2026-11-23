@@ -322,7 +322,9 @@ class TestExistingEditorsAreNotBootstrap:
             # 80 -> 83: HMM_CALIBRATION_TEMPERATURE, HMM_CALIBRATION_SMOOTHING_SESSIONS
             # and HMM_SIDEWAYS_RISK_WEIGHT added to "Regime Model" (calibrated
             # regime, #1236; trade-quality controls panel).
-            "_TUNABLE_INDEX": 83,
+            # 83 -> 84: HMM_CALIBRATION_TRANSITION_FLOOR ("Regime Model",
+            # the calibrated filter's transition floor, 2026-11-23).
+            "_TUNABLE_INDEX": 84,
             # 33 -> 31 (2026-09 vendor removal): REDDIT_BACKFILL_MAX_PAGES and
             # FINNHUB_RATE_LIMIT_PER_MIN retired with Reddit/Finnhub.
             "_SENTIMENT_INDEX": 31,
@@ -342,7 +344,8 @@ class TestExistingEditorsAreNotBootstrap:
         # 154 -> 153: DASHBOARD_REFRESH_SECONDS.
         # 153 -> 152: PROGRESS_POLL_SECONDS.
         # 152 -> 155: the three HMM calibration tunables (Regime Model).
-        assert len(ALL_EDITOR_KEYS) == 155
+        # 155 -> 156: HMM_CALIBRATION_TRANSITION_FLOOR (Regime Model).
+        assert len(ALL_EDITOR_KEYS) == 156
 
     def test_no_editor_exposes_a_bootstrap_key(self):
         offenders = {

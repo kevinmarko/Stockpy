@@ -600,6 +600,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "HMM_N_INITS",
     "HMM_REGIME_CALIBRATION_ENABLED",  # bool — calibrated HMM risk-on measure for all four consumers; DANGEROUS_KEYS member (settings_keysets.py)
     "HMM_CALIBRATION_TEMPERATURE",
+    "HMM_CALIBRATION_TRANSITION_FLOOR",
     "HMM_CALIBRATION_SMOOTHING_SESSIONS",
     "HMM_SIDEWAYS_RISK_WEIGHT",
     "KILLSWITCH_VIX_THRESHOLD_AGREED",
