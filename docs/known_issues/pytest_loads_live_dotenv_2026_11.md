@@ -47,6 +47,17 @@ not intercepted here, and tests that exercise them already patch the path).
   pin them to the real repo path (re-pointing them was the first attempt and broke those four tests).
 - No test was changed or weakened.
 
+## Follow-up: the repo-root `watchlist.txt` (2026-11-23)
+After the `.env` fix, `test_main_body_engine_injection::test_injected_data_engine_bypasses_credentials_check`
+still failed from the main checkout (27 extra universe names instead of `["AAPL"]`). Cause: a second
+operator-local, gitignored file. `RunContext.watchlist_file` and `advisory_inputs.WATCHLIST_FILE` are the
+bare relative path `"watchlist.txt"`, resolved against the pytest cwd (the repo root), i.e. the operator's real
+watchlist. Fixed by the autouse `_isolate_repo_watchlist_in_tests` fixture in the root `conftest.py`: it wraps
+`data.portfolio_sync.load_env_watchlist` and redirects only a path that is `<repo>/watchlist.txt` to a
+nonexistent file. A test's own tmp watchlist (or one written into a chdir'd tmp dir) is read as before.
+Verified by running the full `make ci` in a worktree with the operator's `.env`, `watchlist.txt` and
+`credentials.json` symlinked in (17472 passed, 16 skipped; read-only, links removed afterwards).
+
 ## Still true
 - Real shell environment variables still reach `settings` (pydantic precedence); the existing
   `_field_default` booleans/secrets reset covers the shell-export case for those types.

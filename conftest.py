@@ -387,6 +387,38 @@ def _isolate_validation_runs_db_in_tests(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _isolate_repo_watchlist_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never read the operator's repo-root ``watchlist.txt``.
+
+    ``RunContext.watchlist_file`` and ``pipeline.advisory_inputs.WATCHLIST_FILE``
+    are the bare relative path ``"watchlist.txt"``, so under pytest started from
+    a checkout that holds the operator's real (gitignored) watchlist the
+    universe gained ~27 extra names and ``test_main_body_engine_injection``
+    saw them instead of ``["AAPL"]`` (2026-11-23,
+    docs/known_issues/pytest_loads_live_dotenv_2026_11.md). Only a path that
+    is ``<repo>/watchlist.txt`` is redirected (to a file that does not
+    exist); a test's own tmp watchlist, or one written into a chdir'd tmp dir,
+    resolves elsewhere and is read as before.
+    """
+    from pathlib import Path
+
+    import data.portfolio_sync as _ps
+
+    _repo_watchlist = Path(os.path.abspath(os.path.dirname(__file__))) / "watchlist.txt"
+    _real = _ps.load_env_watchlist
+
+    def _load_env_watchlist(watchlist_file: Any) -> Any:
+        try:
+            if os.path.abspath(os.fspath(watchlist_file)) == str(_repo_watchlist):
+                watchlist_file = _repo_watchlist.with_name("watchlist.txt.absent-in-tests")
+        except (OSError, TypeError, ValueError):
+            pass
+        return _real(watchlist_file)
+
+    monkeypatch.setattr(_ps, "load_env_watchlist", _load_env_watchlist)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_daily_alert_guard_in_tests(monkeypatch, tmp_path):
     """Per-test once-per-day alert claims (observability/daily_alert_guard.py),
     so one test's claim can never suppress another test's alert."""
