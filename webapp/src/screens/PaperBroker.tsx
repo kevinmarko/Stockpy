@@ -64,13 +64,23 @@ export function PaperBroker() {
     }
   };
 
+  // Last-request-wins: SymbolInput's Enter (and its exact-match auto-submit)
+  // can fire while an earlier quote lookup is still in flight. Without this,
+  // whichever response landed LAST would win, so a slow lookup for the
+  // previous ticker could overwrite the one just asked for. Each submit takes
+  // a sequence number and only the newest one may write state.
+  const quickTradeSeq = useRef(0);
+
   const handleQuickTradeSubmit = async (symbol: string) => {
+    const seq = ++quickTradeSeq.current;
+    const isLatest = () => seq === quickTradeSeq.current;
     setQuickTradeError(null);
     setQuickTradeQuote(null);
     setQuickTradeSymbol(null);
     setQuickTradeLoading(true);
     try {
       const quotes = await api.getDataQuotes([symbol]);
+      if (!isLatest()) return; // superseded by a newer submit
       const quote = quotes[symbol];
       // Fail closed (CONSTRAINT #6): no quote, or a quote with a null price,
       // must never open an order ticket seeded with a fabricated $0 spot
@@ -82,9 +92,9 @@ export function PaperBroker() {
         setQuickTradeSymbol(symbol);
       }
     } catch (e) {
-      setQuickTradeError(e instanceof Error ? e.message : "Quote lookup failed.");
+      if (isLatest()) setQuickTradeError(e instanceof Error ? e.message : "Quote lookup failed.");
     } finally {
-      setQuickTradeLoading(false);
+      if (isLatest()) setQuickTradeLoading(false);
     }
   };
 

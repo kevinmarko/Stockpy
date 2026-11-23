@@ -176,3 +176,97 @@ def test_thin_closes_row_is_dropped_before_the_row_based_horizon():
     with_thin = pd.concat([closes, extra]).sort_index()
     thin_ic, _ = daily_ic_series(panel, with_thin, 10)
     pd.testing.assert_series_equal(base_ic, thin_ic, check_exact=True)
+
+
+# ---------------------------------------------------------------------------
+# Score-definition cut-over (MODULE_DEFINITION_CUTOVERS, 2026-11-23)
+# ---------------------------------------------------------------------------
+
+def _two_modules(n_days=200):
+    """The same scores under a cut-over module (edge_garch) and a plain one."""
+    panel, closes = _fixture(n_days=n_days)
+    other = panel.copy()
+    other["module"] = "edge_garch"
+    return pd.concat([panel, other], ignore_index=True), closes
+
+
+def test_definition_cutover_constant_names_edge_garch():
+    from signals.dynamic_weights import MODULE_DEFINITION_CUTOVERS
+
+    assert MODULE_DEFINITION_CUTOVERS == {"edge_garch": "2026-11-24"}
+
+
+def test_cutover_drops_pre_cutover_rows_for_that_module_only():
+    panel, closes = _two_modules()
+    dates = sorted(panel["trading_date"].unique())
+    cut = pd.Timestamp(dates[100]).date().isoformat()
+    stats = module_ic_stats(panel, closes, horizon=10, window=120,
+                            definition_cutovers={"edge_garch": cut})
+    plain = module_ic_stats(panel, closes, horizon=10, window=120, definition_cutovers={})
+    # The plain module is untouched by the cut-over.
+    assert stats["alpha"] == plain["alpha"]
+    assert "definition_cutover" not in stats["alpha"]
+    # edge_garch == the same module computed on its post-cut-over rows alone.
+    post = panel[(panel["module"] == "edge_garch") & (panel["trading_date"] >= pd.Timestamp(cut))]
+    alone = module_ic_stats(post, closes, horizon=10, window=120, definition_cutovers={})["edge_garch"]
+    eg = dict(stats["edge_garch"])
+    assert eg.pop("definition_cutover") == cut
+    assert eg == alone
+    assert stats["edge_garch"]["n_matured_days"] < plain["edge_garch"]["n_matured_days"]
+    assert stats["edge_garch"]["n_days"] < plain["edge_garch"]["n_days"]
+
+
+def test_cutover_after_every_panel_row_reads_immature_not_unavailable():
+    # Default constant: the fixture's panel (early 2026) is entirely before 2026-11-24.
+    panel, closes = _two_modules(n_days=120)
+    stats = module_ic_stats(panel, closes, horizon=10, window=60)
+    eg = stats["edge_garch"]
+    assert eg["status"] == "immature"
+    assert eg["n_days"] == 0 and eg["n_eff"] == 0.0
+    assert eg["mean_ic"] is None and eg["t_nw"] is None   # unmeasured, never 0
+    assert eg["definition_cutover"] == "2026-11-24"
+    assert stats["alpha"]["status"] == "ok"
+
+
+def test_cutover_is_shown_in_the_reasons_and_the_decision_block(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from settings import settings
+    from signals import dynamic_weights as dw
+
+    out = dw.compute_weight_multipliers(
+        {"edge_garch": {"gate": {"verdict": "deployable"},
+                        "ic": {"status": "immature", "n_eff": 0.0, "definition_cutover": "2026-11-24"}},
+         "alpha": {"gate": {"verdict": "deployable"}, "ic": {"status": "immature", "n_eff": 0.0}}},
+        {"edge_garch": 35.0, "alpha": 10.0},
+    )
+    assert "ic window starts at definition cut-over 2026-11-24" in out["edge_garch"]["reasons"]
+    assert any("immature" in r for r in out["edge_garch"]["reasons"])
+    assert not any("cut-over" in r for r in out["alpha"]["reasons"])
+
+    # End to end through the live decision: edge_garch's 2026-11 rows all
+    # predate the cut-over, alpha's identical rows still count.
+    monkeypatch.setattr(settings, "REGIME_SIGNAL_WEIGHTS", {})
+    rng = np.random.RandomState(2)
+    dates = pd.bdate_range(end=pd.Timestamp("2026-11-20"), periods=40)
+    syms = [f"S{i:02d}" for i in range(20)]
+    closes = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.01, (40, 20)), axis=0)),
+                          index=dates, columns=syms)
+    scores = pd.DataFrame(rng.uniform(-1, 1, (40, 20)), index=dates, columns=syms)
+    one = scores.stack().rename("raw_score").reset_index()
+    one.columns = ["trading_date", "symbol", "raw_score"]
+    panel = pd.concat([one.assign(module="edge_garch"), one.assign(module="alpha")], ignore_index=True)
+    block = dw.refresh_daily_decision(
+        closes, market_regime="NEUTRAL", persist=False,
+        now=datetime(2026, 11, 23, 13, 0, tzinfo=timezone.utc), mode="shadow",
+        panel_loader=lambda a, b, m: panel,
+        gate_loader=lambda ms: {m: {"verdict": "deployable"} for m in ms},
+        base_weights={"edge_garch": 35.0, "alpha": 10.0}, disabled=[],
+        path=tmp_path / "cutover_state.json",
+    )
+    rows = {r["module"]: r for r in block["modules"]}
+    assert rows["edge_garch"]["ic"]["status"] == "immature"
+    assert rows["edge_garch"]["ic"]["n_days"] == 0
+    assert "ic window starts at definition cut-over 2026-11-24" in rows["edge_garch"]["reasons"]
+    assert rows["alpha"]["ic"]["n_days"] > 0
+    assert not any("cut-over" in r for r in rows["alpha"]["reasons"])

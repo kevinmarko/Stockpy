@@ -1195,6 +1195,68 @@ class TestExecutePaperTrade:
         fake_store.record_trade.assert_not_called()
         fake_store.close_trade.assert_not_called()
 
+    @pytest.mark.parametrize("strategy", [None, "", "  "])
+    def test_strategy_defaults_to_manual_trade(self, monkeypatch, strategy):
+        # A row with no strategy used to land untagged; it is now labelled
+        # 'Manual Trade' so no learner can mistake it for model evidence.
+        import transactions_store
+
+        fake_store = MagicMock()
+        fake_store.record_trade.return_value = 1
+        monkeypatch.setattr(transactions_store, "TransactionsStore", lambda: fake_store)
+
+        srv.execute_paper_trade("aapl", "buy", 150.0, 10.0, strategy=strategy)
+        assert fake_store.record_trade.call_args.kwargs["strategy"] == "Manual Trade"
+        srv.execute_paper_trade("aapl", "buy", 150.0, 10.0)
+        assert fake_store.record_trade.call_args.kwargs["strategy"] == "Manual Trade"
+
+    @pytest.mark.parametrize("side", ["buy", "short", "close"])
+    @pytest.mark.parametrize("strategy", ["main_pipeline", "MAIN_PIPELINE", " main_pipeline "])
+    def test_model_strategy_is_refused(self, monkeypatch, side, strategy):
+        # The ledger feeds Kelly, the Edge Ratio and the ML features: a
+        # caller-supplied price must never be written as model evidence.
+        import transactions_store
+
+        fake_store = MagicMock()
+        monkeypatch.setattr(transactions_store, "TransactionsStore", lambda: fake_store)
+
+        result = srv.execute_paper_trade("aapl", side, 150.0, 10.0, strategy=strategy)
+
+        assert "Refused paper trade" in result and "model strategy" in result
+        fake_store.record_trade.assert_not_called()
+        fake_store.close_trade.assert_not_called()
+
+    def test_refusal_follows_the_allowlist_setting(self, monkeypatch):
+        import transactions_store
+        from settings import settings
+
+        monkeypatch.setattr(settings, "MODEL_TRADE_STRATEGIES", ["main_pipeline", "rsi2"])
+        fake_store = MagicMock()
+        monkeypatch.setattr(transactions_store, "TransactionsStore", lambda: fake_store)
+
+        assert "Refused paper trade" in srv.execute_paper_trade("aapl", "buy", 1.0, 1.0, strategy="RSI2")
+        fake_store.record_trade.assert_not_called()
+
+    def test_close_never_closes_a_model_trade(self, monkeypatch):
+        import transactions_store
+
+        fake_store = MagicMock()
+        fake_store.open_trades_df.return_value = pd.DataFrame(
+            {"symbol": ["AAPL", "AAPL"], "trade_id": [3, 4], "strategy": ["Manual Trade", "main_pipeline"]}
+        )
+        monkeypatch.setattr(transactions_store, "TransactionsStore", lambda: fake_store)
+
+        result = srv.execute_paper_trade("aapl", "close", 155.0, 10.0)
+        assert "Closed paper trade ID 3" in result  # the manual one, not the newer model row
+
+        fake_store.open_trades_df.return_value = pd.DataFrame(
+            {"symbol": ["AAPL"], "trade_id": [4], "strategy": ["main_pipeline"]}
+        )
+        fake_store.close_trade.reset_mock()
+        result = srv.execute_paper_trade("aapl", "close", 155.0, 10.0)
+        assert "Refused to close" in result
+        fake_store.close_trade.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # propose_paper_trade_for_review

@@ -1186,7 +1186,8 @@ class GravityAIAuditor:
                 _tid7 = mock_store.record_trade(
                     symbol="AAPL", side="long",
                     entry_ts=_ts_now7 + pd.Timedelta(minutes=_i7), entry_price=100.0,
-                    shares=10.0, strategy=None,
+                    # The aggregate path counts model trades only (2026-11-23).
+                    shares=10.0, strategy="main_pipeline",
                 )
                 mock_store.close_trade(
                     _tid7, exit_ts=_ts_now7 + pd.Timedelta(days=1, minutes=_i7), exit_price=105.0,
@@ -7604,9 +7605,8 @@ class GravityAIAuditor:
                     _mock.patch("engine.advisory.ForecastingEngine") as _fe,
                     _mock.patch("engine.advisory.StrategyEngine") as _se,
                     _mock.patch("engine.advisory.TransactionsStore"),
-                    _mock.patch("engine.advisory.estimate_win_rate_and_payoff",
-                                return_value=(0.55, 1.8, 50)),
-                    _mock.patch("engine.advisory.fractional_kelly", return_value=0.03),
+                    _mock.patch("engine.advisory.aggregate_kelly_lower_bound",
+                                return_value=(0.03, 50, 50, "aggregate_kelly_5th_pct(n=50,k5=0.0300,k50=0.0400)")),
                 ):
                     _pe.return_value.calculate_technical_metrics.return_value = {
                         "TEST": {"RSI": 55.0, "RSI_2": 30.0, "MACD_Line": 0.5,

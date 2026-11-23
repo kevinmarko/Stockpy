@@ -216,24 +216,31 @@ def _causal_rsi(close: pd.Series, length: int) -> float:
 
 def _load_all_paper_orders() -> pd.DataFrame:
     try:
+        from execution.model_trade_policy import filter_model_trades
         from data.paper_account_store import PaperAccountStore
         store = PaperAccountStore(readonly=True)
         orders = pd.read_sql_table("paper_orders", con=store.engine)
         if not orders.empty and "timestamp" in orders.columns:
             orders["timestamp"] = pd.to_datetime(orders["timestamp"])
-        return orders
+        # Only the model's own orders are evidence about it: manual Quick
+        # Trades, delta-hedge legs, untagged rows, Pilot strategies and the
+        # forward-test SPY sleeves must not move the paper_* features.
+        # paper_orders has no trade_id/entry_ts, so only the strategy rule applies.
+        return filter_model_trades(orders, strategy_col="strategy_id", ledger="paper")
     except Exception as exc:
         logger.warning("training_data: failed to load paper orders: %s", exc)
         return pd.DataFrame()
 
 def _load_all_paper_closed_trades() -> pd.DataFrame:
     try:
+        from execution.model_trade_policy import filter_model_trades
         from data.paper_account_store import PaperAccountStore
         store = PaperAccountStore(readonly=True)
         trades = pd.read_sql_table("paper_closed_trades", con=store.engine)
         if not trades.empty and "exit_ts" in trades.columns:
             trades["exit_ts"] = pd.to_datetime(trades["exit_ts"])
-        return trades
+        # Same allowlist + operator exclusions as Kelly / the Edge Ratio.
+        return filter_model_trades(trades, strategy_col="strategy_id", ledger="paper")
     except Exception as exc:
         logger.warning("training_data: failed to load paper closed trades: %s", exc)
         return pd.DataFrame()
@@ -446,6 +453,19 @@ def _paper_features_for_symbol(
     Every value is ``NaN``/``0.0`` (never fabricated -- CONSTRAINT #4) when
     ``symbol``/``as_of_date`` is missing or no paper-order history exists in
     the trailing 30-day window.
+
+    Unit-free definitions (changed 2026-11-23; column names unchanged because
+    they are part of the model's feature schema):
+
+    * ``paper_size_variance_30d`` -- squared coefficient of variation of order
+      qty, ``var(qty, ddof=1) / mean(qty)**2``. 0.0 for a single order; NaN
+      when the mean is below 1e-12.
+    * ``paper_avg_realized_pnl_30d`` -- mean per-trade return,
+      ``realized_pnl / (entry_price * qty)``. NaN when no trade has a finite
+      entry notional above 1e-12.
+
+    Callers pass ledgers already filtered by
+    ``execution.model_trade_policy.filter_model_trades`` (the loaders do).
     """
     out: dict[str, float] = {
         "paper_order_count_30d": float("nan"),
@@ -478,7 +498,9 @@ def _paper_features_for_symbol(
     # Conviction & Sizing consistency
     out["paper_order_count_30d"] = float(len(slice_orders))
     if len(slice_orders) >= 2:
-        out["paper_size_variance_30d"] = float(slice_orders["qty"].var(ddof=1))
+        qty_mean = float(slice_orders["qty"].mean())
+        if np.isfinite(qty_mean) and abs(qty_mean) >= 1e-12:
+            out["paper_size_variance_30d"] = float(slice_orders["qty"].var(ddof=1)) / (qty_mean ** 2)
     else:
         out["paper_size_variance_30d"] = 0.0
 
@@ -508,7 +530,14 @@ def _paper_features_for_symbol(
             # produced exactly that inconsistency). See PR 872 remediation.
             hits = (slice_trades["realized_pnl"] > 0).sum()
             out["paper_hit_rate_30d"] = float(hits / len(slice_trades))
-            out["paper_avg_realized_pnl_30d"] = float(slice_trades["realized_pnl"].mean())
+            if {"entry_price", "qty"} <= set(slice_trades.columns):
+                notional = slice_trades["entry_price"].astype(float) * slice_trades["qty"].astype(float).abs()
+                valid = np.isfinite(notional) & (notional > 1e-12)
+            else:  # no notional columns -> unmeasurable, never a raw-dollar fallback
+                valid = pd.Series(False, index=slice_trades.index)
+            if valid.any():
+                rets = slice_trades["realized_pnl"].astype(float)[valid] / notional[valid]
+                out["paper_avg_realized_pnl_30d"] = float(rets.mean())
 
     return out
 

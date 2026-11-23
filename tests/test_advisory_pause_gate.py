@@ -146,10 +146,8 @@ def _patched_evaluate(symbol: str, macro_dto: Any, sector: str = "Technology") -
         mock.patch("engine.advisory.ForecastingEngine") as _fe_cls,
         mock.patch("engine.advisory.StrategyEngine") as _se_cls,
         mock.patch("engine.advisory.TransactionsStore") as _ts_cls,
-        mock.patch("engine.advisory.estimate_win_rate_and_payoff",
-                   return_value=(0.55, 1.8, 50)),
-        mock.patch("engine.advisory.fractional_kelly",
-                   return_value=0.03),
+        mock.patch("engine.advisory.aggregate_kelly_lower_bound",
+                   return_value=(0.03, 50, 50, "aggregate_kelly_5th_pct(n=50,k5=0.0300,k50=0.0400)")),
     ):
         _pe_inst = mock.MagicMock()
         _pe_inst.calculate_technical_metrics.side_effect = _fake_tech_metrics

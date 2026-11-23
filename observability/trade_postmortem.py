@@ -15,14 +15,18 @@ What it reports, and where each piece comes from (nothing is inferred; a piece
 that was never persisted is ``{"status": "unavailable", "reason": ...}``):
 
 * Entry/exit time and price, qty, P&L, hold time, close reason:
-  ``paper_closed_trades`` (``PaperAccountStore(readonly=True)``). P&L basis:
-  ``realized_pnl`` is the stored value, net of the EXIT commission only (the
-  entry commission is not recorded on the closed trade); ``pnl_pct_net_exit_cost``
-  is that same P&L over the entry notional (entry price x qty), so it shares a
-  basis with the dollar P&L and the win rate. ``price_return_pct`` is the stored
-  ``realized_pnl_pct``: price move only, before any cost. Aggregates take win
-  rate and mean % from the net-of-exit-cost basis and report the price return
-  separately.
+  ``paper_closed_trades`` (``PaperAccountStore(readonly=True)``). P&L basis: since
+  #1194 (2026-11-18) the stored ``realized_pnl`` is net of the ENTRY and EXIT costs
+  (the closed qty's share of the position's entry fees plus the exit commission) and
+  ``realized_pnl_pct`` is that P&L over the closed qty's entry notional. Trades that
+  exited before that date are on the OLD basis (``realized_pnl`` net of the exit
+  commission only, ``realized_pnl_pct`` the price-only return); each trade carries
+  ``cost_basis`` (``"net_entry_and_exit"`` or ``"pre_2026_11_18_basis"``, by exit
+  time) so the two are never silently mixed, and aggregates repeat the split under
+  ``by_cost_basis``. ``pnl_pct_on_entry_notional`` is ``realized_pnl`` over entry
+  price x qty (same basis as the dollar P&L and the win rate);
+  ``stored_realized_pnl_pct`` is the ledger's own ``realized_pnl_pct`` (net of both
+  costs on the new basis, price-only on the old one).
 * Decision-time entry record: ``paper_entry_snapshots`` via the trade's
   ``entry_snapshot_id`` (``execution/trade_context.py::build_entry_context``:
   score, action, Kelly before/after the regime multiplier, HMM risk-on
@@ -471,10 +475,27 @@ def entry_day_counts(scoped_closed: Sequence[Dict[str, Any]],
     return dict(counts)
 
 
-def pnl_pct_net_exit_cost(trade: Dict[str, Any]) -> Optional[float]:
-    """``realized_pnl / (entry_price * qty)``: the stored P&L (net of the EXIT
-    commission only) as a fraction of entry notional, so it shares a basis with
-    the dollar P&L and the win rate. None when any input is missing or the
+#: #1194 (2026-11-18): ``realized_pnl`` / ``realized_pnl_pct`` became net of entry
+#: AND exit costs. Exits before this instant (UTC) are on the old basis.
+COST_BASIS_CUTOFF = datetime(2026, 11, 18, tzinfo=timezone.utc)
+COST_BASIS_NEW = "net_entry_and_exit"
+COST_BASIS_OLD = "pre_2026_11_18_basis"
+
+
+def cost_basis(trade: Dict[str, Any]) -> str:
+    """Which cost basis the trade's stored P&L is on, by its exit time.
+    ``"unavailable"`` when the exit time is missing/unparseable (never guessed)."""
+    exit_ts = _parse_ts(trade.get("exit_ts"))
+    if exit_ts is None:
+        return _UNAVAILABLE
+    return COST_BASIS_NEW if exit_ts >= COST_BASIS_CUTOFF else COST_BASIS_OLD
+
+
+def pnl_pct_on_entry_notional(trade: Dict[str, Any]) -> Optional[float]:
+    """``realized_pnl / (entry_price * qty)``: the stored P&L as a fraction of
+    entry notional, so it shares a basis with the dollar P&L and the win rate
+    (net of entry and exit costs for exits from 2026-11-18, exit cost only
+    before; see :func:`cost_basis`). None when any input is missing or the
     notional is below 1e-12 (never a fabricated 0.0)."""
     pnl, px, qty = (_finite(trade.get("realized_pnl")), _finite(trade.get("entry_price")),
                     _finite(trade.get("qty")))
@@ -506,13 +527,15 @@ def build_trade(trade: Dict[str, Any], *, entry_snapshot: Optional[Dict[str, Any
         "exit_ts": exit_ts.isoformat() if exit_ts else None,
         "exit_price": _finite(trade.get("exit_price")),
         "commission": _finite(trade.get("commission")),
-        # Stored P&L: net of the EXIT commission only (entry commission is not
-        # recorded on paper_closed_trades).
+        # Stored P&L: net of entry AND exit costs for exits from 2026-11-18
+        # (#1194); net of the exit commission only before. See cost_basis.
         "realized_pnl": _finite(trade.get("realized_pnl")),
+        "cost_basis": cost_basis(trade),
         # Same basis as realized_pnl, over entry notional.
-        "pnl_pct_net_exit_cost": pnl_pct_net_exit_cost(trade),
-        # Stored realized_pnl_pct: price move only, before any cost.
-        "price_return_pct": _finite(trade.get("realized_pnl_pct")),
+        "pnl_pct_on_entry_notional": pnl_pct_on_entry_notional(trade),
+        # The ledger's own realized_pnl_pct: net of entry and exit costs for
+        # exits from 2026-11-18, the price-only return before.
+        "stored_realized_pnl_pct": _finite(trade.get("realized_pnl_pct")),
         "hold_days": _hold_days(trade),
         "close_reason": (str(trade.get("close_reason") or "").strip() or _UNAVAILABLE),
         "excluded": reason is not None,
@@ -540,13 +563,15 @@ def build_trade(trade: Dict[str, Any], *, entry_snapshot: Optional[Dict[str, Any
 
 
 def _group_stats(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """P&L, win rate and ``mean_pnl_pct_net_exit_cost`` share one basis (the
-    stored P&L, net of the exit commission only); ``mean_price_return_pct`` is
-    the cost-free price move, reported separately."""
+    """P&L, win rate and ``mean_pnl_pct_on_entry_notional`` share one basis (the
+    stored P&L; see ``cost_basis`` for what it is net of before/after
+    2026-11-18); ``mean_stored_realized_pnl_pct`` is the ledger's own pct,
+    reported separately. Callers mixing both bases should group by
+    ``cost_basis`` (``aggregate`` does)."""
     pnls = [r["realized_pnl"] for r in rows if r.get("realized_pnl") is not None]
-    net_pcts = [r["pnl_pct_net_exit_cost"] for r in rows
-                if r.get("pnl_pct_net_exit_cost") is not None]
-    px_pcts = [r["price_return_pct"] for r in rows if r.get("price_return_pct") is not None]
+    net_pcts = [r["pnl_pct_on_entry_notional"] for r in rows
+                if r.get("pnl_pct_on_entry_notional") is not None]
+    px_pcts = [r["stored_realized_pnl_pct"] for r in rows if r.get("stored_realized_pnl_pct") is not None]
     return {
         "n": len(rows),
         "n_with_pnl": len(pnls),
@@ -554,8 +579,8 @@ def _group_stats(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "mean_pnl": (sum(pnls) / len(pnls)) if pnls else None,
         "win_rate": (sum(1 for p in pnls if p > 0) / len(pnls)) if pnls else None,
         "n_with_pnl_pct": len(net_pcts),
-        "mean_pnl_pct_net_exit_cost": (sum(net_pcts) / len(net_pcts)) if net_pcts else None,
-        "mean_price_return_pct": (sum(px_pcts) / len(px_pcts)) if px_pcts else None,
+        "mean_pnl_pct_on_entry_notional": (sum(net_pcts) / len(net_pcts)) if net_pcts else None,
+        "mean_stored_realized_pnl_pct": (sum(px_pcts) / len(px_pcts)) if px_pcts else None,
     }
 
 
@@ -582,6 +607,7 @@ def aggregate(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     ent = (lambda t: t["entry_decision"] if t["entry_decision"].get("status") == "ok" else {})
     return {
         "overall": _group_stats(counted),
+        "by_cost_basis": _by(counted, lambda t: t.get("cost_basis")),
         "by_close_reason": _by(counted, lambda t: t["close_reason"]),
         "by_entry_day_et": _by(counted, lambda t: t["entry_day_et"]),
         "by_regime_at_entry_decision_macro_status": _by(
@@ -594,10 +620,12 @@ def aggregate(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             for t in trades if t["excluded"]],
         "notes": [
             "Excluded trades (scripts/feature_freeze_status.py::EXCLUDED_TRADES) are not aggregated.",
-            ("P&L basis: total/mean P&L, win rate and mean % net are the stored realized_pnl, "
-             "net of the EXIT commission only (the entry commission is not recorded on the "
-             "closed trade); mean % net = P&L / (entry price x qty). Price return is "
-             "(exit - entry) / entry before any cost."),
+            ("P&L basis: total/mean P&L, win rate and mean % are the stored realized_pnl, "
+             "net of entry AND exit costs for trades that exited on or after 2026-11-18 (#1194) "
+             "and net of the exit commission only before it; mean % = P&L / (entry price x qty). "
+             "stored_realized_pnl_pct is the ledger's own pct: net of both costs on the new basis, "
+             "the price-only return on the old one. Every trade carries cost_basis and "
+             "by_cost_basis splits the two so they are not read as one population."),
             "'unavailable' buckets hold trades whose source record was never persisted.",
             ("Small, clustered samples: see docs/known_issues/"
              "paper_pipeline_losses_regime_flip_entries_2026_11.md before reading these as rates."),
@@ -728,12 +756,18 @@ def _status_or(d: Dict[str, Any]) -> Optional[str]:
     return None if d.get("status") == "ok" else f"unavailable ({d.get('reason')})"
 
 
+def _basis_label(basis: Any) -> str:
+    return {COST_BASIS_NEW: "net of entry+exit costs",
+            COST_BASIS_OLD: "OLD basis (exit before 2026-11-18): exit cost only"}.get(
+                basis, "cost basis unavailable")
+
+
 def format_trade_line(t: Dict[str, Any]) -> str:
     ex = " EXCLUDED" if t["excluded"] else ""
     return (f"#{t['trade_id']:<4} {t['symbol']:<6} {(t['entry_ts'] or 'n/a')[:10]} -> "
-            f"{(t['exit_ts'] or 'n/a')[:10]}  P&L net of exit cost {_usd(t['realized_pnl'])} "
-            f"({_f(t['pnl_pct_net_exit_cost'], '+.2%')} of entry notional; price return "
-            f"{_f(t['price_return_pct'], '+.2%')})  hold {_f(t['hold_days'], '.1f')}d  "
+            f"{(t['exit_ts'] or 'n/a')[:10]}  P&L {_usd(t['realized_pnl'])} "
+            f"({_f(t['pnl_pct_on_entry_notional'], '+.2%')} of entry notional; stored pct "
+            f"{_f(t['stored_realized_pnl_pct'], '+.2%')}; {_basis_label(t.get('cost_basis'))})  hold {_f(t['hold_days'], '.1f')}d  "
             f"{t['close_reason']}  clump {t['entries_same_day'] or 'n/a'}{ex}")
 
 
@@ -786,13 +820,15 @@ def format_aggregate(a: Dict[str, Any]) -> List[str]:
         out = ["", title]
         for k, g in groups.items():
             out.append(f"  {k:<28} n={g['n']:<3} P&L {_usd(g['total_pnl']):>12}  mean "
-                       f"{_usd(g['mean_pnl']):>10}  win {_f(g['win_rate'], '.0%'):>4}  mean % net "
-                       f"{_f(g['mean_pnl_pct_net_exit_cost'], '+.2%')}  price ret "
-                       f"{_f(g['mean_price_return_pct'], '+.2%')}")
+                       f"{_usd(g['mean_pnl']):>10}  win {_f(g['win_rate'], '.0%'):>4}  mean % of "
+                       f"entry notional {_f(g['mean_pnl_pct_on_entry_notional'], '+.2%')}  stored pct "
+                       f"{_f(g['mean_stored_realized_pnl_pct'], '+.2%')}")
         return out
     o = a["overall"]
-    lines = ["", (f"Aggregate (excluded trades left out): n={o['n']}, P&L net of exit cost "
-                  f"{_usd(o['total_pnl'])}, win rate {_f(o['win_rate'], '.0%')} (same basis)")]
+    lines = ["", (f"Aggregate (excluded trades left out): n={o['n']}, P&L "
+                  f"{_usd(o['total_pnl'])}, win rate {_f(o['win_rate'], '.0%')} (same basis; net of "
+                  f"entry+exit costs from 2026-11-18, exit cost only before -- see the cost basis table)")]
+    lines += table("By cost basis (net_entry_and_exit = exits from 2026-11-18)", a["by_cost_basis"])
     lines += table("By close reason", a["by_close_reason"])
     lines += table("By entry day (ET clump)", a["by_entry_day_et"])
     lines += table("By regime at entry (decision macro_status)",

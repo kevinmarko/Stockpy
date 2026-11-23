@@ -8,7 +8,7 @@ Design principles
 -----------------
 * **Integrate, don't reinvent** (CONSTRAINT #7): calls the existing
   StrategyEngine, ForecastingEngine, ProcessingEngine,
-  GarchVolatilityEstimator, and fractional_kelly — never re-implements
+  GarchVolatilityEstimator, and sizing.kelly's aggregate Kelly — never re-implements
   their math.
 * **Resilience** (CONSTRAINT #6): every module call is wrapped in
   try/except.  Missing outputs lower conviction and/or set
@@ -37,7 +37,12 @@ import pandas as pd
 from data.market_data import MarketDataError, MarketDataProvider
 from data.robinhood_portfolio import AccountSnapshot, PortfolioPosition
 from dto_models import FundamentalDataDTO, MacroEconomicDTO, MarketBarDTO
-from sizing.kelly import cached_closed_trades, estimate_win_rate_and_payoff, fractional_kelly
+from sizing.kelly import (
+    aggregate_kelly_lower_bound,
+    cached_closed_trades,
+    estimate_win_rate_and_payoff,
+    post_cutover_scale_in,
+)
 from sizing.vol_target import volatility_target_weight
 
 # Advisory's own single-name ceiling (CONFIG["max_single_position_pct"]) is a
@@ -1598,6 +1603,13 @@ def evaluate(
         try:
             _ts_v = resolved_store
             _cdf = cached_closed_trades(_ts_v)  # one read per cycle store
+            # The same sample production Kelly sizes from: model trades only,
+            # entered on or after KELLY_SAMPLE_START_DATE.
+            from execution.model_trade_policy import filter_model_trades
+            _cdf = filter_model_trades(
+                _cdf, strategy_col="strategy",
+                since=str(settings.KELLY_SAMPLE_START_DATE or "").strip() or None,
+            )
             _vp, _vb, _vn = estimate_win_rate_and_payoff(_cdf, lookback_trades=100)
             if not (math.isnan(_vp) or math.isnan(_vb)):
                 _verbose_win_rate = (_vp, _vb, _vn)
@@ -1915,8 +1927,12 @@ def _compute_kelly_sizing(
 ) -> float:
     """Compute a BUY position size using the canonical fractional-Kelly function.
 
-    Falls back to the volatility-target weight when trade history is
-    insufficient (< 30 closed trades).  The result is clamped to
+    Sizes from ``sizing.kelly.aggregate_kelly_lower_bound`` (bootstrap
+    5th-percentile Kelly over model trades entered on or after
+    ``settings.KELLY_SAMPLE_START_DATE``) and falls back to the
+    volatility-target weight when that sample is insufficient (< 30 trades)
+    or its payoff ratio is undefined. There is deliberately no floor: a
+    measured zero edge sizes 0.0 here (real-money queue). The result is clamped to
     ``[0.0, max_pct]`` at the advisory layer regardless of what the live
     execution layer's MAX_POSITION_WEIGHT permits.
 
@@ -1973,22 +1989,37 @@ def _compute_kelly_sizing_detailed(
         # One full-table read per cycle (sizing_cycle_cache), not per symbol;
         # outside a cycle this is a plain read.
         closed_df = cached_closed_trades(transactions_store)
-        p, b, n_trades = estimate_win_rate_and_payoff(closed_df, lookback_trades=100)
+        # The same helper StrategyEngine's aggregate path calls (CONSTRAINT #7):
+        # bootstrap 5th-percentile Kelly over model trades entered on or after
+        # KELLY_SAMPLE_START_DATE, with this path's own CONFIG fraction/cap.
+        # NO floor here: this path feeds the real-money Robinhood queue, so a
+        # measured zero stays zero. (The paper-only probe floor,
+        # PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY, lives in main_orchestrator's
+        # paper order loop and never reaches this path.)
+        raw, n_sample, n_all, kelly_tag = aggregate_kelly_lower_bound(
+            closed_df,
+            fraction=CONFIG["kelly_fraction"],
+            cap=CONFIG["kelly_cap"],
+        )
+        if not math.isnan(raw):
+            return _clamp_and_report(raw, max_pct, path_tag=kelly_tag, kelly_cap=CONFIG["kelly_cap"])
 
-        if not (math.isnan(p) or math.isnan(b)):
-            # Canonical half-Kelly path (CONSTRAINT #7: use the standardised function)
-            raw = fractional_kelly(
-                p, b,
-                fraction=CONFIG["kelly_fraction"],
-                cap=CONFIG["kelly_cap"],
-            )
-            if not math.isnan(raw):
-                return _clamp_and_report(raw, max_pct, path_tag="aggregate_kelly", kelly_cap=CONFIG["kelly_cap"])
-
-        # Insufficient trade history — fall back to volatility targeting
+        # Insufficient trade history — fall back to volatility targeting.
+        # When model history exists but the post-KELLY_SAMPLE_START_DATE
+        # sample is short, the weight ramps on the fresh evidence
+        # (n_sample / 30; 0.0 with none) instead of jumping to full vol-target
+        # -- on real money the date cut must never size LARGER than the
+        # measured evidence allowed (sizing.kelly.post_cutover_scale_in).
         if garch_vol is not None and garch_vol > 0.0:
             max_leverage = 2.0
             raw = volatility_target_weight(garch_vol, target_vol=0.10, max_leverage=max_leverage)
+            post = post_cutover_scale_in(n_sample, n_all)
+            if post is not None:
+                return _clamp_and_report(
+                    raw * post, max_pct,
+                    path_tag=f"vol_target_postcut_ramp(scalein={post:.2f},n={n_sample},n_all={n_all})",
+                    max_leverage=max_leverage,
+                )
             return _clamp_and_report(
                 raw, max_pct, path_tag="vol_target_fallback", max_leverage=max_leverage,
             )
