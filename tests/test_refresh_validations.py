@@ -14,6 +14,7 @@ TestBuildTsmomAdapter   — TSMOM adapter returns correct X/y/precomputed shapes
 TestMakeStrategyFn      — closure returns harness-compatible result per split
 TestRunValidations      — per-strategy dead-letter; SPY failure propagates
 TestMainCLI             — argument parsing; all-pass exit-0, any-fail exit-1
+TestPaperRulesFamilyActiveSpan — every paper_rules variant's diagnostics carry headline['active_span']
 """
 from __future__ import annotations
 
@@ -2670,3 +2671,201 @@ class TestFmpBackedDownloadFunctions:
             _download_closes(["AAPL"], "2024-01-01", "2024-01-05")
 
         assert not any("FMP_BARS_ADJUSTMENT" in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# TestPaperRulesFamilyActiveSpan
+# ---------------------------------------------------------------------------
+
+_ACTIVE_SPAN_KEYS = {
+    "first_active_date", "active_days", "total_days", "active_share",
+    "sharpe", "max_drawdown", "total_return",
+}
+
+# Where each variant's replay starts to trade, as an offset into the decision dates
+# (None = never trades: a variant with no regime reading holds cash throughout).
+_FIRST_ACTIVE_OFFSET = {"V0": 0, "V1": 12, "NONE": None}
+_DEFAULT_FIRST_ACTIVE_OFFSET = 5
+
+
+def _family_inputs():
+    """Closes plus the stand-in score panel (a ``types.SimpleNamespace`` with the
+    attributes ``_compute_paper_rules_family`` reads), as
+    ``tests/test_paper_rules_replay.py::test_family_builder_measures_the_runup_on_the_full_close_history``
+    builds them."""
+    import types
+
+    full = pd.bdate_range("2023-01-02", periods=60)
+    rng = np.random.RandomState(5)
+    closes = pd.DataFrame(
+        {t: 100.0 * np.exp(np.cumsum(rng.normal(0, 0.02, len(full)))) for t in ("SPY", "AAA", "BBB")},
+        index=full,
+    )
+    dates = full[30:]  # the panel's post-warm-up decision dates
+    tickers = ["AAA", "BBB"]
+    panel = types.SimpleNamespace(
+        raw_scores=pd.DataFrame(60.0, index=dates, columns=tickers),
+        tickers=tickers,
+        ohlcv={t: pd.DataFrame({"Open": closes[t], "High": closes[t], "Low": closes[t],
+                                "Close": closes[t]}) for t in tickers},
+        vol_proxy={t: pd.Series(0.3, index=full) for t in tickers},
+        sectors={t: "Tech" for t in tickers},
+        macro_dtos={}, common_index=full,
+        returns={t: closes[t].pct_change() for t in tickers},
+    )
+    return closes, panel, dates
+
+
+def _fake_simulate(dates):
+    """A ``simulate_paper_rules`` stand-in: a deterministic return series that is
+    exactly 0.0 before the variant's first active offset and +/-wobble after it."""
+    from validation import paper_rules_replay as prr
+
+    def _simulate(market, regime, spec, **kwargs):
+        offset = _FIRST_ACTIVE_OFFSET.get(spec.key, _DEFAULT_FIRST_ACTIVE_OFFSET)
+        values = np.zeros(len(dates))
+        if offset is not None:
+            values[offset:] = 0.001 + np.resize([1.0, -1.0], len(dates) - offset) * 0.002
+        returns = pd.Series(values, index=dates)
+        daily = pd.DataFrame(
+            {"exposure": 0.5, "n_positions": 1, "entries": 0, "turnover": 0.0,
+             "buy_signals": 1, "scored": 2, "return": returns},
+            index=dates,
+        )
+        return prr.SimResult(returns=returns, daily=daily, trades=[], counters={})
+    return _simulate
+
+
+class TestPaperRulesFamilyActiveSpan:
+    """``_compute_paper_rules_family`` records ``prr.active_span_metrics(sim.returns)``
+    as ``headline['active_span']`` for every variant, next to ``full`` / ``from_2025``.
+    It is disclosed, never gated. Offline: the score panel, the point-in-time HMM
+    series and the simulator are stubbed (nothing is fitted or fetched), while
+    ``headline_metrics``, ``active_span_metrics``, ``trading_diagnostics`` and
+    ``family_selection_and_dsr`` run for real on the synthetic replay."""
+
+    def _compute(self, closes, panel, dates):
+        import scripts.refresh_validations as rv
+        import validation.pit_hmm_regime as pit_mod
+        from validation import paper_rules_replay as prr
+
+        regime = prr.RegimeInputs(
+            multiplier=pd.Series(1.0, index=dates),
+            block=pd.Series(False, index=dates),
+            kill=pd.Series(False, index=dates),
+        )
+        empty_pit = pd.DataFrame({"status": pd.Series(dtype=object)})
+        with patch.object(rv, "_signal_replay_panel", return_value=panel), \
+                patch.object(pit_mod, "load_macro_from_store", return_value={}), \
+                patch.object(pit_mod, "build_pit_hmm_series", return_value=empty_pit), \
+                patch.object(prr, "select_calibration_cell",
+                             return_value={"selected": None, "reason": "no_monotone_cell"}), \
+                patch.object(prr, "regime_inputs", return_value=regime), \
+                patch.object(prr, "regime_diagnostics", return_value={}), \
+                patch.object(prr, "simulate_paper_rules", side_effect=_fake_simulate(dates)), \
+                patch.object(prr, "active_span_metrics", wraps=prr.active_span_metrics) as spy:
+            out = rv._compute_paper_rules_family(closes, cache=False)
+        return out, spy
+
+    def test_every_variant_headline_has_an_active_span_mapping_with_the_expected_keys(self) -> None:
+        from validation import paper_rules_replay as prr
+
+        closes, panel, dates = _family_inputs()
+        out, _ = self._compute(closes, panel, dates)
+        assert out["errors"] == {}  # premise: all ten variants were built
+        variants = out["family_diagnostics"]["variants"]
+        assert set(variants) == set(prr.VARIANTS)
+        for key, diag in variants.items():
+            headline = diag["headline"]
+            assert {"full", "from_2025", "active_span"} <= set(headline), key
+            assert isinstance(headline["active_span"], dict), key
+            assert set(headline["active_span"]) == _ACTIVE_SPAN_KEYS, key
+            assert headline["active_span"]["total_days"] == len(dates), key
+
+    def test_active_span_is_active_span_metrics_of_each_variants_own_returns(self) -> None:
+        from validation import paper_rules_replay as prr
+
+        closes, panel, dates = _family_inputs()
+        out, spy = self._compute(closes, panel, dates)
+        variants = out["family_diagnostics"]["variants"]
+        assert spy.call_count == len(prr.VARIANTS)  # once per variant, nothing else calls it
+        for call in spy.call_args_list:
+            assert len(call.args) == 1 and not call.kwargs
+        passed = [call.args[0] for call in spy.call_args_list]
+        for key, sim in out["sims"].items():
+            assert any(arg is sim.returns for arg in passed), key
+            assert variants[key]["headline"]["active_span"] == prr.active_span_metrics(sim.returns), key
+
+    def test_active_span_reports_where_each_variant_actually_traded(self) -> None:
+        closes, panel, dates = _family_inputs()
+        out, _ = self._compute(closes, panel, dates)
+        variants = out["family_diagnostics"]["variants"]
+        n = len(dates)
+
+        v0 = variants["V0"]["headline"]["active_span"]  # trades from the first decision date
+        assert v0["first_active_date"] == str(dates[0].date())
+        assert v0["active_days"] == v0["total_days"] == n
+        assert v0["active_share"] == pytest.approx(1.0, abs=1e-12)
+
+        v1 = variants["V1"]["headline"]["active_span"]  # no reading for the first 12 dates
+        offset = _FIRST_ACTIVE_OFFSET["V1"]
+        assert v1["first_active_date"] == str(dates[offset].date())
+        assert v1["active_days"] == n - offset
+        assert v1["active_share"] == pytest.approx((n - offset) / n, abs=1e-12)
+        assert v1["sharpe"] is not None and np.isfinite(v1["sharpe"])
+        assert v1["total_return"] is not None and v1["max_drawdown"] is not None
+
+    def test_a_variant_that_never_traded_is_unmeasured_not_zero(self) -> None:
+        """CONSTRAINT #4: no non-zero return at all -> every field but ``total_days``
+        is None (never 0.0 / 0 days)."""
+        closes, panel, dates = _family_inputs()
+        out, _ = self._compute(closes, panel, dates)
+        flat = out["family_diagnostics"]["variants"]["NONE"]["headline"]["active_span"]
+        assert flat["total_days"] == len(dates)
+        assert {k: v for k, v in flat.items() if k != "total_days"} == {
+            k: None for k in _ACTIVE_SPAN_KEYS - {"total_days"}
+        }
+
+    def test_the_other_headline_numbers_are_unchanged_by_the_disclosure(self) -> None:
+        from validation import paper_rules_replay as prr
+
+        closes, panel, dates = _family_inputs()
+        out, _ = self._compute(closes, panel, dates)
+        for key, diag in out["family_diagnostics"]["variants"].items():
+            sim = out["sims"][key]
+            assert diag["headline"]["full"] == prr.headline_metrics(sim.returns), key
+            assert diag["headline"]["from_2025"] == prr.headline_metrics(sim.returns, start=prr.OOS_START), key
+
+    def test_active_span_reaches_the_adapters_json_safe_diagnostics(self) -> None:
+        """The adapters persist ``fn.diagnostics`` (``_json_safe``) in the
+        ``<strategy>_paper_rules_diagnostics.json`` side report: the family adapter
+        carries every variant's active span, a per-variant adapter only its own."""
+        import scripts.refresh_validations as rv
+        import validation.pit_hmm_regime as pit_mod
+        from validation import paper_rules_replay as prr
+
+        closes, panel, dates = _family_inputs()
+        regime = prr.RegimeInputs(
+            multiplier=pd.Series(1.0, index=dates), block=pd.Series(False, index=dates),
+            kill=pd.Series(False, index=dates),
+        )
+        with patch.object(rv, "_signal_replay_panel", return_value=panel), \
+                patch.object(pit_mod, "load_macro_from_store", return_value={}), \
+                patch.object(pit_mod, "build_pit_hmm_series",
+                             return_value=pd.DataFrame({"status": pd.Series(dtype=object)})), \
+                patch.object(prr, "select_calibration_cell",
+                             return_value={"selected": None, "reason": "no_monotone_cell"}), \
+                patch.object(prr, "regime_inputs", return_value=regime), \
+                patch.object(prr, "regime_diagnostics", return_value={}), \
+                patch.object(prr, "simulate_paper_rules", side_effect=_fake_simulate(dates)):
+            _, _, family_fn = rv.STRATEGY_REGISTRY["paper_rules_family"][0](closes, {})
+            _, _, v1_fn = rv.STRATEGY_REGISTRY["paper_rules_v1_hmm_calibrated"][0](closes, {})
+
+        assert set(family_fn.diagnostics["variants"]) == set(prr.VARIANTS)
+        for key, diag in family_fn.diagnostics["variants"].items():
+            assert set(diag["headline"]["active_span"]) == _ACTIVE_SPAN_KEYS, key
+        assert list(v1_fn.diagnostics["variants"]) == ["V1"]
+        v1_span = v1_fn.diagnostics["variants"]["V1"]["headline"]["active_span"]
+        assert v1_span["first_active_date"] == str(dates[_FIRST_ACTIVE_OFFSET["V1"]].date())
+        # Strict JSON (no NaN tokens): what the side report writer needs.
+        json.dumps(family_fn.diagnostics, allow_nan=False)

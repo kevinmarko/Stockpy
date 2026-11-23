@@ -3806,3 +3806,96 @@ the whole replay (first entry 2007-01-05):
 - Keep 0.10 and measure it forward on live paper trades.
 - Re-check the run-up/result correlation at about 50 counted trades.
 - Do not tighten the cap on the 31-trade evidence.
+
+## 2026-11-23 — V3X: which Sharpe judges it, and what the verdict now discloses (honest FAIL stands)
+
+**Not a gate change: no threshold, window, variant, trial count or flag changed, and no verdict
+moved.** `RISK_GATE_VALIDATION_OWNER_ENABLED` stays off. Evidence and decision:
+`.claude/validation_owner_sharpe_basis_finding.md`; plan:
+`.claude/validation_owner_sharpe_basis_implementation_plan.md` (Phase A and Phase B option 1).
+
+**Question.** The validation owner (`execution/validation_owner.py`) judges V3X on the family
+diagnostics' full-sample numbers (Sharpe 0.134, MaxDD 8.2% in the 2026-11-23 family report). The
+standalone harness entry `paper_rules_v3x_caps_stop_runup` reports the CPCV mean-OOS numbers instead
+(Sharpe 0.374, MaxDD 2.0%; `VALIDATION_HARNESS_OOS_GATE_ENABLED` is on for the Mac runs). Which is
+honest for a gate?
+
+**Answer: neither measures V3X's performance, and the owner stays on the full-sample basis.** The
+V3X FAIL is correct and fails closed. The number that flattered it is the CPCV mean.
+
+**Why the two Sharpes differ** (the cause is the NaN-path drop, not the fat tails):
+
+- `reports/cpcv_paper_rules_v3x_caps_stop_runup_20261123_120221.html` holds 45 per-path OOS
+  Sharpes (C(10,2)): 28 NaN, 8 x 0.7602, 8 x -0.0029, 1 x 0.2987. `run_cpcv_evaluation` averages
+  only the finite ones (`_nanmean_or`): the 17 finite values give 0.3739, exactly the standalone
+  summary's Sharpe. Counting the 28 NaN paths as 0 gives 0.141, close to the full-sample 0.134.
+- 28 / 8 / 8 / 1 is arithmetic: only 2 of the 10 time blocks contain any non-zero return, so the
+  C(8,2) = 28 paths with neither block have all-zero test returns (undefined Sharpe, dropped), 8 + 8
+  have one block and 1 has both. Blocks 0-7 (2007-2022) are all zero. (Per-block Sharpes, 1.13 for
+  2022-11-29..2024-11-22 and -0.19 for 2024-11-25..2026-11-23, come from the finding's own rebuild:
+  indicative.)
+- Why flat for 17.5 years: V3X's `regime.reading_available_pct` is 13.07% (the point-in-time HMM
+  reading exists on about 13% of days) and `trading.counters.blocked_kill_days` is 1358; the replay
+  fails closed and holds cash.
+- MaxDD 2.0% vs 8.2% is the same effect: the mean of 17 per-path drawdowns on two-year slices
+  against one drawdown on the whole series.
+- Not specific to V3X: all eight HMM-gated variants have 28/45 NaN paths, as do
+  `vrp_premium_selling` (28), `call_credit_spread` / `put_credit_spread` (36) and the EDGAR-PIT
+  modules (6/45): **17 of the 46 latest CPCV reports have NaN paths.** The no-regime variants N and
+  NONE trade all 20 years, have 0 NaN paths, and their CPCV and full-sample Sharpes agree (0.667 vs
+  0.677; 0.757 vs 0.750), which is what the two bases should do for an active strategy.
+
+| Basis | Verdict | Why |
+|---|---|---|
+| Full-sample (the owner today) | **Keep as the pass/fail basis** | Fails closed; does not reward not trading. |
+| CPCV mean-OOS (nanmean) | **Reject** | Conditions on the paths where the strategy traded (0.134 → 0.374 purely by dropping NaN); a missing component is excluded and not disclosed, the reverse of the graduated-degrade rule. |
+| Active-span Sharpe | **Disclose, do not gate** | The only number about V3X actually trading, but about 2.5 years with an interval spanning 0 to above 1; making it a gate would be a threshold change by another name. |
+
+Honest reading of V3X (the active-span figures are indicative, from the finding's rebuild): 619
+active days from 2024-06-06; active-span Sharpe 0.255, 20-day block-bootstrap 5/50/95% =
+-0.59 / 0.27 / 1.26 (2000 draws); worst day 2025-04-04 -4.5%. Not enough evidence either way, and the
+replay cannot yet model the live earnings blackout or probe sizing. DSR stays deflated for the 15
+family trials (`dsr_family_trials` 0.132 in that report), untouched by either basis.
+
+**Number reconciliation.** The 0.134 above is the family report of the earlier 2026-11-23 run (T = 1).
+The family was re-run later that day at the new HMM defaults (previous entry, T = 64 / floor 0.03): full-sample
+V3X Sharpe 0.090, DSR(15) 0.086. An independent rebuild of the ten-variant replay at the shipped defaults
+reproduces that live diagnostics file to 4 decimals for every variant (and two rebuilds are bit-identical), so
+the 0.134 → 0.090 move is the HMM-default change, not data drift. The NaN-path mechanism does not depend on
+which family run is read (the reading exists on about 13% of replay days in both); the CPCV 0.374 / 2.0% is
+the standalone entry's own pre-change run, so re-run `paper_rules_v3x_caps_stop_runup` to quote post-change
+CPCV numbers.
+
+**What changed (disclosure only; verdicts are bit-identical, no gate reads any of it):**
+
+1. `validation/paper_rules_replay.py::active_span_metrics` writes `headline.active_span` for every
+   variant into `reports/paper_rules_family_paper_rules_diagnostics.json`
+   (`scripts/refresh_validations.py::_compute_paper_rules_family`): `first_active_date`,
+   `active_days` (the span from the first non-zero net return to the last replay date, flat days
+   inside it included), `total_days`, `active_share`, and the span's `sharpe`, `max_drawdown`,
+   `total_return`. Unmeasurable is `None`, never 0.0.
+2. The owner's reason now ends `; replay active span N of M days since DATE, active-span Sharpe S`
+   (verdict `metrics` gain `active_days`, `total_days`, `first_active_date`, `active_span_sharpe`).
+   It is never in the failure list and never changes `deployable`. A report from before this change
+   has no `active_span`: the clause is omitted, not guessed.
+3. Every `*_validation_summary.json` now records `oos_paths_total` and `oos_paths_valid`
+   (`validation/metrics.py::run_cpcv_evaluation`, `validation/harness.py`), and the preflight
+   `validation_reports_research` line adds ` (OOS paths valid N/M)` after a `deployable=False` entry
+   with valid < total (`scripts/preflight_check.py::_sparse_oos_paths_note`). `valid < total` means
+   the entry's standalone CPCV Sharpe / MaxDD average only the paths where it traded.
+
+The reports on the Mac predate these keys, so the clause and the suffix appear only after
+`python -m scripts.refresh_validations --strategies paper_rules_family` (and, for the suffix, the
+other strategies) is re-run; until then they are absent, not wrong.
+
+**Open, operator decision (Phase B option 2, not implemented): a fail-closed minimum valid-path
+fraction.** `deployable=False` when `oos_paths_valid / oos_paths_total` is below a chosen X, a new
+threshold in `validation/thresholds.py`. The 17 of 46 reports above (28/45 for the HMM-gated
+paper-rules variants and `vrp_premium_selling`, 36/45 for the credit spreads, 6/45 for four
+EDGAR-PIT modules) currently get their standalone Sharpe, MaxDD and `deployable` from the paths
+where they traded. Option 2 would flip some currently passing standalone strategies, so it needs its
+own `refresh_validations` run and a fix-log entry per strategy; option 3 (leave as is) is not
+recommended. Only the counts are disclosed so far.
+
+**Not done:** why the point-in-time HMM reading exists on only 13% of days (macro store history?);
+extending it would give the replay real evidence for 2007-2022 and change the question.
