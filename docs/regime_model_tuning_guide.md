@@ -236,10 +236,20 @@ against "next-21-session SPY realized vol above its median" (base rate 0.5; a co
 | 64, 0.10 | 0.85% | 0.750 | 0.41 | 14.6% |
 
 0.03 was chosen over 0.10 because it changes the fitted dynamics less and saturation is already
-about 1%. Through production's `calibrated_regime` on the live DB (fit as of 2026-11-20) the
-reading went from P(bull) 6e-80 / risk-on 5e-8 to P(bull) 0.005, P(sideways) 0.75, P(bear) 0.25,
-risk-on **0.379**. That is below the veto (risk-off 0.62 < 0.80) and above the RECESSION
-agreement threshold.
+about 1%.
+
+**Live check after merge (#1313, daemon cycle of 2026-11-23 13:28 ET, data as of 2026-11-20).**
+The sidecar recorded T = 64 and floor 0.03. The reading went from P(bull) 1.6e-87 (risk-on 0.0) to
+P(bear) **0.985**, risk-on **0.0145**. That is no longer saturated, but the `hmm_regime` veto
+still fires (risk-off 0.985 > 0.80), and it should: SPY fell about 9% from 11-13 to 11-20
+(−3.6% on 11-20) and VIX rose from 19.3 to 35.9. The daemon's multi-init fit merged its two calm
+states into one "bull" tier, so there is no sideways state in this fit and the measure is calm
+vs. stress.
+
+A pre-merge scratch check had reported risk-on 0.379 (P(sideways) 0.75) for the same date. That
+check used a single-init 730-day fit with a distinct sideways state, not the daemon's fit, so it
+did not predict the live value. The lesson: the reading depends on which fit the window and
+`HMM_N_INITS` produce, so check a change like this through the daemon, not a scratch fit.
 
 **Honest limits.**
 
