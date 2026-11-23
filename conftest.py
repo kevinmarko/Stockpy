@@ -539,6 +539,26 @@ def _reset_network_source_caches_in_tests():
 
 
 @pytest.fixture(autouse=True)
+def _restore_process_global_caches_after_each_test() -> Any:
+    """Put the module-global caches in ``tests/_process_global_caches.py`` back
+    the way each test found them (control-api daemon, FinBERT pipeline, alert
+    dedup, economics-calendar cache, advisory/provider singletons, ...).
+
+    They live for the whole pytest worker, so a test that fills one (a
+    ``MagicMock`` daemon, a fake DB engine, a real model) hands it to every later
+    test on that worker. Snapshot at setup and restore at teardown, as
+    ``_restore_live_settings_fields_after_each_test`` does for ``settings``: a
+    wider-scoped fixture's state is kept, only the test's own change is undone.
+    Only modules already imported are touched. A new cache is classified by
+    ``tests/test_process_global_cache_isolation.py``."""
+    from tests._process_global_caches import restore, snapshot
+
+    snap = snapshot()
+    yield
+    restore(snap)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_runtime_flags_store_in_tests(monkeypatch, tmp_path_factory):
     """Point the runtime-flags store (and its sibling audit log) at a per-test
     temp file for every test.
