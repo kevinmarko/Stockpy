@@ -482,6 +482,12 @@ above was flat for 17 years. The vol-term input is computed from SPY (`realized_
 realized_vol_60d`), so it has full history. **The exact live configuration (all three inputs on)
 therefore has no measurable history before 2024-04.**
 
+> **Update 2026-11-23:** the credit input's series is now a setting, `HMM_CREDIT_SPREAD_SERIES`,
+> default `BAA10Y` (Moody's Baa − 10y, on FRED from 1986). With it the PIT replay reads on 92.5% of
+> 2007–2026 sessions instead of 10.8%, so the next `paper_rules_family` run covers 2008, 2020 and
+> 2022. The calibration cell records the series as `C`. Details and the coverage table:
+> `docs/regime_model_tuning_guide.md`, "Credit input with a long history".
+
 **Re-run with the two inputs that have history (inflation + vol-term on, credit spread off).**
 Operator's machine, main checkout at `442f48dec`, real FMP bars and FRED macro,
 `HMM_CREDIT_SPREAD_FEATURE_ENABLED=0` set in the shell for this run only (the runtime-flags store was

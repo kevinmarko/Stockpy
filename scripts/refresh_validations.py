@@ -3156,6 +3156,7 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
         DEFAULT_CALIBRATION_GRID,
         PitHmmConfig,
         build_pit_hmm_series,
+        credit_input_id,
         load_macro_from_store,
     )
 
@@ -3189,10 +3190,17 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
     # The flag's SHIPPED defaults (field defaults, not this machine's .env):
     # V1's fallback when no grid cell passes the calibration test. The
     # transition floor applies to every cell, so the replay runs at the
-    # shipped floor too (recorded as the cell's "F").
+    # shipped floor too (recorded as the cell's "F"), and on the shipped credit
+    # input (recorded as "C": the FRED series, or "none" when the feature is
+    # off).
     _fields = _Settings.model_fields
     shipped_floor = float(_fields["HMM_CALIBRATION_TRANSITION_FLOOR"].default)
-    config = PitHmmConfig.from_settings(transition_floor=shipped_floor)
+    config = PitHmmConfig.from_settings(
+        transition_floor=shipped_floor,
+        credit_spread_feature=bool(_fields["HMM_CREDIT_SPREAD_FEATURE_ENABLED"].default),
+        credit_spread_series=str(_fields["HMM_CREDIT_SPREAD_SERIES"].default),
+    )
+    shipped_credit = credit_input_id(config.credit_spread_feature, config.credit_spread_series)
     macro = load_macro_from_store(config)
     spy = closes["SPY"].dropna()
     shipped_cell = (float(_fields["HMM_CALIBRATION_TEMPERATURE"].default),
@@ -3276,7 +3284,8 @@ def _compute_paper_rules_family(closes: pd.DataFrame, *, cache: bool = True) -> 
             "authority_note": ("This variant's own harness run has one trial: its DSR is not "
                                "deflated and its deployable flag is NOT authoritative. Cite "
                                "paper_rules_family's PBO/DSR and selection_and_dsr below."),
-            "calibration_cell": ({"T": cell[0], "k": cell[1], "w": 0.5, "F": config.transition_floor}
+            "calibration_cell": ({"T": cell[0], "k": cell[1], "w": 0.5, "F": config.transition_floor,
+                                  "C": shipped_credit}
                                  if spec.regime == "calibrated" else None),
             "calibration_test": calibration_test if spec.regime == "calibrated" else None,
             "headline": {
