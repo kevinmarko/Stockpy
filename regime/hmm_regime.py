@@ -665,12 +665,23 @@ class HMMRegimeDetector:
         is ambiguous (fail closed: never a guessed ordering)."""
         return self.mean_risk_tiering()["labels"]
 
-    def filtered_posteriors(self, features_df: pd.DataFrame, temperature: float = 1.0) -> np.ndarray:
+    def filtered_posteriors(
+        self,
+        features_df: pd.DataFrame,
+        temperature: float = 1.0,
+        transition_floor: float = 0.0,
+    ) -> np.ndarray:
         """Forward-only (filtering) state posteriors for EVERY row, in log space.
 
         Row t is P(state_t | rows 0..t) under the fitted model, with each
         row's emission log-likelihood divided by ``temperature`` (T > 1
-        flattens over-confident posteriors; T == 1 is the plain filter). No
+        flattens over-confident posteriors; T == 1 is the plain filter).
+        ``transition_floor`` (eps in [0, 0.5]) mixes the fitted transition
+        matrix with a uniform one, A' = (1 - eps) * A + eps / n_states, on a
+        local copy (``model.transmat_`` is never changed). Rows of A' still
+        sum to 1 and every exit gets at least eps / n_states, so a
+        near-absorbing fitted state can no longer pin the filter once the
+        evidence turns; eps == 0 is the fitted matrix, bit-identical. No
         backward pass, so row t never depends on any row after t -- unlike
         hmmlearn's ``predict_proba``, whose interior rows are SMOOTHED
         (forward-backward). Its LAST row equals this filter's last row at
@@ -697,6 +708,9 @@ class HMMRegimeDetector:
         temperature = float(temperature)
         if not math.isfinite(temperature) or temperature <= 0.0:
             raise ValueError("HMMRegimeDetector.filtered_posteriors: temperature must be finite and > 0.")
+        transition_floor = float(transition_floor)
+        if not math.isfinite(transition_floor) or not 0.0 <= transition_floor <= 0.5:
+            raise ValueError("HMMRegimeDetector.filtered_posteriors: transition_floor must be in [0, 0.5].")
 
         from scipy.special import logsumexp
 
@@ -705,7 +719,10 @@ class HMMRegimeDetector:
         log_lik = np.asarray(self.model._compute_log_likelihood(X_scaled), dtype=float) / temperature
         with np.errstate(divide="ignore"):
             log_start = np.log(np.asarray(self.model.startprob_, dtype=float))
-            log_trans = np.log(np.asarray(self.model.transmat_, dtype=float))
+            trans = np.array(self.model.transmat_, dtype=float)  # a copy: never mutate the fit
+            if transition_floor > 0.0:
+                trans = (1.0 - transition_floor) * trans + transition_floor / trans.shape[1]
+            log_trans = np.log(trans)
 
         n_rows = log_lik.shape[0]
         log_post = np.empty_like(log_lik)
@@ -743,11 +760,13 @@ class HMMRegimeDetector:
         temperature: float = 1.0,
         smoothing_sessions: int = 1,
         sideways_weight: float = 0.5,
+        transition_floor: float = 0.0,
     ) -> Dict[str, Any]:
         """Calibrated regime measure at the LAST row of ``features_df``.
 
         Mean-labelled states (identify_states_by_mean_risk), tempered
-        filtered posteriors (filtered_posteriors), averaged over the last
+        filtered posteriors (filtered_posteriors, with ``transition_floor``
+        mixed into the transition matrix), averaged over the last
         ``smoothing_sessions`` rows (all dated <= ``as_of``), then
             risk_score = clip(sideways_weight * P(sideways) + P(bear), 0, 1)
             calibrated_risk_on_probability = 1 - risk_score
@@ -787,8 +806,13 @@ class HMMRegimeDetector:
                         for v in raw_means[:, names.index(col)]
                     ]
 
+        eps = float(transition_floor)
+        if not math.isfinite(eps) or not 0.0 <= eps <= 0.5:
+            raise ValueError("HMMRegimeDetector.calibrated_regime: transition_floor must be in [0, 0.5].")
+
         result: Dict[str, Any] = {
             "temperature": float(temperature),
+            "transition_floor": eps,
             "smoothing_sessions": k,
             "sideways_weight": w,
             "fit_id": self.fit_id(),
@@ -822,7 +846,9 @@ class HMMRegimeDetector:
             result["reason"] = f"state labels ambiguous: {tiering['ambiguity_reason']}"
             return result
 
-        posteriors = np.asarray(self.filtered_posteriors(features_df, temperature=temperature), dtype=float)
+        posteriors = np.asarray(self.filtered_posteriors(
+            features_df, temperature=temperature, transition_floor=eps,
+        ), dtype=float)
         window = posteriors[-k:]  # the last k rows, all dated <= as_of
         if not np.isfinite(window).all():
             raise ValueError("HMMRegimeDetector.calibrated_regime: non-finite filtered posteriors.")

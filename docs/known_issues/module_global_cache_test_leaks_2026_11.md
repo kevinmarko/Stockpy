@@ -10,8 +10,9 @@ Of the 109 module-global caches found, 6 leaked, 5 were reset alongside one that
 
 **Follow-up (2026-11-23, same day).** A second, independent audit found two more leaks the
 first one had marked benign, the MCP server's read-only DB engine and the FinBERT pipeline
-(see [Follow-up](#follow-up-two-more-leaks-and-a-general-guard)), and added a general
-guard. A root fixture now snapshots and restores 11 caches no other fixture resets, and an AST inventory fails
+and added a general guard (#1312;
+[`module_global_cache_registry_followup_2026_11.md`](module_global_cache_registry_followup_2026_11.md),
+summarized [below](#follow-up-two-more-leaks-and-a-general-guard)). A root fixture now snapshots and restores 11 caches no other fixture resets, and an AST inventory fails
 `make ci` when a new module-global cache is in neither its reset list nor its
 reasoned-benign list.
 
@@ -248,37 +249,24 @@ listed as `_CONFTEST` (already reset) in the new table.
 
 ## Follow-up: two more leaks and a general guard
 
-A second audit, run independently of the first, re-checked the caches the first had marked
-benign with probe pairs on main `d4b0d791`: run a suspect test then a probe test in one
-process, and the probe alone as the control (`pytest -p no:randomly -o addopts=`).
+A second, independent audit (#1312) re-checked the caches this one had marked benign with
+probe pairs: a suspect test then a probe test in one process, and the probe alone as the
+control. Re-run on main `d4b0d791` (`pytest -p no:randomly -o addopts=`):
 
 | Cache | Suspect test | Probe after suspect | Probe alone | Verdict |
 |---|---|---|---|---|
-| `investyo_mcp_server._readonly_engine` (`lru_cache` keyed by DB URL) | `tests/test_investyo_mcp_server.py::TestDbQueryPostgresBranch` | `_FakeSQLAlchemyEngine` for `postgresql://u:p@host/db3` | a real `OptionEngine` | **leak**, class (a): a later test asking for that URL gets the fake |
-| `signals.news_catalyst._FINBERT_PIPELINE` / `_FINBERT_LOAD_ATTEMPTED` | `tests/test_sentiment_sources.py::TestEdgarFullTextSearch` (93.5 s) | `('TextClassificationPipeline', True)` | `('NoneType', False)` | **leak**: those tests patched `score_headlines` but not the pipeline getter `EdgarSource.fetch` calls first, so they loaded the real model, and every later FinBERT test on the worker saw a loaded model |
+| `investyo_mcp_server._readonly_engine` (`lru_cache` keyed by DB URL) | `tests/test_investyo_mcp_server.py::TestDbQueryPostgresBranch` | `_FakeSQLAlchemyEngine` for `postgresql://u:p@host/db3` (for `db1` the probe gets a real engine: the test caches only `db3`) | a real `OptionEngine` | **leak**, class (a) |
+| `signals.news_catalyst._FINBERT_PIPELINE` / `_FINBERT_LOAD_ATTEMPTED` | `tests/test_sentiment_sources.py::TestEdgarFullTextSearch` (93.5 s) | `('TextClassificationPipeline', True)` | `('NoneType', False)` | **leak**: the tests patched `score_headlines` but not the pipeline getter `EdgarSource.fetch` calls first, so they loaded the real model |
 | `data.market_data._default_provider` | `tests/test_advisory_benchmark_and_core_input_parity.py` | `CompositeProvider` | `None` | persists; no changed result shown (see [Not proven](#not-proven-and-latent)) |
 
-Why the first audit missed them: its runtime probe looked for a `MagicMock` left in a
-global and for values that changed. `_FakeSQLAlchemyEngine` is a hand-written fake class, not
-a `MagicMock`, and lives inside an `lru_cache` rather than a plain global. The FinBERT
-pipeline is a real object, so it read as "loaded model (no test data)". Both only show up when the
-later test's *result* is compared.
+Why this audit missed them: its runtime probe looked for a `MagicMock` left in a global.
+`_FakeSQLAlchemyEngine` is a hand-written fake inside an `lru_cache`, and the FinBERT pipeline
+is a real object, so both read as harmless. They only show up when a later test's *result*
+is compared.
 
-Fixes (test-only):
-
-- `tests/test_sentiment_sources.py`: the two EDGAR full-text tests now also patch
-  `signals.news_catalyst._get_finbert_pipeline` to return `None`, so they no longer load
-  the real model (the 93 s drops to well under a second).
-- `conftest.py::_restore_process_global_caches_after_each_test` restores the `RESETTABLE`
-  caches in `tests/_process_global_caches.py`: the two leaks above, the market-data
-  provider singletons and serve counts, the attention and sentiment source singletons,
-  the advisory macro fallback and the sector map.
-- `tests/test_process_global_cache_isolation.py`: per-cache restore tests, a leak-then-clean
-  pair that fills the caches through the real code paths, and the AST inventory guard.
-
-Mutation-checked: with the fixture not wired in, the pair's second test fails; with
-`engine.portfolio_exposure:_SECTOR_MAP_LOADED` removed from the table, the inventory test
-fails naming it as a new, unclassified cache.
+The fix, the 11-entry `RESETTABLE` table, the root fixture
+`_restore_process_global_caches_after_each_test` and the AST inventory guard are described in
+[`module_global_cache_registry_followup_2026_11.md`](module_global_cache_registry_followup_2026_11.md).
 
 ## Sweep results
 
@@ -354,7 +342,7 @@ plugin never saw it differ after a test's teardown.
 | `data.market_data` | `_default_options_provider` | global (`get_options_provider`) | Benign: never seen filled by a test. Also restored after each test (follow-up guard) |
 | `data.market_data` | `_default_provider` | global (`get_provider`) | Not proven: a real `CompositeProvider`; its quote/bars/fundamentals caches were empty after every test that built it (TTL-bound). Restored anyway (follow-up) |
 | `data.market_data` | `_fmp_bars_adjustment_warned` | global (`_warn_once_if_fmp_bars_adjustment_mismatched`) | Benign: warn-once flag; its test resets it |
-| `data.paper_account_store` | `_OPTION_CHAIN_CACHE` | memo (`_fetch_option_chain`) | Already reset (`_stub_paper_marking_network_in_tests`) |
+| `data.paper_account_store` | `_OPTION_CHAIN_CACHE` | memo (`_fetch_option_chain`) | Already reset (`_stub_paper_marking_network_in_tests`). Also restored after each test (follow-up guard) |
 | `data.rag_index` | `_faiss_threads_capped` | global (`_cap_faiss_threads`) | Benign: one-time thread cap |
 | `data.robinhood_login` | `_active_job` | global (`start_login`) | Benign: login job state; not left changed by any test in the sweep |
 | `data.robinhood_login` | `_jobs` | memo (`_launch`) | Benign: finished login jobs, keyed by a fresh `rhlogin-<uuid>` id per attempt (memory only) |
@@ -376,7 +364,7 @@ plugin never saw it differ after a test's teardown.
 | `engine.advisory` | `_FORECASTING_ENGINE` | global (`_get_forecasting_engine`) | **Leaked, fixed.** Bound to the first test's tracker DB; later `evaluate()` calls wrote into it (§1) |
 | `engine.advisory` | `_GARCH_ESTIMATOR` | global (`_get_garch_estimator`) | **Reset with it** (stateless) |
 | `engine.advisory` | `_HISTORICAL_STORE` | global (`_get_historical_store`) | **Reset with it** (same lifecycle; DB-bound; built by the e2e module fixture) |
-| `engine.advisory` | `_MACRO_FALLBACK_CACHE` | global (`_reset_macro_fallback_cache`) | Already stubbed (`_stub_advisory_macro_resolver_in_tests`). Also restored after each test (follow-up guard) |
+| `engine.advisory` | `_MACRO_FALLBACK_CACHE` | global (`_reset_macro_fallback_cache`) | Already stubbed (`_stub_advisory_macro_resolver_in_tests`) |
 | `engine.advisory` | `_PROCESSING_ENGINE` | global (`_get_processing_engine`) | **Reset with it** (copies rate settings at build: latent) |
 | `engine.advisory` | `_STRATEGY_ENGINE` | global (`_get_strategy_engine`) | **Reset with it** (same lifecycle; DB-bound; built by the e2e module fixture) |
 | `engine.advisory` | `_TRANSACTIONS_STORE` | global (`_get_transactions_store`) | **Reset with it** (same lifecycle; DB-bound; built by the e2e module fixture) |

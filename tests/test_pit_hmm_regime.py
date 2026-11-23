@@ -169,6 +169,38 @@ class TestRefitCadence:
         else:
             assert got == cal["calibrated_risk_on_probability"]
 
+    def test_calibrated_cells_use_the_config_transition_floor(self):
+        """The replay's calibrated reading equals production's
+        calibrated_regime at the config's floor -- and the floor changes it."""
+        spy, macro = _data()
+        cfg = _config(transition_floor=0.05)
+        f = _build(spy, macro, config=cfg)
+        first = f.index[f["status"] == "ok"][0]
+        feats = self._window_features(spy, macro, cfg, first)
+        det = HMMRegimeDetector(n_states=3, retrain_freq_days=7, covariance_type="diag",
+                                n_iter=cfg.n_iter, tol=cfg.tol, n_inits=1)
+        det.fit(feats)
+        kw = dict(temperature=5.0, smoothing_sessions=2, sideways_weight=0.5)
+        floored = det.calibrated_regime(feats, transition_floor=0.05, **kw)
+        got = f.loc[first, pit.cal_column(5.0, 2, "risk_on")]
+        if floored["calibrated_risk_on_probability"] is None:
+            assert np.isnan(got)
+        else:
+            assert got == floored["calibrated_risk_on_probability"]
+
+    def test_filter_memo_is_keyed_by_temperature_and_floor(self):
+        spy, macro = _data()
+        cfg = _config()
+        feats = self._window_features(spy, macro, cfg, spy.index[200])
+        det = HMMRegimeDetector(n_states=3, n_iter=cfg.n_iter, tol=cfg.tol, n_inits=1)
+        det.fit(feats)
+        orig = type(det).filtered_posteriors.__get__(det)
+        memo = pit._FilterMemo(det)
+        for t_, f_ in ((5.0, 0.0), (5.0, 0.2), (1.0, 0.2)):
+            assert np.array_equal(det.filtered_posteriors(feats, t_, transition_floor=f_),
+                                  orig(feats, temperature=t_, transition_floor=f_))
+        assert len(memo._cache) == 3
+
     @staticmethod
     def _window_features(spy, macro, cfg, t):
         win = spy[(spy.index >= t - pd.Timedelta(days=cfg.window_calendar_days)) & (spy.index <= t)]
@@ -253,6 +285,8 @@ class TestCache:
                           start=None, end=None),
             pit.cache_key(spy, macro, config=_config(warm_start_refits=True), cells=CELLS, sideways_weight=0.5,
                           start=None, end=None),
+            pit.cache_key(spy, macro, config=_config(transition_floor=0.03), cells=CELLS, sideways_weight=0.5,
+                          start=None, end=None),
             pit.cache_key(spy, macro, config=cfg, cells=((1.0, 1),), sideways_weight=0.5, start=None, end=None),
             pit.cache_key(spy, macro, config=cfg, cells=CELLS, sideways_weight=0.4, start=None, end=None),
             pit.cache_key(spy * 1.0001, macro, config=cfg, cells=CELLS, sideways_weight=0.5, start=None, end=None),
@@ -285,8 +319,10 @@ class TestCache:
         assert cfg.retrain_freq_days == settings.HMM_RETRAIN_FREQ_DAYS
         assert cfg.window_calendar_days == settings.BARS_BACKFILL_DAYS
         assert cfg.n_inits == settings.HMM_N_INITS
+        assert cfg.transition_floor == settings.HMM_CALIBRATION_TRANSITION_FLOOR
         with patch.object(settings, "HMM_RETRAIN_FREQ_DAYS", 3):
             assert pit.PitHmmConfig.from_settings().retrain_freq_days == 3
+        assert pit.PitHmmConfig.from_settings(transition_floor=0.0).transition_floor == 0.0
 
     def test_round_trip_and_atomic_files(self, tmp_path):
         spy, macro = _data(n=200)

@@ -565,18 +565,16 @@ def _reset_network_source_caches_in_tests():
 
 @pytest.fixture(autouse=True)
 def _restore_process_global_caches_after_each_test() -> Any:
-    """Put back every module-global cache listed in
-    ``tests/_process_global_caches.py::RESETTABLE`` after each test: the
-    MCP server's read-only DB engine (``lru_cache``), the FinBERT pipeline,
-    the market-data provider singletons and serve counts, the attention and
-    sentiment source singletons, the advisory macro fallback and the sector
-    map. None of these is reset by the fixtures above; two were shown to
-    change a later test's result
-    (docs/known_issues/module_global_cache_test_leaks_2026_11.md).
+    """Put the module-global caches in ``tests/_process_global_caches.py`` back
+    the way each test found them (control-api daemon, FinBERT pipeline, alert
+    dedup, economics-calendar cache, advisory/provider singletons, ...).
 
-    It snapshots at setup and restores at teardown rather than clearing, so
-    a value a module- or session-scoped fixture put there survives. A new
-    cache that is in neither ``RESETTABLE`` nor ``CLASSIFIED_BENIGN`` fails
+    They live for the whole pytest worker, so a test that fills one (a
+    ``MagicMock`` daemon, a fake DB engine, a real model) hands it to every later
+    test on that worker. Snapshot at setup and restore at teardown, as
+    ``_restore_live_settings_fields_after_each_test`` does for ``settings``: a
+    wider-scoped fixture's state is kept, only the test's own change is undone.
+    Only modules already imported are touched. A new cache is classified by
     ``tests/test_process_global_cache_isolation.py``."""
     from tests._process_global_caches import restore, snapshot
 

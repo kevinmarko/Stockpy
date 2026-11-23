@@ -2717,13 +2717,26 @@ const TUNABLE_DEFS: MockTunableDef[] = [
     group: "Regime Model",
     key: "HMM_CALIBRATION_TEMPERATURE",
     type: "number",
-    value: 1.0,
-    default: 1.0,
+    value: 64.0,
+    default: 64.0,
     min: 1,
-    max: 50,
-    step: 0.5,
+    max: 128,
+    step: 1,
     description:
-      "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission log-likelihood is divided by T before the forward pass, softening saturated posteriors. 1.0 = no tempering. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+      "Temperature T (>= 1.0) for the calibrated HMM measure: each row's emission log-likelihood is divided by T before the forward pass. Default 64 (2026-11-23) undoes the evidence inflation of the persistent level features; 1.0 = no tempering. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
+  },
+  // 2026-11-23: transition floor, served by the live "Regime Model" group.
+  {
+    group: "Regime Model",
+    key: "HMM_CALIBRATION_TRANSITION_FLOOR",
+    type: "number",
+    value: 0.03,
+    default: 0.03,
+    min: 0,
+    max: 0.5,
+    step: 0.01,
+    description:
+      "Floor eps (0..0.5) mixed into the HMM transition matrix for the calibrated measure: (1 - eps) * A + eps / n_states, so no regime is absorbing. 0 = the fitted matrix. Used only when HMM_REGIME_CALIBRATION_ENABLED is True.",
   },
   {
     group: "Regime Model",

@@ -10,14 +10,13 @@ restores them after every test. Three guards here:
    helper really undoes a change to each registered cache.
 2. ``TestAutouseFixtureIsWired`` - a test that fills the caches through the real
    production code paths, then the next test on the same worker sees them clean.
-   (The caches #1310's own fixtures reset are pinned by
-   ``tests/test_module_global_cache_isolation.py``.)
    This is what fails if the conftest fixture is removed or stops running.
 3. ``test_every_module_global_cache_is_classified`` - an AST inventory of production
    code. A new module-global cache must be added to ``RESETTABLE`` or given a reason in
    ``CLASSIFIED_BENIGN``, so a new leak cannot arrive unreviewed.
 
-Evidence and the leaks found: ``docs/known_issues/module_global_cache_test_leaks_2026_11.md``.
+Evidence: ``docs/known_issues/module_global_cache_registry_followup_2026_11.md``; the six caches
+PR #1310 reset are pinned by ``tests/test_module_global_cache_isolation.py``.
 """
 
 from __future__ import annotations
@@ -104,7 +103,7 @@ def test_a_module_imported_during_the_test_goes_back_to_its_pristine_value(monke
     monkeypatch.setattr(market_data, "_default_provider", None)
     snap = snapshot()
     snap.pop("data.market_data:_default_provider")  # as if the module had not been imported at setup
-    market_data._default_provider = MagicMock()
+    market_data._default_provider = MagicMock(name="provider-built-by-a-test")
     assert "data.market_data:_default_provider" in restore(snap)
     assert market_data._default_provider is None
 
@@ -141,13 +140,14 @@ class TestAutouseFixtureIsWired:
     """Run in definition order on one worker (module-level xdist_group)."""
 
     def test_a_leaves_caches_filled_through_the_real_code_paths(self, monkeypatch):
+        import data.attention_sources as attention_sources
         import data.market_data as market_data
         import db_config
+        import engine.portfolio_exposure as portfolio_exposure
         import investyo_mcp_server as srv
         import signals.news_catalyst as news_catalyst
 
-        # investyo_mcp_server: an lru_cache holding a fake engine keyed by db_url
-        # (what tests/test_investyo_mcp_server.py::TestDbQueryPostgresBranch left behind).
+        # investyo_mcp_server: an lru_cache holding a fake engine keyed by db_url.
         monkeypatch.setattr(db_config, "create_readonly_db_engine", lambda url: _Marker())
         srv._readonly_engine("guard://postgres/url")
         # signals.news_catalyst: the one-time FinBERT load, with the loader replaced by a fake.
@@ -158,13 +158,19 @@ class TestAutouseFixtureIsWired:
         monkeypatch.setattr(news_catalyst, "_FINBERT_PIPELINE", None)
         monkeypatch.setattr(news_catalyst, "_FINBERT_LOAD_ATTEMPTED", False)
         news_catalyst._get_finbert_pipeline()
-        # data.market_data: the provider singleton built under this test's settings.
+        # data.market_data / data.attention_sources: singletons built under this test's settings.
         market_data.get_provider()
+        attention_sources.get_attention_source()
+        # engine.portfolio_exposure: a sector map cached regardless of the csv_path asked for.
+        portfolio_exposure._load_sector_map()
 
         assert _dirty_names() >= {
             "investyo_mcp_server:_readonly_engine",
             "signals.news_catalyst:_FINBERT_PIPELINE",
+            "signals.news_catalyst:_FINBERT_LOAD_ATTEMPTED",
             "data.market_data:_default_provider",
+            "data.attention_sources:_default_source",
+            "engine.portfolio_exposure:_SECTOR_MAP_LOADED",
         }, "the leaking test did not fill the caches it is meant to fill"
         _PAIR_RAN["leaker"] = True
 
@@ -173,9 +179,9 @@ class TestAutouseFixtureIsWired:
             # Run on its own (e.g. -k test_b): nothing was leaked, so only check the state.
             assert _dirty_names() == set()
             return
-        import investyo_mcp_server as srv
+        import data.market_data as market_data
 
-        assert srv._readonly_engine.cache_info().currsize == 0
+        assert market_data._default_provider is None
         assert _dirty_names() == set()
 
 

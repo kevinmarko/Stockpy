@@ -637,6 +637,7 @@ class MacroEngine:
                     "calibrated_bear_probability": None,
                     "regime_state_label": None,
                     "temperature": _s.HMM_CALIBRATION_TEMPERATURE,
+                    "transition_floor": _s.HMM_CALIBRATION_TRANSITION_FLOOR,
                     "smoothing_sessions": _s.HMM_CALIBRATION_SMOOTHING_SESSIONS,
                     "sideways_weight": _s.HMM_SIDEWAYS_RISK_WEIGHT,
                     "fit_id": detector.fit_id(),
@@ -648,6 +649,7 @@ class MacroEngine:
                     temperature=_s.HMM_CALIBRATION_TEMPERATURE,
                     smoothing_sessions=_s.HMM_CALIBRATION_SMOOTHING_SESSIONS,
                     sideways_weight=_s.HMM_SIDEWAYS_RISK_WEIGHT,
+                    transition_floor=_s.HMM_CALIBRATION_TRANSITION_FLOOR,
                 )
                 calibration["error"] = None
         except Exception as exc:  # noqa: BLE001 -- fail closed, never crash the cycle
@@ -663,6 +665,7 @@ class MacroEngine:
                 "calibrated_bear_probability": None,
                 "regime_state_label": None,
                 "temperature": _s.HMM_CALIBRATION_TEMPERATURE,
+                "transition_floor": _s.HMM_CALIBRATION_TRANSITION_FLOOR,
                 "smoothing_sessions": _s.HMM_CALIBRATION_SMOOTHING_SESSIONS,
                 "sideways_weight": _s.HMM_SIDEWAYS_RISK_WEIGHT,
                 "fit_id": None,
