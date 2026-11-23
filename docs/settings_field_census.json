@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "bd681aedb3dc6b01645480aed23124937afbfcb3",
+    "git_commit": "4a4306ceddb78643f7805ab8001d3e4c710e1e92",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3041,7 +3041,7 @@
     }
   ],
   "read_forms": {
-    "files_scanned": 412,
+    "files_scanned": 413,
     "files_unparseable_count": 0,
     "files_unparseable": [],
     "distinct_settings_aliases_found": [
@@ -3073,10 +3073,10 @@
     ],
     "distinct_settings_alias_count": 25,
     "form_a_attribute": {
-      "total_reads": 840,
+      "total_reads": 841,
       "distinct_fields": 268,
       "counts": {
-        "OUTPUT_DIR": 127,
+        "OUTPUT_DIR": 128,
         "LOCAL_DATA_ROOT": 32,
         "SIGNAL_WEIGHTS": 22,
         "DISABLED_SIGNAL_MODULES": 18,

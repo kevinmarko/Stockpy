@@ -763,6 +763,19 @@ PARTIAL_BAR_ATTR = "partial_last_bar_date"
 # old-scale/new-scale splice PR #1185 removed. ``_write_bars`` refuses it.
 SUBSTITUTED_BARS_ATTR = "stale_primary_substitute"
 
+#: Completed NYSE sessions the primary bars vendor's last bar may lag before
+#: ``HistoricalStore`` raises an operator alert (once per symbol per ET day,
+#: ``observability/daily_alert_guard.py``). Substitution itself starts at > 2
+#: sessions; this escalates a frame that has stayed frozen for about a week
+#: (ET's FMP bars froze at 2026-11-11 and were substituted every cycle with
+#: no escalation). Measured from the vendor's own last bar, so the count
+#: survives daemon restarts. Observability only: what is served or stored is
+#: unchanged.
+_FROZEN_PRIMARY_ALERT_SESSIONS = 5
+# (symbol, ET date) pairs already logged at WARNING in this process.
+_FROZEN_WARNED: set = set()
+_FROZEN_WARNED_LOCK = threading.Lock()
+
 # ``DataFrame.attrs`` key a bars provider sets to name the backend that actually
 # served the frame (``data/market_data.py`` sets ``FMPProvider.SOURCE`` /
 # ``YFinanceProvider.SOURCE``). Stored as ``price_bars.source``.
@@ -1715,6 +1728,15 @@ class HistoricalStore:
             )
             return typed
 
+        if self._readonly:
+            # A database-level read-only engine can never persist the row;
+            # trying only logged a "readonly database" WARNING per call.
+            logger.debug(
+                "HistoricalStore.get_fundamentals(%s): read-only store; not "
+                "caching the live fetch.", symbol,
+            )
+            return typed
+
         try:
             # ``raw`` is passed so a per-symbol ``_source`` key (embedded by a
             # fallback-capable provider) wins over the provider object's own
@@ -1841,6 +1863,14 @@ class HistoricalStore:
             return {}
 
         # ── Step 3: upsert into DB (same write path get_fundamentals() uses) ──
+        if self._readonly:
+            # Read-only engine (API processes): the write-back could only fail
+            # with "attempt to write a readonly database". Serve, don't cache.
+            logger.debug(
+                "HistoricalStore.get_fundamentals_raw(%s): read-only store; not "
+                "caching the live fetch.", symbol,
+            )
+            return raw
         try:
             typed = _raw_to_typed_fundamentals(raw)
             # See get_fundamentals() above: the per-symbol ``_source`` key in
@@ -4542,6 +4572,7 @@ class HistoricalStore:
             "for this call only, NOT writing it to price_bars.",
             symbol, info,
         )
+        self._alert_if_primary_frozen(symbol, info, now_et)
         if int(fetch_days) >= int(lookback_days):
             frame = raw_df
         else:
@@ -4560,6 +4591,55 @@ class HistoricalStore:
             frame, symbol, now_et, behind=True,
             reason="the substituted bars frame is also missing completed session(s)",
         )
+
+    def _alert_if_primary_frozen(self, symbol: str, info: Any, now_et: datetime) -> Optional[int]:
+        """Count the completed NYSE sessions since the primary vendor's last
+        bar (``info["primary_last_bar_date"]``) and, at
+        ``_FROZEN_PRIMARY_ALERT_SESSIONS`` or more, alert the operator at most
+        once per symbol per ET day. Returns the count (None if unknown).
+        Observability only; never raises (CONSTRAINT #6)."""
+        try:
+            primary_last = info.get("primary_last_bar_date") if isinstance(info, dict) else None
+            if not primary_last:
+                return None
+            frozen_sessions = _completed_sessions_after(pd.Timestamp(primary_last), now_et)
+            if frozen_sessions < _FROZEN_PRIMARY_ALERT_SESSIONS:
+                return frozen_sessions
+            source = info.get("primary_source") or "primary vendor"
+            from observability.daily_alert_guard import send_once_per_day
+
+            # ONE key for the whole universe: a vendor-wide freeze must not
+            # send one alert per symbol. The first frozen symbol of the day
+            # is named; the rest log a WARNING once per symbol per day here.
+            claimed = send_once_per_day(
+                "frozen_primary_bars",
+                "WARNING",
+                f"{symbol}: {source} daily bars frozen at {primary_last} for "
+                f"{frozen_sessions} completed sessions. Cycles serve a substitute "
+                f"frame ({info.get('served_last_bar_date')}) that is never stored, so "
+                "price_bars stays stale until the vendor catches up. Other frozen "
+                "symbols are in the daemon log (one WARNING each per day).",
+                extra={"symbol": symbol, "primary_last_bar_date": str(primary_last),
+                       "frozen_sessions": frozen_sessions},
+                now=now_et,
+            )
+            # WARNING only when today's alert is dispatched (once per symbol
+            # per ET day); every other cycle repeats it at INFO, so this adds
+            # no per-cycle WARNING noise.
+            day_key = (symbol, now_et.date().isoformat())
+            with _FROZEN_WARNED_LOCK:
+                first_today = day_key not in _FROZEN_WARNED
+                _FROZEN_WARNED.add(day_key)
+            logger.log(
+                logging.WARNING if (claimed or first_today) else logging.INFO,
+                "HistoricalStore: %s's %s bars have been frozen at %s for %d completed "
+                "session(s); every cycle re-fetches and serves a substitute without "
+                "advancing price_bars.", symbol, source, primary_last, frozen_sessions,
+            )
+            return frozen_sessions
+        except Exception as exc:  # noqa: BLE001 - observability must never break a read
+            logger.debug("_alert_if_primary_frozen(%s) failed: %s", symbol, exc)
+            return None
 
     def _mark_if_behind(
         self,

@@ -873,7 +873,9 @@ class TestTimerLoopRaceOrdering:
             # harmless spurious pass before parking again on the NEW value.
             saw_second_wait = _poll_until(lambda: len(observed_timeouts) >= 2, timeout=3.0)
             assert saw_second_wait, "timer loop never reached its second wait() call"
-            assert observed_timeouts[1] == 300, (
+            # pytest.approx: waits are measured from the timer's last tick
+            # (_next_interval_wait), so a few ms have already elapsed.
+            assert observed_timeouts[1] == pytest.approx(300, abs=1), (
                 f"expected the loop's second wait() to use the NEW interval "
                 f"(300), got {observed_timeouts[1]} -- it read a stale "
                 f"value, proving clear() ran AFTER the interval read "

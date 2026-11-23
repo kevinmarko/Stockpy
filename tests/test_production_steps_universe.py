@@ -441,3 +441,30 @@ class TestDaemonUniverseMatchesDocumentedRules:
         ctx = _run_step(_make_ctx(), held=held, tmp_path=tmp_path, monkeypatch=monkeypatch, **inputs)
 
         assert ctx.symbols == expected
+
+
+class TestStaleDiscoveryAlertFromTheCycle:
+    """The universe builder only REPORTS stale discovery candidates
+    (``UniverseBuild.stale_discovery_alert``); AsyncDataFetchStep sends the
+    once-per-day alert after its synthetic decision, so a synthetic cycle
+    (and every non-cycle caller of the builder) pushes nothing."""
+
+    @pytest.mark.parametrize("synthetic, expected", [(False, 1), (True, 0)])
+    def test_alert_only_on_a_real_cycle(self, tmp_path, monkeypatch, synthetic, expected):
+        import observability.daily_alert_guard as dag
+        import pipeline.production_steps as ps
+
+        sent: list = []
+        monkeypatch.setattr(
+            dag, "send_once_per_day",
+            lambda key, level, message, **kw: sent.append((key, level, message)) or True,
+        )
+        monkeypatch.setattr(
+            "pipeline.advisory_inputs._warn_if_discovery_stale", lambda generated_at: "STALE MSG",
+        )
+        monkeypatch.setattr(ps, "is_cycle_synthetic", lambda ctx: synthetic)
+        ctx = _run_step(
+            _make_ctx(), discovered_candidates=["DISC"], tmp_path=tmp_path, monkeypatch=monkeypatch,
+        )
+        assert "DISC" in ctx.symbols  # stale candidates still merged
+        assert sent == [("discovery_candidates_stale", "WARNING", "STALE MSG")] * expected
