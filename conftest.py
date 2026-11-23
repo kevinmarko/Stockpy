@@ -450,10 +450,23 @@ def _isolate_daemon_control_api_in_tests(monkeypatch):
     non-dry run, so a test reaching it unpatched would ``POST /run`` a real cycle.
     Port 1 is never served locally, so the probe fails fast and the code takes
     its documented fallback. A test that needs a specific port sets its own.
+
+    Each test also starts with no daemon attached to the in-process Control API
+    (``api.control_api._daemon``). ``desktop.orchestrator_daemon.run_forever``
+    attaches one with ``set_daemon`` and its tests pass a ``MagicMock``, which
+    otherwise stayed for every later test on the worker: ``GET /health`` then
+    reported ``daemon_alive: True`` with no daemon
+    (docs/known_issues/module_global_cache_test_leaks_2026_11.md). Only touched
+    when the module is already imported.
     """
+    import sys
+
     from settings import settings as _settings
 
     monkeypatch.setattr(_settings, "ORCHESTRATOR_API_PORT", 1)
+    _control_api = sys.modules.get("api.control_api")
+    if _control_api is not None:
+        monkeypatch.setattr(_control_api, "_daemon", None)
 
 
 # Features that ship ON by default (operator, 2026-11-21) but change which paper
@@ -515,12 +528,20 @@ def _isolate_forecast_model_cache_in_tests(monkeypatch, tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _reset_network_source_caches_in_tests():
-    """Clear the process-wide fetch caches and 429 cooldowns that one test
-    could otherwise leave for the next: the Wikimedia per-day series cache
-    and cooldown (``data.attention_sources``), the Yahoo RSS throttle and
-    cooldown (``data.sentiment_sources``) and NewsCatalyst's earnings-rows
-    TTL cache (``signals.news_catalyst``). Only modules already imported are
-    touched, so this adds no import cost to tests that never use them."""
+    """Clear the process-wide caches and 429 cooldowns that one test could
+    otherwise leave for the next: the Wikimedia per-day series cache and
+    cooldown (``data.attention_sources``), the Yahoo RSS throttle and
+    cooldown (``data.sentiment_sources``), NewsCatalyst's earnings-rows TTL
+    cache (``signals.news_catalyst``), the economics-calendar cache
+    (``data.fmp_feeds_market``), the stale-quote fallback price cache
+    (``pilots.price_provider``), the frozen-quote detector's state, which is
+    loaded once from the report under the ``OUTPUT_DIR`` of the test that
+    first used it (``data.frozen_quote_detector``), and the alert dedup table
+    (``observability.alerts``). Each of the last four was shown to change a
+    later test's result
+    (docs/known_issues/module_global_cache_test_leaks_2026_11.md). Only
+    modules already imported are touched, so this adds no import cost to
+    tests that never use them."""
     import sys
 
     def _reset():
@@ -528,6 +549,10 @@ def _reset_network_source_caches_in_tests():
             ("data.attention_sources", "reset_attention_caches"),
             ("data.sentiment_sources", "reset_yahoo_rss_limiter"),
             ("signals.news_catalyst", "reset_earnings_rows_cache"),
+            ("data.fmp_feeds_market", "reset_econ_calendar_cache"),
+            ("pilots.price_provider", "_reset_stale_quote_fallback_cache"),
+            ("data.frozen_quote_detector", "reset_for_tests"),
+            ("observability.alerts", "reset_dedup_state"),
         ):
             fn = getattr(sys.modules.get(mod_name), fn_name, None)
             if callable(fn):
@@ -1415,6 +1440,46 @@ def _stub_advisory_macro_resolver_in_tests(request: pytest.FixtureRequest, monke
             nominal_10y=4.5, vix_value=18.0, sahm_rule_indicator=0.0,
         ),
     )
+
+
+# engine.advisory's lazily built process-wide singletons. Each one captures
+# its environment when it is first built: a DB path (the stores, and the
+# ForecastTracker inside the forecasting engine) or settings values
+# (ProcessingEngine copies RISK_FREE_RATE & co. in __init__).
+_ADVISORY_SINGLETONS = (
+    "_FORECASTING_ENGINE",
+    "_TRANSACTIONS_STORE",
+    "_HISTORICAL_STORE",
+    "_STRATEGY_ENGINE",
+    "_PROCESSING_ENGINE",
+    "_GARCH_ESTIMATOR",
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_advisory_engine_singletons_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with engine.advisory's singletons unbuilt, and put
+    them back afterwards.
+
+    The first test to call ``evaluate()`` used to build
+    ``_FORECASTING_ENGINE`` with a ``ForecastTracker`` bound to *that test's*
+    ``_isolate_forecast_tracker_db_in_tests`` temp DB, and the engine stayed
+    cached for the rest of the xdist worker. Every later ``evaluate()`` then
+    recorded its forecasts into (and read skill weights from) the first
+    test's DB instead of its own: a probe test found 29 rows in its own DB
+    when run alone and 0 when run after
+    ``tests/test_advisory.py::TestHistoricalStoreRouting``
+    (docs/known_issues/module_global_cache_test_leaks_2026_11.md). The other
+    singletons have the same lifecycle and bind a DB or settings at
+    construction, so they are reset together. monkeypatch restores whatever
+    value was there before the test, so nothing a test builds survives it.
+    """
+    try:
+        import engine.advisory as _adv
+    except Exception:
+        return
+    for name in _ADVISORY_SINGLETONS:
+        monkeypatch.setattr(_adv, name, None, raising=False)
 
 
 @pytest.fixture(autouse=True)

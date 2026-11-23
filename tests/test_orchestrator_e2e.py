@@ -85,6 +85,7 @@ from unittest import mock
 import pytest
 
 import transactions_store
+from conftest import _ADVISORY_SINGLETONS
 from tests._db_isolation import make_memory_db_init
 from tests._synthetic_outputs import allow_synthetic_outputs
 
@@ -177,6 +178,12 @@ def orchestrator_run(tmp_path_factory):
             "forecasting.forecast_tracker.resolve_database_url",
             return_value=f"sqlite:///{tmp_output_dir / 'forecast_tracker.db'}",
         ),
+        # Same reason: conftest's function-scoped
+        # _reset_advisory_engine_singletons_in_tests is not active here, so the
+        # engine.advisory singletons this run builds (bound to the in-memory
+        # TransactionsStore above) would otherwise stay on the worker after this
+        # module (docs/known_issues/module_global_cache_test_leaks_2026_11.md).
+        mock.patch.multiple("engine.advisory", **{name: None for name in _ADVISORY_SINGLETONS}),
     ):
         import io
         import contextlib
