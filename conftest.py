@@ -1407,6 +1407,46 @@ def _stub_advisory_macro_resolver_in_tests(request: pytest.FixtureRequest, monke
     )
 
 
+# engine.advisory's lazily built process-wide singletons. Each one captures
+# its environment when it is first built: a DB path (the stores, and the
+# ForecastTracker inside the forecasting engine) or settings values
+# (ProcessingEngine copies RISK_FREE_RATE & co. in __init__).
+_ADVISORY_SINGLETONS = (
+    "_FORECASTING_ENGINE",
+    "_TRANSACTIONS_STORE",
+    "_HISTORICAL_STORE",
+    "_STRATEGY_ENGINE",
+    "_PROCESSING_ENGINE",
+    "_GARCH_ESTIMATOR",
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_advisory_engine_singletons_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with engine.advisory's singletons unbuilt, and put
+    them back afterwards.
+
+    The first test to call ``evaluate()`` used to build
+    ``_FORECASTING_ENGINE`` with a ``ForecastTracker`` bound to *that test's*
+    ``_isolate_forecast_tracker_db_in_tests`` temp DB, and the engine stayed
+    cached for the rest of the xdist worker. Every later ``evaluate()`` then
+    recorded its forecasts into (and read skill weights from) the first
+    test's DB instead of its own: a probe test found 29 rows in its own DB
+    when run alone and 0 when run after
+    ``tests/test_advisory.py::TestHistoricalStoreRouting``
+    (docs/known_issues/module_global_cache_test_leaks_2026_11.md). The other
+    singletons have the same lifecycle and bind a DB or settings at
+    construction, so they are reset together. monkeypatch restores whatever
+    value was there before the test, so nothing a test builds survives it.
+    """
+    try:
+        import engine.advisory as _adv
+    except Exception:
+        return
+    for name in _ADVISORY_SINGLETONS:
+        monkeypatch.setattr(_adv, name, None, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _stub_paper_marking_network_in_tests(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep ``PaperAccountStore`` position marking network-free in tests.
