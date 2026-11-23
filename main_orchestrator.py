@@ -1510,6 +1510,12 @@ async def _execute_broker_orders(
             )
 
         if pending_queue is not None:
+            if len(pending_queue) > 1 and leak_rate > 0:
+                telemetry.info(
+                    "Priority queue: draining %d orders at %.3f/s (paced under "
+                    "MAX_ORDER_RATE_PER_MIN), about %.0f s.",
+                    len(pending_queue), leak_rate, (len(pending_queue) - 1) / leak_rate,
+                )
             while len(pending_queue) > 0:
                 intent, log_fn, entry_sector = await pending_queue.drain_one()
                 try:

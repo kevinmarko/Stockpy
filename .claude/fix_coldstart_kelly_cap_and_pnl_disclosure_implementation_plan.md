@@ -29,10 +29,12 @@ Branch `fix-coldstart-kelly-cap-and-pnl-disclosure`. Area 3 of the 2026-11-23 an
 1. New `sizing/vol_target.py::cold_start_vol_target_weight(realized_vol, n_trades, min_trades,
    target_vol, max_leverage, kelly_cap)` — one implementation both fallbacks call:
    non-finite/non-positive vol -> `(0.0, "cold_start_no_vol")` as before; weight =
-   `volatility_target_weight x scale_in`, then `min(weight, kelly_cap)` (non-finite cap -> fail
-   closed to 0.0). Tag `vol_target_fallback(scalein=..,n=..)`, plus `,kelly_cap` when the cap
-   bound. `sizing/position_sizer.py::detect_raw_cap_binding` reports `KELLY_CAP` for that tag
-   (advisory's own path never emits it, so its telemetry is unchanged).
+   `min(volatility_target_weight, kelly_cap) x scale_in` (cap first, then ramp — changed after
+   review so the ramp still scales capped names in; non-finite cap -> fail closed to 0.0). Tag
+   `vol_target_fallback(scalein=..,n=..)`, plus `,kelly_cap` when the cap bound.
+   `sizing/position_sizer.py::detect_raw_cap_binding` reports `cold_start_kelly_cap` for that tag,
+   which `size_position` does not count as `was_capped` (it would trip the live-on cap escalation
+   and alert every cycle). Advisory's own path never emits the tag, so its telemetry is unchanged.
    `size_position` stays the single composition point.
 2. `scripts/feature_freeze_status.py`: `ENTRY_FEES_RECORDED_SINCE` constant (the #1194 merge time);
    `summarize` adds `entry_costs_unrecorded` (counted closes whose entry predates it or is unknown),

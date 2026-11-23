@@ -17,7 +17,13 @@ import pytest
 
 from settings import settings
 from sizing.kelly import MIN_TRADES_REQUIRED, kelly_sizing_for_strategy
-from sizing.position_sizer import KELLY_CAP, VOL_TARGET_LEVERAGE, detect_raw_cap_binding
+from sizing.position_sizer import (
+    COLD_START_KELLY_CAP,
+    VOL_TARGET_LEVERAGE,
+    CapEventSummary,
+    detect_raw_cap_binding,
+    size_position,
+)
 from sizing.vol_target import cold_start_vol_target_weight, volatility_target_weight
 from strategy_engine import StrategyEngine
 from transactions_store import TransactionsStore
@@ -50,23 +56,33 @@ def test_per_strategy_fallback_low_vol_is_capped_at_kelly_cap():
         cap=settings.KELLY_CAP, target_vol=settings.VOL_TARGET, max_leverage=settings.MAX_LEVERAGE,
     )
     assert weight <= settings.KELLY_CAP + 1e-12
-    assert weight == pytest.approx(settings.KELLY_CAP)
+    # Capped first, then ramped: 0.20 x 26/30, not a flat 0.20 (or the old 1.0).
+    assert weight == pytest.approx(settings.KELLY_CAP * N_LIVE / MIN_TRADES_REQUIRED)
     assert tag == f"vol_target_fallback(scalein={N_LIVE / MIN_TRADES_REQUIRED:.2f},n={N_LIVE},kelly_cap)"
+
+
+@pytest.mark.parametrize("n", [3, 12, 20, 29])
+def test_ramp_still_scales_capped_names_in(n):
+    """The cap must not flatten every low-vol name to 0.20 a few trades in."""
+    store = _store_with_closed(n)
+    weight, _tag = kelly_sizing_for_strategy(store, strategy_id="main_pipeline", realized_vol=0.02)
+    assert weight == pytest.approx(0.20 * n / MIN_TRADES_REQUIRED)
 
 
 def test_aggregate_fallback_low_vol_is_capped_at_kelly_cap():
     engine = StrategyEngine(transactions_store=_store_with_closed(N_LIVE))
     raw, clamped, tag = engine._calculate_kelly_sizing_detailed(0.02)
-    assert raw == pytest.approx(settings.KELLY_CAP)  # capped before MAX_POSITION_WEIGHT
+    expected = settings.KELLY_CAP * N_LIVE / MIN_TRADES_REQUIRED
+    assert raw == pytest.approx(expected)  # capped before MAX_POSITION_WEIGHT
     assert clamped <= settings.KELLY_CAP + 1e-12
-    assert clamped == pytest.approx(settings.KELLY_CAP)
+    assert clamped == pytest.approx(expected)
     assert tag.endswith(",kelly_cap)")
 
 
 def test_per_strategy_path_through_strategy_engine_is_capped():
     engine = StrategyEngine(transactions_store=_store_with_closed(N_LIVE))
     weight, tag = engine._calculate_kelly_sizing(0.02, strategy_id="main_pipeline")
-    assert weight == pytest.approx(settings.KELLY_CAP)
+    assert weight == pytest.approx(settings.KELLY_CAP * N_LIVE / MIN_TRADES_REQUIRED)
     assert "kelly_cap" in tag
 
 
@@ -99,7 +115,7 @@ def test_unusable_kelly_cap_fails_closed(cap):
 
 def test_detect_raw_cap_binding_reads_the_tag():
     assert detect_raw_cap_binding("vol_target_fallback(scalein=0.87,n=26,kelly_cap)", 0.2,
-                                  kelly_cap=0.2, max_leverage=2.0) == KELLY_CAP
+                                  kelly_cap=0.2, max_leverage=2.0) == COLD_START_KELLY_CAP
     # Uncapped fallback below the leverage cap: nothing bound.
     assert detect_raw_cap_binding("vol_target_fallback(scalein=0.87,n=26)", 0.15,
                                   kelly_cap=0.2, max_leverage=2.0) is None
@@ -109,3 +125,29 @@ def test_detect_raw_cap_binding_reads_the_tag():
                                   max_leverage=2.0) == VOL_TARGET_LEVERAGE
     assert detect_raw_cap_binding("vol_target_fallback", 0.5, kelly_cap=0.0,
                                   max_leverage=2.0) is None
+
+
+def test_cold_start_cap_is_reported_but_not_a_capped_event():
+    """Not was_capped, so the default-on cap escalation and the capped-fraction
+    alert never fire on the near-universal cold-start cap."""
+    d = size_position(
+        0.20, regime_multiplier=1.0, meta_label_composite=1.0, max_position_weight=1.0,
+        path_tag="vol_target_fallback(scalein=0.87,n=26,kelly_cap)", raw_weight=0.20,
+        kelly_cap=0.20, max_leverage=2.0,
+        recent_cap_events=CapEventSummary(consecutive_capped_cycles=0), escalation_threshold=5,
+        escalation_factor=0.5,
+    )
+    assert d.final_weight == pytest.approx(0.20)
+    assert d.binding_constraint == COLD_START_KELLY_CAP
+    assert d.was_capped is False
+    assert d.escalation_applied is False
+
+
+def test_max_position_weight_below_the_cold_start_cap_is_still_a_capped_event():
+    d = size_position(
+        0.10, regime_multiplier=1.0, meta_label_composite=1.0, max_position_weight=0.10,
+        path_tag="vol_target_fallback(scalein=0.87,n=26,kelly_cap)", raw_weight=0.20,
+        kelly_cap=0.20, max_leverage=2.0,
+    )
+    assert d.binding_constraint == "max_position_weight"
+    assert d.was_capped is True

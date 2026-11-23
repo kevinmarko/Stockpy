@@ -314,11 +314,12 @@ class TestSizingWiring:
 
     def test_low_vol_fallback_is_capped_at_kelly_cap(self):
         """2026-11-23: garch_vol=0.20 -> vol-target 0.5, capped at KELLY_CAP (0.20)
-        on the cold-start fallback, and the telemetry names KELLY_CAP."""
+        on the cold-start fallback. The telemetry names it, but it is not a
+        was_capped event (it would trip cap escalation and alerts every cycle)."""
         out = self._run(garch_vol=0.20, hmm=1.0)
         assert out["Kelly_Target_Pre_Regime"] == pytest.approx(settings.KELLY_CAP, rel=1e-9)
-        assert out["Sizing_Binding_Constraint"] == "kelly_cap"
-        assert out["Sizing_Was_Capped"] is True
+        assert out["Sizing_Binding_Constraint"] == "cold_start_kelly_cap"
+        assert out["Sizing_Was_Capped"] is False
 
     def test_unmeasured_multiplier_when_hmm_absent_sizes_new_entry_at_zero(self):
         # Operator decision (2026-11): a missing HMM opinion is unmeasured

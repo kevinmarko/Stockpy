@@ -205,16 +205,23 @@ class EvaluationEngine:
 
     @staticmethod
     def _entry_consistent_with_bar(entry_price: Any, hold_period: pd.DataFrame) -> bool:
-        """True when the raw fill lies within the hold's first bar's
+        """True when the raw fill lies within the hold's FIRST bar's
         [Low, High] (+/- ``_ENTRY_BAR_TOLERANCE``).
 
         Ledger fills are raw prices; the bars are split- and dividend-adjusted.
         A split after entry rescales every pre-split bar (a 4:1 split turns a
         $100 entry bar into ~$25), and comparing the raw $100 fill with those
         bars would score a ~75% adverse excursion that never happened. When
-        the fill does not fit its own entry bar, the excursion is not
-        measurable from these bars (CONSTRAINT #4): callers skip the trade or
-        leave MFE/MAE NaN, never rescale by a guessed factor. False when the
+        the fill does not fit its entry bar, the excursion is not measurable
+        from these bars (CONSTRAINT #4): callers skip the trade or leave
+        MFE/MAE NaN, never rescale by a guessed factor.
+
+        The first bar, not the whole hold: a split DURING the hold leaves
+        post-split bars at the fill's scale, so the whole range would still
+        contain the fill. Known limits: when the entry-day daily bar is
+        missing, the first bar is a later session's; an intraday slice starts
+        at the first bar stamped at/after the fill. Either can, rarely, skip a
+        genuine trade whose price moved > 2% beyond that bar. False when the
         entry price or the bar's range is missing/non-finite.
         """
         try:
@@ -1183,8 +1190,11 @@ class EvaluationEngine:
                             # daily bars by New York session date entry..exit
                             # inclusive, intraday bars on exact UTC stamps.
                             hold_period = self._hold_period_bars(history_df, entry_ts, exit_ts)[0]
-                            # A fill outside its own (adjusted) entry bar, e.g.
+                            # A fill outside its (adjusted) entry bar, e.g.
                             # after a split, is not measurable here: NaN.
+                            # Realized Slippage stays NaN too, deliberately:
+                            # it compares the raw fill with today's (split-
+                            # adjusted) Price, equally wrong after a split.
                             if not hold_period.empty and self._entry_consistent_with_bar(
                                 entry_price, hold_period
                             ):
@@ -1424,8 +1434,8 @@ def scoring_edge_ratios(
       fewer than ``min_trades`` measurable trades or a mean MAE below 1e-12.
     * Split/adjustment guard (2026-11-23): fills are raw prices, bars are
       split- and dividend-adjusted. A trade whose fill lies outside its
-      entry bar's [Low, High] (+/- 2%, ``_ENTRY_BAR_TOLERANCE``) -- e.g. a
-      split after entry -- is skipped, not measured. ``skipped`` (optional,
+      entry bar's [Low, High] (+/- 2%, ``_ENTRY_BAR_TOLERANCE``) --
+      e.g. a split after entry -- is skipped, not measured. ``skipped`` (optional,
       filled in place) receives the per-symbol skip count, and the total is
       logged; a skipped trade does not count toward ``min_trades``.
     * A symbol with no measured value is omitted (NaN downstream). A failure

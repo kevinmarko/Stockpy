@@ -144,10 +144,10 @@ def cold_start_vol_target_weight(
 
     * ``realized_vol`` missing, non-finite or non-positive -> ``(0.0,
       "cold_start_no_vol")`` (no risk estimate, no position).
-    * weight = ``volatility_target_weight(vol) x scale_in``, with
-      ``scale_in = min(1, n_trades / min_trades)`` (the WS3 ramp).
-    * then capped at ``kelly_cap``, the same per-asset ceiling the Kelly
-      paths use. Before 2026-11-23 the fallback was bounded only by
+    * weight = ``min(volatility_target_weight(vol), kelly_cap) x scale_in``,
+      with ``scale_in = min(1, n_trades / min_trades)`` (the WS3 ramp). The
+      cap is ``KELLY_CAP``, the same per-asset ceiling the Kelly paths use,
+      applied before the ramp so the ramp keeps scaling capped names in. Before 2026-11-23 the fallback was bounded only by
       ``max_leverage`` and ``MAX_POSITION_WEIGHT``, so a 2%-vol name sized
       at the full position limit at cold start (the paper-review finding).
       A non-finite or negative ``kelly_cap`` fails closed to 0.0.
@@ -164,7 +164,6 @@ def cold_start_vol_target_weight(
     if not math.isfinite(vol) or vol <= 0:
         return 0.0, "cold_start_no_vol"
     scale_in = min(1.0, max(0, int(n_trades)) / max(1, int(min_trades)))
-    weight = volatility_target_weight(vol, target_vol=target_vol, max_leverage=max_leverage) * scale_in
     tag = f"vol_target_fallback(scalein={scale_in:.2f},n={int(n_trades)}"
     try:
         cap = float(kelly_cap)
@@ -173,8 +172,12 @@ def cold_start_vol_target_weight(
     if not math.isfinite(cap) or cap < 0:
         logger.warning("cold_start_vol_target_weight: KELLY_CAP=%r unusable; weight 0.0.", kelly_cap)
         return 0.0, tag + KELLY_CAP_TAG_SUFFIX + ")"
-    if not math.isfinite(weight):
+    base = volatility_target_weight(vol, target_vol=target_vol, max_leverage=max_leverage)
+    if not math.isfinite(base):
         return 0.0, "cold_start_no_vol"
-    if weight > cap:
-        return cap, tag + KELLY_CAP_TAG_SUFFIX + ")"
-    return max(0.0, weight), tag + ")"
+    # Cap first, then ramp: the ramp still scales a capped name in (0.20 x
+    # 26/30 = 0.173 at n=26) instead of the cap flattening every name to 0.20
+    # a few trades in.
+    capped = base > cap and scale_in > 0  # at n=0 the weight is 0: nothing binds
+    weight = max(0.0, min(base, cap)) * scale_in
+    return weight, tag + (KELLY_CAP_TAG_SUFFIX if capped else "") + ")"

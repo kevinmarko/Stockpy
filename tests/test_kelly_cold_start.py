@@ -37,11 +37,12 @@ REALIZED_VOL = 0.20
 KELLY_CAP_DEFAULT = 0.20  # kelly_sizing_for_strategy's default ``cap``
 
 
-def _capped(weight: float, scale_tag: str, cap: float = KELLY_CAP_DEFAULT):
-    """Expected (weight, tag) after the 2026-11-23 KELLY_CAP on the fallback."""
-    if weight > cap:
-        return cap, f"vol_target_fallback({scale_tag},kelly_cap)"
-    return weight, f"vol_target_fallback({scale_tag})"
+def _capped(base: float, scale_in: float, scale_tag: str, cap: float = KELLY_CAP_DEFAULT):
+    """Expected (weight, tag) after the 2026-11-23 KELLY_CAP on the fallback:
+    the vol-target weight is capped first, then ramped."""
+    if base > cap and scale_in > 0:
+        return cap * scale_in, f"vol_target_fallback({scale_tag},kelly_cap)"
+    return base * scale_in, f"vol_target_fallback({scale_tag})"
 STRATEGY_A = "momentum_v1"
 STRATEGY_B = "mean_reversion_v1"
 
@@ -145,7 +146,7 @@ class TestColdStartInsufficientMatchingTrades:
         # WS3: weight is the vol-target weight ramped by min(1, n/30).
         scale_in = min(1.0, n / MIN_TRADES_REQUIRED)
         expected, expected_tag = _capped(
-            volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0) * scale_in,
+            volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0), scale_in,
             f"scalein={scale_in:.2f},n={n}",
         )
         assert math.isclose(weight, expected, rel_tol=1e-9, abs_tol=1e-12), (
@@ -172,7 +173,7 @@ class TestColdStartInsufficientMatchingTrades:
         )
         scale_in = min(1.0, n / custom_min_trades)
         expected, expected_tag = _capped(
-            volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0) * scale_in,
+            volatility_target_weight(REALIZED_VOL, target_vol=0.10, max_leverage=2.0), scale_in,
             f"scalein={scale_in:.2f},n={n}",
         )
         assert math.isclose(weight, expected, rel_tol=1e-9, abs_tol=1e-12), (
@@ -242,7 +243,7 @@ class TestColdStartProperties:
                 store, strategy_id=STRATEGY_A, realized_vol=vol
             )
             expected, expected_tag = _capped(
-                volatility_target_weight(vol, target_vol=0.10, max_leverage=2.0),
+                volatility_target_weight(vol, target_vol=0.10, max_leverage=2.0), 1.0,
                 "scalein=1.00,n=30",
             )
             assert math.isclose(weight, expected, rel_tol=1e-9), (

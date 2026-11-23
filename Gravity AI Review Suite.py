@@ -1194,9 +1194,12 @@ class GravityAIAuditor:
             low_vol_sizing, _ = engine._calculate_kelly_sizing(realized_vol=0.01)
             uncapped_would_be = volatility_target_weight(0.01, target_vol=platform_settings.VOL_TARGET,
                                                            max_leverage=platform_settings.MAX_LEVERAGE)
+            # Since 2026-11-23 the fallback is capped at KELLY_CAP before the
+            # MAX_POSITION_WEIGHT clamp: the tighter of the two binds.
+            _fallback_ceiling = min(platform_settings.KELLY_CAP, platform_settings.MAX_POSITION_WEIGHT)
             max_position_weight_clamps = (
-                uncapped_would_be > platform_settings.MAX_POSITION_WEIGHT
-                and abs(low_vol_sizing - platform_settings.MAX_POSITION_WEIGHT) < 1e-6
+                uncapped_would_be > _fallback_ceiling
+                and abs(low_vol_sizing - _fallback_ceiling) < 1e-6
             )
             kelly_report["max_position_weight_clamps_fallback"] = max_position_weight_clamps
             kelly_report["low_vol_uncapped_would_be"] = uncapped_would_be

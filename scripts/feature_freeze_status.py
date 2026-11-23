@@ -172,7 +172,9 @@ def read_open_entry_costs_unrecorded(store: Any) -> Optional[int]:
     entry time is unknown), or its ``entry_fees`` is NULL, non-finite or 0.0
     (the migration default for rows whose fees were never recorded), or the
     database has no ``entry_fees`` column yet. None when unreadable -- never
-    a fabricated 0 (CONSTRAINT #4).
+    a fabricated 0 (CONSTRAINT #4). Conservative: a post-cutoff fill whose
+    real cost was 0.0 is also counted (it cannot be told apart from an
+    unrecorded one).
     """
     from sqlalchemy import inspect, text
     try:

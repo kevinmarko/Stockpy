@@ -77,11 +77,11 @@ def test_kelly_fewer_than_30_trades_scales_in_by_n_over_30(empty_store):
         empty_store.close_trade(trade_id, exit_ts=now, exit_price=105.0)
 
     engine = StrategyEngine(transactions_store=empty_store)
-    # vol 0.40 -> unscaled 0.25; the ramped 0.125 stays under KELLY_CAP (0.20),
-    # so this pins the ramp, not the cap.
-    sizing, tag = engine._calculate_kelly_sizing(realized_vol=0.40)
+    # vol 0.60 -> unscaled 0.167, under KELLY_CAP (0.20), so this pins the
+    # ramp, not the cap.
+    sizing, tag = engine._calculate_kelly_sizing(realized_vol=0.60)
 
-    unscaled = volatility_target_weight(0.40, target_vol=0.10, max_leverage=2.0)
+    unscaled = volatility_target_weight(0.60, target_vol=0.10, max_leverage=2.0)
     assert math.isclose(sizing, 0.5 * unscaled, rel_tol=1e-9)  # 15/30 = 0.5
     assert tag == "vol_target_fallback(scalein=0.50,n=15)"
 
@@ -130,10 +130,10 @@ def test_per_strategy_scale_in_half_at_15_trades():
     un-scaled vol-target weight (15/30)."""
     store = _FakeStore(_strategy_trades("my-strat", 15))
     weight, tag = kelly_sizing_for_strategy(
-        store, strategy_id="my-strat", realized_vol=0.40, target_vol=0.10, max_leverage=2.0
+        store, strategy_id="my-strat", realized_vol=0.60, target_vol=0.10, max_leverage=2.0
     )
-    # 0.5 x 0.25 = 0.125, under the 0.20 KELLY_CAP: the ramp binds, not the cap.
-    unscaled = volatility_target_weight(0.40, target_vol=0.10, max_leverage=2.0)
+    # 0.167 is under the 0.20 KELLY_CAP: the ramp binds, not the cap.
+    unscaled = volatility_target_weight(0.60, target_vol=0.10, max_leverage=2.0)
     assert math.isclose(weight, 0.5 * unscaled, rel_tol=1e-9)
     assert tag == "vol_target_fallback(scalein=0.50,n=15)"
 

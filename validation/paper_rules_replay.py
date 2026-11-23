@@ -32,7 +32,12 @@ THE RULES (what is mirrored, and from where)
   ``scripts/refresh_validations.py`` uses for ``GARCH_Vol``), not the live
   GJR-GARCH fit. The live Kelly path (which needs >= MIN_TRADES_REQUIRED closed
   trades) and the cold-start probe weight are not modelled: every weight is
-  the vol-target fallback weight, as stated in the PR C brief.
+  the vol-target fallback weight, as stated in the PR C brief. Since
+  2026-11-23 the live fallback is also capped at ``KELLY_CAP`` and ramped by
+  ``n / MIN_TRADES_REQUIRED`` (``sizing/vol_target.py::
+  cold_start_vol_target_weight``); this replay models neither, so its
+  per-name weights (and the recorded variant results) overstate live
+  cold-start sizing for names with vol below ``VOL_TARGET / KELLY_CAP``.
 * **Regime**: the multiplier scales the weight (NaN -> size 0, as
   ``sizing/position_sizer.py`` does); the risk gate's ``hmm_regime`` check
   blocks new entries when risk-off > ``HMM_RISK_OFF_BLOCK_THRESHOLD`` (a None
