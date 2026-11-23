@@ -542,6 +542,20 @@ class Settings(BaseSettings):
             "0.10 (the replay's convention; on since 2026-11-21); 0 = off. Never applies to the Robinhood queue."
         ),
     )
+    ENTRY_DECISION_LOG_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Measurement only, never changes an order: record every main_pipeline "
+            "paper BUY candidate each cycle, taken or skipped with its reason "
+            "(run-up cap, entry caps, earnings blackout, cooldown, probe withheld, "
+            "zero Kelly, unsizable, sleeve cash, risk gate, broker reject), in the "
+            "entry_decisions table (data/entry_decision_store.py). "
+            "scripts/fill_entry_decision_outcomes.py later fills 5/10/20-session "
+            "forward returns so skipped and taken names can be compared "
+            "(docs/experiments/). Synthetic and abandoned cycles write nothing. "
+            "Default on (2026-11-23)."
+        ),
+    )
     RISK_GATE_VALIDATION_OWNER_ENABLED: bool = Field(
         default=False,
         description=(

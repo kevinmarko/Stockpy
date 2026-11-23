@@ -1,0 +1,406 @@
+"""Durable log of every main_pipeline paper BUY candidate, taken or skipped.
+
+Why this exists (``.claude/abc_rule_testing_implementation_plan.md`` Phase 1):
+to judge whether an entry rule (a gate, a veto, a sizing floor) helps, we need
+to compare the forward returns of candidates the pipeline TOOK against those it
+SKIPPED, and why. Each cycle records one row per candidate symbol with its
+outcome (``taken``/``skipped``), a reason, the rule value vs threshold that
+decided it, and the decision price. A separate fill job later writes the 5/10/20
+trading-day forward returns (and SPY's over the same window) into the fill
+columns, which stay NULL until measured.
+
+Table ``entry_decisions``, unique on ``(cycle_id, symbol, strategy_id)``.
+
+* ``EntryDecisionRecorder`` is an in-memory per-cycle collector that never
+  raises; the cycle persists it once with ``EntryDecisionStore.write_cycle``.
+* The entry rules short-circuit, so every rule's verdict is logged in its own
+  column (``rule_runup``, ``rule_earnings``, ``rule_cooldown``, ``rule_caps``)
+  plus the ``roc_20`` the run-up rule read. Encoding of each ``rule_*``:
+  NULL = rule passed, the rule's skip-reason string = rule would withhold,
+  ``"off"`` = rule disabled, ``"error"`` = could not be evaluated.
+* ``kelly_target`` is the RAW dashboard Kelly Target (None when missing or
+  NaN); ``effective_weight`` is the weight the order was actually sized at
+  (Kelly or the probe weight); ``regime_multiplier`` is the dashboard row's
+  Regime_Multiplier. Studies stratify on ``kelly_target`` only.
+* Columns added after the table first shipped (``_ADDED_REAL_COLUMNS``) are
+  added to an existing table on (write-mode) store init by an idempotent
+  ``ALTER TABLE ADD COLUMN``; reads select only the columns the table has
+  and return the rest as None.
+* Fill columns follow COALESCE(existing, new): a stored horizon value is
+  never overwritten, and None never replaces a value.
+* Floats are stored only when finite; a missing/NaN/inf value is NULL, never
+  0.0 (CONSTRAINT #4).
+* Resolved through ``db_config.py`` like every other store. Read methods
+  degrade to an empty frame on any DB error (CONSTRAINT #6); write methods
+  raise so the caller decides (the pipeline wraps them).
+"""
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, func, inspect, text, update
+from sqlalchemy import null as sqlalchemy_null
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+from db_config import create_db_engine, resolve_database_url, session_scope
+
+logger = logging.getLogger(__name__)
+
+Base = declarative_base()
+
+OUTCOME_TAKEN = "taken"
+OUTCOME_SKIPPED = "skipped"
+REASON_SUBMITTED = "submitted"
+HORIZONS = (5, 10, 20)
+
+_ET = ZoneInfo("America/New_York")
+_DETAIL_MAX = 256
+_FINAL_STATUS_NULL = (None, "pending")
+
+FWD_COLUMNS = [f"fwd_ret_{h}d" for h in HORIZONS]
+SPY_COLUMNS = [f"spy_ret_{h}d" for h in HORIZONS]
+FRAME_COLUMNS = [
+    "id", "cycle_id", "decided_at", "trading_date", "symbol", "strategy_id",
+    "sector", "signal", "outcome", "reason", "detail", "rule_value", "threshold",
+    "kelly_target", "effective_weight", "regime_multiplier", "sizing_source", "decision_price", "price_source", "fill_price",
+    "roc_20", "rule_runup", "rule_earnings", "rule_cooldown", "rule_caps",
+    *FWD_COLUMNS, *SPY_COLUMNS, "fill_status", "filled_at", "written_at",
+]
+# Nullable REAL columns added after the table first shipped; migrated on init.
+_ADDED_REAL_COLUMNS = ("effective_weight", "regime_multiplier")
+PENDING_COLUMNS = ["id", "trading_date", "symbol", "decision_price", "outcome", *FWD_COLUMNS, *SPY_COLUMNS]
+
+
+class EntryDecisionRow(Base):
+    __tablename__ = "entry_decisions"
+    __table_args__ = (
+        UniqueConstraint("cycle_id", "symbol", "strategy_id", name="uq_entry_decisions_cycle_symbol"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    cycle_id = Column(String(64), nullable=False)
+    decided_at = Column(DateTime, nullable=False)  # naive UTC
+    trading_date = Column(String(10), nullable=True, index=True)  # ET session date
+    symbol = Column(String(32), nullable=True, index=True)
+    strategy_id = Column(String(64), default="main_pipeline")
+    sector = Column(String(64), nullable=True)
+    signal = Column(String(32), nullable=True)
+    outcome = Column(String(16), nullable=False)
+    reason = Column(String(96), nullable=False)
+    detail = Column(String(256), nullable=True)
+    rule_value = Column(Float, nullable=True)
+    threshold = Column(Float, nullable=True)
+    kelly_target = Column(Float, nullable=True)  # raw dashboard Kelly Target
+    effective_weight = Column(Float, nullable=True)  # weight actually sized (Kelly or probe)
+    regime_multiplier = Column(Float, nullable=True)  # dashboard Regime_Multiplier
+    sizing_source = Column(String(16), nullable=True)
+    decision_price = Column(Float, nullable=True)
+    price_source = Column(String(32), nullable=True)
+    fill_price = Column(Float, nullable=True)
+    roc_20 = Column(Float, nullable=True)
+    rule_runup = Column(String(64), nullable=True)
+    rule_earnings = Column(String(64), nullable=True)
+    rule_cooldown = Column(String(64), nullable=True)
+    rule_caps = Column(String(64), nullable=True)
+    fwd_ret_5d = Column(Float, nullable=True)
+    fwd_ret_10d = Column(Float, nullable=True)
+    fwd_ret_20d = Column(Float, nullable=True)
+    spy_ret_5d = Column(Float, nullable=True)
+    spy_ret_10d = Column(Float, nullable=True)
+    spy_ret_20d = Column(Float, nullable=True)
+    fill_status = Column(String(32), nullable=True)
+    filled_at = Column(DateTime, nullable=True)
+    written_at = Column(DateTime, nullable=False)
+
+
+def _finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _clip(value: Any, n: int) -> Optional[str]:
+    if value is None:
+        return None
+    s = str(value)
+    return s[:n]
+
+
+def _naive_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _trading_date(decided_at: datetime) -> str:
+    """ET session date of ``decided_at`` (naive datetimes are taken as UTC)."""
+    aware = decided_at if decided_at.tzinfo is not None else decided_at.replace(tzinfo=timezone.utc)
+    return aware.astimezone(_ET).date().isoformat()
+
+
+@dataclass
+class EntryDecision:
+    symbol: str
+    outcome: str
+    reason: str
+    sector: Optional[str] = None
+    signal: Optional[str] = None
+    detail: Optional[str] = None
+    rule_value: Optional[float] = None
+    threshold: Optional[float] = None
+    kelly_target: Optional[float] = None
+    effective_weight: Optional[float] = None
+    regime_multiplier: Optional[float] = None
+    sizing_source: Optional[str] = None
+    decision_price: Optional[float] = None
+    price_source: Optional[str] = None
+    fill_price: Optional[float] = None
+    roc_20: Optional[float] = None
+    rule_runup: Optional[str] = None
+    rule_earnings: Optional[str] = None
+    rule_cooldown: Optional[str] = None
+    rule_caps: Optional[str] = None
+
+
+_DECISION_FIELDS = frozenset(EntryDecision.__dataclass_fields__)
+
+
+class EntryDecisionRecorder:
+    """In-memory per-cycle collector. Never raises."""
+
+    def __init__(self, cycle_id: str, decided_at: datetime, strategy_id: str = "main_pipeline") -> None:
+        self.cycle_id = cycle_id
+        self.decided_at = decided_at
+        self.strategy_id = strategy_id
+        self._by_symbol: Dict[str, EntryDecision] = {}
+
+    def record(self, decision: Optional[EntryDecision] = None, **fields: Any) -> None:
+        """One entry per (upper-cased) symbol; a later record replaces the earlier.
+
+        Pass an ``EntryDecision``, or its fields as keywords
+        (``record(symbol=..., outcome=..., reason=..., effective_weight=...)``),
+        or both (keywords override the decision's attributes). Keywords that
+        ``EntryDecision`` does not define are ignored. Never raises.
+        """
+        try:
+            known = {k: v for k, v in fields.items() if k in _DECISION_FIELDS}
+            if decision is None:
+                decision = EntryDecision(**known)
+            else:
+                for k, v in known.items():
+                    setattr(decision, k, v)
+            sym = str(decision.symbol or "").strip().upper()
+            if not sym:
+                return
+            decision.symbol = sym
+            self._by_symbol[sym] = decision  # dict keeps first-sighting order on replace
+        except Exception as exc:  # noqa: BLE001 -- never break the cycle
+            logger.debug("EntryDecisionRecorder.record ignored bad input: %s", exc)
+
+    def __len__(self) -> int:
+        return len(self._by_symbol)
+
+    def decisions(self) -> List[EntryDecision]:
+        return list(self._by_symbol.values())
+
+    def counts(self) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        try:
+            for d in self._by_symbol.values():
+                key = OUTCOME_TAKEN if d.outcome == OUTCOME_TAKEN else f"{d.outcome}:{d.reason}"
+                out[key] = out.get(key, 0) + 1
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("EntryDecisionRecorder.counts failed: %s", exc)
+        return out
+
+
+class EntryDecisionStore:
+    """First-write-wins store for per-cycle entry decisions plus fill columns."""
+
+    def __init__(self, db_url: Optional[str] = None, readonly: bool = False) -> None:
+        db_url = db_url or resolve_database_url()
+        self._readonly = readonly
+        if readonly:
+            from db_config import create_readonly_db_engine
+
+            self.engine = create_readonly_db_engine(db_url)
+        else:
+            self.engine = create_db_engine(db_url)
+            Base.metadata.create_all(self.engine)
+            self._migrate_added_columns()
+        self.Session = sessionmaker(bind=self.engine)
+
+    def _table_columns(self) -> Optional[set]:
+        """Column names of the existing table; None when it can't be inspected."""
+        try:
+            insp = inspect(self.engine)
+            if not insp.has_table(EntryDecisionRow.__tablename__):
+                return None
+            return {c["name"] for c in insp.get_columns(EntryDecisionRow.__tablename__)}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("EntryDecisionStore: could not inspect table: %s", exc)
+            return None
+
+    def _migrate_added_columns(self) -> None:
+        """Idempotent: ``ALTER TABLE ADD COLUMN`` each ``_ADDED_REAL_COLUMNS``
+        entry the existing table lacks (``create_all`` never adds columns)."""
+        have = self._table_columns()
+        if have is None:
+            return
+        missing = [c for c in _ADDED_REAL_COLUMNS if c not in have]
+        if not missing:
+            return
+        with self.engine.begin() as conn:
+            for col in missing:
+                conn.execute(text(f"ALTER TABLE {EntryDecisionRow.__tablename__} ADD COLUMN {col} REAL"))
+        logger.info("EntryDecisionStore: added columns %s to entry_decisions.", missing)
+
+    # -- writes ---------------------------------------------------------------
+    def write_cycle(self, recorder: EntryDecisionRecorder) -> int:
+        """Insert the recorder's decisions; existing (cycle, symbol, strategy)
+        rows are skipped. Returns rows inserted. Raises on a DB error."""
+        if self._readonly:
+            raise RuntimeError("EntryDecisionStore is read-only; cannot write.")
+        decisions = recorder.decisions()
+        if not decisions:
+            return 0
+        decided_at = _naive_utc(recorder.decided_at)
+        tdate = _trading_date(recorder.decided_at)
+        cycle_id = str(recorder.cycle_id)[:64]
+        strategy_id = str(recorder.strategy_id)[:64]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with session_scope(self.Session) as session:
+            existing = {
+                s for (s,) in session.query(EntryDecisionRow.symbol).filter(
+                    EntryDecisionRow.cycle_id == cycle_id,
+                    EntryDecisionRow.strategy_id == strategy_id,
+                ).all()
+            }
+            new = []
+            for d in decisions:
+                if d.symbol in existing:
+                    continue
+                new.append(EntryDecisionRow(
+                    cycle_id=cycle_id, decided_at=decided_at, trading_date=tdate,
+                    symbol=_clip(d.symbol, 32), strategy_id=strategy_id,
+                    sector=_clip(d.sector, 64), signal=_clip(d.signal, 32),
+                    outcome=_clip(d.outcome, 16), reason=_clip(d.reason, 96),
+                    detail=_clip(d.detail, _DETAIL_MAX),
+                    rule_value=_finite(d.rule_value), threshold=_finite(d.threshold),
+                    kelly_target=_finite(d.kelly_target),
+                    effective_weight=_finite(d.effective_weight),
+                    regime_multiplier=_finite(d.regime_multiplier),
+                    sizing_source=_clip(d.sizing_source, 16),
+                    decision_price=_finite(d.decision_price),
+                    price_source=_clip(d.price_source, 32),
+                    fill_price=_finite(d.fill_price),
+                    roc_20=_finite(d.roc_20),
+                    rule_runup=_clip(d.rule_runup, 64),
+                    rule_earnings=_clip(d.rule_earnings, 64),
+                    rule_cooldown=_clip(d.rule_cooldown, 64),
+                    rule_caps=_clip(d.rule_caps, 64),
+                    written_at=now,
+                ))
+            session.add_all(new)
+        return len(new)
+
+    def update_fill(
+        self,
+        row_id: int,
+        *,
+        fwd: Dict[int, Optional[float]],
+        spy: Dict[int, Optional[float]],
+        fill_status: str,
+        filled_at: datetime,
+    ) -> None:
+        """Fill the given horizons' returns with COALESCE(existing, new) per
+        column: an already non-null value is never overwritten, and a
+        None/NaN/inf value never writes. One atomic UPDATE."""
+        if self._readonly:
+            raise RuntimeError("EntryDecisionStore is read-only; cannot write.")
+        values: Dict[str, Any] = {}
+        for prefix, vals in (("fwd_ret_", fwd or {}), ("spy_ret_", spy or {})):
+            for h, v in vals.items():
+                col = f"{prefix}{int(h)}d"
+                if col not in FWD_COLUMNS and col not in SPY_COLUMNS:
+                    continue
+                f = _finite(v)
+                if f is None:
+                    continue
+                attr = getattr(EntryDecisionRow, col)
+                values[col] = func.coalesce(attr, f)
+        values["fill_status"] = _clip(fill_status, 32)
+        values["filled_at"] = _naive_utc(filled_at)
+        with session_scope(self.Session) as session:
+            session.execute(
+                update(EntryDecisionRow).where(EntryDecisionRow.id == int(row_id)).values(**values)
+            )
+
+    # -- reads ----------------------------------------------------------------
+    def _frame(self, q_builder, columns: List[str]) -> pd.DataFrame:
+        try:
+            session = self.Session()
+            try:
+                rows = q_builder(session)
+            finally:
+                session.close()
+        except Exception as exc:  # noqa: BLE001 -- dead-letter read
+            logger.warning("EntryDecisionStore read failed: %s", exc)
+            return pd.DataFrame(columns=columns)
+        if not rows:
+            return pd.DataFrame(columns=columns)
+        return pd.DataFrame(rows, columns=columns)
+
+    def _select(self, columns: List[str]):
+        """ORM attributes for ``columns`` the table has; a column an old,
+        unmigrated table (e.g. read-only access) lacks reads as NULL."""
+        have = self._table_columns()
+        out = []
+        for c in columns:
+            if have is not None and c not in have:
+                out.append(sqlalchemy_null().label(c))
+            else:
+                out.append(getattr(EntryDecisionRow, c))
+        return out
+
+    def read_frame(
+        self,
+        since_trading_date: Optional[str] = None,
+        strategy_id: Optional[str] = "main_pipeline",
+    ) -> pd.DataFrame:
+        def _q(session):
+            q = session.query(*self._select(FRAME_COLUMNS))
+            if since_trading_date is not None:
+                q = q.filter(EntryDecisionRow.trading_date >= str(since_trading_date))
+            if strategy_id is not None:
+                q = q.filter(EntryDecisionRow.strategy_id == strategy_id)
+            return q.order_by(EntryDecisionRow.id).all()
+
+        return self._frame(_q, FRAME_COLUMNS)
+
+    def pending_fills(self) -> pd.DataFrame:
+        """Rows whose fill_status is NULL or "pending" (not yet final), every
+        horizon included (the fill job decides per horizon what is due)."""
+
+        def _q(session):
+            return (
+                session.query(*self._select(PENDING_COLUMNS))
+                .filter(
+                    (EntryDecisionRow.fill_status.is_(None))
+                    | (EntryDecisionRow.fill_status == "pending")
+                )
+                .order_by(EntryDecisionRow.id)
+                .all()
+            )
+
+        return self._frame(_q, PENDING_COLUMNS)

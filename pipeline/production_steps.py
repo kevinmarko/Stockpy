@@ -4683,7 +4683,12 @@ class BrokerExecutionStep(PipelineStep):
             # resolve_broker_backend() returns None and no order is placed.
             # A zero-Kelly BUY with unmeasured GARCH vol gets no cold-start
             # probe (``main_orchestrator._probe_weight_for_row``: vol_unmeasured).
-            await main_orchestrator._execute_broker_orders(ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto)
+            await main_orchestrator._execute_broker_orders(
+                ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto,
+                # Entry-decision log: checked at write time, so a cycle that is
+                # abandoned mid-step writes nothing (pipeline/cycle_abandon.py).
+                may_persist=lambda: should_persist(ctx),
+            )
 
 
 class StrategyForwardTestStep(PipelineStep):

@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 355,
+    "live_safe": 356,
     "no_op": 2,
     "restart_required": 77,
-    "total": 434
+    "total": 435
   },
   "dynamic_sites": [
     {
@@ -166,7 +166,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 417,
+  "files_scanned": 422,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -239,6 +239,7 @@
     "EDGE_RATIO_SCORING_LOOKBACK_TRADES",
     "EDGE_RATIO_SCORING_MIN_TRADES",
     "EDGE_RATIO_SCORING_PRIOR_TRADES",
+    "ENTRY_DECISION_LOG_ENABLED",
     "EVAL_BROKER_TRADES_ENABLED",
     "EXCURSION_INTRADAY_ENABLED",
     "EXECUTION_PRIORITY_QUEUE_ENABLED",
@@ -531,15 +532,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 973,
+    "attr": 981,
     "factory_param": 4,
-    "getattr_const": 383,
+    "getattr_const": 384,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 276,
+    "attr": 277,
     "factory_param": 4,
-    "getattr_const": 216,
+    "getattr_const": 217,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -690,6 +691,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/broker_fills_store.py:118",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/entry_decision_store.py:231",
         "via": []
       },
       {
@@ -863,6 +873,24 @@
           "cross_module_init_helper"
         ],
         "site": "data/broker_fills_store.py:125",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/entry_decision_store.py:236",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/entry_decision_store.py:238",
         "via": []
       },
       {
@@ -1126,6 +1154,24 @@
           "cross_module_init_helper"
         ],
         "site": "data/broker_fills_store.py:125",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/entry_decision_store.py:236",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/entry_decision_store.py:238",
         "via": []
       },
       {
@@ -2060,6 +2106,15 @@
         "rules": [
           "cross_module_init_helper"
         ],
+        "site": "data/entry_decision_store.py:236",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
         "site": "data/paper_account_store.py:407",
         "via": []
       },
@@ -2330,7 +2385,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "main_orchestrator.py:130",
+        "site": "main_orchestrator.py:131",
         "via": []
       },
       {
@@ -2656,7 +2711,7 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 93,
+    "cross_module_init_helper": 99,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,

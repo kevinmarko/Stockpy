@@ -1,0 +1,303 @@
+"""Tests for data/entry_decision_store.py (entry-decision log, PR-A)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pandas as pd
+import pytest
+
+from data.entry_decision_store import (
+    FRAME_COLUMNS,
+    OUTCOME_SKIPPED,
+    OUTCOME_TAKEN,
+    REASON_SUBMITTED,
+    EntryDecision,
+    EntryDecisionRecorder,
+    EntryDecisionStore,
+)
+
+T0 = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)
+
+
+def _store(tmp_path, name="ed.db", **kw):
+    return EntryDecisionStore(f"sqlite:///{tmp_path / name}", **kw)
+
+
+def _rec(cycle="c1", at=T0):
+    return EntryDecisionRecorder(cycle, at)
+
+
+def _taken(sym, **kw):
+    return EntryDecision(sym, OUTCOME_TAKEN, REASON_SUBMITTED, **kw)
+
+
+def _skipped(sym, reason="kelly_zero", **kw):
+    return EntryDecision(sym, OUTCOME_SKIPPED, reason, **kw)
+
+
+def test_round_trip(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_taken("aapl", sector="Tech", signal="BUY", rule_value=0.4, threshold=0.3,
+                    kelly_target=0.02, sizing_source="kelly", decision_price=190.5,
+                    price_source="fmp", fill_price=190.6))
+    r.record(_skipped("msft", detail="x"))
+    assert st.write_cycle(r) == 2
+    df = st.read_frame()
+    assert list(df.columns) == FRAME_COLUMNS
+    a = df[df.symbol == "AAPL"].iloc[0]
+    assert a.outcome == "taken" and a.reason == "submitted" and a.strategy_id == "main_pipeline"
+    assert a.decision_price == pytest.approx(190.5) and a.fill_price == pytest.approx(190.6)
+    assert a.trading_date == "2026-11-23" and a.cycle_id == "c1"
+    assert pd.isna(a.fwd_ret_5d) and a.fill_status is None
+    m = df[df.symbol == "MSFT"].iloc[0]
+    assert m.outcome == "skipped" and m.reason == "kelly_zero" and pd.isna(m.fill_price)
+
+
+def test_recorder_replace_and_order():
+    r = _rec()
+    r.record(_taken("a"))
+    r.record(_taken("b"))
+    r.record(_skipped("A", reason="withheld"))  # replaces a, upper-cased
+    assert len(r) == 2
+    ds = r.decisions()
+    assert [d.symbol for d in ds] == ["A", "B"]
+    assert ds[0].outcome == OUTCOME_SKIPPED and ds[0].reason == "withheld"
+
+
+def test_counts():
+    r = _rec()
+    r.record(_taken("a"))
+    r.record(_taken("b"))
+    r.record(_skipped("c", reason="r1"))
+    r.record(_skipped("d", reason="r1"))
+    r.record(_skipped("e", reason="r2"))
+    assert r.counts() == {"taken": 2, "skipped:r1": 2, "skipped:r2": 1}
+
+
+def test_write_cycle_idempotent(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_taken("a"))
+    r.record(_skipped("b"))
+    assert st.write_cycle(r) == 2
+    assert st.write_cycle(r) == 0
+    r2 = _rec("c2")
+    r2.record(_taken("a"))
+    r2.record(_taken("c"))
+    assert st.write_cycle(r2) == 2  # new cycle id
+    assert len(st.read_frame()) == 4
+    assert st.write_cycle(_rec("empty")) == 0
+
+
+def test_nonfinite_floats_stored_null(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_skipped("a", rule_value=float("nan"), threshold=float("inf"),
+                      kelly_target=None, decision_price=float("-inf"), fill_price="bad"))
+    st.write_cycle(r)
+    row = st.read_frame().iloc[0]
+    for c in ("rule_value", "threshold", "kelly_target", "decision_price", "fill_price"):
+        assert pd.isna(row[c]), c
+
+
+def test_detail_truncated(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_skipped("a", detail="x" * 1000))
+    st.write_cycle(r)
+    assert len(st.read_frame().iloc[0].detail) == 256
+
+
+def test_trading_date_et_midnight_boundary(tmp_path):
+    st = _store(tmp_path)
+    r = _rec("c_early", datetime(2026, 11, 24, 3, 30, tzinfo=timezone.utc))
+    r.record(_taken("a"))
+    st.write_cycle(r)
+    r2 = _rec("c_late", datetime(2026, 11, 24, 6, 0, tzinfo=timezone.utc))
+    r2.record(_taken("a"))
+    st.write_cycle(r2)
+    df = st.read_frame().set_index("cycle_id")
+    assert df.loc["c_early", "trading_date"] == "2026-11-23"
+    assert df.loc["c_late", "trading_date"] == "2026-11-24"
+
+
+def test_update_fill_partial_and_no_overwrite_with_none(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_taken("a", decision_price=10.0))
+    st.write_cycle(r)
+    rid = int(st.read_frame().iloc[0].id)
+    when = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    st.update_fill(rid, fwd={5: 0.02}, spy={5: 0.01}, fill_status="pending", filled_at=when)
+    row = st.read_frame().iloc[0]
+    assert row.fwd_ret_5d == pytest.approx(0.02) and row.spy_ret_5d == pytest.approx(0.01)
+    assert pd.isna(row.fwd_ret_10d) and pd.isna(row.spy_ret_20d)
+    assert row.fill_status == "pending"
+    # None / NaN must not wipe the stored 5d value; 10d gets set
+    st.update_fill(rid, fwd={5: None, 10: 0.03}, spy={5: float("nan")}, fill_status="partial", filled_at=when)
+    row = st.read_frame().iloc[0]
+    assert row.fwd_ret_5d == pytest.approx(0.02) and row.spy_ret_5d == pytest.approx(0.01)
+    assert row.fwd_ret_10d == pytest.approx(0.03)
+    assert row.fill_status == "partial"
+
+
+def test_pending_fills_excludes_final(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    for s in "abc":
+        r.record(_taken(s, decision_price=1.0))
+    st.write_cycle(r)
+    ids = {row.symbol: int(row.id) for row in st.read_frame().itertuples()}
+    when = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    st.update_fill(ids["A"], fwd={5: 0.1}, spy={5: 0.1}, fill_status="complete", filled_at=when)
+    st.update_fill(ids["B"], fwd={5: 0.1}, spy={5: 0.1}, fill_status="pending", filled_at=when)
+    p = st.pending_fills()
+    assert set(p.symbol) == {"B", "C"}
+    assert list(p.columns[:5]) == ["id", "trading_date", "symbol", "decision_price", "outcome"]
+    assert "fwd_ret_20d" in p.columns and "spy_ret_5d" in p.columns
+
+
+def test_read_frame_missing_db_returns_empty_with_columns(tmp_path):
+    st = EntryDecisionStore(f"sqlite:///{tmp_path / 'never_created.db'}", readonly=True)
+    df = st.read_frame()
+    assert df.empty and list(df.columns) == FRAME_COLUMNS
+    assert st.pending_fills().empty
+
+
+def test_read_frame_filters(tmp_path):
+    st = _store(tmp_path)
+    r = _rec("c1", datetime(2026, 11, 20, 15, tzinfo=timezone.utc))
+    r.record(_taken("a"))
+    st.write_cycle(r)
+    r2 = EntryDecisionRecorder("c2", T0, strategy_id="other")
+    r2.record(_taken("b"))
+    st.write_cycle(r2)
+    assert set(st.read_frame().symbol) == {"A"}
+    assert set(st.read_frame(strategy_id=None).symbol) == {"A", "B"}
+    assert st.read_frame(since_trading_date="2026-11-23", strategy_id=None).symbol.tolist() == ["B"]
+
+
+def test_recorder_never_raises_on_garbage():
+    r = _rec()
+    r.record(EntryDecision(None, "taken", "submitted"))  # type: ignore[arg-type]
+    r.record(None)  # type: ignore[arg-type]
+    r.record(object())  # type: ignore[arg-type]
+    assert len(r) == 0
+    assert r.counts() == {}
+
+
+def test_bare_store_isolated_by_conftest(tmp_path):
+    from settings import settings
+
+    st = EntryDecisionStore()
+    url = str(st.engine.url)
+    assert str(tmp_path) in url
+    assert str(settings.LOCAL_DATA_ROOT) not in url
+
+
+def test_rule_columns_round_trip(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_skipped("a", roc_20=0.35, rule_runup="runup_gate", rule_earnings=None,
+                      rule_cooldown="off", rule_caps="error"))
+    r.record(_taken("b", roc_20=float("nan")))
+    st.write_cycle(r)
+    df = st.read_frame().set_index("symbol")
+    for c in ("roc_20", "rule_runup", "rule_earnings", "rule_cooldown", "rule_caps"):
+        assert c in df.columns
+    a = df.loc["A"]
+    assert a.roc_20 == pytest.approx(0.35)
+    assert a.rule_runup == "runup_gate" and a.rule_cooldown == "off" and a.rule_caps == "error"
+    assert a.rule_earnings is None  # passed
+    b = df.loc["B"]
+    assert pd.isna(b.roc_20) and b.rule_runup is None and b.rule_cooldown is None
+
+
+def test_effective_weight_and_regime_multiplier_round_trip(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_taken("a", kelly_target=0.04, effective_weight=0.01, regime_multiplier=0.5))
+    r.record(_taken("b", kelly_target=float("nan"), effective_weight=float("inf"), regime_multiplier=None))
+    st.write_cycle(r)
+    df = st.read_frame().set_index("symbol")
+    assert "effective_weight" in FRAME_COLUMNS and "regime_multiplier" in FRAME_COLUMNS
+    a = df.loc["A"]
+    assert a.kelly_target == pytest.approx(0.04)
+    assert a.effective_weight == pytest.approx(0.01) and a.regime_multiplier == pytest.approx(0.5)
+    b = df.loc["B"]
+    for c in ("kelly_target", "effective_weight", "regime_multiplier"):
+        assert pd.isna(b[c]), c  # missing/NaN/inf -> NULL, never 0
+
+
+def test_record_accepts_keyword_fields_and_ignores_unknown():
+    r = _rec()
+    r.record(symbol="x", outcome=OUTCOME_TAKEN, reason=REASON_SUBMITTED, effective_weight=0.02,
+             regime_multiplier=1.0, not_a_field=123)
+    r.record(_skipped("y"), effective_weight=0.03)  # keyword overrides the decision
+    ds = {d.symbol: d for d in r.decisions()}
+    assert ds["X"].effective_weight == 0.02 and ds["X"].regime_multiplier == 1.0
+    assert ds["Y"].effective_weight == 0.03 and ds["Y"].reason == "kelly_zero"
+    r.record(symbol="z")  # missing required fields -> ignored, never raises
+    assert len(r) == 2
+
+
+def test_existing_table_is_migrated_idempotently(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    # the table as first shipped: no effective_weight / regime_multiplier
+    con.execute(
+        "CREATE TABLE entry_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, cycle_id VARCHAR(64) NOT NULL, "
+        "decided_at DATETIME NOT NULL, trading_date VARCHAR(10), symbol VARCHAR(32), strategy_id VARCHAR(64), "
+        "sector VARCHAR(64), signal VARCHAR(32), outcome VARCHAR(16) NOT NULL, reason VARCHAR(96) NOT NULL, "
+        "detail VARCHAR(256), rule_value FLOAT, threshold FLOAT, kelly_target FLOAT, sizing_source VARCHAR(16), "
+        "decision_price FLOAT, price_source VARCHAR(32), fill_price FLOAT, roc_20 FLOAT, rule_runup VARCHAR(64), "
+        "rule_earnings VARCHAR(64), rule_cooldown VARCHAR(64), rule_caps VARCHAR(64), fwd_ret_5d FLOAT, "
+        "fwd_ret_10d FLOAT, fwd_ret_20d FLOAT, spy_ret_5d FLOAT, spy_ret_10d FLOAT, spy_ret_20d FLOAT, "
+        "fill_status VARCHAR(32), filled_at DATETIME, written_at DATETIME NOT NULL, "
+        "CONSTRAINT uq_entry_decisions_cycle_symbol UNIQUE (cycle_id, symbol, strategy_id))")
+    con.execute("INSERT INTO entry_decisions (cycle_id, decided_at, trading_date, symbol, strategy_id, outcome, "
+                "reason, kelly_target, written_at) VALUES ('old', '2026-11-20 15:00:00', '2026-11-20', 'OLD', "
+                "'main_pipeline', 'taken', 'submitted', 0.05, '2026-11-20 15:00:00')")
+    con.commit()
+    con.close()
+    url = f"sqlite:///{path}"
+    # a read-only store on the unmigrated table still reads (new columns as NULL)
+    ro = EntryDecisionStore(url, readonly=True).read_frame()
+    assert list(ro.columns) == FRAME_COLUMNS and len(ro) == 1 and pd.isna(ro.iloc[0].effective_weight)
+    st = EntryDecisionStore(url)
+    EntryDecisionStore(url)  # second init: no error, no duplicate column
+    con = sqlite3.connect(path)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(entry_decisions)")]
+    con.close()
+    assert cols.count("effective_weight") == 1 and cols.count("regime_multiplier") == 1
+    r = _rec()
+    r.record(_taken("new", effective_weight=0.01, regime_multiplier=0.8))
+    st.write_cycle(r)
+    df = st.read_frame().set_index("symbol")
+    assert pd.isna(df.loc["OLD", "effective_weight"]) and df.loc["OLD", "kelly_target"] == pytest.approx(0.05)
+    assert df.loc["NEW", "effective_weight"] == pytest.approx(0.01)
+    assert df.loc["NEW", "regime_multiplier"] == pytest.approx(0.8)
+
+
+def test_update_fill_never_overwrites_a_stored_horizon(tmp_path):
+    st = _store(tmp_path)
+    r = _rec()
+    r.record(_taken("a"))
+    st.write_cycle(r)
+    rid = int(st.read_frame().iloc[0].id)
+    when = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    st.update_fill(rid, fwd={5: 0.02}, spy={5: 0.01}, fill_status="pending", filled_at=when)
+    st.update_fill(rid, fwd={5: 0.50, 10: 0.04}, spy={5: -0.3, 10: 0.0}, fill_status="pending", filled_at=when)
+    row = st.read_frame().iloc[0]
+    assert row.fwd_ret_5d == pytest.approx(0.02) and row.spy_ret_5d == pytest.approx(0.01)  # COALESCE(existing, new)
+    assert row.fwd_ret_10d == pytest.approx(0.04) and row.spy_ret_10d == pytest.approx(0.0)
+
+
+def test_pending_fills_takes_no_horizon_argument(tmp_path):
+    import inspect
+
+    st = _store(tmp_path)
+    assert list(inspect.signature(st.pending_fills).parameters) == []
