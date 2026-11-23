@@ -1,5 +1,5 @@
 """Per-symbol Financial Modeling Prep company feeds: analyst price-target
-consensus + grade summary (``/price-target-consensus``, ``/grades-summary``)
+consensus + grade summary (``/price-target-consensus``, ``/grades-consensus``)
 and the earnings calendar of historical actuals + future-dated scheduled
 events (``/earnings``).
 
@@ -35,30 +35,20 @@ or uncoercible; ``0.0`` is only ever returned when the vendor payload itself
 said ``0``, which is a real, reportable value (e.g. a company that guided to
 break-even EPS) and must not be confused with "not reported".
 
-``grades-summary`` field-name assumption — READ THIS BEFORE TRUSTING
-``grade_score``
+Analyst grade counts (``grades-consensus``) — verified live 2026-11-23
 ----------------------------------------------------------------------------
-FMP's ``/stable/grades-summary`` endpoint could not be probed against live
-data from this sandboxed environment (no live network access here; the
-wave-0 plan's MCP probe confirmed the endpoint *exists* on this account's
-Starter plan but did not capture a raw payload for this feed). Based on
-FMP's documented "Grades Consensus" response shape, this module assumes a
-JSON array of (at most) one record per symbol carrying five integer grade
-counts: ``strongBuy``, ``buy``, ``hold``, ``sell``, ``strongSell``.
-``grade_score`` is then
+``fmp_client.grades_summary`` reads FMP ``/stable/grades-consensus``. This
+module used to call ``/stable/grades-summary``, which does not exist (HTTP 404
+for every symbol), so ``grade_score`` was NaN everywhere until 2026-11-23. A
+live probe (``symbol=JPM``) returned one record with ``strongBuy``, ``buy``,
+``hold``, ``sell``, ``strongSell`` (integers) and a ``consensus`` string,
+which is the shape assumed here. ``grade_score`` is
 
     (strongBuy + buy - sell - strongSell) / total
 
 where ``total = strongBuy + buy + hold + sell + strongSell``, and ``None``
-(surfaces as NaN) when ``total <= 0`` or none of the five fields are present.
-
-**This is a documented assumption, not a verified fact.** If FMP's actual
-field names differ, or the endpoint returns a different shape entirely (e.g.
-a single ``consensus`` string rather than counts), ``_derive_grade_score``
-simply finds nothing to sum and returns ``None`` — the CONSTRAINT #4-safe
-failure mode: a wrong assumption here degrades to "no analyst grade
-coverage" (honest NaN) rather than a fabricated score. Confidence: LOW-MEDIUM
-— stated explicitly in the wave-1 agent's final report per the task brief.
+(surfaces as NaN) when ``total <= 0`` or none of the five fields are present,
+so an unexpected payload still degrades to an honest NaN (CONSTRAINT #4).
 """
 
 from __future__ import annotations
@@ -75,7 +65,7 @@ logger = logging.getLogger(__name__)
 
 def _first_record(payload: Any) -> Dict[str, Any]:
     """FMP's per-symbol single-record endpoints (price-target-consensus,
-    grades-summary) are documented as a JSON array with at most one element
+    grades-consensus) are documented as a JSON array with at most one element
     for a single-symbol query. A bare dict is also accepted defensively (a
     plan/version difference could serve one directly) — this is a shape
     tolerance, not a claim about which shape is primary."""
@@ -91,7 +81,7 @@ def _first_record(payload: Any) -> Dict[str, Any]:
 
 def _derive_grade_score(record: Dict[str, Any]) -> Optional[float]:
     """``(strongBuy + buy - sell - strongSell) / total`` from one
-    grades-summary record. ``None`` when ``total <= 0`` (no coverage, or the
+    grades-consensus record. ``None`` when ``total <= 0`` (no coverage, or the
     assumed field names are wrong for this account's payload — see the
     module docstring) rather than a fabricated 0.0/neutral score."""
     strong_buy = _safe_float(record.get("strongBuy"))
@@ -111,7 +101,7 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
     """Fetch price-target consensus + grade summary for one symbol, shaped
     for ``HistoricalStore.upsert_analyst_snapshot``'s kwargs.
 
-    Two independent legs (``/price-target-consensus``, ``/grades-summary``);
+    Two independent legs (``/price-target-consensus``, ``/grades-consensus``);
     a failure on one does not suppress the other — the caller gets back
     whatever was actually obtained. ``{}`` only when BOTH legs failed / had
     nothing to report (CONSTRAINT #6: never raises).
@@ -142,9 +132,9 @@ def fetch_analyst_snapshot(symbol: str) -> Dict[str, Any]:
         record = _first_record(payload)
         grade_score = _derive_grade_score(record)
     except FMPUnavailable as exc:
-        logger.info("FMP grades-summary unavailable for %s: %s", symbol, exc)
+        logger.info("FMP grades-consensus unavailable for %s: %s", symbol, exc)
     except Exception as exc:  # pragma: no cover - defensive, malformed payload
-        logger.warning("FMP grades-summary fetch failed for %s: %s", symbol, exc)
+        logger.warning("FMP grades-consensus fetch failed for %s: %s", symbol, exc)
 
     if (
         target_consensus is None

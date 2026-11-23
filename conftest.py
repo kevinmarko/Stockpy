@@ -784,6 +784,33 @@ def _isolate_symbol_rating_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path
 
 
 @pytest.fixture(autouse=True)
+def _isolate_fundamentals_disk_cache_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Give every test its own on-disk fundamentals cache directory.
+
+    ``CompositeProvider.get_fundamentals`` writes positive payloads to
+    ``LOCAL_DATA_ROOT/cache/fundamentals`` so they survive a daemon restart
+    (review 2026-11-23). ``LOCAL_DATA_ROOT`` is one temp dir for the whole
+    session, so without this a payload one test fetched would answer another
+    test's "fresh" fetch, which the old in-process cache (one per provider
+    instance) never did.
+    """
+    import data.market_data as _md
+
+    monkeypatch.setattr(_md, "_fund_disk_dir", lambda: tmp_path / "fundamentals_disk_cache")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_historical_store_process_caches_in_tests() -> None:
+    """``HistoricalStore`` ensures each DB's schema once per process and
+    shares one engine per DB URL (review 2026-11-23). Tests reuse paths (a
+    test edits a DB and reopens it expecting the schema step to run), so start
+    every test with both memos empty, as a fresh process would."""
+    import data.historical_store as _hs
+
+    _hs.reset_schema_ensure_cache()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cap_audit_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Redirect every bare ``CapAuditStore()`` (no explicit ``db_url``) to a
     private per-test temp file instead of the operator's real

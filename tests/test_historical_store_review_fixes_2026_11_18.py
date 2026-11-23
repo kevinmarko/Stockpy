@@ -76,7 +76,8 @@ class TestLaggingVendorIsStale:
         _pin(monkeypatch, "2026-11-18", hour, 0)  # vendor still ends Tue
         result = store.get_bars("INPR", lookback_days=_WIDE, provider=vendor)
 
-        assert len(vendor.calls) == 2
+        # No top-up before Wednesday's 09:30 ET open (review 2026-11-23).
+        assert len(vendor.calls) == (1 if hour < 9 else 2)
         assert STALE_BARS_ATTR not in result.attrs
 
     def test_monday_pre_open_after_a_final_friday_is_not_stale(self, tmp_path, monkeypatch):

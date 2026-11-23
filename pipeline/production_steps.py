@@ -2140,7 +2140,7 @@ def _apply_fmp_analyst(dashboard_df: pd.DataFrame, deadline: Optional[float] = N
 
     ``Analyst_Target_Consensus`` (currency), ``Analyst_Target_Upside``
     (percent, consensus vs. current Price), ``Analyst_Grade_Score`` (number).
-    Sources: FMP ``/price-target-consensus`` and ``/grades-summary``, on a
+    Sources: FMP ``/price-target-consensus`` and ``/grades-consensus``, on a
     ``settings.FMP_ANALYST_REFRESH_HOURS`` (24h) cadence so a steady-state
     cycle spends zero requests here.
 

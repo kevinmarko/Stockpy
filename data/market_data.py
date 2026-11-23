@@ -1442,15 +1442,136 @@ class _FundamentalsCache:
         # Defensive copy so callers cannot mutate the cached dict.
         return dict(payload)
 
-    def put(self, symbol: str, payload: Dict[str, Any]) -> None:
+    def put(self, symbol: str, payload: Dict[str, Any], age_seconds: float = 0.0) -> None:
         # A falsy/empty payload is treated as a negative (no-data) response
         # and gets the shorter negative TTL; any non-empty dict gets the
-        # standard (longer) positive TTL.
+        # standard (longer) positive TTL. ``age_seconds`` back-dates the entry
+        # (a payload read from the disk cache keeps its original expiry).
         is_negative = not payload
-        self._store[symbol] = (dict(payload), time.monotonic(), is_negative)
+        cached_at = time.monotonic() - max(0.0, float(age_seconds))
+        self._store[symbol] = (dict(payload), cached_at, is_negative)
 
     def clear(self) -> None:
         self._store.clear()
+
+
+# ---------------------------------------------------------------------------
+# On-disk fundamentals cache (survives daemon restarts)
+# ---------------------------------------------------------------------------
+#
+# The in-process cache above is lost on every restart, and a cold process
+# re-fetched every symbol's fundamentals: ~2 minutes of serialized FMP calls
+# in the first cycle (measured 2026-11-23: the data step took 104-124 s on a
+# first run vs 1.7 s on the next one). Positive payloads are also written
+# here, one JSON file per symbol under LOCAL_DATA_ROOT/cache/fundamentals,
+# with the same FUNDAMENTALS_CACHE_TTL_SECONDS. JSON, not pickle: the
+# ``_dividends_series`` pandas Series is encoded explicitly, and a payload
+# holding anything else JSON can't represent is simply not persisted.
+# Negative (empty) results are never written to disk.
+
+_FUND_DISK_SERIES_TAG = "__pd_series__"
+_fund_disk_lock = threading.Lock()
+
+
+def _fund_disk_dir():
+    from pathlib import Path
+
+    return Path(settings.LOCAL_DATA_ROOT).expanduser() / "cache" / "fundamentals"
+
+
+def _fund_disk_file(symbol: str):
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in symbol.upper())
+    return _fund_disk_dir() / f"{safe}.json"
+
+
+def _fund_disk_encode(value: Any) -> Any:
+    if isinstance(value, pd.Series):
+        return {
+            _FUND_DISK_SERIES_TAG: {
+                "index": [pd.Timestamp(i).isoformat() for i in value.index],
+                "values": [None if pd.isna(v) else float(v) for v in value.tolist()],
+                "name": value.name if isinstance(value.name, (str, type(None))) else None,
+            }
+        }
+    raise TypeError(f"not persisted: {type(value).__name__}")
+
+
+def _fund_disk_decode(obj: Dict[str, Any]) -> Any:
+    tagged = obj.get(_FUND_DISK_SERIES_TAG) if isinstance(obj, dict) else None
+    if isinstance(tagged, dict) and set(obj) == {_FUND_DISK_SERIES_TAG}:
+        values = [float("nan") if v is None else float(v) for v in tagged.get("values", [])]
+        index = pd.DatetimeIndex([pd.Timestamp(i) for i in tagged.get("index", [])])
+        return pd.Series(values, index=index, name=tagged.get("name"), dtype="float64")
+    return obj
+
+
+def _fund_disk_get(symbol: str, ttl_seconds: int) -> Optional[Tuple[Dict[str, Any], float]]:
+    """(payload, age_seconds) for a fresh on-disk entry, else None. Never raises."""
+    import json
+
+    try:
+        path = _fund_disk_file(symbol)
+        if not path.is_file():
+            return None
+        with path.open("r", encoding="utf-8") as fh:
+            doc = json.load(fh, object_hook=_fund_disk_decode)
+        age = time.time() - float(doc["saved_at"])
+        payload = doc.get("payload")
+        if age < 0 or age > ttl_seconds or not isinstance(payload, dict) or not payload:
+            return None
+        return payload, age
+    except Exception as exc:  # noqa: BLE001 - a bad file is a cache miss
+        logger.debug("Fundamentals disk cache read failed for %s: %s", symbol, exc)
+        return None
+
+
+def _fund_disk_put(symbol: str, payload: Dict[str, Any]) -> None:
+    """Atomically write a positive payload. Never raises."""
+    import json
+    import os
+    import tempfile
+
+    if not payload:
+        return
+    try:
+        text = json.dumps(
+            {"saved_at": time.time(), "symbol": symbol.upper(), "payload": payload},
+            default=_fund_disk_encode,
+        )
+    except (TypeError, ValueError) as exc:
+        logger.debug("Fundamentals for %s not written to the disk cache: %s", symbol, exc)
+        return
+    try:
+        path = _fund_disk_file(symbol)
+        with _fund_disk_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+    except Exception as exc:  # noqa: BLE001 - the cache is best-effort
+        logger.debug("Fundamentals disk cache write failed for %s: %s", symbol, exc)
+
+
+def _fund_disk_clear() -> None:
+    """Delete every on-disk fundamentals entry. Never raises."""
+    try:
+        directory = _fund_disk_dir()
+        if directory.is_dir():
+            for f in directory.glob("*.json"):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Fundamentals disk cache clear failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -2304,6 +2425,12 @@ class CompositeProvider(MarketDataProvider):
         if cached is not None:
             logger.debug("CompositeProvider: fundamentals cache HIT for %s.", sym)
             return cached
+        on_disk = _fund_disk_get(sym, int(settings.FUNDAMENTALS_CACHE_TTL_SECONDS))
+        if on_disk is not None:
+            payload, age = on_disk
+            logger.debug("CompositeProvider: fundamentals disk-cache HIT for %s (%.0fs old).", sym, age)
+            self._fundamentals_cache.put(sym, payload, age_seconds=age)
+            return dict(payload)
         logger.debug("CompositeProvider: fundamentals cache MISS for %s; fetching live.", sym)
 
         provider = self._effective_fundamentals_provider
@@ -2335,6 +2462,7 @@ class CompositeProvider(MarketDataProvider):
                         "nothing for %s; caching empty result.", sym,
                     )
         self._fundamentals_cache.put(sym, fund)
+        _fund_disk_put(sym, fund)
         return fund
 
     def get_daily_bars_between(self, symbol: str, start: Any, end: Any) -> pd.DataFrame:
@@ -2554,6 +2682,8 @@ class CompositeProvider(MarketDataProvider):
         """Wipe the in-process fundamentals cache (e.g. on session restart)."""
         if hasattr(self, "_fundamentals_cache"):
             self._fundamentals_cache.clear()
+        # A forced refresh must not be answered from the on-disk copy.
+        _fund_disk_clear()
         if hasattr(self, "_dividends_cache"):
             self._dividends_cache.clear()
         # Also reset the inner provider's caches so a forced refresh actually

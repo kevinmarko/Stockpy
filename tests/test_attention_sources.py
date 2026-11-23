@@ -490,6 +490,15 @@ class TestWikipedia429Backoff:
         r.json.return_value = payload or {"items": [{"timestamp": "2026070100", "views": 10}]}
         return r
 
+    @pytest.fixture(autouse=True)
+    def _retries_on(self, monkeypatch):
+        """These pin the retry mechanism, which the default now leaves off
+        (a 429 opens the cooldown at once): turn it back on here."""
+        from data import attention_sources as a
+
+        monkeypatch.setattr(a, "_WIKI_MAX_429_RETRIES", 2)
+        monkeypatch.setattr(a, "_WIKI_COOLDOWN_THRESHOLD", 3)
+
     def test_429_then_success_honors_retry_after_and_uses_timeout(self):
         seq = [self._resp(429, {"Retry-After": "7"}), self._resp(200)]
         with patch("data.attention_sources.requests.get", side_effect=seq) as get, \
@@ -510,6 +519,23 @@ class TestWikipedia429Backoff:
         assert get.call_count == a._WIKI_MAX_429_RETRIES + 1
         waits = [c.args[0] for c in sleep.call_args_list]
         assert max(waits) <= a._WIKI_MAX_RETRY_WAIT_SECONDS
+
+    def test_default_first_429_opens_cooldown_without_sleeping(self, monkeypatch):
+        """Review 2026-11-23: inline Retry-After sleeps (18-30 s) stalled the
+        strategy step. By default a 429 is not retried; it opens the cooldown,
+        so the next article makes no request at all."""
+        from data import attention_sources as a
+
+        monkeypatch.setattr(a, "_WIKI_MAX_429_RETRIES", 0)
+        monkeypatch.setattr(a, "_WIKI_COOLDOWN_THRESHOLD", 1)
+        src = WikipediaPageviewsSource()
+        with patch("data.attention_sources.requests.get",
+                   return_value=self._resp(429, {"Retry-After": "30"})) as get, \
+             patch("data.attention_sources.time.sleep") as sleep:
+            assert src.fetch_daily_series("First Co", 30) is None
+            assert src.fetch_daily_series("Second Co", 30) is None
+        assert get.call_count == 1
+        assert sleep.call_count == 0
 
     def test_unparseable_retry_after_falls_back_to_backoff(self):
         from data import attention_sources as a
@@ -601,7 +627,11 @@ class TestWikipediaDailyCacheDeadlineCooldown:
             assert src.fetch_daily_series("D1", 30) is None
             assert get.call_count == n
 
-    def test_non_429_resets_consecutive_counter(self):
+    def test_non_429_resets_consecutive_counter(self, monkeypatch):
+        from data import attention_sources as a
+
+        monkeypatch.setattr(a, "_WIKI_MAX_429_RETRIES", 2)
+        monkeypatch.setattr(a, "_WIKI_COOLDOWN_THRESHOLD", 3)
         src = WikipediaPageviewsSource()
         seq = ([self._resp(429)] * 3 + [self._resp(404)] + [self._resp(429)] * 6)
         with patch("data.attention_sources.requests.get", side_effect=seq) as get, \

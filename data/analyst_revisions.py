@@ -3,7 +3,7 @@ grades summary per symbol, so target/grade *revisions* can be read
 point-in-time.
 
 Why snapshots: FMP serves only the CURRENT consensus (``/price-target-consensus``,
-``/grades-summary``). A target read today for a past date is the post-revision
+``/grades-consensus``). A target read today for a past date is the post-revision
 number, so the only honest way to see a revision is to have stored what we saw
 on each earlier day. This module stores one row per observation, stamped with
 OUR fetch time (``observed_at``, UTC) — never a vendor date, never backdated.
@@ -308,7 +308,7 @@ def fetch_snapshot(symbol: str, *, now: Optional[datetime] = None) -> Dict[str, 
     """
     sym = str(symbol).strip().upper()
     target = _leg("price-target-consensus", lambda: fmp_client.price_target_consensus(sym), _TARGET_KEYS, _num)
-    grades = _leg("grades-summary", lambda: fmp_client.grades_summary(sym), _GRADE_KEYS, _count,
+    grades = _leg("grades-consensus", lambda: fmp_client.grades_summary(sym), _GRADE_KEYS, _count,
                   extra={"grade_consensus": "consensus"})
     observed = now if now is not None else _utcnow()
     snap: Dict[str, Any] = {"symbol": sym, "observed_at": observed, "source": SOURCE,
@@ -448,7 +448,7 @@ def revision_report(store: AnalystRevisionStore, symbols: Iterable[str], *, days
             status = "ok"
         out[sym] = {"status": status, "n_snapshots_total": len(rows), "target": target, "grades": grades}
     return {"as_of": _iso(as_of_dt), "window": {"from": _iso(window_start), "to": _iso(as_of_dt), "days": days},
-            "source": f"{SOURCE}:/price-target-consensus + {SOURCE}:/grades-summary (our dated snapshots)",
+            "source": f"{SOURCE}:/price-target-consensus + {SOURCE}:/grades-consensus (our dated snapshots)",
             "symbols": out}
 
 

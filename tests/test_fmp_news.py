@@ -233,7 +233,23 @@ class TestFMPNewsSource:
         monkeypatch.setattr(settings, "FMP_API_KEY", "test-key-abc123")
         monkeypatch.setattr(settings, "FINBERT_ENABLED", False)
         monkeypatch.setattr(settings, "HISTORICAL_STORE_ENABLED", False)
+        # These tests pin fixed 2026 article dates; 0 turns off the
+        # NEWS_LOOKBACK_DAYS clamp so `since` is used as given.
+        monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 0)
         return settings
+
+    def test_from_date_is_clamped_to_news_lookback_days(self, enabled, monkeypatch):
+        """Review 2026-11-23: a 400-day ingestion window made FMP refuse the
+        `from` value for every symbol. The request never reaches further back
+        than NEWS_LOOKBACK_DAYS, which the plan serves."""
+        from data import sentiment_sources as ss
+
+        monkeypatch.setattr(settings, "NEWS_LOOKBACK_DAYS", 60)
+        since = datetime.now(timezone.utc) - timedelta(days=400)
+        with patch("data.fmp_client.stock_news", return_value=[]) as news:
+            ss.FMPNewsSource().fetch("AAPL", since)
+        expected = (datetime.now(timezone.utc) - timedelta(days=60)).date().isoformat()
+        assert news.call_args.kwargs["from_date"] == expected
 
     # --- Two-gate disable paths -----------------------------------------
 

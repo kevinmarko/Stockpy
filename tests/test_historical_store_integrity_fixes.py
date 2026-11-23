@@ -524,9 +524,11 @@ class TestStaleMarker:
 
     @pytest.mark.parametrize("hour, stale", [(8, False), (11, False), (16, False), (17, True)])
     def test_only_a_missing_completed_session_is_stale(self, tmp_path, monkeypatch, hour, stale):
-        """Last bar Tuesday (final). On Wednesday the top-up is due all day,
-        but until Wednesday's bar is final the only gap is the in-progress
-        session -- a pre-open or intraday outage is not stale."""
+        """Last bar Tuesday (final). On Wednesday the top-up is due once the
+        session opens (before 09:30 ET no Wednesday bar can exist, so none is
+        attempted -- review 2026-11-23), but until Wednesday's bar is final
+        the only gap is the in-progress session -- a pre-open or intraday
+        outage is not stale."""
         db, store = _new_store(tmp_path)
         vendor = _Vendor(end="2026-11-17")
         _seed(store, vendor, monkeypatch, "INTR", "2026-11-17", 17, 30)
@@ -534,7 +536,8 @@ class TestStaleMarker:
         _pin(monkeypatch, "2026-11-18", hour, 0)
         result = store.get_bars("INTR", lookback_days=_WIDE, provider=vendor)
 
-        assert len(vendor.calls) == 2  # the top-up was attempted
+        # The top-up is attempted only once Wednesday's session has opened.
+        assert len(vendor.calls) == (1 if hour < 9 else 2)
         assert (STALE_BARS_ATTR in result.attrs) is stale
         if stale:
             assert result.attrs[STALE_BARS_ATTR] == "2026-11-17"

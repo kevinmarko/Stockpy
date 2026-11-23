@@ -92,7 +92,7 @@ all take ``?apikey=``), probed live against a Starter account:
 dividend-adjusted,non-split-adjusted}``, ``historical-chart/1hour``,
 ``profile``, ``shares-float``, ``key-metrics-ttm``, ``ratios-ttm``,
 ``income-statement-ttm``, ``dividends``, ``price-target-consensus``,
-``grades-summary``, ``earnings``, ``treasury-rates``, ``economic-indicators``,
+``grades-consensus``, ``earnings``, ``treasury-rates``, ``economic-indicators``,
 ``insider-trading/statistics``, ``sector-pe-snapshot``,
 ``sector-performance-snapshot``.
 
@@ -1259,8 +1259,14 @@ def price_target_consensus(symbol: str) -> Any:
 
 
 def grades_summary(symbol: str) -> Any:
-    """Aggregated analyst grade counts (``/grades-summary``). Not point-in-time."""
-    return _fmp_get("grades-summary", {"symbol": _sym(symbol)})
+    """Aggregated analyst grade counts (``/grades-consensus``). Not point-in-time.
+
+    The function keeps its old name; the path is ``grades-consensus``. FMP has
+    no ``/stable/grades-summary`` (HTTP 404 on the operator's account,
+    2026-11-23), while ``grades-consensus?symbol=JPM`` returned
+    ``strongBuy``/``buy``/``hold``/``sell``/``strongSell`` + ``consensus``.
+    """
+    return _fmp_get("grades-consensus", {"symbol": _sym(symbol)})
 
 
 def earnings(symbol: str, limit: Optional[int] = None) -> Any:

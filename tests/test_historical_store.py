@@ -167,6 +167,22 @@ class TestSchemaVersion:
         store = HistoricalStore(db_path=db)
         assert store.get_schema_version() == CURRENT_SCHEMA_VERSION
 
+    def test_schema_ddl_runs_once_per_process_per_db(self, tmp_path):
+        """Review 2026-11-23: every construction replayed the DDL, including a
+        DROP + CREATE of two indexes, ~100 times a cycle on the live DB."""
+        from unittest.mock import patch as _patch
+
+        db = str(tmp_path / "once.db")
+        HistoricalStore(db_path=db)
+        with _patch.object(HistoricalStore, "_ensure_tables_once", return_value=True) as ddl:
+            HistoricalStore(db_path=db)
+            HistoricalStore(db_path=db)
+        assert ddl.call_count == 0
+        hs.reset_schema_ensure_cache()
+        with _patch.object(HistoricalStore, "_ensure_tables_once", return_value=True) as ddl:
+            HistoricalStore(db_path=db)
+        assert ddl.call_count == 1
+
     def test_older_version_row_is_bumped_on_init(self, tmp_path):
         from data.historical_store import CURRENT_SCHEMA_VERSION
 
@@ -177,6 +193,7 @@ class TestSchemaVersion:
             conn.execute("UPDATE schema_version SET version = 0 WHERE id = 1")
             conn.commit()
 
+        hs.reset_schema_ensure_cache()  # the schema is ensured once per process
         store = HistoricalStore(db_path=db)
         assert store.get_schema_version() == CURRENT_SCHEMA_VERSION
 
@@ -191,6 +208,7 @@ class TestSchemaVersion:
             conn.execute("UPDATE schema_version SET version = 999 WHERE id = 1")
             conn.commit()
 
+        hs.reset_schema_ensure_cache()  # the schema is ensured once per process
         with caplog.at_level(logging.WARNING, logger="data.historical_store"):
             store = HistoricalStore(db_path=db)
 
@@ -211,6 +229,9 @@ class TestSchemaVersion:
 
         with caplog.at_level(logging.DEBUG, logger="data.historical_store"):
             for _ in range(5):
+                # Each reset re-runs the schema check, as a new construction
+                # did before the once-per-process memo.
+                hs.reset_schema_ensure_cache()
                 HistoricalStore(db_path=db)
 
         newer = [r for r in caplog.records if "NEWER" in r.getMessage()]
@@ -402,6 +423,27 @@ class TestGetBars:
         # Provider must NOT be called — we're already up to date.
         assert provider.get_intraday_bars.call_count == 0
         assert result.index[-1] == today
+
+    def test_pre_open_monday_does_not_refetch_fridays_bars(self, tmp_path, monkeypatch):
+        """Review 2026-11-23: with Friday's final bar stored, a Monday 05:00 ET
+        cycle counted Monday as an elapsed session and topped up every symbol
+        (twice per cycle) although no Monday bar can exist before the open.
+        After 09:30 ET the top-up is due again."""
+        db = str(tmp_path / "test.db")
+        store = HistoricalStore(db_path=db)
+        friday = pd.Timestamp("2026-11-20")
+        monday = pd.Timestamp("2026-11-23")
+        monkeypatch.setattr(hs, "_now_et", lambda: _et(friday, 17, 0))
+        store._upsert_bars("AAPL", _make_ohlcv(10, end=friday), source="yfinance")
+
+        monkeypatch.setattr(hs, "_now_et", lambda: _et(monday, 5, 0))
+        provider = _make_provider(_make_ohlcv(10, end=friday))
+        store.get_bars("AAPL", lookback_days=_WIDE_LOOKBACK_DAYS, provider=provider)
+        assert provider.get_intraday_bars.call_count == 0
+
+        monkeypatch.setattr(hs, "_now_et", lambda: _et(monday, 10, 0))
+        store.get_bars("AAPL", lookback_days=_WIDE_LOOKBACK_DAYS, provider=provider)
+        assert provider.get_intraday_bars.call_count == 1
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1803,6 +1845,7 @@ class TestFMPTableCreation:
             conn.commit()
         assert not (set(_FMP_TABLES) & _table_names(db))
 
+        hs.reset_schema_ensure_cache()  # "next construction" = a new process
         reopened = HistoricalStore(db_path=db)
         assert set(_FMP_TABLES) <= _table_names(db)
         # Pre-existing data untouched.

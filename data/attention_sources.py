@@ -131,10 +131,13 @@ logger = logging.getLogger(__name__)
 _WIKIMEDIA_USER_AGENT = "InvestYo-QuantPlatform/1.0 (github.com/kevinmarko/stockpy)"
 
 # One module-level throttle for the Wikimedia host (a per-ticker loop issues
-# several requests per symbol; Wikimedia answers a burst with HTTP 429), plus a
-# bounded retry on 429 that honors Retry-After. Every request keeps its timeout.
+# several requests per symbol; Wikimedia answers a burst with HTTP 429). A 429
+# is NOT retried inline: it opens the cooldown below at once, because the
+# Retry-After sleeps (18-30 s each, measured 2026-11-23) stalled the strategy
+# step for a never-load-bearing overlay. The retry loop is kept (and still
+# honors Retry-After) so a caller can raise this. Every request keeps its timeout.
 _WIKI_MIN_REQUEST_INTERVAL_SECONDS = 0.1
-_WIKI_MAX_429_RETRIES = 2
+_WIKI_MAX_429_RETRIES = 0
 _WIKI_DEFAULT_429_BACKOFF_SECONDS = 2.0
 _WIKI_MAX_RETRY_WAIT_SECONDS = 30.0
 _wiki_throttle_lock = threading.Lock()
@@ -170,7 +173,8 @@ def _wiki_retry_wait(resp: object, attempt: int) -> float:
 # data/sentiment_sources.py): after this many CONSECUTIVE fetches that still
 # ended in HTTP 429 (after their own retries), skip Wikimedia entirely for the
 # cooldown window instead of letting every remaining symbol pay the retry sleeps.
-_WIKI_COOLDOWN_THRESHOLD = 3
+# One is enough: the first 429 means the host is rate-limiting us now.
+_WIKI_COOLDOWN_THRESHOLD = 1
 _WIKI_COOLDOWN_SECONDS = 300.0
 _wiki_state_lock = threading.Lock()
 _wiki_consecutive_429s: int = 0

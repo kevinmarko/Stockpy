@@ -118,7 +118,7 @@ class TestFetchAnalystSnapshot:
                     "symbol": "AAPL", "targetConsensus": 220.0,
                     "targetMedian": 215.0, "targetHigh": 260.0, "targetLow": 180.0,
                 }])
-            if "grades-summary" in url:
+            if "grades-consensus" in url:
                 return _resp([{
                     "symbol": "AAPL", "strongBuy": 10, "buy": 15, "hold": 5,
                     "sell": 2, "strongSell": 1,
@@ -141,7 +141,7 @@ class TestFetchAnalystSnapshot:
         def _get(url, params=None, timeout=None):
             if "price-target-consensus" in url:
                 return _resp([{"targetConsensus": 100.0}])
-            if "grades-summary" in url:
+            if "grades-consensus" in url:
                 return _access_denied_resp()
             raise AssertionError(url)
 
@@ -158,7 +158,7 @@ class TestFetchAnalystSnapshot:
         def _get(url, params=None, timeout=None):
             if "price-target-consensus" in url:
                 return _access_denied_resp()
-            if "grades-summary" in url:
+            if "grades-consensus" in url:
                 return _resp([{"strongBuy": 1, "buy": 1, "hold": 0, "sell": 0, "strongSell": 0}])
             raise AssertionError(url)
 
@@ -574,3 +574,15 @@ class TestFetchKeyRatiosTtm:
             out = fetch_key_ratios_ttm("AAPL")
         assert out["net_debt_ebitda"] is None
         assert out["fcf_yield"] is None
+
+
+def test_grades_summary_calls_the_grades_consensus_endpoint():
+    """FMP has no /stable/grades-summary (HTTP 404 for every symbol, measured
+    2026-11-23); grades-consensus serves the five counts grade_score reads."""
+    from unittest.mock import patch as _patch
+
+    from data import fmp_client as _fc
+
+    with _patch.object(_fc, "_fmp_get", return_value=[]) as get:
+        _fc.grades_summary("jpm")
+    get.assert_called_once_with("grades-consensus", {"symbol": "JPM"})

@@ -1559,6 +1559,31 @@ class TestMultiSourceIngestion:
         called_symbols = {c.args[0] for c in mock_source.fetch_and_archive.call_args_list}
         assert called_symbols == {"AAPL", "MSFT", "GOOG"}
 
+    def test_symbols_are_ingested_in_parallel(self):
+        """Review 2026-11-23: the serial loop took ~34 s for 36 symbols. Four
+        slow symbols now overlap instead of running back to back."""
+        import threading
+        import time as _time
+
+        sig = _make_signal()
+        active, peak, lock = [0], [0], threading.Lock()
+
+        def _slow(symbol):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            _time.sleep(0.1)
+            with lock:
+                active[0] -= 1
+
+        mock_source = MagicMock()
+        mock_source.fetch_and_archive.side_effect = _slow
+        with patch("settings.settings.SENTIMENT_INGESTION_ENABLED", True):
+            with patch("data.sentiment_sources.get_sentiment_source", return_value=mock_source):
+                sig._run_multi_source_ingestion(["AAPL", "MSFT", "GOOG", "AMZN"])
+        assert mock_source.fetch_and_archive.call_count == 4
+        assert peak[0] > 1
+
     def test_calls_reset_cycle_once(self):
         sig = _make_signal()
         mock_source = MagicMock()
@@ -2426,3 +2451,35 @@ class TestEarningsRowsCache:
 
             with patch.object(nc, "datetime", _Later):
                 assert fetch_next_earnings_any("AAPL") is None
+
+
+def test_finbert_loads_from_the_local_cache_without_network(monkeypatch):
+    """Review 2026-11-23: every process start sent HEAD/GET requests to
+    huggingface.co. A cached model is loaded from its local snapshot path."""
+    import importlib.machinery
+    import types
+
+    import signals.news_catalyst as nc
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.__spec__ = importlib.machinery.ModuleSpec("transformers", None)
+    fake_tf.pipeline = MagicMock(return_value="PIPE")
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.__spec__ = importlib.machinery.ModuleSpec("huggingface_hub", None)
+    fake_hub.snapshot_download = MagicMock(return_value="/cache/finbert")
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    # Keep real torch/lightgbm out of the pytest worker (see
+    # TestFinbertOpenMPCoexistence): the loader imports both first.
+    for name in ("torch", "lightgbm"):
+        stub = types.ModuleType(name)
+        stub.__spec__ = importlib.machinery.ModuleSpec(name, None)
+        stub.set_num_threads = lambda n: None
+        monkeypatch.setitem(sys.modules, name, stub)
+    monkeypatch.setattr(nc, "_FINBERT_PIPELINE", None)
+    monkeypatch.setattr(nc, "_FINBERT_LOAD_ATTEMPTED", False)
+
+    assert nc._get_finbert_pipeline() == "PIPE"
+    fake_hub.snapshot_download.assert_called_once_with("ProsusAI/finbert", local_files_only=True)
+    kwargs = fake_tf.pipeline.call_args.kwargs
+    assert kwargs["model"] == "/cache/finbert" and kwargs["tokenizer"] == "/cache/finbert"
