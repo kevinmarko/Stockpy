@@ -14,12 +14,17 @@ Design
 * ``max_order_rate_check`` is always run **last** so the rate counter is only
   incremented for orders that cleared all other checks.  Blocked orders never
   consume rate-limit budget.
+* "Risk-increasing" (``_increases_risk``) is not "BUY": a SELL with
+  ``allow_short`` (a forward-test sleeve opening a short) is judged like a new
+  long, and a BUY that covers a short of the same strategy and symbol passes
+  like a long's exit. Checks #0, 1, 2, 4, 5, 6 and 9 judge only risk-increasing
+  orders. For the long-only main_pipeline this is exactly "every BUY".
 * Correlation is checked via **absolute value** — both highly-positive (herding
   risk) and highly-negative (tail P&L amplification) positions are blocked.
 
 Checks (execution order)
 ------------------------
-0.  kill_switch_halt        — soft halt (blocks BUY) / hard halt (blocks all)
+0.  kill_switch_halt        — soft halt (blocks risk-increasing orders) / hard halt (blocks all)
 1.  max_position_size       — notional > MAX_POSITION_WEIGHT * account equity
 2.  portfolio_heat          — adverse open drawdown > MAX_PORTFOLIO_HEAT (6%)
 3.  max_correlation         — |r| > MAX_CORRELATION (0.85) with any existing holding
@@ -28,8 +33,8 @@ Checks (execution order)
 6.  hmm_regime              — HMM risk-off prob > HMM_RISK_OFF_BLOCK_THRESHOLD (0.80)
 7.  stress_scenario         — VIX > 30 AND premium-selling strategy
 8.  market_hours            — outside NYSE RTH 09:30–16:00 ET
-9.  minimum_validation      — BUY from a strategy whose validation is deployable=False
-                              (RiskContext.validation_reports; exits always pass)
+9.  minimum_validation      — risk-increasing order from a strategy whose validation is
+                              deployable=False (RiskContext.validation_reports; exits always pass)
 10. max_order_rate           — > MAX_ORDER_RATE_PER_MIN orders in 60 s
 """
 
@@ -154,6 +159,50 @@ _CHECK_NAME_BY_METHOD = {
 }
 _ALL_CHECK_NAMES = frozenset(_CHECK_NAME_BY_METHOD.values())
 
+
+#: Quantity tolerance when comparing a buy-to-cover with the short it closes.
+_QTY_TOL = 1e-9
+
+
+def _increases_risk(intent: OrderIntent, context: RiskContext) -> bool:
+    """Whether ``intent`` adds exposure, the question every "don't add risk"
+    check asks (soft halt, position size, heat, daily loss, macro kill switch,
+    HMM, minimum validation).
+
+    * A SELL with ``allow_short`` opens or grows a short: True.
+    * Any other SELL closes or trims a long: False (as before).
+    * A BUY is False only when it reduces an existing SHORT of the same
+      ``strategy_id`` and symbol in ``context.open_positions`` and is no
+      larger than it (a pure buy-to-cover). A BUY with no such short, or one
+      larger than it (a flip into a long), is True.
+
+    The long-only main_pipeline therefore sees exactly the old rule (every
+    BUY judged, every SELL passes). An unreadable position row is ignored,
+    which can only leave a BUY judged (fail closed).
+    """
+    if intent.side == OrderSide.SELL:
+        return bool(getattr(intent, "allow_short", False))
+    if intent.side != OrderSide.BUY:  # pragma: no cover - OrderSide has two members
+        return True
+    sym = str(intent.symbol).upper()
+    short_qty = 0.0
+    for p in context.open_positions or []:
+        try:
+            if p.strategy_id != intent.strategy_id or str(p.symbol).upper() != sym:
+                continue
+            q = float(p.qty)
+        except Exception:  # noqa: BLE001 -- unreadable row: not evidence of a short
+            continue
+        if math.isfinite(q) and q < 0:
+            short_qty += -q
+    try:
+        qty = float(intent.qty)
+    except (TypeError, ValueError):
+        return True
+    if not (short_qty > 0 and math.isfinite(qty) and qty > 0):
+        return True
+    return qty > short_qty + _QTY_TOL
+
 #: Checks that judge a specific ACCOUNT's state (size vs equity, open-position
 #: heat, correlation with holdings, intraday P&L) rather than the market or the
 #: system. The Robinhood queue skips these; see ``run_all``.
@@ -238,8 +287,9 @@ class PreTradeRiskGate:
     ) -> RiskCheckResult:
         """Check #0: kill-switch halt.
 
-        Blocks risk-increasing BUY orders under SOFT_HALT (risk-reducing SELL /
-        exit orders still pass) and blocks all orders under HARD_HALT.
+        Blocks risk-increasing orders (``_increases_risk``: a BUY, or a SELL
+        that opens a short) under SOFT_HALT — risk-reducing exits, long SELLs
+        and buy-to-covers, still pass — and blocks all orders under HARD_HALT.
 
         The state comes from ``context.halt_state`` when a caller supplies one,
         otherwise from the ``GlobalKillSwitch`` sentinel files. If reading the
@@ -281,12 +331,15 @@ class PreTradeRiskGate:
             return RiskCheckResult(name, False, msg)
 
         if state == HaltState.SOFT_HALT:
-            if intent.side == OrderSide.BUY:
-                msg = f"SOFT_HALT active: {reason or 'soft halt engaged'} — risk-increasing BUY orders blocked"
+            if _increases_risk(intent, context):
+                msg = (
+                    f"SOFT_HALT active: {reason or 'soft halt engaged'} — risk-increasing "
+                    f"{intent.side.value.upper()} orders blocked"
+                )
                 self._alert_halt("SOFT_HALT", reason, intent.symbol)
                 return RiskCheckResult(name, False, msg)
             return RiskCheckResult(
-                name, True, f"SOFT_HALT active — risk-reducing SELL allowed ({reason or 'soft halt'})"
+                name, True, f"SOFT_HALT active — risk-reducing {intent.side.value.upper()} allowed ({reason or 'soft halt'})"
             )
 
         return RiskCheckResult(name, True, "halt state: NORMAL")
@@ -334,8 +387,8 @@ class PreTradeRiskGate:
         estimate.
         """
         name = "max_position_size"
-        if intent.side != OrderSide.BUY:
-            return RiskCheckResult(name, True, "SELL — position-size check skipped")
+        if not _increases_risk(intent, context):
+            return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — position-size check skipped")
         estimated = self._estimated_mark_symbols(context)
         if estimated:
             return RiskCheckResult(
@@ -368,8 +421,8 @@ class PreTradeRiskGate:
         measured "no loss".
         """
         name = "portfolio_heat"
-        if intent.side != OrderSide.BUY:
-            return RiskCheckResult(name, True, "SELL — heat check skipped")
+        if not _increases_risk(intent, context):
+            return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — heat check skipped")
         if not context.open_positions:
             return RiskCheckResult(name, True, "no open positions — heat = 0%")
         estimated = self._estimated_mark_symbols(context)
@@ -517,8 +570,8 @@ class PreTradeRiskGate:
         and it used to pass silently. SELLs always pass.
         """
         name = "daily_loss_limit"
-        if intent.side != OrderSide.BUY:
-            return RiskCheckResult(name, True, "SELL — loss limit skipped")
+        if not _increases_risk(intent, context):
+            return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — loss limit skipped")
         sod = context.start_of_day_equity
         try:
             sod_ok = sod is not None and math.isfinite(float(sod)) and float(sod) > 0
@@ -571,8 +624,8 @@ class PreTradeRiskGate:
             )
         if context.macro is None:
             return RiskCheckResult(name, True, "no macro context — skipping")
-        if intent.side != OrderSide.BUY:
-            return RiskCheckResult(name, True, "SELL — macro kill switch skipped")
+        if not _increases_risk(intent, context):
+            return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — macro kill switch skipped")
         if context.macro.killSwitch:
             if getattr(context.macro, "data_unavailable", False) is True:
                 # Wording only (the verdict is the DTO's, unchanged): the
@@ -606,8 +659,8 @@ class PreTradeRiskGate:
         name = "hmm_regime"
         if context.macro is None or context.macro.hmm_risk_on_probability is None:
             return RiskCheckResult(name, True, "HMM probability unavailable — skipping")
-        if intent.side != OrderSide.BUY:
-            return RiskCheckResult(name, True, "SELL — HMM check skipped")
+        if not _increases_risk(intent, context):
+            return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — HMM check skipped")
         risk_off = 1.0 - context.macro.hmm_risk_on_probability
         threshold_attr = getattr(context.macro, "hmm_risk_off_block_threshold", self.hmm_risk_off_block_threshold)
         try:
@@ -687,8 +740,8 @@ class PreTradeRiskGate:
         """
         name = "minimum_validation"
         sid = intent.strategy_id
-        if intent.side != OrderSide.BUY:
-            return RiskCheckResult(name, True, "SELL — exits are never blocked by validation")
+        if not _increases_risk(intent, context):
+            return RiskCheckResult(name, True, f"risk-reducing {intent.side.value.upper()} — exits are never blocked by validation")
         if sid not in context.validation_reports:
             if self.require_validation_report:
                 return RiskCheckResult(
