@@ -777,6 +777,7 @@ def evaluate(
     precomputed_forecast_is_fallback: Optional[bool] = None,
     historical_store: Optional[Any] = None,
     persist_forecast: bool = True,
+    macro_dto_is_fallback: bool = False,
 ) -> Recommendation:
     """Produce a holding-aware advisory recommendation for ``symbol``.
 
@@ -863,6 +864,12 @@ def evaluate(
         computed as usual but writes no forecast-ledger rows or model-cache
         artifacts (``ForecastingEngine.generate_forecast(persist=False)``).
         Default ``True`` keeps every other caller unchanged.
+    macro_dto_is_fallback : bool (keyword-only)
+        ``True`` when the caller passed a ``macro_dto`` it got from
+        ``_resolve_missing_macro_dto()`` (``AdvisoryOverlayStep`` does, once per
+        cycle, when its pipeline step left ``ctx.macro_dto`` unset), so a
+        ``data_unavailable`` DTO still adds ``"macro_unavailable"``. Default
+        ``False``: a caller's own pipeline DTO is not re-flagged.
     historical_store : HistoricalStore or None (keyword-only)
         Optional pre-built ``data.historical_store.HistoricalStore`` instance,
         analogous to the other engine injection params.  When ``None`` (the
@@ -1166,8 +1173,13 @@ def evaluate(
         # fresh BUY) and is disclosed as "macro_unavailable" -> PARTIAL
         # (CONSTRAINT #6). A caller-supplied DTO (the daemon's) is used as-is.
         macro_dto = _resolve_missing_macro_dto()
-        if macro_dto.data_unavailable:
-            partial_flags.append("macro_unavailable")
+        macro_dto_is_fallback = True
+    # The same disclosure when the caller already ran the fallback resolver
+    # for us (AdvisoryOverlayStep resolves a missing ctx.macro_dto once per
+    # cycle and passes macro_dto_is_fallback=True). A DTO the caller built
+    # from its own pipeline step is not re-flagged.
+    if macro_dto_is_fallback and macro_dto.data_unavailable:
+        partial_flags.append("macro_unavailable")
 
     # ──────────────────────────────────────────────────────────────────────────
     # Step 8 — StrategyEngine.evaluate_security()
@@ -2139,10 +2151,18 @@ def _build_rationale(
     else:
         hmm_desc = "HMM regime estimate unavailable (insufficient FRED history or first run)"
 
+    def _fmt(v: Any, spec: str) -> str:
+        # An unavailable macro DTO is all-NaN: say so, never print "nan".
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return "unavailable"
+        return format(fv, spec) if math.isfinite(fv) else "unavailable"
+
     verbose_parts.append(
         f"[A] Regime context: {macro_regime} — {hmm_desc}. "
-        f"VIX={vix_value:.1f}, Sahm Rule={sahm_rule_indicator:.2f}, "
-        f"10y-2y spread={yield_curve:+.2f}."
+        f"VIX={_fmt(vix_value, '.1f')}, Sahm Rule={_fmt(sahm_rule_indicator, '.2f')}, "
+        f"10y-2y spread={_fmt(yield_curve, '+.2f')}."
     )
 
     # ── [B] Historical Calibration ────────────────────────────────────────────

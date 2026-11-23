@@ -52,7 +52,7 @@ class _CountingStore:
 
 def _run(*, position=None, signal="BUY", score=70, forecast_30=100.0,
          precomputed_forecast=None, precomputed_forecast_is_fallback=None,
-         macro_dto=None, store=None, symbol="TEST"):
+         macro_dto=None, store=None, symbol="TEST", **extra):
     from engine.advisory import evaluate
     from transactions_store import TransactionsStore
 
@@ -78,6 +78,7 @@ def _run(*, position=None, signal="BUY", score=70, forecast_30=100.0,
             precomputed_forecast=precomputed_forecast,
             precomputed_forecast_is_fallback=precomputed_forecast_is_fallback,
             persist_forecast=False,
+            **extra,
         )
 
 
@@ -94,13 +95,15 @@ def _healthy_macro():
 @pytest.mark.real_advisory_macro_resolver
 class TestMissingMacroDto:
 
-    def test_builder_raising_fails_closed_no_buy_and_flags(self):
+    def test_builder_raising_fails_closed_no_buy_and_flags(self, monkeypatch):
+        flags = _spy_partial_flags(monkeypatch)
         with patch("pipeline.advisory_inputs.build_macro_dto",
                    side_effect=RuntimeError("FRED down")) as b:
             rec = _run(signal="BUY", score=80)
         b.assert_called_once_with(persist=False)
         assert rec.action != "BUY"
         assert rec.data_quality == "PARTIAL"
+        assert "macro_unavailable" in flags["flags"]
 
     def test_builder_raising_sets_partial_flag(self):
         """The flag itself, read through the fail-closed DTO the helper makes."""
@@ -152,11 +155,11 @@ class TestMissingMacroDto:
         assert not re.search(r"\bnan\b", rec.rationale.lower())
 
 
-def test_partial_flag_name_is_macro_unavailable(monkeypatch):
-    """Pin the flag string: data_quality's flag list is not on the
-    Recommendation, so read it from the strategy name derivation input."""
+def _spy_partial_flags(monkeypatch) -> dict:
+    """The PARTIAL flag list is not on the Recommendation; read it from the
+    strategy-name derivation, which receives it."""
     from engine import advisory
-    seen = {}
+    seen: dict = {}
     real = advisory._derive_strategy_name
 
     def _spy(raw_signal, score, regime, partial_flags):
@@ -164,9 +167,48 @@ def test_partial_flag_name_is_macro_unavailable(monkeypatch):
         return real(raw_signal, score, regime, partial_flags)
 
     monkeypatch.setattr(advisory, "_derive_strategy_name", _spy)
+    return seen
+
+
+def test_partial_flag_name_is_macro_unavailable(monkeypatch):
+    from engine import advisory
+    seen = _spy_partial_flags(monkeypatch)
     monkeypatch.setattr(advisory, "_resolve_missing_macro_dto", advisory._unavailable_macro_dto)
     _run(signal="BUY", score=80)
     assert "macro_unavailable" in seen["flags"]
+
+
+def test_caller_fallback_dto_keeps_disclosure(monkeypatch):
+    """AdvisoryOverlayStep resolves a missing ctx.macro_dto once and passes
+    macro_dto_is_fallback=True: the PARTIAL disclosure must survive."""
+    from engine import advisory
+    seen = _spy_partial_flags(monkeypatch)
+    rec = _run(signal="BUY", score=80, macro_dto=advisory._unavailable_macro_dto(),
+               macro_dto_is_fallback=True)
+    assert rec.action != "BUY"
+    assert rec.data_quality == "PARTIAL"
+    assert "macro_unavailable" in seen["flags"]
+
+
+def test_caller_pipeline_dto_unavailable_not_reflagged(monkeypatch):
+    """A caller's own pipeline DTO (the daemon's) is not re-flagged; it
+    still fails closed through the RECESSION regime."""
+    from engine import advisory
+    seen = _spy_partial_flags(monkeypatch)
+    rec = _run(signal="BUY", score=80, macro_dto=advisory._unavailable_macro_dto())
+    assert rec.action != "BUY"
+    assert "macro_unavailable" not in seen["flags"]
+
+
+@pytest.mark.real_advisory_macro_resolver
+def test_verbose_rationale_says_unavailable_not_nan(monkeypatch):
+    from settings import settings
+    monkeypatch.setattr(settings, "RATIONALE_VERBOSITY", "verbose", raising=False)
+    with patch("pipeline.advisory_inputs.build_macro_dto",
+               side_effect=RuntimeError("FRED down")):
+        rec = _run(signal="HOLD", score=50)
+    assert not re.search(r"\bnan\b", rec.rationale.lower())
+    assert "vix=unavailable" in rec.rationale.lower()
 
 
 # ── 2. Fallback forecast does not drive the overlay ──────────────────────────
@@ -250,3 +292,71 @@ class TestClosedTradesReadOncePerCycle:
         for s in ("AAA", "BBB"):
             _run(symbol=s, signal="BUY", score=75, macro_dto=_healthy_macro(), store=store)
         assert store.reads == 2
+
+
+# ── Daemon: a missing ctx.macro_dto is resolved once per cycle ───────────────
+
+class TestOverlayStepResolvesMissingMacroOnce:
+
+    def _ctx(self, macro_dto):
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock
+
+        from pipeline.context import RunContext
+
+        ctx = RunContext(
+            force_account=False,
+            started_at=datetime.now(timezone.utc),
+            watchlist_file="watchlist.txt",
+            fetch_account_snapshot_fn=lambda **_kw: None,
+            build_macro_dto_fn=lambda: None,
+            get_provider_fn=lambda: None,
+            fetch_bars_fn=lambda symbols, market: {},
+            build_context_extras_fn=lambda symbols, bars, macro_dto: {},
+            advisory_evaluate_fn=lambda **_kw: None,
+        )
+        ctx.symbols = ["AAA", "BBB", "CCC"]
+        ctx.snapshot = MagicMock(positions={})
+        ctx.macro_dto = macro_dto
+        ctx.dashboard_df = pd.DataFrame({"Symbol": list(ctx.symbols)})
+        ctx.progress = None
+        return ctx
+
+    def _run(self, monkeypatch, macro_dto):
+        from engine import advisory
+        from pipeline.production_steps import AdvisoryOverlayStep
+        from settings import settings
+
+        resolved = advisory._unavailable_macro_dto()
+        calls = {"resolve": 0, "evals": []}
+
+        def _resolve():
+            calls["resolve"] += 1
+            return resolved
+
+        def _evaluate(**kw):
+            calls["evals"].append((kw["macro_dto"], kw.get("macro_dto_is_fallback")))
+            raise RuntimeError("stop here")  # dead-lettered; the call is what we check
+
+        monkeypatch.setattr(advisory, "_resolve_missing_macro_dto", _resolve)
+        monkeypatch.setattr("engine.advisory.evaluate", _evaluate)
+        monkeypatch.setattr("pipeline.advisory_inputs.fetch_bars_for_universe",
+                            lambda symbols, market: {})
+        monkeypatch.setattr("pipeline.advisory_inputs.build_context_extras",
+                            lambda symbols, bars, macro, market, **_kw: {})
+        monkeypatch.setattr("data.market_data.get_provider", lambda: object())
+        monkeypatch.setattr(settings, "ADVISORY_MAX_CONCURRENCY", 1, raising=False)
+        AdvisoryOverlayStep().run(self._ctx(macro_dto))
+        return calls, resolved
+
+    def test_missing_dto_resolved_once_and_flagged(self, monkeypatch):
+        calls, resolved = self._run(monkeypatch, None)
+        assert calls["resolve"] == 1
+        assert len(calls["evals"]) == 3
+        assert all(dto is resolved and fb is True for dto, fb in calls["evals"])
+
+    def test_pipeline_dto_passed_through_unflagged(self, monkeypatch):
+        own = _healthy_macro()
+        calls, _ = self._run(monkeypatch, own)
+        assert calls["resolve"] == 0
+        assert all(dto is own and fb is False for dto, fb in calls["evals"])

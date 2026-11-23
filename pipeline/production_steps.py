@@ -4104,10 +4104,14 @@ class AdvisoryOverlayStep(PipelineStep):
         # evaluate() builds a missing macro DTO itself (a FRED fetch + HMM
         # fit); resolve it ONCE here so a cycle whose pipeline step left
         # ctx.macro_dto unset does not repeat that per symbol.
+        # macro_dto_is_fallback keeps evaluate()'s "macro_unavailable" PARTIAL
+        # disclosure when that resolved DTO could not be measured.
         cycle_macro_dto = ctx.macro_dto
+        cycle_macro_is_fallback = False
         if cycle_macro_dto is None:
             from engine.advisory import _resolve_missing_macro_dto
             cycle_macro_dto = _resolve_missing_macro_dto()
+            cycle_macro_is_fallback = True
 
         def _eval_one(symbol: str) -> tuple:
             """('ok', Recommendation), ('err', error_dict) or ('abandoned',
@@ -4125,6 +4129,7 @@ class AdvisoryOverlayStep(PipelineStep):
                     market=market,
                     snapshot=snapshot,
                     macro_dto=cycle_macro_dto,
+                    macro_dto_is_fallback=cycle_macro_is_fallback,
                     context_extras=context_extras,
                     precomputed_garch=garch,
                     precomputed_forecast=forecast,

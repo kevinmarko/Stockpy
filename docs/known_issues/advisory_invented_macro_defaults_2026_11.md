@@ -31,12 +31,14 @@ non-DTO, the helper returns `_unavailable_macro_dto()`: every reading NaN and `d
 which `MacroEconomicDTO` turns into `market_regime == "RECESSION"` and `killSwitch` on, so the hard gate
 blocks a fresh BUY. Whenever the DTO evaluate built itself is `data_unavailable`, `"macro_unavailable"`
 is added to `partial_flags` (→ `data_quality == "PARTIAL"`, conviction decayed). The soft-gate rationale
-no longer prints `VIX=nan`.
+and the verbose rationale's regime line no longer print `VIX=nan` (they say `unavailable`).
 
 A caller-supplied DTO is used as-is (unchanged daemon behaviour: a daemon DTO with
 `data_unavailable=True` already fails closed through the regime, and is not re-flagged — see "Not
 changed" below). `AdvisoryOverlayStep` now resolves a missing `ctx.macro_dto` once per cycle instead
-of letting each symbol rebuild it (one FRED fetch + HMM fit per cycle, not per symbol).
+of letting each symbol rebuild it (one FRED fetch + HMM fit per cycle, not per symbol), and passes
+`macro_dto_is_fallback=True` so that DTO still adds `"macro_unavailable"` when it is unmeasured (found
+by the self-review: without it the hoist dropped the PARTIAL disclosure).
 
 Tests: the root `conftest.py` autouse fixture `_stub_advisory_macro_resolver_in_tests` stubs the
 resolver with a benign measured DTO (the inputs the pre-existing tests were written against) so tests
