@@ -225,8 +225,8 @@ TSMOM does not have its own `is_active_in_regime()` override (it is always activ
 The regime interaction happens implicitly:
 - In RECESSION, the `macro_regime` module's −15 pts partially offsets a positive
   momentum score.
-- In CREDIT EVENT, the −25 pts macro penalty dominates, suppressing any momentum
-  contribution below the BUY threshold.
+- In CREDIT EVENT, the advisory hard gate turns every BUY into HOLD regardless of
+  the momentum contribution.
 - The `regime_multiplier` module scales the Kelly Target by the HMM risk-on probability,
   independently of the momentum score. A high momentum score in a bearish HMM environment
   still results in a reduced position size.

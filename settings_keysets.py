@@ -319,6 +319,15 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "position size on real-money orders, so it needs the same typed "
         "confirmation as MACRO_REGIME_GATE_ENABLED."
     ),
+    "HMM_REGIME_GATE_MODE": (
+        "Decides whether a bear (HMM risk-off) regime blocks new long entries "
+        "('block') or lets them through at reduced size ('size_down'). It "
+        "switches four BUY gates at once: the risk gate's hmm_regime veto, the "
+        "agentic preflight's REGIME_RISK_OFF veto, the regime sizing floor and "
+        "the advisory macro penalty, so a silent flip changes what reaches the "
+        "paper ledger and the Robinhood queue. Typed confirmation, same class "
+        "as MACRO_REGIME_GATE_ENABLED."
+    ),
     "AGENTIC_PREFLIGHT_REGIME_CHECK_ENABLED": (
         "A BUY veto in the agentic Robinhood preflight: re-reads the live HMM "
         "risk-on probability and macro regime and vetoes BUYs on risk-off, a "

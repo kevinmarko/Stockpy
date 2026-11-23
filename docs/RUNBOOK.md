@@ -701,6 +701,19 @@ the gate itself passes. **Rollback:** set `HMM_REGIME_CALIBRATION_ENABLED=False`
 Feature Flags; typed confirmation). The next cycle reads the raw value again. The rest of the
 detail is in `docs/regime_model_tuning_guide.md` ("Calibrated regime measure (opt-in)").
 
+**Bear-regime size-down (`HMM_REGIME_GATE_MODE`, default `size_down` since 2026-11-23).** In the
+default mode a high risk-off reading no longer blocks longs: `hmm_regime` passes with
+`size-down mode: HMM risk-off=X > T — sized by regime multiplier (floor F)`, the regime sizing
+multiplier is floored at `HMM_BEAR_MIN_SIZE_MULTIPLIER` (0.25), the advisory VIX/Sahm soft-gate
+penalty is `ADVISORY_MACRO_SCORE_PENALTY` (10) and an advisory BUY's size is multiplied by the same
+floored factor, and the agentic preflight drops its `REGIME_RISK_OFF` veto (stale, unavailable and
+flipped-regime vetoes stay). StrategyEngine's VIX/Sahm kill-switch HOLD now follows
+`MACRO_REGIME_GATE_ENABLED`, but still forces HOLD on `data_unavailable`, RECESSION and CREDIT EVENT.
+**Rollback:** set `HMM_REGIME_GATE_MODE=block` (Settings -> typed confirmation; it lives in the
+runtime flags store). The daemon re-reads the store each wake, so the next cycle blocks again
+with no restart; the agentic preflight reads it on its next run. `block` restores every
+pre-2026-11-23 behavior except the StrategyEngine flag fix.
+
 ---
 
 ### 3.7 "GJR-GARCH failed to converge" Warning
