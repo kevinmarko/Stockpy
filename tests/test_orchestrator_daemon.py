@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import signal
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -1215,13 +1216,28 @@ class TestSignalHandling(BaseDaemonEntrypointTest):
         end-to-end, independent of _teardown()'s belt-and-suspenders one
         exercised by the test above."""
         daemon_cls, instance = self._make_mock_daemon_class()
+        import reporting.atomic_write as atomic_write_mod
+        from settings import settings as live_settings
 
-        with self._patch_daemon_class(daemon_cls), \
+        # atomic_write_json renames with os.replace (not Path.replace), so that
+        # is what has to fail. Patching Path.replace here used to be a no-op:
+        # the "failing" write succeeded and left a real daemon.json behind
+        # (docs/known_issues/output_dir_inherited_from_dotenv_parent_2026_11.md).
+        # OUTPUT_DIR is pinned to a fresh temp dir as a second layer.
+        with tempfile.TemporaryDirectory() as out_dir, \
+             patch.object(live_settings, "OUTPUT_DIR", Path(out_dir)), \
+             self._patch_daemon_class(daemon_cls), \
              self._patch_uvicorn(), \
              patch.object(self.mod.signal, "pthread_sigmask"), \
-             patch.object(Path, "replace", side_effect=OSError("disk full")):
+             patch.object(atomic_write_mod.os, "replace",
+                          side_effect=OSError("disk full")) as failing_replace:
             rc = self.mod.run_forever(60)
+            leftovers = sorted(p.name for p in Path(out_dir).iterdir())
 
+        # Both writes (startup and terminal) really reached the failing rename,
+        # and nothing was left behind.
+        self.assertGreaterEqual(failing_replace.call_count, 2)
+        self.assertNotIn("daemon.json", leftovers)
         self.assertEqual(rc, 0)
         from settings import settings
         instance.shutdown.assert_called_once()
