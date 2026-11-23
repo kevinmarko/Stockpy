@@ -7,7 +7,8 @@ import types
 
 import importlib.machinery
 
-# Create mock modules for TensorFlow before importing any engine that imports tf
+# Fake TensorFlow modules, installed only while this module's tests run (see
+# _tensorflow_stub_for_this_module below)
 mock_tf = types.ModuleType('tensorflow')
 mock_keras = types.ModuleType('tensorflow.keras')
 mock_models = types.ModuleType('tensorflow.keras.models')
@@ -36,35 +37,55 @@ mock_layers.Dense = MagicMock()
 mock_layers.MaxPooling1D = MagicMock()
 mock_callbacks.EarlyStopping = MagicMock()
 
-sys.modules['tensorflow'] = mock_tf
-sys.modules['tensorflow.keras'] = mock_keras
-sys.modules['tensorflow.keras.models'] = mock_models
-sys.modules['tensorflow.keras.layers'] = mock_layers
-sys.modules['tensorflow.keras.callbacks'] = mock_callbacks
+_TF_STUBS = {
+    'tensorflow': mock_tf,
+    'tensorflow.keras': mock_keras,
+    'tensorflow.keras.models': mock_models,
+    'tensorflow.keras.layers': mock_layers,
+    'tensorflow.keras.callbacks': mock_callbacks,
+}
 
+# Imported as-is, with no stub in sys.modules. Importing it under the stub made
+# its own find_spec probe (CNN_LSTM_SUBPROCESS_ISOLATION_ENABLED, the default)
+# report TensorFlow as installed whenever this file was the first to import it.
 import forecasting_engine
-# Force TENSORFLOW_AVAILABLE to be True for testing.
-forecasting_engine.TENSORFLOW_AVAILABLE = True
-forecasting_engine.tf = mock_tf
-# Sequential/Conv1D/LSTM/Dense/MaxPooling1D are bound at forecasting_engine's
-# MODULE level only if `import tensorflow` succeeded at the time the module
-# was FIRST imported process-wide -- which, once another test module (e.g.
-# test_forecasting_engine.py, collected earlier alphabetically) has already
-# imported the real forecasting_engine, is whatever the real environment
-# provided (names simply absent if real TensorFlow isn't installed), no
-# matter what sys.modules['tensorflow'] is reassigned to afterwards or what
-# TENSORFLOW_AVAILABLE is overridden to above. Bind these five names directly
-# onto the already-imported module so the mocks apply regardless of pytest's
-# module collection/import order.
-forecasting_engine.Sequential = mock_models.Sequential
-forecasting_engine.Conv1D = mock_layers.Conv1D
-forecasting_engine.LSTM = mock_layers.LSTM
-forecasting_engine.Dense = mock_layers.Dense
-forecasting_engine.MaxPooling1D = mock_layers.MaxPooling1D
 
 import pytest
 from sklearn.preprocessing import MinMaxScaler
 from forecasting_engine import ForecastingEngine
+
+from tests._tensorflow_stub import scoped_tensorflow_stub
+
+# Sequential/Conv1D/LSTM/Dense/MaxPooling1D are bound at forecasting_engine's
+# MODULE level only if `import tensorflow` succeeded when the module was first
+# imported process-wide, which is whatever the real environment provided (None
+# when TensorFlow isn't installed), no matter what sys.modules['tensorflow'] is
+# later. So they, the module-global `tf` and the availability flag are bound
+# directly.
+_ENGINE_BINDINGS = {
+    "TENSORFLOW_AVAILABLE": True,
+    "tf": mock_tf,
+    "Sequential": mock_models.Sequential,
+    "Conv1D": mock_layers.Conv1D,
+    "LSTM": mock_layers.LSTM,
+    "Dense": mock_layers.Dense,
+    "MaxPooling1D": mock_layers.MaxPooling1D,
+}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _tensorflow_stub_for_this_module():
+    """The fake TensorFlow, for this module's tests only.
+
+    sys.modules needs it at call time too: the legacy in-process branch runs
+    ``from tensorflow.keras.callbacks import EarlyStopping`` inside
+    run_cnn_lstm_forecast. It and the bindings above used to be applied at
+    module level, which leaked them into every later test module in the worker
+    (forecasting_engine.TENSORFLOW_AVAILABLE stayed True;
+    docs/known_issues/tensorflow_test_stub_leak_2026_11.md).
+    """
+    with scoped_tensorflow_stub(_TF_STUBS, forecasting_engine, _ENGINE_BINDINGS):
+        yield
 
 
 @pytest.fixture(autouse=True)
