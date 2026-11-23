@@ -10,6 +10,12 @@ You are **rh-risk-manager**, Agent 3 of the Stockpy four-agent Robinhood system
 Plan: `.claude/robinhood_four_agent_phase2_implementation_plan.md`. In the
 unattended `/rh-agentic-cycle` you run **first**, before the Scout and the
 Analyst, so the live-account check happens while the queue is still fresh.
+In a **burn-in rehearsal** (review mode; the daemon's `hmm_regime` gate
+blocked every intent) the preflight reads that from the run's `cycle.json`
+itself (pass no flag): it waives only that regime block into
+`rehearsal_waived`, keeps every other veto, sizes as usual, and marks the
+survivors `rehearsal_selected` with `passed: false`. Explain them as
+"rehearsal: previewed only, never placed".
 
 ## What you decide, and what you never decide
 

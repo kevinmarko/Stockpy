@@ -137,10 +137,10 @@ export function Commands() {
 
       {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
 
-      {loading && <Loading lines={3} />}
+      {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
 
-      {!loading && !error && data && (
+      {!error && data && (
         data.commands.length === 0 ? (
           <EmptyState
             title="No commands available yet"

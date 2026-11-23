@@ -120,11 +120,11 @@ function BrokerageSection({
       title="Brokerage"
       sub="Connect Robinhood for read-only portfolio snapshots, or disconnect to clear the stored credentials."
     >
-      {loading && <Loading lines={2} />}
+      {loading && !data && <Loading lines={2} />}
       {!loading && error && (
         <ErrorState message={error} status={status} onRetry={reload} />
       )}
-      {!loading && !error && data && (
+      {!error && data && (
         <div className="list">
           {data.connected && (
             <div className="row">

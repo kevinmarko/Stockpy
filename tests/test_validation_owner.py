@@ -1,7 +1,11 @@
 """execution/validation_owner.py: which validation covers an order, and does it pass.
 
-Fixtures mirror the real file shape written by
-scripts/refresh_validations.py (harness summary + ``paper_rules_diagnostics``).
+Fixtures mirror the real files written by scripts/refresh_validations.py: the
+harness summary (no diagnostics inside it) plus the
+``paper_rules_family_paper_rules_diagnostics.json`` side report. ``layout="embedded"``
+keeps the older embedded-key shape, which the reader still accepts.
+TestWriterReaderContract drives the real writer, so the fixture can't drift
+from it again.
 """
 
 from __future__ import annotations
@@ -61,9 +65,17 @@ def _variant_diag(key, *, sharpe=0.9, max_dd=0.12):
     }
 
 
-def _write(tmp_path, *, deployable=True, report_date=TODAY, overrides=None, drop=None, raw=None):
-    """Write reports/paper_rules_family_validation_summary.json; ``overrides``
-    maps variant key -> {sharpe, max_dd, dsr}."""
+SPAN = ("2007-01-04", "2026-11-20")
+
+
+def _write(tmp_path, *, deployable=True, report_date=TODAY, overrides=None, drop=None, raw=None,
+           layout="side", side_span=SPAN, summary_span=SPAN):
+    """Write the family summary and, in the real ``layout="side"``, the
+    diagnostics side report (``replay_span=side_span``; the summary gets
+    ``start_date``/``end_date`` from ``summary_span``; ``None`` leaves a span
+    out). ``drop`` edits the combined dict before it is split, so
+    ``d["paper_rules_diagnostics"]`` addresses the diagnostics in either
+    layout. ``overrides`` maps variant key -> {sharpe, max_dd, dsr}."""
     overrides = overrides or {}
     variants, per_variant = {}, {}
     for key in VARIANTS:
@@ -81,8 +93,15 @@ def _write(tmp_path, *, deployable=True, report_date=TODAY, overrides=None, drop
             "variants": variants,
         },
     }
+    if summary_span is not None:
+        data["start_date"], data["end_date"] = summary_span
     if drop:
         drop(data)
+    if layout == "side" and "paper_rules_diagnostics" in data:
+        side = data.pop("paper_rules_diagnostics")
+        if side_span is not None:
+            side["replay_span"] = list(side_span)
+        vo.diagnostics_path("paper_rules_family", tmp_path).write_text(json.dumps(side), encoding="utf-8")
     path = tmp_path / "paper_rules_family_validation_summary.json"
     path.write_text(raw if raw is not None else json.dumps(data), encoding="utf-8")
     return path
@@ -203,7 +222,8 @@ class TestFailClosed:
     def test_diagnostics_missing(self, tmp_path):
         _write(tmp_path, drop=lambda d: d.pop("paper_rules_diagnostics"))
         v = _resolve(tmp_path)
-        assert v.deployable is False and "paper_rules_diagnostics missing" in v.reason
+        assert v.deployable is False
+        assert "paper_rules_family_paper_rules_diagnostics.json not found" in v.reason
 
     def test_variant_diagnostics_missing(self, tmp_path):
         _write(tmp_path, drop=lambda d: d["paper_rules_diagnostics"]["variants"].pop("V0"))
@@ -317,3 +337,100 @@ class TestShippedDefaultsHaveAnOwner:
         s.HMM_CALIBRATION_TEMPERATURE = 2.0
         v = _resolve(tmp_path, s)
         assert v.deployable is False and "live calibration differs" in v.reason
+
+
+class TestDiagnosticsSideReport:
+    """The real layout (2026-11-23 fix): the harness writes the summary and
+    refresh_validations writes the diagnostics to a side report. The owner
+    reads the side report, and only when it is from the summary's own run."""
+
+    def test_unreadable_side_report_fails_closed(self, tmp_path):
+        _write(tmp_path)
+        vo.diagnostics_path("paper_rules_family", tmp_path).write_text("{not json", encoding="utf-8")
+        v = _resolve(tmp_path)
+        assert v.deployable is False and "unreadable" in v.reason
+
+    def test_side_report_from_another_run_fails_closed_naming_both_spans(self, tmp_path):
+        _write(tmp_path, side_span=("2007-01-04", "2026-10-30"))
+        v = _resolve(tmp_path)
+        assert v.deployable is False and "different run" in v.reason
+        assert "2026-10-30" in v.reason and "2026-11-20" in v.reason
+
+    @pytest.mark.parametrize("kw", [{"side_span": None}, {"summary_span": None}])
+    def test_unconfirmable_pairing_fails_closed(self, tmp_path, kw):
+        _write(tmp_path, **kw)
+        v = _resolve(tmp_path)
+        assert v.deployable is False and "cannot confirm" in v.reason
+
+    def test_timestamp_suffix_on_summary_dates_still_pairs(self, tmp_path):
+        _write(tmp_path, summary_span=("2007-01-04T00:00:00", "2026-11-20T00:00:00"))
+        assert _resolve(tmp_path).deployable is True
+
+    def test_embedded_layout_still_read(self, tmp_path):
+        _write(tmp_path, layout="embedded")
+        assert not vo.diagnostics_path("paper_rules_family", tmp_path).exists()
+        assert _resolve(tmp_path).deployable is True
+
+    def test_embedded_key_wins_over_a_side_report(self, tmp_path):
+        _write(tmp_path, layout="embedded", overrides={"V0": {"sharpe": 0.1}})
+        vo.diagnostics_path("paper_rules_family", tmp_path).write_text("{not json", encoding="utf-8")
+        v = _resolve(tmp_path)
+        assert v.deployable is False and "unreadable" not in v.reason
+
+    def test_shipped_defaults_pass_on_the_real_layout(self, tmp_path):
+        # The case #1254 could never reach on real reports.
+        _write(tmp_path)
+        assert not json.loads((tmp_path / "paper_rules_family_validation_summary.json")
+                              .read_text()).get("paper_rules_diagnostics")
+        v = _resolve(tmp_path, _shipped_defaults())
+        assert v.deployable is True and v.matched_variant == "V3X"
+
+
+class TestWriterReaderContract:
+    """Drive the REAL writer (scripts.refresh_validations.run_validations with
+    the real StrategyValidationHarness) and check the owner can read what it
+    wrote. The deployability numbers on synthetic data are arbitrary, so this
+    checks the file contract only: where the diagnostics land and that the
+    side report pairs with the summary."""
+
+    def test_owner_reads_what_refresh_validations_writes(self, tmp_path):
+        from unittest.mock import patch
+
+        import numpy as np
+        import pandas as pd
+
+        import scripts.refresh_validations as rv
+
+        tickers = ["AAA", "BBB", "CCC"]
+        idx = pd.bdate_range(end="2024-12-31", periods=400)
+        rng = np.random.default_rng(11)
+        closes = pd.DataFrame({t: 100 * np.cumprod(1 + rng.normal(4e-4, 0.01, len(idx))) for t in tickers},
+                              index=idx)
+        diagnostics = {
+            "replay_span": [str(idx[0].date()), str(idx[-1].date())],
+            "selection_and_dsr": {"effective_trials": 15, "per_variant": {"V3X": {"dsr_family_trials": 0.99}}},
+            "variants": {"V3X": _variant_diag("V3X")},
+        }
+
+        def adapter(closes_df, _shares):
+            returns = {f"trial_{i}": pd.Series(rng.normal(3e-4 * (i + 1), 0.01, len(idx)), index=idx)
+                       for i in range(3)}
+            X = pd.DataFrame({"exposure": np.ones(len(idx))}, index=idx)
+            y = closes_df.pct_change().mean(axis=1).fillna(0.0)
+            return X, y, rv._paper_rules_strategy_fn(returns, diagnostics)
+
+        with (
+            patch.object(rv, "STRATEGY_REGISTRY", {"paper_rules_family": (adapter, 0.0, tickers)}),
+            patch.object(rv, "_download_closes", return_value=closes),
+        ):
+            results = rv.run_validations(strategies=["paper_rules_family"], output_dir=tmp_path,
+                                         n_cpcv_splits=4, n_test_splits=2)
+
+        assert "error" not in results["paper_rules_family"], results["paper_rules_family"]
+        summary = json.loads(vo.summary_path("paper_rules_family", tmp_path).read_text())
+        # Where the writer actually puts things -- the fact #1254's fixture got wrong.
+        assert "paper_rules_diagnostics" not in summary
+        assert vo.diagnostics_path("paper_rules_family", tmp_path).exists()
+        diag, err = vo._load_paper_rules_diagnostics(summary, tmp_path)
+        assert err is None, err
+        assert "V3X" in diag["variants"]

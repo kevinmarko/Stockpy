@@ -69,9 +69,9 @@ export function StrategyReportCard({ embedded = false }: { embedded?: boolean } 
 
       <ForwardTestPanel />
 
-      {loading && <Loading lines={4} />}
+      {loading && !data && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         data.length === 0 ? (
           <div className="empty" style={{ padding: "var(--s-7-5)" }}>
             No strategies to report on yet.
@@ -306,9 +306,9 @@ function ForwardTestPanel() {
           ?
         </InfoTip>
       </div>
-      {loading && <Loading lines={3} />}
+      {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && <ForwardTestBody data={data} />}
+      {!error && data && <ForwardTestBody data={data} />}
     </section>
   );
 }

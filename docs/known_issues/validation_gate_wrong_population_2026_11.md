@@ -91,6 +91,26 @@ pre-2025 calibration picked a cell other than the shipped T/k/w). The flag stays
 MaxDD 2.1%. No `live calibration differs` warning. The live configuration is not validated, so the
 flag stays off. Details: `docs/VALIDATION_STRATEGY_FIX_LOG.md`.
 
+**Follow-up bug (2026-11-23): the owner looked for the diagnostics in the wrong file.**
+`execution/validation_owner.py` read `paper_rules_diagnostics` from
+`reports/paper_rules_family_validation_summary.json`. That file is written by the harness
+(`_write_json_summary`, from `to_summary_dict()`), which never includes the diagnostics.
+`scripts/refresh_validations.py::_validate_single_strategy` adds them only to its in-memory summary
+and saves them to the side report `reports/paper_rules_family_paper_rules_diagnostics.json`. So on
+real reports the owner always FAILed with "paper_rules_diagnostics missing", whatever variant was
+live and however it scored. It could never PASS. The V3X verdict above came from reading that side
+report by hand, not from preflight.
+**Fix:** the owner reads an embedded key if one is present, else the side report
+(`validation_owner.diagnostics_path`), and accepts it only when its `replay_span` equals the
+summary's `start_date`..`end_date`. Both are the replay's own first and last dates, so equal spans
+mean the same run. A missing or mismatched span FAILs closed and names both spans. File mtimes are
+not used, because the harness re-writes summaries during the family recompute. **Why tests missed
+it:** the reader's fixture embedded the diagnostics in the summary, a layout no writer produces.
+The fixture now writes the real layout by default, and
+`tests/test_validation_owner.py::TestWriterReaderContract` drives the real `run_validations`
+writer and reads its output with the owner. With the old lookup restored, 23 tests fail. No re-run
+is needed: existing Mac reports now give V3X's own verdict (a FAIL, per the numbers above).
+
 ## Tests
 
 `tests/test_validation_owner.py` (resolver), `tests/test_preflight.py`

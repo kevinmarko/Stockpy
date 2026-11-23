@@ -552,9 +552,9 @@ export function Attribution() {
 
       <TabGuide tabKey="attribution" />
 
-      {loading && <Loading lines={3} />}
+      {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!loading && !error && data && (
+      {!error && data && (
         <>
           {stale && <StaleDataNotice cachedAt={cachedAt} onRetry={reload} />}
           <AttributionBody data={data} />

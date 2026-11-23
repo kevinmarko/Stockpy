@@ -98,14 +98,14 @@
     {
       "expr": "getattr(settings, name)",
       "file": "execution/agentic_preflight.py",
-      "line": 1083,
+      "line": 1169,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
-      "line": 188,
+      "line": 235,
       "resolved_by_factory": null,
       "rules": []
     },

@@ -19,8 +19,15 @@ the verdict is True only when BOTH hold:
 1. ``reports/paper_rules_family_validation_summary.json`` is
    ``deployable=True`` and at most ``max_age_days`` old (the family-level
    PBO/DSR verdict); and
-2. the matched variant's own numbers in that file's
-   ``paper_rules_diagnostics`` clear the single-variant gates: its DSR
+2. the matched variant's own numbers in the run's paper-rules diagnostics
+   clear the single-variant gates. ``scripts/refresh_validations.py`` writes
+   those to the side report
+   ``reports/paper_rules_family_paper_rules_diagnostics.json`` (the harness
+   writes the summary itself and never embeds them); a summary that does
+   carry an embedded ``paper_rules_diagnostics`` mapping is read first. The
+   side report must come from the same run: its ``replay_span`` must equal
+   the summary's ``[start_date, end_date]``, else the verdict fails closed.
+   The gates: its DSR
    deflated for the family's effective trials
    (``selection_and_dsr.per_variant[V].dsr_family_trials``) > DSR_MIN, and
    its full-sample headline Sharpe > NET_SHARPE_MIN and max drawdown <
@@ -81,6 +88,12 @@ class ValidationVerdict:
 
 def summary_path(strategy_id: str, reports_dir: Optional[Path] = None) -> Path:
     return Path(reports_dir or DEFAULT_REPORTS_DIR) / f"{strategy_id}_validation_summary.json"
+
+
+def diagnostics_path(strategy_id: str, reports_dir: Optional[Path] = None) -> Path:
+    """The side report ``scripts/refresh_validations.py::_validate_single_strategy``
+    writes next to the harness summary (same naming)."""
+    return Path(reports_dir or DEFAULT_REPORTS_DIR) / f"{strategy_id}_paper_rules_diagnostics.json"
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -172,6 +185,40 @@ def _stale_reason(data: Mapping[str, Any], today: date, max_age_days: int) -> Op
     return None
 
 
+def _load_paper_rules_diagnostics(
+    summary: Mapping[str, Any], reports_dir: Optional[Path] = None,
+) -> Tuple[Optional[dict], Optional[str]]:
+    """The family run's paper-rules diagnostics, or the reason they can't be used.
+
+    An embedded ``paper_rules_diagnostics`` mapping in the summary wins. Otherwise
+    the side report is read, and it must belong to the summary's run: its
+    ``replay_span`` (the replay's first/last date) must equal the summary's
+    ``[start_date, end_date]`` (the harness's first/last return date, the same
+    dates). File mtimes are not used: the harness re-writes summaries during its
+    family recompute, so they don't order reliably.
+    """
+    embedded = summary.get("paper_rules_diagnostics")
+    if isinstance(embedded, Mapping):
+        return dict(embedded), None
+    side, err = _load_summary(diagnostics_path(PAPER_RULES_FAMILY_ID, reports_dir))
+    if err:
+        return None, f"{PAPER_RULES_FAMILY_ID}: paper_rules diagnostics unavailable: {err}"
+    span = side.get("replay_span")
+    start, end = summary.get("start_date"), summary.get("end_date")
+    if (not isinstance(span, (list, tuple)) or len(span) != 2
+            or not all(isinstance(s, str) and s for s in span)
+            or not isinstance(start, str) or not start or not isinstance(end, str) or not end):
+        return None, (f"{PAPER_RULES_FAMILY_ID}: cannot confirm the diagnostics belong to this "
+                      f"summary's run (replay_span={span!r}, summary span={start!r}..{end!r})")
+    side_span = (span[0][:10], span[1][:10])
+    summary_span = (start[:10], end[:10])
+    if side_span != summary_span:
+        return None, (f"{PAPER_RULES_FAMILY_ID}: diagnostics are from a different run "
+                      f"(replay_span {side_span[0]}..{side_span[1]} vs summary "
+                      f"{summary_span[0]}..{summary_span[1]}); re-run the paper-rules validation")
+    return side, None
+
+
 def _calibration_mismatch(variant_diag: Mapping[str, Any], settings_obj: Any) -> Optional[str]:
     """A calibrated variant was validated at one (T, k) cell; the live
     temperature / smoothing must be that cell."""
@@ -245,9 +292,9 @@ def _resolve(strategy_id, *, settings_obj, reports_dir, today, max_age_days) -> 
         return fail(f"{PAPER_RULES_FAMILY_ID}: deployable={data.get('deployable')!r} "
                     f"(PBO={data.get('pbo')}, DSR={data.get('dsr')})", variant)
 
-    diag = data.get("paper_rules_diagnostics")
-    if not isinstance(diag, Mapping):
-        return fail(f"{PAPER_RULES_FAMILY_ID}: paper_rules_diagnostics missing", variant)
+    diag, diag_err = _load_paper_rules_diagnostics(data, reports_dir)
+    if diag_err:
+        return fail(diag_err, variant)
     variants = diag.get("variants") if isinstance(diag.get("variants"), Mapping) else {}
     vdiag = variants.get(variant)
     if not isinstance(vdiag, Mapping):
