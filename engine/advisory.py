@@ -176,7 +176,7 @@ def _get_transactions_store() -> Any:
     """Process-wide TransactionsStore singleton (fresh/uncached when patched).
 
     A DB connectivity failure at construction time (e.g. the configured
-    Postgres/Supabase ``DATABASE_URL`` host is unreachable) degrades to
+    Postgres ``DATABASE_URL`` host is unreachable) degrades to
     ``_OfflineTransactionsStore`` — a read-only stub reporting zero closed
     trades — rather than raising and dead-lettering every symbol's advisory
     evaluation for the cycle (CONSTRAINT #6). Logged ONCE and cached so an

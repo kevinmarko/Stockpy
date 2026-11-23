@@ -31,7 +31,7 @@ What each step reproduces
 
 Deliberately NOT reproduced
 ---------------------------
-* CodeQL (a GitHub-hosted analysis), the Supabase preview check, and
+* CodeQL (a GitHub-hosted analysis) and
   ``auto-update-pr-branches.yml`` (a GitHub-only branch updater) have no local form.
 * Sharding. One machine runs the whole offline suite in one go, so the 4-way shard
   splitter (``scripts/ci_shard.py``) and its duration map were deleted with the workflows.

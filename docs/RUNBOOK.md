@@ -737,9 +737,9 @@ Both GARCH tests must PASS with no `arch` warning.
 
 ### 3.11 Database Backend Outage
 
-**Symptom**: The remote DB backend (e.g. a Supabase Postgres project configured via
-`DATABASE_URL`) is unreachable — DNS failure, network partition, or an IPv6-only
-`db.<project>.supabase.co` host on an IPv4-only network. Logs show a single
+**Symptom**: The remote DB backend (a Postgres server configured via `DATABASE_URL`) is
+unreachable — DNS failure, network partition, or an IPv6-only host on an IPv4-only
+network. Logs show a single
 `TransactionsStore` construction failure (e.g. `psycopg2.OperationalError: could not
 translate host name … to address`) rather than a per-symbol error storm.
 
@@ -759,9 +759,9 @@ retry-storm the failing host once per ticker.
 sizing is simply less refined. To restore full Kelly sizing:
 
 1. Confirm the DB is the problem: check the single construction-failure log line.
-2. For Supabase, if the direct-connect host is IPv6-only on an IPv4 network, switch
-   `DATABASE_URL` to the Session/Transaction **pooler** host
-   (`aws-0-<region>.pooler.supabase.com`, username `postgres.<project-ref>`).
+2. If the host is IPv6-only on an IPv4 network, point `DATABASE_URL` at an
+   IPv4-reachable address for the same database (many hosted Postgres providers offer an
+   IPv4 connection-pooler host for this), or unset it to fall back to local SQLite.
 3. Re-run the pipeline; the next `TransactionsStore()` construction succeeds and Kelly
    sizing resumes from real trade history.
 

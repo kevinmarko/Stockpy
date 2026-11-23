@@ -12,7 +12,7 @@ the dashboard can show history that survives a restart -- the in-memory ring
 is unchanged and still backs the live "is a run in flight right now" view.
 
 The backend is resolved through ``db_config.py`` (SQLite by default,
-Postgres/Supabase when ``DATABASE_URL`` is set), matching
+Postgres when ``DATABASE_URL`` is set), matching
 ``transactions_store.py``'s convention exactly (own ``Base``, own table,
 ``session_scope`` for writes, a ``readonly=True`` database-level engine for
 read-only consumers like ``api/control_api.py``).

@@ -31,7 +31,7 @@ it's asked to. Checking those flags before writing, and acting on
 explicitly out of scope for this module).
 
 The backend is resolved through ``db_config.py`` (SQLite by default,
-Postgres/Supabase when ``DATABASE_URL`` is set), matching
+Postgres when ``DATABASE_URL`` is set), matching
 ``sizing/cap_audit_store.py`` / ``transactions_store.py`` /
 ``desktop/run_history_store.py``'s convention exactly (own ``Base``, own
 table, ``session_scope`` for writes, a ``readonly=True`` database-level

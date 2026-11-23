@@ -121,7 +121,7 @@ def test_readonly_store_construction_skips_ddl(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------------------
 # _OfflineTransactionsStore -- the read-only stub used when the configured
-# DB backend (e.g. a Postgres/Supabase DATABASE_URL) is unreachable.
+# DB backend (e.g. a Postgres DATABASE_URL) is unreachable.
 # ---------------------------------------------------------------------------
 
 def test_offline_store_read_methods_return_empty_frames():
