@@ -4635,6 +4635,7 @@ class StrategyForwardTestStep(PipelineStep):
                     bars_by_symbol=ctx.tech_raw,
                     macro_dto=ctx.macro_dto,
                     dry_run=bool(ctx.force_account),
+                    may_persist=lambda: should_persist(ctx),
                 ),
                 timeout=timeout,
             )

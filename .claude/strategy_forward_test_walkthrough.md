@@ -41,3 +41,13 @@ EDGAR PIT 10-name strategies (feasible next), `pairs_trading`, `forecast_directi
 cross-sectional / ML strategies (need ~100–500 names of bars per day, or return a `strategy_fn`).
 Pre-existing, not changed here: the MCP `execute_paper_trade` tool writes straight into
 `transactions_store` (the Kelly feed) with a caller-chosen strategy.
+
+
+## Follow-up fixes (2026-11-23, `fix-sleeve-short-risk-gate`)
+
+See `.claude/fix_sleeve_short_risk_gate_walkthrough.md`. In short: the risk gate now judges a
+sleeve's short-opening SELL like a new long and lets its buy-to-cover through
+(`risk_gate._increases_risk`); a flip whose open was rejected retries that session; the runner's
+synchronous work runs off the event loop and the SPY top-up is cached per session; sleeve short
+collateral (+5% cushion) is kept back from main_pipeline's BUYs and other sleeves' longs; a flip's
+open no longer shares its close's `client_order_id`; the order tests use a fixed regular-hours `NOW`.

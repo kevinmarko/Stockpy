@@ -784,6 +784,61 @@ EXIT_SIGNALS = frozenset({"SELL", "TRIM", "RISK REDUCE", "AVOID"})
 _ENTRY_OK_STATUSES = frozenset({"accepted", "filled", "partially_filled", "pending"})
 
 
+def _spendable_cash_after_sleeve_shorts(open_pos: Any, account: Any) -> Optional[float]:
+    """Paper cash main_pipeline may spend on BUYs this cycle: ``account.cash``
+    minus the forward-test sleeves' short buy-back reserve
+    (``forward_test_sleeves.sleeve_short_reserve``: ``|market value|`` plus a
+    cushion for fees and an adverse move).
+
+    ``None`` when no sleeve holds a short (main_pipeline is unchanged). An
+    unmeasurable short or cash balance reserves everything (``0.0``: BUYs are
+    skipped, exits are unaffected), never a guess (CONSTRAINT #4/#6)."""
+    from execution.forward_test_sleeves import sleeve_short_reserve
+
+    any_short, reserve = sleeve_short_reserve(open_pos)
+    if not any_short:
+        return None
+    try:
+        cash = float(account.cash)
+    except Exception:  # noqa: BLE001
+        return 0.0
+    if not (math.isfinite(cash) and math.isfinite(reserve)):
+        return 0.0
+    return max(0.0, cash - reserve)
+
+
+def _fill_cash_delta(intent: Any, result: Any, prices: Dict[str, float]) -> float:
+    """Cash change of one main_pipeline order for the sleeve-collateral cash
+    budget. A BUY the broker accepted, filled or left pending spends the larger
+    of its filled value and its intended cost (a pending order can still
+    fill); a SELL frees only what actually filled. Anything unmeasurable is
+    conservative: a BUY spends everything (``-inf``), a SELL frees nothing."""
+    status = str(getattr(getattr(result, "status", None), "value", getattr(result, "status", ""))).lower()
+    try:
+        filled = float(getattr(result, "filled_qty", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        filled = float("nan")
+    try:
+        cycle_px = float(prices.get(str(intent.symbol).upper(), float("nan")))
+    except (TypeError, ValueError):
+        cycle_px = float("nan")
+    fill_px = getattr(result, "filled_avg_price", None)
+    try:
+        fill_px = float(fill_px) if fill_px is not None else cycle_px
+    except (TypeError, ValueError):
+        fill_px = float("nan")
+    is_buy = getattr(intent.side, "value", intent.side) == "buy"
+    if is_buy:
+        if status not in _ENTRY_OK_STATUSES and not (math.isfinite(filled) and filled > 0):
+            return 0.0
+        spent = max(float(intent.qty) * cycle_px, (filled if math.isfinite(filled) else 0.0) * fill_px)
+        return -spent if math.isfinite(spent) else float("-inf")
+    if not (math.isfinite(filled) and filled > 0):
+        return 0.0
+    freed = filled * fill_px
+    return freed if math.isfinite(freed) else 0.0
+
+
 def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
     """Paper cold-start probe weight for one zero-Kelly BUY row, or 0.0 + a reason.
 
@@ -1013,6 +1068,15 @@ async def _execute_broker_orders(
             validation_reports=_pipeline_validation_reports(),
         )
 
+        # Sleeve short collateral (execution/forward_test_sleeves.py): a
+        # sleeve's short-sale proceeds sit in the shared paper cash but must
+        # stay there to buy the short back. main_pipeline's BUYs may only
+        # spend cash beyond them (tracked through this cycle's fills), or the
+        # later cover fails "Insufficient funds to close short". None = no
+        # sleeve shorts: nothing changes.
+        spendable_cash = _spendable_cash_after_sleeve_shorts(open_pos, account)
+        cash_skips = 0
+
         # Opt-in leaky-bucket priority queue (settings.EXECUTION_PRIORITY_QUEUE_
         # ENABLED, default False). When disabled, the loop below submits each
         # intent inline, in final_df row order -- byte-identical to the
@@ -1055,10 +1119,24 @@ async def _execute_broker_orders(
             daily allowance, and on the deferred priority-queue path each BUY
             is gated on what actually went out before it, not on what was
             queued."""
+            nonlocal spendable_cash, cash_skips
             if entry_sector is not None and entry_budget is not None:
                 why = entry_budget.check(entry_sector)
                 if why is not None:
                     entry_skips[why] = entry_skips.get(why, 0) + 1
+                    return
+            if spendable_cash is not None and intent.side == OrderSide.BUY:
+                _px = float(prices.get(str(intent.symbol).upper(), float("nan")) or float("nan"))
+                _cost = float(intent.qty) * _px
+                if not (math.isfinite(_cost) and _cost <= spendable_cash):
+                    cash_skips += 1
+                    telemetry.warning(
+                        "Skipping BUY %s x %.4f: cost %s exceeds the cash left after the "
+                        "forward-test sleeves' short collateral (%.2f).",
+                        intent.symbol, intent.qty,
+                        f"{_cost:.2f}" if math.isfinite(_cost) else "unmeasured",
+                        spendable_cash,
+                    )
                     return
             if inline_pacer is not None:
                 await inline_pacer.wait_for_slot()
@@ -1066,6 +1144,8 @@ async def _execute_broker_orders(
                 intent, timestamp=now, risk_context=risk_ctx
             )
             log_fn(result)
+            if spendable_cash is not None:
+                spendable_cash += _fill_cash_delta(intent, result, prices)
             if (
                 entry_sector is not None and entry_budget is not None
                 and result.status in _ENTRY_OK_STATUSES
@@ -1539,6 +1619,11 @@ async def _execute_broker_orders(
                         "Order submission failed for %s: %s", intent.symbol, order_err, exc_info=True
                     )
 
+        if cash_skips:
+            telemetry.info(
+                "Sleeve short collateral withheld %d BUY(s) this cycle (cash left %.2f).",
+                cash_skips, spendable_cash if spendable_cash is not None else float("nan"),
+            )
         if entry_skips:
             telemetry.info(
                 "Entry discipline withheld BUYs this cycle: %s",
