@@ -88,6 +88,11 @@ _VIX_RISK_OFF_THRESHOLD = 30.0
 
 _FINBERT_PIPELINE: Optional[Any] = None
 _FINBERT_LOAD_ATTEMPTED: bool = False
+# Serializes the one-time load (a concurrent first caller waits for the model
+# instead of getting None and scoring with the lexicon) and every inference
+# call: a HF pipeline is not safe to call from several threads at once, and
+# multi-source ingestion now fetches symbols in parallel.
+_FINBERT_LOCK = threading.RLock()
 
 
 def _get_finbert_pipeline() -> Optional[Any]:
@@ -99,7 +104,17 @@ def _get_finbert_pipeline() -> Optional[Any]:
     global _FINBERT_PIPELINE, _FINBERT_LOAD_ATTEMPTED
     if _FINBERT_LOAD_ATTEMPTED:
         return _FINBERT_PIPELINE
-    _FINBERT_LOAD_ATTEMPTED = True
+    with _FINBERT_LOCK:
+        if _FINBERT_LOAD_ATTEMPTED:
+            return _FINBERT_PIPELINE
+        _load_finbert_locked()
+        _FINBERT_LOAD_ATTEMPTED = True
+    return _FINBERT_PIPELINE
+
+
+def _load_finbert_locked() -> None:
+    """Body of the one-time FinBERT load; caller holds ``_FINBERT_LOCK``."""
+    global _FINBERT_PIPELINE
     try:
         # Pre-empt OpenMP runtime initialization on macOS before transformers
         # imports torch, and cap PyTorch intra-op threads to 1 so subsequent
@@ -115,10 +130,20 @@ def _get_finbert_pipeline() -> Optional[Any]:
         except Exception:
             pass
         from transformers import pipeline as _hf_pipeline  # type: ignore
+        # Load from the local Hugging Face cache when the model is already
+        # there, so a load makes no network call (it used to send HEAD/GET
+        # requests to huggingface.co on every process start). Only a cache
+        # miss goes to the Hub by name.
+        model_ref = "ProsusAI/finbert"
+        try:
+            from huggingface_hub import snapshot_download  # type: ignore
+            model_ref = snapshot_download(model_ref, local_files_only=True)  # nosec B615 -- local_files_only: a cache lookup, never a download
+        except Exception:
+            pass
         _FINBERT_PIPELINE = _hf_pipeline(
             "sentiment-analysis",
-            model="ProsusAI/finbert",
-            tokenizer="ProsusAI/finbert",
+            model=model_ref,
+            tokenizer=model_ref,
             truncation=True,
             max_length=512,
         )
@@ -129,7 +154,6 @@ def _get_finbert_pipeline() -> Optional[Any]:
             "keyword lexicon.",
             exc,
         )
-    return _FINBERT_PIPELINE
 
 
 # ---------------------------------------------------------------------------
@@ -304,9 +328,10 @@ def score_headlines(
                 batch_idx = miss_indices[batch_start: batch_start + effective_batch_size]
                 batch_texts = [(headlines[i] or "")[:512] for i in batch_idx]
                 try:
-                    raw_outputs = pipeline(
-                        batch_texts, batch_size=effective_batch_size, top_k=None
-                    )
+                    with _FINBERT_LOCK:
+                        raw_outputs = pipeline(
+                            batch_texts, batch_size=effective_batch_size, top_k=None
+                        )
                 except Exception as exc:
                     logger.debug("score_headlines: FinBERT batch scoring error: %s", exc)
                     raw_outputs = None
@@ -929,7 +954,8 @@ class NewsCatalystSignal(SignalModule):
             from data.sentiment_sources import get_sentiment_source
             source = get_sentiment_source()
             source.reset_cycle()
-            for symbol in symbols:
+
+            def _ingest(symbol: str) -> None:
                 try:
                     source.fetch_and_archive(symbol)
                 except Exception as exc:
@@ -937,6 +963,21 @@ class NewsCatalystSignal(SignalModule):
                         "NewsCatalystSignal: multi-source ingestion failed for %s: %s",
                         symbol, exc,
                     )
+
+            # Symbols in parallel (review 2026-11-23: the serial loop took
+            # ~34 s for 36 symbols). Each host keeps its own shared, locked
+            # rate limiter, FinBERT inference is serialized by _FINBERT_LOCK,
+            # and the composite's per-cycle counters are locked.
+            workers = max(1, int(_NEWS_FETCH_MAX_WORKERS))
+            if len(symbols) <= 1 or workers == 1:
+                for symbol in symbols:
+                    _ingest(symbol)
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(workers, len(symbols)),
+                    thread_name_prefix="sentiment-ingest",
+                ) as pool:
+                    list(pool.map(_ingest, symbols))
         except Exception as exc:
             logger.warning(
                 "NewsCatalystSignal: multi-source ingestion setup failed: %s", exc

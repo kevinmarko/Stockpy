@@ -509,15 +509,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 939,
+    "attr": 936,
     "factory_param": 4,
-    "getattr_const": 353,
+    "getattr_const": 355,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 271,
     "factory_param": 4,
-    "getattr_const": 199,
+    "getattr_const": 200,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -676,7 +676,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:856",
+        "site": "data/historical_store.py:905",
         "via": []
       },
       {
@@ -841,24 +841,6 @@
           "cross_module_init_helper"
         ],
         "site": "data/broker_fills_store.py:125",
-        "via": []
-      },
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "cross_module_init_helper"
-        ],
-        "site": "data/historical_store.py:867",
-        "via": []
-      },
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "cross_module_init_helper"
-        ],
-        "site": "data/historical_store.py:870",
         "via": []
       },
       {
@@ -1130,24 +1112,6 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:867",
-        "via": []
-      },
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "cross_module_init_helper"
-        ],
-        "site": "data/historical_store.py:870",
-        "via": []
-      },
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "cross_module_init_helper"
-        ],
         "site": "data/paper_account_store.py:407",
         "via": []
       },
@@ -1408,7 +1372,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1629",
+        "site": "data/market_data.py:1750",
         "via": []
       },
       {
@@ -1417,9 +1381,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1665",
+        "site": "data/market_data.py:1786",
         "via": [
-          1604
+          1725
         ]
       }
     ],
@@ -1430,9 +1394,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1676",
+        "site": "data/market_data.py:1797",
         "via": [
-          1604
+          1725
         ]
       }
     ],
@@ -1654,7 +1618,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1595",
+        "site": "data/market_data.py:1716",
         "via": []
       },
       {
@@ -1663,7 +1627,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1601",
+        "site": "data/market_data.py:1722",
         "via": []
       },
       {
@@ -1672,7 +1636,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2297",
+        "site": "data/market_data.py:2418",
         "via": []
       },
       {
@@ -1681,7 +1645,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2442",
+        "site": "data/market_data.py:2570",
         "via": []
       }
     ],
@@ -1701,7 +1665,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1596",
+        "site": "data/market_data.py:1717",
         "via": []
       },
       {
@@ -1710,7 +1674,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1602",
+        "site": "data/market_data.py:1723",
         "via": []
       },
       {
@@ -1719,7 +1683,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2298",
+        "site": "data/market_data.py:2419",
         "via": []
       },
       {
@@ -1728,7 +1692,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2443",
+        "site": "data/market_data.py:2571",
         "via": []
       }
     ],
@@ -1739,7 +1703,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1627",
+        "site": "data/market_data.py:1748",
         "via": []
       }
     ],
@@ -1957,7 +1921,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1590",
+        "site": "data/market_data.py:1711",
         "via": []
       },
       {
@@ -1966,7 +1930,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:1980",
+        "site": "data/market_data.py:2101",
         "via": []
       }
     ],
@@ -1977,9 +1941,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1657",
+        "site": "data/market_data.py:1778",
         "via": [
-          1604
+          1725
         ]
       }
     ],
@@ -1990,7 +1954,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1585",
+        "site": "data/market_data.py:1706",
         "via": []
       }
     ],
@@ -2066,15 +2030,6 @@
           "cross_module_init_helper"
         ],
         "site": "data/broker_fills_store.py:123",
-        "via": []
-      },
-      {
-        "discarded": false,
-        "form": "attr",
-        "rules": [
-          "cross_module_init_helper"
-        ],
-        "site": "data/historical_store.py:867",
         "via": []
       },
       {
@@ -2569,7 +2524,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:1829",
+        "site": "data/sentiment_sources.py:1855",
         "via": []
       }
     ],
@@ -2580,9 +2535,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1799",
+        "site": "data/sentiment_sources.py:1818",
         "via": [
-          1788
+          1804
         ]
       }
     ],
@@ -2679,7 +2634,7 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 98,
+    "cross_module_init_helper": 93,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,

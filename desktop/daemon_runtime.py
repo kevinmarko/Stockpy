@@ -556,6 +556,7 @@ class OrchestratorDaemon:
         )
         self._mark_interrupted_runs()
         self._ensure_live_trade_proposals_table()
+        self._start_finbert_preload()
         # Synthetic-data gate (pipeline/synthetic_gate.py): every cycle on this
         # engine computes but writes nothing (no queue, snapshot, dashboards,
         # pushes or paper orders). Say so loudly once at start when the queue
@@ -1110,6 +1111,30 @@ class OrchestratorDaemon:
             store.engine.dispose()
         except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
             logger.warning("OrchestratorDaemon: could not ensure the live_trade_proposals table: %s", exc)
+
+    def _start_finbert_preload(self) -> None:
+        """Load the FinBERT model on a background thread at start-up, so the
+        first cycle does not pay the load (plus Hugging Face network checks)
+        in the middle of its strategy step (review 2026-11-23). A cycle that
+        needs the model first waits on the same lock instead of loading it
+        twice. Skipped on synthetic data and when FINBERT_ENABLED is off.
+        Never raises."""
+        try:
+            if not getattr(settings, "FINBERT_ENABLED", False):
+                return
+            if data_engine.is_synthetic_provider(self._data_engine):
+                return
+
+            def _preload() -> None:
+                try:
+                    from signals.news_catalyst import _get_finbert_pipeline
+                    _get_finbert_pipeline()
+                except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+                    logger.info("FinBERT preload failed (%s); the first cycle loads it.", exc)
+
+            threading.Thread(target=_preload, name="finbert-preload", daemon=True).start()
+        except Exception as exc:  # noqa: BLE001 - CONSTRAINT #6
+            logger.info("FinBERT preload not started (%s).", exc)
 
     def _rebuild_warm_engines(self, run_id: str, threads_left_alive: int) -> None:
         """Replace ``self._data_engine`` and ``self._engines`` with fresh

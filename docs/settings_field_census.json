@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "4a4306ceddb78643f7805ab8001d3e4c710e1e92",
+    "git_commit": "df80f53d0ab975ff6ca32566983bae188bdc60c5",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3073,11 +3073,11 @@
     ],
     "distinct_settings_alias_count": 25,
     "form_a_attribute": {
-      "total_reads": 841,
+      "total_reads": 843,
       "distinct_fields": 268,
       "counts": {
         "OUTPUT_DIR": 128,
-        "LOCAL_DATA_ROOT": 32,
+        "LOCAL_DATA_ROOT": 33,
         "SIGNAL_WEIGHTS": 22,
         "DISABLED_SIGNAL_MODULES": 18,
         "FRED_API_KEY": 13,
@@ -3092,6 +3092,7 @@
         "ORCHESTRATOR_API_PORT": 7,
         "VOL_TARGET": 7,
         "DRY_RUN": 6,
+        "FUNDAMENTALS_CACHE_TTL_SECONDS": 6,
         "FUNDAMENTALS_NEG_CACHE_TTL_SECONDS": 6,
         "GOOGLE_TRENDS_COOLDOWN_THRESHOLD": 6,
         "HISTORICAL_STORE_ENABLED": 6,
@@ -3100,7 +3101,6 @@
         "AI_CHAT_TIMEOUT_SECONDS": 5,
         "CORS_ALLOWED_ORIGINS": 5,
         "FINBERT_ENABLED": 5,
-        "FUNDAMENTALS_CACHE_TTL_SECONDS": 5,
         "GOOGLE_TRENDS_ENABLED": 5,
         "HMM_N_ITER": 5,
         "HMM_RETRAIN_FREQ_DAYS": 5,
@@ -3347,8 +3347,8 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 353,
-      "distinct_fields": 199,
+      "total_reads": 355,
+      "distinct_fields": 200,
       "counts": {
         "FMP_API_KEY": 15,
         "GEMINI_API_KEY": 9,
@@ -3403,6 +3403,7 @@
         "META_LABELING_BACKFILL_BRIDGE_ENABLED": 2,
         "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS": 2,
         "META_LABEL_MIN_CONFIDENCE": 2,
+        "NEWS_LOOKBACK_DAYS": 2,
         "OPAL_RESEARCH_PROVIDER": 2,
         "OPTIONS_RISK_FREE_RATE": 2,
         "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED": 2,
@@ -3446,6 +3447,7 @@
         "EXECUTION_QUEUE_LEAK_RATE_PER_SEC": 1,
         "FEATURE_DRIFT_PSI_ENABLED": 1,
         "FINBERT_BATCH_SIZE": 1,
+        "FINBERT_ENABLED": 1,
         "FINBERT_SCORE_CACHE_ENABLED": 1,
         "FLATTEN_ON_KILL": 1,
         "FMP_ANALYST_ENABLED": 1,
@@ -3521,7 +3523,6 @@
         "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS": 1,
         "META_LABELING_ENABLED": 1,
         "MODEL_TRADE_STRATEGIES": 1,
-        "NEWS_LOOKBACK_DAYS": 1,
         "OPAL_RESEARCH_MODEL": 1,
         "OPAL_RESEARCH_TIMEOUT_SECONDS": 1,
         "ORCHESTRATOR_API_PORT": 1,

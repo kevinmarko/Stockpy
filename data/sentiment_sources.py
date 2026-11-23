@@ -331,6 +331,14 @@ class FMPNewsSource(SentimentSource):
 
             page_limit = int(getattr(_settings, "FMP_NEWS_PAGE_LIMIT", 100) or 100)
             max_pages = int(getattr(_settings, "FMP_NEWS_MAX_PAGES", 10) or 10)
+            # Never ask further back than the headline signal's own window
+            # (NEWS_LOOKBACK_DAYS), which FMP serves on this plan. A longer
+            # ingestion window (SENTIMENT_INGESTION_LOOKBACK_DAYS=400 live)
+            # made FMP refuse the `from` value for every symbol, so this
+            # source returned nothing at all (review 2026-11-23).
+            news_days = int(getattr(_settings, "NEWS_LOOKBACK_DAYS", 0) or 0)
+            if news_days > 0:
+                since = max(since, datetime.now(timezone.utc) - timedelta(days=news_days))
             from_date = since.astimezone(timezone.utc).date().isoformat()
             to_date = datetime.now(timezone.utc).date().isoformat()
 
@@ -812,11 +820,16 @@ class GDELTSource(SentimentSource):
     _MAX_RECORDS_PER_CALL = 250  # GDELT DOC API's own per-call ceiling
     _CHUNK_DAYS = 7
     _MAX_WINDOWS = 60  # safety bound (~14 months at 7-day chunks)
+    # The GDELT DOC 2.0 API searches a rolling ~3-month window, so windows
+    # older than this cannot return articles. A 400-day ingestion lookback
+    # asked for ~57 windows per symbol, oldest first, so a slow host timed
+    # out on windows that could never answer (review 2026-11-23).
+    _MAX_LOOKBACK_DAYS = 90
 
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
         now = datetime.now(timezone.utc)
         docs: List[SentimentDocument] = []
-        window_start = since
+        window_start = max(since, now - timedelta(days=self._MAX_LOOKBACK_DAYS))
         windows = 0
         while window_start < now and windows < self._MAX_WINDOWS:
             if self.deadline_exceeded():
@@ -1763,6 +1776,9 @@ class EdgarSource(SentimentSource):
 # Composite fan-out
 # ---------------------------------------------------------------------------
 
+# Unknown SENTIMENT_SOURCES names already warned about in this process.
+_UNKNOWN_SOURCES_WARNED: set = set()
+
 _SOURCE_REGISTRY: Dict[str, Type[SentimentSource]] = {
     "fmp_news": FMPNewsSource,
     "yahoo_rss": YahooRSSSource,
@@ -1786,6 +1802,9 @@ class CompositeSentimentSource:
 
     def __init__(self, sources: Optional[Dict[str, SentimentSource]] = None) -> None:
         self._sources = sources if sources is not None else self._build_enabled_sources()
+        # Guards the per-cycle counters below: news_catalyst fetches symbols
+        # in parallel, and these are read-modify-write.
+        self._state_lock = threading.Lock()
         self._documents_this_cycle = 0
         self._consecutive_failures: Dict[str, int] = {}
         self._tripped_sources: set = set()
@@ -1802,10 +1821,17 @@ class CompositeSentimentSource:
         for name in enabled_names:
             cls = _SOURCE_REGISTRY.get(name)
             if cls is None:
-                logger.warning(
-                    "CompositeSentimentSource: unknown source %r in "
-                    "SENTIMENT_SOURCES, skipping.", name,
-                )
+                # Once per process per name, naming the valid ones, so a typo
+                # or a source this build has no client for (the live .env
+                # listed `reddit`) is obvious instead of repeating each cycle.
+                if name not in _UNKNOWN_SOURCES_WARNED:
+                    _UNKNOWN_SOURCES_WARNED.add(name)
+                    logger.warning(
+                        "CompositeSentimentSource: unknown source %r in "
+                        "SENTIMENT_SOURCES is ignored (no such source; valid: %s). "
+                        "Remove it from SENTIMENT_SOURCES.",
+                        name, ", ".join(sorted(_SOURCE_REGISTRY)),
+                    )
                 continue
             try:
                 sources[name] = cls()
@@ -1898,16 +1924,20 @@ class CompositeSentimentSource:
             source.deadline = self._cycle_deadline
             try:
                 docs = source.fetch(symbol, since)
-                self._consecutive_failures[name] = 0
+                with self._state_lock:
+                    self._consecutive_failures[name] = 0
             except Exception as exc:
                 logger.warning(
                     "CompositeSentimentSource: source %r failed for %s: %s",
                     name, symbol, exc,
                 )
-                failures = self._consecutive_failures.get(name, 0) + 1
-                self._consecutive_failures[name] = failures
-                if failures >= breaker_threshold:
-                    self._tripped_sources.add(name)
+                with self._state_lock:
+                    failures = self._consecutive_failures.get(name, 0) + 1
+                    self._consecutive_failures[name] = failures
+                    tripped_now = failures >= breaker_threshold
+                    if tripped_now:
+                        self._tripped_sources.add(name)
+                if tripped_now:
                     logger.warning(
                         "CompositeSentimentSource: source %r tripped the "
                         "circuit breaker after %d consecutive failures; "
@@ -1955,7 +1985,8 @@ class CompositeSentimentSource:
                         account_age_days=doc.account_age_days,
                     )
                 merged.append(doc)
-                self._documents_this_cycle += 1
+                with self._state_lock:
+                    self._documents_this_cycle += 1
 
         return merged
 

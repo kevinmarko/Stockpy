@@ -703,6 +703,53 @@ CURRENT_SCHEMA_VERSION = 1
 _NEWER_SCHEMA_WARNED: set = set()
 _NEWER_SCHEMA_WARNED_LOCK = threading.Lock()
 
+# File DBs whose schema this process already ensured. HistoricalStore() is
+# built ~100 times a cycle, and each construction replayed ~40 DDL statements,
+# including a DROP + CREATE of two indexes, as write transactions on the shared
+# live DB (review 2026-11-23). In-memory DBs are never memoized: each
+# connection to one is a new, empty database.
+_ENSURED_DB_PATHS: set = set()
+_ENSURED_DB_PATHS_LOCK = threading.Lock()
+
+
+# One SQLAlchemy engine per (file DB URL, readonly) per process. Building a
+# new engine for each of the ~100 HistoricalStore() constructions a cycle was
+# pure overhead (review 2026-11-23). File SQLite engines use NullPool, so a
+# shared engine holds no connection between calls. In-memory DBs keep a fresh
+# engine each time (each one is its own database).
+_ENGINES: Dict[Tuple[str, bool], Any] = {}
+_ENGINES_LOCK = threading.Lock()
+
+
+def _engine_for(db_url: str, readonly: bool) -> Any:
+    from db_config import create_db_engine, create_readonly_db_engine
+
+    factory = create_readonly_db_engine if readonly else create_db_engine
+    if _is_memory_db(db_url):
+        return factory(db_url)
+    key = (db_url, bool(readonly))
+    with _ENGINES_LOCK:
+        engine = _ENGINES.get(key)
+        if engine is None:
+            engine = factory(db_url)
+            _ENGINES[key] = engine
+        return engine
+
+
+def reset_schema_ensure_cache() -> None:
+    """Forget which DBs had their schema ensured, so the next construction
+    runs the DDL and migrations again (tests simulating a fresh process; or
+    after a DB file is replaced on disk while the process runs)."""
+    with _ENSURED_DB_PATHS_LOCK:
+        _ENSURED_DB_PATHS.clear()
+    with _ENGINES_LOCK:
+        _ENGINES.clear()
+
+
+def _is_memory_db(db_path: str) -> bool:
+    p = str(db_path)
+    return p in ("", ":memory:") or ":memory:" in p or "mode=memory" in p
+
 _SCHEMA_VERSION_DDL = """
 CREATE TABLE IF NOT EXISTS schema_version (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -787,6 +834,8 @@ _BARS_SOURCE_ATTR = "source"
 # settles, so a 16:05 fetch can still carry an unsettled bar. 30 minutes of
 # margin. (On an early-close day this only costs one extra small refresh.)
 _BAR_FINAL_CUTOFF_ET = (16, 30)
+# NYSE regular-session open (ET): before it, today has no bar at all.
+_SESSION_OPEN_ET = (9, 30)
 
 # Relative Close gap, on a date both the stored history and a fresh top-up
 # cover, above which the vendor is taken to have re-adjusted its history (a
@@ -862,12 +911,7 @@ class HistoricalStore:
             db_url = db_path
 
         from sqlalchemy.orm import sessionmaker
-        if readonly:
-            from db_config import create_readonly_db_engine
-            self.engine = create_readonly_db_engine(db_url)
-        else:
-            from db_config import create_db_engine
-            self.engine = create_db_engine(db_url)
+        self.engine = _engine_for(db_url, readonly)
         self.Session = sessionmaker(bind=self.engine)
         self._lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
@@ -919,6 +963,21 @@ class HistoricalStore:
             pass
 
     def _ensure_tables(self) -> None:
+        """Create/migrate the schema, once per process per file DB (see
+        ``_ENSURED_DB_PATHS``). A failed attempt is not remembered, so the
+        next construction retries it."""
+        key = os.path.abspath(self._db_path) if "://" not in self._db_path else self._db_path
+        memo = not _is_memory_db(self._db_path)
+        if memo:
+            with _ENSURED_DB_PATHS_LOCK:
+                if key in _ENSURED_DB_PATHS:
+                    return
+        if self._ensure_tables_once() and memo:
+            with _ENSURED_DB_PATHS_LOCK:
+                _ENSURED_DB_PATHS.add(key)
+
+    def _ensure_tables_once(self) -> bool:
+        """The schema DDL + migrations. True when every statement ran."""
         try:
             # Short-lived connection (closed immediately): construction must not
             # pin a live cached connection to ``_db_path`` — the cached handle is
@@ -971,8 +1030,10 @@ class HistoricalStore:
                 self._ensure_schema_version(conn)
             finally:
                 raw_conn.close()
+            return True
         except Exception as exc:
             logger.warning("HistoricalStore._ensure_tables failed: %s", exc)
+            return False
 
     def _ensure_schema_version(self, conn: sqlite3.Connection) -> None:
         """Stamp/verify the ``schema_version`` row. See the DDL comment above
@@ -4279,8 +4340,16 @@ class HistoricalStore:
             )
         else:
             # NYSE sessions (holidays.NYSE: open on Columbus/Veterans Day,
-            # closed on Good Friday) in (max_date, today].
-            elapsed_trading_days = _elapsed_nyse_sessions(max_date, today)
+            # closed on Good Friday) in (max_date, today]. Today counts only
+            # once its session has opened: before 09:30 ET no bar for today
+            # can exist, so counting it made every pre-market cycle refetch
+            # every symbol (twice: data step, then execution step) for no new
+            # data (review 2026-11-23).
+            session_today = (
+                today if (now_et.hour, now_et.minute) >= _SESSION_OPEN_ET
+                else today - pd.Timedelta(days=1)
+            )
+            elapsed_trading_days = _elapsed_nyse_sessions(max_date, session_today)
 
             if elapsed_trading_days <= 0:
                 # No session elapsed. The last stored bar can still be the

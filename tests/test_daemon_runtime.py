@@ -1020,6 +1020,14 @@ def _no_env_pins(monkeypatch):
     Same rationale as tests/test_runtime_flags.py's own no_dotenv-style
     fixtures."""
     monkeypatch.setattr(daemon_runtime.runtime_flags, "real_environment_keys", lambda: frozenset())
+    # maybe_refresh_settings() really applies the test stores' values to the
+    # process-wide settings singleton. Snapshot every key those stores set so
+    # monkeypatch restores it at teardown; without this, KELLY_FRACTION=0.6
+    # leaked into later tests on the same xdist worker
+    # (test_kelly_no_history.py::test_kelly_enabled_once_history_sufficient).
+    from settings import settings as _settings
+    for key in ("KELLY_FRACTION", "KELLY_CAP", "ORCHESTRATOR_INTERVAL_SECONDS"):
+        monkeypatch.setattr(_settings, key, getattr(_settings, key))
 
 
 class TestMaybeRefreshSettingsDeferral:
@@ -3045,3 +3053,33 @@ class TestDaemonReviewFixesTimerAndSettings:
 
         assert events == ["settings", "trends", "digest", "stall", "login", "wait", "settings", "trigger"]
         assert "digest_sync" not in events and "stall_sync" not in events
+
+
+def test_finbert_preload_skips_synthetic_data_and_disabled_flag(monkeypatch):
+    """Review 2026-11-23: start() preloads FinBERT on a background thread so
+    the first cycle doesn't pay the load. It must not start on synthetic data
+    (tests, mock runs) or when FINBERT_ENABLED is off."""
+    import threading as _threading
+
+    import data_engine as _de
+    from desktop import daemon_runtime as dr
+    from settings import settings as _settings
+
+    started = []
+    monkeypatch.setattr(_threading.Thread, "start", lambda self: started.append(self.name))
+    fake = type("D", (), {})()
+    fake._data_engine = object()
+
+    monkeypatch.setattr(_settings, "FINBERT_ENABLED", True)
+    monkeypatch.setattr(_de, "is_synthetic_provider", lambda e: True)
+    dr.OrchestratorDaemon._start_finbert_preload(fake)
+    assert started == []
+
+    monkeypatch.setattr(_de, "is_synthetic_provider", lambda e: False)
+    monkeypatch.setattr(_settings, "FINBERT_ENABLED", False)
+    dr.OrchestratorDaemon._start_finbert_preload(fake)
+    assert started == []
+
+    monkeypatch.setattr(_settings, "FINBERT_ENABLED", True)
+    dr.OrchestratorDaemon._start_finbert_preload(fake)
+    assert started == ["finbert-preload"]

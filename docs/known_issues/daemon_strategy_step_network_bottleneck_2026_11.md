@@ -85,3 +85,40 @@ Still open from this measurement:
   symbol, one after another (about 24 s on a cold cycle). It is a candidate for the same
   skip-after-repeated-failures treatment as the other sources.
 - The Wikipedia attention fetch can still overrun its 60 s cap by about 15 s.
+
+## Follow-up fixes (review of the 2026-11-23 05:00 ET cycle)
+
+That cycle took 6 min 21 s for 36 symbols on a cold process (data 124 s, strategy 182 s,
+execution 15 s). Fixed on branch `callingallships/eloquent-hypatia-ptmpvh`; live after the next daemon
+restart:
+
+- **Analyst grades never arrived.** `fmp_client.grades_summary` called `grades-summary`, which
+  does not exist (404 for every symbol). It now calls `grades-consensus`, probed live
+  (`symbol=JPM` returned the five counts plus `consensus`). This closes the first "still open"
+  item above, and `grade_score` stops being NaN everywhere.
+- **Pre-open bar re-downloads.** `HistoricalStore` counted today as an elapsed NYSE session before
+  the 09:30 ET open, so every pre-market cycle topped up every symbol twice (data step, then
+  execution step) for no new data. Today now counts only once its session has opened.
+- **FMP news ingestion returned nothing.** With `SENTIMENT_INGESTION_LOOKBACK_DAYS=400`, FMP
+  refused the `from` date for every symbol. `FMPNewsSource` now asks no further back than
+  `NEWS_LOOKBACK_DAYS`. GDELT windows start no earlier than 90 days back, since the DOC API
+  searches a rolling ~3-month window. The 400-day setting is still worth lowering in `.env`.
+- **Fundamentals refetched after every restart.** Positive fundamentals payloads are also kept on
+  disk (`LOCAL_DATA_ROOT/cache/fundamentals/<SYMBOL>.json`, JSON, same
+  `FUNDAMENTALS_CACHE_TTL_SECONDS`), so a restarted daemon reads them back instead of spending
+  ~2 minutes of serialized FMP calls. Empty results are never persisted, and
+  `clear_fundamentals_cache()` also clears the disk copy.
+- **Serial sentiment ingestion.** `NewsCatalystSignal._run_multi_source_ingestion` fetches symbols
+  on up to 4 threads. FinBERT load and inference are now behind one lock, and the composite
+  source's per-cycle counters are locked.
+- **FinBERT in the first cycle.** The daemon preloads FinBERT on a background thread at start
+  (skipped on synthetic data or with `FINBERT_ENABLED` off), and a cached model loads from its
+  local snapshot with no Hugging Face network call.
+- **Wikimedia 429 sleeps.** A 429 is no longer retried inline (18–30 s sleeps); it opens the
+  5-minute cooldown at once. This addresses the cap overrun in the second "still open" item.
+- **Schema DDL on every `HistoricalStore()`.** The schema (including a DROP + CREATE of two
+  indexes) is now ensured once per process per DB file, and one engine is shared per DB URL.
+  `reset_schema_ensure_cache()` resets both, for example after a DB file is replaced on disk.
+- **Unknown `reddit` sentiment source.** The warning now appears once per process and names the
+  valid sources. The live `.env` should drop `reddit` from `SENTIMENT_SOURCES`.
+

@@ -196,7 +196,7 @@ Reproduced from the integration plan's own "Risks" section, largely verbatim, so
 - Starter-tier entitlement for the three EOD variants beyond what was directly probed.
 - Whether `/quote` is genuinely real-time on Starter (hence `FMP_QUOTES_REALTIME` defaults `False`).
 - Actual 300/min rate-limit enforcement semantics (per-key or per-IP, burst-tolerant or strict) — the client's throttle defaults are a conservative ~240/min target, not a documented contract.
-- Starter-vs-Premium status of `grades-summary`, `analyst-estimates`, and `economic-calendar` specifically — the 403/entitlement-detection path in `data/fmp_client.py` exists precisely so any of these degrade to `NaN` rather than a fabricated default if the plan boundary turns out to be different from what was probed.
+- Starter-vs-Premium status of `grades-consensus` (served on Starter, probed 2026-11-23; the old `grades-summary` path does not exist and 404s), `analyst-estimates`, and `economic-calendar` specifically — the 403/entitlement-detection path in `data/fmp_client.py` exists precisely so any of these degrade to `NaN` rather than a fabricated default if the plan boundary turns out to be different from what was probed.
 
 **Not fixable on Starter, stated plainly** (see §2 above for the full explanation):
 - `Institutional Velocity` stays hardcoded `0.0` — 13F is Ultimate-only, and Starter has no short-interest feed either.

@@ -298,7 +298,11 @@ class TestGDELTSource:
         since = datetime.now(timezone.utc) - timedelta(days=3650)  # 10 years
         with patch("data.sentiment_sources.requests.get", return_value=mock_resp) as mock_get:
             src.fetch("AAPL", since)
-        assert mock_get.call_count == GDELTSource._MAX_WINDOWS
+        # Bounded by GDELT DOC's own searchable window, not 10 years of
+        # 7-day windows (review 2026-11-23).
+        import math
+        expected = math.ceil(GDELTSource._MAX_LOOKBACK_DAYS / GDELTSource._CHUNK_DAYS)
+        assert mock_get.call_count == expected <= GDELTSource._MAX_WINDOWS
 
 
 class TestGoogleNewsRSSSource:
@@ -1356,3 +1360,21 @@ class TestComputeSectorHeatFactors:
              patch("data.sentiment_sources.GDELTVolumeSource", return_value=fake_source):
             compute_sector_heat_factors(["Unknown", "unknown", ""])
         fake_source.fetch_daily_counts.assert_not_called()
+
+
+def test_unknown_sentiment_source_warns_once_and_names_the_valid_ones(monkeypatch, caplog):
+    """Review 2026-11-23: the live SENTIMENT_SOURCES listed `reddit`, which has
+    no client, and the warning repeated every cycle."""
+    import logging
+
+    from data import sentiment_sources as ss
+    from settings import settings as _settings
+
+    monkeypatch.setattr(_settings, "SENTIMENT_SOURCES", "yahoo_rss,reddit")
+    monkeypatch.setattr(ss, "_UNKNOWN_SOURCES_WARNED", set())
+    caplog.set_level(logging.WARNING, logger="data.sentiment_sources")
+    first = ss.CompositeSentimentSource._build_enabled_sources()
+    ss.CompositeSentimentSource._build_enabled_sources()
+    msgs = [r.getMessage() for r in caplog.records if "unknown source" in r.getMessage()]
+    assert len(msgs) == 1 and "'reddit'" in msgs[0] and "yahoo_rss" in msgs[0]
+    assert "reddit" not in first
