@@ -219,7 +219,25 @@ the rule in `CLAUDE.md`/`AGENTS.md` (test isolation) now names the pattern.
 - **`data.edgar_fundamentals._cik_cache`** held about 10,400 entries after some tests:
   that is SEC's ticker→CIK list, the same for every test, not test data.
 
-SWEEP_RESULTS
+## Sweep results
+
+All runs used `-m "not network and not slow" -n auto --dist loadgroup` on 4 workers, with
+both probe plugins loaded.
+
+| Run | Result | Mock left in a global (probe 1) | Globals left changed (probe 2) |
+|---|---|---|---|
+| before any fix (stopped at about 46%) | n/a | none | the four caches of §2 among others (`_FORECASTING_ENGINE` was proven separately, §1) |
+| with the §1 and §2 fixes, `OMP_THREAD_LIMIT=1` | 16,951 passed, 29 skipped (7 min 54 s) | `api.control_api._daemon` (§3), seen in tests of other files 775 times | 1,335 changes across 32 names |
+| with all fixes | 16,953 passed, 29 skipped (7 min 40 s) | **none** | 1,328 changes across 31 names, **none of them a fixed cache** |
+
+In the last run the only `engine.advisory` entries come from `tests/test_orchestrator_e2e.py`:
+the module's first test leaves the objects its module fixture built, and its last test
+leaves `None` again when the fixture's patch is undone. The remaining 28 names are all in
+the inventory below as harmless, already reset, or latent.
+
+A run without `OMP_THREAD_LIMIT=1` stalled in the LightGBM tests (each of the 4 workers
+started 4 OpenMP threads); `scripts/local_ci.py` sets that limit for its xdist steps, and an
+ad-hoc `pytest -n auto` run needs it too.
 
 ## Inventory
 
