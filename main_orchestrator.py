@@ -62,6 +62,7 @@ import logging
 import math
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 from dataclasses import dataclass
 import pandas as pd
 import numpy as np
@@ -1113,10 +1114,154 @@ def _pipeline_validation_reports() -> dict[str, bool]:
     return {PIPELINE_STRATEGY_ID: deployable}
 
 
+def _new_entry_decision_recorder(cycle_id: Optional[str], now: datetime) -> Optional[Any]:
+    """A per-cycle entry-decision recorder (data/entry_decision_store.py), or
+    None when ENTRY_DECISION_LOG_ENABLED is off or the module fails to load.
+    Measurement only: nothing here may affect an order."""
+    if not bool(getattr(settings, "ENTRY_DECISION_LOG_ENABLED", False)):
+        return None
+    try:
+        from data.entry_decision_store import EntryDecisionRecorder
+        return EntryDecisionRecorder(cycle_id or now.isoformat(), now, PIPELINE_STRATEGY_ID)
+    except Exception as exc:  # noqa: BLE001 -- measurement never blocks trading
+        telemetry.warning("Entry-decision log unavailable this cycle (%s).", exc)
+        return None
+
+
+def _record_entry_decision(
+    recorder: Optional[Any],
+    symbol: str,
+    outcome: str,
+    reason: str,
+    row: Optional[Dict[str, Any]] = None,
+    **fields: Any,
+) -> None:
+    """Add one BUY-candidate decision to ``recorder`` (no-op when None).
+    Fields not given are taken from the dashboard row; missing values stay
+    None, never 0 (CONSTRAINT #4). Never raises."""
+    if recorder is None:
+        return
+    try:
+        from data.entry_decision_store import EntryDecision
+        row = row or {}
+        sector = fields.pop("sector", None)
+        if sector is None:
+            _s = row.get("Sector")
+            sector = str(_s) if _s is not None and str(_s).strip() and str(_s) != "nan" else None
+        if "kelly_target" not in fields:
+            fields["kelly_target"] = _finite_or_none(row.get("Kelly Target"))
+        # Drop any field this store version does not define, so a column
+        # added on one side never breaks the record on the other.
+        _known = {f.name for f in dataclasses.fields(EntryDecision)}
+        fields = {k: v for k, v in fields.items() if k in _known}
+        recorder.record(EntryDecision(
+            symbol=str(symbol).upper(),
+            outcome=outcome,
+            reason=reason,
+            sector=sector,
+            signal=(str(row.get("Action Signal")) if row.get("Action Signal") is not None else None),
+            **fields,
+        ))
+    except Exception as exc:  # noqa: BLE001 -- measurement never blocks trading
+        telemetry.debug("Entry-decision record failed for %s: %s", symbol, exc)
+
+
+async def _flush_entry_decisions(
+    recorder: Optional[Any],
+    may_persist: Optional[Any],
+) -> None:
+    """Write the cycle's entry decisions, checked at write time against the
+    synthetic/abandoned gate (``may_persist``, pipeline/cycle_abandon.py).
+    Best-effort: a failure is logged and never raised."""
+    if recorder is None or len(recorder) == 0:
+        return
+    try:
+        if may_persist is not None and not may_persist():
+            telemetry.info("Entry-decision log: cycle is synthetic or abandoned; nothing written.")
+            return
+        from data.entry_decision_store import EntryDecisionStore
+        written = await asyncio.to_thread(lambda: EntryDecisionStore().write_cycle(recorder))
+        telemetry.info(
+            "Entry-decision log: %d BUY candidate(s) recorded (%s).",
+            written, ", ".join(f"{k}={v}" for k, v in sorted(recorder.counts().items())),
+        )
+    except Exception as exc:  # noqa: BLE001 -- measurement never blocks trading
+        telemetry.warning("Entry-decision log write failed (non-fatal): %s", exc)
+
+
+def _finite_or_none(value: Any) -> Optional[float]:
+    """float(value) when finite, else None (never 0 -- CONSTRAINT #4)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _all_entry_rule_verdicts(
+    rules: Optional[Any],
+    row: Dict[str, Any],
+    symbol: str,
+    *,
+    cooldown_days: int,
+    cooldown_symbols: Any,
+    earnings_blackout_days: int,
+    earnings_info: Dict[str, Any],
+    earnings_today_et: Any,
+    now: datetime,
+    max_runup_20d: float,
+    entry_budget: Optional[Any],
+    caps_on: bool,
+) -> Dict[str, Optional[str]]:
+    """Each entry rule's own verdict for one BUY candidate, for the
+    entry-decision log only: None = passes, a skip reason = would withhold,
+    "off" = rule disabled, "error" = could not be evaluated. Calls only the
+    pure checks (``EntryBudget.check`` never spends), so it cannot change what
+    the live chain decides. Never raises."""
+    out: Dict[str, Optional[str]] = {}
+
+    def _one(key: str, enabled: bool, fn: Any) -> None:
+        if not enabled:
+            out[key] = "off"
+            return
+        if rules is None:
+            out[key] = "error"
+            return
+        try:
+            out[key] = fn()
+        except Exception:  # noqa: BLE001 -- logging only
+            out[key] = "error"
+
+    _one("rule_cooldown", cooldown_days > 0,
+         lambda: "stop_reentry_cooldown" if symbol in cooldown_symbols else None)
+    _one("rule_earnings", earnings_blackout_days > 0,
+         lambda: rules.earnings_blackout_reason(
+             earnings_info.get(symbol), earnings_today_et, earnings_blackout_days, now,
+         ) if earnings_today_et is not None else "error")
+    _one("rule_runup", max_runup_20d > 0, lambda: rules.runup_reason(row, max_runup_20d))
+    _one("rule_caps", caps_on,
+         lambda: entry_budget.check(rules.row_sector(row)) if entry_budget is not None else "error")
+    return out
+
+
+def _gate_reason_from_result(result: Any) -> str:
+    """``risk_gate:<check>`` for a pre-trade gate block (OrderManager's
+    ``PRE-TRADE GATE [<check>]: ...`` message), else ``rejected:<status>``."""
+    msg = str(getattr(result, "error_message", "") or "")
+    if msg.startswith("PRE-TRADE GATE [") and "]" in msg:
+        return "risk_gate:" + msg[len("PRE-TRADE GATE ["):msg.index("]")]
+    status = getattr(getattr(result, "status", None), "value", None) or str(getattr(result, "status", "unknown"))
+    return f"rejected:{status}"
+
+
 async def _execute_broker_orders(
     final_df: "pd.DataFrame",
     dry_run: bool,
     macro_dto: Optional[Any] = None,
+    may_persist: Optional[Any] = None,
+    cycle_id: Optional[str] = None,
 ) -> None:
     """
     Translate signal → desired position → delta → orders and submit via
@@ -1136,11 +1281,15 @@ async def _execute_broker_orders(
       during the cold start, and afterwards as a floor while
       PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY is on);
       EXIT_SIGNALS (SELL/TRIM/RISK REDUCE/AVOID) close existing positions.
-    * Entry discipline and the ATR stop (execution/paper_entry_rules.py, all
-      off by default): PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY and
+    * Entry discipline and the ATR stop (execution/paper_entry_rules.py, on
+      by default since 2026-11-21; each 0 = off): PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY and
       PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR choose WHICH BUYs go (Kelly
       Target descending, then a neutral daily hash), and PAPER_PIPELINE_ATR_STOP_MULTIPLE
       closes a held position below entry - m x ATR. None changes a size.
+    * Entry-decision log (ENTRY_DECISION_LOG_ENABLED, measurement only):
+      every BUY candidate, taken or skipped with its reason and each rule's
+      verdict, goes to data/entry_decision_store.py, flushed in ``finally``
+      and checked against ``may_persist`` at write time. Dry runs log nothing.
     * Kill-switch active → ``KillSwitchActiveError`` is raised inside
       ``submit_order_with_idempotency``; caught here and logged as CRITICAL.
     * ``dry_run=True`` logs intent but never reaches the broker network.
@@ -1155,6 +1304,11 @@ async def _execute_broker_orders(
             "Set settings.ADVISORY_ONLY=false in .env to re-enable."
         )
         return
+    # Entry-decision log (measurement only): every main_pipeline BUY candidate,
+    # taken or skipped with its reason. Buffered in memory and written once in
+    # the ``finally`` below, so the kill-switch ``return``s are covered too.
+    decision_recorder: Optional[Any] = None
+    cancelled = False
     try:
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
@@ -1325,10 +1479,15 @@ async def _execute_broker_orders(
             is gated on what actually went out before it, not on what was
             queued."""
             nonlocal spendable_cash, cash_skips
+            _is_entry = intent.side == OrderSide.BUY
+            _sym = str(intent.symbol).upper()
+            _src, _w = buy_sizing.get(_sym, (None, None)) if _is_entry else (None, None)
             if entry_sector is not None and entry_budget is not None:
                 why = entry_budget.check(entry_sector)
                 if why is not None:
                     entry_skips[why] = entry_skips.get(why, 0) + 1
+                    # rule_caps carries the cap that withheld it at submission.
+                    _rec(_sym, "skipped", why, sizing_source=_src, effective_weight=_w, rule_caps=why)
                     return
             if spendable_cash is not None and intent.side == OrderSide.BUY:
                 _px = float(prices.get(str(intent.symbol).upper(), float("nan")) or float("nan"))
@@ -1342,12 +1501,33 @@ async def _execute_broker_orders(
                         f"{_cost:.2f}" if math.isfinite(_cost) else "unmeasured",
                         spendable_cash,
                     )
+                    _rec(_sym, "skipped", "sleeve_short_cash", sizing_source=_src, effective_weight=_w)
                     return
             if inline_pacer is not None:
                 await inline_pacer.wait_for_slot()
-            result = await om.submit_order_with_idempotency(
-                intent, timestamp=now, risk_context=risk_ctx
-            )
+            try:
+                result = await om.submit_order_with_idempotency(
+                    intent, timestamp=now, risk_context=risk_ctx
+                )
+            except KillSwitchActiveError:
+                if _is_entry:
+                    _rec(_sym, "skipped", "kill_switch", sizing_source=_src, effective_weight=_w)
+                raise
+            except Exception as _sub_exc:
+                if _is_entry:
+                    _rec(_sym, "skipped", "submit_error", sizing_source=_src, effective_weight=_w,
+                         detail=str(_sub_exc)[:256])
+                raise
+            # Logged before log_fn, so a logging failure cannot turn an
+            # accepted order into an error row.
+            if _is_entry:
+                if result.status.value in _ENTRY_OK_STATUSES:
+                    _rec(_sym, "taken", "submitted", sizing_source=_src, effective_weight=_w,
+                         fill_price=_finite_or_none(result.filled_avg_price))
+                else:
+                    _rec(_sym, "skipped", _gate_reason_from_result(result),
+                         sizing_source=_src, effective_weight=_w,
+                         detail=(str(result.error_message)[:256] if result.error_message else None))
             log_fn(result)
             if spendable_cash is not None:
                 spendable_cash += _fill_cash_delta(intent, result, prices)
@@ -1426,6 +1606,67 @@ async def _execute_broker_orders(
 
         now = datetime.now(timezone.utc)
         records = final_df.to_dict("records")
+        # Dry runs place nothing, so they log nothing: a "taken" row must mean
+        # an order the paper broker actually accepted.
+        decision_recorder = None if dry_run else _new_entry_decision_recorder(cycle_id, now)
+        # Every entry rule's own verdict per BUY candidate (the live chain
+        # stops at the first failing rule; the log keeps them all).
+        rule_verdicts: Dict[str, Dict[str, Any]] = {}
+        # (sizing_source, effective weight) of each BUY intent built this cycle.
+        buy_sizing: Dict[str, Any] = {}
+        # Symbols already logged this cycle (a kill-switch abort logs the rest).
+        recorded_syms: set = set()
+        _RULE_KEYS = ("rule_cooldown", "rule_earnings", "rule_runup", "rule_caps")
+
+        def _rec(symbol: str, outcome: str, reason: str, row: Optional[Dict[str, Any]] = None, **kw: Any) -> None:
+            """Log one BUY-candidate decision (no-op with the log off).
+
+            ``kelly_target`` is always the dashboard row's raw Kelly Target
+            (None when missing or non-finite); the weight actually sized
+            (Kelly or probe) goes in ``effective_weight``. A rule whose
+            verdict was never computed for this name is "not_evaluated",
+            never NULL-as-pass."""
+            if decision_recorder is None:
+                return
+            sym = str(symbol).upper()
+            recorded_syms.add(sym)
+            row = row if row is not None else rows_by_symbol.get(sym)
+            if entry_gate_on:
+                fields: Dict[str, Any] = {k: "not_evaluated" for k in _RULE_KEYS}
+                fields.update(rule_verdicts.get(sym, {}))
+            else:
+                fields = {k: "off" for k in _RULE_KEYS}
+            fields["kelly_target"] = _finite_or_none((row or {}).get("Kelly Target"))
+            fields["regime_multiplier"] = _finite_or_none((row or {}).get("Regime_Multiplier"))
+            _pxf =_finite_or_none(prices.get(sym))
+            fields["decision_price"] = _pxf if _pxf is not None and _pxf > 0 else None
+            fields["price_source"] = "dashboard_price" if fields["decision_price"] is not None else None
+            fields["roc_20"] = _finite_or_none((row or {}).get("ROC_20"))
+            if _entry_rules is not None and row is not None and "sector" not in kw:
+                try:
+                    fields["sector"] = _entry_rules.row_sector(row)
+                except Exception:  # noqa: BLE001 -- logging only
+                    pass
+            fields.update(kw)
+            _record_entry_decision(decision_recorder, sym, outcome, reason, row, **fields)
+
+        def _rec_rest_kill_switch() -> None:
+            """On a kill-switch abort, log every BUY candidate not logged yet
+            as ``kill_switch`` (the abort withheld it, whatever a later rule
+            would have said). Never raises."""
+            if decision_recorder is None:
+                return
+            try:
+                for _r in records:
+                    _s = str(_r.get("Symbol", "")).upper()
+                    if (
+                        _s and _s not in recorded_syms and _s not in open_symbols
+                        and "BUY" in str(_r.get("Action Signal", "")).upper()
+                    ):
+                        _src, _w = buy_sizing.get(_s, (None, None))
+                        _rec(_s, "skipped", "kill_switch", _r, sizing_source=_src, effective_weight=_w)
+            except Exception as _exc:  # noqa: BLE001 -- logging only
+                telemetry.debug("Entry-decision kill-switch rows failed: %s", _exc)
         # Paper-only: a BUY the macro kill switch held is a BUY candidate here
         # while the regime gates are skipped (never with macro data
         # unavailable or no macro DTO). The row keeps the advisory action as
@@ -1449,8 +1690,8 @@ async def _execute_broker_orders(
                 )
 
         # Entry discipline + ATR stop + earnings blackout + run-up filter
-        # (execution/paper_entry_rules.py). All rules default to off, and then
-        # entry_budget is None, atr_stops is
+        # (execution/paper_entry_rules.py). With every rule at 0, entry_budget
+        # is None, atr_stops is
         # empty, nothing new is imported or read and the loop below is exactly
         # the old one. Each block is wrapped on its own: a rule failure must
         # never skip this cycle's exits. A broken entry rule withholds every
@@ -1640,6 +1881,21 @@ async def _execute_broker_orders(
             # (_submit_and_log), where the budget is also spent.
             entry_sector: Optional[str] = None
             if (
+                decision_recorder is not None and entry_gate_on
+                and "BUY" in signal and symbol not in open_symbols
+            ):
+                # Every BUY candidate gets every rule's verdict, including
+                # ones the live chain below never evaluates (Kelly <= 0 with
+                # no probe). Pure checks only: nothing is spent here.
+                rule_verdicts[symbol] = _all_entry_rule_verdicts(
+                    _entry_rules, row, symbol,
+                    cooldown_days=cooldown_days, cooldown_symbols=cooldown_symbols,
+                    earnings_blackout_days=earnings_blackout_days, earnings_info=earnings_info,
+                    earnings_today_et=earnings_today_et, now=now,
+                    max_runup_20d=max_runup_20d, entry_budget=entry_budget,
+                    caps_on=(max_entries > 0 or max_per_sector > 0),
+                )
+            if (
                 entry_gate_on and "BUY" in signal and symbol not in open_symbols
                 and (kelly > 0 or probe_weight > 0)
             ):
@@ -1668,6 +1924,12 @@ async def _execute_broker_orders(
                     _why_cap = "entry_rules_error"
                 if _why_cap is not None:
                     entry_skips[_why_cap] = entry_skips.get(_why_cap, 0) + 1
+                    if _why_cap.startswith("runup_20d"):
+                        # rule_value: the ROC_20 the rule read (roc_20 column).
+                        _rec(symbol, "skipped", _why_cap, row,
+                             rule_value=_finite_or_none(row.get("ROC_20")), threshold=max_runup_20d)
+                    else:
+                        _rec(symbol, "skipped", _why_cap, row)
                     continue
 
             # Records whether the probe sized this BUY (decision context only).
@@ -1700,6 +1962,17 @@ async def _execute_broker_orders(
                         )
                 else:
                     probe_skips[why] = probe_skips.get(why, 0) + 1
+                    _rec(symbol, "skipped", f"probe_{why or 'unknown'}", row)
+            elif "BUY" in signal and symbol not in open_symbols and not kelly > 0:
+                # Kelly Target <= 0 with no probe, or a NaN Kelly Target (which
+                # no branch sizes, probe or not): nothing below acts on it.
+                # Logged so the silent drop leaves a trace.
+                _rec(
+                    symbol, "skipped",
+                    "kelly_nonpositive" if _finite_or_none(row.get("Kelly Target")) is not None
+                    else "kelly_unmeasured",
+                    row,
+                )
 
             try:
                 if "BUY" in signal and kelly > 0 and symbol not in open_symbols:
@@ -1718,6 +1991,13 @@ async def _execute_broker_orders(
                             "portfolio weight and needs both equity and price to convert "
                             "to shares.",
                             symbol, kelly, equity, price,
+                        )
+                        _rec(
+                            symbol, "skipped", "unsizable", row, effective_weight=kelly,
+                            sizing_source=(
+                                ("probe_floor" if probe_is_floor else "probe") if used_probe else "kelly"
+                            ),
+                            detail=f"kelly={kelly:.4f} equity={equity:.2f} price={price:.2f}",
                         )
                         continue
                     # target_qty is the pre-portfolio-cap, pre-Dual-Momentum sizing
@@ -1765,6 +2045,10 @@ async def _execute_broker_orders(
                             entry_ctx, row, macro_dto, paper_risk_skip,
                         )
                     intent.decision_context = entry_ctx
+                    buy_sizing.setdefault(symbol, (
+                        ("probe_floor" if probe_is_floor else "probe") if used_probe else "kelly",
+                        kelly,
+                    ))
 
                     def _log_buy(result, symbol=symbol, buy_qty=buy_qty, kelly=kelly,
                                  equity=equity, price=price):
@@ -1863,12 +2147,15 @@ async def _execute_broker_orders(
                 telemetry.critical(
                     "Kill switch is ACTIVE — aborting all remaining order submission. %s", ks_err
                 )
+                _rec_rest_kill_switch()
                 return  # bail out of the entire loop; no further submissions this cycle
 
             except Exception as order_err:
                 telemetry.error(
                     "Order submission failed for %s: %s", symbol, order_err, exc_info=True
                 )
+                if "BUY" in signal and symbol not in open_symbols and symbol not in recorded_syms:
+                    _rec(symbol, "skipped", "order_error", row, detail=str(order_err)[:256])
 
         # Drain the priority queue (URGENT before NORMAL, paced by the leaky
         # bucket) — a no-op loop when the queue is disabled (pending_queue is
@@ -1894,11 +2181,17 @@ async def _execute_broker_orders(
                     telemetry.critical(
                         "Kill switch is ACTIVE — aborting all remaining order submission. %s", ks_err
                     )
+                    _rec_rest_kill_switch()
                     return
                 except Exception as order_err:
                     telemetry.error(
                         "Order submission failed for %s: %s", intent.symbol, order_err, exc_info=True
                     )
+                    _isym = str(intent.symbol).upper()
+                    if intent.side == OrderSide.BUY and _isym not in recorded_syms:
+                        _src, _w = buy_sizing.get(_isym, (None, None))
+                        _rec(_isym, "skipped", "order_error", sizing_source=_src,
+                             effective_weight=_w, detail=str(order_err)[:256])
 
         if cash_skips:
             telemetry.info(
@@ -1920,10 +2213,18 @@ async def _execute_broker_orders(
                 ", ".join(sorted(earnings_none_listed)),
             )
 
+    except asyncio.CancelledError:
+        # The step was cancelled (timeout/shutdown): its decisions are
+        # partial, so none are written.
+        cancelled = True
+        raise
     except Exception as exc:
         telemetry.error(
             "_execute_broker_orders crashed (non-fatal): %s", exc, exc_info=True
         )
+    finally:
+        if not cancelled:
+            await _flush_entry_decisions(decision_recorder, may_persist)
 
 
 def _safe_bool_or_none(value: Any) -> Optional[bool]:

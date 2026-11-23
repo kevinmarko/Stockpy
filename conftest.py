@@ -1011,6 +1011,22 @@ def _isolate_signal_score_panel_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp
 
 
 @pytest.fixture(autouse=True)
+def _isolate_entry_decision_db_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Redirect every bare ``EntryDecisionStore()`` (no explicit ``db_url``) to
+    a private per-test temp file instead of the operator's real
+    ``quant_platform.db``. The daemon's cycle writes the ``entry_decisions``
+    log (``data/entry_decision_store.py``) and the fill job reads it, so an
+    unredirected test would append fake decisions to the real table. A test
+    passing its own ``db_url`` (or pointing ``settings.DATABASE_URL`` at its
+    own temp DB) still wins.
+    """
+    import data.entry_decision_store as _eds
+
+    isolated_url = f"sqlite:///{tmp_path / 'isolated_entry_decisions.db'}"
+    monkeypatch.setattr(_eds, "resolve_database_url", _redirect_default_db_url(_eds, isolated_url))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_pit_feature_store_in_tests(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Point the default ``PITFeatureStore()`` cache directory at a per-test
     temp dir instead of ``settings.LOCAL_DATA_ROOT / "ml_feature_cache"``.
