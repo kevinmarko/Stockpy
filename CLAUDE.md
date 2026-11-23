@@ -405,7 +405,10 @@ below comes from a defect found on 2026-11-22.
   `OUTPUT_DIR` and `LOCAL_DATA_ROOT` are redirected differently: the root `conftest.py` sets each as an
   environment variable to a temp dir before any import, so import-time path constants are covered too
   (`docs/known_issues/output_dir_test_contamination_2026_10.md`); `LOCAL_DATA_ROOT` is overridden even
-  when the shell exports it, and the per-store fixtures stay as a second layer.
+  when the shell exports it, an inherited `OUTPUT_DIR` survives only if it is one of the conftest's own
+  `stockpy_test_output_*` dirs (xdist workers share the controller's; a parent that ran `load_dotenv()`
+  passes the live one on: `docs/known_issues/output_dir_inherited_from_dotenv_parent_2026_11.md`), and
+  the per-store fixtures stay as a second layer.
   In-memory settings get the same treatment: `_restore_live_settings_fields_after_each_test` puts every
   field of the `settings` singleton back after each test, because `runtime_flags.apply_overrides` (daemon
   refresh, `/settings/*`) writes it without monkeypatch. Tests still change settings via
