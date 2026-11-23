@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router";
 import { PaperBroker } from "./PaperBroker";
@@ -404,6 +404,46 @@ describe("PaperBroker", () => {
     });
     expect(await screen.findByText("Buy ZZZZ Stock")).toBeInTheDocument();
     expect(screen.getByTestId("quick-trade-symbol-input")).toHaveValue("ZZZZ");
+  });
+
+  it("quick trade: a slow quote for an earlier ticker never overwrites a newer one (last request wins)", async () => {
+    vi.mocked(api.getPaperBrokerAccount).mockResolvedValue({ equity: 105000, cash: 50000, buying_power: 100000 });
+    vi.mocked(api.getPaperBrokerPositions).mockResolvedValue([]);
+    vi.mocked(api.getPaperBrokerOrders).mockResolvedValue([]);
+    let releaseZzzz!: () => void;
+    const zzzz = { symbol: "ZZZZ", price: 42.5, bid: 42.4, ask: 42.6, timestamp: "2026-08-20T14:00:00Z", is_stale: false, source: "fmp" };
+    const yyyy = { symbol: "YYYY", price: 10.0, bid: 9.9, ask: 10.1, timestamp: "2026-08-20T14:00:00Z", is_stale: false, source: "fmp" };
+    vi.mocked(api.getDataQuotes).mockImplementation((syms: string[]) =>
+      syms[0] === "ZZZZ"
+        ? new Promise((resolve) => { releaseZzzz = () => resolve({ ZZZZ: zzzz }); })
+        : Promise.resolve({ YYYY: yyyy }),
+    );
+    vi.mocked(api.getSymbolSearch).mockImplementation((q) =>
+      Promise.resolve(
+        q.toUpperCase() === "YYYY"
+          ? { query: q, results: [{ symbol: "YYYY", name: "Newer Corp", currency: "USD", exchange: "NASDAQ", exchange_full_name: null }], reason: null }
+          : { query: q, results: [], reason: null }
+      )
+    );
+
+    // 1st request: the ?quickTradeSymbol= handoff asks for ZZZZ, held slow.
+    render(
+      <MemoryRouter initialEntries={["/paper-broker?quickTradeSymbol=zzzz"]}>
+        <PaperBroker />
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(api.getDataQuotes).toHaveBeenCalledWith(["ZZZZ"]));
+
+    // 2nd request while ZZZZ is still in flight: the operator asks for YYYY.
+    const input = screen.getByTestId("quick-trade-symbol-input");
+    fireEvent.change(input, { target: { value: "yyyy" } });
+    await waitFor(() => expect(api.getDataQuotes).toHaveBeenCalledWith(["YYYY"]));
+    expect(await screen.findByText("Buy YYYY Stock")).toBeInTheDocument();
+
+    // The stale ZZZZ response lands last; it must not replace YYYY's ticket.
+    await act(async () => { releaseZzzz(); });
+    expect(screen.getByText("Buy YYYY Stock")).toBeInTheDocument();
+    expect(screen.queryByText("Buy ZZZZ Stock")).not.toBeInTheDocument();
   });
 
   it("quick trade: shows an honest error when no live quote is available, never a fabricated $0 ticket", async () => {

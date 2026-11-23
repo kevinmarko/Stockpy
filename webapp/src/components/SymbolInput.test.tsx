@@ -119,6 +119,24 @@ describe("SymbolInput autocomplete", () => {
     expect(onSubmit).toHaveBeenCalledWith("TSLA");
   });
 
+  it("Enter submits the typed ticker even while the caller's fetch is pending (Load shows its spinner)", async () => {
+    // Regression: Enter relied on the browser's implicit form submission,
+    // which does nothing while the form's submit button is disabled -- and
+    // Button disables itself while `pending`. Screens pass their useApi
+    // `loading` as `pending`, so Enter was silently swallowed on every load
+    // and auto-refresh tick.
+    const onSubmit = vi.fn();
+    const user = userEvent.setup();
+    render(<SymbolInput onSubmit={onSubmit} pending />);
+    expect(screen.getByRole("button")).toBeDisabled();
+
+    await user.type(screen.getByTestId("symbol-input"), "msft");
+    await user.keyboard("{Enter}");
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledWith("MSFT");
+  });
+
   it("degrades to a plain field (still submittable) on a genuinely empty universe", async () => {
     // Cold-start backend state (GET /universe → {symbols: []}), distinct from a
     // fetch failure — the combobox must degrade the same honest way either way.
