@@ -410,6 +410,10 @@ below comes from a defect found on 2026-11-22.
   field of the `settings` singleton back after each test, because `runtime_flags.apply_overrides` (daemon
   refresh, `/settings/*`) writes it without monkeypatch. Tests still change settings via
   `monkeypatch.setattr(settings, ...)`; the fixture is the backstop.
+  So do module-global singletons and in-process caches: `_reset_advisory_engine_singletons_in_tests` clears
+  `engine.advisory`'s lazily built engines and stores, and `_reset_network_source_caches_in_tests` calls each
+  cache's own reset function, so a new module-level cache that tests can fill gets its reset added there
+  (`docs/known_issues/module_global_cache_test_leaks_2026_11.md`).
   Fake modules (e.g. a `tensorflow` stub) and mocks bound onto a production module are installed from a
   fixture, never at a test module's top level: collection imports every test module first, so a top-level
   write reaches every later test in the worker. For a module-wide fake use a module-scoped fixture with
