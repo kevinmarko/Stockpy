@@ -422,7 +422,7 @@ def test_main_pipeline_risk_context_excludes_sleeves():
     import main_orchestrator
 
     src = _inspect.getsource(main_orchestrator._execute_broker_orders)
-    assert "open_positions=[p for p in open_pos if not is_forward_test_strategy(p.strategy_id)]" in src
+    assert "open_positions=[p for p in open_pos if not is_paper_sleeve_strategy(p.strategy_id)]" in src
 
 
 def test_freeze_count_ignores_sleeves():
@@ -1031,7 +1031,7 @@ def test_global_kill_switch_still_blocks_sleeves(paper_env, monkeypatch):
 
 
 def test_only_forward_test_sleeves_pass_risk_skip():
-    """No OrderManager outside execution/forward_test_sleeves.py passes risk_skip."""
+    """No OrderManager outside the paper sleeves (forward-test, module) passes risk_skip."""
     import ast
 
     root = Path(__file__).resolve().parent.parent
@@ -1039,7 +1039,7 @@ def test_only_forward_test_sleeves_pass_risk_skip():
     for path in root.rglob("*.py"):
         rel = path.relative_to(root).as_posix()
         if rel.startswith(("legacy/", "tests/", ".venv/", "webapp/", ".claude/")) \
-                or rel == "execution/forward_test_sleeves.py":
+                or rel in ("execution/forward_test_sleeves.py", "execution/module_sleeves.py"):
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         if "OrderManager(" not in text:
