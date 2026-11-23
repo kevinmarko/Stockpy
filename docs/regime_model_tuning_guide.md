@@ -328,6 +328,85 @@ The `paper_rules_family` re-run (now covering 2008/2020/2022) is the real test.
 **Rollback.** `HMM_CREDIT_SPREAD_SERIES=BAMLH0A0HYM2` (Settings → Tunables → "Regime Model", or the
 runtime flags store), or `HMM_CREDIT_SPREAD_FEATURE_ENABLED=False` for no credit input.
 
+### Fit ensemble: the calibrated risk-on averaged over several fits (2026-11-23)
+
+**Why.** One fit's calibrated risk-on depends heavily on its random seed and training window. On the
+same days, six single fits (seeds {42, 1, 2} × windows {400, 730}) differed by a median of 0.33 in
+risk-on, and two seeds of the same 400-day fit disagreed on the veto on 15% of days. Sizing, the
+RISK ON downgrade, the RECESSION agreement and the `hmm_regime` veto all read that one number.
+
+**Change.** `HMM_ENSEMBLE_SEEDS` (default `[42, 1, 2]`) × `HMM_ENSEMBLE_WINDOW_DAYS` (default
+`[504, 730]`) gives six fits. Each fit uses only the last *w* calendar days of SPY and macro history
+(the replay slices its window the same way), and each runs `calibrated_regime` with the usual T,
+floor, k and w. `regime.hmm_regime.combine_calibrated` then averages P(bull), P(sideways) and
+P(bear) over the usable members:
+- **Usable member:** finite readings and labels that are not ambiguous. Every other member is
+  excluded and the rest renormalized (graduated degrade).
+- **Majority rule:** with fewer than ceil(n/2) usable members there is no reading (fail closed,
+  reported like an ambiguous single fit).
+- **Risk-on:** risk_score = clip(w·P(sideways) + P(bear)) is linear in the probabilities, so the
+  ensemble risk-on is the mean of the members' risk-on.
+- **Label:** the argmax of the averaged probability mass.
+
+**What is unchanged:**
+- The raw/uncalibrated path (`raw_risk_on_probability`, the flag-off result) is still the single
+  seed-42 detector on the full frame.
+- `MacroEngine` keeps one warm detector per member and rebuilds the set when the settings change
+  (runtime flags).
+- When the SPY frame passed in is shorter than the longest window, the engine tops it up once from
+  `HistoricalStore.get_bars("SPY")`. Read-only on a synthetic cycle. A member whose window is still
+  not covered is excluded with `insufficient_history`; it is never fitted on less data.
+
+**Measured (2007–2026 point-in-time replay, BAA10Y credit input, T = 64, floor 0.03; scratch
+study, nothing written). Each table uses only the days on which every fit in it has a reading.**
+
+Step 0, the live window (3,507 common days, 2007-01-11..2026-11-19):
+
+| | size by risk-on: Sharpe / MaxDD | veto flips/yr |
+|---|---|---|
+| single fit (42, 504), the live configuration before this change | 0.555 / −14.3% | 7.8 |
+| **mean of 6, windows {504, 730} (shipped)** | **0.660 / −12.3%** | 5.2 |
+| mean of 6, windows {400, 730} | 0.623 / −13.2% | 4.5 |
+| buy & hold | 0.442 / −56.2% | 0 |
+
+Earlier study, windows {400, 730} (3,009 common days):
+
+| | size by risk-on: Sharpe / MaxDD | block at risk-off > 0.8: Sharpe / MaxDD | veto flips/yr |
+|---|---|---|---|
+| single fit (42, 400) | 0.54 / −16.6% | 0.69 / −17.5% | 8.0 |
+| median single fit of 6 | 0.67 / −13.9% | 0.70 / −24.7% | 6.1 |
+| mean of 6 fits | 0.73 / −9.8% | 0.49 / −26.9% | 4.9 |
+| no credit, single (42, 400) | 0.75 / −12.4% | 0.61 / −25.3% | 8.1 |
+| no credit, mean of 6 | 0.83 / −10.2% | 0.56 / −25.4% | 3.7 |
+
+Reading the tables:
+- **Pre-registered rule.** Ship {504, 730} if its sizing Sharpe ≥ the live single fit's and its
+  MaxDD is no worse. It passed.
+- **What it improves.** The ensemble improves what is live (`HMM_REGIME_GATE_MODE=size_down`) and
+  halves veto flipping.
+- **What it worsens.** It worsens the old `block` mode, because averaging pulls readings off the
+  extremes and so blocks fewer days. That mode is off by default.
+- **Credit input.** In this study, no credit input sized slightly better than BAA10Y. The credit
+  default was not changed here.
+
+**Where it is recorded:**
+- **Sidecar.** The calibration record carries `ensemble_id` (e.g. `"s1,2,42|w504,730"`),
+  `ensemble_seeds`, `ensemble_window_days`, `members_total`, `members_used`, `min_members`,
+  `ensemble_complete` (false, with a WARNING log, when a reading comes from only some of the
+  members: the validation cell's `E` names the configured ensemble, not the members used) and
+  per-member `{seed, window_days, fit_id, as_of, risk_on, label, excluded_reason}`.
+- **Replay.** `validation/pit_hmm_regime.py::build_pit_hmm_ensemble_series` runs one cached replay
+  per member and combines each (T, k) cell with the same `combine_calibrated`. Its raw columns are
+  the primary member's (`PIT_HMM_CACHE_VERSION` 5 adds `p_bull` and `p_sideways` per cell).
+- **Validation.** `paper_rules_family` records the ensemble as the calibration cell's `"E"`.
+  `execution/validation_owner.py` marks main_pipeline unvalidated when live differs. A cell without
+  `E` counts as the old single fit, `"s42|w504"`, and an unreadable one fails closed.
+
+**Rollback.** `HMM_ENSEMBLE_SEEDS=[42]` and `HMM_ENSEMBLE_WINDOW_DAYS=[504]` (`.env` JSON list or
+the runtime-flags store) is one fit, seed 42, on the last 504 days. This is the single fit of
+before. It is not bit-identical: the live fit used to see the whole SPY frame passed in, about 504
+days, and now sees exactly the window.
+
 ## CLI Usage
 To audit the regime model, use the following CLI command:
 ```bash

@@ -83,6 +83,143 @@ def credit_input_id(credit_spread_feature: bool, credit_spread_series: Any) -> s
     return str(credit_spread_series) if credit_spread_feature else "none"
 
 
+def ensemble_id(seeds: Any, window_days: Any) -> str:
+    """The HMM fit ensemble as one id, e.g. ``"s1,2,42|w504,730"`` (sorted, so
+    the order the operator typed does not matter). ``[42]`` x ``[504]`` is
+    ``"s42|w504"``, the single fit that ran before the ensemble existed.
+    Written to the calibration sidecar, recorded as a validated calibration
+    cell's ``"E"`` and compared with live by ``execution/validation_owner.py``
+    (which re-states this rule inline to stay free of hmmlearn;
+    ``tests/test_validation_owner.py`` pins the two together)."""
+    s = ",".join(str(int(x)) for x in sorted(int(v) for v in seeds))
+    w = ",".join(str(int(x)) for x in sorted(int(v) for v in window_days))
+    return f"s{s}|w{w}"
+
+
+def ensemble_min_members(n_members: int) -> int:
+    """Usable members needed for an ensemble reading: a majority, ceil(n/2)."""
+    return max(1, math.ceil(int(n_members) / 2))
+
+
+def combine_calibrated(members: List[Dict[str, Any]], min_members: Optional[int] = None) -> Dict[str, Any]:
+    """Average several fits' ``calibrated_regime`` readings into one.
+
+    ``members``: one dict per fit, ``{"seed", "window_days", "calibration":
+    <calibrated_regime dict or None>, "excluded_reason": <str or None>}``.
+
+    A member is usable only when its calibrated risk-on and its three label
+    probabilities are finite and its labels are not ambiguous; every other
+    member is excluded with a reason and the rest are renormalized (graduated
+    degrade). With fewer than ``min_members`` usable members (default: a
+    majority) every calibrated value is None and ``reason`` says why (fail
+    closed: never a reading carried by one or two fits).
+
+    P(bull), P(sideways) and P(bear) are averaged over the usable members;
+    risk_score = clip(sideways_weight * P(sideways) + P(bear), 0, 1), which is
+    linear in the probabilities, so the ensemble risk-on equals the mean of the
+    members' risk-on. The label is the label with the most averaged mass (an
+    exact tie goes to the riskier label, as in ``calibrated_regime``).
+    """
+    n = len(members)
+    need = ensemble_min_members(n) if min_members is None else int(min_members)
+    used: List[Dict[str, Any]] = []
+    fitted: List[Dict[str, Any]] = []
+    summary: List[Dict[str, Any]] = []
+    for m in members:
+        cal = m.get("calibration")
+        reason = m.get("excluded_reason")
+        ok = False
+        if reason is None:
+            if not isinstance(cal, dict):
+                reason = "no_calibration"
+            elif cal.get("labels_ambiguous"):
+                reason = "labels_ambiguous"
+            else:
+                vals = [cal.get(k) for k in ("calibrated_risk_on_probability", "p_bull", "p_sideways",
+                                             "p_bear", "sideways_weight")]
+                if all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in vals):
+                    ok = True
+                else:
+                    reason = "non_finite_reading"
+        summary.append({
+            "seed": m.get("seed"),
+            "window_days": m.get("window_days"),
+            "fit_id": cal.get("fit_id") if isinstance(cal, dict) else None,
+            "as_of": cal.get("as_of") if isinstance(cal, dict) else None,
+            "risk_on": float(cal["calibrated_risk_on_probability"]) if ok else None,
+            "label": cal.get("regime_state_label") if ok else None,
+            "excluded_reason": None if ok else reason,
+        })
+        if isinstance(cal, dict):
+            summary[-1]["ambiguity_reason"] = cal.get("ambiguity_reason")
+            fitted.append(cal)
+        if ok:
+            used.append(cal)
+
+    out: Dict[str, Any] = {
+        "members_total": n,
+        "members_used": len(used),
+        "min_members": need,
+        "members": summary,
+        "as_of": None,
+        "labels_ambiguous": False,
+        "ambiguity_reason": None,
+        "p_bull": None,
+        "p_sideways": None,
+        "p_bear": None,
+        "risk_score": None,
+        "calibrated_risk_on_probability": None,
+        "calibrated_bear_probability": None,
+        "regime_state_label": None,
+    }
+    # The state description (tiers, merged states, labels) of one reference
+    # fit, the first usable member (else the first fitted one), for display;
+    # the ensemble itself has no single state space.
+    ref = used[0] if used else (fitted[0] if fitted else None)
+    if ref is not None:
+        for key in ("tiers", "merged_states", "state_labels", "tie_tolerances", "sessions_used"):
+            if key in ref:
+                out[key] = ref[key]
+    if n == 0 or len(used) < need:
+        out["reason"] = f"ensemble_too_few_members: {len(used)} of {n} usable, {need} needed"
+        # An ensemble with no usable reading is reported exactly as an
+        # ambiguous single fit is: no calibrated value (fail closed). When
+        # every fitted member was refused for the same reason, that reason is
+        # the ensemble's.
+        out["labels_ambiguous"] = True
+        reasons = {c.get("ambiguity_reason") for c in fitted if c.get("labels_ambiguous")}
+        only = next(iter(reasons)) if len(reasons) == 1 else None
+        out["ambiguity_reason"] = only if isinstance(only, str) and only else "ensemble_too_few_members"
+        return out
+
+    first = used[0]
+    for key in ("temperature", "transition_floor", "smoothing_sessions", "sideways_weight"):
+        out[key] = first.get(key)
+    w = float(first["sideways_weight"])  # finite: checked when the member was admitted
+    p_bull = float(np.mean([float(c["p_bull"]) for c in used]))
+    p_sideways = float(np.mean([float(c["p_sideways"]) for c in used]))
+    p_bear = float(np.mean([float(c["p_bear"]) for c in used]))
+    raw_score = w * p_sideways + p_bear
+    if not math.isfinite(raw_score):  # unreachable after the member checks; never clip a NaN
+        out["reason"] = "ensemble_non_finite_score"
+        out["labels_ambiguous"] = True
+        out["ambiguity_reason"] = "ensemble_non_finite_score"
+        return out
+    risk_score = float(np.clip(raw_score, 0.0, 1.0))
+    label_mass = [("bear", p_bear), ("sideways", p_sideways), ("bull", p_bull)]
+    out.update({
+        "as_of": max(str(c.get("as_of")) for c in used),
+        "p_bull": p_bull,
+        "p_sideways": p_sideways,
+        "p_bear": p_bear,
+        "risk_score": risk_score,
+        "calibrated_risk_on_probability": float(1.0 - risk_score),
+        "calibrated_bear_probability": p_bear,
+        "regime_state_label": max(label_mass, key=lambda kv: kv[1])[0],
+    })
+    return out
+
+
 def build_feature_matrix(
     spy_price_df: pd.DataFrame,
     vix_series: pd.Series,

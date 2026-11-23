@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 353,
+    "live_safe": 355,
     "no_op": 2,
     "restart_required": 77,
-    "total": 432
+    "total": 434
   },
   "dynamic_sites": [
     {
@@ -105,7 +105,14 @@
     {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
-      "line": 246,
+      "line": 235,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings_obj, setting, None)",
+      "file": "execution/validation_owner.py",
+      "line": 260,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -330,6 +337,8 @@
     "HMM_CALIBRATION_TRANSITION_FLOOR",
     "HMM_CREDIT_SPREAD_FEATURE_ENABLED",
     "HMM_CREDIT_SPREAD_SERIES",
+    "HMM_ENSEMBLE_SEEDS",
+    "HMM_ENSEMBLE_WINDOW_DAYS",
     "HMM_INFLATION_FEATURE_ENABLED",
     "HMM_REGIME_CALIBRATION_ENABLED",
     "HMM_REGIME_GATE_MODE",
@@ -522,13 +531,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 950,
+    "attr": 973,
     "factory_param": 4,
     "getattr_const": 383,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 274,
+    "attr": 276,
     "factory_param": 4,
     "getattr_const": 216,
     "os_environ": 2
