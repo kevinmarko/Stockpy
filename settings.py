@@ -323,7 +323,8 @@ class Settings(BaseSettings):
             "its strategy was backtested (no backtest has a regime veto). The "
             "global kill switch, daily-loss limit, market hours, order-rate "
             "limit and FORWARD_TEST_MAX_ACCOUNT_FRACTION still apply. Paper "
-            "only; main_pipeline always runs every check. False = sleeves get "
+            "only; main_pipeline has its own switch (PAPER_PIPELINE_SKIP_REGIME_GATES). "
+            "False = sleeves get "
             "the regime vetoes too. Skipping macro_kill_switch also skips its "
             "missing-FRED fail-closed block; sleeves read SPY closes only, no "
             "macro data. Also applies to the signal-module sleeves "
@@ -401,7 +402,8 @@ class Settings(BaseSettings):
             "floor while PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY is on. Withheld when Dual "
             "Momentum, the regime multiplier or the meta-label composite says no, or the "
             "row's vol is unmeasured; scaled by the regime multiplier; capped by "
-            "MAX_PORTFOLIO_GROSS."
+            "MAX_PORTFOLIO_GROSS. While PAPER_PIPELINE_SKIP_REGIME_GATES is on the "
+            "regime multiplier neither withholds nor scales the probe."
         ),
     )
     PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY: bool = Field(
@@ -417,6 +419,30 @@ class Settings(BaseSettings):
             "closed-trade count fails closed). Inert while PAPER_PIPELINE_PROBE_WEIGHT is "
             "0. False = the old behavior: the probe switches off at 30 closed trades and "
             "a measured zero stays zero."
+        ),
+    )
+    # 2026-11-23 (paper-pipeline-loosen-gates): the operator wants main_pipeline
+    # trading far more on paper so outcomes can be measured in every regime.
+    PAPER_PIPELINE_SKIP_REGIME_GATES: bool = Field(
+        default=True,
+        description=(
+            "PAPER LEDGER ONLY, main_pipeline only; never the advisory path or the "
+            "Robinhood queue, whose actions are unchanged. When on, the pipeline's own "
+            "paper orders skip the regime vetoes: (1) a BUY/STRONG BUY the macro kill "
+            "switch turned into HOLD (strategy_engine's Action_Signal_Pre_Macro column) "
+            "is still a paper BUY candidate; (2) the risk gate's hmm_regime and "
+            "macro_kill_switch checks are skipped for main_pipeline orders (the same "
+            "mechanism as FORWARD_TEST_SKIP_REGIME_GATES); (3) the paper probe "
+            "(PAPER_PIPELINE_PROBE_WEIGHT) is neither withheld nor scaled by the HMM "
+            "regime multiplier, and a BUY the regime multiplier sized below the probe "
+            "gets the probe. Exception, fail closed: when the macro data is unavailable "
+            "(MacroEconomicDTO.data_unavailable) the macro kill switch still holds BUYs "
+            "and still runs in the gate. The global kill switch file, daily-loss limit, "
+            "market hours, order rate, position size, heat limit, MAX_PORTFOLIO_GROSS, "
+            "Dual Momentum, the meta-label and the unmeasured-vol withhold all still "
+            "apply. Every such entry's snapshot records regime_gates_skipped=true with "
+            "the HMM risk-off probability and the macro kill switch state, so outcomes "
+            "can be split by regime. False = the regime vetoes apply to paper again."
         ),
     )
     # 2026-11-20 (regime-adaptive plan, PR B): entry discipline + protective

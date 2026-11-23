@@ -475,7 +475,8 @@ def _isolate_daemon_control_api_in_tests(monkeypatch):
 # them and pins exact order lists / raw P(bull) values, so tests start from the
 # features-off baseline. A test that exercises one of them sets it explicitly
 # (its own monkeypatch runs after this). The shipped defaults are pinned ON by
-# tests/test_paper_entry_rules.py and tests/test_hmm_regime_calibration.py, which
+# tests/test_paper_entry_rules.py, tests/test_hmm_regime_calibration.py and
+# tests/test_paper_pipeline_regime_skip.py, which
 # read ``Settings.model_fields`` directly.
 _FEATURES_OFF_BASELINE_FOR_TESTS = {
     "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY": 0,
@@ -483,6 +484,7 @@ _FEATURES_OFF_BASELINE_FOR_TESTS = {
     "PAPER_PIPELINE_ATR_STOP_MULTIPLE": 0.0,
     "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": 0,
     "PAPER_PIPELINE_MAX_RUNUP_20D": 0.0,
+    "PAPER_PIPELINE_SKIP_REGIME_GATES": False,
     "HMM_REGIME_CALIBRATION_ENABLED": False,
     "BROWSER_DIAGNOSTICS_ENABLED": False,
     "SIZING_CAP_ALERT_ENABLED": False,

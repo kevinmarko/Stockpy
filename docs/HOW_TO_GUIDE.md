@@ -719,7 +719,28 @@ global kill switch, the daily-loss limit, market hours and the order-rate limit 
 them. Skipping the macro kill switch also means sleeves still trade when FRED macro data
 is missing (the gate normally fails closed then); sleeves read only SPY prices, so that
 block has nothing to protect for them. `FORWARD_TEST_SKIP_REGIME_GATES=false` gives sleeves the regime vetoes again. The main
-pipeline always runs every check.
+pipeline's paper orders have their own switch, described next.
+
+### Main pipeline paper orders and the regime vetoes
+
+While `PAPER_PIPELINE_SKIP_REGIME_GATES` is on (the default since 2026-11-23), the main
+pipeline's **paper** orders also skip the two regime vetoes, so the paper ledger measures the
+signals instead of the regime filter:
+
+- A BUY or STRONG BUY that the macro kill switch turned into HOLD is still a paper BUY candidate.
+- The paper risk gate skips the HMM risk-off block and the macro kill switch.
+- The regime multiplier no longer withholds or shrinks the paper probe/floor
+  (`PAPER_PIPELINE_PROBE_WEIGHT`), and a BUY the regime multiplier sized below the probe gets the
+  probe.
+
+Some blocks still apply. When the FRED macro data is missing, the macro kill switch still blocks
+paper BUYs, because that block is a missing-data fail-closed, not a regime opinion. The global
+kill switch, daily-loss limit, market hours, order rate, portfolio gross and heat limits, and the
+paper entry rules (daily cap, earnings blackout, run-up filter) also still apply. Each such entry's
+trade journal record carries `regime_gates_skipped: true` with the HMM risk-off probability and the
+kill-switch state at entry, so outcomes can be split by regime. The **advisory recommendations
+and the Robinhood queue are unchanged**: they keep both vetoes. Set
+`PAPER_PIPELINE_SKIP_REGIME_GATES=false` to give the paper pipeline the vetoes back.
 
 Sleeve trades never count toward the feature freeze, never feed the main pipeline's Kelly
 sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
