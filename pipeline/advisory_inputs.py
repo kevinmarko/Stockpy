@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import threading
 from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -86,6 +87,7 @@ WATCHLIST_FILE = "watchlist.txt"      # one ticker per line; '#' lines ignored
 # FRED API key so a mid-process key rotation still gets a correctly-scoped
 # engine instead of silently reusing one built for a stale key.
 _MACRO_ENGINE_CACHE: Dict[str, Any] = {}
+_MACRO_ENGINE_LOCK = threading.Lock()
 
 
 def get_macro_engine(fred_key: str):
@@ -101,21 +103,29 @@ def get_macro_engine(fred_key: str):
     if cached is not None:
         return cached
 
-    from data_engine import DataEngine
-    from macro_engine import MacroEngine
+    # Locked lazy init: read-only callers (metrics API threadpool, MCP) can
+    # reach this concurrently through engine.advisory's macro resolver.
+    with _MACRO_ENGINE_LOCK:
+        cached = _MACRO_ENGINE_CACHE.get(fred_key)
+        if cached is not None:
+            return cached
 
-    de = DataEngine(fred_key)
-    me = MacroEngine(data_engine=de)
-    _MACRO_ENGINE_CACHE.clear()  # only one key's engine needs to live at a time
-    _MACRO_ENGINE_CACHE[fred_key] = me
-    return me
+        from data_engine import DataEngine
+        from macro_engine import MacroEngine
+
+        de = DataEngine(fred_key)
+        me = MacroEngine(data_engine=de)
+        _MACRO_ENGINE_CACHE.clear()  # only one key's engine needs to live at a time
+        _MACRO_ENGINE_CACHE[fred_key] = me
+        return me
 
 
 def reset_macro_engine_cache() -> None:
     """Test-only helper: clears the process-lifetime MacroEngine cache so each
     test gets a fresh engine/detector instead of bleeding HMM fit state across
     tests."""
-    _MACRO_ENGINE_CACHE.clear()
+    with _MACRO_ENGINE_LOCK:
+        _MACRO_ENGINE_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
