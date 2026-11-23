@@ -3,6 +3,8 @@ import { api, apiMeta } from "../api/client";
 import type {
   ForwardTestSleeve,
   ForwardTestSnapshot,
+  PaperOutcomeForwardTest,
+  PaperOutcomesSnapshot,
   StrategyReportCardRow,
   StrategyReportCardSnapshot,
 } from "../api/types";
@@ -12,6 +14,7 @@ import { useAutoPoll } from "../hooks/useAutoPoll";
 import { fmtNum, fmtPct, fmtUsd } from "../format";
 import { theme } from "../theme";
 import { TabGuide } from "../components/TabGuide";
+import { PaperOutcomesPanel, pctOrDash } from "./PaperOutcomesPanel";
 
 /**
  * Strategy Report Card — every catalog Pilot's honest, PBO/DSR-gated backtest
@@ -39,6 +42,9 @@ export function StrategyReportCard({ embedded = false }: { embedded?: boolean } 
     []
   );
   useAutoPoll(reload, "observability", { hasError: error != null });
+  // Fetched once; feeds both the Paper outcomes panel and the sleeves' expectancy / backtest columns.
+  const outcomes = useApi<PaperOutcomesSnapshot>(() => api.getPaperOutcomes(), []);
+  useAutoPoll(outcomes.reload, "observability", { hasError: outcomes.error != null });
 
   return (
     <div className="screen">
@@ -67,7 +73,15 @@ export function StrategyReportCard({ embedded = false }: { embedded?: boolean } 
 
       <TabGuide tabKey="strategy-report-card" />
 
-      <ForwardTestPanel />
+      <PaperOutcomesPanel
+        data={outcomes.data ?? null}
+        loading={outcomes.loading}
+        error={outcomes.error}
+        status={outcomes.status}
+        onRetry={outcomes.reload}
+      />
+
+      <ForwardTestPanel outcomes={outcomes.data ?? null} />
 
       {loading && !data && <Loading lines={4} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
@@ -280,7 +294,7 @@ function fmtQty(x: number | null): string {
  * Ledger facts and the latest cycle's target are shown as reported; a null is
  * "—" with its reason, never a 0.
  */
-function ForwardTestPanel() {
+function ForwardTestPanel({ outcomes }: { outcomes: PaperOutcomesSnapshot | null }) {
   const { data, loading, error, status, reload } = useApi<ForwardTestSnapshot>(
     () => api.getStrategyForwardTests(),
     []
@@ -308,7 +322,7 @@ function ForwardTestPanel() {
       </div>
       {loading && !data && <Loading lines={3} />}
       {!loading && error && <ErrorState message={error} status={status} onRetry={reload} />}
-      {!error && data && <ForwardTestBody data={data} />}
+      {!error && data && <ForwardTestBody data={data} outcomes={outcomes} />}
     </section>
   );
 }
@@ -322,7 +336,10 @@ function riskCheckLabel(name: string): string {
   return RISK_CHECK_LABELS[name] ?? name;
 }
 
-function ForwardTestBody({ data }: { data: ForwardTestSnapshot }) {
+function ForwardTestBody({ data, outcomes }: { data: ForwardTestSnapshot; outcomes: PaperOutcomesSnapshot | null }) {
+  const byId = new Map<string, PaperOutcomeForwardTest>(
+    (outcomes?.forward_tests ?? []).map((f) => [f.strategy_id, f])
+  );
   const meta: string[] = [];
   if (!data.enabled) meta.push("Forward testing is turned off.");
   if (data.sleeve_cash != null) meta.push(`Each sleeve starts with ${fmtUsd(data.sleeve_cash)}.`);
@@ -349,12 +366,14 @@ function ForwardTestBody({ data }: { data: ForwardTestSnapshot }) {
               <th style={{ textAlign: "right" }}>Equity</th>
               <th style={{ textAlign: "right" }}>Trades</th>
               <th style={{ textAlign: "right" }}>Realized</th>
+              <th style={{ textAlign: "right" }}>Expectancy</th>
+              <th style={{ textAlign: "right" }}>Sharpe: paper / backtest</th>
               <th style={{ textAlign: "left" }}>Status</th>
             </tr>
           </thead>
           <tbody>
             {data.sleeves.map((s) => (
-              <ForwardTestRow key={s.strategy_id} sleeve={s} />
+              <ForwardTestRow key={s.strategy_id} sleeve={s} outcome={byId.get(s.strategy_id) ?? null} />
             ))}
           </tbody>
         </table>
@@ -363,7 +382,7 @@ function ForwardTestBody({ data }: { data: ForwardTestSnapshot }) {
   );
 }
 
-function ForwardTestRow({ sleeve: s }: { sleeve: ForwardTestSleeve }) {
+function ForwardTestRow({ sleeve: s, outcome }: { sleeve: ForwardTestSleeve; outcome: PaperOutcomeForwardTest | null }) {
   const order = s.last_orders.length > 0 ? s.last_orders[s.last_orders.length - 1] : null;
   const status = order
     ? `${order.side} ${fmtQty(order.qty)} ${order.status}${order.error ? ` (${order.error})` : ""}`
@@ -391,6 +410,18 @@ function ForwardTestRow({ sleeve: s }: { sleeve: ForwardTestSleeve }) {
         {s.closed_trades == null ? "—" : `${s.closed_trades}${s.closed_trades > 0 ? ` (${s.wins ?? 0} won)` : ""}`}
       </td>
       <td style={{ textAlign: "right", fontFamily: "monospace", color: pnlColor }}>{fmtUsd(s.realized_pnl)}</td>
+      <td
+        style={{ textAlign: "right", fontFamily: "monospace" }}
+        title={outcome == null ? "no paper outcomes for this sleeve" : outcome.expectancy_pct == null ? outcome.reason ?? "unavailable" : undefined}
+      >
+        {pctOrDash(outcome?.expectancy_pct, true)}
+      </td>
+      <td
+        style={{ textAlign: "right", fontFamily: "monospace" }}
+        title={outcome == null || outcome.sharpe_proxy == null || outcome.backtest_sharpe == null ? outcome?.reason ?? "unavailable" : undefined}
+      >
+        {fmtNum(outcome?.sharpe_proxy, 2)} / {fmtNum(outcome?.backtest_sharpe, 2)}
+      </td>
       <td style={{ color: theme.textSecondary }}>{status}</td>
     </tr>
   );

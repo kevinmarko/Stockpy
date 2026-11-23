@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 346,
+    "live_safe": 353,
     "no_op": 2,
     "restart_required": 77,
-    "total": 425
+    "total": 432
   },
   "dynamic_sites": [
     {
@@ -56,28 +56,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3369,
+      "line": 3396,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4615,
+      "line": 4642,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4720,
+      "line": 4747,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5575,
+      "line": 5602,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -159,7 +159,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 413,
+  "files_scanned": 417,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -222,6 +222,7 @@
     "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS",
     "DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER",
     "DYNAMIC_SIGNAL_WEIGHTS_MODE",
+    "DYNAMIC_WEIGHTS_PAPER_PRIOR_N",
     "EDGAR_COOLDOWN_SECONDS",
     "EDGAR_COOLDOWN_THRESHOLD",
     "EDGAR_FULLTEXT_ENABLED",
@@ -375,6 +376,11 @@
     "META_LABELING_BACKFILL_LIVE_HORIZON_DAYS",
     "META_LABELING_ENABLED",
     "MODEL_TRADE_STRATEGIES",
+    "MODULE_SLEEVES_ENABLED",
+    "MODULE_SLEEVE_CASH",
+    "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION",
+    "MODULE_SLEEVE_MAX_HOLD_DAYS",
+    "MODULE_SLEEVE_TOP_K",
     "MULTIFACTOR_MICROCAP_THRESHOLD",
     "NEWS_EARNINGS_DAMPEN_DAYS",
     "NEWS_EARNINGS_SUPPRESS_HOURS",
@@ -401,6 +407,7 @@
     "PAPER_PIPELINE_MAX_RUNUP_20D",
     "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",
     "PAPER_PIPELINE_PROBE_WEIGHT",
+    "PAPER_PIPELINE_SKIP_REGIME_GATES",
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
     "PAPER_TRADING",
@@ -515,15 +522,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 948,
+    "attr": 950,
     "factory_param": 4,
-    "getattr_const": 371,
+    "getattr_const": 383,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 273,
+    "attr": 274,
     "factory_param": 4,
-    "getattr_const": 209,
+    "getattr_const": 216,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -546,7 +553,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5145",
+        "site": "api/pilots_api.py:5172",
         "via": []
       },
       {
@@ -595,7 +602,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4363",
+        "site": "api/pilots_api.py:4390",
         "via": []
       }
     ],
@@ -1356,7 +1363,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5096",
+        "site": "api/pilots_api.py:5123",
         "via": []
       }
     ],
@@ -1367,7 +1374,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5095",
+        "site": "api/pilots_api.py:5122",
         "via": []
       }
     ],
@@ -1413,7 +1420,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5216",
+        "site": "api/pilots_api.py:5243",
         "via": []
       }
     ],

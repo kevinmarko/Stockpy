@@ -148,11 +148,17 @@ reads a gated execution queue the pipeline writes.
   live; trades only in regular US hours, skips reconciliation, acts only on `main_pipeline` positions, sizes
   zero-Kelly buys with `PAPER_PIPELINE_PROBE_WEIGHT` at cold start and afterwards as a paper floor
   (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours, stale
-  quotes rejected), and closes on `RISK REDUCE`) → `StrategyForwardTestStep` (paper-trades every
+  quotes rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
+  (default on: kill-switch-held BUYs trade, the risk gate skips `hmm_regime`/`macro_kill_switch`
+  except on missing macro data, the probe ignores the regime multiplier; the advisory path and the
+  Robinhood queue keep both vetoes), and closes on `RISK REDUCE`) → `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
   never count toward the freeze, never reach `transactions_store` and never enter main_pipeline's
-  risk context) → `StateSnapshotStep`.
+  risk context) → `ModuleSleeveStep` (each registered signal module, plus a seeded random
+  control, holds its top-`MODULE_SLEEVE_TOP_K` names by raw module score as sleeve `"module/<name>"`,
+  picked once per ET session from the cycle's scores, same gates and isolation as the forward-test
+  sleeves: `execution/module_sleeves.py`) → `StateSnapshotStep`.
 - **`settings.DAEMON_AGENTIC_QUEUE_MODE`** (`off` | `shadow` | `primary`, default `off`, a
   `DANGEROUS_KEYS` member) controls `AgenticQueueStep`. `shadow` writes the advisory source and
   `execution_queue.json` under `OUTPUT_DIR/shadow/` with no side effects; `primary` makes the daemon

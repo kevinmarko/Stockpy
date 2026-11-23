@@ -136,6 +136,11 @@ _SCORING_PATH_KEY = "scoring_path"
 # score was aggregated with, and the decision block. Same attrs lift as above.
 _SIGNAL_WEIGHTS_USED_KEY = "signal_weights_used"
 _DYNAMIC_SIGNAL_WEIGHTS_KEY = "dynamic_signal_weights"
+#: This cycle's RAW per-module scores (``{"as_of", "scores": {module:
+#: {SYMBOL: score}}}``): the same rows the ``signal_module_scores_daily``
+#: panel records, exposed on ctx for ModuleSleeveStep (never read back from
+#: the DB). Absent when the cycle had no vectorized scores.
+_SIGNAL_MODULE_SCORES_KEY = "signal_module_scores"
 
 
 def _finite_number(value: Any) -> bool:
@@ -1065,7 +1070,8 @@ class RunPipelineStep(PipelineStep):
         attrs = getattr(final_df, "attrs", None)
         if isinstance(attrs, dict):
             for key in (_INPUT_COVERAGE_KEY, _SCORING_PATH_KEY,
-                        _SIGNAL_WEIGHTS_USED_KEY, _DYNAMIC_SIGNAL_WEIGHTS_KEY):
+                        _SIGNAL_WEIGHTS_USED_KEY, _DYNAMIC_SIGNAL_WEIGHTS_KEY,
+                        _SIGNAL_MODULE_SCORES_KEY):
                 if key in attrs:
                     ctx.context_extras[key] = attrs.pop(key)
         ctx.dashboard_df = final_df
@@ -2890,6 +2896,58 @@ def _refresh_dynamic_signal_weights(ctx: RunContext, *, persist: bool) -> Option
         return None
 
 
+def _module_score_rows(vectorized_results: Optional[dict]) -> list:
+    """``[(ticker, module, raw score)]`` for every finite per-module score in
+    this cycle's vectorized results: what the ``signal_module_scores_daily``
+    panel records and what the signal-module paper sleeves rank on.
+
+    A module whose pre_compute was skipped (operator-disabled) has only
+    neutral placeholder outputs this cycle: it is left out (an honest gap)
+    rather than recorded as a day of fabricated 0.0 scores. Never raises.
+    """
+    try:
+        from signals.registry import global_registry
+        skipped_modules = set(getattr(global_registry, "last_pre_compute_skipped", ()) or ())
+    except Exception:  # noqa: BLE001 -- telemetry only
+        skipped_modules = set()
+    rows = []
+    try:
+        for ticker, result in (vectorized_results or {}).items():
+            outputs = result[4] if isinstance(result, tuple) and len(result) > 4 else {}
+            for module, out in (outputs or {}).items():
+                if str(module) in skipped_modules:
+                    continue
+                score = getattr(out, "score", None)
+                if _finite_number(score):
+                    rows.append((str(ticker), str(module), float(score)))
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        telemetry.warning("Per-module score extraction failed (non-fatal): %s", exc)
+        return []
+    return rows
+
+
+def _publish_module_scores(ctx: "RunContext", vectorized_results: Optional[dict]) -> None:
+    """Expose this cycle's raw per-module scores on ctx (and the frame's
+    attrs, which RunPipelineStep lifts into the outer context) for
+    ModuleSleeveStep. Nothing is attached when there are none (the per-ticker
+    fallback path, an empty universe): the sleeves then report "no scores",
+    never a guess. Never raises."""
+    try:
+        rows = _module_score_rows(vectorized_results)
+        if not rows:
+            return
+        scores: Dict[str, Dict[str, float]] = {}
+        for ticker, module, score in rows:
+            scores.setdefault(module, {})[str(ticker).upper()] = score
+        payload = {"as_of": datetime.now(timezone.utc).isoformat(), "scores": scores}
+        ctx.context_extras[_SIGNAL_MODULE_SCORES_KEY] = payload
+        df = getattr(ctx, "dashboard_df", None)
+        if df is not None:
+            df.attrs[_SIGNAL_MODULE_SCORES_KEY] = payload
+    except Exception as exc:  # noqa: BLE001 -- CONSTRAINT #6
+        telemetry.warning("Per-module scores not published (non-fatal): %s", exc)
+
+
 def _publish_dynamic_signal_weights(
     ctx: RunContext,
     aggregator: Any,
@@ -2926,23 +2984,7 @@ def _publish_dynamic_signal_weights(
         day = et_session_date(now)
         if not is_trading_day(day):
             return
-        # A module whose pre_compute was skipped (operator-disabled) has only
-        # neutral placeholder outputs this cycle: leave it out of the panel
-        # (an honest gap) rather than record a day of fabricated 0.0 scores.
-        try:
-            from signals.registry import global_registry
-            skipped_modules = set(getattr(global_registry, "last_pre_compute_skipped", ()) or ())
-        except Exception:  # noqa: BLE001 -- telemetry only
-            skipped_modules = set()
-        rows = []
-        for ticker, result in vectorized_results.items():
-            outputs = result[4] if isinstance(result, tuple) and len(result) > 4 else {}
-            for module, out in (outputs or {}).items():
-                if str(module) in skipped_modules:
-                    continue
-                score = getattr(out, "score", None)
-                if _finite_number(score):
-                    rows.append((str(ticker), str(module), float(score)))
+        rows = _module_score_rows(vectorized_results)
         if not rows:
             return
         from data.signal_score_panel_store import SignalScorePanelStore
@@ -3423,6 +3465,10 @@ class StrategyEvalStep(PipelineStep):
                 eval_results[ticker] = {
                     'Edge Ratio': edge_ratio_val,
                     'Action Signal': strategy_output['Action Signal'],
+                    # Paper-only (PAPER_PIPELINE_SKIP_REGIME_GATES): the action
+                    # before the macro kill-switch override. "" when absent,
+                    # like an unscored ticker's Action Signal (never a BUY).
+                    'Action_Signal_Pre_Macro': strategy_output.get('Action_Signal_Pre_Macro', ''),
                     'Advice': strategy_output['Advice'],
                     'Actionable Advice Signal': strategy_output['Actionable Advice Signal'],
                     # Tri-state: 1 / 0, NaN when unknown (payout not reported).
@@ -3550,7 +3596,7 @@ class StrategyEvalStep(PipelineStep):
         # "Yes"/"No" + constraint-name string via eval_results.get(x, {}).
         _SIZING_GUARDRAIL_COLS = ('Sizing_Was_Capped', 'Sizing_Binding_Constraint')
         for col in [
-            'Edge Ratio', 'Action Signal', 'Advice', 'Actionable Advice Signal',
+            'Edge Ratio', 'Action Signal', 'Action_Signal_Pre_Macro', 'Advice', 'Actionable Advice Signal',
             'is_dividend_sustainable', 'eps_trailing', 'book_value', 'graham_number',
             'Kelly Target', 'Sizing_Was_Capped', 'Sizing_Binding_Constraint',
             'buyRange', 'sellRange',
@@ -3862,6 +3908,9 @@ class StrategyEvalStep(PipelineStep):
             vectorized_results=vectorized_results,
             write_panel=(not _writes_blocked() and input_coverage.get("scoring_path") == SCORING_PATH_VECTORIZED),
         )
+        # The same raw per-module scores, on ctx for the signal-module paper
+        # sleeves (ModuleSleeveStep gates its own orders and writes).
+        _publish_module_scores(ctx, vectorized_results)
         ctx.context_extras[_INPUT_COVERAGE_KEY] = input_coverage
         ctx.context_extras[_SCORING_PATH_KEY] = input_coverage["scoring_path"]
         try:
@@ -4676,6 +4725,54 @@ class StrategyForwardTestStep(PipelineStep):
                 await asyncio.to_thread(write_targets_file, report, Path(settings.OUTPUT_DIR))
         except Exception as exc:  # noqa: BLE001 - never crash the cycle
             telemetry.error(f"Forward-test sleeves failed: {exc}")
+
+
+class ModuleSleeveStep(PipelineStep):
+    """Paper-trades every registered SignalModule as its own long-only top-K
+    sleeve, plus a random control (``execution/module_sleeves.py``), after
+    main_pipeline's paper orders and the forward-test sleeves so both get the
+    account's cash first.
+
+    Ranks this cycle's raw per-module scores (``_SIGNAL_MODULE_SCORES_KEY``,
+    published by StrategyEvalStep), never the DB. Same gates as
+    ``StrategyForwardTestStep``: nothing on a synthetic or abandoned cycle
+    (checked again before every write), ``ADVISORY_ONLY``, going live, or
+    outside regular US hours. Bounded by ``PIPELINE_STEP_TIMEOUT_SECONDS``;
+    never raises.
+    """
+    name = "module_sleeves"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "MODULE_SLEEVES_ENABLED", True):
+            return
+        if not should_persist(ctx):
+            telemetry.info("Module sleeves skipped: synthetic or abandoned cycle.")
+            return
+        try:
+            from execution.module_sleeves import run_module_sleeves, write_targets_file
+
+            timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
+            output_dir = Path(settings.OUTPUT_DIR)
+            report = await asyncio.wait_for(
+                run_module_sleeves(
+                    scores_payload=ctx.context_extras.get(_SIGNAL_MODULE_SCORES_KEY),
+                    macro_dto=ctx.macro_dto,
+                    dry_run=bool(ctx.force_account),
+                    may_persist=lambda: should_persist(ctx),
+                    output_dir=output_dir,
+                ),
+                timeout=timeout,
+            )
+            ctx.context_extras["module_sleeves"] = {
+                "ran": report.ran, "reason": report.reason,
+                "orders": sum(1 for s in report.sleeves for o in (s.get("orders") or [])
+                              if o.get("status") not in ("skipped", "deferred")),
+                "deferred": report.deferred,
+            }
+            if report.ran and should_persist(ctx):
+                await asyncio.to_thread(write_targets_file, report, output_dir)
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Module sleeves failed: {exc}")
 
 
 class StateSnapshotStep(PipelineStep):

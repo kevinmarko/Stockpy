@@ -130,6 +130,11 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FORWARD_TEST_MAX_ACCOUNT_FRACTION",
     "FORWARD_TEST_REBALANCE_BAND",
     "FORWARD_TEST_SKIP_REGIME_GATES",
+    "MODULE_SLEEVES_ENABLED",
+    "MODULE_SLEEVE_TOP_K",
+    "MODULE_SLEEVE_CASH",
+    "MODULE_SLEEVE_MAX_HOLD_DAYS",
+    "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION",
     "EDGE_RATIO_SCORING_MIN_TRADES",
     "EDGE_RATIO_SCORING_LOOKBACK_TRADES",
     "EDGE_RATIO_SCORING_PRIOR_TRADES",
@@ -628,6 +633,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "DYNAMIC_SIGNAL_WEIGHTS_MIN_MULTIPLIER",
     "DYNAMIC_SIGNAL_WEIGHTS_IC_HORIZON_DAYS",
     "DYNAMIC_SIGNAL_WEIGHTS_IC_WINDOW_DAYS",
+    "DYNAMIC_WEIGHTS_PAPER_PRIOR_N",
     "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
     "VALIDATION_HARNESS_OOS_GATE_ENABLED",
     # RLHF Calibration Review Queue operator tunables (rlhf_calibration_store.py).
@@ -704,6 +710,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",  # int — re-entry cooldown after an ATR stop, read only while the stop is on
     "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS",  # int — withhold main_pipeline paper BUYs 0..N ET days before earnings, 0 = off (2026-11-20)
     "PAPER_PIPELINE_MAX_RUNUP_20D",  # float — withhold main_pipeline paper BUYs whose ROC_20 is above this, 0 = off
+    "PAPER_PIPELINE_SKIP_REGIME_GATES",  # bool — main_pipeline paper orders skip the HMM/macro regime vetoes (2026-11-23)
     "RISK_GATE_VALIDATION_OWNER_ENABLED",  # bool — withhold main_pipeline paper BUYs unless the live config's validation passes (2026-11-21); DANGEROUS_KEYS member
     "PAPER_FILL_MAX_QUOTE_AGE_SECONDS",
     "PAPER_FILL_STALE_QUOTE_FALLBACK_ENABLED",  # bool — opt-in yfinance fallback for a stale FMP paper-fill quote (2026-11-16)

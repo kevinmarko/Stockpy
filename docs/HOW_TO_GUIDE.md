@@ -719,12 +719,34 @@ global kill switch, the daily-loss limit, market hours and the order-rate limit 
 them. Skipping the macro kill switch also means sleeves still trade when FRED macro data
 is missing (the gate normally fails closed then); sleeves read only SPY prices, so that
 block has nothing to protect for them. `FORWARD_TEST_SKIP_REGIME_GATES=false` gives sleeves the regime vetoes again. The main
-pipeline always runs every check.
+pipeline's paper orders have their own switch, described next.
+
+### Main pipeline paper orders and the regime vetoes
+
+While `PAPER_PIPELINE_SKIP_REGIME_GATES` is on (the default since 2026-11-23), the main
+pipeline's **paper** orders also skip the two regime vetoes, so the paper ledger measures the
+signals instead of the regime filter:
+
+- A BUY or STRONG BUY that the macro kill switch turned into HOLD is still a paper BUY candidate.
+- The paper risk gate skips the HMM risk-off block and the macro kill switch.
+- The regime multiplier no longer withholds or shrinks the paper probe/floor
+  (`PAPER_PIPELINE_PROBE_WEIGHT`), and a BUY the regime multiplier sized below the probe gets the
+  probe.
+
+Some blocks still apply. When the FRED macro data is missing, the macro kill switch still blocks
+paper BUYs, because that block is a missing-data fail-closed, not a regime opinion. The global
+kill switch, daily-loss limit, market hours, order rate, portfolio gross and heat limits, and the
+paper entry rules (daily cap, earnings blackout, run-up filter) also still apply. Each such entry's
+trade journal record carries `regime_gates_skipped: true` with the HMM risk-off probability and the
+kill-switch state at entry, so outcomes can be split by regime. The **advisory recommendations
+and the Robinhood queue are unchanged**: they keep both vetoes. Set
+`PAPER_PIPELINE_SKIP_REGIME_GATES=false` to give the paper pipeline the vetoes back.
 
 Sleeve trades never count toward the feature freeze, never feed the main pipeline's Kelly
 sizing or scoring Edge Ratio, and stay out of the main pipeline's risk checks. See them on
 **Strategies → Report Card**: the *Paper sleeves* panel shows each sleeve's target, holding,
 closed trades and realized P&L, and each Pilot's *Actual* column includes its sleeves' trades.
+The *Paper outcomes* panel above it shows what each strategy and each signal module actually earned in paper: a per-strategy table (win rate, expectancy, Sharpe proxy, P&L), a module leaderboard ranked by *excess vs control* (the random-entry control sleeve is the baseline a module must beat), and how well each module's score predicted the main pipeline's own trades. A cell reads "—" until it has the minimum number of closed trades, which the panel states; hover the dash for the reason.
 
 ### Minimum paper trading period
 
@@ -2329,3 +2351,29 @@ When paper trades close in `PaperAccountStore`, an atomic database bridge record
 - **Fail-Open Isolation**: Order fills and closures always succeed. If an error occurs during bridge synchronization, the trade is committed with `bridge_status="failed"` and the error details are recorded for inspection.
 - **Completeness Metrics**: The banner at the top of the Retrospective Journal monitors `getBridgeReliability()`, displaying the percentage of successfully bridged trades, total synchronized count, and failure count.
 
+
+## 23. Paper outcome attribution (`scripts/paper_outcome_report.py`)
+
+The paper ledger is the platform's only source of *realized* results, so it is also what the
+signal modules are judged against. `python scripts/paper_outcome_report.py` (read-only; `--json`
+for machine output, `--since 2026-11-01` to window it) prints three tables:
+
+- **Strategies** — one row per paper `strategy_id` (`main_pipeline`, `module/<name>` sleeves and
+  the `module/control_random` control, forward-test sleeves, `Manual Trade`): closed and open
+  counts, win rate, expectancy (mean per-trade return), median hold, a Sharpe proxy, and trades
+  per day.
+- **Modules** — for each signal module: its own sleeve's expectancy and its *excess over the
+  random control* (the question "does this module beat random entries?"), plus how
+  `main_pipeline`'s realized return lined up with that module's entry score (rank IC and the
+  top-third vs bottom-third expectancy).
+- **Forward tests** — each forward-test sleeve's realized numbers beside the latest backtest
+  Sharpe (strategy-level, not per variant).
+
+A "-" is never a zero: it means the number is below its minimum sample (5 trades for rates and
+expectancy, 10 for the Sharpe proxy and IC) or is missing, and the reasons are printed under the
+tables. The Sharpe proxy is `mean/std` of per-trade returns scaled by `sqrt(365.25 / mean hold
+days)` -- one slot holding the trades back to back, so holding many positions at once does not
+inflate it; it is a comparison aid, not a daily-return Sharpe. The same data feeds the dynamic signal weights:
+a module sleeve's excess over control is shrunk by `n / (n + DYNAMIC_WEIGHTS_PAPER_PRIOR_N)`
+(default 30) and shown per module in the Strategy Matrix "Dynamic weights" panel, where it only
+changes scores if `DYNAMIC_SIGNAL_WEIGHTS_MODE` is `on` (default `shadow`).

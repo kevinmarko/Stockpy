@@ -1697,6 +1697,21 @@ export interface DynamicWeightsIc {
   factor: number | null;
 }
 
+/** Realized paper-sleeve evidence (third input; null/absent = module has no sleeve). */
+export interface DynamicWeightsPaper {
+  /** The module's paper sleeve, e.g. "module/macd_momentum". */
+  strategy_id: string | null;
+  n_closed: number | null;
+  /** Sleeve expectancy minus random-control expectancy, FRACTION (0.01 = 1%); null below min-n. */
+  excess_vs_control_pct: number | null;
+  /** Shrinkage prior: the excess is scaled by n / (n + prior_n). */
+  prior_n: number | null;
+  /** Factor (0.75-1.25) this input contributed; null when excluded. */
+  factor: number | null;
+  /** Why the input was excluded; null when used. */
+  reason: string | null;
+}
+
 export interface DynamicWeightsModule {
   module: string;
   base_weight: number | null;
@@ -1709,6 +1724,8 @@ export interface DynamicWeightsModule {
   ic: DynamicWeightsIc | null;
   /** Weight of the gate prior in the blend (fades as IC matures). */
   lambda: number | null;
+  /** Realized paper evidence; optional/additive (absent on older payloads). */
+  paper?: DynamicWeightsPaper | null;
   reasons: string[];
 }
 
@@ -5097,4 +5114,71 @@ export interface TrendsSviResponse extends TrendsConfig {
   stitched: TrendsStitched | null;
   recompute_check: TrendsRecomputeCheck | null;
   asvi: TrendsAsvi | null;
+}
+
+// ---- Paper outcomes (GET /strategy/paper-outcomes; pilots/paper_outcomes.py) ----
+// `*_pct` and `win_rate` are FRACTIONS (0.012 = 1.2%). Every metric is null with a
+// `reason` when it cannot be measured (below the min-n in `PaperOutcomesSnapshot.min_n`).
+export type PaperOutcomeFamily = "main_pipeline" | "module_sleeve" | "forward_test" | "manual" | "other";
+
+export interface PaperOutcomeStrategy {
+  strategy_id: string;
+  family: PaperOutcomeFamily;
+  n_closed: number;
+  n_open: number;
+  win_rate: number | null;
+  expectancy_pct: number | null;
+  median_hold_days: number | null;
+  sharpe_proxy: number | null;
+  trades_per_day: number | null;
+  total_realized_pnl: number | null;
+  first_trade: string | null;
+  last_trade: string | null;
+  reason: string | null;
+}
+
+export interface PaperOutcomeModuleSleeve {
+  strategy_id: string;
+  n_closed: number;
+  win_rate: number | null;
+  expectancy_pct: number | null;
+  excess_vs_control_pct: number | null;
+  reason: string | null;
+}
+
+export interface PaperOutcomeModuleAttribution {
+  n: number;
+  spearman_ic: number | null;
+  top_tercile_expectancy_pct: number | null;
+  bottom_tercile_expectancy_pct: number | null;
+  reason: string | null;
+}
+
+export interface PaperOutcomeModule {
+  module: string;
+  sleeve: PaperOutcomeModuleSleeve | null;
+  pipeline_attribution: PaperOutcomeModuleAttribution;
+}
+
+export interface PaperOutcomeForwardTest {
+  strategy_id: string;
+  n_closed: number;
+  win_rate: number | null;
+  expectancy_pct: number | null;
+  sharpe_proxy: number | null;
+  backtest_sharpe: number | null;
+  backtest_win_rate: number | null;
+  reason: string | null;
+}
+
+export interface PaperOutcomesSnapshot {
+  generated_at: string;
+  since: string | null;
+  /** Minimum sample sizes the backend applied; null when the payload is an error fallback. */
+  min_n: { stats: number; sharpe: number; ic: number } | null;
+  strategies: PaperOutcomeStrategy[];
+  modules: PaperOutcomeModule[];
+  forward_tests: PaperOutcomeForwardTest[];
+  /** Set when the backend could not compute outcomes ("paper outcomes unavailable: ..."). */
+  error?: string;
 }

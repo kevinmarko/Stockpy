@@ -906,6 +906,11 @@ def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
         not "Kelly has not scaled in yet", the only zero the probe stands in
         for (``vol_unmeasured``). New entries only: exits never read Kelly.
     It is scaled by the regime multiplier, like a real Kelly weight would be.
+    That holds with PAPER_PIPELINE_SKIP_REGIME_GATES on too (operator,
+    2026-11-23: "#1325 size-down governs"): the skip removes the regime
+    *vetoes* from the paper risk gate, while the row's ``Regime_Multiplier``
+    (``signals/regime_multiplier.py::bear_sizing_multiplier``, floored at
+    HMM_BEAR_MIN_SIZE_MULTIPLIER in ``size_down`` mode) still sizes the probe.
     Returns ``(weight, reason)``; reason is None when the probe applies.
     """
     def _num(key: str) -> float:
@@ -930,6 +935,138 @@ def _probe_weight_for_row(row: Any, base_weight: float) -> tuple:
     if not (math.isfinite(vol) and vol > 0):
         return 0.0, "vol_unmeasured"
     return base_weight * min(regime, 1.0), None
+
+
+# Actions the macro kill switch turns into HOLD in strategy_engine.
+_PRE_MACRO_BUY_SIGNALS = frozenset({"BUY", "STRONG BUY"})
+
+
+def _macro_data_unavailable(macro_dto: Any) -> bool:
+    """True when the cycle's macro DTO says its inputs were missing."""
+    try:
+        return getattr(macro_dto, "data_unavailable", False) is True
+    except Exception:  # noqa: BLE001 -- unreadable: treat as unavailable (fail closed)
+        return True
+
+
+def _macro_measured(macro_dto: Any) -> bool:
+    """True only for a macro DTO whose inputs were measured this cycle.
+
+    No DTO (the macro step failed) is not measured either: the strategy
+    engine's kill switch may have fired on missing data, and with no DTO the
+    paper path cannot tell, so kill-switch HOLDs stay HOLD (fail closed)."""
+    return macro_dto is not None and not _macro_data_unavailable(macro_dto)
+
+
+def _paper_regime_skip(macro_dto: Any) -> tuple:
+    """``(skip_on, risk_skip)`` for main_pipeline's paper orders this cycle.
+
+    ``skip_on`` is ``settings.PAPER_PIPELINE_SKIP_REGIME_GATES``. When on, the
+    risk gate's ``hmm_regime`` check is skipped, and ``macro_kill_switch`` too
+    unless the macro data is unavailable (``MacroEconomicDTO.data_unavailable``
+    is True): that block is a missing-data fail-closed, not a regime veto, so
+    it stays (CONSTRAINT #6). Same check names and OrderManager mechanism as
+    the forward-test sleeves (``forward_test_sleeves.SLEEVE_SKIPPED_RISK_CHECKS``).
+    """
+    if not bool(getattr(settings, "PAPER_PIPELINE_SKIP_REGIME_GATES", True)):
+        return False, frozenset()
+    from execution.forward_test_sleeves import SLEEVE_SKIPPED_RISK_CHECKS
+
+    if _macro_data_unavailable(macro_dto):
+        return True, frozenset(SLEEVE_SKIPPED_RISK_CHECKS - {"macro_kill_switch"})
+    return True, frozenset(SLEEVE_SKIPPED_RISK_CHECKS)
+
+
+def _paper_action_signal(row: Any, use_pre_macro: bool) -> str:
+    """The action main_pipeline's paper path trades on for one row.
+
+    ``"Action Signal"`` unless ``use_pre_macro`` and the row is a BUY/STRONG BUY
+    that only the macro kill switch turned into HOLD (``Action_Signal_Pre_Macro``).
+    Any other difference (the heat-limit halt rewrites both columns) keeps
+    ``"Action Signal"``."""
+    action = str(row.get("Action Signal", "") or "")
+    if not use_pre_macro or action.strip().upper() != "HOLD":
+        return action
+    pre = str(row.get("Action_Signal_Pre_Macro", "") or "")
+    return pre if pre.strip().upper() in _PRE_MACRO_BUY_SIGNALS else action
+
+
+# Text-heavy keys dropped first if the tagged entry JSON outgrows the budget.
+_REGIME_TAG_DROP_ORDER = (
+    "advisory_rationale", "macro_inputs", "hmm_regime_state",
+    "signal_weight_multipliers_applied", "score_components",
+)
+
+
+def _tag_regime_gates_skipped(
+    ctx: Optional[dict], row: Any, macro_dto: Any, risk_skip: frozenset
+) -> Optional[dict]:
+    """Add the regime-skip tags to a paper entry's ``key_indicators_json``.
+
+    ``regime_gates_skipped`` (True), the risk checks skipped, the advisory
+    action (``Action Signal`` before the paper path's pre-macro substitution),
+    the HMM risk-off probability and the block threshold the gate would have
+    used, and the macro kill switch state -- so outcomes can be split by
+    regime. Unmeasured values are None. Telemetry only: any error returns
+    ``ctx`` unchanged and never blocks the order."""
+    if not isinstance(ctx, dict) or ctx.get("kind") != "entry":
+        return ctx
+    try:
+        data = json.loads(ctx.get("key_indicators_json") or "{}")
+        if not isinstance(data, dict):
+            return ctx
+        risk_off = None
+        threshold = None
+        kill_switch = None
+        if macro_dto is not None:
+            try:
+                p_on = float(getattr(macro_dto, "hmm_risk_on_probability", None))
+                risk_off = 1.0 - p_on if math.isfinite(p_on) else None
+            except (TypeError, ValueError):
+                risk_off = None
+            try:
+                t = float(getattr(
+                    macro_dto, "hmm_risk_off_block_threshold",
+                    getattr(settings, "HMM_RISK_OFF_BLOCK_THRESHOLD", float("nan")),
+                ))
+                threshold = t if math.isfinite(t) else None
+            except (TypeError, ValueError):
+                threshold = None
+            try:
+                ks = getattr(macro_dto, "killSwitch", None)
+                kill_switch = bool(ks) if ks is not None else None
+            except Exception:  # noqa: BLE001
+                kill_switch = None
+        advisory_action = str(row.get("Action_Signal_Advisory", row.get("Action Signal", "")) or "")
+        data.update({
+            "regime_gates_skipped": True,
+            "regime_skipped_risk_checks": sorted(risk_skip),
+            "action_signal_advisory": advisory_action[:30] or None,
+            "regime_hmm_risk_off_prob": risk_off,
+            "regime_hmm_risk_off_block_threshold": threshold,
+            "regime_macro_kill_switch": kill_switch,
+            "regime_macro_data_unavailable": (
+                _macro_data_unavailable(macro_dto) if macro_dto is not None else None
+            ),
+        })
+        try:
+            from execution.trade_context import _ENTRY_JSON_BUDGET as budget
+        except Exception:  # noqa: BLE001
+            budget = 8000
+        text = json.dumps(data, sort_keys=True, allow_nan=False)
+        for key in _REGIME_TAG_DROP_ORDER:
+            if len(text) <= budget:
+                break
+            if data.get(key) is not None:
+                data[key] = None
+                data["context_status"] = "truncated"
+                text = json.dumps(data, sort_keys=True, allow_nan=False)
+        out = dict(ctx)
+        out["key_indicators_json"] = text
+        return out
+    except Exception as exc:  # noqa: BLE001 -- telemetry never blocks an order
+        telemetry.warning("Regime-skip tag unavailable for this entry: %s", exc)
+        return ctx
 
 
 def _safe_decision_context(builder_name: str, symbol: str, *args: Any, **kwargs: Any) -> Optional[dict]:
@@ -1054,7 +1191,20 @@ async def _execute_broker_orders(
         from execution.fmp_paper_broker import FMPPaperBroker
         broker = FMPPaperBroker()
         risk_gate = PreTradeRiskGate()
-        om = OrderManager(broker, dry_run=dry_run, risk_gate=risk_gate)
+        # PAPER_PIPELINE_SKIP_REGIME_GATES (default on): main_pipeline's paper
+        # orders skip the regime vetoes (hmm_regime, and macro_kill_switch
+        # unless the macro data is unavailable). The global kill switch, daily
+        # loss, market hours, order rate, size, heat and the rest still run.
+        regime_skip_on, paper_risk_skip = _paper_regime_skip(macro_dto)
+        if regime_skip_on:
+            telemetry.info(
+                "Paper regime gates skipped for main_pipeline (PAPER_PIPELINE_SKIP_REGIME_GATES): "
+                "risk checks skipped: %s; macro-held BUYs %s.",
+                ", ".join(sorted(paper_risk_skip)) or "none",
+                "are paper BUY candidates" if _macro_measured(macro_dto)
+                else "stay held (macro data unavailable or missing)",
+            )
+        om = OrderManager(broker, dry_run=dry_run, risk_gate=risk_gate, risk_skip=paper_risk_skip)
 
         # Rule 2: no broker reconciliation. It compares an EXTERNAL broker
         # against the internal trades ledger; the paper store IS the ledger,
@@ -1105,16 +1255,17 @@ async def _execute_broker_orders(
         else:
             start_of_day_equity = _sod_store.get(_now_sod)
 
-        # Forward-test sleeves (execution/forward_test_sleeves.py) are other
-        # strategies' positions in the same paper account: they stay out of
+        # Paper sleeves (forward-test: execution/forward_test_sleeves.py;
+        # signal-module: execution/module_sleeves.py) are other strategies'
+        # positions in the same paper account: they stay out of
         # main_pipeline's correlation / heat / position checks. Manual
         # positions stay in, as before; the daily-loss check below still uses
         # the whole account's equity.
-        from execution.forward_test_ids import is_forward_test_strategy
+        from execution.module_sleeve_ids import is_paper_sleeve_strategy
 
         risk_ctx = RiskContext(
             macro=macro_dto,
-            open_positions=[p for p in open_pos if not is_forward_test_strategy(p.strategy_id)],
+            open_positions=[p for p in open_pos if not is_paper_sleeve_strategy(p.strategy_id)],
             account=account,
             current_prices=prices,
             start_of_day_equity=start_of_day_equity,
@@ -1275,6 +1426,27 @@ async def _execute_broker_orders(
 
         now = datetime.now(timezone.utc)
         records = final_df.to_dict("records")
+        # Paper-only: a BUY the macro kill switch held is a BUY candidate here
+        # while the regime gates are skipped (never with macro data
+        # unavailable or no macro DTO). The row keeps the advisory action as
+        # Action_Signal_Advisory for its entry snapshot. final_df (what the
+        # advisory path, the snapshot and the Robinhood queue read) is untouched.
+        use_pre_macro = regime_skip_on and _macro_measured(macro_dto)
+        if use_pre_macro:
+            _restored = 0
+            for _i, _r in enumerate(records):
+                _eff = _paper_action_signal(_r, True)
+                if _eff != str(_r.get("Action Signal", "") or ""):
+                    records[_i] = {
+                        **_r, "Action Signal": _eff,
+                        "Action_Signal_Advisory": _r.get("Action Signal", ""),
+                    }
+                    _restored += 1
+            if _restored:
+                telemetry.info(
+                    "Paper regime gates skipped: %d macro-held BUY row(s) are paper BUY candidates.",
+                    _restored,
+                )
 
         # Entry discipline + ATR stop + earnings blackout + run-up filter
         # (execution/paper_entry_rules.py). All rules default to off, and then
@@ -1505,8 +1677,13 @@ async def _execute_broker_orders(
             # closed pipeline trades Kelly scales every target to 0, and after
             # the cold start a measured zero edge does the same -- either way
             # the pipeline would stop collecting the closed trades Kelly
-            # needs. A positive Kelly Target always wins.
-            if "BUY" in signal and kelly <= 0 and probe_weight > 0 and symbol not in open_symbols:
+            # needs. A positive Kelly Target always wins. The probe is sized by
+            # the row's regime multiplier even with the regime gates skipped
+            # (#1325's bear size-down governs paper sizing).
+            if (
+                "BUY" in signal and kelly <= 0
+                and probe_weight > 0 and symbol not in open_symbols
+            ):
                 w, why = _probe_weight_for_row(row, probe_weight)
                 if why is None and w > probe_gross_left:
                     w, why = 0.0, "gross_cap"
@@ -1573,7 +1750,7 @@ async def _execute_broker_orders(
                     )
                     # Attached after the trading fields are final; inert for
                     # sizing, the risk gate and the client_order_id.
-                    intent.decision_context = _safe_decision_context(
+                    entry_ctx = _safe_decision_context(
                         "build_entry_context", symbol, row,
                         sizing_source=(
                             ("probe_floor" if probe_is_floor else "probe") if used_probe else "kelly"
@@ -1583,6 +1760,11 @@ async def _execute_broker_orders(
                         price=price,
                         macro_dto=macro_dto,
                     )
+                    if regime_skip_on:
+                        entry_ctx = _tag_regime_gates_skipped(
+                            entry_ctx, row, macro_dto, paper_risk_skip,
+                        )
+                    intent.decision_context = entry_ctx
 
                     def _log_buy(result, symbol=symbol, buy_qty=buy_qty, kelly=kelly,
                                  equity=equity, price=price):
@@ -2515,6 +2697,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         AgenticQueueStep,
         BrokerExecutionStep,
         StrategyForwardTestStep,
+        ModuleSleeveStep,
         StateSnapshotStep
     )
 
@@ -2548,6 +2731,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             AgenticQueueStep(),
             BrokerExecutionStep(),
             StrategyForwardTestStep(),
+            ModuleSleeveStep(),
             StateSnapshotStep(),
         ]
 

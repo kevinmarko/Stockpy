@@ -1,7 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { StrategyReportCard } from "./StrategyReportCard";
+import { api } from "../api/client";
+import { sortModules } from "./PaperOutcomesPanel";
 
 function renderScreen() {
   return render(
@@ -125,5 +127,69 @@ describe("StrategyReportCard", () => {
     // No Pilot: labelled by its registry strategy.
     const aroon = within(panel).getByTestId("forward-test-row-aroon_trend/Aroon_Trend_Gated");
     expect(within(aroon).getByText("aroon_trend")).toBeInTheDocument();
+  });
+  describe("Paper outcomes panel", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("renders strategies with real values and honest nulls", async () => {
+      renderScreen();
+      const panel = await screen.findByTestId("paper-outcomes-panel");
+      const mp = await within(panel).findByTestId("paper-outcome-strategy-main_pipeline");
+      expect(within(mp).getByText("31")).toBeInTheDocument();
+      expect(within(mp).getByText("54.80%")).toBeInTheDocument(); // win rate fraction -> pct
+      expect(within(mp).getByText("+0.61%")).toBeInTheDocument();
+      // below-min-n row: dashes, reason in title, no fabricated zeros
+      const sent = within(panel).getByTestId("paper-outcome-strategy-module/sentiment");
+      expect(within(sent).getAllByText("—").length).toBeGreaterThanOrEqual(5);
+      expect(sent.querySelector('td[title*="insufficient sample"]')).not.toBeNull();
+      expect(within(sent).queryByText("0.00%")).not.toBeInTheDocument();
+      // min-n comes from the payload
+      expect(within(panel).getByText(/Minimum closed trades: 5 for win rate/)).toBeInTheDocument();
+    });
+
+    it("pins the control and sorts modules by excess vs control, nulls last", async () => {
+      renderScreen();
+      const board = await screen.findByTestId("paper-outcomes-leaderboard");
+      const rows = within(board).getAllByRole("row").slice(1);
+      expect(rows[0]).toHaveAttribute("data-testid", "paper-outcome-control");
+      expect(rows[1]).toHaveAttribute("data-testid", "paper-outcome-module-momentum");
+      expect(rows[2]).toHaveAttribute("data-testid", "paper-outcome-module-value");
+      const quality = within(board).getByTestId("paper-outcome-module-quality");
+      expect(within(quality).getAllByText("—").length).toBeGreaterThanOrEqual(3);
+      expect(sortModules([]).length).toBe(0);
+    });
+
+    it("shows main_pipeline attribution with null IC reasons", async () => {
+      renderScreen();
+      const attr = await screen.findByTestId("paper-outcomes-attribution");
+      const mom = within(attr).getByTestId("paper-outcome-attr-momentum");
+      expect(within(mom).getByText("0.18")).toBeInTheDocument();
+      const sent = within(attr).getByTestId("paper-outcome-attr-sentiment");
+      expect(within(sent).getAllByText("—").length).toBe(3);
+    });
+
+    it("extends the sleeves table with expectancy and backtest Sharpe from the same fetch", async () => {
+      const spy = vi.spyOn(api, "getPaperOutcomes");
+      renderScreen();
+      const panel = await screen.findByTestId("forward-test-panel");
+      const macd = await within(panel).findByTestId("forward-test-row-macd-trend/MACD_LongShort");
+      expect(within(macd).getByText("+0.42%")).toBeInTheDocument();
+      expect(within(macd).getByText("0.61 / —")).toBeInTheDocument(); // backtest null stays a dash
+      const tf = within(panel).getByTestId("forward-test-row-trend-following/TSMOM_ROC_12M_vol10pct");
+      expect(within(tf).getByText("— / 0.94")).toBeInTheDocument();
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    it("shows the backend's fail-open error instead of tables", async () => {
+      vi.spyOn(api, "getPaperOutcomes").mockResolvedValue({
+        generated_at: "2026-11-23T00:00:00Z", since: null, min_n: null,
+        strategies: [], modules: [], forward_tests: [],
+        error: "paper outcomes unavailable: ImportError: x",
+      });
+      renderScreen();
+      expect(await screen.findByTestId("paper-outcomes-error")).toHaveTextContent("paper outcomes unavailable");
+      expect(screen.queryByTestId("paper-outcomes-strategies")).not.toBeInTheDocument();
+      expect(screen.getByText("Minimum sample sizes unavailable.")).toBeInTheDocument();
+    });
   });
 });
