@@ -13,5 +13,5 @@
 - [x] Full sweep with the fixes in (`OMP_THREAD_LIMIT=1`) found one more: a `MagicMock` daemon left in `api.control_api._daemon` (`GET /health` → `daemon_alive: True`); proved, fixed in `_isolate_daemon_control_api_in_tests`, pinned by tests 6/7, mutation-checked
 - [x] Confirmation sweep with all six fixes: result in the known-issue doc
 - [x] Docs: known issue + README row, testing.md, CLAUDE.md/AGENTS.md
-- [ ] `scripts/local_ci.py --profile pr` green on the PR head
-- [ ] Draft PR opened with the local-ci table
+- [x] `scripts/local_ci.py --profile pr` green on the merged head (7e092ef): 9 PASS, 2 SKIPPED (ML steps: no watched path changed)
+- [x] Draft PR opened with the local-ci table
