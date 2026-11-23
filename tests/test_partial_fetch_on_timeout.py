@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -61,10 +62,25 @@ class _StallingEngine:
     def fetch_macro_raw(self):
         return {"T10Y2Y": 0.5}
 
-    def _stall(self):
+    def _stall(self, sink=None):
+        """With a sink (flag on), stall until the orchestrator's timeout path
+        closes it (``_salvage_partial``), not until ``_run``'s wall-clock
+        Timer: that Timer starts before ``asyncio.run`` and could beat the
+        0.3 s per-task timeout on a CPU-starved xdist worker, so the batch
+        "finished" normally and nothing was salvaged (same race as
+        tests/test_partial_fetch_salvage_fixes.py, 2026-11-23). Without a
+        sink nothing closes, so the Timer releases it. 10 s is a hang backstop.
+        """
         if self.raise_instead:
             raise RuntimeError("provider exploded mid-batch")
-        self.release.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if sink is not None:
+                if sink.closed:
+                    break
+            elif self.release.is_set():
+                break
+            time.sleep(0.005)
         return {}
 
     def fetch_fundamentals_raw(self, tickers, sink=None):
@@ -72,14 +88,14 @@ class _StallingEngine:
         for sym in self.finish_fund:
             if sink is not None:
                 sink.put(sym, {"info": {"sym": sym}, "dividends": pd.Series(dtype="float64")})
-        return self._stall()
+        return self._stall(sink)
 
     def fetch_technical_raw_cached(self, tickers, sink=None):
         self.tech_kwargs = {"sink": sink}
         for sym in self.finish_tech:
             if sink is not None:
                 sink.put(sym, _bars())
-        return self._stall()
+        return self._stall(sink)
 
 
 @pytest.fixture
