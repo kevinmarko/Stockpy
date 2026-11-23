@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from zoneinfo import ZoneInfo
 
-from execution.agentic_preflight import PreflightReport, _output_dir, run_id_for
+from execution.agentic_preflight import PreflightReport, _output_dir, covered_verdicts, run_id_for
 
 logger = logging.getLogger(__name__)
 
@@ -249,14 +249,17 @@ def required_coverage(queue: Mapping[str, Any],
     intents it PASSED: research and theses for vetoed orders are wasted work
     and burn the queue's staleness budget (the cycle runs the risk stage
     first). Zero passed means nothing is required. Without a usable preflight
-    the rule is every queue intent, as before.
+    the rule is every queue intent, as before. In a burn-in rehearsal
+    preflight (top-level ``rehearsal: true``) the ``rehearsal_selected``
+    intents take the place of the passed ones
+    (``agentic_preflight.covered_verdicts``): they are researched like passed
+    orders and only ever previewed.
     """
     intents = _queue_intents(queue)
     if (isinstance(preflight, Mapping)
             and preflight.get("queue_generated_at") == queue.get("generated_at")
             and isinstance(preflight.get("verdicts"), list)):
-        passed = {str(v.get("client_order_id")) for v in preflight["verdicts"]
-                  if isinstance(v, Mapping) and v.get("passed") is True}
+        passed = {str(v.get("client_order_id")) for v in covered_verdicts(preflight)}
         coids = sorted(c for c in intents if c in passed)
     else:
         coids = sorted(intents)
