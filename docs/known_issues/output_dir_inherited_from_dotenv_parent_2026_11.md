@@ -1,7 +1,7 @@
 # A test run inherited the live OUTPUT_DIR and overwrote the daemon's daemon.json (2026-11)
 
 **Status:** Fixed in code (2026-11-23, test-only). The live `daemon.json` on the operator's Mac
-stays wrong until the next daemon restart rewrites it; restarting is the operator's call.
+was rewritten by the daemon restart at 11:01 ET the same day.
 
 ## What was seen
 On 2026-11-23 the Mac preflight printed two contradictory lines:
@@ -69,7 +69,19 @@ Reproduced in the container. With the old code, running `tests/test_orchestrator
 - The live `daemon.json` corrects itself the next time the daemon starts. Until then preflight's
   `heartbeat_fresh` stays a FAIL instead of a warning, and anything else that reads `daemon.json`'s
   pid or port sees the test values.
-- Nothing else was found overwritten. Other files a test run could have touched are listed in the
-  2026-10 write-up; each is rewritten by the next daemon cycle.
+- The daemon was restarted at 11:01 ET on 2026-11-23 (after PR #1304), which rewrote `daemon.json`.
+- Other files were overwritten the same day:
+  - **`start_of_day_equity.json`** held MockBroker's exactly-$100,000 equity (seen at 08:09 and
+    10:33 ET). The daemon's only write that day was the real 94589.77. Against ~$94.6k equity a
+    $100,000 start reads as a 5.4% intraday loss. The risk gate's daily-loss limit then blocks every
+    paper BUY, main_pipeline's and the sleeves', for the rest of the session. The file was deleted
+    by hand both times, and the daemon re-recorded the real value. If a start-of-day equity of
+    exactly 100000.0 reappears, delete it.
+  - **`risk_gate_blocks.jsonl`** is append-only. It keeps fixture rows: the pinned 15:00:00Z /
+    22:00:00Z timestamps from `tests/test_strategy_forward_test.py`, and AAPL rows with
+    `strategy_id` `mcp-agent` / `advisory` at 13:06–13:07Z. Treat those rows as test data.
+  - **`progress.json`** (`run_id: null`, `symbols_total: 1`) is rewritten by the next cycle.
+- Other files a test run could have touched are listed in the 2026-10 write-up; each is rewritten by
+  the next daemon cycle.
 - A worktree on pre-fix code still leaks if pytest is launched from a process that loaded `.env`.
   Pull this change.
