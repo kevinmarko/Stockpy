@@ -1,0 +1,223 @@
+"""Process-global caches a test can leave filled, and how the suite puts them back.
+
+Production code keeps a number of module-level caches and singletons (``global
+_X; _X = ...``, ``functools.lru_cache``, module dicts written at call time).
+They live for the whole pytest worker process, and ``make ci`` runs
+``-n auto --dist loadgroup``, so whatever one test leaves in one of them is
+read by every later test on that worker. When the value was built from a
+``MagicMock``, a stubbed module, or a test-only path or setting, the later test
+silently computes against the earlier test's fixture.
+
+``RESETTABLE`` lists the caches where that can change a later test's result
+(value derived from test-controlled input; key, if any, does not capture it) and
+that no other root-conftest fixture already resets. The caches PR #1310 reset
+(`_reset_advisory_engine_singletons_in_tests`, `_reset_network_source_caches_in_tests`,
+`_isolate_daemon_control_api_in_tests`) stay there and are classified below.
+The root ``conftest.py`` autouse fixture ``_restore_process_global_caches_after_each_test``
+calls :func:`snapshot` at test setup and :func:`restore` at teardown, so a test
+leaves each of them exactly as it found it.
+
+``CLASSIFIED_BENIGN`` lists every other module-global cache the AST inventory in
+``tests/test_process_global_cache_isolation.py`` finds, with the reason it needs
+no reset. Adding a new cache to production code makes that test fail until the
+cache is put in one of the two tables, so a new leak cannot arrive unreviewed.
+
+Known-good alternative for a single test: ``monkeypatch.setattr(module, "_X",
+...)`` (pytest restores it), as in
+``tests/test_news_catalyst.py::test_finbert_loads_from_the_local_cache_without_network``.
+Investigation and evidence: ``docs/known_issues/module_global_cache_test_leaks_2026_11.md`` (PR #1310)
+and ``docs/known_issues/module_global_cache_registry_followup_2026_11.md``.
+"""
+
+from __future__ import annotations
+
+import sys
+from typing import Any, Dict, List, NamedTuple, Tuple
+
+
+class ProcessCache(NamedTuple):
+    module: str
+    attr: str
+    kind: str  # "attr" (rebound by `global`), "container" (dict/set mutated in place), "lru" (functools cache)
+    pristine: Any  # value of a never-populated cache; ignored for "container" (empty) and "lru" (empty)
+
+    @property
+    def name(self) -> str:
+        return f"{self.module}:{self.attr}"
+
+
+# Each entry was seen filled at test teardown in the 2026-11-23 offline run
+# (docs/known_issues/module_global_cache_registry_followup_2026_11.md). The FinBERT
+# and read-only-engine entries were also proven to change what a later test returned.
+RESETTABLE: Tuple[ProcessCache, ...] = (
+    # Real FinBERT pipeline loaded by the EDGAR full-text tests (a ~10-30 s model
+    # load) and then served to every later NewsCatalyst test on the worker.
+    ProcessCache("signals.news_catalyst", "_FINBERT_PIPELINE", "attr", None),
+    ProcessCache("signals.news_catalyst", "_FINBERT_LOAD_ATTEMPTED", "attr", False),
+    # lru_cache holding a _FakeSQLAlchemyEngine keyed by the test's db_url.
+    ProcessCache("investyo_mcp_server", "_readonly_engine", "lru", None),
+    # Provider / source singletons are built from the settings and patches live
+    # at first call.
+    ProcessCache("data.market_data", "_default_provider", "attr", None),
+    ProcessCache("data.market_data", "_default_options_provider", "attr", None),
+    ProcessCache("data.market_data", "_PROVIDER_SERVE_COUNTS", "container", None),
+    ProcessCache("data.attention_sources", "_default_source", "attr", None),
+    ProcessCache("data.sentiment_sources", "_default_source", "attr", None),
+    # Caches whose key omits the input a test varies (csv_path; fake provider).
+    ProcessCache("engine.portfolio_exposure", "_SECTOR_MAP_CACHE", "container", None),
+    ProcessCache("engine.portfolio_exposure", "_SECTOR_MAP_LOADED", "attr", False),
+    ProcessCache("data.paper_account_store", "_OPTION_CHAIN_CACHE", "container", None),
+)
+
+RESETTABLE_NAMES = frozenset(c.name for c in RESETTABLE)
+
+_Snapshot = Dict[str, Tuple[str, Any]]
+
+
+def snapshot() -> _Snapshot:
+    """Record the current state of every :data:`RESETTABLE` cache whose module is
+    already imported. A module not imported yet has no state to record; if a test
+    imports it, :func:`restore` returns it to its never-populated value."""
+    snap: _Snapshot = {}
+    for cache in RESETTABLE:
+        module = sys.modules.get(cache.module)
+        if module is None or not hasattr(module, cache.attr):
+            continue
+        value = getattr(module, cache.attr)
+        if cache.kind == "container":
+            snap[cache.name] = ("container", dict(value) if isinstance(value, dict) else set(value))
+        elif cache.kind == "lru":
+            snap[cache.name] = ("lru", value.cache_info().currsize)
+        else:
+            snap[cache.name] = ("attr", value)
+    return snap
+
+
+def restore(snap: _Snapshot) -> List[str]:
+    """Put every :data:`RESETTABLE` cache back to what :func:`snapshot` recorded
+    (or to its never-populated value if the module was imported during the test).
+    Returns the names that had to be changed."""
+    changed: List[str] = []
+    for cache in RESETTABLE:
+        module = sys.modules.get(cache.module)
+        if module is None or not hasattr(module, cache.attr):
+            continue
+        current = getattr(module, cache.attr)
+        recorded = snap.get(cache.name)
+        if cache.kind == "container":
+            baseline = recorded[1] if recorded else ({} if isinstance(current, dict) else set())
+            if current != baseline:
+                current.clear()
+                current.update(baseline)
+                changed.append(cache.name)
+        elif cache.kind == "lru":
+            baseline_size = recorded[1] if recorded else 0
+            if current.cache_info().currsize != baseline_size:
+                current.cache_clear()
+                changed.append(cache.name)
+        else:
+            baseline = recorded[1] if recorded else cache.pristine
+            if current is not baseline and not (
+                isinstance(current, (bool, int, float, str, type(None))) and current == baseline
+            ):
+                setattr(module, cache.attr, baseline)
+                changed.append(cache.name)
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Inventoried caches that need no reset, with the reason.
+# ---------------------------------------------------------------------------
+
+_RATE_LIMIT = (
+    "rate-limiter / cooldown / circuit-breaker state, reset around every test by "
+    "`_no_fmp_throttle_in_tests`, `_no_gdelt_throttle_in_tests`, "
+    "`_no_edgar_cooldown_leak_in_tests` and `_reset_network_source_caches_in_tests`"
+)
+_WARN_ONCE = "log-once / validate-once flag: it only suppresses a log line or a repeat check, it never returns a value"
+_PURE_MEMO = "pure memo: the key holds every input, or the value is a static artifact no test substitutes"
+_SCOPED = "scoped by a context manager that restores it in `finally` (nothing outlives the `with`)"
+_CONFTEST = (
+    "already reset by a root-conftest autouse fixture (`_reset_advisory_engine_singletons_in_tests`, "
+    "`_reset_network_source_caches_in_tests`, `_isolate_daemon_control_api_in_tests` and the per-store `_isolate_*` fixtures)"
+)
+_HANDLE = "stateless handle, counter or job registry: no later test reads a value derived from test input"
+_MEASURED = (
+    "ended every test of the 2026-11-23 offline run (16,955 tests, probe at teardown) "
+    "in its never-populated state, so no test leaves it filled today"
+)
+
+_BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
+    _RATE_LIMIT: (
+        "data.fmp_client:_fmp_auth_error_logged", "data.fmp_client:_fmp_call_stats",
+        "data.fmp_client:_fmp_consecutive_failures", "data.fmp_client:_fmp_cooldown_logged",
+        "data.fmp_client:_fmp_cooldown_until", "data.fmp_client:_fmp_dead_endpoints",
+        "data.fmp_client:_fmp_dead_param_values", "data.fmp_client:_fmp_last_request_time",
+        "data.fmp_client:_fmp_not_found_paths",
+        "data.edgar_fundamentals:_edgar_consecutive_failures", "data.edgar_fundamentals:_edgar_cooldown_logged",
+        "data.edgar_fundamentals:_edgar_cooldown_until", "data.edgar_fundamentals:_last_request_time",
+        "data.attention_sources:_wiki_consecutive_429s", "data.attention_sources:_wiki_cooldown_logged",
+        "data.attention_sources:_wiki_cooldown_until", "data.attention_sources:_wiki_last_request_time",
+        "data.attention_sources:_wiki_series_cache",
+        "data.sentiment_sources:_gdelt_consecutive_failures", "data.sentiment_sources:_gdelt_cooldown_logged",
+        "data.sentiment_sources:_gdelt_cooldown_until", "data.sentiment_sources:_gdelt_last_request_time",
+        "data.sentiment_sources:_yahoo_rss_consecutive_429s", "data.sentiment_sources:_yahoo_rss_cooldown_until",
+        "data.sentiment_sources:_yahoo_rss_last_request_time",
+        "data.google_trends_client:_consecutive_failures", "data.google_trends_client:_cooldown_until",
+        "data.google_trends_client:_last_request_time",
+    ),
+    _WARN_ONCE: (
+        "data.cross_process_throttle:_no_fcntl_warned", "data.historical_store:_FROZEN_WARNED",
+        "data.historical_store:_NEWER_SCHEMA_WARNED", "data.historical_store:_NYSE_CALENDAR_FALLBACK_WARNED",
+        "data.market_data:_fmp_bars_adjustment_warned", "data.rag_index:_faiss_threads_capped",
+        "data.robinhood_login:_warned_no_xlock", "data.sentiment_sources:_UNKNOWN_SOURCES_WARNED",
+        "forecasting_engine:_LATE_TF_WARNING_LOGGED", "signals.aggregator:_signal_weight_config_validated",
+        "signals.lgbm_ranker:_NON_DEPLOYABLE_LOGGED", "sizing.kelly:_CYCLE_WARNED",
+    ),
+    _PURE_MEMO: (
+        "data.edgar_fundamentals:_cik_cache",  # public SEC ticker map; tests that mock the fetch reset it
+        "data.historical_store:_market_holidays", "dto_models:market_regime",
+        "forecasting.forecast_tracker:_due_of_ts_str", "forecasting.forecast_tracker:_et_day_of_ts_str",
+        "pilots.scan_config_store:_CONFIG_CACHE",  # key = file path, value stamped with (mtime, size)
+        "pilots.settings_meta:_cache", "scripts.clean_forecast_ledger:_et_day_for_hour",
+        "shared.observability_telemetry:_cached_process", "sizing.kelly:_BOOTSTRAP_MEMO",  # key = returns bytes + parameters
+        "data.frozen_quote_detector:_ET",
+    ),
+    _SCOPED: (
+        "data_engine:_FRED_TIMEOUT_ACTIVE", "data_engine:_FRED_TIMEOUT_SAVED",
+        "scripts.refresh_validations:_SIGNAL_REPLAY_PANEL_DEPTH", "scripts.refresh_validations:_SIGNAL_REPLAY_PANEL_MEMO",
+        "sizing.kelly:_CYCLE_DEPTH", "sizing.kelly:_CYCLE_TRADES", "pipeline.production_steps:run",
+    ),
+    _CONFTEST: (
+        "api.control_api:_daemon", "observability.alerts:_dedup_state",
+        "data.fmp_feeds_market:_ECON_CALENDAR_CACHE", "pilots.price_provider:_STALE_FALLBACK_CACHE",
+        "data.frozen_quote_detector:_STATE", "data.frozen_quote_detector:_LAST_WRITE_MONO",
+        "engine.advisory:_PROCESSING_ENGINE", "engine.advisory:_GARCH_ESTIMATOR",
+        "engine.advisory:_FORECASTING_ENGINE", "engine.advisory:_STRATEGY_ENGINE",
+        "engine.advisory:_TRANSACTIONS_STORE", "engine.advisory:_HISTORICAL_STORE",
+        "api.data_api:_SYNC_REPORT_CACHE", "data_engine:_DIVIDENDS_CACHE",
+        "data.historical_store:_ENGINES", "data.historical_store:_ENSURED_DB_PATHS",
+        "observability.daily_alert_guard:_inflight", "observability.daily_alert_guard:_memory_claims",
+        "pilots.observability:_forecast_section_cache", "signals.news_catalyst:_EARNINGS_ROWS_CACHE",
+    ),
+    _HANDLE: (
+        "cnn_lstm_process_pool:_pool", "cnn_lstm_process_pool:_pool_workers",  # worker processes cannot see a test's fakes
+        "data.robinhood_login:_active_job", "data.robinhood_login:_jobs", "data.robinhood_login:_xlock_holder",
+        "ml.forecast_backfill_job:_active_job_id", "ml.forecast_backfill_job:_jobs",
+        "pipeline.agentic_queue:_clean_push_day", "pipeline.agentic_queue:_owner_counter",
+        "pipeline.agentic_queue:_owner_current",
+    ),
+    _MEASURED: (
+        "api.ws_api:_MAIN_LOOP", "engine.advisory:_MACRO_FALLBACK_CACHE", "cache.cache_store:_default_cache", "data.market_data:_SUBSTITUTION_REPORTS",
+        "execution.forward_test_sleeves:_TOPUP_CACHE", "ml.forecast_backfill_job:_jobs",
+        "pilots.var_es:_cache", "pipeline.advisory_inputs:_MACRO_ENGINE_CACHE",
+        "pipeline.agentic_queue:_owner_current", "prompt_registry.registry:_global_registry",
+        "data.sector_embeddings:_MODEL_CACHE", "shared.market_hours:_MARKET_OPEN_CACHE",
+        "signals.dynamic_weights:_STATE_CACHE", "skills.discovery_skill:_SCANS",
+    ),
+}
+
+CLASSIFIED_BENIGN: Dict[str, str] = {}
+for _reason, _names in _BENIGN_BY_REASON.items():
+    for _n in _names:
+        CLASSIFIED_BENIGN.setdefault(_n, _reason)

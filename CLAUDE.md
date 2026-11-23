@@ -417,7 +417,10 @@ below comes from a defect found on 2026-11-22.
   `engine.advisory`'s lazily built engines and stores, `_isolate_daemon_control_api_in_tests` detaches the
   Control API's daemon, and `_reset_network_source_caches_in_tests` calls each
   cache's own reset function, so a new module-level cache that tests can fill gets its reset added there
-  (`docs/known_issues/module_global_cache_test_leaks_2026_11.md`).
+  (`docs/known_issues/module_global_cache_test_leaks_2026_11.md`). The rest are in `tests/_process_global_caches.py`:
+  `RESETTABLE` caches are restored after every test by `_restore_process_global_caches_after_each_test`, and every
+  other module-global cache needs a `CLASSIFIED_BENIGN` reason there, or `tests/test_process_global_cache_isolation.py`
+  fails (`docs/known_issues/module_global_cache_registry_followup_2026_11.md`).
   Fake modules (e.g. a `tensorflow` stub) and mocks bound onto a production module are installed from a
   fixture, never at a test module's top level: collection imports every test module first, so a top-level
   write reaches every later test in the worker. For a module-wide fake use a module-scoped fixture with
