@@ -589,8 +589,11 @@ def get_symbol_signals(symbol: str) -> Dict[str, Any]:
     ``action`` + ``conviction`` come from the authoritative, dead-letter-safe
     ``engine.advisory.evaluate`` (it never raises). ``final_score`` +
     ``modules`` come from a direct ``SignalAggregator.aggregate`` (see
-    ``_module_breakdown``). No Robinhood/FRED dependency: ``position``/
-    ``snapshot`` are ``None`` and macro uses neutral defaults.
+    ``_module_breakdown``). No Robinhood dependency: ``position``/
+    ``snapshot`` are ``None``. ``macro_dto=None`` makes ``evaluate`` build the
+    real macro DTO read-only (``build_macro_dto(persist=False)``); without FRED
+    it fails closed (RECESSION regime, PARTIAL) instead of the old invented
+    neutral defaults.
     """
     symbol = symbol.upper()
     provider = get_provider()

@@ -1,0 +1,252 @@
+"""Regression tests for the 2026-11-23 advisory honesty fixes (Area 2).
+
+1. ``evaluate(macro_dto=None)`` builds the real macro DTO (read-only) and, when
+   it cannot be measured, fails closed with ``"macro_unavailable"`` instead of
+   inventing RISK-ON values
+   (docs/known_issues/advisory_invented_macro_defaults_2026_11.md).
+2. A forecast flagged ``forecast_is_fallback=True`` never drives the holding
+   overlay's Case A full exit or the bullish conviction boost.
+3. The closed-trades table is read once per ``sizing_cycle_cache()`` block,
+   not once per symbol.
+
+Fully offline: heavy engines, market data and stores are stubbed.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import unittest.mock as mock
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
+
+from tests.test_advisory import (
+    _MOCK_TECH,
+    _PassthroughHistoricalStore,
+    _StubPortfolioPosition,
+    _make_account_snapshot,
+    _make_bars,
+    _make_market_provider,
+)
+
+
+@pytest.fixture(autouse=True)
+def _passthrough_historical_store():
+    with patch("engine.advisory.HistoricalStore", side_effect=_PassthroughHistoricalStore):
+        with patch("engine.advisory._HISTORICAL_STORE", None):
+            yield
+
+
+class _CountingStore:
+    """Minimal transactions store: counts closed-trades reads, no trades."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def closed_trades_df(self) -> pd.DataFrame:
+        self.reads += 1
+        return pd.DataFrame(columns=["pnl", "pnl_pct", "strategy", "exit_date"])
+
+
+def _run(*, position=None, signal="BUY", score=70, forecast_30=100.0,
+         precomputed_forecast=None, precomputed_forecast_is_fallback=None,
+         macro_dto=None, store=None, symbol="TEST"):
+    from engine.advisory import evaluate
+    from transactions_store import TransactionsStore
+
+    market = _make_market_provider(price=100.0, bars=_make_bars(252, 100.0))
+    ts = store if store is not None else TransactionsStore(db_url="sqlite:///:memory:")
+    with mock.patch("engine.advisory.ProcessingEngine") as MockPE, \
+         mock.patch("engine.advisory.ForecastingEngine") as MockFE, \
+         mock.patch("engine.advisory.GarchVolatilityEstimator") as MockG, \
+         mock.patch("engine.advisory.StrategyEngine") as MockSE:
+        MockPE.return_value.calculate_technical_metrics.return_value = {symbol: _MOCK_TECH, "TEST": _MOCK_TECH}
+        MockFE.return_value.generate_forecast.return_value = {"Forecast_30": forecast_30}
+        MockG.return_value.estimate_gjr_garch_volatility.return_value = 0.18
+        MockG.return_value.estimate_gjr_garch_volatility_term_structure.return_value = {
+            h: 0.18 for h in (1, 10, 30, 60, 90)
+        }
+        MockSE.return_value.evaluate_security.return_value = {
+            "Action Signal": signal, "Score": score, "Kelly Target": 0.02,
+        }
+        return evaluate(
+            symbol, position=position, market=market,
+            snapshot=_make_account_snapshot(), macro_dto=macro_dto,
+            transactions_store=ts,
+            precomputed_forecast=precomputed_forecast,
+            precomputed_forecast_is_fallback=precomputed_forecast_is_fallback,
+            persist_forecast=False,
+        )
+
+
+def _healthy_macro():
+    from dto_models import MacroEconomicDTO
+    return MacroEconomicDTO(
+        yield_curve_10y_2y=0.50, high_yield_oas=3.50, inflation_rate=3.0,
+        nominal_10y=4.5, vix_value=18.0, sahm_rule_indicator=0.0,
+    )
+
+
+# ── 1. Missing macro DTO ─────────────────────────────────────────────────────
+
+@pytest.mark.real_advisory_macro_resolver
+class TestMissingMacroDto:
+
+    def test_builder_raising_fails_closed_no_buy_and_flags(self):
+        with patch("pipeline.advisory_inputs.build_macro_dto",
+                   side_effect=RuntimeError("FRED down")) as b:
+            rec = _run(signal="BUY", score=80)
+        b.assert_called_once_with(persist=False)
+        assert rec.action != "BUY"
+        assert rec.data_quality == "PARTIAL"
+
+    def test_builder_raising_sets_partial_flag(self):
+        """The flag itself, read through the fail-closed DTO the helper makes."""
+        from engine import advisory
+        with patch("pipeline.advisory_inputs.build_macro_dto",
+                   side_effect=RuntimeError("FRED down")):
+            dto = advisory._resolve_missing_macro_dto()
+        assert dto.data_unavailable is True
+        assert dto.market_regime == "RECESSION"
+        assert dto.killSwitch is True
+        # Never a plausible-looking reading (CONSTRAINT #4).
+        assert math.isnan(dto.vix)
+        assert math.isnan(dto.sahm_rule_indicator)
+
+    def test_non_dto_return_is_treated_as_unavailable(self):
+        from engine import advisory
+        with patch("pipeline.advisory_inputs.build_macro_dto", return_value=None):
+            dto = advisory._resolve_missing_macro_dto()
+        assert dto.data_unavailable is True
+
+    def test_unavailable_builder_dto_flags_and_blocks_buy(self):
+        from dto_models import MacroEconomicDTO
+        unavailable = MacroEconomicDTO(
+            yield_curve_10y_2y=0.5, high_yield_oas=3.5, inflation_rate=3.0,
+            nominal_10y=4.5, vix_value=18.0, sahm_rule_indicator=0.0,
+            data_unavailable=True,
+        )
+        with patch("pipeline.advisory_inputs.build_macro_dto", return_value=unavailable):
+            rec = _run(signal="BUY", score=80)
+        assert rec.action != "BUY"
+        assert rec.data_quality == "PARTIAL"
+
+    def test_healthy_builder_dto_keeps_buy_and_ok_quality(self):
+        with patch("pipeline.advisory_inputs.build_macro_dto", return_value=_healthy_macro()):
+            rec = _run(signal="BUY", score=80)
+        assert rec.action == "BUY"
+        assert rec.data_quality == "OK"
+
+    def test_caller_supplied_dto_never_calls_builder(self):
+        with patch("pipeline.advisory_inputs.build_macro_dto") as b:
+            rec = _run(signal="BUY", score=80, macro_dto=_healthy_macro())
+        b.assert_not_called()
+        assert rec.action == "BUY"
+
+    def test_unavailable_rationale_does_not_print_nan(self):
+        with patch("pipeline.advisory_inputs.build_macro_dto",
+                   side_effect=RuntimeError("FRED down")):
+            rec = _run(signal="HOLD", score=50)
+        assert not re.search(r"\bnan\b", rec.rationale.lower())
+
+
+def test_partial_flag_name_is_macro_unavailable(monkeypatch):
+    """Pin the flag string: data_quality's flag list is not on the
+    Recommendation, so read it from the strategy name derivation input."""
+    from engine import advisory
+    seen = {}
+    real = advisory._derive_strategy_name
+
+    def _spy(raw_signal, score, regime, partial_flags):
+        seen["flags"] = list(partial_flags)
+        return real(raw_signal, score, regime, partial_flags)
+
+    monkeypatch.setattr(advisory, "_derive_strategy_name", _spy)
+    monkeypatch.setattr(advisory, "_resolve_missing_macro_dto", advisory._unavailable_macro_dto)
+    _run(signal="BUY", score=80)
+    assert "macro_unavailable" in seen["flags"]
+
+
+# ── 2. Fallback forecast does not drive the overlay ──────────────────────────
+
+def _held_at_minus_12():
+    return _StubPortfolioPosition(
+        symbol="TEST", quantity=50.0, average_cost=113.64, current_price=100.0,
+        market_value=5_000.0, unrealized_pl=-682.0, unrealized_pl_pct=-12.0,
+        dividends_received=0.0, name="Test Corp",
+    )
+
+
+class TestFallbackForecastOverlay:
+
+    def test_fallback_bearish_forecast_does_not_fire_case_a(self):
+        rec = _run(
+            position=_held_at_minus_12(), signal="HOLD", score=45,
+            precomputed_forecast=100.0 * 0.965, precomputed_forecast_is_fallback=True,
+            macro_dto=_healthy_macro(),
+        )
+        assert "case_a_exit" not in rec.forecast_effects
+        assert rec.suggested_exit_pct != 1.0
+
+    def test_real_bearish_forecast_still_fires_case_a(self):
+        from engine.advisory import CONFIG
+        rec = _run(
+            position=_held_at_minus_12(), signal="HOLD", score=45,
+            precomputed_forecast=100.0 * 0.965, precomputed_forecast_is_fallback=False,
+            macro_dto=_healthy_macro(),
+        )
+        assert "case_a_exit" in rec.forecast_effects
+        assert rec.action == "SELL"
+        assert rec.suggested_exit_pct == CONFIG["exit_fraction_strong_sell"]
+
+    def test_unknown_fallback_flag_keeps_old_behaviour(self):
+        rec = _run(
+            position=_held_at_minus_12(), signal="HOLD", score=45,
+            precomputed_forecast=100.0 * 0.965, precomputed_forecast_is_fallback=None,
+            macro_dto=_healthy_macro(),
+        )
+        assert "case_a_exit" in rec.forecast_effects
+
+    def test_fallback_bullish_forecast_does_not_boost(self):
+        rec = _run(
+            signal="BUY", score=70,
+            precomputed_forecast=110.0, precomputed_forecast_is_fallback=True,
+            macro_dto=_healthy_macro(),
+        )
+        assert "bullish_conviction_boost" not in rec.forecast_effects
+
+    def test_real_bullish_forecast_still_boosts(self):
+        rec = _run(
+            signal="BUY", score=70,
+            precomputed_forecast=110.0, precomputed_forecast_is_fallback=False,
+            macro_dto=_healthy_macro(),
+        )
+        assert "bullish_conviction_boost" in rec.forecast_effects
+
+
+# ── 3. One closed-trades read per cycle ──────────────────────────────────────
+
+class TestClosedTradesReadOncePerCycle:
+
+    @pytest.mark.parametrize("verbosity", ["standard", "verbose"])
+    def test_three_buys_one_read(self, monkeypatch, verbosity):
+        from settings import settings
+        from sizing.kelly import sizing_cycle_cache
+
+        monkeypatch.setattr(settings, "RATIONALE_VERBOSITY", verbosity, raising=False)
+        store = _CountingStore()
+        with sizing_cycle_cache():
+            recs = [
+                _run(symbol=s, signal="BUY", score=75, macro_dto=_healthy_macro(), store=store)
+                for s in ("AAA", "BBB", "CCC")
+            ]
+        assert all(r.action == "BUY" for r in recs)
+        assert store.reads == 1
+
+    def test_outside_cycle_reads_each_time(self):
+        store = _CountingStore()
+        for s in ("AAA", "BBB"):
+            _run(symbol=s, signal="BUY", score=75, macro_dto=_healthy_macro(), store=store)
+        assert store.reads == 2

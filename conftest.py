@@ -1259,6 +1259,36 @@ def _force_mock_data_engine_in_tests(request: pytest.FixtureRequest, monkeypatch
 
 
 @pytest.fixture(autouse=True)
+def _stub_advisory_macro_resolver_in_tests(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``engine.advisory.evaluate(macro_dto=None)`` off live FRED in tests.
+
+    Since 2026-11-23 a missing ``macro_dto`` is built for real through
+    ``pipeline.advisory_inputs.build_macro_dto`` (a FRED fetch + HMM fit when a
+    key is configured) instead of invented RISK-ON values
+    (docs/known_issues/advisory_invented_macro_defaults_2026_11.md). Dozens of
+    pre-existing tests call ``evaluate`` without a DTO, so this stub hands them
+    a measured, benign test DTO (the inputs those tests were written against).
+    Test-only; production never sees it. Opt out with
+    ``@pytest.mark.real_advisory_macro_resolver`` and patch
+    ``pipeline.advisory_inputs.build_macro_dto`` yourself.
+    """
+    if request.node.get_closest_marker("real_advisory_macro_resolver") is not None:
+        return
+    try:
+        import engine.advisory as _adv
+        from dto_models import MacroEconomicDTO as _Macro
+    except Exception:
+        return
+    monkeypatch.setattr(
+        _adv, "_resolve_missing_macro_dto",
+        lambda: _Macro(
+            yield_curve_10y_2y=0.50, high_yield_oas=3.50, inflation_rate=3.0,
+            nominal_10y=4.5, vix_value=18.0, sahm_rule_indicator=0.0,
+        ),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _stub_paper_marking_network_in_tests(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep ``PaperAccountStore`` position marking network-free in tests.
 
