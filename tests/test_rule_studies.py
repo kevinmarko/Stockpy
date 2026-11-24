@@ -26,6 +26,15 @@ def test_s2_is_registered_as_pre_registered():
     assert s2.treatment_arms == ("B", "C")
 
 
+def test_s3_starts_2026_11_24_per_amendment_4():
+    """Amendment 4 (docs/experiments/s3_entry_rules.md) moved S3's start one
+    session earlier, before any leg opened; its 60-session read point and
+    26-week hard stop (2027-05-25) count from here."""
+    s3 = rs.get_study("s3_entry_rules")
+    assert s3.start_date == date(2026, 11, 24)
+    assert (s3.planned_days, s3.hard_stop_weeks) == (60, 26)
+
+
 def test_active_studies_within_cap():
     assert len(rs.active_studies()) <= rs.MAX_ACTIVE_STUDIES == 2
     rs.validate_registry()

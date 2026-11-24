@@ -1,7 +1,7 @@
 # S3: entry caps and regime levels
 
-Status: registered 2026-11-24, amended twice on 2026-11-24 before the start
-(see Amendments). The study starts on ET session 2026-11-25.
+Status: registered 2026-11-24, amended four times on 2026-11-24 before the start
+(see Amendments). The study starts on ET session 2026-11-24 (amendment 4).
 Template and rules: [README.md](README.md). Implementation plan:
 `.claude/s3_entry_rule_arms_implementation_plan.md`.
 
@@ -229,7 +229,7 @@ read on the same designs.
 
 ## Minimum n and power
 
-**Read point: 60 observed ET sessions from 2026-11-25, or the hard stop.**
+**Read point: 60 observed ET sessions from 2026-11-24, or the hard stop.**
 Sessions the study did not observe (paused, daemon down, shadow step failed)
 are reported separately; no leg is entered on them, so they are not in the
 read point and add no legs to the book. The read uses the legs of the first
@@ -278,8 +278,8 @@ What this can and cannot detect:
 ## One fixed-horizon read
 
 - **Read point:** the first report run after 60 observed ET sessions from
-  2026-11-25. The read then uses the legs of exactly those 60 sessions.
-- **Hard stop:** 26 weeks after the start date, 2027-05-26. If that comes
+  2026-11-24. The read then uses the legs of exactly those 60 sessions.
+- **Hard stop:** 26 weeks after the start date, 2027-05-25. If that comes
   first, read what exists; each arm is still judged against its own
   divergent-week and smallest-p requirements.
 - **Before the read point**, `scripts/rule_study_report.py` prints progress
@@ -469,7 +469,7 @@ registers only the trigger.
 - **Survivorship.** Legs follow live decisions, so entries are not
   survivorship-biased, but names that leave the universe become `row_lost` and
   are counted and shown.
-- **Pre-study holdings.** Holdings that existed before 2026-11-25 seed every
+- **Pre-study holdings.** Holdings that existed before 2026-11-24 seed every
   arm's sector counts, which can make early sessions look more constrained
   than a steady state would.
 - **Regime mix.** One regime may dominate the 60 sessions, so a regime level
@@ -652,7 +652,7 @@ Dated and append-only.
   - A transient "unable to open database file" on the entry-decision log is
     DATA UNAVAILABLE, not an empty log.
   - The null-rate claim is replaced by the measured rates above.
-- **2026-11-24, amendment 3 (before the 2026-11-25 start; Stage 3 review).**
+- **2026-11-24, amendment 3 (before the start; Stage 3 review).**
   No arm, metric, sample or decision rule changes. Two pause conditions are
   added so an adopted arm does in live what it was measured under:
   - The study also pauses while any of these live settings differs from its
@@ -668,3 +668,20 @@ Dated and append-only.
     is on (arm A has no veto); arm F's veto is that switch, which applies the
     full regime veto (macro kill switch, HMM risk-off above the threshold, no
     HMM reading) in `size_down` mode.
+- **2026-11-24, amendment 4: the start moves to 2026-11-24 (operator; before
+  any leg opened).** No arm, metric, sample, threshold or decision rule
+  changes. The operator moved the start one session earlier, at about
+  14:45 ET, so the study starts in today's session instead of waiting for
+  2026-11-25:
+  - The read point is 60 observed ET sessions from 2026-11-24 and the hard
+    stop 26 weeks after it, 2027-05-25.
+  - 2026-11-24 is a partial session: only the cycles after the deploy
+    (about 15:00–16:00 ET) are observed. It counts as one observed session,
+    like any other session with at least one completed study run. Cycles
+    earlier today ran with the study not yet started (`cycle_ran` rows with
+    `before_study_start`) and opened no leg.
+  - main_pipeline positions opened earlier today, before the deploy, have no
+    arm-A leg. The shadow treats them as exogenous post-start holdings: they
+    count toward every arm's sector cap and, for the rest of today, every
+    arm's daily cap, as the code already does for a cycle the study missed.
+  - Arms B and C of S2, and its start (2026-11-24), are unchanged.

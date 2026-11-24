@@ -97,7 +97,7 @@ Arm A is the deployed live control: no daily cap, sector cap 2, no run-up cap, s
   - a ceiling on extra universe symbols across studies.
 
 ## Defaults
-- S3 is active from 2026-11-25. Paper only: no orders and no capital.
+- S3 is active from 2026-11-24 (moved from 11-25 by amendment 4). Paper only: no orders and no capital.
 - No live tunable changed.
 - `RULE_STUDY_MAX_UNIVERSE_SYMBOLS` (25) is now a per-study cap.
 

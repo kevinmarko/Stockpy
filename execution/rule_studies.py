@@ -214,7 +214,9 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         study_id="s3_entry_rules",
         title="S3: entry caps and regime levels (one change per arm vs live)",
         doc_path="docs/experiments/s3_entry_rules.md",
-        start_date=date(2026, 11, 25),
+        # Amendment 4 (2026-11-24, before any leg opened): moved forward from
+        # 2026-11-25 so the study starts in today's session (operator).
+        start_date=date(2026, 11, 24),
         kind=KIND_ENTRY,
         # One shared exit rule (the live 2.5x ATR stop + signal exits).
         arms={a: 2.5 for a in "ABCDEFG"},
