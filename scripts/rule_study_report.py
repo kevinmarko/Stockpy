@@ -59,9 +59,12 @@ model's exit cost). Per arm: the book total; per treatment arm, ``sleeve_d``
 (the summed book difference vs A) with its week-cluster SE and, once the
 shadow read is frozen, ``sleeve_contradicts``: True only when the sleeve
 lands on the other side of zero from the shadow's mean D by more than one
-SE; None when unmeasured, when the runner did not cover more than 10% of the
-read sessions for the arm or A, when the arm or A skipped more than 10% of
-its attempted entries for capacity (``capacity_skips.jsonl``), with fewer
+SE; None when a close is pending, when the runner did not cover more than 10%
+of the read sessions for the arm or A, when the arm or A skipped more than 10%
+of its attempted entries for capacity (``capacity_skips.jsonl``), when more
+than 10% of the arm's or A's divergent sleeve legs are lost evidence (a
+never-measurable leg, e.g. a short, is dropped from both books as in the
+shadow read; a trade without an entry time counts as lost), with fewer
 than 4 non-zero weeks of sleeve D, a degenerate SE, or not run (sizing-only
 D and E). Once the shadow read is frozen the sleeve book is pinned to it
 (its ``today_et``, read window and book calendar; betas shrunk toward the
@@ -158,6 +161,7 @@ from execution.rule_study_read import (  # noqa: E402,F401
     SLEEVE_STATUS_FROZEN,
     SLEEVE_MAX_CAPACITY_SKIP_SHARE,
     SLEEVE_MAX_COVERAGE_GAP_SHARE,
+    SLEEVE_MAX_LOST_EVIDENCE_SHARE,
     SLEEVE_MIN_DIVERGENT_WEEKS,
     SLEEVE_ENTRY_FEES_KEY,
     _publish_once,
@@ -292,13 +296,18 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
         if arm != ctl:
             se = "n/a" if x["sleeve_d_se"] is None else f"{100.0 * x['sleeve_d_se']:.2f}%"
             line += f"; vs {ctl} {_fmt_pct(x['sleeve_d'])} (SE {se}, {x['weeks']} weeks)"
+            shares = [(who, x.get(k)) for who, k in ((arm, "lost_evidence_share_arm"),
+                                                     (ctl, "lost_evidence_share_control"))]
+            if any(sh for _who, sh in shares):
+                line += " [lost evidence " + ", ".join(
+                    f"{who} {'n/a' if sh is None else f'{sh:.1%}'}" for who, sh in shares) + "]"
             if block.get("shadow_frozen"):
                 c = x["sleeve_contradicts"]
                 line += (f"; shadow D sign {_fmt_sign(x['shadow_sign'])}, contradicts: "
                          + ("YES" if c else "no" if c is False else f"n/a ({x['contradicts_reason']})"))
         lines.append(line)
         if x.get("unmeasured_reason"):
-            lines.append(f"    unmeasured: {x['unmeasured_reason']}")
+            lines.append(f"    left out of the book (dropped pairwise): {x['unmeasured_reason']}")
     return lines
 
 

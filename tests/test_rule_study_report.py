@@ -1625,6 +1625,108 @@ def test_identical_arms_never_contradict(shadow_mean):
     assert c["sleeve_contradicts"] in (False, None)
 
 
+def _short_row(arm, sym, day):
+    return _closed_row(arm, sym, day, 100.0, 95.0, qty=10.0, side="SELL")
+
+
+def _untimed_row(arm, sym, day):
+    return dict(_closed_row(arm, sym, day, 100.0, 101.0, qty=10.0), entry_ts=None)
+
+
+def test_one_short_among_measured_legs_is_dropped_pairwise_not_a_dead_arm():
+    """One never-measurable sleeve leg (a short) no longer removes the check
+    from its arm: its key leaves both books and it counts as lost evidence."""
+    shadow = _frozen_shadow({"B": -0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    assert base["sleeve_contradicts"] is True and base["lost_evidence_share_arm"] == 0.0
+    blk = _sleeve_read(_sleeve_legs(_winning_b() + [_short_row("B", "SHRT", DAYS[5])]), shadow)
+    b = blk["arms"]["B"]
+    assert b["legs_unmeasured"] == 1 and b["legs"] == base["legs"] + 1
+    assert b["unmeasured_reason"] == "arm B: 1 sleeve legs unmeasured"  # informational only
+    assert b["lost_evidence_share_arm"] == pytest.approx(1 / 44)  # 1 of B's 44 divergent legs
+    assert b["lost_evidence_share_control"] is None  # A has no divergent leg
+    assert b["sleeve_contradicts"] is True and b["contradicts_reason"] is None
+    assert b["sleeve_d"] == base["sleeve_d"] and b["sleeve_d_se"] == base["sleeve_d_se"]
+    assert b["book_total"] == base["book_total"]
+    assert blk["pending"] is None and blk["max_lost_evidence_share"] == rpt.SLEEVE_MAX_LOST_EVIDENCE_SHARE
+    # The short's (symbol, entry session) key leaves BOTH books: A's measured
+    # leg on that key (a +5% winner) no longer moves D ...
+    a_leg = _closed_row("A", "SHRT", DAYS[5], 100.0, 105.0, qty=10.0)
+    both = _sleeve_read(_sleeve_legs(_winning_b() + [_short_row("B", "SHRT", DAYS[5]), a_leg]), shadow)
+    assert both["arms"]["B"]["sleeve_d"] == base["sleeve_d"]
+    assert both["arms"]["A"]["book_total"] == pytest.approx(0.2 * 0.05)  # A's own book keeps it
+    # ... while without the short it is A's leg alone and D falls by its return.
+    only_a = _sleeve_read(_sleeve_legs(_winning_b() + [a_leg]), shadow)["arms"]["B"]
+    assert only_a["sleeve_d"] == pytest.approx(base["sleeve_d"] - 0.2 * 0.05)
+    # Same key at the same weight on both sides: not divergent, so no lost evidence.
+    b = both["arms"]["B"]
+    assert b["lost_evidence_share_arm"] == 0.0 and b["lost_evidence_share_control"] is None
+    assert b["sleeve_contradicts"] is True
+    # At another weight A's dropped leg is its only divergent leg in the pair: 100% lost.
+    a_big = _closed_row("A", "SHRT", DAYS[5], 100.0, 105.0, qty=20.0)
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [_short_row("B", "SHRT", DAYS[5]), a_big]), shadow)["arms"]["B"]
+    assert b["sleeve_d"] == base["sleeve_d"]
+    assert b["lost_evidence_share_control"] == 1.0 and b["sleeve_contradicts"] is None
+    assert "lost evidence" in b["contradicts_reason"] and "A 100.0%" in b["contradicts_reason"]
+
+
+@pytest.mark.parametrize("n_short, blocked", [(4, False), (5, True)])
+def test_lost_evidence_share_above_ten_percent_withholds_contradicts(n_short, blocked):
+    rows = _winning_b() + [_short_row("B", f"SH{i}", DAYS[i]) for i in range(n_short)]
+    blk = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": -0.002}))
+    b = blk["arms"]["B"]
+    text = rpt.format_report(dict(_e_report(_entry_legs()), sleeves=blk))
+    assert f"[lost evidence B {n_short / (43 + n_short):.1%}, A n/a]" in text
+    assert "left out of the book (dropped pairwise): arm B:" in text
+    share = n_short / (43 + n_short)  # 4/47 = 8.5%, 5/48 = 10.4%
+    assert b["lost_evidence_share_arm"] == pytest.approx(share)
+    assert b["sleeve_d"] is not None  # measured on the surviving legs either way
+    if blocked:
+        assert b["sleeve_contradicts"] is None
+        assert b["contradicts_reason"].startswith("lost evidence") and "B 10.4%" in b["contradicts_reason"]
+    else:
+        assert b["sleeve_contradicts"] is True and b["contradicts_reason"] is None
+
+
+def test_a_trade_without_entry_time_is_lost_evidence_of_its_arm():
+    shadow = _frozen_shadow({"B": -0.002, "C": -0.002})
+    base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
+    b = _sleeve_read(_sleeve_legs(_winning_b() + [_untimed_row("B", "NT", DAYS[3])]), shadow)["arms"]["B"]
+    assert b["legs_without_entry_time"] == 1 and b["legs"] == base["legs"]  # never placed on a day
+    assert b["lost_evidence_share_arm"] == pytest.approx(1 / 44)  # numerator AND denominator
+    assert b["sleeve_contradicts"] is True and b["sleeve_d"] == base["sleeve_d"]
+    assert "1 sleeve trades without an entry time" in b["unmeasured_reason"]
+    rows = _winning_b() + [_untimed_row("B", f"NT{i}", DAYS[i]) for i in range(5)]
+    b = _sleeve_read(_sleeve_legs(rows), shadow)["arms"]["B"]
+    assert b["lost_evidence_share_arm"] == pytest.approx(5 / 48) and b["sleeve_contradicts"] is None
+    # A's untimed trade counts against every arm (it cannot be matched to any).
+    blk = _sleeve_read(_sleeve_legs(_winning_b() + [_untimed_row("A", "NTA", DAYS[3])]), shadow)
+    for arm in ("B", "C"):
+        x = blk["arms"][arm]
+        assert x["lost_evidence_share_control"] == 1.0 and x["sleeve_contradicts"] is None
+        assert "A 100.0%" in x["contradicts_reason"]
+
+
+def test_paired_book_counts_back_the_shadow_shares_and_the_shadow_read_is_unchanged():
+    """The sleeve read reuses _paired_book; the shadow read's output keys and
+    shares are unchanged, and shadow legs never carry sleeve entry fees."""
+    legs = _entry_legs()
+    assert rpt.SLEEVE_ENTRY_FEES_KEY not in legs.columns
+    lost = (legs["arm"] == "B") & legs["symbol"].isin([f"X{i}" for i in range(0, len(DAYS), 3)])
+    legs.loc[lost, ["status", "net_ret"]] = ["row_lost", None]
+    rep = _e_report(legs)
+    b = rep["results"]["B"]
+    assert b["lost_evidence_share_arm"] == pytest.approx(15 / 43) and b["lost_evidence_share_control"] is None
+    for k in ("lost_arm", "lost_control", "divergent_arm", "divergent_control"):
+        assert k not in b  # the new counts stay internal to the pair
+    pb = rpt._paired_book(
+        [{"key": ("X", DAYS[0]), "sym": "X", "wkey": 0.1, "beta": 1.0, "beta_fallback": False,
+          "book": {"values": {}, "span": [], "dropped": set(), "spy_dropped": set(), "unmeasured": "short",
+                   "mtm": False, "pending": False}}], [], [DAYS[0]])
+    assert (pb["lost_arm"], pb["divergent_arm"], pb["lost_share_arm"]) == (1, 1, 1.0)
+    assert (pb["lost_control"], pb["divergent_control"], pb["lost_share_control"]) == (0, 0, None)
+
+
 def test_capacity_bound_or_unknown_capacity_is_none():
     legs = _sleeve_legs(_winning_b())
     shadow = _frozen_shadow({"B": -0.002, "C": -0.002})
