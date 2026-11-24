@@ -28,17 +28,26 @@ exit, then the arm's ATR stop). ``scripts/rule_study_report.py`` reads it.
 * Resolved through ``db_config.py``. Read methods degrade to an empty frame
   on a DB error unless ``strict=True`` (CONSTRAINT #6); write methods raise
   so the caller decides (the runner wraps them).
+
+Table ``rule_study_runs``: one row per (study, ET session, cycle) in which an
+entry study's entry phase actually evaluated the cycle's candidates (unpaused,
+regular hours, persist allowed, no error), ``status`` ``"ok"``. It tells the
+report which sessions the study observed, so a session with no arm entry is a
+measured zero, not missing data. Unique on ``(study_id, session_date,
+cycle_id)``, insert-or-ignore (:meth:`RuleShadowStore.record_study_run`);
+read with :meth:`RuleShadowStore.observed_sessions`. Created by the same
+idempotent ``create_all`` as the legs table.
 """
 from __future__ import annotations
 
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set
 
 import pandas as pd
 from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, inspect, text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from db_config import create_db_engine, resolve_database_url, session_scope
@@ -48,6 +57,8 @@ logger = logging.getLogger(__name__)
 Base = declarative_base()
 
 TABLE_NAME = "rule_shadow_legs"
+RUNS_TABLE_NAME = "rule_study_runs"
+RUN_STATUS_OK = "ok"
 
 STATUS_OPEN = "open"
 STATUS_CLOSED = "closed"
@@ -101,6 +112,29 @@ class RuleShadowLeg(Base):
     last_missing_session = Column(String(10), nullable=True)  # ET date of the last bump
     lost_at = Column(DateTime, nullable=True)
     weight = Column(Float, nullable=True)  # entry-study sizing weight; NULL for exit studies
+
+
+class RuleStudyRun(Base):
+    """One cycle in which an entry study's entry phase evaluated candidates."""
+
+    __tablename__ = RUNS_TABLE_NAME
+    __table_args__ = (
+        UniqueConstraint("study_id", "session_date", "cycle_id", name="uq_rule_study_run"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    study_id = Column(String(64), nullable=False, index=True)
+    session_date = Column(String(10), nullable=False)  # ET date, YYYY-MM-DD
+    cycle_id = Column(String(64), nullable=False)
+    ran_at = Column(DateTime, nullable=False)  # naive UTC
+    status = Column(String(16), nullable=False)
+
+
+def is_duplicate_column_error(exc: BaseException) -> bool:
+    """True for SQLite's (and Postgres's) "column already exists" error: a
+    concurrent writer added it between our inspect and our ALTER."""
+    msg = str(getattr(exc, "orig", None) or exc).lower()
+    return "duplicate column" in msg or "already exists" in msg
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -180,15 +214,25 @@ class RuleShadowStore:
         missing = [c for c in _ADDED_REAL_COLUMNS if c not in have]
         if not missing:
             return
-        with self.engine.begin() as conn:
-            for col in missing:
-                conn.execute(text(f"ALTER TABLE {TABLE_NAME} ADD COLUMN {col} REAL"))
-        logger.info("RuleShadowStore: added columns %s to %s.", missing, TABLE_NAME)
+        added = []
+        for col in missing:
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {TABLE_NAME} ADD COLUMN {col} REAL"))
+                added.append(col)
+            except OperationalError as exc:
+                # Check-then-ALTER race: another process (worktree, daemon)
+                # added it after our inspect. Re-inspect; only a column that
+                # is now really there is fine.
+                if not is_duplicate_column_error(exc) or col not in (self._table_columns() or set()):
+                    raise
+        if added:
+            logger.info("RuleShadowStore: added columns %s to %s.", added, TABLE_NAME)
 
-    def _has_table(self) -> bool:
+    def _has_table(self, name: str = TABLE_NAME) -> bool:
         if self._table_ready:
             return True
-        return bool(inspect(self.engine).has_table(TABLE_NAME))
+        return bool(inspect(self.engine).has_table(name))
 
     # -- writes ---------------------------------------------------------------
     def open_legs(self, legs: Iterable[Mapping[str, Any]], *, opened_at: datetime,
@@ -371,7 +415,68 @@ class RuleShadowStore:
             )
             return bool(res.rowcount)
 
+    def record_study_run(
+        self,
+        study_id: str,
+        *,
+        session_date: str,
+        cycle_id: str,
+        ran_at: datetime,
+        status: str = RUN_STATUS_OK,
+    ) -> bool:
+        """Insert-or-ignore one ``rule_study_runs`` row keyed by
+        ``(study_id, session_date, cycle_id)``. Returns True when inserted,
+        False when it was already there. Raises on a DB error or an unusable
+        argument (never stores a guessed key)."""
+        self._ensure_table()
+        sid = _clip(study_id, 64)
+        sdate = str(session_date or "")[:10]
+        cid = _clip(cycle_id, 64)
+        ran = naive_utc(ran_at)
+        if not sid or len(sdate) != 10 or not cid or ran is None:
+            raise ValueError("record_study_run needs study_id, an ET session_date, cycle_id and ran_at")
+        try:
+            with session_scope(self.Session) as session:
+                exists = session.query(RuleStudyRun.id).filter(
+                    RuleStudyRun.study_id == sid, RuleStudyRun.session_date == sdate,
+                    RuleStudyRun.cycle_id == cid,
+                ).first()
+                if exists is not None:
+                    return False
+                session.add(RuleStudyRun(study_id=sid, session_date=sdate, cycle_id=cid,
+                                         ran_at=ran, status=_clip(status, 16)))
+            return True
+        except IntegrityError:
+            return False  # a concurrent writer recorded the same cycle
+
     # -- reads ----------------------------------------------------------------
+    def observed_sessions(self, study_id: str, *, strict: bool = False) -> Set[str]:
+        """ET session dates (``YYYY-MM-DD``) with at least one ``"ok"``
+        ``rule_study_runs`` row for ``study_id``. Empty when the table does
+        not exist yet; on a DB error empty too unless ``strict`` (then it
+        raises), like :meth:`read_frame`: a caller that must tell "none
+        observed" from "unavailable" passes ``strict=True``."""
+        try:
+            if not self._has_table(RUNS_TABLE_NAME):
+                return set()
+            session = self.Session()
+            try:
+                rows = (
+                    session.query(RuleStudyRun.session_date)
+                    .filter(RuleStudyRun.study_id == str(study_id),
+                            RuleStudyRun.status == RUN_STATUS_OK)
+                    .distinct()
+                    .all()
+                )
+            finally:
+                session.close()
+        except Exception as exc:  # noqa: BLE001 -- dead-letter read
+            if strict:
+                raise
+            logger.warning("RuleShadowStore observed_sessions read failed: %s", exc)
+            return set()
+        return {str(r[0]) for r in rows if r[0]}
+
     def read_frame(
         self,
         study_id: Optional[str] = None,
@@ -432,10 +537,31 @@ class RuleShadowStore:
         df = self.open_legs_frame()
         if study_ids is not None and not df.empty:
             df = df[df["study_id"].astype(str).isin({str(s) for s in study_ids})]
-        if df.empty:
-            return []
-        latest = df.groupby("symbol")["source_entry_ts"].max()
-        # Newest first; ties broken by symbol so the cap is deterministic.
-        order = sorted(latest.items(), key=lambda kv: (-kv[1].value if pd.notna(kv[1]) else 0, kv[0]))
-        out = [str(sym) for sym, _ in order]
+        out = _newest_first_symbols(df)
         return out if limit is None else out[: int(limit)]
+
+    def open_leg_symbols_by_study(self, study_ids: Iterable[str]) -> Dict[str, List[str]]:
+        """``{study_id: distinct symbols with an open leg of that study,
+        newest source entry first}`` for the given studies, from ONE read
+        (an id with no open leg maps to []). The universe applies
+        ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` per study on top of this, so one
+        study's legs cannot crowd out another's. Every list is empty when the
+        read fails (logged by :meth:`read_frame`)."""
+        ids = [str(s) for s in study_ids]
+        df = self.open_legs_frame()
+        out: Dict[str, List[str]] = {sid: [] for sid in ids}
+        if df.empty:
+            return out
+        for sid in ids:
+            out[sid] = _newest_first_symbols(df[df["study_id"].astype(str) == sid])
+        return out
+
+
+def _newest_first_symbols(df: pd.DataFrame) -> List[str]:
+    """Distinct symbols of ``df``'s legs, newest ``source_entry_ts`` first;
+    ties broken by symbol so a cap on the list is deterministic."""
+    if df is None or df.empty:
+        return []
+    latest = df.groupby("symbol")["source_entry_ts"].max()
+    order = sorted(latest.items(), key=lambda kv: (-kv[1].value if pd.notna(kv[1]) else 0, kv[0]))
+    return [str(sym) for sym, _ in order]

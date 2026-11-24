@@ -1,16 +1,20 @@
 """Tests for execution/entry_rule_arms.py (S3 entry-rule arm simulator).
 
-The arm-A golden test drives the REAL ``main_orchestrator._execute_broker_orders``
-(the MockBroker stack of tests/test_paper_entry_rules.py) with the daily cap,
-the sector cap and the run-up filter on, takes the candidates it publishes
-(``entry_candidates_out``) and checks that arm A enters exactly the names the
-live loop bought, in the same order effects.
+Most tests run on a TEST-LOCAL entry study (:data:`S3`, built from
+``EntryArmProfile`` below) whose arm A has every cap on, so they exercise each
+rule without depending on the registry's current values. The arm-A golden
+tests drive the REAL ``main_orchestrator._execute_broker_orders`` (the
+MockBroker stack of tests/test_paper_entry_rules.py), take the candidates it
+publishes (``entry_candidates_out``) and check that arm A enters exactly the
+names the live loop bought: once with the local study (daily cap, sector cap
+and run-up filter on) and once with the REAL registry's S3, whose arm A is
+the deployed live control (daily cap off, sector cap 2, run-up cap off).
 """
 from __future__ import annotations
 
 import asyncio
 import copy
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import pytest
@@ -18,9 +22,29 @@ import pytest
 import main_orchestrator
 from execution import entry_rule_arms as era
 from execution.broker_base import OrderSide
-from execution.rule_studies import EntryArmProfile, get_study
+from execution.rule_studies import KIND_ENTRY, EntryArmProfile, RuleStudy, get_study
 
-S3 = get_study("s3_entry_rules")
+
+def entry_study(profiles, study_id="s3_entry_rules"):
+    """A test-local entry study over ``profiles`` (one shared 2.5x exit)."""
+    return RuleStudy(
+        study_id=study_id, title="test entry study", doc_path="docs/experiments/s3_entry_rules.md",
+        start_date=date(2026, 11, 25), kind=KIND_ENTRY, arms={a: 2.5 for a in profiles},
+        entry_profiles=profiles, planned_days=60, min_divergent_days=40,
+    )
+
+
+#: Arm A with every cap on; B-F each change one thing from it.
+CAPPED_PROFILES = {
+    "A": EntryArmProfile(3, 2, 0.10, 0.25, False),     # control: all caps on
+    "B": EntryArmProfile(None, None, 0.10, 0.25, False),  # no daily or sector cap
+    "C": EntryArmProfile(3, 2, None, 0.25, False),     # no run-up cap
+    "D": EntryArmProfile(3, 2, 0.10, 0.50, False),     # regime floor 0.50
+    "E": EntryArmProfile(3, 2, 0.10, 1.00, False),     # no regime sizing
+    "F": EntryArmProfile(3, 2, 0.10, 0.25, True),      # regime veto
+}
+S3 = entry_study(CAPPED_PROFILES)
+REAL_S3 = get_study("s3_entry_rules")
 DECIDED = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)  # Wed 10:00 ET
 MAXW = 0.10
 
@@ -45,14 +69,15 @@ def _skip(sym, reason, **kw):
     return _cand(sym, "skipped", reason, **kw)
 
 
-def _states(entries_today=0, open_symbols=()):
+def _states(entries_today=0, open_symbols=(), study=S3):
     return {a: era.ArmState(open_symbols=frozenset(open_symbols), entries_today=entries_today)
-            for a in S3.arm_ids}
+            for a in study.arm_ids}
 
 
-def _plan(cands, states=None, *, pre=(), rows=None, maxw=MAXW, **kw):
+def _plan(cands, states=None, *, pre=(), rows=None, maxw=MAXW, study=S3, **kw):
+    kw.setdefault("kill_switch_active", False)
     return era.plan_entry_arm_legs(
-        S3, cands, _states() if states is None else states, decided_at=DECIDED,
+        study, cands, _states(study=study) if states is None else states, decided_at=DECIDED,
         pre_study_open_symbols=pre, rows_by_symbol=rows, max_position_weight=maxw, **kw,
     )
 
@@ -112,6 +137,7 @@ def _golden_plan(live_cycle):
     return era.plan_entry_arm_legs(
         S3, out["candidates"], _states(entries_today=1), decided_at=out["decided_at"],
         pre_study_open_symbols=["HELD1", "HELD2"], rows_by_symbol=rows, max_position_weight=MAXW,
+        kill_switch_active=False,
     )
 
 
@@ -163,6 +189,92 @@ def test_arm_c_takes_the_runup_skipped_name_and_the_order_effect_follows(live_cy
     assert plan.entered("C") == ["AAA", "RUN"]
     assert plan.decisions["C"]["TTT"] == "sector_cap"
     assert plan.decisions["C"]["MMM"] == "daily_entry_cap"
+
+
+# ---------------------------------------------------------------------------
+# Arm A golden test with the REAL registry's S3 (arm A = the deployed live
+# control: daily cap off, sector cap 2, run-up cap off, floor 0.25, no veto)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def deployed_cycle(monkeypatch):
+    """One real _execute_broker_orders cycle under the deployed live control.
+
+    Held: HELD1 (Tech, sold this cycle on RISK REDUCE but counted at cycle
+    start) and HELD2 (Energy). Kelly order: AAA(Tech) TTT(Tech) RUN(Health,
+    20d run-up 0.25) MMM(no sector) BBB(Health) ZZZ(Energy) EEE(Energy).
+    Live: TTT and EEE sector_cap (Tech: HELD1 + AAA; Energy: HELD2 + ZZZ);
+    everything else taken (no daily cap, no run-up cap).
+    """
+    from tests.test_execute_broker_orders import _tagged_pos
+    from tests.test_paper_entry_rules import _filters, _flags, _row, _stack
+
+    _flags(monkeypatch, entries=0, sector=2)
+    _filters(monkeypatch, runup=0.0)
+    monkeypatch.setattr(main_orchestrator.settings, "ENTRY_DECISION_LOG_ENABLED", True, raising=False)
+    pipe = main_orchestrator.PIPELINE_STRATEGY_ID
+    broker, _ = _stack(monkeypatch, positions=[_tagged_pos("HELD1", 10.0, pipe), _tagged_pos("HELD2", 7.0, pipe)])
+    rows = [
+        _row("ZZZ", "BUY", 0.02, 10.0, "Energy", ROC_20=0.01),
+        _row("HELD1", "RISK REDUCE", 0.0, 50.0, "Tech", 2.0, ROC_20=0.0),
+        _row("AAA", "STRONG BUY", 0.06, 20.0, "Tech", 1.5, ROC_20=0.02),
+        _row("TTT", "BUY", 0.05, 30.0, "Tech", ROC_20=0.03),
+        _row("RUN", "BUY", 0.045, 15.0, "Health", ROC_20=0.25),
+        _row("MMM", "BUY", 0.04, 40.0, None, ROC_20=0.0),
+        _row("HELD2", "HOLD", 0.0, 10.0, "Energy", 50.0, ROC_20=0.0),
+        _row("BBB", "BUY", 0.03, 5.0, "Health", ROC_20=0.05),
+        _row("EEE", "BUY", 0.015, 8.0, "Energy", ROC_20=0.0),
+    ]
+    out: dict = {}
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        pd.DataFrame(rows), dry_run=False, may_persist=lambda: False, cycle_id="cyc-deployed",
+        entry_candidates_out=out,
+    ))
+    live_taken = [o.symbol for o in broker.submitted if o.side == OrderSide.BUY]
+    rows_by_symbol = {}
+    for r in rows:
+        rows_by_symbol.setdefault(r["Symbol"].upper(), r)
+    plan = era.plan_entry_arm_legs(
+        REAL_S3, out["candidates"], _states(study=REAL_S3, entries_today=1), decided_at=out["decided_at"],
+        pre_study_open_symbols=["HELD1", "HELD2"], rows_by_symbol=rows_by_symbol,
+        max_position_weight=MAXW, kill_switch_active=False,
+    )
+    return out, live_taken, plan
+
+
+def test_real_registry_arm_a_is_the_deployed_live_control():
+    a = REAL_S3.entry_profiles["A"]
+    assert (a.max_new_entries_per_day, a.max_positions_per_sector, a.max_runup_20d,
+            a.regime_size_floor, a.regime_veto) == (None, 2, None, 0.25, False)
+
+
+def test_deployed_arm_a_reproduces_the_live_taken_set(deployed_cycle):
+    out, live_taken, plan = deployed_cycle
+    reasons = {c["symbol"]: (c["outcome"], c["reason"]) for c in out["candidates"]}
+    assert live_taken == ["AAA", "RUN", "MMM", "BBB", "ZZZ"]
+    assert reasons["TTT"] == ("skipped", "sector_cap") and reasons["EEE"] == ("skipped", "sector_cap")
+    assert plan.error is None and plan.cycle_block is None
+    assert plan.entered("A") == live_taken
+    for c in out["candidates"]:
+        if c["outcome"] == "skipped":
+            assert plan.decisions["A"][c["symbol"]] == c["reason"]
+
+
+def test_deployed_treatment_arms_change_one_rule_each(deployed_cycle):
+    _, live_taken, plan = deployed_cycle
+    # B: sector cap off -> the two sector-capped names too.
+    assert plan.entered("B") == ["AAA", "TTT", "RUN", "MMM", "BBB", "ZZZ", "EEE"]
+    # C: run-up cap 0.10 back on -> RUN (0.25) withheld.
+    assert plan.decisions["C"]["RUN"] == "runup_20d_above_max"
+    assert plan.entered("C") == [s for s in live_taken if s != "RUN"]
+    # D, E, F: this mock stack records no regime reading (no multiplier, no
+    # p, rule_regime "unavailable"), so the regime arms fail closed.
+    for arm in "DE":
+        assert set(plan.decisions[arm].values()) == {era.SKIP_REGIME_MULTIPLIER_UNMEASURED}
+    assert set(plan.decisions["F"].values()) == {era.SKIP_REGIME_UNAVAILABLE}
+    # G: daily cap 3 with one entry already today -> two more.
+    assert plan.entered("G") == ["AAA", "RUN"]
+    assert plan.decisions["G"]["MMM"] == "daily_entry_cap"
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +392,89 @@ def test_entry_count_unavailable_blocks_only_arms_with_a_daily_cap():
     assert plan.entered("B") == ["X"]
     for arm in "ACDEF":
         assert plan.decisions[arm]["X"] == "entry_count_unavailable"
+
+
+def test_entry_count_unavailable_on_one_candidate_blocks_every_candidate_of_capped_arms():
+    # Live took T earlier in the cycle, then could not count today's fills.
+    plan = _plan([_cand("T", sector="S1"), _skip("X", "entry_count_unavailable", sector="S2"),
+                  _skip("Y", "sector_cap", sector="S3")])
+    assert plan.entry_count_unavailable is True
+    for arm in "ACDEF":
+        assert plan.decisions[arm] == {s: "entry_count_unavailable" for s in "TXY"}
+        assert plan.skipped[arm] == {"entry_count_unavailable": 3}
+    assert plan.entered("B") == ["T", "X", "Y"]  # no daily cap: unaffected
+
+
+# ---------------------------------------------------------------------------
+# Cycle-wide blocks: arm-only entries withheld in every arm
+# ---------------------------------------------------------------------------
+
+def _arm_only_cands():
+    # T taken live; X run-up-skipped (C would take it); Y cap-skipped (B would).
+    return [_cand("T", sector="S1"),
+            _skip("X", "runup_20d_above_max", roc=0.3, sector="S2"),
+            _skip("Y", "sector_cap", sector="S3")]
+
+
+@pytest.mark.parametrize("ks,cause", [(True, "kill_switch_active"), (None, "kill_switch_unknown"),
+                                      ("false", "kill_switch_unknown"), (0, "kill_switch_unknown")])
+def test_kill_switch_active_or_unknown_withholds_every_arm_only_entry(ks, cause):
+    plan = _plan(_arm_only_cands(), kill_switch_active=ks)
+    assert plan.cycle_block == cause
+    for arm in S3.arm_ids:
+        assert plan.entered(arm) == ["T"]  # live's own entry still enters
+    assert plan.decisions["C"]["X"] == f"cycle_blocked:{cause}"
+    assert plan.decisions["B"]["Y"] == f"cycle_blocked:{cause}"
+    assert plan.skipped["B"] == {f"cycle_blocked:{cause}": 2}
+
+
+def test_kill_switch_default_is_unknown_and_blocks():
+    plan = era.plan_entry_arm_legs(S3, _arm_only_cands(), _states(), decided_at=DECIDED,
+                                   max_position_weight=MAXW)
+    assert plan.cycle_block == "kill_switch_unknown"
+    assert plan.entered("B") == ["T"] and plan.entered("C") == ["T"]
+
+
+@pytest.mark.parametrize("reason", [
+    "kill_switch", "cycle_error",
+    "risk_gate:kill_switch_halt", "risk_gate:daily_loss_limit", "risk_gate:portfolio_heat",
+    "risk_gate:max_position_size", "risk_gate:market_hours", "risk_gate:minimum_validation",
+    "risk_gate:macro_kill_switch", "risk_gate:hmm_regime", "risk_gate:stress_scenario",
+    "risk_gate:some_new_check",  # unlisted: account level (fail closed)
+])
+def test_cycle_wide_live_reasons_withhold_every_arm_only_entry(reason):
+    cands = _arm_only_cands() + [_skip("Z", reason, sector="S4")]
+    plan = _plan(cands)
+    assert plan.cycle_block == f"live:{reason}"
+    for arm in S3.arm_ids:
+        assert plan.entered(arm) == ["T"]
+        assert plan.decisions[arm]["Z"] == f"live:{reason}"
+    assert plan.decisions["C"]["X"] == f"cycle_blocked:live:{reason}"
+    assert plan.decisions["B"]["Y"] == f"cycle_blocked:live:{reason}"
+
+
+@pytest.mark.parametrize("reason", ["risk_gate:max_correlation", "risk_gate:max_order_rate",
+                                    "rejected:rejected", "order_error", "unsizable"])
+def test_per_order_live_reasons_block_only_their_own_candidate(reason):
+    plan = _plan(_arm_only_cands() + [_skip("Z", reason, sector="S4")])
+    assert plan.cycle_block is None
+    assert {"T", "X"} <= set(plan.entered("C")) and {"T", "Y"} <= set(plan.entered("B"))
+    assert all(plan.decisions[a]["Z"] == f"live:{reason}" for a in S3.arm_ids)
+
+
+def test_risk_check_lists_cover_the_risk_gate_exactly():
+    from execution.risk_gate import ALL_CHECK_NAMES
+
+    assert era.ACCOUNT_LEVEL_RISK_CHECKS | era.PER_ORDER_RISK_CHECKS == ALL_CHECK_NAMES
+    assert not (era.ACCOUNT_LEVEL_RISK_CHECKS & era.PER_ORDER_RISK_CHECKS)
+
+
+def test_cycle_block_never_touches_arm_a_reproducing_live():
+    # Live hit the kill switch after taking T: everything later is kill_switch.
+    cands = [_cand("T"), _skip("U", "kill_switch"), _skip("V", "kill_switch")]
+    plan = _plan(cands)
+    assert plan.entered("A") == ["T"]
+    assert plan.decisions["A"]["U"] == "live:kill_switch"
 
 
 def test_unknown_outcome_is_a_bad_candidate():
@@ -444,6 +639,24 @@ def test_arm_states_from_legs():
     assert set(st) == set(S3.arm_ids)
     empty = era.arm_states_from_legs(S3, pd.DataFrame(), pd.DataFrame(), session_date=et_session_date(DECIDED))
     assert all(v == era.ArmState() for v in empty.values())
+
+
+def test_arm_states_session_count_uses_the_et_date_and_ignores_old_legs():
+    from shared.market_hours import et_session_date
+
+    def leg(sym, when):
+        return {"study_id": "s3_entry_rules", "arm": "A", "symbol": sym, "status": "closed",
+                "source_entry_ts": pd.Timestamp(when)}
+
+    all_legs = pd.DataFrame(
+        [leg("EVE", datetime(2026, 11, 25, 3, 0, tzinfo=timezone.utc)),     # 11-24 22:00 ET
+         leg("AM", datetime(2026, 11, 25, 5, 0, tzinfo=timezone.utc)),      # 11-25 00:00 ET
+         leg("LATE", datetime(2026, 11, 26, 4, 30, tzinfo=timezone.utc)),   # 11-25 23:30 ET
+         leg("NEXT", datetime(2026, 11, 26, 5, 30, tzinfo=timezone.utc))]   # 11-26 00:30 ET
+        + [leg(f"OLD{i}", datetime(2026, 10, 1 + i % 28, 15, tzinfo=timezone.utc)) for i in range(200)]
+    )
+    st = era.arm_states_from_legs(S3, None, all_legs, session_date=et_session_date(DECIDED))
+    assert st["A"].entries_today == 2  # AM and LATE
 
 
 def test_varied_reasons_match_paper_entry_rules():

@@ -282,6 +282,33 @@ def test_existing_table_is_migrated_idempotently(tmp_path):
     assert df.loc["NEW", "regime_multiplier"] == pytest.approx(0.8)
 
 
+def test_migration_tolerates_a_concurrent_writer_adding_the_columns(tmp_path, monkeypatch):
+    # Check-then-ALTER race: our inspect predates another process's ALTER,
+    # so our ALTER hits "duplicate column"; a re-inspect shows it is there.
+    st = _store(tmp_path)  # table fully migrated already
+    real = st._table_columns
+    calls = []
+
+    def stale_then_real():
+        calls.append(1)
+        cols = real()
+        return (cols - {"effective_weight", "regime_multiplier"}) if len(calls) == 1 else cols
+
+    monkeypatch.setattr(st, "_table_columns", stale_then_real)
+    st._migrate_added_columns()  # no raise
+    assert len(calls) >= 2
+
+
+def test_migration_reraises_when_the_column_is_still_missing(tmp_path, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    st = _store(tmp_path)
+    real = st._table_columns
+    monkeypatch.setattr(st, "_table_columns", lambda: real() - {"effective_weight"})
+    with pytest.raises(OperationalError):
+        st._migrate_added_columns()
+
+
 def test_update_fill_never_overwrites_a_stored_horizon(tmp_path):
     st = _store(tmp_path)
     r = _rec()

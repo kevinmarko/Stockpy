@@ -46,6 +46,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, func, inspect, text, update
 from sqlalchemy import null as sqlalchemy_null
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from db_config import create_db_engine, resolve_database_url, session_scope
@@ -272,7 +273,9 @@ class EntryDecisionStore:
 
     def _migrate_added_columns(self) -> None:
         """Idempotent: ``ALTER TABLE ADD COLUMN`` each ``_ADDED_REAL_COLUMNS``
-        entry the existing table lacks (``create_all`` never adds columns)."""
+        entry the existing table lacks (``create_all`` never adds columns).
+        A concurrent writer adding the same column between our inspect and
+        our ALTER ("duplicate column") is fine once a re-inspect shows it."""
         have = self._table_columns()
         if have is None:
             return
@@ -280,12 +283,21 @@ class EntryDecisionStore:
         missing = [c for c in wanted if c not in have]
         if not missing:
             return
-        with self.engine.begin() as conn:
-            for col in missing:
-                conn.execute(text(
-                    f"ALTER TABLE {EntryDecisionRow.__tablename__} ADD COLUMN {col} {wanted[col]}"
-                ))
-        logger.info("EntryDecisionStore: added columns %s to entry_decisions.", missing)
+        added = []
+        for col in missing:
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(text(
+                        f"ALTER TABLE {EntryDecisionRow.__tablename__} ADD COLUMN {col} {wanted[col]}"
+                    ))
+                added.append(col)
+            except OperationalError as exc:
+                msg = str(getattr(exc, "orig", None) or exc).lower()
+                dup = "duplicate column" in msg or "already exists" in msg
+                if not dup or col not in (self._table_columns() or set()):
+                    raise
+        if added:
+            logger.info("EntryDecisionStore: added columns %s to entry_decisions.", added)
 
     # -- writes ---------------------------------------------------------------
     def write_cycle(self, recorder: EntryDecisionRecorder) -> int:

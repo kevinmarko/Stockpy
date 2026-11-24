@@ -212,3 +212,104 @@ def test_default_store_is_isolated_by_conftest(tmp_path):
     # conftest's _isolate_rule_shadow_db_in_tests redirects a bare store.
     url = rss.resolve_database_url()
     assert "isolated_rule_shadow" in url or "session_rule_shadow" in url
+
+
+# -- migration race (check-then-ALTER) -------------------------------------------
+
+def test_migration_tolerates_a_concurrent_writer_adding_the_column(tmp_path, monkeypatch):
+    path = _old_table_db(tmp_path)
+    RuleShadowStore(f"sqlite:///{path}").open_legs([_leg("A", sym="X")], opened_at=T0)  # adds weight
+    st = RuleShadowStore(f"sqlite:///{path}")
+    real = st._table_columns
+    calls = []
+
+    def stale_then_real():
+        calls.append(1)
+        cols = real()
+        return (cols - {"weight"}) if len(calls) == 1 else cols  # first inspect predates the ALTER
+
+    monkeypatch.setattr(st, "_table_columns", stale_then_real)
+    assert st.open_legs([_leg("B", sym="Y", weight=0.02)], opened_at=T0) == 1
+    assert len(calls) == 2  # re-inspected after the duplicate-column error
+
+
+def test_migration_reraises_when_the_column_is_still_missing(tmp_path, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    path = _old_table_db(tmp_path)
+    RuleShadowStore(f"sqlite:///{path}").open_legs([_leg("A", sym="X")], opened_at=T0)
+    st = RuleShadowStore(f"sqlite:///{path}")
+    real = st._table_columns
+    monkeypatch.setattr(st, "_table_columns", lambda: real() - {"weight"})  # never sees it
+    with pytest.raises(OperationalError):
+        st.open_legs([_leg("B", sym="Y")], opened_at=T0)
+
+
+# -- rule_study_runs ------------------------------------------------------------
+
+def test_record_study_run_is_insert_or_ignore(tmp_path):
+    st = _store(tmp_path)
+    kw = dict(session_date="2026-11-25", cycle_id="c1", ran_at=T0)
+    assert st.record_study_run("s3_entry_rules", **kw) is True
+    assert st.record_study_run("s3_entry_rules", **kw) is False
+    assert st.record_study_run("s3_entry_rules", session_date="2026-11-25", cycle_id="c2", ran_at=T0) is True
+    assert st.record_study_run("s3_entry_rules", session_date="2026-11-26", cycle_id="c3", ran_at=T0) is True
+    assert st.observed_sessions("s3_entry_rules") == {"2026-11-25", "2026-11-26"}
+    assert st.observed_sessions("s2_atr_stop") == set()
+
+
+def test_observed_sessions_counts_only_ok_rows(tmp_path):
+    st = _store(tmp_path)
+    st.record_study_run("s3_entry_rules", session_date="2026-11-25", cycle_id="c1", ran_at=T0)
+    st.record_study_run("s3_entry_rules", session_date="2026-11-26", cycle_id="c2", ran_at=T0, status="other")
+    assert st.observed_sessions("s3_entry_rules") == {"2026-11-25"}
+
+
+@pytest.mark.parametrize("bad", [dict(session_date=None), dict(session_date="2026-11"),
+                                 dict(cycle_id=""), dict(ran_at=None)])
+def test_record_study_run_refuses_an_unusable_key(tmp_path, bad):
+    st = _store(tmp_path)
+    kw = {"session_date": "2026-11-25", "cycle_id": "c1", "ran_at": T0, **bad}
+    with pytest.raises(ValueError):
+        st.record_study_run("s3_entry_rules", **kw)
+    assert st.observed_sessions("s3_entry_rules") == set()
+
+
+def test_observed_sessions_without_the_table_is_empty_and_never_creates_it(tmp_path):
+    from sqlalchemy import inspect as sa_inspect
+
+    path = _old_table_db(tmp_path)  # a legs table only, as before rule_study_runs shipped
+    ro = RuleShadowStore(f"sqlite:///{path}", readonly=True)
+    assert ro.observed_sessions("s3_entry_rules", strict=True) == set()
+    assert not sa_inspect(ro.engine).has_table(rss.RUNS_TABLE_NAME)
+    # A writer creates it idempotently next to the existing legs table.
+    RuleShadowStore(f"sqlite:///{path}").record_study_run(
+        "s3_entry_rules", session_date="2026-11-25", cycle_id="c1", ran_at=T0)
+    RuleShadowStore(f"sqlite:///{path}").record_study_run(
+        "s3_entry_rules", session_date="2026-11-25", cycle_id="c2", ran_at=T0)
+    assert ro.observed_sessions("s3_entry_rules") == {"2026-11-25"}
+    assert len(RuleShadowStore(f"sqlite:///{path}", readonly=True).read_frame()) == 1
+
+
+def test_observed_sessions_read_failure_is_empty_unless_strict(tmp_path, monkeypatch):
+    st = _store(tmp_path)
+    st.record_study_run("s3_entry_rules", session_date="2026-11-25", cycle_id="c1", ran_at=T0)
+
+    def boom(*a, **k):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(st, "Session", boom)
+    assert st.observed_sessions("s3_entry_rules") == set()
+    with pytest.raises(RuntimeError):
+        st.observed_sessions("s3_entry_rules", strict=True)
+
+
+# -- open_leg_symbols_by_study ----------------------------------------------------
+
+def test_open_leg_symbols_by_study_orders_each_study_newest_first(tmp_path):
+    st = _store(tmp_path)
+    st.open_legs([_leg("A", sym="OLD", ts=T0), _leg("A", sym="NEW", ts=T0 + timedelta(days=1)),
+                  _leg("A", sym="S3X", ts=T0 + timedelta(days=2), study_id="s3_entry_rules")],
+                 opened_at=T0)
+    out = st.open_leg_symbols_by_study(["s2_atr_stop", "s3_entry_rules", "s9_none"])
+    assert out == {"s2_atr_stop": ["NEW", "OLD"], "s3_entry_rules": ["S3X"], "s9_none": []}
