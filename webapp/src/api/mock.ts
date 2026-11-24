@@ -2274,6 +2274,10 @@ const MOCK_DANGEROUS_KEYS = new Set([
   "HMM_REGIME_GATE_MODE",
   // 2026-11-23: main_pipeline paper orders skip the HMM/macro regime vetoes.
   "PAPER_PIPELINE_SKIP_REGIME_GATES",
+  // 2026-11-24: rule-study auto-adoption (Stage 3) and its two paper-only regime keys.
+  "RULE_STUDY_AUTO_ADOPT_ENABLED",
+  "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
+  "PAPER_PIPELINE_REGIME_VETO_ENABLED",
   // 2026-11-20: opt-in calibrated HMM regime measure (regime-adaptive PR A).
   "HMM_REGIME_CALIBRATION_ENABLED",
   // 2026-11-21: opt-in order-time validation owner for main_pipeline BUYs.
@@ -4732,6 +4736,36 @@ const FEATURE_FLAGS_TUNABLE_DEFS: MockTunableDef[] = [
     step: 0.01,
     description:
       "Paper ledger only: withhold a main_pipeline BUY whose 20-day run-up (ROC_20) is above this fraction; a missing or NaN ROC_20 is withheld too. 0 = off.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
+    type: "number",
+    value: null,
+    default: null,
+    min: 0,
+    max: 1,
+    step: 0.05,
+    description:
+      "Paper ledger only, main_pipeline BUYs in size_down mode: the regime size floor. Empty = use HMM_BEAR_MIN_SIZE_MULTIPLIER (no change). Written by rule-study auto-adoption when S3 adopts arm D or E. Never applies to the advisory path or the Robinhood queue.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "PAPER_PIPELINE_REGIME_VETO_ENABLED",
+    type: "boolean",
+    value: false,
+    default: false,
+    description:
+      "Paper ledger only: withhold every main_pipeline paper BUY the regime vetoes would block (macro kill switch, HMM risk-off, no HMM reading), as S3's arm F measured. Written by rule-study auto-adoption. The advisory path and the Robinhood queue keep their own vetoes.",
+  },
+  {
+    group: "Write & Execution Gates",
+    key: "RULE_STUDY_AUTO_ADOPT_ENABLED",
+    type: "boolean",
+    value: true,
+    default: true,
+    description:
+      "When a rule study's frozen read says ADOPT, change that arm's one paper-only PAPER_PIPELINE_* setting in the runtime-flags store, audited, with a rollback. Off = decide and report only. Never touches real-money, Robinhood or queue settings.",
   },
   {
     group: "Write & Execution Gates",
