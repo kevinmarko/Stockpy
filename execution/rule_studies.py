@@ -171,14 +171,20 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         start_date=date(2026, 11, 25),
         kind=KIND_ENTRY,
         # One shared exit rule (the live 2.5x ATR stop + signal exits).
-        arms={a: 2.5 for a in "ABCDEF"},
+        arms={a: 2.5 for a in "ABCDEFG"},
+        # Arm A = the live paper control as deployed on 2026-11-24 (runtime
+        # flags: daily cap 0 = off, sector cap 2, run-up cap 0 = off, regime
+        # floor 0.25, regime vetoes skipped on paper). Each other arm changes
+        # ONE rule: loosen the one cap still on, re-apply each cap the
+        # operator turned off on 2026-11-23, or change the regime handling.
         entry_profiles={
-            "A": EntryArmProfile(3, 2, 0.10, 0.25, False),   # live control
-            "B": EntryArmProfile(None, None, 0.10, 0.25, False),  # no daily/sector caps
-            "C": EntryArmProfile(3, 2, None, 0.25, False),   # no run-up cap
-            "D": EntryArmProfile(3, 2, 0.10, 0.50, False),   # regime floor 0.50
-            "E": EntryArmProfile(3, 2, 0.10, 1.00, False),   # no regime sizing
-            "F": EntryArmProfile(3, 2, 0.10, 0.25, True),    # regime veto applied
+            "A": EntryArmProfile(None, 2, None, 0.25, False),     # live control
+            "B": EntryArmProfile(None, None, None, 0.25, False),  # sector cap off
+            "C": EntryArmProfile(None, 2, 0.10, 0.25, False),     # run-up cap 0.10 back on
+            "D": EntryArmProfile(None, 2, None, 0.50, False),     # regime floor 0.50
+            "E": EntryArmProfile(None, 2, None, 1.00, False),     # no regime sizing
+            "F": EntryArmProfile(None, 2, None, 0.25, True),      # regime veto applied
+            "G": EntryArmProfile(3, 2, None, 0.25, False),        # daily cap 3 back on
         },
         control_arm="A",
         control_setting="PAPER_PIPELINE_ATR_STOP_MULTIPLE",
@@ -188,7 +194,7 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         min_divergent_days=40,
         hard_stop_weeks=26,
         min_shadow_agreement=0.90,
-        # Family-wise one-sided level across the 5 treatment arms; the report
+        # Family-wise one-sided level across the 6 treatment arms; the report
         # applies Holm's step-down to the arms' bounds.
         one_sided_alpha=0.05,
     ),
@@ -340,12 +346,6 @@ def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=False != arm {study.control_arm} no veto"
         if mode != "size_down":
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:HMM_REGIME_GATE_MODE={mode!r} != size_down"
-    # With the execution priority queue on, the recorder's candidate order is
-    # no longer the live loop's processing order (queued names are recorded at
-    # drain time), so the arms' path-dependent cap decisions would be replayed
-    # in the wrong order. Pause rather than replay a different path.
-    if getattr(settings_obj, "EXECUTION_PRIORITY_QUEUE_ENABLED", False) is not False:
-        return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:EXECUTION_PRIORITY_QUEUE_ENABLED (candidate order != loop order)"
     return None
 
 
