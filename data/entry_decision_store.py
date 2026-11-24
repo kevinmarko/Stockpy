@@ -184,6 +184,10 @@ class EntryDecision:
     #: HMM risk-on probability the cycle sized with (None when unmeasured), so
     #: an arm can recompute max(floor, p) at its own regime floor.
     hmm_risk_on_probability: Optional[float] = None
+    #: In memory only (not a store column): the weight a rule-withheld BUY
+    #: would have been sized at (Kelly Target, else the probe), so the S3
+    #: entry arms that relax that rule can size it. None when not computable.
+    would_be_weight: Optional[float] = None
 
 
 _DECISION_FIELDS = frozenset(EntryDecision.__dataclass_fields__)

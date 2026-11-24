@@ -1140,6 +1140,23 @@ def _new_entry_decision_recorder(cycle_id: Optional[str], now: datetime) -> Opti
         return None
 
 
+def _would_be_weight(row: Any, kelly: float, probe_weight: float) -> Optional[float]:
+    """The weight a rule-withheld BUY would have been sized at: its Kelly
+    Target when positive, else the paper probe (``_probe_weight_for_row``) when
+    the probe is on and would apply; None otherwise. For the rule-study entry
+    arms (S3) only; spends nothing and never changes an order. Never raises."""
+    try:
+        if math.isfinite(kelly) and kelly > 0:
+            return float(kelly)
+        if probe_weight > 0:
+            w, why = _probe_weight_for_row(row, probe_weight)
+            if why is None and math.isfinite(w) and w > 0:
+                return float(w)
+    except Exception:  # noqa: BLE001 -- logging only
+        pass
+    return None
+
+
 def _hmm_risk_on_or_none(macro_dto: Any) -> Optional[float]:
     """The cycle's finite HMM risk-on probability in [0, 1], else None."""
     try:
@@ -2016,12 +2033,18 @@ async def _execute_broker_orders(
                     _why_cap = "entry_rules_error"
                 if _why_cap is not None:
                     entry_skips[_why_cap] = entry_skips.get(_why_cap, 0) + 1
+                    # The weight this BUY would have been sized at had no rule
+                    # withheld it (Kelly Target, else the probe), for the
+                    # rule-study entry arms only (S3). Pure: spends no probe
+                    # gross; the probe gross cap is not re-simulated (disclosed).
+                    _would_w = _would_be_weight(row, kelly, probe_weight)
                     if _why_cap.startswith("runup_20d"):
                         # rule_value: the ROC_20 the rule read (roc_20 column).
                         _rec(symbol, "skipped", _why_cap, row,
-                             rule_value=_finite_or_none(row.get("ROC_20")), threshold=max_runup_20d)
+                             rule_value=_finite_or_none(row.get("ROC_20")), threshold=max_runup_20d,
+                             would_be_weight=_would_w)
                     else:
-                        _rec(symbol, "skipped", _why_cap, row)
+                        _rec(symbol, "skipped", _why_cap, row, would_be_weight=_would_w)
                     continue
 
             # Records whether the probe sized this BUY (decision context only).

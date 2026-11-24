@@ -101,6 +101,8 @@ class RuleStudy:
     arms: Mapping[str, float]
     control_arm: str = "A"
     control_setting: str = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+    #: Exit studies' read point (entries). Entry studies read on
+    #: ``planned_days`` / ``min_divergent_days`` instead and ignore these.
     planned_entries: int = 100
     min_divergent: int = 25
     hard_stop_weeks: int = 26
@@ -114,7 +116,9 @@ class RuleStudy:
     #: Seed and draw count of the report's sign-flip cluster bootstrap.
     bootstrap_seed: int = 20261124
     bootstrap_draws: int = 10_000
-    #: One-sided level of the per-arm lower bound (Bonferroni over 2 arms).
+    #: One-sided level of the per-arm lower bound. S2: Bonferroni over its 2
+    #: treatment arms. Entry studies (S3): the family-wise level of Holm's
+    #: step-down across all treatment arms.
     one_sided_alpha: float = 0.025
     extra: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     #: ``"exit"`` (arms = ATR multiples) or ``"entry"`` (arms = the shared
@@ -336,6 +340,12 @@ def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=False != arm {study.control_arm} no veto"
         if mode != "size_down":
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:HMM_REGIME_GATE_MODE={mode!r} != size_down"
+    # With the execution priority queue on, the recorder's candidate order is
+    # no longer the live loop's processing order (queued names are recorded at
+    # drain time), so the arms' path-dependent cap decisions would be replayed
+    # in the wrong order. Pause rather than replay a different path.
+    if getattr(settings_obj, "EXECUTION_PRIORITY_QUEUE_ENABLED", False) is not False:
+        return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:EXECUTION_PRIORITY_QUEUE_ENABLED (candidate order != loop order)"
     return None
 
 

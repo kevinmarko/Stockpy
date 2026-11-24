@@ -171,3 +171,62 @@ def test_broker_step_keeps_a_stand_in_call_shape(monkeypatch):
     ctx = _ctx(dashboard_df=pd.DataFrame({"Symbol": ["AAA"], "Action Signal": ["BUY"]}))
     asyncio.run(ps.BrokerExecutionStep().run(ctx))
     assert seen.get("called") is True
+
+
+# ── would_be_weight for rule-withheld BUYs ──────────────────────────────────
+
+def test_would_be_weight_prefers_kelly_then_probe_else_none(monkeypatch):
+    row = {"Symbol": "AAA", "Regime_Multiplier": 0.5, "Meta_Label_Composite": 1.0, "GARCH_Vol": 0.3}
+    assert main_orchestrator._would_be_weight(row, 0.04, 0.02) == 0.04
+    # Zero Kelly, probe on: the probe scaled by the regime multiplier.
+    assert main_orchestrator._would_be_weight(row, 0.0, 0.02) == 0.02 * 0.5
+    # Probe off, or the probe would be withheld: unmeasured, never 0.
+    assert main_orchestrator._would_be_weight(row, 0.0, 0.0) is None
+    assert main_orchestrator._would_be_weight({**row, "GARCH_Vol": None}, 0.0, 0.02) is None
+    assert main_orchestrator._would_be_weight(row, float("nan"), 0.0) is None
+
+
+def test_runup_skipped_buy_carries_its_would_be_weight(monkeypatch):
+    from tests.test_paper_entry_rules import _filters
+
+    _flags(monkeypatch)
+    _filters(monkeypatch, runup=0.10)
+    _log_on(monkeypatch)
+    broker, _ = _stack(monkeypatch)
+    row = {**_row("RUN", "BUY", 0.05, 20.0, "Tech"), "ROC_20": 0.30}
+    out: dict = {}
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        pd.DataFrame([row]), dry_run=False, may_persist=lambda: True,
+        cycle_id="cyc-s3", entry_candidates_out=out,
+    ))
+    assert broker.submitted == []
+    (cand,) = out["candidates"]
+    assert cand["outcome"] == "skipped" and cand["reason"].startswith("runup_20d")
+    assert cand["effective_weight"] is None           # nothing was sized live
+    assert cand["would_be_weight"] == 0.05            # what it would have been sized at
+
+
+def test_would_be_weight_is_not_a_store_column():
+    from data.entry_decision_store import FRAME_COLUMNS
+
+    assert "would_be_weight" not in FRAME_COLUMNS
+
+
+# ── S3 pauses while the priority queue reorders candidates ──────────────────
+
+def test_entry_study_pauses_with_the_priority_queue_on():
+    from execution import rule_studies as rs
+
+    s3 = rs.get_study("s3_entry_rules")
+    live = dict(
+        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3,
+        PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2, PAPER_PIPELINE_MAX_RUNUP_20D=0.10,
+        HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25, PAPER_PIPELINE_SKIP_REGIME_GATES=True,
+        HMM_REGIME_GATE_MODE="size_down",
+    )
+    assert rs.pause_reason(s3, SimpleNamespace(**live, EXECUTION_PRIORITY_QUEUE_ENABLED=False)) is None
+    why = rs.pause_reason(s3, SimpleNamespace(**live, EXECUTION_PRIORITY_QUEUE_ENABLED=True))
+    assert why is not None and "EXECUTION_PRIORITY_QUEUE_ENABLED" in why
+    # The exit study does not depend on candidate order.
+    assert rs.pause_reason(rs.get_study("s2_atr_stop"),
+                           SimpleNamespace(**live, EXECUTION_PRIORITY_QUEUE_ENABLED=True)) is None

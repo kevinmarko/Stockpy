@@ -184,7 +184,13 @@ def candidate_weight(cand: Mapping[str, Any]) -> Optional[float]:
     w = _positive_finite(cand.get("effective_weight"))
     if w is not None:
         return w
-    return _positive_finite(cand.get("kelly_target"))
+    w = _positive_finite(cand.get("kelly_target"))
+    if w is not None:
+        return w
+    # A BUY withheld before sizing (run-up / caps) carries the weight it would
+    # have been sized at: its Kelly Target, else the paper probe
+    # (main_orchestrator._would_be_weight; the probe gross cap is not re-simulated).
+    return _positive_finite(cand.get("would_be_weight"))
 
 
 def arm_weight(
