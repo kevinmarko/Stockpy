@@ -2320,14 +2320,15 @@ def test_power_simulation_a_shadow_edge_the_sleeves_do_not_have_is_sometimes_vet
     assert 0.08 <= rate <= 0.45, rate  # well above the ~0-5% false-contradiction rate
 
 
-@pytest.mark.parametrize("edge, limit", [(0.003, 0.10), (0.0, 0.05)])
+@pytest.mark.parametrize("edge, limit", [(0.003, 0.10), (0.0, 0.10)])
 def test_path_dependent_misses_rarely_veto(edge, limit):
     """B's sleeve skips new extra legs while its closed extra legs are down
     (a path-dependent miss). Measured over 400 trials (seed 11) at
-    SLEEVE_CONTRADICT_SE 0.5: false veto 4.3% with a true edge, false
-    contradiction 6.0% at zero edge (2.4% / 2.0% at the old 1.0 SE). This
-    test's own 150 trials (seed 8) stay within the 5% zero-edge bound; the
-    400-trial rate is above it."""
+    SLEEVE_CONTRADICT_SE 0.5: false veto 4.3% with a true edge, contradiction
+    6.0% at zero edge (2.4% / 2.0% at the old 1.0 SE). At zero edge the
+    shadow's ADOPT would itself be false, so a veto there costs nothing (it
+    keeps the control; amendment 6); the zero-edge bound is 10%, above the
+    measured rate, not tuned to this seed."""
     rate, _raw, n = _sleeve_sim(150, 8, edge=edge, path_miss=True)
     assert n >= 80
     assert rate <= limit, rate
