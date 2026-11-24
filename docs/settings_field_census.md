@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `472113e2c8d34871c63dc5a8aae2ea8532b13828`
+- Measured at commit: `77433958504fc0bb1031a1fed83045a61f5d05b4`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -246,13 +246,13 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 888 | 277 |
-| (b) `getattr(settings, "KEY", default)` | 412 | 228 |
-| (c) `getattr(settings, <var>)` (dynamic) | 24 sites | n/a — key not statically known |
+| (b) `getattr(settings, "KEY", default)` | 417 | 229 |
+| (c) `getattr(settings, <var>)` (dynamic) | 25 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
-Fields reached by at least one form: **439** of 450.
+Fields reached by at least one form: **440** of 450.
 
-### Fields with NO statically-attributable read — **11**
+### Fields with NO statically-attributable read — **10**
 
 **These are not necessarily dead.** A field whose name is passed as a *string literal* to a
 factory that then does a dynamic `getattr` is read at runtime while being invisible to every
@@ -266,14 +266,13 @@ referenced by name somewhere and is probably read dynamically.
 | `EDGAR_FULLTEXT_CHUNK_TOKENS` | `api/pilots_api.py:5193` | likely read dynamically |
 | `EDGAR_FULLTEXT_FORMS` | `api/pilots_api.py:5192` | likely read dynamically |
 | `FMP_ECON_INDICATORS` | `api/pilots_api.py:5313` | likely read dynamically |
-| `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER` | `settings_keysets.py:463` | likely read dynamically |
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
 | `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10541` | likely read dynamically |
 | `RULE_STUDY_AUTO_ADOPT_ENABLED` | `settings_keysets.py:468` | likely read dynamically |
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1648`, `pilots/feature_flags.py:49` | likely read dynamically |
 
-### Fields reachable ONLY via form (b) or (d), never via (a) — **162**
+### Fields reachable ONLY via form (b) or (d), never via (a) — **163**
 
 These are exactly the keys an attribute-only static analysis would miss entirely.
 
@@ -379,9 +378,9 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `GEMINI_LIVE_CHAT_MODEL` | b | 1 | 0 |
 | `GEMINI_LIVE_VOICE_NAME` | b | 1 | 0 |
 | `GRAVITY_AI_RUNNER_ENABLED` | b | 4 | 0 |
-| `HMM_BEAR_MIN_SIZE_MULTIPLIER` | b | 3 | 0 |
+| `HMM_BEAR_MIN_SIZE_MULTIPLIER` | b | 5 | 0 |
 | `HMM_INFLATION_FEATURE_ENABLED` | b | 3 | 0 |
-| `HMM_REGIME_GATE_MODE` | b | 7 | 0 |
+| `HMM_REGIME_GATE_MODE` | b | 8 | 0 |
 | `JULES_APPROVAL_TTL_SECONDS` | b | 1 | 0 |
 | `JULES_DISPATCH_COOLDOWN_SECONDS` | b | 1 | 0 |
 | `KILLSWITCH_SAHM_THRESHOLD_AGREED` | b | 1 | 0 |
@@ -418,6 +417,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` | b | 2 | 0 |
 | `PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY` | b | 1 | 0 |
 | `PAPER_PIPELINE_PROBE_WEIGHT` | b | 2 | 0 |
+| `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER` | b | 1 | 0 |
 | `PAPER_PIPELINE_SKIP_REGIME_GATES` | b | 3 | 0 |
 | `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` | b | 3 | 0 |
 | `PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES` | b | 1 | 0 |
@@ -442,7 +442,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED` | b | 2 | 0 |
 | `VALIDATION_HARNESS_OOS_GATE_ENABLED` | b | 1 | 0 |
 
-### Dynamic `getattr` sites (form c) — **24**
+### Dynamic `getattr` sites (form c) — **25**
 
 The key is not a literal, so no static analysis can attribute these to a field name.
 
@@ -461,8 +461,9 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `data/robinhood_portfolio.py:85` | `getattr(_settings, name, None)` |
 | `execution/agentic_preflight.py:1194` | `getattr(settings, name)` |
 | `execution/rule_shadow.py:351` | `getattr(live, name, None)` |
-| `execution/rule_studies.py:323` | `getattr(settings_obj, study.control_setting, None)` |
-| `execution/rule_studies.py:364` | `getattr(settings_obj, field_name)` |
+| `execution/rule_studies.py:107` | `getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)` |
+| `execution/rule_studies.py:345` | `getattr(settings_obj, study.control_setting, None)` |
+| `execution/rule_studies.py:393` | `getattr(settings_obj, field_name)` |
 | `execution/validation_owner.py:235` | `getattr(settings_obj, setting, None)` |
 | `execution/validation_owner.py:260` | `getattr(settings_obj, setting, None)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |

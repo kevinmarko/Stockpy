@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "472113e2c8d34871c63dc5a8aae2ea8532b13828",
+    "git_commit": "77433958504fc0bb1031a1fed83045a61f5d05b4",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3464,20 +3464,21 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 412,
-      "distinct_fields": 228,
+      "total_reads": 417,
+      "distinct_fields": 229,
       "counts": {
         "FMP_API_KEY": 15,
         "ADVISORY_ONLY": 9,
         "GEMINI_API_KEY": 9,
+        "HMM_REGIME_GATE_MODE": 8,
         "FMP_NEWS_ENABLED": 7,
-        "HMM_REGIME_GATE_MODE": 7,
         "LLM_COMMENTARY_TIMEOUT_SECONDS": 7,
         "OPENAI_API_KEY": 7,
         "FMP_BARS_ADJUSTMENT": 6,
         "PIPELINE_STEP_TIMEOUT_SECONDS": 6,
         "FMP_MAX_SECONDS_PER_CYCLE": 5,
         "FORECAST_NAIVE_GATE_ENABLED": 5,
+        "HMM_BEAR_MIN_SIZE_MULTIPLIER": 5,
         "LLM_COMMENTARY_ENABLED": 5,
         "OPAL_RESEARCH_ENABLED": 5,
         "PROMPT_REGISTRY_ENABLED": 5,
@@ -3501,8 +3502,8 @@
         "FORWARD_TEST_ENABLED": 3,
         "GOOGLE_TRENDS_ENABLED": 3,
         "HISTORICAL_STORE_ENABLED": 3,
-        "HMM_BEAR_MIN_SIZE_MULTIPLIER": 3,
         "HMM_INFLATION_FEATURE_ENABLED": 3,
+        "MAX_POSITION_WEIGHT": 3,
         "MCP_DATABASE_URL_RO": 3,
         "PAPER_PIPELINE_SKIP_REGIME_GATES": 3,
         "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": 3,
@@ -3524,7 +3525,6 @@
         "HMM_RISK_OFF_BLOCK_THRESHOLD": 2,
         "LGBM_RANKER_NATIVE_MULTIINDEX_CV_ENABLED": 2,
         "LOCAL_LLM_MODEL": 2,
-        "MAX_POSITION_WEIGHT": 2,
         "META_LABELING_BACKFILL_BRIDGE_ENABLED": 2,
         "META_LABELING_BACKFILL_ELIGIBLE_SIGNALS": 2,
         "META_LABEL_MIN_CONFIDENCE": 2,
@@ -3668,6 +3668,7 @@
         "ORCHESTRATOR_API_PORT": 1,
         "PAPER_OPTION_MARK_CACHE_SECONDS": 1,
         "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY": 1,
+        "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": 1,
         "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES": 1,
         "PAPER_TRADING": 1,
         "PAPER_TRADING_START_DATE": 1,
@@ -3698,7 +3699,7 @@
       }
     },
     "form_c_getattr_dynamic": {
-      "total_sites": 24,
+      "total_sites": 25,
       "sites": [
         {
           "file": "Gravity AI Review Suite.py",
@@ -3767,12 +3768,17 @@
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 323,
+          "line": 107,
+          "expr": "getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)"
+        },
+        {
+          "file": "execution/rule_studies.py",
+          "line": 345,
           "expr": "getattr(settings_obj, study.control_setting, None)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 364,
+          "line": 393,
           "expr": "getattr(settings_obj, field_name)"
         },
         {
@@ -3833,7 +3839,7 @@
         "os.environ.get()": 2
       }
     },
-    "fields_reached_by_any_form": 439,
+    "fields_reached_by_any_form": 440,
     "fields_only_via_b_or_d": [
       "ADVISORY_MACRO_SCORE_PENALTY",
       "ADVISORY_MAX_CONCURRENCY",
@@ -3974,6 +3980,7 @@
       "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
       "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",
       "PAPER_PIPELINE_PROBE_WEIGHT",
+      "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
       "PAPER_PIPELINE_SKIP_REGIME_GATES",
       "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
       "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
@@ -3998,7 +4005,7 @@
       "VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED",
       "VALIDATION_HARNESS_OOS_GATE_ENABLED"
     ],
-    "fields_only_via_b_or_d_count": 162,
+    "fields_only_via_b_or_d_count": 163,
     "fields_only_via_b": [
       "ADVISORY_MACRO_SCORE_PENALTY",
       "ADVISORY_MAX_CONCURRENCY",
@@ -4137,6 +4144,7 @@
       "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR",
       "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",
       "PAPER_PIPELINE_PROBE_WEIGHT",
+      "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
       "PAPER_PIPELINE_SKIP_REGIME_GATES",
       "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
       "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
@@ -4171,14 +4179,13 @@
       "EDGAR_FULLTEXT_CHUNK_TOKENS",
       "EDGAR_FULLTEXT_FORMS",
       "FMP_ECON_INDICATORS",
-      "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
       "PROMPT_MAX_CHARS",
       "PROMPT_REGISTRY_REFRESH_SECONDS",
       "RULE_STUDY_AUTO_ADOPT_ENABLED",
       "SENTIMENT_PIT_MIN_MONTHS",
       "UNIVERSE_SYNC_ENABLED"
     ],
-    "fields_no_static_read_count": 11,
+    "fields_no_static_read_count": 10,
     "fields_no_static_read_detail": [
       {
         "field": "BROKER_BACKEND",
@@ -4217,14 +4224,6 @@
         "field": "FMP_ECON_INDICATORS",
         "name_literal_sites": [
           "api/pilots_api.py:5313"
-        ],
-        "name_literal_site_count": 1,
-        "likely_dynamic_read": true
-      },
-      {
-        "field": "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
-        "name_literal_sites": [
-          "settings_keysets.py:463"
         ],
         "name_literal_site_count": 1,
         "likely_dynamic_read": true

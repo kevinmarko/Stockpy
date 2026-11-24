@@ -1170,6 +1170,89 @@ def _hmm_risk_on_or_none(macro_dto: Any) -> Optional[float]:
     return p if math.isfinite(p) and 0.0 <= p <= 1.0 else None
 
 
+_REGIME_FLOOR_TOL = 1e-9
+
+
+def _paper_regime_floor_rows(records: List[Dict[str, Any]], macro_dto: Any) -> List[Dict[str, Any]]:
+    """main_pipeline's paper BUY rows re-sized to the paper-only regime floor
+    (``PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER``, Stage 3 of the rule-study
+    loop). Unset (the default) returns ``records`` unchanged (same objects).
+
+    The dashboard's ``Regime_Multiplier`` is ``max(HMM_BEAR_MIN_SIZE_MULTIPLIER,
+    p)`` in ``size_down`` mode, and the row's Kelly Target already carries it.
+    With a different paper floor, each BUY row gets a copy whose multiplier is
+    ``max(paper_floor, p)`` and whose Kelly Target (and
+    ``Kelly_Target_Post_Regime``) is scaled by the ratio, clamped to
+    ``MAX_POSITION_WEIGHT`` (the same rescale as the S3 simulator,
+    ``entry_rule_arms.arm_weight``; the portfolio gross cap is not re-run). p
+    is the cycle's HMM risk-on probability; above the shared floor the row's
+    multiplier IS p. A row whose new multiplier cannot be known (no p while
+    the paper floor is below the shared one) gets multiplier 0 and Kelly 0:
+    the BUY is withheld (``regime_multiplier_not_positive``), never guessed.
+    Only ``size_down`` mode; block mode keeps the rows. Paper path only: the
+    advisory path and the Robinhood queue never see these rows.
+    """
+    try:
+        raw = getattr(settings, "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", None)
+        if raw is None or getattr(settings, "HMM_REGIME_GATE_MODE", "block") != "size_down":
+            return records
+        paper_floor = float(raw)
+        shared = float(getattr(settings, "HMM_BEAR_MIN_SIZE_MULTIPLIER", float("nan")))
+    except (TypeError, ValueError):
+        return [_withhold_regime(r) if "BUY" in str(r.get("Action Signal", "")).upper() else r
+                for r in records]
+    if not (math.isfinite(paper_floor) and math.isfinite(shared)):
+        return [_withhold_regime(r) if "BUY" in str(r.get("Action Signal", "")).upper() else r
+                for r in records]
+    if abs(paper_floor - shared) <= _REGIME_FLOOR_TOL:
+        return records
+    p = _hmm_risk_on_or_none(macro_dto)
+    max_w = float(getattr(settings, "MAX_POSITION_WEIGHT", 1.0) or 1.0)
+    out: List[Dict[str, Any]] = []
+    for r in records:
+        if "BUY" not in str(r.get("Action Signal", "")).upper():
+            out.append(r)
+            continue
+        try:
+            old = float(r.get("Regime_Multiplier"))
+        except (TypeError, ValueError):
+            old = float("nan")
+        if not (math.isfinite(old) and old > 0):
+            out.append(r)  # already withheld by the probe / Kelly rules (fail closed)
+            continue
+        if p is not None:
+            new = max(paper_floor, p)
+        elif old > shared + _REGIME_FLOOR_TOL:
+            new = max(paper_floor, old)  # above the shared floor the multiplier is p
+        elif paper_floor >= shared:
+            new = paper_floor  # p <= shared floor <= paper floor
+        else:
+            out.append(_withhold_regime(r))
+            continue
+        new = min(1.0, new)
+        ratio = new / old
+        row = dict(r)
+        row["Regime_Multiplier"] = new
+        for key in ("Kelly Target", "Kelly_Target_Post_Regime"):
+            try:
+                k = float(row.get(key))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(k) and k > 0:
+                row[key] = min(k * ratio, max_w)
+        out.append(row)
+    return out
+
+
+def _withhold_regime(r: Dict[str, Any]) -> Dict[str, Any]:
+    row = dict(r)
+    row["Regime_Multiplier"] = 0.0
+    row["Kelly Target"] = 0.0
+    if "Kelly_Target_Post_Regime" in row:
+        row["Kelly_Target_Post_Regime"] = 0.0
+    return row
+
+
 def _regime_veto_verdict(row: Optional[Dict[str, Any]], macro_dto: Any) -> Optional[str]:
     """Would the regime vetoes have blocked this BUY candidate? For the
     entry-decision log only (rule-study S3 arm F); never changes an order.
@@ -1782,7 +1865,8 @@ async def _execute_broker_orders(
                 probe_gross_left = max(0.0, gross_cap - existing / equity_now)
 
         now = datetime.now(timezone.utc)
-        records = final_df.to_dict("records")
+        # Paper-only regime floor (None = unchanged): re-sizes BUY rows only.
+        records = _paper_regime_floor_rows(final_df.to_dict("records"), macro_dto)
         # Dry runs place nothing, so they log nothing: a "taken" row must mean
         # an order the paper broker actually accepted.
         decision_recorder = None if dry_run else _new_entry_decision_recorder(cycle_id, now)
