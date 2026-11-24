@@ -6,13 +6,21 @@
  * (guarding the server's incomplete_weights rule), and after success the screen
  * shows the "restart to apply" notice without reverting the form; env_drift
  * surfaces a pending-write notice.
+ *
+ * Module names appear twice on this screen: once on each module card and once
+ * in the embedded read-only DynamicWeightsPanel, which fetches its own data.
+ * Every module-name lookup is therefore scoped to the card's testid. The panel's
+ * fetch is stubbed to resolve immediately with the same module names, so an
+ * unscoped query fails every run instead of only when the machine is slow
+ * enough for the mock client's 260ms delay to elapse mid-test.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StrategyMatrix } from "./StrategyMatrix";
 import { api } from "../api/client";
+import { mockDynamicWeights } from "../api/mock";
 import type { MetaLabelDistribution, StrategyMatrix as StrategyMatrixT } from "../api/types";
 
 function allUnityMetaLabel(): MetaLabelDistribution {
@@ -56,6 +64,15 @@ function baseMatrix(overrides: Partial<StrategyMatrixT> = {}): StrategyMatrixT {
   };
 }
 
+/** The module's card on the matrix (not its row in the Dynamic weights panel). */
+function moduleCard(name: string): HTMLElement {
+  return screen.getByTestId(`strategy-module-${name}`);
+}
+
+function findModuleCard(name: string): Promise<HTMLElement> {
+  return screen.findByTestId(`strategy-module-${name}`);
+}
+
 function renderScreen() {
   return render(
     <MemoryRouter>
@@ -65,14 +82,17 @@ function renderScreen() {
 }
 
 describe("StrategyMatrix screen", () => {
+  beforeEach(() => {
+    vi.spyOn(api, "getDynamicWeights").mockResolvedValue(mockDynamicWeights());
+  });
   afterEach(() => vi.restoreAllMocks());
 
   it("renders module rows from the matrix", async () => {
     vi.spyOn(api, "getStrategyMatrix").mockResolvedValue(baseMatrix());
     renderScreen();
     expect(await screen.findByRole("heading", { name: "Signal modules" })).toBeInTheDocument();
-    expect(await screen.findByText("macro_regime")).toBeInTheDocument();
-    expect(await screen.findByText("regime_multiplier")).toBeInTheDocument();
+    expect(within(await findModuleCard("macro_regime")).getByText("macro_regime")).toBeInTheDocument();
+    expect(within(await findModuleCard("regime_multiplier")).getByText("regime_multiplier")).toBeInTheDocument();
   });
 
   it("read-only (writable false) hides Save and shows the disabled note", async () => {
@@ -87,9 +107,9 @@ describe("StrategyMatrix screen", () => {
   it("pins regime_multiplier's weight input as disabled with an explanatory hint", async () => {
     vi.spyOn(api, "getStrategyMatrix").mockResolvedValue(baseMatrix());
     renderScreen();
-    await screen.findByText("regime_multiplier");
+    await findModuleCard("regime_multiplier");
     // The row's weight input is disabled.
-    const row = screen.getByText("regime_multiplier").closest("section")!;
+    const row = moduleCard("regime_multiplier");
     const input = within(row).getByLabelText("Weight") as HTMLInputElement;
     expect(input).toBeDisabled();
     expect(within(row).getByText(/Pinned to 0/)).toBeInTheDocument();
@@ -115,7 +135,7 @@ describe("StrategyMatrix screen", () => {
       note: "Written to .env.",
     });
     renderScreen();
-    await screen.findByText("macro_regime");
+    await findModuleCard("macro_regime");
     // Edit macro_regime weight 45 -> 50. userEvent.clear() + userEvent.type()
     // on this type="number" input was confirmed (via direct instrumentation)
     // to be genuinely non-deterministic: clear() does not always empty the
@@ -126,7 +146,7 @@ describe("StrategyMatrix screen", () => {
     // inputs, not a component bug. fireEvent.change sets the value directly
     // and deterministically, matching how the component's own onChange
     // handler consumes it (e.target.value).
-    const row = screen.getByText("macro_regime").closest("section")!;
+    const row = moduleCard("macro_regime");
     const input = within(row).getByLabelText("Weight") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "50" } });
     expect(input.value).toBe("50");
@@ -148,7 +168,7 @@ describe("StrategyMatrix screen", () => {
     // operator sees, not the identity of a DOM node captured before the
     // post-save refetch (the next test pins that the card stays mounted).
     expect(await screen.findByTestId("saved-notice")).toBeInTheDocument();
-    const rowAfter = screen.getByText("macro_regime").closest("section")!;
+    const rowAfter = moduleCard("macro_regime");
     expect((within(rowAfter).getByLabelText("Weight") as HTMLInputElement).value).toBe("50");
   });
 
@@ -177,8 +197,8 @@ describe("StrategyMatrix screen", () => {
       note: "Written to .env.",
     });
     renderScreen();
-    await screen.findByText("macro_regime");
-    const row = screen.getByText("macro_regime").closest("section")!;
+    await findModuleCard("macro_regime");
+    const row = moduleCard("macro_regime");
     fireEvent.change(within(row).getByLabelText("Weight"), { target: { value: "50" } });
     const saveButton = screen.getByRole("button", { name: /Save changes/ });
     await waitFor(() => expect(saveButton).not.toBeDisabled());
@@ -211,8 +231,8 @@ describe("StrategyMatrix screen", () => {
       note: "Written to .env.",
     });
     renderScreen();
-    await screen.findByText("macro_regime");
-    const row = screen.getByText("macro_regime").closest("section")!;
+    await findModuleCard("macro_regime");
+    const row = moduleCard("macro_regime");
     fireEvent.change(within(row).getByLabelText("Weight"), { target: { value: "50" } });
     const saveButton = screen.getByRole("button", { name: /Save changes/ });
     await waitFor(() => expect(saveButton).not.toBeDisabled());
@@ -222,7 +242,7 @@ describe("StrategyMatrix screen", () => {
     expect(await screen.findByTestId("saved-notice")).toBeInTheDocument();
     // Saved values are the baseline: Save is disabled, the edit is kept.
     expect(screen.getByRole("button", { name: /Save changes/ })).toBeDisabled();
-    const rowAfter = screen.getByText("macro_regime").closest("section")!;
+    const rowAfter = moduleCard("macro_regime");
     expect((within(rowAfter).getByLabelText("Weight") as HTMLInputElement).value).toBe("50");
     // A further edit is diffed against the SAVED value (50), not the running 45.
     fireEvent.change(within(rowAfter).getByLabelText("Weight"), { target: { value: "55" } });
@@ -237,8 +257,8 @@ describe("StrategyMatrix screen", () => {
     const getSpy = vi.spyOn(api, "getStrategyMatrix").mockResolvedValue(baseMatrix());
     vi.spyOn(api, "setStrategyModules").mockRejectedValue(new Error("incomplete_weights: every module needs a weight"));
     renderScreen();
-    await screen.findByText("macro_regime");
-    const row = screen.getByText("macro_regime").closest("section")!;
+    await findModuleCard("macro_regime");
+    const row = moduleCard("macro_regime");
     fireEvent.change(within(row).getByLabelText("Weight"), { target: { value: "50" } });
     const saveButton = screen.getByRole("button", { name: /Save changes/ });
     await waitFor(() => expect(saveButton).not.toBeDisabled());
@@ -257,8 +277,8 @@ describe("StrategyMatrix screen", () => {
   it("an out-of-bounds weight marks the input invalid and disables Save", async () => {
     vi.spyOn(api, "getStrategyMatrix").mockResolvedValue(baseMatrix());
     renderScreen();
-    await screen.findByText("macro_regime");
-    const row = screen.getByText("macro_regime").closest("section")!;
+    await findModuleCard("macro_regime");
+    const row = moduleCard("macro_regime");
     const input = within(row).getByLabelText("Weight") as HTMLInputElement;
     await userEvent.clear(input);
     await userEvent.type(input, "150");
@@ -270,8 +290,8 @@ describe("StrategyMatrix screen", () => {
     it("renders each module's version-hash fingerprint and a relative last-modified time", async () => {
       vi.spyOn(api, "getStrategyMatrix").mockResolvedValue(baseMatrix());
       renderScreen();
-      await screen.findByText("macro_regime");
-      const row = screen.getByText("macro_regime").closest("section")!;
+      await findModuleCard("macro_regime");
+      const row = moduleCard("macro_regime");
       expect(within(row).getByText(/va1b2c3d4e5f6/)).toBeInTheDocument();
       expect(within(row).getByText(/modified/)).toBeInTheDocument();
     });
@@ -297,8 +317,8 @@ describe("StrategyMatrix screen", () => {
         }),
       );
       renderScreen();
-      await screen.findByText("orphan_module");
-      const row = screen.getByText("orphan_module").closest("section")!;
+      await findModuleCard("orphan_module");
+      const row = moduleCard("orphan_module");
       expect(within(row).getByText("no file on disk")).toBeInTheDocument();
     });
   });

@@ -496,6 +496,7 @@ function ModuleCard({
   return (
     <section
       className="card card-pad"
+      data-testid={`strategy-module-${m.name}`}
       style={{ display: "flex", flexDirection: "column", height: "100%", opacity: enabled ? 1 : 0.6 }}
     >
       <div className="drag-handle" style={{ borderBottom: `1px solid ${theme.border}`, paddingBottom: "var(--s-2)", marginBottom: "var(--s-2)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "var(--s-2)" }}>
