@@ -63,6 +63,8 @@ __all__ = ["compute_paper_outcomes", "MIN_N", "MODULE_SLEEVE_PREFIX", "CONTROL_S
 #: Minimum sample sizes. Below these the metric is None with a reason.
 MIN_N: Dict[str, int] = {"stats": 5, "sharpe": 10, "ic": 10}
 
+from execution.rule_arm_ids import RULE_ARM_PREFIX  # noqa: E402  (stdlib-only leaf)
+
 PIPELINE_STRATEGY_ID = "main_pipeline"
 MODULE_SLEEVE_PREFIX = "module/"
 CONTROL_STRATEGY_ID = "module/control_random"
@@ -104,12 +106,14 @@ def _iso(dt: Optional[datetime]) -> Optional[str]:
 
 
 def family_of(strategy_id: Optional[str]) -> str:
-    """main_pipeline | module_sleeve | forward_test | manual | other."""
+    """main_pipeline | module_sleeve | rule_arm | forward_test | manual | other."""
     sid = (strategy_id or "").strip()
     if sid == PIPELINE_STRATEGY_ID:
         return "main_pipeline"
     if sid.startswith(MODULE_SLEEVE_PREFIX):
         return "module_sleeve"
+    if sid.startswith(RULE_ARM_PREFIX):
+        return "rule_arm"
     if sid.lower() in _MANUAL_IDS:
         return "manual"
     try:

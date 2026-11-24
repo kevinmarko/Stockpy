@@ -28,18 +28,34 @@ returns. `scripts/entry_decision_report.py` reads it.
 - Caveat: forward N-day returns ignore the ATR stop and every exit rule. They
   measure the signal quality of the skipped set, not a full trade.
 
-**(b) Rule arms (a later PR).** A rule arm is a copy of main_pipeline with one
-rule changed. Strategy ids are `rulearm/<study>/<arm>`. Arms are isolated from
-the feature-freeze count and from Kelly sizing.
+**(b) The rule-study shadow ledger.** Table `rule_shadow_legs`, written by
+`execution/rule_shadow.py` (`RuleShadowStep`, right after
+`BrokerExecutionStep`). Studies are registered in `execution/rule_studies.py`.
+For every new main_pipeline paper entry, the ledger opens one virtual leg per
+study arm, anchored on main_pipeline's own entry price. Each regular-hours
+cycle evaluates every arm on the same dashboard row and price, and the arms
+differ in one exit rule only. `scripts/rule_study_report.py` reads it.
 
-- Use arms for exit and sizing rules, which the log cannot answer.
+- Best for exit rules (the ATR stop multiple, and later exit-signal variants),
+  which the log cannot answer. It costs no capital, never touches the paper
+  account, the feature freeze or Kelly, and pairs arms exactly per entry.
+- Caveat: it does not model an arm changing *which* entries happen (capital
+  freed by an earlier exit, re-entry cooldowns). Those need paper-capital
+  arms.
+
+**(c) Paper-capital rule arms (not used yet).** A copy of main_pipeline with
+one rule changed, trading in the paper account under strategy id
+`rulearm/<study>/<arm>`, tagged with `experiment_arm`. The ids and the
+isolation from the freeze and Kelly exist (`execution/rule_arm_ids.py`), but
+no arm runner does yet. Use it only for entry or sizing rules where the
+shadow ledger cannot answer and an arm's book genuinely differs.
 
 ## Template: fill every field before data is read
 
 Each study file must state:
 
 1. **Question.** One sentence.
-2. **Evidence source.** Log or arms.
+2. **Evidence source.** Log, shadow ledger or arms.
 3. **Arms or compared groups.** Name the one rule that differs.
 4. **Primary metric.** One metric only.
 5. **Unit of analysis and correlation.**
@@ -52,7 +68,10 @@ Each study file must state:
    - Log studies also state a missing-outcome limit (S1: at most 10%
      `no_bars` per group). Skipped names drop out of the universe more
      often, so missing outcomes are not random.
-   - Arm studies: the per-day paired P&L difference between arms.
+   - Shadow-ledger studies: the per-entry paired return difference between
+     arms, clustered by entry week (most pairs are exactly 0, so use a
+     sign-flip/wild-cluster bootstrap, not a normal test).
+   - Paper-capital arm studies: the per-day paired P&L difference between arms.
 6. **Minimum n, with the power math.** Show the calculation.
 7. **One fixed-horizon read at the planned n.** Sequential methods only pay
    off at around 400 per arm, far above our counts, so we do not use them.
@@ -74,7 +93,8 @@ Each study file must state:
   change the decision.
 - A study file is append-only after registration. Corrections are added as
   dated notes. Never edit silently.
-- At most 2 arm studies run at the same time.
+- At most 2 shadow-ledger or arm studies run at the same time
+  (`execution/rule_studies.py::MAX_ACTIVE_STUDIES`).
 - Changing a setting is always the operator's call. A study only gives a
   recommendation.
 
@@ -83,4 +103,4 @@ Each study file must state:
 | Study | Rule | Source | Status | File |
 |-------|------|--------|--------|------|
 | S1 | 20-day run-up cap (`PAPER_PIPELINE_MAX_RUNUP_20D`) | log | registered 2026-11-23 | [s1_runup_cap.md](s1_runup_cap.md) |
-| S2 | ATR stop multiple | arms | planned, arms PR | not yet written |
+| S2 | ATR stop multiple (`PAPER_PIPELINE_ATR_STOP_MULTIPLE`) | shadow ledger | registered 2026-11-23 | [s2_atr_stop.md](s2_atr_stop.md) |

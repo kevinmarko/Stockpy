@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 356,
+    "live_safe": 358,
     "no_op": 2,
     "restart_required": 77,
-    "total": 435
+    "total": 437
   },
   "dynamic_sites": [
     {
@@ -103,6 +103,13 @@
       "rules": []
     },
     {
+      "expr": "getattr(settings_obj, study.control_setting, None)",
+      "file": "execution/rule_studies.py",
+      "line": 155,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
       "line": 235,
@@ -166,7 +173,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 422,
+  "files_scanned": 427,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -470,6 +477,8 @@
     "ROBINHOOD_SCHEDULED_LOGIN_CUTOFF_ET",
     "ROBINHOOD_SCHEDULED_LOGIN_ENABLED",
     "ROBINHOOD_SCHEDULED_LOGIN_TIME_ET",
+    "RULE_STUDIES_ENABLED",
+    "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
     "RUNTIME_FLAGS_REFRESH_ENABLED",
     "RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS",
     "SECTOR_HEAT_ENABLED",
@@ -532,15 +541,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 981,
+    "attr": 988,
     "factory_param": 4,
-    "getattr_const": 384,
+    "getattr_const": 388,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 277,
     "factory_param": 4,
-    "getattr_const": 217,
+    "getattr_const": 219,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -718,6 +727,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/paper_account_store.py:396",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_shadow_store.py:135",
         "via": []
       },
       {
@@ -909,6 +927,24 @@
           "cross_module_init_helper"
         ],
         "site": "data/paper_account_store.py:409",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_shadow_store.py:141",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_shadow_store.py:143",
         "via": []
       },
       {
@@ -1190,6 +1226,24 @@
           "cross_module_init_helper"
         ],
         "site": "data/paper_account_store.py:409",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_shadow_store.py:141",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_shadow_store.py:143",
         "via": []
       },
       {
@@ -2124,6 +2178,15 @@
         "rules": [
           "cross_module_init_helper"
         ],
+        "site": "data/rule_shadow_store.py:141",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
         "site": "data/sector_correlation_store.py:68",
         "via": []
       },
@@ -2711,7 +2774,7 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 99,
+    "cross_module_init_helper": 105,
     "dynamic_name_literal_unattributable": 7,
     "indirect_init_helper_d1": 7,
     "init_body": 8,

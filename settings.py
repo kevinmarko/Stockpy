@@ -385,6 +385,29 @@ class Settings(BaseSettings):
             "each cycle, so they get the account's cash first."
         ),
     )
+    RULE_STUDIES_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Run the pre-registered rule studies in execution/rule_studies.py as a "
+            "shadow ledger (execution/rule_shadow.py, table rule_shadow_legs): every "
+            "new main_pipeline paper entry opens one virtual leg per study arm at "
+            "main_pipeline's own entry price, and each leg exits on the same "
+            "dashboard row by the same exit signals, differing in one exit rule "
+            "only (e.g. the ATR-stop multiple). No orders, no capital: legs never "
+            "touch the paper account, the feature freeze or Kelly."
+        ),
+    )
+    RULE_STUDY_MAX_UNIVERSE_SYMBOLS: int = Field(
+        default=25,
+        ge=0,
+        le=200,
+        description=(
+            "Cap on how many symbols with an open rule-study shadow leg are kept in "
+            "the analysis universe after main_pipeline has closed them (so the leg "
+            "still gets a dashboard row to exit on). Oldest legs beyond the cap are "
+            "reported as row_lost, never guessed. 0 disables the universe addition."
+        ),
+    )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(
         default=0.0,
         ge=0.0,

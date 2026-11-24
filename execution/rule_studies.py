@@ -1,0 +1,173 @@
+"""Registry of the pre-registered rule studies run by the shadow ledger.
+
+A rule study compares main_pipeline's live paper rule (arm A, the control)
+with one or more alternative values of ONE rule, without capital: every new
+main_pipeline paper entry opens one virtual leg per arm in
+``rule_shadow_legs`` (``data/rule_shadow_store.py``), and each leg exits on
+the same dashboard rows (``execution/rule_shadow.py``). The pre-registration
+(question, arms, n, decision rule) lives in each study's ``doc_path``;
+``scripts/rule_study_report.py`` reads the ledger against it.
+
+Only exit-rule studies on the ATR-stop multiple exist today (S2). A study
+**pauses** (no NEW legs; existing legs still run to exit) while the live
+control setting no longer equals arm A's value, because pairs opened under a
+different live rule would not be comparable.
+
+Stdlib + ``settings`` only, so it is cheap to import.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import date
+from types import MappingProxyType
+from typing import Any, Mapping, Optional, Tuple
+
+from execution.rule_arm_ids import rule_arm_id
+
+#: Hard ceiling on concurrently active studies (checked at import and by a test).
+MAX_ACTIVE_STUDIES = 2
+
+STATUS_ACTIVE = "active"
+STATUS_CLOSED = "closed"
+
+PAUSE_CONTROL_UNAVAILABLE = "control_setting_unavailable"
+PAUSE_CONTROL_MISMATCH = "control_setting_changed"
+
+_CONTROL_TOL = 1e-9
+
+
+@dataclass(frozen=True)
+class RuleStudy:
+    """One pre-registered rule study. ``arms`` maps arm letter -> ATR multiple."""
+
+    study_id: str
+    title: str
+    doc_path: str
+    start_date: date
+    arms: Mapping[str, float]
+    control_arm: str = "A"
+    control_setting: str = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+    planned_entries: int = 100
+    min_divergent: int = 25
+    hard_stop_weeks: int = 26
+    #: Minimum share of comparable A-shadow closes whose close family
+    #: (signal vs stop_atr) and ET exit date match the real main_pipeline
+    #: close; below it every verdict is SHADOW_INVALID.
+    min_shadow_agreement: float = 0.90
+    #: Fewer comparable closes than this -> agreement unavailable, no verdict.
+    min_comparable_closes: int = 10
+    status: str = STATUS_ACTIVE
+    #: Seed and draw count of the report's sign-flip cluster bootstrap.
+    bootstrap_seed: int = 20261124
+    bootstrap_draws: int = 10_000
+    #: One-sided level of the per-arm lower bound (Bonferroni over 2 arms).
+    one_sided_alpha: float = 0.025
+    extra: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        # Freeze the mapping so the frozen dataclass is genuinely immutable.
+        object.__setattr__(self, "arms", MappingProxyType(dict(self.arms)))
+
+    @property
+    def control_value(self) -> float:
+        return float(self.arms[self.control_arm])
+
+    @property
+    def treatment_arms(self) -> Tuple[str, ...]:
+        return tuple(a for a in sorted(self.arms) if a != self.control_arm)
+
+    @property
+    def arm_ids(self) -> Tuple[str, ...]:
+        return tuple(sorted(self.arms))
+
+
+RULE_STUDIES: Tuple[RuleStudy, ...] = (
+    RuleStudy(
+        study_id="s2_atr_stop",
+        title="S2: the ATR stop multiple (2.0 / 2.5 / 3.5)",
+        doc_path="docs/experiments/s2_atr_stop.md",
+        start_date=date(2026, 11, 24),
+        arms={"A": 2.5, "B": 2.0, "C": 3.5},
+        control_arm="A",
+        control_setting="PAPER_PIPELINE_ATR_STOP_MULTIPLE",
+        planned_entries=100,
+        min_divergent=25,
+        hard_stop_weeks=26,
+        min_shadow_agreement=0.90,
+    ),
+)
+
+
+def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES) -> None:
+    """Raise ``ValueError`` on a malformed registry (developer error)."""
+    seen = set()
+    n_active = 0
+    for st in studies:
+        if st.study_id in seen:
+            raise ValueError(f"duplicate rule study id {st.study_id!r}")
+        seen.add(st.study_id)
+        if st.control_arm not in st.arms:
+            raise ValueError(f"{st.study_id}: control arm {st.control_arm!r} not in arms")
+        if len(st.arms) < 2:
+            raise ValueError(f"{st.study_id}: needs a control and at least one treatment arm")
+        for arm, mult in st.arms.items():
+            rule_arm_id(st.study_id, arm)  # validates the id grammar
+            m = float(mult)
+            if not (math.isfinite(m) and m > 0):
+                raise ValueError(f"{st.study_id}/{arm}: multiple must be finite and > 0")
+        if st.planned_entries <= 0 or st.min_divergent <= 0 or st.hard_stop_weeks <= 0:
+            raise ValueError(f"{st.study_id}: planned_entries/min_divergent/hard_stop_weeks must be > 0")
+        if not (0.0 < st.min_shadow_agreement <= 1.0):
+            raise ValueError(f"{st.study_id}: min_shadow_agreement must be in (0, 1]")
+        if st.status == STATUS_ACTIVE:
+            n_active += 1
+    if n_active > MAX_ACTIVE_STUDIES:
+        raise ValueError(f"{n_active} active rule studies > MAX_ACTIVE_STUDIES={MAX_ACTIVE_STUDIES}")
+
+
+validate_registry()
+
+
+def active_studies(studies: Optional[Tuple[RuleStudy, ...]] = None) -> Tuple[RuleStudy, ...]:
+    """Registered studies with status ``active`` (paused ones included)."""
+    src = RULE_STUDIES if studies is None else studies
+    return tuple(s for s in src if s.status == STATUS_ACTIVE)
+
+
+def get_study(study_id: str) -> Optional[RuleStudy]:
+    for s in RULE_STUDIES:
+        if s.study_id == study_id:
+            return s
+    return None
+
+
+def pause_reason(study: RuleStudy, settings_obj: Any = None) -> Optional[str]:
+    """Why the study opens no NEW legs right now, or None when it may.
+
+    Paused when the live control setting is missing, non-finite, <= 0 or
+    differs from arm A's registered value. Fails closed (paused) on any read
+    error. Existing legs keep running either way.
+    """
+    try:
+        if settings_obj is None:
+            from settings import settings as settings_obj  # noqa: PLW0127
+        raw = getattr(settings_obj, study.control_setting, None)
+        if raw is None or isinstance(raw, bool):
+            return PAUSE_CONTROL_UNAVAILABLE
+        live = float(raw)
+        if not math.isfinite(live) or live <= 0:
+            return f"{PAUSE_CONTROL_MISMATCH}:{study.control_setting}={live}"
+        if abs(live - study.control_value) > _CONTROL_TOL:
+            return (
+                f"{PAUSE_CONTROL_MISMATCH}:{study.control_setting}={live} "
+                f"!= arm {study.control_arm} {study.control_value}"
+            )
+        return None
+    except Exception:  # noqa: BLE001 -- fail closed
+        return PAUSE_CONTROL_UNAVAILABLE
+
+
+def is_paused(study: RuleStudy, settings_obj: Any = None) -> bool:
+    """True when the study must not open new legs (see :func:`pause_reason`)."""
+    return pause_reason(study, settings_obj) is not None

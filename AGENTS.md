@@ -151,7 +151,11 @@ reads a gated execution queue the pipeline writes.
   quotes rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
   (default on: kill-switch-held BUYs trade, the risk gate skips `hmm_regime`/`macro_kill_switch`
   except on missing macro data, the probe ignores the regime multiplier; the advisory path and the
-  Robinhood queue keep both vetoes), and closes on `RISK REDUCE`) → `StrategyForwardTestStep` (paper-trades every
+  Robinhood queue keep both vetoes), and closes on `RISK REDUCE`) → `RuleShadowStep` (the
+  pre-registered rule studies' shadow ledger, `execution/rule_shadow.py` / `rule_studies.py`: one
+  virtual leg per study arm for each new main_pipeline entry, exits evaluated on the same row; no
+  orders, no capital, never counts toward the freeze or Kelly; `docs/experiments/`) →
+  `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
   never count toward the freeze, never reach `transactions_store` and never enter main_pipeline's

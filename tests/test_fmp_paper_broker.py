@@ -382,3 +382,90 @@ def test_fresh_quote_fills(monkeypatch):
     with patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": 150.0, "timestamp": _time.time() - 30}]):
         result = asyncio.run(broker.submit_order(_intent(client_order_id="fresh_1")))
     assert result.status == OrderStatus.FILLED
+
+
+# ---------------------------------------------------------------------------
+# A/B/C rule-testing arm tag (OrderIntent.experiment_arm)
+# ---------------------------------------------------------------------------
+
+def _arm_entry_ctx():
+    import pandas as pd
+    from execution import trade_context as tc
+
+    row = pd.Series({"Symbol": "AAPL", "Action Signal": "STRONG BUY", "Score": 82,
+                     "Kelly Target": 0.05, "Price": 100.0})
+    return tc.build_entry_context(row, sizing_source="kelly", effective_weight=0.05,
+                                  equity=100_000.0, price=100.0)
+
+
+def _arm_values(broker, table):
+    import sqlite3
+
+    path = str(broker.store.engine.url.database)
+    con = sqlite3.connect(path)
+    try:
+        return [r[0] for r in con.execute(f"SELECT experiment_arm FROM {table}")]
+    finally:
+        con.close()
+
+
+def _arm_quote(price):
+    return patch("data.fmp_client.quote", return_value=[{"symbol": "AAPL", "price": price, "marketCap": 2e12}])
+
+
+def test_experiment_arm_is_written_on_buy_and_close():
+    arm = "s2_atr_stop:B"
+    broker = FMPPaperBroker(db_url=_db_url())
+    with _arm_quote(100.0):
+        buy = asyncio.run(broker.submit_order(_intent(
+            client_order_id="arm_buy", experiment_arm=arm, decision_context=_arm_entry_ctx())))
+    assert buy.status == OrderStatus.FILLED
+    assert _arm_values(broker, "paper_orders") == [arm]
+    assert _arm_values(broker, "paper_positions") == [arm]
+    assert _arm_values(broker, "paper_entry_snapshots") == [arm]
+
+    with _arm_quote(110.0):
+        sell = asyncio.run(broker.submit_order(_intent(
+            client_order_id="arm_sell", side=OrderSide.SELL, experiment_arm=arm)))
+    assert sell.status == OrderStatus.FILLED
+    assert _arm_values(broker, "paper_closed_trades") == [arm]
+    assert set(_arm_values(broker, "paper_orders")) == {arm}
+
+
+def test_experiment_arm_absent_leaves_null():
+    broker = FMPPaperBroker(db_url=_db_url())
+    with _arm_quote(100.0):
+        asyncio.run(broker.submit_order(_intent(client_order_id="plain_buy",
+                                                decision_context=_arm_entry_ctx())))
+    with _arm_quote(110.0):
+        asyncio.run(broker.submit_order(_intent(client_order_id="plain_sell", side=OrderSide.SELL)))
+    for table in ("paper_orders", "paper_entry_snapshots", "paper_closed_trades"):
+        vals = _arm_values(broker, table)
+        assert vals and all(v is None for v in vals), table
+
+
+def test_experiment_arm_does_not_change_client_order_id(tmp_path):
+    from datetime import datetime, timezone
+
+    class _Rec:
+        def __init__(self):
+            self.submitted = []
+
+        async def submit_order(self, intent):
+            from execution.broker_base import OrderResult
+            self.submitted.append(intent)
+            return OrderResult(client_order_id=intent.client_order_id, broker_order_id="b",
+                               status=OrderStatus.FILLED)
+
+    ts = datetime(2026, 10, 5, 15, 0, tzinfo=timezone.utc)
+    ids = []
+    for arm in (None, "s2_atr_stop:B"):
+        om = OrderManager(_Rec(), dry_run=False,
+                          kill_switch=GlobalKillSwitch(sentinel_file=tmp_path / f"KS_{arm}"))
+        intent = OrderIntent(strategy_id="main_pipeline", symbol="AAPL", side=OrderSide.BUY,
+                             qty=12.5, experiment_arm=arm)
+        asyncio.run(om.submit_order_with_idempotency(intent, timestamp=ts))
+        ids.append(intent.client_order_id)
+    assert ids[0] == ids[1]
+    src = open(os.path.join(os.path.dirname(__file__), "..", "execution", "order_manager.py")).read()
+    assert "experiment_arm" not in src

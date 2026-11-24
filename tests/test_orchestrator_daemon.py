@@ -1670,6 +1670,7 @@ class TestMainBodyStepSelection(unittest.TestCase):
                 "AdvisoryOverlayStep",
                 "AgenticQueueStep",
                 "BrokerExecutionStep",
+                "RuleShadowStep",
                 "StrategyForwardTestStep",
                 "ModuleSleeveStep",
                 "StateSnapshotStep",

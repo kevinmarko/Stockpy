@@ -5119,7 +5119,7 @@ export interface TrendsSviResponse extends TrendsConfig {
 // ---- Paper outcomes (GET /strategy/paper-outcomes; pilots/paper_outcomes.py) ----
 // `*_pct` and `win_rate` are FRACTIONS (0.012 = 1.2%). Every metric is null with a
 // `reason` when it cannot be measured (below the min-n in `PaperOutcomesSnapshot.min_n`).
-export type PaperOutcomeFamily = "main_pipeline" | "module_sleeve" | "forward_test" | "manual" | "other";
+export type PaperOutcomeFamily = "main_pipeline" | "module_sleeve" | "rule_arm" | "forward_test" | "manual" | "other";
 
 export interface PaperOutcomeStrategy {
   strategy_id: string;

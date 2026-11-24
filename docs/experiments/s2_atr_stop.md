@@ -1,0 +1,211 @@
+# S2: the ATR stop multiple
+
+Status: registered 2026-11-23. Legs start on main_pipeline entries made on or
+after 2026-11-24. Template and rules: [README.md](README.md).
+
+## Question
+
+Would main_pipeline's paper trades earn more per trade with a tighter
+(2.0×ATR) or a looser (3.5×ATR) stop than the live 2.5×ATR?
+
+The rule under test is `PAPER_PIPELINE_ATR_STOP_MULTIPLE` (default 2.5).
+A position is stopped out when price ≤ entry price − multiple × ATR. ATR is
+the entry-time value from the entry snapshot, falling back to the current
+row's ATR (`execution/paper_entry_rules.py::evaluate_atr_stop`).
+
+## Evidence source
+
+The rule-study shadow ledger: table `rule_shadow_legs`, written by
+`execution/rule_shadow.py` from `RuleShadowStep`. No paper capital is used.
+
+For every new main_pipeline paper entry, the ledger opens one virtual leg per
+arm. All legs are anchored on main_pipeline's own entry price and entry ATR.
+Every regular-hours cycle evaluates each open leg on the same dashboard row,
+at the same price, in the same cycle:
+
+1. Signal exit first. The row's `Action Signal` is in SELL / TRIM /
+   RISK REDUCE / AVOID, the same set main_pipeline uses.
+2. Otherwise, the arm's ATR stop.
+
+The arms differ only in the stop multiple. Costs come from the paper broker's
+own cost model.
+
+Why a shadow ledger and not paper-capital arms: live arms would differ from A
+for reasons other than the stop. These include:
+
+- A cash, gross-cap, risk-gate or stale-quote rejection hitting one arm only.
+- Fills landing a cycle apart.
+- Fill drift moving each arm's stop anchor.
+- Re-entry collisions.
+
+Each of these adds noise to d that is not about the stop. The shadow ledger
+pairs exactly. The full review is in
+`.claude/abc_rule_testing_pr_b_implementation_plan.md`, Revision 2.
+
+## Arms
+
+| Arm | Stop multiple | Role |
+|-----|---------------|------|
+| A | 2.5 | control; the shadow replica of the live rule |
+| B | 2.0 | tighter |
+| C | 3.5 | looser |
+
+Arm A is also a validity check. Its exits must match the real main_pipeline
+closes for the same entries (see "Shadow validity" below).
+
+While the live `PAPER_PIPELINE_ATR_STOP_MULTIPLE` is not 2.5, the study opens
+no new legs. Existing legs run to exit.
+
+## Primary metric
+
+Per entry i, d_X,i = net return of arm X's leg − net return of arm A's leg,
+in percent, for X ∈ {B, C}.
+
+Net return is the round-trip return after the paper cost model. A leg still
+open at the read is marked to market at its last seen price.
+
+Secondary metrics are exploratory and cannot change the decision:
+
+- Holding days.
+- Return per capital-day.
+- The divergence rate, meaning the share of entries where arm X's exit
+  differs from A's in close reason or exit cycle.
+
+## Unit of analysis and inference
+
+- **Unit:** one main_pipeline entry, paired across arms.
+- **Cohort:** the first 100 entries by entry date. This is fixed in advance so
+  that slow-to-close legs (mostly arm C) are not dropped. Dropping them would
+  censor C.
+- **Zeros:** most pairs have d = 0, because both arms exit on the same signal
+  in the same cycle. The test therefore makes no normality assumption.
+- **Clustering:** entries in the same week share market moves, so inference
+  is clustered by entry ISO week.
+- **Test:** the mean of d_X with a sign-flip (wild cluster) bootstrap over
+  weeks, 10,000 draws, seeded. It reports the one-sided 97.5% lower bound.
+  That is Bonferroni over the two arms: 0.05 one-sided overall.
+- **Tail check:** compare arm X's 5th-percentile trade return with arm A's.
+
+`row_lost` legs (no dashboard row for 3 sessions) are excluded from pairs and
+counted in the report. If row_lost exceeds 10% of any arm's legs, the report
+says so next to the verdict.
+
+## Minimum n, with the power math
+
+The assumptions are not yet measured. A pre-read replay of A's past entries on
+daily bars will estimate them before the read. It is never the verdict.
+
+- Divergence rate p ≈ 25%. 26 of 32 closed main_pipeline trades exited on
+  `signal_risk_reduce`, so most pairs will not diverge.
+- Among divergent pairs, the sd of d is about 7% (per-trade sd ≈ 7.9%).
+- So σ_d ≈ √p × 7% ≈ 3.5%.
+- One-sided α = 0.025 per arm and 80% power give n ≈ (1.96 + 0.84)² ×
+  (σ_d / δ)² = 7.85 × (3.5 / δ)².
+- For a minimum detectable effect δ = 1.0 point per trade, n ≈ 96.
+
+**Planned n: 100 entries, with at least 25 divergent pairs per arm.**
+
+Week clustering costs some power if same-week entries are correlated. That is
+not corrected for here, so δ = 1 point is the honest MDE only at low
+intra-week correlation.
+
+Pace: 35 main_pipeline entries in the first 8 weeks, about 4.4 a week. That
+puts 100 entries about 23 weeks out. The regime-veto skip (#1322) and the
+probe floor should raise the pace.
+
+## One fixed-horizon read
+
+- **Read point:** the first cycle after entry 100 has opened its legs and
+  every arm has at least 25 divergent pairs.
+- **Hard stop:** 26 weeks after the start date, 2027-05-25. If that comes
+  first, read what exists. An arm short of 100 entries or 25 divergent pairs
+  gets the verdict UNDERPOWERED, which means "not measured", not "no effect".
+- **Before the read point**, `scripts/rule_study_report.py` prints progress
+  only: entries, legs per arm, open/closed/row_lost counts, divergent count,
+  weeks elapsed, and shadow agreement. It prints no d, no mean and no
+  verdict.
+- **The read is frozen.** The first report run at or after the read point
+  writes `OUTPUT_DIR/rule_studies/s2_atr_stop_read.json`; every later run
+  prints that file, not a fresh read, so legs that keep closing afterwards
+  cannot move the verdict. Run the report daily (or at least on the week the
+  read point is due) so the frozen read lands near the read point. An
+  unreadable file is reported as an error and never overwritten.
+- **No safety stop** is needed: nothing trades, so no arm can lose money.
+
+## Decision rule
+
+For arm X ∈ {B, C}, recommend switching to X's multiple only if both hold:
+
+1. The one-sided 97.5% lower bound of mean d_X is > 0.
+2. X's 5th-percentile trade is no worse than A's.
+
+If both arms qualify, recommend the one with the higher lower bound.
+Otherwise keep 2.5. Changing the setting is always the operator's call.
+
+## Shadow validity
+
+Before any verdict, the report checks that arm A replicates the live rule.
+
+- **Comparable closes:** A-shadow legs where the real main_pipeline position
+  for the same entry also closed.
+- **Excluded closes:** a real close whose reason is neither `signal_*` nor
+  `stop_atr` (e.g. `flatten`, an operator action). Those entries still count
+  in d, because d compares shadow with shadow.
+- **Agreement:** the share of comparable closes where the close family
+  (signal vs stop) and the ET exit date match.
+- **Rule:**
+  - Agreement must be at least 90%.
+  - If it is below 90%, every arm's verdict is SHADOW_INVALID.
+  - If there are fewer than 10 comparable closes, agreement is unavailable
+    and no verdict is given.
+
+## What counts as inconclusive
+
+Each of these keeps 2.5:
+
+- KEEP: neither arm meets the decision rule.
+- UNDERPOWERED: the hard stop was reached short of n.
+- SHADOW_INVALID: agreement is below 90%.
+
+An inconclusive read can lead to a new, separately registered study. Examples
+are a larger n, or a narrower pair such as 2.5 vs 3.0. It is never a re-read
+of this one.
+
+## Threats to validity
+
+- **Shadow vs real fills.** Legs exit at the cycle's row price. Real orders
+  fill a few seconds later at the broker quote. This affects all arms equally
+  and does not bias d.
+- **Re-entry interaction.** Real A observes a stop re-entry cooldown
+  (`PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS`). Legs follow entries, not
+  re-entries, so an arm's earlier exit never creates or blocks a later entry
+  here. The study measures per-trade P&L only. It does not measure the
+  capital-recycling effect of a tighter stop.
+- **Universe retention.** After main_pipeline closes a name, it would leave
+  the universe and C's open leg would lose its row. Open-leg symbols are kept
+  in the universe, capped by `RULE_STUDY_MAX_UNIVERSE_SYMBOLS` (25). Legs
+  beyond the cap can become row_lost, and are reported as such. A name kept
+  only for a leg is observe-only: it is scored for its exit row but removed
+  from every tradeable output (advisory, Robinhood queue, paper orders,
+  sleeves), so the study never changes what the platform trades. It still
+  enters the cycle's cross-sectional ranks, the stored signal-score panel
+  and the cycle's forecasts, and is counted in the universe funnel (the
+  funnel key `rule_study_observe_only_added` reconciles it). Its Kelly row is
+  left out of the cycle-wide gross cap, so it never shrinks a tradeable
+  name's target. These are small, disclosed effects.
+- **Legs open only in the entry's own session.** A leg opens only when the
+  shadow step runs in the same ET session as the main_pipeline entry. If the
+  step was off, paused or failing that day, the entry is skipped as
+  `late_open` (logged) rather than opened late, because its arms may already
+  have missed exits. Such entries drop out of the planned n.
+- **Same clock as the broker.** The step reuses the market-open check and
+  timestamp `BrokerExecutionStep` made that cycle, so a cycle straddling the
+  close cannot trade in the broker and skip exits in the shadow step.
+- **Fresh legs.** An open leg no dashboard row has priced yet (it opened this
+  session) is marked at its entry price (d = 0), not dropped as unpriced.
+- **Regime mix.** One regime may dominate the window. v1 legs do not record
+  the HMM regime at entry, so the report gives no regime breakdown. A later
+  report may join entry dates to the stored regime history as context; it
+  never changes the decision rule.
+- **Survivorship.** None in the entries: they are live decisions. Delisted
+  names would become row_lost, and the report shows them.

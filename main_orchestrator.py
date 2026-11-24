@@ -653,6 +653,7 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
                   synthetic_reason: Optional[str] = None,
                   abandon_event: Optional[Any] = None,
                   macro_raw_fabricated_keys: Optional[frozenset] = None,
+                  rule_study_observe_only: Optional[frozenset] = None,
 ) -> tuple:
     """
     Synchronous execution of the quantitative engines:
@@ -674,6 +675,11 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
     caller that captured nothing) leaves the provenance unknown, and
     ``MacroStep`` fails closed on that: every macro key is treated as
     fabricated. Pass ``frozenset()`` to assert the data is measured.
+
+    ``rule_study_observe_only`` names the symbols scored only for a rule-study
+    shadow leg (``UniverseBuild.rule_study_observe_only``). They are kept out
+    of the portfolio gross cap so they never shrink a tradeable name's target;
+    ``RunPipelineStep`` splits their rows off the returned frame.
     """
     from pipeline.context import RunContext
     from pipeline.runner import PipelineRunner
@@ -700,6 +706,12 @@ def run_pipeline(tickers: list, macro_raw: dict, fund_raw: dict, tech_raw: dict,
     ctx.context_extras["robinhood_positions"] = robinhood_positions
     if isinstance(macro_raw_fabricated_keys, (set, frozenset)):
         ctx.context_extras["macro_raw_fabricated_keys"] = frozenset(macro_raw_fabricated_keys)
+    if rule_study_observe_only:
+        from pipeline.production_steps import _RULE_STUDY_OBSERVE_ONLY_KEY
+
+        ctx.context_extras[_RULE_STUDY_OBSERVE_ONLY_KEY] = sorted(
+            str(s).strip().upper() for s in rule_study_observe_only
+        )
     if data_is_synthetic:
         from pipeline.synthetic_gate import propagate_synthetic_flag
 
@@ -2997,6 +3009,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
         AdvisoryOverlayStep,
         AgenticQueueStep,
         BrokerExecutionStep,
+        RuleShadowStep,
         StrategyForwardTestStep,
         ModuleSleeveStep,
         StateSnapshotStep
@@ -3031,6 +3044,7 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             AdvisoryOverlayStep(),
             AgenticQueueStep(),
             BrokerExecutionStep(),
+            RuleShadowStep(),
             StrategyForwardTestStep(),
             ModuleSleeveStep(),
             StateSnapshotStep(),

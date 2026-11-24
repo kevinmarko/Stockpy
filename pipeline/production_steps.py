@@ -141,6 +141,69 @@ _DYNAMIC_SIGNAL_WEIGHTS_KEY = "dynamic_signal_weights"
 #: panel records, exposed on ctx for ModuleSleeveStep (never read back from
 #: the DB). Absent when the cycle had no vectorized scores.
 _SIGNAL_MODULE_SCORES_KEY = "signal_module_scores"
+#: Rule-study observe-only symbols (``UniverseBuild.rule_study_observe_only``)
+#: and, after RunPipelineStep, their split-off dashboard rows (read only by
+#: RuleShadowStep).
+_RULE_STUDY_OBSERVE_ONLY_KEY = "rule_study_observe_only"
+_RULE_STUDY_OBSERVE_ROWS_KEY = "rule_study_observe_rows"
+#: ``{"at": datetime, "open": bool}`` -- the market clock BrokerExecutionStep
+#: read this cycle, reused by RuleShadowStep so a cycle that straddles the
+#: close evaluates the shadow legs on the same session decision as the real
+#: orders (a separate later read could say "closed" after a real close).
+_BROKER_MARKET_CLOCK_KEY = "broker_market_clock"
+
+
+def _record_broker_market_clock(ctx: "RunContext") -> None:
+    """Store this cycle's market-open decision for RuleShadowStep. Never raises."""
+    try:
+        from shared.market_hours import is_us_market_open_now
+
+        at = datetime.now(timezone.utc)
+        ctx.context_extras[_BROKER_MARKET_CLOCK_KEY] = {"at": at, "open": bool(is_us_market_open_now(at))}
+    except Exception as exc:  # noqa: BLE001 -- RuleShadowStep reads the clock itself
+        telemetry.warning(f"Could not record the broker market clock ({exc}).")
+
+
+def _split_rule_study_observe_rows(ctx: "RunContext") -> None:
+    """Move the observe-only rule-study symbols out of this cycle's tradeable
+    outputs: their dashboard rows go to ``context_extras[
+    _RULE_STUDY_OBSERVE_ROWS_KEY]`` (RuleShadowStep's exit rows), and they are
+    dropped from ``ctx.dashboard_df``, ``ctx.symbols`` and the per-module
+    scores, so AdvisoryOverlayStep, the Robinhood queue, main_pipeline's paper
+    orders, the sleeves and the snapshot never see them. A symbol is
+    observe-only only when no other universe source (held, watchlist,
+    discovery, retention, main_pipeline paper holding) added it.
+
+    Fails closed: if the split cannot be done, the observe-only symbols are
+    still removed from ``ctx.symbols`` and the module scores, and the
+    dashboard is filtered by the simplest possible mask; only the shadow rows
+    are lost (legs then count a missing session, never a guessed exit).
+    """
+    observe = {str(s).upper() for s in (ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY) or ())}
+    if not observe:
+        return
+    df = ctx.dashboard_df
+    if df is not None and not df.empty and "Symbol" in df.columns:
+        try:
+            mask = df["Symbol"].astype(str).str.strip().str.upper().isin(observe)
+            ctx.context_extras[_RULE_STUDY_OBSERVE_ROWS_KEY] = df[mask].copy()
+            ctx.dashboard_df = df[~mask].copy()
+            ctx.dashboard_df.attrs.update(getattr(df, "attrs", {}) or {})
+        except Exception as exc:  # noqa: BLE001 -- fail closed below
+            telemetry.error(f"Rule-study observe-only split failed ({exc}); dropping their rows.")
+            ctx.context_extras.pop(_RULE_STUDY_OBSERVE_ROWS_KEY, None)
+            ctx.dashboard_df = df[[str(s).strip().upper() not in observe for s in df["Symbol"]]]
+    ctx.symbols = [s for s in (ctx.symbols or []) if str(s).strip().upper() not in observe]
+    payload = ctx.context_extras.get(_SIGNAL_MODULE_SCORES_KEY)
+    if isinstance(payload, dict) and isinstance(payload.get("scores"), dict):
+        payload["scores"] = {
+            module: {sym: v for sym, v in (per or {}).items() if str(sym).upper() not in observe}
+            for module, per in payload["scores"].items()
+        }
+    telemetry.info(
+        "Rule-study observe-only symbols split off the tradeable dashboard: %s",
+        ", ".join(sorted(observe)),
+    )
 
 
 def _finite_number(value: Any) -> bool:
@@ -812,11 +875,18 @@ class AsyncDataFetchStep(PipelineStep):
             "default_tickers_is_fallback": build.default_tickers_is_fallback,
             "tracked_universe_before_held": len(
                 set(base_symbols) - build.held - build.recently_closed
+                - set(getattr(build, "rule_study_observe_only", ()) or ())
             ),
             "held_positions_added": len(rh_positions),
             "recently_closed_added": len(build.recently_closed),
+            # Observe-only symbols kept for an open rule-study shadow leg
+            # (split off the dashboard after RunPipelineStep).
+            "rule_study_observe_only_added": len(getattr(build, "rule_study_observe_only", ()) or ()),
         }
         ctx.context_extras["universe_funnel"] = universe_funnel
+        ctx.context_extras[_RULE_STUDY_OBSERVE_ONLY_KEY] = sorted(
+            str(s).upper() for s in (getattr(build, "rule_study_observe_only", ()) or ())
+        )
 
         # Initialize data engine
         de = ctx.market
@@ -1044,6 +1114,9 @@ class RunPipelineStep(PipelineStep):
             from pipeline.cycle_abandon import cycle_abandon_event
 
             extra_kwargs["abandon_event"] = cycle_abandon_event(ctx)
+        observe_only = ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY)
+        if observe_only and _accepts_kwarg(main_orchestrator.run_pipeline, "rule_study_observe_only"):
+            extra_kwargs["rule_study_observe_only"] = frozenset(observe_only)
         try:
             final_df, macro_dto, shared_context = main_orchestrator.run_pipeline(
                 tickers=ctx.symbols,
@@ -1077,6 +1150,9 @@ class RunPipelineStep(PipelineStep):
         ctx.dashboard_df = final_df
         ctx.macro_dto = macro_dto
         ctx.context_extras["shared_context"] = shared_context
+        # Observe-only rule-study symbols leave every tradeable output here,
+        # before AdvisoryOverlayStep / the queue / the broker see the frame.
+        _split_rule_study_observe_rows(ctx)
 
 
 class MacroStep(PipelineStep):
@@ -2763,7 +2839,7 @@ def _apply_fmp_econ_calendar(dashboard_df: pd.DataFrame) -> None:
             dashboard_df[col] = float('nan')
 
 
-def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame) -> None:
+def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame, exclude: Optional[set] = None) -> None:
     """Portfolio-level gross exposure cap (``settings.MAX_PORTFOLIO_GROSS``).
 
     Scales every name's ``Kelly Target`` uniformly via
@@ -2777,12 +2853,21 @@ def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame) -> None:
     legacy/) would have skipped this live risk limit. It now depends on
     nothing but ``sizing.position_sizer`` and settings.
 
+    ``exclude`` (upper-case symbols) are rows left out of the cap entirely:
+    the rule-study observe-only names, which are split off the dashboard
+    after ``run_pipeline`` and must never shrink a tradeable name's target.
+    Their ``Kelly Target`` is left as it is.
+
     Failures propagate; the caller logs them. Tested directly in
     ``tests/test_production_steps_portfolio_gross_cap.py``.
     """
     from sizing.position_sizer import apply_portfolio_gross_cap
 
-    per_name = dict(zip(dashboard_df["Symbol"], dashboard_df["Kelly Target"]))
+    excluded = {str(s).strip().upper() for s in (exclude or ())}
+    per_name = {
+        sym: kt for sym, kt in zip(dashboard_df["Symbol"], dashboard_df["Kelly Target"])
+        if str(sym).strip().upper() not in excluded
+    }
     cap_result = apply_portfolio_gross_cap(
         per_name, max_gross=settings.MAX_PORTFOLIO_GROSS, cov_matrix=None,
     )
@@ -2792,13 +2877,14 @@ def _apply_portfolio_gross_cap(dashboard_df: pd.DataFrame) -> None:
             "(max_gross=%.2f, method=%s).",
             cap_result.scale_factor, settings.MAX_PORTFOLIO_GROSS, cap_result.method,
         )
+        _in_cap = dashboard_df["Symbol"].map(lambda x: x in per_name)
         dashboard_df["Kelly Target"] = dashboard_df["Symbol"].map(
             lambda x: cap_result.scaled_weights.get(x, per_name.get(x, 0.0))
-        )
+        ).where(_in_cap, dashboard_df["Kelly Target"])
         # Only mark names whose weight actually moved (a 0.0 name is
         # trivially unaffected by a uniform scalar) -- avoids fabricating
         # a "capped" flag on a name that never had exposure to cap.
-        _affected = dashboard_df["Symbol"].map(lambda x: abs(per_name.get(x, 0.0)) > 1e-9)
+        _affected = dashboard_df["Symbol"].map(lambda x: x in per_name and abs(per_name.get(x, 0.0)) > 1e-9)
         dashboard_df.loc[_affected, "Sizing_Was_Capped"] = "Yes"
         dashboard_df.loc[_affected, "Sizing_Binding_Constraint"] = "portfolio_gross"
 
@@ -3771,7 +3857,10 @@ class StrategyEvalStep(PipelineStep):
         # Runs unconditionally, in its own try: it no longer shares one with
         # any optional feature (see _apply_portfolio_gross_cap's docstring).
         try:
-            _apply_portfolio_gross_cap(ctx.dashboard_df)
+            _apply_portfolio_gross_cap(
+                ctx.dashboard_df,
+                exclude=set(ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY) or ()),
+            )
         except Exception as portfolio_cap_exc:
             telemetry.warning(f"Portfolio gross cap application failed (non-critical): {portfolio_cap_exc}")
 
@@ -4672,6 +4761,7 @@ class BrokerExecutionStep(PipelineStep):
             )
             return
 
+        _record_broker_market_clock(ctx)
         if getattr(settings, "ADVISORY_ONLY", True):
             telemetry.info(
                 "📋 ADVISORY_ONLY=True — pipeline produced %d signals; broker "
@@ -4778,6 +4868,67 @@ class ModuleSleeveStep(PipelineStep):
                 await asyncio.to_thread(write_targets_file, report, output_dir)
         except Exception as exc:  # noqa: BLE001 - never crash the cycle
             telemetry.error(f"Module sleeves failed: {exc}")
+
+
+class RuleShadowStep(PipelineStep):
+    """Advances the pre-registered rule studies' shadow ledger
+    (``execution/rule_shadow.py``, studies in ``execution/rule_studies.py``,
+    table ``rule_shadow_legs``) right after ``BrokerExecutionStep``.
+
+    Each new main_pipeline paper entry opens one virtual leg per study arm at
+    main_pipeline's own entry price; every regular-hours cycle evaluates the
+    open legs on this cycle's dashboard rows (signal exit, then the arm's ATR
+    stop). Places no orders and touches neither the paper account, the
+    feature freeze nor Kelly, so ``ADVISORY_ONLY`` does not gate it. Writes
+    nothing on a synthetic, abandoned or forced-account (dry-run) cycle,
+    checked again before every write. Bounded by
+    ``PIPELINE_STEP_TIMEOUT_SECONDS``; never raises.
+    """
+    name = "rule_shadow"
+
+    async def run(self, ctx: RunContext) -> None:
+        if not getattr(settings, "RULE_STUDIES_ENABLED", True):
+            return
+        frames = [f for f in (ctx.dashboard_df, ctx.context_extras.get(_RULE_STUDY_OBSERVE_ROWS_KEY))
+                  if isinstance(f, pd.DataFrame) and not f.empty]
+        if not frames:
+            return
+        shadow_rows = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Rule-study shadow ledger skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        try:
+            from datetime import datetime, timezone
+
+            from data.paper_account_store import PaperAccountStore
+            from data.rule_shadow_store import RuleShadowStore
+            from execution.rule_shadow import run_rule_shadow
+            from shared.market_hours import is_us_market_open_now
+
+            clock = ctx.context_extras.get(_BROKER_MARKET_CLOCK_KEY)
+            if isinstance(clock, dict) and isinstance(clock.get("at"), datetime):
+                # The session decision BrokerExecutionStep acted on this cycle.
+                now, market_open = clock["at"], bool(clock.get("open"))
+            else:
+                now = datetime.now(timezone.utc)
+                market_open = None
+            timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
+
+            def _run() -> dict:
+                is_open = market_open if market_open is not None else bool(is_us_market_open_now(now))
+                return run_rule_shadow(
+                    dashboard_df=shadow_rows,
+                    store=RuleShadowStore(),
+                    paper_store=PaperAccountStore(readonly=True),
+                    now=now,
+                    may_persist=lambda: should_persist(ctx),
+                    market_open=is_open,
+                )
+
+            summary = await asyncio.wait_for(asyncio.to_thread(_run), timeout=timeout)
+            ctx.context_extras["rule_shadow"] = summary
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Rule-study shadow ledger failed: {exc}")
 
 
 class StateSnapshotStep(PipelineStep):

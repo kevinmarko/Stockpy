@@ -211,6 +211,17 @@ class UniverseBuild:
     #: Recorded so a partial data fetch can insist on bars for every symbol the
     #: platform holds (``main_orchestrator._salvage_partial``).
     pipeline_held: FrozenSet[str] = frozenset()
+    #: Symbols with an open rule-study shadow leg (``data/rule_shadow_store.py``),
+    #: newest first, capped by ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` (step 7 below),
+    #: so a leg main_pipeline already closed still gets a dashboard row to exit on.
+    rule_study_legs: FrozenSet[str] = frozenset()
+    #: The subset of ``rule_study_legs`` that is in the universe ONLY because
+    #: of a shadow leg (no other source added it). These are observe-only:
+    #: scored so the leg gets its exit row, then split off the dashboard after
+    #: ``RunPipelineStep`` (``pipeline/production_steps.py::
+    #: _split_rule_study_observe_rows``) so no advisory, queue, broker or
+    #: sleeve path can trade a name a paper study kept alive.
+    rule_study_observe_only: FrozenSet[str] = frozenset()
     #: Operator-alert text when the merged discovery candidates are older than
     #: ``_DISCOVERY_STALE_AFTER_DAYS``, else None. The builder only reports
     #: it; the daemon cycle (``AsyncDataFetchStep``) sends the once-per-day
@@ -257,6 +268,27 @@ def _open_pipeline_paper_symbols() -> set:
         return PaperAccountStore(readonly=True).open_position_symbols(_PIPELINE_STRATEGY_ID)
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open pipeline paper positions: %s", exc)
+        return set()
+
+
+def _rule_study_leg_symbols() -> set:
+    """Symbols with an open rule-study shadow leg, newest source entry first,
+    capped by ``settings.RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` (0 disables; also
+    empty while ``RULE_STUDIES_ENABLED`` is off). Read-only, database only.
+    Fails soft to an empty set with a warning (CONSTRAINT #6); legs beyond the
+    cap get no row and are reported ``row_lost`` by the shadow runner.
+    """
+    try:
+        if not bool(getattr(settings, "RULE_STUDIES_ENABLED", False)):
+            return set()
+        cap = int(getattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 0) or 0)
+        if cap <= 0:
+            return set()
+        from data.rule_shadow_store import RuleShadowStore
+
+        return {str(s).upper() for s in RuleShadowStore(readonly=True).open_leg_symbols(limit=cap)}
+    except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
+        logger.warning("Universe: could not read open rule-study shadow legs: %s", exc)
         return set()
 
 
@@ -351,6 +383,9 @@ def build_universe_detailed(
       4. `settings.DEFAULT_TICKERS` (fallback if 1+2+3 are empty).
       5. Recently-closed positions (settings.CLOSED_POSITION_RETENTION_DAYS,
          always merged in LAST — see below for why the ordering matters).
+      6. Open ``main_pipeline`` paper positions and 7. symbols with an open
+         rule-study shadow leg (capped by ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS``),
+         unioned after 5 for the same reasons.
 
     When ``settings.SYMBOL_RATING_AUTO_DROP_ENABLED`` is on, the held ∪
     watchlist ∪ discovered union is additionally subtracted by whatever
@@ -449,6 +484,18 @@ def build_universe_detailed(
         )
         universe = sorted(set(universe) | pipeline_held)
 
+    # 7. Open rule-study shadow legs (execution/rule_shadow.py) -- unioned
+    # last for the same reasons, so a leg whose main_pipeline position has
+    # closed keeps getting the dashboard row it exits on. Its own named source.
+    rule_study_legs = _rule_study_leg_symbols()
+    rule_study_added = rule_study_legs - set(universe)
+    if rule_study_added:
+        logger.info(
+            "Universe: retaining %d symbol(s) with open rule-study shadow legs: %s",
+            len(rule_study_added), ", ".join(sorted(rule_study_added)),
+        )
+        universe = sorted(set(universe) | rule_study_added)
+
     logger.info(
         "Universe: %d symbols (%d held, %d watchlist-only, %d discovered, %d recently-closed).",
         len(universe),
@@ -470,6 +517,8 @@ def build_universe_detailed(
         recently_closed=frozenset(recently_closed),
         agentic_held=frozenset(agentic_held),
         pipeline_held=frozenset(open_paper),
+        rule_study_legs=frozenset(rule_study_legs),
+        rule_study_observe_only=frozenset(rule_study_added),
         stale_discovery_alert=stale_alert,
     )
 

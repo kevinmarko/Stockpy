@@ -19,6 +19,7 @@ import re
 from typing import Optional
 
 from execution.forward_test_ids import is_forward_test_strategy
+from execution.rule_arm_ids import is_rule_arm_strategy
 
 MODULE_SLEEVE_PREFIX = "module/"
 #: The control sleeve's module name: random picks from the same universe.
@@ -58,5 +59,10 @@ def is_module_sleeve_strategy(strategy_id: Optional[str]) -> bool:
 
 def is_paper_sleeve_strategy(strategy_id: Optional[str]) -> bool:
     """True for any paper sleeve sharing the account with main_pipeline: a
-    forward-test sleeve or a signal-module sleeve. Never raises."""
-    return is_forward_test_strategy(strategy_id) or is_module_sleeve_strategy(strategy_id)
+    forward-test sleeve, a signal-module sleeve or an A/B/C rule-study arm
+    (``execution/rule_arm_ids.py``). Never raises."""
+    return (
+        is_forward_test_strategy(strategy_id)
+        or is_module_sleeve_strategy(strategy_id)
+        or is_rule_arm_strategy(strategy_id)
+    )

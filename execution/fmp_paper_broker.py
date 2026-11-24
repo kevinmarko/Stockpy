@@ -374,6 +374,10 @@ class FMPPaperBroker(BrokerBase):
         except Exception as ctx_err:  # noqa: BLE001
             logger.warning(f"FMPPaperBroker: decision context ignored for {intent.symbol}: {ctx_err}")
             context_kwargs = {}
+        # A/B/C rule-testing arm tag: forwarded only when set, so an untagged
+        # intent makes exactly the apply_fill call it always made.
+        _arm = getattr(intent, "experiment_arm", None)
+        arm_kwargs = {"experiment_arm": _arm} if _arm else {}
         success = await asyncio.to_thread(
             self.store.apply_fill,
             client_order_id=client_order_id,
@@ -385,6 +389,7 @@ class FMPPaperBroker(BrokerBase):
             target_qty=getattr(intent, "target_qty", None),
             status=OrderStatus.FILLED.value,
             strategy_id=getattr(intent, "strategy_id", "untagged"),
+            **arm_kwargs,
             **context_kwargs,
             **_short_kwargs(intent, fill_price),
         )
