@@ -717,13 +717,21 @@ def _fill_at(monkeypatch, broker, when, strategy_id, sym, side="buy", cid=None):
     _freeze_store_clock(monkeypatch, NOW)
 
 
-def _energy_run(broker):
+def _energy_run(broker, decided=None):
     """Live holds XXX (Energy, entered at the study start) and the pre-study
     Energy name HHH, so live and A skip the Energy candidate EEE at the sector
     cap (2)."""
     rows = _rows(XXX=_row("XXX", PRICES["XXX"], sector="Energy"))
     cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
-    return _run(broker, rows=rows, payload=_payload(cands, open_at_start=("XXX", "HHH")))
+    return _run(broker, rows=rows,
+                payload=_payload(cands, decided=decided, open_at_start=("XXX", "HHH")))
+
+
+# Production's clock order: the shadow stamps this cycle's legs with the broker
+# step's market clock (the runner's ``now``), read BEFORE the live loop sets
+# ``decided_at`` -- so the shadow's stamps precede the decision.
+CLOCK_AT = NOW
+PROD_DECIDED = NOW + timedelta(seconds=3)
 
 
 def _live_book_xxx_hhh(monkeypatch, broker):
@@ -761,18 +769,19 @@ def test_shadow_control_leg_covers_a_live_entry_sleeve_a_failed_to_fill(paper_en
 def test_shadow_control_leg_covers_a_name_sleeve_a_sold_on_its_own_stop(paper_env, monkeypatch, leg):
     """(b) Sleeve A bought and sold XXX on 11-24 (its own ATR anchor) while
     live still holds it. A control-arm shadow leg open at the start of this
-    cycle (still open, or closed by this cycle's shadow step at/after the
-    decision) keeps XXX represented, so C buys EEE. A leg closed before the
-    decision, or none, does not: XXX counts for C and C skips EEE."""
+    cycle (still open, or closed by this cycle's shadow step, stamped with
+    the market clock just BEFORE the decision as in production) keeps XXX
+    represented, so C buys EEE. A leg closed in an earlier cycle, or none,
+    does not: XXX counts for C and C skips EEE."""
     broker = _FakeBroker(PRICES)
     _live_book_xxx_hhh(monkeypatch, broker)
     _fill_at(monkeypatch, broker, STUDY_START, sid("A"), "XXX")
     _fill_at(monkeypatch, broker, STUDY_START + timedelta(hours=2), sid("A"), "XXX", side="sell")
     if leg != "none":
-        closed = {"open": None, "closed_this_cycle": DECIDED + timedelta(seconds=30),
-                  "closed_before": DECIDED - timedelta(hours=1)}[leg]
+        closed = {"open": None, "closed_this_cycle": CLOCK_AT,
+                  "closed_before": CLOCK_AT - timedelta(minutes=5)}[leg]
         _shadow_leg(broker, "XXX", closed_at=closed)
-    report = _energy_run(broker)
+    report = _energy_run(broker, decided=PROD_DECIDED)
     held = {k: set(v) for k, v in _held(broker).items()}
     assert sid("A") not in held
     if leg in ("open", "closed_this_cycle"):
@@ -816,7 +825,7 @@ def test_unreadable_shadow_ledger_fails_closed_for_capped_arms(paper_env):
     represents is unknown, so every non-control arm with a sector or daily cap
     opens nothing; A (seeded with the whole book) and B (no caps) still trade."""
     class _Broken:
-        def read_frame(self, *a, **k):
+        def legs_open_at(self, *a, **k):
             raise RuntimeError("database is locked")
 
     broker = _FakeBroker(PRICES)
@@ -831,13 +840,29 @@ def test_unreadable_shadow_ledger_fails_closed_for_capped_arms(paper_env):
 
 
 def test_shadow_control_open_at_reads_the_control_legs_open_at_cycle_start(paper_env):
+    """Production's order: this cycle's shadow stamps are the market clock
+    (CLOCK_AT), before the decision (PROD_DECIDED). A leg the shadow closed or
+    lost this cycle (stamped CLOCK_AT) was open at cycle start; one it opened
+    this cycle (opened_at CLOCK_AT) was not."""
     broker = _FakeBroker(PRICES)
-    _shadow_leg(broker, "AAA")                                              # open
-    _shadow_leg(broker, "BBB", closed_at=DECIDED + timedelta(seconds=1))    # closed this cycle
-    _shadow_leg(broker, "CCC", closed_at=DECIDED - timedelta(seconds=1))    # closed before
-    _shadow_leg(broker, "DDD", opened=DECIDED + timedelta(seconds=5))       # opened this cycle
-    _shadow_leg(broker, "EEE", arm="B")                                     # not the control arm
-    assert ras._shadow_control_open_at(broker.shadow, S3, DECIDED) == {"AAA", "BBB"}
+    _shadow_leg(broker, "AAA")                                               # open
+    _shadow_leg(broker, "BBB", closed_at=CLOCK_AT)                           # closed this cycle
+    _shadow_leg(broker, "CCC", closed_at=CLOCK_AT - timedelta(minutes=5))    # closed last cycle
+    _shadow_leg(broker, "DDD", opened=CLOCK_AT)                              # opened this cycle
+    _shadow_leg(broker, "EEE", arm="B")                                      # not the control arm
+    _shadow_leg(broker, "FFF")
+    df = broker.shadow.read_frame(study_id=STUDY, strict=True)
+    assert broker.shadow.mark_row_lost(int(df[df["symbol"] == "FFF"]["id"].iloc[0]), now=CLOCK_AT)
+    _shadow_leg(broker, "GGG")
+    df = broker.shadow.read_frame(study_id=STUDY, strict=True)
+    assert broker.shadow.mark_row_lost(int(df[df["symbol"] == "GGG"]["id"].iloc[0]),
+                                       now=CLOCK_AT - timedelta(minutes=5))
+    start = ras._shadow_cycle_start(CLOCK_AT, PROD_DECIDED)
+    assert start == CLOCK_AT
+    assert ras._shadow_control_open_at(broker.shadow, S3, start) == {"AAA", "BBB", "FFF"}
+    # Without a broker clock the shadow stamps its own (later) now: the
+    # decision is then the earlier of the two.
+    assert ras._shadow_cycle_start(PROD_DECIDED + timedelta(seconds=9), PROD_DECIDED) == PROD_DECIDED
 
 
 # ---------------------------------------------------------------------------
@@ -855,6 +880,15 @@ def test_the_void_list_is_the_nine_pre_fix_entries():
     assert not is_voided_entry(STUDY, "C", "CBOE", None)
     assert not is_voided_entry(STUDY, "B", "CBOE", "2026-11-24")
     assert not is_voided_entry(STUDY, "C", "CBOE", "2026-11-25")
+    # The entry-time cutoff: before the 2026-11-24 16:00 ET close only.
+    cutoff = datetime(2026, 11, 24, 21, 0, tzinfo=timezone.utc)
+    sess = "2026-11-24"
+    assert is_voided_entry(STUDY, "C", "CBOE", sess, entry_ts=cutoff - timedelta(seconds=1))
+    assert is_voided_entry(STUDY, "C", "CBOE", sess, entry_ts=datetime(2026, 11, 24, 20, 59))  # naive = UTC
+    assert is_voided_entry(STUDY, "C", "CBOE", sess, entry_ts="2026-11-24T15:00:00+00:00")
+    assert not is_voided_entry(STUDY, "C", "CBOE", sess, entry_ts=cutoff)
+    assert not is_voided_entry(STUDY, "C", "CBOE", sess, entry_ts="2026-11-24T22:30:00Z")
+    assert not is_voided_entry(STUDY, "C", "CBOE", sess, entry_ts="not a time")
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -895,6 +929,96 @@ def test_voided_entries_are_sold_whatever_their_pnl_and_nothing_else_is(paper_en
     assert set(_closed(broker, sid("B"))) == set()
     c = _sleeve(report, "C")
     assert [e["close_reason"] for e in c["exits"]] == [VOIDED_CLOSE_REASON]
+
+
+def _seed_sleeve(monkeypatch, broker, when, strat, sym, px):
+    _freeze_store_clock(monkeypatch, when)
+    broker.store.apply_fill(client_order_id=f"seed-{strat}-{sym}-{when:%H%M}", symbol=sym, side="buy",
+                            qty=1.0, fill_price=px, strategy_id=strat)
+    _freeze_store_clock(monkeypatch, NOW)
+
+
+def _void_rows(px):
+    rows = _hold_rows(px)
+    for sym, sec in (("CBOE", "Financial Services"), ("RNR", "Financial Services"), ("CVX", "Energy")):
+        rows[sym] = _row(sym, px[sym], sector=sec, signal="HOLD")
+    return rows
+
+
+def test_a_same_session_re_buy_after_the_cutoff_is_never_voided(paper_env, monkeypatch, wall):
+    """F's RNR entered at 20:59 UTC on 11-24 (before the 16:00 ET close) is
+    voided; F's CBOE entered at 21:30 UTC the same ET session (after the
+    close, when the fixed seeding had deployed) is not."""
+    from execution.rule_arm_voids import VOIDED_CLOSE_REASON
+
+    px = dict(PRICES, CBOE=50.0, RNR=40.0, CVX=20.0)
+    broker = _FakeBroker(px)
+    _seed_sleeve(monkeypatch, broker, datetime(2026, 11, 24, 20, 59, tzinfo=timezone.utc), sid("F"), "RNR", 40.0)
+    _seed_sleeve(monkeypatch, broker, datetime(2026, 11, 24, 21, 30, tzinfo=timezone.utc), sid("F"), "CBOE", 50.0)
+    _at(monkeypatch, wall, NOW)
+    report = _run(broker, rows=_void_rows(px), payload=_payload([]))
+    assert {k: set(v) for k, v in _held(broker).items()}[sid("F")] == {"CBOE"}
+    assert _closed(broker, sid("F"))["RNR"]["close_reason"] == VOIDED_CLOSE_REASON
+    assert [e["symbol"] for e in _sleeve(report, "F")["exits"]] == ["RNR"]
+
+
+def test_a_failed_void_check_falls_through_to_the_normal_exits(paper_env, monkeypatch, wall):
+    """The void check raises: the position still gets its signal exit (not
+    held as ``exit_check_error``)."""
+    px = dict(PRICES, CBOE=50.0, RNR=40.0, CVX=20.0)
+    broker = _FakeBroker(px)
+    _seed_sleeve(monkeypatch, broker, STUDY_START, sid("C"), "CBOE", 50.0)
+    _at(monkeypatch, wall, NOW)
+
+    def _boom(*a, **k):
+        raise RuntimeError("registry unreadable")
+
+    monkeypatch.setattr(ras, "_void_exit_for", _boom)
+    rows = _void_rows(px)
+    rows["CBOE"] = _row("CBOE", 50.0, sector="Financial Services", signal="SELL")
+    report = _run(broker, rows=rows, payload=_payload([]))
+    c = _sleeve(report, "C")
+    assert [e["close_reason"] for e in c["exits"]] == ["signal_sell"]
+    assert "exit_check_error" not in c["holds"]
+    assert _closed(broker, sid("C"))["CBOE"]["close_reason"] == "signal_sell"
+
+
+def test_a_voided_position_without_a_row_is_held_with_a_warning(paper_env, monkeypatch, wall, caplog):
+    px = dict(PRICES, CBOE=50.0, RNR=40.0, CVX=20.0)
+    broker = _FakeBroker(px)
+    _seed_sleeve(monkeypatch, broker, STUDY_START, sid("G"), "CVX", 20.0)
+    _at(monkeypatch, wall, NOW)
+    rows = _void_rows(px)
+    rows.pop("CVX")
+    with caplog.at_level("WARNING", logger="RuleArmSleeves"):
+        report = _run(broker, rows=rows, payload=_payload([]))
+    assert {k: set(v) for k, v in _held(broker).items()}[sid("G")] == {"CVX"}
+    assert _sleeve(report, "G")["holds"] == {ras.HOLD_NO_ROW: 1}
+    assert any("voided entry CVX has no row" in r.getMessage() for r in caplog.records)
+
+
+def test_the_default_shadow_store_is_opened_once_per_run(paper_env, monkeypatch):
+    """With no ``shadow_store`` passed, one read-only RuleShadowStore is
+    opened per run, however many entry studies evaluate candidates."""
+    import data.rule_shadow_store as rss
+
+    made = []
+    broker = _FakeBroker(PRICES)
+
+    class _Counting:
+        def __init__(self, *a, **k):
+            made.append(k.get("readonly"))
+
+        def legs_open_at(self, *a, **k):
+            return broker.shadow.legs_open_at(*a, **k)
+
+    monkeypatch.setattr(rss, "RuleShadowStore", _Counting)
+    twin = dataclasses.replace(S3, study_id="s3_entry_rules_twin")
+    report = _run(broker, studies=[S3, twin], shadow_store=None)
+    assert report.ran, report.reason
+    assert set(report.studies) == {STUDY, "s3_entry_rules_twin"}
+    assert all(v["control_mirrored"] == [] for v in report.studies.values())
+    assert made == [True]
 
 
 def test_each_run_arm_changes_one_rule_and_sizing_only_arms_get_no_sleeve(paper_env):
