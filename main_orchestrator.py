@@ -1516,10 +1516,15 @@ def _all_entry_rule_verdicts(
 
 def _gate_reason_from_result(result: Any) -> str:
     """``risk_gate:<check>`` for a pre-trade gate block (OrderManager's
-    ``PRE-TRADE GATE [<check>]: ...`` message), else ``rejected:<status>``."""
+    ``PRE-TRADE GATE [<check>]: ...`` message), ``stale_quote`` for the
+    broker's stale-quote reject, else ``rejected:<status>``."""
     msg = str(getattr(result, "error_message", "") or "")
     if msg.startswith("PRE-TRADE GATE [") and "]" in msg:
         return "risk_gate:" + msg[len("PRE-TRADE GATE ["):msg.index("]")]
+    if msg.startswith("Stale quote"):
+        # FMPPaperBroker's per-symbol quote-age reject (no fresh fallback):
+        # one name's stale quote, not a broker failure (S3 amendment 5).
+        return "stale_quote"
     status = getattr(getattr(result, "status", None), "value", None) or str(getattr(result, "status", "unknown"))
     return f"rejected:{status}"
 

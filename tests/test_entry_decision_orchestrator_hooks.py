@@ -148,6 +148,9 @@ def test_gate_reason_helper_parses_message_and_falls_back():
     assert main_orchestrator._gate_reason_from_result(r) == "risk_gate:some_check"
     r2 = SimpleNamespace(error_message="boom", status=SimpleNamespace(value="rejected"))
     assert main_orchestrator._gate_reason_from_result(r2) == "rejected:rejected"
+    r3 = SimpleNamespace(error_message="Stale quote: quote is 993s old (max 900s)",
+                         status=SimpleNamespace(value="rejected"))
+    assert main_orchestrator._gate_reason_from_result(r3) == "stale_quote"
 
 
 def test_may_persist_false_writes_nothing_and_orders_unchanged(monkeypatch):
