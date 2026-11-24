@@ -385,6 +385,9 @@ class EntryDecisionStore:
 
     # -- reads ----------------------------------------------------------------
     def _frame(self, q_builder, columns: List[str], strict: bool = False) -> pd.DataFrame:
+        """Rows as a frame. A DB error degrades to an empty frame, unless
+        ``strict`` (then it raises, so a caller can tell "unreadable" from
+        "empty": the Pilots API read and the rule-study report)."""
         try:
             session = self.Session()
             try:

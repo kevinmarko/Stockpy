@@ -639,6 +639,8 @@ def _reset_network_source_caches_in_tests():
             ("data.attention_sources", "reset_attention_caches"),
             ("data.sentiment_sources", "reset_yahoo_rss_limiter"),
             ("signals.news_catalyst", "reset_earnings_rows_cache"),
+            ("signals.news_catalyst", "reset_headline_cache"),
+            ("data.sentiment_sources", "reset_sector_heat_cache"),
             ("data.fmp_feeds_market", "reset_econ_calendar_cache"),
             ("pilots.price_provider", "_reset_stale_quote_fallback_cache"),
             ("data.frozen_quote_detector", "reset_for_tests"),

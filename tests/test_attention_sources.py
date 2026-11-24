@@ -582,8 +582,11 @@ class TestWikipediaDailyCacheDeadlineCooldown:
             assert get.call_count == 2
 
     def test_failures_are_not_cached(self):
+        # A 404 (missing article) IS remembered for the UTC day -- see
+        # tests/test_news_attention_bottlenecks_2026_11_24.py. Any other
+        # failure is retried on the next call.
         src = WikipediaPageviewsSource()
-        with patch("data.attention_sources.requests.get", return_value=self._resp(404)) as get:
+        with patch("data.attention_sources.requests.get", return_value=self._resp(500)) as get:
             assert src.fetch_daily_series("NOPE", 30) is None
             assert src.fetch_daily_series("NOPE", 30) is None
         assert get.call_count == 2

@@ -1,0 +1,351 @@
+"""Tests for ``pilots/rule_studies.py::compute_rule_studies`` (``GET /strategy/rule-studies``).
+
+Every read_state, the pause reason reaching the payload, null-not-zero, never
+raising, and that a request never computes a result nor writes the frozen read.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from data import rule_shadow_store as rss
+from execution import rule_studies as rs
+from execution import rule_study_read as rsr
+from pilots import rule_studies as prs
+from settings import settings
+from tests.test_rule_study_report import SMALL, TODAY, _cohort, _real
+
+
+@pytest.fixture(autouse=True)
+def _setup(monkeypatch):
+    prs.clear_cache()
+    monkeypatch.setattr(rs, "RULE_STUDIES", (SMALL,))
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 2.5)
+
+    def never(*a, **k):
+        raise AssertionError("a GET must never freeze or compute results")
+
+    monkeypatch.setattr(rsr, "freeze_or_load_read", never)
+    monkeypatch.setattr(rsr, "sign_flip_lower_bound", never)
+    yield
+    prs.clear_cache()
+
+
+def _feed(monkeypatch, legs, real):
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", lambda self, *a, **k: legs)
+    monkeypatch.setattr(rsr, "_load_real_closes", lambda: real)
+
+
+def _one(tmp_path, today=TODAY):
+    out = prs.compute_rule_studies(today=today, output_dir=str(tmp_path))
+    assert out["error"] is None and len(out["studies"]) == 1
+    json.dumps(out, allow_nan=False)  # strict JSON: no NaN/inf anywhere
+    return out["studies"][0]
+
+
+def _write_frozen(tmp_path, text):
+    p = tmp_path / "rule_studies" / f"{SMALL.study_id}_read.json"
+    p.parent.mkdir(parents=True)
+    p.write_text(text)
+    return p
+
+
+# -- read states ------------------------------------------------------------------
+
+def test_collecting_shape_and_preregistered_block(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    s = _one(tmp_path)
+    assert s["read_state"] == "collecting" and s["read_state_detail"] is None
+    assert s["study_id"] == SMALL.study_id and s["status"] == "active" and s["doc_path"] == SMALL.doc_path
+    pre = s["preregistered"]
+    assert pre["arms"] == {"A": 2.5, "B": 2.0, "C": 3.5} and pre["control_arm"] == "A"
+    assert pre["planned_entries"] == 24 and pre["min_divergent"] == 6 and pre["bootstrap_draws"] == 2000
+    assert pre["control_setting"] == "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
+    assert s["live_control_value"] == 2.5 and s["paused"] is False and s["pause_reason"] is None
+    p = s["progress"]
+    assert p["entries"] == 5 and p["legs_per_arm"]["A"]["closed"] == 5 and p["read_point"] is False
+    assert p["divergent_pairs_in_cohort"] == {"B": 5, "C": 5}
+    assert p["shadow_agreement"]["rate"] is None and p["shadow_agreement"]["comparable"] == 5
+    assert s["frozen_read"] is None
+
+
+def test_read_point_reached_unfrozen_shows_no_results(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    s = _one(tmp_path)
+    assert s["read_state"] == "read_point_reached_unfrozen"
+    assert "daily report freezes it" in s["read_state_detail"]
+    assert s["progress"]["read_point"] is True and s["progress"]["shadow_agreement"]["rate"] == pytest.approx(1.0)
+    blob = json.dumps(s)
+    assert "mean_d" not in blob and "verdict" not in blob and "lower_bound" not in blob
+    assert not (tmp_path / "rule_studies").exists()
+
+
+def test_read_pending_when_agreement_unavailable_at_the_read_point(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, [])  # readable but nothing comparable
+    s = _one(tmp_path)
+    assert s["read_state"] == "read_pending"
+    assert "shadow agreement unavailable" in s["read_state_detail"]
+    assert s["progress"]["shadow_agreement"]["rate"] is None
+    assert not (tmp_path / "rule_studies").exists()
+
+
+def test_read_pending_at_the_hard_stop_with_no_legs(monkeypatch, tmp_path):
+    _feed(monkeypatch, pd.DataFrame(columns=rss.FRAME_COLUMNS), [])
+    s = _one(tmp_path, today=date(2027, 12, 1))
+    assert s["read_state"] == "read_pending" and s["progress"]["read_point_reason"] == "hard stop reached"
+
+
+def test_frozen_read_is_returned_verbatim_with_nan_nulled(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    _write_frozen(tmp_path, json.dumps({
+        "study_id": SMALL.study_id, "today_et": "2026-12-20", "recommended_arm": "B",
+        "results": {"B": {"verdict": "ADOPT", "mean_d": 0.01, "lower_bound": float("nan")}},
+    }))
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen" and "2026-12-20" in s["read_state_detail"]
+    fr = s["frozen_read"]
+    assert fr["recommended_arm"] == "B" and fr["results"]["B"]["verdict"] == "ADOPT"
+    assert fr["results"]["B"]["lower_bound"] is None  # NaN -> null, never 0
+    assert s["progress"]["entries"] == 24  # current progress still shown
+
+
+def test_frozen_wins_even_when_data_is_unavailable(monkeypatch, tmp_path):
+    _feed(monkeypatch, pd.DataFrame(), None)
+    _write_frozen(tmp_path, json.dumps({"study_id": SMALL.study_id, "today_et": "2026-12-20",
+                                        "results": {"B": {"verdict": "KEEP"}}}))
+    assert _one(tmp_path)["read_state"] == "frozen"
+
+
+@pytest.mark.parametrize("body", [
+    {"today_et": "2026-12-20", "results": {"B": {"verdict": "KEEP"}}},            # no study_id
+    {"study_id": "some_other_study", "results": {"B": {"verdict": "KEEP"}}},     # wrong study
+    {"study_id": "__SELF__", "results": {}},                                      # no arm results
+    {"study_id": "__SELF__", "results": None},
+])
+def test_a_frozen_file_that_is_not_this_studys_read_is_unreadable(monkeypatch, tmp_path, body):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    if body.get("study_id") == "__SELF__":
+        body = dict(body, study_id=SMALL.study_id)
+    _write_frozen(tmp_path, json.dumps(body))
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and s["frozen_read"] is None
+
+
+def test_agreement_counts_are_null_when_real_closes_are_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, None)
+    s = _one(tmp_path)
+    assert s["read_state"] == "data_unavailable"
+    ag = s["progress"]["shadow_agreement"]
+    assert ag["rate"] is None
+    for k in ("matches", "comparable", "excluded_non_rule_close", "pending_today"):
+        assert ag[k] is None, k  # unmeasured, never 0
+    assert s["progress"]["entries"] == 5  # the legs were readable
+
+
+def test_card_carries_kind_defaulting_to_exit(monkeypatch, tmp_path):
+    _feed(monkeypatch, pd.DataFrame(columns=rss.FRAME_COLUMNS), [])
+    assert _one(tmp_path)["kind"] == "exit"
+
+
+def test_jsonable_nulls_missing_and_unknown_values():
+    assert prs._jsonable({"a": pd.NaT, "b": pd.NA, "c": object(), "d": float("inf")}) == {
+        "a": None, "b": None, "c": None, "d": None}
+    assert prs._jsonable({3, 1, 2}) == [1, 2, 3]
+
+
+def test_frozen_unreadable_shows_the_error_and_no_results(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    p = _write_frozen(tmp_path, "{not json")
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and str(p) in s["read_state_detail"]
+    assert s["frozen_read"] is None
+    assert p.read_text() == "{not json"  # never replaced
+
+
+def test_data_unavailable_when_legs_unreadable_progress_is_null_not_zero(monkeypatch, tmp_path):
+    def boom(self, *a, **k):
+        assert k.get("strict") is True
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", boom)
+    monkeypatch.setattr(rsr, "_load_real_closes", lambda: [])
+    s = _one(tmp_path)
+    assert s["read_state"] == "data_unavailable" and "database is locked" in s["read_state_detail"]
+    p = s["progress"]
+    for k in ("entries", "legs_per_arm", "divergent_pairs_in_cohort", "row_lost_share",
+              "shadow_agreement", "read_point"):
+        assert p[k] is None, k
+    assert p["weeks_elapsed"] == pytest.approx(round((TODAY - SMALL.start_date).days / 7, 2))
+
+
+def test_data_unavailable_when_real_closes_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, None)
+    s = _one(tmp_path)
+    assert s["read_state"] == "data_unavailable"
+    assert s["read_state_detail"] == "real main_pipeline closes unreadable"
+    assert s["progress"]["entries"] == 24  # the legs were readable: real counts
+    assert s["progress"]["shadow_agreement"]["rate"] is None
+    assert not (tmp_path / "rule_studies").exists()
+
+
+def test_store_constructor_failure_never_raises(monkeypatch, tmp_path):
+    def boom(self, *a, **k):
+        raise OSError("disk I/O error")
+
+    monkeypatch.setattr(rss.RuleShadowStore, "__init__", boom)
+    monkeypatch.setattr(rsr, "_load_real_closes", lambda: None)
+    s = _one(tmp_path)
+    assert s["read_state"] == "data_unavailable" and "disk I/O error" in s["read_state_detail"]
+
+
+def test_top_level_failure_is_an_empty_list_with_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(rs, "RULE_STUDIES", None)  # not iterable
+    _feed(monkeypatch, pd.DataFrame(), [])
+    out = prs.compute_rule_studies(today=TODAY, output_dir=str(tmp_path))
+    assert out["studies"] == [] and out["error"].startswith("rule studies unavailable:")
+
+
+def test_one_study_failure_does_not_blank_the_others(monkeypatch, tmp_path):
+    other = replace(SMALL, study_id="s9_other", title="other")
+    monkeypatch.setattr(rs, "RULE_STUDIES", (SMALL, other))
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    real_card = prs._study_card
+
+    def flaky(study, *a, **k):
+        if study.study_id == "s9_other":
+            raise RuntimeError("bad study")
+        return real_card(study, *a, **k)
+
+    monkeypatch.setattr(prs, "_study_card", flaky)
+    out = prs.compute_rule_studies(today=TODAY, output_dir=str(tmp_path))
+    states = {s["study_id"]: s["read_state"] for s in out["studies"]}
+    assert states == {SMALL.study_id: "collecting", "s9_other": "data_unavailable"}
+    assert out["error"] is None
+
+
+# -- pause ------------------------------------------------------------------------
+
+def test_pause_reason_when_live_setting_differs_from_arm_a(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "PAPER_PIPELINE_ATR_STOP_MULTIPLE", 3.0)
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    s = _one(tmp_path)
+    assert s["paused"] is True and s["live_control_value"] == 3.0
+    assert s["pause_reason"].startswith(rs.PAUSE_CONTROL_MISMATCH)
+    assert s["pause_reason"] == rs.pause_reason(SMALL)
+
+
+def test_pause_reason_when_live_setting_unreadable_and_value_null(monkeypatch, tmp_path):
+    study = replace(SMALL, control_setting="NO_SUCH_SETTING_FOR_TESTS")
+    monkeypatch.setattr(rs, "RULE_STUDIES", (study,))
+    legs = _cohort(study, 5)
+    _feed(monkeypatch, legs, _real(legs, study=study))
+    s = _one(tmp_path)
+    assert s["paused"] is True and s["pause_reason"] == rs.PAUSE_CONTROL_UNAVAILABLE
+    assert s["live_control_value"] is None  # unreadable -> null, never 0
+
+
+# -- GET never freezes; cache --------------------------------------------------------
+
+def test_the_endpoint_never_creates_the_frozen_file(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from api import pilots_api
+
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(out_dir))
+    monkeypatch.setattr(settings, "STATE_API_TOKEN", "", raising=False)
+    study = replace(SMALL, start_date=date(2026, 1, 5))
+    monkeypatch.setattr(rs, "RULE_STUDIES", (study,))
+    legs = _cohort(study, 24)  # read point reached, agreement 100%: the CLI would freeze it
+    _feed(monkeypatch, legs, _real(legs, study=study))
+    r = TestClient(pilots_api.app, client=("127.0.0.1", 54123)).get("/strategy/rule-studies")
+    assert r.status_code == 200
+    s = r.json()["studies"][0]
+    assert s["read_state"] == "read_point_reached_unfrozen"
+    assert rsr.frozen_read_path(study).parent == out_dir / "rule_studies"
+    assert not rsr.frozen_read_path(study).exists()
+    assert list(out_dir.iterdir()) == []
+
+
+def test_payload_is_cached_and_clear_cache_resets(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    first = _one(tmp_path)
+    more = _cohort(SMALL, 8)
+    _feed(monkeypatch, more, _real(more))
+    assert _one(tmp_path)["progress"]["entries"] == first["progress"]["entries"] == 5
+    prs.clear_cache()
+    assert _one(tmp_path)["progress"]["entries"] == 8
+
+
+def test_cached_payload_is_a_copy(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, _real(legs))
+    _one(tmp_path)["progress"]["entries"] = 999
+    assert _one(tmp_path)["progress"]["entries"] == 5
+
+
+# -- entry studies (S3) -----------------------------------------------------------
+
+# The real registry's S3 (the autouse fixture swaps RULE_STUDIES for SMALL).
+_S3 = next(st for st in rs.RULE_STUDIES if st.study_id == "s3_entry_rules")
+
+def _s3_only(monkeypatch, observed):
+    s3 = _S3
+    monkeypatch.setattr(rs, "RULE_STUDIES", (s3,))
+    _feed(monkeypatch, pd.DataFrame(), [])
+    monkeypatch.setattr(rsr, "_load_entry_decisions", lambda since: (pd.DataFrame(), None))
+    monkeypatch.setattr(rss.RuleShadowStore, "observed_sessions", observed, raising=False)
+    return s3
+
+
+def test_entry_study_card_reads_its_observed_sessions(monkeypatch, tmp_path):
+    """The API passes S3 its observed sessions (strict) and decisions, so the
+    progress block is real, not 'observed sessions unavailable'."""
+    seen = {}
+
+    def observed(self, study_id, *, strict=False):
+        seen["strict"] = strict
+        return {"2026-11-25"}
+
+    _s3_only(monkeypatch, observed)
+    s = _one(tmp_path, today=date(2026, 11, 27))
+    assert seen == {"strict": True}
+    assert s["kind"] == "entry" and s["read_state"] == "collecting"
+    assert s["frozen_read"] is None
+
+
+def test_entry_study_card_unreadable_sessions_are_data_unavailable(monkeypatch, tmp_path):
+    def observed(self, study_id, *, strict=False):
+        raise RuntimeError("db locked")
+
+    _s3_only(monkeypatch, observed)
+    s = _one(tmp_path, today=date(2026, 11, 27))
+    assert s["read_state"] == "data_unavailable" and "db locked" in s["read_state_detail"]
+
+
+def test_entry_report_without_results_is_not_pending_for_want_of_them():
+    """compute_results=False (the API path) at an entry read point: no results,
+    and read_pending_reason does not blame the missing results."""
+    s3 = _S3
+    hard_stop_day = date.fromordinal(s3.start_date.toordinal() + 7 * s3.hard_stop_weeks + 1)
+    rep = rsr.build_report(s3, pd.DataFrame(), [], hard_stop_day, pd.DataFrame(),
+                           observed_sessions=set(), compute_results=False)
+    assert rep["read_point"] is True and rep["results"] is None
+    assert rep.get("results_computed") is False
+    assert rsr.read_pending_reason(rep) != "no results computed"

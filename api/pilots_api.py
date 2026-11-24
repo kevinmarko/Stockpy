@@ -2385,6 +2385,76 @@ def get_strategy_paper_outcomes(since: Optional[str] = None) -> Dict[str, Any]:
         }
 
 
+@app.get("/strategy/rule-studies", dependencies=[Depends(require_read_token)])
+def get_strategy_rule_studies() -> Dict[str, Any]:
+    """The pre-registered rule studies (``pilots/rule_studies.py::compute_rule_studies``):
+    per study the read-only pre-registered parameters, the live control setting
+    and pause state, progress toward the read point and a ``read_state``
+    (``collecting`` | ``read_point_reached_unfrozen`` | ``read_pending`` |
+    ``frozen`` | ``frozen_unreadable`` | ``data_unavailable``). **A GET never
+    computes a result and never writes the frozen read**: results come only from
+    ``OUTPUT_DIR/rule_studies/<id>_read.json``, written by
+    ``scripts/rule_study_report.py``. Fail-open read tier; never a 500."""
+    try:
+        from pilots import rule_studies as _rule_studies
+
+        return _rule_studies.compute_rule_studies()
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("rule studies unavailable: %s", exc)
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "today_et": None,
+            "error": f"rule studies unavailable: {type(exc).__name__}: {exc}",
+            "studies": [],
+        }
+
+
+_SINCE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+@app.get("/strategy/entry-decisions", dependencies=[Depends(require_read_token)])
+def get_strategy_entry_decisions(since: Optional[str] = None) -> Dict[str, Any]:
+    """The entry-decision log report (``pilots/entry_decisions.py::compute_entry_decisions``):
+    skip counts by reason, skipped vs taken forward excess returns with two-way
+    clustered SEs (exploratory), the S1 gate, ``fill_freshness`` and the
+    read-only ``registered_studies``. No peeking: S1's own comparison carries
+    only ``withheld`` until its gate is met. Stored bars only. ``since`` is a
+    ``YYYY-MM-DD`` trading-date floor (422 ``invalid_since`` otherwise).
+    Fail-open read tier; never a 500."""
+    if since is not None:
+        ok = bool(_SINCE_DATE_RE.match(since))
+        if ok:
+            try:
+                datetime.strptime(since, "%Y-%m-%d")
+            except ValueError:
+                ok = False
+        if not ok:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "invalid_since", "message": "since must be a YYYY-MM-DD date."},
+            )
+    try:
+        from pilots import entry_decisions as _entry_decisions
+
+        return _entry_decisions.compute_entry_decisions(since=since)
+    except Exception as exc:  # noqa: BLE001 -- ImportError included; fail open
+        logger.warning("entry decisions unavailable: %s", exc)
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "since": since,
+            "today_et": None,
+            "error": f"entry decisions unavailable: {type(exc).__name__}: {exc}",
+            "label": None,
+            "raw_rows": None,
+            "collapsed_rows": None,
+            "groups": [],
+            "study": None,
+            "fill_freshness": {"last_filled_at": None, "pending_rows": None,
+                               "no_bars_rows": None, "filled_rows": None},
+            "registered_studies": None,
+        }
+
+
 @app.get("/strategy/health", dependencies=[Depends(require_read_token)])
 def get_strategy_health() -> List[Dict[str, Any]]:
     """Deployability-gate breakdown for EVERY catalog Pilot — a bird's-eye view

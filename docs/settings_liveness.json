@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 358,
+    "live_safe": 363,
     "no_op": 2,
     "restart_required": 77,
-    "total": 437
+    "total": 442
   },
   "dynamic_sites": [
     {
@@ -56,28 +56,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3396,
+      "line": 3466,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4642,
+      "line": 4712,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4747,
+      "line": 4817,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5602,
+      "line": 5672,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -103,9 +103,23 @@
       "rules": []
     },
     {
+      "expr": "getattr(live, name, None)",
+      "file": "execution/rule_shadow.py",
+      "line": 342,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 155,
+      "line": 322,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings_obj, field_name)",
+      "file": "execution/rule_studies.py",
+      "line": 358,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -173,7 +187,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 427,
+  "files_scanned": 432,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -312,10 +326,12 @@
     "FRED_KEY_ROTATED_DATE",
     "FRED_REQUEST_TIMEOUT_SECONDS",
     "FUNDAMENTALS_REFRESH_DAYS",
+    "GDELT_COOLDOWN_CLEAR_SUCCESSES",
     "GDELT_COOLDOWN_SECONDS",
     "GDELT_COOLDOWN_THRESHOLD",
     "GDELT_MAX_RETRIES",
     "GDELT_MIN_REQUEST_INTERVAL_SECONDS",
+    "GDELT_REQUEST_TIMEOUT_SECONDS",
     "GDELT_RETRY_BACKOFF_SECONDS",
     "GEMINI_API_KEY",
     "GEMINI_CHAT_MODEL",
@@ -401,6 +417,7 @@
     "MULTIFACTOR_MICROCAP_THRESHOLD",
     "NEWS_EARNINGS_DAMPEN_DAYS",
     "NEWS_EARNINGS_SUPPRESS_HOURS",
+    "NEWS_HEADLINE_FULL_REFRESH_SECONDS",
     "NEWS_HISTORY_CAPTURE_ENABLED",
     "NEWS_LOOKBACK_DAYS",
     "NTFY_DASHBOARD_URL",
@@ -481,6 +498,7 @@
     "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
     "RUNTIME_FLAGS_REFRESH_ENABLED",
     "RUNTIME_FLAGS_REFRESH_INTERVAL_SECONDS",
+    "SECTOR_HEAT_CACHE_TTL_SECONDS",
     "SECTOR_HEAT_ENABLED",
     "SECTOR_HEAT_LOOKBACK_DAYS",
     "SECTOR_HEAT_SMOOTHING_SIGMA",
@@ -501,6 +519,7 @@
     "SENTIMENT_DESENTENCIZE_ENABLED",
     "SENTIMENT_INDEX_ENABLED",
     "SENTIMENT_INGESTION_ENABLED",
+    "SENTIMENT_INGESTION_HWM_OVERLAP_HOURS",
     "SENTIMENT_INGESTION_LOOKBACK_DAYS",
     "SENTIMENT_LLM_VERIFICATION_BORDERLINE_HIGH",
     "SENTIMENT_LLM_VERIFICATION_BORDERLINE_LOW",
@@ -541,15 +560,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 988,
+    "attr": 989,
     "factory_param": 4,
-    "getattr_const": 388,
+    "getattr_const": 396,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 277,
+    "attr": 278,
     "factory_param": 4,
-    "getattr_const": 219,
+    "getattr_const": 224,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -572,7 +591,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5172",
+        "site": "api/pilots_api.py:5242",
         "via": []
       },
       {
@@ -621,7 +640,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4390",
+        "site": "api/pilots_api.py:4460",
         "via": []
       }
     ],
@@ -708,7 +727,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:231",
+        "site": "data/entry_decision_store.py:251",
         "via": []
       },
       {
@@ -735,7 +754,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:135",
+        "site": "data/rule_shadow_store.py:180",
         "via": []
       },
       {
@@ -899,7 +918,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:236",
+        "site": "data/entry_decision_store.py:256",
         "via": []
       },
       {
@@ -908,7 +927,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:238",
+        "site": "data/entry_decision_store.py:258",
         "via": []
       },
       {
@@ -935,7 +954,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:141",
+        "site": "data/rule_shadow_store.py:186",
         "via": []
       },
       {
@@ -944,7 +963,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:143",
+        "site": "data/rule_shadow_store.py:188",
         "via": []
       },
       {
@@ -1198,7 +1217,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:236",
+        "site": "data/entry_decision_store.py:256",
         "via": []
       },
       {
@@ -1207,7 +1226,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:238",
+        "site": "data/entry_decision_store.py:258",
         "via": []
       },
       {
@@ -1234,7 +1253,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:141",
+        "site": "data/rule_shadow_store.py:186",
         "via": []
       },
       {
@@ -1243,7 +1262,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:143",
+        "site": "data/rule_shadow_store.py:188",
         "via": []
       },
       {
@@ -1472,7 +1491,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5123",
+        "site": "api/pilots_api.py:5193",
         "via": []
       }
     ],
@@ -1483,7 +1502,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5122",
+        "site": "api/pilots_api.py:5192",
         "via": []
       }
     ],
@@ -1529,7 +1548,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5243",
+        "site": "api/pilots_api.py:5313",
         "via": []
       }
     ],
@@ -2160,7 +2179,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/entry_decision_store.py:236",
+        "site": "data/entry_decision_store.py:256",
         "via": []
       },
       {
@@ -2178,7 +2197,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:141",
+        "site": "data/rule_shadow_store.py:186",
         "via": []
       },
       {
@@ -2664,7 +2683,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:1855",
+        "site": "data/sentiment_sources.py:2032",
         "via": []
       }
     ],
@@ -2675,9 +2694,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1818",
+        "site": "data/sentiment_sources.py:1995",
         "via": [
-          1804
+          1978
         ]
       }
     ],

@@ -102,3 +102,35 @@
 **Incident note (2026-08, fixed in PR #720):** `forecasting/forecast_tracker.py`'s `ForecastTracker.__init__` was missed by the original migration inventory and kept a hardcoded, CWD-relative `db_path="quant_platform.db"` default that bypassed `db_config.resolve_database_url()` entirely, so its `forecast_errors` table kept writing to the old repo-relative location for hours after the live daemon restarted onto the merged migration. It now resolves its default the same way every sibling store does. See `docs/known_issues/forecast_tracker_local_data_root_split.md` for the full write-up.
 
 **`data/signal_score_panel_store.py` (2026-11)** — `signal_module_scores_daily(trading_date, symbol, module, raw_score, run_id, written_at)`, unique per (ET trading day, symbol, module), first write of the day wins, finite raw (pre-weight) scores only. Written by `StrategyEvalStep` (vectorized real-data cycles) and `scripts/backfill_signal_score_panel.py`; read by `signals/dynamic_weights.py`. Resolved through `db_config.py`; isolated in tests by `_isolate_signal_score_panel_db_in_tests` + the session baseline.
+
+### Sentiment and news ingest: incremental fetches (2026-11-24)
+
+See `docs/known_issues/daemon_cycle_bottleneck_review_2026_11_24.md` for the measurements behind this.
+
+- **High-water mark.** `CompositeSentimentSource.fetch_all(symbol)` with no `since` gives each source
+  `max(now − SENTIMENT_INGESTION_LOOKBACK_DAYS, newest archived as_of for (symbol, source) −
+  SENTIMENT_INGESTION_HWM_OVERLAP_HOURS)`. The marks come from one grouped query per cycle,
+  `HistoricalStore.get_sentiment_high_water_marks()` (SQLite `julianday`, so it returns `{}` on Postgres,
+  and any failure falls back to the plain lookback). An explicit `since` (the backfill script) bypasses it.
+  Stored content is unchanged: archive rows dedup on `doc_key`, and scoring reads the DB aggregate.
+- **GDELT.**
+  - Windows run newest-first.
+  - `_gdelt_get(deadline=...)` raises `GDELTDeadlineReached` instead of starting a throttle wait or retry
+    sleep that would end past the cycle deadline. This never counts toward the cooldown.
+  - Requests use a `(3, GDELT_REQUEST_TIMEOUT_SECONDS)` timeout.
+  - After a cooldown expires, the breaker is on probation: one failure re-opens it, and only
+    `GDELT_COOLDOWN_CLEAR_SUCCESSES` successes in a row clear it.
+- **Sector heat.** `compute_sector_heat_factors` is memoized per (sector, lookback, sigma, ET date) for
+  `SECTOR_HEAT_CACHE_TTL_SECONDS`. Only finite values are cached. Reset it with
+  `reset_sector_heat_cache()`.
+- **FMP headlines.** `signals/news_catalyst._fetch_company_headlines_fmp` keeps a per-(symbol, lookback)
+  cache (`reset_headline_cache()`).
+  - Within `NEWS_HEADLINE_FULL_REFRESH_SECONDS` on the same ET date, it pages only until a newest-first
+    page reaches a cached article, then merges and trims to the window.
+  - A fetch with any failed page never replaces the cache.
+  - FinBERT cache lookups are one batched `HistoricalStore.get_finbert_scores(hashes)` read.
+- **Attention.**
+  - The pytrends overlay is skipped while `google_trends_client.is_in_cooldown()` is true, or for 300 s
+    after 3 consecutive 429s.
+  - A Wikipedia title that returns 404 is remembered for the UTC day.
+  - Both are cleared by `reset_attention_caches()`.
