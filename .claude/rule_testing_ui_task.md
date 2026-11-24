@@ -20,8 +20,8 @@ Plan: `.claude/rule_testing_ui_implementation_plan.md`. Walkthrough: `.claude/ru
 - [x] `make local-ci` table in the PR; merge; sync main
 
 ## PR-2 `rule-testing-ui-webapp` (B2 + B3, Sonnet)
-- [ ] B2: types/client/mock (honest fixtures for every state), RuleStudiesPanel, EntryDecisionPanel, the Report Card section, tests
-- [ ] B3: the TradeQualityControlsPanel anchor and study notes, helpContent, and the docs (`webapp-and-gui.md`, `HOW_TO_GUIDE.md`, the experiment docs)
-- [ ] `api-parity-reviewer`
-- [ ] typecheck clean; mock browser check (each state, console clean); live check via a worktree uvicorn on :8612
+- [x] B2: types/client/mock (honest fixtures for every state), RuleStudiesPanel, EntryDecisionPanel, the Report Card section, tests
+- [x] B3: the TradeQualityControlsPanel anchor and study notes, helpContent, and the docs (`webapp-and-gui.md`, `HOW_TO_GUIDE.md`, the experiment docs)
+- [x] `api-parity-reviewer`
+- [x] typecheck clean; mock browser check (each state, console clean); live check via a worktree uvicorn on :8612
 - [ ] Fable pre-PR review; `make local-ci`; PR; merge; sync main
