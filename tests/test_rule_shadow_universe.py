@@ -127,3 +127,75 @@ def test_conftest_baseline_keeps_it_off():
 
     assert conftest._FEATURES_OFF_BASELINE_FOR_TESTS["RULE_STUDIES_ENABLED"] is False
     assert conftest._FEATURES_OFF_BASELINE_FOR_TESTS["RULE_STUDY_MAX_UNIVERSE_SYMBOLS"] == 0
+
+
+# -- rule-arm paper sleeves (Stage 2): their held names keep a row ------------------
+
+def test_rule_arm_sleeve_holdings_join_the_universe_observe_only(monkeypatch):
+    from data.paper_account_store import PaperAccountStore
+
+    def fake_entry_ts(self, ids):
+        assert "rulearm/s3_entry_rules/B" in ids and "rulearm/s3_entry_rules/A" in ids
+        return {("rulearm/s3_entry_rules/B", "SLVB"): datetime(2026, 11, 25, 15),
+                ("rulearm/s3_entry_rules/A", "SLVA"): None,
+                ("main_pipeline", "IGNORED"): datetime(2026, 11, 25, 15)}
+
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy", fake_entry_ts)
+    build = ai.build_universe_detailed(None)
+    assert {"SLVB", "SLVA"} <= set(build.symbols)
+    assert {"SLVB", "SLVA"} <= set(build.rule_study_observe_only)
+    assert "IGNORED" not in build.symbols
+
+
+def test_sleeve_read_failure_keeps_the_shadow_legs(monkeypatch, caplog):
+    from data.paper_account_store import PaperAccountStore
+
+    _open(["LEG1"], study_id="s3_entry_rules")
+
+    def boom(self, ids):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy", boom)
+    with caplog.at_level(logging.WARNING):
+        build = ai.build_universe_detailed(None)
+    assert "LEG1" in build.symbols
+    assert any("rule-arm sleeve" in r.getMessage() for r in caplog.records)
+
+
+def test_sleeve_holdings_keep_a_row_with_the_shadow_off(monkeypatch):
+    """Turning the shadow off never strands a real sleeve position without a row."""
+    from data.paper_account_store import PaperAccountStore
+
+    monkeypatch.setattr(settings, "RULE_STUDIES_ENABLED", False)
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", True)
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
+                        lambda self, ids: {("rulearm/s3_entry_rules/B", "HELD"): datetime(2026, 11, 25, 15)})
+    build = ai.build_universe_detailed(None)
+    assert "HELD" in build.symbols and "HELD" in build.rule_study_observe_only
+
+
+def test_sleeve_names_are_uncapped_and_do_not_crowd_out_legs(monkeypatch):
+    """A held real position always gets its row (wave 2: the cap stranded the
+    oldest sleeve names, the ones nearest their stop)."""
+    from data.paper_account_store import PaperAccountStore
+
+    monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 1)
+    _open(["LEG1"], study_id="s3_entry_rules")
+    held = {("rulearm/s3_entry_rules/C", f"H{i}"): datetime(2026, 11, 20 + i % 5, 15) for i in range(6)}
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy", lambda self, ids: held)
+    build = ai.build_universe_detailed(None)
+    assert {f"H{i}" for i in range(6)} | {"LEG1"} <= set(build.symbols)
+
+
+@pytest.mark.parametrize("sleeves_on,cap", [(False, 25), (True, 0)])
+def test_sleeve_names_keep_a_row_with_the_sleeves_off_or_a_zero_cap(monkeypatch, sleeves_on, cap):
+    """With the sleeves off the runner still exits held positions, so they keep
+    their rows; the legs' cap never applies to them."""
+    from data.paper_account_store import PaperAccountStore
+
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", sleeves_on)
+    monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", cap)
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
+                        lambda self, ids: {("rulearm/s3_entry_rules/C", "HELD"): datetime(2026, 11, 20, 15)})
+    build = ai.build_universe_detailed(None)
+    assert "HELD" in build.symbols and "HELD" in build.rule_study_observe_only

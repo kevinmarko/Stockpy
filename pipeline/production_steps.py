@@ -5259,6 +5259,104 @@ class RuleShadowStep(PipelineStep):
             telemetry.error(f"Rule-study shadow ledger failed: {exc}")
 
 
+def _rule_arm_rows_by_symbol(frames: List[pd.DataFrame]) -> Dict[str, Dict[str, Any]]:
+    """``{SYMBOL: row}`` for the rule-arm sleeves: the cycle's dashboard rows
+    plus the rule-study observe-only rows (sleeve-held names main_pipeline no
+    longer tracks). Where a symbol has several rows, the first one carrying
+    an exit signal wins (the live exit loop exits on any row), else the
+    first row."""
+    from main_orchestrator import EXIT_SIGNALS
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for frame in frames:
+        for row in frame.to_dict("records"):
+            sym = str(row.get("Symbol") or "").strip().upper()
+            if not sym:
+                continue
+            is_exit = str(row.get("Action Signal") or "").strip().upper() in EXIT_SIGNALS
+            have = out.get(sym)
+            if have is None:
+                out[sym] = row
+            elif is_exit and str(have.get("Action Signal") or "").strip().upper() not in EXIT_SIGNALS:
+                out[sym] = row
+    return out
+
+
+class RuleArmSleeveStep(PipelineStep):
+    """Paper-trades every arm of each active entry-rule study (S3) as its own
+    sleeve, ``rulearm/<study>/<arm>`` (``execution/rule_arm_sleeves.py``):
+    exits first (the live signal exits and ATR stop), then entries from this
+    cycle's main_pipeline BUY candidates under each arm's rules. Arm A runs
+    too, as the like-for-like control; sizing-only arms (S3's D and E) get no
+    sleeve; with ``RULE_ARM_SLEEVES_ENABLED`` off it runs exits only. It runs after ``ModuleSleeveStep``, last before the snapshot, so
+    the other sleeves never wait behind its order pacer and get the account's
+    cash first. The runner re-reads the real clock before ordering (the
+    broker clock only fixes the session date and the candidates' freshness).
+
+    Same gates as the other sleeves (checked by the runner): nothing on a
+    synthetic, abandoned or forced-account cycle (``may_persist`` re-checked
+    before every order), ``ADVISORY_ONLY``, going live, or outside regular US
+    hours; the kill switch and risk gate act through OrderManager. Sleeve
+    trades never count toward the freeze, never reach transactions_store and
+    never enter main_pipeline's risk context. Bounded by
+    ``PIPELINE_STEP_TIMEOUT_SECONDS``; never raises.
+    """
+    name = "rule_arm_sleeves"
+
+    async def run(self, ctx: RunContext) -> None:
+        # No RULE_ARM_SLEEVES_ENABLED gate here: with it off the runner still
+        # runs the exits for held rulearm/ positions (and opens nothing), so
+        # turning the sleeves off never strands a real paper position.
+        if not should_persist(ctx) or ctx.force_account:
+            telemetry.info("Rule-arm sleeves skipped: synthetic, abandoned or dry-run cycle.")
+            return
+        frames = [f for f in (ctx.dashboard_df, ctx.context_extras.get(_RULE_STUDY_OBSERVE_ROWS_KEY))
+                  if isinstance(f, pd.DataFrame) and not f.empty]
+        timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
+        # wait_for only stops WAITING; a set stop makes may_persist() False so
+        # nothing more is ordered for an abandoned cycle.
+        stop = threading.Event()
+        try:
+            from datetime import datetime
+
+            from execution.rule_arm_sleeves import run_rule_arm_sleeves
+
+            rows_by_symbol = _rule_arm_rows_by_symbol(frames)
+            clock = ctx.context_extras.get(_BROKER_MARKET_CLOCK_KEY)
+            now = None
+            market_open = None
+            if isinstance(clock, dict) and isinstance(clock.get("at"), datetime):
+                # The session decision BrokerExecutionStep acted on this cycle.
+                now = clock["at"]
+                _open = bool(clock.get("open"))
+                market_open = lambda _now: _open  # noqa: E731
+            report = await asyncio.wait_for(
+                run_rule_arm_sleeves(
+                    entry_candidates=ctx.context_extras.get(_ENTRY_CANDIDATES_KEY),
+                    rows_by_symbol=rows_by_symbol,
+                    macro_dto=ctx.macro_dto,
+                    now=now,
+                    market_open=market_open,
+                    may_persist=lambda: not stop.is_set() and should_persist(ctx),
+                    # The runner stops ordering (deferred, counted) before wait_for
+                    # would cancel it mid-order.
+                    deadline_s=0.8 * timeout,
+                ),
+                timeout=timeout,
+            )
+            summary = report.to_dict() if hasattr(report, "to_dict") else report
+            ctx.context_extras["rule_arm_sleeves"] = summary
+        except asyncio.TimeoutError:
+            stop.set()
+            ctx.context_extras["rule_arm_sleeves"] = {"ran": False, "reason": "timed_out"}
+            telemetry.error(f"Rule-arm sleeves timed out after {timeout:g}s; nothing more is ordered this cycle.")
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except Exception as exc:  # noqa: BLE001 - never crash the cycle
+            telemetry.error(f"Rule-arm sleeves failed: {exc}")
+
+
 class StateSnapshotStep(PipelineStep):
     """Saves state snapshots for telemetry and UI, and renders Jinja reports.
 

@@ -385,6 +385,60 @@ class Settings(BaseSettings):
             "each cycle, so they get the account's cash first."
         ),
     )
+    RULE_ARM_SLEEVES_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper-trade every arm of each active entry-rule study (S3, "
+            "execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account, "
+            "strategy_id 'rulearm/<study>/<arm>', arm A included as the like-for-like "
+            "control. Entries come from the cycle's main_pipeline BUY candidates under "
+            "the arm's rules; exits are the live ATR stop and signal exits. Paper only: "
+            "same gates as the other sleeves (never when going live, regular US hours, "
+            "kill switch, risk gate). Sleeve trades never count toward the feature "
+            "freeze, never reach transactions_store (Kelly) and never enter "
+            "main_pipeline's risk context."
+        ),
+    )
+    RULE_ARM_SLEEVE_CASH: float = Field(
+        default=5000.0,
+        gt=0.0,
+        description=(
+            "Notional each rule-arm sleeve starts with. Sleeve equity is this plus its "
+            "own realized and unrealized P&L, net of open entry fees, and caps the "
+            "sleeve's gross (each sleeve is its own budget). An entry buys "
+            "RULE_ARM_SLEEVE_WEIGHT_SCALE x the arm's sizing weight x this fixed "
+            "notional at the live quote, so the same decision is the same size in "
+            "every sleeve."
+        ),
+    )
+    RULE_ARM_SLEEVE_WEIGHT_SCALE: float = Field(
+        default=0.25,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Common factor on every rule-arm sleeve's sizing weight. main_pipeline's "
+            "real entry days put 70-82% of equity to work at once, so at 1x a sleeve "
+            "fills on its first day and stops expressing its arm's rule; at 0.25 an "
+            "entry day uses about 18-21% of the sleeve, so it holds about five entry "
+            "days before cash binds (the sleeve read stops vetoing an arm that hits "
+            "capacity on more than 10% of its entries). The same factor applies to "
+            "every arm, so the comparison between arms is unchanged."
+        ),
+    )
+    RULE_ARM_MAX_ACCOUNT_FRACTION: float = Field(
+        default=0.30,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Backstop ceiling on all rule-arm sleeves' combined gross position value as "
+            "a fraction of paper account equity (each sleeve is already limited to its "
+            "own equity, so with five run sleeves of RULE_ARM_SLEEVE_CASH it rarely "
+            "binds). An entry that would pass it is skipped and counted as a capacity "
+            "skip. main_pipeline trades earlier in each cycle, so it gets the "
+            "account's cash first, and sleeve buys never take account cash below a "
+            "10% reserve."
+        ),
+    )
     RULE_STUDIES_ENABLED: bool = Field(
         default=True,
         description=(

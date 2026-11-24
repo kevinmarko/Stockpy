@@ -1673,6 +1673,7 @@ class TestMainBodyStepSelection(unittest.TestCase):
                 "RuleShadowStep",
                 "StrategyForwardTestStep",
                 "ModuleSleeveStep",
+                "RuleArmSleeveStep",
                 "StateSnapshotStep",
             ],
         )
