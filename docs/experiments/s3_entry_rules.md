@@ -558,7 +558,11 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`).
   changed since (`baseline_changed`), the key is pinned by a shell export
   (`env_pinned`), or the key is a control setting of another study that is
   still collecting or whose own adoption is still pending (`deferred`, retried
-  daily, one alert when it starts).
+  daily; an alert when it starts, then every 5 runs or 7 days while it lasts).
+- **Expiry.** A frozen ADOPT read is applied only within 30 ET sessions of its
+  `today_et`. After that it is `expired` (one alert) and never applied
+  automatically: the evidence is too old to act on unattended, so decide by
+  hand. A read with no usable date is refused.
 - **Audit, alert, rollback.** Each decision is a row in `rule_study_promotions`
   with the value before and after and the frozen file's SHA-256; an applied or
   refused change sends a push alert. `python scripts/rule_study_promotion.py

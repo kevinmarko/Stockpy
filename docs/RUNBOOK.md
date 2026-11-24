@@ -1366,8 +1366,24 @@ python scripts/rule_study_promotion.py --rollback <id>   # undo one applied chan
   means S3's paper-sleeve read is not frozen yet. **`refused: live_changed`** / **`baseline_changed`**
   mean the setting (or the rest of the study's control baseline) no longer equals what the study
   measured against, so its result no longer applies: decide by hand. **`applying`** older than 10
-  minutes is an interrupted run; the next run finishes or clears it (`interrupted_apply` when it
-  cannot tell, decide by hand).
+  minutes is an interrupted run; the next run re-claims it under its own token and finishes or
+  clears it (`interrupted_apply` when it cannot tell, decide by hand). `recovered_by_other_run` (an
+  `applied` result) means a recovery finished this run's write first; `slot_reclaimed` means a
+  recovery took the slot before this run wrote, so it wrote nothing. An undo only happens while the
+  store still holds that run's own write; otherwise the reason says another writer changed it.
+- **`expired`** (terminal, one "ADOPT read expired" alert): the frozen ADOPT read is more than 30 ET
+  sessions old (from its `today_et`) and was never applied, whether it was waiting, deferred or
+  refused. It is never applied automatically; decide by hand. `refused: read_date_unavailable`
+  means the read has no usable date (missing, unparseable or in the future).
+- **`failed: audit_store_unreadable`**: the `rule_study_promotions` table could not be read, so
+  nothing was written and no row or alert was made. Check the DB (§3.11); the next run retries.
+- **Alerts** repeat for a study still waiting or deferred every 5 runs or 7 days, with the elapsed
+  time. The applied alert says when the daemon applies it (next wake with
+  `RUNTIME_FLAGS_REFRESH_ENABLED`, otherwise next restart), the sleeve state ("sleeve: agreed",
+  "not checked — <why>", or "no sleeve" for a sizing-only arm), any other live promotion it is
+  combined with, and the rollback command. After an applied or rolled-back change, add a row to
+  the adoption ledger in `docs/experiments/README.md`.
+- The CLI exits 2 when any study is `refused`, `failed` or `expired` on that run.
 
 ---
 

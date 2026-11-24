@@ -33,3 +33,18 @@ change.
 - Writes claim a slot first, re-read the store, undo on an audit failure, and recover after a crash.
 - S2 defers whenever its key is a control setting of an unsettled S3, paused or not; S3 also checks
   the rest of arm A's baseline. Alerts name unmeasured combinations.
+
+## Review wave 2 changes
+- A frozen ADOPT read more than 30 ET sessions old is `expired` (one alert) and never applied
+  automatically; an undatable read is refused.
+- A recovering run re-claims the slot under its own token; a slow run checks it still holds the
+  slot before writing, and an undo only touches the store while it still holds that run's write.
+  The post-claim checks read a fresh `Settings()` plus the store on disk.
+- An unreadable audit table writes nothing (`audit_store_unreadable`).
+- Alerts say when the change takes effect, the sleeve state and the adoption-ledger reminder;
+  waiting/deferred alerts repeat every 5 runs or 7 days.
+- S3 pauses while F's veto threshold, the macro gate or D/E's position cap differ from the
+  registered values (`baseline_settings`); those keys also count as S3 control keys for deferral.
+- The paper floor's gross-cap shrink touches Kelly Target only.
+- `tests/test_rule_study_promotion_e2e.py` proves an adoption changes real paper orders after the
+  daemon's refresh, a rollback reverts it, and the kill flag writes nothing.

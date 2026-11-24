@@ -59,7 +59,7 @@ to the paper pipeline automatically, with an audit row, a push alert and a one-s
    S2 also requires its `SHADOW_INVALID` check passed).
 3. Entry studies: the frozen sleeve read exists and the arm's `sleeve_contradicts` is not True.
    None (not run, capacity-bound, unmeasured) is not a veto. A sleeve read that is not frozen yet
-   means **wait** (`waiting_sleeve_read`, retried each run, one alert after 5 runs). Fail closed.
+   means **wait** (`waiting_sleeve_read`, retried each run, an alert at the 5th run and then every 5 runs or 7 days). Fail closed.
 4. The live value of the key still equals the control arm's value (the study was measured against
    it). Otherwise `refused: live_changed` with an alert.
 5. **Cross-study guard:** applying the value must not pause another active study that has not
@@ -159,3 +159,14 @@ No real-money, Robinhood, queue-mode or credential key can be written.
 - Cross-study guard: defer while the key is a control setting of another study that is unsettled
   (read not frozen or its own adoption pending), paused or not; one alert.
 - Entry studies also require the rest of arm A's baseline (`baseline_changed`).
+
+## Amendment (review wave 2, 2026-11-24)
+
+- A frozen ADOPT read older than 30 ET sessions is never applied: terminal `expired`, one alert;
+  a read with no usable `today_et` is refused (`read_date_unavailable`).
+- Recovery re-claims the `applying` row under a new token; an undo only touches the store while it
+  still holds that run's own write; the post-claim checks use a fresh `Settings()` plus the store
+  on disk. An unreadable audit table is `failed: audit_store_unreadable` (no row, no alert).
+- Statuses: `expired` joins the terminal and slot statuses (index `uq_rule_study_promotion_slot_v2`);
+  waiting/deferred alerts repeat every 5 runs or 7 days; alerts carry the timing and sleeve notes
+  and an adoption-ledger reminder. `control_keys` include each study's `baseline_settings`.
