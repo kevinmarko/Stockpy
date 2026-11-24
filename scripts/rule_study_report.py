@@ -62,15 +62,17 @@ lands on the other side of zero from the shadow's mean D by more than 0.5 SE
 (``SLEEVE_CONTRADICT_SE``); None when a close is pending, when the runner did
 not cover more than 10% of the read sessions for the arm or A, when the arm or
 A skipped more than 10% of its attempted entries for capacity
-(``capacity_skips.jsonl``), when more than 10% of the arm's or A's divergent
-sleeve legs, by count or by entry notional, are lost evidence (a leg diverges
-when the other side has no leg on its symbol and entry session; a
-never-measurable leg, e.g. a short, is dropped from both books as in the
-shadow read; a trade without an entry time counts as lost and, when the other
-side holds the symbol, drops that symbol from the pair), when adding the
-dropped legs' raw realized P&L back would flip the answer, with fewer than 4
+(``capacity_skips.jsonl``), when more than 10% of the divergent sleeve legs
+of the arm and A pooled, by count or by entry notional, are lost evidence and
+at least 2 legs are lost (a leg diverges when the other side has no leg on
+its symbol and entry session; a never-measurable leg, e.g. a short, is
+dropped from both books as in the shadow read; a trade without an entry time
+counts as lost and, when the other side holds the symbol, drops that symbol
+from the pair), with fewer than 4
 non-zero weeks of the divergent legs' sleeve D, a degenerate SE, or not run
-(sizing-only D and E). Voided sleeve entries (``execution/rule_arm_voids.py``:
+(sizing-only D and E). It is also True when the book with the dropped closed
+legs' (market-adjusted) realized P&L added back contradicts: hidden evidence
+leans toward the control. Voided sleeve entries (``execution/rule_arm_voids.py``:
 the open position and its ``voided_pre_fix_seed`` sell) are not sleeve-read
 legs at all. Once the shadow read is frozen the sleeve book is pinned to it
 (its ``today_et``, read window and book calendar; betas shrunk toward the
@@ -168,6 +170,8 @@ from execution.rule_study_read import (  # noqa: E402,F401
     SLEEVE_MAX_CAPACITY_SKIP_SHARE,
     SLEEVE_MAX_COVERAGE_GAP_SHARE,
     SLEEVE_MAX_LOST_EVIDENCE_SHARE,
+    SLEEVE_MIN_LOST_LEGS,
+    _sleeve_hold_spy,
     _pair_parts,
     _sleeve_pair,
     _sleeve_notional,
@@ -296,7 +300,8 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
             lines.append(f"  arm {arm}: not run ({x.get('not_run')})")
             continue
         line = (f"  arm {arm}: {x['legs']} legs ({x['closed']} closed / {x['open']} marked), "
-                f"market-adjusted book {_fmt_pct(x['book_total'])}")
+                f"market-adjusted book {_fmt_pct(x['book_total'])} over {x.get('legs_measured')} of "
+                f"{x.get('legs_total')} legs")
         if x.get("capacity_bound"):
             line += " [capacity-bound: " + ", ".join(f"{k} x{v}" for k, v in x["capacity_skips"].items()) + "]"
         if x.get("entries_attempted") is not None:
@@ -306,16 +311,22 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
         if arm != ctl:
             se = "n/a" if x["sleeve_d_se"] is None else f"{100.0 * x['sleeve_d_se']:.2f}%"
             line += f"; vs {ctl} {_fmt_pct(x['sleeve_d'])} (SE {se}, {x['weeks']} weeks)"
-            shares = [(who, x.get(f"lost_evidence_share_{side}"), x.get(f"lost_weight_share_{side}"))
-                      for who, side in ((arm, "arm"), (ctl, "control"))]
-            if any(sh for _who, sh, _w in shares):
+            if x.get("legs_lost"):
                 pct = (lambda v: "n/a" if v is None else f"{v:.1%}")  # noqa: E731
-                line += " [lost evidence " + ", ".join(
-                    f"{who} {pct(sh)} of legs / {pct(w)} of notional" for who, sh, w in shares) + "]"
+                line += (f" [lost evidence {x['legs_lost']} legs: {pct(x.get('lost_evidence_share'))} of "
+                         f"divergent legs / {pct(x.get('lost_weight_share'))} of notional ({arm} "
+                         f"{pct(x.get('lost_evidence_share_arm'))}, {ctl} "
+                         f"{pct(x.get('lost_evidence_share_control'))} of legs)]")
+            if x.get("sleeve_d_with_dropped") is not None:
+                line += (f" [with dropped legs' P&L {_fmt_pct(x['sleeve_d_with_dropped'])}"
+                         f" ({x['addback_legs']} legs, {x['addback_unadjusted']} not market-adjusted)]")
+            if x.get("dropped_open_legs"):
+                line += f" [{x['dropped_open_legs']} dropped open legs: no P&L to add back]"
             if block.get("shadow_frozen"):
                 c = x["sleeve_contradicts"]
                 line += (f"; shadow D sign {_fmt_sign(x['shadow_sign'])}, contradicts: "
-                         + ("YES" if c else "no" if c is False else f"n/a ({x['contradicts_reason']})"))
+                         + (f"YES (on {x.get('contradicts_fired')})" if c else "no" if c is False
+                            else f"n/a ({x['contradicts_reason']})"))
         lines.append(line)
         if x.get("unmeasured_reason"):
             lines.append(f"    left out of the book (dropped pairwise): {x['unmeasured_reason']}")
