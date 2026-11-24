@@ -119,28 +119,28 @@
     {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 365,
+      "line": 367,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, field_name)",
       "file": "execution/rule_studies.py",
-      "line": 413,
+      "line": 415,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, name)",
       "file": "execution/rule_studies.py",
-      "line": 429,
+      "line": 431,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)",
       "file": "execution/rule_studies.py",
-      "line": 441,
+      "line": 443,
       "resolved_by_factory": null,
       "rules": []
     },

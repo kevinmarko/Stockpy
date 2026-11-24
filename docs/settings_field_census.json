@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "1f636786a52df6f044a5f08cf25673f17d3f1e5b",
+    "git_commit": "ce4df677127040714ce8ea142fd3fa01fe4a6bf5",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3778,22 +3778,22 @@
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 365,
+          "line": 367,
           "expr": "getattr(settings_obj, study.control_setting, None)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 413,
+          "line": 415,
           "expr": "getattr(settings_obj, field_name)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 429,
+          "line": 431,
           "expr": "getattr(settings_obj, name)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 441,
+          "line": 443,
           "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)"
         },
         {
