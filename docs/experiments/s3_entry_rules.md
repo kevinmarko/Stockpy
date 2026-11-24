@@ -497,8 +497,9 @@ stop) as the shadow legs.
   main_pipeline's whole book toward its caps, so it takes what live takes.
   Every other sleeve counts the part of that book the study does not already
   represent, the shadow's rule: names main_pipeline entered before the start,
-  plus later live entries with neither a shadow control-arm leg open at the
-  start of the cycle nor a sleeve-A position or buy today (amendment 6). A live
+  plus later live entries with neither a sleeve-A position or buy today nor
+  a shadow control-arm leg open at the start of the cycle whose decision that
+  sleeve evaluated (amendment 6). A live
   entry the study represents is never counted again in another arm: that arm
   holds its own copy or refused it under its own rule. Unknown inputs (the
   shadow ledger or sleeve A unreadable) open nothing in a capped arm.
