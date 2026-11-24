@@ -527,13 +527,20 @@ stop) as the shadow legs.
   the weights is not divergence), and the 4-week minimum counts only weeks
   where the divergent legs' own D is non-zero. Legs that can never be measured
   (a short, missing exit data, a session outside the calendar) are dropped
-  from both books, as in the shadow; a trade without an entry time drops every
-  leg of its symbol from the pair and counts as lost. **Dropped evidence leans
+  from both books, as in the shadow; a trade without an entry time, when the
+  other side holds its symbol, drops every leg of that symbol from the pair,
+  and counts as lost. **Dropped evidence leans
   toward the control:** the dropped legs' realized P&L, market-adjusted with
-  the leg's book beta (a closed leg that lost leg-days to missing bars, such
-  as a delisting, adds what the book did not keep), is added back to give
-  `sleeve_d_with_dropped`, and `sleeve_contradicts` is True when either the
-  book or the book with the dropped legs contradicts (`contradicts_fired`).
+  the leg's book beta (a closed leg that lost leg-days to missing bars adds
+  what the book did not keep; an open leg that lost its bars, such as a halted
+  or delisted name the broker cannot sell, is marked at its last stored close,
+  or at its worst case toward contradiction when it has none), is added back
+  to give `sleeve_d_with_dropped`. A key both sides hold is added back only
+  when both sides are realized. `sleeve_contradicts` is True when either the
+  book or the book with the dropped legs contradicts (`contradicts_fired`);
+  the with-dropped comparison uses the book's SE, so it leans toward the
+  control by design. Lost evidence can only turn a False into None, never a
+  True.
   It is None (never a veto) when the arm or A is capacity-bound, coverage is
   short, the sleeve diverged in fewer than 4 weeks, the SE is degenerate,
   more than 10% of both sides' pooled divergent legs (by count or by entry
@@ -562,8 +569,11 @@ stop) as the shadow legs.
     true-edge trials, through the add-back. The shadow book drops that loss
     too, so the arm really did worse than its edge gained; keeping the
     control is the intended outcome.
-  The simulations have 20 sessions; the real read has 60, so its SE is
-  steadier. The veto is a backstop against a sleeve clearly going the other
+  The rates depend on the number of divergent sleeve legs, not on the
+  session count: in a 60-session simulation at the real weights (0.001–0.01)
+  with about 10 divergent legs they match the 20-session figures, and with
+  about 50 the true-edge veto falls to 0.7% (7.8% with a delisting), Fable
+  review wave 2. The veto is a backstop against a sleeve clearly going the other
   way, not a second test.
 - **Stage 3 vetoes on `sleeve_contradicts` True only**, read from the frozen
   sleeve file. None is not a veto.
