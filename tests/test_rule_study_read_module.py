@@ -36,9 +36,13 @@ RULE_STUDY_MOVED = (
     "_own_book", "_sizing_only_floor", "recommend_arm", "_bars_lookback", "_load_leg_closes",
     "_entry_decision_db_absent", "BETA_LOOKBACK_SESSIONS", "BETA_MIN_SESSIONS", "BETA_VASICEK_MIN_LEGS", "vasicek_betas",
     "CLOSE_PENDING_GRACE_SESSIONS", "_BARS_PRE_START_DAYS",
-    # Stage 2 (2026-11-24): paper-sleeve vs shadow block
-    "_load_sleeve_pnl", "_sleeve_block", "_blank_sleeve_shadow", "_build_entry_core", "_sign",
-    "SLEEVE_BLOCK_NOTE",
+    # Stage 2 (2026-11-24): the market-adjusted paper-sleeve read (separate freeze)
+    "_build_entry_core", "_sign", "SLEEVE_BLOCK_NOTE", "SLEEVE_CONTRADICT_SE", "SLEEVE_NOT_RUN_SIZING_ONLY",
+    "SLEEVE_STATUS_PROGRESS", "SLEEVE_STATUS_PENDING", "SLEEVE_STATUS_FROZEN", "SLEEVE_ENTRY_FEES_KEY",
+    "_sleeve_open_cost", "_fixed_read_days", "sleeve_run_arms", "_week_cluster_se", "sleeve_legs_from_rows",
+    "_capacity_by_arm", "_shadow_is_frozen", "build_sleeve_read", "sleeve_read_path", "capacity_skips_path",
+    "_hide_sleeve_verdicts", "freeze_or_load_sleeve_read", "_iso_utc", "_load_closed_trades", "_NOT_GIVEN",
+    "_open_entry_fees", "sleeve_strategy_ids", "_load_sleeve_legs", "_load_capacity_skips",
 )
 ENTRY_DECISION_MOVED = (
     "_ET", "COUNT_HORIZON", "LABEL", "NON_VERDICTS", "RULE_COLUMNS", "STUDIES", "_group_counts",

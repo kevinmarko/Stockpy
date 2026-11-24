@@ -12,7 +12,9 @@ agreement) is documented in that script's module docstring and in
 ``docs/experiments/``.
 
 Read-only except :func:`freeze_or_load_read`, which writes the study's one
-frozen read and is called only by the CLI. The API never calls it: it reads
+frozen read, and :func:`freeze_or_load_sleeve_read`, which writes the entry
+study's separate frozen paper-sleeve read (:func:`build_sleeve_read`); both are
+called only by the CLI. The API never calls them: it reads
 the frozen file and passes ``compute_results=False`` to :func:`build_report`,
 so a request can never compute a difference, a mean or a verdict.
 
@@ -376,6 +378,32 @@ BETA_VASICEK_MIN_LEGS = 10
 CLOSE_PENDING_GRACE_SESSIONS = 3
 #: Calendar days of stored bars loaded before the start (covers the beta window).
 _BARS_PRE_START_DAYS = 260
+#: The leg key that marks a paper-sleeve position (its real entry fees, in
+#: dollars). Shadow legs never carry it, so their book is unchanged.
+SLEEVE_ENTRY_FEES_KEY = "sleeve_entry_fees"
+
+
+def _sleeve_open_cost(entry: Any, mark: Any, qty: Any, market_cap: Any, entry_fees: float) -> Optional[float]:
+    """An open sleeve position's cost as a return on its entry notional: the
+    entry fees it really paid plus the paper cost model's exit cost at
+    ``mark``, negated. None when the notional or the cost model is unusable."""
+    p0, px, q = _finite(entry), _finite(mark), _finite(qty)
+    if p0 is None or px is None or q is None or p0 <= 0 or px <= 0 or q <= 0:
+        return None
+    notional = p0 * q
+    if notional < _DEGENERATE_STD:
+        return None
+    try:
+        from execution.cost_model import TieredCostModel
+
+        mc = _finite(market_cap)
+        sell = float(TieredCostModel().calculate_cost("sell", q, px, "market", mc if mc and mc > 0 else None)
+                     ["total_dollars"])
+    except Exception as exc:  # noqa: BLE001 -- cost unmeasured, never 0
+        logger.warning("rule study: sleeve exit cost unavailable: %s", exc)
+        return None
+    cost = -(float(entry_fees) + sell) / notional
+    return cost if math.isfinite(cost) else None
 
 
 def session_days(start: date, end_exclusive: date) -> List[date]:
@@ -674,7 +702,19 @@ def _leg_book(
     if not closed_real:
         out["mtm"] = True
         mark = sym.get(last_day)
-        if mark is not None:
+        if SLEEVE_ENTRY_FEES_KEY in leg and status == "open":
+            # A paper-sleeve position: its entry fees were really paid (from the
+            # store), only the exit cost is the cost model's estimate.
+            fees = _finite(leg.get(SLEEVE_ENTRY_FEES_KEY))
+            if fees is None or fees < 0:
+                out["unmeasured"] = "open position's entry fees unknown"
+                return out
+            if mark is not None:
+                cost = _sleeve_open_cost(p0, mark, leg.get("qty"), leg.get("market_cap"), fees)
+                if cost is None:
+                    out["unmeasured"] = "exit cost unmeasured"
+                    return out
+        elif mark is not None:
             _g, net = leg_returns(p0, mark, qty=leg.get("qty"), market_cap=leg.get("market_cap"))
             if net is not None and math.isfinite(float(net)):
                 cost = float(net) - (mark / p0 - 1.0)
@@ -756,7 +796,8 @@ def _book_records(
             # unit-weight book once per leg and scale it.
             ukey = (key, leg.get("status"), str(leg.get("exit_ts")), _finite(leg.get("exit_price")),
                     _finite(leg.get("net_ret")), _finite(leg.get("source_entry_price")),
-                    _finite(leg.get("qty")), _finite(leg.get("market_cap")))
+                    _finite(leg.get("qty")), _finite(leg.get("market_cap")),
+                    SLEEVE_ENTRY_FEES_KEY in leg, _finite(leg.get(SLEEVE_ENTRY_FEES_KEY)))
             if ukey not in unit_books:
                 unit_books[ukey] = _leg_book(dict(leg, weight=1.0), sym, spy,
                                              1.0 if beta is None else beta, cal, pos, last_day)
@@ -1215,8 +1256,22 @@ def _build_entry_core(
     rep["recommended_arm"], rep["recommendation_note"] = recommend_arm(study, results)
     return rep
 
-SLEEVE_BLOCK_NOTE = ("exploratory: paper P&L since each sleeve's first fill, not a test; it never "
-                     "changes a verdict or the recommended arm")
+# ---------------------------------------------------------------------------
+# Paper sleeves (S3 Stage 2): the market-adjusted sleeve read
+# ---------------------------------------------------------------------------
+
+SLEEVE_BLOCK_NOTE = (
+    "paper sleeves on the shadow's method: each sleeve's real fills, entered in the read's observed "
+    "sessions, in a calendar-time beta-adjusted daily book; it never changes a verdict or the "
+    "recommended arm")
+#: ``sleeve_contradicts`` is True only when the sleeve's book difference lies on
+#: the other side of zero from the shadow's mean D by more than this many
+#: week-cluster standard errors.
+SLEEVE_CONTRADICT_SE = 1.0
+SLEEVE_NOT_RUN_SIZING_ONLY = "not_run_sizing_only"
+SLEEVE_STATUS_PROGRESS = "progress"
+SLEEVE_STATUS_PENDING = "pending"
+SLEEVE_STATUS_FROZEN = "frozen"
 
 
 def _sign(value: Optional[float]) -> Optional[int]:
@@ -1227,80 +1282,376 @@ def _sign(value: Optional[float]) -> Optional[int]:
     return 0 if abs(f) < _DEGENERATE_STD else (1 if f > 0 else -1)
 
 
-def _sleeve_block(
-    study: RuleStudy,
-    sleeves: Optional[Mapping[str, Mapping[str, Any]]],
-    sleeves_error: Optional[str],
-    results: Optional[Mapping[str, Mapping[str, Any]]],
-) -> Optional[Dict[str, Any]]:
-    """The exploratory sleeve-vs-shadow block, or None when no sleeve input was
-    given (the API path). Per arm: first fill, realized / unrealized / total
-    paper P&L, ``return`` = total / ``RULE_ARM_SLEEVE_CASH``, for treatment arms
-    ``sleeve_d`` = return(X) - return(A), the sign of the arm's shadow mean D
-    (only when ``results`` exist, never computed early) and ``sleeve_agrees``.
-    Every unmeasured value is None. Never read by a verdict."""
-    if sleeves is None and sleeves_error is None:
-        return None
-    block: Dict[str, Any] = {"note": SLEEVE_BLOCK_NOTE, "unavailable": None, "arms": None}
-    if sleeves is None:
-        block["unavailable"] = sleeves_error or "sleeve P&L unavailable"
-        return block
-    from settings import settings
+def _fixed_read_days(study: RuleStudy, days: List[date]) -> List[date]:
+    """Fixed n: the FIRST ``planned_days`` observed sessions (all of them while
+    there are fewer, e.g. at the hard stop)."""
+    planned = int(study.planned_days or 0)
+    return days[:planned] if planned and len(days) >= planned else days
 
-    cash = _finite(getattr(settings, "RULE_ARM_SLEEVE_CASH", None))
-    if cash is None or cash <= 0:
-        block["unavailable"] = "RULE_ARM_SLEEVE_CASH is not a positive number"
+
+def sleeve_run_arms(study: RuleStudy) -> Tuple[str, ...]:
+    """The arms whose paper sleeve runs: every arm except the runner's
+    ``execution.rule_arm_sleeves.sizing_only_arms`` (D and E for S3: they
+    differ from A only in the regime floor, so they get no sleeve and read
+    ``not_run_sizing_only``). Imported lazily: only the CLI's sleeve read
+    needs the runner module."""
+    from execution.rule_arm_sleeves import sizing_only_arms
+
+    skip = sizing_only_arms(study)
+    return tuple(a for a in study.arm_ids if a == study.control_arm or a not in skip)
+
+
+def _week_cluster_se(d: List[float], wk: List[str]) -> Tuple[Optional[float], int]:
+    """``(SE of sum(d), weeks)``: d summed by ISO week, SE = sqrt(k) x the
+    sample sd of the k week sums. None with fewer than 2 weeks."""
+    if not d:
+        return None, 0
+    sums = pd.Series(d, dtype=float).groupby(pd.Series(wk, dtype=object)).sum().to_numpy(dtype=float)
+    k = len(sums)
+    if k < 2:
+        return None, k
+    se = math.sqrt(k * float(np.var(sums, ddof=1)))
+    return (se if math.isfinite(se) else None), k
+
+
+def sleeve_legs_from_rows(
+    study: RuleStudy,
+    closed_rows: Iterable[Mapping[str, Any]],
+    open_by_sid: Mapping[str, List[Mapping[str, Any]]],
+    entry_ts_by_key: Mapping[Tuple[str, str], Any],
+    fees_by_key: Mapping[Tuple[str, str], Any],
+) -> Dict[str, List[Dict[str, Any]]]:
+    """``{arm: [leg]}`` for each run arm's sleeve (``rulearm/<study>/<arm>``),
+    in the shadow's leg shape: one leg per closed trade (its entry and exit
+    fill, ``net_ret`` = realized P&L, net of every fee, over the entry
+    notional) and one per open position (its average fill, entry time and the
+    entry fees really paid, ``SLEEVE_ENTRY_FEES_KEY``; None when unknown, and
+    the leg is then unmeasured). ``notional`` is the entry notional; the read
+    sets ``weight`` = notional / ``RULE_ARM_SLEEVE_CASH``. Shorts are not
+    sleeve legs (status says so; the book leaves them unmeasured)."""
+    from execution.rule_arm_ids import rule_arm_id
+
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    closed = list(closed_rows)
+    for arm in sleeve_run_arms(study):
+        sid = rule_arm_id(study.study_id, arm)
+        legs: List[Dict[str, Any]] = []
+        for r in closed:
+            if str(r.get("strategy_id") or "") != sid:
+                continue
+            qty, p0 = _finite(r.get("qty")), _finite(r.get("entry_price"))
+            pnl = _finite(r.get("realized_pnl"))
+            notional = abs(p0 * qty) if p0 is not None and qty is not None else None
+            side = str(r.get("side") or "").upper()
+            legs.append({
+                "symbol": str(r.get("symbol") or "").upper(),
+                "source_entry_ts": r.get("entry_ts"),
+                "source_entry_price": p0,
+                "status": "closed" if side == "BUY" else f"short trade ({side or 'no side'})",
+                "exit_ts": r.get("exit_ts"),
+                "exit_price": _finite(r.get("exit_price")),
+                "net_ret": (pnl / notional) if pnl is not None and notional and notional >= _DEGENERATE_STD else None,
+                "qty": qty,
+                "market_cap": None,
+                "notional": notional,
+            })
+        for p in open_by_sid.get(sid, []) or []:
+            sym = str(p.get("symbol") or "").upper()
+            qty, p0 = _finite(p.get("qty")), _finite(p.get("avg_entry_price"))
+            legs.append({
+                "symbol": sym,
+                "source_entry_ts": entry_ts_by_key.get((sid, sym)),
+                "source_entry_price": p0,
+                "status": "open" if qty is not None and qty > 0 else "short position",
+                "exit_ts": None,
+                "exit_price": None,
+                "net_ret": None,
+                "qty": qty,
+                "market_cap": None,
+                SLEEVE_ENTRY_FEES_KEY: _finite(fees_by_key.get((sid, sym))),
+                "notional": (p0 * qty) if p0 is not None and qty is not None and qty > 0 else None,
+            })
+        out[arm] = legs
+    return out
+
+
+def _capacity_by_arm(study: RuleStudy, capacity: Iterable[Mapping[str, Any]],
+                     read_set: set) -> Dict[str, Dict[str, int]]:
+    """``{arm: {reason: count}}`` of the run arms' capacity skips on the read's
+    sessions (``read_set``: ET session date strings)."""
+    from execution.rule_arm_ids import rule_arm_id
+
+    by_sid = {rule_arm_id(study.study_id, a): a for a in sleeve_run_arms(study)}
+    out: Dict[str, Dict[str, int]] = {a: {} for a in by_sid.values()}
+    for rec in capacity:
+        arm = by_sid.get(str(rec.get("strategy_id") or ""))
+        n = int(rec.get("count") or 0)
+        if arm is None or n <= 0 or str(rec.get("session_date") or "")[:10] not in read_set:
+            continue
+        # Several lines per session (one per cycle): any one binds; summed for display only.
+        reason = str(rec.get("reason") or "unknown")
+        out[arm][reason] = out[arm].get(reason, 0) + n
+    return out
+
+
+def _shadow_is_frozen(shadow: Optional[Mapping[str, Any]]) -> bool:
+    return bool(shadow and shadow.get("frozen_read_path") and not shadow.get("frozen_read_error")
+                and shadow.get("results") is not None)
+
+
+def build_sleeve_read(
+    study: RuleStudy,
+    shadow: Optional[Mapping[str, Any]],
+    today: date,
+    *,
+    sleeve_legs: Optional[Mapping[str, List[Mapping[str, Any]]]],
+    sleeves_error: Optional[str] = None,
+    observed_sessions: Optional[Iterable[Any]] = None,
+    observed_error: Optional[str] = None,
+    benchmark: Optional[pd.Series] = None,
+    leg_closes: Optional[Mapping[str, Any]] = None,
+    capacity: Optional[Iterable[Mapping[str, Any]]] = None,
+    capacity_error: Optional[str] = None,
+    sleeve_cash: Optional[float] = None,
+) -> Dict[str, Any]:
+    """The paper-sleeve read of an entry study, on the shadow's method.
+
+    Each run sleeve's real trades (:func:`sleeve_legs_from_rows`) entered on
+    the read's observed sessions (the shadow's fixed-n ``read_sessions``) go
+    into the same calendar-time, beta-adjusted daily book as the shadow
+    (:func:`_book_records`: completed-session stored closes only, per-leg
+    pre-entry Vasicek betas, the paper cost model; open positions pay their
+    real entry fees and the model's exit cost). Per treatment arm X that runs:
+    ``sleeve_d`` = the summed daily book difference X - A over the book
+    calendar and ``sleeve_d_se`` its week-cluster SE.
+
+    ``sleeve_contradicts`` (the only value Stage 3 may veto on, and only from
+    the frozen sleeve read) is True only when the shadow read is FROZEN with a
+    result for the arm and ``sign(shadow mean D) x sleeve_d < -SLEEVE_CONTRADICT_SE
+    x sleeve_d_se``; False when it does not contradict; None (with
+    ``contradicts_reason``) when anything is unmeasured, the shadow's mean D is
+    0 or unmeasured, the arm or A hit a capacity skip on a read session, the
+    capacity log is unknown, or the arm's sleeve does not run
+    (``not_run_sizing_only``). Before the shadow freezes the block is
+    progress: book totals and sleeve_d, no shadow sign, no contradicts.
+
+    ``pending`` (None when the read may freeze) names any transient gap: the
+    shadow read not frozen, unreadable sleeve rows, observed sessions, bars or
+    capacity log, or a close not stored yet. Never raises for bad data; never
+    read by a verdict."""
+    frozen_shadow = _shadow_is_frozen(shadow)
+    block: Dict[str, Any] = {
+        "kind": "sleeve_read",
+        "study_id": study.study_id,
+        "note": SLEEVE_BLOCK_NOTE,
+        "status": SLEEVE_STATUS_PROGRESS,
+        "pending": None,
+        "today_et": today.isoformat(),
+        "sleeve_cash": None,
+        "contradict_se": SLEEVE_CONTRADICT_SE,
+        "shadow_frozen": frozen_shadow,
+        "read_sessions": None,
+        "read_window": None,
+        "calendar_window": None,
+        "capacity_known": capacity is not None,
+        "capacity_unknown_reason": None if capacity is not None else (capacity_error or "capacity log unavailable"),
+        "arms": None,
+    }
+    gaps: List[str] = []
+    if not frozen_shadow:
+        gaps.append("shadow read not frozen")
+
+    def _done() -> Dict[str, Any]:
+        block["pending"] = "; ".join(gaps) or None
+        # Frozen only by freeze_or_load_sleeve_read; pending once the shadow is frozen.
+        block["status"] = SLEEVE_STATUS_PENDING if frozen_shadow and block["pending"] else SLEEVE_STATUS_PROGRESS
         return block
+
+    if sleeve_cash is None:
+        from settings import settings
+
+        sleeve_cash = getattr(settings, "RULE_ARM_SLEEVE_CASH", None)
+    cash = _finite(sleeve_cash)
+    if cash is None or cash <= 0:
+        gaps.append("RULE_ARM_SLEEVE_CASH is not a positive number")
+        return _done()
     block["sleeve_cash"] = cash
+    if sleeve_legs is None:
+        gaps.append(sleeves_error or "sleeve rows unavailable")
+        return _done()
+    if observed_sessions is None:
+        gaps.append(f"observed sessions unavailable: {observed_error or 'unknown'}")
+        return _done()
+    read_days = _fixed_read_days(study, _parse_observed(observed_sessions, study, today))
+    read_set = set(read_days)
+    block["read_sessions"] = len(read_days)
+    block["read_window"] = [read_days[0].isoformat(), read_days[-1].isoformat()] if read_days else None
+    if frozen_shadow and shadow.get("read_window") != block["read_window"]:
+        gaps.append(f"read window {block['read_window']} differs from the frozen shadow read's "
+                    f"{shadow.get('read_window')}")
+
+    run = sleeve_run_arms(study)
     ctl = study.control_arm
+    by_arm_day: Dict[str, Dict[date, List[Mapping[str, Any]]]] = {a: {} for a in study.arm_ids}
+    no_time: Dict[str, int] = {a: 0 for a in run}
+    for arm in run:
+        for leg in sleeve_legs.get(arm, []) or []:
+            day = _leg_day(leg)
+            if day is None:
+                no_time[arm] += 1
+                continue
+            if day not in read_set:
+                continue
+            n = _finite(leg.get("notional"))
+            by_arm_day[arm].setdefault(day, []).append(
+                dict(leg, weight=(n / cash) if n is not None and n >= 0 else None))
+    has_legs = any(by_arm_day[a] for a in run)
+    spy = benchmark if isinstance(benchmark, StoredCloses) else StoredCloses(benchmark, today)
+    if has_legs and not spy.available:
+        gaps.append(f"no stored {study.benchmark_symbol} closes")
+        return _done()
+    if has_legs and leg_closes is None:
+        gaps.append("sleeve symbols' stored closes unavailable")
+        return _done()
+    books = _book_records(by_arm_day, study, read_days, leg_closes or {}, spy, today)
+    recs, cal_days = books["recs"], books["cal_days"]
+    block["calendar_window"] = [cal_days[0].isoformat(), cal_days[-1].isoformat()] if cal_days else None
+    pending_legs = sum(1 for a in run for r in recs[a] if r["book"]["pending"])
+    if pending_legs:
+        gaps.append(f"{pending_legs} sleeve legs need a close that is not stored yet")
+    cap = (_capacity_by_arm(study, capacity, {d.isoformat() for d in read_days})
+           if capacity is not None else None)
+    if cap is None:
+        gaps.append(f"capacity unknown: {block['capacity_unknown_reason']}")
+    wk = [_week_key(d) for d in cal_days]
+
+    def _unmeasured(arm: str) -> Optional[str]:
+        bad = sum(1 for r in recs[arm] if r["book"]["unmeasured"])
+        if no_time[arm]:
+            return f"arm {arm}: {no_time[arm]} sleeve trades without an entry time"
+        if bad:
+            return f"arm {arm}: {bad} sleeve legs unmeasured"
+        return None
+
     arms: Dict[str, Dict[str, Any]] = {}
     for arm in study.arm_ids:
-        raw = sleeves.get(arm) or {}
-        n_closed, n_open = int(raw.get("closed") or 0), int(raw.get("open") or 0)
-        realized, unrealized = _finite(raw.get("realized")), _finite(raw.get("unrealized"))
-        total = None if realized is None or unrealized is None else realized + unrealized
-        arms[arm] = {
-            "first_fill": raw.get("first_fill"),
-            "closed": n_closed,
-            "open": n_open,
-            "has_fill": bool(n_closed or n_open),
-            "pnl": {"realized": realized, "unrealized": unrealized, "total": total},
-            "return": None if total is None else total / cash,
-            "sleeve_d": None,
-            "shadow_sign": None,
-            "sleeve_agrees": None,
-            "note": None,
+        if arm not in run:
+            arms[arm] = {"run": False, "not_run": SLEEVE_NOT_RUN_SIZING_ONLY, "sleeve_d": None,
+                         "sleeve_d_se": None, "shadow_sign": None, "sleeve_contradicts": None,
+                         "contradicts_reason": SLEEVE_NOT_RUN_SIZING_ONLY}
+            continue
+        rs = recs[arm]
+        why = _unmeasured(arm)
+        x: Dict[str, Any] = {
+            "run": True, "not_run": None,
+            "legs": len(rs),
+            "open": sum(1 for r in rs if r["book"]["mtm"]),
+            "closed": sum(1 for r in rs if not r["book"]["mtm"]),
+            "legs_unmeasured": sum(1 for r in rs if r["book"]["unmeasured"]),
+            "legs_without_entry_time": no_time[arm],
+            "legs_pending": sum(1 for r in rs if r["book"]["pending"]),
+            "beta_fallback": sum(1 for r in rs if r["beta_fallback"]),
+            "book_total": None if why or pending_legs else float(sum(_own_book(rs, cal_days))),
+            "capacity_bound": None if cap is None else bool(cap.get(arm)),
+            "capacity_skips": None if cap is None else dict(sorted(cap.get(arm, {}).items())),
+            "unmeasured_reason": why,
         }
-    a = arms.get(ctl)
-    for arm in study.treatment_arms:
-        x = arms[arm]
-        if a is not None and a["has_fill"] and a["return"] is not None and x["return"] is not None:
-            x["sleeve_d"] = x["return"] - a["return"]
-            da, dx = _et_date(a["first_fill"]), _et_date(x["first_fill"])
-            if da != dx:
-                x["note"] = (f"sleeve start dates differ (arm {ctl} from {da}, arm {arm} from {dx}): "
-                             "returns cover different dates")
-        elif a is not None and not a["has_fill"]:
-            x["note"] = f"arm {ctl} has no fill yet"
-        res = (results or {}).get(arm) or {}
-        x["shadow_sign"] = _sign(res.get("mean_d")) if results else None
-        s_sign, d_sign = _sign(x["sleeve_d"]), x["shadow_sign"]
-        if s_sign is not None and d_sign is not None and s_sign != 0 and d_sign != 0:
-            x["sleeve_agrees"] = bool(s_sign == d_sign)
+        if arm != ctl:
+            x.update(sleeve_d=None, sleeve_d_se=None, weeks=None, leg_days_dropped=None,
+                     shadow_sign=None, sleeve_contradicts=None, contradicts_reason=None)
+            why_pair = why or _unmeasured(ctl)
+            if not why_pair and not pending_legs:
+                pb = _paired_book(rs, recs[ctl], cal_days)
+                se, k = _week_cluster_se(pb["d"], wk)
+                x.update(sleeve_d=float(sum(pb["d"])), sleeve_d_se=se, weeks=k,
+                         leg_days_dropped=pb["leg_days_dropped"])
+            reason = None
+            if not frozen_shadow:
+                reason = "shadow read not frozen: progress only"
+            else:
+                res = (shadow.get("results") or {}).get(arm) or {}
+                x["shadow_sign"] = _sign(res.get("mean_d"))
+                if cap is None:
+                    reason = f"capacity unknown: {block['capacity_unknown_reason']}"
+                elif cap.get(arm) or cap.get(ctl):
+                    who = [a for a in (arm, ctl) if cap.get(a)]
+                    reason = "capacity-bound on a read session: arm(s) " + ", ".join(who)
+                elif pending_legs:
+                    reason = "sleeve legs pending a stored close"
+                elif why_pair:
+                    reason = why_pair
+                elif x["sleeve_d_se"] is None:
+                    reason = f"fewer than 2 book weeks ({x['weeks']})"
+                elif x["shadow_sign"] is None:
+                    reason = "shadow mean D unmeasured"
+                elif x["shadow_sign"] == 0:
+                    reason = "shadow mean D is 0"
+                else:
+                    x["sleeve_contradicts"] = bool(
+                        x["shadow_sign"] * x["sleeve_d"] < -SLEEVE_CONTRADICT_SE * x["sleeve_d_se"])
+            x["contradicts_reason"] = reason
+        arms[arm] = x
     block["arms"] = arms
-    return block
+    return _done()
 
 
-def _blank_sleeve_shadow(rep: Dict[str, Any]) -> None:
-    """Hide the shadow-side fields of a report's sleeve block (on a copy of the
-    block) when its results are hidden, so a pending or unfrozen read leaks no
-    sign of D."""
-    if not rep.get("sleeves"):
-        return
-    rep["sleeves"] = copy.deepcopy(rep["sleeves"])
-    for x in (rep["sleeves"].get("arms") or {}).values():
-        x["shadow_sign"] = None
-        x["sleeve_agrees"] = None
+def sleeve_read_path(study: RuleStudy) -> Path:
+    """Where a study's frozen sleeve read is kept (Stage 3 reads only this)."""
+    from settings import settings
+
+    return Path(settings.OUTPUT_DIR) / "rule_studies" / f"{study.study_id}_sleeve_read.json"
+
+
+def capacity_skips_path() -> Path:
+    """The runner's capacity-skip log (one JSON object per line, appended once
+    per cycle for each sleeve and capacity reason with a non-zero count)."""
+    from execution.rule_arm_sleeves import CAPACITY_FILENAME, STATE_DIRNAME
+    from settings import settings
+
+    return Path(settings.OUTPUT_DIR) / STATE_DIRNAME / CAPACITY_FILENAME
+
+
+def _hide_sleeve_verdicts(block: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(block)
+    for x in (out.get("arms") or {}).values():
+        if "sleeve_contradicts" in x:
+            x["shadow_sign"], x["sleeve_contradicts"] = None, None
+    return out
+
+
+def freeze_or_load_sleeve_read(study: RuleStudy, block: Dict[str, Any],
+                               path: Optional[Path] = None) -> Dict[str, Any]:
+    """The study's one frozen sleeve read, separate from the shadow read: once
+    the shadow read is frozen and the sleeve read has no pending gap, it is
+    written (atomically) to ``path`` and every later run shows that file. A
+    pending read is retried on the next run (``status`` pending, ``pending``
+    says why); a frozen file that cannot be read is reported, never replaced,
+    and then no contradicts value is shown. Never touches the shadow read."""
+    path = path or sleeve_read_path(study)
+    if path.exists():
+        try:
+            frozen = json.loads(path.read_text())
+        except Exception as exc:  # noqa: BLE001 -- reported; never replaced
+            out = _hide_sleeve_verdicts(block)
+            out["status"] = SLEEVE_STATUS_PENDING
+            out["frozen_read_error"] = f"{path}: {exc}"
+            return out
+        frozen["frozen_read_path"] = str(path)
+        return frozen
+    if not block.get("shadow_frozen") or block.get("pending") or block.get("arms") is None:
+        return block
+    rec = dict(block, status=SLEEVE_STATUS_FROZEN)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(rec, default=str, indent=2))
+        tmp.replace(path)
+        return dict(rec, frozen_read_path=str(path))
+    except Exception as exc:  # noqa: BLE001 -- not frozen: retried next run
+        out = _hide_sleeve_verdicts(block)
+        out["status"] = SLEEVE_STATUS_PENDING
+        out["pending"] = f"could not write {path}: {exc}"
+        return out
 
 
 def _build_entry_report(
@@ -1316,20 +1667,13 @@ def _build_entry_report(
     compute_results: bool = True,
     weeks_elapsed_fn: Callable[[RuleStudy, date], float] = weeks_elapsed,
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
-    sleeves: Optional[Mapping[str, Mapping[str, Any]]] = None,
-    sleeves_error: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """The entry-study report plus, when ``sleeves`` (or a ``sleeves_error``)
-    is given, the exploratory ``sleeves`` block. The core report is computed
-    first and never reads the block."""
-    rep = _build_entry_core(
+    """The entry-study (shadow) report. The paper-sleeve read is separate
+    (:func:`build_sleeve_read`) and never part of it."""
+    return _build_entry_core(
         study, legs, decisions, today, observed_sessions, observed_error, benchmark,
         leg_closes=leg_closes, compute_results=compute_results,
         weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn)
-    block = _sleeve_block(study, sleeves, sleeves_error, rep.get("results"))
-    if block is not None:
-        rep["sleeves"] = block
-    return rep
 
 
 def build_report(
@@ -1346,8 +1690,6 @@ def build_report(
     compute_results: bool = True,
     weeks_elapsed_fn: Optional[Callable[[RuleStudy, date], float]] = None,
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
-    sleeves: Optional[Mapping[str, Mapping[str, Any]]] = None,
-    sleeves_error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Progress, and at the read point the verdicts. Only entry studies read
     ``decisions`` (the ``entry_decisions`` frame; None = unreadable),
@@ -1364,17 +1706,15 @@ def build_report(
     :func:`sign_flip_lower_bound`; the CLI passes the names from its own
     namespace so a test that patches the script still takes effect.
 
-    ``sleeves`` / ``sleeves_error`` (entry studies only, the CLI's
-    :func:`_load_sleeve_pnl` output) add the exploratory ``sleeves`` block;
-    left out, no sleeve data is read or shown (the API path)."""
+    The paper-sleeve read is not part of this report: see
+    :func:`build_sleeve_read` (the CLI builds it after the shadow read)."""
     weeks_elapsed_fn = weeks_elapsed_fn or weeks_elapsed
     lower_bound_fn = lower_bound_fn or sign_flip_lower_bound
     if study.kind == KIND_ENTRY:
         return _build_entry_report(study, legs, decisions, today, observed_sessions,
                                    observed_error, benchmark, leg_closes=leg_closes,
                                    compute_results=compute_results,
-                                   weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn,
-                                   sleeves=sleeves, sleeves_error=sleeves_error)
+                                   weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn)
     entries = entry_table(legs, study)
     cohort = entries[: study.planned_entries]
     weeks = weeks_elapsed_fn(study, today)
@@ -1483,61 +1823,141 @@ def build_report(
     return rep
 
 
-def _load_real_closes() -> Optional[List[Mapping[str, Any]]]:
-    try:
-        from data.paper_account_store import PaperAccountStore
+def _iso_utc(dt: Any) -> Optional[str]:
+    return None if dt is None else dt.replace(tzinfo=timezone.utc).isoformat()
 
-        rows = PaperAccountStore(readonly=True).get_full_closed_trades(limit=1_000_000)
-        return [r for r in rows if str(r.get("strategy_id") or "") == "main_pipeline"]
-    except Exception as exc:  # noqa: BLE001 -- agreement reported as unavailable
-        logger.warning("rule study: real main_pipeline closes unreadable: %s", exc)
+
+def _load_closed_trades(strategy_ids: Iterable[str]) -> List[Dict[str, Any]]:
+    """The paper account's closed trades of the given strategy ids, newest
+    exit first, in ``get_full_closed_trades``' row shape (the columns the
+    reads use). ONE filtered query, no row cap; raises on a database error (a
+    fresh read-only DB without the table means none)."""
+    from sqlalchemy import inspect as sa_inspect
+
+    from data.paper_account_store import PaperAccountStore, PaperClosedTrade
+    from db_config import session_scope
+
+    ids = sorted({str(s) for s in strategy_ids})
+    if not ids:
+        return []
+    store = PaperAccountStore(readonly=True)
+    try:
+        has_table = sa_inspect(store.engine).has_table("paper_closed_trades")
+    except Exception:  # noqa: BLE001 -- as get_full_closed_trades' read-only cold start: none yet
+        return []
+    if not has_table:
+        return []
+    out: List[Dict[str, Any]] = []
+    with session_scope(store.Session) as session:
+        q = (store.query_closed_trades(session)
+             .filter(PaperClosedTrade.strategy_id.in_(ids))
+             .order_by(PaperClosedTrade.exit_ts.desc()))
+        for t in q.all():
+            out.append({
+                "trade_id": t.trade_id, "strategy_id": t.strategy_id, "symbol": t.symbol,
+                "side": (t.side or "").upper(), "qty": t.qty,
+                "entry_ts": _iso_utc(t.entry_ts), "entry_price": t.entry_price,
+                "exit_ts": _iso_utc(t.exit_ts), "exit_price": t.exit_price,
+                "commission": t.commission, "realized_pnl": t.realized_pnl,
+                "realized_pnl_pct": t.realized_pnl_pct, "close_reason": t.close_reason,
+            })
+    return out
+
+
+_NOT_GIVEN: Any = object()
+
+
+def _load_real_closes(rows: Any = _NOT_GIVEN) -> Optional[List[Mapping[str, Any]]]:
+    """The real main_pipeline closed trades (the S2 agreement input); None when
+    unreadable. ``rows`` (the CLI's one shared closed-trades read, None when it
+    failed) is filtered instead of reading again."""
+    if rows is _NOT_GIVEN:
+        try:
+            rows = _load_closed_trades(["main_pipeline"])
+        except Exception as exc:  # noqa: BLE001 -- agreement reported as unavailable
+            logger.warning("rule study: real main_pipeline closes unreadable: %s", exc)
+            return None
+    if rows is None:
         return None
+    return [r for r in rows if str(r.get("strategy_id") or "") == "main_pipeline"]
 
 
-def _load_sleeve_pnl(study: RuleStudy) -> Tuple[Optional[Dict[str, Dict[str, Any]]], Optional[str]]:
-    """``({arm: {first_fill, realized, unrealized, closed, open}}, None)`` or
-    ``(None, reason)`` from the paper account's rows for each arm's sleeve
-    (``rulearm/<study>/<arm>``). ``realized`` is the sum of the closed trades'
-    ``realized_pnl`` (None if any is missing); ``unrealized`` is the open
-    positions' P&L at the store's mark (None if any open position has only an
-    estimated, cost-basis mark: never marked at cost). An arm with no fill has
-    all of those None. Read-only; any error returns the reason."""
+def _open_entry_fees(store: Any, ids: List[str]) -> Dict[Tuple[str, str], Optional[float]]:
+    """``{(strategy_id, SYMBOL): entry fees still on the open qty}`` from
+    ``paper_positions`` (database only). A DB without the column gives {}:
+    every open sleeve leg's fees are then unknown (unmeasured, never 0)."""
+    from sqlalchemy import inspect as sa_inspect
+
+    from data.paper_account_store import PaperPosition
+    from db_config import session_scope
+
+    insp = sa_inspect(store.engine)
+    if not ids or not insp.has_table("paper_positions"):
+        return {}
+    if "entry_fees" not in {c["name"] for c in insp.get_columns("paper_positions")}:
+        return {}
+    with session_scope(store.Session) as session:
+        rows = (session.query(PaperPosition.strategy_id, PaperPosition.symbol, PaperPosition.entry_fees)
+                .filter(PaperPosition.qty != 0, PaperPosition.strategy_id.in_(ids)).all())
+    return {(str(sid), str(sym).upper()): _finite(fees) for sid, sym, fees in rows if sid and sym}
+
+
+def sleeve_strategy_ids(study: RuleStudy) -> List[str]:
+    from execution.rule_arm_ids import rule_arm_id
+
+    return [rule_arm_id(study.study_id, a) for a in sleeve_run_arms(study)]
+
+
+def _load_sleeve_legs(
+    study: RuleStudy, closed_rows: Optional[List[Mapping[str, Any]]], closed_error: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, List[Dict[str, Any]]]], Optional[str]]:
+    """``({arm: [leg]}, None)`` or ``(None, reason)``: each run sleeve's trades
+    as legs (:func:`sleeve_legs_from_rows`) from the shared closed-trades read
+    and the open positions straight from ``paper_positions``
+    (``open_positions_by_strategy``, ``open_position_entry_ts_by_strategy`` and
+    the entry fees: database only, no quote fetch, no marking)."""
+    if closed_rows is None:
+        return None, closed_error or "sleeve closed trades unreadable"
     try:
         from data.paper_account_store import PaperAccountStore
-        from execution.rule_arm_ids import rule_arm_id
 
-        ids = {arm: rule_arm_id(study.study_id, arm) for arm in study.arm_ids}
-        by_id = {sid: arm for arm, sid in ids.items()}
+        ids = sleeve_strategy_ids(study)
         store = PaperAccountStore(readonly=True)
-        closed = [r for r in store.get_full_closed_trades(limit=1_000_000)
-                  if str(r.get("strategy_id") or "") in by_id]
-        opens = [p for p in store.get_open_positions() if str(p.strategy_id or "") in by_id]
-        entry_ts = store.open_position_entry_ts_by_strategy(list(ids.values()))
-        out: Dict[str, Dict[str, Any]] = {}
-        for arm, sid in ids.items():
-            c = [r for r in closed if r.get("strategy_id") == sid]
-            o = [p for p in opens if p.strategy_id == sid]
-            stamps = [t for t in (_ts(r.get("entry_ts")) for r in c) if t is not None]
-            stamps += [t for t in (_ts(ts) for (s_id, _sym), ts in entry_ts.items() if s_id == sid)
-                       if t is not None]
-            if not c and not o:
-                out[arm] = {"first_fill": None, "realized": None, "unrealized": None,
-                            "closed": 0, "open": 0}
-                continue
-            pnls = [_finite(r.get("realized_pnl")) for r in c]
-            realized = None if any(v is None for v in pnls) else float(sum(pnls))
-            marks = [(_finite(p.unrealized_pl), bool(getattr(p, "mark_is_estimated", False))) for p in o]
-            unrealized = (None if any(v is None or est for v, est in marks)
-                          else float(sum(v for v, _ in marks)))
-            out[arm] = {
-                "first_fill": min(stamps).isoformat() if stamps else None,
-                "realized": realized, "unrealized": unrealized,
-                "closed": len(c), "open": len(o),
-            }
-        return out, None
-    except Exception as exc:  # noqa: BLE001 -- reported; never blocks or freezes a read
-        logger.warning("rule study: sleeve P&L unreadable: %s", exc)
-        return None, f"sleeve P&L unreadable: {type(exc).__name__}: {exc}"
+        opens = store.open_positions_by_strategy(ids)
+        entry_ts = store.open_position_entry_ts_by_strategy(ids)
+        fees = _open_entry_fees(store, ids)
+        return sleeve_legs_from_rows(study, closed_rows, opens, entry_ts, fees), None
+    except Exception as exc:  # noqa: BLE001 -- the sleeve read pends; never the shadow read
+        logger.warning("rule study: sleeve positions unreadable: %s", exc)
+        return None, f"sleeve positions unreadable: {type(exc).__name__}: {exc}"
+
+
+def _load_capacity_skips(path: Optional[Path] = None) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """``(records, None)`` or ``(None, reason)`` from the runner's capacity-skip
+    log. A missing file, an unreadable file or any malformed line (a line
+    must be a JSON object with a ``strategy_id``, a ``session_date`` and a
+    non-negative integer ``count``) is capacity UNKNOWN, never "no skips"."""
+    path = path or capacity_skips_path()
+    try:
+        if not path.exists():
+            return None, f"capacity skip log {path} missing"
+        text = path.read_text()
+    except Exception as exc:  # noqa: BLE001
+        return None, f"capacity skip log unreadable: {type(exc).__name__}: {exc}"
+    out: List[Dict[str, Any]] = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            return None, f"capacity skip log line {i} is not JSON"
+        count = rec.get("count") if isinstance(rec, dict) else None
+        if (not isinstance(rec, dict) or not rec.get("strategy_id") or not rec.get("session_date")
+                or isinstance(count, bool) or not isinstance(count, int) or count < 0):
+            return None, f"capacity skip log line {i} malformed"
+        out.append(rec)
+    return out, None
 
 
 def _load_entry_decisions(since: date) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
@@ -1705,14 +2125,13 @@ def freeze_or_load_read(
             out = dict(rep)
             out["results"], out["recommended_arm"] = None, None
             out["frozen_read_error"] = f"{path}: {exc}"
-            _blank_sleeve_shadow(out)
             return out
+        frozen.pop("sleeves", None)  # the shadow read never carries the sleeve read
         frozen["frozen_read_path"] = str(path)
         return frozen
     if data_unavailable:
         out = dict(rep)
         out["results"], out["recommended_arm"] = None, None
-        _blank_sleeve_shadow(out)
         out["data_unavailable"] = data_unavailable
         if out.get("read_point"):
             out["read_pending"] = data_unavailable
@@ -1725,17 +2144,15 @@ def freeze_or_load_read(
         out = dict(rep, read_pending=pending)
         if entry:  # an entry read shows no D, p or verdict until it is frozen
             out["results"], out["recommended_arm"], out["recommendation_note"] = None, None, None
-            _blank_sleeve_shadow(out)
         return out
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(rep, default=str, indent=2))
+        tmp.write_text(json.dumps({k: v for k, v in rep.items() if k != "sleeves"}, default=str, indent=2))
         tmp.replace(path)
         rep = dict(rep, frozen_read_path=str(path))
     except Exception as exc:  # noqa: BLE001 -- still print the read; say it was not frozen
         rep = dict(rep, frozen_read_error=f"could not write {path}: {exc}")
         if entry:  # not frozen: the next run recomputes, so nothing is shown now
             rep["results"], rep["recommended_arm"], rep["recommendation_note"] = None, None, None
-            _blank_sleeve_shadow(rep)
     return rep

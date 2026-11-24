@@ -8,6 +8,7 @@ from datetime import date, timedelta
 import pandas as pd
 import pytest
 
+from execution.rule_shadow import leg_returns
 from execution.rule_studies import get_study
 from scripts import rule_study_report as rpt
 
@@ -1387,252 +1388,538 @@ def test_transient_unable_to_open_is_unavailable_not_an_empty_log(monkeypatch, t
 
 
 # =============================================================================
-# Stage 2: exploratory paper-sleeve vs shadow block (S3)
+# Stage 2: the paper-sleeve read (S3), on the shadow's method
 # =============================================================================
 
-def _sl(realized, unrealized, *, first="2026-12-01T15:00:00+00:00", closed=1, open_=0):
-    return {"first_fill": first, "realized": realized, "unrealized": unrealized,
-            "closed": closed, "open": open_}
+CASH = 5000.0
+WINDOW = [DAYS[0].isoformat(), DAYS[-1].isoformat()]
 
 
-_NO_FILL = {"first_fill": None, "realized": None, "unrealized": None, "closed": 0, "open": 0}
+def _sid(arm, study=ENT):
+    return f"rulearm/{study.study_id}/{arm}"
 
 
-def _sleeves(a=(100.0, 0.0), **others):
-    out = {arm: dict(_NO_FILL) for arm in ENT.arm_ids}
-    out["A"] = _sl(*a)
-    for arm, v in others.items():
-        out[arm] = v
-    return out
+def _utc(day, hhmm):
+    return (pd.Timestamp(f"{day.isoformat()} {hhmm}", tz="America/New_York").tz_convert("UTC")
+            .tz_localize(None).isoformat())
 
 
-def _e_report_sleeves(legs, sleeves=None, sleeves_error=None, today=ENT_TODAY, observed=None):
-    return rpt.build_report(ENT, legs, None, today, _decisions(legs), observed_sessions=observed or _obs(),
-                            benchmark=_flat_spy(), leg_closes={}, sleeves=sleeves, sleeves_error=sleeves_error)
+def _closed_row(arm, sym, day, entry, exit_, *, qty=1.0, fees=0.0, exit_day=None, side="BUY"):
+    return {"strategy_id": _sid(arm), "symbol": sym, "side": side, "qty": qty,
+            "entry_ts": _utc(day, "10:00"), "entry_price": entry,
+            "exit_ts": _utc(exit_day or day, "15:00"), "exit_price": exit_,
+            "realized_pnl": (exit_ - entry) * qty - fees, "close_reason": "signal_sell"}
 
 
-def test_sleeve_block_maths(monkeypatch):
-    from settings import settings
-
-    monkeypatch.setattr(settings, "RULE_ARM_SLEEVE_CASH", 5000.0)
-    block = rpt._sleeve_block(ENT, _sleeves(a=(100.0, 50.0), B=_sl(200.0, 50.0, closed=2, open_=1)), None, None)
-    arms = block["arms"]
-    assert arms["A"]["pnl"] == {"realized": 100.0, "unrealized": 50.0, "total": 150.0}
-    assert arms["A"]["return"] == pytest.approx(0.03)
-    assert arms["B"]["return"] == pytest.approx(0.05) and arms["B"]["sleeve_d"] == pytest.approx(0.02)
-    assert arms["B"]["note"] is None and arms["B"]["open"] == 1 and arms["B"]["first_fill"]
-    # A has no sleeve_d against itself; arms without a fill have nothing measured.
-    assert arms["A"]["sleeve_d"] is None and arms["C"]["return"] is None and arms["C"]["has_fill"] is False
-    assert block["sleeve_cash"] == 5000.0 and "never changes a verdict" in block["note"]
+def _sleeve_legs(closed=(), opens=None, entry_ts=None, fees=None, study=ENT):
+    return rpt.sleeve_legs_from_rows(study, list(closed), opens or {}, entry_ts or {}, fees or {})
 
 
-def test_sleeve_start_dates_that_differ_are_noted():
-    late = _sl(10.0, 0.0, first="2026-12-09T15:00:00+00:00")
-    arms = rpt._sleeve_block(ENT, _sleeves(B=late), None, None)["arms"]
-    assert arms["B"]["sleeve_d"] is not None
-    assert "start dates differ" in arms["B"]["note"] and "2026-12-09" in arms["B"]["note"]
+def _frozen_shadow(mean_d=None, window=None):
+    """A frozen shadow read as freeze_or_load_read prints it (results per arm)."""
+    return {"frozen_read_path": "/tmp/s3_read.json", "read_window": window or WINDOW,
+            "results": {arm: {"mean_d": (mean_d or {}).get(arm)} for arm in ENT.treatment_arms}}
 
 
-def test_sleeve_d_is_none_when_either_side_is_unmeasured():
-    # A has no fill at all
-    none_a = _sleeves(B=_sl(50.0, 0.0))
-    none_a["A"] = dict(_NO_FILL)
-    arms = rpt._sleeve_block(ENT, none_a, None, None)["arms"]
-    assert arms["B"]["sleeve_d"] is None and "no fill yet" in arms["B"]["note"]
-    # A's open mark is unmeasured
-    arms = rpt._sleeve_block(ENT, _sleeves(a=(100.0, None), B=_sl(50.0, 0.0)), None, None)["arms"]
-    assert arms["A"]["pnl"]["total"] is None and arms["A"]["return"] is None
-    assert arms["B"]["return"] is not None and arms["B"]["sleeve_d"] is None
-    # X's own mark is unmeasured: never marked at cost, never zero
-    arms = rpt._sleeve_block(ENT, _sleeves(B=_sl(50.0, None, closed=1, open_=1)), None, None)["arms"]
-    assert arms["B"]["pnl"]["unrealized"] is None and arms["B"]["sleeve_d"] is None
+def _sleeve_read(legs, shadow=None, *, capacity=(), capacity_error=None, observed=None, today=ENT_TODAY,
+                 benchmark="flat", leg_closes=None):
+    return rpt.build_sleeve_read(
+        ENT, shadow, today, sleeve_legs=legs, observed_sessions=_obs() if observed is None else observed,
+        benchmark=_flat_spy() if isinstance(benchmark, str) else benchmark,
+        leg_closes={} if leg_closes is None else leg_closes,
+        capacity=None if capacity is None else list(capacity), capacity_error=capacity_error,
+        sleeve_cash=CASH)
 
 
-@pytest.mark.parametrize("sleeve_x, mean_d, expected", [
-    (_sl(300.0, 0.0), 0.002, True),     # sleeve ahead of A, shadow D positive
-    (_sl(-300.0, 0.0), -0.002, True),
-    (_sl(300.0, 0.0), -0.002, False),
-    (_sl(-300.0, 0.0), 0.002, False),
-    (_sl(100.0, 0.0), 0.002, None),     # sleeve D exactly 0 (same return as A)
-    (_sl(300.0, 0.0), 0.0, None),       # shadow D exactly 0
-    (_sl(300.0, 0.0), None, None),      # shadow D unmeasured
-    (_sl(300.0, None), 0.002, None),    # sleeve unmeasured
+def _winning_b(days=DAYS, a_ret=0.0, b_extra=0.01):
+    """A: one flat leg a day; B: A plus one extra leg that gains b_extra (same session)."""
+    rows = []
+    for i, d in enumerate(days):
+        rows.append(_closed_row("A", f"S{i}", d, 100.0, 100.0 * (1 + a_ret), qty=10.0))
+        rows.append(_closed_row("B", f"S{i}", d, 100.0, 100.0 * (1 + a_ret), qty=10.0))
+        rows.append(_closed_row("B", f"X{i}", d, 100.0, 100.0 * (1 + b_extra + 0.002 * ((i % 3) - 1)), qty=10.0))
+        rows.append(_closed_row("C", f"S{i}", d, 100.0, 100.0 * (1 + a_ret), qty=10.0))
+    return rows
+
+
+def test_run_arms_skip_the_sizing_only_arms():
+    from execution.rule_arm_sleeves import sizing_only_arms
+
+    assert sizing_only_arms(S3) == {"D", "E"}  # the runner's rule, not hard-coded letters
+    assert rpt.sleeve_run_arms(S3) == ("A", "B", "C", "F", "G")
+    assert rpt._sizing_only_floor(S3, "D") is not None and rpt._sizing_only_floor(S3, "E") is not None
+    assert rpt.sleeve_strategy_ids(S3) == [f"rulearm/s3_entry_rules/{a}" for a in "ABCFG"]
+
+
+def test_sleeve_legs_from_rows_use_real_fills_and_fees():
+    d = DAYS[0]
+    closed = [_closed_row("A", "AAA", d, 100.0, 103.0, qty=2.0, fees=1.0),
+              _closed_row("B", "SHRT", d, 100.0, 90.0, side="SELL"),
+              _closed_row("D", "DDD", d, 100.0, 101.0)]  # a sizing-only arm: never a sleeve leg
+    opens = {_sid("B"): [{"symbol": "bbb", "qty": 4.0, "avg_entry_price": 50.0}]}
+    legs = _sleeve_legs(closed, opens, {(_sid("B"), "BBB"): _utc(d, "10:30")}, {(_sid("B"), "BBB"): 0.4})
+    assert set(legs) == {"A", "B", "C", "F", "G"}
+    (a,) = legs["A"]
+    assert a["notional"] == 200.0 and a["net_ret"] == pytest.approx((6.0 - 1.0) / 200.0)
+    assert a["status"] == "closed" and a["exit_price"] == 103.0
+    short, bbb = legs["B"]
+    assert short["status"].startswith("short")  # never a sleeve leg: the book leaves it unmeasured
+    assert bbb["status"] == "open" and bbb["notional"] == 200.0 and bbb[rpt.SLEEVE_ENTRY_FEES_KEY] == 0.4
+    # Unknown open fees stay None (the leg is unmeasured, never charged 0).
+    legs = _sleeve_legs(opens=opens, entry_ts={(_sid("B"), "BBB"): _utc(d, "10:30")})
+    assert legs["B"][0][rpt.SLEEVE_ENTRY_FEES_KEY] is None
+
+
+def _beta_world(beta=1.0, mu=0.0025, start=date(2026, 4, 1), end=date(2027, 3, 1), names=()):
+    """SPY drifting ``mu`` a session (a +-5% market over the read) and names
+    that move exactly beta x SPY: zero edge, every excess return 0."""
+    import numpy as np
+
+    cal = rpt.session_days(start, end)
+    rng = np.random.default_rng(3)
+    m = rng.normal(mu, 0.01, len(cal))
+    spy = pd.Series(400.0 * np.cumprod(1 + m), index=pd.to_datetime(cal))
+    closes = {n: pd.Series(100.0 * np.cumprod(1 + beta * m), index=pd.to_datetime(cal)) for n in names}
+    return cal, spy, closes
+
+
+@pytest.mark.parametrize("mu", [0.0025, -0.0025])
+def test_sleeve_book_is_market_adjusted_so_a_market_move_is_not_an_edge(mu):
+    """B holds twice A's exposure to beta-1.5 names in a +-5% market: raw P&L
+    says B won (or lost) by ~the market move; the beta-adjusted book says 0."""
+    days = DAYS[:10]
+    names = [f"N{i}" for i in range(2 * len(days))]
+    cal, spy, closes = _beta_world(beta=1.5, mu=mu, names=names)
+    pos = {d: i for i, d in enumerate(cal)}
+    rows, raw = [], {"A": 0.0, "B": 0.0}
+    for i, d in enumerate(days):
+        j = pos[d]
+        for arm, syms in (("A", [names[2 * i]]), ("B", [names[2 * i], names[2 * i + 1]])):
+            for s in syms:
+                c = closes[s]
+                p0, px = float(c.iloc[j - 1]), float(c.iloc[j + 5])  # entry at the prior close
+                r = _closed_row(arm, s, d, p0, px, qty=1.0, exit_day=cal[j + 5])
+                rows.append(r)
+                raw[arm] += r["realized_pnl"] / CASH
+    shadow = _frozen_shadow({"B": 0.001}, window=[days[0].isoformat(), days[-1].isoformat()])
+    blk = _sleeve_read(_sleeve_legs(rows), shadow, observed=_obs(days), benchmark=spy, leg_closes=closes)
+    b = blk["arms"]["B"]
+    assert abs(raw["B"] - raw["A"]) > 1e-3  # the raw sleeve difference is the market move
+    assert b["sleeve_d"] == pytest.approx(0.0, abs=2e-5) and b["beta_fallback"] == 0
+    # Contradicts needs the sleeve beyond one SE on the other side: never on a pure market move.
+    assert b["sleeve_contradicts"] is False
+
+
+def test_open_positions_pay_their_entry_fees_and_the_model_exit_cost():
+    d = DAYS[-3]
+    opens = {_sid("B"): [{"symbol": "OOO", "qty": 10.0, "avg_entry_price": 100.0}]}
+    ets = {(_sid("B"), "OOO"): _utc(d, "10:00")}
+    closes = {"OOO": _flat_spy(price=100.0)}
+
+    def book(fees):
+        blk = _sleeve_read(_sleeve_legs(opens=opens, entry_ts=ets, fees={(_sid("B"), "OOO"): fees}),
+                           leg_closes=closes)
+        return blk["arms"]["B"]
+
+    free, paid = book(0.0), book(5.0)
+    exit_cost = rpt._sleeve_open_cost(100.0, 100.0, 10.0, None, 0.0)
+    assert exit_cost is not None and exit_cost < 0  # the model's exit cost is charged
+    assert free["book_total"] == pytest.approx((1000.0 / CASH) * exit_cost)
+    assert paid["book_total"] - free["book_total"] == pytest.approx(-5.0 / CASH)
+    assert free["open"] == 1 and free["legs_unmeasured"] == 0
+    unknown = book(None)
+    assert unknown["legs_unmeasured"] == 1 and unknown["book_total"] is None and unknown["unmeasured_reason"]
+
+
+@pytest.mark.parametrize("shadow_mean, expected", [
+    (0.002, False),    # sleeve agrees with the shadow
+    (-0.002, True),    # sleeve on the other side, far beyond one SE
+    (0.0, None),       # no shadow direction
+    (None, None),      # shadow D unmeasured
 ])
-def test_sleeve_agrees_truth_table(sleeve_x, mean_d, expected):
-    results = {arm: {"mean_d": mean_d if arm == "B" else None} for arm in ENT.treatment_arms}
-    x = rpt._sleeve_block(ENT, _sleeves(a=(100.0, 0.0), B=sleeve_x), None, results)["arms"]["B"]
-    assert x["sleeve_agrees"] is expected
-    assert x["shadow_sign"] == (None if mean_d is None else (0 if mean_d == 0 else (1 if mean_d > 0 else -1)))
+def test_sleeve_contradicts_truth_table(shadow_mean, expected):
+    blk = _sleeve_read(_sleeve_legs(_winning_b()), _frozen_shadow({"B": shadow_mean}))
+    b = blk["arms"]["B"]
+    assert b["sleeve_d"] > 0 and b["sleeve_d_se"] is not None and b["sleeve_d"] > 3 * b["sleeve_d_se"]
+    assert b["sleeve_contradicts"] is expected
+    assert (b["contradicts_reason"] is None) is (expected is not None)
+    assert blk["pending"] is None and blk["status"] == rpt.SLEEVE_STATUS_PROGRESS  # ready to freeze
 
 
-def test_sleeve_block_never_computes_the_shadow_sign_without_results():
-    arms = rpt._sleeve_block(ENT, _sleeves(B=_sl(300.0, 0.0)), None, None)["arms"]
-    assert all(a["shadow_sign"] is None and a["sleeve_agrees"] is None for a in arms.values())
+def test_contradicts_needs_more_than_one_se():
+    # B's edge is noise around zero: a small negative sum inside one SE is not a contradiction.
+    rows = []
+    for i, d in enumerate(DAYS):
+        rows.append(_closed_row("A", f"S{i}", d, 100.0, 100.0, qty=10.0))
+        rows.append(_closed_row("B", f"S{i}", d, 100.0, 100.0, qty=10.0))
+        rows.append(_closed_row("B", f"X{i}", d, 100.0, 100.0 * (1 + (0.01 if i % 2 else -0.0105)), qty=10.0))
+    b = _sleeve_read(_sleeve_legs(rows), _frozen_shadow({"B": 0.001}))["arms"]["B"]
+    assert b["sleeve_d"] < 0 and abs(b["sleeve_d"]) < b["sleeve_d_se"]
+    assert b["sleeve_contradicts"] is False
 
 
-def test_sleeves_never_change_a_verdict_or_the_recommendation():
+@pytest.mark.parametrize("shadow_mean", [0.003, -0.003, 0.0, None])
+def test_identical_arms_never_contradict(shadow_mean):
+    blk = _sleeve_read(_sleeve_legs(_winning_b()), _frozen_shadow({"C": shadow_mean}))
+    c = blk["arms"]["C"]  # C's sleeve traded exactly A's trades
+    assert c["sleeve_d"] == 0.0 and c["sleeve_contradicts"] is not True
+    assert c["sleeve_contradicts"] in (False, None)
+
+
+def test_capacity_bound_or_unknown_capacity_is_none():
+    legs = _sleeve_legs(_winning_b())
+    shadow = _frozen_shadow({"B": -0.002, "C": -0.002})
+    skip = {"session_date": DAYS[3].isoformat(), "strategy_id": _sid("A"), "reason": "gross_cap",
+            "count": 2, "cycle_id": "c1"}
+    blk = _sleeve_read(legs, shadow, capacity=[skip])
+    assert blk["arms"]["A"]["capacity_bound"] is True and blk["arms"]["A"]["capacity_skips"] == {"gross_cap": 2}
+    for arm in ("B", "C"):  # A is capacity-bound: no arm can contradict
+        assert blk["arms"][arm]["sleeve_contradicts"] is None
+        assert "capacity-bound" in blk["arms"][arm]["contradicts_reason"]
+    assert blk["pending"] is None  # a capacity-bound arm is a final answer, not a gap
+    # Several lines per session (one per cycle) are summed for display only.
+    blk = _sleeve_read(legs, shadow, capacity=[skip, dict(skip, cycle_id="c2", count=1)])
+    assert blk["arms"]["A"]["capacity_skips"] == {"gross_cap": 3}
+    # A skip outside the read sessions, or a zero count, does not bind.
+    late = dict(skip, session_date=(DAYS[-1] + timedelta(days=7)).isoformat())
+    assert _sleeve_read(legs, shadow, capacity=[late])["arms"]["B"]["sleeve_contradicts"] is True
+    zero = dict(skip, count=0)
+    assert _sleeve_read(legs, shadow, capacity=[zero])["arms"]["A"]["capacity_bound"] is False
+    # Unknown capacity: None, and the read pends (retried next run).
+    blk = _sleeve_read(legs, shadow, capacity=None, capacity_error="capacity skip log missing")
+    assert blk["capacity_known"] is False and blk["arms"]["B"]["sleeve_contradicts"] is None
+    assert "capacity unknown" in blk["arms"]["B"]["contradicts_reason"]
+    assert blk["status"] == rpt.SLEEVE_STATUS_PENDING and "capacity unknown" in blk["pending"]
+
+
+def test_sizing_only_arms_are_not_run():
+    blk = _sleeve_read(_sleeve_legs(_winning_b()), _frozen_shadow({"D": 0.002, "E": -0.002}))
+    for arm in ("D", "E"):
+        x = blk["arms"][arm]
+        assert x["run"] is False and x["not_run"] == rpt.SLEEVE_NOT_RUN_SIZING_ONLY
+        assert x["sleeve_contradicts"] is None and x["contradicts_reason"] == rpt.SLEEVE_NOT_RUN_SIZING_ONLY
+
+
+def test_before_the_shadow_freezes_the_block_is_progress_without_shadow_sign():
+    legs = _sleeve_legs(_winning_b(DAYS[:8]))
+    unfrozen = {"results": None, "read_window": None}
+    blk = _sleeve_read(legs, unfrozen, observed=_obs(DAYS[:8]), today=DAYS[8])
+    assert blk["status"] == rpt.SLEEVE_STATUS_PROGRESS and blk["shadow_frozen"] is False
+    assert "shadow read not frozen" in blk["pending"]
+    b = blk["arms"]["B"]
+    assert b["book_total"] is not None and b["sleeve_d"] > 0  # book totals are shown
+    assert b["shadow_sign"] is None and b["sleeve_contradicts"] is None
+    # A computed-but-unfrozen shadow (results present, no frozen path) still hides the sign.
+    computed = {"results": {"B": {"mean_d": -0.002}}, "read_window": WINDOW}
+    b = _sleeve_read(_sleeve_legs(_winning_b()), computed)["arms"]["B"]
+    assert b["shadow_sign"] is None and b["sleeve_contradicts"] is None
+
+
+def test_the_sleeve_cohort_is_the_shadows_read_sessions():
+    early = _winning_b(DAYS[:5])
+    late = _winning_b(DAYS[5:])
+    first5 = replace(ENT, planned_days=5)
+    shadow = _frozen_shadow({"B": 0.002}, window=[DAYS[0].isoformat(), DAYS[4].isoformat()])
+    blk = rpt.build_sleeve_read(first5, shadow, ENT_TODAY, sleeve_legs=_sleeve_legs(early + late),
+                                observed_sessions=_obs(), benchmark=_flat_spy(), leg_closes={}, capacity=[],
+                                sleeve_cash=CASH)
+    assert blk["read_sessions"] == 5 and blk["arms"]["A"]["legs"] == 5 and blk["arms"]["B"]["legs"] == 10
+    # A read window that differs from the frozen shadow's pends instead of guessing.
+    blk = _sleeve_read(_sleeve_legs(early), shadow)
+    assert blk["status"] == rpt.SLEEVE_STATUS_PENDING and "differs from the frozen shadow" in blk["pending"]
+
+
+def test_sleeve_read_freezes_separately_and_pends_until_measured(tmp_path):
+    path = tmp_path / "s3_sleeve_read.json"
+    legs = _sleeve_legs(_winning_b())
+    # Shadow not frozen: nothing written.
+    blk = rpt.freeze_or_load_sleeve_read(ENT, _sleeve_read(legs, None), path)
+    assert not path.exists() and blk["status"] == rpt.SLEEVE_STATUS_PROGRESS
+    # Shadow frozen but capacity unknown: pending, not written, retried next run.
+    pend = rpt.freeze_or_load_sleeve_read(ENT, _sleeve_read(legs, _frozen_shadow({"B": -0.002}), capacity=None,
+                                                            capacity_error="missing"), path)
+    assert not path.exists() and pend["status"] == rpt.SLEEVE_STATUS_PENDING
+    # Measured: written once ...
+    ready = _sleeve_read(legs, _frozen_shadow({"B": -0.002}))
+    frozen = rpt.freeze_or_load_sleeve_read(ENT, ready, path)
+    assert path.exists() and frozen["status"] == rpt.SLEEVE_STATUS_FROZEN
+    assert frozen["arms"]["B"]["sleeve_contradicts"] is True
+    on_disk = json.loads(path.read_text())
+    assert on_disk["status"] == rpt.SLEEVE_STATUS_FROZEN and "results" not in on_disk  # no shadow copy
+    # ... and later P&L never moves it.
+    later = _sleeve_read(_sleeve_legs(_winning_b(b_extra=-0.05)), _frozen_shadow({"B": -0.002}))
+    again = rpt.freeze_or_load_sleeve_read(ENT, later, path)
+    assert again["arms"]["B"]["sleeve_contradicts"] is True and again["frozen_read_path"] == str(path)
+    # An unreadable frozen file is reported, never replaced, and shows no contradicts value.
+    path.write_text("{broken")
+    bad = rpt.freeze_or_load_sleeve_read(ENT, ready, path)
+    assert bad["frozen_read_error"] and bad["arms"]["B"]["sleeve_contradicts"] is None
+    assert path.read_text() == "{broken"
+
+
+def test_a_failed_sleeve_write_is_pending_not_frozen(tmp_path):
+    blocker = tmp_path / "f"
+    blocker.write_text("x")
+    out = rpt.freeze_or_load_sleeve_read(ENT, _sleeve_read(_sleeve_legs(_winning_b()), _frozen_shadow({"B": -0.002})),
+                                         blocker / "sleeve.json")
+    assert out["status"] == rpt.SLEEVE_STATUS_PENDING and "could not write" in out["pending"]
+    assert out["arms"]["B"]["sleeve_contradicts"] is None
+
+
+def test_unavailable_inputs_pend_the_sleeve_read():
+    shadow = _frozen_shadow({"B": -0.002})
+    blk = rpt.build_sleeve_read(ENT, shadow, ENT_TODAY, sleeve_legs=None, sleeves_error="sleeve positions unreadable: x",
+                                observed_sessions=_obs(), capacity=[], sleeve_cash=CASH)
+    assert blk["arms"] is None and blk["status"] == rpt.SLEEVE_STATUS_PENDING and "unreadable: x" in blk["pending"]
+    blk = rpt.build_sleeve_read(ENT, shadow, ENT_TODAY, sleeve_legs=_sleeve_legs(_winning_b()),
+                                observed_sessions=None, observed_error="db locked", capacity=[], sleeve_cash=CASH)
+    assert blk["arms"] is None and "db locked" in blk["pending"]
+    # A close not stored yet (open leg past the last stored bar) pends the sleeve read.
+    d = DAYS[-2]
+    opens = {_sid("B"): [{"symbol": "NEW", "qty": 1.0, "avg_entry_price": 100.0}]}
+    stale = {"NEW": pd.Series([100.0, 100.0], index=pd.to_datetime([DAYS[-5], DAYS[-4]]))}
+    blk = _sleeve_read(_sleeve_legs(opens=opens, entry_ts={(_sid("B"), "NEW"): _utc(d, "10:00")},
+                                    fees={(_sid("B"), "NEW"): 0.0}), shadow, leg_closes=stale)
+    assert blk["status"] == rpt.SLEEVE_STATUS_PENDING and "not stored yet" in blk["pending"]
+    assert blk["arms"]["B"]["sleeve_contradicts"] is None
+
+
+def test_the_shadow_frozen_file_never_carries_sleeves(tmp_path):
     legs = _entry_legs()
-    base = _e_report_sleeves(legs)
-    assert "sleeves" not in base  # no sleeve input: nothing read, nothing shown
-    # Sleeves that contradict the shadow on every arm still change nothing else.
-    sl = _sleeves(a=(500.0, 0.0), **{arm: _sl(-500.0, 0.0) for arm in ENT.treatment_arms})
-    rep = _e_report_sleeves(legs, sl)
-    assert rep["sleeves"]["arms"]["B"]["sleeve_agrees"] is False  # the shadow adopts B, the sleeve lost
-    stripped = {k: v for k, v in rep.items() if k != "sleeves"}
-    assert json.dumps(stripped, default=str, sort_keys=True) == json.dumps(base, default=str, sort_keys=True)
-    assert rep["recommended_arm"] == "B" and rep["results"]["B"]["verdict"] == rpt.VERDICT_ADOPT
-
-
-def test_sleeve_block_shows_in_progress_but_hides_the_shadow_sign():
-    days = DAYS[:8]
-    legs = _entry_legs(days=days)
-    rep = _e_report_sleeves(legs, _sleeves(B=_sl(300.0, 0.0)), today=days[-1] + pd.Timedelta(days=1).to_pytimedelta(),
-                            observed=_obs(days))
-    assert rep["read_point"] is False and rep["results"] is None
-    b = rep["sleeves"]["arms"]["B"]
-    assert b["sleeve_d"] == pytest.approx(0.04) and b["shadow_sign"] is None and b["sleeve_agrees"] is None
-
-
-def test_a_pending_or_unavailable_read_hides_the_shadow_sign(tmp_path):
-    legs = _entry_legs()
-    rep = _e_report_sleeves(legs, _sleeves(B=_sl(300.0, 0.0)))
-    assert rep["sleeves"]["arms"]["B"]["shadow_sign"] == 1  # computed read, not yet frozen
+    rep = _e_report(legs)
     path = tmp_path / "read.json"
-    out = rpt.freeze_or_load_read(ENT, rep, path, data_unavailable="shadow legs unreadable")
-    assert out["results"] is None and not path.exists()
-    assert out["sleeves"]["arms"]["B"]["shadow_sign"] is None and out["sleeves"]["arms"]["B"]["sleeve_agrees"] is None
-    assert out["sleeves"]["arms"]["B"]["sleeve_d"] == pytest.approx(0.04)
-    assert rep["sleeves"]["arms"]["B"]["shadow_sign"] == 1  # the input report is not mutated
-    # Frozen: the block is kept as it was at freeze time, shadow sign included.
-    frozen = rpt.freeze_or_load_read(ENT, rep, path)
-    assert frozen["results"] is not None and frozen["sleeves"]["arms"]["B"]["sleeve_agrees"] is True
-    assert rpt.freeze_or_load_read(ENT, rep, path)["sleeves"]["arms"]["B"]["sleeve_agrees"] is True
+    frozen = rpt.freeze_or_load_read(ENT, dict(rep, sleeves={"note": "x"}), path)
+    assert "sleeves" not in json.loads(path.read_text())
+    assert "sleeves" not in rpt.freeze_or_load_read(ENT, rep, path)
+    assert frozen["results"]["B"]["verdict"] == rpt.VERDICT_ADOPT
 
 
-def test_compute_results_false_with_no_sleeves_adds_no_block():
-    legs = _entry_legs()
-    rep = rpt.build_report(ENT, legs, None, ENT_TODAY, _decisions(legs), observed_sessions=_obs(),
-                           benchmark=_flat_spy(), leg_closes={}, compute_results=False)
-    assert "sleeves" not in rep
+def test_build_report_has_no_sleeve_inputs_and_s2_is_unchanged():
+    import inspect as _inspect
 
-
-def test_exit_study_output_is_byte_identical_and_has_no_sleeve_block():
+    assert "sleeves" not in _inspect.signature(rpt.build_report).parameters
+    assert "sleeves" not in _inspect.signature(rpt._read.build_report).parameters
     legs = _cohort(SMALL, 24)
-    plain = rpt.build_report(SMALL, legs, _real(legs), TODAY)
-    with_in = rpt.build_report(SMALL, legs, _real(legs), TODAY, sleeves=_sleeves(), sleeves_error="x")
-    assert "sleeves" not in plain and "sleeves" not in with_in
-    assert json.dumps(plain, default=str, sort_keys=True) == json.dumps(with_in, default=str, sort_keys=True)
-    assert "Paper sleeves" not in rpt.format_report(with_in)
+    assert "sleeves" not in rpt.build_report(SMALL, legs, _real(legs), TODAY)
+    assert "Paper sleeves" not in rpt.format_report(rpt.build_report(SMALL, legs, _real(legs), TODAY))
 
 
-def test_cli_prints_a_short_paper_sleeves_section():
-    legs = _entry_legs()
-    rep = _e_report_sleeves(legs, _sleeves(a=(100.0, 50.0), B=_sl(200.0, 50.0, closed=2, open_=1),
-                                           C=_sl(0.0, 0.0, first="2026-12-09T15:00:00+00:00")))
-    text = rpt.format_report(rep)
-    assert "Paper sleeves (exploratory" in text and "each started with 5,000" in text
-    assert "arm A: since 2026-12-01, 1 closed / 0 open, realized +100.00, unrealized +50.00, total +150.00 = +3.00%" in text
-    assert "arm B:" in text and "vs A +2.00% (shadow D sign agrees)" in text
-    assert "arm D: no fill yet" in text and "note: sleeve start dates differ" in text
-    # Progress-only reports show the section too, but no D sign.
-    days = DAYS[:8]
-    early = rpt.format_report(_e_report_sleeves(_entry_legs(days=days), _sleeves(B=_sl(300.0, 0.0)),
-                                                today=days[-1] + pd.Timedelta(days=1).to_pytimedelta(),
-                                                observed=_obs(days)))
-    assert "Paper sleeves" in early and "progress only" in early and "agrees" not in early.lower()
+def test_capacity_log_loader_is_strict(tmp_path):
+    p = tmp_path / "capacity_skips.jsonl"
+    recs, why = rpt._load_capacity_skips(p)
+    assert recs is None and "missing" in why  # never "no skips"
+    p.write_text(json.dumps({"session_date": "2026-11-25", "strategy_id": _sid("B"), "reason": "gross_cap",
+                             "count": 1, "cycle_id": "c"}) + "\n\n")
+    recs, why = rpt._load_capacity_skips(p)
+    assert why is None and len(recs) == 1
+    p.write_text(p.read_text() + '{"session_date": "2026-11-26", "strategy_id": "x", "count": -1}\n')
+    assert rpt._load_capacity_skips(p)[0] is None
+    p.write_text('{"session_date": "2026-11-26", "strat')
+    recs, why = rpt._load_capacity_skips(p)
+    assert recs is None and "not JSON" in why
 
 
-def test_cli_prints_sleeves_unavailable_and_never_blocks():
-    legs = _entry_legs()
-    rep = _e_report_sleeves(legs, None, "sleeve P&L unreadable: RuntimeError: locked")
-    assert rep["sleeves"]["unavailable"] and rep["sleeves"]["arms"] is None
-    text = rpt.format_report(rep)
-    assert "sleeves unavailable: sleeve P&L unreadable: RuntimeError: locked" in text
-    assert rep["results"]["B"]["verdict"] == rpt.VERDICT_ADOPT  # the read is untouched
+def test_loaders_read_the_paper_store_once_without_marking(monkeypatch):
+    from datetime import datetime
 
-
-class _Pos:
-    def __init__(self, sid, upl, est=False):
-        self.strategy_id, self.unrealized_pl, self.mark_is_estimated = sid, upl, est
-
-
-def _fake_store(monkeypatch, closed=(), opens=(), entry_ts=None, boom=None):
     from data import paper_account_store as pas
+    from db_config import session_scope
 
-    class FakeStore:
-        def __init__(self, *a, **k):
-            if boom:
-                raise RuntimeError(boom)
-
-        def get_full_closed_trades(self, symbol=None, limit=100):
-            return list(closed)
-
-        def get_open_positions(self):
-            return list(opens)
-
-        def open_position_entry_ts_by_strategy(self, ids):
-            return dict(entry_ts or {})
-
-    monkeypatch.setattr(pas, "PaperAccountStore", FakeStore)
-
-
-def test_load_sleeve_pnl_reads_each_arms_rows(monkeypatch):
-    sid_a, sid_b = "rulearm/s3_entry_rules/A", "rulearm/s3_entry_rules/B"
-    closed = [
-        {"strategy_id": sid_a, "realized_pnl": 12.5, "entry_ts": "2026-12-03T15:00:00+00:00"},
-        {"strategy_id": sid_a, "realized_pnl": -2.5, "entry_ts": "2026-12-02T15:00:00+00:00"},
-        {"strategy_id": "main_pipeline", "realized_pnl": 999.0, "entry_ts": "2026-11-01T15:00:00+00:00"},
-    ]
-    opens = [_Pos(sid_b, 7.0), _Pos("main_pipeline", 5.0), _Pos("module/momentum", 1.0)]
-    _fake_store(monkeypatch, closed, opens,
-                entry_ts={(sid_b, "XYZ"): pd.Timestamp("2026-12-01 15:00").to_pydatetime()})
-    out, err = rpt._load_sleeve_pnl(S3)
+    store = pas.PaperAccountStore()  # conftest: a temp DB
+    store.get_full_closed_trades(limit=1)  # creates the tables
+    with session_scope(store.Session) as s:
+        s.add(pas.PaperClosedTrade(strategy_id=_sid("A", S3), symbol="AAA", side="buy", qty=2.0,
+                                   entry_ts=datetime(2026, 11, 25, 15), entry_price=100.0,
+                                   exit_ts=datetime(2026, 11, 27, 18), exit_price=101.0, commission=0.0,
+                                   realized_pnl=1.5, realized_pnl_pct=0.0075, close_reason="signal_sell"))
+        s.add(pas.PaperClosedTrade(strategy_id="main_pipeline", symbol="MMM", side="buy", qty=1.0,
+                                   entry_ts=datetime(2026, 11, 20, 15), entry_price=10.0,
+                                   exit_ts=datetime(2026, 11, 21, 18), exit_price=11.0, commission=0.0,
+                                   realized_pnl=1.0, close_reason="signal_sell"))
+        s.add(pas.PaperClosedTrade(strategy_id="module/momentum", symbol="ZZZ", side="buy", qty=1.0,
+                                   entry_price=10.0, exit_ts=datetime(2026, 11, 21, 18), exit_price=11.0,
+                                   commission=0.0, realized_pnl=1.0, close_reason="signal_sell"))
+        s.add(pas.PaperPosition(symbol="BBB", strategy_id=_sid("B", S3), qty=3.0, avg_entry_price=50.0,
+                                entry_ts=datetime(2026, 11, 26, 15), entry_fees=0.25))
+    monkeypatch.setattr(pas.PaperAccountStore, "get_open_positions",
+                        lambda self: (_ for _ in ()).throw(AssertionError("no marking read")))
+    monkeypatch.setattr(pas.PaperAccountStore, "get_full_closed_trades",
+                        lambda self, *a, **k: (_ for _ in ()).throw(AssertionError("no capped full read")))
+    rows = rpt._load_closed_trades(["main_pipeline"] + rpt.sleeve_strategy_ids(S3))
+    assert sorted(r["strategy_id"] for r in rows) == ["main_pipeline", _sid("A", S3)]
+    real = rpt._load_real_closes(rows)
+    assert [r["symbol"] for r in real] == ["MMM"] and real[0]["entry_ts"].endswith("+00:00")
+    legs, err = rpt._load_sleeve_legs(S3, rows)
     assert err is None
-    assert out["A"]["realized"] == 10.0 and out["A"]["unrealized"] == 0.0 and out["A"]["closed"] == 2
-    assert out["A"]["first_fill"].startswith("2026-12-02")
-    assert out["B"]["unrealized"] == 7.0 and out["B"]["open"] == 1 and out["B"]["first_fill"].startswith("2026-12-01")
-    assert out["B"]["realized"] == 0.0
-    for arm in "CDEFG":
-        assert out[arm] == {"first_fill": None, "realized": None, "unrealized": None, "closed": 0, "open": 0}
+    (a,) = legs["A"]
+    assert a["status"] == "closed" and a["net_ret"] == pytest.approx(1.5 / 200.0)
+    (b,) = legs["B"]
+    assert b["status"] == "open" and b[rpt.SLEEVE_ENTRY_FEES_KEY] == 0.25 and b["notional"] == 150.0
+    assert rpt._et_date(b["source_entry_ts"]) == date(2026, 11, 26)
+    assert rpt._load_sleeve_legs(S3, None, "closed trades unreadable: boom") == (None, "closed trades unreadable: boom")
 
 
-def test_load_sleeve_pnl_marks_estimated_or_missing_values_unmeasured(monkeypatch):
-    sid = "rulearm/s3_entry_rules/A"
-    _fake_store(monkeypatch, closed=[{"strategy_id": sid, "realized_pnl": None, "entry_ts": None}],
-                opens=[_Pos(sid, 3.0, est=True)])
-    out, err = rpt._load_sleeve_pnl(S3)
-    assert err is None
-    assert out["A"]["realized"] is None and out["A"]["unrealized"] is None  # never zero, never cost
-    assert out["A"]["first_fill"] is None and out["A"]["closed"] == 1 and out["A"]["open"] == 1
-    block = rpt._sleeve_block(S3, out, None, None)
-    assert block["arms"]["A"]["has_fill"] is True and block["arms"]["A"]["return"] is None
-
-
-def test_load_sleeve_pnl_failure_returns_the_reason(monkeypatch):
-    _fake_store(monkeypatch, boom="db locked")
-    out, err = rpt._load_sleeve_pnl(S3)
-    assert out is None and "db locked" in err
-
-
-def test_main_loads_sleeves_for_entry_studies_only_and_passes_them(monkeypatch):
+def test_main_builds_the_sleeve_read_after_the_shadow_read(monkeypatch, tmp_path):
     from data import rule_shadow_store as rss
 
     rss.RuleShadowStore()._ensure_table()
-    loaded, seen = [], []
-    monkeypatch.setattr(rpt, "_load_sleeve_pnl", lambda study: (loaded.append(study.study_id), (_sleeves(), None))[1])
-    real_build = rpt.build_report
-    monkeypatch.setattr(rpt, "build_report", lambda s, *a, **k: (seen.append((s.study_id, k)), real_build(s, *a, **k))[1])
-    assert rpt.main(["--json"]) == 0
-    assert loaded == ["s3_entry_rules"]  # the exit study never loads sleeves
-    by_id = dict(seen)
-    assert by_id["s3_entry_rules"]["sleeves"]["A"]["realized"] == 100.0 and by_id["s3_entry_rules"]["sleeves_error"] is None
-    assert "sleeves" not in by_id["s2_atr_stop"]
+    seen = {}
+    monkeypatch.setattr(rpt, "_load_capacity_skips", lambda path=None: ([], None))
+    real_sleeve = rpt.build_sleeve_read
+
+    def spy(study, shadow, today, **k):
+        seen.setdefault("studies", []).append(study.study_id)
+        seen["shadow_keys"] = set(shadow)
+        return real_sleeve(study, shadow, today, **k)
+
+    monkeypatch.setattr(rpt, "build_sleeve_read", spy)
+    assert rpt.main(["--json"]) in (0, 2)
+    assert seen["studies"] == ["s3_entry_rules"]  # the exit study never builds a sleeve read
+    assert "sleeves" not in seen["shadow_keys"]
 
 
-def test_main_sleeve_failure_prints_unavailable_and_exits_zero(monkeypatch, capsys):
+def test_main_sleeve_failure_never_touches_the_shadow_report(monkeypatch, capsys):
     from data import rule_shadow_store as rss
 
     rss.RuleShadowStore()._ensure_table()
-    monkeypatch.setattr(rpt, "_load_sleeve_pnl", lambda study: (None, "sleeve P&L unreadable: boom"))
-    assert rpt.main(["--study", "s3_entry_rules"]) == 0
-    assert "sleeves unavailable: sleeve P&L unreadable: boom" in capsys.readouterr().out
+    monkeypatch.setattr(rpt, "build_sleeve_read", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    code = rpt.main(["--study", "s3_entry_rules", "--json"])
+    out = json.loads(capsys.readouterr().out)[0]
+    assert out["kind"] == "entry" and out["sleeves"]["status"] == rpt.SLEEVE_STATUS_PENDING
+    assert "boom" in out["sleeves"]["pending"] and out["sleeves"]["arms"] is None
+    assert code == (2 if out.get("data_unavailable") else 0)
+
+
+def test_cli_prints_the_sleeve_section():
+    rep = dict(_e_report(_entry_legs()))
+    rep["sleeves"] = _sleeve_read(_sleeve_legs(_winning_b()), _frozen_shadow({"B": -0.002}))
+    text = rpt.format_report(rep)
+    assert "Paper sleeves [progress]" in text and "43 read sessions" in text
+    assert "arm B:" in text and "contradicts: YES" in text and "arm D: not run (not_run_sizing_only)" in text
+    assert "contradicts: no" not in text.split("arm B:")[1].split("\n")[0]
+    early = dict(rep, sleeves=_sleeve_read(_sleeve_legs(_winning_b()), None))
+    text = rpt.format_report(early)
+    assert "progress only (the shadow read is not frozen)" in text and "contradicts" not in text
+    assert "market-adjusted book" in text
+    gone = dict(rep, sleeves=rpt.build_sleeve_read(ENT, None, ENT_TODAY, sleeve_legs=None, sleeves_error="locked",
+                                                   capacity=[], sleeve_cash=CASH))
+    assert "sleeves unavailable" in rpt.format_report(gone) and "locked" in rpt.format_report(gone)
+
+
+# -- the market-move simulation -----------------------------------------------------
+
+def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, raw_too=False):
+    """Seeded sleeve-vs-shadow simulation through the real books. Each trial:
+    SPY moves +-``market`` over the read (sign random), names with beta ~
+    N(1.2, 0.3) and 2%/day idio (zero expected simple excess return, plus
+    ``edge`` a day on B's extra legs); A enters 1-3 names on half the sessions,
+    B the same plus 1-2 more; 5-10 session holds. The shadow legs use the
+    decision price and the cost model; the sleeves fill at that price x
+    exp(N(0, fill_sd)) and pay 5 bp entry fees; each sleeve misses each of its
+    trades with probability ``miss`` on its own (a non-capacity skip: a stale
+    quote, a qty that rounds to 0), so the sleeves really diverge from the
+    shadow. The shadow's mean D comes from
+    the same paired book (its sign is what sleeve_contradicts compares).
+    Returns (share of trials with sleeve_contradicts True, share where the old
+    raw-P&L sign disagreed with the shadow, trials counted)."""
+    import numpy as np
+
+    study = replace(S3, planned_days=20)
+    cal = rpt.session_days(date(2026, 4, 1), date(2027, 6, 1))
+    i0 = cal.index(S3.start_date)
+    read = cal[i0:i0 + 20]
+    today = cal[i0 + 35]
+    T = len(cal)
+    window = [read[0].isoformat(), read[-1].isoformat()]
+
+    def stored(c):
+        sc = rpt.StoredCloses(None, today)
+        sc.closes = {cal[k]: float(c[k]) for k in range(T) if cal[k] < today}
+        sc.dates = sorted(sc.closes)
+        sc.last = sc.dates[-1]
+        return sc
+
+    rng = np.random.default_rng(seed)
+    contra = raw_dis = counted = 0
+    for _ in range(n_trials):
+        sgn = 1.0 if rng.random() < 0.5 else -1.0
+        mkt = rng.normal(0.0, 0.01, T)
+        mkt[i0:i0 + 30] += sgn * market / 30.0
+        spy = stored(100.0 * np.exp(np.cumsum(mkt - 0.5 * 0.01 ** 2)))
+        closes, shadow_rows, sleeve_rows = {}, [], []
+
+        def name(extra):
+            sym = f"S{len(closes)}"
+            b = rng.normal(1.2, 0.3)
+            comp = 0.5 * 0.02 ** 2 + 0.5 * (b * b - b) * 0.01 ** 2
+            lr = b * (mkt - 0.5 * 0.01 ** 2) + rng.normal(0.0, 0.02, T) - comp + (edge if extra else 0.0)
+            c = 100.0 * np.exp(np.cumsum(lr))
+            closes[sym] = stored(c)
+            return sym, c, lr
+
+        for i, d in enumerate(read):
+            if rng.random() >= 0.5:
+                continue
+            e = i0 + i
+            a_names = [name(False) for _ in range(int(rng.integers(1, 4)))]
+            b_names = [name(True) for _ in range(int(rng.integers(1, 3)))]
+            for arms, group in (("AB", a_names), ("B", b_names)):
+                for sym, c, lr in group:
+                    j = min(e + int(rng.integers(5, 11)), T - 1)
+                    p0 = c[e - 1] * np.exp(rng.random() * lr[e])
+                    px = c[j - 1] * np.exp(rng.random() * lr[j])
+                    _g, net = leg_returns(p0, px, qty=1.0)
+                    for arm in arms:
+                        shadow_rows.append({"study_id": study.study_id, "arm": arm, "symbol": sym,
+                                            "source_entry_ts": _utc(cal[e], "10:00") + "+00:00",
+                                            "source_entry_price": p0, "qty": 1.0, "market_cap": None,
+                                            "weight": 0.02, "status": "closed", "net_ret": net,
+                                            "exit_price": px, "exit_ts": _utc(cal[j], "14:00") + "+00:00"})
+                        if miss and rng.random() < miss:
+                            continue
+                        f0, fx = p0 * np.exp(rng.normal(0, fill_sd)), px * np.exp(rng.normal(0, fill_sd))
+                        qty = 0.02 * CASH / f0
+                        r = _closed_row(arm, sym, cal[e], f0, fx, qty=qty, fees=0.0005 * f0 * qty,
+                                        exit_day=cal[j])
+                        sleeve_rows.append(r)
+        if not any(r["arm"] == "B" for r in shadow_rows):
+            continue
+        by_arm_day = rpt.entry_day_legs(pd.DataFrame(shadow_rows), study)
+        books = rpt._book_records(by_arm_day, study, read, closes, spy, today)
+        d_shadow = rpt._paired_book(books["recs"]["B"], books["recs"]["A"], books["cal_days"])["d"]
+        mean_d = float(np.mean(d_shadow))
+        shadow = {"frozen_read_path": "sim", "read_window": window,
+                  "results": {"B": {"mean_d": mean_d}}}
+        blk = rpt.build_sleeve_read(study, shadow, today,
+                                    sleeve_legs=rpt.sleeve_legs_from_rows(study, sleeve_rows, {}, {}, {}),
+                                    observed_sessions={d.isoformat() for d in read}, benchmark=spy,
+                                    leg_closes=closes, capacity=[], sleeve_cash=CASH)
+        b = blk["arms"]["B"]
+        if edge and mean_d <= 0:
+            continue  # the true-edge case: only ADOPT-like shadows (mean D > 0)
+        counted += 1
+        contra += b["sleeve_contradicts"] is True
+        if raw_too:
+            raw = {a: sum(r["realized_pnl"] for r in sleeve_rows if r["strategy_id"] == _sid(a, study)) / CASH
+                   for a in "AB"}
+            raw_dis += (raw["B"] - raw["A"]) * mean_d < 0
+    return contra / max(1, counted), raw_dis / max(1, counted), counted
+
+
+@pytest.mark.parametrize("kw", [dict(), dict(miss=0.2, fill_sd=0.005)])
+def test_market_move_simulation_zero_edge_rarely_contradicts(kw):
+    """Zero edge in a +-5% market: the old raw-P&L sign disagreed with the
+    shadow ~40% of the time; sleeve_contradicts stays at or below ~5%, even
+    with sleeves that miss a fifth of their trades and fill 0.5% off."""
+    rate, raw, n = _sleeve_sim(120, 5, edge=0.0, raw_too=True, **kw)
+    assert n >= 100
+    assert rate <= 0.05, rate
+    assert raw >= 0.25, raw  # the simulation really moves the market
+
+
+@pytest.mark.parametrize("kw", [dict(), dict(miss=0.2, fill_sd=0.005)])
+def test_market_move_simulation_true_edge_is_rarely_vetoed(kw):
+    """A true edge with an ADOPT-like shadow (mean D > 0): vetoed at most ~10%."""
+    rate, raw, n = _sleeve_sim(150, 6, edge=0.003, raw_too=True, **kw)
+    assert n >= 80
+    assert rate <= 0.10, rate
