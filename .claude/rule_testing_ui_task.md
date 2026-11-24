@@ -17,7 +17,7 @@ Plan: `.claude/rule_testing_ui_implementation_plan.md`. Walkthrough: `.claude/ru
 - [x] Backend tests and the allowlist entries; the existing report tests stay green unchanged
 - [x] `honesty-auditor`, then the Fable pre-PR review
 - [x] Docs: `observability-and-apis.md`, `execution.md`, `testing.md`
-- [ ] `make local-ci` table in the PR; merge; sync main
+- [x] `make local-ci` table in the PR; merge; sync main
 
 ## PR-2 `rule-testing-ui-webapp` (B2 + B3, Sonnet)
 - [ ] B2: types/client/mock (honest fixtures for every state), RuleStudiesPanel, EntryDecisionPanel, the Report Card section, tests

@@ -31,7 +31,7 @@ Plan: `.claude/rule_testing_ui_implementation_plan.md`. Tracker: `.claude/rule_t
 - **Existing tests:** `test_rule_study_report.py`, `test_entry_decision_outcomes.py`, `test_rule_study_isolation_fixes.py` and `test_daily_rule_evidence_schedule.py` pass unchanged.
 
 ### Gate
-`make local-ci` on HEAD `2bfba0c7d`:
+`make local-ci` on HEAD `a5081ed8c` (rebased onto #1342; the generated settings census was the only conflict and was regenerated):
 
 | step | result |
 |---|---|
@@ -42,7 +42,7 @@ Plan: `.claude/rule_testing_ui_implementation_plan.md`. Tracker: `.claude/rule_t
 | bandit | PASS |
 | ml-audit / ml-lookahead | SKIPPED (no watched path changed) |
 | pip-audit | PASS |
-| offline | PASS (17829 passed, 16 skipped) |
+| offline | PASS (17879 passed, 16 skipped) |
 | coverage | PASS |
 | slow | PASS (54) |
 
