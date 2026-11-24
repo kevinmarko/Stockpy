@@ -1355,10 +1355,11 @@ SLEEVE_MIN_DIVERGENT_WEEKS = 4
 #: from both books of the pair, as the shadow does (:func:`_paired_book`); a
 #: sleeve trade with no entry time cannot be placed on a day and is lost
 #: evidence of its arm (numerator and denominator). More than this share of
-#: the divergent sleeve legs of the arm and A pooled lost, by count or by
-#: entry notional -> no contradicts value.
+#: the divergent sleeve legs of the arm and A pooled lost and UNACCOUNTED for
+#: by the add-back, by count or by entry notional -> a False contradicts
+#: becomes None (never a True).
 SLEEVE_MAX_LOST_EVIDENCE_SHARE = 0.10
-#: ... and only when at least this many legs (both sides) are lost.
+#: ... and only when at least this many UNACCOUNTED legs (both sides) are lost.
 SLEEVE_MIN_LOST_LEGS = 2
 
 
@@ -1388,11 +1389,12 @@ def _sleeve_raw_pnl(leg: Mapping[str, Any]) -> Optional[float]:
 
 
 def _sleeve_hold_spy(leg: Mapping[str, Any], spy: "StoredCloses", cal: List[date],
-                     pos: Mapping[date, int]) -> Optional[float]:
-    """Sum of SPY's daily simple returns over a closed leg's hold (entry
-    session through exit session, each day against the prior session's close,
-    as the book does), or None when a date or a SPY close is unknown."""
-    e, x = _leg_day(leg), _et_date(leg.get("exit_ts"))
+                     pos: Mapping[date, int], end: Optional[date] = None) -> Optional[float]:
+    """Sum of SPY's daily simple returns over a leg's hold (entry session
+    through its exit session, or ``end`` for a stale mark; each day against
+    the prior session's close, as the book does), or None when a date or a
+    SPY close is unknown."""
+    e, x = _leg_day(leg), (end if end is not None else _et_date(leg.get("exit_ts")))
     if e is None or x is None or e not in pos or x not in pos or x < e or pos[e] == 0:
         return None
     total = 0.0
@@ -1406,7 +1408,8 @@ def _sleeve_hold_spy(leg: Mapping[str, Any], spy: "StoredCloses", cal: List[date
 
 def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal_days: List[date],
                  wk: List[str], untimed_x: List[Mapping[str, Any]], untimed_a: List[Mapping[str, Any]],
-                 *, spy: Optional["StoredCloses"] = None, cal: Optional[List[date]] = None) -> Dict[str, Any]:
+                 *, spy: Optional["StoredCloses"] = None, cal: Optional[List[date]] = None,
+                 closes: Optional[Mapping[str, "StoredCloses"]] = None) -> Dict[str, Any]:
     """The paper-sleeve pair X vs A (:func:`_pair_parts` with divergence by
     (symbol, entry session), never by fill-noise weight).
 
@@ -1423,20 +1426,32 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
     ``*_arm`` / ``*_control`` are each side's, for information. The guard
     reads ``unaccounted_share`` / ``unaccounted_weight_share``: the same
     pooled shares counting only the lost legs the add-back cannot account
-    for (no realized P&L: open, no weight or net return, exiting after the
-    last book session); a lost leg the add-back covers stays in the
-    divergent denominator only.
+    for; a lost leg the add-back covers stays in the divergent denominator
+    only. ``divergent_notional_unknown``: a divergent leg's notional is
+    unknown (the caller then treats the notional share as over the limit).
 
     ``addback``: what the dropped evidence would add to ``d`` (X minus A, a
-    share of cash): each closed leg (exit by the last book session) wholly
-    dropped adds its realized P&L, each one that lost leg-days to a missing
-    close adds its realized P&L minus what the book kept of it; a long leg's
-    realized P&L is market-adjusted by w x beta x SPY over the hold when the
-    dates and SPY closes are known (else raw, ``addback_unadjusted``). Dropped
-    open legs have no realized P&L (nor does a closed one without a weight or
-    net return, or one that exits after the last book session): counted
-    (``dropped_open_legs``), not added. None when no dropped leg has a P&L
-    (never 0)."""
+    share of cash), per dropped leg (wholly, or leg-days lost to a missing
+    close, net of what the book kept of it):
+    - a closed leg with a realized P&L that exits by the last book session:
+      that P&L;
+    - a leg open at the pin (never sold: a halted or delisted name cannot be,
+      the broker rejects stale quotes; or sold after the pin): a stale mark at
+      its last stored close after entry (``addback_stale_marks``); with no
+      close after entry, the worst case toward a contradiction
+      (``worst_case`` (side, weight), ``addback_worst_case``: the caller adds
+      -w for an arm-side leg or +w for an A-side one, whichever goes against
+      the shadow's sign, so it can only add a veto);
+    - anything else (no weight or net return, an untimed trade realized after
+      the pin or still open) adds nothing and stays unaccounted.
+    A long leg's P&L is market-adjusted by w x beta x SPY over entry -> exit
+    (or the mark) when the dates and SPY closes are known (else raw,
+    ``addback_unadjusted``). A (symbol, entry session) key held on BOTH sides
+    adds back only when every leg of it is realized or stale-marked;
+    otherwise it adds nothing and its legs are unaccounted (in the guard's
+    numerator and denominator). ``dropped_open_legs`` counts dropped legs
+    without a realized P&L. ``addback`` is None when no leg was added (never
+    0)."""
     syms_x, syms_a = {r["sym"] for r in recs_x}, {r["sym"] for r in recs_a}
     ux = {str(leg.get("symbol") or "").upper() for leg in untimed_x}
     ua = {str(leg.get("symbol") or "").upper() for leg in untimed_a}
@@ -1472,53 +1487,100 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
     cal = cal if cal is not None else list(cal_days)
     pos = {t: i for i, t in enumerate(cal)}
     cal_set = set(cal_days)
-    add, n_add, n_open, n_unadj = 0.0, 0, 0, 0
 
     def _realized(leg) -> bool:
         x = _et_date(leg.get("exit_ts"))
         return (_sleeve_raw_pnl(leg) is not None and x is not None and last_day is not None
                 and x <= last_day)
 
-    def _adjusted(leg, beta) -> Tuple[float, bool]:
-        raw = float(_sleeve_raw_pnl(leg))
-        w = _weight(leg)
-        if leg.get("status") != "closed" or spy is None or w is None:
-            return raw, False  # a short (or no weight): never adjusted as a long
-        hold = _sleeve_hold_spy(leg, spy, cal, pos)
-        if hold is None:
-            return raw, False
-        return raw - w * (1.0 if beta is None else beta) * hold, True
+    def _open_at_pin(leg) -> bool:
+        # A position still open at the pin: never sold (a halted or delisted
+        # name cannot be: the broker rejects stale quotes), or sold after it.
+        if leg.get("status") == "open":
+            return True
+        x = _et_date(leg.get("exit_ts"))
+        return leg.get("status") == "closed" and x is not None and last_day is not None and x > last_day
 
-    for sign, recs, untimed in ((1.0, recs_x, untimed_x), (-1.0, recs_a, untimed_a)):
+    def _market(leg, beta, value, end) -> Tuple[float, bool]:
+        w = _weight(leg)
+        if leg.get("status") not in ("closed", "open") or spy is None or w is None:
+            return value, False  # a short (or no weight): never adjusted as a long
+        hold = _sleeve_hold_spy(leg, spy, cal, pos, end=end)
+        if hold is None:
+            return value, False
+        return value - w * (1.0 if beta is None else beta) * hold, True
+
+    def _booked(r, whole) -> float:
+        return 0.0 if whole else sum(val for t, val in r["book"]["values"].items()
+                                     if (r["sym"], t) not in lost_days and t in cal_set)
+
+    def _value(r, whole) -> Tuple[str, float, bool]:
+        """(kind, add-back value, market-adjusted) of one dropped leg:
+        "realized", "stale" (marked at its last stored close after entry),
+        "worst" (open with no close after entry: value = its weight) or
+        "none" (no P&L the add-back can use)."""
+        leg = r["leg"]
+        if _realized(leg):
+            v, adj = _market(leg, r["beta"], float(_sleeve_raw_pnl(leg)), None)
+            return "realized", v - _booked(r, whole), adj
+        w, p0, e = _weight(leg), _finite(leg.get("source_entry_price")), _leg_day(leg)
+        if not _open_at_pin(leg) or w is None or p0 is None or p0 <= 0 or e is None:
+            return "none", 0.0, False
+        sc = (closes or {}).get(r["sym"])
+        after = [t for t in (sc.dates if sc is not None else []) if t >= e and (last_day is None or t <= last_day)]
+        if not after:
+            return "worst", w, False
+        t_mark = after[-1]
+        v, adj = _market(leg, r["beta"], w * (sc.get(t_mark) / p0 - 1.0), t_mark)
+        return "stale", v - _booked(r, whole), adj
+
+    add, n_add, n_open, n_unadj, n_stale = 0.0, 0, 0, 0, 0
+    worst: List[Tuple[int, float]] = []  # (side: +1 arm, -1 A; weight)
+    accounted: set = set()  # id() of lost legs the add-back accounts for
+    unacc_shared: List[Mapping[str, Any]] = []  # W3: legs of shared keys it cannot account for
+    keys_x, keys_a = {r["key"] for r in recs_x}, {r["key"] for r in recs_a}
+    shared = keys_x & keys_a
+    by_key: Dict[Tuple[str, date], List[Tuple[int, Dict[str, Any]]]] = {}
+    for side, recs in ((1, recs_x), (-1, recs_a)):
         for r in recs:
             whole = r["key"] in lost_keys
             part = (not whole) and any((r["sym"], t) in lost_days for t in r["book"]["span"])
-            if not (whole or part):
-                continue
-            if not _realized(r["leg"]):
-                n_open += 1
-                continue
-            v, adj = _adjusted(r["leg"], r["beta"])
-            booked = 0.0 if whole else sum(val for t, val in r["book"]["values"].items()
-                                           if (r["sym"], t) not in lost_days and t in cal_set)
-            add += sign * (v - booked)
-            n_add += 1
-            n_unadj += 0 if adj else 1
+            if whole or part:
+                by_key.setdefault(r["key"], []).append((side, r))
+    for key, items in by_key.items():
+        vals = [(side, r, _value(r, r["key"] in lost_keys)) for side, r in items]
+        n_open += sum(1 for _s, r, _v in vals if not _realized(r["leg"]))
+        if key in shared and any(v[0] not in ("realized", "stale") for _s, _r, v in vals):
+            unacc_shared.extend(r["leg"] for _s, r in items)  # W3: add nothing for the key
+            continue
+        for side, r, (kind, v, adj) in vals:
+            if kind in ("realized", "stale"):
+                add += side * v
+                n_add += 1
+                n_unadj += 0 if adj else 1
+                n_stale += kind == "stale"
+                accounted.add(id(r["leg"]))
+            elif kind == "worst":
+                worst.append((side, v))
+                accounted.add(id(r["leg"]))
+    for side, untimed in ((1, untimed_x), (-1, untimed_a)):
         for leg in untimed:
-            if not _realized(leg):
+            if not _realized(leg):  # open, or realized after the pin: nothing to add
                 n_open += 1
                 continue
-            add += sign * float(_sleeve_raw_pnl(leg))  # no entry session: never adjusted
+            add += side * float(_sleeve_raw_pnl(leg))  # no entry session: never adjusted
             n_add += 1
             n_unadj += 1
+            accounted.add(id(leg))
 
     def _dropped_leg_days(recs):
         return sum(1 for r in recs if r["key"] not in lost_keys for t in r["book"]["span"]
                    if (r["sym"], t) in lost_days or t in spy_days)
 
-    # A lost leg is accounted for exactly when the add-back booked its
-    # realized P&L (the same test as the add-back loop above).
-    unacc = [leg for leg in lost_x + lost_a if not _realized(leg)]
+    unacc = [leg for leg in lost_x + lost_a if id(leg) not in accounted] + unacc_shared
+    den = every_x + every_a + unacc_shared
+    notional = [_sleeve_notional(leg) for leg in den]
+    notional_unknown = any(n is None for n in notional)
 
     return {
         "d": d,
@@ -1536,11 +1598,16 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
         "lost_weight_share_arm": _weight_share(lost_x, every_x),
         "lost_weight_share_control": _weight_share(lost_a, every_a),
         "lost_unaccounted": len(unacc),
-        "unaccounted_share": _count_share(unacc, every_x + every_a),
-        "unaccounted_weight_share": _weight_share(unacc, every_x + every_a),
+        "shared_key_legs_unaccounted": len(unacc_shared),
+        "unaccounted_share": _count_share(unacc, den),
+        "unaccounted_weight_share": _weight_share(unacc, den),
+        "divergent_notional_unknown": notional_unknown,
         "addback": add if n_add else None,
         "addback_legs": n_add,
         "addback_unadjusted": n_unadj,
+        "addback_stale_marks": n_stale,
+        "addback_worst_case": len(worst),
+        "worst_case": worst,
         "dropped_open_legs": n_open,
     }
 
@@ -1795,18 +1862,19 @@ def build_sleeve_read(
     not cover more than ``SLEEVE_MAX_COVERAGE_GAP_SHARE`` of the read sessions
     for the arm or A ("sleeve runner coverage"); the arm or A skipped more
     than ``SLEEVE_MAX_CAPACITY_SKIP_SHARE`` of its attempted entries for
-    capacity (capacity-bound); a leg is pending a close; more than
-    ``SLEEVE_MAX_LOST_EVIDENCE_SHARE`` of the divergent sleeve legs of the arm
-    and A pooled, by count or by entry notional, are lost evidence the
-    add-back cannot account for (no realized P&L), with at least
-    ``SLEEVE_MIN_LOST_LEGS`` such legs ("lost evidence"); fewer than 2
+    capacity (capacity-bound); a leg is pending a close; fewer than 2
     book weeks; fewer than ``SLEEVE_MIN_DIVERGENT_WEEKS`` non-zero weeks of D
     ("too few divergent sleeve weeks": with one, SE equals |sum| and the
     comparison is float rounding); the SE is degenerate ("sleeve did not
     diverge from control"); the shadow's mean D is 0 or unmeasured; or the
-    arm's sleeve does not run (``not_run_sizing_only``). Before the shadow
-    freezes the block is progress: book totals and sleeve_d, no shadow sign,
-    no contradicts.
+    arm's sleeve does not run (``not_run_sizing_only``); or, only when the
+    sleeve would otherwise NOT contradict (an evidence-withholding guard never
+    turns a True into None), more than ``SLEEVE_MAX_LOST_EVIDENCE_SHARE`` of
+    the divergent sleeve legs of the arm and A pooled, by count or by entry
+    notional (an unknown notional counts as over it), are lost and not
+    accounted for by the add-back, with at least ``SLEEVE_MIN_LOST_LEGS`` such
+    legs ("lost evidence"). Before the shadow freezes the block is progress:
+    book totals and sleeve_d, no shadow sign, no contradicts.
 
     Never-measurable legs (a short trade or position, no weight or entry
     price, closed without exit data, an entry or exit session not in the
@@ -1830,14 +1898,17 @@ def build_sleeve_read(
 
     Dropped legs are not random (a delisting loses, an acquisition gains), and
     a veto only keeps the live control, so hidden evidence leans toward it:
-    ``dropped_raw_pnl`` is what the dropped closed legs' realized P&L would
-    add to ``sleeve_d`` (X minus A, market-adjusted where the hold's SPY
-    closes are known, net of what the book kept of a leg that lost only some
-    days; None when no dropped leg has a P&L), ``sleeve_d_with_dropped`` =
-    ``sleeve_d`` + it, and ``sleeve_contradicts`` is True when EITHER value
-    contradicts (``contradicts_fired``: "book", "with_dropped" or "both").
-    Dropped open legs have no P&L (``dropped_open_legs``; the notional guard
-    covers their size). Per arm ``legs_unmeasured``,
+    ``dropped_raw_pnl`` is what the dropped legs would add to ``sleeve_d`` (X
+    minus A; realized P&L, or a stale mark at the last stored close for a leg
+    open at the pin; market-adjusted where the SPY closes are known; net of
+    what the book kept; see :func:`_sleeve_pair`; None when nothing is added),
+    ``sleeve_d_with_dropped`` = ``sleeve_d`` + it + the worst case of open
+    legs with no close after entry (against the shadow's sign), and
+    ``sleeve_contradicts`` is True when EITHER value contradicts
+    (``contradicts_fired``: "book", "with_dropped" or "both"), whatever the
+    lost-evidence guard says. Counts: ``dropped_open_legs``,
+    ``addback_stale_marks``, ``addback_worst_case``,
+    ``shared_key_legs_unaccounted``. Per arm ``legs_unmeasured``,
     ``legs_without_entry_time`` and ``legs_voided`` count the rest;
     ``book_total`` is the arm's own book over its ``legs_measured`` of
     ``legs_total`` (unmeasured and untimed legs excluded);
@@ -2052,10 +2123,14 @@ def build_sleeve_read(
                      lost_evidence_share_arm=None, lost_evidence_share_control=None,
                      lost_weight_share_arm=None, lost_weight_share_control=None,
                      dropped_raw_pnl=None, addback_legs=None, addback_unadjusted=None, dropped_open_legs=None,
+                     addback_stale_marks=None, addback_worst_case=None, shared_key_legs_unaccounted=None,
+                     divergent_notional_unknown=None,
                      shadow_sign=None, sleeve_contradicts=None, contradicts_fired=None, contradicts_reason=None)
             lost_bad: List[str] = []
+            worst_legs: List[Tuple[int, float]] = []
             if not pending_legs:
-                sp = _sleeve_pair(rs, recs[ctl], cal_days, wk, untimed[arm], untimed[ctl], spy=spy, cal=book_cal)
+                sp = _sleeve_pair(rs, recs[ctl], cal_days, wk, untimed[arm], untimed[ctl], spy=spy, cal=book_cal,
+                                  closes=closes)
                 se, k = _week_cluster_se(sp["d"], wk)
                 d_sum = float(sum(sp["d"]))
                 x.update(sleeve_d=d_sum,
@@ -2074,14 +2149,23 @@ def build_sleeve_read(
                          lost_weight_share_arm=sp["lost_weight_share_arm"],
                          lost_weight_share_control=sp["lost_weight_share_control"],
                          dropped_raw_pnl=sp["addback"], addback_legs=sp["addback_legs"],
-                         addback_unadjusted=sp["addback_unadjusted"], dropped_open_legs=sp["dropped_open_legs"])
+                         addback_unadjusted=sp["addback_unadjusted"], dropped_open_legs=sp["dropped_open_legs"],
+                         addback_stale_marks=sp["addback_stale_marks"],
+                         addback_worst_case=sp["addback_worst_case"],
+                         shared_key_legs_unaccounted=sp["shared_key_legs_unaccounted"],
+                         divergent_notional_unknown=sp["divergent_notional_unknown"])
+                worst_legs = sp["worst_case"]
                 n_un = x["legs_lost_unaccounted"]
                 if n_un >= SLEEVE_MIN_LOST_LEGS:
                     for label, sh in (("divergent legs", sp["unaccounted_share"]),
                                       ("divergent notional", sp["unaccounted_weight_share"])):
                         if sh is not None and sh > SLEEVE_MAX_LOST_EVIDENCE_SHARE:
-                            lost_bad.append(f"{sh:.1%} of {label} ({n_un} lost legs without a realized P&L, "
-                                            f"arm {arm} and {ctl})")
+                            lost_bad.append(f"{sh:.1%} of {label} ({n_un} lost legs the add-back cannot "
+                                            f"account for, arm {arm} and {ctl})")
+                    if sp["divergent_notional_unknown"]:
+                        # Unknown notional cannot pass the notional guard silently.
+                        lost_bad.append(f"divergent notional unknown ({n_un} lost legs the add-back cannot "
+                                        f"account for)")
             reason = None
             if not frozen_shadow:
                 reason = "shadow read not frozen: progress only"
@@ -2101,10 +2185,6 @@ def build_sleeve_read(
                               + ", ".join(who))
                 elif pending_legs:
                     reason = "sleeve legs pending a stored close"
-                elif lost_bad:
-                    reason = (f"lost evidence: more than {SLEEVE_MAX_LOST_EVIDENCE_SHARE:.0%} of the pooled "
-                              "divergent sleeve legs lost with no realized P&L for the add-back: "
-                              + "; ".join(lost_bad))
                 elif x["sleeve_d_se"] is None:
                     reason = f"fewer than 2 book weeks ({x['weeks']})"
                 elif x["nonzero_weeks"] < SLEEVE_MIN_DIVERGENT_WEEKS:
@@ -2117,16 +2197,29 @@ def build_sleeve_read(
                 elif x["shadow_sign"] == 0:
                     reason = "shadow mean D is 0"
                 else:
-                    # Hidden evidence leans toward the control: the sleeve
-                    # contradicts when either the book or the book with the
-                    # dropped legs' P&L added back does (a veto keeps live).
-                    on_book = _contradicts(x["shadow_sign"], x["sleeve_d"], x["sleeve_d_se"])
+                    # Hidden evidence leans toward the control (a veto keeps
+                    # live): the sleeve contradicts when the book or the book
+                    # with the dropped legs added back does. Open legs with no
+                    # close after entry add their worst case against the
+                    # shadow's sign. Evidence-withholding guards (lost evidence)
+                    # may only turn a False into None, never a True.
+                    sign = x["shadow_sign"]
+                    worst_d = sum(-sign * w for side, w in worst_legs if side == sign)
+                    if x["dropped_raw_pnl"] is not None or worst_legs:
+                        x["sleeve_d_with_dropped"] = x["sleeve_d"] + (x["dropped_raw_pnl"] or 0.0) + worst_d
+                    on_book = _contradicts(sign, x["sleeve_d"], x["sleeve_d_se"])
                     with_dropped = (x["sleeve_d_with_dropped"] is not None
-                                    and _contradicts(x["shadow_sign"], x["sleeve_d_with_dropped"],
-                                                     x["sleeve_d_se"]))
-                    x["sleeve_contradicts"] = bool(on_book or with_dropped)
-                    x["contradicts_fired"] = ("both" if on_book and with_dropped else "book" if on_book
-                                              else "with_dropped" if with_dropped else None)
+                                    and _contradicts(sign, x["sleeve_d_with_dropped"], x["sleeve_d_se"]))
+                    if on_book or with_dropped:
+                        x["sleeve_contradicts"] = True
+                        x["contradicts_fired"] = ("both" if on_book and with_dropped else "book" if on_book
+                                                  else "with_dropped")
+                    elif lost_bad:
+                        reason = (f"lost evidence: more than {SLEEVE_MAX_LOST_EVIDENCE_SHARE:.0%} of the pooled "
+                                  "divergent sleeve legs lost and not accounted for by the add-back: "
+                                  + "; ".join(lost_bad))
+                    else:
+                        x["sleeve_contradicts"] = False
             x["contradicts_reason"] = reason
         arms[arm] = x
     block["arms"] = arms
