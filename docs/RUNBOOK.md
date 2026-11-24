@@ -1361,10 +1361,13 @@ python scripts/rule_study_promotion.py --rollback <id>   # undo one applied chan
   and is refused when the value was changed by someone else since; then fix it by hand in
   Settings. The daemon picks the change up on its next wake. Rolling back does not re-arm the study.
 - **Turn it off:** set `RULE_STUDY_AUTO_ADOPT_ENABLED=false` (it then only reports).
-- **`deferred: would_pause:<study>`** means applying it now would pause another study still
-  collecting (S2 waits for S3). **`waiting_sleeve_read`** means S3's paper-sleeve read is not frozen
-  yet. **`refused: live_changed`** means the setting no longer equals the control arm's value, so the
-  study's result no longer applies: decide by hand.
+- **`deferred: other_study_unsettled:<study>`** means the key is a control setting of another study
+  still collecting or whose own adoption is pending (S2 waits for S3). **`waiting_sleeve_read`**
+  means S3's paper-sleeve read is not frozen yet. **`refused: live_changed`** / **`baseline_changed`**
+  mean the setting (or the rest of the study's control baseline) no longer equals what the study
+  measured against, so its result no longer applies: decide by hand. **`applying`** older than 10
+  minutes is an interrupted run; the next run finishes or clears it (`interrupted_apply` when it
+  cannot tell, decide by hand).
 
 ---
 

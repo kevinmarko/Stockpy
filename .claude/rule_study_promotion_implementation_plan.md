@@ -41,13 +41,14 @@ to the paper pipeline automatically, with an audit row, a push alert and a one-s
   - Entry studies, per `ENTRY_CONTROL_SETTINGS` field that differs: the cap keys
     (`PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY`, `..._MAX_POSITIONS_PER_SECTOR`, `..._MAX_RUNUP_20D`),
     where `None` in the profile writes 0 (off); `regime_size_floor` writes the new paper-only
-    `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`; `regime_veto=True` writes
-    `PAPER_PIPELINE_SKIP_REGIME_GATES=False`.
+    `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`; `regime_veto=True` writes the new paper-only
+    `PAPER_PIPELINE_REGIME_VETO_ENABLED=True` (review wave 1: `PAPER_PIPELINE_SKIP_REGIME_GATES=False`
+    restores only the macro veto in size_down mode, not the HMM veto F measures).
   - Exactly one key must differ, or the promotion is refused (`registry_arm_not_single_change`).
 - **Allowlist** (a frozenset in the module, the only keys it can ever write):
   `PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY`, `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR`,
   `PAPER_PIPELINE_MAX_RUNUP_20D`, `PAPER_PIPELINE_ATR_STOP_MULTIPLE`,
-  `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`, `PAPER_PIPELINE_SKIP_REGIME_GATES`. A test pins that
+  `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`, `PAPER_PIPELINE_REGIME_VETO_ENABLED`. A test pins that
   none is a real-money, Robinhood, queue-mode, notional-cap, secret or bootstrap key, and that each
   is read only by the paper pipeline.
 
@@ -147,3 +148,14 @@ pre-registration, whose control arm is the adopted value). Stage 3 never registe
 setting changes automatically. Neither study is near its read point (S3 reads after 60 sessions,
 S2 after 100 entries). `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`=None (no behavior change).
 No real-money, Robinhood, queue-mode or credential key can be written.
+
+## Amendments after review wave 1 (2026-11-24)
+- Arm F writes `PAPER_PIPELINE_REGIME_VETO_ENABLED` (a paper-only full regime veto in
+  `_execute_broker_orders`), not the skip flag.
+- The paper floor rescale runs after macro-held BUYs are restored, tightens to `MAX_PORTFOLIO_GROSS`,
+  and withholds on a non-finite position cap.
+- Write protocol: claim an `applying` slot first, re-read the store and the fresh effective value,
+  undo the write on an audit failure or env pin, recover interrupted runs after 10 minutes.
+- Cross-study guard: defer while the key is a control setting of another study that is unsettled
+  (read not frozen or its own adoption pending), paused or not; one alert.
+- Entry studies also require the rest of arm A's baseline (`baseline_changed`).
