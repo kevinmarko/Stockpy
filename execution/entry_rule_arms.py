@@ -116,6 +116,10 @@ OUTCOME_SKIPPED = "skipped"
 RUNUP_REASONS = frozenset({"runup_20d_above_max", "runup_20d_unavailable"})
 CAP_REASONS = frozenset({"daily_entry_cap", "sector_cap"})
 ENTRY_COUNT_UNAVAILABLE = "entry_count_unavailable"
+# A live ``regime_veto:<x>`` skip (PAPER_PIPELINE_REGIME_VETO_ENABLED) is NOT
+# varied: it binds every arm as ``live:regime_veto:<x>``. That is right only
+# because S3 pauses while the paper veto is on and arm A has none
+# (rule_studies._entry_pause_reason); a study whose control vetoes must add it.
 VARIED_REASONS = RUNUP_REASONS | CAP_REASONS | {ENTRY_COUNT_UNAVAILABLE}
 
 #: ``execution/risk_gate.py`` checks whose block applies to EVERY BUY of the

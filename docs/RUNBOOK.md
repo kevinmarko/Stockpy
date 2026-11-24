@@ -1344,6 +1344,47 @@ snapshot).
 (`status: stale`, preflight WARN), then every multiplier is 1.0 (`unavailable`), which is the same
 as static weights. Fix the cause (validation DB: §3.11) and the next cycle recomputes.
 
+### 3.21 Rule-study auto-adoption (paper only): see, roll back, turn off
+
+When a rule study's single frozen read says ADOPT (S2 `docs/experiments/s2_atr_stop.md`, S3
+`docs/experiments/s3_entry_rules.md`), the daily rule-evidence timer (18:15 ET weekdays) changes
+that arm's one paper setting in the runtime-flags store and sends a push alert. Only six
+`PAPER_PIPELINE_*` keys can ever change; nothing real-money, Robinhood or queue-related.
+
+```bash
+python scripts/rule_study_promotion.py --status          # every decision, with before/after
+python scripts/rule_study_promotion.py --dry-run         # what it would do now, writes nothing
+python scripts/rule_study_promotion.py --rollback <id>   # undo one applied change
+```
+
+- **Rollback** restores the store's previous override (or removes the override if there was none)
+  and is refused when the value was changed by someone else since; then fix it by hand in
+  Settings. The daemon picks the change up on its next wake. Rolling back does not re-arm the study.
+- **Turn it off:** set `RULE_STUDY_AUTO_ADOPT_ENABLED=false` (it then only reports).
+- **`deferred: other_study_unsettled:<study>`** means the key is a control setting of another study
+  still collecting or whose own adoption is pending (S2 waits for S3). **`waiting_sleeve_read`**
+  means S3's paper-sleeve read is not frozen yet. **`refused: live_changed`** / **`baseline_changed`**
+  mean the setting (or the rest of the study's control baseline) no longer equals what the study
+  measured against, so its result no longer applies: decide by hand. **`applying`** older than 10
+  minutes is an interrupted run; the next run re-claims it under its own token and finishes or
+  clears it (`interrupted_apply` when it cannot tell, decide by hand). `recovered_by_other_run` (an
+  `applied` result) means a recovery finished this run's write first; `slot_reclaimed` means a
+  recovery took the slot before this run wrote, so it wrote nothing. An undo only happens while the
+  store still holds that run's own write; otherwise the reason says another writer changed it.
+- **`expired`** (terminal, one "ADOPT read expired" alert): the frozen ADOPT read is more than 30 ET
+  sessions old (from its `today_et`) and was never applied, whether it was waiting, deferred or
+  refused. It is never applied automatically; decide by hand. `refused: read_date_unavailable`
+  means the read has no usable date (missing, unparseable or in the future).
+- **`failed: audit_store_unreadable`**: the `rule_study_promotions` table could not be read, so
+  nothing was written and no row or alert was made. Check the DB (§3.11); the next run retries.
+- **Alerts** repeat for a study still waiting or deferred every 5 runs or 7 days, with the elapsed
+  time. The applied alert says when the daemon applies it (next wake with
+  `RUNTIME_FLAGS_REFRESH_ENABLED`, otherwise next restart), the sleeve state ("sleeve: agreed",
+  "not checked — <why>", or "no sleeve" for a sizing-only arm), any other live promotion it is
+  combined with, and the rollback command. After an applied or rolled-back change, add a row to
+  the adoption ledger in `docs/experiments/README.md`.
+- The CLI exits 2 when any study is `refused`, `failed` or `expired` on that run.
+
 ---
 
 ## 4. Contacts

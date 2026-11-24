@@ -795,3 +795,14 @@ class TestEnsembleCell:
 
 
 _DROP = object()
+
+
+def test_paper_regime_rules_from_a_rule_study_adoption_are_unreplayed():
+    """Stage 3: an adopted paper regime floor or veto is a rule the replay never
+    modelled, so it must make the live config unvalidated, never "validated"."""
+    base = dict(PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS=0, PAPER_PIPELINE_PROBE_WEIGHT=0.0)
+    assert vo.unreplayed_settings(SimpleNamespace(**base)) == []
+    floor = vo.unreplayed_settings(SimpleNamespace(**base, PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER=0.5))
+    assert len(floor) == 1 and "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER" in floor[0]
+    veto = vo.unreplayed_settings(SimpleNamespace(**base, PAPER_PIPELINE_REGIME_VETO_ENABLED=True))
+    assert len(veto) == 1 and "PAPER_PIPELINE_REGIME_VETO_ENABLED" in veto[0]

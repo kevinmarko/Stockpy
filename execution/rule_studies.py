@@ -83,12 +83,36 @@ class EntryArmProfile:
 #: ``(settings field, EntryArmProfile attribute)``; ``None`` in the profile
 #: matches a live 0 ("off"). ``regime_veto`` is checked separately against
 #: PAPER_PIPELINE_SKIP_REGIME_GATES / HMM_REGIME_GATE_MODE.
+#: The paper-only regime size floor (Stage 3). Its live value is
+#: :func:`paper_regime_floor` (the setting when set, else
+#: HMM_BEAR_MIN_SIZE_MULTIPLIER), never the raw field.
+PAPER_REGIME_FLOOR_KEY = "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER"
+#: The paper-only full regime veto (Stage 3): what S3's arm F measures.
+PAPER_REGIME_VETO_KEY = "PAPER_PIPELINE_REGIME_VETO_ENABLED"
+
 ENTRY_CONTROL_SETTINGS: Tuple[Tuple[str, str], ...] = (
     ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "max_new_entries_per_day"),
     ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "max_positions_per_sector"),
     ("PAPER_PIPELINE_MAX_RUNUP_20D", "max_runup_20d"),
-    ("HMM_BEAR_MIN_SIZE_MULTIPLIER", "regime_size_floor"),
+    (PAPER_REGIME_FLOOR_KEY, "regime_size_floor"),
 )
+
+
+def paper_regime_floor(settings_obj: Any = None) -> Optional[float]:
+    """The regime size floor main_pipeline's paper BUYs use:
+    ``PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`` when set, else
+    ``HMM_BEAR_MIN_SIZE_MULTIPLIER`` (the floor the dashboard's
+    ``Regime_Multiplier`` already carries). None when the value in use is
+    missing, non-numeric or not finite (callers fail closed)."""
+    if settings_obj is None:
+        from settings import settings as settings_obj  # noqa: PLC0415
+    raw = getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)
+    if raw is None:
+        raw = getattr(settings_obj, "HMM_BEAR_MIN_SIZE_MULTIPLIER", None)
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    v = float(raw)
+    return v if math.isfinite(v) else None
 
 
 @dataclass(frozen=True)
@@ -146,11 +170,18 @@ class RuleStudy:
     #: Entry studies: every leg is market-adjusted (beta 1) by this symbol's
     #: stored daily-close return over the leg's own holding window.
     benchmark_symbol: Optional[str] = None
+    #: Entry studies: other live settings the arms' rules depend on (not
+    #: varied by any arm) with the value they were registered under; the
+    #: study pauses while any differs, so an adopted arm (Stage 3) does what
+    #: was measured. S3: the HMM veto threshold and the macro gate (arm F's
+    #: veto) and the position cap (D/E's clamp).
+    baseline_settings: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         # Freeze the mappings so the frozen dataclass is genuinely immutable.
         object.__setattr__(self, "arms", MappingProxyType(dict(self.arms)))
         object.__setattr__(self, "entry_profiles", MappingProxyType(dict(self.entry_profiles)))
+        object.__setattr__(self, "baseline_settings", MappingProxyType(dict(self.baseline_settings)))
 
     @property
     def control_value(self) -> float:
@@ -215,6 +246,13 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         # Family-wise one-sided level across the 6 treatment arms; the report
         # applies Holm's step-down to the arms' bounds.
         one_sided_alpha=0.05,
+        # Amendment 2026-11-24 (before the start): what arm F's veto and the
+        # D/E weight clamp depend on, as deployed.
+        baseline_settings={
+            "HMM_RISK_OFF_BLOCK_THRESHOLD": 0.8,
+            "MACRO_REGIME_GATE_ENABLED": True,
+            "MAX_POSITION_WEIGHT": 1.0,
+        },
     ),
 )
 
@@ -254,6 +292,8 @@ def validate_registry(studies: Tuple[RuleStudy, ...] = RULE_STUDIES) -> None:
         else:
             if st.entry_profiles:
                 raise ValueError(f"{st.study_id}: entry_profiles only apply to kind='entry'")
+            if st.baseline_settings:
+                raise ValueError(f"{st.study_id}: baseline_settings only apply to kind='entry'")
             for name in ENTRY_ONLY_FIELDS:
                 if getattr(st, name) is not None:
                     raise ValueError(f"{st.study_id}: {name} only applies to kind='entry'")
@@ -359,10 +399,16 @@ def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
     if getattr(settings_obj, "ENTRY_DECISION_LOG_ENABLED", None) is not True:
         return PAUSE_ENTRY_DECISION_LOG_OFF
     for field_name, attr in ENTRY_CONTROL_SETTINGS:
-        if not hasattr(settings_obj, field_name):
-            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
-        raw = getattr(settings_obj, field_name)
         want = getattr(prof, attr)
+        if field_name == PAPER_REGIME_FLOOR_KEY:
+            # The effective paper floor (the paper setting, else the shared one).
+            raw = paper_regime_floor(settings_obj)
+            if raw is None:
+                return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        elif not hasattr(settings_obj, field_name):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        else:
+            raw = getattr(settings_obj, field_name)
         if raw is not None and (isinstance(raw, bool) or not isinstance(raw, (int, float))):
             return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
         if raw is not None and not math.isfinite(float(raw)):
@@ -375,14 +421,34 @@ def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}=off != arm {study.control_arm} {want}"
         if abs(float(raw) - float(want)) > _CONTROL_TOL:
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{field_name}={raw} != arm {study.control_arm} {want}"
+    for name, want in study.baseline_settings.items():
+        if not hasattr(settings_obj, name):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{name}"
+        raw = getattr(settings_obj, name)
+        if isinstance(want, bool) or isinstance(raw, bool):
+            same = isinstance(raw, bool) and isinstance(want, bool) and raw == want
+        else:
+            try:
+                same = math.isfinite(float(raw)) and abs(float(raw) - float(want)) <= _CONTROL_TOL
+            except (TypeError, ValueError):
+                return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{name}"
+        if not same:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{name}={raw!r} != registered {want!r}"
     skip = getattr(settings_obj, "PAPER_PIPELINE_SKIP_REGIME_GATES", None)
     mode = getattr(settings_obj, "HMM_REGIME_GATE_MODE", None)
+    veto = getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)
     if not isinstance(skip, bool):
         return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:PAPER_PIPELINE_SKIP_REGIME_GATES"
+    if not isinstance(veto, bool):
+        return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{PAPER_REGIME_VETO_KEY}"
     if prof.regime_veto:
-        if skip:
-            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=True != arm {study.control_arm} veto"
+        # The full veto: the paper-only switch (works in size_down mode), or
+        # the regime gates not skipped in block mode.
+        if not (veto or (not skip and mode == "block")):
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{PAPER_REGIME_VETO_KEY}=False != arm {study.control_arm} veto"
     else:
+        if veto:
+            return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:{PAPER_REGIME_VETO_KEY}=True != arm {study.control_arm} no veto"
         if not skip:
             return f"{PAUSE_ENTRY_CONTROL_MISMATCH}:PAPER_PIPELINE_SKIP_REGIME_GATES=False != arm {study.control_arm} no veto"
         if mode != "size_down":

@@ -409,3 +409,34 @@ def test_unknown_record_fields_are_dropped_not_raised():
         rec, "xyz", "skipped", "test", {"Kelly Target": 0.1}, no_such_column=1.0,
     )
     assert len(rec) == 1
+
+
+def test_paper_regime_veto_logs_one_regime_veto_row_and_only_for_sizable_new_buys(monkeypatch):
+    """Stage 3 review: a BUY the paper regime veto withholds gets exactly one
+    ``regime_veto:<x>`` decision row (S3's arms bind on it); a zero-Kelly BUY
+    with no probe is still logged as kelly_nonpositive, not as a veto."""
+    from dto_models import MacroEconomicDTO
+
+    _flags(monkeypatch)
+    _log(monkeypatch)
+    s = main_orchestrator.settings
+    monkeypatch.setattr(s, "HMM_REGIME_GATE_MODE", "size_down", raising=False)
+    monkeypatch.setattr(s, "PAPER_PIPELINE_REGIME_VETO_ENABLED", True, raising=False)
+    monkeypatch.setattr(s, "HMM_RISK_OFF_BLOCK_THRESHOLD", 0.7, raising=False)
+    broker, _ = _stack(monkeypatch)
+    macro = MacroEconomicDTO(
+        yield_curve_10y_2y=0.42, high_yield_oas=3.1, inflation_rate=2.5,
+        sahm_rule_indicator=0.13, vix_value=15.0, hmm_risk_on_probability=0.05,
+    )
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        pd.DataFrame([
+            _row("VET", "BUY", 0.05, 20.0, "Tech"),
+            _row("ZERO", "BUY", 0.0, 20.0, "Health"),
+        ]),
+        dry_run=False, may_persist=lambda: True, cycle_id="cyc-veto", macro_dto=macro,
+    ))
+    assert _orders(broker) == []
+    rows = _rows()
+    vet = _one(rows, "VET")
+    assert vet["outcome"] == "skipped" and vet["reason"] == "regime_veto:hmm_regime"
+    assert _one(rows, "ZERO")["reason"] == "kelly_nonpositive"

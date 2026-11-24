@@ -5437,6 +5437,9 @@ _FEATURE_FLAGS_NON_BOOL_SPECS: Dict[str, tuple] = {
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": ("int", {"min": 0, "max": 30, "step": 1}),
     "PAPER_PIPELINE_EARNINGS_BLACKOUT_DAYS": ("int", {"min": 0, "max": 30, "step": 1}),
     "PAPER_PIPELINE_MAX_RUNUP_20D": ("float", {"min": 0.0, "max": 2.0, "step": 0.01}),
+    # Optional[float]: None (served as null, an empty input) = use the shared
+    # HMM_BEAR_MIN_SIZE_MULTIPLIER; written by rule-study auto-adoption (Stage 3).
+    "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": ("float", {"min": 0.0, "max": 1.0, "step": 0.05}),
 }
 
 

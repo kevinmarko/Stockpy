@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 369,
+    "live_safe": 371,
     "no_op": 2,
-    "restart_required": 77,
-    "total": 448
+    "restart_required": 78,
+    "total": 451
   },
   "dynamic_sites": [
     {
@@ -77,7 +77,7 @@
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5672,
+      "line": 5675,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -110,30 +110,51 @@
       "rules": []
     },
     {
+      "expr": "getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)",
+      "file": "execution/rule_studies.py",
+      "line": 109,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 323,
+      "line": 363,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, field_name)",
       "file": "execution/rule_studies.py",
-      "line": 364,
+      "line": 411,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings_obj, name)",
+      "file": "execution/rule_studies.py",
+      "line": 427,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)",
+      "file": "execution/rule_studies.py",
+      "line": 439,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
-      "line": 235,
+      "line": 243,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
-      "line": 260,
+      "line": 268,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -187,7 +208,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 434,
+  "files_scanned": 437,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -443,6 +464,8 @@
     "PAPER_PIPELINE_MAX_RUNUP_20D",
     "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY",
     "PAPER_PIPELINE_PROBE_WEIGHT",
+    "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
+    "PAPER_PIPELINE_REGIME_VETO_ENABLED",
     "PAPER_PIPELINE_SKIP_REGIME_GATES",
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS",
     "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES",
@@ -566,15 +589,15 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 993,
+    "attr": 996,
     "factory_param": 4,
-    "getattr_const": 412,
+    "getattr_const": 421,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
     "attr": 280,
     "factory_param": 4,
-    "getattr_const": 228,
+    "getattr_const": 230,
     "os_environ": 2
   },
   "regenerate": "python3 scripts/settings_liveness.py --write",
@@ -761,6 +784,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/rule_shadow_store.py:191",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_study_promotion_store.py:157",
         "via": []
       },
       {
@@ -970,6 +1002,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/rule_shadow_store.py:199",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_study_promotion_store.py:158",
         "via": []
       },
       {
@@ -1269,6 +1310,15 @@
           "cross_module_init_helper"
         ],
         "site": "data/rule_shadow_store.py:199",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "attr",
+        "rules": [
+          "cross_module_init_helper"
+        ],
+        "site": "data/rule_study_promotion_store.py:158",
         "via": []
       },
       {
@@ -2682,6 +2732,26 @@
         "via": []
       }
     ],
+    "RULE_STUDY_AUTO_ADOPT_ENABLED": [
+      {
+        "discarded": false,
+        "form": "name_literal",
+        "rules": [
+          "dynamic_name_literal_unattributable"
+        ],
+        "site": "execution/rule_study_promotion.py:834",
+        "via": []
+      },
+      {
+        "discarded": false,
+        "form": "name_literal",
+        "rules": [
+          "dynamic_name_literal_unattributable"
+        ],
+        "site": "settings_keysets.py:473",
+        "via": []
+      }
+    ],
     "SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE": [
       {
         "discarded": false,
@@ -2799,8 +2869,8 @@
     "STATE_API_TOKEN"
   ],
   "restart_required_reason_counts": {
-    "cross_module_init_helper": 105,
-    "dynamic_name_literal_unattributable": 7,
+    "cross_module_init_helper": 108,
+    "dynamic_name_literal_unattributable": 9,
     "indirect_init_helper_d1": 7,
     "init_body": 8,
     "init_self_assign": 41,
@@ -2814,7 +2884,8 @@
     "EDGAR_FULLTEXT_CHUNK_TOKENS",
     "EDGAR_FULLTEXT_FORMS",
     "FMP_ECON_INDICATORS",
-    "PROMPT_REGISTRY_REFRESH_SECONDS"
+    "PROMPT_REGISTRY_REFRESH_SECONDS",
+    "RULE_STUDY_AUTO_ADOPT_ENABLED"
   ],
   "status": "ok"
 }

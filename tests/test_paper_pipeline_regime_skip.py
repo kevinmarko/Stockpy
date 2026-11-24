@@ -194,7 +194,6 @@ def test_kill_switch_held_buy_trades_on_paper_only_with_skip_on(monkeypatch, tmp
     assert [(o.symbol, o.qty) for o in broker.submitted] == [("AGNC", pytest.approx(200.0))]
     assert gate.skips == [_REGIME_CHECKS]
 
-    monkeypatch.undo()
     broker, gate = _run(monkeypatch, _held_buy_df(), macro=macro, skip_on=False, tmp_path=tmp_path)
     assert broker.submitted == []  # HOLD stays HOLD; nothing reaches the gate
     assert gate.skips == []
@@ -203,12 +202,14 @@ def test_kill_switch_held_buy_trades_on_paper_only_with_skip_on(monkeypatch, tmp
 def test_real_macro_check_blocks_a_buy_with_skip_off_not_on(monkeypatch, tmp_path):
     macro = _macro(vix=35.0)
     df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Kelly Target": 0.02, "Price": 10.0}])
+    # block mode: in size_down the paper regime veto withholds it before the
+    # gate (see test_paper_regime_veto_with_skip_off_in_size_down_mode).
+    monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     broker, gate = _run(monkeypatch, df, macro=macro, skip_on=False, tmp_path=tmp_path)
     assert broker.submitted == []
     assert gate.skips == [frozenset()]
     assert [r.check_name for r in gate.results[0] if not r.passed] == ["macro_kill_switch"]
 
-    monkeypatch.undo()
     monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     broker, _ = _run(monkeypatch, df, macro=macro, skip_on=True, tmp_path=tmp_path)
     assert [o.symbol for o in broker.submitted] == ["AGNC"]
@@ -225,7 +226,6 @@ def test_real_hmm_check_blocks_a_buy_with_skip_off_not_on(monkeypatch, tmp_path)
     assert broker.submitted == []
     assert [r.check_name for r in gate.results[0] if not r.passed] == ["hmm_regime"]
 
-    monkeypatch.undo()
     monkeypatch.setattr(main_orchestrator.settings, "HMM_REGIME_GATE_MODE", "block", raising=False)
     broker, _ = _run(monkeypatch, df, macro=macro, skip_on=True, tmp_path=tmp_path)
     assert [o.symbol for o in broker.submitted] == ["AGNC"]
@@ -430,3 +430,50 @@ def test_entry_rule_off_semantics():
     )
     assert budget.remaining_entries is None
     assert budget.entry_count_unavailable is False
+
+
+def test_paper_regime_floor_resizes_kill_switch_held_buys_too(monkeypatch, tmp_path):
+    """Stage 3 review: the paper-only floor rescale runs AFTER the macro-held
+    BUYs are restored, so they are re-sized like every other paper BUY."""
+    s = main_orchestrator.settings
+    monkeypatch.setattr(s, "HMM_REGIME_GATE_MODE", "size_down", raising=False)
+    monkeypatch.setattr(s, "HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.25, raising=False)
+    monkeypatch.setattr(s, "MAX_POSITION_WEIGHT", 0.20, raising=False)
+    monkeypatch.setattr(s, "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", 0.50, raising=False)
+    macro = _macro(vix=35.0, hmm_on=0.1)  # kill switch on; p below both floors
+    df = _held_buy_df(**{"Kelly Target": 0.02, "Regime_Multiplier": 0.25})
+    broker, _ = _run(monkeypatch, df, macro=macro, skip_on=True, tmp_path=tmp_path)
+    # 0.02 x 0.50 / 0.25 = 0.04 of 100k equity at $10 -> 400 shares (not 200).
+    assert [(o.symbol, o.qty) for o in broker.submitted] == [("AGNC", pytest.approx(400.0))]
+
+
+@pytest.mark.parametrize("macro_kw,veto", [
+    (dict(vix=15.0, hmm_on=0.05), "hmm_regime"),   # risk-off 0.95 > 0.7
+    (dict(vix=35.0, hmm_on=0.9), "macro_kill_switch"),
+])
+@pytest.mark.parametrize("skip_on", [True, False])
+def test_paper_regime_veto_withholds_what_arm_f_measured(monkeypatch, tmp_path, macro_kw, veto, skip_on):
+    """Stage 3 review: PAPER_PIPELINE_REGIME_VETO_ENABLED (what adopting S3's
+    arm F writes) withholds every paper BUY the regime vetoes would, in
+    size_down mode and whatever the skip flag; off, the BUY trades with the
+    skip on (the live control)."""
+    s = main_orchestrator.settings
+    monkeypatch.setattr(s, "HMM_REGIME_GATE_MODE", "size_down", raising=False)
+    monkeypatch.setattr(s, "PAPER_PIPELINE_REGIME_VETO_ENABLED", True, raising=False)
+    df = _probe_df([{"Symbol": "AGNC", "Action Signal": "BUY", "Kelly Target": 0.02, "Price": 10.0,
+                     "Regime_Multiplier": 0.25}])
+    assert main_orchestrator._regime_veto_verdict(df.to_dict("records")[0], _macro(**macro_kw)) == veto
+    broker, gate = _run(monkeypatch, df, macro=_macro(**macro_kw), skip_on=skip_on, tmp_path=tmp_path)
+    assert broker.submitted == [] and gate.skips == []  # withheld before the risk gate
+    if skip_on:
+        monkeypatch.setattr(s, "PAPER_PIPELINE_REGIME_VETO_ENABLED", False, raising=False)
+        broker, _ = _run(monkeypatch, df, macro=_macro(**macro_kw), skip_on=True, tmp_path=tmp_path)
+        assert [o.symbol for o in broker.submitted] == ["AGNC"]
+
+
+def test_paper_regime_veto_also_withholds_a_macro_held_buy(monkeypatch, tmp_path):
+    s = main_orchestrator.settings
+    monkeypatch.setattr(s, "HMM_REGIME_GATE_MODE", "size_down", raising=False)
+    monkeypatch.setattr(s, "PAPER_PIPELINE_REGIME_VETO_ENABLED", True, raising=False)
+    broker, _ = _run(monkeypatch, _held_buy_df(), macro=_macro(vix=35.0), skip_on=True, tmp_path=tmp_path)
+    assert broker.submitted == []

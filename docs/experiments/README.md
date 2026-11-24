@@ -95,8 +95,29 @@ Each study file must state:
   dated notes. Never edit silently.
 - At most 2 shadow-ledger or arm studies run at the same time
   (`execution/rule_studies.py::MAX_ACTIVE_STUDIES`).
-- Changing a setting is always the operator's call. A study only gives a
-  recommendation.
+- **Adoption (operator, 2026-11-24).** A study's frozen ADOPT read changes the
+  paper setting automatically (Stage 3, `execution/rule_study_promotion.py`):
+  the recommended arm's one paper-only `PAPER_PIPELINE_*` value, audited, with a
+  push alert and a rollback (`docs/RUNBOOK.md` §3.21). It never touches real
+  money, Robinhood, queue mode or credentials. `RULE_STUDY_AUTO_ADOPT_ENABLED`
+  off returns it to a recommendation the operator applies by hand.
+- **Paper changes still reach Kelly and the freeze.** main_pipeline's paper
+  closes under an adopted rule feed the production Kelly ledger (which also
+  sizes the advisory path and the Robinhood queue) and the feature-freeze count.
+- **One factor at a time.** Each study measures one rule against the live
+  control of its time. Two adopted rules together were never measured.
+
+## Adoption ledger
+
+Each study runs at its own pre-registered error rate with no human look before
+adoption, so false adoptions accumulate across studies: at a one-sided 0.05 per
+study, k studies give up to 1 − 0.95^k (about 23% at five) chance that at least
+one adoption was a false positive, and an adopted effect is biased upward
+(winner's curse) into the next study's baseline. Record every adoption here.
+
+| Study | One-sided α | Adopted arm and key | Date | Rolled back | Cumulative bound |
+|-------|-------------|---------------------|------|-------------|------------------|
+| (none yet) | | | | | |
 
 ## Index
 

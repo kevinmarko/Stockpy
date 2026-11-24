@@ -96,6 +96,7 @@ def _live(**over):
         PAPER_PIPELINE_SKIP_REGIME_GATES=True,
         HMM_REGIME_GATE_MODE="size_down",
         ENTRY_DECISION_LOG_ENABLED=True,  # the arms are fed from the decision log
+        HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=True, MAX_POSITION_WEIGHT=1.0,
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -135,7 +136,8 @@ def test_s3_shipped_defaults_pause_the_study():
             "PAPER_PIPELINE_ATR_STOP_MULTIPLE", "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
             "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "PAPER_PIPELINE_MAX_RUNUP_20D",
             "HMM_BEAR_MIN_SIZE_MULTIPLIER", "PAPER_PIPELINE_SKIP_REGIME_GATES", "HMM_REGIME_GATE_MODE",
-            "ENTRY_DECISION_LOG_ENABLED",
+            "ENTRY_DECISION_LOG_ENABLED", "HMM_RISK_OFF_BLOCK_THRESHOLD", "MACRO_REGIME_GATE_ENABLED",
+            "MAX_POSITION_WEIGHT",
         )
     })
     assert live.ENTRY_DECISION_LOG_ENABLED is True  # ships on
@@ -190,8 +192,17 @@ def test_s3_regime_veto_control_needs_gates_not_skipped():
     prof = dict(base.entry_profiles)
     prof["A"] = rs.EntryArmProfile(None, 2, None, 0.25, True)
     st = replace(base, entry_profiles=prof)
-    assert rs.pause_reason(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=False)) is None
+    # The full veto: the paper-only switch, or the gates not skipped in block mode.
+    assert rs.pause_reason(st, _live(PAPER_PIPELINE_REGIME_VETO_ENABLED=True)) is None
+    assert rs.pause_reason(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=False,
+                                     HMM_REGIME_GATE_MODE="block")) is None
+    # Skip off in size_down mode restores only the macro veto: not arm F's rule.
+    assert rs.is_paused(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=False))
     assert rs.is_paused(st, _live(PAPER_PIPELINE_SKIP_REGIME_GATES=True))
+
+
+def test_s3_no_veto_control_pauses_when_the_paper_veto_is_on():
+    assert rs.is_paused(_s3(), _live(PAPER_PIPELINE_REGIME_VETO_ENABLED=True))
 
 
 def test_exit_study_pause_ignores_entry_settings():
@@ -269,9 +280,25 @@ def test_s3_pauses_when_the_entry_decision_log_is_off():
         PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0, PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2,
         PAPER_PIPELINE_MAX_RUNUP_20D=0, HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True, HMM_REGIME_GATE_MODE="size_down",
-        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5,
+        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=True, MAX_POSITION_WEIGHT=1.0,
     )
     assert rs._entry_pause_reason(s3, SimpleNamespace(ENTRY_DECISION_LOG_ENABLED=True, **live)) is None
     assert rs._entry_pause_reason(s3, SimpleNamespace(ENTRY_DECISION_LOG_ENABLED=False, **live)) == (
         rs.PAUSE_ENTRY_DECISION_LOG_OFF)
     assert rs._entry_pause_reason(s3, SimpleNamespace(**live)) == rs.PAUSE_ENTRY_DECISION_LOG_OFF
+
+
+@pytest.mark.parametrize("name,value", [
+    ("HMM_RISK_OFF_BLOCK_THRESHOLD", 0.6), ("MACRO_REGIME_GATE_ENABLED", False), ("MAX_POSITION_WEIGHT", 0.2),
+])
+def test_s3_pauses_when_a_registered_baseline_setting_changes(name, value):
+    """Arm F's veto threshold / macro gate and the D/E clamp are registered:
+    a change mid-study pauses S3 so an adopted arm does what was measured."""
+    why = rs.pause_reason(_s3(), _live(**{name: value}))
+    assert why and why.startswith(rs.PAUSE_ENTRY_CONTROL_MISMATCH) and name in why
+    assert rs.pause_reason(_s3(), _live()) is None
+
+
+def test_baseline_settings_are_entry_only():
+    with pytest.raises(ValueError, match="baseline_settings"):
+        rs.validate_registry((replace(rs.get_study("s2_atr_stop"), baseline_settings={"X": 1}),))

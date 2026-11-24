@@ -1170,9 +1170,126 @@ def _hmm_risk_on_or_none(macro_dto: Any) -> Optional[float]:
     return p if math.isfinite(p) and 0.0 <= p <= 1.0 else None
 
 
+_REGIME_FLOOR_TOL = 1e-9
+
+
+def _paper_regime_floor_rows(records: List[Dict[str, Any]], macro_dto: Any) -> List[Dict[str, Any]]:
+    """main_pipeline's paper BUY rows re-sized to the paper-only regime floor
+    (``PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER``, Stage 3 of the rule-study
+    loop). Unset (the default) returns ``records`` unchanged (same objects).
+
+    The dashboard's ``Regime_Multiplier`` is ``max(HMM_BEAR_MIN_SIZE_MULTIPLIER,
+    p)`` in ``size_down`` mode, and the row's Kelly Target already carries it.
+    With a different paper floor, each BUY row gets a copy whose multiplier is
+    ``max(paper_floor, p)`` and whose Kelly Target (and
+    ``Kelly_Target_Post_Regime``) is scaled by the ratio, clamped to
+    ``MAX_POSITION_WEIGHT`` (the same rescale as the S3 simulator,
+    ``entry_rule_arms.arm_weight``); if the re-sized BUYs' total then exceeds
+    ``MAX_PORTFOLIO_GROSS`` they are scaled down together (tightening only;
+    the simulator has no such cap, disclosed). A non-finite position cap
+    withholds every BUY. p
+    is the cycle's HMM risk-on probability; above the shared floor the row's
+    multiplier IS p. A row whose new multiplier cannot be known (no p while
+    the paper floor is below the shared one) gets multiplier 0 and Kelly 0:
+    the BUY is withheld (``regime_multiplier_not_positive``), never guessed.
+    Only ``size_down`` mode; block mode keeps the rows. Paper path only: the
+    advisory path and the Robinhood queue never see these rows.
+    """
+    try:
+        raw = getattr(settings, "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", None)
+        if raw is None or getattr(settings, "HMM_REGIME_GATE_MODE", "block") != "size_down":
+            return records
+        paper_floor = float(raw)
+        shared = float(getattr(settings, "HMM_BEAR_MIN_SIZE_MULTIPLIER", float("nan")))
+    except (TypeError, ValueError):
+        return [_withhold_regime(r) if "BUY" in str(r.get("Action Signal", "")).upper() else r
+                for r in records]
+    if not (math.isfinite(paper_floor) and math.isfinite(shared)):
+        return [_withhold_regime(r) if "BUY" in str(r.get("Action Signal", "")).upper() else r
+                for r in records]
+    if abs(paper_floor - shared) <= _REGIME_FLOOR_TOL:
+        return records
+    p = _hmm_risk_on_or_none(macro_dto)
+    try:
+        max_w = float(getattr(settings, "MAX_POSITION_WEIGHT", float("nan")))
+    except (TypeError, ValueError):
+        max_w = float("nan")
+    if not (math.isfinite(max_w) and max_w > 0):
+        # No position cap to clamp to: never size up unbounded (fail closed).
+        return [_withhold_regime(r) if "BUY" in str(r.get("Action Signal", "")).upper() else r
+                for r in records]
+    out: List[Dict[str, Any]] = []
+    old_sum = new_sum = 0.0
+    scaled: List[int] = []
+    for r in records:
+        if "BUY" not in str(r.get("Action Signal", "")).upper():
+            out.append(r)
+            continue
+        try:
+            old = float(r.get("Regime_Multiplier"))
+        except (TypeError, ValueError):
+            old = float("nan")
+        if not (math.isfinite(old) and old > 0):
+            out.append(r)  # already withheld by the probe / Kelly rules (fail closed)
+            continue
+        if p is not None:
+            new = max(paper_floor, p)
+        elif old > shared + _REGIME_FLOOR_TOL:
+            new = max(paper_floor, old)  # above the shared floor the multiplier is p
+        elif paper_floor >= shared:
+            new = paper_floor  # p <= shared floor <= paper floor
+        else:
+            out.append(_withhold_regime(r))
+            continue
+        new = min(1.0, new)
+        ratio = new / old
+        row = dict(r)
+        row["Regime_Multiplier"] = new
+        for key in ("Kelly Target", "Kelly_Target_Post_Regime"):
+            try:
+                k = float(row.get(key))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(k) and k > 0:
+                row[key] = min(k * ratio, max_w)
+                if key == "Kelly Target":
+                    old_sum += k
+                    new_sum += row[key]
+                    scaled.append(len(out))
+        out.append(row)
+    # A higher floor must not push the cycle's new BUY weight past the
+    # portfolio gross cap the rows were capped under: scale the re-sized BUYs
+    # down together (tightening only; never above their pre-floor total when
+    # that already exceeded the cap).
+    try:
+        gross = float(getattr(settings, "MAX_PORTFOLIO_GROSS", float("nan")))
+    except (TypeError, ValueError):
+        gross = float("nan")
+    if new_sum > old_sum and math.isfinite(gross) and gross > 0 and new_sum > gross:
+        limit = max(gross, old_sum)
+        shrink = limit / new_sum
+        # "Kelly Target" only: Kelly_Target_Post_Regime is the per-name weight
+        # BEFORE the portfolio gross cap (it feeds target_qty and the
+        # paper_size_vs_kelly feature), so the gross shrink never touches it.
+        for i in scaled:
+            out[i]["Kelly Target"] = float(out[i]["Kelly Target"]) * shrink
+    return out
+
+
+def _withhold_regime(r: Dict[str, Any]) -> Dict[str, Any]:
+    row = dict(r)
+    row["Regime_Multiplier"] = 0.0
+    row["Kelly Target"] = 0.0
+    if "Kelly_Target_Post_Regime" in row:
+        row["Kelly_Target_Post_Regime"] = 0.0
+    return row
+
+
 def _regime_veto_verdict(row: Optional[Dict[str, Any]], macro_dto: Any) -> Optional[str]:
-    """Would the regime vetoes have blocked this BUY candidate? For the
-    entry-decision log only (rule-study S3 arm F); never changes an order.
+    """Would the regime vetoes have blocked this BUY candidate? Recorded in the
+    entry-decision log for rule-study S3's arm F, and, with the paper-only
+    ``PAPER_PIPELINE_REGIME_VETO_ENABLED`` on, the verdict that withholds a
+    main_pipeline paper BUY (the rule arm F measures).
 
     ``"macro_kill_switch"`` when the macro kill switch held it (the paper path
     restored it from ``Action_Signal_Pre_Macro``, marked by
@@ -1858,6 +1975,10 @@ async def _execute_broker_orders(
         # Action_Signal_Advisory for its entry snapshot. final_df (what the
         # advisory path, the snapshot and the Robinhood queue read) is untouched.
         use_pre_macro = regime_skip_on and _macro_measured(macro_dto)
+        # Paper-only full regime veto (PAPER_PIPELINE_REGIME_VETO_ENABLED, S3
+        # arm F's rule): applied below by the paper path itself, since the risk
+        # gate's hmm_regime check passes in size_down mode.
+        paper_regime_veto_on = getattr(settings, "PAPER_PIPELINE_REGIME_VETO_ENABLED", False) is True
         if use_pre_macro:
             _restored = 0
             for _i, _r in enumerate(records):
@@ -1873,6 +1994,10 @@ async def _execute_broker_orders(
                     "Paper regime gates skipped: %d macro-held BUY row(s) are paper BUY candidates.",
                     _restored,
                 )
+
+        # Paper-only regime floor (None = unchanged): re-sizes the BUY rows,
+        # after the macro-held BUYs above are restored so they are re-sized too.
+        records[:] = _paper_regime_floor_rows(records, macro_dto)
 
         # Entry discipline + ATR stop + earnings blackout + run-up filter
         # (execution/paper_entry_rules.py). With every rule at 0, entry_budget
@@ -2122,6 +2247,25 @@ async def _execute_broker_orders(
                              would_be_weight=_would_w)
                     else:
                         _rec(symbol, "skipped", _why_cap, row, would_be_weight=_would_w)
+                    continue
+
+            # Paper regime veto (PAPER_PIPELINE_REGIME_VETO_ENABLED): withhold
+            # the BUY whenever the regime vetoes would (macro kill switch, also
+            # for a macro-held BUY the skip restored; HMM risk-off above
+            # HMM_RISK_OFF_BLOCK_THRESHOLD; or no HMM reading), the rule S3's
+            # arm F measured. After the entry rules (a cap is only checked,
+            # never spent, by a vetoed BUY), as in
+            # execution/entry_rule_arms._decide_one.
+            if (
+                paper_regime_veto_on and "BUY" in signal and symbol not in open_symbols
+                and (kelly > 0 or probe_weight > 0)
+            ):
+                _veto = _regime_veto_verdict(row, macro_dto)
+                if _veto is not None:
+                    _why_veto = f"regime_veto:{_veto}"
+                    entry_skips[_why_veto] = entry_skips.get(_why_veto, 0) + 1
+                    _rec(symbol, "skipped", _why_veto, row,
+                         would_be_weight=_would_be_weight(row, kelly, probe_weight))
                     continue
 
             # Records whether the probe sized this BUY (decision context only).

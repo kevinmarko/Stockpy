@@ -534,6 +534,73 @@ stop) as the shadow legs.
   sleeve holds on a missing row (reported `row_lost` after 3 sessions, never
   sold on it).
 
+## Adoption (Stage 3)
+
+When the frozen read recommends an arm, the paper pipeline adopts it
+automatically (plan `.claude/rule_study_promotion_implementation_plan.md`).
+
+- **What runs.** `scripts/rule_study_promotion.py`, on the daily
+  rule-evidence timer right after the report (`execution/rule_study_promotion.py`).
+  It reads only the frozen read; a pending or progress report never acts.
+- **Which change.** Only the read's `recommended_arm`, and only when its
+  verdict is ADOPT. No fallback to another arm: one change per study read. The
+  change is derived from the registry (the arm's one difference from the
+  control) and written as that arm's registered value.
+- **Where it is written.** The runtime-flags store, through
+  `runtime_flags_writer.write_override` (validated, atomic, audited); the daemon
+  picks it up on its next wake. Only six paper-only keys can ever be written
+  (`PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY`, `..._MAX_POSITIONS_PER_SECTOR`,
+  `..._MAX_RUNUP_20D`, `..._ATR_STOP_MULTIPLE`, `..._REGIME_MIN_SIZE_MULTIPLIER`,
+  `..._REGIME_VETO_ENABLED`); never `PAPER_TRADING`, `ADVISORY_ONLY`, a
+  Robinhood, queue-mode, notional-cap or credential key.
+- **When it refuses or waits.** The live value no longer equals the control
+  arm's (`live_changed`), the rest of an entry study's control baseline has
+  changed since (`baseline_changed`), the key is pinned by a shell export
+  (`env_pinned`), or the key is a control setting of another study that is
+  still collecting or whose own adoption is still pending (`deferred`, retried
+  daily; an alert when it starts, then every 5 runs or 7 days while it lasts).
+- **Expiry.** A frozen ADOPT read is applied only within 30 ET sessions of its
+  `today_et`. After that it is `expired` (one alert) and never applied
+  automatically: the evidence is too old to act on unattended, so decide by
+  hand. A read with no usable date is refused.
+- **Audit, alert, rollback.** Each decision is a row in `rule_study_promotions`
+  with the value before and after and the frozen file's SHA-256; an applied or
+  refused change sends a push alert. `python scripts/rule_study_promotion.py
+  --status` lists them; `--rollback <id>` restores the previous value (refused
+  if someone changed it since). `RULE_STUDY_AUTO_ADOPT_ENABLED=false` makes it
+  report only.
+- **It changes no verdict.** Adoption reads the decision rule above; it adds no
+  test and no peek. After an adoption the study pauses (live ≠ arm A); a new
+  study, pre-registered in its own document, starts from the adopted value.
+- **What an automatic change means.** No typed confirmation; it takes effect
+  at the daemon's next wake and applies to every later main_pipeline paper
+  trade; those trades feed the production Kelly ledger and the freeze count.
+  Positions opened or closed under it stay after a rollback, and a rollback
+  does not re-arm the study. Live may still differ from the shadow where the
+  shadow had no constraint (cash, the probe and portfolio gross caps, the risk
+  gate's heat check). Adoptions are one factor at a time: a combination with
+  another study's adopted rule was never measured (the alert says so).
+- **The sleeve veto.** An S3 adoption also needs the frozen paper-sleeve read
+  (above). It waits until that read is frozen, and it is refused only when the
+  arm's `sleeve_contradicts` is True. None (D, E, capacity-bound, too little
+  evidence) is not a veto.
+- **Regime arms are paper-only.** D and E write
+  `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER` (0.50 / 1.00), which re-sizes only
+  main_pipeline's paper BUYs by the same rescale the arms used (then scaled
+  down together if they would pass `MAX_PORTFOLIO_GROSS`); the shared
+  `HMM_BEAR_MIN_SIZE_MULTIPLIER` (advisory path, Robinhood queue) is never
+  written. F writes `PAPER_PIPELINE_REGIME_VETO_ENABLED=true`, which withholds
+  every paper BUY the regime vetoes would (macro kill switch, HMM risk-off above
+  the threshold, no HMM reading): the rule F measured.
+- **D and E carry more risk and less checking.** They have no sleeve, so no
+  sleeve veto; and they size bear-regime buys up (2–4× at a 0.25 shared floor),
+  adding market exposure the beta-adjusted test removed. Their ADOPT rests on
+  the shadow read alone (E only when D is also ADOPT).
+- **When the gross cap binds, D/E change little.** The re-sized BUYs are scaled
+  back to `MAX_PORTFOLIO_GROSS` together; when the engine's gross cap already
+  binds, an adopted D or E sizes about like the control. The shadow has no gross
+  cap.
+
 ## Amendments
 
 Dated and append-only.
@@ -585,3 +652,14 @@ Dated and append-only.
   - A transient "unable to open database file" on the entry-decision log is
     DATA UNAVAILABLE, not an empty log.
   - The null-rate claim is replaced by the measured rates above.
+- **2026-11-24, amendment 3 (before the 2026-11-25 start; Stage 3 review).**
+  No arm, metric, sample or decision rule changes. Two pause conditions are
+  added so an adopted arm does in live what it was measured under:
+  - The study also pauses while any of these live settings differs from its
+    registered value (`RuleStudy.baseline_settings`): `HMM_RISK_OFF_BLOCK_THRESHOLD`
+    0.8 and `MACRO_REGIME_GATE_ENABLED` true (what arm F's veto withholds),
+    `MAX_POSITION_WEIGHT` 1.0 (D's and E's weight clamp).
+  - It also pauses while the new paper-only `PAPER_PIPELINE_REGIME_VETO_ENABLED`
+    is on (arm A has no veto); arm F's veto is that switch, which applies the
+    full regime veto (macro kill switch, HMM risk-off above the threshold, no
+    HMM reading) in `size_down` mode.

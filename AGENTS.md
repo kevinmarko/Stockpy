@@ -150,7 +150,7 @@ reads a gated execution queue the pipeline writes.
   (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours, stale
   quotes rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
   (default on: kill-switch-held BUYs trade, the risk gate skips `hmm_regime`/`macro_kill_switch`
-  except on missing macro data, the probe ignores the regime multiplier; the advisory path and the
+  except on missing macro data, the probe is still scaled by the regime multiplier; the advisory path and the
   Robinhood queue keep both vetoes), and closes on `RISK REDUCE`) → `RuleShadowStep` (the
   pre-registered rule studies' shadow ledger, `execution/rule_shadow.py` / `rule_studies.py`: one
   virtual leg per study arm for each new main_pipeline entry, exits evaluated on the same row, and
@@ -455,7 +455,10 @@ below comes from a defect found on 2026-11-22.
   re-reads the store each wake when `RUNTIME_FLAGS_REFRESH_ENABLED`. **A `.env` write of a key must
   also update or clear that key's runtime-flags store override**, or the stored value silently wins
   (`PUT /automation/execution-mode` does this; see
-  `docs/known_issues/runtime_flags_store_test_contamination_2026_10.md`).
+  `docs/known_issues/runtime_flags_store_test_contamination_2026_10.md`). The one automated writer
+  is rule-study auto-adoption (`execution/rule_study_promotion.py`): it may write only its six
+  paper-only `PAPER_PIPELINE_*` keys (`ALLOWED_KEYS`), never a real-money, Robinhood, queue-mode or
+  credential key, each write audited in `rule_study_promotions` with a `--rollback`.
 - **Default-value policy: features ship on (operator, 2026-11-21).** Every feature we build ships
   enabled by default — no fresh default-off flag waiting for a flip. This includes paper-pipeline
   trading behavior (signals, sizing, entry/exit rules, regime, forecasting). A tunable may still be

@@ -4,8 +4,8 @@
   com.investyo.daily-rule-evidence.plist
   ======================================
   macOS launchd job for the A/B/C rule-testing evidence (.claude/abc_rule_testing_task.md).
-  Weekdays at 18:15 local time (the Mac runs on America/New_York) it runs two
-  read-mostly scripts, one after the other, from the main checkout:
+  Weekdays at 18:15 local time (the Mac runs on America/New_York) it runs three
+  scripts, one after the other, from the main checkout:
 
     1. scripts/fill_entry_decision_outcomes.py (JSON output)
        Fills the 5/10/20-session forward returns of logged main_pipeline BUY
@@ -16,8 +16,15 @@
        study's pre-registered read point freezes the read to
        OUTPUT_DIR/rule_studies/<study>_read.json; later runs reprint it. Running
        it daily is what makes the frozen read land near the read point.
+    3. scripts/rule_study_promotion.py (JSON output; Stage 3, paper only)
+       When a study's frozen read says ADOPT (and its frozen paper-sleeve read
+       does not contradict it), applies the winning arm's one paper-only
+       PAPER_PIPELINE_* setting through the runtime-flags store, with an audit
+       row, a push alert and a one-step rollback (its rollback option, see docs/RUNBOOK.md 3.21). It can never
+       write a real-money, Robinhood, queue-mode or credential key; with
+       RULE_STUDY_AUTO_ADOPT_ENABLED off it only reports.
 
-  Neither script places orders, writes .env or touches the paper account. This is
+  None of them places orders, writes .env or touches the paper account. This is
   an OS timer only; it does not start any agent loop.
 
   INSTALL:
@@ -44,7 +51,7 @@
     <array>
         <string>/bin/zsh</string>
         <string>-c</string>
-        <string>echo "== $(date -u +%FT%TZ) fill"; .venv/bin/python3 scripts/fill_entry_decision_outcomes.py --json; echo "== $(date -u +%FT%TZ) rule studies"; .venv/bin/python3 scripts/rule_study_report.py</string>
+        <string>echo "== $(date -u +%FT%TZ) fill"; .venv/bin/python3 scripts/fill_entry_decision_outcomes.py --json; echo "== $(date -u +%FT%TZ) rule studies"; .venv/bin/python3 scripts/rule_study_report.py; echo "== $(date -u +%FT%TZ) promotion"; .venv/bin/python3 scripts/rule_study_promotion.py --json</string>
     </array>
 
     <!-- Monday..Friday (Weekday 1-5) at 18:15 local time. -->
