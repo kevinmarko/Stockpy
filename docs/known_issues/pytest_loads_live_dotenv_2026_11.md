@@ -67,6 +67,15 @@ real cached prompt versions there. Fixed by the autouse `_isolate_repo_prompt_ca
 `CacheManager(tmp_path)` is untouched. Reproduced in a worktree by symlinking the main checkout's
 `output/prompt_cache` in (2 failed without the fixture, 14 passed with it).
 
+## Follow-up 3: nested agent worktrees (2026-11-23)
+The first full `make ci` run from the real main checkout (after follow-ups 1 and 2) passed 17547 tests and failed one:
+`test_no_missing_call_timeouts` reported `('main.py', 68)`. The AST guard `rglob`s the whole checkout, and the
+main checkout contains the other sessions' worktrees (`.claude/worktrees/*`, 49 at the time); one stale agent
+worktree still held a pre-archive `main.py`. No `main.py` exists in the main checkout itself. Those are separate
+checkouts that run the guard on themselves, so the walker now skips a top-level `.claude`/`.gemini` directory;
+nothing under this checkout's production code is excluded. Verified by running the scoped walker against
+`/Users/kevinlee/Stockpy-live` (no errors). The stale worktree itself was left alone.
+
 ## Still true
 - Real shell environment variables still reach `settings` (pydantic precedence); the existing
   `_field_default` booleans/secrets reset covers the shell-export case for those types.

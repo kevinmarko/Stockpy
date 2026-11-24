@@ -75,6 +75,13 @@ def check_for_missing_timeouts(directory: Path):
     for filepath in directory.rglob("*.py"):
         if "node_modules" in filepath.parts or ".venv" in filepath.parts or "tests" in filepath.parts or "legacy" in filepath.parts or filepath.name.startswith("test_"):
             continue
+        # Agent/IDE worktrees live INSIDE the main checkout (``.claude/worktrees/*``,
+        # ``.gemini/worktrees/*``). They are other sessions' separate checkouts, not
+        # this checkout's production code, and each runs this guard on itself; a stale
+        # one holding a pre-archive ``main.py`` failed ``make ci`` run from the main
+        # checkout (2026-11-23, docs/known_issues/pytest_loads_live_dotenv_2026_11.md).
+        if filepath.relative_to(directory).parts[0] in (".claude", ".gemini"):
+            continue
         try:
             content = filepath.read_text(encoding="utf-8")
             tree = ast.parse(content)
