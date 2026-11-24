@@ -119,35 +119,42 @@
     {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 347,
+      "line": 363,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, field_name)",
       "file": "execution/rule_studies.py",
-      "line": 395,
+      "line": 411,
+      "resolved_by_factory": null,
+      "rules": []
+    },
+    {
+      "expr": "getattr(settings_obj, name)",
+      "file": "execution/rule_studies.py",
+      "line": 427,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)",
       "file": "execution/rule_studies.py",
-      "line": 410,
+      "line": 439,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
-      "line": 235,
+      "line": 243,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, setting, None)",
       "file": "execution/validation_owner.py",
-      "line": 260,
+      "line": 268,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -584,7 +591,7 @@
   "read_forms": {
     "attr": 996,
     "factory_param": 4,
-    "getattr_const": 419,
+    "getattr_const": 421,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
@@ -785,7 +792,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_study_promotion_store.py:121",
+        "site": "data/rule_study_promotion_store.py:157",
         "via": []
       },
       {
@@ -1003,7 +1010,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_study_promotion_store.py:122",
+        "site": "data/rule_study_promotion_store.py:158",
         "via": []
       },
       {
@@ -1311,7 +1318,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_study_promotion_store.py:122",
+        "site": "data/rule_study_promotion_store.py:158",
         "via": []
       },
       {
@@ -2732,7 +2739,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "execution/rule_study_promotion.py:621",
+        "site": "execution/rule_study_promotion.py:834",
         "via": []
       },
       {

@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `ea36dabc5db14288967c2f2ca81d9c7718363e24`
+- Measured at commit: `dc8776f726c566618c21c6f3149a8b39b98cc396`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -246,8 +246,8 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 888 | 277 |
-| (b) `getattr(settings, "KEY", default)` | 419 | 230 |
-| (c) `getattr(settings, <var>)` (dynamic) | 26 sites | n/a — key not statically known |
+| (b) `getattr(settings, "KEY", default)` | 421 | 230 |
+| (c) `getattr(settings, <var>)` (dynamic) | 27 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
 Fields reached by at least one form: **441** of 451.
@@ -268,7 +268,7 @@ referenced by name somewhere and is probably read dynamically.
 | `FMP_ECON_INDICATORS` | `api/pilots_api.py:5313` | likely read dynamically |
 | `PROMPT_MAX_CHARS` | _none_ | no read and no name reference found |
 | `PROMPT_REGISTRY_REFRESH_SECONDS` | `Gravity AI Review Suite.py:10541` | likely read dynamically |
-| `RULE_STUDY_AUTO_ADOPT_ENABLED` | `execution/rule_study_promotion.py:621`, `settings_keysets.py:473` | likely read dynamically |
+| `RULE_STUDY_AUTO_ADOPT_ENABLED` | `execution/rule_study_promotion.py:834`, `settings_keysets.py:473` | likely read dynamically |
 | `SENTIMENT_PIT_MIN_MONTHS` | _none_ | no read and no name reference found |
 | `UNIVERSE_SYNC_ENABLED` | `api/data_api.py:1648`, `pilots/feature_flags.py:49` | likely read dynamically |
 
@@ -417,8 +417,8 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR` | b | 2 | 0 |
 | `PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY` | b | 1 | 0 |
 | `PAPER_PIPELINE_PROBE_WEIGHT` | b | 2 | 0 |
-| `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER` | b | 1 | 0 |
-| `PAPER_PIPELINE_REGIME_VETO_ENABLED` | b | 1 | 0 |
+| `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER` | b | 2 | 0 |
+| `PAPER_PIPELINE_REGIME_VETO_ENABLED` | b | 2 | 0 |
 | `PAPER_PIPELINE_SKIP_REGIME_GATES` | b | 3 | 0 |
 | `PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS` | b | 3 | 0 |
 | `PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES` | b | 1 | 0 |
@@ -443,7 +443,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `VALIDATION_DSR_SINGLE_TRIAL_CORRECTION_ENABLED` | b | 2 | 0 |
 | `VALIDATION_HARNESS_OOS_GATE_ENABLED` | b | 1 | 0 |
 
-### Dynamic `getattr` sites (form c) — **26**
+### Dynamic `getattr` sites (form c) — **27**
 
 The key is not a literal, so no static analysis can attribute these to a field name.
 
@@ -463,11 +463,12 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `execution/agentic_preflight.py:1194` | `getattr(settings, name)` |
 | `execution/rule_shadow.py:351` | `getattr(live, name, None)` |
 | `execution/rule_studies.py:109` | `getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)` |
-| `execution/rule_studies.py:347` | `getattr(settings_obj, study.control_setting, None)` |
-| `execution/rule_studies.py:395` | `getattr(settings_obj, field_name)` |
-| `execution/rule_studies.py:410` | `getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)` |
-| `execution/validation_owner.py:235` | `getattr(settings_obj, setting, None)` |
-| `execution/validation_owner.py:260` | `getattr(settings_obj, setting, None)` |
+| `execution/rule_studies.py:363` | `getattr(settings_obj, study.control_setting, None)` |
+| `execution/rule_studies.py:411` | `getattr(settings_obj, field_name)` |
+| `execution/rule_studies.py:427` | `getattr(settings_obj, name)` |
+| `execution/rule_studies.py:439` | `getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)` |
+| `execution/validation_owner.py:243` | `getattr(settings_obj, setting, None)` |
+| `execution/validation_owner.py:268` | `getattr(settings_obj, setting, None)` |
 | `llm/status_store.py:212` | `getattr(settings, attr, None)` |
 | `observability/data_health.py:580` | `getattr(settings, name)` |
 | `runtime_flags_writer.py:968` | `getattr(settings_module.settings, key, None)` |

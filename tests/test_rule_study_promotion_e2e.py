@@ -69,6 +69,9 @@ def env(monkeypatch, tmp_path):
     }.items():
         monkeypatch.setattr(settings, k, v)
     monkeypatch.setattr(rfw, "_is_env_pinned", lambda key: False)
+    # The frozen reads are dated R.TODAY (S2) and R.ENT_TODAY (S3); run "today"
+    # on the later one so neither is future-dated nor past the 30-session expiry.
+    monkeypatch.setattr(rsp, "_today_et", lambda: R.ENT_TODAY)
     import alerting
 
     monkeypatch.setattr(alerting, "notify", lambda *a, **k: True)

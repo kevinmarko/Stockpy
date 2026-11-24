@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "ea36dabc5db14288967c2f2ca81d9c7718363e24",
+    "git_commit": "dc8776f726c566618c21c6f3149a8b39b98cc396",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -3468,7 +3468,7 @@
       }
     },
     "form_b_getattr_literal": {
-      "total_reads": 419,
+      "total_reads": 421,
       "distinct_fields": 230,
       "counts": {
         "FMP_API_KEY": 15,
@@ -3544,6 +3544,8 @@
         "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR": 2,
         "PAPER_PIPELINE_MAX_RUNUP_20D": 2,
         "PAPER_PIPELINE_PROBE_WEIGHT": 2,
+        "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": 2,
+        "PAPER_PIPELINE_REGIME_VETO_ENABLED": 2,
         "ROBINHOOD_MAX_NOTIONAL_PER_ORDER": 2,
         "RULE_ARM_SLEEVE_CASH": 2,
         "RULE_STUDIES_ENABLED": 2,
@@ -3672,8 +3674,6 @@
         "ORCHESTRATOR_API_PORT": 1,
         "PAPER_OPTION_MARK_CACHE_SECONDS": 1,
         "PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY": 1,
-        "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": 1,
-        "PAPER_PIPELINE_REGIME_VETO_ENABLED": 1,
         "PAPER_TRADES_BRIDGE_EXCLUDED_STRATEGIES": 1,
         "PAPER_TRADING": 1,
         "PAPER_TRADING_START_DATE": 1,
@@ -3704,7 +3704,7 @@
       }
     },
     "form_c_getattr_dynamic": {
-      "total_sites": 26,
+      "total_sites": 27,
       "sites": [
         {
           "file": "Gravity AI Review Suite.py",
@@ -3778,27 +3778,32 @@
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 347,
+          "line": 363,
           "expr": "getattr(settings_obj, study.control_setting, None)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 395,
+          "line": 411,
           "expr": "getattr(settings_obj, field_name)"
         },
         {
           "file": "execution/rule_studies.py",
-          "line": 410,
+          "line": 427,
+          "expr": "getattr(settings_obj, name)"
+        },
+        {
+          "file": "execution/rule_studies.py",
+          "line": 439,
           "expr": "getattr(settings_obj, PAPER_REGIME_VETO_KEY, False)"
         },
         {
           "file": "execution/validation_owner.py",
-          "line": 235,
+          "line": 243,
           "expr": "getattr(settings_obj, setting, None)"
         },
         {
           "file": "execution/validation_owner.py",
-          "line": 260,
+          "line": 268,
           "expr": "getattr(settings_obj, setting, None)"
         },
         {
@@ -4257,7 +4262,7 @@
       {
         "field": "RULE_STUDY_AUTO_ADOPT_ENABLED",
         "name_literal_sites": [
-          "execution/rule_study_promotion.py:621",
+          "execution/rule_study_promotion.py:834",
           "settings_keysets.py:473"
         ],
         "name_literal_site_count": 2,
