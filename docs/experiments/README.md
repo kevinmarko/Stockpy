@@ -104,3 +104,4 @@ Each study file must state:
 |-------|------|--------|--------|------|
 | S1 | 20-day run-up cap (`PAPER_PIPELINE_MAX_RUNUP_20D`) | log | registered 2026-11-23 | [s1_runup_cap.md](s1_runup_cap.md) |
 | S2 | ATR stop multiple (`PAPER_PIPELINE_ATR_STOP_MULTIPLE`) | shadow ledger | registered 2026-11-23 | [s2_atr_stop.md](s2_atr_stop.md) |
+| S3 | Entry caps and regime levels (daily, sector and run-up caps; regime floor and veto) | shadow ledger, entry-decision log candidates | registered 2026-11-24 | [s3_entry_rules.md](s3_entry_rules.md) |
