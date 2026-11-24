@@ -247,10 +247,12 @@ RULE_STUDIES: Tuple[RuleStudy, ...] = (
         # applies Holm's step-down to the arms' bounds.
         one_sided_alpha=0.05,
         # Amendment 2026-11-24 (before the start): what arm F's veto and the
-        # D/E weight clamp depend on, as deployed.
+        # D/E weight clamp depend on, as deployed. The operator runs with the
+        # macro gate off (.env), so F's macro veto is the gate-off rule:
+        # missing macro data or a RECESSION / CREDIT EVENT regime only.
         baseline_settings={
             "HMM_RISK_OFF_BLOCK_THRESHOLD": 0.8,
-            "MACRO_REGIME_GATE_ENABLED": True,
+            "MACRO_REGIME_GATE_ENABLED": False,
             "MAX_POSITION_WEIGHT": 1.0,
         },
     ),
