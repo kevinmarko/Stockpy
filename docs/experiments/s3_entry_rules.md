@@ -533,9 +533,10 @@ stop) as the shadow legs.
   and counts as lost. **Dropped evidence leans
   toward the control:** the dropped legs' realized P&L, market-adjusted with
   the leg's book beta (a closed leg that lost leg-days to missing bars adds
-  what the book did not keep; an open leg that lost its bars, such as a halted
-  or delisted name the broker cannot sell, is marked at its last stored close,
-  or at its worst case toward contradiction when it has none), is added back
+  what the book did not keep; an open leg that lost its bars is marked at its
+  last stored close; a halted or delisted name the broker cannot sell, with no
+  close after entry or none in the last 3 sessions before the pin, takes its
+  worst case toward contradiction, −w for the arm), is added back
   to give `sleeve_d_with_dropped`. A key both sides hold is added back only
   when both sides are realized. `sleeve_contradicts` is True when either the
   book or the book with the dropped legs contradicts (`contradicts_fired`);
