@@ -592,6 +592,10 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`).
   sleeve veto; and they size bear-regime buys up (2–4× at a 0.25 shared floor),
   adding market exposure the beta-adjusted test removed. Their ADOPT rests on
   the shadow read alone (E only when D is also ADOPT).
+- **When the gross cap binds, D/E change little.** The re-sized BUYs are scaled
+  back to `MAX_PORTFOLIO_GROSS` together; when the engine's gross cap already
+  binds, an adopted D or E sizes about like the control. The shadow has no gross
+  cap.
 
 ## Amendments
 

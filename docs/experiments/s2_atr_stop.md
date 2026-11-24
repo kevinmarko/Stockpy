@@ -262,5 +262,9 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`):
   next cycle, positions already 2.0–2.5 ATR below entry, at prices past the new
   stop; adopting 3.5 loosens every open stop. The shadow's legs never had that
   transition.
+- **Entry-side knock-on, unmeasured.** A tighter stop also triggers the stop
+  re-entry cooldown more often and frees sector-cap slots sooner (a looser one
+  the reverse). The exit-only shadow follows live entries, so it models
+  neither.
 
 Shown in the webapp: Strategy Report Card → Rule testing (read-only).
