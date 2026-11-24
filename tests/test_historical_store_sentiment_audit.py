@@ -21,13 +21,26 @@ _DOC_SEQ = itertools.count()
 
 
 class TestSentimentAuditDDL:
-    def test_table_created_on_init(self, tmp_path):
+    @pytest.mark.parametrize(
+        "table",
+        [
+            pytest.param("sentiment_ingestion_audit", id="TestSentimentAuditDDL"),
+            pytest.param("sentiment_llm_verification_cache", id="TestSentimentLLMVerificationCache"),
+            pytest.param("rag_indexed_docs", id="TestRagIndexedDocs"),
+        ],
+    )
+    def test_table_created_on_init(self, tmp_path, table):
+        """Constructing a HistoricalStore creates each sentiment table. The three
+        cases replace the identical ``test_table_created_on_init`` that used to
+        live in each of TestSentimentAuditDDL, TestSentimentLLMVerificationCache
+        and TestRagIndexedDocs (the case id is the class it came from)."""
         db = str(tmp_path / "sentiment.db")
         HistoricalStore(db_path=db)
         with sqlite3.connect(db) as conn:
             row = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name='sentiment_ingestion_audit'"
+                "AND name=?",
+                (table,),
             ).fetchone()
         assert row is not None
 
@@ -47,42 +60,50 @@ class TestSentimentAuditDDL:
 
 
 class TestResolveTradingDay:
-    def test_intraday_timestamp_same_day(self):
-        # 10:00 AM ET on a Tuesday -- well before close, same trading day.
-        as_of = datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc)  # 10:00 ET (EDT, UTC-4)
-        assert HistoricalStore.resolve_trading_day(as_of) == "2026-07-21"
+    """One parametrized test; the ids are the old function names minus ``test_``
+    (test_intraday_timestamp_same_day, test_post_close_rolls_to_next_day,
+    test_exactly_at_close_rolls_to_next_day, test_just_before_close_stays_same_day,
+    test_friday_post_close_rolls_to_monday, test_saturday_timestamp_rolls_to_monday,
+    test_naive_datetime_assumed_utc, test_winter_est_offset_handled). Same
+    timestamps and expected days as before; the per-case comments are the old
+    inline ones."""
 
-    def test_post_close_rolls_to_next_day(self):
-        # 16:01 ET must roll to t+1, not stay on t -- the leakage-critical rule.
-        as_of = datetime(2026, 7, 21, 20, 1, tzinfo=timezone.utc)  # 16:01 ET (EDT)
-        assert HistoricalStore.resolve_trading_day(as_of) == "2026-07-22"
-
-    def test_exactly_at_close_rolls_to_next_day(self):
-        # 16:00 ET exactly is treated as post-close (>=), not pre-close.
-        as_of = datetime(2026, 7, 21, 20, 0, tzinfo=timezone.utc)  # 16:00 ET (EDT)
-        assert HistoricalStore.resolve_trading_day(as_of) == "2026-07-22"
-
-    def test_just_before_close_stays_same_day(self):
-        as_of = datetime(2026, 7, 21, 19, 59, tzinfo=timezone.utc)  # 15:59 ET (EDT)
-        assert HistoricalStore.resolve_trading_day(as_of) == "2026-07-21"
-
-    def test_friday_post_close_rolls_to_monday(self):
-        # 2026-07-24 is a Friday. Post-close Friday must roll over the weekend.
-        as_of = datetime(2026, 7, 24, 20, 1, tzinfo=timezone.utc)  # Fri 16:01 ET
-        assert HistoricalStore.resolve_trading_day(as_of) == "2026-07-27"  # Monday
-
-    def test_saturday_timestamp_rolls_to_monday(self):
-        as_of = datetime(2026, 7, 25, 12, 0, tzinfo=timezone.utc)  # Saturday
-        assert HistoricalStore.resolve_trading_day(as_of) == "2026-07-27"
-
-    def test_naive_datetime_assumed_utc(self):
-        as_of = datetime(2026, 7, 21, 14, 0)  # naive, no tzinfo
-        assert HistoricalStore.resolve_trading_day(as_of) == "2026-07-21"
-
-    def test_winter_est_offset_handled(self):
-        # January -- EST (UTC-5), not EDT. 16:01 ET = 21:01 UTC.
-        as_of = datetime(2026, 1, 21, 21, 1, tzinfo=timezone.utc)  # 16:01 EST
-        assert HistoricalStore.resolve_trading_day(as_of) == "2026-01-22"
+    @pytest.mark.parametrize(
+        "as_of, expected",
+        [
+            # 10:00 AM ET on a Tuesday -- well before close, same trading day.
+            # 10:00 ET (EDT, UTC-4)
+            pytest.param(datetime(2026, 7, 21, 14, 0, tzinfo=timezone.utc), "2026-07-21",
+                         id="intraday_timestamp_same_day"),
+            # 16:01 ET must roll to t+1, not stay on t -- the leakage-critical rule.
+            # 16:01 ET (EDT)
+            pytest.param(datetime(2026, 7, 21, 20, 1, tzinfo=timezone.utc), "2026-07-22",
+                         id="post_close_rolls_to_next_day"),
+            # 16:00 ET exactly is treated as post-close (>=), not pre-close.
+            # 16:00 ET (EDT)
+            pytest.param(datetime(2026, 7, 21, 20, 0, tzinfo=timezone.utc), "2026-07-22",
+                         id="exactly_at_close_rolls_to_next_day"),
+            # 15:59 ET (EDT)
+            pytest.param(datetime(2026, 7, 21, 19, 59, tzinfo=timezone.utc), "2026-07-21",
+                         id="just_before_close_stays_same_day"),
+            # 2026-07-24 is a Friday. Post-close Friday must roll over the weekend.
+            # Fri 16:01 ET -> Monday
+            pytest.param(datetime(2026, 7, 24, 20, 1, tzinfo=timezone.utc), "2026-07-27",
+                         id="friday_post_close_rolls_to_monday"),
+            # Saturday -> Monday
+            pytest.param(datetime(2026, 7, 25, 12, 0, tzinfo=timezone.utc), "2026-07-27",
+                         id="saturday_timestamp_rolls_to_monday"),
+            # naive, no tzinfo -> assumed UTC
+            pytest.param(datetime(2026, 7, 21, 14, 0), "2026-07-21",
+                         id="naive_datetime_assumed_utc"),
+            # January -- EST (UTC-5), not EDT. 16:01 ET = 21:01 UTC.
+            # 16:01 EST
+            pytest.param(datetime(2026, 1, 21, 21, 1, tzinfo=timezone.utc), "2026-01-22",
+                         id="winter_est_offset_handled"),
+        ],
+    )
+    def test_resolve_trading_day(self, as_of, expected):
+        assert HistoricalStore.resolve_trading_day(as_of) == expected
 
 
 class TestSaveSentimentDocuments:
@@ -585,15 +606,8 @@ class TestSentimentLLMVerificationCache:
     """Sentiment Pipeline Phase 2 PR2 -- ``sentiment_llm_verification_cache``
     round-trip and dead-letter resilience."""
 
-    def test_table_created_on_init(self, tmp_path):
-        db = str(tmp_path / "sentiment.db")
-        HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
-            row = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name='sentiment_llm_verification_cache'"
-            ).fetchone()
-        assert row is not None
+    # test_table_created_on_init: merged into
+    # TestSentimentAuditDDL::test_table_created_on_init[TestSentimentLLMVerificationCache].
 
     def test_miss_returns_none(self, tmp_path):
         db = str(tmp_path / "sentiment.db")
@@ -662,15 +676,8 @@ class TestRagIndexedDocs:
         base.update(overrides)
         return base
 
-    def test_table_created_on_init(self, tmp_path):
-        db = str(tmp_path / "rag.db")
-        HistoricalStore(db_path=db)
-        with sqlite3.connect(db) as conn:
-            row = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name='rag_indexed_docs'"
-            ).fetchone()
-        assert row is not None
+    # test_table_created_on_init: merged into
+    # TestSentimentAuditDDL::test_table_created_on_init[TestRagIndexedDocs].
 
     def test_get_unindexed_sentiment_documents_returns_new_rows(self, tmp_path):
         db = str(tmp_path / "rag.db")

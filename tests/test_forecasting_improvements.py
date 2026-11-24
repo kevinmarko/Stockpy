@@ -205,11 +205,10 @@ class TestProphetEnsemble:
         assert math.isclose(result, expected, rel_tol=1e-9)
         assert math.isclose(result, 106.0, rel_tol=1e-9)
 
-    def test_regression_prophet_absent_lstm_mc_byte_identical(self):
-        forecasts = {"cnn_lstm": 110.0, "monte_carlo": 105.0}
-        result = ForecastingEngine._blend_with_skill(forecasts, {}, "MC", current_price=100.0)
-        expected = 110.0 * 0.5 + 105.0 * 0.5  # 107.5
-        assert math.isclose(result, expected, rel_tol=1e-9)
+    # test_regression_prophet_absent_lstm_mc_byte_identical: removed -- identical body
+    # (AST-proven) to tests/test_forecasting_engine.py::TestBlendWithSkill::
+    # test_static_lstm_only_blends_with_mc: no "prophet" key, so the static
+    # cnn_lstm + monte_carlo blend (0.5/0.5 = 107.5) must be unchanged.
 
     def test_regression_prophet_absent_arima_mc_byte_identical(self):
         forecasts = {"arima": 100.0, "monte_carlo": 105.0}

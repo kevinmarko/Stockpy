@@ -127,28 +127,38 @@ class TestRegimeEmoji:
 
 
 class TestComputePortfolioHeat:
-    def test_real_equity_divides(self):
-        # $5k adverse / $100k equity = 5%
-        assert compute_portfolio_heat(5_000.0, 100_000.0) == pytest.approx(0.05)
+    """Same-shape cases are parametrized; each case id is an old function name
+    without ``test_`` (test_real_equity_divides, test_string_numeric_equity_parses,
+    test_none_equity_is_nan, test_zero_equity_is_nan_not_divide_by_zero,
+    test_negative_equity_is_nan, test_non_finite_equity_is_nan (inf and nan, one
+    case each), test_unparseable_equity_is_nan)."""
 
-    def test_none_equity_is_nan(self):
-        assert math.isnan(compute_portfolio_heat(5_000.0, None))
+    @pytest.mark.parametrize(
+        "adverse, equity, expected",
+        [
+            # $5k adverse / $100k equity = 5%   (test_real_equity_divides)
+            pytest.param(5_000.0, 100_000.0, 0.05, id="real_equity_divides"),
+            # a numeric string parses            (test_string_numeric_equity_parses)
+            pytest.param(1_000.0, "50000", 0.02, id="string_numeric_equity_parses"),
+        ],
+    )
+    def test_equity_divides(self, adverse, equity, expected):
+        assert compute_portfolio_heat(adverse, equity) == pytest.approx(expected)
 
-    def test_zero_equity_is_nan_not_divide_by_zero(self):
-        assert math.isnan(compute_portfolio_heat(5_000.0, 0.0))
-
-    def test_negative_equity_is_nan(self):
-        assert math.isnan(compute_portfolio_heat(5_000.0, -1_000.0))
-
-    def test_non_finite_equity_is_nan(self):
-        assert math.isnan(compute_portfolio_heat(5_000.0, float("inf")))
-        assert math.isnan(compute_portfolio_heat(5_000.0, float("nan")))
-
-    def test_unparseable_equity_is_nan(self):
-        assert math.isnan(compute_portfolio_heat(5_000.0, "not-a-number"))
-
-    def test_string_numeric_equity_parses(self):
-        assert compute_portfolio_heat(1_000.0, "50000") == pytest.approx(0.02)
+    @pytest.mark.parametrize(
+        "equity",
+        [
+            pytest.param(None, id="none_equity_is_nan"),
+            pytest.param(0.0, id="zero_equity_is_nan_not_divide_by_zero"),
+            pytest.param(-1_000.0, id="negative_equity_is_nan"),
+            # test_non_finite_equity_is_nan asserted both of these
+            pytest.param(float("inf"), id="non_finite_equity_is_nan-inf"),
+            pytest.param(float("nan"), id="non_finite_equity_is_nan-nan"),
+            pytest.param("not-a-number", id="unparseable_equity_is_nan"),
+        ],
+    )
+    def test_unusable_equity_is_nan(self, equity):
+        assert math.isnan(compute_portfolio_heat(5_000.0, equity))
 
     def test_zero_adverse_is_zero_heat(self):
         assert compute_portfolio_heat(0.0, 100_000.0) == 0.0
@@ -190,17 +200,27 @@ class TestHeartbeatStatus:
 
 
 class TestForecastCellFormatters:
-    def test_rmse_formats_value(self):
-        assert format_rmse(1.23456) == "1.2346"
+    """Case ids are the old function names without ``test_``:
+    test_rmse_formats_value, test_rmse_none_is_dash, test_rmse_nan_is_dash,
+    test_skill_weight_formats_percent, test_skill_weight_none_is_dash."""
 
-    def test_rmse_none_is_dash(self):
-        assert format_rmse(None) == "—"
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            pytest.param(1.23456, "1.2346", id="rmse_formats_value"),
+            pytest.param(None, "—", id="rmse_none_is_dash"),
+            pytest.param(float("nan"), "—", id="rmse_nan_is_dash"),
+        ],
+    )
+    def test_format_rmse(self, value, expected):
+        assert format_rmse(value) == expected
 
-    def test_rmse_nan_is_dash(self):
-        assert format_rmse(float("nan")) == "—"
-
-    def test_skill_weight_formats_percent(self):
-        assert format_skill_weight(0.25) == "25.0%"
-
-    def test_skill_weight_none_is_dash(self):
-        assert format_skill_weight(None) == "—"
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            pytest.param(0.25, "25.0%", id="skill_weight_formats_percent"),
+            pytest.param(None, "—", id="skill_weight_none_is_dash"),
+        ],
+    )
+    def test_format_skill_weight(self, value, expected):
+        assert format_skill_weight(value) == expected

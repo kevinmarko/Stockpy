@@ -150,58 +150,77 @@ class TestInferAnnualizationFreqFailSafe:
     (never raise, never silently corrupt a strategy's Sharpe with a bogus
     inferred value) on every one of these inputs."""
 
-    def test_too_few_observations_falls_back(self):
-        idx = pd.bdate_range("2020-01-01", periods=4)  # < MIN_OBSERVATIONS_FOR_FREQ_INFERENCE (5)
-        returns = pd.Series([0.001] * 4, index=idx)
-        assert infer_annualization_freq(returns) == 252.0
-
-    def test_non_datetimeindex_range_index_falls_back(self):
-        returns = pd.Series(np.random.default_rng(1).normal(0, 0.01, 100))  # RangeIndex
-        assert infer_annualization_freq(returns) == 252.0
-
-    def test_multiindex_falls_back(self):
-        """sector_quality_rank's real adapter produces a (Date, Ticker)
-        MultiIndex y -- must degrade safely to the default rather than
-        crash or silently misinterpret the MultiIndex as date spacing."""
-        dates = pd.date_range("2015-01-01", periods=50, freq="B")
-        midx = pd.MultiIndex.from_product([dates, ["AAA", "BBB"]], names=["Date", "Ticker"])
-        returns = pd.Series(0.001, index=midx)
-        assert infer_annualization_freq(returns) == 252.0
-
-    def test_all_duplicate_timestamps_falls_back(self):
-        """Zero real gaps (every timestamp identical) carries no spacing
-        information -- must not divide-by-zero or return a bogus figure."""
-        idx = pd.DatetimeIndex(["2020-01-01"] * 10)
-        returns = pd.Series(np.random.default_rng(2).normal(0, 0.01, 10), index=idx)
-        assert infer_annualization_freq(returns) == 252.0
-
-    def test_none_input_falls_back(self):
-        assert infer_annualization_freq(None) == 252.0
-
-    def test_empty_series_falls_back(self):
-        assert infer_annualization_freq(pd.Series(dtype=float)) == 252.0
-
-    def test_extremely_sparse_below_one_per_year_falls_back(self):
-        """A median gap so large that periods_per_year would compute to
-        < 1.0 (implausible -- nothing in this registry is observed less
-        often than annually) must fall back rather than report a nonsense
-        sub-1.0 frequency."""
-        idx = pd.DatetimeIndex([
-            pd.Timestamp("2000-01-01") + pd.Timedelta(days=400 * i) for i in range(6)
-        ])
-        returns = pd.Series(np.random.default_rng(3).normal(0, 0.01, 6), index=idx)
-        assert infer_annualization_freq(returns) == 252.0
+    @pytest.mark.parametrize(
+        "make_returns",
+        [
+            # < MIN_OBSERVATIONS_FOR_FREQ_INFERENCE (5)
+            pytest.param(
+                lambda: pd.Series([0.001] * 4, index=pd.bdate_range("2020-01-01", periods=4)),
+                id="too_few_observations",
+            ),
+            # RangeIndex
+            pytest.param(
+                lambda: pd.Series(np.random.default_rng(1).normal(0, 0.01, 100)),
+                id="non_datetimeindex_range_index",
+            ),
+            # sector_quality_rank's real adapter produces a (Date, Ticker)
+            # MultiIndex y -- must degrade safely to the default rather than
+            # crash or silently misinterpret the MultiIndex as date spacing.
+            pytest.param(
+                lambda: pd.Series(
+                    0.001,
+                    index=pd.MultiIndex.from_product(
+                        [pd.date_range("2015-01-01", periods=50, freq="B"), ["AAA", "BBB"]],
+                        names=["Date", "Ticker"],
+                    ),
+                ),
+                id="multiindex",
+            ),
+            # Zero real gaps (every timestamp identical) carries no spacing
+            # information -- must not divide-by-zero or return a bogus figure.
+            pytest.param(
+                lambda: pd.Series(
+                    np.random.default_rng(2).normal(0, 0.01, 10),
+                    index=pd.DatetimeIndex(["2020-01-01"] * 10),
+                ),
+                id="all_duplicate_timestamps",
+            ),
+            pytest.param(lambda: None, id="none_input"),
+            pytest.param(lambda: pd.Series(dtype=float), id="empty_series"),
+            # A median gap so large that periods_per_year would compute to
+            # < 1.0 (implausible -- nothing in this registry is observed less
+            # often than annually) must fall back rather than report a nonsense
+            # sub-1.0 frequency.
+            pytest.param(
+                lambda: pd.Series(
+                    np.random.default_rng(3).normal(0, 0.01, 6),
+                    index=pd.DatetimeIndex([
+                        pd.Timestamp("2000-01-01") + pd.Timedelta(days=400 * i) for i in range(6)
+                    ]),
+                ),
+                id="extremely_sparse_below_one_per_year",
+            ),
+        ],
+    )
+    def test_falls_back_to_default(self, make_returns):
+        """One case per old test_*_falls_back function (test_too_few_observations_falls_back,
+        test_non_datetimeindex_range_index_falls_back, test_multiindex_falls_back,
+        test_all_duplicate_timestamps_falls_back, test_none_input_falls_back,
+        test_empty_series_falls_back,
+        test_extremely_sparse_below_one_per_year_falls_back); each input is built
+        by the same expression it used before."""
+        assert infer_annualization_freq(make_returns()) == 252.0
 
     def test_custom_default_is_honored_on_fallback(self):
         idx = pd.bdate_range("2020-01-01", periods=3)
         returns = pd.Series([0.001] * 3, index=idx)
         assert infer_annualization_freq(returns, default=12) == 12.0
 
-    def test_never_raises_on_garbage_input(self):
+    @pytest.mark.parametrize("garbage", ["not a series", 12345], ids=["str", "int"])
+    def test_never_raises_on_garbage_input(self, garbage):
         """Any unexpected exception during computation must degrade to
         `default`, never propagate -- CONSTRAINT #6."""
-        assert infer_annualization_freq("not a series") == 252.0  # type: ignore[arg-type]
-        assert infer_annualization_freq(12345) == 252.0  # type: ignore[arg-type]
+        assert infer_annualization_freq(garbage) == 252.0  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +241,26 @@ class TestRegressionSafetyDailyCadenceProxies:
     DatetimeIndex -- which is what both real adapters produce -- snaps to
     exactly 252.0 and therefore changes nothing downstream."""
 
-    def test_garch_vol_target_proxy_sharpe_unchanged(self):
-        returns = _daily_returns(n=2000, seed=101, mean=0.0003, std=0.011, start="2008-01-01")
+    # The two proxies are deliberately different in mean/std/seed/window -- a
+    # genuinely distinct strategy shape, not a copy-paste. The case id is the
+    # strategy; the old functions were test_garch_vol_target_proxy_sharpe_unchanged,
+    # test_garch_vol_target_proxy_sortino_calmar_unchanged,
+    # test_multifactor_lowvol_size_proxy_sharpe_unchanged and
+    # test_multifactor_lowvol_size_proxy_sortino_calmar_unchanged.
+    _PROXIES = [
+        pytest.param(
+            dict(n=2000, seed=101, mean=0.0003, std=0.011, start="2008-01-01"),
+            id="garch_vol_target",
+        ),
+        pytest.param(
+            dict(n=3000, seed=202, mean=0.0002, std=0.007, start="2012-06-01"),
+            id="multifactor_lowvol_size",
+        ),
+    ]
+
+    @pytest.mark.parametrize("proxy_kwargs", _PROXIES)
+    def test_proxy_sharpe_unchanged(self, proxy_kwargs):
+        returns = _daily_returns(**proxy_kwargs)
         inferred = infer_annualization_freq(returns)
         assert inferred == 252.0
         pre_fix = sharpe_ratio(returns, freq=252)
@@ -231,25 +268,9 @@ class TestRegressionSafetyDailyCadenceProxies:
         assert np.isfinite(pre_fix)
         assert post_fix == pre_fix  # bit-identical, not merely approx
 
-    def test_garch_vol_target_proxy_sortino_calmar_unchanged(self):
-        returns = _daily_returns(n=2000, seed=101, mean=0.0003, std=0.011, start="2008-01-01")
-        inferred = infer_annualization_freq(returns)
-        assert _sortino(returns, freq=inferred) == _sortino(returns, freq=252)
-        assert _calmar(returns, freq=inferred) == _calmar(returns, freq=252)
-
-    def test_multifactor_lowvol_size_proxy_sharpe_unchanged(self):
-        # Deliberately different mean/std/seed/window from the garch_vol_target
-        # proxy above -- a genuinely distinct strategy shape, not a copy-paste.
-        returns = _daily_returns(n=3000, seed=202, mean=0.0002, std=0.007, start="2012-06-01")
-        inferred = infer_annualization_freq(returns)
-        assert inferred == 252.0
-        pre_fix = sharpe_ratio(returns, freq=252)
-        post_fix = sharpe_ratio(returns, freq=inferred)
-        assert np.isfinite(pre_fix)
-        assert post_fix == pre_fix
-
-    def test_multifactor_lowvol_size_proxy_sortino_calmar_unchanged(self):
-        returns = _daily_returns(n=3000, seed=202, mean=0.0002, std=0.007, start="2012-06-01")
+    @pytest.mark.parametrize("proxy_kwargs", _PROXIES)
+    def test_proxy_sortino_calmar_unchanged(self, proxy_kwargs):
+        returns = _daily_returns(**proxy_kwargs)
         inferred = infer_annualization_freq(returns)
         assert _sortino(returns, freq=inferred) == _sortino(returns, freq=252)
         assert _calmar(returns, freq=inferred) == _calmar(returns, freq=252)

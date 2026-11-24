@@ -38,148 +38,55 @@ def synthetic_ohlcv_data() -> pd.DataFrame:
 
 
 class TestCalculateTechnicalMetricsLookahead:
-    """Each test wraps calculate_technical_metrics() as func(df, t) ->
+    """Each case wraps calculate_technical_metrics() as func(df, t) ->
     scalar, slicing to df.iloc[:t+1] internally (the same convention
     test_indicators_lookahead.py uses) so the harness's post-t perturbation
     of the FULL fixture never reaches the sliced input actually passed to
     the production function -- proving the assembled function respects the
-    same causal boundary its individual indicator calls already have."""
+    same causal boundary its individual indicator calls already have.
 
-    def test_rsi_key(self, synthetic_ohlcv_data):
+    One parametrized test, one case per result key (previously 13 near-identical
+    ``test_<metric>_key`` functions that differed only in the key they read):
+    test_rsi_key, test_var_95_key, test_max_drawdown_key, test_sortino_ratio_key,
+    test_aroon_oscillator_key, test_coppock_curve_key, test_chandelier_exit_key,
+    test_sma_200_key, test_vol_20_key, test_vol_50_key, test_vol_ratio_key,
+    test_roc_5_key, test_roc_20_key. Every key is still its own case with the
+    same input (the 300-day fixture), the same cutoff (t=250) and the same
+    assertion."""
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            pytest.param("RSI", id="rsi_key"),
+            # VaR 95 is a quantile over the ENTIRE input df's daily returns --
+            # genuinely at risk of lookahead if the function were ever handed
+            # unsliced data, since a quantile (unlike a rolling window) has no
+            # inherent notion of 'causal'. Proves the function itself never reads
+            # past what the caller sliced.
+            pytest.param("VaR 95", id="var_95_key"),
+            pytest.param("Max Drawdown", id="max_drawdown_key"),
+            pytest.param("Sortino Ratio", id="sortino_ratio_key"),
+            pytest.param("Aroon Oscillator", id="aroon_oscillator_key"),
+            pytest.param("Coppock Curve", id="coppock_curve_key"),
+            pytest.param("Chandelier Exit", id="chandelier_exit_key"),
+            # SMA_200 specifically exercises the longest rolling window in the
+            # function -- the boundary most likely to accidentally reach past the
+            # sliced input if a caller-supplied full-history df were ever passed
+            # by mistake.
+            pytest.param("SMA_200", id="sma_200_key"),
+            pytest.param("Vol_20", id="vol_20_key"),
+            pytest.param("Vol_50", id="vol_50_key"),
+            pytest.param("Vol_Ratio", id="vol_ratio_key"),
+            pytest.param("ROC_5", id="roc_5_key"),
+            pytest.param("ROC_20", id="roc_20_key"),
+        ],
+    )
+    def test_metric_key_has_no_lookahead(self, synthetic_ohlcv_data, key):
         engine = ProcessingEngine()
 
         def calc(df, t):
             sliced = df.iloc[:t + 1]
             result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["RSI"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_var_95_key(self, synthetic_ohlcv_data):
-        """VaR 95 is a quantile over the ENTIRE input df's daily returns --
-        genuinely at risk of lookahead if the function were ever handed
-        unsliced data, since a quantile (unlike a rolling window) has no
-        inherent notion of 'causal'. Proves the function itself never reads
-        past what the caller sliced."""
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["VaR 95"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_max_drawdown_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["Max Drawdown"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_sortino_ratio_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["Sortino Ratio"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_aroon_oscillator_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["Aroon Oscillator"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_coppock_curve_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["Coppock Curve"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_chandelier_exit_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["Chandelier Exit"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_sma_200_key(self, synthetic_ohlcv_data):
-        """SMA_200 specifically exercises the longest rolling window in the
-        function -- the boundary most likely to accidentally reach past the
-        sliced input if a caller-supplied full-history df were ever passed
-        by mistake."""
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["SMA_200"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_vol_20_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["Vol_20"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_vol_50_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["Vol_50"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_vol_ratio_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["Vol_Ratio"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_roc_5_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["ROC_5"]
-
-        assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)
-
-    def test_roc_20_key(self, synthetic_ohlcv_data):
-        engine = ProcessingEngine()
-
-        def calc(df, t):
-            sliced = df.iloc[:t + 1]
-            result = engine.calculate_technical_metrics({"AAPL": sliced})
-            return result["AAPL"]["ROC_20"]
+            return result["AAPL"][key]
 
         assert verify_no_lookahead(calc, synthetic_ohlcv_data, t=250)

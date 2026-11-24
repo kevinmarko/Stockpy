@@ -111,45 +111,43 @@ class TestHeartbeatTrendStore:
 # ===========================================================================
 
 class TestExtractSymbol:
-    def test_dead_lettered_pattern(self) -> None:
-        assert extract_symbol_from_message("Dead-lettered HKIT at stage=strategy") == "HKIT"
+    """Each pattern is its own case with the same message and expected symbol it
+    always had (previously 8 near-identical ``test_*_pattern`` functions plus 4
+    ``is None`` ones): test_dead_lettered_pattern, test_for_ticker_pattern,
+    test_for_symbol_pattern, test_prefix_colon_pattern, test_symbol_kwarg_pattern,
+    test_ticker_kwarg_pattern, test_bracketed_pattern, test_five_char_ticker;
+    test_no_match_returns_none, test_single_letter_excluded,
+    test_common_false_positive_excluded, test_returns_none_on_empty_string."""
 
-    def test_for_ticker_pattern(self) -> None:
-        assert extract_symbol_from_message("No expirations returned for AAPL") == "AAPL"
+    @pytest.mark.parametrize(
+        "message, expected",
+        [
+            pytest.param("Dead-lettered HKIT at stage=strategy", "HKIT", id="dead_lettered_pattern"),
+            pytest.param("No expirations returned for AAPL", "AAPL", id="for_ticker_pattern"),
+            pytest.param("Probe failed for symbol MSFT", "MSFT", id="for_symbol_pattern"),
+            pytest.param("TSLA: ZeroDivisionError in strategy", "TSLA", id="prefix_colon_pattern"),
+            pytest.param("calculate_edge_ratio failed symbol=NVDA", "NVDA", id="symbol_kwarg_pattern"),
+            pytest.param("Error at ticker=GOOG stage=strategy", "GOOG", id="ticker_kwarg_pattern"),
+            pytest.param("[AMZN] price fetch error", "AMZN", id="bracketed_pattern"),
+            pytest.param("Dead-lettered GOOGL at stage=results", "GOOGL", id="five_char_ticker"),
+        ],
+    )
+    def test_extracts_symbol(self, message: str, expected: str) -> None:
+        assert extract_symbol_from_message(message) == expected
 
-    def test_for_symbol_pattern(self) -> None:
-        assert extract_symbol_from_message("Probe failed for symbol MSFT") == "MSFT"
-
-    def test_prefix_colon_pattern(self) -> None:
-        assert extract_symbol_from_message("TSLA: ZeroDivisionError in strategy") == "TSLA"
-
-    def test_symbol_kwarg_pattern(self) -> None:
-        assert extract_symbol_from_message("calculate_edge_ratio failed symbol=NVDA") == "NVDA"
-
-    def test_ticker_kwarg_pattern(self) -> None:
-        assert extract_symbol_from_message("Error at ticker=GOOG stage=strategy") == "GOOG"
-
-    def test_bracketed_pattern(self) -> None:
-        assert extract_symbol_from_message("[AMZN] price fetch error") == "AMZN"
-
-    def test_no_match_returns_none(self) -> None:
-        assert extract_symbol_from_message("Platform execution pipeline crashed") is None
-
-    def test_single_letter_excluded(self) -> None:
-        # "A" alone should not match as a ticker (too likely to be a regular word)
-        result = extract_symbol_from_message("for A at stage=strategy")
-        assert result is None
-
-    def test_common_false_positive_excluded(self) -> None:
-        # "OR", "IN", etc. are on the exclusion list
-        result = extract_symbol_from_message("crashed in OR mode")
-        assert result is None
-
-    def test_five_char_ticker(self) -> None:
-        assert extract_symbol_from_message("Dead-lettered GOOGL at stage=results") == "GOOGL"
-
-    def test_returns_none_on_empty_string(self) -> None:
-        assert extract_symbol_from_message("") is None
+    @pytest.mark.parametrize(
+        "message",
+        [
+            pytest.param("Platform execution pipeline crashed", id="no_match_returns_none"),
+            # "A" alone should not match as a ticker (too likely to be a regular word)
+            pytest.param("for A at stage=strategy", id="single_letter_excluded"),
+            # "OR", "IN", etc. are on the exclusion list
+            pytest.param("crashed in OR mode", id="common_false_positive_excluded"),
+            pytest.param("", id="returns_none_on_empty_string"),
+        ],
+    )
+    def test_extracts_no_symbol(self, message: str) -> None:
+        assert extract_symbol_from_message(message) is None
 
 
 # ===========================================================================
@@ -172,25 +170,38 @@ def _unparsed(raw: str = "Traceback (most recent call last):") -> LogEntry:
 
 
 class TestClassifyLogEntry:
-    def test_systemic_pipeline_keyword(self) -> None:
-        e = _make_entry("CRITICAL", "main_orchestrator", "Platform execution pipeline crashed: float division by zero")
-        assert classify_log_entry(e) == "systemic"
+    """Same-shape cases (a level/logger/message triple -> one class) are one
+    parametrized test; the ids keep the old names greppable:
+    test_systemic_pipeline_keyword, test_systemic_crash_keyword,
+    test_systemic_fred_keyword, test_symbol_specific,
+    test_symbol_specific_for_pattern, test_info_entry_classified,
+    test_database_keyword_systemic."""
 
-    def test_systemic_crash_keyword(self) -> None:
-        e = _make_entry("ERROR", "main_orchestrator", "Platform crashed unexpectedly")
-        assert classify_log_entry(e) == "systemic"
-
-    def test_systemic_fred_keyword(self) -> None:
-        e = _make_entry("ERROR", "macro_engine", "FRED API unavailable")
-        assert classify_log_entry(e) == "systemic"
-
-    def test_symbol_specific(self) -> None:
-        e = _make_entry("ERROR", "main_orchestrator", "Dead-lettered HKIT at stage=strategy: ZeroDivisionError")
-        assert classify_log_entry(e) == "symbol_specific"
-
-    def test_symbol_specific_for_pattern(self) -> None:
-        e = _make_entry("WARNING", "data.market_data", "No expirations returned for AAPL")
-        assert classify_log_entry(e) == "symbol_specific"
+    @pytest.mark.parametrize(
+        "level, logger_name, message, expected",
+        [
+            pytest.param("CRITICAL", "main_orchestrator",
+                         "Platform execution pipeline crashed: float division by zero",
+                         "systemic", id="systemic_pipeline_keyword"),
+            pytest.param("ERROR", "main_orchestrator", "Platform crashed unexpectedly",
+                         "systemic", id="systemic_crash_keyword"),
+            pytest.param("ERROR", "macro_engine", "FRED API unavailable",
+                         "systemic", id="systemic_fred_keyword"),
+            pytest.param("ERROR", "main_orchestrator",
+                         "Dead-lettered HKIT at stage=strategy: ZeroDivisionError",
+                         "symbol_specific", id="symbol_specific"),
+            pytest.param("WARNING", "data.market_data", "No expirations returned for AAPL",
+                         "symbol_specific", id="symbol_specific_for_pattern"),
+            # "schema" is a systemic keyword
+            pytest.param("INFO", "data_engine", "Schema validation passed",
+                         "systemic", id="info_entry_classified"),
+            pytest.param("ERROR", "database_setup", "database schema migration failed",
+                         "systemic", id="database_keyword_systemic"),
+        ],
+    )
+    def test_classifies_parsed_entry(self, level: str, logger_name: str, message: str, expected: str) -> None:
+        e = _make_entry(level, logger_name, message)
+        assert classify_log_entry(e) == expected
 
     def test_unknown_for_generic_warning(self) -> None:
         e = _make_entry("WARNING", "some_module", "Retry limit reached")
@@ -201,12 +212,3 @@ class TestClassifyLogEntry:
     def test_unparsed_entry_is_unknown(self) -> None:
         e = _unparsed("  File \"strategy_engine.py\", line 42, in evaluate_security")
         assert classify_log_entry(e) == "unknown"
-
-    def test_info_entry_classified(self) -> None:
-        e = _make_entry("INFO", "data_engine", "Schema validation passed")
-        # "schema" is a systemic keyword
-        assert classify_log_entry(e) == "systemic"
-
-    def test_database_keyword_systemic(self) -> None:
-        e = _make_entry("ERROR", "database_setup", "database schema migration failed")
-        assert classify_log_entry(e) == "systemic"

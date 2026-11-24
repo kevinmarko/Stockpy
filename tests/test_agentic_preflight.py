@@ -400,7 +400,23 @@ class TestPerIntent:
         v = only(run(queue({"symbol": "AAPL", "side": "hold", "client_order_id": "x"})))
         assert v.reasons == [ap.INTENT_MALFORMED]
 
-    def test_earnings_blackout_off_by_default(self):
+    @pytest.mark.parametrize("gate_mode", ["block", "size_down"])
+    def test_every_opt_in_check_is_off_by_default(self, monkeypatch, gate_mode):
+        """A plain BUY with none of the opt-in checks switched on passes: no
+        earnings blackout, no Analyst-thesis/critical-gap check (check 10), no
+        open-orders read, no regime re-check, and no context needed for any of
+        them. Both ``HMM_REGIME_GATE_MODE`` values are exercised because the
+        merged tests below ran under different ones.
+
+        This is the one merged test for four byte-identical (AST-proven) tests
+        that each ran this very call: ``test_earnings_blackout_off_by_default``
+        (TestPerIntent), ``test_off_by_default_even_without_theses`` (TestCheck10),
+        ``test_none_means_off`` (TestOpenOrdersInPreflight) and
+        tests/test_agentic_preflight_regime_check.py::TestDisabled::
+        ``test_disabled_ignores_missing_context`` (which pinned "block"; the other
+        three ran under the default, "size_down")."""
+        from settings import settings as _s
+        monkeypatch.setattr(_s, "HMM_REGIME_GATE_MODE", gate_mode)
         assert only(run(queue(intent("AAPL")))).passed
 
     def test_earnings_blackout(self):
@@ -569,8 +585,8 @@ class TestPersistence:
 class TestCheck10:
     T_OK = {"coid-AAPL-buy": {"data_gaps": []}}
 
-    def test_off_by_default_even_without_theses(self):
-        assert only(run(queue(intent("AAPL")))).passed
+    # test_off_by_default_even_without_theses: merged into
+    # TestPerIntent::test_every_opt_in_check_is_off_by_default (identical body).
 
     def test_missing_thesis_vetoes_when_on(self):
         r = run(queue(intent("AAPL")), critical_gap_fields=["forecast_30d"])
@@ -1367,8 +1383,8 @@ class TestOpenOrdersInPreflight:
         qts = {"AAPL": Q(), "MSFT": Q(bid=50.0, ask=50.0, last=50.0, prev=50.0)}
         return run(q, acct=acct or self._acct(), qts=qts, open_orders=oo, **kw)
 
-    def test_none_means_off(self):
-        assert only(run(queue(intent("AAPL")))).passed
+    # test_none_means_off (open_orders=None): merged into
+    # TestPerIntent::test_every_opt_in_check_is_off_by_default (identical body).
 
     @pytest.mark.parametrize("oo", [ap.OpenOrdersRead((), False), ap.read_open_orders({"error": 1}),
                                     ap.read_open_orders(orders_page(order_row(symbol=None))),     # no symbol

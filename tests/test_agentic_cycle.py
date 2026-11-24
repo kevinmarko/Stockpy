@@ -83,6 +83,9 @@ class TestGate:
 
     def test_stale_queue_skips(self):
         # GEN is 10 min before NOW, so this queue is just past the budget.
+        # Also covers what test_fully_stale_still_reports_stale used to repeat
+        # verbatim (identical body): past the full budget the reason is STALE, not
+        # the NEAR_STALE headroom skip added in review #9.
         over = ac.DEFAULT_STALE_AFTER_MINUTES - 10 + 1
         assert run_gate(now=NOW + timedelta(minutes=over)).reason == ac.SKIP_QUEUE_STALE
 
@@ -174,9 +177,8 @@ class TestGate:
         g = run_gate(now=NOW + timedelta(minutes=last - 10, seconds=1))
         assert g.reason == ac.SKIP_QUEUE_NEAR_STALE and g.run_id == RUN_ID
 
-    def test_fully_stale_still_reports_stale(self):
-        over = ac.DEFAULT_STALE_AFTER_MINUTES - 10 + 1
-        assert run_gate(now=NOW + timedelta(minutes=over)).reason == ac.SKIP_QUEUE_STALE
+    # test_fully_stale_still_reports_stale: merged into test_stale_queue_skips
+    # (identical body: past the full budget the reason is STALE, not NEAR_STALE).
 
     # -- all_intents_gate_blocked (why nothing ran) -----------------------------
     def _blocked(self, mode="review"):
