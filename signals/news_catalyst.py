@@ -62,6 +62,7 @@ import math
 import time
 import re
 import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -456,12 +457,16 @@ def _earnings_proximity_multiplier(
 # hourly cycle fetches only the newest pages instead of all of
 # FMP_NEWS_MAX_PAGES x FMP_NEWS_PAGE_LIMIT articles per symbol (measured
 # 17-33 s per cycle, 2026-11-24). Value: (fetched_at monotonic of the last
-# FULL fetch, US/Eastern date of that fetch, normalized out-dicts in FMP's
-# order). A full refetch happens when the entry is older than
-# settings.NEWS_HEADLINE_FULL_REFRESH_SECONDS, the ET date changed, or there is
-# no entry. Only complete, failure-free fetches are stored. Reset with
-# reset_headline_cache().
-_HEADLINE_CACHE: Dict[Tuple[str, int], Tuple[float, date, List[Dict[str, Any]]]] = {}
+# FULL fetch, normalized out-dicts in FMP's order). A full refetch happens when
+# the entry is older than the symbol's jittered refresh interval
+# (``_headline_full_refresh_seconds``: settings.NEWS_HEADLINE_FULL_REFRESH_SECONDS
+# times a fixed per-symbol factor in [0.5, 1.0]) or there is no entry. The
+# jitter spreads the full refreshes of a universe whose entries were all
+# filled in the same cycle; there is no ET-date-change trigger (it fired for
+# every symbol at once), because the lookback trim runs on every call and the
+# jittered TTL bounds how stale a late-added article can be. Only complete,
+# failure-free fetches are stored. Reset with reset_headline_cache().
+_HEADLINE_CACHE: Dict[Tuple[str, int], Tuple[float, List[Dict[str, Any]]]] = {}
 _HEADLINE_CACHE_LOCK = threading.Lock()
 
 
@@ -475,8 +480,15 @@ def _headline_now_monotonic() -> float:
     return time.monotonic()
 
 
-def _headline_today_et() -> date:
-    return datetime.now(ZoneInfo("America/New_York")).date()
+def _headline_full_refresh_seconds(symbol: str, ttl: float) -> float:
+    """``ttl`` scaled by a deterministic per-symbol factor in [0.5, 1.0].
+
+    ``zlib.crc32`` (not ``hash()``, which is salted per process) so a symbol
+    keeps the same interval across daemon restarts and the spread does not
+    reshuffle. Never longer than ``ttl``, so the setting stays an upper bound
+    on how long a cached window can go without a full refetch."""
+    frac = zlib.crc32(str(symbol).upper().encode("utf-8")) / float(0xFFFFFFFF)
+    return ttl * (0.5 + 0.5 * frac)
 
 
 def _headline_identity(item: Dict[str, Any]) -> Tuple[Any, Any]:
@@ -537,12 +549,15 @@ def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[s
     caller consumes. Returns ``[]`` on any failure or when FMP is not
     configured -- never raises.
 
-    Incremental within ``settings.NEWS_HEADLINE_FULL_REFRESH_SECONDS`` and the
-    same US/Eastern date: pages are fetched until one that is newest-first
-    (non-increasing timestamps) contains an article already cached; the new
-    articles are put in front of the cached window, which is then trimmed to
-    the lookback. A failure mid-way returns what was fetched plus the cache
-    (never fabricated) and leaves the cache as it was."""
+    Incremental within the symbol's jittered full-refresh interval
+    (``_headline_full_refresh_seconds``): pages are fetched until one that is
+    newest-first (non-increasing timestamps) contains an article already
+    cached; the new articles are put in front of the cached window, which is
+    then trimmed to the lookback and cut to the newest
+    ``FMP_NEWS_MAX_PAGES x FMP_NEWS_PAGE_LIMIT`` -- the most a full fetch can
+    return, so the incremental window never grows past one. A failure mid-way
+    returns what was fetched plus the cache (never fabricated) and leaves the
+    cache as it was."""
     from settings import settings as _settings
 
     if not getattr(_settings, "FMP_NEWS_ENABLED", False):
@@ -567,20 +582,22 @@ def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[s
     cache_on = ttl > 0.0
     key = (str(symbol).upper(), int(lookback_days))
     now_mono = _headline_now_monotonic()
-    today_et = _headline_today_et()
+    refresh_after = _headline_full_refresh_seconds(key[0], ttl) if cache_on else 0.0
+    # A full fetch returns at most this many articles (newest first).
+    full_fetch_cap = max(1, page_limit) * max(1, max_pages)
 
     cached_entry = None
     if cache_on:
         with _HEADLINE_CACHE_LOCK:
             entry = _HEADLINE_CACHE.get(key)
             if entry is not None and (
-                now_mono - entry[0] >= ttl or now_mono < entry[0] or entry[1] != today_et
+                now_mono - entry[0] >= refresh_after or now_mono < entry[0]
             ):
                 _HEADLINE_CACHE.pop(key, None)
                 entry = None
             cached_entry = entry
 
-    cached_items: List[Dict[str, Any]] = list(cached_entry[2]) if cached_entry else []
+    cached_items: List[Dict[str, Any]] = list(cached_entry[1]) if cached_entry else []
     known = {_headline_identity(it) for it in cached_items}
     incremental = cached_entry is not None
 
@@ -640,10 +657,13 @@ def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[s
         out = fetched_all
         if cache_on and not failed:
             with _HEADLINE_CACHE_LOCK:
-                _HEADLINE_CACHE[key] = (now_mono, today_et, [dict(it) for it in out])
+                _HEADLINE_CACHE[key] = (now_mono, [dict(it) for it in out])
         return [dict(it) for it in out]
 
-    merged = _trim_headlines_to_window(new_items + cached_items, from_date)
+    # Trim to the lookback, then keep the newest full-fetch-cap items: FMP's
+    # order is newest first and new_items go in front, so the head of the list
+    # is what a full fetch made now would return.
+    merged = _trim_headlines_to_window(new_items + cached_items, from_date)[:full_fetch_cap]
     if not failed:
         # Completed without a failure: we reached already-cached articles or
         # the stream ended (short/empty page). The full-refresh clock keeps
@@ -651,9 +671,7 @@ def _fetch_company_headlines_fmp(symbol: str, lookback_days: int) -> List[Dict[s
         with _HEADLINE_CACHE_LOCK:
             current = _HEADLINE_CACHE.get(key)
             if current is cached_entry:
-                _HEADLINE_CACHE[key] = (
-                    cached_entry[0], cached_entry[1], [dict(it) for it in merged]
-                )
+                _HEADLINE_CACHE[key] = (cached_entry[0], [dict(it) for it in merged])
     return [dict(it) for it in merged]
 
 

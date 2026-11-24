@@ -918,7 +918,16 @@ class DataEngine(IDataProvider):
             bulk_map = _store.get_bars_bulk(
                 tickers, lookback_days=lookback_days, provider=_provider, sink=sink,
             )
-            return {sym: df for sym, df in bulk_map.items() if df is not None and not df.empty}
+            out = {sym: df for sym, df in bulk_map.items() if df is not None and not df.empty}
+            # Tag store-served frames so ForecastTracker may reuse them in
+            # place of its own HistoricalStore read (never the fallback below).
+            try:
+                from forecasting.forecast_tracker import CYCLE_BARS_FROM_STORE_ATTR
+                for _df in out.values():
+                    _df.attrs[CYCLE_BARS_FROM_STORE_ATTR] = True
+            except Exception as _tag_exc:  # noqa: BLE001 - tagging is optional
+                logger.debug("cycle-bars tag skipped: %s", _tag_exc)
+            return out
         except Exception as e:
             logger.error(f"Failed to fetch bulk cached technical series: {e}")
             return _fetch_technical_raw_in_store_window(self, tickers, sink)

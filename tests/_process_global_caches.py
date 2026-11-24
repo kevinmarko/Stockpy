@@ -206,6 +206,9 @@ _BENIGN_BY_REASON: Dict[str, Tuple[str, ...]] = {
         "observability.daily_alert_guard:_inflight", "observability.daily_alert_guard:_memory_claims",
         "pilots.observability:_forecast_section_cache", "signals.news_catalyst:_EARNINGS_ROWS_CACHE",
         "signals.news_catalyst:_HEADLINE_CACHE", "data.sentiment_sources:_sector_heat_cache",
+        "shared.api_bar_cache:_cache", "shared.api_bar_cache:_inflight", "shared.api_bar_cache:_generation",
+        "pilots.observability:_summary_cache", "pilots.observability:_summary_inflight",
+        "pilots.scoring:_snapshot_cache",
     ),
     _HANDLE: (
         "cnn_lstm_process_pool:_pool", "cnn_lstm_process_pool:_pool_workers",  # worker processes cannot see a test's fakes

@@ -224,6 +224,40 @@ _NO_SNAPSHOTS_REASON = (
 from numeric_utils import safe_float as _finite_or_none  # shared finite-number helper (one implementation; 2026-11-19)
 
 
+class _AccountHistoryOnce:
+    """Reads ``HistoricalStore(readonly=True).account_snapshot_history()`` at
+    most once and replays its result -- or its exception -- to every caller,
+    so one ``observability_summary`` request reads the account history once
+    for both the risk-metrics and equity-curve sections. Each section keeps
+    its own exception handling, exactly as when it read the table itself."""
+
+    def __init__(self) -> None:
+        self._loaded = False
+        self._df: Any = None
+        self._exc: Optional[BaseException] = None
+
+    def get(self) -> Any:
+        if not self._loaded:
+            self._loaded = True
+            try:
+                from data.historical_store import HistoricalStore
+
+                self._df = HistoricalStore(readonly=True).account_snapshot_history()
+            except Exception as exc:  # noqa: BLE001 -- replayed to each caller
+                self._exc = exc
+        if self._exc is not None:
+            raise self._exc
+        return self._df
+
+
+def _read_account_history(account_history: Optional[_AccountHistoryOnce]) -> Any:
+    if account_history is not None:
+        return account_history.get()
+    from data.historical_store import HistoricalStore
+
+    return HistoricalStore(readonly=True).account_snapshot_history()
+
+
 # ---------------------------------------------------------------------------
 # 1. Portfolio risk metrics (Sharpe / Calmar / MaxDD / MaxDD-duration / CAGR)
 # ---------------------------------------------------------------------------
@@ -242,7 +276,7 @@ def _empty_portfolio_risk(n_snapshots: int = 0, reason: Optional[str] = None) ->
     }
 
 
-def portfolio_risk_metrics() -> Dict[str, Any]:
+def portfolio_risk_metrics(account_history: Optional[_AccountHistoryOnce] = None) -> Dict[str, Any]:
     """Sharpe / Calmar / MaxDD / MaxDD-duration / CAGR over the FULL account
     equity history (not range-zoomed — these are stable, all-history stats).
 
@@ -252,15 +286,14 @@ def portfolio_risk_metrics() -> Dict[str, Any]:
     Never raises (CONSTRAINT #6).
     """
     try:
-        from data.historical_store import HistoricalStore
+        from data.historical_store import HistoricalStore  # noqa: F401 -- import-failure probe (same degrade as before)
         from evaluation_engine import MIN_SNAPSHOTS_FOR_STATS, calculate_equity_curve_metrics
     except Exception as exc:  # noqa: BLE001 — dead-letter: import failure
         logger.debug("portfolio_risk_metrics import failed: %s", exc)
         return _empty_portfolio_risk()
 
     try:
-        store = HistoricalStore(readonly=True)
-        equity_df = store.account_snapshot_history()
+        equity_df = _read_account_history(account_history)
     except Exception as exc:  # noqa: BLE001 — dead-letter: cold/unreadable DB
         logger.warning("portfolio_risk_metrics: account_snapshot_history failed: %s", exc)
         return _empty_portfolio_risk()
@@ -428,7 +461,9 @@ def _slice_points_by_range(points: List[Dict[str, Any]], range_key: str) -> List
     return sliced
 
 
-def equity_curve_with_drawdown(range_key: str = "1Y") -> Dict[str, Any]:
+def equity_curve_with_drawdown(
+    range_key: str = "1Y", account_history: Optional[_AccountHistoryOnce] = None
+) -> Dict[str, Any]:
     """Account equity curve + running peak-to-trough drawdown %, oldest→newest,
     tail-zoomed to ``range_key``.
 
@@ -442,14 +477,13 @@ def equity_curve_with_drawdown(range_key: str = "1Y") -> Dict[str, Any]:
     try:
         import pandas as pd
 
-        from data.historical_store import HistoricalStore
+        from data.historical_store import HistoricalStore  # noqa: F401 -- import-failure probe (same degrade as before)
     except Exception as exc:  # noqa: BLE001 — dead-letter: import failure
         logger.debug("equity_curve_with_drawdown import failed: %s", exc)
         return {"range": range_key, "points": [], "reason": _NO_SNAPSHOTS_REASON}
 
     try:
-        store = HistoricalStore(readonly=True)
-        df = store.account_snapshot_history()
+        df = _read_account_history(account_history)
     except Exception as exc:  # noqa: BLE001 — dead-letter: cold/unreadable DB
         logger.warning("equity_curve_with_drawdown: account_snapshot_history failed: %s", exc)
         return {"range": range_key, "points": [], "reason": _NO_SNAPSHOTS_REASON}
@@ -1306,6 +1340,44 @@ def forecast_skill_by_symbol_summary(
 # ---------------------------------------------------------------------------
 
 
+_TAIL_INITIAL_BLOCK_BYTES = 64 * 1024
+
+
+def _tail_lines(path: Any, n: int) -> List[str]:
+    """The last ``n`` entries of ``path.read_text("utf-8").strip().splitlines()``,
+    read by seeking backwards from the end of the file in growing blocks.
+
+    Identical to the whole-file expression for any file: below the file
+    start the block is cut just after its first ``\n`` byte (always a real
+    line boundary in UTF-8), only the file's true start is left-stripped,
+    and the block grows until it holds ``n`` complete lines or reaches the
+    start. Undecodable bytes inside the returned span raise, as
+    ``read_text`` would (bytes further back are never read)."""
+    if n <= 0:
+        return []
+    with open(path, "rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        block = _TAIL_INITIAL_BLOCK_BYTES
+        while True:
+            offset = max(0, size - block)
+            fh.seek(offset)
+            data = fh.read(size - offset)
+            at_start = offset == 0
+            if not at_start:
+                cut = data.find(b"\n")
+                if cut < 0:
+                    block *= 2
+                    continue
+                data = data[cut + 1:]
+            text = data.decode("utf-8")
+            text = text.strip() if at_start else text.rstrip()
+            lines = text.splitlines()
+            if at_start or len(lines) >= n:
+                return lines[-n:]
+            block *= 2
+
+
 def risk_gate_block_log(n: int = 100) -> Dict[str, Any]:
     """Last ``n`` risk-gate block entries (newest first) from
     ``output/risk_gate_blocks.jsonl``.
@@ -1319,9 +1391,11 @@ def risk_gate_block_log(n: int = 100) -> Dict[str, Any]:
         log_path = settings.OUTPUT_DIR / "risk_gate_blocks.jsonl"
         if not log_path.exists():
             return {"entries": [], "count": 0, "reason": "No risk-gate blocks logged yet."}
-        lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+        # Seek from the end instead of reading the whole (append-only,
+        # unbounded) log: same lines as read_text().strip().splitlines()[-n:].
+        lines = _tail_lines(log_path, n)
         rows: List[dict] = []
-        for line in lines[-n:]:
+        for line in lines:
             try:
                 rows.append(json.loads(line))
             except json.JSONDecodeError:
@@ -1985,11 +2059,86 @@ def observability_summary(
     (CONSTRAINT #6) — a failure in one never blocks the others. Log
     aggregation (section 7) is deliberately NOT part of this composite — see
     :func:`log_aggregation`'s docstring — and is served by its own
-    ``GET /observability/logs`` endpoint instead."""
+    ``GET /observability/logs`` endpoint instead.
+
+    The finished payload is reused for ``_SUMMARY_TTL_SECONDS`` (10 s) per
+    ``(equity_range, horizon_days, snapshot timestamp + symbols)``; every
+    call returns its own copy, so a caller that edits the payload (the API
+    adds two ``regime`` keys) never touches the cached one."""
+    if _SUMMARY_TTL_SECONDS <= 0:
+        return _build_observability_summary(equity_range, horizon_days, snapshot)
+    key = (str(equity_range), int(horizon_days)) + _snapshot_cache_key(snapshot)
+    while True:
+        with _summary_lock:
+            now = time.monotonic()
+            hit = _summary_cache.get(key)
+            if hit is not None:
+                if now - hit[0] < _SUMMARY_TTL_SECONDS:
+                    return _copy_payload(hit[1])
+                _summary_cache.pop(key, None)
+            pending = _summary_inflight.get(key)
+            if pending is None:
+                # This caller builds; concurrent callers for the same key wait.
+                pending = threading.Event()
+                _summary_inflight[key] = pending
+                break
+        # Another request is building this key: wait for it, then re-check.
+        # A builder that failed leaves no entry, so the loop retries the build
+        # (bounded wait, so a hung builder can't block this request forever).
+        if not pending.wait(timeout=_SUMMARY_INFLIGHT_WAIT_SECONDS):
+            return _build_observability_summary(equity_range, horizon_days, snapshot)
+    try:
+        payload = _build_observability_summary(equity_range, horizon_days, snapshot)
+        with _summary_lock:
+            now = time.monotonic()
+            for k in [k for k, v in _summary_cache.items() if now - v[0] >= _SUMMARY_TTL_SECONDS]:
+                _summary_cache.pop(k, None)
+            while len(_summary_cache) >= _SUMMARY_MAX_ENTRIES:
+                oldest = min(_summary_cache, key=lambda k: _summary_cache[k][0])
+                _summary_cache.pop(oldest, None)
+            _summary_cache[key] = (now, payload)
+    finally:
+        with _summary_lock:
+            _summary_inflight.pop(key, None)
+        pending.set()
+    return _copy_payload(payload)
+
+
+_SUMMARY_TTL_SECONDS = 10.0
+# A few clients (phone + desktop, different equity ranges) each keep their
+# own entry instead of evicting each other.
+_SUMMARY_MAX_ENTRIES = 8
+_SUMMARY_INFLIGHT_WAIT_SECONDS = 60.0
+_summary_cache: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+_summary_inflight: Dict[Tuple[Any, ...], threading.Event] = {}
+_summary_lock = threading.Lock()
+
+
+def _copy_payload(obj: Any) -> Any:
+    """Structural copy of the payload's dicts and lists (leaves are
+    immutable scalars/strings or tuples)."""
+    if isinstance(obj, dict):
+        return {k: _copy_payload(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_copy_payload(v) for v in obj]
+    return obj
+
+
+def reset_observability_summary_cache() -> None:
+    """Drop the cached composite payload (tests)."""
+    with _summary_lock:
+        _summary_cache.clear()
+        _summary_inflight.clear()
+
+
+def _build_observability_summary(
+    equity_range: str, horizon_days: int, snapshot: Optional[dict]
+) -> Dict[str, Any]:
+    account_history = _AccountHistoryOnce()
     return {
-        "portfolio_risk": portfolio_risk_metrics(),
+        "portfolio_risk": portfolio_risk_metrics(account_history),
         "portfolio_heat": portfolio_heat_metric(),
-        "equity_curve": equity_curve_with_drawdown(equity_range),
+        "equity_curve": equity_curve_with_drawdown(equity_range, account_history),
         "regime": regime_overlay(snapshot),
         "forecast_skill": _cached_forecast_section(
             ("portfolio", int(horizon_days)),

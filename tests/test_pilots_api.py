@@ -1627,6 +1627,15 @@ class TestObservabilitySummary:
     and the composite shape — is correct end-to-end."""
 
     @pytest.fixture(autouse=True)
+    def _reset_observability_summary_cache(self):
+        # The composite payload is cached for 10 s; each test builds its own.
+        from pilots import observability as _obs
+
+        _obs.reset_observability_summary_cache()
+        yield
+        _obs.reset_observability_summary_cache()
+
+    @pytest.fixture(autouse=True)
     def _reset_state_api_token(self, monkeypatch):
         """See TestPortfolioAttribution's identical fixture above for the
         full rationale. test_read_token_gates_endpoint already patches

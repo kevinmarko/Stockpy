@@ -1136,6 +1136,39 @@ def resolve_universe(
 # ---------------------------------------------------------------------------
 
 
+def _persist_sync_report(report: SyncReport, persist_default_tickers: bool) -> None:
+    """Write the sync cache and, when asked, ``DEFAULT_TICKERS`` (see
+    :func:`async_sync_now`). Each write's failure is logged, never raised."""
+    # Persist cache regardless — the GUI panel reads it on the next render.
+    try:
+        write_cache(report)
+    except Exception as exc:  # noqa: BLE001 - cache write failure is non-fatal
+        logger.warning("sync_now cache persist failed: %s", exc)
+
+    if persist_default_tickers:
+        try:
+            from shared.env_io import write_setting
+
+            # Only the symbols we actually probed (or pre-classified) — sorted
+            # for diff-friendliness. Recently-closed retention symbols
+            # (CLOSED_RECENT_LIST_KEY) are deliberately EXCLUDED here:
+            # DEFAULT_TICKERS never expires, and resolve_universe() unions it
+            # in unconditionally, so persisting a retained symbol would
+            # silently convert a bounded CLOSED_POSITION_RETENTION_DAYS
+            # window into a permanent universe addition -- surviving even
+            # after retention is later disabled.
+            retained = {s.upper() for s in report.watchlists.get(CLOSED_RECENT_LIST_KEY, ())}
+            tickers = sorted(s for s in report.symbols.keys() if s.upper() not in retained)
+            if tickers:
+                write_setting("DEFAULT_TICKERS", tickers)
+                logger.info(
+                    "sync_now: wrote %d tickers to DEFAULT_TICKERS in .env.",
+                    len(tickers),
+                )
+        except Exception as exc:  # noqa: BLE001 - env write errors are non-fatal
+            logger.warning("sync_now DEFAULT_TICKERS persist failed: %s", exc)
+
+
 async def async_sync_now(
     snapshot: Optional[Any],
     *,
@@ -1168,33 +1201,7 @@ async def async_sync_now(
         ),
     )
 
-    # Persist cache regardless — the GUI panel reads it on the next render.
-    try:
-        write_cache(report)
-    except Exception as exc:  # noqa: BLE001 - cache write failure is non-fatal
-        logger.warning("sync_now cache persist failed: %s", exc)
-
-    if persist_default_tickers:
-        try:
-            from shared.env_io import write_setting
-
-            # Only the symbols we actually probed (or pre-classified) — sorted
-            # for diff-friendliness. Recently-closed retention symbols
-            # (CLOSED_RECENT_LIST_KEY) are deliberately EXCLUDED here:
-            # DEFAULT_TICKERS never expires, and resolve_universe() unions it
-            # in unconditionally, so persisting a retained symbol would
-            # silently convert a bounded CLOSED_POSITION_RETENTION_DAYS
-            # window into a permanent universe addition -- surviving even
-            # after retention is later disabled.
-            retained = {s.upper() for s in report.watchlists.get(CLOSED_RECENT_LIST_KEY, ())}
-            tickers = sorted(s for s in report.symbols.keys() if s.upper() not in retained)
-            if tickers:
-                write_setting("DEFAULT_TICKERS", tickers)
-                logger.info(
-                    "sync_now: wrote %d tickers to DEFAULT_TICKERS in .env.",
-                    len(tickers),
-                )
-        except Exception as exc:  # noqa: BLE001 - env write errors are non-fatal
-            logger.warning("sync_now DEFAULT_TICKERS persist failed: %s", exc)
-
+    # The cache and .env writes are small but synchronous file I/O: run them
+    # off the event loop (the API handlers awaiting this share it).
+    await asyncio.to_thread(_persist_sync_report, report, persist_default_tickers)
     return report

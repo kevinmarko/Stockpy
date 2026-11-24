@@ -12,10 +12,10 @@
     "This is a STATIC analysis of read SITES. It cannot see reflection, importlib-driven dispatch, or a value copied into another long-lived object by code that never names the settings field."
   ],
   "counts": {
-    "live_safe": 363,
+    "live_safe": 365,
     "no_op": 2,
     "restart_required": 77,
-    "total": 442
+    "total": 444
   },
   "dynamic_sites": [
     {
@@ -105,21 +105,21 @@
     {
       "expr": "getattr(live, name, None)",
       "file": "execution/rule_shadow.py",
-      "line": 342,
+      "line": 351,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, study.control_setting, None)",
       "file": "execution/rule_studies.py",
-      "line": 322,
+      "line": 323,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings_obj, field_name)",
       "file": "execution/rule_studies.py",
-      "line": 358,
+      "line": 364,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -187,7 +187,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 432,
+  "files_scanned": 433,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -216,6 +216,7 @@
     "ALERT_SMTP_PORT",
     "ALERT_SMTP_USER",
     "ANTHROPIC_API_KEY",
+    "API_BAR_CACHE_TTL_SECONDS",
     "ATTENTION_CIRCUIT_BREAKER_THRESHOLD",
     "ATTENTION_INGESTION_MAX_SECONDS_PER_CYCLE",
     "AUTOMATION_WRITES_ENABLED",
@@ -326,6 +327,7 @@
     "FRED_KEY_ROTATED_DATE",
     "FRED_REQUEST_TIMEOUT_SECONDS",
     "FUNDAMENTALS_REFRESH_DAYS",
+    "FUNDAMENTALS_STATIC_TTL_SECONDS",
     "GDELT_COOLDOWN_CLEAR_SUCCESSES",
     "GDELT_COOLDOWN_SECONDS",
     "GDELT_COOLDOWN_THRESHOLD",
@@ -560,13 +562,13 @@
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
-    "attr": 989,
+    "attr": 991,
     "factory_param": 4,
-    "getattr_const": 396,
+    "getattr_const": 399,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {
-    "attr": 278,
+    "attr": 280,
     "factory_param": 4,
     "getattr_const": 224,
     "os_environ": 2
@@ -611,7 +613,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "forecasting_engine.py:54",
+        "site": "forecasting_engine.py:55",
         "via": []
       },
       {
@@ -669,7 +671,7 @@
         "rules": [
           "module_level"
         ],
-        "site": "api/metrics_api.py:75",
+        "site": "api/metrics_api.py:76",
         "via": []
       },
       {
@@ -736,7 +738,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/historical_store.py:920",
+        "site": "data/historical_store.py:944",
         "via": []
       },
       {
@@ -754,7 +756,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:180",
+        "site": "data/rule_shadow_store.py:191",
         "via": []
       },
       {
@@ -817,7 +819,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "forecasting/forecast_tracker.py:1052",
+        "site": "forecasting/forecast_tracker.py:1114",
         "via": []
       },
       {
@@ -954,7 +956,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:186",
+        "site": "data/rule_shadow_store.py:197",
         "via": []
       },
       {
@@ -963,7 +965,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:188",
+        "site": "data/rule_shadow_store.py:199",
         "via": []
       },
       {
@@ -1253,7 +1255,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:186",
+        "site": "data/rule_shadow_store.py:197",
         "via": []
       },
       {
@@ -1262,7 +1264,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:188",
+        "site": "data/rule_shadow_store.py:199",
         "via": []
       },
       {
@@ -1513,7 +1515,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1750",
+        "site": "data/market_data.py:2141",
         "via": []
       },
       {
@@ -1522,9 +1524,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1786",
+        "site": "data/market_data.py:2177",
         "via": [
-          1725
+          2116
         ]
       }
     ],
@@ -1535,9 +1537,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1797",
+        "site": "data/market_data.py:2188",
         "via": [
-          1725
+          2116
         ]
       }
     ],
@@ -1572,7 +1574,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:945",
+        "site": "data/market_data.py:950",
         "via": []
       }
     ],
@@ -1759,7 +1761,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1716",
+        "site": "data/market_data.py:2105",
         "via": []
       },
       {
@@ -1768,7 +1770,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1722",
+        "site": "data/market_data.py:2112",
         "via": []
       },
       {
@@ -1777,7 +1779,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2418",
+        "site": "data/market_data.py:2809",
         "via": []
       },
       {
@@ -1786,7 +1788,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2570",
+        "site": "data/market_data.py:2964",
         "via": []
       }
     ],
@@ -1797,7 +1799,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1426",
+        "site": "data/market_data.py:1707",
         "via": []
       },
       {
@@ -1806,7 +1808,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1717",
+        "site": "data/market_data.py:2106",
         "via": []
       },
       {
@@ -1815,7 +1817,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1723",
+        "site": "data/market_data.py:2113",
         "via": []
       },
       {
@@ -1824,7 +1826,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2419",
+        "site": "data/market_data.py:2810",
         "via": []
       },
       {
@@ -1833,7 +1835,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2571",
+        "site": "data/market_data.py:2965",
         "via": []
       }
     ],
@@ -1844,7 +1846,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1748",
+        "site": "data/market_data.py:2139",
         "via": []
       }
     ],
@@ -1988,7 +1990,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "forecasting/forecast_tracker.py:1056",
+        "site": "forecasting/forecast_tracker.py:1118",
         "via": []
       },
       {
@@ -2062,7 +2064,7 @@
         "rules": [
           "init_self_assign"
         ],
-        "site": "data/market_data.py:1711",
+        "site": "data/market_data.py:2100",
         "via": []
       },
       {
@@ -2071,7 +2073,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/market_data.py:2101",
+        "site": "data/market_data.py:2492",
         "via": []
       }
     ],
@@ -2082,9 +2084,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/market_data.py:1778",
+        "site": "data/market_data.py:2169",
         "via": [
-          1725
+          2116
         ]
       }
     ],
@@ -2095,7 +2097,7 @@
         "rules": [
           "init_body"
         ],
-        "site": "data/market_data.py:1706",
+        "site": "data/market_data.py:2095",
         "via": []
       }
     ],
@@ -2197,7 +2199,7 @@
         "rules": [
           "cross_module_init_helper"
         ],
-        "site": "data/rule_shadow_store.py:186",
+        "site": "data/rule_shadow_store.py:197",
         "via": []
       },
       {
@@ -2683,7 +2685,7 @@
         "rules": [
           "method_self_assign"
         ],
-        "site": "data/sentiment_sources.py:2032",
+        "site": "data/sentiment_sources.py:2154",
         "via": []
       }
     ],
@@ -2694,9 +2696,9 @@
         "rules": [
           "indirect_init_helper_d1"
         ],
-        "site": "data/sentiment_sources.py:1995",
+        "site": "data/sentiment_sources.py:2117",
         "via": [
-          1978
+          2095
         ]
       }
     ],

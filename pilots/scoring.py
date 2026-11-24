@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -103,9 +104,59 @@ def load_snapshot(path: Optional[str] = None) -> Optional[dict]:
 
     Returns ``None`` when the file is missing, empty, unreadable, or does not
     parse to a JSON object — never raises (CONSTRAINT #6).
+
+    The parsed object is cached per resolved path and reused while the file's
+    ``(mtime_ns, size, inode)`` is unchanged (the writers replace it
+    atomically, so a new snapshot always changes the signature). Every call
+    returns its own structural copy, so a caller that edits the dict never
+    touches the cache. A missing/unreadable/invalid file is never cached.
     """
     target = Path(path) if path else Path(_DEFAULT_SNAPSHOT_PATH)
-    return _read_json_object(target)
+    try:
+        resolved = target.resolve()
+        st = resolved.stat()
+    except OSError:
+        return _read_json_object(target)
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    key = str(resolved)
+    with _snapshot_cache_lock:
+        hit = _snapshot_cache.get(key)
+        if hit is not None and hit[0] == sig:
+            return _copy_json(hit[1])
+    data = _read_json_object(resolved)
+    if data is None:
+        with _snapshot_cache_lock:
+            _snapshot_cache.pop(key, None)
+        return None
+    with _snapshot_cache_lock:
+        _snapshot_cache[key] = (sig, data)
+        while len(_snapshot_cache) > _SNAPSHOT_CACHE_MAX_PATHS:
+            _snapshot_cache.pop(next(iter(_snapshot_cache)), None)
+    return _copy_json(data)
+
+
+# load_snapshot's parsed-snapshot cache: {resolved path: ((mtime_ns, size,
+# inode), parsed dict)}. Lock-guarded; reset with reset_snapshot_cache().
+_SNAPSHOT_CACHE_MAX_PATHS = 16
+_snapshot_cache: Dict[str, Any] = {}
+_snapshot_cache_lock = threading.Lock()
+
+
+def _copy_json(obj: Any) -> Any:
+    """Copy of a parsed-JSON value: new dicts and lists, shared immutable
+    leaves (str/int/float/bool/None). ~3x cheaper than re-parsing the file
+    and than ``copy.deepcopy``."""
+    if isinstance(obj, dict):
+        return {k: _copy_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_copy_json(v) for v in obj]
+    return obj
+
+
+def reset_snapshot_cache() -> None:
+    """Drop load_snapshot's cached snapshots (tests)."""
+    with _snapshot_cache_lock:
+        _snapshot_cache.clear()
 
 
 def _read_json_object(target: Path) -> Optional[dict]:
