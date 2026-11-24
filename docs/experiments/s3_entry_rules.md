@@ -644,3 +644,14 @@ Dated and append-only.
   - A transient "unable to open database file" on the entry-decision log is
     DATA UNAVAILABLE, not an empty log.
   - The null-rate claim is replaced by the measured rates above.
+- **2026-11-24, amendment 3 (before the 2026-11-25 start; Stage 3 review).**
+  No arm, metric, sample or decision rule changes. Two pause conditions are
+  added so an adopted arm does in live what it was measured under:
+  - The study also pauses while any of these live settings differs from its
+    registered value (`RuleStudy.baseline_settings`): `HMM_RISK_OFF_BLOCK_THRESHOLD`
+    0.8 and `MACRO_REGIME_GATE_ENABLED` true (what arm F's veto withholds),
+    `MAX_POSITION_WEIGHT` 1.0 (D's and E's weight clamp).
+  - It also pauses while the new paper-only `PAPER_PIPELINE_REGIME_VETO_ENABLED`
+    is on (arm A has no veto); arm F's veto is that switch, which applies the
+    full regime veto (macro kill switch, HMM risk-off above the threshold, no
+    HMM reading) in `size_down` mode.

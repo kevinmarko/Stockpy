@@ -96,6 +96,7 @@ def _live(**over):
         PAPER_PIPELINE_SKIP_REGIME_GATES=True,
         HMM_REGIME_GATE_MODE="size_down",
         ENTRY_DECISION_LOG_ENABLED=True,  # the arms are fed from the decision log
+        HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=True, MAX_POSITION_WEIGHT=1.0,
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -135,7 +136,8 @@ def test_s3_shipped_defaults_pause_the_study():
             "PAPER_PIPELINE_ATR_STOP_MULTIPLE", "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY",
             "PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "PAPER_PIPELINE_MAX_RUNUP_20D",
             "HMM_BEAR_MIN_SIZE_MULTIPLIER", "PAPER_PIPELINE_SKIP_REGIME_GATES", "HMM_REGIME_GATE_MODE",
-            "ENTRY_DECISION_LOG_ENABLED",
+            "ENTRY_DECISION_LOG_ENABLED", "HMM_RISK_OFF_BLOCK_THRESHOLD", "MACRO_REGIME_GATE_ENABLED",
+            "MAX_POSITION_WEIGHT",
         )
     })
     assert live.ENTRY_DECISION_LOG_ENABLED is True  # ships on
@@ -278,9 +280,25 @@ def test_s3_pauses_when_the_entry_decision_log_is_off():
         PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0, PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2,
         PAPER_PIPELINE_MAX_RUNUP_20D=0, HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25,
         PAPER_PIPELINE_SKIP_REGIME_GATES=True, HMM_REGIME_GATE_MODE="size_down",
-        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5,
+        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, HMM_RISK_OFF_BLOCK_THRESHOLD=0.8, MACRO_REGIME_GATE_ENABLED=True, MAX_POSITION_WEIGHT=1.0,
     )
     assert rs._entry_pause_reason(s3, SimpleNamespace(ENTRY_DECISION_LOG_ENABLED=True, **live)) is None
     assert rs._entry_pause_reason(s3, SimpleNamespace(ENTRY_DECISION_LOG_ENABLED=False, **live)) == (
         rs.PAUSE_ENTRY_DECISION_LOG_OFF)
     assert rs._entry_pause_reason(s3, SimpleNamespace(**live)) == rs.PAUSE_ENTRY_DECISION_LOG_OFF
+
+
+@pytest.mark.parametrize("name,value", [
+    ("HMM_RISK_OFF_BLOCK_THRESHOLD", 0.6), ("MACRO_REGIME_GATE_ENABLED", False), ("MAX_POSITION_WEIGHT", 0.2),
+])
+def test_s3_pauses_when_a_registered_baseline_setting_changes(name, value):
+    """Arm F's veto threshold / macro gate and the D/E clamp are registered:
+    a change mid-study pauses S3 so an adopted arm does what was measured."""
+    why = rs.pause_reason(_s3(), _live(**{name: value}))
+    assert why and why.startswith(rs.PAUSE_ENTRY_CONTROL_MISMATCH) and name in why
+    assert rs.pause_reason(_s3(), _live()) is None
+
+
+def test_baseline_settings_are_entry_only():
+    with pytest.raises(ValueError, match="baseline_settings"):
+        rs.validate_registry((replace(rs.get_study("s2_atr_stop"), baseline_settings={"X": 1}),))
