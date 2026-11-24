@@ -77,7 +77,7 @@
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5672,
+      "line": 5675,
       "resolved_by_factory": null,
       "rules": []
     },

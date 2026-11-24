@@ -747,6 +747,10 @@ class TestSettingsSubroutesRealFieldInvariant:
                 if kind not in ("float", "int"):
                     continue
                 default = pilots_api._tunable_default(model_fields[key])
+                if default is None:
+                    # A nullable numeric field (e.g. the paper regime floor:
+                    # None = use the shared floor) has no number to bound.
+                    continue
                 lo, hi = extras.get("min"), extras.get("max")
                 if lo is not None:
                     assert default >= lo, f"{index_name}: {key} default {default} < min {lo}"

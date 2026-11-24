@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `dc8776f726c566618c21c6f3149a8b39b98cc396`
+- Measured at commit: `c6f7a1b98043f58e85390cb8794ba84aaa5ffaf5`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -194,13 +194,13 @@ module-level helper which itself calls `env_io.write_*` (or builds the response 
 | `/settings/sector-selection` | PATCH | `put_settings_sector_selection` | 5379 | yes | no | no | _(none)_ |
 | `/settings/paper-broker` | PUT | `put_settings_paper_broker` | 5402 | yes | no | no | _(none)_ |
 | `/settings/paper-broker` | PATCH | `put_settings_paper_broker` | 5402 | yes | no | no | _(none)_ |
-| `/settings/feature-flags` | PUT | `put_feature_flags_settings` | 5512 | yes | no | no | _(none)_ |
-| `/settings/feature-flags` | PATCH | `put_feature_flags_settings` | 5512 | yes | no | no | _(none)_ |
-| `/settings/fmp` | PUT | `put_settings_fmp` | 5541 | yes | no | no | _(none)_ |
-| `/settings/fmp` | PATCH | `put_settings_fmp` | 5541 | yes | no | no | _(none)_ |
-| `/settings/reference` | PUT | `put_settings_reference` | 5753 | yes | no | no | _(none)_ |
-| `/settings/reference` | PATCH | `put_settings_reference` | 5753 | yes | no | no | _(none)_ |
-| `/prompts/pin` | PUT | `put_prompts_pin` | 6074 | yes | no | no | `next_daemon_restart` |
+| `/settings/feature-flags` | PUT | `put_feature_flags_settings` | 5515 | yes | no | no | _(none)_ |
+| `/settings/feature-flags` | PATCH | `put_feature_flags_settings` | 5515 | yes | no | no | _(none)_ |
+| `/settings/fmp` | PUT | `put_settings_fmp` | 5544 | yes | no | no | _(none)_ |
+| `/settings/fmp` | PATCH | `put_settings_fmp` | 5544 | yes | no | no | _(none)_ |
+| `/settings/reference` | PUT | `put_settings_reference` | 5756 | yes | no | no | _(none)_ |
+| `/settings/reference` | PATCH | `put_settings_reference` | 5756 | yes | no | no | _(none)_ |
+| `/prompts/pin` | PUT | `put_prompts_pin` | 6077 | yes | no | no | `next_daemon_restart` |
 
 ### Existing in-process hot-reload beachhead — `shared/ai_control_center.py::LIVE_PATCHABLE_KEYS`
 
@@ -457,7 +457,7 @@ The key is not a literal, so no static analysis can attribute these to a field n
 | `api/pilots_api.py:3466` | `getattr(settings, body.key)` |
 | `api/pilots_api.py:4712` | `getattr(settings, key, None)` |
 | `api/pilots_api.py:4817` | `getattr(settings, key, None)` |
-| `api/pilots_api.py:5672` | `getattr(settings, key, None)` |
+| `api/pilots_api.py:5675` | `getattr(settings, key, None)` |
 | `data/brokerage_credentials.py:125` | `getattr(_settings, k, None)` |
 | `data/robinhood_portfolio.py:85` | `getattr(_settings, name, None)` |
 | `execution/agentic_preflight.py:1194` | `getattr(settings, name)` |
