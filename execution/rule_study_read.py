@@ -20,6 +20,7 @@ Imports numpy, pandas, ``execution.rule_shadow`` and ``execution.rule_studies``.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import math
@@ -323,23 +324,33 @@ def _leg_counts(legs: pd.DataFrame, study: RuleStudy) -> Dict[str, Dict[str, int
 # Entry studies (kind="entry", S3)
 # ---------------------------------------------------------------------------
 #
-# Primary metric: per OBSERVED ET entry session d (a session in
-# ``RuleShadowStore.observed_sessions``: the study ran unpaused),
-# R_arm(d) = sum(weight x excess return) over the legs the arm entered on d;
-# D_arm(d) = R_arm(d) - R_A(d). Excess = the leg's net return minus the
-# benchmark's (SPY's) stored close-to-close return over the leg's own holding
-# window (entry ET session -> exit ET session, or the mark session for an open
-# leg), beta 1. Market adjustment removes the shared market move that
-# overlapping multi-week holds would otherwise put into neighbouring week
-# clusters (a simulated zero-edge book with market drift rejected ~34% at 5%
-# unadjusted). The read uses completed sessions from start_date up to (not
-# including) today, so a half-finished session never enters a read. An observed
-# session on which nobody entered contributes D = 0 (a true zero: no position,
-# no return). A leg with no measurable excess (row_lost, unpriced, no weight,
-# no benchmark close on its window) is dropped from BOTH sides of that
-# session's pair and counted, never treated as 0. Open legs are marked to
-# market with the S2 rule (``_leg_net``: last_price, else the entry price,
-# net of the paper cost model).
+# Primary metric (calendar time, amended 2026-11-24 before the start): for each
+# arm a daily mark-to-market book over completed NYSE sessions,
+#   book_arm(t) = sum over the arm's legs open on t of
+#                 weight x (leg's return on t - beta_leg x SPY's return on t),
+# and D_arm(t) = book_arm(t) - book_A(t). The legs are the ones each arm entered
+# on the FIRST ``planned_days`` observed sessions (``RuleShadowStore.
+# observed_sessions``: the study ran unpaused); at the hard stop with fewer, all
+# of them. A leg's daily return comes from stored daily closes
+# (``HistoricalStore.read_stored_bars``, no fetch): its entry session runs from
+# the entry price to that session's close, its exit session from the previous
+# close to the exit price, and the round-trip cost of the paper cost model is
+# booked on the exit session. An open leg (or one that exits today) is marked
+# at the close of the last COMPLETED session before today. beta_leg is
+# estimated from the stored closes strictly before the entry session (120
+# sessions, at least 60) and Vasicek-shrunk toward the read's cross-sectional
+# mean beta (see ``vasicek_betas``); with too little
+# history it is 1 and counted as ``beta_fallback``. D is summed by CALENDAR
+# ISO week and sign-flipped over those week sums, so a factor move on one day
+# lands in one week only: with whole-leg returns booked to the entry week,
+# overlapping holds made neighbouring weeks share (beta - 1) x market and
+# style moves, and the reviewer's null simulations rejected up to ~12%.
+# A close is accepted only for sessions before today (today's stored bar may be
+# a partial intraday bar). A missing close inside a symbol's stored range drops
+# that symbol's leg-days from BOTH books of the pair (counted); a close past
+# its last stored bar keeps the read pending only while that last bar is at
+# most ``CLOSE_PENDING_GRACE_SESSIONS`` completed sessions old, so a symbol
+# whose bars stopped never pends the read forever.
 
 DRAWDOWN_MULTIPLE = 1.5
 _WEIGHT_KEY_DECIMALS = 9
@@ -349,6 +360,21 @@ EXACT_SIGN_FLIP_MAX_CLUSTERS = 16
 _ZERO_CLUSTER_TOL = 1e-15
 VERDICT_NOT_MEASURED = "NOT_MEASURED"
 LOWER_BOUND_NOTE = "unadjusted display bound, not the test"
+#: Per-leg beta: OLS of daily returns on SPY's over at most this many sessions
+#: strictly before the entry session, at least ``BETA_MIN_SESSIONS``, then
+#: Vasicek-shrunk toward the cross-sectional mean of the read's own legs when at
+#: least ``BETA_VASICEK_MIN_LEGS`` legs have a beta (else unshrunk). Not toward 1:
+#: a fixed pull toward 1 biases every beta of a high- or low-beta book the same
+#: way, and with market drift that bias became a false edge for D and E (null
+#: simulation, beta 1.5 + rally: D/E rejected 10% at 5% with 0.67 b + 0.33).
+BETA_LOOKBACK_SESSIONS = 120
+BETA_MIN_SESSIONS = 60
+BETA_VASICEK_MIN_LEGS = 10
+#: A close missing past a symbol's last stored bar pends the read only while
+#: that last bar is at most this many completed sessions before today.
+CLOSE_PENDING_GRACE_SESSIONS = 3
+#: Calendar days of stored bars loaded before the start (covers the beta window).
+_BARS_PRE_START_DAYS = 260
 
 
 def session_days(start: date, end_exclusive: date) -> List[date]:
@@ -376,30 +402,36 @@ def _week_key(d: date) -> str:
     return f"{iso[0]}-W{iso[1]:02d}"
 
 
+def _holm_order(pvals: Mapping[str, Optional[float]]) -> List[str]:
+    """The one Holm step-down order shared by :func:`holm_adjust` and
+    :func:`holm_thresholds`: available p ascending, ties by arm name."""
+    return sorted((k for k, v in pvals.items() if v is not None), key=lambda k: (float(pvals[k]), k))
+
+
 def holm_adjust(pvals: Mapping[str, Optional[float]]) -> Dict[str, Optional[float]]:
     """Holm step-down adjusted p-values. The family size is ALL the given
     arms: an arm whose p is unavailable stays in the family (conservative)
     and gets None; it can never be rejected."""
     m = len(pvals)
-    ranked = sorted((k for k, v in pvals.items() if v is not None), key=lambda k: float(pvals[k]))
     out: Dict[str, Optional[float]] = {k: None for k in pvals}
     running = 0.0
-    for rank, k in enumerate(ranked):
+    for rank, k in enumerate(_holm_order(pvals)):
         running = max(running, min(1.0, (m - rank) * float(pvals[k])))
         out[k] = running
     return out
 
 
 def holm_thresholds(pvals: Mapping[str, Optional[float]], alpha: float) -> Dict[str, Optional[float]]:
-    """Each arm's Holm step-down threshold ``alpha / (m - r)``, r = its
-    0-based rank among the available p-values (ties broken by arm name); None
-    for an arm whose p is unavailable. m counts every arm, as in
-    :func:`holm_adjust`."""
+    """Each arm's Holm step-down threshold ``alpha / (m - r)``, r = its 0-based
+    rank in :func:`_holm_order`; arms with tied p all get the threshold of the
+    first of them (the stricter one). None for an arm whose p is unavailable.
+    m counts every arm, as in :func:`holm_adjust`."""
     m = len(pvals)
-    ranked = sorted((k for k, v in pvals.items() if v is not None), key=lambda k: (float(pvals[k]), k))
     out: Dict[str, Optional[float]] = {k: None for k in pvals}
-    for rank, k in enumerate(ranked):
-        out[k] = float(alpha) / (m - rank)
+    first_rank: Dict[float, int] = {}
+    for rank, k in enumerate(_holm_order(pvals)):
+        r = first_rank.setdefault(float(pvals[k]), rank)
+        out[k] = float(alpha) / (m - r)
     return out
 
 
@@ -493,77 +525,6 @@ def _weight(leg: Mapping[str, Any]) -> Optional[float]:
     return w if (w is not None and w >= 0.0) else None
 
 
-class BenchmarkCloses:
-    """A benchmark's stored daily closes keyed by ET session (``clean_closes``:
-    non-finite / non-positive closes are not bars). ``window_return`` is the
-    close-to-close return between two sessions, 0.0 for a same-session window
-    (an empty window), and None with a reason when a close is missing:
-    ``"pending"`` past the last stored bar (it may not be stored yet),
-    ``"gap"`` inside the stored range (final)."""
-
-    def __init__(self, closes: Optional[pd.Series]) -> None:
-        from execution.entry_decision_stats import clean_closes
-
-        s = clean_closes(closes)
-        self.closes: Dict[date, float] = {pd.Timestamp(ts).date(): float(v) for ts, v in s.items()}
-        self.last: Optional[date] = max(self.closes) if self.closes else None
-
-    @property
-    def available(self) -> bool:
-        return bool(self.closes)
-
-    def window_return(self, d0: date, d1: date) -> Tuple[Optional[float], Optional[str]]:
-        if d1 < d0:
-            return None, "gap"
-        if d0 == d1:
-            return 0.0, None
-        c0, c1 = self.closes.get(d0), self.closes.get(d1)
-        if c0 is None or c1 is None:
-            if self.last is None or d1 > self.last or d0 > self.last:
-                return None, "pending"
-            return None, "gap"
-        return c1 / c0 - 1.0, None
-
-
-def _leg_end_day(leg: Mapping[str, Any]) -> Optional[date]:
-    """ET session the leg's return runs to: its exit session if closed; for an
-    open leg the session of its last mark (``last_seen_at``) when it has a
-    ``last_price``, else its entry session (``_leg_net`` then marks it at the
-    entry price). None when that session cannot be dated."""
-    status = leg.get("status")
-    if status == "closed":
-        return _et_date(leg.get("exit_ts"))
-    if status == "open":
-        if _finite(leg.get("last_price")) is not None:
-            return _et_date(leg.get("last_seen_at"))
-        return _leg_day(leg)
-    return None
-
-
-def _leg_measure(
-    leg: Mapping[str, Any], bench: Optional[BenchmarkCloses]
-) -> Tuple[Optional[float], bool, Optional[str]]:
-    """``(value, marked_to_market, miss)`` of one leg. ``value`` is the net
-    return minus the benchmark return over the leg's own window (raw net when
-    ``bench`` is None: helper tests only; the report always passes one).
-    ``miss`` names why a leg is unmeasured: ``unmeasured`` (row_lost,
-    unpriced, no weight), ``no_benchmark`` (no close on its window, or an
-    undatable window) or ``benchmark_pending`` (the close may not be stored
-    yet)."""
-    net, mtm = _leg_net(leg)
-    if net is None or _weight(leg) is None:
-        return None, False, "unmeasured"
-    if bench is None:
-        return net, mtm, None
-    d0, d1 = _leg_day(leg), _leg_end_day(leg)
-    if d0 is None or d1 is None:
-        return None, False, "no_benchmark"
-    r, why = bench.window_return(d0, d1)
-    if r is None:
-        return None, False, "benchmark_pending" if why == "pending" else "no_benchmark"
-    return net - r, mtm, None
-
-
 def entry_day_legs(legs: pd.DataFrame, study: RuleStudy) -> Dict[str, Dict[date, List[Mapping[str, Any]]]]:
     """``{arm: {ET entry day: [leg, ...]}}`` for the study's legs."""
     out: Dict[str, Dict[date, List[Mapping[str, Any]]]] = {a: {} for a in study.arm_ids}
@@ -579,47 +540,338 @@ def entry_day_legs(legs: pd.DataFrame, study: RuleStudy) -> Dict[str, Dict[date,
     return out
 
 
-def _day_return(
-    legs_on_day: Iterable[Mapping[str, Any]], bench: Optional[BenchmarkCloses] = None
-) -> Tuple[float, int, int, int]:
-    """``(sum weight x excess, legs counted, legs unmeasured, marked to market)``."""
-    total, counted, unmeasured, marked = 0.0, 0, 0, 0
-    for leg in legs_on_day:
-        val, mtm, _miss = _leg_measure(leg, bench)
-        if val is None:
-            unmeasured += 1
+class StoredCloses:
+    """One symbol's stored daily closes keyed by ET session (``clean_closes``:
+    non-finite / non-positive closes are not bars), COMPLETED sessions only:
+    a bar dated ``today`` or later is ignored, since today's stored bar may be a
+    partial intraday bar.
+
+    :meth:`missing_kind` says whether a missing close is final (``"gap"``) or
+    may still be stored (``"pending"``): only a session after the last stored
+    bar while that bar is at most ``CLOSE_PENDING_GRACE_SESSIONS`` completed
+    sessions old is pending, so a symbol whose bars stopped never pends forever."""
+
+    def __init__(self, closes: Optional[pd.Series], today: date) -> None:
+        from execution.entry_decision_stats import clean_closes
+
+        s = clean_closes(closes)
+        self.today = today
+        self.closes: Dict[date, float] = {}
+        for ts, v in s.items():
+            d = pd.Timestamp(ts).date()
+            if d < today:
+                self.closes[d] = float(v)
+        self.dates: List[date] = sorted(self.closes)
+        self.last: Optional[date] = self.dates[-1] if self.dates else None
+        self._fresh: Optional[bool] = None
+
+    @property
+    def available(self) -> bool:
+        return bool(self.closes)
+
+    def get(self, d: Optional[date]) -> Optional[float]:
+        return None if d is None else self.closes.get(d)
+
+    def missing_kind(self, d: Optional[date]) -> str:
+        if d is None or self.last is None or d <= self.last:
+            return "gap"
+        if self._fresh is None:
+            self._fresh = len(session_days(self.last + timedelta(days=1), self.today)) <= CLOSE_PENDING_GRACE_SESSIONS
+        return "pending" if self._fresh else "gap"
+
+
+def estimate_beta(sym: StoredCloses, spy: StoredCloses, entry_day: date) -> Optional[Tuple[float, float]]:
+    """``(OLS beta, its sampling variance)`` of a leg's symbol vs SPY from
+    stored closes strictly before ``entry_day``: returns between the last
+    ``BETA_LOOKBACK_SESSIONS + 1`` dates both have a close on, at least
+    ``BETA_MIN_SESSIONS`` returns. None when there is too little history or
+    SPY's returns have no spread (the caller then uses 1 and counts it)."""
+    i = bisect.bisect_left(sym.dates, entry_day)
+    cand = sym.dates[max(0, i - 3 * (BETA_LOOKBACK_SESSIONS + 1)):i]
+    common = [d for d in cand if d in spy.closes][-(BETA_LOOKBACK_SESSIONS + 1):]
+    n = len(common) - 1
+    if n < BETA_MIN_SESSIONS:
+        return None
+    a = np.asarray([sym.closes[d] for d in common], dtype=float)
+    b = np.asarray([spy.closes[d] for d in common], dtype=float)
+    ra, rb = a[1:] / a[:-1] - 1.0, b[1:] / b[:-1] - 1.0
+    if float(np.std(rb)) < _DEGENERATE_STD:
+        return None
+    var_b = float(np.var(rb))
+    beta = float(np.mean((ra - ra.mean()) * (rb - rb.mean())) / var_b)
+    resid = (ra - ra.mean()) - beta * (rb - rb.mean())
+    se2 = float(np.sum(resid ** 2) / (n - 2)) / (n * var_b)
+    if not (math.isfinite(beta) and math.isfinite(se2)):
+        return None
+    return beta, se2
+
+
+def vasicek_betas(raw: Mapping[Any, Optional[Tuple[float, float]]]) -> Dict[Any, Optional[float]]:
+    """Vasicek shrinkage of each raw ``(beta, sampling variance)`` toward the
+    cross-sectional mean of the given betas, with the cross-sectional variance
+    of the true betas estimated by moments (``var(b) - mean(se2)``, floored at
+    0). With fewer than ``BETA_VASICEK_MIN_LEGS`` betas the raw betas are kept.
+    None stays None (no beta: the caller uses 1)."""
+    have = {k: v for k, v in raw.items() if v is not None}
+    if len(have) < BETA_VASICEK_MIN_LEGS:
+        return {k: (None if v is None else float(v[0])) for k, v in raw.items()}
+    bs = np.asarray([v[0] for v in have.values()], dtype=float)
+    se2 = np.asarray([v[1] for v in have.values()], dtype=float)
+    prior_mean = float(bs.mean())
+    tau2 = max(0.0, float(bs.var(ddof=1)) - float(se2.mean()))
+    out: Dict[Any, Optional[float]] = {}
+    for k, v in raw.items():
+        if v is None:
+            out[k] = None
             continue
-        total += float(_weight(leg)) * val
-        counted += 1
-        marked += int(mtm)
-    return total, counted, unmeasured, marked
+        b, s2 = float(v[0]), float(v[1])
+        den = tau2 + s2
+        out[k] = prior_mean if den < _DEGENERATE_STD else (tau2 * b + s2 * prior_mean) / den
+    return out
 
 
-def _paired_day_returns(
-    x_legs: Iterable[Mapping[str, Any]], a_legs: Iterable[Mapping[str, Any]],
-    bench: Optional[BenchmarkCloses] = None,
-) -> Tuple[float, float, int, int, int]:
-    """``(R_x, R_a, x legs counted, x marked to market, symbols dropped)`` for
-    one session. A symbol with an unmeasurable leg (row_lost, unpriced, no
-    weight, no benchmark close) on EITHER side is dropped from BOTH sums, so
-    an unmeasured leg is never silently a 0 against a measured partner."""
-    def _by_sym(legs):
-        out: Dict[str, List[Mapping[str, Any]]] = {}
-        for leg in legs:
-            out.setdefault(str(leg.get("symbol")).upper(), []).append(leg)
+def _leg_book(
+    leg: Mapping[str, Any], sym: StoredCloses, spy: StoredCloses, beta: float,
+    cal: List[date], pos: Mapping[date, int], last_day: date,
+) -> Dict[str, Any]:
+    """One leg's daily contributions ``weight x (r_t - beta x s_t)`` over the
+    sessions it is open, through ``last_day`` (the last completed session).
+
+    ``values`` maps session -> contribution; ``span`` lists the sessions the
+    leg is open in the book; ``dropped`` holds sessions whose leg close is
+    missing (the symbol's leg-days are dropped from both books of a pair);
+    ``spy_dropped`` sessions without a SPY return (dropped for every leg);
+    ``pending`` is True when a missing close may still be stored;
+    ``unmeasured`` names why the whole leg is out (row_lost, unpriced, ...);
+    ``mtm`` is True for a leg marked at ``last_day``'s close (open, or exits
+    today)."""
+    out: Dict[str, Any] = {"values": {}, "span": [], "dropped": set(), "spy_dropped": set(),
+                           "pending": False, "unmeasured": None, "mtm": False}
+    w, p0, e = _weight(leg), _finite(leg.get("source_entry_price")), _leg_day(leg)
+    status = leg.get("status")
+    if status not in ("open", "closed"):
+        out["unmeasured"] = str(status or "unknown status")
+        return out
+    if w is None or p0 is None or p0 <= 0:
+        out["unmeasured"] = "no weight or entry price"
+        return out
+    if e is None or e not in pos or e > last_day:
+        out["unmeasured"] = "entry session not in the calendar"
+        return out
+    closed_real = False
+    end, end_px, cost = last_day, None, None
+    if status == "closed":
+        x, px, net = _et_date(leg.get("exit_ts")), _finite(leg.get("exit_price")), _finite(leg.get("net_ret"))
+        if x is None or px is None or px <= 0 or net is None:
+            out["unmeasured"] = "closed without exit date, price or net return"
+            return out
+        if x <= last_day:
+            if x not in pos or x < e:
+                out["unmeasured"] = "exit session not in the calendar"
+                return out
+            closed_real, end, end_px, cost = True, x, px, net - (px / p0 - 1.0)
+    if not closed_real:
+        out["mtm"] = True
+        mark = sym.get(last_day)
+        if mark is not None:
+            _g, net = leg_returns(p0, mark, qty=leg.get("qty"), market_cap=leg.get("market_cap"))
+            if net is not None and math.isfinite(float(net)):
+                cost = float(net) - (mark / p0 - 1.0)
+    for i in range(pos[e], pos[end] + 1):
+        t = cal[i]
+        prev = cal[i - 1] if i > 0 else None
+        out["span"].append(t)
+        start_px = p0 if t == e else sym.get(prev)
+        stop_px = end_px if (t == end and closed_real) else sym.get(t)
+        s0, s1 = spy.get(prev), spy.get(t)
+        kinds = []
+        if s0 is None:
+            kinds.append(("spy", spy.missing_kind(prev)))
+        if s1 is None:
+            kinds.append(("spy", spy.missing_kind(t)))
+        if start_px is None:
+            kinds.append(("sym", sym.missing_kind(prev)))
+        if stop_px is None:
+            kinds.append(("sym", sym.missing_kind(t)))
+        if any(k == "pending" for _src, k in kinds):
+            out["pending"] = True
+        if any(src == "spy" for src, _k in kinds):
+            out["spy_dropped"].add(t)
+            continue
+        if kinds:
+            out["dropped"].add(t)
+            continue
+        v = w * ((stop_px / start_px - 1.0) - beta * (s1 / s0 - 1.0))
+        if t == end and cost is not None:
+            v += w * cost
+        out["values"][t] = v
+    return out
+
+
+def _book_records(
+    by_arm_day: Mapping[str, Mapping[date, List[Mapping[str, Any]]]], study: RuleStudy,
+    read_days: List[date], leg_closes: Mapping[str, Any], spy: StoredCloses, today: date,
+) -> Dict[str, Any]:
+    """Per arm, one record per leg entered on ``read_days``: its key
+    (symbol, entry session), weight key, beta (and whether it fell back to 1)
+    and :func:`_leg_book`. Also the book calendar (``cal_days``: the first
+    read session through the last completed session before today)."""
+    read_set = set(read_days)
+    first = read_days[0] if read_days else None
+    cal = session_days(first - timedelta(days=14), today) if first else []
+    pos = {d: i for i, d in enumerate(cal)}
+    last_day = cal[-1] if cal else None
+    stored: Dict[str, StoredCloses] = {}
+    unit_books: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    recs: Dict[str, List[Dict[str, Any]]] = {arm: [] for arm in study.arm_ids}
+    todo: List[Tuple[str, Mapping[str, Any], str, date]] = []
+    raw: Dict[Tuple[str, date], Optional[Tuple[float, float]]] = {}
+    for arm in study.arm_ids:
+        for d, legs_on_day in sorted(by_arm_day.get(arm, {}).items()):
+            if d not in read_set:
+                continue
+            for leg in legs_on_day:
+                sym_name = str(leg.get("symbol")).upper()
+                if sym_name not in stored:
+                    got = leg_closes.get(sym_name)
+                    stored[sym_name] = got if isinstance(got, StoredCloses) else StoredCloses(got, today)
+                if (sym_name, d) not in raw:
+                    raw[(sym_name, d)] = estimate_beta(stored[sym_name], spy, d)
+                todo.append((arm, leg, sym_name, d))
+    betas = vasicek_betas(raw)
+    for arm, leg, sym_name, d in todo:
+        sym = stored[sym_name]
+        key = (sym_name, d)
+        beta = betas[key]
+        w = _weight(leg)
+        if last_day is None:
+            book = {"values": {}, "span": [], "dropped": set(), "spy_dropped": set(),
+                    "pending": False, "unmeasured": "no completed session", "mtm": False}
+        elif w is None:
+            book = _leg_book(leg, sym, spy, 1.0 if beta is None else beta, cal, pos, last_day)
+        else:
+            # The arms mostly hold the same legs at different weights, and a
+            # leg's contributions are linear in its weight: build the
+            # unit-weight book once per leg and scale it.
+            ukey = (key, leg.get("status"), str(leg.get("exit_ts")), _finite(leg.get("exit_price")),
+                    _finite(leg.get("net_ret")), _finite(leg.get("source_entry_price")),
+                    _finite(leg.get("qty")), _finite(leg.get("market_cap")))
+            if ukey not in unit_books:
+                unit_books[ukey] = _leg_book(dict(leg, weight=1.0), sym, spy,
+                                             1.0 if beta is None else beta, cal, pos, last_day)
+            ub = unit_books[ukey]
+            book = dict(ub, values={t: w * v for t, v in ub["values"].items()})
+        recs[arm].append({
+            "key": key, "sym": sym_name,
+            "wkey": None if w is None else round(w, _WEIGHT_KEY_DECIMALS),
+            "beta": beta, "beta_fallback": beta is None, "book": book,
+        })
+    cal_days = [d for d in cal if first is not None and d >= first]
+    return {"recs": recs, "cal_days": cal_days}
+
+
+def _paired_book(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]],
+                 cal_days: List[date]) -> Dict[str, Any]:
+    """D(t) = book_X(t) - book_A(t) with pairwise drops: a leg unmeasured on
+    either side drops its (symbol, entry session) from both books; a missing
+    leg close drops that symbol's leg-days on that session from both books; a
+    session without a SPY return is dropped from every leg. Also the
+    lost-evidence counts over the DIVERGENT legs (arm-only legs, or legs whose
+    weight differs from the control's) of each side."""
+    both = recs_x + recs_a
+    lost_keys = {r["key"] for r in both if r["book"]["unmeasured"]}
+    lost_days = {(r["sym"], t) for r in both for t in r["book"]["dropped"]}
+    spy_days = {t for r in both for t in r["book"]["spy_dropped"]}
+
+    def _book(recs):
+        out = dict.fromkeys(cal_days, 0.0)
+        for r in recs:
+            if r["key"] in lost_keys:
+                continue
+            for t, v in r["book"]["values"].items():
+                if (r["sym"], t) not in lost_days and t in out:
+                    out[t] += v
         return out
 
-    xs, as_ = _by_sym(x_legs), _by_sym(a_legs)
+    bx, ba = _book(recs_x), _book(recs_a)
 
-    def _bad(legs):
-        return any(_leg_measure(l, bench)[0] is None for l in legs)
+    def _affected(r):
+        return (r["key"] in lost_keys
+                or any((r["sym"], t) in lost_days or t in spy_days for t in r["book"]["span"]))
 
-    drop = {sym for sym in set(xs) | set(as_) if _bad(xs.get(sym, ())) or _bad(as_.get(sym, ()))}
-    keep_x = [l for sym, ls in xs.items() if sym not in drop for l in ls]
-    keep_a = [l for sym, ls in as_.items() if sym not in drop for l in ls]
-    rx, cx, _ux, mx = _day_return(keep_x, bench)
-    ra, _ca, _ua, _ma = _day_return(keep_a, bench)
-    return rx, ra, cx, mx, len(drop)
+    def _dropped_leg_days(recs):
+        return sum(1 for r in recs if r["key"] not in lost_keys for t in r["book"]["span"]
+                   if (r["sym"], t) in lost_days or t in spy_days)
+
+    set_x = {(r["key"], r["wkey"]) for r in recs_x}
+    set_a = {(r["key"], r["wkey"]) for r in recs_a}
+    div_x = [r for r in recs_x if (r["key"], r["wkey"]) not in set_a]
+    div_a = [r for r in recs_a if (r["key"], r["wkey"]) not in set_x]
+
+    def _share(recs):
+        return (sum(1 for r in recs if _affected(r)) / len(recs)) if recs else None
+
+    return {
+        "d": [bx[t] - ba[t] for t in cal_days],
+        "legs": sum(1 for r in recs_x if r["key"] not in lost_keys),
+        "legs_unmeasured": sum(1 for r in recs_x if r["book"]["unmeasured"]),
+        "leg_days_dropped": _dropped_leg_days(recs_x) + _dropped_leg_days(recs_a),
+        "beta_fallback": sum(1 for r in recs_x if r["beta_fallback"]),
+        "marked_to_market": sum(1 for r in recs_x if r["book"]["mtm"] and r["key"] not in lost_keys),
+        "divergent_legs": len(div_x) + len(div_a),
+        "lost_share_arm": _share(div_x),
+        "lost_share_control": _share(div_a),
+    }
+
+
+def _own_book(recs: List[Dict[str, Any]], cal_days: List[date]) -> List[float]:
+    """An arm's own book (its own drops only): the drawdown rule's R_A."""
+    lost_keys = {r["key"] for r in recs if r["book"]["unmeasured"]}
+    lost_days = {(r["sym"], t) for r in recs for t in r["book"]["dropped"]}
+    out = dict.fromkeys(cal_days, 0.0)
+    for r in recs:
+        if r["key"] in lost_keys:
+            continue
+        for t, v in r["book"]["values"].items():
+            if (r["sym"], t) not in lost_days and t in out:
+                out[t] += v
+    return [out[t] for t in cal_days]
+
+
+def _sizing_only_floor(study: RuleStudy, arm: str) -> Optional[float]:
+    """The arm's regime size floor when it differs from the control ONLY in
+    that floor (a scalar multiple of the control, like D and E), else None."""
+    a, x = study.entry_profiles[study.control_arm], study.entry_profiles[arm]
+    same = all(getattr(a, f) == getattr(x, f) for f in (
+        "max_new_entries_per_day", "max_positions_per_sector", "max_runup_20d", "regime_veto"))
+    return float(x.regime_size_floor) if same and x.regime_size_floor != a.regime_size_floor else None
+
+
+def recommend_arm(study: RuleStudy, results: Mapping[str, Mapping[str, Any]]) -> Tuple[Optional[str], Optional[str]]:
+    """``(recommended arm, note)`` among the ADOPT arms: the smallest
+    Holm-adjusted p, then the smaller |mean D| (closer to the control), then
+    the arm letter. A sizing-only arm (see :func:`_sizing_only_floor`) may be
+    recommended only if every sizing-only arm between it and the control (a
+    floor nearer the control's, same direction) is also ADOPT: E needs D."""
+    ctl_floor = float(study.entry_profiles[study.control_arm].regime_size_floor)
+    adopt = [a for a, r in results.items() if r.get("verdict") == VERDICT_ADOPT]
+    notes = []
+    eligible = []
+    for arm in adopt:
+        f = _sizing_only_floor(study, arm)
+        if f is not None:
+            nearer = [b for b in results if b != arm and (fb := _sizing_only_floor(study, b)) is not None
+                      and (fb - ctl_floor) * (f - ctl_floor) > 0 and abs(fb - ctl_floor) < abs(f - ctl_floor)]
+            missing = [b for b in nearer if results[b].get("verdict") != VERDICT_ADOPT]
+            if missing:
+                notes.append(f"arm {arm} not recommended: arm(s) {', '.join(sorted(missing))} with a regime "
+                             "floor nearer the control are not ADOPT")
+                continue
+        eligible.append(arm)
+    if not eligible:
+        return None, ("; ".join(notes) or None)
+    best = min(eligible, key=lambda a: (float(results[a]["p_holm"]), abs(float(results[a]["mean_d"])), a))
+    return best, ("; ".join(notes) or None)
 
 
 def _day_set(legs_on_day: Iterable[Mapping[str, Any]]) -> frozenset:
@@ -726,6 +978,7 @@ def _build_entry_report(
     observed_error: Optional[str] = None,
     benchmark: Optional[pd.Series] = None,
     *,
+    leg_closes: Optional[Mapping[str, Any]] = None,
     compute_results: bool = True,
     weeks_elapsed_fn: Callable[[RuleStudy, date], float] = weeks_elapsed,
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
@@ -751,6 +1004,8 @@ def _build_entry_report(
         "differences": {arm: profile_difference(study, arm) for arm in study.treatment_arms},
         "entries": None,
         "sessions": None,
+        "read_sessions": None,
+        "read_window": None,
         "sessions_unavailable": None,
         "unobserved_sessions": None,
         "legs_outside_observed_sessions": None,
@@ -780,18 +1035,26 @@ def _build_entry_report(
         return rep
 
     days = _parse_observed(observed_sessions, study, today)
+    # Fixed n: the read uses the FIRST planned_days observed sessions only (all
+    # of them at the hard stop when there are fewer), so later sessions can
+    # never enter or move it.
+    planned = int(study.planned_days or 0)
+    read_days = days[:planned] if planned and len(days) >= planned else days
     day_set = set(days)
     unobserved = [d for d in session_days(study.start_date, today) if d not in day_set]
     outside = sum(len(v) for arm_days in by_arm_day.values() for d, v in arm_days.items()
                   if study.start_date <= d < today and d not in day_set)
-    div_days, div_weeks = _divergence(by_arm_day, study, days)
-    days_reached = len(days) >= int(study.planned_days or 0)
+    div_days, div_weeks = _divergence(by_arm_day, study, read_days)
+    days_reached = bool(planned) and len(days) >= planned
     read_point = days_reached or hard_stop
-    agreement = entry_agreement(by_arm_day, study, decisions, days)
+    agreement = entry_agreement(by_arm_day, study, decisions, read_days)
+    read_set = set(read_days)
     rep.update(
         entries=len({(str(leg.get("symbol")).upper(), d) for d, v in by_arm_day[ctl].items() for leg in v
-                     if d in day_set}),
+                     if d in read_set}),
         sessions=len(days),
+        read_sessions=len(read_days),
+        read_window=([read_days[0].isoformat(), read_days[-1].isoformat()] if read_days else None),
         unobserved_sessions=len(unobserved),
         legs_outside_observed_sessions=outside,
         divergent_days_per_arm=div_days,
@@ -809,86 +1072,80 @@ def _build_entry_report(
         rep["results_computed"] = False  # the API path: read point only, no D, no verdict
         return rep
 
-    bench = BenchmarkCloses(benchmark)
-    read_legs = [leg for d in days for arm in study.arm_ids for leg in by_arm_day[arm].get(d, ())]
-    if read_legs and not bench.available:
+    spy = benchmark if isinstance(benchmark, StoredCloses) else StoredCloses(benchmark, today)
+    has_legs = any(by_arm_day[arm].get(d) for arm in study.arm_ids for d in read_days)
+    if has_legs and not spy.available:
         rep["benchmark_unavailable"] = f"no stored {study.benchmark_symbol} closes: legs cannot be market-adjusted"
         return rep
-    misses = {"unmeasured": 0, "no_benchmark": 0, "benchmark_pending": 0}
-    for leg in read_legs:
-        miss = _leg_measure(leg, bench)[2]
-        if miss is not None:
-            misses[miss] += 1
-    rep["benchmark_misses"] = misses
-    if misses["benchmark_pending"]:
+    if has_legs and leg_closes is None:
+        rep["benchmark_unavailable"] = "leg symbols' stored closes unavailable: the daily book cannot be built"
+        return rep
+    books = _book_records(by_arm_day, study, read_days, leg_closes or {}, spy, today)
+    recs, cal_days = books["recs"], books["cal_days"]
+    pending = sum(1 for arm in study.arm_ids for r in recs[arm] if r["book"]["pending"])
+    rep["book"] = {
+        "calendar_sessions": len(cal_days),
+        "calendar_window": ([cal_days[0].isoformat(), cal_days[-1].isoformat()] if cal_days else None),
+        "legs": {arm: len(recs[arm]) for arm in study.arm_ids},
+        "beta_fallback": {arm: sum(1 for r in recs[arm] if r["beta_fallback"]) for arm in study.arm_ids},
+        "legs_unmeasured": {arm: sum(1 for r in recs[arm] if r["book"]["unmeasured"]) for arm in study.arm_ids},
+        "legs_pending": pending,
+    }
+    if pending:
         rep["benchmark_unavailable"] = (
-            f"{misses['benchmark_pending']} legs need a {study.benchmark_symbol} close after its last "
-            f"stored bar ({bench.last}); not stored yet")
+            f"{pending} legs need a close that is not stored yet (after the symbol's or "
+            f"{study.benchmark_symbol}'s last stored bar)")
         return rep
 
-    def _series(arm: str) -> List[float]:
-        return [_day_return(by_arm_day[arm].get(d, ()), bench)[0] for d in days]
-
-    def _paired(arm: str) -> Tuple[List[float], Dict[str, int]]:
-        dl: List[float] = []
-        cnt = {"legs": 0, "unmeasured": 0, "marked_to_market": 0, "symbols_dropped": 0}
-        for d in days:
-            xl, al = by_arm_day[arm].get(d, ()), by_arm_day[ctl].get(d, ())
-            rx, ra, c, m, dropped = _paired_day_returns(xl, al, bench)
-            dl.append(rx - ra)
-            cnt["legs"] += c
-            cnt["marked_to_market"] += m
-            cnt["symbols_dropped"] += dropped
-            cnt["unmeasured"] += _day_return(xl, bench)[2]
-        return dl, cnt
-
-    wk = [_week_key(d) for d in days]
-    r_a = _series(ctl)
+    wk = [_week_key(d) for d in cal_days]
+    r_a = _own_book(recs[ctl], cal_days)
     week_sums_a = pd.Series(r_a, dtype=float).groupby(pd.Series(wk, dtype=object)).sum()
     loss_a = max(0.0, -float(week_sums_a.min())) if len(week_sums_a) else None
     infs: Dict[str, Dict[str, Any]] = {}
-    counts: Dict[str, Dict[str, int]] = {}
+    counts: Dict[str, Dict[str, Any]] = {}
     for arm in study.treatment_arms:
-        dlist, counts[arm] = _paired(arm)
+        counts[arm] = _paired_book(recs[arm], recs[ctl], cal_days)
         infs[arm] = dict(
-            entry_sign_flip_test(dlist, wk, alpha=study.one_sided_alpha,
+            entry_sign_flip_test(counts[arm]["d"], wk, alpha=study.one_sided_alpha,
                                  draws=study.bootstrap_draws, seed=study.bootstrap_seed,
                                  lower_bound_fn=lower_bound_fn),
-            d=dlist,
+            d=counts[arm]["d"],
         )
     pvals = {arm: infs[arm].get("p_value") for arm in study.treatment_arms}
     p_holm = holm_adjust(pvals)
     thresholds = holm_thresholds(pvals, study.one_sided_alpha)
     rate = agreement.get("rate")
-    max_rl = float(study.max_row_lost_share) if study.max_row_lost_share is not None else None
+    max_lost = float(study.max_row_lost_share) if study.max_row_lost_share is not None else None
     min_weeks = int(study.min_divergent_weeks or 0)
     results: Dict[str, Any] = {}
-    adopt: List[Tuple[float, float, str]] = []
     for arm in study.treatment_arms:
         inf = infs[arm]
+        cnt = counts[arm]
         week_d = pd.Series(inf["d"], dtype=float).groupby(pd.Series(wk, dtype=object)).sum()
         worst_d = float(week_d.min()) if len(week_d) else None
         loss_d = None if worst_d is None else max(0.0, -worst_d)
-        # Drawdown rule: the arm's worst entry-cohort week of summed D may not
-        # exceed 1.5x arm A's own worst losing week of R_A. A control that never
-        # lost a week therefore allows no losing week of D.
+        # Drawdown rule: the arm's worst calendar week of summed D may not
+        # exceed 1.5x arm A's own worst losing calendar week of its book. A
+        # control that never lost a week therefore allows no losing week of D.
         dd_ok = (None if (loss_d is None or loss_a is None)
                  else bool(loss_d <= DRAWDOWN_MULTIPLE * loss_a + _DEGENERATE_STD))
         holm = p_holm[arm]
         thr = thresholds[arm]
         reject = bool(holm is not None and holm <= study.one_sided_alpha)
-        cnt = counts[arm]
-        shares = [s for s in (row_lost_share.get(arm), row_lost_share.get(ctl)) if s is not None]
-        row_lost_bad = bool(max_rl is not None and shares and max(shares) > max_rl)
+        shares = [s for s in (cnt["lost_share_arm"], cnt["lost_share_control"]) if s is not None]
+        lost_share = max(shares) if shares else None
+        lost_bad = bool(max_lost is not None and lost_share is not None and lost_share > max_lost)
         res: Dict[str, Any] = {
             "difference": rep["differences"][arm],
             "days": inf["n"],
             "legs": cnt["legs"],
-            "legs_unmeasured": cnt["unmeasured"],
-            "symbols_dropped": cnt["symbols_dropped"],
+            "legs_unmeasured": cnt["legs_unmeasured"],
+            "leg_days_dropped": cnt["leg_days_dropped"],
+            "beta_fallback": cnt["beta_fallback"],
             "marked_to_market": cnt["marked_to_market"],
             "divergent_days": div_days[arm],
             "divergent_weeks": div_weeks[arm],
+            "divergent_legs": cnt["divergent_legs"],
             "mean_d": inf["mean"],
             "p_value": inf["p_value"],
             "p_method": inf["p_method"],
@@ -905,8 +1162,10 @@ def _build_entry_report(
             "worst_week_d": worst_d,
             "worst_week_control_r": (None if loss_a is None else float(week_sums_a.min())),
             "drawdown_ok": dd_ok,
-            "row_lost_share": row_lost_share.get(arm),
-            "row_lost_blocks_adopt": row_lost_bad,
+            "lost_evidence_share_arm": cnt["lost_share_arm"],
+            "lost_evidence_share_control": cnt["lost_share_control"],
+            "lost_evidence_share": lost_share,
+            "lost_evidence_blocks_adopt": lost_bad,
             "row_lost_warning": bool((row_lost_share.get(arm) or 0.0) > ROW_LOST_WARN_SHARE
                                      or (row_lost_share.get(ctl) or 0.0) > ROW_LOST_WARN_SHARE),
         }
@@ -933,14 +1192,14 @@ def _build_entry_report(
             res["verdict_reason"] = (
                 f"smallest attainable p {inf['min_p']:.4g} ({inf['nonzero_clusters']} non-zero week "
                 f"clusters) > its Holm threshold {thr:.4g}: cannot be rejected, not measured")
-        elif reject and dd_ok and not row_lost_bad:
+        elif reject and dd_ok and not lost_bad:
             res["verdict"] = VERDICT_ADOPT
             res["verdict_reason"] = "Holm-adjusted p rejects and worst week within the drawdown limit"
-            adopt.append((float(holm), -float(inf["mean"]), arm))
-        elif reject and dd_ok and row_lost_bad:
+        elif reject and dd_ok and lost_bad:
             res["verdict"] = VERDICT_KEEP
-            res["verdict_reason"] = (f"Holm rejects but the row_lost share of legs (arm or control) is "
-                                     f"above {max_rl:.0%}")
+            res["verdict_reason"] = (f"Holm rejects but {lost_share:.0%} of the divergent legs (arm or "
+                                     f"control) lost evidence (row_lost, unmeasured or dropped leg-days), "
+                                     f"above {max_lost:.0%}")
         elif reject:
             res["verdict"] = VERDICT_KEEP
             res["verdict_reason"] = (
@@ -952,10 +1211,7 @@ def _build_entry_report(
             res["verdict_reason"] = "decision rule not met; keep the control value"
         results[arm] = res
     rep["results"] = results
-    if adopt:
-        # Registered tie-break: the smallest Holm-adjusted p, then the larger
-        # mean D (then the arm letter, for determinism). Never the display bound.
-        rep["recommended_arm"] = min(adopt)[2]
+    rep["recommended_arm"], rep["recommendation_note"] = recommend_arm(study, results)
     return rep
 
 
@@ -969,6 +1225,7 @@ def build_report(
     observed_sessions: Optional[Iterable[Any]] = None,
     observed_error: Optional[str] = None,
     benchmark: Optional[pd.Series] = None,
+    leg_closes: Optional[Mapping[str, Any]] = None,
     compute_results: bool = True,
     weeks_elapsed_fn: Optional[Callable[[RuleStudy, date], float]] = None,
     lower_bound_fn: Optional[Callable[..., Dict[str, Any]]] = None,
@@ -976,8 +1233,10 @@ def build_report(
     """Progress, and at the read point the verdicts. Only entry studies read
     ``decisions`` (the ``entry_decisions`` frame; None = unreadable),
     ``observed_sessions`` (ET session strings the study ran unpaused; None =
-    unavailable, ``observed_error`` says why) and ``benchmark`` (the
-    benchmark's stored daily closes).
+    unavailable, ``observed_error`` says why), ``benchmark`` (the
+    benchmark's stored daily closes) and ``leg_closes`` (``{symbol: stored
+    daily closes}`` of the legs' symbols, a Series or a :class:`StoredCloses`,
+    for the calendar-time book; None = unavailable, the read pends).
 
     With ``compute_results`` False (the API path) the read point is still
     computed but ``results`` and ``recommended_arm`` stay None and no
@@ -989,7 +1248,8 @@ def build_report(
     lower_bound_fn = lower_bound_fn or sign_flip_lower_bound
     if study.kind == KIND_ENTRY:
         return _build_entry_report(study, legs, decisions, today, observed_sessions,
-                                   observed_error, benchmark, compute_results=compute_results,
+                                   observed_error, benchmark, leg_closes=leg_closes,
+                                   compute_results=compute_results,
                                    weeks_elapsed_fn=weeks_elapsed_fn, lower_bound_fn=lower_bound_fn)
     entries = entry_table(legs, study)
     cohort = entries[: study.planned_entries]
@@ -1121,14 +1381,34 @@ def _load_entry_decisions(since: date) -> Tuple[Optional[pd.DataFrame], Optional
         return df, None
     except Exception as exc:  # noqa: BLE001 -- reported; never frozen as an empty read
         msg = str(exc).lower()
-        if "unable to open database file" in msg or "no such table" in msg:
+        if "no such table" in msg or ("unable to open database file" in msg and _entry_decision_db_absent()):
             # The decision log was never created: truthfully empty, not a failed
-            # read. The entry study then has < min_agreement_entries live entries, so
-            # its agreement is unavailable and nothing is frozen either way.
+            # read. Only a confirmed-absent DB file or a missing table counts:
+            # "unable to open database file" alone is also raised for transient
+            # faults (permissions, too many open files, a missing directory), and
+            # an empty frame then could freeze an all-NOT_MEASURED read at the
+            # hard stop.
             from data.entry_decision_store import FRAME_COLUMNS
 
             return pd.DataFrame(columns=FRAME_COLUMNS), None
         return None, f"live entry decisions unreadable: {type(exc).__name__}: {exc}"
+
+
+def _entry_decision_db_absent() -> bool:
+    """True only when the entry-decision log's DB is a SQLite file that does
+    not exist (resolved the way ``EntryDecisionStore`` resolves it). Any other
+    case, including an unresolvable URL or a non-file backend, is False."""
+    try:
+        from sqlalchemy.engine import make_url
+
+        from data import entry_decision_store as eds
+
+        url = make_url(eds.resolve_database_url())
+        if url.get_backend_name() != "sqlite" or not url.database or url.database == ":memory:":
+            return False
+        return not Path(url.database).expanduser().exists()
+    except Exception:  # noqa: BLE001 -- unknown: not confirmed absent
+        return False
 
 
 def _load_observed_sessions(store: Any, study: RuleStudy) -> Tuple[Optional[set], Optional[str], bool]:
@@ -1151,6 +1431,36 @@ def _load_observed_sessions(store: Any, study: RuleStudy) -> Tuple[Optional[set]
     return {str(x)[:10] for x in got}, None, False
 
 
+def _bars_lookback(since: date, today: date) -> int:
+    """Calendar days of stored bars to read: the study window plus the beta window."""
+    return max(30, (today - since).days + _BARS_PRE_START_DAYS)
+
+
+def _load_leg_closes(symbols: Iterable[str], since: date, today: date) -> Optional[Dict[str, Optional[pd.Series]]]:
+    """``{symbol: stored daily closes}`` of the legs' symbols from
+    ``HistoricalStore(readonly=True).read_stored_bars`` (stored bars only: no
+    fetch, no network). One symbol's failure leaves it None (its closes are then
+    missing, counted, never fabricated); None overall when the store cannot be
+    opened (the entry read then pends)."""
+    try:
+        from data.historical_store import HistoricalStore
+        from execution.entry_decision_read import close_series
+
+        store = HistoricalStore(readonly=True)
+    except Exception as exc:  # noqa: BLE001 -- leg closes unavailable: the read pends
+        logger.warning("rule study: stored bars unreadable: %s", exc)
+        return None
+    lookback = _bars_lookback(since, today)
+    out: Dict[str, Optional[pd.Series]] = {}
+    for sym in sorted({str(x).upper() for x in symbols}):
+        try:
+            out[sym] = close_series(store.read_stored_bars(sym, lookback))
+        except Exception as exc:  # noqa: BLE001 -- one symbol never aborts the read
+            logger.warning("rule study: stored closes for %s unreadable: %s", sym, exc)
+            out[sym] = None
+    return out
+
+
 def _load_benchmark_closes(symbol: Optional[str], since: date, today: date) -> Optional[pd.Series]:
     """The benchmark's STORED daily closes (``HistoricalStore.read_stored_bars``,
     the same read and ``close_series`` helper as
@@ -1164,8 +1474,7 @@ def _load_benchmark_closes(symbol: Optional[str], since: date, today: date) -> O
         # The API-importable copy (no bootstrap), identical to the fill script's.
         from execution.entry_decision_read import close_series
 
-        lookback = max(30, (today - since).days + 30)
-        closes = close_series(HistoricalStore(readonly=True).read_stored_bars(symbol, lookback))
+        closes = close_series(HistoricalStore(readonly=True).read_stored_bars(symbol, _bars_lookback(since, today)))
         return closes if closes is not None and len(closes) else None
     except Exception:  # noqa: BLE001 -- benchmark unavailable: the read pends
         return None
@@ -1239,8 +1548,12 @@ def freeze_or_load_read(
     if not rep.get("read_point"):
         return rep
     pending = read_pending_reason(rep)
+    entry = rep.get("kind") == KIND_ENTRY
     if pending is not None:
-        return dict(rep, read_pending=pending)
+        out = dict(rep, read_pending=pending)
+        if entry:  # an entry read shows no D, p or verdict until it is frozen
+            out["results"], out["recommended_arm"], out["recommendation_note"] = None, None, None
+        return out
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
@@ -1249,4 +1562,6 @@ def freeze_or_load_read(
         rep = dict(rep, frozen_read_path=str(path))
     except Exception as exc:  # noqa: BLE001 -- still print the read; say it was not frozen
         rep = dict(rep, frozen_read_error=f"could not write {path}: {exc}")
+        if entry:  # not frozen: the next run recomputes, so nothing is shown now
+            rep["results"], rep["recommended_arm"], rep["recommendation_note"] = None, None, None
     return rep

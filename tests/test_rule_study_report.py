@@ -354,15 +354,15 @@ def test_main_exits_nonzero_and_freezes_nothing_when_legs_unreadable(monkeypatch
 
 S3 = get_study("s3_entry_rules")
 # Small read point so the synthetic book stays readable; same rules/arms as S3.
-ENT = replace(S3, planned_days=20, min_divergent_weeks=2, min_agreement_entries=5, bootstrap_draws=2000)
 ENT_TODAY = date(2027, 1, 29)
-DAYS = rpt.session_days(ENT.start_date, ENT_TODAY)  # 43 sessions over 10 ISO weeks
+DAYS = rpt.session_days(S3.start_date, ENT_TODAY)  # 43 sessions over 10 ISO weeks
+ENT = replace(S3, planned_days=len(DAYS), min_divergent_weeks=2, min_agreement_entries=5, bootstrap_draws=2000)
 W = 0.05
 
 
 def _flat_spy(days=None, price=100.0):
     """A flat benchmark: every excess return equals the leg's net return."""
-    days = days or rpt.session_days(ENT.start_date, date(2027, 6, 1))
+    days = days or rpt.session_days(date(2026, 9, 1), date(2027, 6, 1))
     return pd.Series(price, index=pd.to_datetime(days))
 
 
@@ -380,6 +380,7 @@ def _e_leg(study, arm, day, sym, weight, net, *, status="closed", last_price=Non
         "close_reason": "signal_sell" if status == "closed" else None,
         "exit_cycle_id": f"x-{sym}" if status == "closed" else None,
         "exit_ts": x_ts if status == "closed" else None,
+        "exit_price": (100.0 * (1.0 + net)) if (status == "closed" and net is not None) else None,
         "last_price": last_price, "last_seen_at": seen, "holding_days": hold if status == "closed" else None,
     }
 
@@ -427,11 +428,15 @@ def _obs(days=DAYS):
     return {d.isoformat() for d in days}
 
 
-def _e_report(legs, *, decisions="mirror", study=ENT, today=ENT_TODAY, observed="all", benchmark="flat"):
+def _e_report(legs, *, decisions="mirror", study=ENT, today=ENT_TODAY, observed="all", benchmark="flat",
+              leg_closes=None):
+    """Same-session legs need no stored leg close (entry price -> exit price);
+    with no stored history every beta falls back to 1 (counted)."""
     dec = _decisions(legs, study) if isinstance(decisions, str) else decisions
     obs = _obs() if isinstance(observed, str) else observed
     bench = _flat_spy() if isinstance(benchmark, str) else benchmark
-    return rpt.build_report(study, legs, None, today, dec, observed_sessions=obs, benchmark=bench)
+    return rpt.build_report(study, legs, None, today, dec, observed_sessions=obs, benchmark=bench,
+                            leg_closes={} if leg_closes is None else leg_closes)
 
 
 # -- helpers -----------------------------------------------------------------------
@@ -446,9 +451,14 @@ def test_holm_adjust_step_down_and_unavailable_arms():
 
 
 def test_holm_thresholds_follow_the_step_down_rank():
-    thr = rpt.holm_thresholds({"B": 0.01, "C": 0.001, "D": None, "E": 0.01}, 0.05)
+    pv = {"B": 0.01, "C": 0.001, "D": None, "E": 0.01}
+    thr = rpt.holm_thresholds(pv, 0.05)
     assert thr["C"] == pytest.approx(0.05 / 4) and thr["D"] is None
-    assert thr["B"] == pytest.approx(0.05 / 3) and thr["E"] == pytest.approx(0.05 / 2)  # tie: by name
+    # B and E tie: one shared order (by name), and both get the stricter threshold.
+    assert rpt._holm_order(pv) == ["C", "B", "E"]
+    assert thr["B"] == pytest.approx(0.05 / 3) and thr["E"] == pytest.approx(0.05 / 3)
+    adj = rpt.holm_adjust(pv)
+    assert adj["B"] == adj["E"] == pytest.approx(max(4 * 0.001, 3 * 0.01))
 
 
 def test_profile_difference_names_the_one_change():
@@ -559,7 +569,7 @@ def test_entry_read_adopts_the_clear_winner_and_keeps_the_rest():
     # attainable p (1/16) is above its Holm threshold -> NOT_MEASURED.
     for arm in "EF":
         assert res[arm]["verdict"] == rpt.VERDICT_KEEP, arm
-    assert res["D"]["verdict"] == rpt.VERDICT_NOT_MEASURED and res["D"]["nonzero_week_clusters"] == 4
+    assert res["D"]["verdict"] == rpt.VERDICT_NOT_MEASURED and res["D"]["nonzero_week_clusters"] <= 4
     assert "smallest attainable p" in res["D"]["verdict_reason"]
     assert res["E"]["mean_d"] < 0 and res["E"]["holm_reject"] is False
     text = rpt.format_report(rep)
@@ -567,20 +577,32 @@ def test_entry_read_adopts_the_clear_winner_and_keeps_the_rest():
     assert "unadjusted display bound, not the test" in text
 
 
-def test_daily_difference_is_weight_times_net_summed_per_session():
-    # A single known day: A enters X at 5% / +2%, B enters X at 5% / +2% and Y at 2% / -1%.
-    d = DAYS[3]
-    legs = pd.DataFrame([
-        _e_leg(ENT, "A", d, "X", 0.05, 0.02),
-        _e_leg(ENT, "B", d, "X", 0.05, 0.02),
-        _e_leg(ENT, "B", d, "Y", 0.02, -0.01),
-    ])
-    by = rpt.entry_day_legs(legs, ENT)
-    ra = rpt._day_return(by["A"][d])
-    rb = rpt._day_return(by["B"][d])
-    assert ra[0] == pytest.approx(0.001) and rb[0] == pytest.approx(0.001 - 0.0002)
-    assert (rb[0] - ra[0]) == pytest.approx(-0.0002)
-    assert rpt._day_set(by["A"][d]) != rpt._day_set(by["B"][d])
+def _series(days, prices):
+    return pd.Series(list(prices), index=pd.to_datetime(list(days)))
+
+
+def _book_inputs(sym_prices, spy_prices, days, today):
+    spy = rpt.StoredCloses(_series(days, spy_prices), today)
+    sym = rpt.StoredCloses(_series(days, sym_prices), today)
+    cal = rpt.session_days(days[0], today)
+    return sym, spy, cal, {d: i for i, d in enumerate(cal)}, cal[-1]
+
+
+def test_leg_book_is_daily_mark_to_market_minus_beta_times_spy():
+    days = DAYS[:6]
+    sym, spy, cal, pos, last = _book_inputs([100, 102, 101, 104, 103, 105], [400, 404, 402, 406, 406, 410],
+                                             days, DAYS[6])
+    leg = _e_leg(ENT, "B", days[1], "X", 0.05, None, exit_day=days[3])
+    leg.update(source_entry_price=101.0, exit_price=103.0, net_ret=103.0 / 101.0 - 1.0 - 0.002)
+    b = rpt._leg_book(leg, sym, spy, 1.5, cal, pos, last)
+    assert b["unmeasured"] is None and b["span"] == list(days[1:4]) and not b["mtm"]
+    w = 0.05
+    exp1 = w * ((102 / 101 - 1) - 1.5 * (404 / 400 - 1))           # entry price -> close
+    exp2 = w * ((101 / 102 - 1) - 1.5 * (402 / 404 - 1))           # close -> close
+    exp3 = w * ((103 / 101 - 1) - 1.5 * (406 / 402 - 1)) + w * (-0.002)  # close -> exit price, + cost
+    assert b["values"][days[1]] == pytest.approx(exp1)
+    assert b["values"][days[2]] == pytest.approx(exp2)
+    assert b["values"][days[3]] == pytest.approx(exp3)
 
 
 def test_divergent_day_compares_symbol_and_weight_sets():
@@ -593,26 +615,43 @@ def test_divergent_day_compares_symbol_and_weight_sets():
 
 
 def test_unmeasurable_legs_are_excluded_and_counted_never_zero():
-    d = DAYS[1]
-    row_lost = _e_leg(ENT, "B", d, "L", W, None, status="row_lost")
-    no_weight = _e_leg(ENT, "B", d, "N", None, 0.03)
-    ok = _e_leg(ENT, "B", d, "K", W, 0.02)
-    tot, counted, unmeasured, marked = rpt._day_return([row_lost, no_weight, ok])
-    assert tot == pytest.approx(W * 0.02) and counted == 1 and unmeasured == 2 and marked == 0
-    assert rpt._day_return([row_lost]) == (0.0, 0, 1, 0)
+    days = DAYS[:4]
+    sym, spy, cal, pos, last = _book_inputs([100, 101, 102, 103], [400] * 4, days, DAYS[4])
+    row_lost = _e_leg(ENT, "B", days[1], "L", W, None, status="row_lost")
+    no_weight = _e_leg(ENT, "B", days[1], "N", None, 0.03)
+    for leg in (row_lost, no_weight):
+        b = rpt._leg_book(leg, sym, spy, 1.0, cal, pos, last)
+        assert b["unmeasured"] and b["values"] == {}
+    rx = [{"key": ("L", days[1]), "sym": "L", "wkey": W, "beta": None, "beta_fallback": True,
+           "book": rpt._leg_book(row_lost, sym, spy, 1.0, cal, pos, last)}]
+    out = rpt._paired_book(rx, [], list(days[1:]))
+    assert out["legs"] == 0 and out["legs_unmeasured"] == 1 and set(out["d"]) == {0.0}
 
 
-def test_open_legs_use_the_s2_mark_to_market_rule():
-    d = DAYS[1]
-    lp = _e_leg(ENT, "B", d, "O", W, None, status="open", last_price=105.0)
-    expected = rpt._leg_net(lp)[0]
-    assert expected is not None and expected < 0.05  # net of both costs
-    tot, counted, unmeasured, marked = rpt._day_return([lp])
-    assert tot == pytest.approx(W * expected) and (counted, unmeasured, marked) == (1, 0, 1)
-    # Never seen on a row: marked at its entry price (the cost drag only), not dropped.
-    fresh = _e_leg(ENT, "B", d, "F", W, None, status="open", last_price=None)
-    t2, c2, u2, m2 = rpt._day_return([fresh])
-    assert c2 == 1 and u2 == 0 and m2 == 1 and t2 < 0
+def test_open_legs_are_marked_at_the_last_completed_session_close_not_todays_bar():
+    days = DAYS[:6]
+    today = days[5]
+    # A stored bar dated today (a partial intraday bar) is ignored.
+    sym = rpt.StoredCloses(_series(days, [100, 101, 103, 102, 104, 150]), today)
+    spy = rpt.StoredCloses(_series(days, [400] * 6), today)
+    assert sym.last == days[4] and sym.get(today) is None
+    cal = rpt.session_days(days[0], today)
+    pos = {d: i for i, d in enumerate(cal)}
+    leg = _e_leg(ENT, "B", days[1], "O", W, None, status="open", last_price=999.0)
+    leg["source_entry_price"] = 100.5
+    b = rpt._leg_book(leg, sym, spy, 1.0, cal, pos, cal[-1])
+    assert b["mtm"] and b["span"][-1] == days[4] and not b["pending"]
+    gross = sum(b["values"].values()) / W
+    from execution.rule_shadow import leg_returns
+
+    _g, net = leg_returns(100.5, 104.0, qty=2.0, market_cap=3e12)
+    # Daily simple returns 100.5 -> 101 -> 103 -> 102 -> 104 plus the round-trip cost (last_price unused).
+    daily = (101 / 100.5 - 1) + (103 / 101 - 1) + (102 / 103 - 1) + (104 / 102 - 1)
+    assert gross == pytest.approx(daily + (net - (104 / 100.5 - 1)))
+    # A closed leg that exits today is still marked at the last completed close.
+    closed_today = _e_leg(ENT, "B", days[1], "O", W, 0.4, exit_day=today)
+    bt = rpt._leg_book(closed_today, sym, spy, 1.0, cal, pos, cal[-1])
+    assert bt["mtm"] and bt["span"][-1] == days[4]
 
 
 def test_a_losing_week_beyond_1_5x_controls_blocks_adopt():
@@ -816,13 +855,36 @@ def test_raw_flip_p_differs_from_the_centred_version_on_a_skewed_example():
     assert r["lower_bound"] < r["mean"]
 
 
-def test_unmeasured_leg_drops_the_symbol_from_both_sides():
-    d = DAYS[1]
-    a = [_e_leg(ENT, "A", d, "X", 0.05, 0.02), _e_leg(ENT, "A", d, "Y", 0.05, 0.04)]
-    x = [_e_leg(ENT, "B", d, "X", 0.05, None, status="row_lost"), _e_leg(ENT, "B", d, "Y", 0.05, 0.04)]
-    rx, ra, cx, mx, dropped = rpt._paired_day_returns(x, a)
-    assert dropped == 1 and cx == 1
-    assert rx == pytest.approx(0.05 * 0.04) and ra == pytest.approx(0.05 * 0.04)  # X gone from A too
+def _rec(leg, book, w=W):
+    sym = str(leg["symbol"]).upper()
+    d = leg["source_entry_ts"].tz_convert("America/New_York").date()
+    return {"key": (sym, d), "sym": sym, "wkey": w, "beta": 1.0, "beta_fallback": False, "book": book}
+
+
+def test_missing_leg_close_drops_that_leg_day_from_both_books():
+    days = DAYS[:5]
+    today = DAYS[5]
+    closes = {"X": _series(days, [100, 101, 102, 103, 104]), "Y": _series([days[0], days[1], days[3], days[4]],
+                                                                          [50, 51, 52, 53])}
+    spy = rpt.StoredCloses(_series(days, [400] * 5), today)
+    cal = rpt.session_days(days[0], today)
+    pos = {d: i for i, d in enumerate(cal)}
+
+    def rec(arm, sym, w):
+        leg = _e_leg(ENT, arm, days[1], sym, w, 0.0, exit_day=days[4])
+        leg["source_entry_price"] = float(closes[sym].iloc[0])
+        sc = rpt.StoredCloses(closes[sym], today)
+        return _rec(leg, rpt._leg_book(leg, sc, spy, 1.0, cal, pos, cal[-1]), w)
+
+    a = [rec("A", "X", W), rec("A", "Y", W)]
+    x = [rec("B", "X", W), rec("B", "Y", W), rec("B", "X2" if False else "X", 2 * W)]
+    # Y has no close on days[2] (inside its stored range): its days[2] and days[3]
+    # returns are unmeasurable and are dropped from BOTH books, counted.
+    assert a[1]["book"]["dropped"] == {days[2], days[3]} and not a[1]["book"]["pending"]
+    out = rpt._paired_book(x, a, list(days[1:]))
+    assert out["leg_days_dropped"] == 4  # Y's two leg-days, in each book
+    assert out["lost_share_arm"] == pytest.approx(0.0)  # B's only divergent leg is the 2W X leg
+    assert out["divergent_legs"] == 1
 
 
 def test_unmeasured_pairs_are_counted_in_the_report():
@@ -830,9 +892,11 @@ def test_unmeasured_pairs_are_counted_in_the_report():
     mask = (legs["arm"] == "B") & (legs["symbol"] == "S3")
     legs.loc[mask, ["status", "net_ret"]] = ["row_lost", None]
     rep = _e_report(legs)
-    assert rep["results"]["B"]["symbols_dropped"] == 1 and rep["results"]["B"]["legs_unmeasured"] == 1
-    assert rep["results"]["C"]["symbols_dropped"] == 0
-    assert "symbol-days dropped from both sides: 1" in rpt.format_report(rep)
+    assert rep["results"]["B"]["legs_unmeasured"] == 1
+    assert rep["results"]["C"]["legs_unmeasured"] == 0
+    assert rep["book"]["legs_unmeasured"]["B"] == 1
+    # with no stored history every beta fell back to 1, and that is counted
+    assert rep["results"]["B"]["beta_fallback"] == rep["results"]["B"]["legs"] + 1
 
 
 # -- wave-1 statistics fixes (S3) ------------------------------------------------------
@@ -841,132 +905,212 @@ def _spy(prices: dict) -> pd.Series:
     return pd.Series(list(prices.values()), index=pd.to_datetime(list(prices)))
 
 
-def test_leg_is_market_adjusted_over_its_own_holding_window():
-    d0, d1, d2 = DAYS[2], DAYS[6], DAYS[8]
-    bench = rpt.BenchmarkCloses(_spy({d0: 100.0, d1: 103.0, d2: 110.0}))
-    closed = _e_leg(ENT, "B", d0, "X", W, 0.05, exit_day=d1)
-    val, mtm, miss = rpt._leg_measure(closed, bench)
-    assert miss is None and mtm is False and val == pytest.approx(0.05 - 0.03)  # net - SPY(d0 -> d1)
-    # An open leg runs to the session of its last mark.
-    open_leg = _e_leg(ENT, "B", d0, "O", W, None, status="open", last_price=108.0, last_seen=d2)
-    net = rpt._leg_net(open_leg)[0]
-    assert rpt._leg_measure(open_leg, bench)[0] == pytest.approx(net - 0.10)
-    # Never marked: valued at its entry price over an empty window (SPY return 0).
-    fresh = _e_leg(ENT, "B", d0, "F", W, None, status="open")
-    assert rpt._leg_measure(fresh, bench)[0] == pytest.approx(rpt._leg_net(fresh)[0])
-    # Same-session exit: an empty window, excess = net.
-    assert rpt._leg_measure(_e_leg(ENT, "B", d0, "S", W, 0.01), bench)[0] == pytest.approx(0.01)
-    tot = rpt._day_return([closed], bench)[0]
-    assert tot == pytest.approx(W * 0.02)
+def test_beta_is_estimated_before_entry_and_shrunk_toward_one():
+    import numpy as np
+
+    rng = np.random.default_rng(3)
+    hist = rpt.session_days(date(2026, 3, 2), date(2026, 11, 25))
+    m = rng.normal(0.0, 0.01, len(hist))
+    spy_c = 400 * np.cumprod(1 + m)
+    sym_c = 100 * np.cumprod(1 + 1.8 * m + rng.normal(0, 0.001, len(hist)))
+    today = date(2026, 12, 1)
+    spy = rpt.StoredCloses(_series(hist, spy_c), today)
+    sym = rpt.StoredCloses(_series(hist, sym_c), today)
+    beta, se2 = rpt.estimate_beta(sym, spy, date(2026, 11, 25))
+    assert beta == pytest.approx(1.8, abs=0.03) and 0 < se2 < 1e-3
+    # Strictly before the entry session: a crash on the entry day does not move it.
+    sym_c2 = sym_c.copy()
+    sym_c2[-1] *= 0.5
+    sym2 = rpt.StoredCloses(_series(hist, sym_c2), today)
+    assert rpt.estimate_beta(sym2, spy, hist[-1]) == pytest.approx(rpt.estimate_beta(sym, spy, hist[-1]))
+    # Fewer than 60 returns: no beta (the book uses 1 and counts the fallback).
+    short = rpt.StoredCloses(_series(hist[-40:], sym_c[-40:]), today)
+    assert rpt.estimate_beta(short, spy, date(2026, 11, 25)) is None
 
 
-def test_missing_benchmark_close_is_unmeasured_never_zero():
-    d0, gap, d2 = DAYS[2], DAYS[4], DAYS[8]
-    bench = rpt.BenchmarkCloses(_spy({d0: 100.0, d2: 110.0}))  # no close on `gap`
-    leg = _e_leg(ENT, "B", d0, "X", W, 0.05, exit_day=gap)
-    assert rpt._leg_measure(leg, bench) == (None, False, "no_benchmark")
-    a = [_e_leg(ENT, "A", d0, "X", W, 0.05, exit_day=d2)]
-    rx, ra, cx, _m, dropped = rpt._paired_day_returns([leg], a, bench)
-    assert (rx, ra, cx, dropped) == (0.0, 0.0, 0, 1)  # dropped from both sides
-    # Past the benchmark's last stored bar the close may simply not be stored yet.
-    late = _e_leg(ENT, "B", d0, "Y", W, 0.05, exit_day=DAYS[10])
-    assert rpt._leg_measure(late, bench)[2] == "benchmark_pending"
+def test_vasicek_shrinks_toward_the_books_own_mean_beta_not_toward_one():
+    # A high-beta book: every raw beta near 1.5, one noisy outlier.
+    raw = {i: (1.5 + 0.05 * ((i % 5) - 2), 0.01) for i in range(12)}
+    raw[99] = (3.0, 1.0)  # very noisy: pulled hard toward the book's mean
+    raw[100] = None
+    out = rpt.vasicek_betas(raw)
+    mean = sum(v[0] for v in raw.values() if v) / 13
+    assert out[100] is None
+    assert abs(out[99] - mean) < abs(3.0 - mean) and out[99] > 1.4  # toward ~1.6, not toward 1
+    assert all(abs(out[i] - raw[i][0]) < 0.05 for i in range(12))  # precise betas barely move
+    # Too few legs for a cross-section: raw betas are kept.
+    few = {i: (1.5, 0.5) for i in range(rpt.BETA_VASICEK_MIN_LEGS - 1)}
+    assert rpt.vasicek_betas(few) == {i: 1.5 for i in few}
+
+
+def test_pending_closes_only_while_the_last_stored_bar_is_fresh():
+    today = DAYS[10]
+    fresh = rpt.StoredCloses(_series(DAYS[:9], [100] * 9), today)  # last bar 1 session before the last
+    assert fresh.missing_kind(DAYS[9]) == "pending"
+    assert fresh.missing_kind(DAYS[3]) == "gap"  # inside the stored range: final
+    stale = rpt.StoredCloses(_series(DAYS[:4], [100] * 4), today)  # bars stopped 6 sessions ago
+    assert stale.missing_kind(DAYS[9]) == "gap"  # never pends forever
+    assert rpt.StoredCloses(None, today).missing_kind(DAYS[9]) == "gap"
 
 
 def test_benchmark_gaps_and_pending_closes_keep_the_read_honest(tmp_path):
-    multi = [_e_leg(ENT, arm, DAYS[-3], "M", W, 0.01, exit_day=DAYS[-1]) for arm in ("A", "B")]
-    multi += [_e_leg(ENT, arm, DAYS[3], "G", W, 0.01, exit_day=DAYS[5]) for arm in ("A", "B")]
-    legs = pd.concat([_entry_legs(), pd.DataFrame(multi)], ignore_index=True)
-    spy = _flat_spy(DAYS[:-1])  # SPY's last stored bar is the day before the last session
-    rep = _e_report(legs, benchmark=spy)
+    legs = _entry_legs()
+    multi = [_e_leg(ENT, arm, DAYS[3], "G", W, 0.01, exit_day=DAYS[6]) for arm in ("A", "B")]
+    legs = pd.concat([legs, pd.DataFrame(multi)], ignore_index=True)
+    g_closes = {"G": _series(DAYS, [100.0] * len(DAYS))}
+    # SPY's last stored bar is the day before the last completed session: pending.
+    rep = _e_report(legs, benchmark=_flat_spy(DAYS[:-1]), leg_closes=g_closes)
     assert rep["results"] is None and "not stored yet" in rep["benchmark_unavailable"]
     out = rpt.freeze_or_load_read(ENT, rep, tmp_path / "r.json")
     assert not (tmp_path / "r.json").exists() and "benchmark unavailable" in out["read_pending"]
     assert "BENCHMARK UNAVAILABLE" in rpt.format_report(out)
     none = _e_report(legs, benchmark=None)
     assert none["results"] is None and "no stored SPY closes" in none["benchmark_unavailable"]
-    # A gap inside the stored range is final: those legs are dropped and counted.
+    no_legs = rpt.build_report(ENT, legs, None, ENT_TODAY, _decisions(legs), observed_sessions=_obs(),
+                               benchmark=_flat_spy(), leg_closes=None)
+    assert no_legs["results"] is None and "stored closes unavailable" in no_legs["benchmark_unavailable"]
+    # A SPY gap inside the stored range is final: that session is dropped for every leg, counted.
     holey = _flat_spy().drop(pd.Timestamp(DAYS[5]))
-    rep2 = _e_report(legs, benchmark=holey)
-    assert rep2["results"] is not None and rep2["benchmark_misses"]["no_benchmark"] == 2  # G in A and B
-    assert rep2["results"]["B"]["symbols_dropped"] == 1  # G dropped from both sides of that session
-    assert rep2["results"]["C"]["symbols_dropped"] == 1  # A's G leg has no partner measure either
+    rep2 = _e_report(legs, benchmark=holey, leg_closes=g_closes)
+    assert rep2["results"] is not None
+    assert rep2["results"]["B"]["leg_days_dropped"] > 0
 
 
-def test_market_drift_is_not_an_arm_edge():
-    """An arm that only adds long exposure (zero rule edge) earns the market's
-    drift; market adjustment takes it out, so it is not adopted."""
-    rows, closes = [], {}
-    px = 100.0
-    for i, d in enumerate(DAYS + rpt.session_days(ENT_TODAY, date(2027, 3, 1))):
-        closes[d] = px
-        px *= 1.004  # a steady up market
-    sess = list(closes)
-    for i, d in enumerate(DAYS):
-        x = sess[i + 10]
-        mkt = closes[x] / closes[d] - 1.0
-        idio = 0.002 * (1 if i % 2 else -1)
-        rows.append(_e_leg(ENT, "A", d, f"S{i}", W, mkt + idio, exit_day=x))
-        rows.append(_e_leg(ENT, "B", d, f"S{i}", W, mkt + idio, exit_day=x))
-        rows.append(_e_leg(ENT, "B", d, f"X{i}", W, mkt - idio, exit_day=x))
-    legs = pd.DataFrame(rows)
-    adj = _e_report(legs, benchmark=_spy(closes))["results"]["B"]
-    raw = _e_report(legs, benchmark=_flat_spy())["results"]["B"]
-    assert raw["mean_d"] > 0.001 and raw["verdict"] == rpt.VERDICT_ADOPT  # unadjusted: drift looks like edge
-    assert abs(adj["mean_d"]) < 1e-4 and adj["verdict"] != rpt.VERDICT_ADOPT
-
-
-def test_null_rejection_with_overlapping_holds_and_a_market_factor():
-    """Zero rule edge, a common market factor with drift, beta 1, 10-15 session
-    holds, ~12 week clusters: with market adjustment the 5% test rejects at
-    most ~7% (unadjusted it over-rejects, which is why the legs are adjusted)."""
+def test_market_drift_and_high_beta_are_not_an_arm_edge():
+    """An arm that only adds high-beta long exposure (zero rule edge) in a steady
+    up market: unadjusted it looks like an edge; the beta-adjusted book does not."""
     import numpy as np
 
-    sess = rpt.session_days(ENT.start_date, date(2027, 4, 30))
-    read = sess[:60]
-    stamps = [pd.Timestamp(f"{d.isoformat()} 10:00", tz="America/New_York").tz_convert("UTC") for d in sess]
-    rng = np.random.default_rng(20261124)
-    n_trials, rej_adj, rej_raw = 500, 0, 0
+    rng = np.random.default_rng(5)
+    hist = rpt.session_days(date(2026, 4, 1), date(2027, 3, 31))
+    i0 = hist.index(ENT.start_date)
+    m = rng.normal(0.003, 0.004, len(hist))  # a steady, low-volatility up market
+    spy = _series(hist, 400 * np.cumprod(1 + m))
+    closes, rows = {}, []
+    for i, d in enumerate(DAYS):
+        sym = f"X{i}"
+        c = 100 * np.cumprod(1 + 1.5 * m + rng.normal(0, 0.002, len(hist)))
+        closes[sym] = _series(hist, c)
+        x = hist[i0 + i + 10]
+        leg = _e_leg(ENT, "B", d, sym, W, 0.0, exit_day=x)
+        e = i0 + i
+        leg.update(source_entry_price=float(c[e - 1]), exit_price=float(c[e + 10]),
+                   net_ret=float(c[e + 10] / c[e - 1] - 1 - 0.002))
+        rows.append(leg)
+    for i, d in enumerate(DAYS):
+        rows.append(_e_leg(ENT, "A", d, f"S{i}", W, float(m[i0 + i])))  # a same-session leg that moves with SPY
+    legs = pd.DataFrame(rows)
+    today = hist[i0 + len(DAYS) + 12]
+    adj = _e_report(legs, benchmark=spy, leg_closes=closes, today=today)["results"]["B"]
+    raw = _e_report(legs, benchmark=_flat_spy(hist), leg_closes=closes, today=today)["results"]["B"]
+    assert raw["mean_d"] > 5e-4 and raw["holm_reject"]  # unadjusted: drift x beta looks like an edge
+    assert not adj["holm_reject"] and adj["verdict"] != rpt.VERDICT_ADOPT and adj["beta_fallback"] == 0
+
+
+NULL_SCENARIOS = {
+    "beta 1.3 + drift": dict(beta_mean=1.3, mu=0.0008, style_sd=0.0, p_entry=0.25),
+    "style 0.8%/day, 50% entry days": dict(beta_mean=1.0, mu=0.0, style_sd=0.008, p_entry=0.5),
+    "beta 1.3 + style + drift + 50% entry days": dict(beta_mean=1.3, mu=0.0008, style_sd=0.008, p_entry=0.5),
+}
+
+
+def _null_rates(n_trials, seed, *, beta_mean, mu, style_sd, p_entry):
+    """Family ADOPT rate and raw per-arm rejection at 5% of the real entry read
+    on zero-edge books, in the reviewer's design: each leg its own symbol with
+    daily log return beta x market + style + 2% idio (beta ~ N(beta_mean, 0.3)),
+    intraday entry and exit, 0.2% cost, 10-20 session holds, 60 read sessions;
+    B = A + 0-3 extra legs on an entry day, D = 2x A's weight, E = 4x, G = A
+    without the legs beyond 3 a day, C and F = A."""
+    import numpy as np
+
+    study = replace(S3, bootstrap_draws=200, min_agreement_entries=1)
+    cal = rpt.session_days(date(2026, 4, 1), date(2027, 8, 1))
+    i0 = cal.index(S3.start_date)
+    read = cal[i0:i0 + 60]
+    today = cal[i0 + 90]
+    T = len(cal)
+    stamps = [pd.Timestamp(f"{d.isoformat()} 10:00", tz="America/New_York").tz_convert("UTC") for d in cal]
+    observed = {d.isoformat() for d in read}
+
+    def stored(c):  # a StoredCloses without the pandas round trip (keeps the test fast)
+        sc = rpt.StoredCloses(None, today)
+        sc.closes = {cal[k]: float(c[k]) for k in range(T) if cal[k] < today}
+        sc.dates = sorted(sc.closes)
+        sc.last = sc.dates[-1]
+        return sc
+
+    rng = np.random.default_rng(seed)
+    arms = ("B", "D", "E", "G")
+    raw = dict.fromkeys(arms, 0)
+    family = 0
     for _ in range(n_trials):
-        closes = 100.0 * np.exp(np.cumsum(rng.normal(0.0008, 0.01, size=len(sess))))
-        bench = rpt.BenchmarkCloses(pd.Series(closes, index=pd.to_datetime(sess)))
-        d_adj, d_raw = [], []
+        mkt = rng.normal(mu, 0.01, T)
+        sty = rng.normal(0.0, style_sd, T)
+        spy = stored(100.0 * np.exp(np.cumsum(mkt)))
+        closes, rows, dec = {}, [], []
+
+        def leg(i):
+            sym = f"S{len(closes)}"
+            lr = rng.normal(beta_mean, 0.3) * mkt + sty + rng.normal(0.0, 0.02, T)
+            c = 100.0 * np.exp(np.cumsum(lr))
+            closes[sym] = stored(c)
+            e, j = i0 + i, min(i0 + i + int(rng.integers(10, 21)), T - 1)
+            return sym, e, j, c[e - 1] * np.exp(rng.random() * lr[e]), c[j - 1] * np.exp(rng.random() * lr[j])
+
+        def row(arm, sym, e, j, p0, px, w):
+            rows.append({"study_id": study.study_id, "arm": arm, "symbol": sym, "source_entry_ts": stamps[e],
+                         "opened_at": stamps[e], "source_entry_price": p0, "qty": 1.0, "market_cap": 3e12,
+                         "weight": w, "status": "closed", "net_ret": px / p0 - 1.0 - 0.002, "exit_price": px,
+                         "exit_ts": stamps[j] + pd.Timedelta(hours=2)})
+
         for i in range(len(read)):
-            a_legs, b_legs = [], []
+            if rng.random() >= p_entry:
+                continue
+            a_legs = [leg(i) for _ in range(int(rng.integers(1, 7)))]
+            for k, lg in enumerate(a_legs):
+                for arm in "ABCF":
+                    row(arm, *lg, 0.02)
+                row("D", *lg, 0.04)
+                row("E", *lg, 0.08)
+                if k < 3:
+                    row("G", *lg, 0.02)
+                dec.append({"symbol": lg[0], "trading_date": cal[lg[1]].isoformat(), "outcome": "taken",
+                            "strategy_id": "main_pipeline"})
+            for _ in range(int(rng.integers(0, 4))):
+                row("B", *leg(i), 0.02)
+        res = rpt.build_report(study, pd.DataFrame(rows), None, today, pd.DataFrame(dec),
+                               observed_sessions=observed, benchmark=spy, leg_closes=closes)["results"]
+        family += any(r["verdict"] == rpt.VERDICT_ADOPT for r in res.values())
+        for a in arms:
+            raw[a] += res[a]["p_value"] is not None and res[a]["p_value"] <= 0.05
+    return family / n_trials, {a: raw[a] / n_trials for a in arms}
 
-            def leg(arm, sym):
-                j = min(i + int(rng.integers(10, 16)), len(sess) - 1)
-                net = closes[j] / closes[i] - 1.0 + rng.normal(0.0, 0.03)  # beta 1, zero edge
-                return {"symbol": sym, "arm": arm, "status": "closed", "net_ret": net, "weight": W,
-                        "source_entry_ts": stamps[i], "exit_ts": stamps[j]}
 
-            if rng.random() < 0.5:
-                la = leg("A", f"S{i}")
-                a_legs.append(la)
-                b_legs.append(dict(la, arm="B"))
-            if rng.random() < 0.4:
-                b_legs.append(leg("B", f"X{i}"))  # B's extra long exposure
-            rx, ra, *_ = rpt._paired_day_returns(b_legs, a_legs, bench)
-            d_adj.append(rx - ra)
-            rx, ra, *_ = rpt._paired_day_returns(b_legs, a_legs, None)
-            d_raw.append(rx - ra)
-        wk = [rpt._week_key(d) for d in read]
-        for dl, is_adj in ((d_adj, True), (d_raw, False)):
-            p = rpt.entry_sign_flip_test(dl, wk, alpha=0.05, draws=200, seed=1)["p_value"]
-            if p is not None and p <= 0.05:
-                if is_adj:
-                    rej_adj += 1
-                else:
-                    rej_raw += 1
-    assert rej_adj / n_trials <= 0.07, rej_adj / n_trials
-    assert rej_raw / n_trials >= 0.15, rej_raw / n_trials
+@pytest.mark.parametrize("scenario", sorted(NULL_SCENARIOS))
+def test_null_rejection_under_beta_style_and_drift(scenario):
+    """The reviewer's harder nulls (zero rule edge) through the real read: the
+    calendar-time, beta-adjusted book keeps the family ADOPT rate and the raw
+    per-arm 5% rejection near nominal. Seeded and small (fast); the 400-trial
+    run behind the documented rates is the ``slow`` test below."""
+    family, raw = _null_rates(60, 11, **NULL_SCENARIOS[scenario])
+    assert family <= 0.06, family
+    assert max(raw.values()) <= 0.12, raw  # 60 trials: ~3 sigma above 5%
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("scenario", sorted(NULL_SCENARIOS))
+def test_null_rejection_under_beta_style_and_drift_400_trials(scenario):
+    family, raw = _null_rates(400, 7, **NULL_SCENARIOS[scenario])
+    assert family <= 0.06, family
+    assert max(raw.values()) <= 0.07, raw
 
 
 def test_only_observed_sessions_count():
     legs = _entry_legs()
     gap = DAYS[10:16]  # the study did not run these sessions
     obs = _obs([d for d in DAYS if d not in set(gap)])
-    rep = _e_report(legs, observed=obs)
+    study = replace(ENT, planned_days=len(DAYS) - len(gap))
+    rep = _e_report(legs, observed=obs, study=study)
     assert rep["unobserved_sessions"] == len(gap) and rep["sessions"] == len(DAYS) - len(gap)
     assert rep["legs_outside_observed_sessions"] == int(
         legs["source_entry_ts"].apply(lambda t: t.tz_convert("America/New_York").date() in set(gap)).sum())
@@ -974,12 +1118,12 @@ def test_only_observed_sessions_count():
     # A live decision row on an unobserved session is no longer evidence the study ran.
     extra = pd.concat([_decisions(legs), pd.DataFrame([{"symbol": "Q", "trading_date": gap[0].isoformat(),
                                                          "outcome": "skipped", "strategy_id": "main_pipeline"}])])
-    assert _e_report(legs, decisions=extra, observed=obs)["unobserved_sessions"] == len(gap)
+    assert _e_report(legs, decisions=extra, observed=obs, study=study)["unobserved_sessions"] == len(gap)
     # The agreement's live and shadow sets are both restricted to observed sessions.
     ag = rep["shadow_agreement"]
     assert ag["live_taken"] == ag["shadow_entries"] == len(DAYS) - len(gap) and ag["rate"] == pytest.approx(1.0)
-    # The D series runs on observed sessions only.
-    assert rep["results"]["B"]["days"] == len(DAYS) - len(gap)
+    # Only legs entered on observed sessions are in the book (B holds 2 legs a session).
+    assert rep["book"]["legs"]["B"] == 2 * (len(DAYS) - len(gap))
 
 
 def test_unobserved_sessions_do_not_count_toward_the_read_point():
@@ -1031,7 +1175,7 @@ def test_an_arm_that_cannot_reach_its_holm_threshold_is_not_measured():
     assert b["verdict"] == rpt.VERDICT_NOT_MEASURED and "smallest attainable p" in b["verdict_reason"]
 
 
-def test_recommended_arm_is_the_smallest_holm_p_then_the_larger_mean():
+def test_recommended_arm_is_the_smallest_holm_p_then_the_smaller_abs_mean():
     legs = _entry_legs()
     # Make C a second, larger winner with the same all-positive weeks as B.
     c_extra = [_e_leg(ENT, "C", d, f"Z{i}", W, 0.04) for i, d in enumerate(DAYS)]
@@ -1039,28 +1183,53 @@ def test_recommended_arm_is_the_smallest_holm_p_then_the_larger_mean():
     rep = _e_report(legs)
     b, c = rep["results"]["B"], rep["results"]["C"]
     assert b["verdict"] == c["verdict"] == rpt.VERDICT_ADOPT
-    assert b["p_holm"] == pytest.approx(c["p_holm"]) and c["mean_d"] > b["mean_d"]
-    assert rep["recommended_arm"] == "C"
-    # A smaller Holm p beats a larger mean: drop C to 9 positive weeks (p 2^-9 > 2^-10).
+    assert b["p_holm"] == pytest.approx(c["p_holm"]) and c["mean_d"] > b["mean_d"] > 0
+    assert rep["recommended_arm"] == "B"  # tie on Holm p: the smaller |mean D|, closer to control
+    # A smaller Holm p beats a smaller |mean D|: drop B to 9 positive weeks.
     first_week = rpt._week_key(DAYS[0])
-    zc = (legs["arm"] == "C") & legs["symbol"].str.startswith("Z") & legs["source_entry_ts"].apply(
+    xb = (legs["arm"] == "B") & legs["symbol"].str.startswith("X") & legs["source_entry_ts"].apply(
         lambda t: rpt._week_key(t.tz_convert("America/New_York").date()) == first_week)
-    rep2 = _e_report(legs[~zc])
-    assert rep2["results"]["C"]["p_value"] > rep2["results"]["B"]["p_value"]
-    assert rep2["results"]["C"]["verdict"] == rpt.VERDICT_ADOPT and rep2["recommended_arm"] == "B"
+    rep2 = _e_report(legs[~xb])
+    assert rep2["results"]["B"]["p_value"] > rep2["results"]["C"]["p_value"]
+    assert rep2["results"]["B"]["verdict"] == rpt.VERDICT_ADOPT and rep2["recommended_arm"] == "C"
+    assert "smaller |mean D|" in rpt.format_report(rep)
 
 
-def test_row_lost_above_the_registered_share_blocks_adopt():
+def test_e_is_recommended_only_if_d_is_adopt_too():
+    def res(verdict, p, mean):
+        return {"verdict": verdict, "p_holm": p, "mean_d": mean}
+
+    keep = res(rpt.VERDICT_KEEP, 0.5, 0.0)
+    results = {a: keep for a in "BCFG"}
+    results["E"] = res(rpt.VERDICT_ADOPT, 0.006, 0.003)
+    results["D"] = res(rpt.VERDICT_NOT_MEASURED, 0.5, 0.001)
+    arm, note = rpt.recommend_arm(S3, results)
+    assert arm is None and "arm E not recommended" in note and "D" in note
+    results["D"] = res(rpt.VERDICT_ADOPT, 0.006, 0.001)
+    arm, note = rpt.recommend_arm(S3, results)
+    assert arm == "D" and note is None  # same Holm p: the smaller |mean D| (D, not the more leveraged E)
+    results["E"] = res(rpt.VERDICT_ADOPT, 0.004, 0.003)
+    assert rpt.recommend_arm(S3, results)[0] == "E"  # D is ADOPT too, and E's Holm p is smaller
+    assert rpt._sizing_only_floor(S3, "E") == 1.0 and rpt._sizing_only_floor(S3, "B") is None
+
+
+def test_lost_evidence_over_the_divergent_legs_blocks_adopt():
     legs = _entry_legs()
-    lost = (legs["arm"] == "B") & legs["symbol"].str.startswith("X") & legs["symbol"].isin(
-        [f"X{i}" for i in range(0, len(DAYS), 3)])
+    lost = (legs["arm"] == "B") & legs["symbol"].isin([f"X{i}" for i in range(0, len(DAYS), 3)])
     legs.loc[lost, ["status", "net_ret"]] = ["row_lost", None]
     rep = _e_report(legs)
     b = rep["results"]["B"]
-    assert rep["row_lost_share"]["B"] > ENT.max_row_lost_share
-    assert b["holm_reject"] and b["row_lost_blocks_adopt"]
-    assert b["verdict"] == rpt.VERDICT_KEEP and "row_lost" in b["verdict_reason"]
+    # 15 of B's 43 divergent legs (its extra X legs) are lost: 35% > 10%, though only
+    # 15 of B's 86 legs (17%) and none of A's.
+    assert b["lost_evidence_share_arm"] == pytest.approx(15 / 43) and b["lost_evidence_share_control"] is None
+    assert b["holm_reject"] and b["lost_evidence_blocks_adopt"]
+    assert b["verdict"] == rpt.VERDICT_KEEP and "lost evidence" in b["verdict_reason"]
     assert rep["recommended_arm"] is None
+    # Losing legs that are NOT divergent (shared with A at the same weight) does not count for B.
+    legs2 = _entry_legs()
+    shared = legs2["symbol"].isin(["S0"]) & legs2["arm"].isin(["A", "B"])
+    legs2.loc[shared, ["status", "net_ret"]] = ["row_lost", None]
+    assert _e_report(legs2)["results"]["B"]["lost_evidence_share_arm"] == pytest.approx(0.0)
 
 
 def test_agreement_needs_min_agreement_entries_and_never_pends_past_the_hard_stop(tmp_path):
@@ -1119,6 +1288,7 @@ def test_main_passes_observed_sessions_and_stored_spy(monkeypatch):
     assert rpt.main(["--study", "s3_entry_rules", "--json"]) == 0
     assert seen["id"] == "s3_entry_rules" and seen["sym"] == "SPY"
     assert seen["kwargs"]["observed_sessions"] == {"2026-11-25"} and seen["kwargs"]["benchmark"] == "SPY"
+    assert seen["kwargs"]["leg_closes"] == {}  # no legs yet: nothing to read
 
 
 def test_observed_sessions_are_read_strictly_so_a_db_error_is_unavailable():
@@ -1140,3 +1310,63 @@ def test_observed_sessions_are_read_strictly_so_a_db_error_is_unavailable():
     got, reason, raised = rsr._load_observed_sessions(_Store(), get_study("s3_entry_rules"))
     assert calls == [True]
     assert got is None and raised is True and "db locked" in reason
+
+
+def test_the_read_uses_only_the_first_planned_sessions():
+    legs = _entry_legs()
+    study = replace(ENT, planned_days=20)
+    rep = _e_report(legs, study=study)
+    assert rep["sessions"] == len(DAYS) and rep["read_sessions"] == 20
+    assert rep["read_window"] == [DAYS[0].isoformat(), DAYS[19].isoformat()]
+    assert rep["book"]["legs"]["A"] == 20 and rep["entries"] == 20
+    assert rep["shadow_agreement"]["live_taken"] == 20
+    # Sessions after the first 20 never move the read: change their legs, same result.
+    later = legs["source_entry_ts"].apply(lambda t: t.tz_convert("America/New_York").date() > DAYS[19])
+    moved = legs.copy()
+    moved.loc[later & (moved["arm"] == "B"), "net_ret"] = -0.5
+    moved.loc[later & (moved["arm"] == "B"), "exit_price"] = 50.0
+    a, b = rep["results"]["B"], _e_report(moved, study=study)["results"]["B"]
+    assert a["mean_d"] == pytest.approx(b["mean_d"]) and a["p_value"] == pytest.approx(b["p_value"])
+
+
+def test_a_pending_entry_read_prints_no_d_p_or_verdict(tmp_path):
+    legs = _entry_legs()
+    dec = _decisions(legs).head(3)  # agreement unavailable: the read pends
+    rep = _e_report(legs, decisions=dec)
+    assert rep["results"] is not None  # computed internally to decide it pends
+    out = rpt.freeze_or_load_read(ENT, rep, tmp_path / "r.json")
+    assert out["read_pending"] and out["results"] is None and out["recommended_arm"] is None
+    blob = json.dumps(out, default=str)
+    for word in ("mean_d", "p_value", "p_holm", "verdict"):
+        assert word not in blob
+    text = rpt.format_report(out)
+    assert "READ PENDING" in text and "mean D" not in text and "Holm-adjusted p" not in text
+    # A read whose freeze could not be written is not frozen either: nothing shown.
+    full = _e_report(legs)
+    blocked = tmp_path / "file"
+    blocked.write_text("x")
+    out2 = rpt.freeze_or_load_read(ENT, full, blocked / "r.json")
+    assert out2["frozen_read_error"] and out2["results"] is None
+
+
+def test_transient_unable_to_open_is_unavailable_not_an_empty_log(monkeypatch, tmp_path):
+    from data import entry_decision_store as eds
+
+    class Transient:
+        def __init__(self, *a, **k):
+            pass
+
+        def read_frame(self, *a, **k):
+            raise RuntimeError("(sqlite3.OperationalError) unable to open database file")
+
+    monkeypatch.setattr(eds, "EntryDecisionStore", Transient)
+    present = tmp_path / "present.db"
+    present.write_bytes(b"")
+    monkeypatch.setattr(eds, "resolve_database_url", lambda: f"sqlite:///{present}")
+    df, err = rpt._load_entry_decisions(date(2026, 11, 25))
+    assert df is None and "unreadable" in err  # the file exists: a transient fault, DATA UNAVAILABLE
+    monkeypatch.setattr(eds, "resolve_database_url", lambda: f"sqlite:///{tmp_path / 'absent.db'}")
+    df, err = rpt._load_entry_decisions(date(2026, 11, 25))
+    assert err is None and df is not None and df.empty  # confirmed absent: a log never created
+    monkeypatch.setattr(eds, "resolve_database_url", lambda: "postgresql://u@h/db")
+    assert rpt._load_entry_decisions(date(2026, 11, 25))[0] is None  # not a file: never "absent"

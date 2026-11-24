@@ -38,16 +38,18 @@ Real closes with any other reason (e.g. ``flatten``, an operator action the
 shadow cannot see) are left out and counted; a real close today while the
 shadow leg is still open is pending, not a mismatch.
 
-**Entry studies** (``kind="entry"``, S3, ``execution/rule_studies.py``) read on
-OBSERVED ET sessions (``RuleShadowStore.observed_sessions``), not entries; see
-"Entry studies" below for the daily metric D_arm(d) = R_arm(d) - R_A(d)
-(R = sum of weight x market-adjusted return of the legs an arm entered that
-session: net return minus the benchmark's return over the leg's own holding
-window), the week-clustered sign-flip test (exact over all sign patterns up
-to 16 non-zero weeks) with Holm's step-down across the treatment arms, the
-per-arm divergent-week requirement (NOT_MEASURED below it), the drawdown and
-row_lost rules and the agreement check (Jaccard of arm A's entries vs the
-live ``taken`` entry decisions, observed sessions only).
+**Entry studies** (``kind="entry"``, S3, ``execution/rule_studies.py``) read the
+legs entered on the FIRST ``planned_days`` OBSERVED ET sessions
+(``RuleShadowStore.observed_sessions``) through a calendar-time daily book:
+D_arm(t) = book_arm(t) - book_A(t), book = sum of weight x (leg's daily return
+from stored closes - shrunk beta x SPY's daily return) over the legs open on
+session t; then a calendar-week sign-flip test (exact up to 16 non-zero weeks)
+with Holm's step-down across the treatment arms, the per-arm divergent-week
+requirement (NOT_MEASURED below it), the drawdown and lost-evidence rules and
+the agreement check (Jaccard of arm A's entries vs the live ``taken`` entry
+decisions, read sessions only). Method: the "Entry studies" comment in
+``execution/rule_study_read.py`` and ``docs/experiments/s3_entry_rules.md``.
+While an entry read is pending or not frozen, no D, p or verdict is printed.
 
 Usage: python scripts/rule_study_report.py [--study s2_atr_stop] [--json]
 """
@@ -76,10 +78,26 @@ import pandas as pd  # noqa: E402
 from execution import rule_study_read as _read  # noqa: E402
 from execution.rule_study_read import (  # noqa: E402,F401
     arm_pairs,
-    BenchmarkCloses,
+    _bars_lookback,
+    _BARS_PRE_START_DAYS,
+    BETA_LOOKBACK_SESSIONS,
+    BETA_MIN_SESSIONS,
+    BETA_VASICEK_MIN_LEGS,
+    _book_records,
+    CLOSE_PENDING_GRACE_SESSIONS,
+    _entry_decision_db_absent,
+    estimate_beta,
+    vasicek_betas,
+    _holm_order,
+    _leg_book,
+    _load_leg_closes,
+    _own_book,
+    _paired_book,
+    recommend_arm,
+    _sizing_only_floor,
+    StoredCloses,
     _build_entry_report,
     close_family,
-    _day_return,
     _day_set,
     _DEGENERATE_STD,
     _divergence,
@@ -100,8 +118,6 @@ from execution.rule_study_read import (  # noqa: E402,F401
     holm_thresholds,
     _leg_counts,
     _leg_day,
-    _leg_end_day,
-    _leg_measure,
     _leg_net,
     _load_benchmark_closes,
     _load_entry_decisions,
@@ -109,7 +125,6 @@ from execution.rule_study_read import (  # noqa: E402,F401
     _load_real_closes,
     LOWER_BOUND_NOTE,
     _MATCH_TOLERANCE_S,
-    _paired_day_returns,
     _parse_observed,
     _pct,
     profile_difference,
@@ -147,6 +162,7 @@ def build_report(
     observed_sessions: Optional[Iterable[Any]] = None,
     observed_error: Optional[str] = None,
     benchmark: Optional[pd.Series] = None,
+    leg_closes: Optional[Mapping[str, Any]] = None,
     compute_results: bool = True,
 ) -> Dict[str, Any]:
     """``execution.rule_study_read.build_report`` with this module's
@@ -155,7 +171,7 @@ def build_report(
     return _read.build_report(
         study, legs, real_closes, today, decisions,
         observed_sessions=observed_sessions, observed_error=observed_error, benchmark=benchmark,
-        compute_results=compute_results,
+        leg_closes=leg_closes, compute_results=compute_results,
         weeks_elapsed_fn=weeks_elapsed, lower_bound_fn=sign_flip_lower_bound,
     )
 
@@ -173,8 +189,8 @@ def _format_entry_report(rep: Dict[str, Any]) -> str:
     lines = [
         f"{rep['title']}  ({rep['study_id']}, doc {rep['doc_path']})",
         f"Start {rep['start_date']}, today {rep['today_et']} ET, {rep['weeks_elapsed']} of "
-        f"{rep['hard_stop_weeks']} weeks. Control {ctl}; each arm changes one thing. Legs are "
-        f"market-adjusted by {rep.get('benchmark_symbol')} over their own holding window (beta 1).",
+        f"{rep['hard_stop_weeks']} weeks. Control {ctl}; each arm changes one thing. Calendar-time "
+        f"daily book: each open leg's daily return minus its shrunk beta x {rep.get('benchmark_symbol')}'s.",
     ]
     if rep.get("sessions") is None:
         lines.append(f"Observed ET sessions: UNAVAILABLE ({rep.get('sessions_unavailable')}); "
@@ -183,7 +199,8 @@ def _format_entry_report(rep: Dict[str, Any]) -> str:
         lines.append(
             f"Observed ET sessions: {rep['sessions']} / {rep['planned_days']} planned "
             f"({rep['unobserved_sessions']} sessions the study did not run unpaused, left out). "
-            f"Arm {ctl} entries in observed sessions: {rep['entries']}. Each arm needs "
+            f"The read uses the first {rep.get('read_sessions')} of them. "
+            f"Arm {ctl} entries in those sessions: {rep['entries']}. Each arm needs "
             f"{rep['min_divergent_weeks']} divergent weeks to be measured."
         )
         if rep.get("legs_outside_observed_sessions"):
@@ -229,15 +246,17 @@ def _format_entry_report(rep: Dict[str, Any]) -> str:
         lines.append(f"  Frozen read of {rep['today_et']} ET ({rep['frozen_read_path']}); later runs print this read.")
     if rep.get("frozen_read_error"):
         lines.append(f"  WARNING: {rep['frozen_read_error']}")
-    misses = rep.get("benchmark_misses")
-    if misses:
-        lines.append(f"  legs unmeasured in the read: {misses.get('unmeasured', 0)} (row_lost/unpriced/no weight), "
-                     f"{misses.get('no_benchmark', 0)} with no {rep.get('benchmark_symbol')} close on their window")
+    book = rep.get("book")
+    if book and rep.get("results"):
+        win = book.get("calendar_window") or ["n/a", "n/a"]
+        lines.append(f"  daily book: {book['calendar_sessions']} calendar sessions ({win[0]} .. {win[1]}); "
+                     f"beta fell back to 1 for {sum(book['beta_fallback'].values())} legs; "
+                     f"{sum(book['legs_unmeasured'].values())} legs unmeasured")
     for arm, r in sorted((rep["results"] or {}).items()):
         lines.append(
-            f"  arm {arm} [{r['difference']}]: {r['legs']} legs over {r['days']} sessions, "
+            f"  arm {arm} [{r['difference']}]: {r['legs']} legs over {r['days']} calendar sessions, "
             f"divergent {r['divergent_days']} days / {r['divergent_weeks']} weeks, "
-            f"mean D {_fmt_pct(r['mean_d'])}/session (excess of {rep.get('benchmark_symbol')})"
+            f"mean D {_fmt_pct(r['mean_d'])}/session (beta-adjusted)"
         )
         lines.append(
             f"    p {_fmt_p(r['p_value'])} ({r['p_method'] or 'n/a'}, {r['nonzero_week_clusters']} non-zero of "
@@ -251,20 +270,24 @@ def _format_entry_report(rep: Dict[str, Any]) -> str:
         )
         dd = {True: "within limit", False: "EXCEEDS limit", None: "unmeasured"}[r["drawdown_ok"]]
         lines.append(
-            f"    worst entry-cohort week of D {_fmt_pct(r['worst_week_d'])} vs control's worst week of R "
+            f"    worst calendar week of D {_fmt_pct(r['worst_week_d'])} vs control's worst week "
             f"{_fmt_pct(r['worst_week_control_r'])} (limit {DRAWDOWN_MULTIPLE:g}x): {dd}; "
-            f"legs unmeasured {r['legs_unmeasured']} (symbol-days dropped from both sides: "
-            f"{r['symbols_dropped']}); marked to market {r['marked_to_market']}"
+            f"legs unmeasured {r['legs_unmeasured']}, leg-days dropped from both books "
+            f"{r['leg_days_dropped']}, beta fallback {r['beta_fallback']}, marked to market {r['marked_to_market']}"
         )
-        if r["row_lost_blocks_adopt"]:
-            lines.append(f"    row_lost above {rep.get('max_row_lost_share'):.0%} of legs (arm or control): "
-                         "cannot ADOPT.")
+        share = r.get("lost_evidence_share")
+        lines.append(f"    lost evidence: {'n/a' if share is None else f'{share:.0%}'} of {r['divergent_legs']} "
+                     f"divergent legs (limit {rep.get('max_row_lost_share'):.0%})")
+        if r["lost_evidence_blocks_adopt"]:
+            lines.append("    lost evidence above the limit (arm or control): cannot ADOPT.")
         elif r["row_lost_warning"]:
             lines.append(f"    WARNING: row_lost above {ROW_LOST_WARN_SHARE:.0%} of legs.")
         lines.append(f"    verdict: {r['verdict']} ({r['verdict_reason']})")
     if rep["recommended_arm"]:
         lines.append(f"Recommended arm: {rep['recommended_arm']} (smallest Holm-adjusted p among the ADOPT "
-                     "arms, then the larger mean D).")
+                     "arms, then the smaller |mean D|).")
+    if rep.get("recommendation_note"):
+        lines.append(f"  {rep['recommendation_note']}.")
     return "\n".join(lines)
 
 
@@ -361,7 +384,11 @@ def main(argv=None) -> int:
         if s.kind == KIND_ENTRY:
             observed, observed_error, observed_raised = _load_observed_sessions(store, s)
             benchmark = _load_benchmark_closes(s.benchmark_symbol, s.start_date, today)
-            extra = dict(observed_sessions=observed, observed_error=observed_error, benchmark=benchmark)
+            syms = (legs.loc[legs["study_id"] == s.study_id, "symbol"].dropna().astype(str).str.upper().unique()
+                    if not legs.empty and "symbol" in legs.columns else [])
+            leg_closes = _load_leg_closes(syms, s.start_date, today)
+            extra = dict(observed_sessions=observed, observed_error=observed_error, benchmark=benchmark,
+                         leg_closes=leg_closes)
             if unavailable is None:
                 unavailable = decisions_error or (observed_error if observed_raised else None)
         reports.append(freeze_or_load_read(

@@ -30,7 +30,12 @@ RULE_STUDY_MOVED = (
     "freeze_or_load_read", "frozen_read_path", "read_pending_reason", "shadow_agreement",
     "sign_flip_lower_bound", "weeks_elapsed",
     # S3 entry-study read (2026-11-24)
-    "session_days", "_week_key", "holm_adjust", "holm_thresholds", "_sign_patterns", "exact_sign_flip_p", "entry_sign_flip_test", "profile_difference", "_leg_day", "_weight", "BenchmarkCloses", "_leg_end_day", "_leg_measure", "entry_day_legs", "_day_return", "_paired_day_returns", "_day_set", "_parse_observed", "entry_agreement", "_divergence", "_build_entry_report", "_load_entry_decisions", "_load_observed_sessions", "_load_benchmark_closes", "DRAWDOWN_MULTIPLE", "_WEIGHT_KEY_DECIMALS", "EXACT_SIGN_FLIP_MAX_CLUSTERS", "_ZERO_CLUSTER_TOL", "VERDICT_NOT_MEASURED", "LOWER_BOUND_NOTE",
+    "session_days", "_week_key", "holm_adjust", "holm_thresholds", "_sign_patterns", "exact_sign_flip_p", "entry_sign_flip_test", "profile_difference", "_leg_day", "_weight", "entry_day_legs", "_day_set", "_parse_observed", "entry_agreement", "_divergence", "_build_entry_report", "_load_entry_decisions", "_load_observed_sessions", "_load_benchmark_closes", "DRAWDOWN_MULTIPLE", "_WEIGHT_KEY_DECIMALS", "EXACT_SIGN_FLIP_MAX_CLUSTERS", "_ZERO_CLUSTER_TOL", "VERDICT_NOT_MEASURED", "LOWER_BOUND_NOTE",
+    # S3 wave 2 (2026-11-24): calendar-time beta-adjusted book
+    "_holm_order", "StoredCloses", "estimate_beta", "_leg_book", "_book_records", "_paired_book",
+    "_own_book", "_sizing_only_floor", "recommend_arm", "_bars_lookback", "_load_leg_closes",
+    "_entry_decision_db_absent", "BETA_LOOKBACK_SESSIONS", "BETA_MIN_SESSIONS", "BETA_VASICEK_MIN_LEGS", "vasicek_betas",
+    "CLOSE_PENDING_GRACE_SESSIONS", "_BARS_PRE_START_DAYS",
 )
 ENTRY_DECISION_MOVED = (
     "_ET", "COUNT_HORIZON", "LABEL", "NON_VERDICTS", "RULE_COLUMNS", "STUDIES", "_group_counts",
