@@ -233,9 +233,9 @@ class TestRegistryStructure:
 
 
     def test_multifactor_universe_is_multi_ticker(self) -> None:
-        from scripts.refresh_validations import STRATEGY_REGISTRY
+        from scripts.refresh_validations import _resolve_registry_universe
 
-        _, _, universe = STRATEGY_REGISTRY["multifactor_lowvol_size"]
+        universe = _resolve_registry_universe("multifactor_lowvol_size")
         assert len(universe) > 1, "cross-sectional strategy needs a multi-ticker universe"
 
     def test_adapter_arity_matches_universe_size(self) -> None:
@@ -886,6 +886,241 @@ class TestLoadWideUniverse:
 
 
 # ---------------------------------------------------------------------------
+# TestLazyUniverse
+# ---------------------------------------------------------------------------
+# The S&P 500 roster is a Wikipedia scrape (~2 s). It used to run at import
+# (twice), once per xdist worker per importing test module (~22). It is now
+# resolved on first use: the registry carries named zero-arg universe callables
+# and the old public constants resolve through a module ``__getattr__``.
+# Every test below patches the scrape with the SAME mock object across a
+# ``with`` so the roster getters' cache (keyed by the scrape callable's
+# identity, see ``_roster_source_key``) neither reads nor leaves the real one.
+
+_FAKE_ROSTER = [f"T{i:03d}" for i in range(300, 0, -1)] + ["SPY", "T001"]  # unsorted, dupes, SPY
+
+
+def _fake_scrape(roster=None):
+    return MagicMock(name="get_sp500_constituents", return_value=list(roster or _FAKE_ROSTER))
+
+
+class TestLazyUniverse:
+    def test_import_makes_no_scrape_and_no_network_attempt(self) -> None:
+        """A fresh interpreter importing the script must call neither
+        ``get_sp500_constituents`` nor open a socket (``getaddrinfo`` /
+        ``connect``); the first universe resolution then scrapes exactly once
+        for every xsec tier together."""
+        import subprocess
+        import textwrap
+
+        repo_root = Path(__file__).resolve().parent.parent
+        child = textwrap.dedent(
+            """
+            import json, socket, sys
+            sys.path.insert(0, sys.argv[1])
+            attempts = []
+            _gai, _conn = socket.getaddrinfo, socket.socket.connect
+            def _record_gai(*a, **k):
+                attempts.append(("getaddrinfo", str(a[:1]))); return _gai(*a, **k)
+            def _record_conn(self, addr):
+                attempts.append(("connect", str(addr))); return _conn(self, addr)
+            socket.getaddrinfo, socket.socket.connect = _record_gai, _record_conn
+            import universe_engine
+            calls = []
+            universe_engine.get_sp500_constituents = lambda d: calls.append(d) or ["MSFT", "AAPL"]
+            import scripts.refresh_validations as rv
+            out = {"calls_at_import": len(calls), "attempts_at_import": attempts,
+                   "registry_keys": len(rv.STRATEGY_REGISTRY)}
+            for name in ("cross_sectional_momentum", "lgbm_ranker", "sector_quality_rank",
+                         "signal_replay_balanced_blend", "paper_rules_family"):
+                rv._resolve_registry_universe(name)
+            rv.SNEQR_UNIVERSE
+            out["calls_after_resolve"] = len(calls)
+            print("RESULT" + json.dumps(out))
+            """
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", child, str(repo_root)],
+            capture_output=True, text=True, timeout=240, cwd=str(repo_root),
+        )
+        line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT")), None)
+        assert line is not None, proc.stderr[-2000:]
+        out = json.loads(line[len("RESULT"):])
+        assert out["calls_at_import"] == 0
+        assert out["attempts_at_import"] == []
+        assert out["registry_keys"] > 30
+        assert out["calls_after_resolve"] == 1
+
+    def test_tiers_are_sorted_dedup_minus_spy_and_capped_is_the_first_100(self) -> None:
+        import scripts.refresh_validations as rv
+
+        scrape = _fake_scrape()
+        with patch("universe_engine.get_sp500_constituents", scrape):
+            wide = rv._xsec_universe_wide()
+            capped = rv._xsec_universe_capped()
+            assert rv._xsec_universe_is_fallback() is False
+        expected = sorted((set(_FAKE_ROSTER)) - {"SPY"})
+        assert wide == expected and len(wide) == 300
+        assert capped == expected[:100] and len(capped) == 100
+        # The capped tier is exactly what the pinned loader would build with cap=100.
+        with patch("universe_engine.get_sp500_constituents", scrape):
+            assert capped == rv._load_wide_universe(cap=100)
+
+    def test_roster_is_scraped_once_per_source_not_per_call(self) -> None:
+        import scripts.refresh_validations as rv
+
+        scrape = _fake_scrape()
+        with patch("universe_engine.get_sp500_constituents", scrape):
+            for _ in range(3):
+                rv._xsec_universe_wide()
+                rv._xsec_universe_capped()
+                rv._resolve_registry_universe("macro_regime_pit")
+        assert scrape.call_count == 1
+
+    def test_patched_scrape_gets_its_own_cache_entry(self) -> None:
+        """A test that substitutes the scrape must never read another source's
+        roster, nor leave its own for the next test."""
+        import scripts.refresh_validations as rv
+
+        a, b = _fake_scrape(["AAA", "BBB"]), _fake_scrape(["CCC", "DDD", "EEE"])
+        with patch("universe_engine.get_sp500_constituents", a):
+            assert rv._xsec_universe_wide() == ["AAA", "BBB"]
+        with patch("universe_engine.get_sp500_constituents", b):
+            assert rv._xsec_universe_wide() == ["CCC", "DDD", "EEE"]
+        with patch("universe_engine.get_sp500_constituents", a):
+            assert rv._xsec_universe_wide() == ["AAA", "BBB"]
+        assert a.call_count == 1 and b.call_count == 1
+
+    def test_registry_universes_are_named_callables_shared_across_entries(self) -> None:
+        import scripts.refresh_validations as rv
+
+        reg = rv.STRATEGY_REGISTRY
+        wide_entries = ("multifactor_lowvol_size", "cross_sectional_momentum",
+                        "relative_strength_xsec", "macro_regime_pit")
+        for name in wide_entries:
+            assert reg[name][2] is rv._spy_plus_wide_universe, name
+        capped_entries = ["signal_replay_balanced_blend",
+                          *[sid for sid in reg if sid.startswith("paper_rules_")],
+                          rv.WEIGHTING_FAMILY_ID, rv.WEIGHTING_STATIC_ID, rv.WEIGHTING_DYNAMIC_ID,
+                          *[spec["registry_id"] for spec in rv.WEIGHTING_ABLATION_TRIALS.values()]]
+        assert len(capped_entries) >= 16
+        for name in capped_entries:
+            assert reg[name][2] is rv._spy_plus_capped_universe, name
+        assert reg["sector_quality_rank"][2] is rv._capped_universe
+        assert reg["lgbm_ranker"][2] is rv._capped_universe
+
+    def test_every_xsec_registry_universe_resolves_to_the_documented_construction(self) -> None:
+        import scripts.refresh_validations as rv
+
+        with patch("universe_engine.get_sp500_constituents", _fake_scrape()):
+            wide = sorted(set(_FAKE_ROSTER) - {"SPY"})
+            capped = wide[:100]
+            resolve = rv._resolve_registry_universe
+            for name in ("multifactor_lowvol_size", "cross_sectional_momentum",
+                         "relative_strength_xsec", "macro_regime_pit"):
+                assert resolve(name) == ["SPY", *wide], name
+            for name in ("signal_replay_balanced_blend", "paper_rules_family",
+                         "paper_rules_v0_hmm_raw", rv.WEIGHTING_FAMILY_ID):
+                assert resolve(name) == ["SPY", *capped], name
+            assert resolve("sector_quality_rank") == capped
+            assert resolve("lgbm_ranker") == capped
+            # A resolution is a fresh list: mutating it never corrupts the cache.
+            resolve("lgbm_ranker").append("JUNK")
+            assert resolve("lgbm_ranker") == capped
+
+    def test_public_constants_still_importable_and_resolve_lazily(self) -> None:
+        import scripts.refresh_validations as rv
+
+        with patch("universe_engine.get_sp500_constituents", _fake_scrape()):
+            from scripts.refresh_validations import (  # noqa: PLC0415
+                PAPER_RULES_UNIVERSE, SNEQR_UNIVERSE, _XSEC_UNIVERSE_CAPPED, _XSEC_UNIVERSE_WIDE,
+            )
+            wide = sorted(set(_FAKE_ROSTER) - {"SPY"})
+            assert _XSEC_UNIVERSE_WIDE == wide
+            assert _XSEC_UNIVERSE_CAPPED == wide[:100]
+            assert SNEQR_UNIVERSE == wide[:100]
+            assert PAPER_RULES_UNIVERSE == ["SPY", *wide[:100]]
+        # They are lazy attributes, not module globals: nothing that merely
+        # inspects the module (dir / vars / hasattr on another name) scrapes.
+        for name in ("_XSEC_UNIVERSE_WIDE", "_XSEC_UNIVERSE_CAPPED", "SNEQR_UNIVERSE", "PAPER_RULES_UNIVERSE"):
+            assert name not in vars(rv) and name not in dir(rv)
+        assert not hasattr(rv, "NOT_A_REAL_ATTRIBUTE")
+        with pytest.raises(AttributeError):
+            rv.NOT_A_REAL_ATTRIBUTE  # noqa: B018
+
+    def test_legacy_fallback_is_the_loaders_own_list_by_identity(self) -> None:
+        """``_resolve_xsec_roster`` tells a fallback from a real roster by
+        identity with ``_XSEC_UNIVERSE_30_LEGACY`` -- pin that property of the
+        loader (a real roster is always a fresh list)."""
+        import scripts.refresh_validations as rv
+
+        with patch("universe_engine.get_sp500_constituents", side_effect=RuntimeError("down")):
+            assert rv._load_wide_universe() is rv._XSEC_UNIVERSE_30_LEGACY
+        with patch("universe_engine.get_sp500_constituents", return_value=[]):
+            assert rv._load_wide_universe() is rv._XSEC_UNIVERSE_30_LEGACY
+        with patch("universe_engine.get_sp500_constituents", return_value=["AAA"]):
+            assert rv._load_wide_universe() is not rv._XSEC_UNIVERSE_30_LEGACY
+
+    def test_scrape_failure_substitutes_the_legacy_30_and_says_so(self) -> None:
+        import scripts.refresh_validations as rv
+
+        down = MagicMock(side_effect=RuntimeError("no network / no universe cache"))
+        with patch("universe_engine.get_sp500_constituents", down):
+            assert rv._xsec_universe_is_fallback() is True
+            assert rv._xsec_universe_wide() == rv._XSEC_UNIVERSE_30_LEGACY
+            assert rv._xsec_universe_capped() == rv._XSEC_UNIVERSE_30_LEGACY[:100]
+            assert rv._resolve_registry_universe("cross_sectional_momentum") == [
+                "SPY", *rv._XSEC_UNIVERSE_30_LEGACY]
+            for name in ("multifactor_lowvol_size", "signal_replay_balanced_blend",
+                         "paper_rules_family", "sector_quality_rank", "lgbm_ranker"):
+                assert rv._registry_universe_is_fallback(name) is True, name
+            # Fixed-ticker and unknown entries are never labelled a fallback.
+            for name in ("rsi2_mean_reversion", "pairs_trading", "value_quality_edgar_pit", "no_such_strategy"):
+                assert rv._registry_universe_is_fallback(name) is False, name
+        with patch("universe_engine.get_sp500_constituents", _fake_scrape()):
+            assert rv._xsec_universe_is_fallback() is False
+            assert rv._registry_universe_is_fallback("cross_sectional_momentum") is False
+
+    def test_describe_universe_coverage_reports_the_fallback(self) -> None:
+        import scripts.refresh_validations as rv
+
+        closes = _synthetic_closes(["AAPL", "MSFT"], n=30)
+        plain = rv._describe_universe_coverage(["AAPL", "XYZ"], closes)
+        flagged = rv._describe_universe_coverage(["AAPL", "XYZ"], closes, fallback=True)
+        assert "fallback" not in plain.lower()
+        assert flagged.startswith(rv._FALLBACK_UNIVERSE_NOTE)
+        assert "legacy 30-name fallback universe was substituted" in flagged
+        assert flagged.endswith(plain)  # the per-ticker detail is unchanged
+
+    def test_a_failed_validation_on_the_fallback_universe_names_the_substitution(self) -> None:
+        """End to end: a cross-sectional strategy whose adapter finds no usable
+        history, run on the legacy-30 fallback, carries the substitution notice
+        in its error summary (not only a log line); on a real roster it does not."""
+        import scripts.refresh_validations as rv
+
+        def _empty_adapter(closes, shares):
+            return pd.DataFrame(), pd.Series(dtype=float), {}
+
+        entry = (_empty_adapter, 0.03, rv._spy_plus_wide_universe)
+
+        def _run(scrape):
+            with patch("universe_engine.get_sp500_constituents", scrape), \
+                 patch.dict(rv.STRATEGY_REGISTRY, {"cross_sectional_momentum": entry}):
+                universe = rv._resolve_registry_universe("cross_sectional_momentum")
+                closes = _synthetic_closes(universe[:6], n=60)
+                _, summary = rv._validate_single_strategy(
+                    "cross_sectional_momentum", closes, {}, Path("."), 4, 2, MagicMock(), MagicMock(),
+                )
+            return summary
+
+        fell_back = _run(MagicMock(side_effect=RuntimeError("down")))
+        assert fell_back["deployable"] is False
+        assert rv._FALLBACK_UNIVERSE_NOTE in fell_back["error"]
+        real = _run(_fake_scrape())
+        assert real["deployable"] is False
+        assert "fallback" not in real["error"].lower()
+
+
+# ---------------------------------------------------------------------------
 # TestLoadTickerSectors
 # ---------------------------------------------------------------------------
 
@@ -1090,12 +1325,12 @@ class TestBuildSectorQualityRankAdapter:
             return facts
 
         with patch.object(rv, "_fetch_sneqr_quality_facts", side_effect=_fake_sneqr_quality_facts), \
-             patch.object(rv, "SNEQR_UNIVERSE", universe):
+             patch.object(rv, "_capped_universe", return_value=universe):
             X_base, y_base, (fn_base, _) = rv._build_sector_quality_rank_adapter(closes, {})
             trials_base = fn_base(X_base, y_base, X_base, y_base)
 
         with patch.object(rv, "_fetch_sneqr_quality_facts", side_effect=_xom_extreme), \
-             patch.object(rv, "SNEQR_UNIVERSE", universe):
+             patch.object(rv, "_capped_universe", return_value=universe):
             X_ext, y_ext, (fn_ext, _) = rv._build_sector_quality_rank_adapter(closes, {})
             trials_ext = fn_ext(X_ext, y_ext, X_ext, y_ext)
 
@@ -1140,7 +1375,7 @@ class TestBuildSectorQualityRankAdapter:
 
         def _run(fetch):
             with patch.object(rv, "_fetch_sneqr_quality_facts", side_effect=fetch), \
-                 patch.object(rv, "SNEQR_UNIVERSE", universe), \
+                 patch.object(rv, "_capped_universe", return_value=universe), \
                  patch.object(rv, "_load_ticker_sectors", return_value=sectors):
                 X, y, (fn, _) = rv._build_sector_quality_rank_adapter(closes, {})
                 return fn(X, y, X, y)[0]["test_returns"]
@@ -1224,7 +1459,8 @@ class TestBuildSectorQualityRankAdapter:
         adapter_fn, turnover, universe = rv.STRATEGY_REGISTRY["sector_quality_rank"]
         assert adapter_fn is rv._build_sector_quality_rank_adapter
         assert isinstance(turnover, float) and turnover > 0
-        assert universe == rv.SNEQR_UNIVERSE
+        assert universe is rv._capped_universe
+        assert universe() == rv.SNEQR_UNIVERSE
 
     def test_ticker_missing_from_sector_map_degrades_to_nan_not_string_literal(self) -> None:
         """A ticker absent from _load_ticker_sectors()'s mapping must produce

@@ -24,15 +24,7 @@ from pathlib import Path
 
 from cli_introspect.path_tokens import ALL_TOKENS
 from scripts.build_command_manifest import SENTINEL_DIR_PREFIX
-from tests._offline_network_guard import blocked_external_network
-
-# Importing scripts.refresh_validations builds its universe lists at import time
-# (``_load_wide_universe`` -> universe_engine -> a live Wikipedia scrape). This
-# runs at COLLECTION, once per xdist worker. The registry's strategy names do not
-# depend on the roster, so fail the scrape the way a blocked network does (the
-# module then uses its documented 30-name fallback) instead of hitting Wikipedia.
-with blocked_external_network():
-    from scripts.refresh_validations import STRATEGY_REGISTRY
+from scripts.refresh_validations import STRATEGY_REGISTRY  # lazy universe: no network at import
 
 _MANIFEST_PATH = Path(__file__).resolve().parent.parent / "cli_introspect" / "command_manifest.json"
 

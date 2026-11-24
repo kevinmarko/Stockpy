@@ -23,7 +23,7 @@ from scripts.build_command_manifest import _fetch_strategy_registry
 # --------------------------------------------------------------------------- #
 # Real invocation -- light smoke test
 # --------------------------------------------------------------------------- #
-def test_fetch_strategy_registry_real_invocation_returns_nonempty_list_of_strings(monkeypatch):
+def test_fetch_strategy_registry_real_invocation_returns_nonempty_list_of_strings():
     """Real (non-mocked) subprocess invocation -- confirms the isolation path
     in scripts/build_command_manifest.py actually works end-to-end against
     the live scripts.refresh_validations.STRATEGY_REGISTRY.
@@ -44,16 +44,6 @@ def test_fetch_strategy_registry_real_invocation_returns_nonempty_list_of_string
     way on every attempt, so retrying only filters the transient case rather
     than masking a real one.
     """
-    # The child imports scripts.refresh_validations, whose import-time
-    # ``_load_wide_universe`` scrapes Wikipedia (a live call this smoke test does
-    # not need: the strategy NAMES do not depend on the roster). The child
-    # inherits the environment, so point its proxy at a closed local port: the
-    # scrape is refused at once and the module takes its documented 30-name
-    # fallback, exactly as on a machine with no network.
-    for _var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
-        monkeypatch.setenv(_var, "http://127.0.0.1:9")
-    for _var in ("NO_PROXY", "no_proxy"):
-        monkeypatch.delenv(_var, raising=False)
     names: list[str] = []
     for _ in range(3):
         names = _fetch_strategy_registry(timeout=120)

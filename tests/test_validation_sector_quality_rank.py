@@ -29,9 +29,11 @@ import yfinance as yf
 
 from execution.cost_model import TieredCostModel
 from validation.harness import StrategyValidationHarness
+# SNEQR_UNIVERSE is resolved lazily (a roster scrape): call ``_capped_universe()`` at use,
+# never at module import, or every collecting xdist worker scrapes.
 from scripts.refresh_validations import (
-    SNEQR_UNIVERSE,
     _build_sector_quality_rank_adapter,
+    _capped_universe,
 )
 
 pytestmark = pytest.mark.network
@@ -40,7 +42,7 @@ pytestmark = pytest.mark.network
 @pytest.fixture(scope="module")
 def real_closes() -> pd.DataFrame:
     data = {}
-    for ticker in SNEQR_UNIVERSE:
+    for ticker in _capped_universe():
         df = yf.download(ticker, start="2015-01-01", end="2024-12-31", progress=False)
         if df is not None and not df.empty:
             df.index = pd.to_datetime(df.index)
@@ -91,7 +93,7 @@ class TestAdapterAgainstRealEdgarData:
 
         harness = StrategyValidationHarness(
             strategy_fn=strategy_fn,
-            universe_fn=lambda _d: SNEQR_UNIVERSE,
+            universe_fn=lambda _d: _capped_universe(),
             cost_model=TieredCostModel(),
             n_cpcv_splits=10,
             n_test_splits=2,

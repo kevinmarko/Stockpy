@@ -69,7 +69,7 @@ def _closes_frame(price_history: dict) -> pd.DataFrame:
 
 def test_lgbm_ranker_adapter_returns_callable_strategy_fn(price_history, monkeypatch):
     import scripts.refresh_validations
-    monkeypatch.setattr(scripts.refresh_validations, "_XSEC_UNIVERSE_CAPPED", TICKERS)
+    monkeypatch.setattr(scripts.refresh_validations, "_xsec_universe_capped", lambda: TICKERS)
     closes = _closes_frame(price_history)
     X, y, strategy_fn = _build_lgbm_ranker_adapter(closes)
 
@@ -87,7 +87,7 @@ def test_lgbm_ranker_strategy_fn_produces_real_trades(price_history, monkeypatch
     """A single fold call must genuinely train a ranker and produce
     non-empty train/test long-short return series."""
     import scripts.refresh_validations
-    monkeypatch.setattr(scripts.refresh_validations, "_XSEC_UNIVERSE_CAPPED", TICKERS)
+    monkeypatch.setattr(scripts.refresh_validations, "_xsec_universe_capped", lambda: TICKERS)
     closes = _closes_frame(price_history)
     X, y, strategy_fn = _build_lgbm_ranker_adapter(closes)
     assert not X.empty
@@ -116,7 +116,7 @@ def test_lgbm_ranker_validation_harness_runs(price_history, monkeypatch, tmp_pat
     docs/signals/lgbm_ranker.md instead).
     """
     import scripts.refresh_validations
-    monkeypatch.setattr(scripts.refresh_validations, "_XSEC_UNIVERSE_CAPPED", TICKERS)
+    monkeypatch.setattr(scripts.refresh_validations, "_xsec_universe_capped", lambda: TICKERS)
     
     closes = _closes_frame(price_history)
     X, y, strategy_fn = _build_lgbm_ranker_adapter(closes)
