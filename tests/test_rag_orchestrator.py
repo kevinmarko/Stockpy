@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import Optional, Type
 
+import pytest
 from pydantic import BaseModel
 from sqlalchemy import text
 
@@ -150,6 +151,19 @@ class _FakeResponse:
 
 
 class TestRetrieveDocuments:
+    @pytest.fixture(autouse=True)
+    def _no_real_torch(self, monkeypatch):
+        """``retrieve_documents`` does ``import torch; torch.set_num_threads(1)``
+        (an OpenMP-ordering guard) before it reaches ``sentence_transformers``,
+        which every test here replaces with a fake or blocks. The real import
+        costs ~2 s and ~450 MB per xdist worker for a call whose result cannot
+        depend on it, so give the guard a stub. ``monkeypatch`` restores (or
+        removes) the real module afterwards."""
+        import sys
+        import types
+
+        monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(set_num_threads=lambda n: None))
+
     def test_no_sentence_transformers_returns_no_documents_not_random_search(self, monkeypatch):
         """The fix: a missing embedding model must degrade to zero documents,
         never a semantically-arbitrary random-vector search presented as

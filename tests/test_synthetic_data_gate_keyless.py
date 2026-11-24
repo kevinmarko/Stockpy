@@ -465,6 +465,12 @@ class TestDaemonStartupLog:
                             lambda self: engine_factory())
         monkeypatch.setattr(main_orchestrator.EngineContext, "build",
                             classmethod(lambda cls, **kw: mock.MagicMock()))
+        # ``start()`` preloads FinBERT on a background thread whenever the engine
+        # is not synthetic (the _SentinelRealEngine case): a real 419 MB model
+        # load (plus Hugging Face checks) that outlives this test and competes
+        # with the next ones. This test reads only the start-up ERROR log.
+        monkeypatch.setattr(daemon_runtime.OrchestratorDaemon, "_start_finbert_preload",
+                            lambda self: None)
         d = daemon_runtime.OrchestratorDaemon()
         with caplog.at_level(logging.ERROR):
             d.start()

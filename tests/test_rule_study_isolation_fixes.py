@@ -27,6 +27,12 @@ from pipeline import production_steps as ps
 from pipeline.context import RunContext
 from settings import settings
 
+from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
+
+# Hermetic: this module reaches SEC EDGAR / Yahoo only by accident (see
+# tests/_offline_network_guard.py); fail those calls like a blocked network does.
+pytestmark = pytest.mark.usefixtures("block_external_network")
+
 T0 = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
 
 

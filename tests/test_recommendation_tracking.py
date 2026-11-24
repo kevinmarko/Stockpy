@@ -30,6 +30,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
 
 from evaluation_engine import recommendation_tracking_report
 from shared.decision_log import DecisionEntry
@@ -173,6 +174,9 @@ class TestEmptyLog:
 # TestNoBuySignals
 # ---------------------------------------------------------------------------
 
+# Hermetic: test_strong_buy_is_counted reaches Yahoo bars (HistoricalStore live fetch) by
+# accident (tests/_offline_network_guard.py); fail that like a blocked network does.
+@pytest.mark.usefixtures("block_external_network")
 class TestNoBuySignals:
     def _write_entries(self, entries: List[DecisionEntry], path: Path) -> None:
         import json

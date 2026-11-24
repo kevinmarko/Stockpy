@@ -27,6 +27,12 @@ import pytest
 
 from evaluation_engine import EvaluationEngine, scoring_edge_ratios
 
+from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
+
+# Hermetic: this module reaches SEC EDGAR / Yahoo only by accident (see
+# tests/_offline_network_guard.py); fail those calls like a blocked network does.
+pytestmark = pytest.mark.usefixtures("block_external_network")
+
 
 def _bars(n: int = 80, seed: int = 3, end: str = "2026-11-13") -> pd.DataFrame:
     rng = np.random.RandomState(seed)

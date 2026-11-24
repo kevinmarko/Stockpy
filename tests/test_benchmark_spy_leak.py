@@ -29,6 +29,12 @@ from main_orchestrator import BENCHMARK_SYMBOLS, run_pipeline
 from data_engine import MockDataEngine
 from pipeline.production_steps import _compute_xsec_momentum, _drop_benchmark_only_rows
 
+from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
+
+# Hermetic: this module reaches SEC EDGAR / Yahoo only by accident (see
+# tests/_offline_network_guard.py); fail those calls like a blocked network does.
+pytestmark = pytest.mark.usefixtures("block_external_network")
+
 
 def _dash(*symbols) -> pd.DataFrame:
     return pd.DataFrame({"Symbol": list(symbols), "Price": [1.0] * len(symbols)})

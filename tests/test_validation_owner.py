@@ -21,6 +21,12 @@ from execution import validation_owner as vo
 from validation import thresholds as thr
 from validation.paper_rules_replay import VARIANTS
 
+from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
+
+# Hermetic: the validation harness fetches the SPY benchmark from Yahoo by accident
+# (see tests/_offline_network_guard.py); fail that like a blocked network does.
+pytestmark = pytest.mark.usefixtures("block_external_network")
+
 TODAY = date(2026, 11, 21)
 
 

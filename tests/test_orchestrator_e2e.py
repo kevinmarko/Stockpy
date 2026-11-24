@@ -87,6 +87,7 @@ import pytest
 import transactions_store
 from conftest import _ADVISORY_SINGLETONS
 from tests._db_isolation import make_memory_db_init
+from tests._offline_network_guard import blocked_external_network
 from tests._synthetic_outputs import allow_synthetic_outputs
 
 # Keep every test in this file on a single xdist worker so the module-scoped
@@ -126,6 +127,11 @@ def orchestrator_run(tmp_path_factory):
     captured_stdout = {}
 
     with (
+        # Hermetic: the run reaches SEC EDGAR (default-on
+        # SNEQR_LIVE_QUALITY_FACTS_ENABLED) by accident; fail that like a
+        # blocked network does (tests/_offline_network_guard.py). The market
+        # provider is already faked below.
+        blocked_external_network(),
         # Force the MockDataEngine path (see conftest's
         # _force_mock_data_engine_in_tests).
         mock.patch("data_engine.live_data_configured", return_value=False),

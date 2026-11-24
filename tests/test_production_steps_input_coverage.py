@@ -178,8 +178,13 @@ def _register_meta_labelers(monkeypatch):
         monkeypatch.setitem(global_meta_registry._labelers, signal_id, labeler)
 
 
-def _run(monkeypatch, missing_value: float, *, vectorized: bool, sizing: str):
-    """One StrategyEvalStep run; returns (dashboard by Symbol, captured vec_df, ctx)."""
+def _run(monkeypatch, missing_value: float, *, vectorized: bool, sizing: str, tweak=None):
+    """One StrategyEvalStep run; returns (dashboard by Symbol, captured vec_df, ctx).
+
+    ``tweak`` (optional) is called with the fresh per-run ``RunContext`` just
+    before the step runs, so one test can adjust its OWN copy of the dashboard
+    without touching the shared ``_processed_base`` frame the other tests use.
+    """
     import strategy_engine as se_mod
     from signals import SignalAggregator
 
@@ -207,6 +212,8 @@ def _run(monkeypatch, missing_value: float, *, vectorized: bool, sizing: str):
 
     monkeypatch.setattr(SignalAggregator, "aggregate_vectorized", _spy)
     ctx = _ctx()
+    if tweak is not None:
+        tweak(ctx)
     ps.StrategyEvalStep().run(ctx)
     return ctx.dashboard_df.set_index("Symbol").sort_index(), captured["vec_df"], ctx
 
@@ -251,10 +258,31 @@ def test_neutral_inputs_nan_leave_every_decision_identical(monkeypatch, vectoriz
 
 
 def test_roc_12m_missing_reads_as_missing_not_bearish(monkeypatch):
-    """Display text: a missing ROC_12M used to read "Bearish (ROC_12M=0.0%)"."""
-    fixed, _vec, _ = _run(monkeypatch, NAN, vectorized=True, sizing="kelly")
+    """Display text: a missing ROC_12M used to read "Bearish (ROC_12M=0.0%)".
+
+    SRT is given a real, positive GARCH_Vol (on this test's own copy of the
+    frame) while its ROC_12M stays NaN. The momentum module masks a row with
+    ``roc_12m.notna() & garch_vol.notna() & (garch_vol > 0)``, so with SRT's
+    default NaN GARCH_Vol too, a mutation that filled ONLY ROC_12M (NaN -> 0.0)
+    was hidden by the GARCH half of the mask and this test could not fail.
+    With a usable GARCH_Vol, a ROC-only fill makes the row valid and the
+    "Bearish (ROC_12M=0.0%, ...)" explanation appears.
+    """
+    def _give_srt_usable_garch_vol(ctx):
+        df = ctx.dashboard_df  # per-run copy (see _ctx), not the shared base frame
+        assert df.loc[df["Symbol"] == "SRT", "ROC_12M"].isna().all()  # stays missing
+        df.loc[df["Symbol"] == "SRT", "GARCH_Vol"] = 0.25
+
+    fixed, vec, _ = _run(monkeypatch, NAN, vectorized=True, sizing="kelly",
+                         tweak=_give_srt_usable_garch_vol)
+    # Precondition: the frame the signal modules see has ROC_12M missing but
+    # GARCH_Vol usable, so only the ROC_12M half of the mask is under test.
+    assert math.isnan(vec.loc["SRT", "ROC_12M"])
+    assert vec.loc["SRT", "GARCH_Vol"] == pytest.approx(0.25)
     notes = fixed.loc["SRT", "Strategy Explainer Notes"]
     assert "ROC_12M=0.0%" not in notes
+    # Positive control: the momentum module really treated the row as missing.
+    assert "Missing ROC_12M or GARCH_Vol" in notes
 
 
 # ---------------------------------------------------------------------------

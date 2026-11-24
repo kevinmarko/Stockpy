@@ -25,6 +25,12 @@ from scripts.refresh_validations import (
 )
 from validation.harness import StrategyValidationHarness
 
+from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
+
+# Hermetic: this module reaches SEC EDGAR / Yahoo / Wikipedia only by accident (see
+# tests/_offline_network_guard.py); fail those calls like a blocked network does.
+pytestmark = pytest.mark.usefixtures("block_external_network")
+
 
 @pytest.fixture
 def synthetic_pairs_closes() -> pd.DataFrame:

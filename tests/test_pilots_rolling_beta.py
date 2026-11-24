@@ -33,6 +33,12 @@ import pytest
 from data.historical_store import HistoricalStore
 from pilots import rolling_beta
 
+from tests._offline_network_guard import block_external_network  # noqa: F401  (fixture)
+
+# Hermetic: these tests reach Yahoo quotes/bars by accident (see
+# tests/_offline_network_guard.py); fail those calls like a blocked network does.
+pytestmark = pytest.mark.usefixtures("block_external_network")
+
 
 # ---------------------------------------------------------------------------
 # Fixture helpers
