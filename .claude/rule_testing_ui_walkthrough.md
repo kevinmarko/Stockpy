@@ -88,4 +88,17 @@ Plan: `.claude/rule_testing_ui_implementation_plan.md`. Tracker: `.claude/rule_t
   - A malformed `since` returns 422.
 
 ### Gate
-To be filled from `make local-ci`.
+`make local-ci` on HEAD `21969287a`:
+
+| step | result |
+|---|---|
+| lint | PASS |
+| webapp-typecheck | PASS |
+| webapp-test | PASS (2303) |
+| webapp-build | PASS |
+| bandit | PASS |
+| ml-audit / ml-lookahead | SKIPPED (no watched path changed) |
+| pip-audit | PASS |
+| offline | PASS (17879 passed, 16 skipped) |
+| coverage | PASS |
+| slow | PASS (54) |
