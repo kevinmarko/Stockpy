@@ -136,10 +136,14 @@ def test_signal_exit_wins_over_stop():
     assert ex.close_reason == "signal_risk_reduce"
 
 
-def test_no_entry_atr_is_stop_ineligible_even_with_row_atr():
-    leg = {"symbol": "AAPL", "source_entry_price": 100.0, "entry_atr": float("nan"), "atr_multiple": 2.0}
-    ex, why = rsh.evaluate_leg_exit(leg, {"Action Signal": "HOLD", "Price": 50.1, "ATR": 2.0})
-    assert ex is None and why == rsh.SKIP_STOP_INELIGIBLE
+def test_no_entry_atr_uses_current_row_atr_like_the_live_rule():
+    leg = {"symbol": "AAPL", "source_entry_price": 100.0, "entry_atr": None, "atr_multiple": 2.0}
+    ex, _ = rsh.evaluate_leg_exit(leg, {"Action Signal": "HOLD", "Price": 95.9, "ATR": 2.0})
+    assert ex is not None and ex.close_reason == "stop_atr" and "atr_source=dashboard" in ex.detail
+    ex, why = rsh.evaluate_leg_exit(leg, {"Action Signal": "HOLD", "Price": 96.5, "ATR": 2.0})
+    assert ex is None and why == "not_triggered"
+    ex, why = rsh.evaluate_leg_exit(leg, {"Action Signal": "HOLD", "Price": 50.1, "ATR": float("nan")})
+    assert ex is None and why != "triggered"  # no ATR anywhere -> no stop guessed
 
 
 def test_leg_returns_match_the_broker_cost_model():
@@ -199,10 +203,18 @@ def test_signal_exit_closes_every_arm_at_row_price(tmp_path):
         tzinfo=timezone.utc)).total_seconds() / 86400)
 
 
-def test_duplicate_rows_first_row_wins(tmp_path):
+def test_duplicate_rows_any_exit_signal_closes_like_live(tmp_path):
     st = _store(tmp_path)
     _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
-    s = _run(st, _paper(), _df(("AAPL", "HOLD", 100.0, 2.0), ("AAPL", "SELL", 100.0, 2.0)),
+    s = _run(st, _paper(), _df(("AAPL", "HOLD", 100.0, 2.0), ("AAPL", "SELL", 99.0, 2.0)),
+             now=T0 + timedelta(hours=1))
+    assert s["closed"] == 3 and s["closed_by_reason"] == {"signal_sell": 3}
+
+
+def test_duplicate_rows_without_exit_signal_stay_open(tmp_path):
+    st = _store(tmp_path)
+    _run(st, _paper(), _df(("AAPL", "BUY", 101.0, 2.0)))
+    s = _run(st, _paper(), _df(("AAPL", "HOLD", 100.0, 2.0), ("AAPL", "BUY", 100.0, 2.0)),
              now=T0 + timedelta(hours=1))
     assert s["closed"] == 0
 
@@ -313,30 +325,33 @@ def test_missing_row_becomes_row_lost_after_three_sessions(tmp_path):
     assert set(st.read_frame()["status"]) == {"row_lost"}
 
 
-def test_entry_atr_missing_falls_back_to_row_atr(tmp_path):
+def test_entry_atr_missing_leaves_entry_atr_none(tmp_path):
     st = _store(tmp_path)
     _run(st, _paper(atr=None), _df(("AAPL", "BUY", 101.0, 2.4)))
     legs = st.read_frame()
-    assert set(legs["entry_atr"]) == {2.4} and set(legs["atr_source"]) == {rsh.ATR_SOURCE_ROW_AT_OPEN}
+    assert legs["entry_atr"].isna().all() and set(legs["atr_source"]) == {rsh.ATR_SOURCE_UNAVAILABLE}
 
 
-def test_entry_snapshots_unreadable_falls_back_to_row_atr(tmp_path):
+def test_entry_snapshots_unreadable_opens_legs_without_entry_atr(tmp_path):
     st = _store(tmp_path)
     paper = _paper()
     paper.indicators_error = RuntimeError("snapshots table locked")
     s = _run(st, paper, _df(("AAPL", "BUY", 101.0, 2.4)))
-    assert s["opened"] == 3 and set(st.read_frame()["atr_source"]) == {rsh.ATR_SOURCE_ROW_AT_OPEN}
+    assert s["opened"] == 3 and st.read_frame()["entry_atr"].isna().all()
 
 
-def test_no_atr_at_all_opens_stop_ineligible_legs(tmp_path):
+def test_leg_without_snapshot_atr_stops_on_a_later_row_atr(tmp_path):
     st = _store(tmp_path)
+    # No snapshot ATR and no row ATR at open.
     _run(st, _paper(atr=None), _df(("AAPL", "BUY", 101.0, float("nan"))))
-    legs = st.read_frame()
-    assert legs["entry_atr"].isna().all() and set(legs["atr_source"]) == {rsh.ATR_SOURCE_UNAVAILABLE}
-    s = _run(st, _paper(atr=None), _df(("AAPL", "HOLD", 60.0, 2.0)), now=T0 + timedelta(hours=1))
-    assert s["closed"] == 0  # no stop guessed from a later ATR
+    # Later cycle: row ATR 2.0, price 94.0 <= 100 - 2.5*2 (A) and 100 - 2*2 (B) and 100 - 3.5*2 (C = 93: no).
+    s = _run(st, _paper(atr=None), _df(("AAPL", "HOLD", 94.0, 2.0)), now=T0 + timedelta(hours=1))
+    assert s["closed_by_reason"] == {"stop_atr": 2}
+    legs = _legs(st)
+    assert legs.loc["A", "status"] == "closed" and legs.loc["B", "status"] == "closed"
+    assert legs.loc["C", "status"] == "open"
     s = _run(st, _paper(atr=None), _df(("AAPL", "AVOID", 60.0, 2.0)), now=T0 + timedelta(hours=2))
-    assert s["closed"] == 3
+    assert s["closed"] == 1
 
 
 def test_entries_before_study_start_and_unknown_entry_ts_are_skipped(tmp_path):

@@ -36,7 +36,7 @@ import threading
 from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 import pandas as pd
 
@@ -211,16 +211,19 @@ class UniverseBuild:
     #: Recorded so a partial data fetch can insist on bars for every symbol the
     #: platform holds (``main_orchestrator._salvage_partial``).
     pipeline_held: FrozenSet[str] = frozenset()
-    #: Symbols with an open rule-study shadow leg (``data/rule_shadow_store.py``),
-    #: newest first, capped by ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` (step 7 below),
+    #: Symbols with an open shadow leg of an active rule study
+    #: (``data/rule_shadow_store.py``) that are in the universe: the ones
+    #: another source already added plus the ones step 7 below added for the
+    #: leg alone (capped by ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS``, newest first),
     #: so a leg main_pipeline already closed still gets a dashboard row to exit on.
     rule_study_legs: FrozenSet[str] = frozenset()
     #: The subset of ``rule_study_legs`` that is in the universe ONLY because
     #: of a shadow leg (no other source added it). These are observe-only:
-    #: scored so the leg gets its exit row, then split off the dashboard after
-    #: ``RunPipelineStep`` (``pipeline/production_steps.py::
-    #: _split_rule_study_observe_rows``) so no advisory, queue, broker or
-    #: sleeve path can trade a name a paper study kept alive.
+    #: kept out of the tradeable inner pipeline and scored in a separate
+    #: compute-only pass against its cross-section (``pipeline/production_steps.py
+    #: ::RunPipelineStep``), so they change no tradeable name's score and no
+    #: durable per-symbol record, and no advisory, queue, broker or sleeve path
+    #: can trade a name a paper study kept alive.
     rule_study_observe_only: FrozenSet[str] = frozenset()
     #: Operator-alert text when the merged discovery candidates are older than
     #: ``_DISCOVERY_STALE_AFTER_DAYS``, else None. The builder only reports
@@ -271,25 +274,48 @@ def _open_pipeline_paper_symbols() -> set:
         return set()
 
 
-def _rule_study_leg_symbols() -> set:
-    """Symbols with an open rule-study shadow leg, newest source entry first,
-    capped by ``settings.RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` (0 disables; also
-    empty while ``RULE_STUDIES_ENABLED`` is off). Read-only, database only.
-    Fails soft to an empty set with a warning (CONSTRAINT #6); legs beyond the
-    cap get no row and are reported ``row_lost`` by the shadow runner.
+def _rule_study_leg_symbols(universe: Iterable[str]) -> Tuple[set, set]:
+    """``(legs, added)`` for universe source 7 (rule-study shadow legs).
+
+    Reads the symbols with an open leg of an ACTIVE study
+    (``execution/rule_studies.py::active_studies``, the same set
+    ``run_rule_shadow`` evaluates; a closed or removed study's legs pin
+    nothing), newest source entry first. ``added`` is the ones no other
+    source already put in ``universe``, capped at
+    ``settings.RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` AFTER that subtraction, so
+    names main_pipeline still holds (the newest legs) never use up the cap the
+    older legs need. ``legs`` is ``added`` plus the leg symbols already in the
+    universe. Both empty while ``RULE_STUDIES_ENABLED`` is off or the cap is
+    0. Read-only, database only. Fails soft to two empty sets with a warning
+    (CONSTRAINT #6); legs beyond the cap get no row and are reported
+    ``row_lost`` by the shadow runner.
     """
     try:
         if not bool(getattr(settings, "RULE_STUDIES_ENABLED", False)):
-            return set()
+            return set(), set()
         cap = int(getattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 0) or 0)
         if cap <= 0:
-            return set()
+            return set(), set()
         from data.rule_shadow_store import RuleShadowStore
+        from execution.rule_studies import active_studies
 
-        return {str(s).upper() for s in RuleShadowStore(readonly=True).open_leg_symbols(limit=cap)}
+        study_ids = [s.study_id for s in active_studies()]
+        if not study_ids:
+            return set(), set()
+        ordered = [str(s).upper() for s in RuleShadowStore(readonly=True).open_leg_symbols(study_ids=study_ids)]
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open rule-study shadow legs: %s", exc)
-        return set()
+        return set(), set()
+    present = {str(s).upper() for s in universe}
+    candidates = [s for s in ordered if s not in present]
+    added = set(candidates[:cap])
+    if len(candidates) > cap:
+        logger.warning(
+            "Universe: %d symbol(s) with open rule-study shadow legs are beyond "
+            "RULE_STUDY_MAX_UNIVERSE_SYMBOLS=%d and get no row this cycle: %s",
+            len(candidates) - cap, cap, ", ".join(candidates[cap:]),
+        )
+    return {s for s in ordered if s in present} | added, added
 
 
 def _agentic_held_symbols() -> set:
@@ -384,8 +410,9 @@ def build_universe_detailed(
       5. Recently-closed positions (settings.CLOSED_POSITION_RETENTION_DAYS,
          always merged in LAST — see below for why the ordering matters).
       6. Open ``main_pipeline`` paper positions and 7. symbols with an open
-         rule-study shadow leg (capped by ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS``),
-         unioned after 5 for the same reasons.
+         shadow leg of an active rule study (the ones no other source added,
+         capped by ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS``), unioned after 5 for the
+         same reasons.
 
     When ``settings.SYMBOL_RATING_AUTO_DROP_ENABLED`` is on, the held ∪
     watchlist ∪ discovered union is additionally subtracted by whatever
@@ -487,8 +514,7 @@ def build_universe_detailed(
     # 7. Open rule-study shadow legs (execution/rule_shadow.py) -- unioned
     # last for the same reasons, so a leg whose main_pipeline position has
     # closed keeps getting the dashboard row it exits on. Its own named source.
-    rule_study_legs = _rule_study_leg_symbols()
-    rule_study_added = rule_study_legs - set(universe)
+    rule_study_legs, rule_study_added = _rule_study_leg_symbols(universe)
     if rule_study_added:
         logger.info(
             "Universe: retaining %d symbol(s) with open rule-study shadow legs: %s",

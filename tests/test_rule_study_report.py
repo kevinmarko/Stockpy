@@ -40,7 +40,7 @@ def _a_net(i: int) -> float:
     return 0.01 * ((i * 7) % 5 - 2)  # -0.02 .. +0.02, varied
 
 
-def _cohort(study, n, *, b_shift=0.01, c_shift=-0.01, b_noise=0.004):
+def _cohort(study, n, *, b_shift=0.01, c_shift=-0.01, b_noise=0.004, c_noise=0.0):
     """A signal-closes; B and C stop out in other cycles (divergent)."""
     rows = []
     for i in range(n):
@@ -48,7 +48,8 @@ def _cohort(study, n, *, b_shift=0.01, c_shift=-0.01, b_noise=0.004):
         rows.append(_leg(study, "A", i, net=a))
         rows.append(_leg(study, "B", i, net=a + b_shift + b_noise * ((i % 3) - 1),
                          reason="stop_atr", cycle=f"b{i}"))
-        rows.append(_leg(study, "C", i, net=a + c_shift, reason="stop_atr", cycle=f"x{i}"))
+        rows.append(_leg(study, "C", i, net=a + c_shift + c_noise * ((i % 3) - 1),
+                         reason="stop_atr", cycle=f"x{i}"))
     return pd.DataFrame(rows)
 
 
@@ -105,7 +106,7 @@ def test_adopt_and_keep_with_recommended_arm():
 
 
 def test_highest_lower_bound_wins_when_both_arms_qualify():
-    legs = _cohort(SMALL, 24, b_shift=0.01, c_shift=0.02)
+    legs = _cohort(SMALL, 24, b_shift=0.01, c_shift=0.02, c_noise=0.004)  # C needs spread for a bound
     rep = rpt.build_report(SMALL, legs, _real(legs), TODAY)
     assert rep["results"]["B"]["verdict"] == rep["results"]["C"]["verdict"] == rpt.VERDICT_ADOPT
     assert rep["recommended_arm"] == "C"
@@ -215,7 +216,11 @@ def test_bootstrap_is_seeded_and_deterministic():
 def test_bootstrap_degenerate_and_small_inputs():
     r = rpt.sign_flip_lower_bound([0.01] * 6, ["w1", "w1", "w2", "w2", "w3", "w3"],
                                   alpha=0.025, draws=100, seed=1)
-    assert r["lower_bound"] == pytest.approx(0.01) and "degenerate" in r["reason"]
+    assert r["lower_bound"] is None and r["mean"] == pytest.approx(0.01) and "degenerate" in r["reason"]
+    # Two weeks, each {+0.04, -0.02}: zero residual spread, positive mean -> no bound, not mean.
+    r = rpt.sign_flip_lower_bound([0.04, -0.02, 0.04, -0.02], ["w1", "w1", "w2", "w2"],
+                                  alpha=0.025, draws=100, seed=1)
+    assert r["lower_bound"] is None and r["mean"] == pytest.approx(0.01) and r["clusters"] == 2
     r = rpt.sign_flip_lower_bound([0.01, 0.02], ["w1", "w1"], alpha=0.025, draws=100, seed=1)
     assert r["lower_bound"] is None and r["mean"] == pytest.approx(0.015)
     r = rpt.sign_flip_lower_bound([], [], alpha=0.025, draws=100, seed=1)
@@ -290,3 +295,53 @@ def test_an_unreadable_frozen_read_is_reported_not_replaced(tmp_path):
     rep = rpt.freeze_or_load_read(SMALL, rpt.build_report(SMALL, legs, _real(legs), TODAY), path)
     assert rep["results"] is None and "frozen_read_error" in rep
     assert path.read_text() == "{not json"
+
+
+def test_unavailable_inference_is_never_adopt(monkeypatch):
+    legs = _cohort(SMALL, 24)
+    monkeypatch.setattr(rpt, "sign_flip_lower_bound", lambda d, c, **k: {
+        "n": len(d), "mean": 0.02, "lower_bound": None, "clusters": 2,
+        "reason": "degenerate spread across week clusters: lower bound unavailable"})
+    rep = rpt.build_report(SMALL, legs, _real(legs), TODAY)
+    for arm in ("B", "C"):
+        r = rep["results"][arm]
+        assert r["verdict"] == rpt.VERDICT_KEEP and "inference unavailable" in r["verdict_reason"]
+    assert rep["recommended_arm"] is None
+
+
+def test_unreadable_data_is_not_frozen(tmp_path):
+    path = tmp_path / "s2_read.json"
+    legs = _cohort(SMALL, 24)
+    rep = rpt.freeze_or_load_read(SMALL, rpt.build_report(SMALL, legs, _real(legs), TODAY), path,
+                                  data_unavailable="shadow legs unreadable: locked")
+    assert not path.exists() and rep["results"] is None and rep["data_unavailable"]
+    assert "READ PENDING" in rpt.format_report(rep) and "DATA UNAVAILABLE" in rpt.format_report(rep)
+
+
+def test_unavailable_agreement_at_the_hard_stop_is_not_frozen(tmp_path):
+    path = tmp_path / "s2_read.json"
+    legs = _cohort(SMALL, 24)
+    rep = rpt.build_report(SMALL, legs, None, TODAY)  # real closes unreadable
+    assert rep["read_point"] and rep["shadow_agreement"]["rate"] is None
+    out = rpt.freeze_or_load_read(SMALL, rep, path)
+    assert not path.exists() and "shadow agreement unavailable" in out["read_pending"]
+    assert "READ PENDING" in rpt.format_report(out)
+    # Once the data is readable, the next run freezes it.
+    ok = rpt.freeze_or_load_read(SMALL, rpt.build_report(SMALL, legs, _real(legs), TODAY), path)
+    assert path.exists() and "read_pending" not in ok
+
+
+def test_main_exits_nonzero_and_freezes_nothing_when_legs_unreadable(monkeypatch, tmp_path, capsys):
+    from data import rule_shadow_store as rss
+
+    def boom(self, *a, **k):
+        if k.get("strict"):
+            raise RuntimeError("database is locked")
+        return pd.DataFrame()
+
+    monkeypatch.setattr(rss.RuleShadowStore, "read_frame", boom)
+    monkeypatch.setattr(rpt, "frozen_read_path", lambda study: tmp_path / "read.json")
+    monkeypatch.setattr(rpt, "weeks_elapsed", lambda study, today: 99.0)  # hard stop reached
+    assert rpt.main(["--study", "s2_atr_stop"]) == 2
+    assert "DATA UNAVAILABLE" in capsys.readouterr().out
+    assert not (tmp_path / "read.json").exists()

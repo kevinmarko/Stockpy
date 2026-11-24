@@ -72,3 +72,26 @@ cost math, test isolation, and that the report matches the pre-registration.
 - Targeted: 442 passed (rule-study files, daemon step order, universe, census/liveness, docs sync,
   snapshot parity, forward-test and module sleeves).
 - `make local-ci`: see the PR body.
+
+## Code-review fixes (2026-11-24)
+
+Nine `/code-review` findings on #1336, fixed by two agents in separate worktrees and combined here.
+
+- **Observe-only names stay out of the tradeable run.** `RunPipelineStep` hands `run_pipeline` the
+  universe without them. They get their own compute-only pass, `_run_rule_study_observe_pass`, scored
+  against the tradeable cycle's pre-computed context with forecasts not persisted. A perturbation test
+  in `tests/test_rule_study_isolation_fixes.py` covers this. The one write left is the
+  raw-fundamentals archive.
+- **Universe cap.** It counts only leg symbols no other source added. Only active studies' legs pin
+  symbols (`open_leg_symbols(study_ids=...)`).
+- **One market-clock reading.** `BrokerExecutionStep` passes `market_open=` to
+  `_execute_broker_orders`, and `RuleShadowStep` reuses the same reading.
+- **Timeout.** On a step timeout, a stop event makes the leftover worker's `may_persist` return False.
+- **Live ATR rule.** A leg without an entry-snapshot ATR uses the current row ATR every cycle (no
+  longer frozen at open).
+- **Any-row exit.** Duplicate dashboard rows exit if any row carries an exit signal.
+- **Report.** It reads legs strictly. It never freezes when legs or real closes are unreadable
+  (exit 2), or when the agreement or a verdict is unavailable (READ PENDING). A no-spread sign-flip
+  bound is None, never ADOPT.
+  - Known effect: a study at its hard stop with too few comparable closes stays pending until data
+    fills in.

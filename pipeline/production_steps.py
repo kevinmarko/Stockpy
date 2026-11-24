@@ -35,6 +35,7 @@ import asyncio
 import logging
 import math
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
@@ -146,6 +147,10 @@ _SIGNAL_MODULE_SCORES_KEY = "signal_module_scores"
 #: RuleShadowStep).
 _RULE_STUDY_OBSERVE_ONLY_KEY = "rule_study_observe_only"
 _RULE_STUDY_OBSERVE_ROWS_KEY = "rule_study_observe_rows"
+#: Set on the observe-only pass's own RunContext (``_run_rule_study_observe_pass``):
+#: ForecastingStep then forecasts without persisting (no ledger rows, no
+#: model-artifact save), so the pass writes nothing durable of its own.
+_RULE_STUDY_OBSERVE_PASS_KEY = "rule_study_observe_pass"
 #: ``{"at": datetime, "open": bool}`` -- the market clock BrokerExecutionStep
 #: read this cycle, reused by RuleShadowStep so a cycle that straddles the
 #: close evaluates the shadow legs on the same session decision as the real
@@ -153,45 +158,244 @@ _RULE_STUDY_OBSERVE_ROWS_KEY = "rule_study_observe_rows"
 _BROKER_MARKET_CLOCK_KEY = "broker_market_clock"
 
 
-def _record_broker_market_clock(ctx: "RunContext") -> None:
-    """Store this cycle's market-open decision for RuleShadowStep. Never raises."""
+def _record_broker_market_clock(ctx: "RunContext") -> Optional[dict]:
+    """Read the market clock once, store the reading for RuleShadowStep and
+    return it (BrokerExecutionStep hands its ``open`` to
+    ``_execute_broker_orders``, so the paper orders and the shadow legs act on
+    ONE reading). None when it could not be read. Never raises."""
     try:
         from shared.market_hours import is_us_market_open_now
 
         at = datetime.now(timezone.utc)
-        ctx.context_extras[_BROKER_MARKET_CLOCK_KEY] = {"at": at, "open": bool(is_us_market_open_now(at))}
-    except Exception as exc:  # noqa: BLE001 -- RuleShadowStep reads the clock itself
+        clock = {"at": at, "open": bool(is_us_market_open_now(at))}
+        ctx.context_extras[_BROKER_MARKET_CLOCK_KEY] = clock
+        return clock
+    except Exception as exc:  # noqa: BLE001 -- each consumer reads the clock itself
         telemetry.warning(f"Could not record the broker market clock ({exc}).")
+        return None
+
+
+def _observe_set(ctx: "RunContext") -> set:
+    """This cycle's rule-study observe-only symbols, upper-cased."""
+    return {str(s).strip().upper() for s in (ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY) or ())}
+
+
+def _without_rule_study_observe(ctx: "RunContext", observe: set) -> tuple:
+    """``(tickers, tech_raw, fund_raw)`` for the tradeable inner pipeline: the
+    cycle's inputs with every observe-only symbol removed, i.e. exactly what a
+    universe without them would have handed ``run_pipeline`` (the benchmark
+    bars stay in ``tech_raw``: they are fetched for every universe)."""
+    from main_orchestrator import BENCHMARK_SYMBOLS
+
+    bench = {str(b).strip().upper() for b in (BENCHMARK_SYMBOLS or ())}
+
+    def _keep(key: Any, keep_benchmarks: bool) -> bool:
+        k = str(key).strip().upper()
+        return k not in observe or (keep_benchmarks and k in bench)
+
+    tickers = [s for s in (ctx.symbols or []) if str(s).strip().upper() not in observe]
+    tech_raw = ctx.tech_raw
+    if isinstance(tech_raw, dict):
+        tech_raw = {k: v for k, v in tech_raw.items() if _keep(k, True)}
+    fund_raw = ctx.fund_raw
+    if isinstance(fund_raw, dict):
+        fund_raw = {k: v for k, v in fund_raw.items() if _keep(k, False)}
+    return tickers, tech_raw, fund_raw
+
+
+def _run_rule_study_observe_pass(ctx: "RunContext", observe: set, shared_context: Any) -> Optional[pd.DataFrame]:
+    """Score the rule-study observe-only symbols in a separate, compute-only
+    pass and return their dashboard rows (RuleShadowStep's exit rows), or None.
+
+    The tradeable inner pipeline never sees these symbols
+    (``_without_rule_study_observe``), so they cannot shift a tradeable name's
+    cross-sectional ranks, Action Signal or Kelly Target, nor reach a durable
+    per-symbol writer there (forecast ledger, PIT capture, signal-score panel,
+    cap-audit and symbol-rating rows, dead_letter.json). Here they get their
+    own TrendVolatility -> Processing -> Forecasting pass (forecasts not
+    persisted: ``_RULE_STUDY_OBSERVE_PASS_KEY``) on the tradeable run's
+    ``macro_dto``, then StrategyEngine's per-ticker scoring against the
+    TRADEABLE cycle's pre-computed ``shared_context``: a cross-sectional module
+    finds no precomputed entry for them and uses its own missing-data
+    behavior (never a rank computed among the observe names alone). The one
+    write that remains is ProcessingEngine's raw-fundamentals archive
+    (real vendor data, kept on synthetic cycles too). Skipped (None) when the
+    cycle may not persist (RuleShadowStep writes nothing then) or is abandoned
+    mid-pass. Never raises: on failure the legs get no row and count a
+    missing session, never a guessed exit.
+    """
+    if not observe or not should_persist(ctx):
+        return None
+    try:
+        from main_orchestrator import BENCHMARK_SYMBOLS
+        from pipeline.cycle_abandon import cycle_abandon_event, propagate_abandon_event
+
+        bench = {str(b).strip().upper() for b in (BENCHMARK_SYMBOLS or ())}
+        symbols = [s for s in (ctx.symbols or []) if str(s).strip().upper() in observe]
+        if not symbols:
+            return None
+        tech_raw = ctx.tech_raw if isinstance(ctx.tech_raw, dict) else {}
+        fund_raw = ctx.fund_raw if isinstance(ctx.fund_raw, dict) else {}
+        obs = RunContext(
+            force_account=False,
+            started_at=datetime.now(),
+            watchlist_file="watchlist.txt",
+            fetch_account_snapshot_fn=lambda *a, **kw: None,
+            build_macro_dto_fn=lambda: None,
+            get_provider_fn=lambda: None,
+            fetch_bars_fn=lambda *a: {},
+            build_context_extras_fn=lambda *a: {},
+            advisory_evaluate_fn=lambda *a, **kw: None,
+        )
+        obs.symbols = symbols
+        obs.tech_raw = {k: v for k, v in tech_raw.items()
+                        if str(k).strip().upper() in observe or str(k).strip().upper() in bench}
+        obs.fund_raw = {k: v for k, v in fund_raw.items() if str(k).strip().upper() in observe}
+        obs.market = ctx.market
+        obs.engine_context = ctx.engine_context
+        obs.macro_dto = ctx.macro_dto
+        obs.context_extras["robinhood_positions"] = ctx.context_extras.get("robinhood_positions")
+        obs.context_extras[_RULE_STUDY_OBSERVE_PASS_KEY] = True
+        propagate_abandon_event(obs, cycle_abandon_event(ctx))
+
+        for step in (TrendVolatilityStep(), ProcessingStep(), ForecastingStep()):
+            if is_cycle_abandoned(obs):
+                return None
+            step.run(obs)
+        df = obs.dashboard_df
+        if df is None or df.empty or "Symbol" not in df.columns or is_cycle_abandoned(obs):
+            return None
+        scored = _score_rule_study_observe_rows(obs, shared_context)
+        telemetry.info(
+            "Rule-study observe-only pass: %d row(s), %d scored against the tradeable "
+            "cross-section (compute only, nothing persisted): %s",
+            len(df), scored, ", ".join(sorted(observe)),
+        )
+        return obs.dashboard_df
+    except Exception as exc:  # noqa: BLE001 -- the legs count a missing session instead
+        telemetry.error(f"Rule-study observe-only pass failed ({exc}); their legs get no row this cycle.")
+        return None
+
+
+def _score_rule_study_observe_rows(obs: "RunContext", shared_context: Any) -> int:
+    """StrategyEngine's per-ticker scoring of the observe-only pass's rows,
+    written onto ``obs.dashboard_df``; returns how many rows were scored.
+
+    The same inputs as StrategyEvalStep (``_build_scoring_inputs``, the scored
+    Edge Ratio, ``_scoring_context_extras`` of the tradeable cycle's
+    ``shared_context``), through ``evaluate_security``'s per-ticker
+    aggregation, inside one ``sizing_cycle_cache``. A row without a usable
+    price, or whose evaluation raises, stays unscored: Action Signal ""
+    (neither a buy nor an exit signal), Kelly Target / Score NaN, never a
+    guessed value. Writes nothing durable."""
+    from sizing.kelly import sizing_cycle_cache
+
+    with sizing_cycle_cache():
+        from dto_models import MarketBarDTO
+        from pipeline.advisory_inputs import build_scoring_edge_ratio_map
+        from strategy_engine import StrategyEngine
+
+        df = obs.dashboard_df
+        engines = obs.engine_context
+        se = (engines.strategy_engine
+              if engines is not None and getattr(engines, "strategy_engine", None) is not None
+              else StrategyEngine())
+        tech_raw = obs.tech_raw or {}
+        try:
+            edge_store = se.transactions_store
+        except Exception as exc:  # noqa: BLE001 -- unmeasured Edge Ratio
+            logger.debug("Observe-only scoring: no transactions store (%s)", exc)
+            edge_store = None
+        edge_map = build_scoring_edge_ratio_map(
+            {t: tech_raw[t] for t in obs.symbols if t in tech_raw}, edge_store,
+        )
+        df['Edge Ratio'] = df['Symbol'].map(edge_map).astype(float) if edge_map else MISSING_EDGE_RATIO
+        vec_df, fundamentals = _build_scoring_inputs(
+            df, obs.context_extras.get("fund_dtos", {}), obs.context_extras.get("trend_vol_indicators", {}),
+        )
+        extras = _scoring_context_extras(shared_context) if shared_context is not None else {}
+        rh_positions = obs.context_extras.get("robinhood_positions") or {}
+        results: Dict[str, Dict[str, Any]] = {}
+        for ticker in df['Symbol'].tolist():
+            if is_cycle_abandoned(obs):
+                break
+            if ticker in results or ticker not in vec_df.index:
+                continue
+            inputs_row = vec_df.loc[ticker]
+            if isinstance(inputs_row, pd.DataFrame):  # duplicate Symbol: first row
+                inputs_row = inputs_row.iloc[0]
+            price = inputs_row['current_price']
+            if not (isinstance(price, (int, float, np.floating)) and math.isfinite(price) and price > 0):
+                continue
+            try:
+                history_df = tech_raw.get(ticker)
+                volume = 0
+                if history_df is not None and not history_df.empty and 'Volume' in history_df.columns:
+                    _v = pd.to_numeric(pd.Series([history_df['Volume'].iloc[-1]]), errors='coerce').iloc[0]
+                    volume = int(_v) if pd.notna(_v) else 0
+                results[ticker] = se.evaluate_security(
+                    bar=MarketBarDTO(datetime.now(), ticker, price, price, price, price, volume),
+                    fundamentals=fundamentals.get(ticker) or _unavailable_fundamentals(str(ticker)),
+                    macro=obs.macro_dto,
+                    **_evaluate_security_kwargs(inputs_row),
+                    robinhood_position=rh_positions.get(ticker),
+                    precomputed_signal_tuple=None,
+                    context_extras=extras,
+                )
+            except Exception as exc:  # noqa: BLE001 -- that row stays unscored
+                telemetry.warning(f"Observe-only scoring failed for {ticker}: {exc}")
+        for col in ('Action Signal', 'Action_Signal_Pre_Macro', 'Advice'):
+            df[col] = df['Symbol'].map(lambda x, c=col: (results.get(x) or {}).get(c) or "")
+
+        def _num(x: Any, col: str) -> float:
+            try:
+                v = float((results.get(x) or {}).get(col))
+            except (TypeError, ValueError):
+                return float('nan')
+            return v if math.isfinite(v) else float('nan')
+
+        for col in ('Kelly Target', 'Score'):
+            df[col] = df['Symbol'].map(lambda x, c=col: _num(x, c)).astype(float)
+        return len(results)
 
 
 def _split_rule_study_observe_rows(ctx: "RunContext") -> None:
-    """Move the observe-only rule-study symbols out of this cycle's tradeable
-    outputs: their dashboard rows go to ``context_extras[
-    _RULE_STUDY_OBSERVE_ROWS_KEY]`` (RuleShadowStep's exit rows), and they are
-    dropped from ``ctx.dashboard_df``, ``ctx.symbols`` and the per-module
-    scores, so AdvisoryOverlayStep, the Robinhood queue, main_pipeline's paper
-    orders, the sleeves and the snapshot never see them. A symbol is
-    observe-only only when no other universe source (held, watchlist,
-    discovery, retention, main_pipeline paper holding) added it.
+    """Keep the observe-only rule-study symbols out of this cycle's tradeable
+    outputs: any dashboard row of theirs goes to ``context_extras[
+    _RULE_STUDY_OBSERVE_ROWS_KEY]`` (RuleShadowStep's exit rows; rows the
+    observe-only pass already stored there win), and they are dropped from
+    ``ctx.dashboard_df``, ``ctx.symbols`` and the per-module scores, so
+    AdvisoryOverlayStep, the Robinhood queue, main_pipeline's paper orders, the
+    sleeves and the snapshot never see them. A symbol is observe-only only
+    when no other universe source (held, watchlist, discovery, retention,
+    main_pipeline paper holding) added it. ``RunPipelineStep`` no longer hands
+    them to the tradeable ``run_pipeline`` at all, so this is a backstop that
+    finds no row unless a stand-in ``run_pipeline`` returned one.
 
     Fails closed: if the split cannot be done, the observe-only symbols are
-    still removed from ``ctx.symbols`` and the module scores, and the
-    dashboard is filtered by the simplest possible mask; only the shadow rows
-    are lost (legs then count a missing session, never a guessed exit).
+    still removed from ``ctx.symbols``, the module scores and the dashboard
+    (by the simplest possible mask); only the split rows are lost (legs then
+    count a missing session, never a guessed exit).
     """
-    observe = {str(s).upper() for s in (ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY) or ())}
+    observe = _observe_set(ctx)
     if not observe:
         return
     df = ctx.dashboard_df
     if df is not None and not df.empty and "Symbol" in df.columns:
         try:
             mask = df["Symbol"].astype(str).str.strip().str.upper().isin(observe)
-            ctx.context_extras[_RULE_STUDY_OBSERVE_ROWS_KEY] = df[mask].copy()
-            ctx.dashboard_df = df[~mask].copy()
-            ctx.dashboard_df.attrs.update(getattr(df, "attrs", {}) or {})
+            if mask.any():
+                split = df[mask].copy()
+                prior = ctx.context_extras.get(_RULE_STUDY_OBSERVE_ROWS_KEY)
+                if isinstance(prior, pd.DataFrame) and not prior.empty and "Symbol" in prior.columns:
+                    have = set(prior["Symbol"].astype(str).str.strip().str.upper())
+                    split = split[~split["Symbol"].astype(str).str.strip().str.upper().isin(have)]
+                    split = pd.concat([prior, split], ignore_index=True) if not split.empty else prior
+                ctx.context_extras[_RULE_STUDY_OBSERVE_ROWS_KEY] = split
+                ctx.dashboard_df = df[~mask].copy()
+                ctx.dashboard_df.attrs.update(getattr(df, "attrs", {}) or {})
         except Exception as exc:  # noqa: BLE001 -- fail closed below
             telemetry.error(f"Rule-study observe-only split failed ({exc}); dropping their rows.")
-            ctx.context_extras.pop(_RULE_STUDY_OBSERVE_ROWS_KEY, None)
             ctx.dashboard_df = df[[str(s).strip().upper() not in observe for s in df["Symbol"]]]
     ctx.symbols = [s for s in (ctx.symbols or []) if str(s).strip().upper() not in observe]
     payload = ctx.context_extras.get(_SIGNAL_MODULE_SCORES_KEY)
@@ -201,7 +405,7 @@ def _split_rule_study_observe_rows(ctx: "RunContext") -> None:
             for module, per in payload["scores"].items()
         }
     telemetry.info(
-        "Rule-study observe-only symbols split off the tradeable dashboard: %s",
+        "Rule-study observe-only symbols kept off the tradeable dashboard: %s",
         ", ".join(sorted(observe)),
     )
 
@@ -1117,12 +1321,22 @@ class RunPipelineStep(PipelineStep):
         observe_only = ctx.context_extras.get(_RULE_STUDY_OBSERVE_ONLY_KEY)
         if observe_only and _accepts_kwarg(main_orchestrator.run_pipeline, "rule_study_observe_only"):
             extra_kwargs["rule_study_observe_only"] = frozenset(observe_only)
+        # Rule-study observe-only symbols never enter the tradeable run: its
+        # cross-sectional steps (CoVaR proxy, xsec momentum, run_pre_compute
+        # ranks, portfolio heat, the gross cap) and its durable per-symbol
+        # writers see exactly the universe without them. They are scored
+        # afterwards in their own compute-only pass (_run_rule_study_observe_pass).
+        observe = _observe_set(ctx)
+        tickers, tech_raw, fund_raw = (
+            _without_rule_study_observe(ctx, observe) if observe
+            else (ctx.symbols, ctx.tech_raw, ctx.fund_raw)
+        )
         try:
             final_df, macro_dto, shared_context = main_orchestrator.run_pipeline(
-                tickers=ctx.symbols,
+                tickers=tickers,
                 macro_raw=ctx.macro_raw,
-                fund_raw=ctx.fund_raw,
-                tech_raw=ctx.tech_raw,
+                fund_raw=fund_raw,
+                tech_raw=tech_raw,
                 data_engine=ctx.market,
                 robinhood_positions=ctx.context_extras.get("robinhood_positions"),
                 engines=ctx.engine_context,
@@ -1150,6 +1364,10 @@ class RunPipelineStep(PipelineStep):
         ctx.dashboard_df = final_df
         ctx.macro_dto = macro_dto
         ctx.context_extras["shared_context"] = shared_context
+        if observe:
+            observe_rows = _run_rule_study_observe_pass(ctx, observe, shared_context)
+            if observe_rows is not None and not observe_rows.empty:
+                ctx.context_extras[_RULE_STUDY_OBSERVE_ROWS_KEY] = observe_rows
         # Observe-only rule-study symbols leave every tradeable output here,
         # before AdvisoryOverlayStep / the queue / the broker see the frame.
         _split_rule_study_observe_rows(ctx)
@@ -1480,7 +1698,10 @@ class ForecastingStep(PipelineStep):
         # Synthetic-data cycle (pipeline/synthetic_gate.py): forecast as
         # usual but write nothing durable -- no forecast-ledger actuals or
         # rows, no model-artifact save (generate_forecast's `persist`).
-        persist_forecasts = not is_cycle_synthetic(ctx)
+        # The rule-study observe-only pass (_run_rule_study_observe_pass) is
+        # compute-only too: those symbols are not universe members.
+        persist_forecasts = (not is_cycle_synthetic(ctx)
+                             and not ctx.context_extras.get(_RULE_STUDY_OBSERVE_PASS_KEY))
 
         def _forecast_one(row) -> tuple[str, dict | None]:
             ticker = row['Symbol']
@@ -4761,7 +4982,7 @@ class BrokerExecutionStep(PipelineStep):
             )
             return
 
-        _record_broker_market_clock(ctx)
+        clock = _record_broker_market_clock(ctx)
         if getattr(settings, "ADVISORY_ONLY", True):
             telemetry.info(
                 "📋 ADVISORY_ONLY=True — pipeline produced %d signals; broker "
@@ -4773,11 +4994,17 @@ class BrokerExecutionStep(PipelineStep):
             # resolve_broker_backend() returns None and no order is placed.
             # A zero-Kelly BUY with unmeasured GARCH vol gets no cold-start
             # probe (``main_orchestrator._probe_weight_for_row``: vol_unmeasured).
+            broker_kwargs: dict = {}
+            # The same clock reading RuleShadowStep reuses (only to a callee
+            # that names the parameter; a stand-in keeps its call shape).
+            if clock is not None and _accepts_kwarg(main_orchestrator._execute_broker_orders, "market_open"):
+                broker_kwargs["market_open"] = bool(clock["open"])
             await main_orchestrator._execute_broker_orders(
                 ctx.dashboard_df, effective_dry_run, macro_dto=ctx.macro_dto,
                 # Entry-decision log: checked at write time, so a cycle that is
                 # abandoned mid-step writes nothing (pipeline/cycle_abandon.py).
                 may_persist=lambda: should_persist(ctx),
+                **broker_kwargs,
             )
 
 
@@ -4913,6 +5140,11 @@ class RuleShadowStep(PipelineStep):
                 now = datetime.now(timezone.utc)
                 market_open = None
             timeout = float(getattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 300) or 300)
+            # wait_for only stops WAITING: the worker thread keeps running.
+            # Setting this on a timeout (or cancellation) makes the next
+            # may_persist() False, so a leftover thread writes nothing more
+            # (docs/known_issues/daemon_step_timeout_leftover_threads_2026_11.md).
+            stop = threading.Event()
 
             def _run() -> dict:
                 is_open = market_open if market_open is not None else bool(is_us_market_open_now(now))
@@ -4921,11 +5153,22 @@ class RuleShadowStep(PipelineStep):
                     store=RuleShadowStore(),
                     paper_store=PaperAccountStore(readonly=True),
                     now=now,
-                    may_persist=lambda: should_persist(ctx),
+                    may_persist=lambda: not stop.is_set() and should_persist(ctx),
                     market_open=is_open,
                 )
 
-            summary = await asyncio.wait_for(asyncio.to_thread(_run), timeout=timeout)
+            try:
+                summary = await asyncio.wait_for(asyncio.to_thread(_run), timeout=timeout)
+            except asyncio.TimeoutError:
+                stop.set()
+                telemetry.error(
+                    f"Rule-study shadow ledger timed out after {timeout:g}s; "
+                    "its worker thread writes nothing more this cycle."
+                )
+                return
+            except asyncio.CancelledError:
+                stop.set()
+                raise
             ctx.context_extras["rule_shadow"] = summary
         except Exception as exc:  # noqa: BLE001 - never crash the cycle
             telemetry.error(f"Rule-study shadow ledger failed: {exc}")
