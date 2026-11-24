@@ -23,18 +23,30 @@ Safety properties (each pinned by ``tests/test_rule_study_promotion.py``):
   equals the control arm's (an entry study: while the rest of arm A's
   baseline holds too, :func:`pause_reason` apart from the shared exit rule),
   and never while another active study that reads the key as one of its own
-  control settings has not settled (its read not frozen, or its own
-  promotion still pending), paused or not.
+  control settings (:func:`control_keys`, the study's ``baseline_settings``
+  included) has not settled (its read not frozen, or its own promotion still
+  pending), paused or not.
+* A frozen ADOPT read older than :data:`PROMOTION_MAX_READ_AGE_SESSIONS` ET
+  sessions (from its ``today_et``) is never applied: the study settles as a
+  terminal ``expired`` row with one alert ("stale read, decide by hand"),
+  including when it was waiting, deferred or refused until then.
 * One promotion slot per study (the store's partial unique index): a run
-  takes it with an ``applying`` intent row BEFORE writing, then re-reads the
-  runtime-flags store and the effective value, so an overlapping run or an
-  outside change can never be overwritten with a stale "before" value. A run
-  that dies between its write and its audit row is recovered by a later run
-  (:func:`_recover`); a run whose audit row fails after the write undoes the
-  write.
+  takes it with an ``applying`` intent row carrying a claim token BEFORE
+  writing, then re-reads the runtime-flags store and the effective value
+  from a fresh view (a new ``Settings()`` plus the store as it is on disk,
+  :func:`_fresh_view`), so an overlapping run or an outside change, made or
+  removed by another process, can never be overwritten with a stale
+  "before" value. A run that dies between its write and its audit row is
+  recovered by a later run (:func:`_recover`), which first re-claims the row
+  under a new token so two recoveries, or a recovery and the slow original
+  run, never both act. A run whose audit row fails after the write undoes the
+  write, but only while the store still holds that run's own write, and never
+  when a recovery already recorded it as applied (``recovered_by_other_run``).
 * Fail closed, never raise (CONSTRAINT #6): every decision returns a
   :class:`PromotionResult` with a reason; a failed write is recorded and
-  alerted, never swallowed. Alert failures never propagate.
+  alerted, never swallowed. Alert failures never propagate. An audit table
+  that cannot be read is ``failed: audit_store_unreadable`` with no row and
+  no alert (it is never mistaken for "not promoted yet").
 * ``RULE_STUDY_AUTO_ADOPT_ENABLED`` off, or ``dry_run``: the decision is made
   and reported, nothing is written (no setting, no row, no alert).
 
@@ -50,10 +62,11 @@ import logging
 import math
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
+from data.rule_study_promotion_store import PromotionStoreReadError, claim_token
 from execution.rule_studies import (
     ENTRY_CONTROL_SETTINGS,
     KIND_ENTRY,
@@ -93,32 +106,42 @@ _OFF_IS_ZERO_KEYS = _INT_CAP_KEYS | {"PAPER_PIPELINE_MAX_RUNUP_20D"}
 
 VERDICT_ADOPT = "ADOPT"  # pinned equal to execution.rule_study_read.VERDICT_ADOPT by a test
 SLEEVE_STATUS_FROZEN = "frozen"  # likewise SLEEVE_STATUS_FROZEN
+SLEEVE_NOT_RUN_SIZING_ONLY = "not_run_sizing_only"  # likewise SLEEVE_NOT_RUN_SIZING_ONLY
 
-#: Waiting runs (sleeve read not frozen) before the one "still waiting" alert.
+#: A stuck ``waiting_sleeve_read`` / ``deferred`` decision alerts (again)
+#: once this many runs, or :data:`STUCK_REALERT_DAYS` days, have passed since
+#: its last alert (since it entered the status, before the first one). A
+#: ``deferred`` decision also alerts once when it is first recorded.
 WAITING_ALERT_AFTER_RUNS = 5
+STUCK_REALERT_DAYS = 7
+#: A frozen ADOPT read older than this many ET sessions (counted from its
+#: ``today_et``, NYSE holidays skipped when the calendar is importable) is
+#: never applied: the study becomes ``expired`` (decide by hand).
+PROMOTION_MAX_READ_AGE_SESSIONS = 30
 #: An ``applying`` row younger than this is a run in flight, not a crash:
 #: a later run leaves it alone (an apply takes seconds).
 RECOVERY_MIN_AGE_SECONDS = 600
 
 _TOL = 1e-9
 ACTOR_PREFIX = "rule_study_promotion"
-#: Appended to every "applied" alert and result reason.
-APPLIES_NOTE = "applies at the daemon's next wake (runtime-flags refresh)"
+ADOPTION_LEDGER = "docs/experiments/README.md"
 
-# Result statuses. The first six are recorded in the audit table.
+# Result statuses. The first seven are recorded in the audit table.
 S_APPLIED = "applied"
 S_ROLLED_BACK = "rolled_back"
+S_EXPIRED = "expired"
 S_DEFERRED = "deferred"
 S_WAITING = "waiting_sleeve_read"
 S_REFUSED = "refused"
 S_FAILED = "failed"
-S_SKIPPED = "skipped"  # nothing to act on (no frozen read, not ADOPT, already promoted)
+S_SKIPPED = "skipped"  # nothing to act on (no frozen read, not ADOPT, already settled)
 S_DISABLED = "disabled"  # RULE_STUDY_AUTO_ADOPT_ENABLED off: decided, nothing written
 S_WOULD_APPLY = "would_apply"  # dry run
 S_WOULD_RECOVER = "would_recover"  # dry run, an interrupted apply to recover
+S_WOULD_EXPIRE = "would_expire"  # dry run, a stale read to settle as expired
 S_WOULD_ROLLBACK = "would_rollback"  # dry run
 #: Statuses the CLI reports with exit code 2.
-BAD_STATUSES = frozenset({S_REFUSED, S_FAILED})
+BAD_STATUSES = frozenset({S_REFUSED, S_FAILED, S_EXPIRED})
 
 
 @dataclass
@@ -153,7 +176,7 @@ class Change:
 
 @dataclass
 class _Decision:
-    action: str  # skip | wait | defer | refuse | apply | recover | busy
+    action: str  # skip | wait | defer | refuse | apply | recover | busy | expire | unreadable
     reason: str
     status: str = S_SKIPPED  # result status when the action is not apply
     arm: Optional[str] = None
@@ -164,6 +187,9 @@ class _Decision:
     sleeve_sha256: Optional[str] = None
     alert: bool = False  # alert when this decision is first recorded
     intent: Optional[Dict[str, Any]] = None  # the applying row (recover)
+    #: Entry studies: what the sleeve check found ("sleeve: agreed", "sleeve:
+    #: not checked — <reason>", "no sleeve (sizing-only arm)").
+    sleeve_note: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -223,11 +249,14 @@ def _off_zero(key: str, value: Any) -> Any:
 def control_keys(study: RuleStudy) -> FrozenSet[str]:
     """Every setting ``study``'s control check (:func:`pause_reason`) reads:
     its exit rule, and for an entry study the entry caps, the paper regime
-    floor and the regime handling."""
+    floor, the regime handling and its registered ``baseline_settings``
+    (so another study's adoption that would move one of them defers while
+    this study is unsettled)."""
     keys = {study.control_setting}
     if study.kind == KIND_ENTRY:
         keys |= {k for k, _ in ENTRY_CONTROL_SETTINGS}
         keys |= {PAPER_REGIME_VETO_KEY, SKIP_REGIME_GATES_KEY, REGIME_GATE_MODE_KEY}
+    keys |= set(study.baseline_settings)
     return frozenset(keys)
 
 
@@ -324,7 +353,11 @@ def _sleeve_state(study: RuleStudy, path: Path, arm: str) -> Tuple[str, Optional
     """``(state, sha, detail)``; state is ``waiting``, ``veto`` or ``ok``.
 
     Anything but a parsed, study-matching, frozen read is ``waiting`` (fail
-    closed). Only ``sleeve_contradicts is True`` vetoes.
+    closed). Only ``sleeve_contradicts is True`` vetoes. On ``ok`` the detail
+    says what the check found, for the audit reason and the applied alert:
+    ``sleeve: agreed`` (False), ``sleeve: not checked — <contradicts_reason>``
+    (None: the sleeve could not decide), or ``no sleeve (sizing-only arm)``
+    (D/E: the runner never runs their sleeve).
     """
     if not path.exists():
         return "waiting", None, "sleeve read not frozen yet (no file)"
@@ -339,9 +372,41 @@ def _sleeve_state(study: RuleStudy, path: Path, arm: str) -> Tuple[str, Optional
     entry = arms.get(arm) if isinstance(arms, dict) else None
     if not isinstance(entry, dict):
         return "waiting", sha, f"sleeve read has no entry for arm {arm}"
-    if entry.get("sleeve_contradicts") is True:
+    contradicts = entry.get("sleeve_contradicts")
+    if contradicts is True:
         return "veto", sha, "the paper sleeve contradicts the shadow read"
-    return "ok", sha, ""
+    why = entry.get("contradicts_reason")
+    if entry.get("not_run") == SLEEVE_NOT_RUN_SIZING_ONLY or why == SLEEVE_NOT_RUN_SIZING_ONLY:
+        return "ok", sha, "no sleeve (sizing-only arm)"
+    if contradicts is False:
+        return "ok", sha, "sleeve: agreed"
+    return "ok", sha, f"sleeve: not checked — {why or 'no reason given'}"
+
+
+def _today_et() -> date:
+    """Today's ET calendar date."""
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    return datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York")).date()
+
+
+def _read_age_sessions(rd: Dict[str, Any]) -> Tuple[Optional[int], str]:
+    """``(sessions, detail)``: the ET sessions after the frozen read's
+    ``today_et`` up to and including today (``rule_study_read.session_days``:
+    NYSE holidays skipped when the calendar is importable, else weekdays).
+    ``(None, why)`` when the date is missing, unparseable or in the future
+    (fail closed: an undatable read is never applied)."""
+    raw = rd.get("today_et")
+    try:
+        read_day = date.fromisoformat(str(raw)[:10])
+    except (TypeError, ValueError):
+        return None, f"the frozen read has no usable today_et ({raw!r})"
+    today = _today_et()
+    if read_day > today:
+        return None, f"the frozen read's today_et {read_day} is after today {today}"
+    from execution.rule_study_read import session_days  # noqa: PLC0415
+
+    return len(session_days(read_day + timedelta(days=1), today + timedelta(days=1))), read_day.isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -365,26 +430,40 @@ def _copy_with(settings_obj: Any, key: str, value: Any) -> Any:
         return clone
 
 
-def _fresh_live(key: str, settings_obj: Any, flags_path: Optional[Any]) -> Any:
-    """The effective value of ``key`` re-read NOW: the runtime-flags store as
-    it is on disk, layered (with the read path's own precedence: env-pinned
-    keys keep their shell value) onto a copy of this process's settings. A
-    process whose settings were loaded before another writer changed the
-    store sees that change here. None = unavailable (store unreadable or the
-    value unusable)."""
+def _baseline_settings(settings_obj: Any) -> Any:
+    """A NEW settings object of ``settings_obj``'s class: real shell env >
+    ``.env`` > field defaults, the runtime-flags store NOT consulted (the
+    baseline ``runtime_flags_writer.restore_baselines`` uses). Never this
+    process's singleton, which keeps an override another process has since
+    deleted from the store. A seam for tests."""
+    return type(settings_obj)()
+
+
+def _fresh_view(settings_obj: Any, flags_path: Optional[Any]) -> Any:
+    """The settings as a process started NOW would see them: a fresh
+    baseline (:func:`_baseline_settings`) with the runtime-flags store, as it
+    is on disk, applied by the read path (``runtime_flags.apply_overrides``:
+    env-pinned keys keep their shell value). An override another process
+    added, changed OR removed since this process loaded its settings shows
+    here. None = unavailable (baseline unbuildable or store unreadable)."""
     import runtime_flags  # noqa: PLC0415
 
     try:
-        fresh = settings_obj.model_copy()
-    except AttributeError:
-        fresh = copy.copy(settings_obj)
-    try:
+        fresh = _baseline_settings(settings_obj)
         report = runtime_flags.apply_overrides(fresh, path=flags_path)
     except Exception:  # noqa: BLE001 -- fail closed
+        logger.warning("rule_study_promotion: could not build a fresh settings view", exc_info=True)
         return None
     if getattr(report, "error", None):
         return None
-    return _live_value(key, fresh)
+    return fresh
+
+
+def _fresh_live(key: str, settings_obj: Any, flags_path: Optional[Any]) -> Any:
+    """The effective value of ``key`` re-read NOW from :func:`_fresh_view`.
+    None = unavailable (view unbuildable or the value unusable)."""
+    fresh = _fresh_view(settings_obj, flags_path)
+    return None if fresh is None else _live_value(key, fresh)
 
 
 def _override_before(key: str, flags_path: Optional[Any]) -> Tuple[bool, Optional[str], Optional[str]]:
@@ -408,21 +487,87 @@ def _override_effective(key: str, override_json: str, settings_obj: Any) -> Any:
     return _live_value(key, _copy_with(settings_obj, key, _dec(override_json)))
 
 
-def _undo_write(key: str, override_before: Optional[str], actor: str, flags_path: Optional[Any]) -> bool:
-    """Put the store back as it was before this run's write: restore the
-    previous override, or delete ours when there was none. True when the
-    store write succeeded. Never raises."""
-    import runtime_flags_writer as rfw  # noqa: PLC0415
+def _store_entry(key: str, flags_path: Optional[Any]) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """``(ok, entry)``: the runtime-flags store's raw envelope for ``key``
+    (``{"value", "updated_by", "updated_at"}``; None when absent). ``ok`` is
+    False when the store cannot be read. Never raises."""
+    import runtime_flags  # noqa: PLC0415
 
     try:
+        flags, err = runtime_flags.load_store(flags_path)
+        if err:
+            return False, None
+        if key not in flags:
+            return True, None
+        raw = json.loads(runtime_flags.store_path(flags_path).read_text(encoding="utf-8"))
+        entry = raw.get("flags", {}).get(key)
+        return True, (entry if isinstance(entry, dict) else None)
+    except Exception:  # noqa: BLE001
+        return False, None
+
+
+def _write_actor(actor: str, token: str) -> str:
+    """The ``updated_by`` this run stamps on its store write: the audit actor
+    plus its claim token, so an undo can tell its own write from an
+    identical value another run wrote."""
+    return f"{actor}:{token}"
+
+
+UNDO_DONE = "undone"
+UNDO_SUPERSEDED = "superseded"
+UNDO_FAILED = "failed"
+
+
+def _undo_write(key: str, override_before: Optional[str], write_actor: str, value: Any,
+                flags_path: Optional[Any]) -> str:
+    """Put the store back as it was before this run's write (restore the
+    previous override, or delete ours when there was none), but ONLY while
+    the store still holds this run's own write (its value and its
+    ``write_actor``): another writer's later change, even to the same value,
+    is never undone. Returns :data:`UNDO_DONE`, :data:`UNDO_SUPERSEDED` (not
+    ours any more; left as is) or :data:`UNDO_FAILED` (store unreadable or the
+    restore failed). Never raises."""
+    import runtime_flags_writer as rfw  # noqa: PLC0415
+
+    ok, entry = _store_entry(key, flags_path)
+    if not ok:
+        logger.critical("rule_study_promotion: cannot read the store to undo %s", key)
+        return UNDO_FAILED
+    if entry is None or entry.get("updated_by") != write_actor or not _values_equal(entry.get("value"), value):
+        logger.warning("rule_study_promotion: %s is no longer this run's write; not undone", key)
+        return UNDO_SUPERSEDED
+    try:
         if override_before is None:
-            res = rfw.delete_override(key, actor=f"{actor}:undo", path=flags_path)
+            res = rfw.delete_override(key, actor=f"{write_actor}:undo", path=flags_path)
         else:
-            res = rfw.write_override(key, _dec(override_before), actor=f"{actor}:undo", path=flags_path)
-        return bool(res.ok)
+            res = rfw.write_override(key, _dec(override_before), actor=f"{write_actor}:undo", path=flags_path)
+        return UNDO_DONE if res.ok else UNDO_FAILED
     except Exception:  # noqa: BLE001
         logger.critical("rule_study_promotion: undoing the write of %s failed", key, exc_info=True)
-        return False
+        return UNDO_FAILED
+
+
+def _undo_reason(outcome: str, key: str, value: Any) -> str:
+    if outcome == UNDO_DONE:
+        return "the write was undone"
+    if outcome == UNDO_SUPERSEDED:
+        return (f"not undone: the store's {key} is no longer this run's write (another writer changed it "
+                "since); left as is, check it")
+    return f"undoing the write FAILED: {key}={value!r} stays in the runtime-flags store, restore it by hand"
+
+
+def _timing_note(applies: Optional[str]) -> str:
+    """When the daemon picks a store change up: from the write's ``applies``
+    (this process) and ``RUNTIME_FLAGS_REFRESH_ENABLED`` (the daemon)."""
+    import runtime_flags_writer as rfw  # noqa: PLC0415
+
+    if bool(getattr(_settings(), "RUNTIME_FLAGS_REFRESH_ENABLED", False)):
+        daemon = "the daemon applies it at its next wake (runtime-flags refresh)"
+    else:
+        daemon = "RUNTIME_FLAGS_REFRESH_ENABLED is off, so the daemon applies it at its next restart"
+    if applies == rfw.APPLIES_NEXT_DAEMON_RESTART:
+        return f"stored, not live in this process; {daemon}"
+    return f"stored; {daemon}"
 
 
 def _send_alert(title: str, message: str, priority: str = "default") -> None:
@@ -476,16 +621,47 @@ def _combined_note(study: RuleStudy, store: Any) -> str:
     return f" Combined with {', '.join(parts)} — the combination was not measured."
 
 
+def _applied_reason(timing: str, sleeve_note: Optional[str], prefix: str = "applied") -> str:
+    """The audit reason of an applied row (and the result reason)."""
+    return "; ".join(p for p in (prefix, sleeve_note, timing) if p)
+
+
 def _adopted_alert(study: RuleStudy, store: Any, arm: str, key: str, before: Any, after: Any,
-                   row_id: Optional[int], extra: str = "") -> None:
+                   row_id: Optional[int], *, timing: str, sleeve_note: Optional[str] = None,
+                   extra: str = "") -> None:
     hint = (f"python scripts/rule_study_promotion.py --rollback {row_id}" if row_id is not None
             else f"restore {key} by hand (runtime-flags store)")
+    sleeve = f" {sleeve_note[:1].upper()}{sleeve_note[1:]}." if sleeve_note else ""
     _send_alert(
         f"Rule study {study.study_id}: arm {arm} adopted",
-        f"{key}: {before!r} -> {after!r} (paper only); {APPLIES_NOTE}.{extra}"
-        f"{_combined_note(study, store)} Roll back: {hint}",
+        f"{key}: {before!r} -> {after!r} (paper only); {timing}.{sleeve}{extra}"
+        f"{_combined_note(study, store)} Record it in {ADOPTION_LEDGER}'s adoption ledger."
+        f" Roll back: {hint}",
         "high",
     )
+
+
+def _elapsed(since: Optional[datetime]) -> str:
+    """``"<d>d <h>h since <UTC timestamp>"`` (naive UTC in), or "time unknown"."""
+    if not isinstance(since, datetime):
+        return "time unknown"
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    secs = max(0.0, (now - since).total_seconds())
+    return f"{int(secs // 86400)}d {int(secs % 86400 // 3600)}h since {since:%Y-%m-%d %H:%M} UTC"
+
+
+def _stuck_alert_due(rec: Dict[str, Any]) -> bool:
+    """A stuck waiting/deferred decision is due a (re-)alert: at least
+    :data:`WAITING_ALERT_AFTER_RUNS` runs or :data:`STUCK_REALERT_DAYS` days
+    since its last alert (since it entered the status, before the first)."""
+    runs = int(rec.get("attempts") or 0) - int(rec.get("alert_attempts") or 0)
+    if runs >= WAITING_ALERT_AFTER_RUNS:
+        return True
+    last = rec.get("alerted_at") or rec.get("status_since")
+    if not isinstance(last, datetime):
+        return False
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    return now - last >= timedelta(days=STUCK_REALERT_DAYS)
 
 
 # ---------------------------------------------------------------------------
@@ -514,6 +690,8 @@ def _cross_study_block(study: RuleStudy, change: Change, store: Any, settings_ob
             od = _decide(other, store, settings_obj, nested=True)
             if od.action in ("wait", "apply", "recover", "busy"):
                 return f"{other.study_id} (its own promotion is pending: {od.action}, {od.reason})"
+        except PromotionStoreReadError:
+            raise  # the audit table is unreadable: the whole decision is, too
         except Exception as exc:  # noqa: BLE001 -- fail closed: treat as unsettled
             return f"{other.study_id} (unreadable: {type(exc).__name__})"
     return None
@@ -533,8 +711,22 @@ def _baseline_reason(study: RuleStudy, change: Change, settings_obj: Any) -> Opt
 
 def _decide(study: RuleStudy, store: Any, settings_obj: Any, *, nested: bool = False) -> _Decision:
     """The study's decision. Read-only. ``nested`` (another study's
-    cross-study check asking) skips this study's own cross-study check."""
+    cross-study check asking) skips this study's own cross-study check and
+    lets an unreadable audit table propagate to the outer decision. An
+    unreadable audit table is ``unreadable`` (never "no row": that would
+    re-promote an applied study, or alert ``live_changed`` about its own
+    adoption)."""
+    if nested:
+        return _decide_inner(study, store, settings_obj, nested=True)
+    try:
+        return _decide_inner(study, store, settings_obj, nested=False)
+    except PromotionStoreReadError as exc:
+        return _Decision("unreadable", f"audit_store_unreadable: {exc}; nothing written", status=S_FAILED)
+
+
+def _decide_inner(study: RuleStudy, store: Any, settings_obj: Any, *, nested: bool) -> _Decision:
     ing = store.applying_row(study.study_id) if store is not None else None
+    frozen_path, sleeve_path = _read_paths(study)
     if ing is not None:
         change, why = derive_change(study, str(ing.get("arm")))
         base_i = dict(arm=ing.get("arm"), read_path=ing.get("read_path"), read_sha256=ing.get("read_sha256"),
@@ -542,15 +734,23 @@ def _decide(study: RuleStudy, store: Any, settings_obj: Any, *, nested: bool = F
         if change is None or change.key != ing.get("key"):
             return _Decision("refuse", f"interrupted_apply_unrecognised (row {ing['id']}): {why or 'key mismatch'}",
                              status=S_REFUSED, alert=True, **base_i)
+        if claim_token(ing) is None:
+            return _Decision("refuse", f"interrupted_apply_unrecognised (row {ing['id']}): no claim token",
+                             status=S_REFUSED, alert=True, **base_i)
         age = _row_age_seconds(ing)
         if age is None or age < RECOVERY_MIN_AGE_SECONDS:
             return _Decision("busy", f"apply_in_flight (row {ing['id']})", change=change, **base_i)
+        note = None
+        if study.kind == KIND_ENTRY:
+            state, _, detail = _sleeve_state(study, sleeve_path, str(ing.get("arm")))
+            note = detail if state == "ok" else None
         return _Decision("recover", f"interrupted_apply (row {ing['id']})", change=change,
-                         value_before=_dec(ing.get("value_before")), **base_i)
+                         value_before=_dec(ing.get("value_before")), sleeve_note=note, **base_i)
     term = store.terminal_row(study.study_id) if store is not None else None
     if term is not None:
+        if term["status"] == S_EXPIRED:
+            return _Decision("skip", f"expired (row {term['id']}): the frozen read went stale; decide by hand")
         return _Decision("skip", f"already_promoted (row {term['id']}, {term['status']})")
-    frozen_path, sleeve_path = _read_paths(study)
     rd, sha, why = _frozen_shadow_read(study, frozen_path)
     if rd is None:
         return _Decision("skip", why, read_path=str(frozen_path), read_sha256=sha)
@@ -563,9 +763,21 @@ def _decide(study: RuleStudy, store: Any, settings_obj: Any, *, nested: bool = F
     if verdict != VERDICT_ADOPT:
         return _Decision("skip", f"recommended_arm_not_adopt (verdict {verdict!r})", arm=arm, **base)
     change, why = derive_change(study, arm)
+    # A stale ADOPT is never applied, whatever it was waiting on until now.
+    age, age_detail = _read_age_sessions(rd)
+    if age is None:
+        return _Decision("refuse", f"read_date_unavailable: {age_detail}", status=S_REFUSED, arm=arm,
+                         change=change, alert=True, **base)
+    if age > PROMOTION_MAX_READ_AGE_SESSIONS:
+        return _Decision(
+            "expire",
+            f"expired: stale read ({age} ET sessions since its today_et {age_detail} > "
+            f"{PROMOTION_MAX_READ_AGE_SESSIONS}); decide by hand",
+            status=S_EXPIRED, arm=arm, change=change, alert=True, **base)
     if change is None:
         return _Decision("refuse", why or "registry_arm_not_single_change", status=S_REFUSED, arm=arm, **base)
     sleeve_sha: Optional[str] = None
+    sleeve_note: Optional[str] = None
     if study.kind == KIND_ENTRY:
         state, sleeve_sha, detail = _sleeve_state(study, sleeve_path, arm)
         if state == "waiting":
@@ -574,7 +786,8 @@ def _decide(study: RuleStudy, store: Any, settings_obj: Any, *, nested: bool = F
         if state == "veto":
             return _Decision("refuse", f"sleeve_contradicts: {detail}", status=S_REFUSED, arm=arm,
                              change=change, sleeve_sha256=sleeve_sha, alert=True, **base)
-    extra = dict(arm=arm, change=change, sleeve_sha256=sleeve_sha, **base)
+        sleeve_note = detail
+    extra = dict(arm=arm, change=change, sleeve_sha256=sleeve_sha, sleeve_note=sleeve_note, **base)
     live = _live_value(change.key, settings_obj)
     if live is None:
         return _Decision("refuse", f"live_unavailable: {change.key} cannot be read", status=S_REFUSED, **extra)
@@ -636,8 +849,13 @@ def _run_study_inner(study: RuleStudy, *, dry_run: bool, flags_path: Optional[An
         return result(S_DISABLED, f"RULE_STUDY_AUTO_ADOPT_ENABLED is off; decision: {d.action} ({d.reason})")
     if d.action in ("skip", "busy"):
         return result(S_SKIPPED, d.reason)
+    if d.action == "unreadable":
+        # Not alerted and nothing recorded: the table we would record in is
+        # the one we cannot read. Exit code 2 surfaces it.
+        return result(S_FAILED, d.reason)
     if dry_run:
-        status = {"apply": S_WOULD_APPLY, "recover": S_WOULD_RECOVER}.get(d.action, d.status)
+        status = {"apply": S_WOULD_APPLY, "recover": S_WOULD_RECOVER,
+                  "expire": S_WOULD_EXPIRE}.get(d.action, d.status)
         return result(status, d.reason)
     if store is None:
         return result(S_FAILED, "audit_store_unavailable: nothing written")
@@ -650,6 +868,10 @@ def _run_study_inner(study: RuleStudy, *, dry_run: bool, flags_path: Optional[An
         result = result_for(d)
         if d.action in ("skip", "busy", "recover"):
             return result(S_SKIPPED, d.reason)
+        if d.action == "unreadable":
+            return result(S_FAILED, d.reason)
+    if d.action == "expire":
+        return _expire(study, store, d, result)
     if d.action != "apply":
         return _record_open(study, store, d, result)
     return _apply(study, store, d, settings_obj, flags_path, result)
@@ -664,8 +886,9 @@ def _alert_text(d: _Decision) -> str:
         return (f"arm {d.arm}, key {key}: {d.reason}. The live value no longer equals the control the "
                 "study measured (it was changed outside this promotion); this run wrote nothing.")
     if d.reason.startswith("env_pinned"):
+        put_back = "" if "not undone" in d.reason else "; any override this run stored was put back"
         return (f"arm {d.arm}, key {key}: {d.reason}. The shell value wins, so the promotion was not "
-                "applied; any override this run stored was put back.")
+                f"applied{put_back}.")
     if d.reason.startswith("interrupted_apply"):
         return (f"arm {d.arm}, key {key}: {d.reason}. An earlier run may have written {key} before it "
                 "stopped. Check the runtime-flags store and the audit table.")
@@ -673,7 +896,11 @@ def _alert_text(d: _Decision) -> str:
 
 
 def _record_open(study: RuleStudy, store: Any, d: _Decision, result: Any) -> PromotionResult:
-    """Persist a non-apply decision (deferred / waiting / refused) and alert once."""
+    """Persist a non-apply decision (deferred / waiting / refused) and alert:
+    a refusal once per distinct reason, a deferral once when it starts; a
+    waiting or deferred decision that stays stuck alerts again (with how long)
+    every :data:`WAITING_ALERT_AFTER_RUNS` runs or :data:`STUCK_REALERT_DAYS`
+    days (:func:`_stuck_alert_due`)."""
     key = d.change.key if d.change else None
     try:
         rec = store.record_decision(
@@ -686,20 +913,62 @@ def _record_open(study: RuleStudy, store: Any, d: _Decision, result: Any) -> Pro
     except Exception as exc:  # noqa: BLE001
         logger.error("rule_study_promotion: could not record decision", exc_info=True)
         return result(S_FAILED, f"audit_store_write_failed ({type(exc).__name__}); decision was {d.status}: {d.reason}")
+    alerted = False
     if d.alert:
         if d.status == S_DEFERRED:
-            first = rec.get("prev_status") != S_DEFERRED  # once, when it first becomes deferred
-            if first:
+            if rec.get("prev_status") != S_DEFERRED:  # once, when it first becomes deferred
                 _send_alert(f"Rule study {study.study_id}: promotion deferred", _alert_text(d))
+                alerted = True
         elif rec["changed"]:
             _send_alert(f"Rule study {study.study_id}: promotion refused", _alert_text(d), "high")
-    if d.status == S_WAITING and rec["attempts"] == WAITING_ALERT_AFTER_RUNS:
-        _send_alert(
-            f"Rule study {study.study_id}: still waiting on the sleeve read",
-            f"arm {d.arm} is ADOPT on the shadow read but the frozen paper-sleeve read has been "
-            f"unavailable for {rec['attempts']} runs: {d.reason}.",
-        )
+    if not alerted and d.status in (S_WAITING, S_DEFERRED) and _stuck_alert_due(rec):
+        stuck = f"{rec['attempts']} runs, {_elapsed(rec.get('status_since'))}"
+        if d.status == S_WAITING:
+            _send_alert(
+                f"Rule study {study.study_id}: still waiting on the sleeve read",
+                f"arm {d.arm} is ADOPT on the shadow read but the frozen paper-sleeve read has been "
+                f"unavailable for {stuck}: {d.reason}. Retried every run; this run wrote nothing.",
+            )
+        else:
+            _send_alert(
+                f"Rule study {study.study_id}: promotion still deferred",
+                f"arm {d.arm}, key {key}: deferred for {stuck}: {d.reason}. Retried every run; "
+                "this run wrote nothing.",
+            )
+        alerted = True
+    if alerted and d.status in (S_WAITING, S_DEFERRED):
+        try:
+            store.mark_alerted(rec["id"], rec["attempts"])
+        except Exception:  # noqa: BLE001 -- the alert went out; only the re-alert clock is off
+            logger.warning("rule_study_promotion: could not record the alert time", exc_info=True)
     return result(d.status, d.reason, promotion_id=rec["id"], attempts=rec["attempts"])
+
+
+def _expire(study: RuleStudy, store: Any, d: _Decision, result: Any) -> PromotionResult:
+    """Settle a stale frozen ADOPT read: the study's row becomes a terminal
+    ``expired`` row (one alert; later runs skip it, a rollback refuses it)."""
+    key = d.change.key if d.change else None
+    try:
+        pid = store.mark_expired(
+            study_id=study.study_id, reason=d.reason, arm=d.arm, key=key,
+            value_after=_enc(d.change.value) if d.change else None,
+            read_path=d.read_path, read_sha256=d.read_sha256, sleeve_read_sha256=d.sleeve_sha256,
+            actor=_actor(study.study_id, d.arm or "?"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("rule_study_promotion: could not record the expiry", exc_info=True)
+        return result(S_FAILED, f"audit_store_write_failed ({type(exc).__name__}); decision was expired: {d.reason}")
+    if pid is None:
+        return result(S_SKIPPED, "slot_taken: another run holds or used this study's promotion; nothing written")
+    change = f", key {key} -> {d.change.value!r}" if d.change else ""
+    _send_alert(
+        f"Rule study {study.study_id}: ADOPT read expired",
+        f"arm {d.arm}{change}: {d.reason}. A stale read is never applied automatically: decide by hand "
+        f"(and record it in {ADOPTION_LEDGER}'s adoption ledger). Nothing was written; later runs do "
+        "nothing for this study.",
+        "high",
+    )
+    return result(S_EXPIRED, d.reason, promotion_id=pid)
 
 
 def _fail(study: RuleStudy, store: Any, d: _Decision, reason: str, result: Any,
@@ -728,19 +997,38 @@ def _fail(study: RuleStudy, store: Any, d: _Decision, reason: str, result: Any,
     return result(S_FAILED, reason, promotion_id=row_id, attempts=attempts, wrote=still_changed)
 
 
+def _safe_get(store: Any, pid: int) -> Optional[Dict[str, Any]]:
+    try:
+        return store.get(pid)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _unreleased_note(store: Any, pid: int, token: str) -> str:
+    """Why a row could not be released, accurate about who holds it now."""
+    cur = _safe_get(store, pid)
+    if cur is None:
+        return " (the audit row could not be released or re-read; check the audit table)"
+    if cur.get("status") == "applying":
+        if claim_token(cur) == token:
+            return " (the audit row could not be released; it stays applying and a later run recovers it)"
+        return " (another run took over the audit row and is recovering it)"
+    return f" (the audit row is now {cur.get('status')}: another run settled it)"
+
+
 def _release(study: RuleStudy, store: Any, d: _Decision, pid: int, token: str, status: str,
              reason: str, result: Any, *, alert: bool = True, still_changed: bool = False,
              value_before: Any = None) -> PromotionResult:
     """Give the slot back (``applying`` -> ``status``) after a run that did
-    not apply; alert. If the row cannot be released it stays ``applying``
-    and a later run recovers it from the live value."""
+    not apply; alert. If the row cannot be released the note says who holds
+    it now (still this run's ``applying`` row: a later run recovers it)."""
     key = d.change.key if d.change else None
     released = False
     try:
         released = bool(store.release(pid, status, reason, token=token))
     except Exception:  # noqa: BLE001
         logger.error("rule_study_promotion: could not release the promotion slot", exc_info=True)
-    note = "" if released else " (the audit row could not be released; a later run recovers it)"
+    note = "" if released else _unreleased_note(store, pid, token)
     if status == S_FAILED or still_changed:
         _send_alert(f"Rule study {study.study_id}: promotion FAILED",
                     f"arm {d.arm}, key {key}: {reason}{note}. Check the runtime-flags store.", "urgent")
@@ -781,8 +1069,9 @@ def _apply(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flags_
         return _fail(study, store, d, f"audit_store_write_failed ({type(exc).__name__}); nothing written", result)
     if pid is None:
         return result(S_SKIPPED, "slot_taken: another run holds or used this study's promotion; nothing written")
-    # 2. Slot held: re-read the store and the effective value NOW (this
-    #    process's settings may predate another writer).
+    # 2. Slot held: re-read the store and the effective value NOW, from a
+    #    fresh view (this process's settings may predate another process's
+    #    write OR deletion of an override).
     ok2, override_now, err2 = _override_before(key, flags_path)
     if not ok2:
         return _release(study, store, d, pid, token, S_FAILED, f"{err2}; nothing written", result)
@@ -790,13 +1079,17 @@ def _apply(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flags_
         return _release(study, store, d, pid, token, S_REFUSED,
                         f"live_changed: the runtime-flags store's {key} override changed during this run",
                         result)
+    fresh = _fresh_view(settings_obj, flags_path)
+    if fresh is None:
+        return _release(study, store, d, pid, token, S_REFUSED,
+                        f"live_unavailable: {key} cannot be re-read", result)
     if override_now is not None:
-        stored = _override_effective(key, override_now, settings_obj)
+        stored = _override_effective(key, override_now, fresh)
         if not _values_equal(stored, control):
             return _release(study, store, d, pid, token, S_REFUSED,
                             f"live_changed: the runtime-flags store holds {key}={_dec(override_now)!r} "
                             f"!= control arm {study.control_arm} {control!r}", result, value_before=stored)
-    live = _fresh_live(key, settings_obj, flags_path)
+    live = _live_value(key, fresh)
     if live is None:
         return _release(study, store, d, pid, token, S_REFUSED,
                         f"live_unavailable: {key} cannot be re-read", result)
@@ -804,43 +1097,66 @@ def _apply(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flags_
         return _release(study, store, d, pid, token, S_REFUSED,
                         f"live_changed: {key}={live!r} != control arm {study.control_arm} {control!r}",
                         result, value_before=live)
-    # 3. Write.
-    res = rfw.write_override(key, value, actor=actor, path=flags_path)
+    # Still this run's slot? A recovery may have re-claimed a slow run's row.
+    cur = _safe_get(store, pid)
+    if cur is None:
+        return _release(study, store, d, pid, token, S_FAILED,
+                        "audit_store_unreadable: the audit row could not be re-read before the write; "
+                        "nothing written", result)
+    if cur.get("status") != "applying" or claim_token(cur) != token:
+        return result(S_SKIPPED, f"slot_reclaimed (row {pid}): another run took this apply over before it "
+                      "wrote; nothing written", promotion_id=pid)
+    # 3. Write (stamped with this run's token, so an undo can tell it apart).
+    write_actor = _write_actor(actor, token)
+    res = rfw.write_override(key, value, actor=write_actor, path=flags_path)
     if res.applies == rfw.APPLIES_ENV_PINNED:
-        undone = _undo_write(key, override_before, actor, flags_path)
+        outcome = _undo_write(key, override_before, write_actor, value, flags_path)
         reason = f"env_pinned: {key} is set in the shell environment"
-        if not undone:
-            reason += f"; undoing the stored override FAILED: restore {key} by hand"
-        return _release(study, store, d, pid, token, S_REFUSED, reason, result, still_changed=not undone)
+        if outcome != UNDO_DONE:
+            reason += f"; {_undo_reason(outcome, key, value)}"
+        return _release(study, store, d, pid, token, S_REFUSED, reason, result,
+                        still_changed=outcome == UNDO_FAILED)
     good = res.ok and res.persisted and res.applies in (rfw.APPLIES_IMMEDIATELY, rfw.APPLIES_NEXT_DAEMON_RESTART)
     if not good:
         # A refused or unpersisted write leaves the store as it was.
         return _release(study, store, d, pid, token, S_FAILED,
                         f"write_failed: {res.reason or res.applies}; nothing written", result)
-    # 4. Record it. A failure here undoes the write, so the audit table and
-    #    the store never disagree.
+    # 4. Record it. A failure here undoes the write (only while the store
+    #    still holds it), so the audit table and the store never disagree.
+    timing = _timing_note(res.applies)
+    applied_reason = _applied_reason(timing, d.sleeve_note)
     try:
-        finished = bool(store.finish_applied(pid, token=token, reason=f"applied; {APPLIES_NOTE}"))
+        finished = bool(store.finish_applied(pid, token=token, reason=applied_reason))
         why = "" if finished else "the audit row is no longer this run's applying row"
     except Exception as exc:  # noqa: BLE001
         finished, why = False, f"the audit row failed ({type(exc).__name__})"
     if not finished:
+        cur = _safe_get(store, pid)
+        if (cur is not None and cur.get("status") == S_APPLIED
+                and _values_equal(_dec(cur.get("value_after")), value)):
+            # A recovery took the row over and found this run's write landed:
+            # it recorded it applied and sent the adopted alert. Not undone.
+            logger.warning("rule_study_promotion: %s row %s was recovered by another run", study.study_id, pid)
+            return result(S_APPLIED, f"recovered_by_other_run (row {pid}): another run recorded this run's "
+                          f"write as applied and sent the adopted alert; not undone; {timing}",
+                          promotion_id=pid, wrote=True)
         logger.critical("rule_study_promotion: %s wrote %s but %s; undoing", study.study_id, key, why)
-        undone = _undo_write(key, override_before, actor, flags_path)
-        if undone:
-            reason = f"audit_failed_after_write: {why}; the write was undone"
-        else:
-            reason = (f"audit_failed_after_write: {why}; undoing the write FAILED: {key}={value!r} stays "
-                      "in the runtime-flags store, restore it by hand")
-        return _release(study, store, d, pid, token, S_FAILED, reason, result, still_changed=not undone)
-    _adopted_alert(study, store, d.arm, key, d.value_before, value, pid)
-    return result(S_APPLIED, f"applied; {APPLIES_NOTE}", promotion_id=pid, wrote=True)
+        outcome = _undo_write(key, override_before, write_actor, value, flags_path)
+        reason = f"audit_failed_after_write: {why}; {_undo_reason(outcome, key, value)}"
+        return _release(study, store, d, pid, token, S_FAILED, reason, result,
+                        still_changed=outcome == UNDO_FAILED)
+    _adopted_alert(study, store, d.arm, key, d.value_before, value, pid, timing=timing,
+                   sleeve_note=d.sleeve_note)
+    return result(S_APPLIED, applied_reason, promotion_id=pid, wrote=True)
 
 
 def _recover(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flags_path: Optional[Any],
              result: Any) -> Optional[PromotionResult]:
     """An ``applying`` row older than :data:`RECOVERY_MIN_AGE_SECONDS`: a run
-    died between taking the slot and finishing. The live value says what
+    died (or is very slow) between taking the slot and finishing. First the
+    row is re-claimed under a NEW token, conditional on the token it carries
+    (another recovery that got there first wins; the original run's own
+    finish / release no longer match). Then the fresh live value says what
     happened. Equal to the promoted value: the write landed, so the row
     becomes ``applied`` (and the adopted alert goes out). Equal to the
     control: it never landed, the row becomes ``failed`` and None is
@@ -849,21 +1165,37 @@ def _recover(study: RuleStudy, store: Any, d: _Decision, settings_obj: Any, flag
     row = d.intent
     pid, key = int(row["id"]), d.change.key
     value_after, control = _dec(row.get("value_after")), d.change.control_value
+    old = claim_token(row)
+    if old is None:  # _decide refuses a token-less row; never act on one here
+        return result(S_SKIPPED, f"recovery_raced (row {pid}): the row carries no claim token")
+    new = uuid.uuid4().hex
+    try:
+        if not store.reclaim(pid, old_token=old, new_token=new):
+            return result(S_SKIPPED, f"recovery_raced (row {pid}): another run took the row first")
+    except Exception as exc:  # noqa: BLE001 -- nothing done; the row is unchanged and retried
+        logger.error("rule_study_promotion: could not re-claim row %s", pid, exc_info=True)
+        return result(S_FAILED, f"recovery_failed ({type(exc).__name__}): row {pid} unchanged; retried",
+                      promotion_id=pid)
     live = _fresh_live(key, settings_obj, flags_path)
     try:
         if live is not None and _values_equal(live, value_after):
-            if not store.finish_applied(pid, reason=f"applied (recovered after an interrupted run); {APPLIES_NOTE}"):
+            timing = _timing_note(None)
+            reason = _applied_reason(timing, d.sleeve_note, prefix="applied (recovered after an interrupted run)")
+            if not store.finish_applied(pid, token=new, reason=reason):
                 return result(S_SKIPPED, f"recovery_raced (row {pid})")
-            _adopted_alert(study, store, str(d.arm), key, d.value_before, value_after, pid,
-                           extra=" Recovered: an earlier run wrote it but stopped before its audit row.")
-            return result(S_APPLIED, f"recovered_applied: the interrupted run's write landed; {APPLIES_NOTE}",
+            _adopted_alert(study, store, str(d.arm), key, d.value_before, value_after, pid, timing=timing,
+                           sleeve_note=d.sleeve_note,
+                           extra=" Recovered: an earlier run wrote it but did not record it.")
+            return result(S_APPLIED, f"recovered_applied: the interrupted run's write landed; {timing}",
                           promotion_id=pid, value_before=d.value_before)
         if live is not None and _values_equal(live, control):
-            store.release(pid, S_FAILED, "interrupted_apply: the write never landed (live = control); retried")
+            if not store.release(pid, S_FAILED, "interrupted_apply: the write never landed (live = control); "
+                                 "retried", token=new):
+                return result(S_SKIPPED, f"recovery_raced (row {pid})")
             return None
         reason = (f"interrupted_apply: live {key}={live!r} is neither the control {control!r} nor the "
                   f"promoted value {value_after!r}")
-        if not store.release(pid, S_REFUSED, reason):
+        if not store.release(pid, S_REFUSED, reason, token=new):
             return result(S_SKIPPED, f"recovery_raced (row {pid})")
     except Exception as exc:  # noqa: BLE001
         logger.error("rule_study_promotion: recovery of row %s failed", pid, exc_info=True)
@@ -915,13 +1247,19 @@ def _rollback_inner(promotion_id: int, *, dry_run: bool, flags_path: Optional[An
     if key not in ALLOWED_KEYS:
         return PromotionResult(sid, S_REFUSED, f"key_not_allowlisted: {key}", **base)
     settings_obj = _settings()
+    # Everything below reads a fresh view (a new Settings() plus the store on
+    # disk), never this process's possibly stale singleton.
+    fresh = _fresh_view(settings_obj, flags_path)
+    if fresh is None:
+        return PromotionResult(sid, S_REFUSED, f"live_unavailable: {key} cannot be re-read; roll back by hand",
+                               **base)
     prior = row["override_before"]
-    if prior is not None and _values_equal(_override_effective(key, prior, settings_obj), value_after):
+    if prior is not None and _values_equal(_override_effective(key, prior, fresh), value_after):
         return PromotionResult(
             sid, S_REFUSED,
             f"noop_restore: the recorded previous override {key}={_dec(prior)!r} equals the value written "
             f"{value_after!r}; restoring it would change nothing. Roll back by hand", **base)
-    live = _fresh_live(key, settings_obj, flags_path)
+    live = _live_value(key, fresh)
     if not _values_equal(live, value_after):
         return PromotionResult(
             sid, S_REFUSED,
@@ -955,7 +1293,8 @@ def _rollback_inner(promotion_id: int, *, dry_run: bool, flags_path: Optional[An
         logger.error("rule_study_promotion: could not mark rolled_back", exc_info=True)
         note = f"{restored}; audit row update failed ({type(exc).__name__})"
     _send_alert(f"Rule study {sid}: promotion rolled back",
-                f"{key}: {value_after!r} undone ({restored}); {APPLIES_NOTE}. The study is not re-armed.",
+                f"{key}: {value_after!r} undone ({restored}); {_timing_note(res.applies)}. The study is not "
+                f"re-armed. Record it in {ADOPTION_LEDGER}'s adoption ledger.",
                 "high")
     return PromotionResult(sid, S_ROLLED_BACK, note, value_before=live, wrote=True, **base)
 

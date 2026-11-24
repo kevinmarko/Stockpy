@@ -4,11 +4,19 @@
 
 The runtime-flags store, OUTPUT_DIR and the audit DB are all per-test temp
 locations (root conftest fixtures); frozen reads are fake files written here.
+
+The module's fresh settings view is a new ``Settings()`` (the ``.env`` /
+default baseline) plus the store on disk. Here that baseline is the fixture's
+control values (``_BASELINE``, through the ``_baseline_settings`` seam), so
+``set_env`` changes "the .env" and the process's singleton together, while a
+bare ``monkeypatch.setattr(settings, ...)`` models a STALE singleton (a value
+this process loaded that no fresh process would see).
 """
 from __future__ import annotations
 
 import dataclasses
 import json
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -35,6 +43,12 @@ ATR = "PAPER_PIPELINE_ATR_STOP_MULTIPLE"
 FLOOR = PAPER_REGIME_FLOOR_KEY
 SKIP = "PAPER_PIPELINE_SKIP_REGIME_GATES"
 VETO = PAPER_REGIME_VETO_KEY
+HMM_FLOOR = "HMM_BEAR_MIN_SIZE_MULTIPLIER"
+
+#: The real seam, read before any fixture patches it.
+_REAL_BASELINE = rsp._baseline_settings
+#: The fixture's ".env" baseline (a settings copy), see the module docstring.
+_BASELINE: dict = {}
 
 
 # ---------------------------------------------------------------------------
@@ -51,15 +65,50 @@ def live_control(monkeypatch, tmp_path):
     for k, v in {
         ATR: 2.5, DAILY: 0, SECTOR: 2, RUNUP: 0.0, FLOOR: 0.25, SKIP: True, VETO: False,
         "HMM_REGIME_GATE_MODE": "size_down", "ENTRY_DECISION_LOG_ENABLED": True,
-        "RULE_STUDY_AUTO_ADOPT_ENABLED": True,
+        "RULE_STUDY_AUTO_ADOPT_ENABLED": True, "RUNTIME_FLAGS_REFRESH_ENABLED": True,
     }.items():
         monkeypatch.setattr(settings, k, v)
+    _BASELINE["obj"] = settings.model_copy()
+    monkeypatch.setattr(rsp, "_baseline_settings", lambda s: _BASELINE["obj"].model_copy())
     monkeypatch.setattr(rfw, "_is_env_pinned", lambda key: False)
     alerts = []
     import alerting
 
     monkeypatch.setattr(alerting, "notify", lambda title, message, priority="default": alerts.append((title, message, priority)) or True)
-    return alerts
+    yield alerts
+    _BASELINE.clear()
+
+
+def set_env(monkeypatch, key, value) -> None:
+    """Change "the .env" value of ``key``: the fresh baseline AND this process."""
+    monkeypatch.setattr(settings, key, value)
+    _BASELINE["obj"] = _BASELINE["obj"].model_copy(update={key: value})
+
+
+def other_process_store(**changes) -> None:
+    """Another process edits the runtime-flags store file (this process's
+    settings are NOT re-applied, as in production). A value of ``None``
+    deletes the key."""
+    p = runtime_flags.store_path()
+    raw = json.loads(p.read_text()) if p.exists() else {"version": runtime_flags.SCHEMA_VERSION, "flags": {}}
+    for k, v in changes.items():
+        if v is None:
+            raw["flags"].pop(k, None)
+        else:
+            raw["flags"][k] = {"value": v, "updated_by": "another-process", "updated_at": "2026-11-24T00:00:00Z"}
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(raw))
+
+
+def sessions_ago(n: int, today: date | None = None) -> date:
+    """The date ``n`` ET sessions before ``today`` (the module's counting)."""
+    from execution.rule_study_read import session_days
+
+    today = today or rsp._today_et()
+    d = today
+    while len(session_days(d + timedelta(days=1), today + timedelta(days=1))) < n:
+        d -= timedelta(days=1)
+    return d
 
 
 @pytest.fixture
@@ -76,6 +125,7 @@ def freeze(study_id: str, arm: str | None, verdicts: dict | None = None, **extra
         "study_id": study_id,
         "recommended_arm": arm,
         "results": {a: {"verdict": v} for a, v in (verdicts or ({arm: "ADOPT"} if arm else {})).items()},
+        "today_et": rsp._today_et().isoformat(),
         **extra,
     }
     p = _rd(f"{study_id}_read.json")
@@ -90,10 +140,25 @@ def freeze_s2(arm, verdicts=None, **extra) -> Path:
     return freeze(S2, arm, verdicts, **extra)
 
 
-def freeze_sleeve(study_id: str, arm: str, contradicts, status: str = "frozen") -> Path:
+def freeze_sleeve(study_id: str, arm: str, contradicts, status: str = "frozen", **entry) -> Path:
     p = _rd(f"{study_id}_sleeve_read.json")
-    p.write_text(json.dumps({"study_id": study_id, "status": status, "arms": {arm: {"sleeve_contradicts": contradicts}}}))
+    p.write_text(json.dumps({"study_id": study_id, "status": status,
+                             "arms": {arm: {"sleeve_contradicts": contradicts, **entry}}}))
     return p
+
+
+def seed_applied(st, **kw) -> int:
+    """An applied row the way production makes one: claim the slot, finish it."""
+    pid = st.claim_slot(token="seed", **kw)
+    assert pid is not None and st.finish_applied(pid, token="seed")
+    return pid
+
+
+def _row_kw(study_id="x", key=ATR, **over) -> dict:
+    kw = dict(study_id=study_id, arm="B", key=key, value_before="2.5", override_before=None,
+              value_after="2.0", read_path="p", read_sha256=None, sleeve_read_sha256=None, actor="t")
+    kw.update(over)
+    return kw
 
 
 def run(study_id: str, **kw) -> rsp.PromotionResult:
@@ -145,6 +210,7 @@ class TestAllowlist:
 
         assert rsp.VERDICT_ADOPT == r.VERDICT_ADOPT
         assert rsp.SLEEVE_STATUS_FROZEN == r.SLEEVE_STATUS_FROZEN
+        assert rsp.SLEEVE_NOT_RUN_SIZING_ONLY == r.SLEEVE_NOT_RUN_SIZING_ONLY
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +278,9 @@ class TestApply:
         assert len(row["read_sha256"]) == 64 and row["sleeve_read_sha256"] is None
         assert row["actor"] == f"rule_study_promotion:{S2}:B"
         assert len(alerts) == 1 and "adopted" in alerts[0][0] and f"--rollback {row['id']}" in alerts[0][1]
+        assert "docs/experiments/README.md's adoption ledger" in alerts[0][1]
+        assert "next wake" in alerts[0][1] and "next wake" in row["reason"]
+        assert "sleeve" not in row["reason"]  # an exit study has no sleeve check
 
     @pytest.mark.parametrize("arm,key,value", [
         ("B", SECTOR, 0), ("C", RUNUP, 0.10), ("D", FLOOR, 0.50),
@@ -280,7 +349,7 @@ class TestApply:
     @pytest.mark.parametrize("live_off", [0, None])
     def test_cap_live_zero_and_none_both_match_an_off_control(self, monkeypatch, live_off):
         # Control A's daily cap is "off"; a live 0 or None both match it (and arm G applies).
-        monkeypatch.setattr(settings, DAILY, live_off)
+        set_env(monkeypatch, DAILY, live_off)
         freeze(S3, "G")
         freeze_sleeve(S3, "G", False)
         res = run(S3)
@@ -495,7 +564,48 @@ class TestCrossStudy:
     def test_control_keys(self):
         assert rsp.control_keys(get_study(S2)) == {ATR}
         assert rsp.control_keys(get_study(S3)) == {
-            ATR, DAILY, SECTOR, RUNUP, FLOOR, VETO, SKIP, "HMM_REGIME_GATE_MODE"}
+            ATR, DAILY, SECTOR, RUNUP, FLOOR, VETO, SKIP, "HMM_REGIME_GATE_MODE",
+            "HMM_RISK_OFF_BLOCK_THRESHOLD", "MACRO_REGIME_GATE_ENABLED", "MAX_POSITION_WEIGHT"}
+
+    def test_every_baseline_setting_is_a_control_key(self):
+        for st in rsp.RULE_STUDIES:
+            assert set(st.baseline_settings) <= rsp.control_keys(st), st.study_id
+
+    def test_a_change_to_a_baseline_setting_defers_while_s3_is_unsettled(self):
+        # No study can write MAX_POSITION_WEIGHT today; the guard still covers
+        # a future adoption that would move one of S3's registered baselines.
+        from data.rule_study_promotion_store import RuleStudyPromotionStore
+
+        why = rsp._cross_study_block(get_study(S2), rsp.Change("MAX_POSITION_WEIGHT", 0.5, 1.0),
+                                     RuleStudyPromotionStore(), settings)
+        assert why is not None and why.startswith(S3)
+
+    def test_no_two_studies_defer_on_each_other(self):
+        # Mutual deferral would strand both: study X changes a key Y reads AND
+        # Y changes a key X reads. Changeable keys come from the registry.
+        def changeable(st):
+            return {c.key for a in st.treatment_arms if (c := rsp.derive_change(st, a)[0]) is not None}
+
+        studies = rsp.RULE_STUDIES
+        for i, x in enumerate(studies):
+            for y in studies[i + 1:]:
+                x_blocks_on_y = changeable(x) & rsp.control_keys(y)
+                y_blocks_on_x = changeable(y) & rsp.control_keys(x)
+                assert not (x_blocks_on_y and y_blocks_on_x), (x.study_id, y.study_id, x_blocks_on_y, y_blocks_on_x)
+
+    def test_deferred_while_the_other_studys_apply_is_in_flight(self):
+        # S3 holds a young ``applying`` row (a run mid-apply): S3 is not
+        # settled, so S2's ATR change (one of S3's control keys) must wait.
+        from data.rule_study_promotion_store import RuleStudyPromotionStore
+
+        freeze(S2, "C")
+        freeze(S3, "B")
+        freeze_sleeve(S3, "B", False)
+        assert RuleStudyPromotionStore().claim_slot(
+            token="s3run", **_row_kw(S3, key=SECTOR, value_before="2", value_after="0")) is not None
+        res = run(S2)
+        assert res.status == "deferred" and "its own promotion is pending: busy" in res.reason
+        assert store_flags() == {}
 
 
 # ---------------------------------------------------------------------------
@@ -727,8 +837,7 @@ class TestConcurrencyAndRecovery:
         from data.rule_study_promotion_store import RuleStudyPromotionStore
 
         st = RuleStudyPromotionStore()
-        kw = dict(study_id="x", arm="B", key=ATR, value_before="2.5", override_before=None,
-                  value_after="2.0", read_path="p", read_sha256=None, sleeve_read_sha256=None, actor="t")
+        kw = _row_kw()
         st.record_decision(study_id="x", status="deferred", reason="r")
         a = st.claim_slot(token="a", **kw)
         assert a is not None and st.claim_slot(token="b", **kw) is None
@@ -753,14 +862,28 @@ class TestConcurrencyAndRecovery:
                 "created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"))
             c.execute(text("CREATE UNIQUE INDEX uq_rule_study_promotion_terminal ON rule_study_promotions "
                            "(study_id) WHERE status IN ('applied', 'rolled_back')"))
+            # Wave 1's slot index (no 'expired') and an old open row.
+            c.execute(text("CREATE UNIQUE INDEX uq_rule_study_promotion_slot ON rule_study_promotions "
+                           "(study_id) WHERE status IN ('applying', 'applied', 'rolled_back')"))
+            c.execute(text("INSERT INTO rule_study_promotions (study_id, status, reason, attempts, created_at, "
+                           "updated_at) VALUES ('y', 'deferred', 'r', 3, '2026-11-01 00:00:00', "
+                           "'2026-11-01 00:00:00')"))
         st = RuleStudyPromotionStore(db_url=url)
-        kw = dict(study_id="x", arm="B", key=ATR, value_before="2.5", override_before=None,
-                  value_after="2.0", read_path="p", read_sha256=None, sleeve_read_sha256=None, actor="t")
-        assert st.claim_slot(token="a", **kw) is not None
-        assert st.claim_slot(token="b", **kw) is None
+        assert st.claim_slot(token="a", **_row_kw()) is not None
+        assert st.claim_slot(token="b", **_row_kw()) is None
         with eng.connect() as c:
             names = {r[0] for r in c.execute(text("SELECT name FROM sqlite_master WHERE type='index'"))}
-        assert "uq_rule_study_promotion_slot" in names and "uq_rule_study_promotion_terminal" not in names
+            cols = {r[1] for r in c.execute(text("PRAGMA table_info(rule_study_promotions)"))}
+        assert "uq_rule_study_promotion_slot_v2" in names
+        assert "uq_rule_study_promotion_terminal" not in names and "uq_rule_study_promotion_slot" not in names
+        assert {"status_since", "alerted_at", "alert_attempts"} <= cols
+        # The old open row keeps working (the new columns start NULL) ...
+        rec = st.record_decision(study_id="y", status="deferred", reason="r")
+        assert rec["attempts"] == 4 and rec["status_since"] is not None and rec["alert_attempts"] == 0
+        # ... and the new index covers 'expired'.
+        assert st.mark_expired(study_id="y", reason="stale", arm="B", key=ATR, value_after="2.0",
+                               read_path="p", read_sha256=None, sleeve_read_sha256=None, actor="t") is not None
+        assert st.claim_slot(token="c", **_row_kw("y")) is None
 
 
 # ---------------------------------------------------------------------------
@@ -772,6 +895,14 @@ class TestRealFrozenReads:
     """The reads are built and frozen by the real ``rule_study_read`` code on
     the fake ledgers ``tests/test_rule_study_report.py`` uses, so a renamed or
     reshaped field in a frozen read breaks this test, not production."""
+
+    @pytest.fixture(autouse=True)
+    def _today_is_the_entry_read_day(self, monkeypatch):
+        # The fake ledgers' reads are dated 2026-12-30 (S2) and 2027-01-29
+        # (S3, ENT_TODAY): "today" is the later one, both within 30 sessions.
+        from tests import test_rule_study_report as R
+
+        monkeypatch.setattr(rsp, "_today_et", lambda: R.ENT_TODAY)
 
     def test_s3_then_s2_from_real_frozen_reads(self, alerts):
         from execution import rule_study_read as rr
@@ -789,6 +920,7 @@ class TestRealFrozenReads:
         res = run(S3)
         assert res.status == "applied", res.reason
         assert (res.arm, res.key, res.value_after) == ("B", SECTOR, 0) and store_flags() == {SECTOR: 0}
+        assert "sleeve: agreed" in res.reason and "Sleeve: agreed" in alerts[-1][1]
 
         s2 = get_study(S2)
         legs = R._cohort(R.SMALL, 24)
@@ -905,9 +1037,7 @@ class TestRollback:
         from data.rule_study_promotion_store import RuleStudyPromotionStore
 
         rfw.write_override(ATR, 2.0, actor="test")
-        pid = RuleStudyPromotionStore().save_applied(
-            study_id=S2, arm="B", key=ATR, value_before="2.0", override_before="2.0",
-            value_after="2.0", read_path="p", read_sha256=None, sleeve_read_sha256=None, actor="t")
+        pid = seed_applied(RuleStudyPromotionStore(), **_row_kw(S2, value_before="2.0", override_before="2.0"))
         res = rsp.rollback(pid)
         assert res.status == "refused" and res.reason.startswith("noop_restore") and not res.wrote
         assert store_flags() == {ATR: 2.0} and rsp.status_rows()[0]["status"] == "applied"
@@ -915,8 +1045,8 @@ class TestRollback:
     def test_rollback_floor_with_the_production_default_none(self, monkeypatch, alerts):
         # Production: the paper floor setting is None and the live floor is
         # the shared HMM_BEAR_MIN_SIZE_MULTIPLIER.
-        monkeypatch.setattr(settings, FLOOR, None)
-        monkeypatch.setattr(settings, "HMM_BEAR_MIN_SIZE_MULTIPLIER", 0.25)
+        set_env(monkeypatch, FLOOR, None)
+        set_env(monkeypatch, HMM_FLOOR, 0.25)
         freeze(S3, "D")
         freeze_sleeve(S3, "D", False)
         res = run(S3)
@@ -943,16 +1073,18 @@ class TestRollback:
         assert rsp.rollback(res.promotion_id).status == "rolled_back"
         assert store_flags() == {RUNUP: 0.0} and settings.PAPER_PIPELINE_MAX_RUNUP_20D == 0.0
 
-    def test_rollback_runup_without_an_override_says_where_it_landed(self):
-        # The control came only from this process (no store override, field
-        # default 0.10): deleting the override cannot restore 0, and the
+    def test_rollback_runup_without_an_override_says_where_it_landed(self, monkeypatch):
+        # The control came from .env (no store override), and .env was edited
+        # after the promotion: deleting the override cannot restore 0, and the
         # result says so instead of claiming a clean undo.
         freeze(S3, "C")
         freeze_sleeve(S3, "C", False)
         pid = run(S3).promotion_id
+        set_env(monkeypatch, RUNUP, 0.05)
+        monkeypatch.setattr(settings, RUNUP, 0.10)  # this process still holds the override
         rb = rsp.rollback(pid)
         assert rb.status == "rolled_back" and store_flags() == {}
-        assert "not the recorded value before the promotion 0.0" in rb.reason
+        assert "not the recorded value before the promotion 0.0" in rb.reason and "0.05" in rb.reason
 
     def test_rollback_regime_veto(self):
         freeze(S3, "F")
@@ -989,10 +1121,8 @@ class TestRollback:
     def test_rollback_refuses_a_non_allowlisted_row(self):
         from data.rule_study_promotion_store import RuleStudyPromotionStore
 
-        st = RuleStudyPromotionStore()
-        pid = st.save_applied(study_id="x", arm="B", key="PAPER_TRADING", value_before="true",
-                              override_before=None, value_after="false", read_path="p",
-                              read_sha256=None, sleeve_read_sha256=None, actor="t")
+        pid = seed_applied(RuleStudyPromotionStore(),
+                           **_row_kw(key="PAPER_TRADING", value_before="true", value_after="false"))
         res = rsp.rollback(pid)
         assert res.status == "refused" and "key_not_allowlisted" in res.reason
 
@@ -1008,17 +1138,13 @@ class TestStore:
 
         assert "isolated_rule_study_promotion" in str(RuleStudyPromotionStore().engine.url)
 
-    def test_one_terminal_row_per_study(self):
-        from sqlalchemy.exc import IntegrityError
-
+    def test_one_slot_row_per_study(self):
         from data.rule_study_promotion_store import RuleStudyPromotionStore
 
         st = RuleStudyPromotionStore()
-        kw = dict(study_id="x", arm="B", key=ATR, value_before="2.5", override_before=None,
-                  value_after="2.0", read_path="p", read_sha256=None, sleeve_read_sha256=None, actor="t")
-        st.save_applied(**kw)
-        with pytest.raises(IntegrityError):
-            st.save_applied(**kw)
+        seed_applied(st, **_row_kw())
+        assert st.claim_slot(token="again", **_row_kw()) is None
+        assert not hasattr(st, "save_applied")  # no write path around the slot
 
     def test_columns(self):
         freeze_s2("B")
@@ -1026,7 +1152,7 @@ class TestStore:
         assert set(rows()[0]) == {
             "id", "study_id", "arm", "key", "value_before", "override_before", "value_after",
             "read_path", "read_sha256", "sleeve_read_sha256", "status", "reason", "actor",
-            "attempts", "created_at", "updated_at",
+            "attempts", "status_since", "alerted_at", "alert_attempts", "created_at", "updated_at",
         }
 
     def test_reads_degrade_when_table_missing(self):
@@ -1034,6 +1160,24 @@ class TestStore:
 
         st = RuleStudyPromotionStore()
         assert st.list_rows() == [] and st.get(1) is None and st.terminal_row("x") is None
+        assert st.applying_row("x") is None and st.open_row("x") is None
+
+    @pytest.mark.parametrize("method", ["terminal_row", "applying_row"])
+    def test_decision_reads_raise_on_a_db_error(self, monkeypatch, method):
+        from sqlalchemy.exc import OperationalError
+
+        from data.rule_study_promotion_store import PromotionStoreReadError, RuleStudyPromotionStore
+
+        st = RuleStudyPromotionStore()
+        st.record_decision(study_id="x", status="deferred", reason="r")  # the table exists
+
+        def boom(*a, **k):
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+
+        monkeypatch.setattr(st, "Session", boom)
+        with pytest.raises(PromotionStoreReadError):
+            getattr(st, method)("x")
+        assert st.open_row("x") is None and st.get(1) is None  # the others still degrade
 
 
 # ---------------------------------------------------------------------------
@@ -1070,3 +1214,470 @@ class TestCli:
         freeze_s2("B")
         assert self._main([]) == 2
         assert self._main(["--rollback", "12345"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Review wave 2: recovery racing a slow run (W1)
+# ---------------------------------------------------------------------------
+
+
+class TestRecoveryRacingASlowRun:
+    """A "crashed" ``applying`` row may belong to a run that is only slow.
+    The recovery re-claims it under a new token; the slow run never undoes
+    a write a recovery recorded, nor a store value that is no longer its own."""
+
+    def _store(self):
+        from data.rule_study_promotion_store import RuleStudyPromotionStore
+
+        return RuleStudyPromotionStore()
+
+    def test_a_recovery_during_the_slow_runs_write_leaves_one_applied_write(self, monkeypatch, alerts):
+        real = rfw.write_override
+        state = {"nested": False}
+
+        def slow_write(key, value, **kw):
+            if not state["nested"]:
+                # The slow run is about to write; a later run treats its row as
+                # crashed, finds live = control, retries and applies itself.
+                state["nested"] = True
+                monkeypatch.setattr(rsp, "RECOVERY_MIN_AGE_SECONDS", 0)
+                other = run(S2)
+                assert other.status == "applied" and other.wrote
+                state["nested"] = False
+            return real(key, value, **kw)  # ... and then the slow run's write lands
+
+        monkeypatch.setattr(rfw, "write_override", slow_write)
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "applied" and res.reason.startswith("recovered_by_other_run") and res.wrote
+        assert store_flags() == {ATR: 2.0}  # never undone under the applied row
+        (row,) = rows()
+        assert row["status"] == "applied"
+        assert sum("adopted" in a[0] for a in alerts) == 1 and not any("FAILED" in a[0] for a in alerts)
+
+    def test_a_recovery_after_the_slow_runs_write_records_it_once(self, monkeypatch, alerts):
+        from data.rule_study_promotion_store import RuleStudyPromotionStore
+
+        real_finish = RuleStudyPromotionStore.finish_applied
+        state = {"nested": False}
+
+        def slow_finish(self, pid, **kw):
+            if not state["nested"]:
+                state["nested"] = True
+                monkeypatch.setattr(rsp, "RECOVERY_MIN_AGE_SECONDS", 0)
+                other = run(S2)  # recovers: live = the promoted value
+                assert other.status == "applied" and other.reason.startswith("recovered_applied")
+                state["nested"] = False
+            return real_finish(self, pid, **kw)
+
+        monkeypatch.setattr(RuleStudyPromotionStore, "finish_applied", slow_finish)
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "applied" and res.reason.startswith("recovered_by_other_run")
+        assert store_flags() == {ATR: 2.0} and rows()[0]["status"] == "applied"
+        assert sum("adopted" in a[0] for a in alerts) == 1
+
+    def test_two_recoveries_cannot_both_act(self, monkeypatch):
+        def die(*a, **k):
+            raise _Died()
+
+        real = rfw.write_override
+        monkeypatch.setattr(rfw, "write_override", die)
+        freeze_s2("B")
+        with pytest.raises(_Died):
+            run(S2)  # crashed before its write: the row is applying, the store empty
+        monkeypatch.setattr(rfw, "write_override", real)
+        monkeypatch.setattr(rsp, "RECOVERY_MIN_AGE_SECONDS", 0)
+        store = self._store()
+        stale = rsp._decide(get_study(S2), store, settings)
+        assert stale.action == "recover"
+        # Recovery #1 takes the row over and is mid-flight.
+        (row,) = rows()
+        from data.rule_study_promotion_store import claim_token
+
+        assert store.reclaim(row["id"], old_token=claim_token(row), new_token="first-recovery")
+        # Recovery #2 acted on the same (now stale) view of the row.
+        res = rsp._recover(get_study(S2), store, stale, settings, None,
+                           lambda status, reason, **kw: rsp.PromotionResult(S2, status, reason, **kw))
+        assert res.status == "skipped" and res.reason.startswith("recovery_raced")
+        (row,) = rows()
+        assert row["status"] == "applying" and claim_token(row) == "first-recovery"  # untouched
+
+    def test_a_recovery_in_progress_is_itself_in_flight(self, monkeypatch):
+        # The re-claim restarts the row's age: a third run arriving while a
+        # recovery works on an old row leaves it alone instead of recovering
+        # it a second time.
+        from sqlalchemy import text
+
+        def die(*a, **k):
+            raise _Died()
+
+        real = rfw.write_override
+        monkeypatch.setattr(rfw, "write_override", die)
+        freeze_s2("B")
+        with pytest.raises(_Died):
+            run(S2)
+        monkeypatch.setattr(rfw, "write_override", real)
+        store = self._store()
+        old = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=rsp.RECOVERY_MIN_AGE_SECONDS * 2)
+        with store.engine.begin() as c:
+            c.execute(text("UPDATE rule_study_promotions SET updated_at = :t"), {"t": old})
+        real_live, third = rsp._fresh_live, []
+
+        def live_with_a_third_run(*a, **k):
+            if not third:
+                third.append(run(S2))
+            return real_live(*a, **k)
+
+        monkeypatch.setattr(rsp, "_fresh_live", live_with_a_third_run)
+        res = run(S2)
+        assert third[0].status == "skipped" and third[0].reason.startswith("apply_in_flight")
+        assert res.status == "applied" and store_flags() == {ATR: 2.0}
+
+    @pytest.mark.parametrize("other_value", [3.0, 2.0])
+    def test_the_undo_never_touches_another_writers_value(self, monkeypatch, alerts, other_value):
+        from data.rule_study_promotion_store import RuleStudyPromotionStore
+
+        def finish_fails(self, *a, **k):
+            # Another writer (even of the same value) changes the store first.
+            rfw.write_override(ATR, other_value, actor="operator")
+            return False
+
+        monkeypatch.setattr(RuleStudyPromotionStore, "finish_applied", finish_fails)
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "failed" and "not undone" in res.reason and not res.wrote
+        assert store_flags() == {ATR: other_value}
+        assert rows()[0]["status"] == "failed"
+
+    def test_a_run_whose_slot_was_reclaimed_before_its_write_writes_nothing(self, monkeypatch):
+        from data.rule_study_promotion_store import claim_token
+
+        real_view = rsp._fresh_view
+
+        def view_then_reclaimed(*a, **k):
+            out = real_view(*a, **k)
+            row = self._store().applying_row(S2)
+            assert self._store().reclaim(row["id"], old_token=claim_token(row), new_token="recovery")
+            return out
+
+        monkeypatch.setattr(rsp, "_fresh_view", view_then_reclaimed)
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "skipped" and res.reason.startswith("slot_reclaimed") and not res.wrote
+        assert store_flags() == {}
+
+    def test_an_unreleasable_row_is_described_as_it_is(self, monkeypatch, alerts):
+        from data.rule_study_promotion_store import RuleStudyPromotionStore
+
+        real_finish = RuleStudyPromotionStore.finish_applied
+
+        def settled_by_another_run(self, pid, status, reason, *, token=None):
+            real_finish(self, pid, token=token)  # another run settled the row first
+            return False
+
+        monkeypatch.setattr(RuleStudyPromotionStore, "release", settled_by_another_run)
+        monkeypatch.setattr(rfw, "write_override", lambda *a, **k: rfw.WriteResult(
+            key=ATR, ok=False, reason="boom", persisted=False, applies=rfw.APPLIES_REFUSED))
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "failed" and "the audit row is now applied: another run settled it" in res.reason
+        assert "later run recovers it" not in res.reason and "later run recovers it" not in alerts[-1][1]
+
+    def test_a_token_less_applying_row_is_refused_not_recovered(self, monkeypatch, alerts):
+        from sqlalchemy import text
+
+        freeze_s2("B")
+        store = self._store()
+        pid = store.claim_slot(token="t", **_row_kw(S2))
+        with store.engine.begin() as c:
+            c.execute(text("UPDATE rule_study_promotions SET reason = 'applying' WHERE id = :i"), {"i": pid})
+        monkeypatch.setattr(rsp, "RECOVERY_MIN_AGE_SECONDS", 0)
+        res = run(S2)
+        assert res.status == "refused" and "no claim token" in res.reason
+        assert store_flags() == {} and store.get(pid)["status"] == "applying"
+
+
+# ---------------------------------------------------------------------------
+# Review wave 2: the fresh view sees another process's deletes (W2, W3)
+# ---------------------------------------------------------------------------
+
+
+class TestFreshView:
+    def test_the_real_baseline_is_a_new_settings_not_the_singleton(self, monkeypatch):
+        monkeypatch.setattr(settings, SECTOR, 7)  # a value only this process holds
+        fresh = _REAL_BASELINE(settings)
+        assert fresh is not settings and type(fresh) is type(settings)
+        assert fresh.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR != 7
+
+    def test_the_real_view_applies_the_store_on_disk_not_the_singleton(self, monkeypatch):
+        monkeypatch.setattr(rsp, "_baseline_settings", _REAL_BASELINE)
+        other_process_store(**{ATR: 3.25})
+        monkeypatch.setattr(settings, SECTOR, 7)
+        view = rsp._fresh_view(settings, None)
+        assert view.PAPER_PIPELINE_ATR_STOP_MULTIPLE == 3.25 and view.PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR != 7
+
+    def test_an_override_deleted_by_another_process_is_seen_before_the_write(self, monkeypatch, alerts):
+        # .env says sector cap 5; this process still holds an override of 2
+        # (the control) that another process has since deleted from the store.
+        set_env(monkeypatch, SECTOR, 5)
+        monkeypatch.setattr(settings, SECTOR, 2)
+        freeze(S3, "B")
+        freeze_sleeve(S3, "B", False)
+        res = run(S3)
+        assert res.status == "refused" and res.reason.startswith("live_changed") and "=5" in res.reason
+        assert not res.wrote and store_flags() == {}
+
+    def test_rollback_sees_an_override_deleted_by_another_process(self):
+        freeze_s2("B")
+        pid = run(S2).promotion_id
+        assert settings.PAPER_PIPELINE_ATR_STOP_MULTIPLE == 2.0
+        other_process_store(**{ATR: None})  # someone removed it; this process still says 2.0
+        res = rsp.rollback(pid)
+        assert res.status == "refused" and "live_changed_since_apply" in res.reason and "2.5" in res.reason
+        assert rows()[0]["status"] == "applied"
+
+    def test_the_shared_floor_moved_by_another_process_is_caught_after_the_claim(self, monkeypatch, alerts):
+        # The paper floor key has no override: its live value is the shared
+        # HMM floor, which another process moved in the store. The override
+        # comparison cannot see that; only the post-claim fresh value does.
+        set_env(monkeypatch, FLOOR, None)
+        set_env(monkeypatch, HMM_FLOOR, 0.25)
+        other_process_store(**{HMM_FLOOR: 0.40})
+        assert paper_regime_floor(settings) == 0.25  # this process is stale
+        freeze(S3, "D")
+        freeze_sleeve(S3, "D", None, contradicts_reason="not_run_sizing_only", not_run="not_run_sizing_only")
+        res = run(S3)
+        assert res.status == "refused" and res.reason.startswith("live_changed") and "0.4" in res.reason
+        assert not res.wrote and FLOOR not in store_flags()
+        assert rows()[0]["status"] == "refused"
+
+
+# ---------------------------------------------------------------------------
+# Review wave 2: an unreadable audit table (W4)
+# ---------------------------------------------------------------------------
+
+
+class TestUnreadableAuditTable:
+    @pytest.mark.parametrize("method", ["terminal_row", "applying_row"])
+    def test_an_applied_study_is_not_re_decided(self, monkeypatch, alerts, method):
+        from data.rule_study_promotion_store import PromotionStoreReadError, RuleStudyPromotionStore
+
+        freeze_s2("B")
+        assert run(S2).status == "applied"
+        n_alerts = len(alerts)
+
+        def boom(self, sid):
+            raise PromotionStoreReadError(f"{method} unreadable (OperationalError)")
+
+        with monkeypatch.context() as m:
+            m.setattr(RuleStudyPromotionStore, method, boom)
+            res = run(S2)
+        assert res.status == "failed" and res.reason.startswith("audit_store_unreadable")
+        assert len(alerts) == n_alerts and len(rows()) == 1 and rows()[0]["status"] == "applied"
+        assert store_flags() == {ATR: 2.0}
+
+    def test_the_other_studys_unreadable_rows_are_not_a_deferral(self, monkeypatch, alerts):
+        from data.rule_study_promotion_store import PromotionStoreReadError, RuleStudyPromotionStore
+
+        real = RuleStudyPromotionStore.terminal_row
+
+        def s3_unreadable(self, sid):
+            if sid == S3:
+                raise PromotionStoreReadError("terminal_row unreadable (OperationalError)")
+            return real(self, sid)
+
+        monkeypatch.setattr(RuleStudyPromotionStore, "terminal_row", s3_unreadable)
+        freeze(S2, "C")
+        freeze(S3, "B")
+        freeze_sleeve(S3, "B", False)
+        res = run(S2)
+        assert res.status == "failed" and res.reason.startswith("audit_store_unreadable")
+        assert rows() == [] and alerts == [] and store_flags() == {}
+
+    def test_cli_exit_two(self, monkeypatch):
+        from data.rule_study_promotion_store import PromotionStoreReadError, RuleStudyPromotionStore
+        from scripts import rule_study_promotion as cli
+
+        def boom(self, sid):
+            raise PromotionStoreReadError("applying_row unreadable (OperationalError)")
+
+        monkeypatch.setattr(RuleStudyPromotionStore, "applying_row", boom)
+        freeze_s2("B")
+        assert cli.main([]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Review wave 2: a stale ADOPT read expires (W7)
+# ---------------------------------------------------------------------------
+
+
+class TestStaleReadExpiry:
+    def test_a_read_older_than_the_limit_expires_once(self, alerts):
+        freeze_s2("B", today_et=sessions_ago(rsp.PROMOTION_MAX_READ_AGE_SESSIONS + 1).isoformat())
+        res = run(S2)
+        assert res.status == "expired" and "stale read" in res.reason and "decide by hand" in res.reason
+        assert not res.wrote and store_flags() == {}
+        (row,) = rows()
+        assert row["status"] == "expired" and row["arm"] == "B" and row["key"] == ATR
+        assert len(alerts) == 1 and "expired" in alerts[0][0] and "decide by hand" in alerts[0][1]
+        again = run(S2)
+        assert again.status == "skipped" and again.reason.startswith("expired (row")
+        assert len(alerts) == 1 and len(rows()) == 1
+        rb = rsp.rollback(row["id"])
+        assert rb.status == "refused" and "not_applied (status expired)" in rb.reason and store_flags() == {}
+
+    def test_exactly_the_limit_still_applies(self):
+        freeze_s2("B", today_et=sessions_ago(rsp.PROMOTION_MAX_READ_AGE_SESSIONS).isoformat())
+        assert run(S2).status == "applied"
+
+    def test_session_count_is_holiday_aware_or_weekdays(self, monkeypatch):
+        # 2026-12-24 (Thu) -> 2026-12-28 (Mon): the 25th is an NYSE holiday.
+        from execution.rule_study_read import session_days
+
+        n = len(session_days(date(2026, 12, 25), date(2026, 12, 29)))
+        assert n in (1, 2)  # 1 with the holiday calendar, 2 on the weekday fallback
+        monkeypatch.setattr(rsp, "_today_et", lambda: date(2026, 12, 28))
+        assert rsp._read_age_sessions({"today_et": "2026-12-24"}) == (n, "2026-12-24")
+
+    @pytest.mark.parametrize("stuck", ["waiting", "deferred", "refused"])
+    def test_a_stuck_retry_expires_instead_of_applying_later(self, monkeypatch, alerts, stuck):
+        if stuck == "waiting":
+            freeze(S3, "D")  # no sleeve read yet
+            first, sid = run(S3), S3
+        elif stuck == "deferred":
+            freeze(S2, "C")  # S3 is still collecting
+            first, sid = run(S2), S2
+        else:
+            monkeypatch.setattr(settings, ATR, 3.0)
+            freeze_s2("B")
+            first, sid = run(S2), S2
+        assert first.status == {"waiting": "waiting_sleeve_read", "deferred": "deferred", "refused": "refused"}[stuck]
+        # Over 30 sessions later, everything it waited on finally holds ...
+        later = rsp._today_et() + timedelta(days=60)
+        monkeypatch.setattr(rsp, "_today_et", lambda: later)
+        if stuck == "waiting":
+            freeze_sleeve(S3, "D", False)
+        elif stuck == "deferred":
+            freeze(S3, None, {"B": "KEEP"}, today_et=later.isoformat())
+        else:
+            monkeypatch.setattr(settings, ATR, 2.5)
+        res = run(sid)
+        # ... but the read is stale: the same row settles as expired.
+        assert res.status == "expired" and res.promotion_id == first.promotion_id
+        assert store_flags() == {} and run(sid).status == "skipped"
+
+    @pytest.mark.parametrize("bad", [None, "not a date", "future"])
+    def test_an_undatable_read_is_refused(self, alerts, bad):
+        when = (rsp._today_et() + timedelta(days=3)).isoformat() if bad == "future" else bad
+        freeze_s2("B", today_et=when)
+        res = run(S2)
+        assert res.status == "refused" and res.reason.startswith("read_date_unavailable") and store_flags() == {}
+
+    def test_dry_run_reports_would_expire(self):
+        freeze_s2("B", today_et=sessions_ago(40).isoformat())
+        res = run(S2, dry_run=True)
+        assert res.status == "would_expire" and rows() == []
+
+    def test_an_expired_other_study_is_settled(self):
+        freeze(S3, "B", today_et=sessions_ago(40).isoformat())
+        freeze_sleeve(S3, "B", False)
+        assert run(S3).status == "expired"
+        freeze(S2, "C")
+        assert run(S2).status == "applied"
+
+    def test_cli_exit_two(self):
+        from scripts import rule_study_promotion as cli
+
+        freeze_s2("B", today_et=sessions_ago(40).isoformat())
+        assert cli.main([]) == 2
+        assert cli.main([]) == 0  # settled: later runs do nothing
+
+
+# ---------------------------------------------------------------------------
+# Review wave 2: the sleeve note (W8), stuck re-alerts (W9), timing (W10)
+# ---------------------------------------------------------------------------
+
+
+class TestAlertContents:
+    @pytest.mark.parametrize("arm,contradicts,entry,note", [
+        ("B", False, {}, "sleeve: agreed"),
+        ("B", None, {"contradicts_reason": "sleeve runner coverage"}, "sleeve: not checked — sleeve runner coverage"),
+        ("C", None, {}, "sleeve: not checked — no reason given"),
+        ("D", None, {"not_run": "not_run_sizing_only", "contradicts_reason": "not_run_sizing_only"},
+         "no sleeve (sizing-only arm)"),
+    ])
+    def test_the_sleeve_check_is_in_the_reason_and_the_alert(self, alerts, arm, contradicts, entry, note):
+        freeze(S3, arm)
+        freeze_sleeve(S3, arm, contradicts, **entry)
+        res = run(S3)
+        assert res.status == "applied" and note in res.reason
+        assert note in rows()[0]["reason"]
+        assert (note[:1].upper() + note[1:]) in alerts[-1][1]
+
+    def test_waiting_re_alerts_every_five_runs_with_the_elapsed_time(self, alerts):
+        freeze(S3, "D")
+        for _ in range(9):
+            run(S3)
+        assert len(alerts) == 1
+        run(S3)  # the 10th waiting run
+        assert len(alerts) == 2 and "waiting" in alerts[1][0]
+        assert "10 runs" in alerts[1][1] and "0d 0h since" in alerts[1][1]
+
+    def test_deferred_re_alerts_after_five_more_runs(self, alerts):
+        freeze(S2, "C")
+        run(S2)
+        assert len(alerts) == 1 and "deferred" in alerts[0][0]
+        for _ in range(4):
+            run(S2)
+        assert len(alerts) == 1
+        run(S2)  # five runs after the first alert
+        assert len(alerts) == 2 and "still deferred" in alerts[1][0] and "6 runs" in alerts[1][1]
+
+    @pytest.mark.parametrize("status_case", ["waiting", "deferred"])
+    def test_a_stuck_decision_re_alerts_after_seven_days(self, alerts, status_case):
+        from sqlalchemy import text
+
+        from data.rule_study_promotion_store import RuleStudyPromotionStore
+
+        if status_case == "waiting":
+            freeze(S3, "D")
+            sid = S3
+        else:
+            freeze(S2, "C")
+            sid = S2
+        run(sid)
+        n = len(alerts)
+        week_ago = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=8)
+        with RuleStudyPromotionStore().engine.begin() as c:
+            c.execute(text("UPDATE rule_study_promotions SET status_since = :t, alerted_at = "
+                           "CASE WHEN alerted_at IS NULL THEN NULL ELSE :t END"), {"t": week_ago})
+        run(sid)
+        assert len(alerts) == n + 1 and "8d 0h since" in alerts[-1][1]
+        run(sid)
+        assert len(alerts) == n + 1  # the clock restarted at that alert
+
+    @pytest.mark.parametrize("refresh,expect", [(True, "next wake"), (False, "next restart")])
+    def test_the_timing_note_follows_the_refresh_flag(self, monkeypatch, alerts, refresh, expect):
+        monkeypatch.setattr(settings, "RUNTIME_FLAGS_REFRESH_ENABLED", refresh)
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "applied" and expect in res.reason and expect in alerts[-1][1]
+
+    def test_a_write_not_live_in_this_process_says_so(self, monkeypatch, alerts):
+        real = rfw.write_override
+
+        def not_live(key, value, **kw):
+            r = real(key, value, **kw)
+            return dataclasses.replace(r, applies=rfw.APPLIES_NEXT_DAEMON_RESTART)
+
+        monkeypatch.setattr(rfw, "write_override", not_live)
+        freeze_s2("B")
+        res = run(S2)
+        assert res.status == "applied" and "not live in this process" in res.reason
+
+    def test_the_rollback_alert_has_the_timing_and_the_ledger(self, alerts):
+        freeze_s2("B")
+        rsp.rollback(run(S2).promotion_id)
+        assert "rolled back" in alerts[-1][0] and "next wake" in alerts[-1][1]
+        assert "adoption ledger" in alerts[-1][1]

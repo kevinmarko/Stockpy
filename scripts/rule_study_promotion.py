@@ -3,7 +3,9 @@
 Default run: for each active rule study, apply the recommended arm's one rule
 when its frozen read says ADOPT and every condition in
 ``execution/rule_study_promotion.py`` holds. Paper only; writes only the
-allowlisted ``PAPER_PIPELINE_*`` keys through the runtime-flags store.
+allowlisted ``PAPER_PIPELINE_*`` keys through the runtime-flags store. A
+frozen ADOPT read older than 30 ET sessions is not applied: the study is
+settled as ``expired`` (decide by hand).
 
   --dry-run        decide and print; write no setting, no audit row, no alert
   --status         print the audit table (``rule_study_promotions``)
@@ -13,7 +15,8 @@ allowlisted ``PAPER_PIPELINE_*`` keys through the runtime-flags store.
                    (a no-op restore)
   --json           machine-readable output
 
-Exit code: 0 = ok / nothing to do, 2 = a promotion or rollback was refused or failed.
+Exit code: 0 = ok / nothing to do, 2 = a promotion or rollback was refused or
+failed (an unreadable audit table included), or a read expired this run.
 """
 from __future__ import annotations
 
