@@ -47,7 +47,9 @@ def _tensorflow_on_disk() -> bool:
 def test_importing_the_stub_modules_leaves_no_fake_in_sys_modules(stub_test_modules):
     for module in stub_test_modules:
         for name, fake in module._TF_STUBS.items():
-            leaked = [key for key, value in sys.modules.items() if value is fake]
+            # Snapshot first: a thread another test left running can import a
+            # module mid-scan ("dictionary changed size during iteration").
+            leaked = [key for key, value in list(sys.modules.items()) if value is fake]
             assert not leaked, (
                 f"{module.__name__}'s fake {name!r} is still in sys.modules as {leaked}"
             )

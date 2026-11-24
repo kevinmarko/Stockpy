@@ -963,12 +963,12 @@ def test_capacity_log_append_is_atomic(tmp_path, monkeypatch):
     def _fail(*a, **k):
         raise OSError("disk full")
 
-    monkeypatch.setattr(ras.os, "replace", _fail)
-    with pytest.raises(OSError):
-        ras._append_jsonl(path, [{"a": 4}])
+    with monkeypatch.context() as m:
+        m.setattr(ras.os, "replace", _fail)
+        with pytest.raises(OSError):
+            ras._append_jsonl(path, [{"a": 4}])
     assert path.read_text() == before
     assert sorted(p.name for p in path.parent.iterdir()) == ["capacity_skips.jsonl"]
-    monkeypatch.undo()
     # A torn last line from an old non-atomic write stays on its own line.
     path.write_text(before + '{"a": 9')
     ras._append_jsonl(path, [{"a": 5}])

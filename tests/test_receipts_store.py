@@ -528,10 +528,10 @@ def test_append_returns_false_on_write_failure_and_keeps_ledger(out_dir, monkeyp
         raise OSError("disk full")
 
     # The rollback's own fsync fails too; the truncation alone must restore the file.
-    monkeypatch.setattr(rs.os, "fsync", boom)
-    assert rs.append_placed({"symbol": "MSFT", "side": "buy"}, out_dir) is False
-    assert rs.append_approval_event({"approval_id": "a1", "state": "pending"}, out_dir) is False
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(rs.os, "fsync", boom)
+        assert rs.append_placed({"symbol": "MSFT", "side": "buy"}, out_dir) is False
+        assert rs.append_approval_event({"approval_id": "a1", "state": "pending"}, out_dir) is False
     assert (out_dir / rs.PLACED_FILENAME).read_text() == before
     assert not (out_dir / rs.APPROVALS_FILENAME).exists() or \
         (out_dir / rs.APPROVALS_FILENAME).read_text() == ""
@@ -551,9 +551,9 @@ def test_partial_write_is_rolled_back(out_dir, monkeypatch):
             return real_write(fd, bytes(data[: len(data) // 2]))
         raise OSError("I/O error")
 
-    monkeypatch.setattr(rs.os, "write", half_then_fail)
-    assert rs.append_placed({"symbol": "MSFT", "side": "buy"}, out_dir) is False
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(rs.os, "write", half_then_fail)
+        assert rs.append_placed({"symbol": "MSFT", "side": "buy"}, out_dir) is False
     assert (out_dir / rs.PLACED_FILENAME).read_bytes() == before
     assert rs.append_placed({"symbol": "NVDA", "side": "buy"}, out_dir) is True
     assert [r["symbol"] for r in rs.read_placed_ledger(out_dir)] == ["AAPL", "NVDA"]
@@ -569,9 +569,9 @@ def test_append_returns_false_when_ledger_cannot_be_opened(out_dir, monkeypatch)
             raise PermissionError("denied")
         return real_open(path, *a, **k)
 
-    monkeypatch.setattr(rs.os, "open", denied)
-    assert rs.append_placed({"symbol": "MSFT", "side": "buy"}, out_dir) is False
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(rs.os, "open", denied)
+        assert rs.append_placed({"symbol": "MSFT", "side": "buy"}, out_dir) is False
     assert [r["symbol"] for r in rs.read_placed_ledger(out_dir)] == ["AAPL"]
 
 

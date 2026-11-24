@@ -437,6 +437,10 @@ below comes from a defect found on 2026-11-22.
   write reaches every later test in the worker. For a module-wide fake use a module-scoped fixture with
   `tests/_tensorflow_stub.py::scoped_tensorflow_stub` (`tests/test_tensorflow_stub_scoping.py` AST-guards
   top-level `sys.modules` writes; `docs/known_issues/tensorflow_test_stub_leak_2026_11.md`).
+  Never call `monkeypatch.undo()` in a test: it also reverts every root-conftest patch made with that
+  fixture (the features-off baseline and the DB/`OUTPUT_DIR`/store redirects), so later code sees real
+  settings and live stores. Scope the patches you want undone with `with monkeypatch.context() as m:`
+  (`tests/test_monkeypatch_undo_guard.py` AST-guards it).
 - **`.env` writes go through `shared/env_io.py`** (`write_setting`/`write_many`/`write_many_atomic`):
   `ALLOWED_KEYS` is the allowlist of non-secret GUI-writable keys, `SECRET_KEYS` are masked on read and
   refused on write, anything else raises. Never add a credential to `ALLOWED_KEYS`. Pass `_JSON_KEYS`

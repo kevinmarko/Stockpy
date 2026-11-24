@@ -114,8 +114,10 @@ def _decisions(df: pd.DataFrame) -> pd.DataFrame:
 
 @pytest.mark.parametrize("vectorized", [True, False], ids=["vectorized", "per_ticker"])
 def test_unscored_edge_ratio_is_nan_and_decisions_unchanged(monkeypatch, vectorized):
-    legacy = _run(monkeypatch, 0.0, vectorized=vectorized)  # the old placeholder
-    monkeypatch.undo()
+    # The legacy run's patches live in a nested MonkeyPatch (a bare
+    # monkeypatch.undo() would also revert the conftest isolation baseline).
+    with monkeypatch.context() as legacy_mp:
+        legacy = _run(legacy_mp, 0.0, vectorized=vectorized)  # the old placeholder
     fixed = _run(monkeypatch, float("nan"), vectorized=vectorized)
 
     # Honest: no symbol has a measured Edge Ratio (pass-through evaluator), so

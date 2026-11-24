@@ -347,19 +347,21 @@ def test_reset_login_state_clears_lockout():
 def test_lockout_self_expires(monkeypatch: pytest.MonkeyPatch):
     store = _store()
     old_now = 1_000_000.0
-    monkeypatch.setattr(oauth_store.time, "time", lambda: old_now)
-    for _ in range(oauth_store.LOGIN_LOCKOUT_THRESHOLD):
-        store.record_login_failure()
-    assert store.is_locked_out() is True
+    # The frozen clock lives in a nested MonkeyPatch so the final assertion
+    # sees real time without undoing the conftest isolation patches.
+    with monkeypatch.context() as clock:
+        clock.setattr(oauth_store.time, "time", lambda: old_now)
+        for _ in range(oauth_store.LOGIN_LOCKOUT_THRESHOLD):
+            store.record_login_failure()
+        assert store.is_locked_out() is True
 
-    # Move time forward past LOGIN_LOCKOUT_SECONDS, then let real time
-    # resume for the final assertion.
-    monkeypatch.setattr(
-        oauth_store.time, "time", lambda: old_now + oauth_store.LOGIN_LOCKOUT_SECONDS + 1
-    )
-    assert store.is_locked_out() is False
+        # Move time forward past LOGIN_LOCKOUT_SECONDS.
+        clock.setattr(
+            oauth_store.time, "time", lambda: old_now + oauth_store.LOGIN_LOCKOUT_SECONDS + 1
+        )
+        assert store.is_locked_out() is False
 
-    monkeypatch.undo()
+    # Real time resumes.
     assert store.is_locked_out() is False
 
 
