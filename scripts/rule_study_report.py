@@ -59,8 +59,13 @@ model's exit cost). Per arm: the book total; per treatment arm, ``sleeve_d``
 (the summed book difference vs A) with its week-cluster SE and, once the
 shadow read is frozen, ``sleeve_contradicts``: True only when the sleeve
 lands on the other side of zero from the shadow's mean D by more than one
-SE; None when unmeasured, capacity-bound (``capacity_skips.jsonl``) or not
-run (sizing-only D and E). It freezes on its own, in
+SE; None when unmeasured, when the runner did not cover more than 10% of the
+read sessions for the arm or A, when the arm or A skipped more than 10% of
+its attempted entries for capacity (``capacity_skips.jsonl``), with fewer
+than 4 non-zero weeks of sleeve D, a degenerate SE, or not run (sizing-only
+D and E). Once the shadow read is frozen the sleeve book is pinned to it
+(its ``today_et``, read window and book calendar; betas shrunk toward the
+shadow legs' prior). It freezes on its own, write-once, in
 ``<study>_sleeve_read.json``, once the shadow read is frozen and nothing is
 pending, and never blocks the shadow read. Stage 3 reads only that file.
 
@@ -151,7 +156,16 @@ from execution.rule_study_read import (  # noqa: E402,F401
     SLEEVE_STATUS_PROGRESS,
     SLEEVE_STATUS_PENDING,
     SLEEVE_STATUS_FROZEN,
+    SLEEVE_MAX_CAPACITY_SKIP_SHARE,
+    SLEEVE_MAX_COVERAGE_GAP_SHARE,
+    SLEEVE_MIN_DIVERGENT_WEEKS,
     SLEEVE_ENTRY_FEES_KEY,
+    _publish_once,
+    _int_count,
+    _shadow_beta_prior,
+    _sleeve_market_caps,
+    _snapshot_market_cap,
+    StoredCloses,
     _sleeve_open_cost,
     _fixed_read_days,
     sleeve_run_arms,
@@ -259,6 +273,9 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
                  else f"  {block.get('read_sessions')} read sessions")
     if not block.get("capacity_known"):
         lines.append(f"  capacity unknown: {block.get('capacity_unknown_reason')}")
+    if block.get("shadow_frozen") and block.get("book_today_et"):
+        lines.append(f"  book pinned to the frozen shadow read: closes before {block['book_today_et']}, "
+                     f"calendar {block.get('calendar_window')}, betas from the {block.get('beta_prior')}")
     ctl = rep["control_arm"]
     for arm, x in sorted(block["arms"].items()):
         if not x.get("run"):
@@ -268,6 +285,10 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
                 f"market-adjusted book {_fmt_pct(x['book_total'])}")
         if x.get("capacity_bound"):
             line += " [capacity-bound: " + ", ".join(f"{k} x{v}" for k, v in x["capacity_skips"].items()) + "]"
+        if x.get("entries_attempted") is not None:
+            share = x.get("capacity_skip_share")
+            line += (f" [capacity skips {'n/a' if share is None else f'{share:.0%}'} of "
+                     f"{x['entries_attempted']} attempted; {x['coverage_gaps']} read sessions not covered]")
         if arm != ctl:
             se = "n/a" if x["sleeve_d_se"] is None else f"{100.0 * x['sleeve_d_se']:.2f}%"
             line += f"; vs {ctl} {_fmt_pct(x['sleeve_d'])} (SE {se}, {x['weeks']} weeks)"
@@ -504,7 +525,8 @@ def main(argv=None) -> int:
             extra = dict(observed_sessions=observed, observed_error=observed_error, benchmark=benchmark,
                          leg_closes=leg_closes)
             sleeve_in = dict(sleeve_legs=sleeve_legs, sleeves_error=sleeves_error, capacity=capacity,
-                             capacity_error=capacity_error, **extra)
+                             capacity_error=capacity_error, shadow_legs=None if legs_error else legs,
+                             shadow_legs_error=legs_error, **extra)
             if unavailable is None:
                 unavailable = decisions_error or (observed_error if observed_raised else None)
         rep = freeze_or_load_read(s, build_report(s, legs, real, today, decisions, **extra),
