@@ -131,9 +131,19 @@ describe("StrategyHealth screen (real mock API)", () => {
       },
     ];
     vi.spyOn(api, "getStrategyHealth").mockResolvedValueOnce(rows);
+    // The embedded Cross-strategy validation table (ValidationTrend) fetches
+    // its own data and renders its own "● Deployable" badges. Left to the mock
+    // client it lands 260ms after render, so an unscoped badge count read 1 on
+    // a fast run and 3 on a slow one. Resolve it immediately (with the same
+    // mock data, so its badges are always on screen) and count badges on the
+    // pilot health cards only.
+    const trend = await api.getValidationTrend();
+    vi.spyOn(api, "getValidationTrend").mockResolvedValue(trend);
     renderScreen();
     expect(await screen.findByText("Solo Pilot")).toBeInTheDocument();
-    expect(screen.getAllByText("● Deployable").length).toBe(1);
+    const cards = screen.getAllByTestId(/^strategy-health-card-/);
+    expect(cards).toHaveLength(1);
+    expect(within(cards[0]).getAllByText("● Deployable")).toHaveLength(1);
   });
 
   it("renders live PBO/DSR/Sharpe/MaxDD thresholds in the footer summary, never a hard-coded literal", async () => {

@@ -156,7 +156,7 @@ function HealthCard({
       : true;
 
   return (
-    <section className="card card-pad" style={{ display: "flex", flexDirection: "column", height: "100%", padding: 0 }}>
+    <section className="card card-pad" data-testid={`strategy-health-card-${row.pilot_id}`} style={{ display: "flex", flexDirection: "column", height: "100%", padding: 0 }}>
       <div className="drag-handle" style={{ padding: "var(--s-3)", borderBottom: `1px solid rgba(255, 255, 255, 0.08)`, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "var(--s-2)" }}>
         <div style={{ minWidth: 0 }}>
           <div style={{ fontWeight: 700, fontSize: "var(--t-subhead)", wordBreak: "break-word" }}>
