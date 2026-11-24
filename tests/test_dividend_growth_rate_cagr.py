@@ -175,13 +175,13 @@ class TestClockConvention:
         now_utc = pd.Timestamp.now(tz="UTC").tz_localize(None)
         past = _backwards_payer(now_utc + pd.Timedelta(hours=6) - pd.Timedelta(days=91.3125))
         future = pd.Series([10.0], index=[now_utc + pd.Timedelta(hours=6)])
-        monkeypatch.setenv("TZ", tz)
-        time.tzset()
         try:
-            assert DGR({}, pd.concat([past, future])) == pytest.approx(0.05, abs=1e-9)
+            with monkeypatch.context() as m:
+                m.setenv("TZ", tz)
+                time.tzset()
+                assert DGR({}, pd.concat([past, future])) == pytest.approx(0.05, abs=1e-9)
         finally:
-            monkeypatch.undo()
-            time.tzset()
+            time.tzset()  # TZ is restored by now; re-read it
 
     def test_aware_as_of_equals_its_utc_equivalent_and_naive_is_utc(self):
         # Boundary payment at 03:00 UTC. 01:00 New York is 06:00 UTC: after it.

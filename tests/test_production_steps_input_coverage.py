@@ -208,8 +208,11 @@ def _decisions(df: pd.DataFrame) -> pd.DataFrame:
 @pytest.mark.parametrize("sizing", ["kelly", "vol_target"])
 @pytest.mark.parametrize("vectorized", [True, False], ids=["vectorized", "per_ticker"])
 def test_neutral_inputs_nan_leave_every_decision_identical(monkeypatch, vectorized, sizing):
-    legacy, legacy_vec, _ = _run(monkeypatch, 0.0, vectorized=vectorized, sizing=sizing)
-    monkeypatch.undo()
+    # Scope the legacy run's patches to a nested MonkeyPatch: a bare
+    # monkeypatch.undo() would also revert the conftest isolation and
+    # features-off baseline for the second run.
+    with monkeypatch.context() as legacy_mp:
+        legacy, legacy_vec, _ = _run(legacy_mp, 0.0, vectorized=vectorized, sizing=sizing)
     fixed, fixed_vec, _ = _run(monkeypatch, NAN, vectorized=vectorized, sizing=sizing)
 
     # The fixture really exercised the old fill: GNO's inputs were 0.0 in the

@@ -122,6 +122,10 @@ When a defect surfaces:
    - Do NOT wrap the error in blanket try/except blocks or substitute default dummy data.
 2. **Write Mandatory Regression Test**:
    - Add a pytest test case in `tests/test_<module>.py` that explicitly checks the bug scenario.
+   - Never reset patches mid-test with `monkeypatch.undo()`: it also reverts the root `conftest.py`
+     isolation and features-off baseline, so the rest of the test runs against real settings and live
+     stores (and may pass in a full file but fail alone). Use `with monkeypatch.context() as m:` for the
+     patches you want undone; `tests/test_monkeypatch_undo_guard.py` enforces this.
    - For webapp edits, verify both `npm run --prefix webapp typecheck` and dev server execution (`npm run dev`).
 3. **Update Known Issues & Incident Logs**:
    - If Severity 1 or 2, record a post-mortem entry in `docs/known_issues/<date>_<short_name>.md` and append to `docs/incident_log.md`.
