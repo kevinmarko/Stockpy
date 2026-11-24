@@ -313,31 +313,38 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
             line += f"; vs {ctl} {_fmt_pct(x['sleeve_d'])} (SE {se}, {x['weeks']} weeks)"
             if x.get("legs_lost"):
                 pct = (lambda v: "n/a" if v is None else f"{v:.1%}")  # noqa: E731
-                line += (f" [lost evidence {x['legs_lost']} legs ({x.get('legs_lost_unaccounted')} without a "
-                         f"realized P&L: {pct(x.get('unaccounted_share'))} of divergent legs / "
+                line += (f" [lost evidence {x['legs_lost']} legs ({x.get('legs_lost_unaccounted')} not "
+                         f"accounted for: {pct(x.get('unaccounted_share'))} of divergent legs / "
                          f"{pct(x.get('unaccounted_weight_share'))} of notional); all lost: "
                          f"{pct(x.get('lost_evidence_share'))} / {pct(x.get('lost_weight_share'))} ({arm} "
                          f"{pct(x.get('lost_evidence_share_arm'))}, {ctl} "
                          f"{pct(x.get('lost_evidence_share_control'))} of legs)]")
             if x.get("sleeve_d_with_dropped") is not None:
-                line += (f" [with dropped legs' P&L {_fmt_pct(x['sleeve_d_with_dropped'])}"
-                         f" ({x['addback_legs']} legs, {x['addback_unadjusted']} not market-adjusted)]")
+                line += (f" [with dropped legs {_fmt_pct(x['sleeve_d_with_dropped'])}"
+                         f" ({x['addback_legs']} legs added, {x.get('addback_stale_marks')} at a stale mark, "
+                         f"{x.get('addback_worst_case')} at the worst case ("
+                         f"{x.get('addback_worst_case_stale_close')} with stale closes), {x['addback_unadjusted']} not "
+                         f"market-adjusted)]")
             if x.get("dropped_open_legs"):
-                line += f" [{x['dropped_open_legs']} dropped open legs: no P&L to add back]"
+                line += f" [{x['dropped_open_legs']} dropped legs without a realized P&L]"
             if block.get("shadow_frozen"):
                 c = x["sleeve_contradicts"]
                 line += (f"; shadow D sign {_fmt_sign(x['shadow_sign'])}, contradicts: "
-                         + (f"YES (on {x.get('contradicts_fired')})" if c else "no" if c is False
-                            else f"n/a ({x['contradicts_reason']})"))
+                         + (f"YES ({_FIRED_LABEL.get(x.get('contradicts_fired'), x.get('contradicts_fired'))})"
+                            if c else "no" if c is False else f"n/a ({x['contradicts_reason']})"))
         lines.append(line)
         if x.get("unmeasured_reason"):
-            lines.append(f"    left out of the book (dropped pairwise): {x['unmeasured_reason']}")
+            how = "left out of its own book" if arm == ctl else "left out of the book (dropped pairwise)"
+            lines.append(f"    {how}: {x['unmeasured_reason']}")
         if x.get("dropped_symbols"):
             lines.append(f"    symbols dropped from the pair (a trade without an entry time): "
                          f"{', '.join(x['dropped_symbols'])}")
         if x.get("legs_voided"):
             lines.append(f"    {x['legs_voided']} voided sleeve entries left out of the read")
     return lines
+
+
+_FIRED_LABEL = {"book": "book", "with_dropped": "with dropped legs", "both": "both"}
 
 
 def _format_entry_report(rep: Dict[str, Any]) -> str:
