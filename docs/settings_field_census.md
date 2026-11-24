@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `bd7a92d7a4b4e727409c59e96467d9c422a7afd3`
+- Measured at commit: `1bfa2f1e3d7daa10c18ba42b1abf8c57990da6f9`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -86,21 +86,21 @@ Of the 15 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED
 
 | Field | settings.py | In `EXCLUDED_FROM_GUI` | What it is |
 |---|---|---|---|
-| `ALERT_FILE_PATH` | L2272 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
-| `GCLOUD_BIN` | L5921 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
-| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L5143 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
-| `KELLY_SAMPLE_START_DATE` | L699 | yes | Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s... |
-| `LLM_COMMENTARY_CACHE_PATH` | L4944 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
-| `LOCAL_DATA_ROOT` | L2517 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
-| `MODEL_TRADE_STRATEGIES` | L687 | yes | ALLOWLIST of strategy ids whose closed trades count as model outcomes (execution/model_trade_policy.py): only these are bridged from the paper ledger into the transactions_store 'trades' ledger, an... |
-| `OUTPUT_DIR` | L2534 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
-| `PROMPT_CACHE_DIR` | L5295 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
-| `RULE_ARM_MAX_ACCOUNT_FRACTION` | L425 | **no** | Backstop ceiling on all rule-arm sleeves' combined gross position value as a fraction of paper account equity (each sleeve is already limited to its own equity, so with five run sleeves of RULE_ARM... |
+| `ALERT_FILE_PATH` | L2275 | yes | Absolute path for JSON-lines alert log file. None = disabled. |
+| `GCLOUD_BIN` | L5924 | yes | Path to the gcloud binary for environment integrations. NOTE: the LIVE read of this value (mcp_remote_adapter.py, a standalone stdio-proxy script) is deliberately a raw os.environ.get('GCLOUD_BIN')... |
+| `GRAVITY_AI_RUNNER_OUTPUT_PATH` | L5146 | yes | Where the runner writes the per-step Claude + Gemini verdicts. Lives under output/ which is gitignored. |
+| `KELLY_SAMPLE_START_DATE` | L702 | yes | Production Kelly (StrategyEngine aggregate path and the advisory/live-queue path) estimates p and b only from model trades ENTERED on or after this date (YYYY-MM-DD, UTC). Default: the 2026-11-17 s... |
+| `LLM_COMMENTARY_CACHE_PATH` | L4947 | yes | JSON cache for LLM commentary results. Day-bucketed; safe to delete manually. Lives under output/ which is gitignored. |
+| `LOCAL_DATA_ROOT` | L2520 | yes | Machine-global root for ALL locally-generated model/data artifacts (trained models, SQLite DBs, caches, logs) -- lives OUTSIDE every git worktree/checkout on purpose. This repo runs many worktrees ... |
+| `MODEL_TRADE_STRATEGIES` | L690 | yes | ALLOWLIST of strategy ids whose closed trades count as model outcomes (execution/model_trade_policy.py): only these are bridged from the paper ledger into the transactions_store 'trades' ledger, an... |
+| `OUTPUT_DIR` | L2537 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
+| `PROMPT_CACHE_DIR` | L5298 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
+| `RULE_ARM_MAX_ACCOUNT_FRACTION` | L428 | **no** | Backstop ceiling on all rule-arm sleeves' combined gross position value as a fraction of paper account equity (each sleeve is already limited to its own equity, so with five run sleeves of RULE_ARM... |
 | `RULE_ARM_SLEEVES_ENABLED` | L388 | **no** | Paper-trade every arm of each active entry-rule study (S3, execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account, strategy_id 'rulearm/<study>/<arm>', arm A included as the like... |
 | `RULE_ARM_SLEEVE_CASH` | L402 | **no** | Notional each rule-arm sleeve starts with. Sleeve equity is this plus its own realized and unrealized P&L, net of open entry fees, and caps the sleeve's gross (each sleeve is its own budget). An en... |
 | `RULE_ARM_SLEEVE_WEIGHT_SCALE` | L414 | **no** | Common factor on every rule-arm sleeve's sizing weight. main_pipeline's real entry days put 70-82% of equity to work at once, so at 1x a sleeve fills on its first day and stops expressing its arm's... |
-| `SYNC_WATCHLIST_FILES` | L2560 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
-| `WATCH_RULES_FILE` | L4830 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
+| `SYNC_WATCHLIST_FILES` | L2563 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
+| `WATCH_RULES_FILE` | L4833 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
 
 ## 4. `SECRET_KEYS` sanity check
 
@@ -147,17 +147,17 @@ deliberately never GUI-writable, cross-referenced against **actual** current
 
 | Field | Marker site(s) | In `ALLOWED_KEYS` now | In `SECRET_KEYS` | Claim holds |
 |---|---|---|---|---|
-| `FMP_API_KEY` | `settings.py:1210` | no | yes | yes |
-| `FOLLOW_API_TOKEN` | `settings.py:777` | no | yes | yes |
-| `JULES_API_KEY` | `settings.py:934` | no | yes | yes |
-| `MCP_HTTP_BEARER_TOKEN` | `settings.py:791` | no | yes | yes |
-| `MCP_OAUTH_PASSWORD` | `settings.py:839` | no | yes | yes |
-| `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:758` | no | yes | yes |
-| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:5260` | no | yes | yes |
-| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:5268` | no | yes | yes |
-| `PROMPT_REGISTRY_TOKEN` | `settings.py:5252` | no | yes | yes |
-| `PROMPT_REGISTRY_URL` | `settings.py:5244` | no | yes | yes |
-| `STATE_API_TOKEN` | `settings.py:750` | no | yes | yes |
+| `FMP_API_KEY` | `settings.py:1213` | no | yes | yes |
+| `FOLLOW_API_TOKEN` | `settings.py:780` | no | yes | yes |
+| `JULES_API_KEY` | `settings.py:937` | no | yes | yes |
+| `MCP_HTTP_BEARER_TOKEN` | `settings.py:794` | no | yes | yes |
+| `MCP_OAUTH_PASSWORD` | `settings.py:842` | no | yes | yes |
+| `ORCHESTRATOR_DAEMON_TOKEN` | `settings.py:761` | no | yes | yes |
+| `PROMPT_REGISTRY_PUBLISH_TOKEN` | `settings.py:5263` | no | yes | yes |
+| `PROMPT_REGISTRY_SIGNING_KEY` | `settings.py:5271` | no | yes | yes |
+| `PROMPT_REGISTRY_TOKEN` | `settings.py:5255` | no | yes | yes |
+| `PROMPT_REGISTRY_URL` | `settings.py:5247` | no | yes | yes |
+| `STATE_API_TOKEN` | `settings.py:753` | no | yes | yes |
 
 ## 6. Live-write endpoint inventory — `api/pilots_api.py`
 
@@ -248,7 +248,7 @@ _S.settings, _dsr_settings, _gravity_settings, _guard_settings, _mt_settings, _o
 | Form | Total reads | Distinct fields reached |
 |---|---|---|
 | (a) `settings.KEY` | 888 | 277 |
-| (b) `getattr(settings, "KEY", default)` | 414 | 228 |
+| (b) `getattr(settings, "KEY", default)` | 412 | 228 |
 | (c) `getattr(settings, <var>)` (dynamic) | 24 sites | n/a — key not statically known |
 | (d) `os.environ` / `os.getenv("KEY")` | 2 | 2 |
 
@@ -431,7 +431,7 @@ These are exactly the keys an attribute-only static analysis would miss entirely
 | `RISK_GATE_VALIDATION_OWNER_ENABLED` | b | 1 | 0 |
 | `ROBINHOOD_LIMIT_BUFFER_BPS` | b | 1 | 0 |
 | `RULE_ARM_MAX_ACCOUNT_FRACTION` | b | 1 | 0 |
-| `RULE_ARM_SLEEVES_ENABLED` | b | 3 | 0 |
+| `RULE_ARM_SLEEVES_ENABLED` | b | 1 | 0 |
 | `RULE_ARM_SLEEVE_CASH` | b | 2 | 0 |
 | `RULE_ARM_SLEEVE_WEIGHT_SCALE` | b | 1 | 0 |
 | `RULE_STUDIES_ENABLED` | b | 2 | 0 |

@@ -5288,7 +5288,7 @@ class RuleArmSleeveStep(PipelineStep):
     exits first (the live signal exits and ATR stop), then entries from this
     cycle's main_pipeline BUY candidates under each arm's rules. Arm A runs
     too, as the like-for-like control; sizing-only arms (S3's D and E) get no
-    sleeve. It runs after ``ModuleSleeveStep``, last before the snapshot, so
+    sleeve; with ``RULE_ARM_SLEEVES_ENABLED`` off it runs exits only. It runs after ``ModuleSleeveStep``, last before the snapshot, so
     the other sleeves never wait behind its order pacer and get the account's
     cash first. The runner re-reads the real clock before ordering (the
     broker clock only fixes the session date and the candidates' freshness).
@@ -5304,8 +5304,9 @@ class RuleArmSleeveStep(PipelineStep):
     name = "rule_arm_sleeves"
 
     async def run(self, ctx: RunContext) -> None:
-        if not getattr(settings, "RULE_ARM_SLEEVES_ENABLED", True):
-            return
+        # No RULE_ARM_SLEEVES_ENABLED gate here: with it off the runner still
+        # runs the exits for held rulearm/ positions (and opens nothing), so
+        # turning the sleeves off never strands a real paper position.
         if not should_persist(ctx) or ctx.force_account:
             telemetry.info("Rule-arm sleeves skipped: synthetic, abandoned or dry-run cycle.")
             return
@@ -5347,6 +5348,7 @@ class RuleArmSleeveStep(PipelineStep):
             ctx.context_extras["rule_arm_sleeves"] = summary
         except asyncio.TimeoutError:
             stop.set()
+            ctx.context_extras["rule_arm_sleeves"] = {"ran": False, "reason": "timed_out"}
             telemetry.error(f"Rule-arm sleeves timed out after {timeout:g}s; nothing more is ordered this cycle.")
         except asyncio.CancelledError:
             stop.set()

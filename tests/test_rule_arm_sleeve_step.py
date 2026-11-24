@@ -83,12 +83,19 @@ def test_passes_candidates_rows_clock_and_gate(runner):
     assert ctx.context_extras["rule_arm_sleeves"] == {"ran": True, "reason": None}
 
 
-@pytest.mark.parametrize("why", ["disabled", "synthetic", "force_account"])
+def test_sleeves_off_still_calls_the_runner_for_exits(runner, monkeypatch):
+    """The runner runs exits only with the flag off; the step must not skip it,
+    or held sleeve positions lose their stop."""
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", False)
+    ctx = _with_rows()
+    asyncio.run(ps.RuleArmSleeveStep().run(ctx))
+    assert runner["entry_candidates"] == {"cycle_id": "c1", "candidates": []}
+
+
+@pytest.mark.parametrize("why", ["synthetic", "force_account"])
 def test_gated_cycles_never_call_the_runner(runner, monkeypatch, why):
     kw = {}
-    if why == "disabled":
-        monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", False)
-    elif why == "synthetic":
+    if why == "synthetic":
         monkeypatch.setattr(ps, "should_persist", lambda c: False)
     else:
         kw["force_account"] = True
@@ -117,5 +124,7 @@ def test_timeout_stops_further_orders(monkeypatch):
     monkeypatch.setattr(ps, "should_persist", lambda c: True)
     monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", True)
     monkeypatch.setattr(settings, "PIPELINE_STEP_TIMEOUT_SECONDS", 0.05)
-    asyncio.run(ps.RuleArmSleeveStep().run(_with_rows()))
+    ctx = _with_rows()
+    asyncio.run(ps.RuleArmSleeveStep().run(ctx))
     assert seen["may_persist"]() is False  # the stop event is set on timeout
+    assert ctx.context_extras["rule_arm_sleeves"] == {"ran": False, "reason": "timed_out"}

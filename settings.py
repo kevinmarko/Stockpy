@@ -412,14 +412,17 @@ class Settings(BaseSettings):
         ),
     )
     RULE_ARM_SLEEVE_WEIGHT_SCALE: float = Field(
-        default=0.5,
+        default=0.25,
         gt=0.0,
         le=1.0,
         description=(
             "Common factor on every rule-arm sleeve's sizing weight. main_pipeline's "
             "real entry days put 70-82% of equity to work at once, so at 1x a sleeve "
-            "fills on its first day and stops expressing its arm's rule; the same "
-            "factor applies to every arm, so the comparison between arms is unchanged."
+            "fills on its first day and stops expressing its arm's rule; at 0.25 an "
+            "entry day uses about 18-21% of the sleeve, so it holds about five entry "
+            "days before cash binds (the sleeve read stops vetoing an arm that hits "
+            "capacity on more than 10% of its entries). The same factor applies to "
+            "every arm, so the comparison between arms is unchanged."
         ),
     )
     RULE_ARM_MAX_ACCOUNT_FRACTION: float = Field(

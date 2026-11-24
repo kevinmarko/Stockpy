@@ -174,21 +174,28 @@ def test_sleeve_holdings_keep_a_row_with_the_shadow_off(monkeypatch):
     assert "HELD" in build.symbols and "HELD" in build.rule_study_observe_only
 
 
-def test_sleeve_names_have_their_own_cap_and_do_not_crowd_out_legs(monkeypatch):
+def test_sleeve_names_are_uncapped_and_do_not_crowd_out_legs(monkeypatch):
+    """A held real position always gets its row (wave 2: the cap stranded the
+    oldest sleeve names, the ones nearest their stop)."""
     from data.paper_account_store import PaperAccountStore
 
     monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 1)
     _open(["LEG1"], study_id="s3_entry_rules")
+    held = {("rulearm/s3_entry_rules/C", f"H{i}"): datetime(2026, 11, 20 + i % 5, 15) for i in range(6)}
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy", lambda self, ids: held)
+    build = ai.build_universe_detailed(None)
+    assert {f"H{i}" for i in range(6)} | {"LEG1"} <= set(build.symbols)
+
+
+@pytest.mark.parametrize("sleeves_on,cap", [(False, 25), (True, 0)])
+def test_sleeve_names_keep_a_row_with_the_sleeves_off_or_a_zero_cap(monkeypatch, sleeves_on, cap):
+    """With the sleeves off the runner still exits held positions, so they keep
+    their rows; the legs' cap never applies to them."""
+    from data.paper_account_store import PaperAccountStore
+
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", sleeves_on)
+    monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", cap)
     monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
                         lambda self, ids: {("rulearm/s3_entry_rules/C", "HELD"): datetime(2026, 11, 20, 15)})
     build = ai.build_universe_detailed(None)
-    assert {"HELD", "LEG1"} <= set(build.symbols)
-
-
-def test_sleeves_off_adds_no_sleeve_names(monkeypatch):
-    from data.paper_account_store import PaperAccountStore
-
-    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", False)
-    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
-                        lambda self, ids: {("rulearm/s3_entry_rules/C", "HELD"): datetime(2026, 11, 20, 15)})
-    assert "HELD" not in ai.build_universe_detailed(None).symbols
+    assert "HELD" in build.symbols and "HELD" in build.rule_study_observe_only
