@@ -127,3 +127,47 @@ def test_conftest_baseline_keeps_it_off():
 
     assert conftest._FEATURES_OFF_BASELINE_FOR_TESTS["RULE_STUDIES_ENABLED"] is False
     assert conftest._FEATURES_OFF_BASELINE_FOR_TESTS["RULE_STUDY_MAX_UNIVERSE_SYMBOLS"] == 0
+
+
+# -- rule-arm paper sleeves (Stage 2): their held names keep a row ------------------
+
+def test_rule_arm_sleeve_holdings_join_the_universe_observe_only(monkeypatch):
+    from data.paper_account_store import PaperAccountStore
+
+    def fake_entry_ts(self, ids):
+        assert "rulearm/s3_entry_rules/B" in ids and "rulearm/s3_entry_rules/A" in ids
+        return {("rulearm/s3_entry_rules/B", "SLVB"): datetime(2026, 11, 25, 15),
+                ("rulearm/s3_entry_rules/A", "SLVA"): None,
+                ("main_pipeline", "IGNORED"): datetime(2026, 11, 25, 15)}
+
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy", fake_entry_ts)
+    build = ai.build_universe_detailed(None)
+    assert {"SLVB", "SLVA"} <= set(build.symbols)
+    assert {"SLVB", "SLVA"} <= set(build.rule_study_observe_only)
+    assert "IGNORED" not in build.symbols
+
+
+def test_sleeve_holdings_come_before_shadow_legs_under_the_cap(monkeypatch):
+    from data.paper_account_store import PaperAccountStore
+
+    monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 1)
+    _open(["LEG1"], study_id="s3_entry_rules")
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
+                        lambda self, ids: {("rulearm/s3_entry_rules/C", "HELD"): datetime(2026, 11, 20, 15)})
+    build = ai.build_universe_detailed(None)
+    assert "HELD" in build.symbols and "LEG1" not in build.symbols
+
+
+def test_sleeve_read_failure_keeps_the_shadow_legs(monkeypatch, caplog):
+    from data.paper_account_store import PaperAccountStore
+
+    _open(["LEG1"], study_id="s3_entry_rules")
+
+    def boom(self, ids):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy", boom)
+    with caplog.at_level(logging.WARNING):
+        build = ai.build_universe_detailed(None)
+    assert "LEG1" in build.symbols
+    assert any("rule-arm sleeve" in r.getMessage() for r in caplog.records)

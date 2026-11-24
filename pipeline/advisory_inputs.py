@@ -277,10 +277,12 @@ def _open_pipeline_paper_symbols() -> set:
 def _rule_study_leg_symbols(universe: Iterable[str]) -> Tuple[set, set]:
     """``(legs, added)`` for universe source 7 (rule-study shadow legs).
 
-    Reads the symbols with an open leg of each ACTIVE study
-    (``execution/rule_studies.py::active_studies``, the same set
-    ``run_rule_shadow`` evaluates; a closed or removed study's legs pin
-    nothing), newest source entry first within each study. The cap
+    Reads, for each ACTIVE study (``execution/rule_studies.py::active_studies``,
+    the same set ``run_rule_shadow`` evaluates; a closed or removed study pins
+    nothing), the symbols its rule-arm PAPER SLEEVES hold
+    (``rulearm/<study>/<arm>``, ``execution/rule_arm_sleeves.py``; real
+    positions, so they come first, newest entry first) and then the symbols
+    with an open shadow leg, newest source entry first. The cap
     ``settings.RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` applies PER STUDY: each
     active study adds up to that many of its own leg symbols that no other
     source already put in ``universe`` (the cap counts AFTER that
@@ -304,13 +306,19 @@ def _rule_study_leg_symbols(universe: Iterable[str]) -> Tuple[set, set]:
         from data.rule_shadow_store import RuleShadowStore
         from execution.rule_studies import active_studies
 
-        study_ids = [s.study_id for s in active_studies()]
+        studies = list(active_studies())
+        study_ids = [s.study_id for s in studies]
         if not study_ids:
             return set(), set()
         by_study = RuleShadowStore(readonly=True).open_leg_symbols_by_study(study_ids)
-        ordered_by_study = {
-            sid: [str(s).upper() for s in (by_study.get(sid) or [])] for sid in study_ids
-        }
+        sleeves_by_study = _rule_arm_sleeve_symbols(studies)
+        ordered_by_study = {}
+        for sid in study_ids:
+            merged: list = []
+            for sym in list(sleeves_by_study.get(sid) or []) + [str(s).upper() for s in (by_study.get(sid) or [])]:
+                if sym not in merged:
+                    merged.append(sym)
+            ordered_by_study[sid] = merged
     except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
         logger.warning("Universe: could not read open rule-study shadow legs: %s", exc)
         return set(), set()
@@ -336,6 +344,43 @@ def _rule_study_leg_symbols(universe: Iterable[str]) -> Tuple[set, set]:
             ", ".join(unkept),
         )
     return {s for s in every_leg if s in present} | added, added
+
+
+def _rule_arm_sleeve_symbols(studies: Iterable[Any]) -> Dict[str, List[str]]:
+    """``{study_id: symbols its rule-arm paper sleeves hold, newest entry
+    first}``, one database-only read (no mark-to-market, no quote fetch).
+    Every list is empty when the read fails (logged): the sleeve then keeps a
+    row only if another source has the name, and its runner holds on a
+    missing row rather than selling (CONSTRAINT #6)."""
+    out: Dict[str, List[str]] = {}
+    ids: Dict[str, str] = {}
+    try:
+        from execution.rule_arm_ids import rule_arm_id
+
+        for st in studies:
+            out[st.study_id] = []
+            for arm in getattr(st, "arms", {}) or {}:
+                ids[rule_arm_id(st.study_id, arm)] = st.study_id
+        if not ids:
+            return out
+        from data.paper_account_store import PaperAccountStore
+
+        entry_ts = PaperAccountStore(readonly=True).open_position_entry_ts_by_strategy(list(ids))
+    except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
+        logger.warning("Universe: could not read open rule-arm sleeve positions: %s", exc)
+        return {sid: [] for sid in out}
+    latest: Dict[str, Dict[str, float]] = {}
+    for (strategy_id, sym), ts in (entry_ts or {}).items():
+        sid = ids.get(str(strategy_id))
+        if sid is None:
+            continue
+        key = float(ts.timestamp()) if hasattr(ts, "timestamp") else float("-inf")
+        sym_u = str(sym).upper()
+        latest.setdefault(sid, {})
+        latest[sid][sym_u] = max(latest[sid].get(sym_u, float("-inf")), key)
+    for sid, syms in latest.items():
+        out[sid] = [s for s, _ in sorted(syms.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return out
 
 
 def _agentic_held_symbols() -> set:
