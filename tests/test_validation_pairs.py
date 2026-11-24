@@ -4,6 +4,7 @@ import pytest
 from execution.cost_model import TieredCostModel
 import validation.harness as harness_module
 from validation.harness import StrategyValidationHarness
+import signals.pairs_trading as pairs_trading_module
 from signals.pairs_trading import generate_pairs_signals
 
 def test_validation_harness_runs_on_pairs_strategy(tmp_path, monkeypatch):
@@ -21,6 +22,29 @@ def test_validation_harness_runs_on_pairs_strategy(tmp_path, monkeypatch):
         lambda _d: (["Y", "X"], {"n_current": 2, "n_at_date": 2,
                                   "n_delisted_in_period": 0, "estimated_bias_pct": 0.5}),
     )
+
+    # The benchmark curve is not asserted below. Without this stub run() tries a
+    # live yfinance SPY fetch (as tests/test_validation_stand_in_values_2026_11.py
+    # already stubs): ~0.7 s here even with no network, unbounded variance with it.
+    monkeypatch.setattr(harness_module, "_spy_return_series", lambda oos_index, s, e: None)
+
+    # ~80% of this test's time is the rolling ADF inside generate_pairs_signals
+    # (one adfuller per bar), and pairs_strategy_fn below calls it once per entry
+    # threshold on the SAME window although the threshold never reaches the ADF:
+    # the spread (hence the ADF series) is identical for both. Memoize the pure
+    # function on the spread's exact bytes so each distinct window is computed
+    # once; every window still goes through the real rolling_adf_pvalue, and the
+    # report's numbers are bit-identical with and without the memo.
+    real_rolling_adf = pairs_trading_module.rolling_adf_pvalue
+    adf_memo = {}
+
+    def memoized_rolling_adf(spread_series, window=60):
+        key = (window, spread_series.index.asi8.tobytes(), spread_series.to_numpy(dtype=float).tobytes())
+        if key not in adf_memo:
+            adf_memo[key] = real_rolling_adf(spread_series, window)
+        return adf_memo[key].copy()
+
+    monkeypatch.setattr(pairs_trading_module, "rolling_adf_pvalue", memoized_rolling_adf)
 
     np.random.seed(42)
     n = 300
