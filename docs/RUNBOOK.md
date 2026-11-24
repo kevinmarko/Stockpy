@@ -1344,6 +1344,28 @@ snapshot).
 (`status: stale`, preflight WARN), then every multiplier is 1.0 (`unavailable`), which is the same
 as static weights. Fix the cause (validation DB: §3.11) and the next cycle recomputes.
 
+### 3.21 Rule-study auto-adoption (paper only): see, roll back, turn off
+
+When a rule study's single frozen read says ADOPT (S2 `docs/experiments/s2_atr_stop.md`, S3
+`docs/experiments/s3_entry_rules.md`), the daily rule-evidence timer (18:15 ET weekdays) changes
+that arm's one paper setting in the runtime-flags store and sends a push alert. Only six
+`PAPER_PIPELINE_*` keys can ever change; nothing real-money, Robinhood or queue-related.
+
+```bash
+python scripts/rule_study_promotion.py --status          # every decision, with before/after
+python scripts/rule_study_promotion.py --dry-run         # what it would do now, writes nothing
+python scripts/rule_study_promotion.py --rollback <id>   # undo one applied change
+```
+
+- **Rollback** restores the store's previous override (or removes the override if there was none)
+  and is refused when the value was changed by someone else since; then fix it by hand in
+  Settings. The daemon picks the change up on its next wake. Rolling back does not re-arm the study.
+- **Turn it off:** set `RULE_STUDY_AUTO_ADOPT_ENABLED=false` (it then only reports).
+- **`deferred: would_pause:<study>`** means applying it now would pause another study still
+  collecting (S2 waits for S3). **`waiting_sleeve_read`** means S3's paper-sleeve read is not frozen
+  yet. **`refused: live_changed`** means the setting no longer equals the control arm's value, so the
+  study's result no longer applies: decide by hand.
+
 ---
 
 ## 4. Contacts

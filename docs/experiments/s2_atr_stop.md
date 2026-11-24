@@ -211,4 +211,40 @@ of this one.
 - **Survivorship.** None in the entries: they are live decisions. Delisted
   names would become row_lost, and the report shows them.
 
+## Adoption (Stage 3)
+
+When the frozen read recommends an arm, the paper pipeline adopts it
+automatically (plan `.claude/rule_study_promotion_implementation_plan.md`):
+`PAPER_PIPELINE_ATR_STOP_MULTIPLE` is set to that arm's multiple (2.0 or 3.5).
+
+- **What runs.** `scripts/rule_study_promotion.py`, on the daily
+  rule-evidence timer right after the report (`execution/rule_study_promotion.py`).
+  It reads only the frozen read; a pending or progress report never acts.
+- **Which change.** Only the read's `recommended_arm`, and only when its
+  verdict is ADOPT. No fallback to another arm: one change per study read. The
+  change is derived from the registry (the arm's one difference from the
+  control) and written as that arm's registered value.
+- **Where it is written.** The runtime-flags store, through
+  `runtime_flags_writer.write_override` (validated, atomic, audited); the daemon
+  picks it up on its next wake. Only six paper-only keys can ever be written
+  (`PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY`, `..._MAX_POSITIONS_PER_SECTOR`,
+  `..._MAX_RUNUP_20D`, `..._ATR_STOP_MULTIPLE`, `..._REGIME_MIN_SIZE_MULTIPLIER`,
+  `PAPER_PIPELINE_SKIP_REGIME_GATES`); never `PAPER_TRADING`, `ADVISORY_ONLY`, a
+  Robinhood, queue-mode, notional-cap or credential key.
+- **When it refuses or waits.** The live value no longer equals the control
+  arm's (`live_changed`), the key is pinned by a shell export (`env_pinned`), or
+  applying it would pause another study whose read is not frozen yet
+  (`deferred`, retried daily).
+- **Audit, alert, rollback.** Each decision is a row in `rule_study_promotions`
+  with the value before and after and the frozen file's SHA-256; an applied or
+  refused change sends a push alert. `python scripts/rule_study_promotion.py
+  --status` lists them; `--rollback <id>` restores the previous value (refused
+  if someone changed it since). `RULE_STUDY_AUTO_ADOPT_ENABLED=false` makes it
+  report only.
+- **It changes no verdict.** Adoption reads the decision rule above; it adds no
+  test and no peek. After an adoption the study pauses (live ≠ arm A); a new
+  study, pre-registered in its own document, starts from the adopted value.
+- **S2 waits for S3.** Every S3 arm shares the live 2.5×ATR stop, so an S2
+  adoption would pause S3 mid-study. It is deferred until S3's read is frozen.
+
 Shown in the webapp: Strategy Report Card → Rule testing (read-only).

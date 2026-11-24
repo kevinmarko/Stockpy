@@ -20,7 +20,7 @@
        When a study's frozen read says ADOPT (and its frozen paper-sleeve read
        does not contradict it), applies the winning arm's one paper-only
        PAPER_PIPELINE_* setting through the runtime-flags store, with an audit
-       row, a push alert and a one-step rollback (--rollback <id>). It can never
+       row, a push alert and a one-step rollback (its rollback option, see docs/RUNBOOK.md 3.21). It can never
        write a real-money, Robinhood, queue-mode or credential key; with
        RULE_STUDY_AUTO_ADOPT_ENABLED off it only reports.
 
