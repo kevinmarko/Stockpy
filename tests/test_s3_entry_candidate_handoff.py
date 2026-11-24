@@ -238,21 +238,104 @@ def test_macro_kill_switch_on_the_dto_is_a_veto_for_every_row():
     assert main_orchestrator._regime_veto_verdict({"Action Signal": "BUY"}, dto_off) is None
 
 
-# ── S3 pauses while the priority queue reorders candidates ──────────────────
+# ── Loop order, start-of-cycle holdings, kill switch ────────────────────────
 
-def test_entry_study_pauses_with_the_priority_queue_on():
+def test_candidates_follow_the_loop_order_not_first_sighting():
+    from data.entry_decision_store import EntryDecisionRecorder
+
+    rec = EntryDecisionRecorder("c", datetime(2026, 11, 25, 15, tzinfo=timezone.utc))
+    # The priority queue records the submitted name (AAA) at drain time,
+    # after the rule-skipped one (BBB), although the loop processed AAA first.
+    rec.record(symbol="BBB", outcome="skipped", reason="sector_cap")
+    rec.record(symbol="AAA", outcome="taken", reason="submitted")
+    out: dict = {}
+    main_orchestrator._publish_entry_candidates(
+        rec, out, loop_order=["AAA", "BBB"], open_at_start=["HELD"], kill_switch_active=False,
+    )
+    assert [c["symbol"] for c in out["candidates"]] == ["AAA", "BBB"]
+    assert out["open_at_start"] == [{"symbol": "HELD", "entry_ts": None}]
+    assert out["kill_switch_active"] is False
+
+
+def test_unknown_holdings_and_kill_switch_are_published_as_unknown():
+    from data.entry_decision_store import EntryDecisionRecorder
+
+    rec = EntryDecisionRecorder("c", datetime(2026, 11, 25, 15, tzinfo=timezone.utc))
+    rec.record(symbol="AAA", outcome="taken", reason="submitted")
+    out: dict = {}
+    main_orchestrator._publish_entry_candidates(rec, out, kill_switch_active=None)
+    assert "open_at_start" not in out          # unknown, never an empty list
+    assert out["kill_switch_active"] is None
+
+
+def test_published_dict_carries_holdings_and_kill_switch_from_the_loop(monkeypatch):
+    _flags(monkeypatch)
+    _log_on(monkeypatch)
+    _stack(monkeypatch)
+    out: dict = {}
+    asyncio.run(main_orchestrator._execute_broker_orders(
+        pd.DataFrame([_row("AAA", "BUY", 0.05, 20.0, "Tech")]), dry_run=False,
+        may_persist=lambda: True, cycle_id="cyc-s3", entry_candidates_out=out,
+    ))
+    assert out["kill_switch_active"] is False
+    assert isinstance(out["open_at_start"], list)
+
+
+def test_vix_only_kill_switch_with_the_macro_gate_off_is_not_a_veto(monkeypatch):
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", False)
+    dto = SimpleNamespace(hmm_risk_on_probability=0.9, hmm_risk_off_block_threshold=0.8,
+                          killSwitch=True, data_unavailable=False, market_regime="NEUTRAL")
+    assert main_orchestrator._regime_veto_verdict({"Action Signal": "BUY"}, dto) is None
+    recession = SimpleNamespace(**{**dto.__dict__, "market_regime": "RECESSION"})
+    assert main_orchestrator._regime_veto_verdict({"Action Signal": "BUY"}, recession) == "macro_kill_switch"
+    monkeypatch.setattr(settings, "MACRO_REGIME_GATE_ENABLED", True)
+    assert main_orchestrator._regime_veto_verdict({"Action Signal": "BUY"}, dto) == "macro_kill_switch"
+
+
+def test_entry_study_does_not_pause_under_the_priority_queue():
+    """The candidates are published in loop order, so the queue no longer pauses S3."""
     from execution import rule_studies as rs
 
     s3 = rs.get_study("s3_entry_rules")
     live = dict(
-        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=3,
-        PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2, PAPER_PIPELINE_MAX_RUNUP_20D=0.10,
+        PAPER_PIPELINE_ATR_STOP_MULTIPLE=2.5, PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY=0,
+        PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR=2, PAPER_PIPELINE_MAX_RUNUP_20D=0.0,
         HMM_BEAR_MIN_SIZE_MULTIPLIER=0.25, PAPER_PIPELINE_SKIP_REGIME_GATES=True,
         HMM_REGIME_GATE_MODE="size_down",
     )
-    assert rs.pause_reason(s3, SimpleNamespace(**live, EXECUTION_PRIORITY_QUEUE_ENABLED=False)) is None
-    why = rs.pause_reason(s3, SimpleNamespace(**live, EXECUTION_PRIORITY_QUEUE_ENABLED=True))
-    assert why is not None and "EXECUTION_PRIORITY_QUEUE_ENABLED" in why
-    # The exit study does not depend on candidate order.
-    assert rs.pause_reason(rs.get_study("s2_atr_stop"),
-                           SimpleNamespace(**live, EXECUTION_PRIORITY_QUEUE_ENABLED=True)) is None
+    assert rs.pause_reason(s3, SimpleNamespace(**live, EXECUTION_PRIORITY_QUEUE_ENABLED=True)) is None
+
+
+def test_registered_arm_a_matches_the_deployed_control():
+    """Arm A is the live control as deployed on 2026-11-24 (daily and run-up caps off)."""
+    from execution import rule_studies as rs
+
+    a = rs.get_study("s3_entry_rules").entry_profiles["A"]
+    assert (a.max_new_entries_per_day, a.max_positions_per_sector, a.max_runup_20d,
+            a.regime_size_floor, a.regime_veto) == (None, 2, None, 0.25, False)
+
+
+# ── RuleShadowStep reads the hand-off ───────────────────────────────────────
+
+def test_rule_shadow_step_passes_the_candidates_to_the_runner(monkeypatch):
+    import execution.rule_shadow as rsh
+
+    seen: dict = {}
+
+    def fake_run(**kw):
+        seen.update(kw)
+        return {"ran": True}
+
+    monkeypatch.setattr(rsh, "run_rule_shadow", lambda *, entry_candidates=None, **kw: fake_run(
+        entry_candidates=entry_candidates, **kw))
+    monkeypatch.setattr(settings, "RULE_STUDIES_ENABLED", True)
+    cands = {"cycle_id": "c1", "decided_at": datetime(2026, 11, 25, 15, tzinfo=timezone.utc),
+             "candidates": [{"symbol": "AAA", "outcome": "taken"}]}
+    ctx = _ctx(dashboard_df=pd.DataFrame({"Symbol": ["AAA"], "Action Signal": ["BUY"], "Price": [20.0]}))
+    ctx.context_extras[ps._ENTRY_CANDIDATES_KEY] = cands
+    ctx.context_extras[ps._BROKER_MARKET_CLOCK_KEY] = {
+        "at": datetime(2026, 11, 25, 15, tzinfo=timezone.utc), "open": True}
+    monkeypatch.setattr(ps, "should_persist", lambda c: True)
+    asyncio.run(ps.RuleShadowStep().run(ctx))
+    assert seen.get("entry_candidates") is cands
+    assert ctx.context_extras.get("rule_shadow") == {"ran": True}

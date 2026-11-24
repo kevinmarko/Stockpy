@@ -67,7 +67,7 @@ from dataclasses import dataclass
 import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 # ---------------------------------------------------------------------------
 # python-dotenv import (loader is INVOKED inside main(), NOT at module top)
@@ -1184,9 +1184,15 @@ def _regime_veto_verdict(row: Optional[Dict[str, Any]], macro_dto: Any) -> Optio
         if row is not None and str(row.get("Action_Signal_Advisory", "") or "").strip():
             return "macro_kill_switch"
         if macro_dto is not None and getattr(macro_dto, "killSwitch", None) is True:
-            # The macro kill switch was on this cycle: every new long was
-            # held by it (whether or not this row was rewritten to HOLD).
-            return "macro_kill_switch"
+            # The macro kill switch was on this cycle. It vetoes a BUY only
+            # when it would force a HOLD (strategy_engine._kill_switch_forces_hold:
+            # MACRO_REGIME_GATE_ENABLED on, missing macro data, or a RECESSION /
+            # CREDIT EVENT regime); a VIX/Sahm-only reading with the gate off
+            # is let through live, so it is not a veto here either.
+            from strategy_engine import _kill_switch_forces_hold
+
+            if _kill_switch_forces_hold(macro_dto):
+                return "macro_kill_switch"
         p = _hmm_risk_on_or_none(macro_dto)
         if macro_dto is None or p is None:
             return "unavailable"
@@ -1201,17 +1207,61 @@ def _regime_veto_verdict(row: Optional[Dict[str, Any]], macro_dto: Any) -> Optio
         return "unavailable"
 
 
-def _publish_entry_candidates(recorder: Optional[Any], out: Optional[Dict[str, Any]]) -> None:
+def _kill_switch_active_now() -> Optional[bool]:
+    """The global kill switch's state (the same factory OrderManager uses),
+    or None when it cannot be read. Measurement only. Never raises."""
+    try:
+        import execution.order_manager as _om
+
+        return bool(_om.GlobalKillSwitch().is_active())
+    except Exception:  # noqa: BLE001 -- unknown, the arms fail closed on None
+        return None
+
+
+def _publish_entry_candidates(
+    recorder: Optional[Any],
+    out: Optional[Dict[str, Any]],
+    *,
+    loop_order: Optional[List[str]] = None,
+    open_at_start: Optional[List[str]] = None,
+    kill_switch_active: Optional[bool] = None,
+) -> None:
     """Copy the cycle's BUY-candidate decisions into ``out`` (in memory, for
-    RuleShadowStep's entry-rule arms): ``{"cycle_id", "decided_at",
-    "candidates": [EntryDecision fields, in the loop's processing order]}``.
-    No-op when either is None. Never raises."""
+    RuleShadowStep's entry-rule arms, S3)::
+
+        {"cycle_id", "decided_at",
+         "candidates": [EntryDecision fields, in the live loop's processing order],
+         "kill_switch_active": bool | None,      # None = unknown
+         "open_at_start": [{"symbol", "entry_ts": None}] | absent (unknown)}
+
+    ``loop_order`` is the symbols in the order the loop processed them. The
+    recorder's own order is first-sighting, which differs from it when the
+    execution priority queue records submitted names at drain time, so the
+    candidates are re-sorted by it (unlisted names keep their order, last).
+    ``open_at_start`` is the main_pipeline symbols held at the START of the
+    cycle, before its sells (entry times are resolved off the order path by
+    the shadow step). No-op when ``recorder`` or ``out`` is None. Never raises."""
     if recorder is None or out is None:
         return
     try:
+        decisions = recorder.decisions()
+        if loop_order:
+            rank = {}
+            for i, sym in enumerate(loop_order):
+                rank.setdefault(str(sym).upper(), i)
+            big = len(rank)
+            decisions = [d for _, d in sorted(
+                enumerate(decisions),
+                key=lambda t: (rank.get(str(t[1].symbol).upper(), big), t[0]),
+            )]
         out["cycle_id"] = recorder.cycle_id
         out["decided_at"] = recorder.decided_at
-        out["candidates"] = [dataclasses.asdict(d) for d in recorder.decisions()]
+        out["candidates"] = [dataclasses.asdict(d) for d in decisions]
+        out["kill_switch_active"] = kill_switch_active
+        if open_at_start is not None:
+            out["open_at_start"] = [
+                {"symbol": str(sym).upper(), "entry_ts": None} for sym in open_at_start
+            ]
     except Exception as exc:  # noqa: BLE001 -- measurement never blocks trading
         telemetry.debug("Entry candidates not published: %s", exc)
         out.clear()
@@ -1413,6 +1463,10 @@ async def _execute_broker_orders(
     # Logs every BUY candidate not logged yet under a given reason; set once
     # the per-cycle state it reads exists (used by the kill switch and a crash).
     rec_rest: Optional[Any] = None
+    # For the S3 entry arms (published in ``finally``): the loop's processing
+    # order and the main_pipeline symbols held at the start of the cycle.
+    loop_order: Optional[List[str]] = None
+    open_at_start: Optional[List[str]] = None
     try:
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
@@ -1483,6 +1537,7 @@ async def _execute_broker_orders(
         # from opening its own. The risk gate still sees every position.
         own_pos = [p for p in open_pos if p.strategy_id == PIPELINE_STRATEGY_ID]
         open_symbols = {p.symbol: p.qty for p in own_pos}
+        open_at_start = [str(sym).upper() for sym in open_symbols]
         try:
             account = await broker.get_account()
         except Exception:
@@ -1985,6 +2040,7 @@ async def _execute_broker_orders(
                 atr_stops = dict()
         stops_sent: set = set()
 
+        loop_order = [str(r.get("Symbol", "")).upper() for r in records]
         for row in records:
             symbol = str(row.get("Symbol", "")).upper()
             signal = str(row.get("Action Signal", "")).upper()
@@ -2352,8 +2408,14 @@ async def _execute_broker_orders(
     finally:
         if not cancelled:
             await _flush_entry_decisions(decision_recorder, may_persist)
-            # In memory only, for RuleShadowStep's entry-rule arms (S3).
-            _publish_entry_candidates(decision_recorder, entry_candidates_out)
+            # In memory only, for RuleShadowStep's entry-rule arms (S3). The
+            # kill switch is read here, after every order went out.
+            if decision_recorder is not None and entry_candidates_out is not None:
+                _publish_entry_candidates(
+                    decision_recorder, entry_candidates_out,
+                    loop_order=loop_order, open_at_start=open_at_start,
+                    kill_switch_active=_kill_switch_active_now(),
+                )
 
 
 def _safe_bool_or_none(value: Any) -> Optional[bool]:
