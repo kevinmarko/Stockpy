@@ -50,18 +50,32 @@ Entries (only while ``pause_reason(study)`` is None)
     ET session and on/after the study start (as in ``rule_shadow``).
     Decisions come from the shadow's planner,
     ``entry_rule_arms.plan_entry_arm_legs``, on each arm's real state, seeded
-    with main_pipeline's book for the CONTROL arm only, so arm A mirrors
-    live; every other arm starts from an empty pre-study set:
+    with main_pipeline's book as the shadow seeds its arms
+    (``rule_shadow._pre_study_open_symbols``), with sleeve A as the control:
+    arm A gets the whole book, so it mirrors live; every other arm gets the
+    part of it the sleeves did not mirror:
 
-    * open symbols = the sleeve's own longs; for arm A also main_pipeline's
-      symbols held at the START of the cycle
-      (``entry_candidates["open_at_start"]``; without it, main_pipeline's
-      open positions entered before the decision) as
-      ``pre_study_open_symbols`` in its sector cap (the planner's union
-      counts a name the sleeve also holds once);
-    * the daily cap counts the sleeve's own BUYs filled this ET session; for
-      arm A also main_pipeline's BUYs filled earlier this session that the
-      sleeve did not take (``exogenous_entries_today``);
+    * open symbols = the sleeve's own longs plus, as
+      ``pre_study_open_symbols`` in its sector cap, main_pipeline's symbols
+      held at the START of the cycle (``entry_candidates["open_at_start"]``;
+      without it, main_pipeline's open positions entered before the
+      decision) -- all of them for arm A; for every other arm only those
+      sleeve A neither holds nor bought this ET session (pre-study holdings,
+      and live entries the sleeves missed). A name A mirrored is never
+      counted again in another arm: that arm holds its own copy or
+      deliberately refused it (e.g. C's run-up cap), and a refused name must
+      not use C's caps. The planner's union counts a name the sleeve also
+      holds once;
+    * the daily cap counts the sleeve's own BUYs filled this ET session plus
+      main_pipeline's BUYs filled earlier this session
+      (``exogenous_entries_today``; the planner drops those the sleeve
+      holds or took): all of them for arm A, for every other arm only those
+      whose symbol sleeve A neither holds nor bought today;
+    * unknown inputs fail closed: main_pipeline's book (or today's BUYs)
+      unreadable -> an arm whose sector (daily) cap is on opens nothing; sleeve
+      A's holdings unknown (a control position with a non-finite qty, or A's
+      BUYs today unreadable) -> every non-control arm with a sector or daily
+      cap opens nothing;
     * sector of a held name: its row, else the sector the sleeve recorded at
       entry, else ``UNKNOWN`` (as the live budget);
     * the sleeve's own stop cooldown (its ``stop_atr`` closes within
@@ -287,8 +301,10 @@ class RuleArmSleeveReport:
 
     ``studies``: ``{study_id: {"paused", "entry_reason", "candidates",
     "decided_at", "cycle_block", "entry_count_unavailable",
-    "sizing_only_arms", "main_open_source"}}`` -- ``entry_reason`` None means
-    the arms evaluated the candidates.
+    "sizing_only_arms", "main_open_source", "control_mirrored"}}`` --
+    ``entry_reason`` None means the arms evaluated the candidates;
+    ``control_mirrored`` is the sorted symbols sleeve A held or bought today
+    at the start of the cycle (None when unknown or not evaluated).
     ``sleeves``: one row per sleeve: ``strategy_id``, ``study``, ``arm``,
     ``experiment_arm``, ``sleeve`` (``run`` / ``not_run_sizing_only`` /
     ``exits_only``), ``entries_allowed``, ``sleeve_equity``, ``realized_pnl``,
@@ -690,6 +706,34 @@ def _main_open_at_start(entry_candidates: Mapping[str, Any], main_open_ts: Optio
     logger.warning("rule-arm sleeves: entry_candidates has no usable open_at_start; main_pipeline's "
                    "book read from the paper store (entered before the decision)")
     return out, "paper_store_fallback"
+
+
+def _control_mirrored(ctrl: Optional["_Sleeve"], ctrl_buys_today: Optional[Sequence[Tuple[str, Any]]]
+                      ) -> Optional[Set[str]]:
+    """The live entries the CONTROL sleeve (A) mirrored, as of the start of the
+    cycle: the symbols it holds long (its positions as read before this
+    cycle's exits) plus those it bought earlier this ET session (a mirrored
+    entry A has since sold is still not exogenous). The non-control arms
+    subtract them from main_pipeline's book: each such arm already counts its
+    own copy of such an entry, or deliberately refused it, so it must not
+    count again in that arm's caps.
+
+    None when the control sleeve's holdings are unknown: no control sleeve,
+    a control position whose qty is not a finite number (it cannot be told
+    whether A holds it), or A's BUYs today unreadable. The caller then opens
+    nothing in a non-control arm that has a sector or daily cap."""
+    if ctrl is None or ctrl_buys_today is None:
+        return None
+    out: Set[str] = set()
+    for p in ctrl.positions:
+        sym = str(getattr(p, "symbol", "") or "").strip().upper()
+        q = _float_or_nan(getattr(p, "qty", None))
+        if not math.isfinite(q):
+            return None
+        if sym and q > 0:
+            out.add(sym)
+    out.update(str(sym).strip().upper() for sym, _ts in ctrl_buys_today if str(sym).strip())
+    return out
 
 
 def _exit_for(pos: Any, row: Mapping[str, Any], multiple: Optional[float],
@@ -1193,7 +1237,7 @@ async def run_rule_arm_sleeves(
                                     "decided_at": None, "cycle_block": None,
                                     "entry_count_unavailable": False,
                                     "sizing_only_arms": sorted(sizing_only_arms(st)),
-                                    "main_open_source": None}
+                                    "main_open_source": None, "control_mirrored": None}
             report.studies[st.study_id] = info
             if blocked is not None:
                 # Entries were not evaluated (off, or the account is unknown):
@@ -1228,9 +1272,13 @@ async def run_rule_arm_sleeves(
                 state["buys_today"].get(PIPELINE_STRATEGY_ID, [])
             exog_today = None if main_buys is None else {
                 sym for sym, ts in main_buys if (_utc(ts) is not None and _utc(ts) < decided)}
+            ctrl_sid = rule_arm_id(st.study_id, st.control_arm)
+            ctrl_buys = None if state["buys_today"] is None else state["buys_today"].get(ctrl_sid, [])
+            mirrored = _control_mirrored(sleeves.get(ctrl_sid), ctrl_buys)
+            info["control_mirrored"] = None if mirrored is None else sorted(mirrored)
             study_inputs[st.study_id] = {"study": st, "decided": decided, "cands": cands,
                                          "main_open": main_open, "exog_today": exog_today,
-                                         "info": info}
+                                         "mirrored": mirrored, "info": info}
 
         try:
             for sid in order:
@@ -1249,13 +1297,24 @@ async def run_rule_arm_sleeves(
                 cooled = None if state["cooldown"] is None else state["cooldown"].get(sid, set())
                 daily_on = bool(prof is not None and prof.max_new_entries_per_day)
                 sector_on = bool(prof is not None and prof.max_positions_per_sector)
-                # Only the control arm (A) is seeded with main_pipeline's book (its
-                # open names in the sector cap, its earlier BUYs today in the daily
-                # cap), so A mirrors live; every other arm starts from an empty
-                # pre-study set and counts its own sleeve only.
+                # The control arm (A) is seeded with main_pipeline's whole book
+                # (its open names in the sector cap, its earlier BUYs today in the
+                # daily cap), so A mirrors live. Every other arm gets the part of
+                # that book the sleeves did not mirror (as the shadow's
+                # _pre_study_open_symbols, with sleeve A as the control): live
+                # names A neither holds nor bought today -- pre-study holdings
+                # and entries the sleeves missed -- which count in every arm's
+                # caps as they do in live's. A name A mirrored is never counted
+                # again: the arm holds its own copy or refused it.
                 is_ctrl = sl.arm == st.control_arm
-                pre_open = inp["main_open"] if is_ctrl else ()
-                exog = inp["exog_today"] if is_ctrl else ()
+                mirrored = inp["mirrored"]
+                if is_ctrl:
+                    pre_open, exog = inp["main_open"], inp["exog_today"]
+                else:
+                    pre_open = (None if inp["main_open"] is None or mirrored is None
+                                else set(inp["main_open"]) - mirrored)
+                    exog = (None if inp["exog_today"] is None or mirrored is None
+                            else set(inp["exog_today"]) - mirrored)
                 # Unknown inputs an arm's rules need -> that arm opens nothing.
                 state_ok = (cooled is not None
                             and not (daily_on and (own_buys is None or exog is None))

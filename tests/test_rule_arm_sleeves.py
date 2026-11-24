@@ -8,6 +8,10 @@ file-backed paper ledger.
   clock or by the real wall clock) place nothing;
 * golden: the A sleeve buys exactly live's taken set, with an empty and with
   a non-empty main_pipeline book; live's earlier entries count in the daily cap;
+* the non-control arms' seed: main_pipeline's book minus what sleeve A
+  mirrored counts in their sector and daily caps (the 2026-11-24 live case),
+  a name A mirrored never does (review wave 2's case), A's plans do not
+  depend on it, and unknown A holdings fail closed;
 * each run arm's one difference (B sector cap off, C run-up cap, F regime
   veto, G daily cap); D and E (sizing only) get no sleeve;
 * cap slots are spent only on accepted orders;
@@ -462,11 +466,13 @@ def test_arm_a_mirrors_live_with_a_non_empty_main_book(paper_env):
     assert held[sid("B")] == {"AAA", "EEE"}
 
 
-def test_lives_earlier_entries_today_count_in_arm_as_daily_cap_only(paper_env, monkeypatch, wall):
-    """Only the control arm is seeded with main_pipeline's book: live's two
-    earlier BUYs today count in A's daily cap, never in G's (3 a day: G takes
-    all three candidates). A has no daily cap in S3, so a variant of the study
-    whose A has a cap of 3 shows the planner really counts them for A."""
+def test_lives_earlier_entries_today_count_in_every_capped_arms_daily_cap(paper_env, monkeypatch, wall):
+    """Live bought two names earlier this session that sleeve A did not take
+    (the sleeves missed that cycle): no arm's own legs stand for them, so they
+    count toward every arm's daily cap, as they do toward live's (the shadow's
+    ``exogenous_entries_today``). G (3 a day) has one slot left. A has no
+    daily cap in S3, so a variant of the study whose A has a cap of 3 shows
+    the planner really counts them for A too."""
     capped = dataclasses.replace(S3, entry_profiles={
         **S3.entry_profiles, "A": dataclasses.replace(S3.entry_profiles["A"], max_new_entries_per_day=3)})
     brokers = {"s3": _FakeBroker(PRICES), "capped": _FakeBroker(PRICES)}
@@ -481,30 +487,199 @@ def test_lives_earlier_entries_today_count_in_arm_as_daily_cap_only(paper_env, m
     report = _run(brokers["s3"], now=NOW + timedelta(minutes=10), payload=payload)
     held = {k: set(v) for k, v in _held(brokers["s3"]).items()}
     assert held[sid("A")] == {"EEE", "FFF", "GGG"}
-    assert held[sid("G")] == {"EEE", "FFF", "GGG"}  # live's entries are not G's
-    assert "daily_entry_cap" not in _sleeve(report, "G")["skips"]
+    assert held[sid("B")] == {"EEE", "FFF", "GGG"}  # no daily cap
+    assert held[sid("G")] == {"EEE"}  # 3 - live's 2 unmirrored entries today
+    assert _sleeve(report, "G")["skips"]["daily_entry_cap"] == 2
+    assert report.studies[STUDY]["control_mirrored"] == []
     # The live control matching the capped A keeps that study unpaused.
     monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 3, raising=False)
     assert pause_reason(capped) is None
     report = _run(brokers["capped"], now=NOW + timedelta(minutes=10), payload=payload, studies=[capped])
     held = {k: set(v) for k, v in _held(brokers["capped"]).items()}
     assert held[sid("A")] == {"EEE"} and _sleeve(report, "A")["skips"]["daily_entry_cap"] == 2
-    assert held[sid("G")] == {"EEE", "FFF", "GGG"}
+    assert held[sid("G")] == {"EEE"}
 
 
-def test_only_arm_a_counts_mains_book_in_the_sector_cap(paper_env):
-    """Regression: main_pipeline holds two Energy names, C (run-up cap only)
-    holds none. Live (and A) skip the low run-up Energy name EEE at the sector
-    cap; C, starting from an empty pre-study set, must buy it."""
-    broker = _FakeBroker(dict(PRICES, OXY=30.0))
-    cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
-    rows = _rows(dict(PRICES, OXY=30.0), OXY=_row("OXY", 30.0, sector="Energy"))
-    report = _run(broker, rows=rows, payload=_payload(cands, open_at_start=("HHH", "OXY")))
+def test_a_live_entry_today_that_sleeve_a_mirrored_does_not_use_gs_daily_cap(paper_env, monkeypatch, wall):
+    """Live bought XXX and YYY earlier this session; sleeve A mirrored XXX (it
+    bought it too) but not YYY. G holds no XXX (its own decision), so only YYY
+    is exogenous for G: two of G's three slots are left."""
+    broker = _FakeBroker(PRICES)
+    for i, sym in enumerate(("XXX", "YYY")):
+        broker.store.apply_fill(client_order_id=f"live-{i}", symbol=sym, side="buy", qty=1.0,
+                                fill_price=PRICES[sym], strategy_id="main_pipeline")
+    broker.store.apply_fill(client_order_id="a-0", symbol="XXX", side="buy", qty=1.0,
+                            fill_price=PRICES["XXX"], strategy_id=sid("A"))
+    _at(monkeypatch, wall, NOW + timedelta(minutes=10))
+    cands = [_cand("EEE", sector="Energy", price=10.0), _cand("FFF", sector="Financials", price=40.0),
+             _cand("GGG", sector="Utilities", price=80.0)]
+    payload = _payload(cands, decided=NOW + timedelta(minutes=8), open_at_start=("XXX", "YYY"))
+    report = _run(broker, now=NOW + timedelta(minutes=10), payload=payload)
     held = {k: set(v) for k, v in _held(broker).items()}
-    assert "EEE" not in held.get(sid("A"), set())
+    assert report.studies[STUDY]["control_mirrored"] == ["XXX"]
+    assert held[sid("G")] == {"EEE", "FFF"}
+    assert _sleeve(report, "G")["skips"]["daily_entry_cap"] == 1
+
+
+# The 2026-11-24 live cycle (sectors assigned by the test): main_pipeline
+# held pre-study names filling the Financial Services and Energy sectors
+# (cap 2), sleeve A held nothing, and live skipped CBOE, RNR and CVX at
+# sector_cap.
+BOOK_SECTORS = {"FS1": "Financial Services", "FS2": "Financial Services",
+                "PBF": "Energy", "EN2": "Energy", "WMT": "Consumer Defensive"}
+FULL_SECTOR = {"CBOE": "Financial Services", "RNR": "Financial Services", "CVX": "Energy"}
+FULL_PRICES = dict(PRICES, FS1=30.0, FS2=30.0, PBF=30.0, EN2=30.0, WMT=30.0,
+                   CBOE=50.0, RNR=40.0, CVX=20.0)
+
+
+def _full_sector_rows():
+    rows = _rows(FULL_PRICES)
+    for sym, sec in {**BOOK_SECTORS, **FULL_SECTOR}.items():
+        rows[sym] = _row(sym, FULL_PRICES[sym], sector=sec)
+    return rows
+
+
+def _full_sector_payload():
+    cands = [_skip(s, "sector_cap", sector=sec, price=FULL_PRICES[s]) for s, sec in FULL_SECTOR.items()]
+    return _payload(cands, open_at_start=tuple(BOOK_SECTORS))
+
+
+def test_lives_pre_study_book_fills_every_capped_arms_sector(paper_env):
+    """Regression (2026-11-24 live): main_pipeline's pre-study names that
+    sleeve A does not hold count toward every arm's sector cap, as they do
+    toward live's (the shadow's ``pre_study_open_symbols``). C, F and G keep
+    the sector cap of 2, so they skip CBOE, RNR and CVX like live and A; only
+    B (sector cap off) buys them."""
+    broker = _FakeBroker(FULL_PRICES)
+    report = _run(broker, rows=_full_sector_rows(), payload=_full_sector_payload())
+    assert report.ran, report.reason
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert held.get(sid("B")) == set(FULL_SECTOR)
+    for arm in ("A", "C", "F", "G"):
+        assert sid(arm) not in held, arm
+        assert _sleeve(report, arm)["skips"] == {"sector_cap": 3}, arm
+    assert report.studies[STUDY]["control_mirrored"] == []
+
+
+def test_a_live_entry_sleeve_a_mirrored_does_not_use_cs_sector_cap(paper_env, monkeypatch, wall):
+    """Review wave 2's case: live took the Energy name XXX after the start
+    and sleeve A mirrored it; C refused it (its run-up cap). Live also holds
+    the pre-study Energy name HHH, so live and A skip the Energy candidate
+    EEE at the sector cap (XXX + HHH). XXX is not C's position, so it must
+    not use C's sector cap: C counts only HHH and buys EEE."""
+    _at(monkeypatch, wall, NOW - timedelta(days=1))  # Tue 11-24, the study start
+    broker = _FakeBroker(PRICES)
+    for i, sym in enumerate(("XXX", "HHH")):
+        broker.store.apply_fill(client_order_id=f"live-{i}", symbol=sym, side="buy", qty=1.0,
+                                fill_price=PRICES[sym], strategy_id="main_pipeline")
+    broker.store.apply_fill(client_order_id="a-0", symbol="XXX", side="buy", qty=1.0,
+                            fill_price=PRICES["XXX"], strategy_id=sid("A"))
+    _at(monkeypatch, wall, NOW)
+    rows = _rows(XXX=_row("XXX", PRICES["XXX"], sector="Energy"))
+    cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
+    report = _run(broker, rows=rows, payload=_payload(cands, open_at_start=("XXX", "HHH")))
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert report.studies[STUDY]["control_mirrored"] == ["XXX"]
+    assert held[sid("A")] == {"XXX"}
     assert _sleeve(report, "A")["skips"] == {"sector_cap": 1}
     assert held[sid("C")] == {"EEE"}
     assert "sector_cap" not in _sleeve(report, "C")["skips"]
+    # F and G hold no copy of XXX either: the same reading.
+    assert held[sid("F")] == {"EEE"} and held[sid("G")] == {"EEE"}
+
+
+def _arm_a_view(report, broker):
+    a = _sleeve(report, "A")
+    return (set(_held(broker).get(sid("A"), {})), a["skips"],
+            [(o["symbol"], o["side"], o["qty"], o["status"]) for o in a["orders"]])
+
+
+@pytest.mark.parametrize("scenario", ["recorded", "full_sector", "daily"])
+def test_arm_a_does_not_depend_on_the_non_control_seed(paper_env, monkeypatch, wall, scenario):
+    """Arm A's plans are identical whatever sleeve A's mirrored set is taken
+    to be (the real one, empty, everything, or unknown): A is seeded with
+    main_pipeline's whole book exactly as before; only the other arms read
+    the mirrored set."""
+    def _setup(m):
+        if scenario == "recorded":
+            return _FakeBroker(PRICES), dict(payload=_payload(RECORDED, open_at_start=("XXX", "YYY")))
+        if scenario == "full_sector":
+            return _FakeBroker(FULL_PRICES), dict(rows=_full_sector_rows(), payload=_full_sector_payload())
+        # Live bought XXX and YYY earlier this session; A's daily cap is on.
+        b = _FakeBroker(PRICES)
+        for i, sym in enumerate(("XXX", "YYY")):
+            b.store.apply_fill(client_order_id=f"live-{i}", symbol=sym, side="buy", qty=1.0,
+                               fill_price=PRICES[sym], strategy_id="main_pipeline")
+        _at(m, wall, NOW + timedelta(minutes=10))
+        m.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 3, raising=False)
+        capped = dataclasses.replace(S3, entry_profiles={
+            **S3.entry_profiles,
+            "A": dataclasses.replace(S3.entry_profiles["A"], max_new_entries_per_day=3)})
+        cands = [_cand("EEE", sector="Energy", price=10.0), _skip("AAA", "sector_cap", price=50.0),
+                 _skip("FFF", "daily_entry_cap", sector="Financials", price=40.0)]
+        return b, dict(payload=_payload(cands, decided=NOW + timedelta(minutes=8),
+                                        open_at_start=("XXX", "YYY")),
+                       now=NOW + timedelta(minutes=10), studies=[capped])
+
+    views = []
+    for fake in (ras._control_mirrored, lambda c, b: set(),
+                 lambda c, b: {"XXX", "YYY", "FS1", "PBF"}, lambda c, b: None):
+        wall.at = NOW
+        with monkeypatch.context() as m:
+            m.setattr(ras, "_control_mirrored", fake)
+            broker, kw = _setup(m)
+            report = _run(broker, **kw)
+            assert report.ran, report.reason
+            views.append(_arm_a_view(report, broker))
+    held, skips, _orders = views[0]
+    assert held or skips  # the scenario exercises A
+    assert all(v == views[0] for v in views[1:]), views
+    # Golden: live's book (two Tech names) fills A's Tech slots; in "daily"
+    # live's two earlier BUYs leave A's cap of 3 one slot.
+    expected = {"recorded": {"EEE", "FFF", "GGG"}, "full_sector": set(), "daily": {"EEE"}}[scenario]
+    assert held == expected
+
+
+def test_unknown_sleeve_a_holdings_fail_closed_for_capped_arms(paper_env):
+    """Sleeve A's holdings cannot be read (a control position whose qty is
+    not a number): it cannot be told which live names A mirrored, so every
+    non-control arm with a sector or daily cap opens nothing
+    (``arm_state_unavailable``); B (no caps) still trades."""
+    import math
+
+    broker = _FakeBroker(PRICES)
+    broker.store.apply_fill(client_order_id="a-0", symbol="XXX", side="buy", qty=1.0,
+                            fill_price=PRICES["XXX"], strategy_id=sid("A"))
+    real_open = broker.get_open_positions
+
+    async def _open_with_nan_qty():
+        out = []
+        for p in await real_open():
+            if p.strategy_id == sid("A"):
+                p = dataclasses.replace(p, qty=math.nan)  # market value stays measured
+            out.append(p)
+        return out
+
+    broker.get_open_positions = _open_with_nan_qty
+    report = _run(broker)
+    assert report.ran, report.reason
+    assert report.studies[STUDY]["control_mirrored"] is None
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert held[sid("B")] == LIVE_TAKEN | {"CCC"}
+    for arm in ("C", "F", "G"):
+        assert sid(arm) not in held, arm
+        assert set(_sleeve(report, arm)["skips"]) == {"arm_state_unavailable"}, arm
+
+
+def test_control_mirrored_helper():
+    P = dataclasses.make_dataclass("P", ["symbol", "qty"])
+    ctrl = ras._Sleeve(sid("A"), S3, "A", 2.5)
+    ctrl.positions = [P("xxx", 1.0), P("ZZZ", 0.0), P("SSS", -1.0)]
+    assert ras._control_mirrored(ctrl, [("yyy", NOW)]) == {"XXX", "YYY"}
+    assert ras._control_mirrored(None, []) is None
+    assert ras._control_mirrored(ctrl, None) is None
+    ctrl.positions.append(P("NNN", float("nan")))
+    assert ras._control_mirrored(ctrl, []) is None
 
 
 def test_each_run_arm_changes_one_rule_and_sizing_only_arms_get_no_sleeve(paper_env):
