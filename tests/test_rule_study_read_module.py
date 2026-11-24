@@ -1,0 +1,108 @@
+"""The rule-study / entry-decision report cores moved out of the CLIs.
+
+``execution/rule_study_read.py`` and ``execution/entry_decision_read.py`` hold
+the report code; ``scripts/rule_study_report.py`` and
+``scripts/entry_decision_report.py`` are thin CLIs that re-export every moved
+name. Pinned here: the re-exports, that the read modules never bootstrap, and
+``build_report(compute_results=False)``.
+"""
+from __future__ import annotations
+
+import ast
+import json
+import pathlib
+
+import pytest
+
+from execution import entry_decision_read as edr
+from execution import rule_study_read as rsr
+from scripts import entry_decision_report as edr_cli
+from scripts import rule_study_report as rsr_cli
+from tests.test_rule_study_report import SMALL, TODAY, _cohort, _real
+
+_REPO = pathlib.Path(__file__).resolve().parent.parent
+
+RULE_STUDY_MOVED = (
+    "_DEGENERATE_STD", "_ET", "_MATCH_TOLERANCE_S", "ROW_LOST_WARN_SHARE", "TAIL_PCT",
+    "VERDICT_ADOPT", "VERDICT_KEEP", "VERDICT_SHADOW_INVALID", "VERDICT_UNDERPOWERED",
+    "_et_date", "_finite", "_leg_counts", "_leg_net", "_load_real_closes", "_pct", "_same_exit",
+    "_today_et", "_ts", "arm_pairs", "close_family", "divergent_count", "entry_table",
+    "freeze_or_load_read", "frozen_read_path", "read_pending_reason", "shadow_agreement",
+    "sign_flip_lower_bound", "weeks_elapsed",
+)
+ENTRY_DECISION_MOVED = (
+    "_ET", "COUNT_HORIZON", "LABEL", "NON_VERDICTS", "RULE_COLUMNS", "STUDIES", "_group_counts",
+    "_groups", "_kelly_strata", "_load_sessions", "_past_window", "_public_cmp", "_study_status",
+    "_today_et", "build_report",
+)
+
+
+@pytest.mark.parametrize("name", RULE_STUDY_MOVED)
+def test_rule_study_script_re_exports_the_moved_name(name):
+    assert getattr(rsr_cli, name) is getattr(rsr, name)
+
+
+@pytest.mark.parametrize("name", ENTRY_DECISION_MOVED)
+def test_entry_decision_script_re_exports_the_moved_name(name):
+    assert getattr(edr_cli, name) is getattr(edr, name)
+
+
+def test_every_public_rule_study_read_name_is_re_exported():
+    tree = ast.parse((_REPO / "execution" / "rule_study_read.py").read_text())
+    defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    defined |= {t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets
+                if isinstance(t, ast.Name)}
+    assert defined - set(RULE_STUDY_MOVED) == {"build_report"}  # wrapped, see below
+    assert callable(rsr_cli.build_report)
+
+
+@pytest.mark.parametrize("path", ["execution/rule_study_read.py", "execution/entry_decision_read.py"])
+def test_read_modules_never_bootstrap_or_import_scripts(path):
+    tree = ast.parse((_REPO / path).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith("scripts"), node.module
+        if isinstance(node, ast.Import):
+            assert not any(a.name.startswith("scripts") for a in node.names)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id != "bootstrap"
+
+
+def test_script_build_report_matches_the_read_module():
+    legs = _cohort(SMALL, 24)
+    a = rsr_cli.build_report(SMALL, legs, _real(legs), TODAY)
+    b = rsr.build_report(SMALL, legs, _real(legs), TODAY)
+    assert json.dumps(a, default=str, sort_keys=True) == json.dumps(b, default=str, sort_keys=True)
+    assert a["results"]["B"]["verdict"] == rsr.VERDICT_ADOPT
+
+
+def test_compute_results_false_past_the_read_point_returns_no_results(monkeypatch):
+    def no_bootstrap(*a, **k):
+        raise AssertionError("bootstrap must not run when compute_results=False")
+
+    monkeypatch.setattr(rsr, "sign_flip_lower_bound", no_bootstrap)
+    monkeypatch.setattr(rsr, "arm_pairs", no_bootstrap)
+    legs = _cohort(SMALL, 24)
+    rep = rsr.build_report(SMALL, legs, _real(legs), TODAY, compute_results=False)
+    assert rep["read_point"] is True and rep["read_point_reason"]
+    assert rep["results"] is None and rep["recommended_arm"] is None
+    assert rep["shadow_agreement"]["rate"] == pytest.approx(1.0)
+    blob = json.dumps(rep, default=str)
+    assert "mean_d" not in blob and "lower_bound" not in blob and "verdict" not in blob
+
+
+def test_compute_results_false_through_the_cli_wrapper_too():
+    legs = _cohort(SMALL, 24)
+    rep = rsr_cli.build_report(SMALL, legs, _real(legs), TODAY, compute_results=False)
+    assert rep["read_point"] is True and rep["results"] is None
+
+
+def test_close_series_copy_matches_the_fill_script():
+    import pandas as pd
+
+    from scripts import fill_entry_decision_outcomes as fill
+
+    bars = pd.DataFrame({"Close": [1.0, "x", 3.0]})
+    pd.testing.assert_series_equal(edr.close_series(bars), fill.close_series(bars))
+    for bad in (None, pd.DataFrame(), pd.DataFrame({"Open": [1.0]})):
+        assert edr.close_series(bad) is None and fill.close_series(bad) is None

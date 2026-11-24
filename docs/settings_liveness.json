@@ -56,28 +56,28 @@
     {
       "expr": "getattr(settings, body.key)",
       "file": "api/pilots_api.py",
-      "line": 3396,
+      "line": 3466,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4642,
+      "line": 4712,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 4747,
+      "line": 4817,
       "resolved_by_factory": null,
       "rules": []
     },
     {
       "expr": "getattr(settings, key, None)",
       "file": "api/pilots_api.py",
-      "line": 5602,
+      "line": 5672,
       "resolved_by_factory": null,
       "rules": []
     },
@@ -173,7 +173,7 @@
       "rules": []
     }
   ],
-  "files_scanned": 427,
+  "files_scanned": 431,
   "generator": "scripts/settings_liveness.py",
   "live_safe": [
     "ADVISORY_MACRO_SCORE_PENALTY",
@@ -577,7 +577,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5172",
+        "site": "api/pilots_api.py:5242",
         "via": []
       },
       {
@@ -626,7 +626,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:4390",
+        "site": "api/pilots_api.py:4460",
         "via": []
       }
     ],
@@ -1477,7 +1477,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5123",
+        "site": "api/pilots_api.py:5193",
         "via": []
       }
     ],
@@ -1488,7 +1488,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5122",
+        "site": "api/pilots_api.py:5192",
         "via": []
       }
     ],
@@ -1534,7 +1534,7 @@
         "rules": [
           "dynamic_name_literal_unattributable"
         ],
-        "site": "api/pilots_api.py:5243",
+        "site": "api/pilots_api.py:5313",
         "via": []
       }
     ],
