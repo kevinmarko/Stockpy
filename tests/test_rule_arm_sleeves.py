@@ -1016,6 +1016,61 @@ def test_no_row_state_is_written_before_any_order(paper_env, monkeypatch, wall):
     assert json.loads(path.read_text())[sid("A")]["EEE"] == ["2026-11-30"]
 
 
+def test_runner_to_report_with_no_capacity_skips_freezes_the_sleeve_read(paper_env, monkeypatch, wall):
+    """End to end: three sessions of the runner on the shared paper DB with no
+    capacity skip at all, then the report's real loaders. The capacity log
+    exists (cycle_ran rows), every read session is covered, and the sleeve
+    read freezes: before this fix the log was never created, so the read
+    stayed "capacity unknown" (pending) forever."""
+    import pandas as pd
+
+    from data.paper_account_store import PaperAccountStore
+    from execution import rule_study_read as rsr
+
+    study = dataclasses.replace(S3, planned_days=3)
+    broker = _FakeBroker(PRICES, store=PaperAccountStore())  # conftest: the isolated shared DB
+    sessions = [NOW, LATER, LATER2]
+    _run(broker, studies=[study])
+    _at(monkeypatch, wall, LATER)
+    _run(broker, now=LATER, studies=[study], rows=_hold_rows(),
+         payload=_payload([_cand("HHH", sector="Energy", price=10.0)], decided=LATER - timedelta(minutes=1)))
+    _at(monkeypatch, wall, LATER2)
+    _run(broker, now=LATER2, studies=[study], rows=_hold_rows(AAA=_row("AAA", 50.0, signal="SELL")),
+         payload=_payload([], decided=LATER2 - timedelta(minutes=1)))
+
+    capacity, cap_err = rsr._load_capacity_skips(paper_env / ras.STATE_DIRNAME / ras.CAPACITY_FILENAME)
+    assert cap_err is None and capacity
+    assert all(r["reason"] == ras.CYCLE_RAN_REASON for r in capacity)  # no capacity skip anywhere
+    rows = rsr._load_closed_trades(rsr.sleeve_strategy_ids(study))
+    legs, legs_err = rsr._load_sleeve_legs(study, rows)
+    assert legs_err is None and legs["A"]
+    assert {lg["market_cap"] for arm in legs for lg in legs[arm]} == {5e10}  # the decision row's cap
+    assert any(lg["status"] == "closed" for lg in legs["A"])  # AAA was sold in session 3
+
+    today = date(2026, 12, 3)
+    days = [s.astimezone(rsr._ET).date() for s in sessions]
+    cal = rsr.session_days(date(2026, 6, 1), date(2027, 1, 15))
+    flat = pd.Series(100.0, index=pd.to_datetime(cal))
+    closes = {s: flat for s in {lg["symbol"] for arm in legs for lg in legs[arm]}}
+    window = [days[0].isoformat(), days[-1].isoformat()]
+    shadow = {"frozen_read_path": "/tmp/s3_read.json", "read_window": window, "today_et": today.isoformat(),
+              "book": {"calendar_window": [window[0], rsr.session_days(days[0], today)[-1].isoformat()]},
+              "results": {a: {"mean_d": 0.001} for a in study.treatment_arms}}
+    block = rsr.build_sleeve_read(study, shadow, today, sleeve_legs=legs,
+                                  observed_sessions={d.isoformat() for d in days}, benchmark=flat,
+                                  leg_closes=closes, capacity=capacity, sleeve_cash=CASH)
+    assert block["pending"] is None, block["pending"]
+    path = paper_env / "s3_sleeve_read.json"
+    frozen = rsr.freeze_or_load_sleeve_read(study, block, path)
+    assert frozen["status"] == rsr.SLEEVE_STATUS_FROZEN and path.exists()
+    for arm in RUN_ARMS:
+        x = frozen["arms"][arm]
+        assert x["capacity_bound"] is False and x["coverage_gaps"] == 0 and x["capacity_skip_share"] == 0.0
+        if arm != "A":
+            reason = x["contradicts_reason"] or ""
+            assert "capacity" not in reason and "coverage" not in reason
+
+
 def test_the_rate_wait_is_bounded_by_the_deadline(paper_env):
     """A pacer that would wait 30 s never holds the cycle past deadline_s:
     the order is deferred (not sent) and the rest are deferred too."""
