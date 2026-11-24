@@ -1188,7 +1188,12 @@ async def _flush_entry_decisions(
     if recorder is None or len(recorder) == 0:
         return
     try:
-        if may_persist is not None and not may_persist():
+        # Fail closed: with no gate callback the caller has not said the cycle
+        # is real, so nothing is written (a new caller cannot leak synthetic rows).
+        if may_persist is None:
+            telemetry.info("Entry-decision log: no may_persist gate passed; nothing written.")
+            return
+        if not may_persist():
             telemetry.info("Entry-decision log: cycle is synthetic or abandoned; nothing written.")
             return
         from data.entry_decision_store import EntryDecisionStore
@@ -1301,7 +1306,9 @@ async def _execute_broker_orders(
     * Entry-decision log (ENTRY_DECISION_LOG_ENABLED, measurement only):
       every BUY candidate, taken or skipped with its reason and each rule's
       verdict, goes to data/entry_decision_store.py, flushed in ``finally``
-      and checked against ``may_persist`` at write time. Dry runs log nothing.
+      and checked against ``may_persist`` at write time (no callback = nothing
+      written, fail closed). Dry runs log nothing; a crash logs the unreached
+      candidates as ``cycle_error``.
     * Kill-switch active → ``KillSwitchActiveError`` is raised inside
       ``submit_order_with_idempotency``; caught here and logged as CRITICAL.
     * ``dry_run=True`` logs intent but never reaches the broker network.
@@ -1321,6 +1328,9 @@ async def _execute_broker_orders(
     # the ``finally`` below, so the kill-switch ``return``s are covered too.
     decision_recorder: Optional[Any] = None
     cancelled = False
+    # Logs every BUY candidate not logged yet under a given reason; set once
+    # the per-cycle state it reads exists (used by the kill switch and a crash).
+    rec_rest: Optional[Any] = None
     try:
         from execution.broker_base import OrderIntent, OrderPriority, OrderSide, OrderType
         from execution.kill_switch import KillSwitchActiveError
@@ -1662,10 +1672,11 @@ async def _execute_broker_orders(
             fields.update(kw)
             _record_entry_decision(decision_recorder, sym, outcome, reason, row, **fields)
 
-        def _rec_rest_kill_switch() -> None:
-            """On a kill-switch abort, log every BUY candidate not logged yet
-            as ``kill_switch`` (the abort withheld it, whatever a later rule
-            would have said). Never raises."""
+        def _rec_rest(reason: str) -> None:
+            """On an abort (``kill_switch``, or ``cycle_error`` when the loop
+            crashed), log every BUY candidate not logged yet under ``reason``:
+            the abort withheld it, whatever a later rule would have said.
+            Never raises."""
             if decision_recorder is None:
                 return
             try:
@@ -1676,9 +1687,14 @@ async def _execute_broker_orders(
                         and "BUY" in str(_r.get("Action Signal", "")).upper()
                     ):
                         _src, _w = buy_sizing.get(_s, (None, None))
-                        _rec(_s, "skipped", "kill_switch", _r, sizing_source=_src, effective_weight=_w)
+                        _rec(_s, "skipped", reason, _r, sizing_source=_src, effective_weight=_w)
             except Exception as _exc:  # noqa: BLE001 -- logging only
-                telemetry.debug("Entry-decision kill-switch rows failed: %s", _exc)
+                telemetry.debug("Entry-decision %s rows failed: %s", reason, _exc)
+
+        def _rec_rest_kill_switch() -> None:
+            _rec_rest("kill_switch")
+
+        rec_rest = _rec_rest
         # Paper-only: a BUY the macro kill switch held is a BUY candidate here
         # while the regime gates are skipped (never with macro data
         # unavailable or no macro DTO). The row keeps the advisory action as
@@ -2234,6 +2250,10 @@ async def _execute_broker_orders(
         telemetry.error(
             "_execute_broker_orders crashed (non-fatal): %s", exc, exc_info=True
         )
+        # The candidates the crash kept the loop from reaching are logged as
+        # ``cycle_error``, so the cycle's rows are complete, not silently short.
+        if rec_rest is not None:
+            rec_rest("cycle_error")
     finally:
         if not cancelled:
             await _flush_entry_decisions(decision_recorder, may_persist)

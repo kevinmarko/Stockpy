@@ -66,7 +66,9 @@ all fixed before any data was logged:
 
 - **Attrition.** The fill job tops up bars for names that left the universe.
   The S1 read also requires a `no_bars` share of at most 10% per group.
-- **Window alignment.** Horizons count SPY sessions and need exact-date
+- **Window alignment.** Horizons count NYSE sessions (SPY's bars only as a
+  fallback; review fix 2026-11-24, so one missing SPY bar neither shifts a
+  horizon nor ends a row) and need exact-date
   closes. Before, horizons were counted in the symbol's own rows, so a gap
   silently stretched the window.
 - **Peeking.** `--all-reasons` and the replay no longer show S1's

@@ -36,7 +36,7 @@ from tests.test_paper_entry_rules import (
 )
 
 
-def _go(df, *, dry_run=False, may_persist=None):
+def _go(df, *, dry_run=False, may_persist=lambda: True):
     asyncio.run(main_orchestrator._execute_broker_orders(
         df, dry_run=dry_run, may_persist=may_persist, cycle_id="cyc-test",
     ))
@@ -157,6 +157,15 @@ def test_may_persist_false_writes_nothing_and_orders_unchanged(monkeypatch):
     broker, _ = _stack(monkeypatch)
     _go(df, may_persist=lambda: False)
     assert len(_orders(broker)) == 1
+    assert _rows().empty
+
+
+def test_no_may_persist_gate_writes_nothing_fail_closed(monkeypatch):
+    _flags(monkeypatch)
+    _log(monkeypatch)
+    broker, _ = _stack(monkeypatch)
+    _go(pd.DataFrame([_row("AAA", "BUY", 0.05, 20.0, "Tech")]), may_persist=None)
+    assert len(broker.submitted) == 1  # orders unchanged
     assert _rows().empty
 
 
@@ -351,6 +360,24 @@ def test_buy_error_before_submit_gets_an_error_row(monkeypatch):
     b = _one(rows, "BBB")
     assert (b["outcome"], b["reason"]) == ("skipped", "order_error")
     assert "sizing blew up" in str(b["detail"])
+
+
+def test_crash_mid_loop_logs_unreached_candidates_as_cycle_error(monkeypatch):
+    _flags(monkeypatch)
+    _log(monkeypatch)
+    _stack(monkeypatch)
+    bad = _row("BBB", "BUY", 0.02, 5.0, "Health")
+    bad["Kelly Target"] = "not-a-number"  # float() raises outside the per-order try
+    _go(pd.DataFrame([
+        _row("AAA", "BUY", 0.05, 20.0, "Tech"),
+        bad,
+        _row("CCC", "BUY", 0.03, 8.0, "Energy"),
+    ]))
+    rows = _rows()
+    assert sorted(rows["symbol"]) == ["AAA", "BBB", "CCC"]  # none silently missing
+    for sym in ("BBB", "CCC"):
+        r = _one(rows, sym)
+        assert (r["outcome"], r["reason"]) == ("skipped", "cycle_error")
 
 
 def test_cancelled_cycle_writes_no_partial_rows(monkeypatch):

@@ -62,7 +62,9 @@ from execution.entry_decision_stats import (  # noqa: E402
 )
 
 RULE_COLUMNS = ("rule_runup", "rule_earnings", "rule_cooldown", "rule_caps")
-NON_VERDICTS = {"off", "error"}
+# "not_evaluated" marks a candidate the order loop never reached (kill switch, crash):
+# no rule judged it, so it belongs in neither the treated nor the control group.
+NON_VERDICTS = {"off", "error", "not_evaluated"}
 STUDIES = REGISTERED_STUDIES
 COUNT_HORIZON = 10  # resolved/unresolved counts are reported at the registered primary horizon
 LABEL = "DESCRIPTIVE ONLY: not a causal estimate; forward returns ignore stops and exits."

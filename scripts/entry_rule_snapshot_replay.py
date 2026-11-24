@@ -70,7 +70,8 @@ def roc20_before(closes: Optional[pd.Series], decision_date: Any) -> Optional[fl
 
 
 def load_buy_rows(history_dir: str) -> pd.DataFrame:
-    """First BUY row per (ET trading day, symbol) across snapshot files."""
+    """First BUY row per (ET trading day, symbol) across snapshot files. Any
+    action containing BUY counts (STRONG BUY too), as in live paper entries."""
     rows: List[Dict[str, Any]] = []
     for path in sorted(glob.glob(os.path.join(history_dir, "state_snapshot_*.json"))):
         try:
@@ -83,7 +84,7 @@ def load_buy_rows(history_dir: str) -> pd.DataFrame:
         except Exception:  # noqa: BLE001 - skip unreadable snapshots
             continue
         for sig in snap.get("signals") or []:
-            if isinstance(sig, dict) and str(sig.get("action", "")).upper() == "BUY" and sig.get("symbol"):
+            if isinstance(sig, dict) and "BUY" in str(sig.get("action", "")).upper() and sig.get("symbol"):
                 rows.append({"trading_date": day, "symbol": str(sig["symbol"]).upper(), "outcome": "taken",
                              "kelly_target": sig.get("kelly_target"), "price": sig.get("price"),
                              "sector": sig.get("sector"), "snap_ts": str(ts)})
