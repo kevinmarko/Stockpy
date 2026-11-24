@@ -24,6 +24,13 @@ Exits (first, every cycle, also while the study is paused or
     For each held position of ANY rule-arm sleeve, on its symbol's row in
     ``rows_by_symbol`` (the caller lets an exit-signal row win):
 
+    0. a registered voided entry
+       (:data:`execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES`: study, arm,
+       symbol and the ET session of the position's ``entry_ts``) sells the
+       whole position whatever its P&L, close reason
+       :data:`execution.rule_arm_voids.VOIDED_CLOSE_REASON`
+       (``voided_pre_fix_seed``). An unreadable entry time voids nothing that
+       cycle;
     1. an ``Action Signal`` in :data:`execution.rule_shadow.EXIT_SIGNALS` sells
        the whole position, close reason ``signal_<signal>`` (the
        ``execution/trade_context.py`` strings main_pipeline records);
@@ -50,18 +57,40 @@ Entries (only while ``pause_reason(study)`` is None)
     ET session and on/after the study start (as in ``rule_shadow``).
     Decisions come from the shadow's planner,
     ``entry_rule_arms.plan_entry_arm_legs``, on each arm's real state, seeded
-    with main_pipeline's book for the CONTROL arm only, so arm A mirrors
-    live; every other arm starts from an empty pre-study set:
+    with main_pipeline's book as the shadow seeds its arms
+    (``rule_shadow._pre_study_open_symbols``): arm A gets the whole book, so
+    it mirrors live; every other arm gets the part of it the study does not
+    already represent through its control arm. "Represented" (the report's
+    ``control_mirrored``) = sleeve A's longs at the start of the cycle, its
+    BUYs this ET session, and the symbols with a SHADOW control-arm leg open
+    at the start of the cycle (opened before the decision; still open, or
+    closed / row-lost at or after it). The shadow legs are zero-capital and
+    exit on live's anchors, so they cover a live entry A failed to fill
+    (capacity, its own quote, qty rounding, the deadline) or has since sold
+    on its own stop while live holds it:
 
-    * open symbols = the sleeve's own longs; for arm A also main_pipeline's
-      symbols held at the START of the cycle
-      (``entry_candidates["open_at_start"]``; without it, main_pipeline's
-      open positions entered before the decision) as
-      ``pre_study_open_symbols`` in its sector cap (the planner's union
-      counts a name the sleeve also holds once);
-    * the daily cap counts the sleeve's own BUYs filled this ET session; for
-      arm A also main_pipeline's BUYs filled earlier this session that the
-      sleeve did not take (``exogenous_entries_today``);
+    * open symbols = the sleeve's own longs plus, as
+      ``pre_study_open_symbols`` in its sector cap, main_pipeline's symbols
+      held at the START of the cycle (``entry_candidates["open_at_start"]``;
+      without it, main_pipeline's open positions entered before the
+      decision) -- all of them for arm A; for every other arm all but the
+      represented names main_pipeline entered on/after the study start. A
+      name entered before the start, or with an unresolvable entry time, is
+      always counted (classified by entry time as the shadow does). A
+      represented name is never counted again in another arm: that arm holds
+      its own copy or deliberately refused it (e.g. C's run-up cap), and a
+      refused name must not use C's caps. The planner's union counts a name
+      the sleeve also holds once;
+    * the daily cap counts the sleeve's own BUYs filled this ET session plus
+      main_pipeline's BUYs filled earlier this session
+      (``exogenous_entries_today``; the planner drops those the sleeve
+      holds or took): all of them for arm A, for every other arm only those
+      not represented;
+    * unknown inputs fail closed: main_pipeline's book (or today's BUYs)
+      unreadable -> an arm whose sector (daily) cap is on opens nothing; the
+      represented set unknown (a control position with a non-finite qty, A's
+      BUYs today or the shadow ledger unreadable) -> every non-control arm
+      with a sector or daily cap opens nothing;
     * sector of a held name: its row, else the sector the sleeve recorded at
       entry, else ``UNKNOWN`` (as the live budget);
     * the sleeve's own stop cooldown (its ``stop_atr`` closes within
@@ -287,8 +316,11 @@ class RuleArmSleeveReport:
 
     ``studies``: ``{study_id: {"paused", "entry_reason", "candidates",
     "decided_at", "cycle_block", "entry_count_unavailable",
-    "sizing_only_arms", "main_open_source"}}`` -- ``entry_reason`` None means
-    the arms evaluated the candidates.
+    "sizing_only_arms", "main_open_source", "control_mirrored"}}`` --
+    ``entry_reason`` None means the arms evaluated the candidates;
+    ``control_mirrored`` is the sorted symbols the control arm represents at
+    the start of the cycle (sleeve A's longs and BUYs today, the shadow's
+    open control legs; None when unknown or not evaluated).
     ``sleeves``: one row per sleeve: ``strategy_id``, ``study``, ``arm``,
     ``experiment_arm``, ``sleeve`` (``run`` / ``not_run_sizing_only`` /
     ``exits_only``), ``entries_allowed``, ``sleeve_equity``, ``realized_pnl``,
@@ -593,7 +625,7 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
     covers (the caller fails closed), never 0."""
     out: Dict[str, Any] = {"stats": None, "buys_today": None, "cooldown": None,
                            "entry_fees": None, "indicators": {}, "main_open_ts": None,
-                           "no_row": {}}
+                           "sleeve_open_ts": None, "no_row": {}}
     from data.paper_account_store import PaperClosedTrade, PaperOrder, PaperPosition, session_scope
     from sqlalchemy import func
     from sqlalchemy.orm import undefer
@@ -656,10 +688,12 @@ def _read_cycle_state(store: Any, sids: Sequence[str], held_sids: Sequence[str],
                            "current row ATR", sid, exc)
             out["indicators"][sid] = {}
     try:
-        raw = store.open_position_entry_ts_by_strategy([PIPELINE_STRATEGY_ID]) or {}
+        raw = store.open_position_entry_ts_by_strategy([PIPELINE_STRATEGY_ID] + list(held_sids)) or {}
         out["main_open_ts"] = {str(sym).upper(): ts for (sid, sym), ts in raw.items()
                                if sid == PIPELINE_STRATEGY_ID}
-    except Exception as exc:  # noqa: BLE001
+        out["sleeve_open_ts"] = {(str(sid), str(sym).upper()): ts for (sid, sym), ts in raw.items()
+                                 if sid != PIPELINE_STRATEGY_ID}
+    except Exception as exc:  # noqa: BLE001 -- voided entries cannot be told: none sold
         logger.warning("rule-arm sleeves: main_pipeline positions unreadable (%s)", exc)
     out["no_row"] = _read_no_row_state(no_row_path)
     return out
@@ -690,6 +724,147 @@ def _main_open_at_start(entry_candidates: Mapping[str, Any], main_open_ts: Optio
     logger.warning("rule-arm sleeves: entry_candidates has no usable open_at_start; main_pipeline's "
                    "book read from the paper store (entered before the decision)")
     return out, "paper_store_fallback"
+
+
+def _control_mirrored(ctrl: Optional["_Sleeve"], ctrl_buys_today: Optional[Sequence[Tuple[str, Any]]],
+                      shadow_control: Optional[Set[str]]) -> Optional[Set[str]]:
+    """The live entries the study already represents through its CONTROL arm,
+    as of the start of the cycle: the symbols sleeve A holds long (its
+    positions as read before this cycle's exits), those it bought earlier
+    this ET session, and those with a leg of the SHADOW's control arm open at
+    the start of the cycle (``shadow_control``, :func:`_shadow_control_open_at`).
+    The shadow's control legs are zero-capital and exit on live's anchors, so
+    they cover a live entry sleeve A failed to fill (capacity, its own quote,
+    qty rounding, the deadline) or has since sold on its own stop while live
+    still holds it. The non-control arms do not count these names again in
+    their caps: each such arm holds its own copy of the entry or refused it.
+
+    None when any part is unknown: no control sleeve, a control position whose
+    qty is not a finite number (it cannot be told whether A holds it), A's
+    BUYs today unreadable, or the shadow ledger unreadable. The caller then
+    opens nothing in a non-control arm that has a sector or daily cap."""
+    if ctrl is None or ctrl_buys_today is None or shadow_control is None:
+        return None
+    out: Set[str] = set()
+    for p in ctrl.positions:
+        sym = str(getattr(p, "symbol", "") or "").strip().upper()
+        q = _float_or_nan(getattr(p, "qty", None))
+        if not math.isfinite(q):
+            return None
+        if sym and q > 0:
+            out.add(sym)
+    out.update(str(sym).strip().upper() for sym, _ts in ctrl_buys_today if str(sym).strip())
+    out.update(str(s).strip().upper() for s in shadow_control if str(s).strip())
+    return out
+
+
+def _shadow_control_open_at(shadow_store: Any, study: Any, decided: datetime) -> Set[str]:
+    """Symbols with a leg of ``study``'s CONTROL arm in the shadow ledger that
+    was open at the start of this cycle (as ``execution.rule_shadow``'s
+    ``_control_open_symbols`` reads the legs open before the cycle): opened
+    before ``decided``, and still open, or closed / row-lost at or after
+    ``decided`` (by this cycle's shadow step, which runs first). Read only;
+    raises when the ledger cannot be read (the caller fails closed)."""
+    from data.rule_shadow_store import STATUS_OPEN
+
+    df = shadow_store.read_frame(study_id=str(study.study_id), strict=True)
+    if df is None or not len(df):
+        return set()
+    import pandas as pd
+
+    dec = pd.Timestamp(_utc(decided))
+    d = df[df["arm"].astype(str) == str(study.control_arm)]
+    opened_before = d["opened_at"].notna() & (d["opened_at"] < dec)
+    still_open = d["status"].astype(str) == STATUS_OPEN
+    closed_after = d["exit_ts"].notna() & (d["exit_ts"] >= dec)
+    lost_after = d["lost_at"].notna() & (d["lost_at"] >= dec)
+    keep = opened_before & (still_open | closed_after | lost_after)
+    return {str(s).strip().upper() for s in d.loc[keep, "symbol"] if str(s).strip()}
+
+
+def _main_post_start(study: Any, entry_candidates: Mapping[str, Any], main_open: Optional[Set[str]],
+                     main_open_ts: Optional[Mapping[str, Any]], paper_store: Any,
+                     decided: datetime) -> Set[str]:
+    """The names in ``main_open`` that main_pipeline entered on/after
+    ``study.start_date``, by entry time as ``rule_shadow._pre_study_open_symbols``
+    classifies them: the ``open_at_start`` item's ``entry_ts``, else the open
+    position's (entered before the decision), else the entry of the
+    main_pipeline trade closed in this ET session. A name entered before the
+    start, or whose entry time cannot be resolved (the stricter reading), is
+    pre-study: never in the result, so never subtracted from a non-control
+    arm's seed. Read only; never raises (a failed lookup is unresolved)."""
+    from execution.rule_shadow import _closed_entry_ts_this_session, _et_date
+
+    if not main_open:
+        return set()
+    given: Dict[str, Optional[datetime]] = {}
+    raw = entry_candidates.get("open_at_start")
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, Mapping):
+                sym = str(item.get("symbol") or "").strip().upper()
+                if sym and given.get(sym) is None:
+                    given[sym] = _utc(item.get("entry_ts"))
+    session_day = _et_date(decided)
+    out: Set[str] = set()
+    for sym in main_open:
+        ts = given.get(sym)
+        if ts is None:
+            open_ts = _utc((main_open_ts or {}).get(sym))
+            ts = open_ts if open_ts is not None and open_ts < decided else None
+        if ts is None and paper_store is not None:
+            try:
+                ts = _closed_entry_ts_this_session(paper_store, sym, session_day)
+            except Exception as exc:  # noqa: BLE001 -- unresolved: pre-study (stricter)
+                logger.warning("rule-arm sleeves: entry time of %s unresolved (%s)", sym, exc)
+                ts = None
+        if ts is not None and _et_date(ts) >= study.start_date:
+            out.add(sym)
+    return out
+
+
+def _seed_reads(shadow_store: Any, study: Any, entry_candidates: Mapping[str, Any],
+                main_open: Optional[Set[str]], main_open_ts: Optional[Mapping[str, Any]],
+                paper_store: Any, decided: datetime) -> Tuple[Set[str], Set[str]]:
+    """``(shadow control symbols open at cycle start, main_pipeline's
+    post-start names)`` for one study, in one thread hop. ``shadow_store``
+    None opens a read-only ``RuleShadowStore``. Raises when the shadow ledger
+    cannot be read (the caller fails closed)."""
+    if shadow_store is None:
+        from data.rule_shadow_store import RuleShadowStore
+
+        shadow_store = RuleShadowStore(readonly=True)
+    shadow_ctrl = _shadow_control_open_at(shadow_store, study, decided)
+    post_start = _main_post_start(study, entry_candidates, main_open, main_open_ts, paper_store, decided)
+    return shadow_ctrl, post_start
+
+
+def _void_exit_for(sl: "_Sleeve", pos: Any, row: Mapping[str, Any],
+                   entry_ts: Any) -> Optional[Dict[str, Any]]:
+    """The full sell of a registered voided entry
+    (``execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES``), whatever its P&L;
+    None when the position is not voided or its entry time is unknown."""
+    from execution.rule_arm_voids import VOIDED_CLOSE_REASON, is_voided_entry
+    from execution.rule_shadow import _et_date
+    from execution.trade_context import CONTEXT_SCHEMA_VERSION
+
+    ts = _utc(entry_ts)
+    if ts is None:
+        return None
+    sym = str(pos.symbol).upper()
+    session = _et_date(ts)
+    if not is_voided_entry(sl.study_id, sl.arm, sym, session):
+        return None
+    payload = {"exit_trigger": "voided_entry", "entry_session": session.isoformat(),
+               "held_qty": _json_num(_float_or_nan(getattr(pos, "qty", None))),
+               "price_at_decision": _positive_finite(row.get("Price")),
+               "registry": "execution.rule_arm_voids.VOIDED_SLEEVE_ENTRIES"}
+    ctx = {"kind": "exit", "context_schema_version": CONTEXT_SCHEMA_VERSION,
+           "close_reason": VOIDED_CLOSE_REASON,
+           "exit_context_json": json.dumps(payload, allow_nan=False, default=str)}
+    return {"close_reason": VOIDED_CLOSE_REASON,
+            "detail": f"voided entry of ET session {session.isoformat()} (registered, outcome-blind)",
+            "decision_context": ctx}
 
 
 def _exit_for(pos: Any, row: Mapping[str, Any], multiple: Optional[float],
@@ -806,6 +981,7 @@ async def run_rule_arm_sleeves(
     pacer: Any = None,
     macro_dto: Any = None,
     output_dir: Optional[Path] = None,
+    shadow_store: Any = None,
 ) -> RuleArmSleeveReport:
     """Exit, then enter, every rule-arm sleeve for one cycle. Never raises.
 
@@ -819,7 +995,9 @@ async def run_rule_arm_sleeves(
     ``may_persist`` is re-checked before every order and file write.
     ``deadline_s`` is a budget from the start of this call (default
     ``0.8 x PIPELINE_STEP_TIMEOUT_SECONDS``). ``output_dir`` defaults to
-    ``settings.OUTPUT_DIR`` (the two state files under ``rule_arm_sleeves/``)."""
+    ``settings.OUTPUT_DIR`` (the two state files under ``rule_arm_sleeves/``).
+    ``shadow_store`` (the shadow ledger, read only) defaults to a read-only
+    ``RuleShadowStore`` opened when an entry study evaluates candidates."""
     wall0 = _wall_now()
     now = _utc(now) or wall0
     report = RuleArmSleeveReport(False, None, wall0.isoformat())
@@ -931,7 +1109,8 @@ async def run_rule_arm_sleeves(
             logger.warning("rule-arm sleeves: store state unreadable (%s); exits only this cycle "
                            "(stops on the current row ATR)", exc)
             state = {"stats": None, "buys_today": None, "cooldown": None, "entry_fees": None,
-                     "indicators": {}, "main_open_ts": None, "no_row": None}
+                     "indicators": {}, "main_open_ts": None, "sleeve_open_ts": None,
+                     "no_row": None}
         stats, fees = state["stats"], state["entry_fees"]
 
         # Equity and gross per sleeve; all sleeves' combined gross.
@@ -961,12 +1140,18 @@ async def run_rule_arm_sleeves(
         no_row_old = state["no_row"] or {}
         no_row_new: Dict[str, Dict[str, List[str]]] = {}
         sells: Dict[str, List[Dict[str, Any]]] = {}
+        sleeve_open_ts = state.get("sleeve_open_ts")
+        if sleeve_open_ts is None:
+            logger.warning("rule-arm sleeves: sleeve entry times unreadable; no voided entry is "
+                           "sold this cycle")
         for sid in held_sids:
             sl = sleeves[sid]
             inds = state["indicators"].get(sid) or {}
             for p in sl.held_longs():
                 sym = str(p.symbol).upper()
                 row = rows.get(sym)
+                # Unknown (unreadable) entry time -> not voided this cycle.
+                open_ts = (sleeve_open_ts or {}).get((sid, sym))
                 if row is None:
                     sl.held_no_row.append(sym)
                     sl.hold(HOLD_NO_ROW)
@@ -979,7 +1164,10 @@ async def run_rule_arm_sleeves(
                                        sid, sym, len(days))
                     continue
                 try:
-                    ex, why = _exit_for(p, row, sl.multiple, inds.get(sym))
+                    ex = _void_exit_for(sl, p, row, open_ts)
+                    why = "voided"
+                    if ex is None:
+                        ex, why = _exit_for(p, row, sl.multiple, inds.get(sym))
                 except Exception as exc:  # noqa: BLE001 -- unevaluated: hold, never guess
                     logger.warning("rule-arm sleeves %s %s: exit check failed (%s)", sid, sym, exc)
                     sl.hold("exit_check_error")
@@ -1193,7 +1381,7 @@ async def run_rule_arm_sleeves(
                                     "decided_at": None, "cycle_block": None,
                                     "entry_count_unavailable": False,
                                     "sizing_only_arms": sorted(sizing_only_arms(st)),
-                                    "main_open_source": None}
+                                    "main_open_source": None, "control_mirrored": None}
             report.studies[st.study_id] = info
             if blocked is not None:
                 # Entries were not evaluated (off, or the account is unknown):
@@ -1228,8 +1416,21 @@ async def run_rule_arm_sleeves(
                 state["buys_today"].get(PIPELINE_STRATEGY_ID, [])
             exog_today = None if main_buys is None else {
                 sym for sym, ts in main_buys if (_utc(ts) is not None and _utc(ts) < decided)}
+            ctrl_sid = rule_arm_id(st.study_id, st.control_arm)
+            ctrl_buys = None if state["buys_today"] is None else state["buys_today"].get(ctrl_sid, [])
+            try:
+                shadow_ctrl, post_start = await asyncio.to_thread(
+                    _seed_reads, shadow_store, st, entry_candidates, main_open,
+                    state["main_open_ts"], store, decided)
+            except Exception as exc:  # noqa: BLE001 -- unknown: capped non-control arms open nothing
+                logger.warning("rule-arm sleeves %s: shadow control legs unreadable (%s); capped "
+                               "non-control arms open nothing this cycle", st.study_id, exc)
+                shadow_ctrl, post_start = None, set()
+            mirrored = _control_mirrored(sleeves.get(ctrl_sid), ctrl_buys, shadow_ctrl)
+            info["control_mirrored"] = None if mirrored is None else sorted(mirrored)
             study_inputs[st.study_id] = {"study": st, "decided": decided, "cands": cands,
                                          "main_open": main_open, "exog_today": exog_today,
+                                         "mirrored": mirrored, "post_start": post_start,
                                          "info": info}
 
         try:
@@ -1249,13 +1450,30 @@ async def run_rule_arm_sleeves(
                 cooled = None if state["cooldown"] is None else state["cooldown"].get(sid, set())
                 daily_on = bool(prof is not None and prof.max_new_entries_per_day)
                 sector_on = bool(prof is not None and prof.max_positions_per_sector)
-                # Only the control arm (A) is seeded with main_pipeline's book (its
-                # open names in the sector cap, its earlier BUYs today in the daily
-                # cap), so A mirrors live; every other arm starts from an empty
-                # pre-study set and counts its own sleeve only.
+                # The control arm (A) is seeded with main_pipeline's whole book
+                # (its open names in the sector cap, its earlier BUYs today in the
+                # daily cap), so A mirrors live. Every other arm gets the part of
+                # that book the study does not already represent (as the shadow's
+                # _pre_study_open_symbols): every pre-study (or unresolved) name,
+                # plus the post-start names the control arm does not stand for
+                # (`mirrored`: sleeve A's longs and BUYs today, and the shadow's
+                # control legs open at cycle start) -- entries the study missed.
+                # They count in every arm's caps as they do in live's; a
+                # represented name is never counted again: the arm holds its own
+                # copy or refused it.
                 is_ctrl = sl.arm == st.control_arm
-                pre_open = inp["main_open"] if is_ctrl else ()
-                exog = inp["exog_today"] if is_ctrl else ()
+                mirrored = inp["mirrored"]
+                if is_ctrl:
+                    pre_open, exog = inp["main_open"], inp["exog_today"]
+                else:
+                    represented = (None if mirrored is None
+                                   else mirrored & set(inp["post_start"]))
+                    pre_open = (None if inp["main_open"] is None or represented is None
+                                else set(inp["main_open"]) - represented)
+                    # Live's BUYs today are post-start (the candidate gate holds
+                    # the decision on/after the study start).
+                    exog = (None if inp["exog_today"] is None or mirrored is None
+                            else set(inp["exog_today"]) - mirrored)
                 # Unknown inputs an arm's rules need -> that arm opens nothing.
                 state_ok = (cooled is not None
                             and not (daily_on and (own_buys is None or exog is None))

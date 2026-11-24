@@ -8,6 +8,10 @@ file-backed paper ledger.
   clock or by the real wall clock) place nothing;
 * golden: the A sleeve buys exactly live's taken set, with an empty and with
   a non-empty main_pipeline book; live's earlier entries count in the daily cap;
+* the non-control arms' seed: main_pipeline's book minus what sleeve A
+  mirrored counts in their sector and daily caps (the 2026-11-24 live case),
+  a name A mirrored never does (review wave 2's case), A's plans do not
+  depend on it, and unknown A holdings fail closed;
 * each run arm's one difference (B sector cap off, C run-up cap, F regime
   veto, G daily cap); D and E (sizing only) get no sleeve;
 * cap slots are spent only on accepted orders;
@@ -65,8 +69,12 @@ class _FakeBroker:
         from data.paper_account_store import PaperAccountStore
         import tempfile
 
+        from data.rule_shadow_store import RuleShadowStore
+
         self.store = store if store is not None else PaperAccountStore(
             f"sqlite:///{tempfile.mkdtemp(prefix='rule_arm_sleeves_')}/paper.db")
+        # The shadow ledger the runner reads (its control legs): empty unless a test opens legs.
+        self.shadow = RuleShadowStore(f"sqlite:///{tempfile.mkdtemp(prefix='rule_arm_shadow_')}/shadow.db")
         self.quotes = dict(quotes)
         self.fee = fee
         self.submitted: List[Any] = []
@@ -252,6 +260,7 @@ def _payload(cands=RECORDED, *, decided=None, kill=False, open_at_start=()):
 def _run(broker, *, cands=RECORDED, rows=None, now=NOW, payload=None, **kw) -> ras.RuleArmSleeveReport:
     kw.setdefault("pacer", _Pacer())
     kw.setdefault("market_open", lambda _n: True)
+    kw.setdefault("shadow_store", getattr(broker, "shadow", None))
     return asyncio.run(ras.run_rule_arm_sleeves(
         entry_candidates=payload if payload is not None else _payload(cands),
         rows_by_symbol=rows if rows is not None else _rows(), now=now, broker=broker, **kw))
@@ -462,11 +471,13 @@ def test_arm_a_mirrors_live_with_a_non_empty_main_book(paper_env):
     assert held[sid("B")] == {"AAA", "EEE"}
 
 
-def test_lives_earlier_entries_today_count_in_arm_as_daily_cap_only(paper_env, monkeypatch, wall):
-    """Only the control arm is seeded with main_pipeline's book: live's two
-    earlier BUYs today count in A's daily cap, never in G's (3 a day: G takes
-    all three candidates). A has no daily cap in S3, so a variant of the study
-    whose A has a cap of 3 shows the planner really counts them for A."""
+def test_lives_earlier_entries_today_count_in_every_capped_arms_daily_cap(paper_env, monkeypatch, wall):
+    """Live bought two names earlier this session that sleeve A did not take
+    (the sleeves missed that cycle): no arm's own legs stand for them, so they
+    count toward every arm's daily cap, as they do toward live's (the shadow's
+    ``exogenous_entries_today``). G (3 a day) has one slot left. A has no
+    daily cap in S3, so a variant of the study whose A has a cap of 3 shows
+    the planner really counts them for A too."""
     capped = dataclasses.replace(S3, entry_profiles={
         **S3.entry_profiles, "A": dataclasses.replace(S3.entry_profiles["A"], max_new_entries_per_day=3)})
     brokers = {"s3": _FakeBroker(PRICES), "capped": _FakeBroker(PRICES)}
@@ -481,30 +492,409 @@ def test_lives_earlier_entries_today_count_in_arm_as_daily_cap_only(paper_env, m
     report = _run(brokers["s3"], now=NOW + timedelta(minutes=10), payload=payload)
     held = {k: set(v) for k, v in _held(brokers["s3"]).items()}
     assert held[sid("A")] == {"EEE", "FFF", "GGG"}
-    assert held[sid("G")] == {"EEE", "FFF", "GGG"}  # live's entries are not G's
-    assert "daily_entry_cap" not in _sleeve(report, "G")["skips"]
+    assert held[sid("B")] == {"EEE", "FFF", "GGG"}  # no daily cap
+    assert held[sid("G")] == {"EEE"}  # 3 - live's 2 unmirrored entries today
+    assert _sleeve(report, "G")["skips"]["daily_entry_cap"] == 2
+    assert report.studies[STUDY]["control_mirrored"] == []
     # The live control matching the capped A keeps that study unpaused.
     monkeypatch.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 3, raising=False)
     assert pause_reason(capped) is None
     report = _run(brokers["capped"], now=NOW + timedelta(minutes=10), payload=payload, studies=[capped])
     held = {k: set(v) for k, v in _held(brokers["capped"]).items()}
     assert held[sid("A")] == {"EEE"} and _sleeve(report, "A")["skips"]["daily_entry_cap"] == 2
-    assert held[sid("G")] == {"EEE", "FFF", "GGG"}
+    assert held[sid("G")] == {"EEE"}
 
 
-def test_only_arm_a_counts_mains_book_in_the_sector_cap(paper_env):
-    """Regression: main_pipeline holds two Energy names, C (run-up cap only)
-    holds none. Live (and A) skip the low run-up Energy name EEE at the sector
-    cap; C, starting from an empty pre-study set, must buy it."""
-    broker = _FakeBroker(dict(PRICES, OXY=30.0))
-    cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
-    rows = _rows(dict(PRICES, OXY=30.0), OXY=_row("OXY", 30.0, sector="Energy"))
-    report = _run(broker, rows=rows, payload=_payload(cands, open_at_start=("HHH", "OXY")))
+def test_a_live_entry_today_that_sleeve_a_mirrored_does_not_use_gs_daily_cap(paper_env, monkeypatch, wall):
+    """Live bought XXX and YYY earlier this session; sleeve A mirrored XXX (it
+    bought it too) but not YYY. G holds no XXX (its own decision), so only YYY
+    is exogenous for G: two of G's three slots are left."""
+    broker = _FakeBroker(PRICES)
+    for i, sym in enumerate(("XXX", "YYY")):
+        broker.store.apply_fill(client_order_id=f"live-{i}", symbol=sym, side="buy", qty=1.0,
+                                fill_price=PRICES[sym], strategy_id="main_pipeline")
+    broker.store.apply_fill(client_order_id="a-0", symbol="XXX", side="buy", qty=1.0,
+                            fill_price=PRICES["XXX"], strategy_id=sid("A"))
+    _at(monkeypatch, wall, NOW + timedelta(minutes=10))
+    cands = [_cand("EEE", sector="Energy", price=10.0), _cand("FFF", sector="Financials", price=40.0),
+             _cand("GGG", sector="Utilities", price=80.0)]
+    payload = _payload(cands, decided=NOW + timedelta(minutes=8), open_at_start=("XXX", "YYY"))
+    report = _run(broker, now=NOW + timedelta(minutes=10), payload=payload)
     held = {k: set(v) for k, v in _held(broker).items()}
-    assert "EEE" not in held.get(sid("A"), set())
+    assert report.studies[STUDY]["control_mirrored"] == ["XXX"]
+    assert held[sid("G")] == {"EEE", "FFF"}
+    assert _sleeve(report, "G")["skips"]["daily_entry_cap"] == 1
+
+
+# The 2026-11-24 live cycle (sectors assigned by the test): main_pipeline
+# held pre-study names filling the Financial Services and Energy sectors
+# (cap 2), sleeve A held nothing, and live skipped CBOE, RNR and CVX at
+# sector_cap.
+BOOK_SECTORS = {"FS1": "Financial Services", "FS2": "Financial Services",
+                "PBF": "Energy", "EN2": "Energy", "WMT": "Consumer Defensive"}
+FULL_SECTOR = {"CBOE": "Financial Services", "RNR": "Financial Services", "CVX": "Energy"}
+FULL_PRICES = dict(PRICES, FS1=30.0, FS2=30.0, PBF=30.0, EN2=30.0, WMT=30.0,
+                   CBOE=50.0, RNR=40.0, CVX=20.0)
+
+
+def _full_sector_rows():
+    rows = _rows(FULL_PRICES)
+    for sym, sec in {**BOOK_SECTORS, **FULL_SECTOR}.items():
+        rows[sym] = _row(sym, FULL_PRICES[sym], sector=sec)
+    return rows
+
+
+def _full_sector_payload():
+    cands = [_skip(s, "sector_cap", sector=sec, price=FULL_PRICES[s]) for s, sec in FULL_SECTOR.items()]
+    return _payload(cands, open_at_start=tuple(BOOK_SECTORS))
+
+
+def test_lives_pre_study_book_fills_every_capped_arms_sector(paper_env):
+    """Regression (2026-11-24 live): main_pipeline's pre-study names that
+    sleeve A does not hold count toward every arm's sector cap, as they do
+    toward live's (the shadow's ``pre_study_open_symbols``). C, F and G keep
+    the sector cap of 2, so they skip CBOE, RNR and CVX like live and A; only
+    B (sector cap off) buys them."""
+    broker = _FakeBroker(FULL_PRICES)
+    report = _run(broker, rows=_full_sector_rows(), payload=_full_sector_payload())
+    assert report.ran, report.reason
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert held.get(sid("B")) == set(FULL_SECTOR)
+    for arm in ("A", "C", "F", "G"):
+        assert sid(arm) not in held, arm
+        assert _sleeve(report, arm)["skips"] == {"sector_cap": 3}, arm
+    assert report.studies[STUDY]["control_mirrored"] == []
+
+
+def test_a_live_entry_sleeve_a_mirrored_does_not_use_cs_sector_cap(paper_env, monkeypatch, wall):
+    """Review wave 2's case: live took the Energy name XXX after the start
+    and sleeve A mirrored it; C refused it (its run-up cap). Live also holds
+    the pre-study Energy name HHH, so live and A skip the Energy candidate
+    EEE at the sector cap (XXX + HHH). XXX is not C's position, so it must
+    not use C's sector cap: C counts only HHH and buys EEE."""
+    _at(monkeypatch, wall, NOW - timedelta(days=1))  # Tue 11-24, the study start
+    broker = _FakeBroker(PRICES)
+    for i, sym in enumerate(("XXX", "HHH")):
+        broker.store.apply_fill(client_order_id=f"live-{i}", symbol=sym, side="buy", qty=1.0,
+                                fill_price=PRICES[sym], strategy_id="main_pipeline")
+    broker.store.apply_fill(client_order_id="a-0", symbol="XXX", side="buy", qty=1.0,
+                            fill_price=PRICES["XXX"], strategy_id=sid("A"))
+    _at(monkeypatch, wall, NOW)
+    rows = _rows(XXX=_row("XXX", PRICES["XXX"], sector="Energy"))
+    cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
+    report = _run(broker, rows=rows, payload=_payload(cands, open_at_start=("XXX", "HHH")))
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert report.studies[STUDY]["control_mirrored"] == ["XXX"]
+    assert held[sid("A")] == {"XXX"}
     assert _sleeve(report, "A")["skips"] == {"sector_cap": 1}
     assert held[sid("C")] == {"EEE"}
     assert "sector_cap" not in _sleeve(report, "C")["skips"]
+    # F and G hold no copy of XXX either: the same reading.
+    assert held[sid("F")] == {"EEE"} and held[sid("G")] == {"EEE"}
+
+
+def _arm_a_view(report, broker):
+    a = _sleeve(report, "A")
+    return (set(_held(broker).get(sid("A"), {})), a["skips"],
+            [(o["symbol"], o["side"], o["qty"], o["status"]) for o in a["orders"]])
+
+
+@pytest.mark.parametrize("scenario", ["recorded", "full_sector", "daily"])
+def test_arm_a_does_not_depend_on_the_non_control_seed(paper_env, monkeypatch, wall, scenario):
+    """Arm A's plans are identical whatever sleeve A's mirrored set is taken
+    to be (the real one, empty, everything, or unknown): A is seeded with
+    main_pipeline's whole book exactly as before; only the other arms read
+    the mirrored set."""
+    def _setup(m):
+        if scenario == "recorded":
+            return _FakeBroker(PRICES), dict(payload=_payload(RECORDED, open_at_start=("XXX", "YYY")))
+        if scenario == "full_sector":
+            return _FakeBroker(FULL_PRICES), dict(rows=_full_sector_rows(), payload=_full_sector_payload())
+        # Live bought XXX and YYY earlier this session; A's daily cap is on.
+        b = _FakeBroker(PRICES)
+        for i, sym in enumerate(("XXX", "YYY")):
+            b.store.apply_fill(client_order_id=f"live-{i}", symbol=sym, side="buy", qty=1.0,
+                               fill_price=PRICES[sym], strategy_id="main_pipeline")
+        _at(m, wall, NOW + timedelta(minutes=10))
+        m.setattr(settings, "PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", 3, raising=False)
+        capped = dataclasses.replace(S3, entry_profiles={
+            **S3.entry_profiles,
+            "A": dataclasses.replace(S3.entry_profiles["A"], max_new_entries_per_day=3)})
+        cands = [_cand("EEE", sector="Energy", price=10.0), _skip("AAA", "sector_cap", price=50.0),
+                 _skip("FFF", "daily_entry_cap", sector="Financials", price=40.0)]
+        return b, dict(payload=_payload(cands, decided=NOW + timedelta(minutes=8),
+                                        open_at_start=("XXX", "YYY")),
+                       now=NOW + timedelta(minutes=10), studies=[capped])
+
+    views = []
+    for fake in (ras._control_mirrored, lambda *a: set(),
+                 lambda *a: {"XXX", "YYY", "FS1", "PBF"}, lambda *a: None):
+        wall.at = NOW
+        with monkeypatch.context() as m:
+            m.setattr(ras, "_control_mirrored", fake)
+            broker, kw = _setup(m)
+            report = _run(broker, **kw)
+            assert report.ran, report.reason
+            views.append(_arm_a_view(report, broker))
+    held, skips, _orders = views[0]
+    assert held or skips  # the scenario exercises A
+    assert all(v == views[0] for v in views[1:]), views
+    # Golden: live's book (two Tech names) fills A's Tech slots; in "daily"
+    # live's two earlier BUYs leave A's cap of 3 one slot.
+    expected = {"recorded": {"EEE", "FFF", "GGG"}, "full_sector": set(), "daily": {"EEE"}}[scenario]
+    assert held == expected
+
+
+def test_unknown_sleeve_a_holdings_fail_closed_for_capped_arms(paper_env):
+    """Sleeve A's holdings cannot be read (a control position whose qty is
+    not a number): it cannot be told which live names A mirrored, so every
+    non-control arm with a sector or daily cap opens nothing
+    (``arm_state_unavailable``); B (no caps) still trades."""
+    import math
+
+    broker = _FakeBroker(PRICES)
+    broker.store.apply_fill(client_order_id="a-0", symbol="XXX", side="buy", qty=1.0,
+                            fill_price=PRICES["XXX"], strategy_id=sid("A"))
+    real_open = broker.get_open_positions
+
+    async def _open_with_nan_qty():
+        out = []
+        for p in await real_open():
+            if p.strategy_id == sid("A"):
+                p = dataclasses.replace(p, qty=math.nan)  # market value stays measured
+            out.append(p)
+        return out
+
+    broker.get_open_positions = _open_with_nan_qty
+    report = _run(broker)
+    assert report.ran, report.reason
+    assert report.studies[STUDY]["control_mirrored"] is None
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert held[sid("B")] == LIVE_TAKEN | {"CCC"}
+    for arm in ("C", "F", "G"):
+        assert sid(arm) not in held, arm
+        assert set(_sleeve(report, arm)["skips"]) == {"arm_state_unavailable"}, arm
+
+
+def test_control_mirrored_helper():
+    P = dataclasses.make_dataclass("P", ["symbol", "qty"])
+    ctrl = ras._Sleeve(sid("A"), S3, "A", 2.5)
+    ctrl.positions = [P("xxx", 1.0), P("ZZZ", 0.0), P("SSS", -1.0)]
+    assert ras._control_mirrored(ctrl, [("yyy", NOW)], {"qqq"}) == {"XXX", "YYY", "QQQ"}
+    assert ras._control_mirrored(None, [], set()) is None
+    assert ras._control_mirrored(ctrl, None, set()) is None
+    assert ras._control_mirrored(ctrl, [], None) is None  # shadow ledger unreadable
+    ctrl.positions.append(P("NNN", float("nan")))
+    assert ras._control_mirrored(ctrl, [], set()) is None
+
+
+# ---------------------------------------------------------------------------
+# The shadow's control legs in the non-control arms' seed (review follow-up)
+# ---------------------------------------------------------------------------
+
+STUDY_START = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)  # Tue, the S3 start session
+PRE_STUDY = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)    # Fri before the start
+DECIDED = NOW - timedelta(minutes=2)  # _payload's default decision time
+
+
+def _shadow_leg(broker, sym, *, arm="A", opened=STUDY_START, closed_at=None):
+    broker.shadow.open_legs([{"study_id": STUDY, "arm": arm, "symbol": sym, "source_entry_ts": opened,
+                              "source_entry_price": PRICES.get(sym, 30.0), "atr_multiple": 2.5}],
+                            opened_at=opened)
+    if closed_at is not None:
+        df = broker.shadow.read_frame(study_id=STUDY, strict=True)
+        leg_id = int(df[(df["symbol"] == sym) & (df["arm"] == arm)]["id"].iloc[-1])
+        assert broker.shadow.close_leg(leg_id, exit_ts=closed_at, exit_price=PRICES.get(sym, 30.0),
+                                       close_reason="stop_atr", exit_cycle_id=None, gross_ret=None,
+                                       net_ret=None, holding_days=None)
+
+
+def _fill_at(monkeypatch, broker, when, strategy_id, sym, side="buy", cid=None):
+    _freeze_store_clock(monkeypatch, when)
+    broker.store.apply_fill(client_order_id=cid or f"{strategy_id}-{sym}-{side}-{when:%m%d%H%M}",
+                            symbol=sym, side=side, qty=1.0, fill_price=PRICES.get(sym, 30.0),
+                            strategy_id=strategy_id)
+    _freeze_store_clock(monkeypatch, NOW)
+
+
+def _energy_run(broker):
+    """Live holds XXX (Energy, entered at the study start) and the pre-study
+    Energy name HHH, so live and A skip the Energy candidate EEE at the sector
+    cap (2)."""
+    rows = _rows(XXX=_row("XXX", PRICES["XXX"], sector="Energy"))
+    cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
+    return _run(broker, rows=rows, payload=_payload(cands, open_at_start=("XXX", "HHH")))
+
+
+def _live_book_xxx_hhh(monkeypatch, broker):
+    _fill_at(monkeypatch, broker, PRE_STUDY, "main_pipeline", "HHH")
+    _fill_at(monkeypatch, broker, STUDY_START, "main_pipeline", "XXX")
+
+
+def test_shadow_control_leg_covers_a_live_entry_sleeve_a_failed_to_fill(paper_env, monkeypatch):
+    """(a) Live took XXX after the start but sleeve A never filled it (its
+    capacity, quote, rounding or the deadline). The shadow's control arm has
+    the leg, so the study represents XXX: it does not use C's (F's, G's)
+    sector cap and they buy EEE. Without that leg XXX is an entry the study
+    missed and counts for every arm, as live counts it."""
+    with_leg, without = _FakeBroker(PRICES), _FakeBroker(PRICES)
+    for b in (with_leg, without):
+        _live_book_xxx_hhh(monkeypatch, b)
+    _shadow_leg(with_leg, "XXX")
+    _shadow_leg(without, "XXX", arm="C")  # a non-control leg represents nothing
+
+    report = _energy_run(with_leg)
+    held = {k: set(v) for k, v in _held(with_leg).items()}
+    assert report.studies[STUDY]["control_mirrored"] == ["XXX"]
+    assert sid("A") not in held and _sleeve(report, "A")["skips"] == {"sector_cap": 1}
+    for arm in ("C", "F", "G"):
+        assert held[sid(arm)] == {"EEE"}, arm
+
+    report = _energy_run(without)
+    held = {k: set(v) for k, v in _held(without).items()}
+    assert report.studies[STUDY]["control_mirrored"] == []
+    for arm in ("C", "F", "G"):
+        assert sid(arm) not in held and _sleeve(report, arm)["skips"] == {"sector_cap": 1}, arm
+
+
+@pytest.mark.parametrize("leg", ["open", "closed_this_cycle", "closed_before", "none"])
+def test_shadow_control_leg_covers_a_name_sleeve_a_sold_on_its_own_stop(paper_env, monkeypatch, leg):
+    """(b) Sleeve A bought and sold XXX on 11-24 (its own ATR anchor) while
+    live still holds it. A control-arm shadow leg open at the start of this
+    cycle (still open, or closed by this cycle's shadow step at/after the
+    decision) keeps XXX represented, so C buys EEE. A leg closed before the
+    decision, or none, does not: XXX counts for C and C skips EEE."""
+    broker = _FakeBroker(PRICES)
+    _live_book_xxx_hhh(monkeypatch, broker)
+    _fill_at(monkeypatch, broker, STUDY_START, sid("A"), "XXX")
+    _fill_at(monkeypatch, broker, STUDY_START + timedelta(hours=2), sid("A"), "XXX", side="sell")
+    if leg != "none":
+        closed = {"open": None, "closed_this_cycle": DECIDED + timedelta(seconds=30),
+                  "closed_before": DECIDED - timedelta(hours=1)}[leg]
+        _shadow_leg(broker, "XXX", closed_at=closed)
+    report = _energy_run(broker)
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert sid("A") not in held
+    if leg in ("open", "closed_this_cycle"):
+        assert report.studies[STUDY]["control_mirrored"] == ["XXX"]
+        assert held[sid("C")] == {"EEE"}
+    else:
+        assert report.studies[STUDY]["control_mirrored"] == []
+        assert sid("C") not in held and _sleeve(report, "C")["skips"] == {"sector_cap": 1}
+
+
+def test_a_pre_study_name_is_never_subtracted_even_when_represented(paper_env, monkeypatch):
+    """main_pipeline entered HHH before the study start (its position's
+    entry_ts) and OXY at an unresolvable time (counted as pre-study, the
+    stricter reading). Even with sleeve A holding both and the shadow's
+    control arm having legs for both, they still fill C's Energy slots: a
+    pre-study holding is never one the study's legs stand for."""
+    broker = _FakeBroker(dict(PRICES, OXY=30.0))
+    _fill_at(monkeypatch, broker, PRE_STUDY, "main_pipeline", "HHH")
+    for sym in ("HHH", "OXY"):
+        _fill_at(monkeypatch, broker, STUDY_START, sid("A"), sym)
+        _shadow_leg(broker, sym)
+    rows = _rows(dict(PRICES, OXY=30.0), OXY=_row("OXY", 30.0, sector="Energy"))
+    cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
+    payload = _payload(cands)
+    payload["open_at_start"] = [{"symbol": "HHH", "entry_ts": None}, {"symbol": "OXY", "entry_ts": None}]
+    report = _run(broker, rows=rows, payload=payload)
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert report.studies[STUDY]["control_mirrored"] == ["HHH", "OXY"]
+    for arm in ("C", "F", "G"):
+        assert sid(arm) not in held and _sleeve(report, arm)["skips"] == {"sector_cap": 1}, arm
+    assert held[sid("B")] == {"EEE"}
+    # An open_at_start entry_ts before the start is pre-study too.
+    assert ras._main_post_start(
+        S3, {"open_at_start": [{"symbol": "HHH", "entry_ts": PRE_STUDY.isoformat()},
+                               {"symbol": "XXX", "entry_ts": STUDY_START.isoformat()}]},
+        {"HHH", "XXX"}, {}, None, DECIDED) == {"XXX"}
+
+
+def test_unreadable_shadow_ledger_fails_closed_for_capped_arms(paper_env):
+    """The shadow ledger cannot be read: which live entries the study
+    represents is unknown, so every non-control arm with a sector or daily cap
+    opens nothing; A (seeded with the whole book) and B (no caps) still trade."""
+    class _Broken:
+        def read_frame(self, *a, **k):
+            raise RuntimeError("database is locked")
+
+    broker = _FakeBroker(PRICES)
+    report = _run(broker, shadow_store=_Broken())
+    assert report.ran, report.reason
+    assert report.studies[STUDY]["control_mirrored"] is None
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert held[sid("A")] == LIVE_TAKEN and held[sid("B")] == LIVE_TAKEN | {"CCC"}
+    for arm in ("C", "F", "G"):
+        assert sid(arm) not in held, arm
+        assert set(_sleeve(report, arm)["skips"]) == {"arm_state_unavailable"}, arm
+
+
+def test_shadow_control_open_at_reads_the_control_legs_open_at_cycle_start(paper_env):
+    broker = _FakeBroker(PRICES)
+    _shadow_leg(broker, "AAA")                                              # open
+    _shadow_leg(broker, "BBB", closed_at=DECIDED + timedelta(seconds=1))    # closed this cycle
+    _shadow_leg(broker, "CCC", closed_at=DECIDED - timedelta(seconds=1))    # closed before
+    _shadow_leg(broker, "DDD", opened=DECIDED + timedelta(seconds=5))       # opened this cycle
+    _shadow_leg(broker, "EEE", arm="B")                                     # not the control arm
+    assert ras._shadow_control_open_at(broker.shadow, S3, DECIDED) == {"AAA", "BBB"}
+
+
+# ---------------------------------------------------------------------------
+# Registered voided entries (2026-11-24 pre-fix seeding)
+# ---------------------------------------------------------------------------
+
+def test_the_void_list_is_the_nine_pre_fix_entries():
+    from execution.rule_arm_voids import VOIDED_CLOSE_REASON, VOIDED_SLEEVE_ENTRIES, is_voided_entry
+
+    assert VOIDED_SLEEVE_ENTRIES == {(STUDY, a, s, "2026-11-24") for a in "CFG" for s in ("CBOE", "RNR", "CVX")}
+    import re
+
+    assert re.fullmatch(r"[a-z][a-z0-9_]{0,19}", VOIDED_CLOSE_REASON)  # fits paper_closed_trades
+    assert is_voided_entry(STUDY, "C", "cboe", date(2026, 11, 24))
+    assert not is_voided_entry(STUDY, "C", "CBOE", None)
+    assert not is_voided_entry(STUDY, "B", "CBOE", "2026-11-24")
+    assert not is_voided_entry(STUDY, "C", "CBOE", "2026-11-25")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_voided_entries_are_sold_whatever_their_pnl_and_nothing_else_is(paper_env, monkeypatch, wall,
+                                                                          enabled):
+    """At the first cycle the voided positions (C's CBOE, G's RNR, both
+    entered on 11-24) are sold in full with ``voided_pre_fix_seed``, at a
+    gain and at a loss, also with entries off (exits only). C's non-voided
+    AAA, B's CBOE (another arm), and G's CVX entered on 11-25 (another
+    session) are untouched."""
+    from execution.rule_arm_voids import VOIDED_CLOSE_REASON
+
+    prices = dict(PRICES, CBOE=50.0, RNR=40.0, CVX=20.0)
+    broker = _FakeBroker(prices)
+    for strat, sym in ((sid("C"), "CBOE"), (sid("C"), "AAA"), (sid("G"), "RNR"), (sid("B"), "CBOE")):
+        _freeze_store_clock(monkeypatch, STUDY_START)
+        broker.store.apply_fill(client_order_id=f"seed-{strat}-{sym}", symbol=sym, side="buy", qty=1.0,
+                                fill_price=prices[sym], strategy_id=strat)
+    _freeze_store_clock(monkeypatch, NOW - timedelta(hours=1))
+    broker.store.apply_fill(client_order_id="seed-g-cvx", symbol="CVX", side="buy", qty=1.0,
+                            fill_price=prices["CVX"], strategy_id=sid("G"))
+    _at(monkeypatch, wall, NOW)
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", enabled, raising=False)
+    now_px = dict(prices, CBOE=55.0, RNR=39.0)  # CBOE at a gain, RNR at a small loss (no stop)
+    broker.quotes = now_px
+    rows = _hold_rows(now_px)
+    for sym, sec in (("CBOE", "Financial Services"), ("RNR", "Financial Services"), ("CVX", "Energy")):
+        rows[sym] = _row(sym, now_px[sym], sector=sec, signal="HOLD")
+    report = _run(broker, rows=rows, payload=_payload([]))
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert held[sid("C")] == {"AAA"}
+    assert held[sid("G")] == {"CVX"}
+    assert held[sid("B")] == {"CBOE"}
+    for strat, sym in ((sid("C"), "CBOE"), (sid("G"), "RNR")):
+        closed = _closed(broker, strat)
+        assert closed[sym]["close_reason"] == VOIDED_CLOSE_REASON
+        assert closed[sym]["qty"] == pytest.approx(1.0)
+    assert set(_closed(broker, sid("B"))) == set()
+    c = _sleeve(report, "C")
+    assert [e["close_reason"] for e in c["exits"]] == [VOIDED_CLOSE_REASON]
 
 
 def test_each_run_arm_changes_one_rule_and_sizing_only_arms_get_no_sleeve(paper_env):
