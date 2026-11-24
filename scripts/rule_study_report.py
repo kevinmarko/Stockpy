@@ -322,7 +322,8 @@ def _format_sleeves(rep: Dict[str, Any]) -> List[str]:
             if x.get("sleeve_d_with_dropped") is not None:
                 line += (f" [with dropped legs {_fmt_pct(x['sleeve_d_with_dropped'])}"
                          f" ({x['addback_legs']} legs added, {x.get('addback_stale_marks')} at a stale mark, "
-                         f"{x.get('addback_worst_case')} at the worst case, {x['addback_unadjusted']} not "
+                         f"{x.get('addback_worst_case')} at the worst case ("
+                         f"{x.get('addback_worst_case_stale_close')} with stale closes), {x['addback_unadjusted']} not "
                          f"market-adjusted)]")
             if x.get("dropped_open_legs"):
                 line += f" [{x['dropped_open_legs']} dropped legs without a realized P&L]"

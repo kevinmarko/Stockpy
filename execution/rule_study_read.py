@@ -1438,7 +1438,9 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
     - a leg open at the pin (never sold: a halted or delisted name cannot be,
       the broker rejects stale quotes; or sold after the pin): a stale mark at
       its last stored close after entry (``addback_stale_marks``); with no
-      close after entry, the worst case toward a contradiction
+      close after entry (or only closes more than
+      ``CLOSE_PENDING_GRACE_SESSIONS`` sessions before the pin: a halted or
+      vanished name, ``addback_worst_case_stale_close``), the worst case toward a contradiction
       (``worst_case`` (side, weight), ``addback_worst_case``: the caller adds
       -w for an arm-side leg or +w for an A-side one, whichever goes against
       the shadow's sign, so it can only add a veto);
@@ -1517,7 +1519,10 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
     def _value(r, whole) -> Tuple[str, float, bool]:
         """(kind, add-back value, market-adjusted) of one dropped leg:
         "realized", "stale" (marked at its last stored close after entry),
-        "worst" (open with no close after entry: value = its weight) or
+        "worst" (open with no close after entry: value = its weight),
+        "stale_close" (open, last stored close after entry more than
+        ``CLOSE_PENDING_GRACE_SESSIONS`` completed sessions before the pin: a
+        halted or vanished name, value unknown; treated as "worst") or
         "none" (no P&L the add-back can use)."""
         leg = r["leg"]
         if _realized(leg):
@@ -1531,10 +1536,15 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
         if not after:
             return "worst", w, False
         t_mark = after[-1]
+        if (last_day is None or t_mark not in pos or last_day not in pos
+                or pos[last_day] - pos[t_mark] > CLOSE_PENDING_GRACE_SESSIONS):
+            # Bars stopped more than the grace before the pin (the runner's
+            # row_lost rule): a halted or vanished name, its value unknown.
+            return "stale_close", w, False
         v, adj = _market(leg, r["beta"], w * (sc.get(t_mark) / p0 - 1.0), t_mark)
         return "stale", v - _booked(r, whole), adj
 
-    add, n_add, n_open, n_unadj, n_stale = 0.0, 0, 0, 0, 0
+    add, n_add, n_open, n_unadj, n_stale, n_stale_close = 0.0, 0, 0, 0, 0, 0
     worst: List[Tuple[int, float]] = []  # (side: +1 arm, -1 A; weight)
     accounted: set = set()  # id() of lost legs the add-back accounts for
     unacc_shared: List[Mapping[str, Any]] = []  # W3: legs of shared keys it cannot account for
@@ -1560,8 +1570,9 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
                 n_unadj += 0 if adj else 1
                 n_stale += kind == "stale"
                 accounted.add(id(r["leg"]))
-            elif kind == "worst":
+            elif kind in ("worst", "stale_close"):
                 worst.append((side, v))
+                n_stale_close += kind == "stale_close"
                 accounted.add(id(r["leg"]))
     for side, untimed in ((1, untimed_x), (-1, untimed_a)):
         for leg in untimed:
@@ -1607,6 +1618,7 @@ def _sleeve_pair(recs_x: List[Dict[str, Any]], recs_a: List[Dict[str, Any]], cal
         "addback_unadjusted": n_unadj,
         "addback_stale_marks": n_stale,
         "addback_worst_case": len(worst),
+        "addback_worst_case_stale_close": n_stale_close,
         "worst_case": worst,
         "dropped_open_legs": n_open,
     }
@@ -2123,7 +2135,8 @@ def build_sleeve_read(
                      lost_evidence_share_arm=None, lost_evidence_share_control=None,
                      lost_weight_share_arm=None, lost_weight_share_control=None,
                      dropped_raw_pnl=None, addback_legs=None, addback_unadjusted=None, dropped_open_legs=None,
-                     addback_stale_marks=None, addback_worst_case=None, shared_key_legs_unaccounted=None,
+                     addback_stale_marks=None, addback_worst_case=None, addback_worst_case_stale_close=None,
+                     shared_key_legs_unaccounted=None,
                      divergent_notional_unknown=None,
                      shadow_sign=None, sleeve_contradicts=None, contradicts_fired=None, contradicts_reason=None)
             lost_bad: List[str] = []
@@ -2152,6 +2165,7 @@ def build_sleeve_read(
                          addback_unadjusted=sp["addback_unadjusted"], dropped_open_legs=sp["dropped_open_legs"],
                          addback_stale_marks=sp["addback_stale_marks"],
                          addback_worst_case=sp["addback_worst_case"],
+                         addback_worst_case_stale_close=sp["addback_worst_case_stale_close"],
                          shared_key_legs_unaccounted=sp["shared_key_legs_unaccounted"],
                          divergent_notional_unknown=sp["divergent_notional_unknown"])
                 worst_legs = sp["worst_case"]

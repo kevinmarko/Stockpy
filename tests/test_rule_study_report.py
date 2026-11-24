@@ -1896,20 +1896,46 @@ def test_a_shared_key_with_a_leg_the_add_back_cannot_use_adds_nothing():
 
 def test_an_open_delisted_arm_only_loser_vetoes_through_a_stale_mark():
     """W2: B's open HLT (never sold) is dropped from the pair (A holds an
-    untimed HLT trade). Its last stored close after entry shows -60%: the
-    stale mark adds it back and the sleeve contradicts a positive shadow."""
+    untimed HLT trade). Its last stored close after entry (the last book
+    session: a stored bar, not a halt) shows -60%: the stale mark adds it back
+    and the sleeve contradicts a positive shadow."""
     opens = {_sid("B"): [{"symbol": "HLT", "qty": 10.0, "avg_entry_price": 100.0}]}
     ets = {(_sid("B"), "HLT"): _utc(DAYS[3], "10:00")}
-    closes = {"HLT": pd.Series([100.0, 100.0, 100.0, 40.0], index=pd.to_datetime(DAYS[3:7]))}
+    closes = {"HLT": pd.Series([100.0] * (len(DAYS) - 4) + [40.0], index=pd.to_datetime(DAYS[3:]))}
     shadow = _frozen_shadow({"B": 0.002})
     base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
     assert base["sleeve_contradicts"] is False
     legs = _sleeve_legs(_winning_b() + [_untimed_row("A", "HLT", DAYS[2])], opens=opens, entry_ts=ets,
                         fees={(_sid("B"), "HLT"): 0.0})
     b = _sleeve_read(legs, shadow, leg_closes=closes)["arms"]["B"]
-    assert b["dropped_symbols"] == ["HLT"] and b["addback_stale_marks"] == 1
+    assert b["dropped_symbols"] == ["HLT"] and b["addback_stale_marks"] == 1 and b["addback_worst_case"] == 0
     assert b["dropped_raw_pnl"] == pytest.approx(0.2 * (40.0 / 100.0 - 1.0) - 0.01 * 0.2)  # minus A's +1%
     assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
+
+
+@pytest.mark.parametrize("shadow_mean", [0.002, -0.002])
+def test_a_halted_open_loser_takes_the_worst_case(shadow_mean):
+    """B's open HAL (never sold) has bars near its entry price that stop 5
+    completed sessions before the pin (more than CLOSE_PENDING_GRACE_SESSIONS:
+    the runner's row_lost rule). A halted name's value is unknown, so it takes
+    the worst case toward a contradiction, as with no close at all."""
+    assert rpt.CLOSE_PENDING_GRACE_SESSIONS == 3
+    opens = {_sid("B"): [{"symbol": "HAL", "qty": 10.0, "avg_entry_price": 100.0}]}
+    ets = {(_sid("B"), "HAL"): _utc(DAYS[10], "10:00")}
+    closes = {"HAL": pd.Series(100.5, index=pd.to_datetime(DAYS[10:-5]))}  # last bar DAYS[-6]
+    legs = _sleeve_legs(_winning_b(), opens=opens, entry_ts=ets, fees={(_sid("B"), "HAL"): 0.0})
+    shadow = _frozen_shadow({"B": shadow_mean})
+    blk = _sleeve_read(legs, shadow, leg_closes=closes)
+    assert blk["pending"] is None  # 5 sessions old: a gap, not a pending close
+    b = blk["arms"]["B"]
+    assert b["addback_worst_case"] == 1 and b["addback_worst_case_stale_close"] == 1
+    assert b["addback_stale_marks"] == 0 and b["legs_lost_unaccounted"] == 0
+    if shadow_mean > 0:
+        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"] - 0.2)
+        assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "with_dropped"
+    else:
+        assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"])  # nothing against a negative shadow
+        assert b["sleeve_contradicts"] is True and b["contradicts_fired"] == "both"
 
 
 @pytest.mark.parametrize("shadow_mean", [0.002, -0.002])
@@ -1924,6 +1950,7 @@ def test_an_open_loser_with_no_close_after_entry_takes_the_worst_case(shadow_mea
     base = _sleeve_read(_sleeve_legs(_winning_b()), shadow)["arms"]["B"]
     b = _sleeve_read(legs, shadow)["arms"]["B"]
     assert b["addback_worst_case"] == 1 and b["legs_lost_unaccounted"] == 0 and b["dropped_raw_pnl"] is None
+    assert b["addback_worst_case_stale_close"] == 0
     if shadow_mean > 0:
         assert base["sleeve_contradicts"] is False
         assert b["sleeve_d_with_dropped"] == pytest.approx(b["sleeve_d"] - 0.2)
@@ -2842,22 +2869,23 @@ def test_simulation_with_a_delisted_loser_the_shadow_cannot_see(kw, lo, hi):
 
 
 @pytest.mark.parametrize("kw, lo, hi", [
-    (dict(edge=0.0), 0.0, 0.10),
-    (dict(edge=0.003), 0.0, 0.10),  # a true edge: the same <= 10% false-veto bound
-    (dict(edge=0.0, shadow_bias=0.04), 0.20, 0.60),
+    (dict(edge=0.0), 0.30, 0.65),
+    (dict(edge=0.003), 0.90, 1.0),
+    (dict(edge=0.0, shadow_bias=0.04), 0.90, 1.0),
 ])
 def test_simulation_with_an_open_halted_loser(kw, lo, hi):
     """The delisted loser of the test above, never sold (a halted name: the
     broker rejects its stale quotes), so the sleeve still holds it at the pin.
-    Its bars stop two sessions after entry near the entry price, so its stale
-    mark (the last stored close) shows no loss: the -50% after the halt is in
-    no stored bar and no realized P&L, and the sleeve read cannot see it (the
-    worst case applies only to a position with no close after entry). Measured
-    at SLEEVE_CONTRADICT_SE 0.5 (seed 9): contradicts 2.0% / 0.0% / 42.3% on
-    these 150 trials (2.0% / 0.0% / 40.1% over 400; shadow z >= 2: 0.0% of
-    14, 0.0% of 106, 19.8% of 192), None 0%: the same as without the loser.
-    When the crash is in the last stored bar, the shadow book sees it too and
-    the two agree (0% contradicts over 400)."""
+    Its bars stop two sessions after entry, at least 13 sessions before the
+    pin: more than CLOSE_PENDING_GRACE_SESSIONS, so its value is unknown and
+    it takes the worst case toward a contradiction (-w: about -2% of sleeve
+    cash on D, ~3x a true edge's median sleeve D in a 20-session book). By
+    design a halted arm-side position therefore vetoes almost every positive
+    shadow, a true edge included: an unknown position keeps the control.
+    Measured at SLEEVE_CONTRADICT_SE 0.5 (seed 9): contradicts 46.0% / 99.2%
+    / 100% on these 150 trials (48.5% / 98.6% / 100% over 400; shadow z >= 2:
+    100% of 14, 96.2% of 106, 100% of 192), None 0%. Before the stale-close
+    rule its stale mark showed no loss: 2.0% / 0.0% / 40.1%."""
     rate, _raw, n, none = _sleeve_sim(150, 9, bad_share=0.04, delist="open", with_none=True, **kw)
     assert n >= 80
     assert lo <= rate <= hi, rate
