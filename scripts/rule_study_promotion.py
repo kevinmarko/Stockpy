@@ -8,7 +8,9 @@ allowlisted ``PAPER_PIPELINE_*`` keys through the runtime-flags store.
   --dry-run        decide and print; write no setting, no audit row, no alert
   --status         print the audit table (``rule_study_promotions``)
   --rollback <id>  undo one applied promotion (restores the previous override,
-                   or removes it); refused if the live value changed since
+                   or removes it); refused if the live value changed since, or
+                   if the recorded previous override equals the value written
+                   (a no-op restore)
   --json           machine-readable output
 
 Exit code: 0 = ok / nothing to do, 2 = a promotion or rollback was refused or failed.
