@@ -122,7 +122,7 @@ def live_cycle(monkeypatch):
     ]
     out: dict = {}
     asyncio.run(main_orchestrator._execute_broker_orders(
-        pd.DataFrame(rows), dry_run=False, may_persist=lambda: False, cycle_id="cyc-golden",
+        pd.DataFrame(rows), dry_run=False, may_persist=lambda: True, cycle_id="cyc-golden",
         entry_candidates_out=out,
     ))
     live_taken = [o.symbol for o in broker.submitted if o.side == OrderSide.BUY]
@@ -227,7 +227,7 @@ def deployed_cycle(monkeypatch):
     ]
     out: dict = {}
     asyncio.run(main_orchestrator._execute_broker_orders(
-        pd.DataFrame(rows), dry_run=False, may_persist=lambda: False, cycle_id="cyc-deployed",
+        pd.DataFrame(rows), dry_run=False, may_persist=lambda: True, cycle_id="cyc-deployed",
         entry_candidates_out=out,
     ))
     live_taken = [o.symbol for o in broker.submitted if o.side == OrderSide.BUY]
@@ -454,7 +454,8 @@ def test_cycle_wide_live_reasons_withhold_every_arm_only_entry(reason):
 
 
 @pytest.mark.parametrize("reason", ["risk_gate:max_correlation", "risk_gate:max_order_rate",
-                                    "rejected:rejected", "order_error", "unsizable"])
+                                    "unsizable", "kelly_nonpositive", "probe_gross_cap",
+                                    "earnings_within_blackout"])
 def test_per_order_live_reasons_block_only_their_own_candidate(reason):
     plan = _plan(_arm_only_cands() + [_skip("Z", reason, sector="S4")])
     assert plan.cycle_block is None
@@ -462,11 +463,78 @@ def test_per_order_live_reasons_block_only_their_own_candidate(reason):
     assert all(plan.decisions[a]["Z"] == f"live:{reason}" for a in S3.arm_ids)
 
 
+@pytest.mark.parametrize("reason", ["submit_error", "order_error", "sleeve_short_cash",
+                                    "rejected:rejected", "rejected:expired", "rejected:canceled"])
+def test_a_broker_or_cash_failure_of_an_attempted_buy_blocks_the_cycle(reason):
+    # A broker / quote outage: the BUY live attempted failed. An arm-only
+    # entry would have failed too, so every arm-only entry is withheld.
+    plan = _plan(_arm_only_cands() + [_skip("Z", reason, sector="S4")])
+    assert plan.cycle_block == f"live:{reason}"
+    for arm in S3.arm_ids:
+        assert plan.entered(arm) == ["T"]
+        assert plan.decisions[arm]["Z"] == f"live:{reason}"
+    assert plan.decisions["C"]["X"] == f"cycle_blocked:live:{reason}"
+    assert plan.decisions["B"]["Y"] == f"cycle_blocked:live:{reason}"
+
+
+def test_a_per_order_gate_block_next_to_a_broker_failure_is_still_the_broker_block():
+    plan = _plan(_arm_only_cands() + [_skip("G", "risk_gate:max_correlation", sector="S5"),
+                                      _skip("Z", "submit_error", sector="S4")])
+    assert plan.cycle_block == "live:submit_error"
+
+
 def test_risk_check_lists_cover_the_risk_gate_exactly():
     from execution.risk_gate import ALL_CHECK_NAMES
 
     assert era.ACCOUNT_LEVEL_RISK_CHECKS | era.PER_ORDER_RISK_CHECKS == ALL_CHECK_NAMES
     assert not (era.ACCOUNT_LEVEL_RISK_CHECKS & era.PER_ORDER_RISK_CHECKS)
+
+
+def test_taken_candidate_opens_at_the_live_fill_arm_only_at_the_decision_price():
+    plan = _plan([_cand("T", price=20.0, fill_price=20.3, sector="S1"),
+                  _skip("Y", "sector_cap", price=30.0, fill_price=31.0, sector="S2")])
+    prices = {(leg["arm"], leg["symbol"]): leg["source_entry_price"] for leg in plan.legs}
+    assert {prices[(a, "T")] for a in S3.arm_ids} == {20.3}
+    assert prices[("B", "Y")] == 30.0  # arm-only: never filled, decision quote
+
+
+@pytest.mark.parametrize("fill", [None, 0.0, -1.0, float("nan"), "x"])
+def test_taken_candidate_without_a_usable_fill_opens_at_the_decision_price(fill):
+    plan = _plan([_cand("T", price=20.0, fill_price=fill)])
+    assert {leg["source_entry_price"] for leg in plan.legs} == {20.0}
+
+
+def test_taken_candidate_with_a_fill_but_no_decision_price_still_opens():
+    plan = _plan([_cand("T", price=None, fill_price=20.3)])
+    assert plan.entered("A") == ["T"]
+    assert {leg["source_entry_price"] for leg in plan.legs} == {20.3}
+
+
+def test_exogenous_entries_today_spend_the_daily_cap_unless_the_arm_holds_them():
+    cands = [_cand(s, sector=f"S{i}") for i, s in enumerate("XYZ")]
+    plan = _plan(cands, exogenous_entries_today=["LIVE1"])
+    assert plan.entered("A") == ["X", "Y"] and plan.decisions["A"]["Z"] == "daily_entry_cap"
+    assert plan.entered("B") == ["X", "Y", "Z"]  # no daily cap
+    # An arm that already made that entry today (own leg) does not count it twice.
+    states = {**_states(), "A": era.ArmState(frozenset({"LIVE1"}), 1, frozenset(), frozenset({"LIVE1"}))}
+    plan = _plan(cands, states, exogenous_entries_today=["LIVE1"])
+    assert plan.entered("A") == ["X", "Y"]  # 3 - its own LIVE1 leg
+    states = {**_states(), "A": era.ArmState(frozenset(), 1, frozenset(), frozenset({"LIVE1"}))}
+    plan = _plan(cands, states, exogenous_entries_today=["LIVE1"])
+    assert plan.entered("A") == ["X", "Y"]  # closed own leg today: still once
+
+
+def test_arm_states_record_todays_symbols():
+    from shared.market_hours import et_session_date
+
+    all_legs = pd.DataFrame([
+        {"study_id": "s3_entry_rules", "arm": "A", "symbol": "x", "status": "closed",
+         "source_entry_ts": pd.Timestamp(datetime(2026, 11, 25, 14, tzinfo=timezone.utc))},
+        {"study_id": "s3_entry_rules", "arm": "A", "symbol": "OLD", "status": "open",
+         "source_entry_ts": pd.Timestamp(datetime(2026, 11, 24, 14, tzinfo=timezone.utc))},
+    ])
+    st = era.arm_states_from_legs(S3, None, all_legs, session_date=et_session_date(DECIDED))
+    assert st["A"].today_symbols == frozenset({"X"}) and st["B"].today_symbols == frozenset()
 
 
 def test_cycle_block_never_touches_arm_a_reproducing_live():

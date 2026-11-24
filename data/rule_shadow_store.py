@@ -43,10 +43,10 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 import pandas as pd
-from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, inspect, text, update
+from sqlalchemy import Column, DateTime, Float, Integer, String, UniqueConstraint, and_, inspect, or_, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -59,10 +59,18 @@ Base = declarative_base()
 TABLE_NAME = "rule_shadow_legs"
 RUNS_TABLE_NAME = "rule_study_runs"
 RUN_STATUS_OK = "ok"
+#: Prefix of a run whose cycle state could not be measured (the kill switch
+#: state unknown, today's entry count unavailable): the session is NOT
+#: observed (``observed_sessions`` counts ``"ok"`` only).
+RUN_STATUS_UNMEASURED_PREFIX = "unmeasured:"
+_RUN_STATUS_LEN = 64
 
 STATUS_OPEN = "open"
 STATUS_CLOSED = "closed"
 STATUS_ROW_LOST = "row_lost"
+#: The shadow runner's close_reason for an ATR-stop exit
+#: (execution.rule_shadow.STOP_ATR_CLOSE_REASON; pinned by a test).
+STOP_ATR_CLOSE_REASON = "stop_atr"
 
 #: Consecutive ET sessions without a dashboard row before a leg is row_lost.
 ROW_LOST_AFTER_SESSIONS = 3
@@ -77,6 +85,9 @@ FRAME_COLUMNS = [
 #: Nullable REAL columns added after the table first shipped; migrated on write.
 _ADDED_REAL_COLUMNS = ("weight",)
 _TS_COLUMNS = ("source_entry_ts", "opened_at", "exit_ts", "last_seen_at", "lost_at")
+#: Unique keys (the tables' UniqueConstraints) used by insert-or-ignore.
+_LEG_KEY = ("study_id", "arm", "symbol", "source_entry_ts")
+_RUN_KEY = ("study_id", "session_date", "cycle_id")
 
 
 class RuleShadowLeg(Base):
@@ -127,7 +138,7 @@ class RuleStudyRun(Base):
     session_date = Column(String(10), nullable=False)  # ET date, YYYY-MM-DD
     cycle_id = Column(String(64), nullable=False)
     ran_at = Column(DateTime, nullable=False)  # naive UTC
-    status = Column(String(16), nullable=False)
+    status = Column(String(64), nullable=False)  # "ok" | "unmeasured:<cause>"
 
 
 def is_duplicate_column_error(exc: BaseException) -> bool:
@@ -248,8 +259,47 @@ class RuleShadowStore:
         Raises on a DB error.
         """
         self._ensure_table()
+        rows = self._leg_values(legs, opened_at=opened_at, opened_cycle_id=opened_cycle_id)
+        if not rows:
+            return 0
+        with self.engine.begin() as conn:
+            return self._insert_legs(conn, rows)
+
+    def open_legs_and_record_run(
+        self,
+        legs: Iterable[Mapping[str, Any]],
+        *,
+        opened_at: datetime,
+        opened_cycle_id: Optional[str],
+        study_id: str,
+        session_date: str,
+        cycle_id: str,
+        ran_at: datetime,
+        status: str = RUN_STATUS_OK,
+    ) -> int:
+        """Insert-or-ignore ``legs`` (as :meth:`open_legs`) AND the
+        ``rule_study_runs`` marker (as :meth:`record_study_run`) in ONE
+        transaction: either both land or neither does, so the ledger never
+        has a cycle's legs without its marker. Idempotent (re-running the same
+        cycle inserts nothing). ``legs`` may be empty (a marker only). Returns
+        legs inserted. Raises on a DB error or an unusable marker key (then
+        nothing is written)."""
+        self._ensure_table()
+        run = self._run_values(study_id, session_date=session_date, cycle_id=cycle_id,
+                               ran_at=ran_at, status=status)
+        rows = self._leg_values(legs, opened_at=opened_at, opened_cycle_id=opened_cycle_id)
+        with self.engine.begin() as conn:
+            n = self._insert_legs(conn, rows) if rows else 0
+            self._insert_run(conn, run)
+        return n
+
+    # -- insert-or-ignore internals ---------------------------------------------
+    def _leg_values(self, legs: Iterable[Mapping[str, Any]], *, opened_at: datetime,
+                    opened_cycle_id: Optional[str]) -> List[Dict[str, Any]]:
+        """Validated, de-duplicated column values of ``legs`` (a leg missing a
+        key field or a usable entry price is dropped, never guessed)."""
         opened = naive_utc(opened_at)
-        rows: List[RuleShadowLeg] = []
+        rows: List[Dict[str, Any]] = []
         keys = set()
         for leg in legs:
             study_id = _clip(leg.get("study_id"), 64)
@@ -272,7 +322,7 @@ class RuleShadowStore:
             weight = _finite(leg.get("weight"))
             if weight is not None and weight <= 0:
                 weight = None
-            rows.append(RuleShadowLeg(
+            rows.append(dict(
                 study_id=study_id, arm=arm, symbol=symbol, source_entry_ts=src_ts,
                 source_entry_price=price, qty=_finite(leg.get("qty")),
                 market_cap=_finite(leg.get("market_cap")), atr_multiple=mult,
@@ -281,37 +331,63 @@ class RuleShadowStore:
                 opened_at=opened, opened_cycle_id=_clip(opened_cycle_id, 64),
                 status=STATUS_OPEN, rows_missing_sessions=0, weight=weight,
             ))
-        if not rows:
+        return rows
+
+    @staticmethod
+    def _run_values(study_id: Any, *, session_date: Any, cycle_id: Any, ran_at: Any,
+                    status: Any) -> Dict[str, Any]:
+        sid = _clip(study_id, 64)
+        sdate = str(session_date or "")[:10]
+        cid = _clip(cycle_id, 64)
+        ran = naive_utc(ran_at)
+        if not sid or len(sdate) != 10 or not cid or ran is None:
+            raise ValueError("a study run needs study_id, an ET session_date, cycle_id and ran_at")
+        return dict(study_id=sid, session_date=sdate, cycle_id=cid, ran_at=ran,
+                    status=_clip(status or RUN_STATUS_OK, _RUN_STATUS_LEN))
+
+    def _unique_key_enforced(self, table_name: str, columns: Sequence[str]) -> bool:
+        """Whether the existing table has a UNIQUE constraint/index on exactly
+        ``columns`` (every table ``create_all`` made does; cached)."""
+        cache = self.__dict__.setdefault("_unique_cache", {})
+        if table_name not in cache:
+            want = set(columns)
+            insp = inspect(self.engine)
+            found = any(set(u.get("column_names") or ()) == want
+                        for u in insp.get_unique_constraints(table_name))
+            found = found or any(bool(ix.get("unique")) and set(ix.get("column_names") or ()) == want
+                                 for ix in insp.get_indexes(table_name))
+            cache[table_name] = found
+        return cache[table_name]
+
+    def _insert_ignore(self, conn: Any, table: Any, values: Mapping[str, Any],
+                       key_cols: Sequence[str]) -> int:
+        """Insert one row unless its key already exists; 1 if inserted.
+
+        With the table's unique key in place this is the database's own
+        ``INSERT ... ON CONFLICT DO NOTHING`` (SQLite / PostgreSQL), so no
+        pre-read is needed and a concurrent writer cannot make it raise.
+        Otherwise (a legacy table without the key, or another dialect) it
+        looks up that one key in the same transaction first."""
+        dialect = conn.dialect.name
+        if dialect in ("sqlite", "postgresql") and self._unique_key_enforced(table.name, key_cols):
+            if dialect == "sqlite":
+                from sqlalchemy.dialects.sqlite import insert as d_insert
+            else:
+                from sqlalchemy.dialects.postgresql import insert as d_insert
+            res = conn.execute(d_insert(table).values(**values).on_conflict_do_nothing())
+            return int(res.rowcount or 0)
+        where = [table.c[k] == values[k] for k in key_cols]
+        if conn.execute(table.select().with_only_columns(table.c.id).where(*where).limit(1)).first():
             return 0
-        with session_scope(self.Session) as session:
-            existing = set()
-            for st, arm, sym, ts in session.query(
-                RuleShadowLeg.study_id, RuleShadowLeg.arm, RuleShadowLeg.symbol,
-                RuleShadowLeg.source_entry_ts,
-            ).filter(RuleShadowLeg.symbol.in_({r.symbol for r in rows})).all():
-                existing.add((st, arm, sym, naive_utc(ts)))
-            new = [r for r in rows
-                   if (r.study_id, r.arm, r.symbol, r.source_entry_ts) not in existing]
-        if not new:
-            return 0
-        try:
-            with session_scope(self.Session) as session:
-                session.add_all(new)
-            return len(new)
-        except IntegrityError:
-            # A concurrent writer inserted some of them: fall back to one by one.
-            inserted = 0
-            for r in new:
-                try:
-                    with session_scope(self.Session) as session:
-                        session.add(RuleShadowLeg(**{
-                            c.name: getattr(r, c.name) for c in RuleShadowLeg.__table__.columns
-                            if c.name != "id"
-                        }))
-                    inserted += 1
-                except IntegrityError:
-                    continue
-            return inserted
+        conn.execute(table.insert().values(**values))
+        return 1
+
+    def _insert_legs(self, conn: Any, rows: Sequence[Mapping[str, Any]]) -> int:
+        table = RuleShadowLeg.__table__
+        return sum(self._insert_ignore(conn, table, r, _LEG_KEY) for r in rows)
+
+    def _insert_run(self, conn: Any, run: Mapping[str, Any]) -> int:
+        return self._insert_ignore(conn, RuleStudyRun.__table__, run, _RUN_KEY)
 
     def close_leg(
         self,
@@ -429,25 +505,13 @@ class RuleShadowStore:
         False when it was already there. Raises on a DB error or an unusable
         argument (never stores a guessed key)."""
         self._ensure_table()
-        sid = _clip(study_id, 64)
-        sdate = str(session_date or "")[:10]
-        cid = _clip(cycle_id, 64)
-        ran = naive_utc(ran_at)
-        if not sid or len(sdate) != 10 or not cid or ran is None:
-            raise ValueError("record_study_run needs study_id, an ET session_date, cycle_id and ran_at")
+        run = self._run_values(study_id, session_date=session_date, cycle_id=cycle_id,
+                               ran_at=ran_at, status=status)
         try:
-            with session_scope(self.Session) as session:
-                exists = session.query(RuleStudyRun.id).filter(
-                    RuleStudyRun.study_id == sid, RuleStudyRun.session_date == sdate,
-                    RuleStudyRun.cycle_id == cid,
-                ).first()
-                if exists is not None:
-                    return False
-                session.add(RuleStudyRun(study_id=sid, session_date=sdate, cycle_id=cid,
-                                         ran_at=ran, status=_clip(status, 16)))
-            return True
+            with self.engine.begin() as conn:
+                return bool(self._insert_run(conn, run))
         except IntegrityError:
-            return False  # a concurrent writer recorded the same cycle
+            return False  # a concurrent writer recorded the same cycle (legacy-table path)
 
     # -- reads ----------------------------------------------------------------
     def observed_sessions(self, study_id: str, *, strict: bool = False) -> Set[str]:
@@ -487,6 +551,47 @@ class RuleShadowStore:
         """All legs (optionally one study / one status), ordered by id, with
         UTC-aware timestamp columns. Empty frame when the table does not
         exist yet, or on a DB error unless ``strict``."""
+        filters = []
+        if study_id is not None:
+            filters.append(RuleShadowLeg.study_id == str(study_id))
+        if status is not None:
+            filters.append(RuleShadowLeg.status == str(status))
+        return self._query_frame(filters, strict=strict)
+
+    def read_ledger_window(
+        self,
+        study_ids: Iterable[str],
+        *,
+        entries_since: datetime,
+        stop_closes_since: Optional[datetime] = None,
+        symbols: Iterable[str] = (),
+        strict: bool = True,
+    ) -> pd.DataFrame:
+        """The part of the ledger one shadow cycle needs, not the whole of it:
+        legs of ``study_ids`` that are open, OR whose ``source_entry_ts`` is
+        at/after ``entries_since`` (this and the previous ET day: the entry
+        arms' session counts and this cycle's own keys), OR that closed on
+        ``stop_atr`` at/after ``stop_closes_since`` (the arms' stop re-entry
+        cooldown; None = none), OR whose symbol is in ``symbols`` (the held
+        positions an exit study keys its legs on). Same frame shape as
+        :meth:`read_frame`; ``strict`` (default True) raises on a DB error."""
+        ids = [str(s) for s in study_ids]
+        if not ids:
+            return pd.DataFrame(columns=FRAME_COLUMNS)
+        since = naive_utc(entries_since)
+        if since is None:
+            raise ValueError("read_ledger_window needs entries_since")
+        any_of = [RuleShadowLeg.status == STATUS_OPEN, RuleShadowLeg.source_entry_ts >= since]
+        stop_since = naive_utc(stop_closes_since)
+        if stop_since is not None:
+            any_of.append(and_(RuleShadowLeg.close_reason == STOP_ATR_CLOSE_REASON,
+                               RuleShadowLeg.exit_ts >= stop_since))
+        syms = sorted({str(s).strip().upper() for s in symbols if str(s).strip()})
+        if syms:
+            any_of.append(RuleShadowLeg.symbol.in_(syms))
+        return self._query_frame([RuleShadowLeg.study_id.in_(ids), or_(*any_of)], strict=strict)
+
+    def _query_frame(self, filters: Sequence[Any], *, strict: bool) -> pd.DataFrame:
         try:
             if not self._has_table():
                 return pd.DataFrame(columns=FRAME_COLUMNS)
@@ -497,10 +602,8 @@ class RuleShadowStore:
             session = self.Session()
             try:
                 q = session.query(*[getattr(RuleShadowLeg, c) for c in cols])
-                if study_id is not None:
-                    q = q.filter(RuleShadowLeg.study_id == str(study_id))
-                if status is not None:
-                    q = q.filter(RuleShadowLeg.status == str(status))
+                for f in filters:
+                    q = q.filter(f)
                 rows = q.order_by(RuleShadowLeg.id).all()
             finally:
                 session.close()
