@@ -57,6 +57,11 @@ def sid(arm: str) -> str:
     return f"rulearm/{STUDY}/{arm}"
 
 
+#: Where _FakeBroker puts its databases: set by ``paper_env`` to a folder
+#: under the test's tmp_path, which pytest cleans up.
+_TMP_ROOT = None
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -71,10 +76,13 @@ class _FakeBroker:
 
         from data.rule_shadow_store import RuleShadowStore
 
+        # Under the test's tmp_path (set by ``paper_env``): pytest removes it.
+        root = _TMP_ROOT
         self.store = store if store is not None else PaperAccountStore(
-            f"sqlite:///{tempfile.mkdtemp(prefix='rule_arm_sleeves_')}/paper.db")
+            f"sqlite:///{tempfile.mkdtemp(prefix='rule_arm_sleeves_', dir=root)}/paper.db")
         # The shadow ledger the runner reads (its control legs): empty unless a test opens legs.
-        self.shadow = RuleShadowStore(f"sqlite:///{tempfile.mkdtemp(prefix='rule_arm_shadow_')}/shadow.db")
+        self.shadow = RuleShadowStore(
+            f"sqlite:///{tempfile.mkdtemp(prefix='rule_arm_shadow_', dir=root)}/shadow.db")
         self.quotes = dict(quotes)
         self.fee = fee
         self.submitted: List[Any] = []
@@ -184,6 +192,11 @@ def paper_env(monkeypatch, wall, tmp_path):
     monkeypatch.setattr("execution.kill_switch.GlobalKillSwitch.is_active",
                         lambda self, *a, **k: False, raising=False)
     _freeze_store_clock(monkeypatch, NOW)
+    import sys
+
+    brokers_dir = tmp_path / "brokers"
+    brokers_dir.mkdir()
+    monkeypatch.setattr(sys.modules[__name__], "_TMP_ROOT", str(brokers_dir))
     yield tmp_path
 
 
@@ -709,6 +722,23 @@ def _shadow_leg(broker, sym, *, arm="A", opened=STUDY_START, closed_at=None):
                                        net_ret=None, holding_days=None)
 
 
+def _mark_evaluated(output_dir, arms, decided, *, legacy=False, entry_reason=None):
+    """Append ``cycle_ran`` rows, as a persisted runner cycle writes them, for
+    ``arms`` at decision ``decided``. ``legacy``: a row written before the
+    ``decided_at`` field (the decision time is in ``cycle_id``)."""
+    path = output_dir / ras.STATE_DIRNAME / ras.CAPACITY_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for arm in arms:
+            row = {"session_date": "2026-11-24", "strategy_id": sid(arm), "reason": ras.CYCLE_RAN_REASON,
+                   "count": 0, "attempted": 0, "entry_reason": entry_reason,
+                   "cycle_id": decided.isoformat() if legacy else "orchestrator-cycle",
+                   "recorded_at": decided.isoformat()}
+            if not legacy:
+                row["decided_at"] = decided.isoformat()
+            fh.write(json.dumps(row) + "\n")
+
+
 def _fill_at(monkeypatch, broker, when, strategy_id, sym, side="buy", cid=None):
     _freeze_store_clock(monkeypatch, when)
     broker.store.apply_fill(client_order_id=cid or f"{strategy_id}-{sym}-{side}-{when:%m%d%H%M}",
@@ -750,6 +780,8 @@ def test_shadow_control_leg_covers_a_live_entry_sleeve_a_failed_to_fill(paper_en
         _live_book_xxx_hhh(monkeypatch, b)
     _shadow_leg(with_leg, "XXX")
     _shadow_leg(without, "XXX", arm="C")  # a non-control leg represents nothing
+    # The sleeves evaluated the decision that opened the leg (normal case).
+    _mark_evaluated(paper_env, RUN_ARMS, STUDY_START)
 
     report = _energy_run(with_leg)
     held = {k: set(v) for k, v in _held(with_leg).items()}
@@ -781,6 +813,7 @@ def test_shadow_control_leg_covers_a_name_sleeve_a_sold_on_its_own_stop(paper_en
         closed = {"open": None, "closed_this_cycle": CLOCK_AT,
                   "closed_before": CLOCK_AT - timedelta(minutes=5)}[leg]
         _shadow_leg(broker, "XXX", closed_at=closed)
+    _mark_evaluated(paper_env, RUN_ARMS, STUDY_START)
     report = _energy_run(broker, decided=PROD_DECIDED)
     held = {k: set(v) for k, v in _held(broker).items()}
     assert sid("A") not in held
@@ -790,6 +823,83 @@ def test_shadow_control_leg_covers_a_name_sleeve_a_sold_on_its_own_stop(paper_en
     else:
         assert report.studies[STUDY]["control_mirrored"] == []
         assert sid("C") not in held and _sleeve(report, "C")["skips"] == {"sector_cap": 1}
+
+
+def test_a_shadow_leg_from_a_cycle_an_arm_never_evaluated_stays_exogenous_for_it(paper_env, monkeypatch):
+    """A closing-bell straddle (or the flag off, the account unreadable, a
+    timeout): the shadow opened the control leg for XXX at decision
+    STUDY_START, but the sleeve runner evaluated nothing then. Per arm:
+
+    * C has no cycle_ran row for that decision (only one for another
+      decision, and a ``late_open`` row for this one): XXX counts for C, which
+      skips EEE at the sector cap;
+    * F evaluated it (a row with ``decided_at``): represented, F buys EEE;
+    * G evaluated it, recorded by an older row (decision time in
+      ``cycle_id`` only): represented, G buys EEE."""
+    broker = _FakeBroker(PRICES)
+    _live_book_xxx_hhh(monkeypatch, broker)
+    _shadow_leg(broker, "XXX")
+    _mark_evaluated(paper_env, ("A", "C"), STUDY_START - timedelta(hours=1))
+    _mark_evaluated(paper_env, ("C",), STUDY_START, entry_reason="late_open")
+    _mark_evaluated(paper_env, ("F",), STUDY_START)
+    _mark_evaluated(paper_env, ("G",), STUDY_START, legacy=True)
+    report = _energy_run(broker)
+    held = {k: set(v) for k, v in _held(broker).items()}
+    info = report.studies[STUDY]
+    assert info["control_mirrored"] == ["XXX"]
+    assert info["represented_by_arm"]["C"] == [] and info["represented_by_arm"]["F"] == ["XXX"]
+    assert info["represented_by_arm"]["G"] == ["XXX"]
+    assert sid("C") not in held and _sleeve(report, "C")["skips"] == {"sector_cap": 1}
+    assert held[sid("F")] == {"EEE"} and held[sid("G")] == {"EEE"}
+
+
+def test_an_unreadable_capacity_log_fails_closed_when_the_shadow_has_control_legs(paper_env, monkeypatch):
+    broker = _FakeBroker(PRICES)
+    _live_book_xxx_hhh(monkeypatch, broker)
+    _shadow_leg(broker, "XXX")
+    (paper_env / ras.STATE_DIRNAME / ras.CAPACITY_FILENAME).mkdir(parents=True)  # unreadable as a file
+    report = _energy_run(broker)
+    assert report.ran, report.reason
+    info = report.studies[STUDY]
+    assert all(v is None for v in info["represented_by_arm"].values())
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert held[sid("B")] == {"EEE"}  # no caps
+    for arm in ("C", "F", "G"):
+        assert sid(arm) not in held and set(_sleeve(report, arm)["skips"]) == {"arm_state_unavailable"}, arm
+
+
+def test_cycle_ran_rows_record_the_decision_time(paper_env):
+    """The rows the seeding matches against carry ``decided_at``; read back,
+    they map each sleeve to its evaluated decisions."""
+    broker = _FakeBroker(PRICES)
+    report = _run(broker)
+    assert report.ran, report.reason
+    rows = [r for r in _capacity_lines(paper_env) if r["reason"] == ras.CYCLE_RAN_REASON]
+    assert rows and {r["decided_at"] for r in rows} == {DECIDED.isoformat()}
+    ev = ras._evaluated_decisions(paper_env / ras.STATE_DIRNAME / ras.CAPACITY_FILENAME)
+    assert ev == {sid(a): {DECIDED} for a in RUN_ARMS}
+
+
+def test_a_live_buy_sold_earlier_today_still_uses_gs_daily_slot(paper_env, monkeypatch, wall):
+    """Live bought and sold YYY earlier this session (not represented: the
+    sleeves never saw it). Live's daily cap counts it (every BUY filled this
+    session), so G's does too, although the shadow counts only still-open
+    names: G (3 a day) has two slots left."""
+    broker = _FakeBroker(PRICES)
+    broker.store.apply_fill(client_order_id="live-b", symbol="YYY", side="buy", qty=1.0,
+                            fill_price=PRICES["YYY"], strategy_id="main_pipeline")
+    _freeze_store_clock(monkeypatch, NOW + timedelta(minutes=1))
+    broker.store.apply_fill(client_order_id="live-s", symbol="YYY", side="sell", qty=1.0,
+                            fill_price=PRICES["YYY"], strategy_id="main_pipeline")
+    _at(monkeypatch, wall, NOW + timedelta(minutes=10))
+    cands = [_cand("EEE", sector="Energy", price=10.0), _cand("FFF", sector="Financials", price=40.0),
+             _cand("GGG", sector="Utilities", price=80.0)]
+    payload = _payload(cands, decided=NOW + timedelta(minutes=8))  # YYY no longer held
+    report = _run(broker, now=NOW + timedelta(minutes=10), payload=payload)
+    held = {k: set(v) for k, v in _held(broker).items()}
+    assert held[sid("A")] == {"EEE", "FFF", "GGG"}
+    assert held[sid("G")] == {"EEE", "FFF"}
+    assert _sleeve(report, "G")["skips"]["daily_entry_cap"] == 1
 
 
 def test_a_pre_study_name_is_never_subtracted_even_when_represented(paper_env, monkeypatch):
@@ -803,6 +913,7 @@ def test_a_pre_study_name_is_never_subtracted_even_when_represented(paper_env, m
     for sym in ("HHH", "OXY"):
         _fill_at(monkeypatch, broker, STUDY_START, sid("A"), sym)
         _shadow_leg(broker, sym)
+    _mark_evaluated(paper_env, RUN_ARMS, STUDY_START)
     rows = _rows(dict(PRICES, OXY=30.0), OXY=_row("OXY", 30.0, sector="Energy"))
     cands = [_skip("EEE", "sector_cap", sector="Energy", price=10.0, roc=0.01)]
     payload = _payload(cands)
@@ -859,7 +970,11 @@ def test_shadow_control_open_at_reads_the_control_legs_open_at_cycle_start(paper
                                        now=CLOCK_AT - timedelta(minutes=5))
     start = ras._shadow_cycle_start(CLOCK_AT, PROD_DECIDED)
     assert start == CLOCK_AT
-    assert ras._shadow_control_open_at(broker.shadow, S3, start) == {"AAA", "BBB", "FFF"}
+    legs = ras._shadow_control_open_at(broker.shadow, S3, start)
+    assert set(legs) == {"AAA", "BBB", "FFF"}
+    # Each name carries its legs' decision times (source_entry_ts), for the
+    # per-arm evaluated-cycle match.
+    assert legs["AAA"] == {STUDY_START} and type(next(iter(legs["AAA"]))) is datetime
     # Without a broker clock the shadow stamps its own (later) now: the
     # decision is then the earlier of the two.
     assert ras._shadow_cycle_start(PROD_DECIDED + timedelta(seconds=9), PROD_DECIDED) == PROD_DECIDED
