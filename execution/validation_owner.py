@@ -145,6 +145,14 @@ def unreplayed_settings(settings_obj: Any) -> List[str]:
     if probe > 0:
         out.append(f"PAPER_PIPELINE_PROBE_WEIGHT={probe:g} (cold-start probe sizing) is not modelled "
                    "by the replay: unvalidated")
+    # Paper-only regime rules a rule-study adoption can set (Stage 3).
+    floor = getattr(settings_obj, "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER", None)
+    if floor is not None:
+        out.append(f"PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER={floor!r} (paper-only regime size floor) is not "
+                   "modelled by the replay: unvalidated")
+    if getattr(settings_obj, "PAPER_PIPELINE_REGIME_VETO_ENABLED", False) is True:
+        out.append("PAPER_PIPELINE_REGIME_VETO_ENABLED=True (paper-only full regime veto) is not modelled "
+                   "by the replay: unvalidated")
     return out
 
 

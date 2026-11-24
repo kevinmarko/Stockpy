@@ -1286,8 +1286,10 @@ def _withhold_regime(r: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _regime_veto_verdict(row: Optional[Dict[str, Any]], macro_dto: Any) -> Optional[str]:
-    """Would the regime vetoes have blocked this BUY candidate? For the
-    entry-decision log only (rule-study S3 arm F); never changes an order.
+    """Would the regime vetoes have blocked this BUY candidate? Recorded in the
+    entry-decision log for rule-study S3's arm F, and, with the paper-only
+    ``PAPER_PIPELINE_REGIME_VETO_ENABLED`` on, the verdict that withholds a
+    main_pipeline paper BUY (the rule arm F measures).
 
     ``"macro_kill_switch"`` when the macro kill switch held it (the paper path
     restored it from ``Action_Signal_Pre_Macro``, marked by
