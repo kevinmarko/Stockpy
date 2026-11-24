@@ -352,15 +352,21 @@ def _setting(settings_obj: Any, name: str) -> Any:
 
 
 def _live_regime_floor(study: Any, settings_obj: Any) -> float:
-    """The live size-down floor; the control arm's registered floor when the
-    setting is missing or non-finite (the study pauses on a mismatch)."""
+    """The live paper size-down floor (``rule_studies.paper_regime_floor``:
+    the paper-only floor when set, else HMM_BEAR_MIN_SIZE_MULTIPLIER); the
+    control arm's registered floor when it is missing or non-finite (the
+    study pauses on a mismatch)."""
+    from execution.rule_studies import paper_regime_floor
+
     control = float(study.entry_profiles[study.control_arm].regime_size_floor)
     try:
-        raw = _setting(settings_obj, "HMM_BEAR_MIN_SIZE_MULTIPLIER")
-        v = float(raw) if raw is not None and not isinstance(raw, bool) else float("nan")
-    except (TypeError, ValueError):
-        v = float("nan")
-    return v if math.isfinite(v) else control
+        live = settings_obj
+        if live is None:
+            from settings import settings as live  # noqa: PLC0415
+        v = paper_regime_floor(live)
+    except Exception:  # noqa: BLE001 -- unreadable: the registered floor
+        v = None
+    return v if v is not None else control
 
 
 def _stop_cooldown_since(now_utc: datetime, settings_obj: Any) -> Optional[datetime]:

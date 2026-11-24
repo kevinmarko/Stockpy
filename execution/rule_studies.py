@@ -83,12 +83,34 @@ class EntryArmProfile:
 #: ``(settings field, EntryArmProfile attribute)``; ``None`` in the profile
 #: matches a live 0 ("off"). ``regime_veto`` is checked separately against
 #: PAPER_PIPELINE_SKIP_REGIME_GATES / HMM_REGIME_GATE_MODE.
+#: The paper-only regime size floor (Stage 3). Its live value is
+#: :func:`paper_regime_floor` (the setting when set, else
+#: HMM_BEAR_MIN_SIZE_MULTIPLIER), never the raw field.
+PAPER_REGIME_FLOOR_KEY = "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER"
+
 ENTRY_CONTROL_SETTINGS: Tuple[Tuple[str, str], ...] = (
     ("PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY", "max_new_entries_per_day"),
     ("PAPER_PIPELINE_MAX_POSITIONS_PER_SECTOR", "max_positions_per_sector"),
     ("PAPER_PIPELINE_MAX_RUNUP_20D", "max_runup_20d"),
-    ("HMM_BEAR_MIN_SIZE_MULTIPLIER", "regime_size_floor"),
+    (PAPER_REGIME_FLOOR_KEY, "regime_size_floor"),
 )
+
+
+def paper_regime_floor(settings_obj: Any = None) -> Optional[float]:
+    """The regime size floor main_pipeline's paper BUYs use:
+    ``PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`` when set, else
+    ``HMM_BEAR_MIN_SIZE_MULTIPLIER`` (the floor the dashboard's
+    ``Regime_Multiplier`` already carries). None when the value in use is
+    missing, non-numeric or not finite (callers fail closed)."""
+    if settings_obj is None:
+        from settings import settings as settings_obj  # noqa: PLC0415
+    raw = getattr(settings_obj, PAPER_REGIME_FLOOR_KEY, None)
+    if raw is None:
+        raw = getattr(settings_obj, "HMM_BEAR_MIN_SIZE_MULTIPLIER", None)
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    v = float(raw)
+    return v if math.isfinite(v) else None
 
 
 @dataclass(frozen=True)
@@ -359,10 +381,16 @@ def _entry_pause_reason(study: RuleStudy, settings_obj: Any) -> Optional[str]:
     if getattr(settings_obj, "ENTRY_DECISION_LOG_ENABLED", None) is not True:
         return PAUSE_ENTRY_DECISION_LOG_OFF
     for field_name, attr in ENTRY_CONTROL_SETTINGS:
-        if not hasattr(settings_obj, field_name):
-            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
-        raw = getattr(settings_obj, field_name)
         want = getattr(prof, attr)
+        if field_name == PAPER_REGIME_FLOOR_KEY:
+            # The effective paper floor (the paper setting, else the shared one).
+            raw = paper_regime_floor(settings_obj)
+            if raw is None:
+                return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        elif not hasattr(settings_obj, field_name):
+            return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
+        else:
+            raw = getattr(settings_obj, field_name)
         if raw is not None and (isinstance(raw, bool) or not isinstance(raw, (int, float))):
             return f"{PAUSE_ENTRY_CONTROL_UNAVAILABLE}:{field_name}"
         if raw is not None and not math.isfinite(float(raw)):
