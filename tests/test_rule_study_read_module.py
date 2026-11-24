@@ -44,7 +44,7 @@ RULE_STUDY_MOVED = (
     "_hide_sleeve_verdicts", "freeze_or_load_sleeve_read", "_iso_utc", "_load_closed_trades", "_NOT_GIVEN",
     "_open_entry_fees", "sleeve_strategy_ids", "_load_sleeve_legs", "_load_capacity_skips",
     "SLEEVE_MAX_CAPACITY_SKIP_SHARE", "SLEEVE_MAX_COVERAGE_GAP_SHARE", "SLEEVE_MAX_LOST_EVIDENCE_SHARE",
-    "_pair_parts", "_sleeve_pair", "_sleeve_notional", "_sleeve_raw_pnl",
+    "SLEEVE_MIN_LOST_LEGS", "_sleeve_hold_spy", "_pair_parts", "_sleeve_pair", "_sleeve_notional", "_sleeve_raw_pnl",
     "SLEEVE_MIN_DIVERGENT_WEEKS",
     "_int_count", "_shadow_beta_prior", "_publish_once", "_sleeve_market_caps", "_snapshot_market_cap",
 )
