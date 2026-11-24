@@ -13,9 +13,9 @@
   ],
   "counts": {
     "live_safe": 368,
-    "no_op": 2,
+    "no_op": 3,
     "restart_required": 77,
-    "total": 447
+    "total": 448
   },
   "dynamic_sites": [
     {
@@ -561,13 +561,14 @@
   ],
   "no_op": [
     "PROMPT_MAX_CHARS",
+    "RULE_ARM_SLEEVE_WEIGHT_SCALE",
     "SENTIMENT_PIT_MIN_MONTHS"
   ],
   "poisoned_dynamic_sites": [],
   "read_forms": {
     "attr": 991,
     "factory_param": 4,
-    "getattr_const": 410,
+    "getattr_const": 411,
     "os_environ": 2
   },
   "read_forms_distinct_fields": {

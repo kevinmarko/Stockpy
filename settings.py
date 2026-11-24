@@ -404,19 +404,35 @@ class Settings(BaseSettings):
         gt=0.0,
         description=(
             "Notional each rule-arm sleeve starts with. Sleeve equity is this plus its "
-            "own realized and unrealized P&L; an entry buys the arm's sizing weight x "
-            "sleeve equity at the live quote."
+            "own realized and unrealized P&L, net of open entry fees; an entry buys "
+            "RULE_ARM_SLEEVE_WEIGHT_SCALE x the arm's sizing weight x sleeve equity at "
+            "the live quote, within the sleeve's own equity (each sleeve is its own "
+            "budget)."
         ),
     )
-    RULE_ARM_MAX_ACCOUNT_FRACTION: float = Field(
-        default=0.25,
+    RULE_ARM_SLEEVE_WEIGHT_SCALE: float = Field(
+        default=0.5,
         gt=0.0,
         le=1.0,
         description=(
-            "Ceiling on all rule-arm sleeves' combined gross position value as a "
-            "fraction of paper account equity. An entry that would pass it is skipped "
-            "and counted. main_pipeline trades earlier in each cycle, so it gets the "
-            "account's cash first."
+            "Common factor on every rule-arm sleeve's sizing weight. main_pipeline's "
+            "real entry days put 70-82% of equity to work at once, so at 1x a sleeve "
+            "fills on its first day and stops expressing its arm's rule; the same "
+            "factor applies to every arm, so the comparison between arms is unchanged."
+        ),
+    )
+    RULE_ARM_MAX_ACCOUNT_FRACTION: float = Field(
+        default=0.30,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Backstop ceiling on all rule-arm sleeves' combined gross position value as "
+            "a fraction of paper account equity (each sleeve is already limited to its "
+            "own equity, so with five run sleeves of RULE_ARM_SLEEVE_CASH it rarely "
+            "binds). An entry that would pass it is skipped and counted as a capacity "
+            "skip. main_pipeline trades earlier in each cycle, so it gets the "
+            "account's cash first, and sleeve buys never take account cash below a "
+            "10% reserve."
         ),
     )
     RULE_STUDIES_ENABLED: bool = Field(

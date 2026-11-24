@@ -3241,9 +3241,9 @@ async def _main_body_impl(effective_dry_run: bool, strict: bool = False,
             AgenticQueueStep(),
             BrokerExecutionStep(),
             RuleShadowStep(),
-            RuleArmSleeveStep(),
             StrategyForwardTestStep(),
             ModuleSleeveStep(),
+            RuleArmSleeveStep(),
             StateSnapshotStep(),
         ]
 

@@ -147,17 +147,6 @@ def test_rule_arm_sleeve_holdings_join_the_universe_observe_only(monkeypatch):
     assert "IGNORED" not in build.symbols
 
 
-def test_sleeve_holdings_come_before_shadow_legs_under_the_cap(monkeypatch):
-    from data.paper_account_store import PaperAccountStore
-
-    monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 1)
-    _open(["LEG1"], study_id="s3_entry_rules")
-    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
-                        lambda self, ids: {("rulearm/s3_entry_rules/C", "HELD"): datetime(2026, 11, 20, 15)})
-    build = ai.build_universe_detailed(None)
-    assert "HELD" in build.symbols and "LEG1" not in build.symbols
-
-
 def test_sleeve_read_failure_keeps_the_shadow_legs(monkeypatch, caplog):
     from data.paper_account_store import PaperAccountStore
 
@@ -171,3 +160,35 @@ def test_sleeve_read_failure_keeps_the_shadow_legs(monkeypatch, caplog):
         build = ai.build_universe_detailed(None)
     assert "LEG1" in build.symbols
     assert any("rule-arm sleeve" in r.getMessage() for r in caplog.records)
+
+
+def test_sleeve_holdings_keep_a_row_with_the_shadow_off(monkeypatch):
+    """Turning the shadow off never strands a real sleeve position without a row."""
+    from data.paper_account_store import PaperAccountStore
+
+    monkeypatch.setattr(settings, "RULE_STUDIES_ENABLED", False)
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", True)
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
+                        lambda self, ids: {("rulearm/s3_entry_rules/B", "HELD"): datetime(2026, 11, 25, 15)})
+    build = ai.build_universe_detailed(None)
+    assert "HELD" in build.symbols and "HELD" in build.rule_study_observe_only
+
+
+def test_sleeve_names_have_their_own_cap_and_do_not_crowd_out_legs(monkeypatch):
+    from data.paper_account_store import PaperAccountStore
+
+    monkeypatch.setattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 1)
+    _open(["LEG1"], study_id="s3_entry_rules")
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
+                        lambda self, ids: {("rulearm/s3_entry_rules/C", "HELD"): datetime(2026, 11, 20, 15)})
+    build = ai.build_universe_detailed(None)
+    assert {"HELD", "LEG1"} <= set(build.symbols)
+
+
+def test_sleeves_off_adds_no_sleeve_names(monkeypatch):
+    from data.paper_account_store import PaperAccountStore
+
+    monkeypatch.setattr(settings, "RULE_ARM_SLEEVES_ENABLED", False)
+    monkeypatch.setattr(PaperAccountStore, "open_position_entry_ts_by_strategy",
+                        lambda self, ids: {("rulearm/s3_entry_rules/C", "HELD"): datetime(2026, 11, 20, 15)})
+    assert "HELD" not in ai.build_universe_detailed(None).symbols

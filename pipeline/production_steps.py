@@ -5284,10 +5284,14 @@ def _rule_arm_rows_by_symbol(frames: List[pd.DataFrame]) -> Dict[str, Dict[str, 
 
 class RuleArmSleeveStep(PipelineStep):
     """Paper-trades every arm of each active entry-rule study (S3) as its own
-    sleeve, ``rulearm/<study>/<arm>`` (``execution/rule_arm_sleeves.py``),
-    right after ``RuleShadowStep``: exits first (the live signal exits and
-    ATR stop), then entries from this cycle's main_pipeline BUY candidates
-    under each arm's rules. Arm A runs too, as the like-for-like control.
+    sleeve, ``rulearm/<study>/<arm>`` (``execution/rule_arm_sleeves.py``):
+    exits first (the live signal exits and ATR stop), then entries from this
+    cycle's main_pipeline BUY candidates under each arm's rules. Arm A runs
+    too, as the like-for-like control; sizing-only arms (S3's D and E) get no
+    sleeve. It runs after ``ModuleSleeveStep``, last before the snapshot, so
+    the other sleeves never wait behind its order pacer and get the account's
+    cash first. The runner re-reads the real clock before ordering (the
+    broker clock only fixes the session date and the candidates' freshness).
 
     Same gates as the other sleeves (checked by the runner): nothing on a
     synthetic, abandoned or forced-account cycle (``may_persist`` re-checked

@@ -275,75 +275,89 @@ def _open_pipeline_paper_symbols() -> set:
 
 
 def _rule_study_leg_symbols(universe: Iterable[str]) -> Tuple[set, set]:
-    """``(legs, added)`` for universe source 7 (rule-study shadow legs).
+    """``(legs, added)`` for universe source 7 (rule studies: shadow legs and
+    the rule-arm paper sleeves).
 
-    Reads, for each ACTIVE study (``execution/rule_studies.py::active_studies``,
-    the same set ``run_rule_shadow`` evaluates; a closed or removed study pins
-    nothing), the symbols its rule-arm PAPER SLEEVES hold
-    (``rulearm/<study>/<arm>``, ``execution/rule_arm_sleeves.py``; real
-    positions, so they come first, newest entry first) and then the symbols
-    with an open shadow leg, newest source entry first. The cap
-    ``settings.RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` applies PER STUDY: each
-    active study adds up to that many of its own leg symbols that no other
-    source already put in ``universe`` (the cap counts AFTER that
-    subtraction, so names main_pipeline still holds never use it up), and
-    ``added`` is the union over the studies. So one study's many legs (S3's
-    arm-only entries) cannot crowd another study's (S2's) out of the
-    universe; at most ``cap x active studies`` symbols are added. ``legs`` is
-    ``added`` plus the leg symbols already in the universe. Both empty while
-    ``RULE_STUDIES_ENABLED`` is off or the cap is 0. Read-only, database
-    only. Fails soft to two empty sets with a warning (CONSTRAINT #6); a
-    study's legs beyond its cap get no row (unless another study's cap or
-    another source keeps the symbol) and are reported ``row_lost`` by the
-    shadow runner.
+    Two independent parts, each with its own gate, read and cap, so neither
+    can starve or silence the other:
+
+    * **Rule-arm paper sleeves** (``rulearm/<study>/<arm>``,
+      ``execution/rule_arm_sleeves.py``), real paper positions: gated on
+      ``RULE_ARM_SLEEVES_ENABLED`` (not on ``RULE_STUDIES_ENABLED``: turning
+      the shadow off must never strand a real position without a row, and
+      so without its ATR stop), read for EVERY registered entry study (an
+      inactive study's held sleeves are still managed by the runner), newest
+      entry first, capped at ``RULE_STUDY_MAX_UNIVERSE_SYMBOLS`` per study as
+      their OWN budget.
+    * **Shadow legs** of each ACTIVE study (``execution/rule_studies.py::
+      active_studies``, the set ``run_rule_shadow`` evaluates; a closed or
+      removed study's legs pin nothing), newest source entry first, gated on
+      ``RULE_STUDIES_ENABLED``, with the same per-study cap.
+
+    Each cap counts only symbols no other source (and, for the legs, no
+    sleeve) already put in ``universe``, so names main_pipeline still holds
+    never use it up. ``added`` is the union of both parts; ``legs`` is
+    ``added`` plus the rule-study symbols already in the universe. A part
+    whose cap is 0 or whose gate is off adds nothing. Read-only, database
+    only. Each part fails soft on its own to empty with a warning
+    (CONSTRAINT #6); a shadow leg beyond its cap gets no row and is reported
+    ``row_lost`` by the shadow runner, a sleeve position beyond its cap holds
+    and is counted by the sleeve runner.
     """
-    try:
-        if not bool(getattr(settings, "RULE_STUDIES_ENABLED", False)):
-            return set(), set()
-        cap = int(getattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 0) or 0)
-        if cap <= 0:
-            return set(), set()
-        from data.rule_shadow_store import RuleShadowStore
-        from execution.rule_studies import active_studies
-
-        studies = list(active_studies())
-        study_ids = [s.study_id for s in studies]
-        if not study_ids:
-            return set(), set()
-        by_study = RuleShadowStore(readonly=True).open_leg_symbols_by_study(study_ids)
-        sleeves_by_study = _rule_arm_sleeve_symbols(studies)
-        ordered_by_study = {}
-        for sid in study_ids:
-            merged: list = []
-            for sym in list(sleeves_by_study.get(sid) or []) + [str(s).upper() for s in (by_study.get(sid) or [])]:
-                if sym not in merged:
-                    merged.append(sym)
-            ordered_by_study[sid] = merged
-    except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
-        logger.warning("Universe: could not read open rule-study shadow legs: %s", exc)
-        return set(), set()
     present = {str(s).upper() for s in universe}
+    cap = int(getattr(settings, "RULE_STUDY_MAX_UNIVERSE_SYMBOLS", 0) or 0)
+    if cap <= 0:
+        return set(), set()
     added: set = set()
-    every_leg: set = set()
-    for sid in study_ids:
-        ordered = ordered_by_study[sid]
-        every_leg.update(ordered)
-        candidates = [s for s in ordered if s not in present]
+    every: set = set()
+
+    def _take(ordered: List[str], label: str, sid: str) -> None:
+        every.update(ordered)
+        candidates = [s for s in ordered if s not in present and s not in added]
         added.update(candidates[:cap])
         dropped = candidates[cap:]
         if dropped:
             logger.warning(
-                "Universe: %d symbol(s) with open %s shadow legs are beyond its "
+                "Universe: %d %s symbol(s) of %s are beyond the "
                 "RULE_STUDY_MAX_UNIVERSE_SYMBOLS=%d (per study) cap: %s",
-                len(dropped), sid, cap, ", ".join(dropped),
+                len(dropped), label, sid, cap, ", ".join(dropped),
             )
-    unkept = sorted(s for s in every_leg if s not in present and s not in added)
+
+    # 1. Rule-arm paper sleeves (real positions) first.
+    if bool(getattr(settings, "RULE_ARM_SLEEVES_ENABLED", False)):
+        try:
+            from execution.rule_studies import KIND_ENTRY, RULE_STUDIES
+
+            entry_studies = [s for s in RULE_STUDIES if getattr(s, "kind", None) == KIND_ENTRY]
+            sleeves_by_study = _rule_arm_sleeve_symbols(entry_studies)
+        except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
+            logger.warning("Universe: could not read open rule-arm sleeve positions: %s", exc)
+            sleeves_by_study = {}
+        for sid, ordered in sleeves_by_study.items():
+            _take(list(ordered or []), "rule-arm sleeve", sid)
+
+    # 2. Shadow legs of the active studies.
+    if bool(getattr(settings, "RULE_STUDIES_ENABLED", False)):
+        try:
+            from data.rule_shadow_store import RuleShadowStore
+            from execution.rule_studies import active_studies
+
+            study_ids = [s.study_id for s in active_studies()]
+            by_study = (RuleShadowStore(readonly=True).open_leg_symbols_by_study(study_ids)
+                        if study_ids else {})
+        except Exception as exc:  # noqa: BLE001 -- universe build must never fail on this
+            logger.warning("Universe: could not read open rule-study shadow legs: %s", exc)
+            study_ids, by_study = [], {}
+        for sid in study_ids:
+            _take([str(x).upper() for x in (by_study.get(sid) or [])], "shadow-leg", sid)
+
+    unkept = sorted(s for s in every if s not in present and s not in added)
     if unkept:
         logger.warning(
-            "Universe: rule-study shadow-leg symbols that get no row this cycle: %s",
+            "Universe: rule-study symbols (sleeves or shadow legs) that get no row this cycle: %s",
             ", ".join(unkept),
         )
-    return {s for s in every_leg if s in present} | added, added
+    return {s for s in every if s in present} | added, added
 
 
 def _rule_arm_sleeve_symbols(studies: Iterable[Any]) -> Dict[str, List[str]]:
