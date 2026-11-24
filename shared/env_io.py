@@ -137,6 +137,10 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "MODULE_SLEEVE_MAX_ACCOUNT_FRACTION",
     "RULE_STUDIES_ENABLED",  # bool — rule-study shadow ledger over main_pipeline entries (2026-11-23)
     "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",  # int — universe cap for open rule-study shadow legs (2026-11-23)
+    "RULE_ARM_SLEEVES_ENABLED",  # bool — S3 rule-arm paper sleeves (Stage 2, 2026-11-24); off = exits only
+    "RULE_ARM_SLEEVE_CASH",  # float — fixed sizing base per rule-arm sleeve (2026-11-24)
+    "RULE_ARM_SLEEVE_WEIGHT_SCALE",  # float — common factor on rule-arm sleeve weights (2026-11-24)
+    "RULE_ARM_MAX_ACCOUNT_FRACTION",  # float — rule-arm sleeves' combined gross backstop (2026-11-24)
     "EDGE_RATIO_SCORING_MIN_TRADES",
     "EDGE_RATIO_SCORING_LOOKBACK_TRADES",
     "EDGE_RATIO_SCORING_PRIOR_TRADES",

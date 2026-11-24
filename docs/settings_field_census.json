@@ -1,6 +1,6 @@
 {
   "meta": {
-    "git_commit": "1bfa2f1e3d7daa10c18ba42b1abf8c57990da6f9",
+    "git_commit": "96a875240aa450ad282d06dd32c1df5835ff7c8c",
     "generator": "scripts/measure_settings_census.py"
   },
   "field_types": {
@@ -1054,8 +1054,8 @@
     }
   },
   "env_io_lists": {
-    "allowed_keys_len": 399,
-    "allowed_keys_unique_len": 399,
+    "allowed_keys_len": 403,
+    "allowed_keys_unique_len": 403,
     "allowed_keys_duplicates": {},
     "allowed_keys_duplicate_total_extra": 0,
     "secret_keys_len": 42,
@@ -1120,8 +1120,8 @@
   "partition": {
     "counts": {
       "SECRET": 34,
-      "IN_ALLOWED_KEYS": 399,
-      "UNCLASSIFIED": 15
+      "IN_ALLOWED_KEYS": 403,
+      "UNCLASSIFIED": 11
     },
     "secret": [
       "ALERT_EMAIL_FROM",
@@ -1496,6 +1496,10 @@
       "ROBINHOOD_SCHEDULED_LOGIN_CUTOFF_ET",
       "ROBINHOOD_SCHEDULED_LOGIN_ENABLED",
       "ROBINHOOD_SCHEDULED_LOGIN_TIME_ET",
+      "RULE_ARM_MAX_ACCOUNT_FRACTION",
+      "RULE_ARM_SLEEVES_ENABLED",
+      "RULE_ARM_SLEEVE_CASH",
+      "RULE_ARM_SLEEVE_WEIGHT_SCALE",
       "RULE_STUDIES_ENABLED",
       "RULE_STUDY_MAX_UNIVERSE_SYMBOLS",
       "RUNTIME_FLAGS_REFRESH_ENABLED",
@@ -1570,10 +1574,6 @@
       "MODEL_TRADE_STRATEGIES",
       "OUTPUT_DIR",
       "PROMPT_CACHE_DIR",
-      "RULE_ARM_MAX_ACCOUNT_FRACTION",
-      "RULE_ARM_SLEEVES_ENABLED",
-      "RULE_ARM_SLEEVE_CASH",
-      "RULE_ARM_SLEEVE_WEIGHT_SCALE",
       "SYNC_WATCHLIST_FILES",
       "WATCH_RULES_FILE"
     ],
@@ -1633,30 +1633,6 @@
         "description": "Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback."
       },
       {
-        "field": "RULE_ARM_MAX_ACCOUNT_FRACTION",
-        "in_excluded_from_gui": false,
-        "settings_py_line": 428,
-        "description": "Backstop ceiling on all rule-arm sleeves' combined gross position value as a fraction of paper account equity (each sleeve is already limited to its own equity, so with five run sleeves of RULE_ARM..."
-      },
-      {
-        "field": "RULE_ARM_SLEEVES_ENABLED",
-        "in_excluded_from_gui": false,
-        "settings_py_line": 388,
-        "description": "Paper-trade every arm of each active entry-rule study (S3, execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account, strategy_id 'rulearm/<study>/<arm>', arm A included as the like..."
-      },
-      {
-        "field": "RULE_ARM_SLEEVE_CASH",
-        "in_excluded_from_gui": false,
-        "settings_py_line": 402,
-        "description": "Notional each rule-arm sleeve starts with. Sleeve equity is this plus its own realized and unrealized P&L, net of open entry fees, and caps the sleeve's gross (each sleeve is its own budget). An en..."
-      },
-      {
-        "field": "RULE_ARM_SLEEVE_WEIGHT_SCALE",
-        "in_excluded_from_gui": false,
-        "settings_py_line": 414,
-        "description": "Common factor on every rule-arm sleeve's sizing weight. main_pipeline's real entry days put 70-82% of equity to work at once, so at 1x a sleeve fills on its first day and stops expressing its arm's..."
-      },
-      {
         "field": "SYNC_WATCHLIST_FILES",
         "in_excluded_from_gui": true,
         "settings_py_line": 2563,
@@ -1682,12 +1658,7 @@
       "SYNC_WATCHLIST_FILES",
       "WATCH_RULES_FILE"
     ],
-    "unclassified_not_covered_anywhere": [
-      "RULE_ARM_MAX_ACCOUNT_FRACTION",
-      "RULE_ARM_SLEEVES_ENABLED",
-      "RULE_ARM_SLEEVE_CASH",
-      "RULE_ARM_SLEEVE_WEIGHT_SCALE"
-    ]
+    "unclassified_not_covered_anywhere": []
   },
   "secret_sanity": {
     "phantom_secret_keys": [

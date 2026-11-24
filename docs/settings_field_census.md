@@ -4,7 +4,7 @@
 > `scripts/measure_settings_census.py` and re-derived on each run. Regenerate with:
 > `python3 scripts/measure_settings_census.py --write`
 
-- Measured at commit: `1bfa2f1e3d7daa10c18ba42b1abf8c57990da6f9`
+- Measured at commit: `96a875240aa450ad282d06dd32c1df5835ff7c8c`
 - Machine-readable companion: [`settings_field_census.json`](settings_field_census.json)
 - Prose triage of these findings: [`settings_partition_notes.md`](settings_partition_notes.md)
 
@@ -63,7 +63,7 @@ A future kind-derivation switch needs an explicit branch for each of these:
 
 | Name | len() | len(set()) | Note |
 |---|---|---|---|
-| `ALLOWED_KEYS` | 399 | 399 | 0 duplicate entries (clean) |
+| `ALLOWED_KEYS` | 403 | 403 | 0 duplicate entries (clean) |
 | `SECRET_KEYS` | 42 | 41 | 1 duplicate entries |
 | `_JSON_KEYS` | 13 | 13 | frozenset |
 | `EXCLUDED_FROM_GUI` | 11 | 11 | frozenset; third classification bucket |
@@ -77,10 +77,10 @@ Every `Settings.model_fields` name classified into exactly one bucket.
 | Bucket | Count | Definition |
 |---|---|---|
 | `SECRET` | 34 | in `env_io.SECRET_KEYS` |
-| `IN_ALLOWED_KEYS` | 399 | in `env_io.ALLOWED_KEYS` |
-| `UNCLASSIFIED` | 15 | in neither |
+| `IN_ALLOWED_KEYS` | 403 | in `env_io.ALLOWED_KEYS` |
+| `UNCLASSIFIED` | 11 | in neither |
 
-Of the 15 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **4** are accounted for nowhere.
+Of the 11 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED_FROM_GUI` bucket and **0** are accounted for nowhere.
 
 ### Every `UNCLASSIFIED` field
 
@@ -95,10 +95,6 @@ Of the 15 `UNCLASSIFIED` fields, **11** are accounted for by the third `EXCLUDED
 | `MODEL_TRADE_STRATEGIES` | L690 | yes | ALLOWLIST of strategy ids whose closed trades count as model outcomes (execution/model_trade_policy.py): only these are bridged from the paper ledger into the transactions_store 'trades' ledger, an... |
 | `OUTPUT_DIR` | L2537 | yes | Directory for generated reports. Defaults to <LOCAL_DATA_ROOT>/output when unset. |
 | `PROMPT_CACHE_DIR` | L5298 | yes | Directory for the signed-version disk cache. Each prompt ID gets a sub-directory; up to PROMPT_CACHE_KEEP_VERSIONS signed .json files are kept per ID for offline rollback. |
-| `RULE_ARM_MAX_ACCOUNT_FRACTION` | L428 | **no** | Backstop ceiling on all rule-arm sleeves' combined gross position value as a fraction of paper account equity (each sleeve is already limited to its own equity, so with five run sleeves of RULE_ARM... |
-| `RULE_ARM_SLEEVES_ENABLED` | L388 | **no** | Paper-trade every arm of each active entry-rule study (S3, execution/rule_arm_sleeves.py) as its own sleeve in the FMP paper account, strategy_id 'rulearm/<study>/<arm>', arm A included as the like... |
-| `RULE_ARM_SLEEVE_CASH` | L402 | **no** | Notional each rule-arm sleeve starts with. Sleeve equity is this plus its own realized and unrealized P&L, net of open entry fees, and caps the sleeve's gross (each sleeve is its own budget). An en... |
-| `RULE_ARM_SLEEVE_WEIGHT_SCALE` | L414 | **no** | Common factor on every rule-arm sleeve's sizing weight. main_pipeline's real entry days put 70-82% of equity to work at once, so at 1x a sleeve fills on its first day and stops expressing its arm's... |
 | `SYNC_WATCHLIST_FILES` | L2563 | yes | Colon-separated paths (shell PATH convention) to additional plain-text watchlist files (one ticker per line, '#' = comment) consumed by data.portfolio_sync.build_sync_report(). Missing files are to... |
 | `WATCH_RULES_FILE` | L4833 | yes | Path to watch_rules.yaml. Defines per-symbol ntfy push-alert rules (action_change, conviction_above, conviction_below). Missing file = no rules active (silent no-op). |
 
