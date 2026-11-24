@@ -528,31 +528,43 @@ stop) as the shadow legs.
   where the divergent legs' own D is non-zero. Legs that can never be measured
   (a short, missing exit data, a session outside the calendar) are dropped
   from both books, as in the shadow; a trade without an entry time drops every
-  leg of its symbol from the pair and counts as lost. It is None (never a
-  veto) when the arm or A is capacity-bound, coverage is short, the sleeve
-  diverged in fewer than 4 weeks, the SE is degenerate, more than 10% of the
-  arm's or A's divergent legs (by count or by entry notional) are lost
-  evidence, adding the dropped legs' raw realized P&L back could flip it, or
-  the arm did not run (D, E). Entries voided by a registered rule
-  (`execution/rule_arm_voids.py`) are not sleeve-read legs at all.
+  leg of its symbol from the pair and counts as lost. **Dropped evidence leans
+  toward the control:** the dropped legs' realized P&L, market-adjusted with
+  the leg's book beta (a closed leg that lost leg-days to missing bars, such
+  as a delisting, adds what the book did not keep), is added back to give
+  `sleeve_d_with_dropped`, and `sleeve_contradicts` is True when either the
+  book or the book with the dropped legs contradicts (`contradicts_fired`).
+  It is None (never a veto) when the arm or A is capacity-bound, coverage is
+  short, the sleeve diverged in fewer than 4 weeks, the SE is degenerate,
+  more than 10% of both sides' pooled divergent legs (by count or by entry
+  notional, and at least 2 legs) were lost with no realized P&L the add-back
+  could use (open legs, legs without data), or the arm did not run (D, E).
+  Entries voided by a registered rule (`execution/rule_arm_voids.py`) are not
+  sleeve-read legs at all.
 - **It is frozen on its own**, in `OUTPUT_DIR/rule_studies/s3_entry_rules_sleeve_read.json`,
   once the shadow read is frozen and nothing is pending, write-once (a
   concurrent run loads the first file). It never changes a shadow verdict and
   the shadow's frozen file never contains it. Before the shadow freeze the
   report shows it as progress only, with no shadow sign.
 - **Measured rates** at 0.5 SE (seeded simulations through the real books,
-  400 trials): a true edge is falsely vetoed 0% of the time with clean fills,
-  3.6% with 20% of trades missed and 0.5% fill noise, and 4.3% with
-  path-dependent misses. At zero edge the sleeve contradicts the shadow 0%
-  with clean fills, 11.5% with misses and fill noise and 6.0% with
-  path-dependent misses; those are not costs, since an ADOPT at zero edge is a
-  false adoption and a veto only keeps the control. Against a shadow that
-  overstates the edge by 4% while the sleeve's true D is zero, the veto fires
-  38% of the time (24% at 1 SE). Conditional on an ADOPT-like shadow
-  (week-cluster z ≥ 2, Fable's review), 0.5 SE falsely vetoed a true edge in
-  under 1% of trials and caught roughly two to three times as many bad
-  adoptions as 1 SE. The veto is a backstop against a sleeve clearly going
-  the other way, not a second test.
+  400 trials each; the read is None in 0–8% of trials):
+  - True edge, vetoed: 0% with clean fills, 5.0% with 20% of trades missed
+    and 0.5% fill noise, 3.7% with path-dependent misses, 0% with 4% of legs
+    unmeasurable or untimed.
+  - Zero edge, contradicted: 0% clean, 12.0% with misses and fill noise, 4.5%
+    with path-dependent misses, 2.0% with 4% bad legs. These are not costs: an
+    ADOPT at zero edge is a false adoption and a veto only keeps the control.
+  - A shadow overstating the edge by 4% while the sleeve's true D is zero:
+    vetoed 35% of the time (24% at 1 SE); 10.6% conditional on an ADOPT-like
+    shadow (week-cluster z ≥ 2), where 0.5 SE caught about twice as many bad
+    adoptions as 1 SE and vetoed a true edge in about 1% of trials.
+  - One delisting-style −50% loser among the arm's own legs: vetoed in 61% of
+    true-edge trials, through the add-back. The shadow book drops that loss
+    too, so the arm really did worse than its edge gained; keeping the
+    control is the intended outcome.
+  The simulations have 20 sessions; the real read has 60, so its SE is
+  steadier. The veto is a backstop against a sleeve clearly going the other
+  way, not a second test.
 - **Stage 3 vetoes on `sleeve_contradicts` True only**, read from the frozen
   sleeve file. None is not a veto.
 - **Other disclosed differences.** Sleeve fills carry real slippage and costs; a
@@ -740,8 +752,13 @@ Dated and append-only.
     cycle, whatever their P&L (close reason `voided_pre_fix_seed`), and are
     not sleeve-read legs, open or closed.
   - **Never-measurable legs** no longer turn an arm's sleeve check off for
-    good. They are dropped pairwise, with the count, notional and flip guards
-    above; divergence is by (symbol, entry session), not by weight.
+    good. They are dropped pairwise; their realized P&L is added back and can
+    only add a veto; only legs with no usable P&L count as lost evidence.
+    Divergence is by (symbol, entry session), not by weight, and the 4-week
+    minimum counts weeks of divergent legs only.
+  - **Voided re-buys.** The void list matches only entries made before
+    2026-11-24 21:00 UTC (the close); a later same-session re-buy is a normal
+    leg.
   - **Unknown entry fees** on an open sleeve position are estimated by the
     cost model (#1357), not left unmeasured.
   - **Threshold** `SLEEVE_CONTRADICT_SE` 1.0 → 0.5, on the measured rates
