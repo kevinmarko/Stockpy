@@ -229,12 +229,14 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`):
   picks it up on its next wake. Only six paper-only keys can ever be written
   (`PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY`, `..._MAX_POSITIONS_PER_SECTOR`,
   `..._MAX_RUNUP_20D`, `..._ATR_STOP_MULTIPLE`, `..._REGIME_MIN_SIZE_MULTIPLIER`,
-  `PAPER_PIPELINE_SKIP_REGIME_GATES`); never `PAPER_TRADING`, `ADVISORY_ONLY`, a
+  `..._REGIME_VETO_ENABLED`); never `PAPER_TRADING`, `ADVISORY_ONLY`, a
   Robinhood, queue-mode, notional-cap or credential key.
 - **When it refuses or waits.** The live value no longer equals the control
-  arm's (`live_changed`), the key is pinned by a shell export (`env_pinned`), or
-  applying it would pause another study whose read is not frozen yet
-  (`deferred`, retried daily).
+  arm's (`live_changed`), the rest of an entry study's control baseline has
+  changed since (`baseline_changed`), the key is pinned by a shell export
+  (`env_pinned`), or the key is a control setting of another study that is
+  still collecting or whose own adoption is still pending (`deferred`, retried
+  daily, one alert when it starts).
 - **Audit, alert, rollback.** Each decision is a row in `rule_study_promotions`
   with the value before and after and the frozen file's SHA-256; an applied or
   refused change sends a push alert. `python scripts/rule_study_promotion.py
@@ -244,7 +246,21 @@ automatically (plan `.claude/rule_study_promotion_implementation_plan.md`):
 - **It changes no verdict.** Adoption reads the decision rule above; it adds no
   test and no peek. After an adoption the study pauses (live ≠ arm A); a new
   study, pre-registered in its own document, starts from the adopted value.
+- **What an automatic change means.** No typed confirmation; it takes effect
+  at the daemon's next wake and applies to every later main_pipeline paper
+  trade; those trades feed the production Kelly ledger and the freeze count.
+  Positions opened or closed under it stay after a rollback, and a rollback
+  does not re-arm the study. Live may still differ from the shadow where the
+  shadow had no constraint (cash, the probe and portfolio gross caps, the risk
+  gate's heat check). Adoptions are one factor at a time: a combination with
+  another study's adopted rule was never measured (the alert says so).
 - **S2 waits for S3.** Every S3 arm shares the live 2.5×ATR stop, so an S2
-  adoption would pause S3 mid-study. It is deferred until S3's read is frozen.
+  adoption would pause S3 mid-study. It is deferred until S3's read is frozen
+  and S3's own adoption is settled.
+- **It re-prices every open stop at once.** The live stop applies the current
+  multiple to every open main_pipeline position. Adopting 2.0 closes, on the
+  next cycle, positions already 2.0–2.5 ATR below entry, at prices past the new
+  stop; adopting 3.5 loosens every open stop. The shadow's legs never had that
+  transition.
 
 Shown in the webapp: Strategy Report Card → Rule testing (read-only).

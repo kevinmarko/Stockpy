@@ -150,7 +150,7 @@ reads a gated execution queue the pipeline writes.
   (`PAPER_PIPELINE_PROBE_FLOOR_AFTER_KELLY`, never the Robinhood queue) (holiday-aware hours, stale
   quotes rejected), skips the regime vetoes on paper while `PAPER_PIPELINE_SKIP_REGIME_GATES`
   (default on: kill-switch-held BUYs trade, the risk gate skips `hmm_regime`/`macro_kill_switch`
-  except on missing macro data, the probe ignores the regime multiplier; the advisory path and the
+  except on missing macro data, the probe is still scaled by the regime multiplier; the advisory path and the
   Robinhood queue keep both vetoes), and closes on `RISK REDUCE`) → `RuleShadowStep` (the
   pre-registered rule studies' shadow ledger, `execution/rule_shadow.py` / `rule_studies.py`: one
   virtual leg per study arm for each new main_pipeline entry, exits evaluated on the same row, and
