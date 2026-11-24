@@ -493,9 +493,15 @@ stop) as the shadow legs.
   at a fixed size scale their sleeves would buy A's names at other sizes and
   add cost without a different decision. The shadow read covers them.
 - **Why an arm-A sleeve exists.** Live main_pipeline sizes off the whole
-  account, so only a sleeve is comparable with a sleeve. Only arm A's sleeve
-  counts main_pipeline's own book toward its caps, so it takes what live takes;
-  every other sleeve is its own portfolio from an empty pre-study set.
+  account, so only a sleeve is comparable with a sleeve. Arm A's sleeve counts
+  main_pipeline's whole book toward its caps, so it takes what live takes.
+  Every other sleeve counts the part of that book the study does not already
+  represent, the shadow's rule: names main_pipeline entered before the start,
+  plus later live entries with neither a shadow control-arm leg open at the
+  start of the cycle nor a sleeve-A position or buy today (amendment 6). A live
+  entry the study represents is never counted again in another arm: that arm
+  holds its own copy or refused it under its own rule. Unknown inputs (the
+  shadow ledger or sleeve A unreadable) open nothing in a capped arm.
 - **Sizing.** qty = 0.25 × arm weight × $5,000 / live quote, the same base in
   every sleeve; a sleeve's own equity caps its gross. Buys keep 10% of account
   cash for main_pipeline, and all sleeves stay within 30% of equity.
