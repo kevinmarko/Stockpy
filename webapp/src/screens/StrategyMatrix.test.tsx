@@ -93,6 +93,10 @@ describe("StrategyMatrix screen", () => {
     expect(await screen.findByRole("heading", { name: "Signal modules" })).toBeInTheDocument();
     expect(within(await findModuleCard("macro_regime")).getByText("macro_regime")).toBeInTheDocument();
     expect(within(await findModuleCard("regime_multiplier")).getByText("regime_multiplier")).toBeInTheDocument();
+    // Pin the premise of the beforeEach stub: the Dynamic weights panel shows
+    // the same module names, so an unscoped name query can't pass by accident.
+    expect(await screen.findAllByText("macro_regime")).toHaveLength(2);
+    expect(await screen.findAllByText("regime_multiplier")).toHaveLength(2);
   });
 
   it("read-only (writable false) hides Save and shows the disabled note", async () => {
