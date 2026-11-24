@@ -43,7 +43,12 @@ Plan: `.claude/abc_rule_testing_implementation_plan.md` (approved 2026-11-23).
 - [ ] `docs/experiments/s2_atr_stop.md` pre-registered before the arm starts
 - [ ] Isolation tests, docs, `make local-ci`
 
-## PR-C — HMM credit proxy replay (Phase 4)
-- [ ] BAA10Y → HY OAS mapping on the overlap; `PitHmmConfig.credit_spread_source`
-- [ ] Agreement check vs real-feature HMM (threshold pre-set)
-- [ ] 2007–2026 paper-rules replay; FIX_LOG entry (diagnostic)
+## PR-C — HMM credit proxy replay (Phase 4): SUPERSEDED, not built (2026-11-24)
+Other PRs closed the history gap by a more direct route than the planned splice:
+- #1326 made `BAA10Y` the live HMM's credit input (`HMM_CREDIT_SPREAD_SERIES`, default), so the
+  replay and the live HMM read the same series and no HY-OAS-scale splice or agreement check is needed.
+- #1330 (fit ensemble) and #1337 re-ran `paper_rules_family` over 2005-06..2026-11 with the live
+  ensemble: PIT readings on 5,388/5,508 rows, deployable=True, PBO 0.400
+  (`docs/VALIDATION_STRATEGY_FIX_LOG.md`, "paper_rules_family on the HMM fit ensemble").
+- Still open (operator's call, recorded there): the live paper-rules config matches no
+  pre-registered variant, and probe sizing is not replayed, so main_pipeline stays unvalidated.

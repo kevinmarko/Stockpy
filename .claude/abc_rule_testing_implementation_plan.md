@@ -154,6 +154,9 @@ B: 2.0×, C: 3.5×) as the first arm study.
 
 ## Phase 4 — Close the HMM history gap (validation-only; no live HMM change)
 
+> **Superseded 2026-11-24:** #1326 moved the live HMM itself to BAA10Y, and #1330/#1337 re-ran the
+> 2005–2026 replay on it, so the splice below was not built. See the task tracker's PR-C section.
+
 Finding: the store already holds FRED **BAA10Y** (Moody's Baa − 10Y) back to 1986, an existing
 source, so no new vendor is needed. Plan:
 1. Map BAA10Y to the BAMLH0A0HYM2 scale on the 2023-09 → 2026-11 overlap (linear fit, disclosed).
