@@ -1303,6 +1303,37 @@ class TestRecoveryRacingASlowRun:
         (row,) = rows()
         assert row["status"] == "applying" and claim_token(row) == "first-recovery"  # untouched
 
+    def test_a_recovery_in_progress_is_itself_in_flight(self, monkeypatch):
+        # The re-claim restarts the row's age: a third run arriving while a
+        # recovery works on an old row leaves it alone instead of recovering
+        # it a second time.
+        from sqlalchemy import text
+
+        def die(*a, **k):
+            raise _Died()
+
+        real = rfw.write_override
+        monkeypatch.setattr(rfw, "write_override", die)
+        freeze_s2("B")
+        with pytest.raises(_Died):
+            run(S2)
+        monkeypatch.setattr(rfw, "write_override", real)
+        store = self._store()
+        old = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=rsp.RECOVERY_MIN_AGE_SECONDS * 2)
+        with store.engine.begin() as c:
+            c.execute(text("UPDATE rule_study_promotions SET updated_at = :t"), {"t": old})
+        real_live, third = rsp._fresh_live, []
+
+        def live_with_a_third_run(*a, **k):
+            if not third:
+                third.append(run(S2))
+            return real_live(*a, **k)
+
+        monkeypatch.setattr(rsp, "_fresh_live", live_with_a_third_run)
+        res = run(S2)
+        assert third[0].status == "skipped" and third[0].reason.startswith("apply_in_flight")
+        assert res.status == "applied" and store_flags() == {ATR: 2.0}
+
     @pytest.mark.parametrize("other_value", [3.0, 2.0])
     def test_the_undo_never_touches_another_writers_value(self, monkeypatch, alerts, other_value):
         from data.rule_study_promotion_store import RuleStudyPromotionStore
