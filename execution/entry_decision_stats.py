@@ -70,6 +70,22 @@ def spy_sessions(spy_closes: Optional[pd.Series]) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(clean_closes(spy_closes).index)
 
 
+def nyse_sessions(start: Any, end: Any) -> Optional[pd.DatetimeIndex]:
+    """NYSE regular sessions in ``[start, end]``: weekdays minus ``holidays.NYSE``
+    (which lists the special closures too). None when the calendar is unavailable,
+    so a caller can fall back honestly instead of guessing."""
+    try:
+        import holidays
+
+        lo, hi = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
+        if hi < lo:
+            return pd.DatetimeIndex([])
+        hol = [pd.Timestamp(x) for x in holidays.NYSE(years=range(lo.year, hi.year + 1)).keys()]
+        return pd.DatetimeIndex(pd.bdate_range(lo, hi, freq="C", holidays=hol))
+    except Exception:  # noqa: BLE001 - no calendar: the caller decides the fallback
+        return None
+
+
 def _as_sessions(sessions: Any) -> pd.DatetimeIndex:
     if sessions is None:
         return pd.DatetimeIndex([])
@@ -89,7 +105,8 @@ def forward_window_returns(
 ) -> Dict[int, Dict[str, Any]]:
     """Per horizon: ``{"ret": float|None, "target_date": Timestamp|None, "resolved": bool}``.
 
-    ``sessions`` is the SPY session calendar (``spy_sessions``). The base
+    ``sessions`` is the session calendar (the NYSE calendar from the fill job,
+    or ``spy_sessions``). The base
     session is ``decision_date`` and must be one of ``sessions``; the target
     of horizon h is the h-th session after it. A horizon resolves only when
     (a) the target session is strictly before ``today`` and (b) ``closes`` has

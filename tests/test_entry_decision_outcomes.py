@@ -119,6 +119,29 @@ class TestFillStatus:
         res = fill.compute_fill("2026-10-03", spy, spy, FAR)  # Saturday
         assert res["status"] == "not_a_session" and res["fwd"][5] is None
 
+    def test_weekday_spy_gap_is_not_final_and_does_not_shift_horizons(self):
+        c = _closes(60)
+        gap = c.index[12]  # a real NYSE weekday session
+        spy = (c * 2).drop(gap)
+        # Recent: stays pending (a later SPY top-up can fill it), never the final
+        # "not_a_session"; long after the horizon it ages to no_bars, also honest.
+        assert fill.compute_fill(gap, c, spy, c.index[20])["status"] == "pending"
+        assert fill.compute_fill(gap, c, spy, FAR)["status"] == "no_bars"
+        base = c.index[5]
+        res = fill.compute_fill(base, c, spy, FAR)
+        # h=10 targets c.index[15] (counted across the gap in NYSE sessions,
+        # not one session late in SPY's bars).
+        assert res["fwd"][10] == pytest.approx(c.iloc[15] / c.iloc[5] - 1)
+        assert res["fwd"][5] == pytest.approx(c.iloc[10] / c.iloc[5] - 1)
+
+    def test_without_calendar_only_weekends_are_not_a_session(self, monkeypatch):
+        monkeypatch.setattr(fill, "nyse_sessions", lambda *a, **k: None)
+        c = _closes(60)
+        gap = c.index[12]
+        spy = c.drop(gap)
+        assert fill.compute_fill(gap, c, spy, c.index[20])["status"] == "pending"
+        assert fill.compute_fill("2026-10-03", spy, spy, FAR)["status"] == "not_a_session"
+
     def test_existing_values_are_kept(self):
         spy = _closes(60)
         existing = {"fwd_ret_5d": 0.123, "spy_ret_5d": 0.01}
@@ -438,6 +461,16 @@ class TestReportGating:
     def test_empty_frame(self):
         assert rpt.build_report(pd.DataFrame())["collapsed_rows"] == 0
 
+    def test_not_evaluated_verdict_is_neither_treated_nor_control(self):
+        d = pd.DataFrame({
+            "outcome": ["skipped", "skipped", "taken", "taken"],
+            "reason": ["kill_switch", "runup_20d_above_max", "submitted", "submitted"],
+            "rule_runup": ["not_evaluated", "runup_20d_above_max", None, "not_evaluated"],
+        })
+        g = next(x for x in rpt._groups(d) if x["name"] == "rule_runup: would withhold vs pass")
+        assert list(g["treated"]) == [False, True, False, False]
+        assert list(g["control"]) == [False, False, True, False]
+
 
 class TestReplay:
     def test_roc20_uses_only_bars_before_decision_day(self):
@@ -466,6 +499,13 @@ class TestReplay:
         assert "NOT the registered S1 read" in out["caveat"] and "outside S1's sample" in out["caveat"]
         doc = " ".join(replay.__doc__.split())
         assert "does not count toward S1's planned n and does not substitute for S1's read" in doc
+
+    def test_load_buy_rows_keeps_strong_buy_like_live_entries(self, tmp_path):
+        ts = "2026-11-02T16:00:00+00:00"
+        (tmp_path / "state_snapshot_20261102T160000Z.json").write_text(json.dumps({"timestamp": ts, "signals": [
+            {"symbol": "AAA", "action": "STRONG BUY"}, {"symbol": "BBB", "action": "BUY"},
+            {"symbol": "CCC", "action": "HOLD"}, {"symbol": "DDD", "action": "RISK REDUCE"}]}))
+        assert sorted(replay.load_buy_rows(str(tmp_path))["symbol"]) == ["AAA", "BBB"]
 
     def test_threshold_required_when_cap_is_off(self, monkeypatch, capsys):
         from settings import settings

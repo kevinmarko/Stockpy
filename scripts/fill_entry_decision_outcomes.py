@@ -3,10 +3,13 @@
 Reads ``EntryDecisionStore.pending_fills()`` and loads each symbol's adjusted
 closes once (plus SPY) from ``HistoricalStore.read_stored_bars``.
 
-Window alignment: horizons are counted in SPY SESSIONS (the dates SPY has a
-finite close), never in rows of the symbol's own series. Base = the decision's
-trading_date, which must be a SPY session; target of horizon h = the h-th SPY
-session after it, and it must be strictly before today's ET date. The stock
+Window alignment: horizons are counted in NYSE SESSIONS (weekdays minus
+``holidays.NYSE``, from SPY's first stored bar to today), never in rows of the
+symbol's own series and never in SPY's stored bars, so one missing SPY bar
+neither shifts a horizon nor ends a row. Base = the decision's trading_date,
+which must be a session; target of horizon h = the h-th session after it, and
+it must be strictly before today's ET date. Without the calendar the job falls
+back to SPY's stored bars as sessions (logged). The stock
 (and SPY) return resolves only with a finite close on exactly the base date
 and exactly the target date; a gap in the symbol's bars leaves the horizon
 unresolved (None), never skipped over and never 0.
@@ -24,8 +27,8 @@ decision-store write, no bar-store write) and is always stored-only.
 
 Status: ``filled`` (all horizons resolved), ``pending``, ``no_bars`` (final:
 still unresolved more than 5 sessions past the 20-session horizon) or
-``not_a_session`` (final: SPY has sessions on both sides of the decision date
-but none on it, so no base close exists). Stored horizon values are kept
+``not_a_session`` (final: the decision date is a weekend or NYSE holiday inside
+the calendar's range; a weekday session that only lacks a SPY bar stays pending). Stored horizon values are kept
 (COALESCE). Idempotent. Exit 0 on success.
 
 Usage: python scripts/fill_entry_decision_outcomes.py [--dry-run] [--no-fetch] [--json]
@@ -38,7 +41,7 @@ import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Set
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -57,6 +60,7 @@ from execution.entry_decision_stats import (  # noqa: E402
     NO_BARS_GRACE_SESSIONS,
     clean_closes,
     forward_window_returns,
+    nyse_sessions,
     sessions_between,
     spy_sessions,
 )
@@ -85,6 +89,21 @@ def _finite_or_none(v: Any) -> Optional[float]:
     return f if np.isfinite(f) else None
 
 
+def session_calendar(spy_close: Optional[pd.Series], today: Any) -> Tuple[pd.DatetimeIndex, bool]:
+    """``(sessions, from_nyse_calendar)``: NYSE sessions over SPY's stored range
+    (first to last bar, never past ``today``); SPY's own stored bars when the
+    calendar is unavailable. Ending at SPY's last bar keeps a stale SPY series
+    from aging rows into the final ``no_bars``."""
+    spy_sess = spy_sessions(spy_close)
+    if len(spy_sess) == 0:
+        return spy_sess, False
+    cal = nyse_sessions(spy_sess.min(), min(spy_sess.max(), pd.Timestamp(today).normalize()))
+    if cal is None:
+        logger.warning("NYSE calendar unavailable; counting sessions in SPY's stored bars.")
+        return spy_sess, False
+    return cal, True
+
+
 def compute_fill(
     decision_date: Any,
     sym_close: Optional[pd.Series],
@@ -92,6 +111,7 @@ def compute_fill(
     today: Any,
     horizons=HORIZONS,
     existing: Optional[Dict[str, Any]] = None,
+    calendar: Optional[Tuple[pd.DatetimeIndex, bool]] = None,
 ) -> Dict[str, Any]:
     """``{"fwd": {h: float|None}, "spy": {h: float|None}, "status": str}``.
 
@@ -101,7 +121,7 @@ def compute_fill(
     """
     day = pd.Timestamp(decision_date).normalize()
     today_ts = pd.Timestamp(today).normalize()
-    sess = spy_sessions(spy_close)
+    sess, from_cal = calendar if calendar is not None else session_calendar(spy_close, today_ts)
     f = forward_window_returns(sym_close, day, horizons, today=today_ts, sessions=sess)
     s = forward_window_returns(spy_close, day, horizons, today=today_ts, sessions=sess)
     existing = existing or {}
@@ -112,7 +132,12 @@ def compute_fill(
         spy[h] = spy[h] if spy[h] is not None else s[h]["ret"]
     if all(fwd[h] is not None and spy[h] is not None for h in horizons):
         status = "filled"
-    elif len(sess) and day not in sess and sess.min() < day < sess.max():
+    elif (
+        len(sess) and day not in sess and sess.min() < day < sess.max()
+        # Without the calendar a missing SPY bar is not proof of a closed
+        # market: only a weekend is final then.
+        and (from_cal or day.dayofweek >= 5)
+    ):
         status = "not_a_session"
     else:
         elapsed = sessions_between(sess, day, today_ts) if len(sess) else None
@@ -126,8 +151,8 @@ def compute_fill(
 def needed_sessions(decision_dates: Iterable[Any], spy_close: Optional[pd.Series], today: Any,
                     horizons=HORIZONS) -> Set[pd.Timestamp]:
     """Base and already-due target sessions a symbol needs closes on."""
-    sess = spy_sessions(spy_close)
     today_ts = pd.Timestamp(today).normalize()
+    sess, _ = session_calendar(spy_close, today_ts)
     need: Set[pd.Timestamp] = set()
     for d in decision_dates:
         day = pd.Timestamp(d).normalize()
@@ -216,6 +241,7 @@ def run(*, dry_run: bool = False, fetch: bool = True, store=None, hist=None, fet
     if fetch:
         _top_up([SPY])
     spy_close = cache.get(SPY)
+    calendar = session_calendar(spy_close, today_ts)
 
     if fetch:
         need_fetch = []
@@ -235,7 +261,8 @@ def run(*, dry_run: bool = False, fetch: bool = True, store=None, hist=None, fet
         try:
             sc = spy_close if sym == SPY else _stored(sym)
             for _, r in grp.iterrows():
-                res = compute_fill(r["trading_date"], sc, spy_close, today_ts, existing=r.to_dict())
+                res = compute_fill(r["trading_date"], sc, spy_close, today_ts, existing=r.to_dict(),
+                                   calendar=calendar)
                 summary["rows"].append({"id": int(r["id"]), "symbol": sym, "trading_date": r["trading_date"],
                                         "status": res["status"], "fwd": res["fwd"], "spy": res["spy"]})
                 key = res["status"] if res["status"] in FINAL_STATUSES else "still_pending"

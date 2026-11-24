@@ -129,6 +129,6 @@ governs.
 - **Collapse priority.** A name that was both skipped and later taken on the
   same day counts as taken. That moves borderline names into the taken group
   and biases D toward 0, which is conservative for the "keep the cap" branch.
-- **Other skip reasons.** Rows skipped for `kill_switch`, `order_error`,
+- **Other skip reasons.** Rows skipped for `kill_switch`, `cycle_error`, `order_error`,
   `kelly_unmeasured` or `risk_gate:*` are in neither group. Report their
   counts, so a large share is visible.
