@@ -688,6 +688,33 @@ def _restore_process_global_caches_after_each_test() -> Any:
     restore(snap)
 
 
+def _fresh_per_test_dir(tmp_path_factory: Any, label: str) -> Any:
+    """Create a fresh, empty, uniquely named directory for ONE test, in O(1).
+
+    Per-test autouse fixtures must use this instead of
+    ``tmp_path_factory.mktemp(name)``. ``mktemp`` numbers its directory by
+    scanning every entry already in the worker's base temp dir
+    (``_pytest.pathlib.make_numbered_dir`` -> ``find_prefixed``), and that dir
+    holds one entry per test (``tmp_path``) plus one per ``mktemp`` call, so the
+    scan grows with the tests already run: a quadratic per-worker cost. Two
+    ``mktemp`` calls per test (runtime-flags store, Robinhood login lock) made
+    4000 trivial tests take 65 s instead of 26 s (min of runs, same box;
+    sys time 22 s -> 5 s), which an xdist worker running ~4.7k tests of the full
+    suite pays on top of its real work. Here the unique name is a uuid and the
+    parent is one shared sub-dir, so nothing is ever scanned. The directory is
+    still created eagerly, empty, per test and under pytest's base temp dir, so
+    it is cleaned up with the session exactly as ``mktemp`` dirs were.
+    ``tests/test_conftest_per_test_dir_scan_guard.py`` fails if a per-test
+    autouse fixture calls ``mktemp`` again."""
+    import uuid
+
+    root = tmp_path_factory.getbasetemp() / "per_test_dirs"
+    root.mkdir(mode=0o700, exist_ok=True)
+    path = root / f"{label}_{uuid.uuid4().hex}"
+    path.mkdir(mode=0o700)
+    return path
+
+
 @pytest.fixture(autouse=True)
 def _isolate_runtime_flags_store_in_tests(monkeypatch, tmp_path_factory):
     """Point the runtime-flags store (and its sibling audit log) at a per-test
@@ -714,7 +741,7 @@ def _isolate_runtime_flags_store_in_tests(monkeypatch, tmp_path_factory):
     """
     import runtime_flags as _rf
 
-    store_dir = tmp_path_factory.mktemp("runtime_flags")
+    store_dir = _fresh_per_test_dir(tmp_path_factory, "runtime_flags")
     monkeypatch.setenv(_rf.PATH_OVERRIDE_ENV_VAR, str(store_dir / _rf.STORE_FILENAME))
 
 
@@ -786,12 +813,13 @@ def _isolate_robinhood_login_lock_in_tests(monkeypatch, tmp_path_factory):
     sidecar) at a per-test temp dir. Without this, every xdist worker's
     stub-worker login tests would flock the SAME ``OUTPUT_DIR`` lock file
     and refuse each other (``RobinhoodLoginInProgress``), and the suite
-    could contend with a live daemon's real lock. ``mktemp`` is lazy per
-    test and cheap; tests that need two processes on one lock set
-    ``_lock_dir_override`` themselves."""
+    could contend with a live daemon's real lock. The dir comes from
+    ``_fresh_per_test_dir`` (a uuid-named dir, no base-temp scan; ``mktemp``
+    is quadratic over a long worker); tests that need two processes on one
+    lock set ``_lock_dir_override`` themselves."""
     import data.robinhood_login as _rhl
 
-    monkeypatch.setattr(_rhl, "_lock_dir_override", tmp_path_factory.mktemp("rh_login_lock"))
+    monkeypatch.setattr(_rhl, "_lock_dir_override", _fresh_per_test_dir(tmp_path_factory, "rh_login_lock"))
     monkeypatch.setattr(_rhl, "_xlock_holder", None)
 
 
