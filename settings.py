@@ -1523,6 +1523,18 @@ class Settings(BaseSettings):
             "rows). Only consulted when FMP_NEWS_ENABLED is True."
         ),
     )
+    NEWS_HEADLINE_FULL_REFRESH_SECONDS: float = Field(
+        default=21600.0,
+        ge=0.0,
+        description=(
+            "How long signals/news_catalyst.py keeps a symbol's fetched FMP "
+            "headline window before refetching all of it. Within this time "
+            "(and the same US/Eastern date) a cycle fetches only the newest "
+            "pages until it reaches articles it already has, merges them "
+            "into the cached window and trims it to the lookback. 0 disables "
+            "the cache (every call is a full fetch)."
+        ),
+    )
     FMP_ECON_INDICATORS: str = Field(
         default="unemploymentRate",
         description=(
@@ -3719,6 +3731,50 @@ class Settings(BaseSettings):
             "sentiment source keeps running normally throughout."
         ),
     )
+    GDELT_COOLDOWN_CLEAR_SUCCESSES: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Consecutive served GDELT responses needed before a tripped "
+            "cooldown is fully cleared. Once GDELT_COOLDOWN_SECONDS expires "
+            "requests resume on probation: any single failure during "
+            "probation re-opens the cooldown at once, and only this many "
+            "successes in a row restore the normal "
+            "GDELT_COOLDOWN_THRESHOLD-failures-to-trip behaviour. Stops one "
+            "lucky response in the middle of a 429 storm from re-arming the "
+            "full failure budget. 1 restores the old one-success-clears rule."
+        ),
+    )
+    GDELT_REQUEST_TIMEOUT_SECONDS: float = Field(
+        default=5.0,
+        gt=0.0,
+        description=(
+            "Read timeout, in seconds, for every GDELT DOC API request "
+            "(GDELTSource's artlist windows and GDELTVolumeSource's "
+            "timelinevol sector calls); the connect timeout is a fixed 3 s. "
+            "A healthy GDELT answers well inside this, and a host that is "
+            "not answering costs this much per request before the cooldown "
+            "breaker trips, so a shorter value keeps a stalled host from "
+            "eating the sentiment-ingestion wall-clock budget."
+        ),
+    )
+    SENTIMENT_INGESTION_HWM_OVERLAP_HOURS: float = Field(
+        default=24.0,
+        ge=0.0,
+        description=(
+            "Overlap, in hours, behind each (symbol, source) high-water mark "
+            "-- the newest as_of already archived in sentiment_ingestion_audit "
+            "-- when CompositeSentimentSource.fetch_all() narrows a source's "
+            "fetch window. Each source is asked only for documents since "
+            "max(lookback start, mark - this overlap), so a cycle re-fetches "
+            "a short overlap instead of the whole "
+            "SENTIMENT_INGESTION_LOOKBACK_DAYS window. The overlap catches "
+            "late-indexed articles (GDELT seendate lag) and clock skew; "
+            "already-archived documents in it are skipped by the UNIQUE "
+            "doc_key. Only used when the caller passes no explicit since "
+            "(scripts/backfill_sentiment_history.py does, and is unaffected)."
+        ),
+    )
     SENTIMENT_DESENTENCIZE_ENABLED: bool = Field(
         default=False,
         description=(
@@ -3970,6 +4026,19 @@ class Settings(BaseSettings):
             "Calendar days of GDELT article-volume history used to compute "
             "each cycle's Sector Heat Factor. Only consulted once "
             "SECTOR_HEAT_ENABLED is True."
+        ),
+    )
+    SECTOR_HEAT_CACHE_TTL_SECONDS: float = Field(
+        default=21600.0,
+        ge=0.0,
+        description=(
+            "How long compute_sector_heat_factors() reuses a sector's "
+            "computed heat value (keyed by sector, lookback, sigma and the "
+            "US/Eastern date) instead of re-querying GDELT. The factor is a "
+            "smoothed daily article-volume series, so it moves little within "
+            "a day while each sector costs one throttled GDELT call per "
+            "cycle. Only real finite values are cached; a failed or empty "
+            "sector is retried next cycle. 0 disables the cache."
         ),
     )
 

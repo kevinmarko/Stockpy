@@ -47,8 +47,9 @@ Two smaller items:
   - `lgbm_ranker` is neutral while it is non-deployable.
 
 ## Not fixed / still open
-- **Forecasting:** ARIMA and Holt-Winters refit every cycle, about 55–60 s even off-hours with no
-  new bar. Not profiled here.
+- **Forecasting:** the 55–60 s once put down to ARIMA/Holt-Winters refits was wrong: measured on
+  2026-11-24 they take about 0.03 s per symbol. Where the forecasting step's time actually goes is
+  being measured in [`daemon_cycle_bottleneck_review_2026_11_24.md`](daemon_cycle_bottleneck_review_2026_11_24.md).
 - **Attention_Score** is display-only: no signal or model reads it. The remaining fetch time buys a
   dashboard column.
 - **Edge Ratio** is NaN at scoring, so `edge_garch`'s ±15 edge half never fires. That needs its

@@ -429,6 +429,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "FMP_ECON_INDICATORS",                # str  — comma-separated series names (not JSON)
     "FMP_NEWS_PAGE_LIMIT",                # int  — articles per /news/stock page
     "FMP_NEWS_MAX_PAGES",                 # int  — pagination ceiling per symbol per call
+    "NEWS_HEADLINE_FULL_REFRESH_SECONDS", # float — incremental FMP headline cache full-refresh period
     "FMP_MAX_SECONDS_PER_CYCLE",          # float — per-cycle wall-clock budget
     # Jules coding-agent API (data/jules_client.py). The credential itself
     # (JULES_API_KEY) is in SECRET_KEYS — CONSTRAINT #3, never GUI-writable.
@@ -517,6 +518,9 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "EDGAR_COOLDOWN_THRESHOLD",
     "EDGAR_COOLDOWN_SECONDS",
     "GDELT_MIN_REQUEST_INTERVAL_SECONDS",
+    "GDELT_REQUEST_TIMEOUT_SECONDS",
+    "GDELT_COOLDOWN_CLEAR_SUCCESSES",
+    "SENTIMENT_INGESTION_HWM_OVERLAP_HOURS",
     "GDELT_MAX_RETRIES",
     "GDELT_RETRY_BACKOFF_SECONDS",
     "GDELT_COOLDOWN_THRESHOLD",
@@ -533,6 +537,7 @@ ALLOWED_KEYS: tuple[str, ...] = (
     "EDGAR_FULLTEXT_CHUNK_TOKENS",
     "SECTOR_HEAT_ENABLED",
     "SECTOR_HEAT_SMOOTHING_SIGMA",
+    "SECTOR_HEAT_CACHE_TTL_SECONDS",
     "SECTOR_HEAT_LOOKBACK_DAYS",
     "WIKIPEDIA_ATTENTION_ENABLED",
     "WIKIPEDIA_ATTENTION_LOOKBACK_DAYS",

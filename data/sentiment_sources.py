@@ -125,7 +125,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, Dict, List, Optional, Tuple, Type
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -552,8 +553,15 @@ class YahooRSSSource(SentimentSource):
 #      requests. Skipping fast is what lets the other sources
 #      (EDGAR etc.) actually get their share of the wall-clock
 #      budget. Requiring CONSECUTIVE failures is what keeps a single flaky
-#      socket from opening it; one success resets the count and clears any
-#      open cooldown.
+#      socket from opening it. Clearing is stricter than tripping: once the
+#      cooldown expires by time, requests resume on PROBATION, where a single
+#      failure re-opens it at once and only ``GDELT_COOLDOWN_CLEAR_SUCCESSES``
+#      consecutive successes restore normal trust (see
+#      ``_gdelt_note_success``).
+#   4. **Cycle deadline** -- ``_gdelt_get(deadline=...)`` refuses to start a
+#      throttle wait or retry sleep that would end past the caller's
+#      wall-clock deadline (``GDELTDeadlineReached``), so the limiter's own
+#      sleeps cannot overrun the sentiment-ingestion budget.
 #
 # Honesty note: GDELT publishes no hard rate-limit number, so the defaults
 # below are a conservative choice, not a documented contract. They are
@@ -570,6 +578,26 @@ _gdelt_last_request_time: float = 0.0
 _gdelt_consecutive_failures: int = 0
 _gdelt_cooldown_until: float = 0.0
 _gdelt_cooldown_logged: bool = False
+# Consecutive served responses since the last failure; only consulted while a
+# tripped cooldown is on probation (see ``_gdelt_note_success``).
+_gdelt_consecutive_successes: int = 0
+
+# Fixed connect timeout for GDELT requests; the read timeout is the setting
+# GDELT_REQUEST_TIMEOUT_SECONDS. A TCP connect to a healthy host takes well
+# under a second, so 3 s only bounds a host that is not accepting at all.
+_GDELT_CONNECT_TIMEOUT_SECONDS = 3.0
+
+
+def _gdelt_request_timeout() -> Tuple[float, float]:
+    """``(connect, read)`` timeout tuple for one GDELT request."""
+    from settings import settings as _settings
+    try:
+        read = float(getattr(_settings, "GDELT_REQUEST_TIMEOUT_SECONDS", 5.0))
+    except (TypeError, ValueError):
+        read = 5.0
+    if not math.isfinite(read) or read <= 0:
+        read = 5.0
+    return (_GDELT_CONNECT_TIMEOUT_SECONDS, read)
 
 
 class GDELTUnavailable(Exception):
@@ -589,17 +617,26 @@ class GDELTCooldownOpen(GDELTUnavailable):
     WARNING per symbol."""
 
 
+class GDELTDeadlineReached(GDELTUnavailable):
+    """The request (or its retry) was not attempted because the throttle wait
+    or retry sleep would end at/after the caller's wall-clock deadline. Our
+    own budget, not a host failure: it never counts toward the cooldown, and
+    callers log it at INFO."""
+
+
 def reset_gdelt_rate_limiter() -> None:
     """Clear the shared limiter's state (spacing clock, consecutive-429 count,
     cooldown). For tests and for a long-lived process that wants a fresh
     budget; never needed on the normal path."""
     global _gdelt_last_request_time, _gdelt_consecutive_failures
     global _gdelt_cooldown_until, _gdelt_cooldown_logged
+    global _gdelt_consecutive_successes
     with _gdelt_throttle_lock:
         _gdelt_last_request_time = 0.0
         _gdelt_consecutive_failures = 0
         _gdelt_cooldown_until = 0.0
         _gdelt_cooldown_logged = False
+        _gdelt_consecutive_successes = 0
 
 
 # Cross-process state-file path, monkeypatchable so tests never touch the real
@@ -618,8 +655,14 @@ def _gdelt_throttle_state_path() -> Path:
     return _settings.LOCAL_DATA_ROOT / "rate_limits" / "gdelt.state"
 
 
-def _gdelt_throttle(min_interval: float) -> None:
+def _gdelt_throttle(min_interval: float, deadline: Optional[float] = None) -> None:
     """Space request ISSUANCE by at least ``min_interval`` seconds.
+
+    ``deadline`` (``time.monotonic()`` scale, or ``None`` for unbounded):
+    raises ``GDELTDeadlineReached`` -- without sleeping and without claiming
+    a request slot -- when the in-process wait would end at/after it, or when
+    it has already passed before the cross-process wait (whose length this
+    process cannot know in advance).
 
     The lock is deliberately held across the sleep (see the section comment
     above). ``time.monotonic`` — not ``time.time`` — so an NTP step cannot
@@ -641,10 +684,17 @@ def _gdelt_throttle(min_interval: float) -> None:
     with _gdelt_throttle_lock:
         now = time.monotonic()
         elapsed = now - _gdelt_last_request_time
-        if elapsed < min_interval:
-            time.sleep(min_interval - elapsed)
+        wait = min_interval - elapsed if elapsed < min_interval else 0.0
+        if deadline is not None and now + wait >= deadline:
+            raise GDELTDeadlineReached(
+                f"GDELT throttle wait of {wait:.1f}s would pass the cycle deadline"
+            )
+        if wait > 0:
+            time.sleep(wait)
         _gdelt_last_request_time = time.monotonic()
 
+    if deadline is not None and time.monotonic() >= deadline:
+        raise GDELTDeadlineReached("cycle deadline reached before the GDELT request")
     from data.cross_process_throttle import wait_turn
     wait_turn(_gdelt_throttle_state_path(), min_interval)
 
@@ -677,21 +727,55 @@ def _gdelt_note_failure(threshold: int, cooldown_seconds: float) -> None:
     of which mean the host is not serving us. Opens the cooldown once
     ``threshold`` CONSECUTIVE ones have been seen."""
     global _gdelt_consecutive_failures, _gdelt_cooldown_until, _gdelt_cooldown_logged
+    global _gdelt_consecutive_successes
     with _gdelt_throttle_lock:
         _gdelt_consecutive_failures += 1
-        if threshold > 0 and _gdelt_consecutive_failures >= threshold:
+        _gdelt_consecutive_successes = 0
+        # ``_gdelt_cooldown_until > 0`` means the breaker has tripped and has
+        # not yet been cleared -- either still open, or expired by time and on
+        # probation. A failure on probation re-opens it immediately: the host
+        # has not shown it is serving us again.
+        on_probation = _gdelt_cooldown_until > 0.0
+        if threshold > 0 and (_gdelt_consecutive_failures >= threshold or on_probation):
             _gdelt_cooldown_until = time.monotonic() + max(0.0, cooldown_seconds)
             _gdelt_cooldown_logged = False
 
 
 def _gdelt_note_success() -> None:
-    """Record one served response, clearing the consecutive-failure count and
-    any open cooldown."""
+    """Record one served response.
+
+    Always resets the consecutive-failure count. A tripped cooldown
+    (``_gdelt_cooldown_until > 0``) is cleared only after
+    ``GDELT_COOLDOWN_CLEAR_SUCCESSES`` consecutive successes:
+
+    * While the cooldown is OPEN, requests are skipped, so a success can only
+      come from a request already in flight when it opened (another thread);
+      it counts toward clearing but does not shorten the open period unless
+      the full count is reached.
+    * Expiry stays by TIME (``_gdelt_in_cooldown`` returns False once
+      ``GDELT_COOLDOWN_SECONDS`` pass). Requests then resume on probation:
+      each success counts toward clearing, and any failure re-opens the
+      cooldown at once (``_gdelt_note_failure``). Before this rule one lucky
+      response in a 429 storm reset everything, and the storm then needed
+      ``GDELT_COOLDOWN_THRESHOLD`` fresh failures -- each a full timeout or
+      retry cycle -- to trip again.
+
+    With the setting at 1 a single success clears, the old behaviour.
+    """
     global _gdelt_consecutive_failures, _gdelt_cooldown_until, _gdelt_cooldown_logged
+    global _gdelt_consecutive_successes
+    from settings import settings as _settings
+    try:
+        needed = int(getattr(_settings, "GDELT_COOLDOWN_CLEAR_SUCCESSES", 2))
+    except (TypeError, ValueError):
+        needed = 2
+    needed = max(1, needed)
     with _gdelt_throttle_lock:
         _gdelt_consecutive_failures = 0
-        _gdelt_cooldown_until = 0.0
-        _gdelt_cooldown_logged = False
+        _gdelt_consecutive_successes += 1
+        if _gdelt_cooldown_until > 0.0 and _gdelt_consecutive_successes >= needed:
+            _gdelt_cooldown_until = 0.0
+            _gdelt_cooldown_logged = False
 
 
 # Longest GDELT Retry-After wait honored per retry, in seconds.
@@ -720,14 +804,27 @@ def _gdelt_retry_after_seconds(resp: Any, fallback: float) -> float:
     return min(_RETRY_AFTER_CAP_SECONDS, max(0.0, value))
 
 
-def _gdelt_get(params: Dict[str, Any], *, timeout: float = 10.0) -> Any:
+def _gdelt_get(
+    params: Dict[str, Any],
+    *,
+    timeout: Any = None,
+    deadline: Optional[float] = None,
+) -> Any:
     """Issue one throttled, retrying GET against the GDELT DOC API.
 
     Returns a successful ``requests.Response``. Raises ``GDELTUnavailable``
     when the request was skipped (cooldown open) or every retry was rate
     limited, and re-raises any other transport error for the caller's own
     try/except to convert into the empty result the ABC requires.
+
+    ``timeout`` defaults to ``_gdelt_request_timeout()`` (3 s connect,
+    ``GDELT_REQUEST_TIMEOUT_SECONDS`` read). ``deadline`` (monotonic scale;
+    ``None`` = unbounded) makes the call raise ``GDELTDeadlineReached``
+    instead of starting a throttle wait or retry sleep that would end at or
+    past it.
     """
+    if timeout is None:
+        timeout = _gdelt_request_timeout()
     from settings import settings as _settings
 
     min_interval = float(getattr(_settings, "GDELT_MIN_REQUEST_INTERVAL_SECONDS", 5.0))
@@ -741,7 +838,7 @@ def _gdelt_get(params: Dict[str, Any], *, timeout: float = 10.0) -> Any:
 
     last_exc: Optional[Exception] = None
     for attempt in range(max(0, max_retries) + 1):
-        _gdelt_throttle(min_interval)
+        _gdelt_throttle(min_interval, deadline)
         try:
             resp = requests.get(_GDELT_API_URL, params=params, timeout=timeout)
         except Exception:
@@ -772,6 +869,14 @@ def _gdelt_get(params: Dict[str, Any], *, timeout: float = 10.0) -> Any:
             if attempt >= max_retries or _gdelt_in_cooldown():
                 break
             wait = _gdelt_retry_after_seconds(resp, backoff * (2 ** attempt))
+            if deadline is not None and time.monotonic() + wait >= deadline:
+                logger.info(
+                    "GDELT HTTP %d -- not retrying: the %.0fs backoff would "
+                    "pass the cycle deadline.", status, wait,
+                )
+                raise GDELTDeadlineReached(
+                    f"GDELT returned HTTP {status}; retry backoff would pass the deadline"
+                )
             logger.info(
                 "GDELT HTTP %d — retrying in %.0fs (attempt %d/%d).",
                 status, wait, attempt + 1, max_retries,
@@ -800,10 +905,13 @@ class GDELTSource(SentimentSource):
     client-side-filtered by ``since`` -- that approach would silently return
     only today's newest articles for any backfill request, never genuine
     historical ones, since GDELT always sorts/caps before any date filtering
-    happens on our end. Each window is independently try/excepted
-    (CONSTRAINT #6): one failed window is skipped, not fatal to the rest of
-    the range. Capped at ``_MAX_WINDOWS`` chunks as a safety bound against an
-    unreasonably distant ``since``.
+    happens on our end. Windows run NEWEST FIRST, from now back to
+    ``max(since, now - _MAX_LOOKBACK_DAYS)``: when the budget, the deadline
+    or the cooldown cuts a fetch short, what was collected is the most recent
+    coverage (the part scoring actually reads), not the oldest. Each window
+    is independently try/excepted (CONSTRAINT #6): one failed window is
+    skipped, not fatal to the rest of the range. Capped at ``_MAX_WINDOWS``
+    chunks as a safety bound against an unreasonably distant ``since``.
 
     Every request goes through the shared GDELT rate limiter above (throttle +
     retry + cooldown). Two consequences worth stating plainly: once the
@@ -813,7 +921,9 @@ class GDELTSource(SentimentSource):
     starve the other sources of the cycle's wall-clock budget. And the
     throttle's sleeps count against that same budget, so ``fetch`` also
     honours ``self.deadline`` between windows (set by
-    ``CompositeSentimentSource``) instead of overrunning it inside one source.
+    ``CompositeSentimentSource``) instead of overrunning it inside one source,
+    and hands it to ``_gdelt_get`` so a throttle wait or retry sleep that
+    would pass it is not started (``GDELTDeadlineReached``).
     """
 
     name = "gdelt"
@@ -829,9 +939,10 @@ class GDELTSource(SentimentSource):
     def fetch(self, symbol: str, since: datetime) -> List[SentimentDocument]:
         now = datetime.now(timezone.utc)
         docs: List[SentimentDocument] = []
-        window_start = max(since, now - timedelta(days=self._MAX_LOOKBACK_DAYS))
+        floor = max(since, now - timedelta(days=self._MAX_LOOKBACK_DAYS))
+        window_end = now
         windows = 0
-        while window_start < now and windows < self._MAX_WINDOWS:
+        while window_end > floor and windows < self._MAX_WINDOWS:
             if self.deadline_exceeded():
                 logger.warning(
                     "GDELTSource.fetch(%s): wall-clock budget reached after %d "
@@ -840,19 +951,21 @@ class GDELTSource(SentimentSource):
                     symbol, windows, len(docs),
                 )
                 break
-            window_end = min(window_start + timedelta(days=self._CHUNK_DAYS), now)
+            window_start = max(window_end - timedelta(days=self._CHUNK_DAYS), floor)
             try:
                 docs.extend(self._fetch_window(symbol, window_start, window_end))
             except GDELTUnavailable as exc:
                 logger.log(
-                    logging.INFO if isinstance(exc, GDELTCooldownOpen) else logging.WARNING,
+                    logging.INFO
+                    if isinstance(exc, (GDELTCooldownOpen, GDELTDeadlineReached))
+                    else logging.WARNING,
                     "GDELTSource.fetch(%s): abandoning the remaining windows "
                     "after %d of them -- %s. %d document(s) collected from the "
                     "windows that completed.",
                     symbol, windows, exc, len(docs),
                 )
                 break
-            window_start = window_end
+            window_end = window_start
             windows += 1
         return docs
 
@@ -876,7 +989,8 @@ class GDELTSource(SentimentSource):
                     "startdatetime": window_start.strftime("%Y%m%d%H%M%S"),
                     "enddatetime": window_end.strftime("%Y%m%d%H%M%S"),
                 },
-                timeout=10,
+                timeout=_gdelt_request_timeout(),
+                deadline=self.deadline,
             )
             payload = resp.json()
             docs: List[SentimentDocument] = []
@@ -1000,7 +1114,7 @@ class GDELTVolumeSource:
                     "startdatetime": since.strftime("%Y%m%d%H%M%S"),
                     "enddatetime": _until.strftime("%Y%m%d%H%M%S"),
                 },
-                timeout=10,
+                timeout=_gdelt_request_timeout(),
             )
             payload = resp.json()
         except Exception as exc:
@@ -1060,6 +1174,42 @@ def _sector_gdelt_query(sector: str) -> str:
     return f'"{sector}" sector stocks'
 
 
+# Per-sector heat memo: (sector, lookback_days, sigma, ET date) ->
+# (monotonic expiry, value). One GDELT timelinevol call per sector per cycle
+# is the cost this saves: the smoothed daily-volume value barely moves within
+# a day. Only finite computed values are stored, so a failed or empty sector
+# is retried on the next call. Cleared by ``reset_sector_heat_cache()``.
+_sector_heat_cache: Dict[Tuple[str, int, float, str], Tuple[float, float]] = {}
+_sector_heat_cache_lock = threading.Lock()
+
+
+def reset_sector_heat_cache() -> None:
+    """Drop every memoized sector-heat value (tests; never needed in prod)."""
+    with _sector_heat_cache_lock:
+        _sector_heat_cache.clear()
+
+
+def _sector_heat_cache_get(key: Tuple[str, int, float, str]) -> Optional[float]:
+    with _sector_heat_cache_lock:
+        entry = _sector_heat_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if time.monotonic() >= expires_at:
+            _sector_heat_cache.pop(key, None)
+            return None
+        return value
+
+
+def _sector_heat_cache_put(
+    key: Tuple[str, int, float, str], value: float, ttl_seconds: float,
+) -> None:
+    if ttl_seconds <= 0 or not math.isfinite(value):
+        return
+    with _sector_heat_cache_lock:
+        _sector_heat_cache[key] = (time.monotonic() + ttl_seconds, value)
+
+
 def compute_sector_heat_factors(
     sectors: List[str], *, now: Optional[datetime] = None,
 ) -> Dict[str, float]:
@@ -1092,6 +1242,11 @@ def compute_sector_heat_factors(
     callers MUST map that to NaN, never a fabricated fallback value
     (CONSTRAINT #4). Never raises (CONSTRAINT #6) -- one sector's failure
     never blocks the others.
+
+    Memoized per sector for ``SECTOR_HEAT_CACHE_TTL_SECONDS`` under
+    ``(sector, lookback_days, sigma, US/Eastern date of now)`` -- ``now``
+    when given, so a caller replaying a past date never reads today's value.
+    A cache hit makes no GDELT call. Only real finite values are cached.
     """
     from settings import settings as _settings
 
@@ -1106,6 +1261,15 @@ def compute_sector_heat_factors(
     sigma = float(_settings.SECTOR_HEAT_SMOOTHING_SIGMA)
     since = _now - timedelta(days=lookback_days)
 
+    try:
+        cache_ttl = float(getattr(_settings, "SECTOR_HEAT_CACHE_TTL_SECONDS", 0.0))
+    except (TypeError, ValueError):
+        cache_ttl = 0.0
+    if not math.isfinite(cache_ttl):
+        cache_ttl = 0.0
+    _now_utc = _now if _now.tzinfo is not None else _now.replace(tzinfo=timezone.utc)
+    et_date = _now_utc.astimezone(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+
     source = GDELTVolumeSource()
     heat: Dict[str, float] = {}
     distinct_sectors = sorted({
@@ -1113,6 +1277,12 @@ def compute_sector_heat_factors(
         if s and str(s).strip() and str(s).strip().lower() != "unknown"
     })
     for sector in distinct_sectors:
+        cache_key = (sector, lookback_days, sigma, et_date)
+        if cache_ttl > 0:
+            cached = _sector_heat_cache_get(cache_key)
+            if cached is not None:
+                heat[sector] = cached
+                continue
         try:
             daily_counts = source.fetch_daily_counts(_sector_gdelt_query(sector), since, _now)
             if not daily_counts:
@@ -1121,7 +1291,11 @@ def compute_sector_heat_factors(
             if series.size == 0 or not np.all(np.isfinite(series)):
                 continue
             smoothed = gaussian_filter1d(series, sigma=sigma)
-            heat[sector] = float(smoothed[-1])
+            value = float(smoothed[-1])
+            if not math.isfinite(value):
+                continue
+            heat[sector] = value
+            _sector_heat_cache_put(cache_key, value, cache_ttl)
         except Exception as exc:
             logger.warning(
                 "compute_sector_heat_factors: sector %r failed: %s", sector, exc,
@@ -1810,6 +1984,9 @@ class CompositeSentimentSource:
         self._tripped_sources: set = set()
         self._cycle_deadline: Optional[float] = None
         self._deadline_logged = False
+        # Per-(SYMBOL, source_name) newest archived as_of, loaded lazily once
+        # per cycle (``reset_cycle`` clears it). ``None`` = not loaded yet.
+        self._high_water_marks: Optional[Dict[Tuple[str, str], datetime]] = None
 
     @staticmethod
     def _build_enabled_sources() -> Dict[str, SentimentSource]:
@@ -1854,6 +2031,45 @@ class CompositeSentimentSource:
         self._cycle_deadline = time.monotonic() + float(
             _settings.SENTIMENT_INGESTION_MAX_SECONDS_PER_CYCLE
         )
+        with self._state_lock:
+            self._high_water_marks = None
+
+    def _get_high_water_marks(self) -> Dict[Tuple[str, str], datetime]:
+        """The archive's per-(symbol, source) newest ``as_of``, read once per
+        cycle (one grouped query) and cached on the instance. Any failure
+        caches ``{}``, which means "no marks": every source then gets the
+        plain lookback window, the pre-HWM behaviour (CONSTRAINT #6)."""
+        with self._state_lock:
+            if self._high_water_marks is not None:
+                return self._high_water_marks
+            marks: Dict[Tuple[str, str], datetime] = {}
+            try:
+                from data.historical_store import HistoricalStore
+                loaded = HistoricalStore().get_sentiment_high_water_marks()
+                if isinstance(loaded, dict):
+                    marks = loaded
+            except Exception as exc:
+                logger.warning(
+                    "CompositeSentimentSource: high-water-mark read failed (%s); "
+                    "using the full lookback window this cycle.", exc,
+                )
+                marks = {}
+            self._high_water_marks = marks
+            return marks
+
+    @staticmethod
+    def _since_for_source(
+        lookback_start: datetime,
+        mark: Optional[datetime],
+        overlap: timedelta,
+        now: datetime,
+    ) -> datetime:
+        """``max(lookback_start, mark - overlap)``. A mark that is missing,
+        not a tz-aware datetime, or in the future is ignored (lookback_start):
+        a future-dated archived row must never hide real new documents."""
+        if not isinstance(mark, datetime) or mark.tzinfo is None or mark > now:
+            return lookback_start
+        return max(lookback_start, mark - overlap)
 
     def fetch_all(self, symbol: str, since: Optional[datetime] = None) -> List[SentimentDocument]:
         """Fetch and merge documents for ``symbol`` from every enabled source.
@@ -1888,10 +2104,28 @@ class CompositeSentimentSource:
                 self._deadline_logged = True
             return []
 
-        if since is None:
-            since = datetime.now(timezone.utc) - timedelta(
-                days=_settings.SENTIMENT_INGESTION_LOOKBACK_DAYS
-            )
+        # Per-source window. An explicit ``since`` (the backfill script) is
+        # used as-is for every source. Otherwise each source is asked only
+        # for what it has not archived yet: since its (symbol, source)
+        # high-water mark minus SENTIMENT_INGESTION_HWM_OVERLAP_HOURS, never
+        # earlier than the lookback. Content is unchanged by this -- archived
+        # rows dedup on doc_key and scoring reads the DB aggregate -- it only
+        # stops re-fetching (and, for GDELT, re-throttling) the whole window.
+        explicit_since = since
+        now_utc = datetime.now(timezone.utc)
+        lookback_start = now_utc - timedelta(days=_settings.SENTIMENT_INGESTION_LOOKBACK_DAYS)
+        marks: Dict[Tuple[str, str], datetime] = {}
+        overlap = timedelta(0)
+        if explicit_since is None:
+            marks = self._get_high_water_marks()
+            try:
+                overlap_hours = float(_settings.SENTIMENT_INGESTION_HWM_OVERLAP_HOURS)
+            except (TypeError, ValueError):
+                overlap_hours = 24.0
+            if not math.isfinite(overlap_hours) or overlap_hours < 0:
+                overlap_hours = 24.0
+            overlap = timedelta(hours=overlap_hours)
+        symbol_key = str(symbol).upper()
 
         merged: List[SentimentDocument] = []
         seen_hashes: set = set()
@@ -1922,8 +2156,15 @@ class CompositeSentimentSource:
             # budget instead of overrunning it — the between-sources check
             # above cannot interrupt a call already in progress.
             source.deadline = self._cycle_deadline
+            if explicit_since is not None:
+                since_src = explicit_since
+            else:
+                source_name = getattr(source, "name", "") or name
+                since_src = self._since_for_source(
+                    lookback_start, marks.get((symbol_key, source_name)), overlap, now_utc,
+                )
             try:
-                docs = source.fetch(symbol, since)
+                docs = source.fetch(symbol, since_src)
                 with self._state_lock:
                     self._consecutive_failures[name] = 0
             except Exception as exc:
