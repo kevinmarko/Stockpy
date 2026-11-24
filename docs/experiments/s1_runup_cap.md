@@ -132,3 +132,5 @@ governs.
 - **Other skip reasons.** Rows skipped for `kill_switch`, `cycle_error`, `order_error`,
   `kelly_unmeasured` or `risk_gate:*` are in neither group. Report their
   counts, so a large share is visible.
+
+Shown in the webapp: Strategy Report Card → Rule testing (read-only).

@@ -4,12 +4,13 @@ import { MemoryRouter } from "react-router";
 import { TradeQualityControlsPanel } from "./TradeQualityControlsPanel";
 import { api } from "../api/client";
 import type { TunableField, TunablesResponse } from "../api/types";
+import { MOCK_RULE_STUDIES } from "../api/mock";
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
   return {
     ApiError: actual.ApiError,
-    api: { getFeatureFlags: vi.fn(), updateFeatureFlags: vi.fn() },
+    api: { getFeatureFlags: vi.fn(), updateFeatureFlags: vi.fn(), getRuleStudies: vi.fn() },
   };
 });
 
@@ -61,6 +62,7 @@ function renderPanel() {
 describe("TradeQualityControlsPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.getRuleStudies).mockResolvedValue(MOCK_RULE_STUDIES.collecting);
   });
 
   it("shows on/off status per control and the on count", async () => {
@@ -186,5 +188,87 @@ describe("TradeQualityControlsPanel", () => {
     vi.mocked(api.getFeatureFlags).mockRejectedValue(new Error("boom"));
     renderPanel();
     expect(await screen.findByTestId("trade-quality-error")).toHaveTextContent("boom");
+  });
+
+  const ATR = "PAPER_PIPELINE_ATR_STOP_MULTIPLE";
+
+  it("has the anchor id the Rule testing panel links to", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    await screen.findByTestId("trade-quality-on-count");
+    expect(document.getElementById("trade-quality-controls")).toBe(screen.getByTestId("trade-quality-controls"));
+  });
+
+  it("notes a running study under its control row, with numbers from the payload", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ [ATR]: 2.5 }));
+    renderPanel();
+    const note = await screen.findByTestId(`trade-quality-study-running-${ATR}`);
+    const study = MOCK_RULE_STUDIES.collecting.studies[0];
+    const arm = study.preregistered!.control_arm;
+    expect(note).toHaveTextContent(
+      `Study ${study.study_id} is running with arm ${arm} = ${study.preregistered!.arms[arm]}. Changing this pauses the study`,
+    );
+    expect(screen.queryByTestId(`trade-quality-study-paused-${ATR}`)).toBeNull();
+    // other rows get no study note
+    expect(screen.queryByTestId("trade-quality-study-running-PAPER_PIPELINE_MAX_NEW_ENTRIES_PER_DAY")).toBeNull();
+  });
+
+  it("warns when the study is paused: live value, arm value, how to resume", async () => {
+    vi.mocked(api.getRuleStudies).mockResolvedValue(MOCK_RULE_STUDIES.paused);
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ [ATR]: 3 }));
+    renderPanel();
+    const warn = await screen.findByTestId(`trade-quality-study-paused-${ATR}`);
+    const study = MOCK_RULE_STUDIES.paused.studies[0];
+    const armValue = study.preregistered!.arms[study.preregistered!.control_arm];
+    expect(warn).toHaveTextContent(`The live value is ${study.live_control_value}`);
+    expect(warn).toHaveTextContent(`set it back to ${armValue} to resume`);
+    expect(screen.queryByTestId(`trade-quality-study-running-${ATR}`)).toBeNull();
+  });
+
+  it("says the live value cannot be read when the paused study has a null live value", async () => {
+    vi.mocked(api.getRuleStudies).mockResolvedValue(MOCK_RULE_STUDIES.paused_unreadable);
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ [ATR]: 2.5 }));
+    renderPanel();
+    expect(await screen.findByTestId(`trade-quality-study-paused-${ATR}`)).toHaveTextContent("cannot be read");
+  });
+
+  it("shows the static S1 note on the run-up row", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-s1-note")).toHaveTextContent(
+      "Study S1 (entry-decision log) is measuring this rule; see Strategy Report Card → Rule testing.",
+    );
+  });
+
+  it("shows a muted unavailable line when study status cannot be read, and editing still works", async () => {
+    vi.mocked(api.getRuleStudies).mockRejectedValue(new Error("studies down"));
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-study-unavailable")).toHaveTextContent("Study status unavailable");
+    const btn = screen.getByTestId(`trade-quality-action-${ATR}`);
+    expect(btn).toBeEnabled();
+    expect(btn).toHaveTextContent("Turn on at 2.5 × ATR");
+  });
+
+  it("treats a study payload with a top-level error as unavailable", async () => {
+    vi.mocked(api.getRuleStudies).mockResolvedValue(MOCK_RULE_STUDIES.error);
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-study-unavailable")).toBeInTheDocument();
+  });
+
+  it("a study whose own card failed (no preregistered block) puts the unavailable line on the ATR row", async () => {
+    vi.mocked(api.getRuleStudies).mockResolvedValue(MOCK_RULE_STUDIES.study_read_failed);
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags());
+    renderPanel();
+    expect(await screen.findByTestId("trade-quality-study-unavailable")).toHaveTextContent("Study status unavailable");
+  });
+
+  it("still edits the study's control while a study runs", async () => {
+    vi.mocked(api.getFeatureFlags).mockResolvedValue(flags({ [ATR]: 2.5 }));
+    renderPanel();
+    await screen.findByTestId(`trade-quality-study-running-${ATR}`);
+    expect(screen.getByTestId(`trade-quality-action-${ATR}`)).toHaveTextContent("Turn off");
+    expect(screen.getByTestId(`trade-quality-action-${ATR}`)).toBeEnabled();
   });
 });

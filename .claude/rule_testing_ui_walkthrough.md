@@ -47,4 +47,58 @@ Plan: `.claude/rule_testing_ui_implementation_plan.md`. Tracker: `.claude/rule_t
 | slow | PASS (54) |
 
 ## PR-2: webapp (`rule-testing-ui-webapp`)
-To be filled in when PR-2 lands.
+
+### What changed
+- **A "Rule testing" section on the Strategy Report Card** (`/strategies/report-card`). It holds two read-only panels, each with its own `useApi`, so one failing leaves the other.
+  - **`RuleStudiesPanel`** shows one card per study: its read state, pause banner, progress meters (entries, divergent pairs per arm, weeks to the hard stop, A-shadow agreement, legs-lost share) and the pre-registered parameters (read-only, collapsed).
+    - A verdict table appears only when `read_state === "frozen"`.
+    - A study whose `kind` isn't `"exit"` (S3 `entry` is coming) gets a generic card: header, pause, entries, weeks and read state, with no ATR labels and no results.
+    - A study whose own read failed gets an "unavailable" card.
+  - **`EntryDecisionPanel`** shows outcome-fill freshness, decision counts by reason and the S1 gate against its floors, taken from the payload.
+    - S1's own difference stays hidden until the gate is met.
+    - The exploratory groups are labelled descriptive.
+- **`TradeQualityControlsPanel`** gains:
+  - the anchor `id="trade-quality-controls"`, which the pause banner links to;
+  - a note under the control an active study reads (running, or paused with live vs arm value);
+  - a static S1 note on the run-up row;
+  - "Study status unavailable" on the ATR row when the study status can't be read.
+- **Types, client, mock and help:** types, client and mock for both endpoints, with mock data for every read state and for the error and degraded shapes. `TAB_HELP` and 7 glossary terms. Docs: `webapp-and-gui.md`, `HOW_TO_GUIDE.md` §24, and the S1/S2 experiment docs.
+
+### Review fixes
+- **api-parity-reviewer:** no type or method drift. It found that some mock data didn't match the backend, now fixed:
+  - the real pause-reason and read-state strings;
+  - mock data plus tests for `read_pending`, `frozen_unreadable`, and the case where only the real closes are unreadable (agreement counts null, legs real);
+  - `exploratory` is always present;
+  - the comparison `reason` field the backend never sends is dropped.
+- **Fable pre-PR review:** no high or medium findings. The four low ones are fixed:
+  - the meters' "unavailable" reason no longer shows the frozen-read detail;
+  - "keep the control value" appears only when every arm was actually measured;
+  - a study whose own card failed now gets the unavailable line on the ATR row;
+  - the `data_unavailable` wording says which numbers blank.
+
+### Verification
+- **Typecheck:** clean. The targeted vitest run passes (81 tests across the touched files).
+- **Mock browser check** (`npm run dev`, `/strategies/report-card`): checked the collecting, paused (both kinds), frozen (ADOPT and KEEP, null bound), entry-kind and data_unavailable cards, and the gate-met entry log. The default page has no console errors.
+- **Live check:** the worktree's `uvicorn api.pilots_api:app --port 8612` with `VITE_USE_MOCK=false VITE_API_BASE_URL=http://localhost:8612`.
+  - Both endpoints return 200.
+  - S2 shows collecting with 0 of 100 entries and agreement "unavailable: 0 comparable closes < 10 needed".
+  - The entry log is empty and gives its reason.
+  - `/paper-broker#trade-quality-controls` scrolls to the panel, and the ATR row shows the running note.
+  - No console errors on these endpoints.
+  - A malformed `since` returns 422.
+
+### Gate
+`make local-ci` on HEAD `21969287a`:
+
+| step | result |
+|---|---|
+| lint | PASS |
+| webapp-typecheck | PASS |
+| webapp-test | PASS (2303) |
+| webapp-build | PASS |
+| bandit | PASS |
+| ml-audit / ml-lookahead | SKIPPED (no watched path changed) |
+| pip-audit | PASS |
+| offline | PASS (17879 passed, 16 skipped) |
+| coverage | PASS |
+| slow | PASS (54) |

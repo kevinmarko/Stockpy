@@ -195,4 +195,41 @@ describe("StrategyReportCard", () => {
       expect(screen.getByText("Minimum sample sizes unavailable.")).toBeInTheDocument();
     });
   });
+  describe("Rule testing section", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("sits below the paper sleeves and holds both panels", async () => {
+      renderScreen();
+      const section = await screen.findByTestId("rule-testing-section");
+      expect(within(section).getByText("Rule testing")).toBeInTheDocument();
+      expect(await within(section).findByTestId("rule-studies-panel")).toBeInTheDocument();
+      expect(await within(section).findByTestId("entry-decision-panel")).toBeInTheDocument();
+      expect(await within(section).findByTestId("rule-study-s2_atr_stop")).toBeInTheDocument();
+      expect(await within(section).findByTestId("entry-decision-gate")).toBeInTheDocument();
+      const sleeves = screen.getByTestId("forward-test-panel");
+      expect(sleeves.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("a failing rule-studies endpoint is isolated to its own panel", async () => {
+      vi.spyOn(api, "getRuleStudies").mockRejectedValue(new Error("rule studies down"));
+      renderScreen();
+      const studies = await screen.findByTestId("rule-studies-panel");
+      expect(await within(studies).findByText(/rule studies down/)).toBeInTheDocument();
+      // the other panel, the sleeves and the report card rows are untouched
+      expect(await screen.findByTestId("entry-decision-gate")).toBeInTheDocument();
+      expect(within(screen.getByTestId("entry-decision-panel")).queryByText(/rule studies down/)).not.toBeInTheDocument();
+      expect(screen.getByTestId("forward-test-panel")).toBeInTheDocument();
+      expect(await screen.findByTestId("report-card-row-trend-following")).toBeInTheDocument();
+    });
+
+    it("a failing entry-decisions endpoint is isolated to its own panel", async () => {
+      vi.spyOn(api, "getEntryDecisions").mockRejectedValue(new Error("entry decisions down"));
+      renderScreen();
+      const entry = await screen.findByTestId("entry-decision-panel");
+      expect(await within(entry).findByText(/entry decisions down/)).toBeInTheDocument();
+      expect(await screen.findByTestId("rule-study-s2_atr_stop")).toBeInTheDocument();
+      expect(within(screen.getByTestId("rule-studies-panel")).queryByText(/entry decisions down/)).not.toBeInTheDocument();
+      expect(await screen.findByTestId("report-card-row-trend-following")).toBeInTheDocument();
+    });
+  });
 });
