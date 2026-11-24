@@ -476,6 +476,43 @@ registers only the trigger.
   that wins here may not win in another regime. D's and E's results are
   conditional on how often p was low.
 
+## Paper sleeves (Stage 2)
+
+This is **not** a change to the pre-registered test. The arms, the metric, the
+sample, the decision rule and the verdicts above are unchanged. Stage 2 adds a
+second, exploratory view of the same arms with real paper fills.
+
+Each arm, A included, also trades as a paper sleeve in the FMP paper account
+(`rulearm/s3_entry_rules/<arm>`, `experiment_arm` `s3_entry_rules:<arm>`;
+`execution/rule_arm_sleeves.py`). Each starts with `RULE_ARM_SLEEVE_CASH`
+($5,000), and all seven together stay within `RULE_ARM_MAX_ACCOUNT_FRACTION`
+(25%) of account equity. They use the same entry candidates, the same planner
+and the same exits (signal exits, 2.5×ATR stop) as the shadow legs, so real
+fills, cash limits and costs sit beside the zero-capital shadow.
+
+- **Why an arm-A sleeve exists.** Live main_pipeline sizes off the whole
+  account, so its P&L% is not comparable with a $5,000 sleeve's. The like-for-like
+  difference is `sleeve_d(X) = return(sleeve X) − return(sleeve A)`, with the same
+  cash base and mechanics.
+- **The pre-study set is empty.** Each sleeve is its own portfolio from its
+  first session; the shadow instead seeds main_pipeline's pre-study holdings
+  into every arm's caps. Early sleeve sessions are therefore less constrained
+  than the shadow's.
+- **Other disclosed differences.** A sleeve holds on a missing row and counts it
+  (the shadow marks a leg `row_lost` after 3 sessions); sleeve fills carry real
+  slippage and costs; the cash and gross caps can skip an entry the shadow
+  would take.
+- **The report's `sleeves` block** is exploratory and shown as progress, before
+  and after the read point. Per arm: first fill, realized, unrealized and total
+  paper P&L, `return` = total / `RULE_ARM_SLEEVE_CASH`, `sleeve_d`, the sign of
+  the shadow's mean D (`shadow_sign`, hidden while the results are hidden) and
+  `sleeve_agrees` (the two signs match; None when either side is unmeasured
+  or zero).
+- **It never changes a verdict.** No verdict, p-value, Holm threshold or
+  `recommended_arm` reads the block.
+- **Stage 3 uses `sleeve_agrees` as a veto.** An arm the shadow read marks ADOPT
+  is adopted only when its sleeve agrees in sign (plan Stage 3).
+
 ## Amendments
 
 Dated and append-only.

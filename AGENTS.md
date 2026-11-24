@@ -157,6 +157,8 @@ reads a gated execution queue the pipeline writes.
   for entry-rule studies (S3, `execution/entry_rule_arms.py`) legs each arm opens from the cycle's
   BUY candidates under its own caps/regime rules; no orders, no capital, never counts toward the
   freeze or Kelly; `docs/experiments/`) →
+  `RuleArmSleeveStep` (paper sleeves per S3 arm, `rulearm/<study>/<arm>`, same gates and isolation
+  as the other sleeves: `execution/rule_arm_sleeves.py`) →
   `StrategyForwardTestStep` (paper-trades every
   variant of the SPY timing strategies as its own sleeve, `strategy_id` `"<pilot>/<variant>"`, in
   the same paper account under the same gates: `execution/forward_test_sleeves.py`; sleeve trades
