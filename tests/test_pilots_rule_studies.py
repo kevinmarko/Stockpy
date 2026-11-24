@@ -119,8 +119,48 @@ def test_frozen_read_is_returned_verbatim_with_nan_nulled(monkeypatch, tmp_path)
 
 def test_frozen_wins_even_when_data_is_unavailable(monkeypatch, tmp_path):
     _feed(monkeypatch, pd.DataFrame(), None)
-    _write_frozen(tmp_path, json.dumps({"today_et": "2026-12-20", "results": {}}))
+    _write_frozen(tmp_path, json.dumps({"study_id": SMALL.study_id, "today_et": "2026-12-20",
+                                        "results": {"B": {"verdict": "KEEP"}}}))
     assert _one(tmp_path)["read_state"] == "frozen"
+
+
+@pytest.mark.parametrize("body", [
+    {"today_et": "2026-12-20", "results": {"B": {"verdict": "KEEP"}}},            # no study_id
+    {"study_id": "some_other_study", "results": {"B": {"verdict": "KEEP"}}},     # wrong study
+    {"study_id": "__SELF__", "results": {}},                                      # no arm results
+    {"study_id": "__SELF__", "results": None},
+])
+def test_a_frozen_file_that_is_not_this_studys_read_is_unreadable(monkeypatch, tmp_path, body):
+    legs = _cohort(SMALL, 24)
+    _feed(monkeypatch, legs, _real(legs))
+    if body.get("study_id") == "__SELF__":
+        body = dict(body, study_id=SMALL.study_id)
+    _write_frozen(tmp_path, json.dumps(body))
+    s = _one(tmp_path)
+    assert s["read_state"] == "frozen_unreadable" and s["frozen_read"] is None
+
+
+def test_agreement_counts_are_null_when_real_closes_are_unreadable(monkeypatch, tmp_path):
+    legs = _cohort(SMALL, 5)
+    _feed(monkeypatch, legs, None)
+    s = _one(tmp_path)
+    assert s["read_state"] == "data_unavailable"
+    ag = s["progress"]["shadow_agreement"]
+    assert ag["rate"] is None
+    for k in ("matches", "comparable", "excluded_non_rule_close", "pending_today"):
+        assert ag[k] is None, k  # unmeasured, never 0
+    assert s["progress"]["entries"] == 5  # the legs were readable
+
+
+def test_card_carries_kind_defaulting_to_exit(monkeypatch, tmp_path):
+    _feed(monkeypatch, pd.DataFrame(columns=rss.FRAME_COLUMNS), [])
+    assert _one(tmp_path)["kind"] == "exit"
+
+
+def test_jsonable_nulls_missing_and_unknown_values():
+    assert prs._jsonable({"a": pd.NaT, "b": pd.NA, "c": object(), "d": float("inf")}) == {
+        "a": None, "b": None, "c": None, "d": None}
+    assert prs._jsonable({3, 1, 2}) == [1, 2, 3]
 
 
 def test_frozen_unreadable_shows_the_error_and_no_results(monkeypatch, tmp_path):

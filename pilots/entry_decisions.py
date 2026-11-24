@@ -17,6 +17,14 @@ no network. Plus:
 No peeking, same as the CLI: a registered study's own comparison (S1: its
 skip reason vs taken, and ``rule_runup``) carries only ``withheld`` until that
 study's gate is met, and ``study`` carries no ``pooled`` result before then.
+Stricter than the CLI's ``--since``: ``study`` is always evaluated on the FULL
+log (``study_scope``), and with ``since`` set the registered study's own groups
+are always ``withheld`` -- the gate is not monotone in ``since``, so a filter
+must not be a way to open it, nor a second look once it is open.
+
+Unreadable is never empty: the log is read ``strict``, so a DB error is
+``error``; a genuinely empty log carries ``empty_reason``; fill counts are null
+on a table without the fill columns.
 Every other reason comes under ``exploratory_header``.
 
 Honesty: NaN/inf -> null through a JSON sanitizer, nothing coerced to 0
@@ -66,7 +74,9 @@ def _fill_freshness(df: Any) -> Dict[str, Any]:
 
     if df is None:
         return dict(_NULL_FRESHNESS)
-    status = df["fill_status"] if "fill_status" in df.columns else pd.Series(None, index=df.index, dtype=object)
+    if "fill_status" not in df.columns or "filled_at" not in df.columns:
+        return dict(_NULL_FRESHNESS)  # unmigrated table: fill state unmeasured, not 0
+    status = df["fill_status"]
     filled_at = (pd.to_datetime(df["filled_at"], errors="coerce", utc=True)
                  if "filled_at" in df.columns else pd.Series(dtype="datetime64[ns, UTC]"))
     last = filled_at.max() if filled_at.notna().any() else None
@@ -78,6 +88,17 @@ def _fill_freshness(df: Any) -> Dict[str, Any]:
     }
 
 
+def _protected_group_names() -> Dict[str, str]:
+    """Group name -> registered study, for every registered study's own comparison."""
+    from execution.entry_decision_stats import REGISTERED_STUDIES
+
+    out: Dict[str, str] = {}
+    for name, cfg in REGISTERED_STUDIES.items():
+        out[f"reason={cfg['reason']}"] = name
+        out[f"{cfg['rule_column']}: would withhold vs pass"] = name
+    return out
+
+
 def _compute(since: Optional[str]) -> Dict[str, Any]:
     from data.entry_decision_store import EntryDecisionStore
     from execution import entry_decision_read as edr
@@ -85,12 +106,37 @@ def _compute(since: Optional[str]) -> Dict[str, Any]:
     store = EntryDecisionStore(readonly=True)
     if store._table_columns() is None:
         raise RuntimeError("entry_decisions table missing or unreadable")
-    df = store.read_frame(since_trading_date=since)
+    # strict: a DB error raises (-> ``error``), never an empty log of real-looking zeros.
+    df_full = store.read_frame(strict=True)
+    if since is not None:
+        td = df_full["trading_date"]
+        # Same semantics as the store's SQL ``trading_date >= since``: NULL never matches.
+        df = df_full[td.notna() & (td.astype(str) >= str(since))].reset_index(drop=True)
+    else:
+        df = df_full
     today = edr._today_et()
-    sessions = edr._load_sessions(df, today)  # stored SPY bars only; None -> NYSE business days
+    sessions = edr._load_sessions(df_full, today)  # stored SPY bars only; None -> NYSE business days
     rep = edr.build_report(df, study="s1", all_reasons=True, sessions=sessions, today=today)
+    if since is not None:
+        # The registered gate is not monotone in ``since`` (dropping early rows can drop
+        # the attrition that fails it), and each ``since`` would be another look. So a
+        # registered study is read on the FULL log only, and its own comparison is
+        # withheld from any ``since`` view.
+        full = edr.build_report(df_full, study="s1", all_reasons=False, sessions=sessions, today=today)
+        rep["study"] = full.get("study")
+        protected = _protected_group_names()
+        for g in rep.get("groups") or []:
+            prot = protected.get(g.get("name"))
+            if prot is not None:
+                g.pop("by_horizon", None)
+                g["withheld"] = (f"{prot.upper()} is read on the full log only: its comparison is "
+                                 "withheld while a since filter is set")
+    rep["study_scope"] = "full_log"
     rep["fill_freshness"] = _fill_freshness(df)
     rep["today_et"] = today.date().isoformat()
+    if not rep.get("raw_rows"):
+        rep["empty_reason"] = ("no main_pipeline entry decisions logged" +
+                               (f" since {since}" if since else " yet"))
     return rep
 
 
@@ -119,8 +165,10 @@ def compute_entry_decisions(since: Optional[str] = None) -> Dict[str, Any]:
             "error": f"entry decisions unavailable: {type(exc).__name__}: {exc}",
             "label": None, "raw_rows": None, "collapsed_rows": None, "groups": [], "study": None,
             "fill_freshness": dict(_NULL_FRESHNESS), "registered_studies": registered,
+            "registered_studies_error": None if registered is not None else "registered studies unreadable",
         })  # a failure is not cached: the next request retries
-    rep.update(generated_at=generated_at, since=since, error=None, registered_studies=registered)
+    rep.update(generated_at=generated_at, since=since, error=None, registered_studies=registered,
+               registered_studies_error=None if registered is not None else "registered studies unreadable")
     payload = _jsonable(rep)
     with _cache_lock:
         _cache[key] = (now + CACHE_TTL_SECONDS, copy.deepcopy(payload))

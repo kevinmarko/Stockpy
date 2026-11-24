@@ -84,12 +84,16 @@ def _jsonable(obj: Any) -> Any:
     """JSON-safe copy: NaN/inf -> None, numpy scalars -> Python, dates -> ISO."""
     if obj is None or isinstance(obj, (bool, str, int)):
         return obj
+    if type(obj).__name__ in ("NaTType", "NAType"):  # pd.NaT / pd.NA: missing, never "NaT"
+        return None
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, Mapping):
         return {str(k): _jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple, set)):
+    if isinstance(obj, (list, tuple)):
         return [_jsonable(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        return sorted((_jsonable(v) for v in obj), key=repr)
     if isinstance(obj, (datetime, date)):
         return obj.isoformat()
     if isinstance(obj, Path):
@@ -106,7 +110,9 @@ def _jsonable(obj: Any) -> Any:
             return iso()
         except Exception:  # noqa: BLE001
             pass
-    return str(obj)
+    # An unrecognised object is not a value we can vouch for: null, never str(obj).
+    logger.debug("rule studies: unserializable %s nulled", type(obj).__name__)
+    return None
 
 
 def _live_value(settings_obj: Any, name: str) -> Optional[float]:
@@ -138,8 +144,25 @@ def _preregistered(study: Any) -> Dict[str, Any]:
     }
 
 
-def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Optional[float]) -> Dict[str, Any]:
-    """Progress block. Leg-derived numbers are null when the legs are unreadable."""
+_AGREEMENT_COUNTS = ("matches", "comparable", "excluded_non_rule_close", "pending_today")
+
+
+def _agreement(ag: Any, real_readable: bool) -> Any:
+    """The A-shadow agreement; its counts are null (not 0) when the real closes were unreadable."""
+    if not isinstance(ag, Mapping) or real_readable:
+        return ag
+    out = dict(ag)
+    for k in _AGREEMENT_COUNTS:
+        if k in out:
+            out[k] = None
+    out["rate"] = None
+    return out
+
+
+def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Optional[float],
+              real_readable: bool = True) -> Dict[str, Any]:
+    """Progress block. Leg-derived numbers are null when the legs are unreadable;
+    the agreement counts are null when the real closes are."""
     if rep is None or not legs_readable:
         return {
             "entries": None, "legs_per_arm": None, "divergent_pairs_in_cohort": None,
@@ -152,7 +175,7 @@ def _progress(rep: Optional[Mapping[str, Any]], legs_readable: bool, weeks: Opti
         "divergent_pairs_in_cohort": rep.get("divergent_pairs_in_cohort"),
         "weeks_elapsed": rep.get("weeks_elapsed"),
         "row_lost_share": rep.get("row_lost_share"),
-        "shadow_agreement": rep.get("shadow_agreement"),
+        "shadow_agreement": _agreement(rep.get("shadow_agreement"), real_readable),
         "read_point": rep.get("read_point"),
         "read_point_reason": rep.get("read_point_reason"),
     }
@@ -169,6 +192,9 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
         "title": study.title,
         "doc_path": study.doc_path,
         "status": study.status,
+        # "exit" (S2-style ATR-stop arms) unless the registry says otherwise; the UI
+        # renders unknown kinds generically.
+        "kind": str(getattr(study, "kind", None) or "exit"),
         "preregistered": _preregistered(study),
         "live_control_value": _live_value(settings, study.control_setting),
         "paused": None,
@@ -187,7 +213,7 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
     legs_readable = legs_error is None
     if legs_readable:
         rep = rsr.build_report(study, legs, real, today, compute_results=False)
-    card["progress"] = _progress(rep, legs_readable, weeks)
+    card["progress"] = _progress(rep, legs_readable, weeks, real_readable=real is not None)
 
     path = (Path(output_dir) / "rule_studies" / f"{study.study_id}_read.json"
             if output_dir is not None else rsr.frozen_read_path(study))
@@ -196,6 +222,12 @@ def _study_card(study: Any, legs: Any, legs_error: Optional[str], real: Any,
             frozen = json.loads(path.read_text())
             if not isinstance(frozen, dict):
                 raise ValueError(f"expected a JSON object, got {type(frozen).__name__}")
+            # Only a read the CLI froze for THIS study counts: it carries the study id
+            # and a results block (the CLI freezes only with every arm's verdict).
+            if frozen.get("study_id") != study.study_id:
+                raise ValueError(f"study_id {frozen.get('study_id')!r} != {study.study_id!r}")
+            if not isinstance(frozen.get("results"), dict) or not frozen["results"]:
+                raise ValueError("no per-arm results in the frozen read")
         except Exception as exc:  # noqa: BLE001
             card["read_state"] = READ_FROZEN_UNREADABLE
             card["read_state_detail"] = f"frozen read unreadable ({path}: {type(exc).__name__}: {exc}); no results shown"
@@ -257,6 +289,7 @@ def _compute(today: Optional[date], output_dir: Optional[str]) -> Dict[str, Any]
                 "title": getattr(study, "title", None),
                 "doc_path": getattr(study, "doc_path", None),
                 "status": getattr(study, "status", None),
+                "kind": str(getattr(study, "kind", None) or "exit"),
                 "preregistered": None, "live_control_value": None,
                 "paused": None, "pause_reason": None,
                 "read_state": READ_DATA_UNAVAILABLE,

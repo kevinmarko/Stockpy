@@ -52,6 +52,7 @@ def test_every_public_rule_study_read_name_is_re_exported():
     defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
     defined |= {t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets
                 if isinstance(t, ast.Name)}
+    defined.discard("logger")  # module logger, not a moved report name
     assert defined - set(RULE_STUDY_MOVED) == {"build_report"}  # wrapped, see below
     assert callable(rsr_cli.build_report)
 

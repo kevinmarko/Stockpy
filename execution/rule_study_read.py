@@ -18,6 +18,7 @@ Imports numpy, pandas, ``execution.rule_shadow`` and ``execution.rule_studies``.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -29,6 +30,8 @@ import pandas as pd
 
 from execution.rule_shadow import STOP_ATR_CLOSE_REASON, leg_returns
 from execution.rule_studies import RuleStudy
+
+logger = logging.getLogger(__name__)
 
 _ET = ZoneInfo("America/New_York")
 _DEGENERATE_STD = 1e-12
@@ -438,7 +441,8 @@ def _load_real_closes() -> Optional[List[Mapping[str, Any]]]:
 
         rows = PaperAccountStore(readonly=True).get_full_closed_trades(limit=1_000_000)
         return [r for r in rows if str(r.get("strategy_id") or "") == "main_pipeline"]
-    except Exception:  # noqa: BLE001 -- agreement reported as unavailable
+    except Exception as exc:  # noqa: BLE001 -- agreement reported as unavailable
+        logger.warning("rule study: real main_pipeline closes unreadable: %s", exc)
         return None
 
 

@@ -103,17 +103,22 @@ def test_never_filled_has_null_last_filled_at(monkeypatch):
     assert ff["last_filled_at"] is None and ff["pending_rows"] == len(df) and ff["filled_rows"] == 0
 
 
-def test_since_is_passed_to_the_store(monkeypatch):
+def test_since_filters_the_full_log_read(monkeypatch):
+    """The store is read in full (the S1 gate needs the whole log); ``since``
+    filters the descriptive view in pandas with the store's own semantics."""
     seen = {}
+    df = _study_df(3, 1)
 
     def read(self, since_trading_date=None, **k):
-        seen["since"] = since_trading_date
-        return _study_df(3, 1)
+        seen["since"], seen["strict"] = since_trading_date, k.get("strict")
+        return df
 
     monkeypatch.setattr(eds.EntryDecisionStore, "read_frame", read)
     monkeypatch.setattr(eds.EntryDecisionStore, "_table_columns", lambda self: set(eds.FRAME_COLUMNS))
-    out = _get(since="2026-01-06")
-    assert seen["since"] == "2026-01-06" and out["since"] == "2026-01-06"
+    last = sorted(df["trading_date"].unique())[-1]
+    out = _get(since=last)
+    assert seen == {"since": None, "strict": True} and out["since"] == last
+    assert out["raw_rows"] == int((df["trading_date"] >= last).sum())
 
 
 def test_empty_log_on_the_isolated_db():
@@ -165,3 +170,71 @@ def test_payload_is_cached_per_since(monkeypatch):
     assert _get(since="2026-01-01")["raw_rows"] == len(_study_df(5, 1))
     ped.clear_cache()
     assert _get()["raw_rows"] == len(_study_df(5, 1))
+
+
+# -- review fixes ---------------------------------------------------------------
+def test_a_failed_query_is_an_error_not_an_empty_log(monkeypatch):
+    """The table exists but the read fails: ``error``, null counts, not cached."""
+    def _boom(self, q_builder, columns, strict=False):
+        if strict:
+            raise RuntimeError("database is locked")
+        return pd.DataFrame(columns=columns)
+
+    monkeypatch.setattr(eds.EntryDecisionStore, "_table_columns", lambda self: set(eds.FRAME_COLUMNS))
+    monkeypatch.setattr(eds.EntryDecisionStore, "_frame", _boom)
+    out = _get()
+    assert out["error"] and "locked" in out["error"]
+    assert out["raw_rows"] is None and out["fill_freshness"]["pending_rows"] is None
+    assert not ped._cache  # a failure is not cached
+
+
+def test_since_never_opens_the_s1_gate(monkeypatch):
+    """The gate is read on the full log: dropping early no_bars rows with ``since``
+    must not reveal the S1 comparison (the gate is not monotone in ``since``)."""
+    df = _study_df(60, 3)
+    dates = sorted(df["trading_date"].unique())
+    early = df["trading_date"].isin(dates[:12])
+    df.loc[early, "fill_status"] = "no_bars"
+    for c in [c for c in df.columns if c.startswith("fwd_ret_") or c.startswith("spy_ret_")]:
+        df.loc[early, c] = np.nan
+    _feed(monkeypatch, df)
+    full = _get()
+    assert full["study"]["gate_met"] is False and "pooled" not in full["study"]
+    ped.clear_cache()
+    out = _get(since=dates[12])
+    assert out["study_scope"] == "full_log"
+    assert out["study"]["gate_met"] is False and "pooled" not in out["study"]
+    for name in ("reason=runup_20d_above_max", "rule_runup: would withhold vs pass"):
+        g = next(x for x in out["groups"] if x["name"] == name)
+        assert "withheld" in g and "by_horizon" not in g, name
+
+
+def test_since_withholds_s1_groups_even_after_the_gate(monkeypatch):
+    df = _study_df(45, 3)
+    _feed(monkeypatch, df)
+    since = sorted(df["trading_date"].unique())[5]
+    out = _get(since=since)
+    assert out["study"]["gate_met"] is True and out["study"]["pooled"]["diff"] is not None  # full-log read
+    g = _s1_group(out)
+    assert "withheld" in g and "by_horizon" not in g  # no second look through a filter
+
+
+def test_since_filter_excludes_null_trading_dates(monkeypatch):
+    df = _study_df(10, 3)
+    df.loc[df.index[:3], "trading_date"] = None
+    _feed(monkeypatch, df)
+    out = _get(since=sorted(df["trading_date"].dropna().unique())[0])
+    assert out["raw_rows"] == len(df) - 3
+
+
+def test_empty_log_carries_a_reason(monkeypatch):
+    _feed(monkeypatch, pd.DataFrame(columns=eds.FRAME_COLUMNS))
+    out = _get()
+    assert out["error"] is None and out["raw_rows"] == 0 and "no main_pipeline entry decisions" in out["empty_reason"]
+
+
+def test_fill_counts_are_null_on_a_table_without_fill_columns(monkeypatch):
+    df = _study_df(10, 3).drop(columns=["fill_status"])
+    _feed(monkeypatch, df)
+    fr = _get()["fill_freshness"]
+    assert fr == {"last_filled_at": None, "pending_rows": None, "no_bars_rows": None, "filled_rows": None}
