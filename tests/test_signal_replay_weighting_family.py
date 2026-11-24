@@ -10,6 +10,8 @@ block bootstrap. Fixture data only; no network.
 """
 from __future__ import annotations
 
+import copy
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import numpy as np
@@ -50,6 +52,23 @@ def replay_panel():
     closes, ohlcv = _replay_inputs()
     panel = _patched(rv._compute_signal_replay_panel, closes, ohlcv)
     return closes, ohlcv, panel
+
+
+@pytest.fixture(scope="module")
+def _family_bundle_once(replay_panel):
+    """``_compute_weighting_family`` on the module's replay, computed ONCE (four tests
+    read it; each used to recompute the whole replay panel and the bootstraps, ~2.5 s
+    apiece). It runs on ``replay_panel``'s own panel, so the panel is not rebuilt
+    either."""
+    closes, ohlcv, panel = replay_panel
+    with patch.object(rv, "_compute_signal_replay_panel", return_value=panel):
+        return _patched(rv._compute_weighting_family, closes, ohlcv)
+
+
+@pytest.fixture
+def family_bundle(_family_bundle_once):
+    """A private deep copy per test: no test can leak a mutation into another."""
+    return copy.deepcopy(_family_bundle_once)
 
 
 def _synthetic_module_panel(n_dates=220, n_tickers=24, seed=7):
@@ -255,9 +274,8 @@ class TestFamilyWiring:
             assert universe == rv.STRATEGY_REGISTRY["signal_replay_balanced_blend"][2]
         assert rv.STRATEGY_REGISTRY[rv.WEIGHTING_FAMILY_ID][0].__name__ == "_weighting_adapter_family"
 
-    def test_family_end_to_end_on_a_small_replay(self, replay_panel):
-        closes, ohlcv, _panel = replay_panel
-        bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
+    def test_family_end_to_end_on_a_small_replay(self, family_bundle):
+        bundle = family_bundle
         ablation_trials = {v["trial"] for v in rv.WEIGHTING_ABLATION_TRIALS.values()}
         assert set(bundle["returns"]) == ({"SignalReplay_Static_TopHalf", "SignalReplay_DynamicIC_TopHalf"}
                                           | ablation_trials)
@@ -273,9 +291,9 @@ class TestFamilyWiring:
         assert diag["excluded_modules"] == sorted(rv._REPLAY_EXCLUDED_MODULES)
         assert any("IC-only" in n for n in diag["scope_notes"])
 
-    def test_adapter_returns_a_strategy_fn_with_the_requested_trials(self, replay_panel):
-        closes, ohlcv, _panel = replay_panel
-        bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
+    def test_adapter_returns_a_strategy_fn_with_the_requested_trials(self, replay_panel, family_bundle):
+        closes, _ohlcv, _panel = replay_panel
+        bundle = family_bundle
         with patch.object(rv, "_weighting_family", return_value=bundle):
             X, y, fn = rv.STRATEGY_REGISTRY[rv.WEIGHTING_FAMILY_ID][0](closes, {})
             assert len(X) == len(y) > 100
@@ -330,9 +348,8 @@ class TestModuleAblation:
         assert inside.any()
         assert np.allclose(ablated.to_numpy()[inside], unclamped[inside], atol=1e-9)
 
-    def test_family_diagnostics_carry_one_ci_per_ablation(self, replay_panel):
-        closes, ohlcv, _panel = replay_panel
-        bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
+    def test_family_diagnostics_carry_one_ci_per_ablation(self, family_bundle):
+        bundle = family_bundle
         abl = bundle["diagnostics"]["ablation"]
         assert set(abl) == set(rv.WEIGHTING_ABLATION_TRIALS)
         for key, d in abl.items():
@@ -342,9 +359,9 @@ class TestModuleAblation:
             trial = rv.WEIGHTING_ABLATION_TRIALS[key]["trial"]
             assert trial in bundle["net_returns"]
 
-    def test_single_trial_registry_entries(self, replay_panel):
-        closes, ohlcv, _panel = replay_panel
-        bundle = _patched(rv._compute_weighting_family, closes, ohlcv)
+    def test_single_trial_registry_entries(self, replay_panel, family_bundle):
+        closes, _ohlcv, _panel = replay_panel
+        bundle = family_bundle
         blend = rv.STRATEGY_REGISTRY["signal_replay_balanced_blend"]
         with patch.object(rv, "_weighting_family", return_value=bundle):
             for key, spec in rv.WEIGHTING_ABLATION_TRIALS.items():
@@ -364,10 +381,55 @@ class TestModuleAblation:
 # _reference_schedule is build_dynamic_schedule as it was before the
 # precomputed-IC rewrite (2026-11-21), kept verbatim (names qualified) so the
 # rewrite stays provably equivalent: for every date it re-slices the long panel
-# and calls the live module_ic_stats.
+# and calls the live module_ic_stats. The only addition is the
+# _shared_closes_prep() context around its date loop (a pure-function memo, below).
 from typing import Dict, Iterable, Mapping, Optional  # noqa: E402
 
 from signals import dynamic_weights as dw  # noqa: E402
+
+
+@contextmanager
+def _shared_closes_prep():
+    """Share the closes preparation inside each live ``module_ic_stats`` call.
+
+    ``module_ic_stats`` prepares the SAME closes slice once for its thin-cross-section
+    check and once more per module inside ``daily_ic_series`` (``_usable_closes``, then
+    ``_forward_returns`` on its result): 4-5 identical preparations per date, about
+    a quarter of the reference's run time. Both helpers are pure functions of their
+    arguments, so while this context is active each remembers its last call (arguments
+    compared by value; results handed out as copies, so no caller can alias another's
+    frame). Only that preparation is shared: the per-module pivot, the rank IC and every
+    record still come from the live ``module_ic_stats`` on every date.
+    ``build_dynamic_schedule`` binds its own references to these helpers at import, so
+    the fast path under test never sees the memo."""
+    orig_usable, orig_fwd = dw._usable_closes, dw._forward_returns
+    last_usable: list = []
+    last_fwd: list = []
+
+    def usable(closes, as_of, min_cross_section):
+        if not isinstance(closes, pd.DataFrame):
+            return orig_usable(closes, as_of, min_cross_section)
+        if last_usable:
+            c0, a0, m0, out0 = last_usable[0]
+            if a0 == as_of and m0 == min_cross_section and c0.equals(closes):
+                return out0.copy()
+        out = orig_usable(closes, as_of, min_cross_section)
+        last_usable[:] = [(closes.copy(), as_of, min_cross_section, out.copy())]
+        return out
+
+    def forward(closes, horizon):
+        if not isinstance(closes, pd.DataFrame):
+            return orig_fwd(closes, horizon)
+        if last_fwd:
+            c0, h0, out0 = last_fwd[0]
+            if h0 == horizon and c0.equals(closes):
+                return out0.copy()
+        out = orig_fwd(closes, horizon)
+        last_fwd[:] = [(closes.copy(), horizon, out.copy())]
+        return out
+
+    with patch.object(dw, "_usable_closes", usable), patch.object(dw, "_forward_returns", forward):
+        yield
 
 
 def _reference_schedule(
@@ -401,30 +463,31 @@ def _reference_schedule(
     span = int(window) + int(horizon) + dwr._SLICE_SLACK
     mult_rows: Dict[pd.Timestamp, Dict[str, float]] = {}
     prior: Dict[str, float] = {}
-    for d in dates:
-        i = pos[d]
-        lo = max(0, i + 1 - span)
-        panel = dwr._long_slice(module_raw, lo, i + 1)
-        c = closes.loc[all_dates[lo]:d]
-        ic = dw.module_ic_stats(panel, c, horizon, window, as_of=d, modules=modules)
-        evidence = {m: {"gate": dict(dwr.NEUTRAL_GATE), "ic": ic.get(m) or {}} for m in modules}
-        proposed = dw.compute_weight_multipliers(
-            evidence, base_weights, disabled=disabled,
-            min_multiplier=min_multiplier, max_multiplier=max_multiplier,
-        )
-        row: Dict[str, float] = {}
-        for m in modules:
-            rec = proposed[m]
-            raw = float(rec["multiplier"])
-            if rec["pinned"]:
-                sm = 1.0
-            else:
-                p = prior.get(m)
-                sm = raw if p is None else ema_alpha * raw + (1.0 - ema_alpha) * p
-                sm = max(min_multiplier, min(max_multiplier, sm))
-            row[m] = float(sm)
-        prior = row
-        mult_rows[d] = row
+    with _shared_closes_prep():
+        for d in dates:
+            i = pos[d]
+            lo = max(0, i + 1 - span)
+            panel = dwr._long_slice(module_raw, lo, i + 1)
+            c = closes.loc[all_dates[lo]:d]
+            ic = dw.module_ic_stats(panel, c, horizon, window, as_of=d, modules=modules)
+            evidence = {m: {"gate": dict(dwr.NEUTRAL_GATE), "ic": ic.get(m) or {}} for m in modules}
+            proposed = dw.compute_weight_multipliers(
+                evidence, base_weights, disabled=disabled,
+                min_multiplier=min_multiplier, max_multiplier=max_multiplier,
+            )
+            row: Dict[str, float] = {}
+            for m in modules:
+                rec = proposed[m]
+                raw = float(rec["multiplier"])
+                if rec["pinned"]:
+                    sm = 1.0
+                else:
+                    p = prior.get(m)
+                    sm = raw if p is None else ema_alpha * raw + (1.0 - ema_alpha) * p
+                    sm = max(min_multiplier, min(max_multiplier, sm))
+                row[m] = float(sm)
+            prior = row
+            mult_rows[d] = row
     return pd.DataFrame.from_dict(mult_rows, orient="index", columns=modules).reindex(dates)
 
 
@@ -459,7 +522,12 @@ def _messy_panel(seed=11):
 class TestFastScheduleEquivalence:
     @pytest.mark.parametrize("horizon,window", [(10, 60), (10, 120), (5, 30), (1, 20)])
     def test_matches_reference_on_the_clean_panel(self, horizon, window):
-        module_raw, closes, base = _synthetic_module_panel(n_dates=240)
+        # The panel is as long as this (horizon, window)'s slice span plus 90 dates: the
+        # ramp-up from nothing matured, then 90 dates in the steady state where the
+        # per-date slice has truncated at ``window + horizon + 5`` replay dates. (A fixed
+        # 240 made the short windows compare 200+ identical-regime dates.)
+        n_dates = window + horizon + dwr._SLICE_SLACK + 90
+        module_raw, closes, base = _synthetic_module_panel(n_dates=n_dates)
         fast = dwr.build_dynamic_schedule(module_raw, closes, base, horizon=horizon, window=window)
         ref = _reference_schedule(module_raw, closes, base, horizon=horizon, window=window)
         _assert_schedules_match(fast, ref)
@@ -488,12 +556,13 @@ class TestFastScheduleEquivalence:
     def test_edge_panel_exercises_every_status(self):
         module_raw, closes, base = _messy_panel()
         seen = set()
-        for i in range(0, len(closes.index), 5):
-            lo = max(0, i + 1 - (60 + 10 + dwr._SLICE_SLACK))
-            d = closes.index[i]
-            st = dw.module_ic_stats(dwr._long_slice(module_raw, lo, i + 1), closes.loc[closes.index[lo]:d],
-                                    10, 60, as_of=d, modules=list(base))
-            seen |= {v["status"] for v in st.values()}
+        with _shared_closes_prep():
+            for i in range(0, len(closes.index), 5):
+                lo = max(0, i + 1 - (60 + 10 + dwr._SLICE_SLACK))
+                d = closes.index[i]
+                st = dw.module_ic_stats(dwr._long_slice(module_raw, lo, i + 1), closes.loc[closes.index[lo]:d],
+                                        10, 60, as_of=d, modules=list(base))
+                seen |= {v["status"] for v in st.values()}
         assert seen == {"unavailable", "immature", "undefined", "ok"}
 
     def test_ic_records_match_module_ic_stats_on_the_last_date(self):
