@@ -208,32 +208,29 @@ reads a gated execution queue the pipeline writes.
 | `docs/BUG_HUNTING_PROCESS.md` | Bug-hunting SOP, severity model, domain checklists |
 | `docs/test_coverage_analysis.md` | Test-suite inventory and coverage-gap roadmap |
 
-## Feature freeze (step 7, since 2026-09-29)
+## Development focus: improve what exists (since 2026-11-24)
 
-The platform is in a **feature freeze** until the pipeline has closed **30** of its own paper trades
-(target 50), so the next decisions rest on measured outcomes instead of more features. Only
-`paper_closed_trades` rows with `strategy_id == "main_pipeline"` count — manual Quick Trades, delta
-hedges and untagged rows never do, nor do trades the operator ruled out (each listed with a reason in
-`scripts/feature_freeze_status.py::EXCLUDED_TRADES` and reported as excluded). Check progress with `python scripts/feature_freeze_status.py`
-(exit 0 = the minimum is reached, 2 = still frozen; `--json` for machine output). Ending the freeze
-is the operator's call once the count is reached.
+The step-7 feature freeze (2026-09-29 → 2026-11-24) is **over**: the operator ended it on
+2026-11-24 once the pipeline had closed 31 of its own paper trades (minimum 30). The standing
+priority now is **improving what the platform already has**, not adding new things.
 
-- **Allowed:** bug fixes; security and dependency fixes; tests; docs; measurement or observability
-  of existing behavior; removing or archiving code; and the already-approved plans — shrink steps
-  5.4–5.6 (`.claude/shrink_step5_retire_main_py_implementation_plan.md`) and the forecasting
-  rebuild (`.claude/forecasting_rebuild_implementation_plan.md`).
-- **Also allowed (operator, 2026-11-20): enhancements to existing features** — changes that make
-  something the platform already has work better: more accurate, more robust, better inputs,
-  wider coverage, faster, clearer to use (e.g. improving an existing signal module's inputs or
-  logic, adding a panel or control to an existing webapp screen, adding a variant to an existing
-  strategy, improving an existing forecaster or sizing rule). A new setting that tunes
-  such an enhancement is fine without asking. Per the default-value policy it ships on
-  (paper behavior included; real-money/live-execution switches stay off), and anything touching
-  the "Everything else" tier still needs a plan and a PR.
-- **Needs the operator's explicit OK first:** wholly new capabilities that don't extend something
-  already there — a new signal module, strategy, Pilot, webapp screen, data source or ML model.
-- If a request looks like a wholly new capability, say that the freeze is on and ask before
-  building. If it's unclear whether something is an enhancement or a new capability, ask.
+- **Do freely:** bug fixes; security and dependency fixes; tests; docs; measurement and
+  observability; removing or archiving code; and **enhancements to existing features** — making
+  something the platform already has work better: more accurate, more robust, better inputs, wider
+  coverage, faster, clearer to use (e.g. improving an existing signal module's inputs or logic,
+  adding a panel or control to an existing webapp screen, adding a variant to an existing strategy,
+  improving an existing forecaster, sizing or entry/exit rule, extending the paper rule-testing
+  loop). A new setting that tunes such an enhancement is fine without asking. Per the default-value
+  policy it ships on (paper behavior included; real-money/live-execution switches stay off), and
+  anything touching the "Everything else" tier still needs a plan and a PR.
+- **Ask the operator first:** wholly new capabilities that don't extend something already there —
+  a new signal module, strategy, Pilot, webapp screen, data source or ML model. They are not the
+  focus; say so and ask before building. If it's unclear whether something is an enhancement or a
+  new capability, ask.
+- **The paper track record still counts.** `python scripts/feature_freeze_status.py` (`--json`)
+  still reports closed `main_pipeline` paper trades (target 50; manual, hedge, untagged and
+  operator-excluded trades in `EXCLUDED_TRADES` never count). Sleeves, shadow legs and rule arms
+  must keep staying out of that count and out of Kelly.
 
 ## Frontend strategy: web app only
 
