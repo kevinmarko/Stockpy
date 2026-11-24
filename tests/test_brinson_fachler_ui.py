@@ -101,9 +101,9 @@ def test_paste_empty_raises():
         parse_pasted_sector_matrix("")
 
 
-def test_paste_wrong_column_count_raises():
-    with pytest.raises(ValueError):
-        parse_pasted_sector_matrix("Sector,Weight\nFinancials,10")
+# test_paste_wrong_column_count_raises: removed -- byte-identical (AST-proven) to
+# tests/test_report_viewer_helpers.py::test_parse_wrong_column_count_raises, which
+# calls the same shared.report_viewer_helpers.parse_pasted_sector_matrix on the same text.
 
 
 # ---------------------------------------------------------------------------
@@ -127,9 +127,9 @@ def test_build_inputs_converts_percent_to_fraction():
     assert b_df.loc[1, "benchmark_return"] == pytest.approx(0.05)
 
 
-def test_build_inputs_rejects_empty_editor():
-    with pytest.raises(ValueError):
-        build_brinson_fachler_inputs(pd.DataFrame())
+# test_build_inputs_rejects_empty_editor: removed -- byte-identical (AST-proven) to
+# tests/test_report_viewer_helpers.py::test_build_inputs_empty_raises, which calls the
+# same shared.report_viewer_helpers.build_brinson_fachler_inputs on the same empty frame.
 
 
 # ---------------------------------------------------------------------------

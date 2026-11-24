@@ -105,8 +105,10 @@ class TestDisabled:
         assert not REGIME_LIMIT_KEYS & set(r.limits)
         assert "regime_at_decision" not in r.to_dict()["verdicts"][0]
 
-    def test_disabled_ignores_missing_context(self):
-        assert only(run(queue(intent("AAPL")))).passed
+    # test_disabled_ignores_missing_context: merged into
+    # tests/test_agentic_preflight.py::TestPerIntent::test_every_opt_in_check_is_off_by_default
+    # (identical body; that test runs under both HMM_REGIME_GATE_MODE values, this
+    # module's autouse pin only covered "block").
 
     def test_regime_at_decision_not_set_when_disabled(self):
         assert only(run(queue(intent("AAPL", ctx=ctx("NEUTRAL"))))).regime_at_decision is None

@@ -711,45 +711,50 @@ class TestStatusRunHistory:
 
 
 class TestCORS:
-    def test_allowed_origin_is_reflected(self):
-        resp = client.get("/health", headers={"Origin": "http://localhost:3000"})
+    @pytest.mark.parametrize(
+        "origin, reflected",
+        [
+            pytest.param("http://localhost:3000", True, id="allowed_origin_is_reflected"),
+            pytest.param("http://evil.example", False, id="disallowed_origin_not_reflected"),
+        ],
+    )
+    def test_origin_reflection(self, origin, reflected):
+        """Cases keep the old test names: test_allowed_origin_is_reflected and
+        test_disallowed_origin_not_reflected. This API's own CORS wiring, so
+        it stays here rather than sharing one test with the other APIs."""
+        resp = client.get("/health", headers={"Origin": origin})
         assert resp.status_code == 200
-        assert resp.headers.get("access-control-allow-origin") == "http://localhost:3000"
+        allow_origin = resp.headers.get("access-control-allow-origin")
+        if reflected:
+            assert allow_origin == origin
+        else:
+            assert allow_origin != origin
 
-    def test_disallowed_origin_not_reflected(self):
-        resp = client.get("/health", headers={"Origin": "http://evil.example"})
-        assert resp.status_code == 200
-        assert resp.headers.get("access-control-allow-origin") != "http://evil.example"
-
-    def test_post_is_allowed_method(self):
-        # Preflight (OPTIONS) request for a POST from an allowed origin.
+    @pytest.mark.parametrize(
+        "path, method, request_headers",
+        [
+            # Preflight (OPTIONS) request for a POST from an allowed origin.
+            pytest.param("/run", "POST", "Authorization", id="post_is_allowed_method"),
+            # Preflight (OPTIONS) request for a PUT from an allowed origin --
+            # CORSMiddleware captures allow_methods at app-construction time, so
+            # this is a REAL preflight against the real app, not a monkeypatch.
+            pytest.param("/interval", "PUT", "Authorization, Content-Type", id="put_is_allowed_method"),
+        ],
+    )
+    def test_method_is_allowed_in_preflight(self, path, method, request_headers):
+        """Cases keep the old test names: test_post_is_allowed_method and
+        test_put_is_allowed_method."""
         resp = client.options(
-            "/run",
+            path,
             headers={
                 "Origin": "http://localhost:3000",
-                "Access-Control-Request-Method": "POST",
-                "Access-Control-Request-Headers": "Authorization",
+                "Access-Control-Request-Method": method,
+                "Access-Control-Request-Headers": request_headers,
             },
         )
         assert resp.status_code == 200
         allow_methods = resp.headers.get("access-control-allow-methods", "")
-        assert "POST" in allow_methods
-
-    def test_put_is_allowed_method(self):
-        # Preflight (OPTIONS) request for a PUT from an allowed origin --
-        # CORSMiddleware captures allow_methods at app-construction time, so
-        # this is a REAL preflight against the real app, not a monkeypatch.
-        resp = client.options(
-            "/interval",
-            headers={
-                "Origin": "http://localhost:3000",
-                "Access-Control-Request-Method": "PUT",
-                "Access-Control-Request-Headers": "Authorization, Content-Type",
-            },
-        )
-        assert resp.status_code == 200
-        allow_methods = resp.headers.get("access-control-allow-methods", "")
-        assert "PUT" in allow_methods
+        assert method in allow_methods
 
 
 # TestCORSLanTailscale (the LAN/Tailscale-origin reflection contract) lives

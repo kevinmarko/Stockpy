@@ -72,28 +72,33 @@ class TestChartPatternReadSchema:
         )
         assert r.pattern_name == "ascending triangle"
 
-    def test_bad_trend_rejected(self):
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            pytest.param(
+                dict(pattern_name="x", trend_direction="sideways", narrative="y"),
+                id="bad_trend_rejected",
+            ),
+            pytest.param(
+                dict(pattern_name="x" * 200, trend_direction="bullish", narrative="y"),
+                id="pattern_name_length_capped",
+            ),
+            pytest.param(
+                dict(
+                    pattern_name="p",
+                    trend_direction="bullish",
+                    support_levels=["a", "b", "c", "d"],
+                    narrative="y",
+                ),
+                id="too_many_support_levels_rejected",
+            ),
+        ],
+    )
+    def test_invalid_payload_rejected(self, kwargs):
+        """test_bad_trend_rejected, test_pattern_name_length_capped and
+        test_too_many_support_levels_rejected, one case each, same payloads."""
         with pytest.raises(Exception):
-            ChartPatternRead(
-                pattern_name="x", trend_direction="sideways", narrative="y"
-            )  # type: ignore[arg-type]
-
-    def test_pattern_name_length_capped(self):
-        with pytest.raises(Exception):
-            ChartPatternRead(
-                pattern_name="x" * 200,
-                trend_direction="bullish",
-                narrative="y",
-            )
-
-    def test_too_many_support_levels_rejected(self):
-        with pytest.raises(Exception):
-            ChartPatternRead(
-                pattern_name="p",
-                trend_direction="bullish",
-                support_levels=["a", "b", "c", "d"],
-                narrative="y",
-            )
+            ChartPatternRead(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -108,17 +113,22 @@ class TestRenderPriceChartPng:
         assert png[:8] == b"\x89PNG\r\n\x1a\n"
         assert len(png) > 1000
 
-    def test_empty_df_returns_none(self):
-        empty = pd.DataFrame({"Close": []})
-        assert render_price_chart_png("AAPL", empty) is None
-
-    def test_missing_close_column_returns_none(self):
-        bad = pd.DataFrame({"Open": [1, 2, 3]}, index=pd.date_range("2025-01-01", periods=3))
-        assert render_price_chart_png("AAPL", bad) is None
-
-    def test_non_dataframe_returns_none(self):
-        assert render_price_chart_png("AAPL", None) is None
-        assert render_price_chart_png("AAPL", "not a frame") is None
+    @pytest.mark.parametrize(
+        "bad_input",
+        [
+            pytest.param(pd.DataFrame({"Close": []}), id="empty_df"),
+            pytest.param(
+                pd.DataFrame({"Open": [1, 2, 3]}, index=pd.date_range("2025-01-01", periods=3)),
+                id="missing_close_column",
+            ),
+            pytest.param(None, id="non_dataframe-None"),
+            pytest.param("not a frame", id="non_dataframe-str"),
+        ],
+    )
+    def test_unrenderable_input_returns_none(self, bad_input):
+        """test_empty_df_returns_none, test_missing_close_column_returns_none and
+        test_non_dataframe_returns_none (None and a str, one case each)."""
+        assert render_price_chart_png("AAPL", bad_input) is None
 
 
 # ---------------------------------------------------------------------------
@@ -133,12 +143,18 @@ class TestBarFingerprint:
         df2.loc[df2.index[-1], "Close"] = float(df2["Close"].iloc[-1]) + 5.0
         assert _bar_fingerprint(df1) != _bar_fingerprint(df2)
 
-    def test_empty_df_returns_zero(self):
-        assert _bar_fingerprint(pd.DataFrame()) == 0.0
-
-    def test_non_df_returns_zero(self):
-        assert _bar_fingerprint(None) == 0.0
-        assert _bar_fingerprint("not a frame") == 0.0
+    @pytest.mark.parametrize(
+        "bad_input",
+        [
+            pytest.param(pd.DataFrame(), id="empty_df"),
+            pytest.param(None, id="non_df-None"),
+            pytest.param("not a frame", id="non_df-str"),
+        ],
+    )
+    def test_unfingerprintable_input_returns_zero(self, bad_input):
+        """test_empty_df_returns_zero and test_non_df_returns_zero (None and a
+        str, one case each)."""
+        assert _bar_fingerprint(bad_input) == 0.0
 
 
 # ---------------------------------------------------------------------------

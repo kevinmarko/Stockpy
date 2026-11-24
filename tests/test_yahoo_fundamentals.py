@@ -153,47 +153,56 @@ class TestScaleRules:
         assert res["debtToEquity"] == pytest.approx(150.0, abs=1e-6)
         assert res["debtToEquity"] != pytest.approx(1.5, abs=1e-6)
 
-    def test_return_on_equity_is_a_fraction(self):
-        """TTM Net Income 200 / Equity 1000 -> 0.20 (not 20)."""
+    @pytest.mark.parametrize(
+        "key, expected, also_below_one",
+        [
+            # TTM Net Income 200 / Equity 1000 -> 0.20 (not 20).
+            pytest.param("returnOnEquity", 0.20, False, id="return_on_equity_is_a_fraction"),
+            # Operating Income TTM 120 / Revenue TTM 1000 -> 0.12.
+            pytest.param("operatingMargins", 0.12, True, id="operating_margin_is_a_fraction"),
+            # Gross Profit TTM 400 / Revenue TTM 1000 -> 0.40.
+            pytest.param("grossMargins", 0.40, True, id="gross_margin_is_a_fraction"),
+        ],
+    )
+    def test_ratio_is_a_fraction(self, key, expected, also_below_one):
+        """Ratios come out as FRACTIONS (0.20, not 20). Merged from
+        test_return_on_equity_is_a_fraction, test_operating_margin_is_a_fraction
+        and test_gross_margin_is_a_fraction; the margin cases keep their extra
+        ``< 1.0`` scale guard."""
         res = compute_fundamentals(**base_kwargs())
-        assert res["returnOnEquity"] == pytest.approx(0.20, abs=1e-9)
-
-    def test_operating_margin_is_a_fraction(self):
-        """Operating Income TTM 120 / Revenue TTM 1000 -> 0.12."""
-        res = compute_fundamentals(**base_kwargs())
-        assert res["operatingMargins"] == pytest.approx(0.12, abs=1e-9)
-        assert res["operatingMargins"] < 1.0
-
-    def test_gross_margin_is_a_fraction(self):
-        """Gross Profit TTM 400 / Revenue TTM 1000 -> 0.40."""
-        res = compute_fundamentals(**base_kwargs())
-        assert res["grossMargins"] == pytest.approx(0.40, abs=1e-9)
-        assert res["grossMargins"] < 1.0
+        assert res[key] == pytest.approx(expected, abs=1e-9)
+        if also_below_one:
+            assert res[key] < 1.0
 
 
 # --------------------------------------------------------------------------- #
 # 2. Core valuation math (hand-computed).
 # --------------------------------------------------------------------------- #
 class TestValuationMath:
-    def test_book_value(self):
-        """equity 1000 / shares 100 -> 10.0."""
+    @pytest.mark.parametrize(
+        "key, expected, abs_tol",
+        [
+            # equity 1000 / shares 100 -> 10.0.
+            pytest.param("bookValue", 10.0, 1e-9, id="book_value"),
+            # price 150 / bookValue 10 -> 15.0.
+            pytest.param("priceToBook", 15.0, 1e-9, id="price_to_book"),
+            # Diluted EPS 0.5 x 4 -> 2.0.
+            pytest.param("trailingEps", 2.0, 1e-9, id="trailing_eps_from_four_quarters"),
+            # price 150 / eps 2.0 -> 75.0.
+            pytest.param("trailingPE", 75.0, 1e-9, id="trailing_pe"),
+            # price 150 x shares 100 -> 15000.
+            pytest.param("marketCap", 15000.0, 1e-6, id="market_cap"),
+            # Current Assets 800 / Current Liabilities 400 -> 2.0.
+            pytest.param("currentRatio", 2.0, 1e-9, id="current_ratio"),
+        ],
+    )
+    def test_hand_computed_value(self, key, expected, abs_tol):
+        """Each expected value is hand-computed (see the comment on its case).
+        Merged from test_book_value, test_price_to_book,
+        test_trailing_eps_from_four_quarters, test_trailing_pe, test_market_cap
+        and test_current_ratio."""
         res = compute_fundamentals(**base_kwargs())
-        assert res["bookValue"] == pytest.approx(10.0, abs=1e-9)
-
-    def test_price_to_book(self):
-        """price 150 / bookValue 10 -> 15.0."""
-        res = compute_fundamentals(**base_kwargs())
-        assert res["priceToBook"] == pytest.approx(15.0, abs=1e-9)
-
-    def test_trailing_eps_from_four_quarters(self):
-        """Diluted EPS 0.5 x 4 -> 2.0."""
-        res = compute_fundamentals(**base_kwargs())
-        assert res["trailingEps"] == pytest.approx(2.0, abs=1e-9)
-
-    def test_trailing_pe(self):
-        """price 150 / eps 2.0 -> 75.0."""
-        res = compute_fundamentals(**base_kwargs())
-        assert res["trailingPE"] == pytest.approx(75.0, abs=1e-9)
+        assert res[key] == pytest.approx(expected, abs=abs_tol)
 
     def test_trailing_pe_nan_when_eps_negative(self):
         """Negative EPS quarters -> trailingPE is NaN (mirrors Yahoo)."""
@@ -208,16 +217,6 @@ class TestValuationMath:
         assert math.isnan(res["trailingPE"])
         # trailingEps itself is a real (negative) number, not NaN.
         assert res["trailingEps"] == pytest.approx(-2.0, abs=1e-9)
-
-    def test_market_cap(self):
-        """price 150 x shares 100 -> 15000."""
-        res = compute_fundamentals(**base_kwargs())
-        assert res["marketCap"] == pytest.approx(15000.0, abs=1e-6)
-
-    def test_current_ratio(self):
-        """Current Assets 800 / Current Liabilities 400 -> 2.0."""
-        res = compute_fundamentals(**base_kwargs())
-        assert res["currentRatio"] == pytest.approx(2.0, abs=1e-9)
 
 
 # --------------------------------------------------------------------------- #

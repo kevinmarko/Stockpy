@@ -346,16 +346,25 @@ class TestAuth:
 class TestCORS:
     """CORS origin reflection for the read-only API (GET only)."""
 
-    def test_allowed_origin_is_reflected(self):
-        resp = client.get("/health", headers={"Origin": "http://localhost:3000"})
+    @pytest.mark.parametrize(
+        "origin, reflected",
+        [
+            pytest.param("http://localhost:3000", True, id="allowed_origin_is_reflected"),
+            pytest.param("http://evil.example", False, id="disallowed_origin_not_reflected"),
+        ],
+    )
+    def test_origin_reflection(self, origin, reflected):
+        """Cases keep the old test names: test_allowed_origin_is_reflected and
+        test_disallowed_origin_not_reflected. This API's own CORS wiring, so
+        it stays here rather than sharing one test with the other APIs."""
+        resp = client.get("/health", headers={"Origin": origin})
         assert resp.status_code == 200
-        assert resp.headers.get("access-control-allow-origin") == "http://localhost:3000"
-
-    def test_disallowed_origin_not_reflected(self):
-        resp = client.get("/health", headers={"Origin": "http://evil.example"})
-        assert resp.status_code == 200
-        # The disallowed origin must never be echoed back.
-        assert resp.headers.get("access-control-allow-origin") != "http://evil.example"
+        allow_origin = resp.headers.get("access-control-allow-origin")
+        if reflected:
+            assert allow_origin == origin
+        else:
+            # The disallowed origin must never be echoed back.
+            assert allow_origin != origin
 
 
 # TestCORSLanTailscale (the LAN/Tailscale-origin reflection contract) lives
