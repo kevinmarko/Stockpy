@@ -1,6 +1,6 @@
 # Paper rule-testing loop: S3 entry-rule arms, paper arm sleeves, auto-adoption of winners
 
-Status: DRAFT for operator review (2026-11-24). Nothing is built yet.
+Status: APPROVED by the operator 2026-11-24 (as written, auto-adoption included). Stage 1 in progress.
 
 Operator goal (2026-11-24): a paper-trading system that tests every aspect of the rules, including
 looser caps and several regime levels, actually trades the variants with paper money, and
@@ -105,8 +105,8 @@ taken entries on at least 90% of candidates, or every verdict is SHADOW_INVALID 
 
 - S3 ships active. This is paper-only and zero capital.
 - No live tunable changes. The study only *measures* looser caps and regime levels.
-- If the report recommends an arm, adopting it is the operator's settings change in the
-  Trade-quality controls panel.
+- If the report recommends an arm, Stage 3 (approved 2026-11-24) applies it automatically to the
+  paper-only settings; the operator can roll it back.
 
 ## Team (all three stages; one PR per stage)
 

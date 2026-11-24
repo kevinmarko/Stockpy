@@ -1140,6 +1140,58 @@ def _new_entry_decision_recorder(cycle_id: Optional[str], now: datetime) -> Opti
         return None
 
 
+def _hmm_risk_on_or_none(macro_dto: Any) -> Optional[float]:
+    """The cycle's finite HMM risk-on probability in [0, 1], else None."""
+    try:
+        p = float(getattr(macro_dto, "hmm_risk_on_probability", None))
+    except (TypeError, ValueError):
+        return None
+    return p if math.isfinite(p) and 0.0 <= p <= 1.0 else None
+
+
+def _regime_veto_verdict(row: Optional[Dict[str, Any]], macro_dto: Any) -> Optional[str]:
+    """Would the regime vetoes have blocked this BUY candidate? For the
+    entry-decision log only (rule-study S3 arm F); never changes an order.
+
+    ``"macro_kill_switch"`` when the macro kill switch held it (the paper path
+    restored it from ``Action_Signal_Pre_Macro``, marked by
+    ``Action_Signal_Advisory``); ``"hmm_regime"`` when HMM risk-off exceeds
+    the block threshold (``execution/risk_gate.py::hmm_regime_check`` in
+    "block" mode); ``"unavailable"`` with no HMM reading or threshold; None
+    when neither veto applies. Never raises."""
+    try:
+        if row is not None and str(row.get("Action_Signal_Advisory", "") or "").strip():
+            return "macro_kill_switch"
+        p = _hmm_risk_on_or_none(macro_dto)
+        if macro_dto is None or p is None:
+            return "unavailable"
+        t = float(getattr(
+            macro_dto, "hmm_risk_off_block_threshold",
+            getattr(settings, "HMM_RISK_OFF_BLOCK_THRESHOLD", float("nan")),
+        ))
+        if not math.isfinite(t):
+            return "unavailable"
+        return "hmm_regime" if (1.0 - p) > t else None
+    except Exception:  # noqa: BLE001 -- logging only
+        return "unavailable"
+
+
+def _publish_entry_candidates(recorder: Optional[Any], out: Optional[Dict[str, Any]]) -> None:
+    """Copy the cycle's BUY-candidate decisions into ``out`` (in memory, for
+    RuleShadowStep's entry-rule arms): ``{"cycle_id", "decided_at",
+    "candidates": [EntryDecision fields, in the loop's processing order]}``.
+    No-op when either is None. Never raises."""
+    if recorder is None or out is None:
+        return
+    try:
+        out["cycle_id"] = recorder.cycle_id
+        out["decided_at"] = recorder.decided_at
+        out["candidates"] = [dataclasses.asdict(d) for d in recorder.decisions()]
+    except Exception as exc:  # noqa: BLE001 -- measurement never blocks trading
+        telemetry.debug("Entry candidates not published: %s", exc)
+        out.clear()
+
+
 def _record_entry_decision(
     recorder: Optional[Any],
     symbol: str,
@@ -1280,6 +1332,7 @@ async def _execute_broker_orders(
     may_persist: Optional[Any] = None,
     cycle_id: Optional[str] = None,
     market_open: Optional[bool] = None,
+    entry_candidates_out: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Translate signal → desired position → delta → orders and submit via
@@ -1309,7 +1362,10 @@ async def _execute_broker_orders(
       verdict, goes to data/entry_decision_store.py, flushed in ``finally``
       and checked against ``may_persist`` at write time (no callback = nothing
       written, fail closed). Dry runs log nothing; a crash logs the unreached
-      candidates as ``cycle_error``.
+      candidates as ``cycle_error``. Each row also carries ``rule_regime``
+      (would the regime vetoes have blocked it) and the cycle's HMM risk-on
+      probability. With ``entry_candidates_out`` (a dict) the same decisions
+      are copied there in memory for the rule-study entry arms (S3).
     * Kill-switch active → ``KillSwitchActiveError`` is raised inside
       ``submit_order_with_idempotency``; caught here and logged as CRITICAL.
     * ``dry_run=True`` logs intent but never reaches the broker network.
@@ -1670,6 +1726,8 @@ async def _execute_broker_orders(
             fields["decision_price"] = _pxf if _pxf is not None and _pxf > 0 else None
             fields["price_source"] = "dashboard_price" if fields["decision_price"] is not None else None
             fields["roc_20"] = _finite_or_none((row or {}).get("ROC_20"))
+            fields["rule_regime"] = _regime_veto_verdict(row, macro_dto)
+            fields["hmm_risk_on_probability"] = _hmm_risk_on_or_none(macro_dto)
             if _entry_rules is not None and row is not None and "sector" not in kw:
                 try:
                     fields["sector"] = _entry_rules.row_sector(row)
@@ -2263,6 +2321,8 @@ async def _execute_broker_orders(
     finally:
         if not cancelled:
             await _flush_entry_decisions(decision_recorder, may_persist)
+            # In memory only, for RuleShadowStep's entry-rule arms (S3).
+            _publish_entry_candidates(decision_recorder, entry_candidates_out)
 
 
 def _safe_bool_or_none(value: Any) -> Optional[bool]:
