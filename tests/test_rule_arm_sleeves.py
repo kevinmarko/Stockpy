@@ -723,7 +723,7 @@ def test_stale_candidates_open_nothing(paper_env, monkeypatch, wall):
 
 
 def test_before_the_study_start_opens_nothing(paper_env, monkeypatch, wall):
-    early = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
+    early = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)  # Mon, the session before the start
     _at(monkeypatch, wall, early)
     broker = _FakeBroker(PRICES)
     report = _run(broker, now=early, payload=_payload(decided=early - timedelta(minutes=1)))

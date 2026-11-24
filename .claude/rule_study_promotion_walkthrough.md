@@ -23,7 +23,7 @@ or the Robinhood queue, which keep `HMM_BEAR_MIN_SIZE_MULTIPLIER`.
 
 ## Defaults changed
 `RULE_STUDY_AUTO_ADOPT_ENABLED`=True: a frozen ADOPT read changes a paper setting automatically.
-Neither study is near its read point (S3: 60 sessions from 2026-11-25; S2: 100 entries).
+Neither study is near its read point (S3: 60 sessions from 2026-11-24, amendment 4; S2: 100 entries).
 `PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER`=None and `PAPER_PIPELINE_REGIME_VETO_ENABLED`=False: no behavior
 change.
 
