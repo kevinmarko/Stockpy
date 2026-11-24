@@ -1,6 +1,8 @@
 """Tests for scripts/rule_study_report.py (pre-registered rule-study read)."""
 from __future__ import annotations
 
+import bisect
+import functools
 import json
 from dataclasses import replace
 from datetime import date, timedelta
@@ -1043,6 +1045,20 @@ NULL_SCENARIOS = {
 }
 
 
+def _stored_closes(cal, today, c):
+    """A ``StoredCloses`` of the close array ``c`` (one close per session of ``cal``)
+    without the pandas round trip (keeps the simulations fast). Exactly
+    ``{cal[k]: float(c[k]) for k in range(len(cal)) if cal[k] < today}``: ``cal`` is
+    ``rpt.session_days`` output (sorted, unique), so the sessions before ``today``
+    are a prefix and ``dates`` is that prefix."""
+    sc = rpt.StoredCloses(None, today)
+    k = bisect.bisect_left(cal, today)
+    sc.dates = cal[:k]
+    sc.closes = dict(zip(sc.dates, c[:k].tolist()))
+    sc.last = sc.dates[-1]
+    return sc
+
+
 def _null_rates(n_trials, seed, *, beta_mean, mu, style_sd, p_entry, cost=0.0):
     """Family ADOPT rate and raw per-arm rejection at 5% of the real entry read
     on zero-edge books, in the reviewer's design: each leg its own symbol with
@@ -1067,14 +1083,11 @@ def _null_rates(n_trials, seed, *, beta_mean, mu, style_sd, p_entry, cost=0.0):
     today = cal[i0 + 90]
     T = len(cal)
     stamps = [pd.Timestamp(f"{d.isoformat()} 10:00", tz="America/New_York").tz_convert("UTC") for d in cal]
+    exit_stamps = [s + pd.Timedelta(hours=2) for s in stamps]
     observed = {d.isoformat() for d in read}
 
-    def stored(c):  # a StoredCloses without the pandas round trip (keeps the test fast)
-        sc = rpt.StoredCloses(None, today)
-        sc.closes = {cal[k]: float(c[k]) for k in range(T) if cal[k] < today}
-        sc.dates = sorted(sc.closes)
-        sc.last = sc.dates[-1]
-        return sc
+    def stored(c):
+        return _stored_closes(cal, today, c)
 
     rng = np.random.default_rng(seed)
     arms = ("B", "D", "E", "G")
@@ -1101,7 +1114,7 @@ def _null_rates(n_trials, seed, *, beta_mean, mu, style_sd, p_entry, cost=0.0):
             rows.append({"study_id": study.study_id, "arm": arm, "symbol": sym, "source_entry_ts": stamps[e],
                          "opened_at": stamps[e], "source_entry_price": p0, "qty": 1.0, "market_cap": 3e12,
                          "weight": w, "status": "closed", "net_ret": px / p0 - 1.0 - cost, "exit_price": px,
-                         "exit_ts": stamps[j] + pd.Timedelta(hours=2)})
+                         "exit_ts": exit_stamps[j]})
 
         for i in range(len(read)):
             if rng.random() >= p_entry:
@@ -1427,6 +1440,7 @@ def _sid(arm, study=ENT):
     return f"rulearm/{study.study_id}/{arm}"
 
 
+@functools.lru_cache(maxsize=None)  # pure, and the simulations ask for the same (session, time) many times
 def _utc(day, hhmm):
     return (pd.Timestamp(f"{day.isoformat()} {hhmm}", tz="America/New_York").tz_convert("UTC")
             .tz_localize(None).isoformat())
@@ -1953,11 +1967,7 @@ def _sleeve_sim(n_trials, seed, *, edge, market=0.05, fill_sd=0.001, miss=0.0, r
     coverage = _coverage(read, study=study)
 
     def stored(c):
-        sc = rpt.StoredCloses(None, today)
-        sc.closes = {cal[k]: float(c[k]) for k in range(T) if cal[k] < today}
-        sc.dates = sorted(sc.closes)
-        sc.last = sc.dates[-1]
-        return sc
+        return _stored_closes(cal, today, c)
 
     rng = np.random.default_rng(seed)
     contra = raw_dis = counted = 0

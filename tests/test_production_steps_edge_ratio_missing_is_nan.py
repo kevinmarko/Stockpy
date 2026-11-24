@@ -27,6 +27,7 @@ import json
 import math
 from datetime import datetime
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -85,7 +86,14 @@ def _ctx() -> RunContext:
     ctx.macro_dto = MacroEconomicDTO(yield_curve_10y_2y=0.5, high_yield_oas=3.5,
                                      inflation_rate=2.0)
     ctx.context_extras["data_is_synthetic"] = True  # no durable writes from the step
-    ps.ProcessingStep().run(ctx)
+    # Hermetic fundamentals: with the HistoricalStore on (the production
+    # default) ProcessingStep refreshes every ticker from the LIVE provider
+    # (yfinance HTTP, seconds per symbol with the network blocked, real Yahoo
+    # data for these made-up tickers when it is not). ``fund_raw`` above is all
+    # the property under test reads; the dashboard is bit-identical with the
+    # store off. Same switch as ``tests/conftest.py::disable_historical_store``.
+    with mock.patch("settings.settings.HISTORICAL_STORE_ENABLED", False):
+        ps.ProcessingStep().run(ctx)
     # ZRO has no usable price: the strategy loop skips it, so the evaluator
     # never scores it -- the "unscored symbol" case.
     ctx.dashboard_df.loc[ctx.dashboard_df["Symbol"] == "ZRO", "Price"] = 0.0

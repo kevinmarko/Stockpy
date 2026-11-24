@@ -20,6 +20,7 @@ asserts the auditor no longer reports ``sibling.py`` as orphaned.
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -66,11 +67,15 @@ def relative_import_package(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _orphaned_findings(root: Path):
+def _audit(root: Path):
     auditor = auditor_mod.StockpyAuditor(root=root, include_tests=True)
     auditor.parse()
     auditor.check_architecture()
-    return [f for f in auditor.findings if f.check == "orphaned_module"]
+    return auditor
+
+
+def _orphaned_findings(root: Path):
+    return [f for f in _audit(root).findings if f.check == "orphaned_module"]
 
 
 class TestRelativeImportOrphanFalsePositive:
@@ -85,12 +90,33 @@ class TestRelativeImportOrphanFalsePositive:
             f"Findings: {findings}"
         )
 
-    def test_real_cli_introspect_modules_are_not_orphaned(self):
+    def test_real_cli_introspect_modules_are_not_orphaned(self, tmp_path: Path):
         """End-to-end pin against the module this bug was originally found on:
         cli_introspect/introspect.py and cli_introspect/schema.py are imported
-        by cli_introspect/__init__.py only via relative imports."""
+        by cli_introspect/__init__.py only via relative imports.
+
+        The audit runs over a byte-for-byte copy of the REAL ``cli_introspect/``
+        package rather than the whole repository. Whether those two modules are
+        orphaned depends only on who imports them, and the sole importers are
+        the package's own relative imports (nothing outside the package imports
+        ``cli_introspect.introspect`` / ``.schema`` absolutely). A whole-repo
+        scan re-parses ~1,150 unrelated files (~20 s of ``ast.parse`` + walk +
+        secret scan) and adds nothing to the verdict; if anything the package
+        alone is the stricter pin, since no unrelated absolute importer elsewhere
+        in the repo can mask a regression in relative-import handling.
+        """
         repo_root = Path(__file__).resolve().parent.parent
-        findings = _orphaned_findings(repo_root)
+        real_pkg = repo_root / "cli_introspect"
+        assert (real_pkg / "introspect.py").is_file() and (real_pkg / "schema.py").is_file()
+        shutil.copytree(
+            real_pkg, tmp_path / "cli_introspect",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        auditor = _audit(tmp_path)
+        # Not vacuous: the reduced scan really indexed both modules.
+        scanned = {info.rel for info in auditor.modules.values()}
+        assert {"cli_introspect/introspect.py", "cli_introspect/schema.py"} <= scanned
+        findings = [f for f in auditor.findings if f.check == "orphaned_module"]
         flagged_modules = {f.module for f in findings}
         assert "cli_introspect/introspect.py" not in flagged_modules
         assert "cli_introspect/schema.py" not in flagged_modules

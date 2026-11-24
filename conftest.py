@@ -17,6 +17,16 @@ import pytest
 # resolve correctly regardless of where pytest is invoked from.
 sys.path.insert(0, os.path.dirname(__file__))
 
+# Cap native thread pools BEFORE numpy / scipy / LightGBM / torch are imported (they read these
+# once, at load). Under pytest-xdist every worker otherwise starts one OpenMP/BLAS thread per core,
+# so N workers on N cores run N*N threads and spin against each other. Measured on a 4-core box
+# (2026-11-24): the offline suite stalled at 44% after 20+ minutes uncapped (load average ~16) and
+# finished in 7m26s capped (18,720 passed). scripts/local_ci.py already sets OMP_THREAD_LIMIT for its
+# xdist steps; setting them here covers `pytest -n auto`, `make ci` and the Claude hooks too.
+# setdefault: an operator who deliberately exports another value keeps it.
+for _thread_cap_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT"):
+    os.environ.setdefault(_thread_cap_var, "1")
+
 # Keep the test suite out of the operator's live OUTPUT_DIR
 # (~/.stockpy_local/output). Without this, tests that write through default
 # OUTPUT_DIR paths overwrote live files: queue_sources/advisory.json (emptied

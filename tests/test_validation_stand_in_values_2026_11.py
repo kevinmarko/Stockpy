@@ -275,7 +275,14 @@ class TestForecastBackfillAucNaN:
         prices = pd.DataFrame(
             {t: 100.0 * np.cumprod(1.0 + rng.normal(0.0002 * (i + 1), 0.01, 400))
              for i, t in enumerate(tickers)}, index=dates)
-        engine = AgenticForecastBackfiller(tickers=tickers, horizons=[10], use_fmp=False)
+        # Both tests below read only the timeseries_momentum model's metrics, and
+        # neither depends on how many strategies are trained or how big the forest
+        # is: step 5 fits 45 CPCV folds x RandomForest per strategy (~85% of the
+        # time at the default 100 trees, 3 strategies), so train the one strategy
+        # that is read, with a small forest. (accuracy is still genuinely measured
+        # on every fold; the AUC / CPCV failures are injected below.)
+        engine = AgenticForecastBackfiller(tickers=tickers, horizons=[10], use_fmp=False,
+                                           strategy_ids=["timeseries_momentum"], n_estimators=10)
         engine.prices = prices
         engine.volumes = pd.DataFrame({t: 1_000_000.0 for t in tickers}, index=dates)
         engine.step_2_calculate_technical_features()

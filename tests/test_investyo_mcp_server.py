@@ -2026,7 +2026,8 @@ class TestRunPlatformTests:
         assert "not network and not slow" in captured["cmd"]
         assert "-n" in captured["cmd"]
         assert captured["cwd"] == srv._REPO_ROOT
-        assert captured["env"]["OMP_THREAD_LIMIT"] == "1"
+        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_THREAD_LIMIT"):
+            assert captured["env"][var] == "1", var
 
 
 class TestRunBugHunter:

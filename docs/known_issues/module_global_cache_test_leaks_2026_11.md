@@ -285,8 +285,11 @@ leaves `None` again when the fixture's patch is undone. The remaining 28 names a
 the inventory below as harmless, already reset, or latent.
 
 A run without `OMP_THREAD_LIMIT=1` stalled in the LightGBM tests (each of the 4 workers
-started 4 OpenMP threads); `scripts/local_ci.py` sets that limit for its xdist steps, and an
-ad-hoc `pytest -n auto` run needs it too.
+started 4 OpenMP threads); `scripts/local_ci.py` sets that limit for its xdist steps. Since
+2026-11-24 the root `conftest.py` also sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
+`MKL_NUM_THREADS` and `OMP_THREAD_LIMIT` to 1 (via `setdefault`), so an ad-hoc `pytest -n auto`
+is capped too. Measured on a 4-core box: uncapped, the offline suite stalled at 44% after 20+
+minutes (load average ~16); capped, it passed in 7m26s (18,720 tests).
 
 ## Inventory
 

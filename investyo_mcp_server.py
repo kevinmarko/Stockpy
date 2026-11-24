@@ -1444,8 +1444,11 @@ def run_platform_tests() -> str:
     # cwd is pinned to the repo root so pytest.ini (testpaths = tests) applies
     # no matter where the server was started. The offline marker filter and
     # xdist fan-out mirror `make ci`; the full suite (slow + network tests)
-    # cannot finish inside the 900s bound below. OMP_THREAD_LIMIT=1 is the
-    # same LightGBM oversubscription guard scripts/local_ci.py applies.
+    # cannot finish inside the 900s bound below. The four thread caps are the
+    # same oversubscription guard scripts/local_ci.py applies (XDIST_ENV):
+    # OMP_THREAD_LIMIT alone does not cap OpenBLAS/MKL, and uncapped xdist
+    # workers stalled the offline suite (the root conftest.py sets them too,
+    # via setdefault, as a second layer).
     cmd = [
         sys.executable, "-m", "pytest",
         "-m", "not network and not slow",
@@ -1460,7 +1463,13 @@ def run_platform_tests() -> str:
             check=True,
             timeout=900,
             cwd=_REPO_ROOT,
-            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+            env={
+                **os.environ,
+                "OMP_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "OMP_THREAD_LIMIT": "1",
+            },
         )
         return f"Test suite passed successfully:\n{result.stdout}"
     except subprocess.CalledProcessError as e:

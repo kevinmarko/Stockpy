@@ -7,10 +7,33 @@ the suite stays fast.
 
 The perturbation test is the core guarantee: mutating SPY and VIX after a date
 t leaves every reading dated <= t bit-identical.
+
+Cost model (why the file is shaped the way it is). A replay is a sequential walk
+over the dates: ~1 s of EM fits plus, for every RECORDED date, one forward-filter
+pass per distinct calibration temperature (``regime.hmm_regime.filtered_posteriors``,
+a per-row Python loop; ~80% of a full build). So the file saves time in three
+ways that do not change what any test asserts:
+
+* ``shared_builds`` memoizes ``pit.build_pit_hmm_series`` for ``cache=False``
+  calls, so a series that several tests build with the SAME inputs, config, cells,
+  start and end is built once per worker. The memo key is a sha256 of the input
+  arrays' bytes plus the repr of every other argument, and a hit returns a deep
+  copy, so a hit is only ever the very frame the real call would have produced
+  (builds are deterministic: ``random_state`` is fixed and the walk is sequential).
+  Tests that need a REAL run (a patched ``fit``, the on-disk cache, a mutated
+  input) do not request the fixture or pass ``cache=True``, which bypasses it.
+* ``cells=()`` where a test never reads a ``cal_*`` column (the calibrated pass is
+  skipped; every other column is bit-identical to the same build with cells).
+* ``end=`` where a test only reads rows dated <= some date: the walk is
+  sequential and never reads a row after the date it is on, so stopping it early
+  changes no reading it already produced. The INPUT arrays are untouched (a
+  perturbation test still mutates every row after ``t``).
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+from typing import Dict, Optional
 from unittest.mock import patch
 
 import numpy as np
@@ -53,8 +76,73 @@ def _build(spy, macro, **kw):
     return pit.build_pit_hmm_series(spy, macro, **kw)
 
 
+def _series_bytes(s: pd.Series) -> bytes:
+    return (np.asarray(pd.DatetimeIndex(s.index).asi8, dtype=np.int64).tobytes()
+            + np.asarray(s.to_numpy(dtype=float), dtype=np.float64).tobytes())
+
+
+class _MemoizedBuilds:
+    """``pit.build_pit_hmm_series`` with an exact result memo (see the module
+    docstring). Never memoizes a ``cache=True`` call (the on-disk cache is what
+    those tests exercise) or a ``config=None`` call (it would read live settings).
+    The memo key does not trust ``pit.cache_key`` (that is under test in
+    ``TestCache``): it hashes the raw inputs itself."""
+
+    def __init__(self, real, store: Dict[str, pd.DataFrame]) -> None:
+        self._real = real
+        self._store = store
+
+    @staticmethod
+    def _key(spy_close, macro, kw) -> Optional[str]:
+        config = kw.get("config")
+        if config is None:
+            return None
+        h = hashlib.sha256()
+        h.update(_series_bytes(spy_close))
+        for name in sorted(macro):
+            h.update(name.encode("utf-8"))
+            h.update(_series_bytes(macro[name]))
+        start, end = kw.get("start"), kw.get("end")
+        h.update(repr((
+            config,
+            tuple((float(t), int(k)) for t, k in kw.get("cells", pit.DEFAULT_CALIBRATION_GRID)),
+            float(kw.get("sideways_weight", pit.PRE_REGISTERED_SIDEWAYS_WEIGHT)),
+            None if start is None else pd.Timestamp(start),
+            None if end is None else pd.Timestamp(end),
+        )).encode("utf-8"))
+        return h.hexdigest()
+
+    def __call__(self, spy_close, macro, **kw):
+        key = None if kw.get("cache") else self._key(spy_close, macro, kw)
+        if key is None:
+            return self._real(spy_close, macro, **kw)
+        if key not in self._store:
+            self._store[key] = self._real(spy_close, macro, **kw)
+        return self._store[key].copy(deep=True)
+
+
+@pytest.fixture(scope="module")
+def _build_memo_store() -> Dict[str, pd.DataFrame]:
+    # Only holds frames; every build runs inside a test body, i.e. after the
+    # root conftest's per-test isolation fixtures are active.
+    return {}
+
+
+@pytest.fixture
+def shared_builds(monkeypatch, _build_memo_store):
+    """Route ``pit.build_pit_hmm_series`` (and so the ensemble's member builds)
+    through the module's exact memo for this test."""
+    monkeypatch.setattr(pit, "build_pit_hmm_series",
+                        _MemoizedBuilds(pit.build_pit_hmm_series, _build_memo_store))
+
+
+# xdist_group: the memo is per worker, so keep the tests that share a build on
+# one worker under `--dist loadgroup` (same pattern as tests/test_train_lgbm.py).
+# TestPointInTime and TestRefitCadence share the default 260-session series;
+# TestEnsemble has its own group so one worker is not left with the whole file.
+@pytest.mark.xdist_group("pit_hmm_regime_series")
 class TestPointInTime:
-    def test_mutating_after_t_leaves_readings_up_to_t_bit_identical(self):
+    def test_mutating_after_t_leaves_readings_up_to_t_bit_identical(self, shared_builds):
         spy, macro = _data()
         start = spy.index[180]
         t = spy.index[215]
@@ -78,14 +166,14 @@ class TestPointInTime:
         # The mutation was real: something after t changed.
         assert not base.loc[base.index > t, "raw_risk_on"].equals(mutated.loc[mutated.index > t, "raw_risk_on"])
 
-    def test_truncated_input_reproduces_the_prefix(self):
+    def test_truncated_input_reproduces_the_prefix(self, shared_builds):
         spy, macro = _data()
         start, t = spy.index[180], spy.index[210]
         full = _build(spy, macro, start=start)
         cut = _build(spy[spy.index <= t], {k: v[v.index <= t] for k, v in macro.items()}, start=start)
         pd.testing.assert_frame_equal(full.loc[:t], cut, check_exact=True)
 
-    def test_start_does_not_change_the_fit_chain(self):
+    def test_start_does_not_change_the_fit_chain(self, shared_builds):
         spy, macro = _data()
         start = spy.index[200]
         unbounded = _build(spy, macro)
@@ -122,8 +210,9 @@ class TestMacroLag:
             _build(spy, macro, config=_config(macro_lag_sessions=-1))
 
 
+@pytest.mark.xdist_group("pit_hmm_regime_series")
 class TestRefitCadence:
-    def test_refits_only_after_retrain_freq_days_and_never_on_future_rows(self):
+    def test_refits_only_after_retrain_freq_days_and_never_on_future_rows(self, shared_builds):
         spy, macro = _data()
         f = _build(spy, macro)
         ok = f[f["status"] == "ok"]
@@ -143,12 +232,15 @@ class TestRefitCadence:
 
     def test_retrain_freq_comes_from_config(self):
         spy, macro = _data()
-        f = _build(spy, macro, config=_config(retrain_freq_days=30))
+        # Only fit_date is read: no calibrated cells needed (cells=() skips the
+        # forward-filter pass that is most of a build's cost).
+        f = _build(spy, macro, config=_config(retrain_freq_days=30), cells=())
         ok = f[f["status"] == "ok"]
         fit_dates = pd.to_datetime(ok["fit_date"]).drop_duplicates()
+        assert len(fit_dates) > 3  # several refits, so the gap check below is not vacuous
         assert (fit_dates.diff().dropna().dt.days >= 30).all()
 
-    def test_first_reading_matches_a_fresh_production_detector(self):
+    def test_first_reading_matches_a_fresh_production_detector(self, shared_builds):
         spy, macro = _data()
         cfg = _config()
         f = _build(spy, macro, config=cfg)
@@ -174,19 +266,36 @@ class TestRefitCadence:
         calibrated_regime at the config's floor -- and the floor changes it."""
         spy, macro = _data()
         cfg = _config(transition_floor=0.05)
-        f = _build(spy, macro, config=cfg)
-        first = f.index[f["status"] == "ok"][0]
-        feats = self._window_features(spy, macro, cfg, first)
-        det = HMMRegimeDetector(n_states=3, retrain_freq_days=7, covariance_type="diag",
-                                n_iter=cfg.n_iter, tol=cfg.tol, n_inits=1)
-        det.fit(feats)
+        # Only the first ~30 sessions of readings are needed, and only the (5, 2)
+        # cell is read. Every refit is cold, so on each refit date a fresh
+        # detector on that date's window reproduces the replay's fit (the check
+        # test_every_refit_is_cold_and_matches_a_fresh_detector pins).
+        f = _build(spy, macro, config=cfg, cells=((5.0, 2),), end=spy.index[150])
+        ok = f[f["status"] == "ok"]
+        refit_dates = ok.index[ok["refit"].astype(bool)]
+        assert len(refit_dates) >= 5
         kw = dict(temperature=5.0, smoothing_sessions=2, sideways_weight=0.5)
-        floored = det.calibrated_regime(feats, transition_floor=0.05, **kw)
-        got = f.loc[first, pit.cal_column(5.0, 2, "risk_on")]
-        if floored["calibrated_risk_on_probability"] is None:
-            assert np.isnan(got)
-        else:
-            assert got == floored["calibrated_risk_on_probability"]
+        col = pit.cal_column(5.0, 2, "risk_on")
+        floor_changed_a_reading = 0
+        for t in refit_dates:
+            feats = self._window_features(spy, macro, cfg, t)
+            det = HMMRegimeDetector(n_states=3, retrain_freq_days=7, covariance_type="diag",
+                                    n_iter=cfg.n_iter, tol=cfg.tol, n_inits=1)
+            det.fit(feats)
+            floored = det.calibrated_regime(feats, transition_floor=0.05, **kw)
+            unfloored = det.calibrated_regime(feats, transition_floor=0.0, **kw)
+            got = f.loc[t, col]
+            want = floored["calibrated_risk_on_probability"]
+            if want is None:
+                assert np.isnan(got)
+            else:
+                assert got == want
+                other = unfloored["calibrated_risk_on_probability"]
+                floor_changed_a_reading += int(other is not None and other != want)
+        # The first reading alone cannot tell a floored fit from an unfloored one
+        # (both read exactly 0.0 there); later refit dates can. Without this the
+        # test passes even when the replay ignores the config's floor.
+        assert floor_changed_a_reading >= 1
 
     def test_filter_memo_is_keyed_by_temperature_and_floor(self):
         spy, macro = _data()
@@ -207,12 +316,14 @@ class TestRefitCadence:
         prev = spy.index[spy.index.get_loc(t) - cfg.macro_lag_sessions]
         return build_feature_matrix(win.to_frame("Close"), macro["VIXCLS"][:prev], macro["T10Y2Y"][:prev])
 
-    def test_every_refit_is_cold_and_matches_a_fresh_detector(self):
+    def test_every_refit_is_cold_and_matches_a_fresh_detector(self, shared_builds):
         # Regression (2026-11-20 real run): one warm-started chain over 20 years
         # locked into a degenerate fit (raw "bear", P(bull)=0 on every date).
         # Live fits are cold after each daemon restart, so by default each
         # refit must equal a fresh detector fitted on that date's window alone.
-        spy, macro = _data(n=300)
+        # (The default 260-session series, shared with the other tests: it has 28
+        # refits, the check only needs > 5 and compares refits 1-3 and the last.)
+        spy, macro = _data()
         cfg = _config()
         assert cfg.warm_start_refits is False
         f = _build(spy, macro, config=cfg)
@@ -234,7 +345,11 @@ class TestRefitCadence:
                 assert (np.isnan(got) if want is None else got == want)
 
     def test_warm_start_refits_flag_keeps_the_single_warm_chain(self):
-        spy, macro = _data(n=300)
+        spy, macro = _data()
+        # Only fit() call patterns are asserted: no calibrated cells (cells=()),
+        # and ~10 refits (> 5 asserted below) are plenty to show the warm chain
+        # is handed the previous model on every call after the first.
+        end = spy.index[170]
         seen = []
         orig = HMMRegimeDetector.fit
 
@@ -243,12 +358,13 @@ class TestRefitCadence:
             return orig(self, features_df)
 
         with patch.object(HMMRegimeDetector, "fit", spy_fit):
-            _build(spy, macro, config=_config(warm_start_refits=True))
+            _build(spy, macro, config=_config(warm_start_refits=True), cells=(), end=end)
         warm_calls, warm_total = sum(seen), len(seen)
         seen.clear()
         with patch.object(HMMRegimeDetector, "fit", spy_fit):
-            f = _build(spy, macro, config=_config())
+            f = _build(spy, macro, config=_config(), cells=(), end=end)
         n_refits = int(f["refit"].astype(bool).sum())
+        assert n_refits > 5
         # Cold: fit() only sees an existing model on the non-refit calls it skips.
         assert len(seen) - sum(seen) == n_refits
         # Warm: every refit after the first is handed the previous model.
@@ -380,14 +496,17 @@ class TestCreditSeries:
         short = full[full.index >= spy.index[240]] + 1.5
         macro = {**macro, "BAA10Y": full, "BAMLH0A0HYM2": short}
         early = spy.index[200]
-        baa = _build(spy, macro, cells=((1.0, 1),),
+        # Only `status` at dates <= early is read: no calibrated cells, and the
+        # walk stops at `early` (the inputs still carry the short series' late start).
+        baa = _build(spy, macro, cells=(), end=early,
                      config=_config(credit_spread_feature=True, credit_spread_series="BAA10Y"))
-        hy = _build(spy, macro, cells=((1.0, 1),),
+        hy = _build(spy, macro, cells=(), end=early,
                     config=_config(credit_spread_feature=True, credit_spread_series="BAMLH0A0HYM2"))
         assert baa.loc[:early, "status"].eq("ok").any()
         assert not hy.loc[:early, "status"].eq("ok").any()
 
 
+@pytest.mark.xdist_group("pit_hmm_regime_ensemble")
 class TestEnsemble:
     """build_pit_hmm_ensemble_series: production's fit ensemble in the replay."""
 
@@ -398,7 +517,7 @@ class TestEnsemble:
         assert pit.ensemble_id_for(cfg) == "s1,42|w150,200"
         assert pit.ensemble_id_for(_config()) == "s42|w200"
 
-    def test_one_member_is_the_single_fit_series(self):
+    def test_one_member_is_the_single_fit_series(self, shared_builds):
         spy, macro = _data()
         single = _build(spy, macro, start=spy.index[200])
         ens = pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=_config(), cache=False,
@@ -417,15 +536,17 @@ class TestEnsemble:
     def test_members_have_their_own_cache_entries(self, tmp_path):
         spy, macro = _data()
         cfg = _config(ensemble_seeds=(42, 7), ensemble_window_days=(200,))
-        pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=cfg, cache=True, cache_dir=tmp_path,
-                                          start=spy.index[200])
+        # Cache keys depend on the arguments, not on the series' length or the grid,
+        # so one cell and a short walk exercise the same two entries.
+        kw = dict(cells=((1.0, 1),), start=spy.index[200], end=spy.index[215])
+        pit.build_pit_hmm_ensemble_series(spy, macro, config=cfg, cache=True, cache_dir=tmp_path, **kw)
         assert len(list(tmp_path.glob("*.parquet"))) == 2
         # The primary member's entry is the single fit's entry: reused, not rebuilt.
         with patch.object(pit, "_write_cache") as wc:
-            _build(spy, macro, cache=True, cache_dir=tmp_path, start=spy.index[200])
+            _build(spy, macro, cache=True, cache_dir=tmp_path, **kw)
             wc.assert_not_called()
 
-    def test_combined_cell_is_combine_calibrated_of_the_members(self):
+    def test_combined_cell_is_combine_calibrated_of_the_members(self, shared_builds):
         from regime.hmm_regime import combine_calibrated
 
         spy, macro = _data()
@@ -459,13 +580,28 @@ class TestEnsemble:
     def test_mutating_after_t_leaves_ensemble_readings_up_to_t_bit_identical(self):
         spy, macro = _data()
         start, t = spy.index[190], spy.index[220]
-        cfg = _config(ensemble_seeds=(42, 7), ensemble_window_days=(150, 200))
-        base = pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=cfg, cache=False, start=start)
+        # The walk stops 5 sessions after t: only rows <= t are compared, and a
+        # row's reading never depends on a later walk step. The INPUTS keep the
+        # whole mutated future (every row after t), which is the perturbation.
+        end = spy.index[225]
+        # Same four members as before, but the 200-day window is listed first so
+        # the PRIMARY member (whose fit the raw_* columns come from) is one that
+        # actually fits: the 150-day window never has the 100 feature rows a fit
+        # needs, so with it first the raw_* columns were NaN in both frames and the
+        # comparison could not see a leak (a 3-row lookahead in the replay passed).
+        cfg = _config(ensemble_seeds=(42, 7), ensemble_window_days=(200, 150))
+        base = pit.build_pit_hmm_ensemble_series(spy, macro, cells=CELLS, config=cfg, cache=False,
+                                                 start=start, end=end)
         spy2 = spy.copy()
         after = spy2.index > t
         spy2[after] = spy2[after] * np.linspace(0.5, 1.7, after.sum())
         vix2 = macro["VIXCLS"].copy()
         vix2[vix2.index > t] = 80.0
         mutated = pit.build_pit_hmm_ensemble_series(spy2, {"VIXCLS": vix2, "T10Y2Y": macro["T10Y2Y"]}, cells=CELLS,
-                                                    config=cfg, cache=False, start=start)
+                                                    config=cfg, cache=False, start=start, end=end)
         pd.testing.assert_frame_equal(base.loc[:t], mutated.loc[:t], check_exact=True)
+        # The mutation was real: the readings after t (inside the walk) changed,
+        # and the raw columns being compared are real readings, not NaN.
+        assert len(base.loc[base.index > t]) == 5
+        assert base.loc[:t, "raw_risk_on"].notna().all()
+        assert not base.loc[base.index > t, "raw_risk_on"].equals(mutated.loc[mutated.index > t, "raw_risk_on"])
