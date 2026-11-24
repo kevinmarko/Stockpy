@@ -465,6 +465,20 @@ class Settings(BaseSettings):
             "addition."
         ),
     )
+    RULE_STUDY_AUTO_ADOPT_ENABLED: bool = Field(
+        default=True,
+        description=(
+            "Paper only. When a pre-registered rule study's single frozen read says "
+            "ADOPT (and, for an entry study, its frozen paper-sleeve read does not "
+            "contradict the shadow), scripts/rule_study_promotion.py applies the "
+            "recommended arm's one rule to the paper pipeline through the runtime-flags "
+            "store, with an audit row, a push alert and a one-step rollback "
+            "(execution/rule_study_promotion.py). It can only write an allowlist of "
+            "paper-only PAPER_PIPELINE_* keys, never PAPER_TRADING, ADVISORY_ONLY, a "
+            "Robinhood, queue-mode, notional-cap or credential key. Off: reads are "
+            "checked and reported, nothing is written."
+        ),
+    )
     PAPER_PIPELINE_PROBE_WEIGHT: float = Field(
         default=0.0,
         ge=0.0,
@@ -620,6 +634,22 @@ class Settings(BaseSettings):
             "missing, NaN, non-numeric or infinite ROC_20 withholds the BUY "
             "(runup_20d_unavailable), never read as 0. Exits always run. Default "
             "0.10 (the replay's convention; on since 2026-11-21); 0 = off. Never applies to the Robinhood queue."
+        ),
+    )
+    PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Paper ledger only, main_pipeline only: the smallest regime sizing "
+            "multiplier a new automated paper BUY gets in HMM_REGIME_GATE_MODE="
+            "'size_down' (max(this floor, HMM risk-on probability); 1.0 = no regime "
+            "sizing). None (default) uses HMM_BEAR_MIN_SIZE_MULTIPLIER, i.e. no change. "
+            "It exists so a rule study can adopt a regime level for paper trading "
+            "without touching HMM_BEAR_MIN_SIZE_MULTIPLIER, which also sizes the "
+            "advisory path and the Robinhood queue. A missing HMM reading still sizes "
+            "the entry at 0. Never applies to the Robinhood queue."
         ),
     )
     ENTRY_DECISION_LOG_ENABLED: bool = Field(

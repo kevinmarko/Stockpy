@@ -14,8 +14,8 @@
   "counts": {
     "live_safe": 369,
     "no_op": 2,
-    "restart_required": 77,
-    "total": 448
+    "restart_required": 79,
+    "total": 450
   },
   "dynamic_sites": [
     {
@@ -2594,6 +2594,17 @@
         "via": []
       }
     ],
+    "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": [
+      {
+        "discarded": false,
+        "form": "name_literal",
+        "rules": [
+          "dynamic_name_literal_unattributable"
+        ],
+        "site": "settings_keysets.py:463",
+        "via": []
+      }
+    ],
     "PAPER_TRADES_BRIDGE_TO_TRANSACTIONS_ENABLED": [
       {
         "discarded": false,
@@ -2679,6 +2690,17 @@
           "cross_module_init_helper"
         ],
         "site": "ml/forecast_backfill.py:135",
+        "via": []
+      }
+    ],
+    "RULE_STUDY_AUTO_ADOPT_ENABLED": [
+      {
+        "discarded": false,
+        "form": "name_literal",
+        "rules": [
+          "dynamic_name_literal_unattributable"
+        ],
+        "site": "settings_keysets.py:468",
         "via": []
       }
     ],
@@ -2800,7 +2822,7 @@
   ],
   "restart_required_reason_counts": {
     "cross_module_init_helper": 105,
-    "dynamic_name_literal_unattributable": 7,
+    "dynamic_name_literal_unattributable": 9,
     "indirect_init_helper_d1": 7,
     "init_body": 8,
     "init_self_assign": 41,
@@ -2814,7 +2836,9 @@
     "EDGAR_FULLTEXT_CHUNK_TOKENS",
     "EDGAR_FULLTEXT_FORMS",
     "FMP_ECON_INDICATORS",
-    "PROMPT_REGISTRY_REFRESH_SECONDS"
+    "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER",
+    "PROMPT_REGISTRY_REFRESH_SECONDS",
+    "RULE_STUDY_AUTO_ADOPT_ENABLED"
   ],
   "status": "ok"
 }

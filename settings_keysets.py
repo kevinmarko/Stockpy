@@ -460,6 +460,17 @@ SAFETY_CRITICAL_KEY_REASONS: dict[str, str] = {
         "stop. Those closes feed the 'trades' ledger production Kelly reads "
         "and the feature-freeze trade count."
     ),
+    "PAPER_PIPELINE_REGIME_MIN_SIZE_MULTIPLIER": (
+        "Changes the size of automated main_pipeline paper BUYs in a bear regime. "
+        "Those trades' closes feed the 'trades' ledger production Kelly reads and "
+        "the feature-freeze trade count."
+    ),
+    "RULE_STUDY_AUTO_ADOPT_ENABLED": (
+        "Lets the rule-study promotion job change allowlisted main_pipeline paper "
+        "entry/exit settings (caps, run-up cap, ATR stop, paper regime floor and "
+        "regime-veto skip) without a typed confirmation, when a pre-registered "
+        "study's frozen read says ADOPT."
+    ),
     "PAPER_PIPELINE_STOP_REENTRY_COOLDOWN_DAYS": (
         "Withholds automated main_pipeline paper BUYs of a symbol recently "
         "closed by the ATR stop. Same blast radius as "
